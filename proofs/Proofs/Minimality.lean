@@ -270,6 +270,58 @@ theorem auditLoop_isOneMinimal (O : Oracle (List StmtId)) (stmts : List StmtId) 
     rw [auditLoop_eq_some O x s hsome]
     exact ih (auditPass_oracle hsome)
 
+/-- Given an accepted candidate, its observed Boolean answers determine 1-minimality
+    exactly when they include a rejection for each single-statement deletion. -/
+theorem oneMinimal_determined_iff (O : Oracle (List StmtId))
+    (stmts : List StmtId) (observed : List (List StmtId)) (accepted : O stmts = true) :
+    (∀ other : Oracle (List StmtId), other stmts = true →
+      (∀ candidate ∈ observed, other candidate = O candidate) → IsOneMinimal other stmts) ↔
+    ∀ s ∈ stmts, removeStmt s stmts ∈ observed ∧ O (removeStmt s stmts) = false := by
+  constructor
+  · intro determined s member
+    have rejected := (determined O accepted (fun _ _ => rfl)).2 s member
+    refine ⟨?_, rejected⟩
+    by_cases seen : removeStmt s stmts ∈ observed
+    · exact seen
+    · let other : Oracle (List StmtId) :=
+        fun candidate => if candidate = removeStmt s stmts then true else O candidate
+      have unequal : stmts ≠ removeStmt s stmts := by
+        intro equal
+        exact (Nat.ne_of_lt (removeStmt_length_lt member)) (congrArg List.length equal).symm
+      have otherAccepted : other stmts = true := by simp [other, unequal, accepted]
+      have agrees : ∀ candidate ∈ observed, other candidate = O candidate := by
+        intro candidate observedCandidate
+        have different : candidate ≠ removeStmt s stmts := fun equal => seen (equal ▸ observedCandidate)
+        simp [other, different]
+      have impossible := (determined other otherAccepted agrees).2 s member
+      simp [other] at impossible
+  · intro rejections other otherAccepted agrees
+    exact ⟨otherAccepted, fun s member =>
+      (agrees _ (rejections s member).1).trans (rejections s member).2⟩
+
+/-- With distinct statement IDs, every single deletion requires a distinct
+    observation in a black-box certificate of 1-minimality. -/
+theorem oneMinimal_observation_lower_bound (O : Oracle (List StmtId))
+    (stmts : List StmtId) (observed : List (List StmtId)) (accepted : O stmts = true)
+    (distinct : stmts.Nodup)
+    (determined : ∀ other : Oracle (List StmtId), other stmts = true →
+      (∀ candidate ∈ observed, other candidate = O candidate) → IsOneMinimal other stmts) :
+    stmts.length ≤ observed.length := by
+  let deletions := stmts.map (fun s => removeStmt s stmts)
+  have distinctDeletions : deletions.Nodup := by
+    change (stmts.map (fun s => removeStmt s stmts)).Nodup
+    rw [List.nodup_iff_pairwise_ne, List.pairwise_map]
+    apply List.Pairwise.imp_of_mem (p := distinct)
+    intro a b member _ different equal
+    have kept : a ∈ removeStmt b stmts := by simp [removeStmt, member, different]
+    have removed : a ∉ removeStmt a stmts := by simp [removeStmt]
+    exact removed (equal ▸ kept)
+  have covered : deletions ⊆ observed := by
+    intro candidate member
+    rcases List.mem_map.mp member with ⟨s, hs, rfl⟩
+    exact ((oneMinimal_determined_iff O stmts observed accepted).mp determined s hs).1
+  simpa [deletions] using distinctDeletions.length_le_of_subset covered
+
 /-!
 ## Connection with DAG Closure (from Proofs.DAG)
 

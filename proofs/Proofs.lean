@@ -5,3 +5,4 @@ import Proofs.EditIntervals
 import Proofs.Reduction
 import Proofs.Minimality
 import Proofs.OrderedWindow
+import Proofs.TraceProjection
