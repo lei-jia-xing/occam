@@ -321,14 +321,20 @@ applyAddColumn session sid key (catalog, relation) column constraints =
             }
         )
 
-applyDropColumn ::
-    SessionState ->
-    RelationKey ->
-    (Catalog, RelationState) ->
-    Ident ->
-    Bool ->
-    (Catalog, RelationState)
-applyDropColumn session key (catalog, relation) column cascade =
+-- | Catalog objects affected by dropping one relation column.
+data DropColumnEffects = DropColumnEffects
+    { dceSameTableConstraints :: ![ConstraintKey]
+    , dceSameTableIndexes :: ![IndexKey]
+    , dceCrossTableConstraints :: ![ConstraintKey]
+    , dceSelfParentConstraints :: ![ConstraintKey]
+    , dceDependentViews :: ![RelationKey]
+    , dceHasExternalDependents :: !Bool
+    }
+
+-- | Collect constraints, indexes, and views affected by a column drop.
+dropColumnEffects ::
+    SessionState -> Catalog -> RelationKey -> RelationState -> Ident -> DropColumnEffects
+dropColumnEffects session catalog key relation column =
     let isParentColumn foreignKey =
             column `elem` referencedParentColumns session catalog foreignKey
                 && key
@@ -336,7 +342,6 @@ applyDropColumn session key (catalog, relation) column cascade =
                         session
                         catalog
                         (foreignKeyParent foreignKey)
-        -- Internal table constraints on the dropped column.
         sameTableKeys =
             [ constraintKey
             | constraintKey <- Set.toList (relConstraints relation)
@@ -354,53 +359,70 @@ applyDropColumn session key (catalog, relation) column cascade =
             , indexStateTable state == Just key
             , column `elem` indexStateColumns state
             ]
-        -- External foreign keys referencing this column as a parent.
         crossTableKeys =
             [ constraintKey
             | (constraintKey, state, foreignKey) <- allForeignKeys catalog
             , constraintStateTable state /= key
             , isParentColumn foreignKey
             ]
-        -- Self-referential foreign keys on the dropped column.
         selfParentKeys =
             [ constraintKey
             | (constraintKey, state, foreignKey) <- allForeignKeys catalog
             , constraintStateTable state == key
             , isParentColumn foreignKey
             ]
-        -- Views that depend on the dropped column.
         dependentViews = dropColumnDependentViews session catalog key column
         hasExternalDependents =
             not (null crossTableKeys)
                 || not (null selfParentKeys)
                 || not (null dependentViews)
-        removedKeys =
-            sameTableKeys
+     in DropColumnEffects
+            { dceSameTableConstraints = sameTableKeys
+            , dceSameTableIndexes = sameTableIndexes
+            , dceCrossTableConstraints = crossTableKeys
+            , dceSelfParentConstraints = selfParentKeys
+            , dceDependentViews = dependentViews
+            , dceHasExternalDependents = hasExternalDependents
+            }
+
+applyDropColumn ::
+    SessionState ->
+    RelationKey ->
+    (Catalog, RelationState) ->
+    Ident ->
+    Bool ->
+    (Catalog, RelationState)
+applyDropColumn session key (catalog, relation) column cascade =
+    let effects = dropColumnEffects session catalog key relation column
+        removedConstraints =
+            dceSameTableConstraints effects
                 ++ if cascade
-                    then crossTableKeys ++ selfParentKeys
+                    then dceCrossTableConstraints effects ++ dceSelfParentConstraints effects
                     else []
+        removedIndexes = dceSameTableIndexes effects
         catalog1 =
             if cascade
                 then
                     Foldable.foldl'
                         (flip (removeRelationCascade session DropCascade))
                         catalog
-                        dependentViews
+                        (dceDependentViews effects)
                 else catalog
-     in if not cascade && hasExternalDependents
+        catalog2 =
+            Foldable.foldl'
+                (flip deleteIndex)
+                (Foldable.foldl' (flip deleteConstraint) catalog1 removedConstraints)
+                removedIndexes
+        relation1 =
+            relation
+                { relColumns = Set.delete column (relColumns relation)
+                , relColumnWrites = Map.delete column (relColumnWrites relation)
+                , relConstraints = relConstraints relation `Set.difference` Set.fromList removedConstraints
+                , relIndexes = relIndexes relation `Set.difference` Set.fromList removedIndexes
+                }
+     in if not cascade && dceHasExternalDependents effects
             then (catalog, relation)
-            else
-                ( Foldable.foldl'
-                    (flip deleteIndex)
-                    (Foldable.foldl' (flip deleteConstraint) catalog1 removedKeys)
-                    sameTableIndexes
-                , relation
-                    { relColumns = Set.delete column (relColumns relation)
-                    , relColumnWrites = Map.delete column (relColumnWrites relation)
-                    , relConstraints = relConstraints relation `Set.difference` Set.fromList removedKeys
-                    , relIndexes = relIndexes relation `Set.difference` Set.fromList sameTableIndexes
-                    }
-                )
+            else (catalog2, relation1)
 
 applyAddConstraint ::
     SessionState ->
@@ -413,6 +435,60 @@ applyAddConstraint session sid key (catalog, relation) constraint =
     let (catalog1, keys) = installConstraints session sid key [constraint] catalog
      in (catalog1, relation {relConstraints = Set.union keys (relConstraints relation)})
 
+-- | Constraints removed directly or by dependency when dropping a table constraint.
+data DropConstraintEffects = DropConstraintEffects
+    { dceMatchingConstraints :: ![ConstraintKey]
+    , dceDependentConstraints :: ![ConstraintKey]
+    }
+
+-- | Target columns and kind for a primary-key or unique constraint.
+constraintDropTarget :: ConstraintState -> Maybe (Bool, Set Ident)
+constraintDropTarget state =
+    case constraintValue state of
+        PrimaryKeyConstraint _ columns -> Just (True, Set.fromList columns)
+        UniqueConstraint _ columns -> Just (False, Set.fromList columns)
+        _ -> Nothing
+
+-- | Test whether a foreign key depends on the dropped unique or primary key.
+foreignKeyDependsOnDrop ::
+    SessionState -> Catalog -> RelationKey -> (Bool, Set Ident) -> ForeignKey -> Bool
+foreignKeyDependsOnDrop session catalog key (primary, targetColumns) foreignKey =
+    key
+        `elem` resolveRelationKeys
+            session
+            catalog
+            (foreignKeyParent foreignKey)
+        && if Set.null parentColumns
+            then primary
+            else parentColumns == targetColumns
+    where
+        parentColumns = Set.fromList (foreignKeyParentColumns foreignKey)
+
+-- | Collect foreign keys that depend on a named constraint being dropped.
+dropConstraintEffects ::
+    SessionState -> Catalog -> RelationKey -> RelationState -> Ident -> DropConstraintEffects
+dropConstraintEffects session catalog key relation name =
+    let matching =
+            [ constraintKey
+            | constraintKey <- Set.toList (relConstraints relation)
+            , constraintKeyIdentity constraintKey == NamedConstraint name
+            ]
+        dependent =
+            Set.toList . Set.fromList $
+                [ foreignKey
+                | droppedKey <- matching
+                , Just droppedState <- [Map.lookup droppedKey (catalogConstraints catalog)]
+                , Just target <- [constraintDropTarget droppedState]
+                , not (Set.null (snd target))
+                , (foreignKey, _, keyValue) <- allForeignKeys catalog
+                , foreignKey `notElem` matching
+                , foreignKeyDependsOnDrop session catalog key target keyValue
+                ]
+     in DropConstraintEffects
+            { dceMatchingConstraints = matching
+            , dceDependentConstraints = dependent
+            }
+
 applyDropConstraint ::
     SessionState ->
     RelationKey ->
@@ -421,51 +497,17 @@ applyDropConstraint ::
     Bool ->
     (Catalog, RelationState)
 applyDropConstraint session key (catalog, relation) name cascade =
-    let matching =
-            [ constraintKey
-            | constraintKey <- Set.toList (relConstraints relation)
-            , constraintKeyIdentity constraintKey == NamedConstraint name
-            ]
-        -- Target columns for dropped primary key or unique constraints.
-        dropTarget droppedState =
-            case constraintValue droppedState of
-                PrimaryKeyConstraint _ columns ->
-                    Just (True, Set.fromList columns)
-                UniqueConstraint _ columns ->
-                    Just (False, Set.fromList columns)
-                _ -> Nothing
-        dependsOn (primary, targetColumns) keyValue =
-            let parentColumns = Set.fromList (foreignKeyParentColumns keyValue)
-             in key
-                    `elem` resolveRelationKeys
-                        session
-                        catalog
-                        (foreignKeyParent keyValue)
-                    && if Set.null parentColumns
-                        then primary
-                        else parentColumns == targetColumns
-        dependentKeys =
-            Set.toList . Set.fromList $
-                [ foreignKey
-                | droppedKey <- matching
-                , Just droppedState <- [Map.lookup droppedKey (catalogConstraints catalog)]
-                , Just target <- [dropTarget droppedState]
-                , not (Set.null (snd target))
-                , (foreignKey, _, keyValue) <- allForeignKeys catalog
-                , foreignKey `notElem` matching
-                , dependsOn target keyValue
-                ]
-        removedKeys = matching ++ dependentKeys
+    let effects = dropConstraintEffects session catalog key relation name
+        removedKeys = dceMatchingConstraints effects ++ dceDependentConstraints effects
         catalog1 = Foldable.foldl' (flip deleteConstraint) catalog removedKeys
-     in if not cascade && not (null dependentKeys)
+        relation1 =
+            relation
+                { relConstraints =
+                    Set.difference (relConstraints relation) (Set.fromList removedKeys)
+                }
+     in if not cascade && not (null (dceDependentConstraints effects))
             then (catalog, relation)
-            else
-                ( catalog1
-                , relation
-                    { relConstraints =
-                        Set.difference (relConstraints relation) (Set.fromList removedKeys)
-                    }
-                )
+            else (catalog1, relation1)
 
 applyRenameConstraint ::
     RelationKey ->
