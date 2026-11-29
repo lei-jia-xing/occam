@@ -239,46 +239,54 @@ innermostParentheses tokens start end =
 
 containingParentheses :: TokenTable -> Int -> Int -> [(Int, Int)]
 containingParentheses tokens start end =
-    case tokens V.!? idx0 of
+    case tokens V.!? initialIndex of
         Just entry -> go (teParent entry)
         Nothing -> []
     where
-        !idx0 = partitionPoint (\entry -> spanEnd (teSpan entry) <= start) tokens
+        !initialIndex = partitionPoint (\entry -> spanEnd (teSpan entry) <= start) tokens
+
         go !idx
             | idx < 0 = []
-            | otherwise =
-                let entry = V.unsafeIndex tokens idx
-                    !open = spanStart (teSpan entry)
-                    !close = teParenEnd entry
-                    rest = go (teParent entry)
-                 in if open < start && close >= end
-                        then (open, close) : rest
-                        else rest
+            | otherwise = visit (V.unsafeIndex tokens idx)
+
+        visit entry
+            | open < start && close >= end = (open, close) : go (teParent entry)
+            | otherwise = go (teParent entry)
+            where
+                !open = spanStart (teSpan entry)
+                !close = teParenEnd entry
 
 tableBodySpans :: ByteString -> TokenTable -> Int -> Int -> [(Int, (Int, Int))]
-tableBodySpans source tokens bodyStart bodyEnd = go idx0 bodyStart Nothing
+tableBodySpans source tokens bodyStart bodyEnd = go initialIndex bodyStart Nothing
     where
-        !n = V.length tokens
-        !idx0 = partitionPoint (\e -> spanEnd (teSpan e) <= bodyStart) tokens
+        !tokenCount = V.length tokens
+        !initialIndex = partitionPoint (\entry -> spanEnd (teSpan entry) <= bodyStart) tokens
+
         go !idx !itemStart !first
-            | idx >= n = emit itemStart bodyEnd first []
-            | otherwise =
-                let entry = V.unsafeIndex tokens idx
-                    ByteSpan s e = teSpan entry
-                    tok = teToken entry
-                 in if s >= bodyEnd
-                        then emit itemStart bodyEnd first []
-                        else case tok of
-                            TokComma ->
-                                emit itemStart s first (go (idx + 1) e Nothing)
-                            TokLParen ->
-                                let !pEnd = teParenEnd entry
-                                 in if pEnd < 0 || pEnd > bodyEnd
-                                        then []
-                                        else go (partitionPoint (\c -> spanStart (teSpan c) < pEnd) tokens) itemStart (first <|> Just s)
-                            _
-                                | isTriviaToken tok -> go (idx + 1) itemStart first
-                                | otherwise -> go (idx + 1) itemStart (first <|> Just s)
+            | idx >= tokenCount = emit itemStart bodyEnd first []
+            | otherwise = visit idx itemStart first (V.unsafeIndex tokens idx)
+
+        visit !idx !itemStart !first entry
+            | tokenStart >= bodyEnd = emit itemStart bodyEnd first []
+            | otherwise = case teToken entry of
+                TokComma -> emit itemStart tokenStart first (go (idx + 1) tokenEnd Nothing)
+                TokLParen -> skipParenthesized itemStart first entry
+                tok
+                    | isTriviaToken tok -> go (idx + 1) itemStart first
+                    | otherwise -> go (idx + 1) itemStart (first <|> Just tokenStart)
+            where
+                ByteSpan tokenStart tokenEnd = teSpan entry
+
+        skipParenthesized !itemStart !first entry
+            | parenEnd < 0 || parenEnd > bodyEnd = []
+            | otherwise = go (afterParenthesis parenEnd) itemStart (first <|> Just tokenStart)
+            where
+                parenEnd = teParenEnd entry
+                ByteSpan tokenStart _ = teSpan entry
+
+        afterParenthesis parenEnd =
+            partitionPoint (\entry -> spanStart (teSpan entry) < parenEnd) tokens
+
         emit itemStart itemEnd first rest = case first of
             Just start
                 | itemStart > bodyStart ->
@@ -287,25 +295,32 @@ tableBodySpans source tokens bodyStart bodyEnd = go idx0 bodyStart Nothing
             _ -> rest
 
 findComma :: TokenTable -> Int -> Int -> Maybe (Int, Int)
-findComma tokens start end = go idx0
+findComma tokens start end = go initialIndex
     where
-        !n = V.length tokens
-        !idx0 = partitionPoint (\e -> spanStart (teSpan e) < start) tokens
+        !tokenCount = V.length tokens
+        !initialIndex = partitionPoint (\entry -> spanStart (teSpan entry) < start) tokens
+
         go !idx
-            | idx >= n = Nothing
-            | otherwise =
-                let entry = V.unsafeIndex tokens idx
-                    ByteSpan s e = teSpan entry
-                 in if s >= end
-                        then Nothing
-                        else case teToken entry of
-                            TokLParen ->
-                                let !pEnd = teParenEnd entry
-                                 in if pEnd < 0 || pEnd > end
-                                        then Nothing
-                                        else go (partitionPoint (\c -> spanEnd (teSpan c) <= pEnd) tokens)
-                            TokComma | e <= end -> Just (s, e)
-                            _ -> go (idx + 1)
+            | idx >= tokenCount = Nothing
+            | otherwise = visit idx (V.unsafeIndex tokens idx)
+
+        visit !idx entry
+            | tokenStart >= end = Nothing
+            | otherwise = case teToken entry of
+                TokLParen -> skipParenthesized entry
+                TokComma | tokenEnd <= end -> Just (tokenStart, tokenEnd)
+                _ -> go (idx + 1)
+            where
+                ByteSpan tokenStart tokenEnd = teSpan entry
+
+        skipParenthesized entry
+            | parenEnd < 0 || parenEnd > end = Nothing
+            | otherwise = go (afterParenthesis parenEnd)
+            where
+                parenEnd = teParenEnd entry
+
+        afterParenthesis parenEnd =
+            partitionPoint (\entry -> spanEnd (teSpan entry) <= parenEnd) tokens
 
 precedingWhitespace :: ByteString -> Int -> Int
 precedingWhitespace source = go

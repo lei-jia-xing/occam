@@ -270,27 +270,33 @@ enclosingParentheses ti start end = go 0
 
 -- | Locate a top-level comma token within @[start, end)@, skipping balanced parentheses.
 findComma :: TokenIndex -> Int -> Int -> Maybe (Int, Int)
-findComma ti start end = go initialIdx
+findComma ti start end = go initialIndex
     where
         toks = tiTokens ti
         parens = tiParens ti
-        !n = V.length toks
-        !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < start) toks
-        go !i
-            | i >= n = Nothing
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                    ByteSpan s e = locSpan tok
-                 in if s >= end
-                        then Nothing
-                        else case locValue tok of
-                            TokLParen -> case V.unsafeIndex parens i of
-                                Just pair
-                                    | spanEnd pair <= end ->
-                                        go (partitionPoint (\t -> spanEnd (locSpan t) <= spanEnd pair) toks)
-                                _ -> Nothing
-                            TokComma | e <= end -> Just (s, e)
-                            _ -> go (i + 1)
+        !tokenCount = V.length toks
+        !initialIndex = partitionPoint (\tok -> spanStart (locSpan tok) < start) toks
+
+        go !idx
+            | idx >= tokenCount = Nothing
+            | otherwise = visit idx (V.unsafeIndex toks idx)
+
+        visit !idx tok
+            | tokenStart >= end = Nothing
+            | otherwise = case locValue tok of
+                TokLParen -> skipParenthesized idx
+                TokComma | tokenEnd <= end -> Just (tokenStart, tokenEnd)
+                _ -> go (idx + 1)
+            where
+                ByteSpan tokenStart tokenEnd = locSpan tok
+
+        skipParenthesized idx = case V.unsafeIndex parens idx of
+            Just pair
+                | spanEnd pair <= end -> go (afterParenthesis (spanEnd pair))
+            _ -> Nothing
+
+        afterParenthesis parenEnd =
+            partitionPoint (\tok -> spanEnd (locSpan tok) <= parenEnd) toks
 
 -- | Find the first significant token matching @kw@ within @[start, end)@.
 findKeywordBetween :: TokenIndex -> ByteString -> Int -> Int -> Maybe (Int, SpannedToken)
