@@ -10,9 +10,11 @@ import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 import TestSupport (withSentinelPath)
 #ifndef mingw32_HOST_OS
 import Control.Concurrent (threadDelay)
+import Control.Exception (finally)
 import Data.Bits ((.&.))
 import Data.Maybe (isJust)
-import System.Directory (doesFileExist, findExecutable)
+import System.Directory (doesFileExist, findExecutable, getTemporaryDirectory, removeFile)
+import System.IO (hClose, openBinaryTempFile)
 import System.Posix.Files (accessModes, fileMode, getFileStatus, setFileMode)
 import System.Process (CmdSpec (..))
 import System.Timeout (timeout)
@@ -105,13 +107,16 @@ posixTests =
                 , ("1", OracleFinished (ExitFailure 1))
                 ]
         , testCase "large binary output is drained and bounded while stdin is written" $ do
-            let command =
-                    "import sys; sys.stdout.buffer.write(b'{'*3145728); sys.stdout.flush(); sys.stderr.buffer.write(b'x'*3145728); sys.stderr.flush(); data=sys.stdin.buffer.read(); sys.exit(0 if data == bytes(range(256))*4096 else 1)"
-                cfg = rawOracleConfig "python3" ["-c", command] 5000000 Nothing
-                input = BS.concat (replicate 4096 (BS.pack [0 .. 255]))
-            details <- observeExternalOracleDetailed cfg input
-            assertEqual "output parsing, pipe deadlock, or input corruption changed the predicate" (OracleFinished ExitSuccess) (detailedObservation details)
-            assertBool "oracle process start was not counted" (isJust (oracleElapsedMicros details))
+            let input = BS.concat (replicate 4096 (BS.pack [0 .. 255]))
+            withTempBinary input \expected -> do
+                let command =
+                        "head -c 3145728 /dev/zero | tr '\\000' '{'; "
+                            ++ "head -c 3145728 /dev/zero | tr '\\000' 'x' >&2; "
+                            ++ "cmp -s " ++ shellQuote expected ++ " -"
+                    cfg = shellOracleConfig command 5000000 Nothing
+                details <- observeExternalOracleDetailed cfg input
+                assertEqual "output parsing, pipe deadlock, or input corruption changed the predicate" (OracleFinished ExitSuccess) (detailedObservation details)
+                assertBool "oracle process start was not counted" (isJust (oracleElapsedMicros details))
         , testCase "relative commands retain caller paths and each candidate gets fresh state" $ do
             let reset = "test \"$PWD\" = \"$OCCAM_ORIGINAL_CWD\" && : > \"$OCCAM_WORKDIR/reset.ready\""
                 command =
@@ -156,6 +161,14 @@ isInfrastructure (OracleIOFailed _) = True
 isInfrastructure _ = False
 
 #ifndef mingw32_HOST_OS
+withTempBinary :: BS.ByteString -> (FilePath -> IO a) -> IO a
+withTempBinary bytes action = do
+    directory <- getTemporaryDirectory
+    (path, handle) <- openBinaryTempFile directory "occam-oracle-stdin"
+    BS.hPut handle bytes
+    hClose handle
+    action path `finally` removeFile path
+
 shellQuote :: String -> String
 shellQuote value = "'" ++ concatMap quote value ++ "'"
   where

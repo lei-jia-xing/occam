@@ -120,17 +120,6 @@ instance FromJSON CliStats where
             <*> stats .: "evaluation_metrics"
             <*> pure strategy
 
-findPythonExecutable :: IO String
-findPythonExecutable = do
-    mPy3 <- findExecutable "python3"
-    case mPy3 of
-        Just _ -> pure "python3"
-        Nothing -> do
-            mPy <- findExecutable "python"
-            case mPy of
-                Just _ -> pure "python"
-                Nothing -> pure "python3"
-
 tests :: TestTree
 tests =
     testGroup
@@ -151,7 +140,6 @@ tests =
                 )
                 [[], ["--strategy", "ddmin-only"]]
         , testCase "CLI shrinks SQL while preserving the supplied predicate" $ do
-            py <- findPythonExecutable
             let initialSQL =
                     BSC.unlines
                         [ "CREATE TABLE t1 (a INT, b TEXT);"
@@ -161,8 +149,10 @@ tests =
                         , "SELECT * FROM t1 WHERE a > 0 AND 1 = 1 ORDER BY a LIMIT 1;"
                         ]
                 predicate =
-                    py
-                        ++ " -c \"import sys; s=sys.stdin.read(); sys.exit(0 if 'WHERE a > 0' in s and 'CREATE TABLE t1' in s and 'INSERT INTO t1' in s else 1)\""
+                    "awk '/WHERE a > 0/ { a = 1 } "
+                        ++ "/CREATE TABLE t1/ { b = 1 } "
+                        ++ "/INSERT INTO t1/ { c = 1 } "
+                        ++ "END { exit !(a && b && c) }'"
             mapM_
                 ( \extra -> withCLIInput initialSQL $ \input outFile -> do
                     (code, _, err) <-

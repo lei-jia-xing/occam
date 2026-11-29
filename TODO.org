@@ -63,7 +63,7 @@ Replaced `rust/sqlparser-ffi` (`sqlparser-rs 0.64.0` + C ABI + `OCCM\x02` binary
 - [X] Switch `Occam.Parser` to the pure-Haskell frontend (`Occam.Frontend.Pipeline.parseFrontend`); verified full unit/property/integration/corpus regression parity, `occam-bench` `parse` microbenchmark throughput, and 71-case `benchmarks/real_fuzz_corpus/` barrier census.
 - [X] Remove `rust/`, `Setup.hs` Cargo build hooks, `static-rust` Cabal flag, `Occam.Parser.Native`, `Occam.Parser.Binary*`, `Occam.Frontend.Facts`, `occam-frontend-diff`, and obsolete `sqlparser-rs` entries from CI/Nix/Makefile/docs.
 
-** IN_PROGRESS [#A] Dhall Typed Config & Harness De-Pythonification
+** DONE [#A] Dhall Typed Config & Harness De-Pythonification
 Eliminate ad-hoc hardcoded config dicts, env parsing, and bash YAML heredocs across `harness/` via strongly-typed Dhall (`config/dhall/`), keeping `lib:occam` / `exe:occam` free of Hackage `dhall` runtime bloat by compiling Dhall to deterministic JSON under `config/generated/` via `dhall-to-json` in dev/CI.
 *** Phase A: Dhall Toolchain & Typed Single-Source Schemas (`config/dhall/`) [DONE]
 - [X] Add `pkgs.dhall`, `pkgs.dhall-json`, and `pkgs.dhall-yaml` to `flake.nix` devShells and add `dhall-gen` / `dhall-check` targets to `Makefile` (`make check`) for static type-checking and zero-drift JSON verification.
@@ -81,6 +81,7 @@ Eliminate ad-hoc hardcoded config dicts, env parsing, and bash YAML heredocs acr
 - [X] Generate `plan.json` with `occam-harness plan-batch`, including profile resolution, job IDs, and worker settings. The Python batch runner consumes the same plan and preserves existing checkpoint fingerprints.
 - [X] Move offline artifact discovery, SQLancer cleanup, exact-byte deduplication, and manifest generation to `occam-harness collect`. Existing verification consumes the same manifest.
 - [X] Migrate remaining Python container execution, qualification/replay workers, and crash-signature classifiers (`harness/batch_eval.py`, `harness/collect_fuzzer_crashes.py`, `harness/crash_oracle.py`, `harness/reset_db.sh`) into native `occam-harness` (`oracle`, `reset`, `collect --verify`, `batch`, unified `Occam.Harness.*` ADTs), bind-mount worker logs cleanly, port all tests to `occam-test`, and remove legacy Python runner scripts & mirrors.
+- [X] Port the remaining fuzzer driver contract tests to `test/FuzzerDriverChecks.hs`, replace Python-based CLI/oracle fixtures with POSIX shell tools, and remove Python 3 from the development, check, and package test dependencies.
 
 ** TODO [#A] Multi-DBMS crash validation & thesis evaluation roadmap
 *** Stage 1: Local harness & orchestration (DONE)

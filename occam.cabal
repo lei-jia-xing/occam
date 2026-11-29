@@ -334,6 +334,7 @@ test-suite occam-test
                     , FrontendSeedChecks.Mutation
                     , FrontendSeedLoader
                     , FrontendSemanticsChecks
+                    , FuzzerDriverChecks
                     , OracleChecks
                     , ParserChecks
                     , ParserChecks.AstAndScriptChecks

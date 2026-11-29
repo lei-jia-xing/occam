@@ -22,6 +22,7 @@ import FrontendPipelineChecks qualified
 import FrontendSeedChecks qualified
 import FrontendSemanticsChecks qualified
 import Fuzz (generativeFuzzTests)
+import FuzzerDriverChecks qualified
 import MutationalFuzz (mutationalFuzzTests)
 import OracleAndResetChecks qualified
 import OracleChecks qualified
@@ -75,6 +76,7 @@ tests frontendSeedTests syntaxAlignmentTests semanticAlignmentTests =
         , BenchmarkMetricsChecks.tests
         , BatchReportChecks.tests
         , BatchRunnerChecks.tests
+        , FuzzerDriverChecks.tests
         , CrashEvidenceChecks.tests
         , OracleAndResetChecks.tests
         , PropertyChecks.tests

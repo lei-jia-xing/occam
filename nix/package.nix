@@ -19,7 +19,6 @@
 , optics-core
 , optparse-applicative
 , process
-, python3
 , QuickCheck
 , safe-exceptions
 , sqlite
@@ -56,6 +55,8 @@ mkDerivation {
       ../src
       ../app
       ../eval-lib
+      ../harness/sqlancer_driver.sh
+      ../harness/squirrel_driver.sh
       ../test
       ../bench
       ../benchmarks
@@ -137,7 +138,6 @@ mkDerivation {
     (lib.getLib libpg_query)
   ];
   testToolDepends = [
-    python3
     sqlite
   ];
   benchmarkHaskellDepends = [

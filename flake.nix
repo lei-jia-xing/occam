@@ -66,7 +66,6 @@
             hlint
             elan
             dhall-yaml
-            python3
             duckdb
             libpg_query
             bashInteractive

@@ -60,7 +60,6 @@ lint:
 	fi
 
 harness-check:
-	python3 -m unittest discover -s harness -p "test_*.py" -v
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		shellcheck -S style harness/*.sh; \
 	else \

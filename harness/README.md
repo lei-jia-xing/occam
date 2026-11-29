@@ -322,8 +322,8 @@ This harness executes untrusted SQL and is **not a sandbox**.
 # Haskell oracle, reset, collect, N-replay, and batch orchestration suites
 cabal test occam-test
 
-# Fuzzer bash driver & shellcheck suite
+# Fuzzer bash driver shellcheck suite
 make harness-check
 ```
 
-`occam-test` exercises `Occam.Harness.{Regex,Signature,Evidence,DbmsExec,Reset,Oracle,Replay,Collect,Batch,BatchInputs,BatchPlan,Checkpoints,BatchReport}` using both pure/mocked targets (verifying server-log-only evidence across server DBMSes, embedded `occam-exec`/local execution and anti-spoofing for `sqlite`/`duckdb`, OOM/`SQLITE_ABORT` handling, RQ3 crash signature normalization and slippage tracking, resets across all 6 DBMSes, N-replay filtering/cancellation, container lifecycle/port recovery) and real `occam` end-to-end execution across all 6 ablation profiles, budgets, checkpoints, and `SIGINT` resume; `make harness-check` verifies SQLancer/SQUIRREL fuzzer driver flags and environment contracts (`test_fuzzer_drivers.py`).
+`occam-test` exercises `Occam.Harness.{Regex,Signature,Evidence,DbmsExec,Reset,Oracle,Replay,Collect,Batch,BatchInputs,BatchPlan,Checkpoints,BatchReport}` using both pure/mocked targets (verifying server-log-only evidence across server DBMSes, embedded `occam-exec`/local execution and anti-spoofing for `sqlite`/`duckdb`, OOM/`SQLITE_ABORT` handling, RQ3 crash signature normalization and slippage tracking, resets across all 6 DBMSes, N-replay filtering/cancellation, container lifecycle/port recovery) and real `occam` end-to-end execution across all 6 ablation profiles, budgets, checkpoints, and `SIGINT` resume. `FuzzerDriverChecks` verifies SQLancer/SQUIRREL fuzzer driver flags and environment contracts, while `make harness-check` runs `shellcheck` over the driver scripts.

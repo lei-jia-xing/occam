@@ -11,7 +11,6 @@ pkgbase = occam-git
 	checkdepends = haskell-tasty
 	checkdepends = haskell-tasty-hunit
 	checkdepends = haskell-tasty-quickcheck
-	checkdepends = python
 	checkdepends = sqlite
 	makedepends = ghc
 	makedepends = git

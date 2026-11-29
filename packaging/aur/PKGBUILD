@@ -41,7 +41,6 @@ checkdepends=(
   'haskell-tasty'
   'haskell-tasty-hunit'
   'haskell-tasty-quickcheck'
-  'python'
   'sqlite'
 )
 source=("${pkgname}::git+https://github.com/lei-jia-xing/occam.git")

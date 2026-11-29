@@ -141,7 +141,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for process-group reaping, budg
 
 ## Building & Testing
 
-`nix develop` provides GHC, Cabal, Fourmolu, HLint, HLS, Lean (`elan`), DuckDB, `libpg_query`, and Python 3. `nix develop .#syntax` additionally provides prebuilt ClickHouse `26.8`, MySQL `8.4`, and MariaDB `11.4` binaries for full six-engine syntax conformance without Dockerfiles. Occam has a 100% pure-Haskell SQL frontend with zero FFI/Cargo/C-toolchain dependencies in production binaries. Run `make hooks` once per checkout to install the pre-commit hook.
+`nix develop` provides GHC, Cabal, Fourmolu, HLint, HLS, Lean (`elan`), DuckDB, and `libpg_query`. `nix develop .#syntax` additionally provides prebuilt ClickHouse `26.8`, MySQL `8.4`, and MariaDB `11.4` binaries for full six-engine syntax conformance without Dockerfiles. Occam has a 100% pure-Haskell SQL frontend with zero FFI/Cargo/C-toolchain dependencies in production binaries. Run `make hooks` once per checkout to install the pre-commit hook.
 
 ```bash
 make build        # Build Haskell library and occam binary
