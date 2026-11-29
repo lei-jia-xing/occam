@@ -163,6 +163,18 @@ data Collection = Collection
     , candidatesSeen :: !Int
     }
 
+-- | Stateful accumulator for replay qualification and signature deduplication.
+data VerificationState = VerificationState
+    { vsRevOrder :: ![Text]
+    , vsByKeptId :: !(Map.Map Text CollectedCase)
+    , vsRejectedRev :: ![Value]
+    , vsCollapsedCount :: !Int
+    , vsSeenSigs :: !(Map.Map Text Text)
+    }
+
+emptyVerificationState :: VerificationState
+emptyVerificationState = VerificationState [] Map.empty [] 0 Map.empty
+
 -- | Import monad carrying validation or content-mismatch errors via 'ExceptT'.
 type Import = ExceptT String IO
 
@@ -287,24 +299,23 @@ verifyAndDedup ::
 verifyAndDedup cfg dbmsKind dbms source output rawSeen byteUnique options = do
     let verifyDir = output </> "verify_logs"
     createDirectoryIfMissing True verifyDir
-    (revOrder, byKeptId, rejectedRev, collapsedCount, seenSigs) <-
-        foldM (stepOne verifyDir) ([], Map.empty, [], 0, Map.empty) byteUnique
-    let kept = reverse (mapMaybe (`Map.lookup` byKeptId) revOrder)
+    verified <- foldM (stepOne verifyDir) emptyVerificationState byteUnique
+    let kept = reverse (mapMaybe (`Map.lookup` vsByKeptId verified) (vsRevOrder verified))
         summary0 =
             collectionSummary
                 rawSeen
                 (length byteUnique)
                 (collectReplays options)
                 True
-                (length rejectedRev)
-                collapsedCount
-                (Map.size seenSigs)
+                (length (vsRejectedRev verified))
+                (vsCollapsedCount verified)
+                (Map.size (vsSeenSigs verified))
                 dbms
                 source
         summary = KM.insert "manifest_case_count" (toJSON (length kept)) summary0
-    pure (kept, reverse rejectedRev, summary)
+    pure (kept, reverse (vsRejectedRev verified), summary)
     where
-        stepOne verifyDir acc@(revOrder, byKeptId, rejectedRev, collapsed, seenSigs) item = do
+        stepOne verifyDir acc item = do
             sqlBytes <- BS.readFile (collectedPath item)
             let decPath = verifyDir </> T.unpack (collectedId item) <> "_decisions.jsonl"
                 rCfg =
@@ -340,17 +351,20 @@ verifyAndDedup cfg dbmsKind dbms source output rawSeen byteUnique options = do
                                 , "file" .= collectedPath item
                                 , "replay_verification" .= rv
                                 ]
-                     in (revOrder, byKeptId, rejObj : rejectedRev, collapsed, seenSigs)
+                     in acc {vsRejectedRev = rejObj : vsRejectedRev acc}
 
-        recordAccepted (revOrder, byKeptId, rejectedRev, collapsed, seenSigs) item rv baseSig =
+        recordAccepted acc item rv baseSig =
             let sigKey = csId baseSig
                 cid = collectedId item
-             in case Map.lookup sigKey seenSigs of
+             in case Map.lookup sigKey (vsSeenSigs acc) of
                     Just keeperCid
                         | collectDedupBySignature options ->
                             let appendDup prev =
                                     prev {collectedSigDuplicates = collectedSigDuplicates prev <> [cid]}
-                             in (revOrder, Map.adjust appendDup keeperCid byKeptId, rejectedRev, collapsed + 1, seenSigs)
+                             in acc
+                                    { vsByKeptId = Map.adjust appendDup keeperCid (vsByKeptId acc)
+                                    , vsCollapsedCount = vsCollapsedCount acc + 1
+                                    }
                     _ ->
                         let accepted =
                                 item
@@ -358,12 +372,11 @@ verifyAndDedup cfg dbmsKind dbms source output rawSeen byteUnique options = do
                                     , collectedQualified = Just True
                                     , collectedReplay = Just rv
                                     }
-                         in ( cid : revOrder
-                            , Map.insert cid accepted byKeptId
-                            , rejectedRev
-                            , collapsed
-                            , Map.insertWith (\_ old -> old) sigKey cid seenSigs
-                            )
+                         in acc
+                                { vsRevOrder = cid : vsRevOrder acc
+                                , vsByKeptId = Map.insert cid accepted (vsByKeptId acc)
+                                , vsSeenSigs = Map.insertWith (\_ old -> old) sigKey cid (vsSeenSigs acc)
+                                }
 
 -- | Store a content-addressed SQL artifact atomically, validating existing bytes on collision.
 store :: FilePath -> BS.ByteString -> Import ()
