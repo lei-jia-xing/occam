@@ -49,6 +49,7 @@ import Occam.Harness.Oracle.Log (
 import Occam.Harness.Oracle.Types
 import Occam.Harness.Regex (matchExpectedSignature)
 import Occam.Harness.Signature (
+    BaselineRef,
     Corroboration (..),
     DbmsKind (..),
     EvidenceResult (..),
@@ -373,6 +374,26 @@ evaluateStderrOutcome opts modeLabel retcode stderrTxt baseDec
         candidates = erCandidateLines evidence
         crashSignature = buildCrashSignature dbms faults candidates retcode opts.stackFrames
 
+-- | Explain a no-fault outcome using the strongest available corroboration.
+noCrashReason :: Corroboration -> Text
+noCrashReason corroboration
+    | corOom corroboration =
+        if corOomCause corroboration == Just "oom_kill_signal_9" then "oom-kill" else "oom"
+    | corSqliteAbort corroboration = "sqlite-abort"
+    | corExternalKill corroboration = "external-kill"
+    | otherwise = "no-crash"
+
+-- | Match an expected signature against typed fault indicators and candidate lines.
+matchEvidenceSignature :: Text -> [FaultEvent] -> [Text] -> (Bool, Maybe Bool)
+matchEvidenceSignature expectedSignature faults candidates
+    | T.null expectedSignature = (True, Nothing)
+    | null faults = (False, Just (snd (matchExpectedSignature expectedSignature "")))
+    | otherwise =
+        let indicators = map feDetail faults
+            scopeText = T.intercalate "\n" (indicators <> candidates)
+            (matched, valid) = matchExpectedSignature expectedSignature scopeText
+         in (matched, Just valid)
+
 classifyFullEvidence ::
     OracleOptions ->
     Text ->
@@ -384,6 +405,36 @@ classifyFullEvidence ::
     OracleDecision ->
     ProbeM ProbeOutcome
 classifyFullEvidence opts modeLabel embedded connectionLost retcode serverLogTxt stderrTxt baseDec = do
+    baseline <-
+        liftIO
+            if T.null (T.strip opts.baselineSignature)
+                then pure Nothing
+                else loadBaselineRef opts.baselineSignature
+    pure $
+        classifyEvidenceOutcome
+            opts
+            modeLabel
+            embedded
+            connectionLost
+            retcode
+            serverLogTxt
+            stderrTxt
+            baseline
+            baseDec
+
+-- | Decide a probe outcome after evidence extraction and baseline loading.
+classifyEvidenceOutcome ::
+    OracleOptions ->
+    Text ->
+    Bool ->
+    Bool ->
+    Int ->
+    Text ->
+    Text ->
+    Maybe BaselineRef ->
+    OracleDecision ->
+    ProbeOutcome
+classifyEvidenceOutcome opts modeLabel embedded connectionLost retcode serverLogTxt stderrTxt baseline baseDec =
     let dbms = opts.dbms
         expectedSignature = opts.expectedSignature
         evidence = extractDbmsEvidence dbms serverLogTxt stderrTxt retcode
@@ -392,28 +443,11 @@ classifyFullEvidence opts modeLabel embedded connectionLost retcode serverLogTxt
         corroboration = erCorroboration evidence
         indicators = map feDetail faults
         crashSignature = buildCrashSignature dbms faults candidates retcode opts.stackFrames
-    baseline <-
-        liftIO
-            if T.null (T.strip opts.baselineSignature)
-                then pure Nothing
-                else loadBaselineRef opts.baselineSignature
-    let slippage = evaluateSlippage <$> baseline <*> crashSignature
+        slippage = evaluateSlippage <$> baseline <*> crashSignature
         rejectSlippage = opts.rejectOnSlippage && maybe False svSlipped slippage
-        noCrashReason
-            | corOom corroboration =
-                if corOomCause corroboration == Just "oom_kill_signal_9" then "oom-kill" else "oom"
-            | corSqliteAbort corroboration = "sqlite-abort"
-            | corExternalKill corroboration = "external-kill"
-            | otherwise = "no-crash"
-        (signatureMatched, regexValid)
-            | T.null expectedSignature = (True, Nothing)
-            | null faults = (False, Just (snd (matchExpectedSignature expectedSignature "")))
-            | otherwise =
-                let scopeTxt = T.intercalate "\n" (indicators <> candidates)
-                    (matched, valid) = matchExpectedSignature expectedSignature scopeTxt
-                 in (matched, Just valid)
-        withEvidence decision =
-            decision
+        (signatureMatched, regexValid) = matchEvidenceSignature expectedSignature faults candidates
+        withEvidence baseDecision =
+            baseDecision
                 { indicators = Just indicators
                 , faultEvents = Just faults
                 , corroboration = Just corroboration
@@ -424,62 +458,64 @@ classifyFullEvidence opts modeLabel embedded connectionLost retcode serverLogTxt
                 , slippage = slippage
                 , logMode = Just modeLabel
                 }
-
-    when (not (T.null expectedSignature) && (null faults || not signatureMatched)) $
-        exitProbe
-            False
-            1
-            ( withEvidence
-                baseDec
+        outcome
+            | not (T.null expectedSignature) && (null faults || not signatureMatched) =
+                ( False
+                , 1
+                , withEvidence
+                    baseDec
+                        { verdict = VerdictRejected
+                        , classification = ClassHealthyNoFault
+                        , reason = if null faults then noCrashReason corroboration else "signature-mismatch"
+                        }
+                )
+            | T.null expectedSignature
+                && null faults
+                && connectionLost
+                && opts.allowStderrOnly
+                && not embedded =
+                ( False
+                , 0
+                , baseDec
+                    { verdict = VerdictAccepted
+                    , classification = ClassMissingEvidence
+                    , reason = "connection-loss-stderr-unsafe"
+                    , connectionLost = Just True
+                    , retcode = Just retcode
+                    , logMode = Just modeLabel
+                    }
+                )
+            | T.null expectedSignature && null faults =
+                ( False
+                , 1
+                , baseDec
                     { verdict = VerdictRejected
                     , classification = ClassHealthyNoFault
-                    , reason = if null faults then noCrashReason else "signature-mismatch"
+                    , reason = noCrashReason corroboration
+                    , corroboration = Just corroboration
+                    , connectionLost = Just connectionLost
+                    , retcode = Just retcode
+                    , logMode = Just modeLabel
                     }
-            )
-    when
-        (T.null expectedSignature && null faults && connectionLost && opts.allowStderrOnly && not embedded)
-        $ exitProbe
-            False
-            0
-            baseDec
-                { verdict = VerdictAccepted
-                , classification = ClassMissingEvidence
-                , reason = "connection-loss-stderr-unsafe"
-                , connectionLost = Just True
-                , retcode = Just retcode
-                , logMode = Just modeLabel
-                }
-    when (T.null expectedSignature && null faults) $
-        exitProbe
-            False
-            1
-            baseDec
-                { verdict = VerdictRejected
-                , classification = ClassHealthyNoFault
-                , reason = noCrashReason
-                , corroboration = Just corroboration
-                , connectionLost = Just connectionLost
-                , retcode = Just retcode
-                , logMode = Just modeLabel
-                }
-    when rejectSlippage $
-        exitProbe
-            False
-            1
-            ( withEvidence
-                baseDec
-                    { verdict = VerdictRejected
-                    , classification = ClassConfirmedFault
-                    , reason = "signature-slippage"
-                    }
-            )
-    pure
-        ( False
-        , 0
-        , withEvidence
-            baseDec
-                { verdict = VerdictAccepted
-                , classification = ClassConfirmedFault
-                , reason = if T.null expectedSignature then "crash-indicator" else "crash-signature"
-                }
-        )
+                )
+            | rejectSlippage =
+                ( False
+                , 1
+                , withEvidence
+                    baseDec
+                        { verdict = VerdictRejected
+                        , classification = ClassConfirmedFault
+                        , reason = "signature-slippage"
+                        }
+                )
+            | otherwise =
+                ( False
+                , 0
+                , withEvidence
+                    baseDec
+                        { verdict = VerdictAccepted
+                        , classification = ClassConfirmedFault
+                        , reason = if T.null expectedSignature then "crash-indicator" else "crash-signature"
+                        }
+                )
+     in outcome

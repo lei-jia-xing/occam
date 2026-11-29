@@ -50,7 +50,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Base16 qualified as Base16
 import Data.Char (isDigit, isSpace)
 import Data.Foldable qualified as Foldable
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -381,172 +381,371 @@ instance ToJSON SlippageVerdict where
             , "category_changed" .= svCategoryChanged sv
             ]
 
+-- | Normalized evidence shared by the ordered crash-signature classifiers.
+data SignatureEvidence = SignatureEvidence
+    { seFrames :: ![Text]
+    , seSignalNum :: !(Maybe Int)
+    , seSignalName :: !(Maybe Text)
+    , seFaultExit :: !(Maybe Int)
+    , seRetcode :: !Int
+    , seAsanError :: !(Maybe Text)
+    , seUbsanError :: !(Maybe Text)
+    , seAsanLocation :: !(Maybe Text)
+    , seUbsanLocation :: !(Maybe (Maybe Text, Maybe Int))
+    , seHasAssertion :: !Bool
+    , seAssertion :: !AssertionDetails
+    , seInternalFault :: !(Maybe (InternalFaultKind, Text))
+    , sePanicFault :: !(Maybe Text)
+    , seChildException :: !(Maybe Text)
+    , seDatabaseInvalidated :: !Bool
+    , sePostmasterCrashRecovery :: !Bool
+    }
+
+-- | Category-specific fields selected by the crash-signature classifiers.
+data SignatureClassification = SignatureClassification
+    { scCategory :: !CrashCategory
+    , scSignalNum :: !(Maybe Int)
+    , scSignalName :: !(Maybe Text)
+    , scFile :: !(Maybe Text)
+    , scLine :: !(Maybe Int)
+    , scFunction :: !(Maybe Text)
+    , scAssertion :: !(Maybe Text)
+    , scId :: !Text
+    }
+
+emptyAssertionDetails :: AssertionDetails
+emptyAssertionDetails = AssertionDetails Nothing Nothing Nothing Nothing
+
+foldFaultSignals :: [FaultEvent] -> (Maybe (Int, Text), Maybe Int)
+foldFaultSignals = Foldable.foldl' step (Nothing, Nothing)
+    where
+        step (mSig, mExit) fault = case fePayload fault of
+            PayloadSignal signal _ mExitCode ->
+                (mSig <|> Just (signal, signalLabel signal), mExit <|> mExitCode)
+            PayloadSupervisorExit status mSignal ->
+                (mSig <|> fmap (\signal -> (signal, signalLabel signal)) mSignal, mExit <|> Just status)
+            PayloadChildExit _ code -> (mSig, mExit <|> Just code)
+            _ -> (mSig, mExit)
+
+terminationSignal :: Int -> [FaultEvent] -> (Maybe Int, Maybe Text)
+terminationSignal retcode faults =
+    case fst (foldFaultSignals faults) of
+        Just (signal, name) -> (Just signal, Just name)
+        Nothing -> case decodeTerminationSignal retcode of
+            Just (signal, name) | Set.member signal crashSignals -> (Just signal, Just name)
+            _ -> (Nothing, Nothing)
+
+firstAssertion :: [FaultEvent] -> AssertionDetails
+firstAssertion = Foldable.foldl' merge emptyAssertionDetails
+    where
+        merge acc fault = case fePayload fault of
+            PayloadAssertion details ->
+                acc
+                    { assertFile = assertFile acc <|> assertFile details
+                    , assertLine = assertLine acc <|> assertLine details
+                    , assertFunction = assertFunction acc <|> assertFunction details
+                    , assertExpression =
+                        assertExpression acc <|> fmap (T.unwords . T.words) (assertExpression details)
+                    }
+            _ -> acc
+
+firstInternalFault :: [FaultEvent] -> Maybe (InternalFaultKind, Text)
+firstInternalFault = Foldable.foldl' merge Nothing
+    where
+        merge acc fault =
+            acc
+                <|> case fePayload fault of
+                    PayloadInternal kind message | kind /= KindDuckDbInvalidated -> Just (kind, message)
+                    _ -> Nothing
+
+firstPanicFault :: [FaultEvent] -> Maybe Text
+firstPanicFault = Foldable.foldl' merge Nothing
+    where
+        merge acc fault =
+            acc
+                <|> case fePayload fault of
+                    PayloadBackendPanic message -> Just message
+                    _ -> Nothing
+
+firstChildException :: [FaultEvent] -> Maybe Text
+firstChildException = Foldable.foldl' merge Nothing
+    where
+        merge acc fault =
+            acc
+                <|> case fePayload fault of
+                    PayloadChildException _ exception -> Just exception
+                    _ -> Nothing
+
+classifyAsan :: SignatureEvidence -> Maybe SignatureClassification
+classifyAsan evidence
+    | Just errorKind <- seAsanError evidence
+    , not (seHasAssertion evidence && (errorKind == "ABRT" || errorKind == "DEADLYSIGNAL")) =
+        let location = listToMaybe (seFrames evidence) <|> seAsanLocation evidence
+            identifier = T.intercalate ":" (["asan", errorKind] <> maybe [] pure location)
+         in Just
+                SignatureClassification
+                    { scCategory = CatAsan
+                    , scSignalNum = seSignalNum evidence
+                    , scSignalName = seSignalName evidence
+                    , scFile = Nothing
+                    , scLine = Nothing
+                    , scFunction = Nothing
+                    , scAssertion = Nothing
+                    , scId = identifier
+                    }
+    | otherwise = Nothing
+
+classifyUbsan :: SignatureEvidence -> Maybe SignatureClassification
+classifyUbsan evidence
+    | Just errorKind <- seUbsanError evidence
+    , not (seHasAssertion evidence) =
+        let (file, line) = fromMaybe (Nothing, Nothing) (seUbsanLocation evidence)
+            fallbackLocation = case (file, line) of
+                (Just sourceFile, Just sourceLine) ->
+                    Just (sourceFile <> ":" <> T.pack (show sourceLine))
+                _ -> seAsanLocation evidence
+            location = listToMaybe (seFrames evidence) <|> fallbackLocation
+            identifier = T.intercalate ":" (["ubsan", errorKind] <> maybe [] pure location)
+         in Just
+                SignatureClassification
+                    { scCategory = CatUbsan
+                    , scSignalNum = seSignalNum evidence
+                    , scSignalName = seSignalName evidence
+                    , scFile = file
+                    , scLine = line
+                    , scFunction = Nothing
+                    , scAssertion = Nothing
+                    , scId = identifier
+                    }
+    | otherwise = Nothing
+
+classifyAssertion :: DbmsKind -> SignatureEvidence -> Maybe SignatureClassification
+classifyAssertion dbms evidence
+    | seHasAssertion evidence =
+        let AssertionDetails
+                { assertFile = file
+                , assertLine = line
+                , assertFunction = function
+                , assertExpression = expression
+                } =
+                    seAssertion evidence
+            (signalNum, signalName) = case seSignalNum evidence of
+                Nothing | dbms /= DbmsClickHouse -> (Just 6, Just "SIGABRT")
+                _ -> (seSignalNum evidence, seSignalName evidence)
+            identifier =
+                T.intercalate
+                    ":"
+                    ( ["assertion"]
+                        <> maybe [] pure file
+                        <> maybe [] (pure . T.pack . show) line
+                        <> maybe [] pure function
+                        <> maybe [] pure expression
+                    )
+         in Just
+                SignatureClassification
+                    { scCategory = CatAssertion
+                    , scSignalNum = signalNum
+                    , scSignalName = signalName
+                    , scFile = file
+                    , scLine = line
+                    , scFunction = function
+                    , scAssertion = expression
+                    , scId = identifier
+                    }
+    | otherwise = Nothing
+
+classifyInternal :: SignatureEvidence -> Maybe SignatureClassification
+classifyInternal evidence
+    | Just (kind, message) <- seInternalFault evidence =
+        let category = if kind == KindDuckDbInternal then CatInternalError else CatLogicalError
+            expression = normalizeVolatileTokens message
+            identifier =
+                if T.null expression
+                    then categoryName category
+                    else categoryName category <> ":" <> expression
+         in Just
+                SignatureClassification
+                    { scCategory = category
+                    , scSignalNum = seSignalNum evidence
+                    , scSignalName = seSignalName evidence
+                    , scFile = Nothing
+                    , scLine = Nothing
+                    , scFunction = Nothing
+                    , scAssertion = Just expression
+                    , scId = identifier
+                    }
+    | otherwise = Nothing
+
+classifyPanic :: SignatureEvidence -> Maybe SignatureClassification
+classifyPanic evidence
+    | Just message <- sePanicFault evidence =
+        let body = T.strip (fromMaybe message (T.stripPrefix "PANIC:" message))
+            expression = normalizeVolatileTokens body
+         in Just
+                SignatureClassification
+                    { scCategory = CatPanic
+                    , scSignalNum = seSignalNum evidence
+                    , scSignalName = seSignalName evidence
+                    , scFile = Nothing
+                    , scLine = Nothing
+                    , scFunction = Nothing
+                    , scAssertion = Just expression
+                    , scId = "panic:" <> expression
+                    }
+    | otherwise = Nothing
+
+classifySignal :: SignatureEvidence -> Maybe SignatureClassification
+classifySignal evidence
+    | Just signalNum <- seSignalNum evidence
+    , Just signalName <- seSignalName evidence =
+        let identifier =
+                if null (seFrames evidence)
+                    then "signal:" <> signalName
+                    else "signal:" <> signalName <> ":" <> T.intercalate "|" (seFrames evidence)
+         in Just
+                SignatureClassification
+                    { scCategory = CatSignal
+                    , scSignalNum = Just signalNum
+                    , scSignalName = Just signalName
+                    , scFile = Nothing
+                    , scLine = Nothing
+                    , scFunction = Nothing
+                    , scAssertion = Nothing
+                    , scId = identifier
+                    }
+    | otherwise = Nothing
+
+classifyChildException :: SignatureEvidence -> Maybe SignatureClassification
+classifyChildException evidence
+    | Just exception <- seChildException evidence =
+        let signalName = "EXC_" <> T.toUpper exception
+         in Just
+                SignatureClassification
+                    { scCategory = CatSignal
+                    , scSignalNum = Nothing
+                    , scSignalName = Just signalName
+                    , scFile = Nothing
+                    , scLine = Nothing
+                    , scFunction = Nothing
+                    , scAssertion = Nothing
+                    , scId = "signal:" <> signalName
+                    }
+    | otherwise = Nothing
+
+classifyDatabaseInvalidated :: SignatureEvidence -> Maybe SignatureClassification
+classifyDatabaseInvalidated evidence
+    | seDatabaseInvalidated evidence =
+        Just
+            SignatureClassification
+                { scCategory = CatInternalError
+                , scSignalNum = Nothing
+                , scSignalName = Nothing
+                , scFile = Nothing
+                , scLine = Nothing
+                , scFunction = Nothing
+                , scAssertion = Just "database invalidated"
+                , scId = "internal_error:database invalidated"
+                }
+    | otherwise = Nothing
+
+classifyCrashRecovery :: SignatureEvidence -> Maybe SignatureClassification
+classifyCrashRecovery evidence
+    | sePostmasterCrashRecovery evidence =
+        Just
+            SignatureClassification
+                { scCategory = CatCrashRecovery
+                , scSignalNum = Nothing
+                , scSignalName = Nothing
+                , scFile = Nothing
+                , scLine = Nothing
+                , scFunction = Nothing
+                , scAssertion = Nothing
+                , scId = "crash_recovery:postmaster"
+                }
+    | otherwise = Nothing
+
+classifyAbnormalExit :: SignatureEvidence -> SignatureClassification
+classifyAbnormalExit evidence =
+    SignatureClassification
+        { scCategory = CatAbnormalExit
+        , scSignalNum = Nothing
+        , scSignalName = Nothing
+        , scFile = Nothing
+        , scLine = Nothing
+        , scFunction = Nothing
+        , scAssertion = Nothing
+        , scId = "abnormal_exit:" <> T.pack (show (fromMaybe (seRetcode evidence) (seFaultExit evidence)))
+        }
+
+classifyCrash :: DbmsKind -> SignatureEvidence -> SignatureClassification
+classifyCrash dbms evidence =
+    fromMaybe
+        (classifyAbnormalExit evidence)
+        ( Foldable.asum
+            [ classifyAsan evidence
+            , classifyUbsan evidence
+            , classifyAssertion dbms evidence
+            , classifyInternal evidence
+            , classifyPanic evidence
+            , classifySignal evidence
+            , classifyChildException evidence
+            , classifyDatabaseInvalidated evidence
+            , classifyCrashRecovery evidence
+            ]
+        )
+
 -- | Construct a canonical SHA-256 RQ3 crash signature from typed fault events and frames.
 buildCrashSignature :: DbmsKind -> [FaultEvent] -> [Text] -> Int -> Int -> Maybe CrashSignature
 buildCrashSignature _ [] _ _ _ = Nothing
 buildCrashSignature dbms faults candLines retcode topFrames =
     let linesAll = map feDetail faults <> candLines
         frames = extractStackFrames topFrames linesAll
-        (mFaultSig, mFaultExit) = foldFaultSignals faults
-        (mSigNum, mSigName) = case mFaultSig of
-            Just (s, name) -> (Just s, Just name)
-            Nothing -> case decodeTerminationSignal retcode of
-                Just (s, name) | Set.member s crashSignals -> (Just s, Just name)
-                _ -> (Nothing, Nothing)
-        (asanErr, ubsanErr, asanLoc, ubsanLoc, ubsanFunc) = scanSanitizerLines linesAll
-        hasAssertion = any isAssertionFault faults
-        assertionDetails = findFirstAssertion faults
-        internalFault = findFirstInternal faults
-        panicFault = findFirstPanic faults
-        childExc = findChildException faults
-        dbInvalid = any (\f -> feKind f == "duckdb_database_invalidated") faults
-        pgCrashRec = any (\f -> feKind f == "pg_postmaster_crash_recovery") faults
-
-        (cat, finalSigNum, finalSigName, finalFile, finalLine, finalFunc, finalAssert, sigId) =
-            case asanErr of
-                Just aErr
-                    | not (hasAssertion && (aErr == "ABRT" || aErr == "DEADLYSIGNAL")) ->
-                        let loc = listHead frames <|> asanLoc
-                            parts = ["asan", aErr] <> maybe [] pure loc
-                         in (CatAsan, mSigNum, mSigName, Nothing, Nothing, Nothing, Nothing, T.intercalate ":" parts)
-                _ -> case ubsanErr of
-                    Just uErr
-                        | not hasAssertion ->
-                            let (uFile, uLine) = fromMaybe (Nothing, Nothing) ubsanLoc
-                                fallbackLoc = case (uFile, uLine) of
-                                    (Just f, Just l) -> Just (f <> ":" <> T.pack (show l))
-                                    _ -> asanLoc
-                                loc = listHead frames <|> fallbackLoc
-                                parts = ["ubsan", uErr] <> maybe [] pure loc
-                             in (CatUbsan, mSigNum, mSigName, uFile, uLine, Nothing, Nothing, T.intercalate ":" parts)
-                    _
-                        | hasAssertion ->
-                            let (fName, lNum, fnName, aExpr) = assertionDetails
-                                (sNum, sName) = case mSigNum of
-                                    Nothing | dbms /= DbmsClickHouse -> (Just 6, Just "SIGABRT")
-                                    _ -> (mSigNum, mSigName)
-                                idParts =
-                                    ["assertion"]
-                                        <> maybe [] pure fName
-                                        <> maybe [] (pure . T.pack . show) lNum
-                                        <> maybe [] pure fnName
-                                        <> maybe [] pure aExpr
-                             in (CatAssertion, sNum, sName, fName, lNum, fnName, aExpr, T.intercalate ":" idParts)
-                        | Just (iKind, iMsg) <- internalFault ->
-                            let c = if iKind == KindDuckDbInternal then CatInternalError else CatLogicalError
-                                expr = normalizeVolatileTokens iMsg
-                                sid = if T.null expr then categoryName c else categoryName c <> ":" <> expr
-                             in (c, mSigNum, mSigName, Nothing, Nothing, Nothing, Just expr, sid)
-                        | Just pMsg <- panicFault ->
-                            let body = T.strip (fromMaybe pMsg (T.stripPrefix "PANIC:" pMsg))
-                                expr = normalizeVolatileTokens body
-                             in (CatPanic, mSigNum, mSigName, Nothing, Nothing, Nothing, Just expr, "panic:" <> expr)
-                        | Just sNum <- mSigNum
-                        , Just sName <- mSigName ->
-                            let sid =
-                                    if null frames
-                                        then "signal:" <> sName
-                                        else "signal:" <> sName <> ":" <> T.intercalate "|" frames
-                             in (CatSignal, Just sNum, Just sName, Nothing, Nothing, Nothing, Nothing, sid)
-                        | Just exc <- childExc ->
-                            let sName = "EXC_" <> T.toUpper exc
-                             in (CatSignal, Nothing, Just sName, Nothing, Nothing, Nothing, Nothing, "signal:" <> sName)
-                        | dbInvalid ->
-                            ( CatInternalError
-                            , Nothing
-                            , Nothing
-                            , Nothing
-                            , Nothing
-                            , Nothing
-                            , Just "database invalidated"
-                            , "internal_error:database invalidated"
-                            )
-                        | pgCrashRec ->
-                            ( CatCrashRecovery
-                            , Nothing
-                            , Nothing
-                            , Nothing
-                            , Nothing
-                            , Nothing
-                            , Nothing
-                            , "crash_recovery:postmaster"
-                            )
-                        | otherwise ->
-                            let codeVal = fromMaybe retcode mFaultExit
-                             in ( CatAbnormalExit
-                                , Nothing
-                                , Nothing
-                                , Nothing
-                                , Nothing
-                                , Nothing
-                                , Nothing
-                                , "abnormal_exit:" <> T.pack (show codeVal)
-                                )
-
-        sigHash = T.take 16 (decodeUtf8 (Base16.encode (SHA256.hash (encodeUtf8 sigId))))
+        (_, mFaultExit) = foldFaultSignals faults
+        (signalNum, signalName) = terminationSignal retcode faults
+        (asanError, ubsanError, asanLocation, ubsanLocation, ubsanFunction) =
+            scanSanitizerLines linesAll
+        evidence =
+            SignatureEvidence
+                { seFrames = frames
+                , seSignalNum = signalNum
+                , seSignalName = signalName
+                , seFaultExit = mFaultExit
+                , seRetcode = retcode
+                , seAsanError = asanError
+                , seUbsanError = ubsanError
+                , seAsanLocation = asanLocation
+                , seUbsanLocation = ubsanLocation
+                , seHasAssertion = any isAssertionFault faults
+                , seAssertion = firstAssertion faults
+                , seInternalFault = firstInternalFault faults
+                , sePanicFault = firstPanicFault faults
+                , seChildException = firstChildException faults
+                , seDatabaseInvalidated = any (\fault -> feKind fault == "duckdb_database_invalidated") faults
+                , sePostmasterCrashRecovery = any (\fault -> feKind fault == "pg_postmaster_crash_recovery") faults
+                }
+        classification = classifyCrash dbms evidence
+        identifier = scId classification
+        signatureHash = T.take 16 (decodeUtf8 (Base16.encode (SHA256.hash (encodeUtf8 identifier))))
      in Just
             CrashSignature
-                { csId = sigId
-                , csHash = sigHash
-                , csCategory = cat
-                , csSignal = finalSigName
-                , csSignalNum = finalSigNum
-                , csAssertion = finalAssert
-                , csAsanError = asanErr <|> ubsanErr
-                , csFile = finalFile
-                , csLine = finalLine
-                , csFunction = finalFunc <|> ubsanFunc
+                { csId = identifier
+                , csHash = signatureHash
+                , csCategory = scCategory classification
+                , csSignal = scSignalName classification
+                , csSignalNum = scSignalNum classification
+                , csAssertion = scAssertion classification
+                , csAsanError = asanError <|> ubsanError
+                , csFile = scFile classification
+                , csLine = scLine classification
+                , csFunction = scFunction classification <|> ubsanFunction
                 , csExitCode = mFaultExit
                 , csFrames = frames
                 , csTopFrames = topFrames
                 }
     where
-        listHead [] = Nothing
-        listHead (x : _) = Just x
-
-        foldFaultSignals = Foldable.foldl' step (Nothing, Nothing)
-            where
-                step (mSig, mEx) fe = case fePayload fe of
-                    PayloadSignal s _ mEs -> (mSig <|> Just (s, signalLabel s), mEx <|> mEs)
-                    PayloadSupervisorExit st mS -> (mSig <|> fmap (\s -> (s, signalLabel s)) mS, mEx <|> Just st)
-                    PayloadChildExit _ code -> (mSig, mEx <|> Just code)
-                    _ -> (mSig, mEx)
-
-        isAssertionFault fe = case fePayload fe of
+        isAssertionFault fault = case fePayload fault of
             PayloadAssertion _ -> True
             _ -> False
-
-        findFirstAssertion = Foldable.foldl' merge (Nothing, Nothing, Nothing, Nothing)
-            where
-                merge acc@(f0, l0, fn0, ex0) fe = case fePayload fe of
-                    PayloadAssertion ad ->
-                        ( f0 <|> assertFile ad
-                        , l0 <|> assertLine ad
-                        , fn0 <|> assertFunction ad
-                        , ex0 <|> fmap (T.unwords . T.words) (assertExpression ad)
-                        )
-                    _ -> acc
-
-        findFirstInternal = Foldable.foldl' go Nothing
-            where
-                go acc fe =
-                    acc <|> case fePayload fe of
-                        PayloadInternal k msg | k /= KindDuckDbInvalidated -> Just (k, msg)
-                        _ -> Nothing
-
-        findFirstPanic = Foldable.foldl' go Nothing
-            where
-                go acc fe =
-                    acc <|> case fePayload fe of
-                        PayloadBackendPanic msg -> Just msg
-                        _ -> Nothing
-
-        findChildException = Foldable.foldl' go Nothing
-            where
-                go acc fe =
-                    acc <|> case fePayload fe of
-                        PayloadChildException _ exc -> Just exc
-                        _ -> Nothing
 
 scanSanitizerLines ::
     [Text] -> (Maybe Text, Maybe Text, Maybe Text, Maybe (Maybe Text, Maybe Int), Maybe Text)
