@@ -156,6 +156,64 @@ insertColumnWrites sid columns current =
 processRead :: Eval -> ReadFact -> Eval
 processRead = processReadWith resolveRelationKeys
 
+-- | Apply relation read dependencies in resolver order.
+applyRelationReads :: SessionState -> Catalog -> ReadFact -> [RelationKey] -> Eval -> Eval
+applyRelationReads session catalog readFact relationKeys eval =
+    Foldable.foldl'
+        ( \current key ->
+            addTouches
+                (relationTouchKeys key)
+                ( addDeps
+                    (relationReadDeps session catalog key (readMode readFact) (readColumns readFact) (readOnly readFact))
+                    current
+                )
+        )
+        eval
+        relationKeys
+
+-- | Apply sequence read dependencies after relation reads.
+applySequenceReads :: Catalog -> [SequenceKey] -> Eval -> Eval
+applySequenceReads catalog sequenceKeys eval =
+    Foldable.foldl'
+        ( \current key ->
+            addTouches
+                (sequenceTouchKeys key)
+                (addDeps (sequenceReadDeps catalog key) current)
+        )
+        eval
+        sequenceKeys
+
+-- | Barriers inherited from unresolved sources of directly read views.
+unresolvedReadBarriers :: SessionState -> Catalog -> ReadFact -> [RelationKey] -> [ScopedBarrier]
+unresolvedReadBarriers session catalog readFact relationKeys =
+    [ ScopedBarrier
+        (RelationScope reference)
+        UnresolvedViewSourceBarrier
+        (Just ("unresolved source of " <> nameText (nameRefName (readSource readFact))))
+    | key <- relationKeys
+    , Just relation <- [Map.lookup key (catalogRelations catalog)]
+    , relKind relation == ViewRelation
+    , reference <- Set.toList (relUnresolvedSources relation)
+    , null
+        [ sourceKey
+        | sourceKey <- resolveViewSourceKeys session (relationKeyTemp key) catalog reference
+        , Map.member sourceKey (catalogRelations catalog)
+        ]
+    ]
+
+-- | Append inherited barriers in their existing extraction order.
+addReadBarriers :: [ScopedBarrier] -> Eval -> Eval
+addReadBarriers barriers eval = Foldable.foldl' (flip addBarrier) eval barriers
+
+-- | Fence a read whose relation and sequence references resolve to nothing.
+finishRead :: SessionState -> [RelationKey] -> [SequenceKey] -> ReadFact -> Eval -> Eval
+finishRead session relationKeys sequenceKeys readFact eval
+    | null relationKeys && null sequenceKeys =
+        addTouch
+            (RelationBarrierKey (relationFallbackKey session (readSource readFact)))
+            eval
+    | otherwise = eval
+
 -- | Variant of 'processRead' parameterized by custom relation-key resolution (used by views).
 processReadWith :: (SessionState -> Catalog -> NameRef -> [RelationKey]) -> Eval -> ReadFact -> Eval
 processReadWith resolveRelKeys eval readFact =
@@ -169,49 +227,11 @@ processReadWith resolveRelKeys eval readFact =
             filter
                 (`Map.member` catalogSequences catalog)
                 (resolveSequenceKeys session catalog (readSource readFact))
-        evalRelations =
-            Foldable.foldl'
-                ( \current key ->
-                    addTouches
-                        (relationTouchKeys key)
-                        ( addDeps
-                            (relationReadDeps session catalog key (readMode readFact) (readColumns readFact) (readOnly readFact))
-                            current
-                        )
-                )
-                eval
-                relationKeys
-        evalSequences =
-            Foldable.foldl'
-                ( \current key ->
-                    addTouches
-                        (sequenceTouchKeys key)
-                        (addDeps (sequenceReadDeps catalog key) current)
-                )
-                evalRelations
-                sequenceKeys
-        unresolvedBarriers =
-            [ ScopedBarrier
-                (RelationScope reference)
-                UnresolvedViewSourceBarrier
-                (Just ("unresolved source of " <> nameText (nameRefName (readSource readFact))))
-            | key <- relationKeys
-            , Just relation <- [Map.lookup key (catalogRelations catalog)]
-            , relKind relation == ViewRelation
-            , reference <- Set.toList (relUnresolvedSources relation)
-            , null
-                [ sourceKey
-                | sourceKey <- resolveViewSourceKeys session (relationKeyTemp key) catalog reference
-                , Map.member sourceKey (catalogRelations catalog)
-                ]
-            ]
-        evalBarriers = Foldable.foldl' (flip addBarrier) evalSequences unresolvedBarriers
-     in if null relationKeys && null sequenceKeys
-            then
-                addTouch
-                    (RelationBarrierKey (relationFallbackKey session (readSource readFact)))
-                    evalBarriers
-            else evalBarriers
+     in eval
+            & applyRelationReads session catalog readFact relationKeys
+            & applySequenceReads catalog sequenceKeys
+            & addReadBarriers (unresolvedReadBarriers session catalog readFact relationKeys)
+            & finishRead session relationKeys sequenceKeys readFact
 
 -- | Dependency edges incurred when reading or incrementing a sequence.
 sequenceReadDeps :: Catalog -> SequenceKey -> Set StatementId

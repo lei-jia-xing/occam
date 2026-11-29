@@ -171,69 +171,105 @@ unresolvedSourceRefs = unresolvedSourceRefsWith resolveRelationKeys
 
 -- Tables, views, indexes
 
+-- | Canonical relation key for a table definition.
+definedTableKey :: SessionState -> TableDef -> RelationKey
+definedTableKey session definition =
+    RelationKey
+        (tableTemporary definition)
+        (qualifyDefinitionName session (tableName definition) (tableTemporary definition))
+
+-- | Dependencies incurred by resolving one relation reference at the supplied read mode.
+relationReferenceDeps :: SessionState -> Catalog -> ReadMode -> NameRef -> Set StatementId
+relationReferenceDeps session catalog mode reference =
+    Set.unions
+        [ relationReadDeps session catalog key mode [] False
+        | key <- resolveRelationKeys session catalog reference
+        ]
+
+-- | Dependencies required before replacing a table definition.
+tableDefinitionDeps ::
+    SessionState -> Catalog -> RelationKey -> TableDef -> Maybe RelationState -> Set StatementId
+tableDefinitionDeps session catalog key definition existing =
+    likeDeps
+        `Set.union` existingDeps
+        `Set.union` parentDeps
+        `Set.union` schemaPrefixDeps catalog (relationKeyName key)
+    where
+        likeDeps =
+            maybe
+                Set.empty
+                (relationReferenceDeps session catalog ReadSchema)
+                (tableLike definition)
+        existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing
+        parentDeps = foreignKeyParentDeps session catalog (tableConstraintValues definition)
+
+-- | Build relation metadata before attaching normalized constraint keys.
+definedTableRelation ::
+    StatementId ->
+    Maybe Int ->
+    SessionState ->
+    Catalog ->
+    TableDef ->
+    Set NameRef ->
+    RelationState
+definedTableRelation sid frameId session catalog definition unresolved =
+    (newRelation TableRelation)
+        { relDefinition = Just sid
+        , relColumns = Set.fromList (map columnName (tableColumns definition))
+        , relSources = resolvedSourceKeys session catalog (tableSources definition)
+        , relUnresolvedSources = unresolved
+        , relSourceReads = tableSources definition
+        , relPartitionParents = Set.fromList (maybeToList (tablePartitionParent definition))
+        , relInheritParents = Set.fromList (tableInheritParents definition)
+        , relOnCommit = tableOnCommit definition
+        , relOnCommitFrameId = case tableOnCommit definition of
+            Just OnCommitDrop -> frameId
+            _ -> Nothing
+        , relTransactional = tableTransactional definition
+        }
+
+-- | Replace a table and install its normalized constraints in the catalog.
+installDefinedTable ::
+    StatementId ->
+    Maybe Int ->
+    SessionState ->
+    RelationKey ->
+    TableDef ->
+    Set NameRef ->
+    Catalog ->
+    Catalog
+installDefinedTable sid frameId session key definition unresolved catalog =
+    let catalog1 = insertRelation key (newRelation TableRelation) (clearRelationObjects key catalog)
+        (catalog2, constraintKeys) =
+            installConstraints session sid key (tableConstraintValues definition) catalog1
+        relation =
+            (definedTableRelation sid frameId session catalog definition unresolved)
+                { relConstraints = constraintKeys
+                }
+     in insertRelation key relation catalog2
+
 -- | Install a table definition, its constraints, source links, and dependencies.
 processDefineTable :: StatementId -> TableDef -> State Eval ()
 processDefineTable sid definition =
     modify' $ \eval ->
         let session = evalSession eval
             catalog = evalCatalog eval
-            key =
-                RelationKey
-                    (tableTemporary definition)
-                    (qualifyDefinitionName session (tableName definition) (tableTemporary definition))
+            key = definedTableKey session definition
             existing = lookupRelation catalog key
             evalReads = Foldable.foldl' processRead eval (tableSources definition)
-            likeDeps =
-                maybe
-                    Set.empty
-                    ( \reference ->
-                        Set.unions
-                            [ relationReadDeps session catalog source ReadSchema [] False
-                            | source <- resolveRelationKeys session catalog reference
-                            ]
-                    )
-                    (tableLike definition)
-            existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing
-            constraintValues = tableConstraintValues definition
-            parentDeps = foreignKeyParentDeps session catalog constraintValues
+            deps = tableDefinitionDeps session catalog key definition existing
             eval1 =
                 addTouches
                     (relationTouchKeys key)
-                    ( addDeps
-                        ( likeDeps
-                            `Set.union` existingDeps
-                            `Set.union` parentDeps
-                            `Set.union` schemaPrefixDeps catalog (relationKeyName key)
-                        )
-                        evalReads
-                    )
+                    (addDeps deps evalReads)
             unresolved = unresolvedSourceRefs session catalog (tableSources definition)
             eval2 = addUnresolvedSourceBarriers "table" (tableName definition) unresolved eval1
-            installTable =
-                let catalog1 = insertRelation key (newRelation TableRelation) (clearRelationObjects key catalog)
-                    (catalog2, constraintKeys) =
-                        installConstraints session sid key constraintValues catalog1
-                    onCommitFrame = case tableOnCommit definition of
-                        Just OnCommitDrop -> evalFrameId eval
-                        _ -> Nothing
-                    relation =
-                        (newRelation TableRelation)
-                            { relDefinition = Just sid
-                            , relColumns = Set.fromList (map columnName (tableColumns definition))
-                            , relSources = resolvedSourceKeys session catalog (tableSources definition)
-                            , relUnresolvedSources = unresolved
-                            , relSourceReads = tableSources definition
-                            , relPartitionParents = Set.fromList (maybeToList (tablePartitionParent definition))
-                            , relInheritParents = Set.fromList (tableInheritParents definition)
-                            , relOnCommit = tableOnCommit definition
-                            , relOnCommitFrameId = onCommitFrame
-                            , relTransactional = tableTransactional definition
-                            , relConstraints = constraintKeys
-                            }
-                 in insertRelation key relation catalog2
          in if tableIfNotExists definition && isJust existing
                 then eval2
-                else eval2 {evalCatalog = installTable}
+                else
+                    eval2
+                        & modifyCatalog
+                            (installDefinedTable sid (evalFrameId eval) session key definition unresolved)
 
 -- | Install a view definition and its source/lineage metadata.
 processDefineView :: StatementId -> ViewDef -> State Eval ()
