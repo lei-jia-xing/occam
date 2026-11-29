@@ -31,7 +31,7 @@ module Occam.Frontend.Semantics.Query (
     sourceFromName,
 ) where
 
-import Control.Monad (forM_, unless, when)
+import Control.Monad (forM_, guard, unless, when)
 import Control.Monad.Trans.State.Strict (State, execState, gets, modify')
 import Data.Foldable as Foldable (find, foldl', traverse_)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
@@ -1228,18 +1228,14 @@ extractViewLineage ctx query mExplicitCols visitor excluded
                 Just cols | not (null cols) -> cols
                 _ -> fromMaybe [] (selectOutputColumns ctx sc)
             relations = visitorRelations visitor excluded
-         in case relations of
-                (_, firstRel) : _
-                    | length outputNames == length (AST.selectItems sc) ->
-                        let colScope = relScope firstRel
-                            lineage = zipWith (itemLineage relations colScope) outputNames (AST.selectItems sc)
-                         in case collectCondParts sc of
-                                Nothing -> ([], [])
-                                Just condParts ->
-                                    case traverse (resolvePartList relations colScope) condParts of
-                                        Nothing -> ([], [])
-                                        Just resolvedLists -> (lineage, dedupPreserve (concat resolvedLists))
-                _ -> ([], [])
+         in fromMaybe ([], []) do
+                (_, firstRel) <- listToMaybe relations
+                guard (length outputNames == length (AST.selectItems sc))
+                let colScope = relScope firstRel
+                    lineage = zipWith (itemLineage relations colScope) outputNames (AST.selectItems sc)
+                condParts <- collectCondParts sc
+                resolvedLists <- traverse (resolvePartList relations colScope) condParts
+                pure (lineage, dedupPreserve (concat resolvedLists))
     | otherwise = ([], [])
     where
         isPlainFromItem (L _ tr) =

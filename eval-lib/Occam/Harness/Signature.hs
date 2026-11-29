@@ -752,16 +752,16 @@ scanSanitizerLines ::
 scanSanitizerLines = Foldable.foldl' step (Nothing, Nothing, Nothing, Nothing, Nothing)
     where
         step (aErr, uErr, aLoc, uLoc, uFunc) rawLine =
-            let trimmed = T.strip rawLine
-                aErr' = aErr <|> parseAsanKind rawLine
+            ( aErr <|> parseAsanKind rawLine <|> sAsan
+            , uErr <|> sUbsan <|> rtMsg
+            , aLoc <|> sLoc
+            , uLoc <|> rtLoc
+            , uFunc <|> sUbsanFunc
+            )
+            where
+                trimmed = T.strip rawLine
                 (sAsan, sUbsan, sLoc, sUbsanFunc) = parseSummary trimmed
                 (rtLoc, rtMsg) = parseUbsanRuntime trimmed
-             in ( aErr' <|> sAsan
-                , uErr <|> sUbsan <|> rtMsg
-                , aLoc <|> sLoc
-                , uLoc <|> rtLoc
-                , uFunc <|> sUbsanFunc
-                )
 
         parseAsanKind ln = case T.breakOn "AddressSanitizer:" ln of
             (_, rest)
@@ -771,77 +771,88 @@ scanSanitizerLines = Foldable.foldl' step (Nothing, Nothing, Nothing, Nothing, N
             _ -> Nothing
 
         parseSummary s = case T.stripPrefix "SUMMARY:" s of
-            Nothing -> (Nothing, Nothing, Nothing, Nothing)
+            Nothing -> emptySummary
             Just rest ->
                 let afterWs = T.dropWhile isSpace rest
-                 in case T.stripPrefix "AddressSanitizer:" afterWs of
-                        Just afterTool -> extractSummary ToolAsan afterTool
-                        Nothing -> case T.stripPrefix "UndefinedBehaviorSanitizer:" afterWs of
-                            Just afterTool -> extractSummary ToolUbsan afterTool
-                            Nothing -> (Nothing, Nothing, Nothing, Nothing)
+                 in parseTool afterWs
+            where
+                parseTool afterWs
+                    | Just afterTool <- T.stripPrefix "AddressSanitizer:" afterWs = extractSummary ToolAsan afterTool
+                    | Just afterTool <- T.stripPrefix "UndefinedBehaviorSanitizer:" afterWs =
+                        extractSummary ToolUbsan afterTool
+                    | otherwise = emptySummary
 
-        extractSummary tool afterTool =
-            let stripped = T.dropWhile isSpace afterTool
+        emptySummary = (Nothing, Nothing, Nothing, Nothing)
+
+        extractSummary tool afterTool
+            | T.null kind = emptySummary
+            | otherwise = case tool of
+                ToolAsan -> (Just kind, Nothing, formattedLoc, Nothing)
+                ToolUbsan -> (Nothing, Just kind, formattedLoc, funcPart)
+            where
+                stripped = T.dropWhile isSpace afterTool
                 (kind, afterKind) = T.break isSpace stripped
                 (locPart, funcPart) = case T.breakOn " in " (T.dropWhile isSpace afterKind) of
                     (l, f) | not (T.null f) -> (T.strip l, Just (T.strip (T.drop 4 f)))
                     _ -> (T.strip afterKind, Nothing)
                 formattedLoc = case T.splitOn ":" locPart of
                     (p : lnTxt : _)
-                        | not (T.null lnTxt) && T.all isDigit lnTxt -> do
-                            nf <- normalizeSourcePath True p
-                            let base = nf <> ":" <> lnTxt
-                            pure (maybe base (\fn -> fn <> "@" <> base) funcPart)
+                        | not (T.null lnTxt) && T.all isDigit lnTxt ->
+                            fmap
+                                ( \nf ->
+                                    let base = nf <> ":" <> lnTxt
+                                     in maybe base (\fn -> fn <> "@" <> base) funcPart
+                                )
+                                (normalizeSourcePath True p)
                     _ -> Nothing
-             in if T.null kind
-                    then (Nothing, Nothing, Nothing, Nothing)
-                    else case tool of
-                        ToolAsan -> (Just kind, Nothing, formattedLoc, Nothing)
-                        ToolUbsan -> (Nothing, Just kind, formattedLoc, funcPart)
 
         parseUbsanRuntime s = case T.breakOn ": runtime error: " s of
             (locPrefix, afterColon)
-                | not (T.null afterColon) ->
-                    let msg = T.drop 17 afterColon
-                        kind = normalizeVolatileTokens (T.strip (fst (T.breakOn ":" msg)))
-                        parts = T.splitOn ":" locPrefix
-                     in case reverse parts of
-                            (colOrLine : lineOrFile : revRest)
-                                | not (T.null colOrLine) && T.all isDigit colOrLine ->
-                                    if length parts >= 3 && not (T.null lineOrFile) && T.all isDigit lineOrFile
-                                        then
-                                            let f = normalizeSourcePath False (T.intercalate ":" (reverse revRest))
-                                                l = readMaybe (T.unpack lineOrFile)
-                                             in (Just (f, l), Just kind)
-                                        else
-                                            let f = normalizeSourcePath False (T.intercalate ":" (reverse (lineOrFile : revRest)))
-                                                l = readMaybe (T.unpack colOrLine)
-                                             in (Just (f, l), Just kind)
-                            _ -> (Nothing, Nothing)
+                | not (T.null afterColon) -> (parseRuntimeLocation locPrefix, Just (runtimeKind afterColon))
             _ -> (Nothing, Nothing)
+            where
+                runtimeKind afterColon =
+                    let msg = T.drop 17 afterColon
+                     in normalizeVolatileTokens (T.strip (fst (T.breakOn ":" msg)))
+
+                parseRuntimeLocation locPrefix =
+                    case reverse (T.splitOn ":" locPrefix) of
+                        (colOrLine : lineOrFile : revRest)
+                            | isDigitText colOrLine
+                            , length (T.splitOn ":" locPrefix) >= 3
+                            , isDigitText lineOrFile ->
+                                Just
+                                    ( normalizeSourcePath False (T.intercalate ":" (reverse revRest))
+                                    , readMaybe (T.unpack lineOrFile)
+                                    )
+                            | isDigitText colOrLine ->
+                                Just
+                                    ( normalizeSourcePath False (T.intercalate ":" (reverse (lineOrFile : revRest)))
+                                    , readMaybe (T.unpack colOrLine)
+                                    )
+                        _ -> Nothing
+
+                isDigitText txt = not (T.null txt) && T.all isDigit txt
 
 -- | Load a baseline reference from inline JSON, signature ID/hash string, or a JSON/JSONL file.
 loadBaselineRef :: Text -> IO (Maybe BaselineRef)
-loadBaselineRef raw =
-    let trimmed = T.strip raw
-     in if T.null trimmed
-            then pure Nothing
-            else do
-                isFile <- doesPathExist trimmed
-                if isFile
-                    then do
-                        res <- try (BS.readFile (T.unpack trimmed)) :: IO (Either IOException BS.ByteString)
-                        case res of
-                            Right bytes -> case parseBaselineContent trimmed bytes of
-                                Just br -> pure (Just br)
-                                Nothing -> pure (Just (literalBaseline trimmed))
-                            Left _ -> pure (Just (literalBaseline trimmed))
-                    else
-                        pure $
-                            if "{" `T.isPrefixOf` trimmed
-                                then Just (fromMaybe (literalBaseline trimmed) (decodeJsonBaseline trimmed (encodeUtf8 trimmed)))
-                                else Just (literalBaseline trimmed)
+loadBaselineRef raw
+    | T.null trimmed = pure Nothing
+    | otherwise = do
+        isFile <- doesPathExist trimmed
+        if isFile
+            then do
+                res <- try (BS.readFile (T.unpack trimmed)) :: IO (Either IOException BS.ByteString)
+                pure $ case res of
+                    Right bytes -> Just (fromMaybe (literalBaseline trimmed) (parseBaselineContent trimmed bytes))
+                    Left _ -> Just (literalBaseline trimmed)
+            else
+                pure $
+                    if "{" `T.isPrefixOf` trimmed
+                        then Just (fromMaybe (literalBaseline trimmed) (decodeJsonBaseline trimmed (encodeUtf8 trimmed)))
+                        else Just (literalBaseline trimmed)
     where
+        trimmed = T.strip raw
         doesPathExist p = doesFileExist (T.unpack p)
 
         literalBaseline txt =
@@ -883,20 +894,26 @@ extractSigDict raw origObj =
 -- | Compare an observed signature against a baseline reference for RQ3 slippage detection.
 evaluateSlippage :: BaselineRef -> CrashSignature -> SlippageVerdict
 evaluateSlippage base obs =
-    let obsId = csId obs
+    SlippageVerdict
+        { svBaseline = brRaw base
+        , svObservedId = obsId
+        , svObservedHash = obsHash
+        , svSlipped = slipped
+        , svMatchType = matchType
+        , svCategoryChanged = catChanged
+        }
+    where
+        obsId = csId obs
         obsHash = csHash obs
         obsCat = categoryName (csCategory obs)
-        (matchType, slipped) = case brId base of
-            Just bid | not (T.null bid) && obsId == bid -> (MatchExactId, False)
-            _ -> case brHash base of
-                Just bhash | not (T.null bhash) && obsHash == bhash -> (MatchExactHash, False)
-                _ -> (MatchMismatch, True)
+        (matchType, slipped)
+            | Just bid <- brId base
+            , not (T.null bid)
+            , obsId == bid =
+                (MatchExactId, False)
+            | Just bhash <- brHash base
+            , not (T.null bhash)
+            , obsHash == bhash =
+                (MatchExactHash, False)
+            | otherwise = (MatchMismatch, True)
         catChanged = fmap (/= obsCat) (brCategory base)
-     in SlippageVerdict
-            { svBaseline = brRaw base
-            , svObservedId = obsId
-            , svObservedHash = obsHash
-            , svSlipped = slipped
-            , svMatchType = matchType
-            , svCategoryChanged = catChanged
-            }
