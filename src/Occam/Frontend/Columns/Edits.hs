@@ -223,11 +223,10 @@ partitionPoint predicate vec = go 0 (V.length vec)
     where
         go !lo !hi
             | lo >= hi = lo
-            | otherwise =
-                let !mid = lo + ((hi - lo) `div` 2)
-                 in if predicate (V.unsafeIndex vec mid)
-                        then go (mid + 1) hi
-                        else go lo mid
+            | predicate (V.unsafeIndex vec mid) = go (mid + 1) hi
+            | otherwise = go lo mid
+            where
+                !mid = lo + ((hi - lo) `div` 2)
 
 enclosingParentheses :: TokenTable -> Int -> Int -> Maybe (Int, Int)
 enclosingParentheses tokens start end =

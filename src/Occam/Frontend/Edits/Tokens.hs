@@ -177,28 +177,26 @@ partitionPoint p vec = go 0 (V.length vec)
     where
         go !lo !hi
             | lo >= hi = lo
-            | otherwise =
-                let !mid = lo + ((hi - lo) `div` 2)
-                 in if p (V.unsafeIndex vec mid)
-                        then go (mid + 1) hi
-                        else go lo mid
+            | p (V.unsafeIndex vec mid) = go (mid + 1) hi
+            | otherwise = go lo mid
+            where
+                !mid = lo + ((hi - lo) `div` 2)
 
 -- | Next non-trivia token at or after @startIdx@ whose start offset is strictly below @scopeEnd@.
 nextSignificant :: TokenIndex -> Int -> Int -> Maybe (Int, SpannedToken)
 nextSignificant ti startIdx scopeEnd = go startIdx
     where
         toks = tiTokens ti
-        !n = V.length toks
-        go !i
-            | i >= n = Nothing
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                 in if spanStart (locSpan tok) >= scopeEnd
-                        then Nothing
-                        else
-                            if isSignificantToken tok
-                                then Just (i, tok)
-                                else go (i + 1)
+        !tokenCount = V.length toks
+
+        go !idx
+            | idx >= tokenCount = Nothing
+            | tokenStart >= scopeEnd = Nothing
+            | isSignificantToken tok = Just (idx, tok)
+            | otherwise = go (idx + 1)
+            where
+                tok = V.unsafeIndex toks idx
+                tokenStart = spanStart (locSpan tok)
 
 -- | Nearest non-trivia token ending at or before @byteOffset@.
 previousSignificant :: TokenIndex -> Int -> Maybe (Int, SpannedToken)
@@ -206,13 +204,13 @@ previousSignificant ti byteOffset = go (before - 1)
     where
         toks = tiTokens ti
         !before = partitionPoint (\t -> spanEnd (locSpan t) <= byteOffset) toks
-        go !i
-            | i < 0 = Nothing
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                 in if isSignificantToken tok
-                        then Just (i, tok)
-                        else go (i - 1)
+
+        go !idx
+            | idx < 0 = Nothing
+            | isSignificantToken tok = Just (idx, tok)
+            | otherwise = go (idx - 1)
+            where
+                tok = V.unsafeIndex toks idx
 
 -- | Matching parenthesis pair enclosing @[start, end)@ with opening paren at or after @after@.
 matchingParentheses :: TokenIndex -> Int -> Int -> Int -> Maybe ByteSpan
@@ -225,29 +223,27 @@ matchingParentheses ti start end after =
     where
         toks = tiTokens ti
         parens = tiParens ti
-        !n = V.length toks
+        !tokenCount = V.length toks
         !before = partitionPoint (\t -> spanStart (locSpan t) <= start) toks
         !first = partitionPoint (\t -> spanStart (locSpan t) < after) toks
 
-        scanBack !i
-            | i < 0 = Nothing
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                 in if spanStart (locSpan tok) < after
-                        then Nothing
-                        else case (locValue tok, V.unsafeIndex parens i) of
-                            (TokLParen, Just pair) | spanEnd pair >= end -> Just pair
-                            _ -> scanBack (i - 1)
+        scanBack !idx
+            | idx < 0 = Nothing
+            | spanStart (locSpan tok) < after = Nothing
+            | otherwise = case (locValue tok, V.unsafeIndex parens idx) of
+                (TokLParen, Just pair) | spanEnd pair >= end -> Just pair
+                _ -> scanBack (idx - 1)
+            where
+                tok = V.unsafeIndex toks idx
 
-        scanForward !i
-            | i >= n = Nothing
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                 in if spanStart (locSpan tok) > end
-                        then Nothing
-                        else case (locValue tok, V.unsafeIndex parens i) of
-                            (TokLParen, Just pair) | spanEnd pair >= end -> Just pair
-                            _ -> scanForward (i + 1)
+        scanForward !idx
+            | idx >= tokenCount = Nothing
+            | spanStart (locSpan tok) > end = Nothing
+            | otherwise = case (locValue tok, V.unsafeIndex parens idx) of
+                (TokLParen, Just pair) | spanEnd pair >= end -> Just pair
+                _ -> scanForward (idx + 1)
+            where
+                tok = V.unsafeIndex toks idx
 
 -- | Outermost matched parenthesis pair strictly starting before @start@ and ending at or after @end@.
 enclosingParentheses :: TokenIndex -> Int -> Int -> Maybe (Int, Int)
@@ -255,18 +251,18 @@ enclosingParentheses ti start end = go 0
     where
         toks = tiTokens ti
         parens = tiParens ti
-        !n = V.length toks
-        go !i
-            | i >= n = Nothing
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                    !tokStart = spanStart (locSpan tok)
-                 in if tokStart >= start
-                        then Nothing
-                        else case (locValue tok, V.unsafeIndex parens i) of
-                            (TokLParen, Just pair)
-                                | spanEnd pair >= end -> Just (tokStart, spanEnd pair)
-                            _ -> go (i + 1)
+        !tokenCount = V.length toks
+
+        go !idx
+            | idx >= tokenCount = Nothing
+            | tokenStart >= start = Nothing
+            | otherwise = case (locValue tok, V.unsafeIndex parens idx) of
+                (TokLParen, Just pair)
+                    | spanEnd pair >= end -> Just (tokenStart, spanEnd pair)
+                _ -> go (idx + 1)
+            where
+                tok = V.unsafeIndex toks idx
+                tokenStart = spanStart (locSpan tok)
 
 -- | Locate a top-level comma token within @[start, end)@, skipping balanced parentheses.
 findComma :: TokenIndex -> Int -> Int -> Maybe (Int, Int)
@@ -315,14 +311,18 @@ keywordBefore :: TokenIndex -> ByteString -> Int -> Int -> Maybe SpannedToken
 keywordBefore ti kw scopeStart bodyStart = go (V.length toks - 1)
     where
         toks = tiTokens ti
-        go !i
-            | i < 0 = Nothing
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                    !s = spanStart (locSpan tok)
-                 in if s >= scopeStart && s <= bodyStart && isWordCI kw tok
-                        then Just tok
-                        else go (i - 1)
+
+        go !idx
+            | idx < 0 = Nothing
+            | matches = Just tok
+            | otherwise = go (idx - 1)
+            where
+                tok = V.unsafeIndex toks idx
+                !tokenStart = spanStart (locSpan tok)
+                matches =
+                    tokenStart >= scopeStart
+                        && tokenStart <= bodyStart
+                        && isWordCI kw tok
 
 {- | Find the last top-level occurrence of unquoted keyword @kw@ in @(scopeStart, scopeEnd)@,
 skipping parenthesized groups. Returns 'Nothing' if a paren group extends beyond @scopeEnd@.
@@ -332,23 +332,27 @@ topLevelKeyword ti kw (scopeStart, scopeEnd) = go initialIdx Nothing
     where
         toks = tiTokens ti
         parens = tiParens ti
-        !n = V.length toks
+        !tokenCount = V.length toks
         !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < scopeStart) toks
-        go !i !found
-            | i >= n = found
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                 in if spanStart (locSpan tok) >= scopeEnd
-                        then found
-                        else case locValue tok of
-                            TokLParen -> case V.unsafeIndex parens i of
-                                Just pair
-                                    | spanEnd pair <= scopeEnd ->
-                                        go (partitionPoint (\t -> spanEnd (locSpan t) <= spanEnd pair) toks) found
-                                _ -> Nothing
-                            _ ->
-                                let !found' = if isWordCI kw tok then Just tok else found
-                                 in go (i + 1) found'
+
+        go !idx !found
+            | idx >= tokenCount = found
+            | tokenStart >= scopeEnd = found
+            | otherwise = case locValue tok of
+                TokLParen -> skipParenthesized idx found
+                _ -> go (idx + 1) (if isWordCI kw tok then Just tok else found)
+            where
+                tok = V.unsafeIndex toks idx
+                tokenStart = spanStart (locSpan tok)
+
+        skipParenthesized idx found = case V.unsafeIndex parens idx of
+            Just pair
+                | spanEnd pair <= scopeEnd ->
+                    go (afterParenthesis (spanEnd pair)) found
+            _ -> Nothing
+
+        afterParenthesis parenEnd =
+            partitionPoint (\t -> spanEnd (locSpan t) <= parenEnd) toks
 
 {- | Locate the byte boundary immediately following a clause body, skipping balanced
 parentheses and stopping at @)@, @;@, or any keyword in @followingClauses@.
@@ -360,27 +364,32 @@ clauseEndAfter src ti bodyEnd scopeEnd followingClauses
     where
         toks = tiTokens ti
         parens = tiParens ti
-        !n = V.length toks
+        !tokenCount = V.length toks
         !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < bodyEnd) toks
-        go !i
-            | i >= n = Just (precedingSpace src scopeEnd)
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                    !s = spanStart (locSpan tok)
-                 in if s >= scopeEnd
-                        then Just (precedingSpace src scopeEnd)
-                        else case locValue tok of
-                            TokLParen -> case V.unsafeIndex parens i of
-                                Just pair
-                                    | spanEnd pair <= scopeEnd ->
-                                        go (partitionPoint (\t -> spanEnd (locSpan t) <= spanEnd pair) toks)
-                                _ -> Nothing
-                            TokRParen -> Just (precedingSpace src s)
-                            TokSemicolon -> Just (precedingSpace src s)
-                            _
-                                | any (`isWordCI` tok) followingClauses ->
-                                    Just (precedingSpace src s)
-                                | otherwise -> go (i + 1)
+
+        go !idx
+            | idx >= tokenCount = Just (precedingSpace src scopeEnd)
+            | tokenStart >= scopeEnd = Just (precedingSpace src scopeEnd)
+            | otherwise = case locValue tok of
+                TokLParen -> skipParenthesized idx
+                TokRParen -> Just (precedingSpace src tokenStart)
+                TokSemicolon -> Just (precedingSpace src tokenStart)
+                _
+                    | any (`isWordCI` tok) followingClauses ->
+                        Just (precedingSpace src tokenStart)
+                    | otherwise -> go (idx + 1)
+            where
+                tok = V.unsafeIndex toks idx
+                tokenStart = spanStart (locSpan tok)
+
+        skipParenthesized idx = case V.unsafeIndex parens idx of
+            Just pair
+                | spanEnd pair <= scopeEnd ->
+                    go (afterParenthesis (spanEnd pair))
+            _ -> Nothing
+
+        afterParenthesis parenEnd =
+            partitionPoint (\t -> spanEnd (locSpan t) <= parenEnd) toks
 
 -- | Match the next significant unquoted word @word@, returning @(nextIdx, tokenEnd)@.
 followingWord :: TokenIndex -> Int -> Int -> ByteString -> Maybe (Int, Int)
@@ -411,21 +420,22 @@ keywordPairEnd :: TokenIndex -> ByteString -> ByteString -> Int -> Int -> Maybe 
 keywordPairEnd ti first second after scopeEnd = go initialIdx
     where
         toks = tiTokens ti
-        !n = V.length toks
+        !tokenCount = V.length toks
         !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < after) toks
-        go !i
-            | i >= n = Nothing
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                 in if spanStart (locSpan tok) >= scopeEnd
-                        then Nothing
-                        else
-                            if isWordCI first tok
-                                then case nextSignificant ti (i + 1) scopeEnd of
-                                    Just (_, nextTok)
-                                        | isWordCI second nextTok -> Just (spanEnd (locSpan nextTok))
-                                    _ -> go (i + 1)
-                                else go (i + 1)
+
+        go !idx
+            | idx >= tokenCount = Nothing
+            | tokenStart >= scopeEnd = Nothing
+            | isWordCI first tok = trySecond (idx + 1)
+            | otherwise = go (idx + 1)
+            where
+                tok = V.unsafeIndex toks idx
+                tokenStart = spanStart (locSpan tok)
+
+        trySecond idx = case nextSignificant ti idx scopeEnd of
+            Just (_, nextTok)
+                | isWordCI second nextTok -> Just (spanEnd (locSpan nextTok))
+            _ -> go idx
 
 -- | End offset of @GROUPING SETS (...)@ in @[after, scopeEnd)@.
 groupingSetsEnd :: TokenIndex -> Int -> Int -> Maybe Int
@@ -433,27 +443,28 @@ groupingSetsEnd ti after scopeEnd = go initialIdx
     where
         toks = tiTokens ti
         parens = tiParens ti
-        !n = V.length toks
+        !tokenCount = V.length toks
         !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < after) toks
-        go !i
-            | i >= n = Nothing
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                 in if spanStart (locSpan tok) >= scopeEnd
-                        then Nothing
-                        else
-                            if isWordCI "GROUPING" tok
-                                then case nextSignificant ti (i + 1) scopeEnd of
-                                    Just (setsIdx, setsTok)
-                                        | isWordCI "SETS" setsTok ->
-                                            case nextSignificant ti (setsIdx + 1) scopeEnd of
-                                                Just (openIdx, L _ TokLParen) ->
-                                                    case V.unsafeIndex parens openIdx of
-                                                        Just pair | spanEnd pair <= scopeEnd -> Just (spanEnd pair)
-                                                        _ -> Nothing
-                                                _ -> go (i + 1)
-                                    _ -> go (i + 1)
-                                else go (i + 1)
+
+        go !idx
+            | idx >= tokenCount = Nothing
+            | tokenStart >= scopeEnd = Nothing
+            | isWordCI "GROUPING" tok = afterGrouping idx
+            | otherwise = go (idx + 1)
+            where
+                tok = V.unsafeIndex toks idx
+                tokenStart = spanStart (locSpan tok)
+
+        afterGrouping groupingIdx = case nextSignificant ti (groupingIdx + 1) scopeEnd of
+            Just (setsIdx, setsTok)
+                | isWordCI "SETS" setsTok -> openParen (groupingIdx + 1) setsIdx
+            _ -> go (groupingIdx + 1)
+
+        openParen fallbackIdx setsIdx = case nextSignificant ti (setsIdx + 1) scopeEnd of
+            Just (openIdx, L _ TokLParen) -> case V.unsafeIndex parens openIdx of
+                Just pair | spanEnd pair <= scopeEnd -> Just (spanEnd pair)
+                _ -> Nothing
+            _ -> go fallbackIdx
 
 -- | Locate the top-level comma-separated item span in @[bodyStart, bodyEnd)@ containing @target@.
 tableBodyItem :: TokenIndex -> Int -> Int -> Int -> Maybe (Int, Int)
@@ -461,83 +472,93 @@ tableBodyItem ti bodyStart bodyEnd target = go initialIdx bodyStart
     where
         toks = tiTokens ti
         parens = tiParens ti
-        !n = V.length toks
+        !tokenCount = V.length toks
         !initialIdx = partitionPoint (\t -> spanEnd (locSpan t) <= bodyStart) toks
-        go !i !itemStart
-            | i >= n = Just (itemStart, bodyEnd)
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                    ByteSpan s e = locSpan tok
-                 in if s >= bodyEnd
-                        then Just (itemStart, bodyEnd)
-                        else case locValue tok of
-                            TokLParen -> case V.unsafeIndex parens i of
-                                Just pair
-                                    | spanEnd pair <= bodyEnd ->
-                                        go (partitionPoint (\t -> spanStart (locSpan t) < spanEnd pair) toks) itemStart
-                                _ -> Nothing
-                            TokComma
-                                | s < target -> go (i + 1) e
-                                | otherwise -> Just (itemStart, s)
-                            _ -> go (i + 1) itemStart
+
+        go !idx !itemStart
+            | idx >= tokenCount = Just (itemStart, bodyEnd)
+            | tokenStart >= bodyEnd = Just (itemStart, bodyEnd)
+            | otherwise = case locValue tok of
+                TokLParen -> skipParenthesized idx itemStart
+                TokComma
+                    | tokenStart < target -> go (idx + 1) tokenEnd
+                    | otherwise -> Just (itemStart, tokenStart)
+                _ -> go (idx + 1) itemStart
+            where
+                tok = V.unsafeIndex toks idx
+                ByteSpan tokenStart tokenEnd = locSpan tok
+
+        skipParenthesized idx itemStart = case V.unsafeIndex parens idx of
+            Just pair
+                | spanEnd pair <= bodyEnd ->
+                    go
+                        (partitionPoint (\t -> spanStart (locSpan t) < spanEnd pair) toks)
+                        itemStart
+            _ -> Nothing
 
 -- | First word token completely inside @[start, end)@.
 firstWordInRange :: TokenIndex -> Int -> Int -> Maybe ByteSpan
 firstWordInRange ti start end = go initialIdx
     where
         toks = tiTokens ti
-        !n = V.length toks
+        !tokenCount = V.length toks
         !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < start) toks
-        go !i
-            | i >= n = Nothing
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                    sp@(ByteSpan s e) = locSpan tok
-                 in if s >= end
-                        then Nothing
-                        else case locValue tok of
-                            TokWord _ | s >= start && e <= end -> Just sp
-                            _ -> go (i + 1)
+
+        go !idx
+            | idx >= tokenCount = Nothing
+            | tokenStart >= end = Nothing
+            | otherwise = case locValue tok of
+                TokWord _ | tokenStart >= start && tokenEnd <= end -> Just tokenSpan
+                _ -> go (idx + 1)
+            where
+                tok = V.unsafeIndex toks idx
+                tokenSpan@(ByteSpan tokenStart tokenEnd) = locSpan tok
 
 {- | Span covering all column options/constraints after @typeEnd@ up to the next
 top-level @,@, @)@, or @;@ (matching Rust @column_options_span@).
 -}
 columnOptionsSpan :: TokenIndex -> Int -> Maybe (Int, Int)
-columnOptionsSpan ti typeEnd =
-    let !colEnd = go initialIdx typeEnd
-     in if colEnd > typeEnd then Just (typeEnd, colEnd) else Nothing
+columnOptionsSpan ti typeEnd
+    | optionsEnd > typeEnd = Just (typeEnd, optionsEnd)
+    | otherwise = Nothing
     where
         toks = tiTokens ti
         parens = tiParens ti
-        !n = V.length toks
+        !tokenCount = V.length toks
         !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < typeEnd) toks
-        go !i !colEnd
-            | i >= n = colEnd
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                 in case locValue tok of
-                        TokComma -> colEnd
-                        TokRParen -> colEnd
-                        TokSemicolon -> colEnd
-                        TokLParen -> case V.unsafeIndex parens i of
-                            Just pair ->
-                                go (partitionPoint (\t -> spanEnd (locSpan t) <= spanEnd pair) toks) (spanEnd pair)
-                            Nothing -> go (i + 1) (spanEnd (locSpan tok))
-                        _ -> go (i + 1) (spanEnd (locSpan tok))
+        !optionsEnd = go initialIdx typeEnd
+
+        go !idx !colEnd
+            | idx >= tokenCount = colEnd
+            | otherwise = case locValue tok of
+                TokComma -> colEnd
+                TokRParen -> colEnd
+                TokSemicolon -> colEnd
+                TokLParen -> case V.unsafeIndex parens idx of
+                    Just pair ->
+                        go
+                            (partitionPoint (\t -> spanEnd (locSpan t) <= spanEnd pair) toks)
+                            (spanEnd pair)
+                    Nothing -> go (idx + 1) tokenEnd
+                _ -> go (idx + 1) tokenEnd
+            where
+                tok = V.unsafeIndex toks idx
+                tokenEnd = spanEnd (locSpan tok)
 
 -- | End byte offset of the last non-trivia, non-semicolon token in the unit, or @fallback@.
 lastSignificantEnd :: TokenIndex -> Int -> Int
 lastSignificantEnd ti fallback = go (V.length toks - 1)
     where
         toks = tiTokens ti
-        go !i
-            | i < 0 = fallback
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                 in case locValue tok of
-                        TokTrivia _ -> go (i - 1)
-                        TokSemicolon -> go (i - 1)
-                        _ -> spanEnd (locSpan tok)
+
+        go !idx
+            | idx < 0 = fallback
+            | otherwise = case locValue tok of
+                TokTrivia _ -> go (idx - 1)
+                TokSemicolon -> go (idx - 1)
+                _ -> spanEnd (locSpan tok)
+            where
+                tok = V.unsafeIndex toks idx
 
 {- | Compute the source scope @(scopeStart, scopeEnd)@ for a 'Query' span,
 matching Rust @query_source_scope@.
@@ -551,31 +572,35 @@ querySourceScope unitStart unitEnd ti (qStart, qEnd)
     where
         toks = tiTokens ti
         parens = tiParens ti
-        !n = V.length toks
+        !tokenCount = V.length toks
         !before = partitionPoint (\t -> spanStart (locSpan t) < qStart) toks
 
-        scanEnclosing !i
-            | i < 0 = Nothing
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                 in case (locValue tok, V.unsafeIndex parens i) of
-                        (TokLParen, Just pair)
-                            | spanStart pair >= unitStart && spanEnd pair <= unitEnd && spanEnd pair >= qEnd ->
-                                Just (spanStart pair + 1, spanEnd pair - 1)
-                        _ -> scanEnclosing (i - 1)
+        scanEnclosing !idx
+            | idx < 0 = Nothing
+            | otherwise = case (locValue tok, V.unsafeIndex parens idx) of
+                (TokLParen, Just pair)
+                    | spanStart pair >= unitStart
+                    , spanEnd pair <= unitEnd
+                    , spanEnd pair >= qEnd ->
+                        Just (spanStart pair + 1, spanEnd pair - 1)
+                _ -> scanEnclosing (idx - 1)
+            where
+                tok = V.unsafeIndex toks idx
 
-        scanForward !i
-            | i >= n = Just (qStart, unitEnd)
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                 in case locValue tok of
-                        TokSemicolon -> Just (qStart, spanStart (locSpan tok))
-                        TokRParen -> Just (qStart, spanStart (locSpan tok))
-                        TokLParen -> case V.unsafeIndex parens i of
-                            Just pair ->
-                                scanForward (partitionPoint (\t -> spanEnd (locSpan t) <= spanEnd pair) toks)
-                            Nothing -> Nothing
-                        _ -> scanForward (i + 1)
+        scanForward !idx
+            | idx >= tokenCount = Just (qStart, unitEnd)
+            | otherwise = case locValue tok of
+                TokSemicolon -> Just (qStart, spanStart (locSpan tok))
+                TokRParen -> Just (qStart, spanStart (locSpan tok))
+                TokLParen -> case V.unsafeIndex parens idx of
+                    Just pair -> scanForward (afterParenthesis (spanEnd pair))
+                    Nothing -> Nothing
+                _ -> scanForward (idx + 1)
+            where
+                tok = V.unsafeIndex toks idx
+
+        afterParenthesis parenEnd =
+            partitionPoint (\t -> spanEnd (locSpan t) <= parenEnd) toks
 
 -- | Compute the source scope @(scopeStart, scopeEnd)@ for a 'SelectCore', matching Rust @select_scope@.
 selectScope :: Int -> TokenIndex -> Int -> Maybe (Int, Int)
@@ -583,28 +608,29 @@ selectScope unitEnd ti selectStart = scanForward initialIdx
     where
         toks = tiTokens ti
         parens = tiParens ti
-        !n = V.length toks
+        !tokenCount = V.length toks
         !end0 = lastSignificantEnd ti unitEnd
         !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < selectStart) toks
 
-        scanForward !i
-            | i >= n = Just (selectStart, end0)
-            | otherwise =
-                let tok = V.unsafeIndex toks i
-                    !s = spanStart (locSpan tok)
-                 in if s >= end0
-                        then Just (selectStart, end0)
-                        else case locValue tok of
-                            TokLParen -> case V.unsafeIndex parens i of
-                                Just pair ->
-                                    scanForward (partitionPoint (\t -> spanEnd (locSpan t) <= spanEnd pair) toks)
-                                Nothing -> scanForward (i + 1)
-                            TokRParen -> Just (selectStart, s)
-                            TokSemicolon -> Just (selectStart, s)
-                            _
-                                | isWordCI "UNION" tok || isWordCI "EXCEPT" tok || isWordCI "INTERSECT" tok ->
-                                    Just (selectStart, s)
-                                | otherwise -> scanForward (i + 1)
+        scanForward !idx
+            | idx >= tokenCount = Just (selectStart, end0)
+            | tokenStart >= end0 = Just (selectStart, end0)
+            | otherwise = case locValue tok of
+                TokLParen -> case V.unsafeIndex parens idx of
+                    Just pair -> scanForward (afterParenthesis (spanEnd pair))
+                    Nothing -> scanForward (idx + 1)
+                TokRParen -> Just (selectStart, tokenStart)
+                TokSemicolon -> Just (selectStart, tokenStart)
+                _
+                    | isWordCI "UNION" tok || isWordCI "EXCEPT" tok || isWordCI "INTERSECT" tok ->
+                        Just (selectStart, tokenStart)
+                    | otherwise -> scanForward (idx + 1)
+            where
+                tok = V.unsafeIndex toks idx
+                tokenStart = spanStart (locSpan tok)
+
+        afterParenthesis parenEnd =
+            partitionPoint (\t -> spanEnd (locSpan t) <= parenEnd) toks
 
 {- | Locate exact @(start, end)@ spans for every row in a @VALUES (...)@ list,
 handling optional MySQL @ROW(...)@ prefixes and empty rows.
