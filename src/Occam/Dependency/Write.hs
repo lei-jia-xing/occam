@@ -96,10 +96,11 @@ import Occam.Dependency.State (
     ambiguousMutation,
     insertRelation,
     lookupRelation,
+    modifyCatalog,
     newRelation,
     writeSignature,
  )
-import Optics.Core ((%), (%~), (&))
+import Optics.Core ((%~), (&))
 
 -- Write-state application.
 -- Online transitive reduction: before 'writeRelation' applies 'applyWriteState',
@@ -302,7 +303,7 @@ processDataWrite sid write = do
                     else writeRelation sid key (dataWriteKind write) columns (dataWriteOnly write)
     case targetKeys of
         _ : _ : _ -> modify' ambiguousMutation
-        _ -> Foldable.foldlM (\() key -> applyTarget key) () targetKeys
+        _ -> Foldable.traverse_ applyTarget targetKeys
 
 writeRelation :: StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
 writeRelation sid key kind columns only = do
@@ -336,15 +337,14 @@ writeRelation sid key kind columns only = do
                                 (applyWriteState sid kind columns relation)
                                 (evalCatalog evalDeps)
                         }
-    Foldable.foldlM (\() (triggerKey, _) -> expandTrigger sid triggerKey) () matching
+    Foldable.traverse_ (\(triggerKey, _) -> expandTrigger sid triggerKey) matching
     applyForeignKeys sid key kind columns
     -- Fan out parent write to partition/inheritance children unless ONLY is specified.
     if only
         then pure ()
         else
-            Foldable.foldlM
-                (\() childKey -> writePartitionChild sid kind columns childKey)
-                ()
+            Foldable.traverse_
+                (writePartitionChild sid kind columns)
                 ( case kind of
                     InsertWrite _ -> partitionChildrenOf session catalog key
                     _ -> childrenOf session catalog key
@@ -406,7 +406,7 @@ expandTrigger sid triggerKey = do
 applyTriggerBody :: StatementId -> TriggerBody -> State Eval ()
 applyTriggerBody sid = \case
     TriggerInline effects ->
-        Foldable.foldlM (\() effect -> processTriggerEffect sid effect) () effects
+        Foldable.traverse_ (processTriggerEffect sid) effects
     TriggerFunction name _ ->
         modify'
             ( addBarrier
@@ -451,11 +451,20 @@ processDmlEvent sid event = do
         keys = resolveRelationKeys session catalog target
     case keys of
         _ : _ : _ -> modify' ambiguousMutation
-        _ -> Foldable.foldlM (\() key -> writeRelation sid key kind columns False) () keys
+        _ -> Foldable.traverse_ (\key -> writeRelation sid key kind columns False) keys
 
 -- ----------------------------------------------------------------------------
 -- Sequences
 -- ----------------------------------------------------------------------------
+
+-- | Record one sequence write and whether it survives transaction rollback.
+recordSequenceWrite :: StatementId -> Bool -> SequenceState -> SequenceState
+recordSequenceWrite sid transactional state =
+    state
+        & #sequenceWrites
+        %~ Set.insert sid
+        & #sequenceNonTxWrites
+        %~ if transactional then id else Set.insert sid
 
 processSequenceWrite :: StatementId -> SequenceWrite -> State Eval ()
 processSequenceWrite sid write = do
@@ -468,22 +477,17 @@ processSequenceWrite sid write = do
             modify' $ \current ->
                 let existing = Map.lookup key (catalogSequences (evalCatalog current))
                     state = fromMaybe (SequenceState Nothing Set.empty Set.empty Nothing transactional) existing
-                    nextState =
-                        state
-                            { sequenceWrites = Set.insert sid (sequenceWrites state)
-                            , sequenceNonTxWrites =
-                                if transactional
-                                    then sequenceNonTxWrites state
-                                    else Set.insert sid (sequenceNonTxWrites state)
-                            }
+                    nextState = recordSequenceWrite sid transactional state
                     deps =
                         Set.fromList (catMaybes [sequenceDefinition state, sequenceRestoredBy state])
                             `Set.union` sequenceWrites state
-                 in addDeps deps (addTouches (sequenceTouchKeys key) current)
-                        & (#evalCatalog % #catalogSequences %~ Map.insert key nextState)
+                 in current
+                        & addTouches (sequenceTouchKeys key)
+                        & addDeps deps
+                        & modifyCatalog (#catalogSequences %~ Map.insert key nextState)
     case keys of
         _ : _ : _ -> modify' ambiguousMutation
-        _ -> Foldable.foldlM (\() key -> step key) () keys
+        _ -> Foldable.traverse_ step keys
     when (not transactional && evalTransactionActive eval && null keys) $
         modify'
             ( addBarrier
@@ -581,14 +585,12 @@ applyParentActions sid key kind columns = do
                  in modify' (addDeps (childDeps `Set.union` constraintDeps))
             | otherwise = pure ()
         foldActions action updatedParentColumns =
-            Foldable.foldlM (\() item -> parentAction action updatedParentColumns item) () fks
-        foldForeignKeyDeps =
-            Foldable.foldlM (\() item -> addForeignKeyDep item) () fks
+            Foldable.traverse_ (parentAction action updatedParentColumns) fks
+        foldForeignKeyDeps = Foldable.traverse_ addForeignKeyDep fks
     case kind of
         DeleteWrite _ -> foldActions (DeleteWrite DeleteAllRows) []
         UpdateWrite scope -> foldActions (UpdateWrite scope) columns
-        TruncateWrite TruncateCascade _ ->
-            Foldable.foldlM (\() item -> cascadeTruncate item) () fks
+        TruncateWrite TruncateCascade _ -> Foldable.traverse_ cascadeTruncate fks
         TruncateWrite {} -> foldForeignKeyDeps
         _ -> pure ()
 

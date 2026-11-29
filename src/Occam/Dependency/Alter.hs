@@ -271,7 +271,7 @@ attachDetachLink getLinks setLinks sid link isAttach = do
                  in current1 {evalCatalog = catalog1}
     case pairs of
         _ : _ : _ -> modify' ambiguousMutation
-        _ -> Foldable.foldlM (\() pair -> step pair) () pairs
+        _ -> Foldable.traverse_ step pairs
 
 -- | Apply one normalized alteration to a relation and its catalog objects.
 applyAlterChange ::

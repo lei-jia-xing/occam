@@ -1,3 +1,5 @@
+{-# LANGUAGE OverloadedLabels #-}
+
 -- | DROP: objects, relation cascades, and schema contents.
 module Occam.Dependency.Drop (
     processDrop,
@@ -75,19 +77,18 @@ import Occam.Dependency.State (
     deleteSequence,
     deleteTrigger,
     lookupRelation,
+    modifyCatalog,
     modifyRelation,
     nameLast,
     nameSuffix,
     newRelation,
  )
+import Optics.Core ((%~), (&))
 
 -- | Apply a DROP operation to each object in source order.
 processDrop :: StatementId -> DropOp -> State Eval ()
 processDrop sid dropOp =
-    Foldable.foldlM
-        (\() object -> dropOne sid (dropMode dropOp) object)
-        ()
-        (dropObjects dropOp)
+    Foldable.traverse_ (dropOne sid (dropMode dropOp)) (dropObjects dropOp)
 
 -- | Statement dependencies recorded by a definition and its last rollback.
 definitionDeps :: Maybe StatementId -> Maybe StatementId -> Set StatementId
@@ -97,6 +98,10 @@ definitionDeps definition restoredBy =
 definitionStateDeps :: DefinitionState -> Set StatementId
 definitionStateDeps state =
     definitionDeps (definitionStatement state) (definitionRestoredBy state)
+
+-- | Delete named type or schema definitions from a catalog map.
+deleteDefinitions :: [Name] -> Map.Map Name DefinitionState -> Map.Map Name DefinitionState
+deleteDefinitions names definitions = Foldable.foldl' (flip Map.delete) definitions names
 
 -- | Record a schema write on relations whose unqualified resolution might be affected by the drop.
 markResolutionChange :: StatementId -> RelationKey -> Catalog -> Catalog
@@ -216,17 +221,16 @@ dropSequence reference =
             keys = resolveSequenceKeys (evalSession eval) catalog reference
          in case keys of
                 _ : _ : _ -> ambiguousMutation eval
-                [] -> eval
-                [key] ->
-                    case Map.lookup key (catalogSequences catalog) of
-                        Nothing -> eval
-                        Just state ->
-                            let deps =
-                                    definitionDeps (sequenceDefinition state) (sequenceRestoredBy state)
-                                        `Set.union` sequenceWrites state
-                             in (addTouches (sequenceTouchKeys key) (addDeps deps eval))
-                                    { evalCatalog = deleteSequence key catalog
-                                    }
+                [key]
+                    | Just state <- Map.lookup key (catalogSequences catalog) ->
+                        let deps =
+                                definitionDeps (sequenceDefinition state) (sequenceRestoredBy state)
+                                    `Set.union` sequenceWrites state
+                         in eval
+                                & addTouches (sequenceTouchKeys key)
+                                & addDeps deps
+                                & modifyCatalog (deleteSequence key)
+                _ -> eval
 
 dropType :: Name -> State Eval ()
 dropType name =
@@ -234,8 +238,10 @@ dropType name =
         let catalog = evalCatalog eval
             key = qualifyObjectName (evalSession eval) name
             deps = maybe Set.empty definitionStateDeps (Map.lookup key (catalogTypes catalog))
-            eval1 = addTouches (typeTouchKeys key) (addDeps deps eval)
-         in eval1 {evalCatalog = catalog {catalogTypes = Map.delete key (catalogTypes catalog)}}
+         in eval
+                & addTouches (typeTouchKeys key)
+                & addDeps deps
+                & modifyCatalog (#catalogTypes %~ Map.delete key)
 
 dropSchema :: StatementId -> DropMode -> Name -> State Eval ()
 dropSchema sid mode key =
@@ -416,11 +422,10 @@ removeSchemaCascade session schema catalog =
         catalog3 = Foldable.foldl' (flip deleteIndex) catalog2 (contentsIndexes contents)
         catalog4 = Foldable.foldl' (flip deleteTrigger) catalog3 (contentsTriggers contents)
      in catalog4
-            { catalogTypes =
-                Foldable.foldl' (flip Map.delete) (catalogTypes catalog4) (contentsTypes contents)
-            , catalogSchemas =
-                Foldable.foldl' (flip Map.delete) (catalogSchemas catalog4) (contentsSchemas contents)
-            }
+            & #catalogTypes
+            %~ deleteDefinitions (contentsTypes contents)
+            & #catalogSchemas
+            %~ deleteDefinitions (contentsSchemas contents)
 
 -- | Test whether an index key's owning name or table belongs to a schema prefix.
 indexKeyInSchema :: Name -> IndexKey -> Bool

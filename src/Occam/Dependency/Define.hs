@@ -99,13 +99,18 @@ import Occam.Dependency.State (
     clearRelationObjects,
     insertRelation,
     lookupRelation,
+    modifyCatalog,
     modifyRelation,
     newRelation,
  )
 import Occam.Dependency.Write (processRead, processReadWith)
-import Optics.Core ((%), (%~), (&))
+import Optics.Core ((%~), (&))
 
 -- Shared definition helpers
+
+-- | Collect dependencies from a definition statement and its last rollback.
+definitionDeps :: Maybe StatementId -> Maybe StatementId -> Set StatementId
+definitionDeps definition restoredBy = Set.fromList (catMaybes [definition, restoredBy])
 
 -- | Combine table-level constraints with inline column foreign-key constraints.
 tableConstraintValues :: TableDef -> [Constraint]
@@ -313,7 +318,7 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
             existingDeps =
                 maybe
                     Set.empty
-                    (\state -> Set.fromList (catMaybes [indexDefinition state, indexRestoredBy state]))
+                    (\state -> definitionDeps (indexDefinition state) (indexRestoredBy state))
                     existing
             ownerName = case indexKey of
                 NamedIndexKey name -> name
@@ -451,7 +456,7 @@ installDefinedTrigger sid definition catalog tableKeys triggerKey =
             existingDeps =
                 maybe
                     Set.empty
-                    (\state -> Set.fromList (catMaybes [triggerDefinition state, triggerRestoredBy state]))
+                    (\state -> definitionDeps (triggerDefinition state) (triggerRestoredBy state))
                     existing
             ownerName = case triggerKey of
                 NamedTriggerKey name -> name
@@ -505,9 +510,7 @@ processDefineSequence sid definition =
             existingDeps =
                 maybe
                     Set.empty
-                    ( Set.fromList
-                        . catMaybes
-                        . (\sequenceState -> [sequenceDefinition sequenceState, sequenceRestoredBy sequenceState])
+                    ( \existingState -> definitionDeps (sequenceDefinition existingState) (sequenceRestoredBy existingState)
                     )
                     existing
             state =
@@ -520,7 +523,7 @@ processDefineSequence sid definition =
          in eval
                 & addTouches (sequenceTouchKeys key)
                 & addDeps (existingDeps `Set.union` schemaPrefixDeps catalog (sequenceKeyName key))
-                & (#evalCatalog % #catalogSequences %~ Map.insert key state)
+                & modifyCatalog (#catalogSequences %~ Map.insert key state)
 
 -- | Install a type definition and depend on any prior definition it replaces.
 processDefineType :: StatementId -> TypeDef -> State Eval ()
@@ -532,12 +535,12 @@ processDefineType sid definition =
             existingDeps =
                 maybe
                     Set.empty
-                    (Set.fromList . catMaybes . (\state -> [definitionStatement state, definitionRestoredBy state]))
+                    (\state -> definitionDeps (definitionStatement state) (definitionRestoredBy state))
                     existing
          in eval
                 & addTouches (typeTouchKeys name)
                 & addDeps (existingDeps `Set.union` schemaPrefixDeps catalog name)
-                & (#evalCatalog % #catalogTypes %~ Map.insert name (DefinitionState (Just sid) Nothing))
+                & modifyCatalog (#catalogTypes %~ Map.insert name (DefinitionState (Just sid) Nothing))
 
 -- | Install a schema definition and depend on its previous state.
 processDefineSchema :: StatementId -> SchemaDef -> State Eval ()
@@ -549,18 +552,14 @@ processDefineSchema sid definition =
             existingDeps =
                 maybe
                     Set.empty
-                    (Set.fromList . catMaybes . (\state -> [definitionStatement state, definitionRestoredBy state]))
+                    (\state -> definitionDeps (definitionStatement state) (definitionRestoredBy state))
                     existing
-            catalog1 =
-                if isJust existing
-                    then catalog
-                    else
-                        catalog
-                            { catalogSchemas = Map.insert name (DefinitionState (Just sid) Nothing) (catalogSchemas catalog)
-                            }
-         in ( eval
+            installSchema
+                | isJust existing = id
+                | otherwise =
+                    modifyCatalog
+                        (#catalogSchemas %~ Map.insert name (DefinitionState (Just sid) Nothing))
+         in eval
                 & addTouches (schemaTouchKeys name)
                 & addDeps (existingDeps `Set.union` schemaPrefixDeps catalog name)
-            )
-                { evalCatalog = catalog1
-                }
+                & installSchema

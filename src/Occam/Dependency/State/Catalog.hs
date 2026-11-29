@@ -1,4 +1,5 @@
 {-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE OverloadedLabels #-}
 
 -- | Catalog keys, relation/object state records, pure catalog operations, and write signatures.
 module Occam.Dependency.State.Catalog (
@@ -63,6 +64,7 @@ import Occam.Core.Schema (
  )
 import Occam.Core.Semantics (TriggerBody, TriggerEvent, TriggerTiming)
 import Occam.Core.Types (StatementId)
+import Optics.Core ((%~))
 
 -- | Canonical key identifying a relation alongside whether it lives in a temporary namespace.
 data RelationKey = RelationKey
@@ -180,7 +182,7 @@ data SequenceState = SequenceState
     , sequenceRestoredBy :: !(Maybe StatementId)
     , sequenceStateTransactional :: !Bool
     }
-    deriving (Eq, Show)
+    deriving (Eq, Show, Generic)
 
 data ConstraintState = ConstraintState
     { constraintStateTable :: !RelationKey
@@ -305,16 +307,13 @@ deleteRelation key catalog =
             }
 
 deleteIndex :: IndexKey -> Catalog -> Catalog
-deleteIndex key catalog =
-    catalog {catalogIndexes = Map.delete key (catalogIndexes catalog)}
+deleteIndex key = #catalogIndexes %~ Map.delete key
 
 deleteTrigger :: TriggerKey -> Catalog -> Catalog
-deleteTrigger key catalog =
-    catalog {catalogTriggers = Map.delete key (catalogTriggers catalog)}
+deleteTrigger key = #catalogTriggers %~ Map.delete key
 
 deleteSequence :: SequenceKey -> Catalog -> Catalog
-deleteSequence key catalog =
-    catalog {catalogSequences = Map.delete key (catalogSequences catalog)}
+deleteSequence key = #catalogSequences %~ Map.delete key
 
 deleteConstraint :: ConstraintKey -> Catalog -> Catalog
 deleteConstraint key catalog =

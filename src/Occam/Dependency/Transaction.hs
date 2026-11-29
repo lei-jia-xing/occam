@@ -1,3 +1,5 @@
+{-# LANGUAGE OverloadedLabels #-}
+
 -- | Transaction frames, savepoints, rollback/restore, and on-commit actions.
 module Occam.Dependency.Transaction (
     createFrame,
@@ -79,6 +81,7 @@ import Occam.Dependency.State (
     transactionActive,
     transactionOpener,
  )
+import Optics.Core ((%~), (&), (.~), (?~))
 
 -- | Snapshot catalog/session state in a fresh frame and allocate its frame ID.
 createFrame :: ScanState -> Bool -> Maybe StatementId -> (TxFrame, ScanState)
@@ -524,37 +527,41 @@ restoreSequenceMap sid snapshot current =
         ]
     where
         restoreKey key = case (Map.lookup key snapshot, Map.lookup key current) of
-            (Just old, Just new)
-                | not (sequenceStateTransactional old) || not (sequenceStateTransactional new) ->
-                    Just new
-                | otherwise ->
-                    let survived = sequenceNonTxWrites new `Set.difference` sequenceNonTxWrites old
-                        baseNew =
-                            new
-                                { sequenceWrites = sequenceWrites new `Set.difference` survived
-                                , sequenceNonTxWrites = sequenceNonTxWrites old
-                                }
-                        changed = stripSequenceRestored baseNew /= stripSequenceRestored old
-                        baseRestored =
-                            if changed
-                                then old {sequenceRestoredBy = Just sid}
-                                else old
-                     in Just
-                            baseRestored
-                                { sequenceWrites = sequenceWrites baseRestored `Set.union` survived
-                                , sequenceNonTxWrites = sequenceNonTxWrites baseRestored `Set.union` survived
-                                }
-            (Just old, Nothing)
-                | not (sequenceStateTransactional old) -> Nothing
-                | otherwise -> Just (old {sequenceRestoredBy = Just sid})
-            (Nothing, Just new)
-                | not (sequenceStateTransactional new) -> Just new
-                | otherwise -> Nothing
+            (Just old, Just new) -> Just (restoreExisting old new)
+            (Just old, Nothing) -> restoreDeleted old
+            (Nothing, Just new) -> restoreCreated new
             (Nothing, Nothing) -> Nothing
+        restoreExisting old new
+            | not (sequenceStateTransactional old) || not (sequenceStateTransactional new) = new
+            | otherwise =
+                let survived = sequenceNonTxWrites new `Set.difference` sequenceNonTxWrites old
+                    withoutSurvived writes = writes `Set.difference` survived
+                    withSurvived writes = writes `Set.union` survived
+                    baseNew =
+                        new
+                            & #sequenceWrites
+                            %~ withoutSurvived
+                            & #sequenceNonTxWrites
+                            .~ sequenceNonTxWrites old
+                    changed = stripSequenceRestored baseNew /= stripSequenceRestored old
+                    baseRestored
+                        | changed = old & #sequenceRestoredBy ?~ sid
+                        | otherwise = old
+                 in baseRestored
+                        & #sequenceWrites
+                        %~ withSurvived
+                        & #sequenceNonTxWrites
+                        %~ withSurvived
+        restoreDeleted old
+            | not (sequenceStateTransactional old) = Nothing
+            | otherwise = Just (old & #sequenceRestoredBy ?~ sid)
+        restoreCreated new
+            | not (sequenceStateTransactional new) = Just new
+            | otherwise = Nothing
 
 -- | Clear the marker recording which statement restored a sequence.
 stripSequenceRestored :: SequenceState -> SequenceState
-stripSequenceRestored state = state {sequenceRestoredBy = Nothing}
+stripSequenceRestored = #sequenceRestoredBy .~ Nothing
 
 constraintRestorePolicy :: Catalog -> Catalog -> RestorePolicy ConstraintState
 constraintRestorePolicy snapshot current =
