@@ -42,6 +42,7 @@ module Occam.Frontend.Edits.Tokens (
     duplicateTreatmentRange,
 ) where
 
+import Control.Monad (guard)
 import Control.Monad.ST (runST)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -646,31 +647,29 @@ valuesRowSpans ti valuesEnd scopeEnd rowCount
         go _ 0 acc = Just (reverse acc)
         go !idx !remaining acc = do
             (tokIdx, tok) <- nextSignificant ti idx scopeEnd
-            (rowStart, pair) <- case locValue tok of
-                TokLParen -> do
-                    p <- V.unsafeIndex parens tokIdx
-                    Just (spanStart p, p)
-                _
-                    | isWordCI "ROW" tok -> do
-                        (parenIdx, pTok) <- nextSignificant ti (tokIdx + 1) scopeEnd
-                        case locValue pTok of
-                            TokLParen -> do
-                                p <- V.unsafeIndex parens parenIdx
-                                Just (spanStart (locSpan tok), p)
-                            _ -> Nothing
-                    | otherwise -> Nothing
+            (rowStart, pair) <- rowSpan tokIdx tok
             let !pairEnd = spanEnd pair
-            if pairEnd > scopeEnd
-                then Nothing
-                else
-                    let !afterPairIdx = partitionPoint (\t -> spanEnd (locSpan t) <= pairEnd) toks
-                     in if remaining == 1
-                            then Just (reverse ((rowStart, pairEnd) : acc))
-                            else do
-                                (commaIdx, commaTok) <- nextSignificant ti afterPairIdx scopeEnd
-                                case locValue commaTok of
-                                    TokComma -> go (commaIdx + 1) (remaining - 1) ((rowStart, pairEnd) : acc)
-                                    _ -> Nothing
+            guard (pairEnd <= scopeEnd)
+            let !afterPairIdx = partitionPoint (\t -> spanEnd (locSpan t) <= pairEnd) toks
+            if remaining == 1
+                then Just (reverse ((rowStart, pairEnd) : acc))
+                else do
+                    (commaIdx, commaTok) <- nextSignificant ti afterPairIdx scopeEnd
+                    guard (isCommaToken commaTok)
+                    go (commaIdx + 1) (remaining - 1) ((rowStart, pairEnd) : acc)
+
+        rowSpan tokIdx tok = case locValue tok of
+            TokLParen -> do
+                pair <- V.unsafeIndex parens tokIdx
+                pure (spanStart pair, pair)
+            _
+                | isWordCI "ROW" tok -> do
+                    (parenIdx, parenTok) <- nextSignificant ti (tokIdx + 1) scopeEnd
+                    pair <- case locValue parenTok of
+                        TokLParen -> V.unsafeIndex parens parenIdx
+                        _ -> Nothing
+                    pure (spanStart (locSpan tok), pair)
+                | otherwise -> Nothing
 
 -- | Span of a @DISTINCT@ or @ALL@ duplicate-treatment keyword immediately inside @func(...)@.
 duplicateTreatmentRange :: TokenIndex -> Int -> Int -> Maybe (Int, Int)
@@ -678,10 +677,8 @@ duplicateTreatmentRange ti nameEnd unitEnd = do
     let !startIdx = partitionPoint (\t -> spanStart (locSpan t) < nameEnd) toks
     (parenIdx, L _ TokLParen) <- nextSignificant ti startIdx unitEnd
     (kwIdx, kwTok) <- nextSignificant ti (parenIdx + 1) unitEnd
-    if isWordCI "DISTINCT" kwTok || isWordCI "ALL" kwTok
-        then do
-            (_, nextTok) <- nextSignificant ti (kwIdx + 1) unitEnd
-            Just (spanStart (locSpan kwTok), spanStart (locSpan nextTok))
-        else Nothing
+    guard (isWordCI "DISTINCT" kwTok || isWordCI "ALL" kwTok)
+    (_, nextTok) <- nextSignificant ti (kwIdx + 1) unitEnd
+    pure (spanStart (locSpan kwTok), spanStart (locSpan nextTok))
     where
         toks = tiTokens ti
