@@ -300,18 +300,22 @@ visitOpaqueEngine visitE (AST.OpaqueBody engineSp AST.OpaqueEngineExpression) = 
         findOrderByTail :: Vector SpannedToken -> Maybe (Vector SpannedToken)
         findOrderByTail toks = go 0 (0 :: Int)
             where
-                !n = V.length toks
-                go !i !depth
-                    | i >= n = Nothing
-                    | otherwise =
-                        let tok = V.unsafeIndex toks i
-                         in case locValue tok of
-                                TokLParen -> go (i + 1) (depth + 1)
-                                TokRParen -> go (i + 1) (max 0 (depth - 1))
-                                _
-                                    | depth == 0 && isWordCI "ORDER" tok && i + 1 < n && isWordCI "BY" (V.unsafeIndex toks (i + 1)) ->
-                                        Just (V.drop (i + 2) toks)
-                                    | otherwise -> go (i + 1) depth
+                !tokenCount = V.length toks
+
+                go !idx !depth
+                    | idx >= tokenCount = Nothing
+                    | otherwise = case locValue tok of
+                        TokLParen -> go (idx + 1) (depth + 1)
+                        TokRParen -> go (idx + 1) (max 0 (depth - 1))
+                        _
+                            | depth == 0 && isWordCI "ORDER" tok && nextIsBy ->
+                                Just (V.drop (idx + 2) toks)
+                            | otherwise -> go (idx + 1) depth
+                    where
+                        tok = V.unsafeIndex toks idx
+                        nextIsBy =
+                            idx + 1 < tokenCount
+                                && isWordCI "BY" (V.unsafeIndex toks (idx + 1))
 visitOpaqueEngine _ _ = pure ()
 
 visitOpaqueEngineTuple :: ByteSpan -> EditM ()

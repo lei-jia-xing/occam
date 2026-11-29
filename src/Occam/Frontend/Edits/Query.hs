@@ -212,25 +212,25 @@ fetchSourceSpan ctx ti fetch scope = do
         Just qty -> exprSpan ctx ti qty
 
 setExprSourceSpan :: AnalysisContext -> TokenIndex -> Located AST.QueryBody -> Maybe (Int, Int)
-setExprSourceSpan ctx ti (L bodySp body) =
-    let ByteSpan unitStart unitEnd = ctxUnitSpan ctx
+setExprSourceSpan ctx ti (L bodySp body)
+    | start < unitStart || end > unitEnd = Nothing
+    | otherwise = Just (scanEnclosing (before - 1))
+    where
+        ByteSpan unitStart unitEnd = ctxUnitSpan ctx
         (start, end) = case body of
             AST.QueryBodyParen (L innerSp _) -> absTuple ctx innerSp
             _ -> absTuple ctx bodySp
-     in if start < unitStart || end > unitEnd
-            then Nothing
-            else
-                let toks = tiTokens ti
-                    parens = tiParens ti
-                    !before = partitionPoint (\t -> spanStart (locSpan t) < start) toks
-                    scanEnclosing !i
-                        | i < 0 = (start, end)
-                        | otherwise =
-                            let tok = V.unsafeIndex toks i
-                             in case (locValue tok, V.unsafeIndex parens i) of
-                                    (TokLParen, Just pair) | spanEnd pair >= end -> (spanStart pair, spanEnd pair)
-                                    _ -> scanEnclosing (i - 1)
-                 in Just (scanEnclosing (before - 1))
+        toks = tiTokens ti
+        parens = tiParens ti
+        !before = partitionPoint (\t -> spanStart (locSpan t) < start) toks
+
+        scanEnclosing !idx
+            | idx < 0 = (start, end)
+            | otherwise = case (locValue tok, V.unsafeIndex parens idx) of
+                (TokLParen, Just pair) | spanEnd pair >= end -> (spanStart pair, spanEnd pair)
+                _ -> scanEnclosing (idx - 1)
+            where
+                tok = V.unsafeIndex toks idx
 
 setOperationEdits :: AnalysisContext -> TokenIndex -> Located AST.QueryBody -> EditM ()
 setOperationEdits ctx ti (L _ (AST.QueryBodySet _ _ left right)) = do
@@ -586,18 +586,15 @@ collectRecursivePredicateSpans ctx ti ctes =
         collectQueryPredicates :: Located AST.Query -> [Text] -> [(Int, Int)]
         collectQueryPredicates (L _ q) targets
             | null targets = []
-            | otherwise =
-                let active = case AST.queryWith q of
-                        Nothing -> targets
-                        Just (L _ w) ->
-                            let shadowed =
-                                    [ canonicalIdentText ctx IdentRelation (locValue (AST.cteName cte))
-                                    | L _ cte <- AST.withCtes w
-                                    ]
-                             in filter (`notElem` shadowed) targets
-                 in if null active
-                        then []
-                        else collectBodyPredicates (AST.queryBody q) active
+            | null active = []
+            | otherwise = collectBodyPredicates (AST.queryBody q) active
+            where
+                shadowed =
+                    [ canonicalIdentText ctx IdentRelation (locValue (AST.cteName cte))
+                    | L _ w <- maybeToList (AST.queryWith q)
+                    , L _ cte <- AST.withCtes w
+                    ]
+                active = filter (`notElem` shadowed) targets
 
         collectBodyPredicates :: Located AST.QueryBody -> [Text] -> [(Int, Int)]
         collectBodyPredicates (L _ body) targets = case body of
@@ -609,13 +606,13 @@ collectRecursivePredicateSpans ctx ti ctes =
             _ -> []
 
         collectSelectPredicates :: AST.SelectCore -> [Text] -> [(Int, Int)]
-        collectSelectPredicates core targets =
-            let fromItems = maybe [] AST.fromItems (AST.selectFrom core)
-             in if not (any (`tableRefRefsAny` targets) fromItems)
-                    then []
-                    else
-                        concatMap (`collectTableRefPredicates` targets) fromItems
-                            ++ maybeToList (AST.selectWhere core >>= exprSpan ctx ti)
+        collectSelectPredicates core targets
+            | not (any (`tableRefRefsAny` targets) fromItems) = []
+            | otherwise =
+                concatMap (`collectTableRefPredicates` targets) fromItems
+                    ++ maybeToList (AST.selectWhere core >>= exprSpan ctx ti)
+            where
+                fromItems = maybe [] AST.fromItems (AST.selectFrom core)
 
         collectTableRefPredicates :: Located AST.TableRef -> [Text] -> [(Int, Int)]
         collectTableRefPredicates (L _ tr) targets =
