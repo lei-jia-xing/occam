@@ -35,6 +35,13 @@ import Occam.Frontend.Context (
     unsafeSliceSource,
  )
 import Occam.Frontend.Lexer (LiteralKind (..))
+import Occam.Frontend.Semantics.Facts (
+    appendFactBarriers,
+    appendFactOps,
+    appendFactPostTx,
+    appendFactPreTx,
+    appendFactSession,
+ )
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
 import Occam.Frontend.Semantics.Pure (
     decodeStringLiteral,
@@ -79,160 +86,156 @@ transactionFacts ctx stmt baseFacts
     where
         profile = ctxProfile ctx
         chain = AST.transactionChain stmt == Just True
-        after effs = baseFacts {Core.factPostTx = Core.factPostTx baseFacts ++ effs}
-        savepoint mk = case AST.transactionName stmt of
-            Just (L _ part) -> after [mk (canonicalIdent ctx IdentOther part)]
-            Nothing -> baseFacts
+        after effects = appendFactPostTx effects baseFacts
+        savepoint mk =
+            maybe
+                baseFacts
+                (after . pure . mk . canonicalIdent ctx IdentOther . locValue)
+                (AST.transactionName stmt)
         modes = AST.transactionModes stmt
         beginFacts =
-            baseFacts
-                { Core.factPreTx =
-                    Core.factPreTx baseFacts ++ [Core.TxBegin (semBeginPolicy (dialectSemantics profile))]
-                , Core.factPostTx =
-                    Core.factPostTx baseFacts ++ [Core.TxSetReadOnly v | AST.TransactionReadOnly v <- modes]
-                , Core.factBarriers =
-                    Core.factBarriers baseFacts
-                        ++ [ Core.ScopedBarrier Core.GlobalScope Core.UnsupportedTransactionBarrier (Just (TE.decodeUtf8 detail))
-                           | AST.TransactionUnmodeledMode detail <- modes
-                           ]
-                }
+            appendFactPreTx
+                [Core.TxBegin (semBeginPolicy (dialectSemantics profile))]
+                $ appendFactPostTx
+                    [Core.TxSetReadOnly v | AST.TransactionReadOnly v <- modes]
+                $ appendFactBarriers
+                    [ unsupportedTransactionBarrier (Just (TE.decodeUtf8 detail))
+                    | AST.TransactionUnmodeledMode detail <- modes
+                    ]
+                    baseFacts
+
+unknownSessionBarrier :: Maybe Text -> Core.ScopedBarrier
+unknownSessionBarrier =
+    Core.ScopedBarrier Core.GlobalScope Core.UnknownSessionEffectBarrier
+
+unsupportedTransactionBarrier :: Maybe Text -> Core.ScopedBarrier
+unsupportedTransactionBarrier =
+    Core.ScopedBarrier Core.GlobalScope Core.UnsupportedTransactionBarrier
 
 -- | Extract session effects and barriers for a @PRAGMA@ statement; returns @(facts, inertPragma)@.
 pragmaFacts :: AnalysisContext -> AST.PragmaStmt -> Core.SemanticFacts -> (Core.SemanticFacts, Bool)
-pragmaFacts ctx stmt baseFacts = case listToMaybe (reverse (AST.nameParts (locValue (AST.pragmaName stmt)))) of
-    Nothing ->
-        ( baseFacts
-            { Core.factBarriers =
-                Core.factBarriers baseFacts
-                    ++ [ Core.ScopedBarrier
-                            Core.GlobalScope
-                            Core.UnknownSessionEffectBarrier
-                            (Just (TE.decodeUtf8 (unitSource ctx)))
-                       ]
-            }
-        , False
-        )
-    Just (L _ part) ->
-        let name = T.toLower (unquoteNamePart part)
-            mVal = AST.pragmaValue stmt
-            unsupportedWith detail =
-                baseFacts
-                    { Core.factBarriers =
-                        Core.factBarriers baseFacts
-                            ++ [Core.ScopedBarrier Core.GlobalScope Core.UnknownSessionEffectBarrier (Just detail)]
-                    }
-            unsupported = unsupportedWith (TE.decodeUtf8 (unitSource ctx))
-            unsupportedKnown = unsupportedWith name
-         in case name of
-                "foreign_key_checks" | ctxDialect ctx == SQLite -> (baseFacts, False)
-                k | k `elem` ["foreign_keys", "foreign_key_checks"] -> case mVal of
-                    Nothing -> (baseFacts, False)
-                    Just v -> case pragmaBool v of
-                        Just b
-                            | ctxDialect ctx == SQLite ->
-                                (baseFacts {Core.factSession = Core.factSession baseFacts ++ [Core.SetSqliteForeignKeys b]}, False)
-                            | otherwise ->
-                                ( baseFacts
-                                    { Core.factSession =
-                                        Core.factSession baseFacts ++ [Core.SetForeignKeyChecks Core.ScopeSession b]
-                                    }
-                                , False
-                                )
-                        Nothing -> (unsupportedKnown, False)
-                k | k `elem` ["recursive_triggers", "defer_foreign_keys"] && isNothing mVal -> (baseFacts, False)
-                k | k `elem` ["journal_mode", "synchronous", "temp_store", "cache_size", "page_size"] ->
-                    case mVal of
-                        Nothing -> (baseFacts, False)
-                        Just v -> case pragmaSessionValue v of
-                            Just sv ->
-                                ( baseFacts
-                                    { Core.factSession =
-                                        Core.factSession baseFacts
-                                            ++ [Core.SetVariable Core.ScopeSession (Core.Name [Core.Ident name]) sv]
-                                    }
-                                , True
-                                )
-                            Nothing -> (unsupportedKnown, False)
-                _ -> (unsupported, False)
+pragmaFacts ctx stmt baseFacts =
+    case pragmaNameText stmt of
+        Nothing -> pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) baseFacts
+        Just name
+            | name == "foreign_key_checks" && ctxDialect ctx == SQLite ->
+                pragmaInertResult baseFacts
+            | name `elem` ["foreign_keys", "foreign_key_checks"] ->
+                pragmaForeignKeyFacts ctx name mValue baseFacts
+            | name `elem` ["recursive_triggers", "defer_foreign_keys"] && isNothing mValue ->
+                pragmaInertResult baseFacts
+            | name `elem` ["journal_mode", "synchronous", "temp_store", "cache_size", "page_size"] ->
+                pragmaStorageFacts ctx name mValue baseFacts
+            | otherwise ->
+                pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) baseFacts
+    where
+        mValue = AST.pragmaValue stmt
+
+pragmaNameText :: AST.PragmaStmt -> Maybe Text
+pragmaNameText stmt =
+    T.toLower
+        . unquoteNamePart
+        . locValue
+        <$> listToMaybe (reverse (AST.nameParts (locValue (AST.pragmaName stmt))))
+
+pragmaForeignKeyFacts ::
+    AnalysisContext -> Text -> Maybe AST.PragmaValue -> Core.SemanticFacts -> (Core.SemanticFacts, Bool)
+pragmaForeignKeyFacts ctx name mValue baseFacts
+    | Nothing <- mValue = pragmaInertResult baseFacts
+    | Just value <- mValue
+    , Just enabled <- pragmaBool value =
+        let effect
+                | ctxDialect ctx == SQLite = Core.SetSqliteForeignKeys enabled
+                | otherwise = Core.SetForeignKeyChecks Core.ScopeSession enabled
+         in pragmaSessionResult [effect] False baseFacts
+    | otherwise = pragmaBarrierResult (Just name) baseFacts
+
+pragmaStorageFacts ::
+    AnalysisContext -> Text -> Maybe AST.PragmaValue -> Core.SemanticFacts -> (Core.SemanticFacts, Bool)
+pragmaStorageFacts _ctx name mValue baseFacts
+    | Nothing <- mValue = pragmaInertResult baseFacts
+    | Just value <- mValue
+    , Just sessionValue <- pragmaSessionValue value =
+        pragmaSessionResult
+            [Core.SetVariable Core.ScopeSession (Core.Name [Core.Ident name]) sessionValue]
+            True
+            baseFacts
+    | otherwise = pragmaBarrierResult (Just name) baseFacts
+
+pragmaInertResult :: Core.SemanticFacts -> (Core.SemanticFacts, Bool)
+pragmaInertResult baseFacts = (baseFacts, False)
+
+pragmaSessionResult ::
+    [Core.SessionEffect] -> Bool -> Core.SemanticFacts -> (Core.SemanticFacts, Bool)
+pragmaSessionResult effects inert baseFacts = (appendFactSession effects baseFacts, inert)
+
+pragmaBarrierResult :: Maybe Text -> Core.SemanticFacts -> (Core.SemanticFacts, Bool)
+pragmaBarrierResult detail baseFacts =
+    (appendFactBarriers [unknownSessionBarrier detail] baseFacts, False)
 
 -- | Extract session namespace effects for a @USE@ statement.
 useFacts :: AnalysisContext -> Located AST.Name -> Core.SemanticFacts -> Core.SemanticFacts
 useFacts ctx (L sp astName) baseFacts =
-    let validParts = case nameParts ctx IdentRelation astName of
-            Just parts -> case ctxDialect ctx of
-                d | d `elem` [MySQL, MariaDB, ClickHouse] && length parts == 1 -> Just parts
-                DuckDB | length parts == 2 -> Just parts
-                _ -> Nothing
-            Nothing -> Nothing
-     in case validParts of
-            Just ns ->
+    case useNamespace ctx astName of
+        Just ns ->
+            appendFactSession [Core.SetNamespace Core.ScopeSession ns] baseFacts
+        Nothing ->
+            appendFactBarriers
+                [unknownSessionBarrier (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))]
                 baseFacts
-                    { Core.factSession = Core.factSession baseFacts ++ [Core.SetNamespace Core.ScopeSession ns]
-                    }
-            Nothing ->
-                baseFacts
-                    { Core.factBarriers =
-                        Core.factBarriers baseFacts
-                            ++ [ Core.ScopedBarrier
-                                    Core.GlobalScope
-                                    Core.UnknownSessionEffectBarrier
-                                    (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
-                               ]
-                    }
+
+useNamespace :: AnalysisContext -> AST.Name -> Maybe [Core.Ident]
+useNamespace ctx astName = do
+    parts <- nameParts ctx IdentRelation astName
+    case ctxDialect ctx of
+        d | d `elem` [MySQL, MariaDB, ClickHouse] && length parts == 1 -> Just parts
+        DuckDB | length parts == 2 -> Just parts
+        _ -> Nothing
 
 -- | Extract session reset effects and barriers for a @RESET@ statement.
 resetFacts :: AnalysisContext -> AST.ResetStmt -> Core.SemanticFacts -> Core.SemanticFacts
 resetFacts ctx stmt baseFacts = case stmt of
     AST.ResetAll ->
-        baseFacts {Core.factSession = Core.factSession baseFacts ++ [Core.ResetAll Core.ScopeSession]}
+        appendFactSession [Core.ResetAll Core.ScopeSession] baseFacts
     AST.ResetRole ->
-        baseFacts
-            { Core.factSession = Core.factSession baseFacts ++ [Core.ResetCurrentUser Core.ScopeSession]
-            }
+        appendFactSession [Core.ResetCurrentUser Core.ScopeSession] baseFacts
     AST.ResetSessionAuthorization ->
-        baseFacts
-            { Core.factSession = Core.factSession baseFacts ++ [Core.ResetSessionUser Core.ScopeSession]
-            }
-    AST.ResetTarget target -> case target of
-        AST.SetTargetUserVar _ -> unmodeledSpelling
-        AST.SetTargetSysVar _ -> unmodeledSpelling
-        AST.SetTargetSpecial _ -> unmodeledSpelling
-        AST.SetTargetName (L sp astName) -> case nameFromAST ctx IdentOther astName of
+        appendFactSession [Core.ResetSessionUser Core.ScopeSession] baseFacts
+    AST.ResetTarget target ->
+        resetTargetFacts ctx target baseFacts
+
+resetTargetFacts :: AnalysisContext -> AST.SetTarget -> Core.SemanticFacts -> Core.SemanticFacts
+resetTargetFacts ctx target baseFacts = case target of
+    AST.SetTargetUserVar _ -> unmodeledSpelling
+    AST.SetTargetSysVar _ -> unmodeledSpelling
+    AST.SetTargetSpecial _ -> unmodeledSpelling
+    AST.SetTargetName (L sp astName) ->
+        case nameFromAST ctx IdentOther astName of
             Nothing ->
-                baseFacts
-                    { Core.factBarriers =
-                        Core.factBarriers baseFacts
-                            ++ [ Core.ScopedBarrier
-                                    Core.GlobalScope
-                                    Core.UnknownSessionEffectBarrier
-                                    (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
-                               ]
-                    }
-            Just name ->
-                if any (T.isPrefixOf "@" . Core.identText) (Core.nameParts name)
-                    then unmodeledSpelling
-                    else
-                        let lastLower = maybe "" (T.toLower . Core.identText) (listToMaybe (reverse (Core.nameParts name)))
-                            eff = case lastLower of
-                                "search_path" -> Core.SetSearchPath Core.ScopeSession Core.SearchPathDefault
-                                "foreign_keys" -> Core.ResetForeignKeyChecks Core.ScopeSession
-                                "foreign_key_checks" -> Core.ResetForeignKeyChecks Core.ScopeSession
-                                "current_user" -> Core.ResetCurrentUser Core.ScopeSession
-                                "role" -> Core.ResetCurrentUser Core.ScopeSession
-                                "session_authorization" -> Core.ResetSessionUser Core.ScopeSession
-                                _ -> Core.ResetVariable Core.ScopeSession name
-                         in baseFacts {Core.factSession = Core.factSession baseFacts ++ [eff]}
+                appendFactBarriers
+                    [unknownSessionBarrier (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))]
+                    baseFacts
+            Just name
+                | any (T.isPrefixOf "@" . Core.identText) (Core.nameParts name) ->
+                    unmodeledSpelling
+                | otherwise ->
+                    appendFactSession [resetNameEffect name] baseFacts
     where
         unmodeledSpelling =
-            baseFacts
-                { Core.factBarriers =
-                    Core.factBarriers baseFacts
-                        ++ [ Core.ScopedBarrier
-                                Core.GlobalScope
-                                Core.UnknownSessionEffectBarrier
-                                (Just "RESET with an unmodeled variable spelling")
-                           ]
-                }
+            appendFactBarriers
+                [unknownSessionBarrier (Just "RESET with an unmodeled variable spelling")]
+                baseFacts
+
+resetNameEffect :: Core.Name -> Core.SessionEffect
+resetNameEffect name =
+    case maybe "" (T.toLower . Core.identText) (listToMaybe (reverse (Core.nameParts name))) of
+        "search_path" -> Core.SetSearchPath Core.ScopeSession Core.SearchPathDefault
+        "foreign_keys" -> Core.ResetForeignKeyChecks Core.ScopeSession
+        "foreign_key_checks" -> Core.ResetForeignKeyChecks Core.ScopeSession
+        "current_user" -> Core.ResetCurrentUser Core.ScopeSession
+        "role" -> Core.ResetCurrentUser Core.ScopeSession
+        "session_authorization" -> Core.ResetSessionUser Core.ScopeSession
+        _ -> Core.ResetVariable Core.ScopeSession name
 
 -- | Extract session, transaction, read, and nested DML facts for a @SET@ statement.
 setFacts ::
@@ -243,76 +246,62 @@ setFacts ::
     Core.SemanticFacts ->
     Core.SemanticFacts
 setFacts analyzeStmt ctx visitor stmt baseFacts =
-    let (effs, bars, txs) = setStatementEffects ctx stmt
-        readFacts = visitorReads visitor [] Core.ReadData
+    let statementFacts = assembleSetFacts visitor (setStatementEffects ctx stmt) baseFacts
         nested = analyzeNested analyzeStmt ctx False (AST.StatementSet (L (ByteSpan 0 0) stmt))
-        facts1 =
-            baseFacts
-                { Core.factOps = Core.factOps baseFacts ++ map Core.ReadOp readFacts
-                , Core.factSession = Core.factSession baseFacts ++ effs
-                , Core.factPostTx = Core.factPostTx baseFacts ++ txs
-                , Core.factBarriers = addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts ++ bars)
-                }
-     in mergeNested facts1 nested
+     in mergeNested statementFacts nested
 
-setStatementEffects ::
-    AnalysisContext ->
-    AST.SetStmt ->
-    ([Core.SessionEffect], [Core.ScopedBarrier], [Core.TxEffect])
+assembleSetFacts :: VisitorState -> SetEffectLists -> Core.SemanticFacts -> Core.SemanticFacts
+assembleSetFacts visitor (effects, barriers, txs) baseFacts =
+    appendFactOps (map Core.ReadOp (visitorReads visitor [] Core.ReadData)) $
+        appendFactSession effects $
+            appendFactPostTx txs $
+                appendFactBarriers (addUnmodeledBarriers visitor [] barriers) baseFacts
+
+type SetEffectLists = ([Core.SessionEffect], [Core.ScopedBarrier], [Core.TxEffect])
+
+setStatementEffects :: AnalysisContext -> AST.SetStmt -> SetEffectLists
 setStatementEffects ctx stmt
-    | not (null (AST.setTransactionModes stmt)) =
-        let isSession = AST.setScope stmt == AST.SetScopeSession
-            step (effs, bars, txs) (L _ modeBS) = case modeBS of
-                "READ ONLY"
-                    | isSession ->
-                        ( effs
-                            ++ [ Core.SetVariable
-                                    Core.ScopeSession
-                                    (Core.Name [Core.Ident "default_transaction_read_only"])
-                                    (Core.SessionBool True)
-                               ]
-                        , bars
-                        , txs
-                        )
-                    | otherwise -> (effs, bars, txs ++ [Core.TxSetReadOnly True])
-                "READ WRITE"
-                    | isSession ->
-                        ( effs
-                            ++ [ Core.SetVariable
-                                    Core.ScopeSession
-                                    (Core.Name [Core.Ident "default_transaction_read_only"])
-                                    (Core.SessionBool False)
-                               ]
-                        , bars
-                        , txs
-                        )
-                    | otherwise -> (effs, bars, txs ++ [Core.TxSetReadOnly False])
-                _
-                    | BS.isPrefixOf "SNAPSHOT " modeBS ->
-                        ( effs
-                        , bars
-                            ++ [ Core.ScopedBarrier
-                                    Core.GlobalScope
-                                    Core.UnsupportedTransactionBarrier
-                                    (Just "SET TRANSACTION SNAPSHOT")
-                               ]
-                        , txs
-                        )
-                    | otherwise ->
-                        ( effs
-                        , bars
-                            ++ [ Core.ScopedBarrier Core.GlobalScope Core.UnsupportedTransactionBarrier (Just (TE.decodeUtf8 modeBS))
-                               ]
-                        , txs
-                        )
-         in Foldable.foldl' step ([], [], []) (AST.setTransactionModes stmt)
-    | otherwise =
-        let (effs, bars) = Foldable.foldl' stepItem ([], []) (AST.setItems stmt)
-         in (effs, bars, [])
+    | not (null modes) = Foldable.foldMap (transactionModeEffects isSession) modes
+    | otherwise = Foldable.foldMap (setItemStatementEffects ctx setScope) items
     where
-        stepItem (effAcc, barAcc) (L _ item) =
-            let (e, b) = setItemEffects ctx (AST.setScope stmt) item
-             in (effAcc ++ e, barAcc ++ b)
+        modes = AST.setTransactionModes stmt
+        items = AST.setItems stmt
+        setScope = AST.setScope stmt
+        isSession = setScope == AST.SetScopeSession
+
+transactionModeEffects :: Bool -> Located ByteString -> SetEffectLists
+transactionModeEffects isSession (L _ modeBS)
+    | modeBS == "READ ONLY" = transactionReadModeEffects isSession True
+    | modeBS == "READ WRITE" = transactionReadModeEffects isSession False
+    | BS.isPrefixOf "SNAPSHOT " modeBS =
+        ( []
+        , [unsupportedTransactionBarrier (Just "SET TRANSACTION SNAPSHOT")]
+        , []
+        )
+    | otherwise =
+        ( []
+        , [unsupportedTransactionBarrier (Just (TE.decodeUtf8 modeBS))]
+        , []
+        )
+
+transactionReadModeEffects :: Bool -> Bool -> SetEffectLists
+transactionReadModeEffects isSession readOnly
+    | isSession =
+        (
+            [ Core.SetVariable
+                Core.ScopeSession
+                (Core.Name [Core.Ident "default_transaction_read_only"])
+                (Core.SessionBool readOnly)
+            ]
+        , []
+        , []
+        )
+    | otherwise = ([], [], [Core.TxSetReadOnly readOnly])
+
+setItemStatementEffects :: AnalysisContext -> AST.SetScope -> Located AST.SetItem -> SetEffectLists
+setItemStatementEffects ctx setScope (L _ item) =
+    let (effects, barriers) = setItemEffects ctx setScope item
+     in (effects, barriers, [])
 
 contextScope :: AST.SetScope -> Core.SessionScope
 contextScope = \case
@@ -338,212 +327,230 @@ systemVarScope (Core.Name parts) keyword = case parts of
                 _ -> Nothing
     _ -> Nothing
 
-setItemEffects ::
-    AnalysisContext -> AST.SetScope -> AST.SetItem -> ([Core.SessionEffect], [Core.ScopedBarrier])
+type SetEffects = ([Core.SessionEffect], [Core.ScopedBarrier])
+
+noSetEffects :: SetEffects
+noSetEffects = ([], [])
+
+sessionEffects :: [Core.SessionEffect] -> SetEffects
+sessionEffects effects = (effects, [])
+
+barrierEffects :: [Core.ScopedBarrier] -> SetEffects
+barrierEffects barriers = ([], barriers)
+
+setItemEffects :: AnalysisContext -> AST.SetScope -> AST.SetItem -> SetEffects
 setItemEffects ctx setScope item = case AST.setItemTarget item of
-    AST.SetTargetSpecial (L _ raw) -> handleSpecial raw
-    AST.SetTargetUserVar (L _ raw) ->
-        if setScope /= AST.SetScopeNone
-            then
-                ( []
-                ,
-                    [ Core.ScopedBarrier
-                        Core.GlobalScope
-                        Core.UnknownSessionEffectBarrier
-                        (Just "SET user variable with an unmodeled scope modifier")
-                    ]
-                )
-            else
-                let varIdent = canonicalIdent ctx IdentOther (AST.NamePart raw False)
-                 in ( []
-                    ,
-                        [ Core.ScopedBarrier
-                            (Core.UserVariableScope varIdent)
-                            Core.UnknownSessionEffectBarrier
-                            (Just ("user variable " <> Core.identText varIdent))
-                        ]
-                    )
-    AST.SetTargetSysVar (L _ raw) ->
-        maybe
-            ( []
-            , [Core.ScopedBarrier Core.GlobalScope Core.UnknownSessionEffectBarrier (Just (TE.decodeUtf8 raw))]
-            )
-            handleNamedVar
-            (parseSysVarName ctx raw)
-    AST.SetTargetName (L sp astName) ->
-        maybe
-            ( []
-            ,
-                [ Core.ScopedBarrier
-                    Core.GlobalScope
-                    Core.UnknownSessionEffectBarrier
-                    (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
-                ]
-            )
-            handleNamedVar
-            (nameFromAST ctx IdentOther astName)
+    AST.SetTargetSpecial (L _ raw) -> setSpecialEffects ctx setScope values raw
+    AST.SetTargetUserVar (L _ raw) -> setUserVariableEffects ctx setScope raw
+    AST.SetTargetSysVar (L _ raw) -> setSystemVariableEffects ctx setScope values raw
+    AST.SetTargetName (L sp astName) -> setNamedTargetEffects ctx setScope values sp astName
     where
-        scope = contextScope setScope
         values = map locValue (AST.setItemValue item)
 
-        handleSpecial raw = case raw of
-            "NAMES" -> case values of
-                [AST.ExprDefault] -> ([Core.ResetVariable Core.ScopeSession (Core.Name [Core.Ident "names"])], [])
-                [cs] ->
-                    (
-                        [ Core.SetVariable
-                            Core.ScopeSession
-                            (Core.Name [Core.Ident "names"])
-                            (Core.SessionText (sessionText cs))
-                        ]
-                    , []
-                    )
-                [cs, coll] ->
-                    (
-                        [ Core.SetVariable
-                            Core.ScopeSession
-                            (Core.Name [Core.Ident "names"])
-                            (Core.SessionText (sessionText cs <> " COLLATE " <> sessionText coll))
-                        ]
-                    , []
-                    )
-                _ -> ([], [])
-            "CHARSET" -> case values of
-                [AST.ExprDefault] -> ([Core.ResetVariable Core.ScopeSession (Core.Name [Core.Ident "names"])], [])
-                [cs] ->
-                    (
-                        [ Core.SetVariable
-                            Core.ScopeSession
-                            (Core.Name [Core.Ident "charset"])
-                            (Core.SessionText (sessionText cs))
-                        ]
-                    , []
-                    )
-                _ -> ([], [])
-            "ROLE" -> case values of
-                [v] | isNoneOrDefault v -> ([Core.ResetCurrentUser scope], [])
-                [AST.ExprColumn (L _ (AST.Name [L _ p]))] ->
-                    ([Core.SetCurrentUser scope (canonicalIdent ctx IdentOther p)], [])
-                [AST.ExprLiteral lit]
-                    | Just txt <- decodeStringLiteral lit ->
-                        ([Core.SetCurrentUser scope (foldIdentText (ctxIdentRules ctx) IdentOther False txt)], [])
-                _ ->
-                    ( []
-                    ,
-                        [ Core.ScopedBarrier
-                            Core.GlobalScope
-                            Core.UnknownSessionEffectBarrier
-                            (Just (TE.decodeUtf8 (unitSource ctx)))
-                        ]
-                    )
-            "SESSION AUTHORIZATION" -> case values of
-                [v] | isNoneOrDefault v -> ([Core.ResetSessionUser scope], [])
-                [AST.ExprColumn (L _ (AST.Name [L _ p]))] ->
-                    ([Core.SetSessionUser scope (canonicalIdent ctx IdentOther p)], [])
-                [AST.ExprLiteral lit]
-                    | Just txt <- decodeStringLiteral lit ->
-                        ([Core.SetSessionUser scope (foldIdentText (ctxIdentRules ctx) IdentOther False txt)], [])
-                _ ->
-                    ( []
-                    ,
-                        [ Core.ScopedBarrier
-                            Core.GlobalScope
-                            Core.UnknownSessionEffectBarrier
-                            (Just (TE.decodeUtf8 (unitSource ctx)))
-                        ]
-                    )
-            _ ->
-                ( []
-                , [Core.ScopedBarrier Core.GlobalScope Core.UnknownSessionEffectBarrier (Just (TE.decodeUtf8 raw))]
-                )
+setUserVariableEffects :: AnalysisContext -> AST.SetScope -> ByteString -> SetEffects
+setUserVariableEffects ctx setScope raw
+    | setScope /= AST.SetScopeNone =
+        barrierEffects
+            [ unknownSessionBarrier
+                (Just "SET user variable with an unmodeled scope modifier")
+            ]
+    | otherwise =
+        let varIdent = canonicalIdent ctx IdentOther (AST.NamePart raw False)
+         in barrierEffects
+                [ Core.ScopedBarrier
+                    (Core.UserVariableScope varIdent)
+                    Core.UnknownSessionEffectBarrier
+                    (Just ("user variable " <> Core.identText varIdent))
+                ]
 
-        isNoneOrDefault = \case
-            AST.ExprDefault -> True
-            AST.ExprBareKeyword (L _ k) -> T.toLower (TE.decodeUtf8 k) == "none"
-            AST.ExprColumn (L _ (AST.Name [L _ (AST.NamePart k False)])) -> T.toLower (TE.decodeUtf8 k) == "none"
-            _ -> False
+setSystemVariableEffects ::
+    AnalysisContext -> AST.SetScope -> [AST.Expr] -> ByteString -> SetEffects
+setSystemVariableEffects ctx setScope values raw =
+    case parseSysVarName ctx raw of
+        Nothing -> barrierEffects [unknownSessionBarrier (Just (TE.decodeUtf8 raw))]
+        Just name -> setNamedVariableEffects ctx setScope values name
 
-        sessionText e = case exprValue ctx e of
-            Core.SessionText t -> t
-            Core.SessionBool True -> "true"
-            Core.SessionBool False -> "false"
-            Core.SessionInteger n -> T.pack (show n)
-            Core.SessionDefault -> "DEFAULT"
-            Core.SessionNames ns -> T.intercalate "." (map Core.nameText ns)
+setNamedTargetEffects ::
+    AnalysisContext -> AST.SetScope -> [AST.Expr] -> ByteSpan -> AST.Name -> SetEffects
+setNamedTargetEffects ctx setScope values sp astName =
+    case nameFromAST ctx IdentOther astName of
+        Nothing ->
+            barrierEffects
+                [unknownSessionBarrier (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))]
+        Just name -> setNamedVariableEffects ctx setScope values name
 
-        handleNamedVar name =
-            let lastLower =
-                    T.dropWhile (== '@') $
-                        maybe "" (T.toLower . Core.identText) (listToMaybe (reverse (Core.nameParts name)))
-             in case lastLower of
-                    "search_path" -> case systemVarScope name setScope of
-                        Nothing ->
-                            ( []
-                            ,
-                                [ Core.ScopedBarrier
-                                    Core.GlobalScope
-                                    Core.UnknownSessionEffectBarrier
-                                    (Just "SET search_path with an unmodeled scope or qualifier")
-                                ]
-                            )
-                        Just effScope -> case searchPathValue ctx values of
-                            Just path -> ([Core.SetSearchPath effScope path], [])
-                            Nothing ->
-                                ( []
-                                ,
-                                    [ Core.ScopedBarrier
-                                        Core.GlobalScope
-                                        Core.UnknownSessionEffectBarrier
-                                        (Just "SET search_path with a non-name value")
-                                    ]
-                                )
-                    k | k `elem` ["foreign_keys", "foreign_key_checks"] ->
-                        case listToMaybe values >>= exprBool of
-                            Nothing ->
-                                ( []
-                                ,
-                                    [ Core.ScopedBarrier
-                                        Core.GlobalScope
-                                        Core.UnknownSessionEffectBarrier
-                                        (Just "SET foreign_keys with a non-boolean value")
-                                    ]
-                                )
-                            Just b -> case systemVarScope name setScope of
-                                Nothing ->
-                                    ( []
-                                    ,
-                                        [ Core.ScopedBarrier
-                                            Core.GlobalScope
-                                            Core.UnknownSessionEffectBarrier
-                                            (Just "SET foreign_keys with an unmodeled scope or qualifier")
-                                        ]
-                                    )
-                                Just effScope -> ([Core.SetForeignKeyChecks effScope b], [])
-                    "autocommit" ->
-                        case listToMaybe values >>= exprBool of
-                            Nothing ->
-                                ( []
-                                ,
-                                    [ Core.ScopedBarrier
-                                        Core.GlobalScope
-                                        Core.UnknownSessionEffectBarrier
-                                        (Just "SET autocommit with a non-boolean value")
-                                    ]
-                                )
-                            Just b -> case systemVarScope name setScope of
-                                Nothing ->
-                                    ( []
-                                    ,
-                                        [ Core.ScopedBarrier
-                                            Core.GlobalScope
-                                            Core.UnknownSessionEffectBarrier
-                                            (Just "SET autocommit with an unmodeled scope or qualifier")
-                                        ]
-                                    )
-                                Just effScope -> ([Core.SetAutocommit effScope b], [])
-                    _ ->
-                        let val = maybe Core.SessionDefault (exprValue ctx) (listToMaybe values)
-                         in ([Core.SetVariable scope name val], [])
+setSpecialEffects :: AnalysisContext -> AST.SetScope -> [AST.Expr] -> ByteString -> SetEffects
+setSpecialEffects ctx setScope values raw = case raw of
+    "NAMES" -> setNamesEffects ctx values
+    "CHARSET" -> setCharsetEffects ctx values
+    "ROLE" -> setRoleEffects ctx setScope values
+    "SESSION AUTHORIZATION" -> setSessionAuthorizationEffects ctx setScope values
+    _ -> barrierEffects [unknownSessionBarrier (Just (TE.decodeUtf8 raw))]
+
+setNamesEffects :: AnalysisContext -> [AST.Expr] -> SetEffects
+setNamesEffects ctx = \case
+    [AST.ExprDefault] ->
+        sessionEffects [Core.ResetVariable Core.ScopeSession (Core.Name [Core.Ident "names"])]
+    [cs] ->
+        sessionEffects
+            [ Core.SetVariable
+                Core.ScopeSession
+                (Core.Name [Core.Ident "names"])
+                (Core.SessionText (sessionText ctx cs))
+            ]
+    [cs, coll] ->
+        sessionEffects
+            [ Core.SetVariable
+                Core.ScopeSession
+                (Core.Name [Core.Ident "names"])
+                (Core.SessionText (sessionText ctx cs <> " COLLATE " <> sessionText ctx coll))
+            ]
+    _ -> noSetEffects
+
+setCharsetEffects :: AnalysisContext -> [AST.Expr] -> SetEffects
+setCharsetEffects ctx = \case
+    [AST.ExprDefault] ->
+        sessionEffects [Core.ResetVariable Core.ScopeSession (Core.Name [Core.Ident "names"])]
+    [cs] ->
+        sessionEffects
+            [ Core.SetVariable
+                Core.ScopeSession
+                (Core.Name [Core.Ident "charset"])
+                (Core.SessionText (sessionText ctx cs))
+            ]
+    _ -> noSetEffects
+
+setRoleEffects :: AnalysisContext -> AST.SetScope -> [AST.Expr] -> SetEffects
+setRoleEffects ctx setScope values =
+    case values of
+        [v]
+            | isNoneOrDefault v ->
+                sessionEffects [Core.ResetCurrentUser scope]
+        [AST.ExprColumn (L _ (AST.Name [L _ p]))] ->
+            sessionEffects [Core.SetCurrentUser scope (canonicalIdent ctx IdentOther p)]
+        [AST.ExprLiteral lit]
+            | Just txt <- decodeStringLiteral lit ->
+                sessionEffects
+                    [Core.SetCurrentUser scope (foldIdentText (ctxIdentRules ctx) IdentOther False txt)]
+        _ ->
+            barrierEffects
+                [unknownSessionBarrier (Just (TE.decodeUtf8 (unitSource ctx)))]
+    where
+        scope = contextScope setScope
+
+setSessionAuthorizationEffects :: AnalysisContext -> AST.SetScope -> [AST.Expr] -> SetEffects
+setSessionAuthorizationEffects ctx setScope values =
+    case values of
+        [v]
+            | isNoneOrDefault v ->
+                sessionEffects [Core.ResetSessionUser scope]
+        [AST.ExprColumn (L _ (AST.Name [L _ p]))] ->
+            sessionEffects [Core.SetSessionUser scope (canonicalIdent ctx IdentOther p)]
+        [AST.ExprLiteral lit]
+            | Just txt <- decodeStringLiteral lit ->
+                sessionEffects
+                    [Core.SetSessionUser scope (foldIdentText (ctxIdentRules ctx) IdentOther False txt)]
+        _ ->
+            barrierEffects
+                [unknownSessionBarrier (Just (TE.decodeUtf8 (unitSource ctx)))]
+    where
+        scope = contextScope setScope
+
+isNoneOrDefault :: AST.Expr -> Bool
+isNoneOrDefault = \case
+    AST.ExprDefault -> True
+    AST.ExprBareKeyword (L _ k) -> T.toLower (TE.decodeUtf8 k) == "none"
+    AST.ExprColumn (L _ (AST.Name [L _ (AST.NamePart k False)])) -> T.toLower (TE.decodeUtf8 k) == "none"
+    _ -> False
+
+sessionText :: AnalysisContext -> AST.Expr -> Text
+sessionText ctx expr = case exprValue ctx expr of
+    Core.SessionText text -> text
+    Core.SessionBool True -> "true"
+    Core.SessionBool False -> "false"
+    Core.SessionInteger value -> T.pack (show value)
+    Core.SessionDefault -> "DEFAULT"
+    Core.SessionNames names -> T.intercalate "." (map Core.nameText names)
+
+setNamedVariableEffects :: AnalysisContext -> AST.SetScope -> [AST.Expr] -> Core.Name -> SetEffects
+setNamedVariableEffects ctx setScope values name =
+    case lastVariableName name of
+        "search_path" -> setSearchPathEffects ctx setScope values name
+        key
+            | key `elem` ["foreign_keys", "foreign_key_checks"] ->
+                setBooleanVariableEffects
+                    setScope
+                    values
+                    name
+                    "foreign_keys"
+                    Core.SetForeignKeyChecks
+        "autocommit" ->
+            setBooleanVariableEffects
+                setScope
+                values
+                name
+                "autocommit"
+                Core.SetAutocommit
+        _ ->
+            sessionEffects
+                [ Core.SetVariable
+                    (contextScope setScope)
+                    name
+                    (maybe Core.SessionDefault (exprValue ctx) (listToMaybe values))
+                ]
+
+lastVariableName :: Core.Name -> Text
+lastVariableName name =
+    T.dropWhile (== '@') $
+        maybe "" (T.toLower . Core.identText) (listToMaybe (reverse (Core.nameParts name)))
+
+setSearchPathEffects :: AnalysisContext -> AST.SetScope -> [AST.Expr] -> Core.Name -> SetEffects
+setSearchPathEffects ctx setScope values name =
+    case systemVarScope name setScope of
+        Nothing ->
+            barrierEffects
+                [ unknownSessionBarrier
+                    (Just "SET search_path with an unmodeled scope or qualifier")
+                ]
+        Just effScope -> setSearchPathAtScope ctx values effScope
+
+setSearchPathAtScope :: AnalysisContext -> [AST.Expr] -> Core.SessionScope -> SetEffects
+setSearchPathAtScope ctx values effScope =
+    case searchPathValue ctx values of
+        Just path -> sessionEffects [Core.SetSearchPath effScope path]
+        Nothing ->
+            barrierEffects
+                [unknownSessionBarrier (Just "SET search_path with a non-name value")]
+
+setBooleanVariableEffects ::
+    AST.SetScope ->
+    [AST.Expr] ->
+    Core.Name ->
+    Text ->
+    (Core.SessionScope -> Bool -> Core.SessionEffect) ->
+    SetEffects
+setBooleanVariableEffects setScope values name label mkEffect =
+    case listToMaybe values >>= exprBool of
+        Nothing ->
+            barrierEffects
+                [unknownSessionBarrier (Just ("SET " <> label <> " with a non-boolean value"))]
+        Just enabled -> setBooleanAtScope name setScope enabled label mkEffect
+
+setBooleanAtScope ::
+    Core.Name ->
+    AST.SetScope ->
+    Bool ->
+    Text ->
+    (Core.SessionScope -> Bool -> Core.SessionEffect) ->
+    SetEffects
+setBooleanAtScope name setScope enabled label mkEffect =
+    case systemVarScope name setScope of
+        Nothing ->
+            barrierEffects
+                [ unknownSessionBarrier
+                    (Just ("SET " <> label <> " with an unmodeled scope or qualifier"))
+                ]
+        Just effScope -> sessionEffects [mkEffect effScope enabled]
 
 parseSysVarName :: AnalysisContext -> ByteString -> Maybe Core.Name
 parseSysVarName ctx raw = do

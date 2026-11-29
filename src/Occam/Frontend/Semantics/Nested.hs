@@ -6,6 +6,7 @@ module Occam.Frontend.Semantics.Nested (
 ) where
 
 import Data.Foldable qualified as Foldable
+import Data.Function ((&))
 import Occam.Core.Semantics qualified as Core
 import Occam.Frontend.AST.DDL qualified as AST
 import Occam.Frontend.AST.DML qualified as AST
@@ -13,6 +14,13 @@ import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
 import Occam.Frontend.Context (AnalysisContext (..))
+import Occam.Frontend.Semantics.Facts (
+    appendFactBarriers,
+    appendFactOps,
+    appendFactPostTx,
+    appendFactPreTx,
+    appendFactSession,
+ )
 import Occam.Frontend.Span (Located (..))
 
 -- | True for DML statements (@INSERT@, @UPDATE@, @DELETE@, @MERGE@).
@@ -32,302 +40,368 @@ analyzeNested ::
     AST.Statement ->
     [Core.SemanticFacts]
 analyzeNested analyzeStmt ctx skipRoot rootStmt =
-    reverse (collectStmt skipRoot (0 :: Int) [] rootStmt)
+    collectStmt skipRoot (0 :: Int) [] rootStmt
+        & reverse
     where
         childCtx = ctx {ctxColumnIR = False, ctxSyntaxEdits = False}
+
+        collectInsert :: Int -> [Core.SemanticFacts] -> AST.InsertStmt -> [Core.SemanticFacts]
+        collectUpdate :: Int -> [Core.SemanticFacts] -> AST.UpdateStmt -> [Core.SemanticFacts]
+        collectDelete :: Int -> [Core.SemanticFacts] -> AST.DeleteStmt -> [Core.SemanticFacts]
+        collectMerge :: Int -> [Core.SemanticFacts] -> AST.MergeStmt -> [Core.SemanticFacts]
+        collectQuery :: Int -> AST.Query -> [Core.SemanticFacts] -> [Core.SemanticFacts]
+        collectFetch ::
+            Int -> Maybe (Located AST.FetchClause) -> [Core.SemanticFacts] -> [Core.SemanticFacts]
+        collectFrom :: Int -> AST.FromClause -> [Core.SemanticFacts] -> [Core.SemanticFacts]
+        collectExpr :: Int -> AST.Expr -> [Core.SemanticFacts] -> [Core.SemanticFacts]
+
         collectStmt skip depth acc stmt
             | not skip && isDmlStatement stmt =
-                let acc' = if depth == 0 then analyzeStmt childCtx stmt : acc else acc
-                 in collectStmtBody (depth + 1) acc' stmt
+                collectStmtBody
+                    (depth + 1)
+                    (if depth == 0 then analyzeStmt childCtx stmt : acc else acc)
+                    stmt
             | otherwise = collectStmtBody depth acc stmt
 
         collectStmtBody depth acc = \case
-            AST.StatementQuery (L _ q) -> collectQuery depth acc q
-            AST.StatementInsert (L _ ins) ->
-                let a1 = maybe acc (collectWith depth acc . locValue) (AST.insertWith ins)
-                    a2 = case AST.insertSource ins of
-                        AST.InsertValues rows ->
-                            Foldable.foldl' (Foldable.foldl' (\a (L _ e) -> collectExpr depth a e)) a1 rows
-                        AST.InsertQuery (L _ q) -> collectQuery depth a1 q
-                        AST.InsertDefaultValues -> a1
-                    a3 = maybe a2 (collectOnConflict depth a2 . locValue) (AST.insertOnConflict ins)
-                    a4 =
-                        maybe
-                            a3
-                            (Foldable.foldl' (\a (L _ asgn) -> collectExpr depth a (locValue (AST.assignValue asgn))) a3)
-                            (AST.insertOnDuplicate ins)
-                 in Foldable.foldl'
-                        (\a (L _ si) -> collectExpr depth a (locValue (AST.selectItemExpr si)))
-                        a4
-                        (AST.insertReturning ins)
-            AST.StatementUpdate (L _ upd) ->
-                let a1 = maybe acc (collectWith depth acc . locValue) (AST.updateWith upd)
-                    a2 = collectFrom depth a1 (AST.updateTargets upd)
-                    a3 =
-                        Foldable.foldl'
-                            (\a (L _ asgn) -> collectExpr depth a (locValue (AST.assignValue asgn)))
-                            a2
-                            (AST.updateAssignments upd)
-                    a4 = maybe a3 (collectFrom depth a3) (AST.updateFrom upd)
-                    a5 = maybe a4 (collectExpr depth a4 . locValue) (AST.updateWhere upd)
-                    a6 =
-                        Foldable.foldl'
-                            (\a (L _ oi) -> collectExpr depth a (locValue (AST.orderExpr oi)))
-                            a5
-                            (AST.updateOrderBy upd)
-                    a7 = maybe a6 (collectLimit depth a6 . locValue) (AST.updateLimit upd)
-                 in Foldable.foldl'
-                        (\a (L _ si) -> collectExpr depth a (locValue (AST.selectItemExpr si)))
-                        a7
-                        (AST.updateReturning upd)
-            AST.StatementDelete (L _ del) ->
-                let a1 = maybe acc (collectWith depth acc . locValue) (AST.deleteWith del)
-                    a2 = maybe a1 (collectFrom depth a1) (AST.deleteFromTables del)
-                    a3 = maybe a2 (collectFrom depth a2) (AST.deleteUsing del)
-                    a4 = maybe a3 (collectExpr depth a3 . locValue) (AST.deleteWhere del)
-                    a5 =
-                        Foldable.foldl'
-                            (\a (L _ oi) -> collectExpr depth a (locValue (AST.orderExpr oi)))
-                            a4
-                            (AST.deleteOrderBy del)
-                    a6 = maybe a5 (collectLimit depth a5 . locValue) (AST.deleteLimit del)
-                 in Foldable.foldl'
-                        (\a (L _ si) -> collectExpr depth a (locValue (AST.selectItemExpr si)))
-                        a6
-                        (AST.deleteReturning del)
-            AST.StatementMerge (L _ m) ->
-                let a1 = maybe acc (collectWith depth acc . locValue) (AST.mergeWith m)
-                    a2 = collectTableRef depth a1 (locValue (AST.mergeSource m))
-                    a3 = collectExpr depth a2 (locValue (AST.mergeOn m))
-                    a4 = Foldable.foldl' (collectMergeClause depth) a3 (AST.mergeClauses m)
-                 in Foldable.foldl'
-                        (\a (L _ si) -> collectExpr depth a (locValue (AST.selectItemExpr si)))
-                        a4
-                        (AST.mergeReturning m)
-            AST.StatementCreate (L _ cr) -> case locValue (AST.createObject cr) of
-                AST.CreateTableObject ct ->
-                    maybe acc (collectQuery depth acc . locValue) (AST.createTableAs ct)
-                AST.CreateViewObject cv ->
-                    case AST.createViewBody cv of
-                        AST.ViewBodyQuery (L _ q) -> collectQuery depth acc q
-                        AST.ViewBodyOpaque _ -> acc
-                _ -> acc
-            AST.StatementCopy (L _ cp) -> case AST.copySource cp of
-                AST.CopySourceQuery (L _ q) -> collectQuery depth acc q
-                _ -> acc
-            AST.StatementSet (L _ st) ->
-                Foldable.foldl'
-                    (\a (L _ it) -> Foldable.foldl' (\a' (L _ e) -> collectExpr depth a' e) a (AST.setItemValue it))
-                    acc
-                    (AST.setItems st)
+            AST.StatementQuery (L _ q) -> collectQuery depth q acc
+            AST.StatementInsert (L _ ins) -> collectInsert depth acc ins
+            AST.StatementUpdate (L _ upd) -> collectUpdate depth acc upd
+            AST.StatementDelete (L _ del) -> collectDelete depth acc del
+            AST.StatementMerge (L _ m) -> collectMerge depth acc m
+            AST.StatementCreate (L _ cr) -> collectCreate depth acc cr
+            AST.StatementCopy (L _ cp) -> collectCopy depth acc cp
+            AST.StatementSet (L _ st) -> collectSet depth acc st
             _ -> acc
 
-        collectOnConflict depth a occ =
-            let a1 =
-                    Foldable.foldl'
-                        (\a' (L _ kp) -> collectExpr depth a' (locValue (AST.indexKeyExpr kp)))
-                        a
-                        (AST.onConflictKeys occ)
-                a2 = maybe a1 (collectExpr depth a1 . locValue) (AST.onConflictWhere occ)
-             in case AST.onConflictAction occ of
-                    AST.OnConflictDoNothing -> a2
-                    AST.OnConflictDoUpdate assigns mWhere ->
-                        let a3 =
-                                Foldable.foldl'
-                                    (\a' (L _ asgn) -> collectExpr depth a' (locValue (AST.assignValue asgn)))
-                                    a2
-                                    assigns
-                         in maybe a3 (collectExpr depth a3 . locValue) mWhere
+        collectInsert depth acc ins =
+            collectOptionalWith depth acc (AST.insertWith ins)
+                & collectInsertSource depth ins
+                & maybe id (collectOnConflict depth . locValue) (AST.insertOnConflict ins)
+                & maybe id (collectAssignments depth) (AST.insertOnDuplicate ins)
+                & collectReturning depth (AST.insertReturning ins)
 
-        collectMergeClause depth a (L _ cl) =
-            let a1 = maybe a (collectExpr depth a . locValue) (AST.mergeClauseCondition cl)
-             in case AST.mergeClauseAction cl of
-                    AST.MergeUpdate assigns ->
-                        Foldable.foldl'
-                            (\a' (L _ asgn) -> collectExpr depth a' (locValue (AST.assignValue asgn)))
-                            a1
-                            assigns
-                    AST.MergeInsert _ es -> Foldable.foldl' (\a' (L _ e) -> collectExpr depth a' e) a1 es
-                    _ -> a1
+        collectInsertSource depth ins acc = case AST.insertSource ins of
+            AST.InsertValues rows -> collectValueRows depth rows acc
+            AST.InsertQuery (L _ q) -> collectQuery depth q acc
+            AST.InsertDefaultValues -> acc
 
-        collectWith depth a w =
+        collectUpdate depth acc upd =
+            collectOptionalWith depth acc (AST.updateWith upd)
+                & collectFrom depth (AST.updateTargets upd)
+                & collectAssignments depth (AST.updateAssignments upd)
+                & maybe id (collectFrom depth) (AST.updateFrom upd)
+                & maybe id (collectLocatedExpr depth) (AST.updateWhere upd)
+                & collectOrderItems depth (AST.updateOrderBy upd)
+                & maybe id (collectLimit depth . locValue) (AST.updateLimit upd)
+                & collectReturning depth (AST.updateReturning upd)
+
+        collectDelete depth acc del =
+            collectOptionalWith depth acc (AST.deleteWith del)
+                & maybe id (collectFrom depth) (AST.deleteFromTables del)
+                & maybe id (collectFrom depth) (AST.deleteUsing del)
+                & maybe id (collectLocatedExpr depth) (AST.deleteWhere del)
+                & collectOrderItems depth (AST.deleteOrderBy del)
+                & maybe id (collectLimit depth . locValue) (AST.deleteLimit del)
+                & collectReturning depth (AST.deleteReturning del)
+
+        collectMerge depth acc m =
+            collectOptionalWith depth acc (AST.mergeWith m)
+                & collectTableRef depth (locValue (AST.mergeSource m))
+                & collectLocatedExpr depth (AST.mergeOn m)
+                & collectMergeClauses depth (AST.mergeClauses m)
+                & collectReturning depth (AST.mergeReturning m)
+
+        collectCreate depth acc cr = case locValue (AST.createObject cr) of
+            AST.CreateTableObject ct ->
+                maybe acc (\query -> collectQuery depth (locValue query) acc) (AST.createTableAs ct)
+            AST.CreateViewObject cv ->
+                case AST.createViewBody cv of
+                    AST.ViewBodyQuery (L _ q) -> collectQuery depth q acc
+                    AST.ViewBodyOpaque _ -> acc
+            _ -> acc
+
+        collectCopy depth acc cp = case AST.copySource cp of
+            AST.CopySourceQuery (L _ q) -> collectQuery depth q acc
+            _ -> acc
+
+        collectSet depth acc st =
+            Foldable.foldl' (collectSetItem depth) acc (AST.setItems st)
+
+        collectSetItem depth acc (L _ it) =
+            collectLocatedExprs depth (AST.setItemValue it) acc
+
+        collectOnConflict depth occ acc =
+            collectIndexKeyExprs depth (AST.onConflictKeys occ) acc
+                & maybe id (collectLocatedExpr depth) (AST.onConflictWhere occ)
+                & collectOnConflictAction depth (AST.onConflictAction occ)
+
+        collectIndexKeyExprs depth keys acc =
             Foldable.foldl'
-                (\a' (L _ cte) -> collectCteBody depth a' (locValue (AST.cteBody cte)))
-                a
-                (AST.withCtes w)
-        collectCteBody depth a (AST.CteQuery (L _ q)) = collectQuery depth a q
-        collectCteBody depth a (AST.CteStatement (L _ s)) = collectStmt False depth a s
+                (\state (L _ kp) -> collectExpr depth (locValue (AST.indexKeyExpr kp)) state)
+                acc
+                keys
 
-        collectQuery depth a q =
-            let a1 = maybe a (collectWith depth a . locValue) (AST.queryWith q)
-                a2 = collectQueryBody depth a1 (locValue (AST.queryBody q))
-                a3 =
-                    Foldable.foldl'
-                        (\a' (L _ oi) -> collectExpr depth a' (locValue (AST.orderExpr oi)))
-                        a2
-                        (AST.queryOrderBy q)
-                a4 = maybe a3 (collectLimit depth a3 . locValue) (AST.queryLimit q)
-                a5 = maybe a4 (collectExpr depth a4 . locValue) (AST.queryOffset q)
-                a6 =
-                    maybe a5 (maybe a5 (collectExpr depth a5 . locValue) . AST.fetchCount . locValue) (AST.queryFetch q)
-             in maybe
-                    a6
-                    ( Foldable.foldl' (\a' (L _ si) -> collectExpr depth a' (locValue (AST.settingValue si))) a6
-                        . locValue
-                    )
-                    (AST.querySettings q)
+        collectOnConflictAction depth action acc = case action of
+            AST.OnConflictDoNothing -> acc
+            AST.OnConflictDoUpdate assigns mWhere ->
+                collectAssignments depth assigns acc
+                    & maybe id (collectLocatedExpr depth) mWhere
 
-        collectLimit depth a lim =
-            let a1 = collectExpr depth a (locValue (AST.limitFirst lim))
-             in maybe a1 (collectExpr depth a1 . locValue) (AST.limitSecond lim)
+        collectMergeClauses depth clauses acc =
+            Foldable.foldl' (collectMergeClause depth) acc clauses
 
-        collectQueryBody depth a = \case
-            AST.QueryBodySelect sc -> collectSelect depth a sc
-            AST.QueryBodyFrom sc -> collectSelect depth a sc
-            AST.QueryBodySet _ _ (L _ l) (L _ r) -> collectQueryBody depth (collectQueryBody depth a l) r
-            AST.QueryBodyValues rows ->
-                Foldable.foldl' (Foldable.foldl' (\a' (L _ e) -> collectExpr depth a' e)) a rows
-            AST.QueryBodyTable _ -> a
-            AST.QueryBodyParen (L _ iq) -> collectQuery depth a iq
+        collectMergeClause depth acc (L _ cl) =
+            maybe acc (\expr -> collectLocatedExpr depth expr acc) (AST.mergeClauseCondition cl)
+                & collectMergeAction depth (AST.mergeClauseAction cl)
 
-        collectSelect depth a sc =
-            let a1 = case AST.selectQuantifier sc of
-                    AST.SelectDistinctOn es -> Foldable.foldl' (\a' (L _ e) -> collectExpr depth a' e) a es
-                    _ -> a
-                a2 =
-                    Foldable.foldl'
-                        (\a' (L _ si) -> collectExpr depth a' (locValue (AST.selectItemExpr si)))
-                        a1
-                        (AST.selectItems sc)
-                a3 = maybe a2 (collectFrom depth a2) (AST.selectFrom sc)
-                a4 = maybe a3 (collectExpr depth a3 . locValue . locValue) (AST.selectPrewhere sc)
-                a5 = maybe a4 (collectExpr depth a4 . locValue) (AST.selectWhere sc)
-                a6 = Foldable.foldl' (collectGroupBy depth) a5 (AST.selectGroupBy sc)
-                a7 = maybe a6 (collectExpr depth a6 . locValue) (AST.selectHaving sc)
-                a8 =
-                    Foldable.foldl'
-                        (\a' (L _ wd) -> collectWindow depth a' (AST.windowDefSpec wd))
-                        a7
-                        (AST.selectWindows sc)
-             in maybe a8 (collectExpr depth a8 . locValue . locValue) (AST.selectQualify sc)
+        collectMergeAction depth action acc = case action of
+            AST.MergeUpdate assigns -> collectAssignments depth assigns acc
+            AST.MergeInsert _ exprs -> collectLocatedExprs depth exprs acc
+            _ -> acc
 
-        collectGroupBy depth a (L _ item) = case item of
-            AST.GroupByExpr (L _ e) -> collectExpr depth a e
-            AST.GroupByParens xs -> Foldable.foldl' (collectGroupBy depth) a xs
-            AST.GroupByGroupingSets xs -> Foldable.foldl' (collectGroupBy depth) a xs
-            AST.GroupByRollup xs -> Foldable.foldl' (collectGroupBy depth) a xs
-            AST.GroupByCube xs -> Foldable.foldl' (collectGroupBy depth) a xs
+        collectOptionalWith depth acc =
+            maybe acc (\withClause -> collectWith depth (locValue withClause) acc)
 
-        collectFrom depth a (AST.FromClause refs) = Foldable.foldl' (\a' (L _ tr) -> collectTableRef depth a' tr) a refs
+        collectWith depth withClause acc =
+            Foldable.foldl'
+                (\state (L _ cte) -> collectCteBody depth state (locValue (AST.cteBody cte)))
+                acc
+                (AST.withCtes withClause)
 
-        collectTableRef depth a tr =
-            let a1 = collectTableSource depth a (locValue (AST.tableRefSource tr))
-                a2 = maybe a1 (collectSample depth a1 . locValue) (AST.tableRefSample tr)
-             in Foldable.foldl' (collectJoin depth) a2 (AST.tableRefJoins tr)
+        collectCteBody depth acc = \case
+            AST.CteQuery (L _ q) -> collectQuery depth q acc
+            AST.CteStatement (L _ s) -> collectStmt False depth acc s
 
-        collectTableSource depth a = \case
-            AST.TableSourceName _ -> a
-            AST.TableSourceSubquery (L _ q) -> collectQuery depth a q
-            AST.TableSourceValues rows ->
-                Foldable.foldl' (Foldable.foldl' (\a' (L _ e) -> collectExpr depth a' e)) a rows
-            AST.TableSourceFunction (L _ fn) -> collectFn depth a fn
-            AST.TableSourceParens fc -> collectFrom depth a fc
-            AST.TableSourceLateral (L _ inner) -> collectTableSource depth a inner
+        collectQuery depth q acc =
+            collectOptionalWith depth acc (AST.queryWith q)
+                & collectQueryBody depth (locValue (AST.queryBody q))
+                & collectOrderItems depth (AST.queryOrderBy q)
+                & maybe id (collectLimit depth . locValue) (AST.queryLimit q)
+                & maybe id (collectLocatedExpr depth) (AST.queryOffset q)
+                & collectFetch depth (AST.queryFetch q)
+                & maybe id (collectSettings depth . locValue) (AST.querySettings q)
 
-        collectSample depth a smp =
-            let a1 = collectExpr depth a (locValue (AST.tableSampleAmount smp))
-                a2 = maybe a1 (collectExpr depth a1 . locValue) (AST.tableSampleRepeatable smp)
-             in maybe a2 (collectExpr depth a2 . locValue) (AST.tableSampleOffset smp)
+        collectFetch depth mFetch acc = case mFetch of
+            Nothing -> acc
+            Just (L _ fetch) -> maybe acc (\expr -> collectLocatedExpr depth expr acc) (AST.fetchCount fetch)
 
-        collectJoin depth a (L _ j) =
-            let a1 = case AST.joinTarget j of
-                    AST.JoinTargetTable (L _ tr) -> collectTableRef depth a tr
-                    AST.JoinTargetArray items ->
-                        Foldable.foldl' (\a' (L _ it) -> collectExpr depth a' (locValue (AST.arrayJoinExpr it))) a items
-             in case AST.joinConstraint j of
-                    Just (AST.JoinOn (L _ e)) -> collectExpr depth a1 e
-                    _ -> a1
+        collectSettings depth settings acc =
+            Foldable.foldl'
+                (\state (L _ si) -> collectExpr depth (locValue (AST.settingValue si)) state)
+                acc
+                settings
 
-        collectFn depth a fn =
-            let a1 = Foldable.foldl' collectArg a (AST.functionArgs fn)
-                a2 =
-                    Foldable.foldl'
-                        (\a' (L _ oi) -> collectExpr depth a' (locValue (AST.orderExpr oi)))
-                        a1
-                        (AST.functionOrderBy fn)
-                a3 =
-                    Foldable.foldl'
-                        (\a' (L _ oi) -> collectExpr depth a' (locValue (AST.orderExpr oi)))
-                        a2
-                        (AST.functionWithinGroup fn)
-                a4 = maybe a3 (collectExpr depth a3 . locValue) (AST.functionFilter fn)
-             in case AST.functionOver fn of
-                    Just (AST.WindowRefSpec spec) -> collectWindow depth a4 spec
-                    _ -> a4
-            where
-                collectArg a' (L _ arg) = case arg of
-                    AST.FunctionArgExpr (L _ e) -> collectExpr depth a' e
-                    AST.FunctionArgNamed _ (L _ e) -> collectExpr depth a' e
-                    AST.FunctionArgStar -> a'
+        collectLimit depth lim acc =
+            collectLocatedExpr depth (AST.limitFirst lim) acc
+                & maybe id (collectLocatedExpr depth) (AST.limitSecond lim)
 
-        collectWindow depth a spec =
-            let a1 = Foldable.foldl' (\a' (L _ e) -> collectExpr depth a' e) a (AST.windowPartitionBy spec)
-                a2 =
-                    Foldable.foldl'
-                        (\a' (L _ oi) -> collectExpr depth a' (locValue (AST.orderExpr oi)))
-                        a1
-                        (AST.windowOrderBy spec)
-             in case AST.windowFrame spec of
-                    Nothing -> a2
-                    Just frame ->
-                        let a3 = collectBound (AST.windowFrameStart frame) a2
-                         in maybe a3 (`collectBound` a3) (AST.windowFrameEnd frame)
-            where
-                collectBound (AST.BoundPreceding (L _ e)) a' = collectExpr depth a' e
-                collectBound (AST.BoundFollowing (L _ e)) a' = collectExpr depth a' e
-                collectBound _ a' = a'
+        collectQueryBody depth body acc = case body of
+            AST.QueryBodySelect sc -> collectSelect depth sc acc
+            AST.QueryBodyFrom sc -> collectSelect depth sc acc
+            AST.QueryBodySet _ _ (L _ l) (L _ r) ->
+                collectQueryBody depth l acc
+                    & collectQueryBody depth r
+            AST.QueryBodyValues rows -> collectValueRows depth rows acc
+            AST.QueryBodyTable _ -> acc
+            AST.QueryBodyParen (L _ iq) -> collectQuery depth iq acc
 
-        collectExpr depth a = \case
-            AST.ExprUnary _ (L _ e) -> collectExpr depth a e
-            AST.ExprBinary _ (L _ l) (L _ r) -> collectExpr depth (collectExpr depth a l) r
-            AST.ExprCast _ (L _ e) _ -> collectExpr depth a e
-            AST.ExprCastExpr (L _ e1) (L _ e2) -> collectExpr depth (collectExpr depth a e1) e2
-            AST.ExprLambda _ (L _ e) -> collectExpr depth a e
+        collectSelect depth sc acc =
+            collectDistinctOn depth acc (AST.selectQuantifier sc)
+                & collectSelectItemExprs depth (AST.selectItems sc)
+                & maybe id (collectFrom depth) (AST.selectFrom sc)
+                & maybe id (collectNestedLocatedExpr depth) (AST.selectPrewhere sc)
+                & maybe id (collectLocatedExpr depth) (AST.selectWhere sc)
+                & collectGroupBys depth (AST.selectGroupBy sc)
+                & maybe id (collectLocatedExpr depth) (AST.selectHaving sc)
+                & collectWindowDefs depth (AST.selectWindows sc)
+                & maybe id (collectNestedLocatedExpr depth) (AST.selectQualify sc)
+
+        collectDistinctOn depth acc = \case
+            AST.SelectDistinctOn exprs -> collectLocatedExprs depth exprs acc
+            _ -> acc
+
+        collectSelectItemExprs depth items acc =
+            Foldable.foldl'
+                (\state (L _ si) -> collectExpr depth (locValue (AST.selectItemExpr si)) state)
+                acc
+                items
+
+        collectReturning = collectSelectItemExprs
+
+        collectWindowDefs depth windows acc =
+            Foldable.foldl'
+                (\state (L _ wd) -> collectWindow depth (AST.windowDefSpec wd) state)
+                acc
+                windows
+
+        collectGroupBy depth acc (L _ item) = case item of
+            AST.GroupByExpr (L _ e) -> collectExpr depth e acc
+            AST.GroupByParens xs -> Foldable.foldl' (collectGroupBy depth) acc xs
+            AST.GroupByGroupingSets xs -> Foldable.foldl' (collectGroupBy depth) acc xs
+            AST.GroupByRollup xs -> Foldable.foldl' (collectGroupBy depth) acc xs
+            AST.GroupByCube xs -> Foldable.foldl' (collectGroupBy depth) acc xs
+
+        collectGroupBys depth items acc =
+            Foldable.foldl' (collectGroupBy depth) acc items
+
+        collectFrom depth (AST.FromClause refs) acc =
+            Foldable.foldl' (\acc' (L _ tr) -> collectTableRef depth tr acc') acc refs
+
+        collectTableRef depth tr acc =
+            collectTableSource depth acc (locValue (AST.tableRefSource tr))
+                & maybe id (collectSample depth . locValue) (AST.tableRefSample tr)
+                & collectJoins depth (AST.tableRefJoins tr)
+
+        collectTableSource depth acc = \case
+            AST.TableSourceName _ -> acc
+            AST.TableSourceSubquery (L _ q) -> collectQuery depth q acc
+            AST.TableSourceValues rows -> collectValueRows depth rows acc
+            AST.TableSourceFunction (L _ fn) -> collectFn depth fn acc
+            AST.TableSourceParens fc -> collectFrom depth fc acc
+            AST.TableSourceLateral (L _ inner) -> collectTableSource depth acc inner
+
+        collectSample depth smp acc =
+            collectLocatedExpr depth (AST.tableSampleAmount smp) acc
+                & maybe id (collectLocatedExpr depth) (AST.tableSampleRepeatable smp)
+                & maybe id (collectLocatedExpr depth) (AST.tableSampleOffset smp)
+
+        collectJoin depth acc (L _ j) =
+            collectJoinTarget depth acc (AST.joinTarget j)
+                & collectJoinConstraint depth (AST.joinConstraint j)
+
+        collectJoins depth joins acc =
+            Foldable.foldl' (collectJoin depth) acc joins
+
+        collectJoinTarget depth acc = \case
+            AST.JoinTargetTable (L _ tr) -> collectTableRef depth tr acc
+            AST.JoinTargetArray items ->
+                Foldable.foldl'
+                    (\acc' (L _ it) -> collectExpr depth (locValue (AST.arrayJoinExpr it)) acc')
+                    acc
+                    items
+
+        collectJoinConstraint depth constraint acc = case constraint of
+            Just (AST.JoinOn (L _ e)) -> collectExpr depth e acc
+            _ -> acc
+
+        collectFn depth fn acc =
+            Foldable.foldl' (collectFunctionArg depth) acc (AST.functionArgs fn)
+                & collectOrderItems depth (AST.functionOrderBy fn)
+                & collectOrderItems depth (AST.functionWithinGroup fn)
+                & maybe id (collectLocatedExpr depth) (AST.functionFilter fn)
+                & collectWindowRef depth (AST.functionOver fn)
+
+        collectFunctionArg depth acc (L _ arg) = case arg of
+            AST.FunctionArgExpr (L _ e) -> collectExpr depth e acc
+            AST.FunctionArgNamed _ (L _ e) -> collectExpr depth e acc
+            AST.FunctionArgStar -> acc
+
+        collectWindowRef depth ref acc = case ref of
+            Just (AST.WindowRefSpec spec) -> collectWindow depth spec acc
+            _ -> acc
+
+        collectWindow depth spec acc =
+            collectLocatedExprs depth (AST.windowPartitionBy spec) acc
+                & collectOrderItems depth (AST.windowOrderBy spec)
+                & collectWindowFrame depth (AST.windowFrame spec)
+
+        collectWindowFrame depth mFrame acc = case mFrame of
+            Nothing -> acc
+            Just frame ->
+                collectBound depth (AST.windowFrameStart frame) acc
+                    & maybe id (collectBound depth) (AST.windowFrameEnd frame)
+
+        collectBound depth bound acc = case bound of
+            AST.BoundPreceding (L _ e) -> collectExpr depth e acc
+            AST.BoundFollowing (L _ e) -> collectExpr depth e acc
+            _ -> acc
+
+        collectLocatedExpr depth = collectExpr depth . locValue
+        collectNestedLocatedExpr depth = collectExpr depth . locValue . locValue
+        collectLocatedExprs depth exprs acc =
+            Foldable.foldl' (\state (L _ e) -> collectExpr depth e state) acc exprs
+        collectValueRows depth rows acc =
+            Foldable.foldl' (flip (collectLocatedExprs depth)) acc rows
+        collectAssignments depth assignments acc =
+            Foldable.foldl'
+                (\state (L _ asgn) -> collectExpr depth (locValue (AST.assignValue asgn)) state)
+                acc
+                assignments
+        collectOrderItems depth items acc =
+            Foldable.foldl'
+                (\state (L _ oi) -> collectExpr depth (locValue (AST.orderExpr oi)) state)
+                acc
+                items
+
+        collectExpr depth expr acc = case expr of
+            AST.ExprUnary _ (L _ e) -> collectExpr depth e acc
+            AST.ExprBinary _ (L _ l) (L _ r) ->
+                collectExpr depth l acc
+                    & collectExpr depth r
+            AST.ExprCast _ (L _ e) _ -> collectExpr depth e acc
+            AST.ExprCastExpr (L _ e1) (L _ e2) ->
+                collectExpr depth e1 acc
+                    & collectExpr depth e2
+            AST.ExprLambda _ (L _ e) -> collectExpr depth e acc
             AST.ExprSubscript (L _ e) m1 m2 ->
-                let a1 = collectExpr depth a e
-                    a2 = maybe a1 (collectExpr depth a1 . locValue) m1
-                 in maybe a2 (collectExpr depth a2 . locValue) m2
-            AST.ExprField (L _ e) _ -> collectExpr depth a e
-            AST.ExprFieldIndex (L _ e) _ -> collectExpr depth a e
-            AST.ExprFieldStar (L _ e) -> collectExpr depth a e
-            AST.ExprCall (L _ fn) -> collectFn depth a fn
-            AST.ExprCase (AST.CaseExpr mOp whens mElse) ->
-                let a1 = maybe a (collectExpr depth a . locValue) mOp
-                    a2 = Foldable.foldl' (\a' (L _ c, L _ r) -> collectExpr depth (collectExpr depth a' c) r) a1 whens
-                 in maybe a2 (collectExpr depth a2 . locValue) mElse
-            AST.ExprExists (L _ q) -> collectQuery depth a q
-            AST.ExprIsNull _ (L _ e) -> collectExpr depth a e
-            AST.ExprIsTrue _ (L _ e) -> collectExpr depth a e
-            AST.ExprIsFalse _ (L _ e) -> collectExpr depth a e
-            AST.ExprIsUnknown _ (L _ e) -> collectExpr depth a e
-            AST.ExprIsDistinct _ (L _ l) (L _ r) -> collectExpr depth (collectExpr depth a l) r
+                collectExpr depth e acc
+                    & maybe id (collectLocatedExpr depth) m1
+                    & maybe id (collectLocatedExpr depth) m2
+            AST.ExprField (L _ e) _ -> collectExpr depth e acc
+            AST.ExprFieldIndex (L _ e) _ -> collectExpr depth e acc
+            AST.ExprFieldStar (L _ e) -> collectExpr depth e acc
+            AST.ExprCall (L _ fn) -> collectFn depth fn acc
+            AST.ExprCase caseExpr -> collectCase depth caseExpr acc
+            AST.ExprExists (L _ q) -> collectQuery depth q acc
+            AST.ExprIsNull _ (L _ e) -> collectExpr depth e acc
+            AST.ExprIsTrue _ (L _ e) -> collectExpr depth e acc
+            AST.ExprIsFalse _ (L _ e) -> collectExpr depth e acc
+            AST.ExprIsUnknown _ (L _ e) -> collectExpr depth e acc
+            AST.ExprIsDistinct _ (L _ l) (L _ r) ->
+                collectExpr depth l acc
+                    & collectExpr depth r
             AST.ExprBetween _ (L _ e) (L _ l) (L _ h) ->
-                collectExpr depth (collectExpr depth (collectExpr depth a e) l) h
+                collectExpr depth e acc
+                    & collectExpr depth l
+                    & collectExpr depth h
             AST.ExprInList _ (L _ e) xs ->
-                Foldable.foldl' (\a' (L _ x) -> collectExpr depth a' x) (collectExpr depth a e) xs
-            AST.ExprInSubquery _ (L _ e) (L _ q) -> collectQuery depth (collectExpr depth a e) q
+                collectExpr depth e acc
+                    & collectLocatedExprs depth xs
+            AST.ExprInSubquery _ (L _ e) (L _ q) ->
+                collectExpr depth e acc
+                    & collectQuery depth q
             AST.ExprLike _ _ (L _ e) (L _ pat) mEsc ->
-                let a1 = collectExpr depth (collectExpr depth a e) pat
-                 in maybe a1 (collectExpr depth a1 . locValue) mEsc
-            AST.ExprQuantified _ _ (L _ l) (L _ r) -> collectExpr depth (collectExpr depth a l) r
-            AST.ExprArray xs -> Foldable.foldl' (\a' (L _ x) -> collectExpr depth a' x) a xs
+                collectExpr depth e acc
+                    & collectExpr depth pat
+                    & maybe id (collectLocatedExpr depth) mEsc
+            AST.ExprQuantified _ _ (L _ l) (L _ r) ->
+                collectExpr depth l acc
+                    & collectExpr depth r
+            AST.ExprArray xs -> collectLocatedExprs depth xs acc
             AST.ExprStruct pairs ->
-                Foldable.foldl' (\a' (L _ k, L _ v) -> collectExpr depth (collectExpr depth a' k) v) a pairs
-            AST.ExprTuple xs -> Foldable.foldl' (\a' (L _ x) -> collectExpr depth a' x) a xs
-            AST.ExprSubquery (L _ q) -> collectQuery depth a q
-            AST.ExprParen (L _ e) -> collectExpr depth a e
-            AST.ExprCollate (L _ e) _ -> collectExpr depth a e
-            _ -> a
+                Foldable.foldl'
+                    (\acc' (L _ k, L _ v) -> collectExpr depth v (collectExpr depth k acc'))
+                    acc
+                    pairs
+            AST.ExprTuple xs -> collectLocatedExprs depth xs acc
+            AST.ExprSubquery (L _ q) -> collectQuery depth q acc
+            AST.ExprParen (L _ e) -> collectExpr depth e acc
+            AST.ExprCollate (L _ e) _ -> collectExpr depth e acc
+            _ -> acc
+
+        collectCase depth (AST.CaseExpr mOp whens mElse) acc =
+            maybe acc (\expr -> collectLocatedExpr depth expr acc) mOp
+                & collectCaseWhens depth whens
+                & maybe id (collectLocatedExpr depth) mElse
+
+        collectCaseWhens depth whens acc =
+            Foldable.foldl'
+                ( \state (L _ condition, L _ result) ->
+                    collectExpr depth result (collectExpr depth condition state)
+                )
+                acc
+                whens
 
 -- | Merge nested DML facts into the enclosing statement's facts in source order.
 mergeNested :: Core.SemanticFacts -> [Core.SemanticFacts] -> Core.SemanticFacts
@@ -335,14 +409,12 @@ mergeNested = Foldable.foldl' step
     where
         step acc nested =
             acc
-                { Core.factOps = Core.factOps acc ++ Core.factOps nested
-                , Core.factSession = Core.factSession acc ++ Core.factSession nested
-                , Core.factPreTx = Core.factPreTx acc ++ Core.factPreTx nested
-                , Core.factPostTx = Core.factPostTx acc ++ Core.factPostTx nested
-                , Core.factBarriers =
-                    Core.factBarriers acc
-                        ++ filter (not . isDupUserVar (Core.factBarriers acc)) (Core.factBarriers nested)
-                }
+                & appendFactOps (Core.factOps nested)
+                & appendFactSession (Core.factSession nested)
+                & appendFactPreTx (Core.factPreTx nested)
+                & appendFactPostTx (Core.factPostTx nested)
+                & appendFactBarriers
+                    (filter (not . isDupUserVar (Core.factBarriers acc)) (Core.factBarriers nested))
         isDupUserVar existing b = case Core.barrierScope b of
             Core.UserVariableScope name ->
                 any (\ex -> Core.barrierScope ex == Core.UserVariableScope name) existing

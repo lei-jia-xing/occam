@@ -36,6 +36,7 @@ import Occam.Frontend.Context (
     unsafeSliceSource,
  )
 import Occam.Frontend.Semantics.Expr (conflictExprColumns, duplicateExprColumns)
+import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps)
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
 import Occam.Frontend.Semantics.Pure (dedupPreserve, isValuesMarker)
 import Occam.Frontend.Semantics.Query (
@@ -144,6 +145,24 @@ mergeTargetReads reads0 target extra
                  in r {Core.readColumns = existing ++ added}
             | otherwise = r
 
+appendUnmodeledBarriers :: VisitorState -> [ByteSpan] -> Core.SemanticFacts -> Core.SemanticFacts
+appendUnmodeledBarriers visitor excluded =
+    appendFactBarriers (addUnmodeledBarriers visitor excluded [])
+
+unknownDmlBarrier :: AnalysisContext -> ByteSpan -> Core.ScopedBarrier
+unknownDmlBarrier ctx sp =
+    Core.ScopedBarrier
+        Core.GlobalScope
+        Core.UnknownDMLBarrier
+        (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
+
+-- | Merge nested facts and outer writes in their CTE-sensitive execution order.
+mergeNestedWithWrites ::
+    Bool -> [Core.SemanticFacts] -> [Core.CatalogOp] -> Core.SemanticFacts -> Core.SemanticFacts
+mergeNestedWithWrites hasWith nested writes facts
+    | hasWith = appendFactOps writes (mergeNested facts nested)
+    | otherwise = mergeNested (appendFactOps writes facts) nested
+
 -- | Extract INSERT write/read facts, conservative barriers, and nested DML facts.
 insertFacts ::
     (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
@@ -158,16 +177,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
         nested = analyzeNested analyzeStmt ctx True (AST.StatementInsert (L stmtSpan ins))
         excluded = [tblSpan]
      in case relationRef ctx tblName of
-            Nothing ->
-                baseFacts
-                    { Core.factBarriers =
-                        Core.factBarriers baseFacts
-                            ++ [ Core.ScopedBarrier
-                                    Core.GlobalScope
-                                    Core.UnknownDMLBarrier
-                                    (Just (TE.decodeUtf8 (unsafeSliceSource ctx tblSpan)))
-                               ]
-                    }
+            Nothing -> appendFactBarriers [unknownDmlBarrier ctx tblSpan] baseFacts
             Just target ->
                 let reads0 = visitorReads visitor excluded Core.ReadData
                     reads1 = case (AST.insertOnConflict ins, AST.insertOnDuplicate ins) of
@@ -191,11 +201,9 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         | not (null (AST.insertPartitions ins))
                         ]
                     facts1 =
-                        baseFacts
-                            { Core.factOps = Core.factOps baseFacts ++ [Core.WriteDataOp dw]
-                            , Core.factBarriers =
-                                addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts) ++ partitionBarriers
-                            }
+                        appendFactOps
+                            [Core.WriteDataOp dw]
+                            (appendFactBarriers partitionBarriers (appendUnmodeledBarriers visitor excluded baseFacts))
                  in mergeNested facts1 nested
 
 -- | Extract UPDATE writes per resolved target and attach source/read dependencies.
@@ -237,14 +245,12 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                 attributed
         nested = analyzeNested analyzeStmt ctx True (AST.StatementUpdate (L stmtSpan upd))
         excluded = mapMaybe (\(_, mD, _, _) -> mD) attributed
-     in if null attributed
-            then
-                baseFacts
-                    { Core.factBarriers =
-                        Core.factBarriers baseFacts
-                            ++ [Core.ScopedBarrier Core.GlobalScope Core.UnknownDMLBarrier (Just (TE.decodeUtf8 (unitSource ctx)))]
-                    }
-            else
+     in case attributed of
+            [] ->
+                appendFactBarriers
+                    [Core.ScopedBarrier Core.GlobalScope Core.UnknownDMLBarrier (Just (TE.decodeUtf8 (unitSource ctx)))]
+                    baseFacts
+            _ ->
                 let targetSpans = [tsSpan src | (src, _, _, _) <- attributed]
                     isAll =
                         isNothing (AST.updateWhere upd)
@@ -266,18 +272,11 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                                 }
                         | (ref, cols, unqualCols, onlyFlag) <- resolved
                         ]
-                    factsWithBarriers =
-                        baseFacts
-                            { Core.factBarriers = addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts)
-                            }
-                 in if isJust (AST.updateWith upd)
-                        then
-                            let merged = mergeNested factsWithBarriers nested
-                             in merged {Core.factOps = Core.factOps merged ++ writes}
-                        else
-                            mergeNested
-                                (factsWithBarriers {Core.factOps = Core.factOps factsWithBarriers ++ writes})
-                                nested
+                 in mergeNestedWithWrites
+                        (isJust (AST.updateWith upd))
+                        nested
+                        writes
+                        (appendUnmodeledBarriers visitor excluded baseFacts)
     where
         assignmentColumnTarget astName = do
             folded <- nameParts ctx IdentColumn astName
@@ -316,11 +315,7 @@ deleteFacts ::
     Core.SemanticFacts ->
     Core.SemanticFacts
 deleteFacts analyzeStmt ctx visitor stmtSpan del baseFacts =
-    let fromList =
-            maybe
-                (maybe [] (fromSources ctx) (AST.deleteUsing del))
-                (fromSources ctx)
-                (AST.deleteFromTables del)
+    let fromList = maybe [] (fromSources ctx) (AST.deleteFromTables del <|> AST.deleteUsing del)
         targets =
             if null (AST.deleteTargets del)
                 then
@@ -339,14 +334,12 @@ deleteFacts analyzeStmt ctx visitor stmtSpan del baseFacts =
                 targets
         nested = analyzeNested analyzeStmt ctx True (AST.StatementDelete (L stmtSpan del))
         excluded = mapMaybe snd targets
-     in if null resolved
-            then
-                baseFacts
-                    { Core.factBarriers =
-                        Core.factBarriers baseFacts
-                            ++ [Core.ScopedBarrier Core.GlobalScope Core.UnknownDMLBarrier (Just (TE.decodeUtf8 (unitSource ctx)))]
-                    }
-            else
+     in case resolved of
+            [] ->
+                appendFactBarriers
+                    [Core.ScopedBarrier Core.GlobalScope Core.UnknownDMLBarrier (Just (TE.decodeUtf8 (unitSource ctx)))]
+                    baseFacts
+            _ ->
                 let readFacts = visitorReads visitor excluded Core.ReadData
                     delScope = if isNothing (AST.deleteWhere del) then Core.DeleteAllRows else Core.DeleteFilteredRows
                     writes =
@@ -361,18 +354,11 @@ deleteFacts analyzeStmt ctx visitor stmtSpan del baseFacts =
                                 }
                         | (ref, onlyFlag) <- resolved
                         ]
-                    factsWithBarriers =
-                        baseFacts
-                            { Core.factBarriers = addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts)
-                            }
-                 in if isJust (AST.deleteWith del)
-                        then
-                            let merged = mergeNested factsWithBarriers nested
-                             in merged {Core.factOps = Core.factOps merged ++ writes}
-                        else
-                            mergeNested
-                                (factsWithBarriers {Core.factOps = Core.factOps factsWithBarriers ++ writes})
-                                nested
+                 in mergeNestedWithWrites
+                        (isJust (AST.deleteWith del))
+                        nested
+                        writes
+                        (appendUnmodeledBarriers visitor excluded baseFacts)
 
 -- | Extract MERGE target writes and source reads, retaining nested DML effects.
 mergeFacts ::
@@ -387,16 +373,7 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
     let L tblSpan tblName = AST.mergeTarget m
         nested = analyzeNested analyzeStmt ctx True (AST.StatementMerge (L stmtSpan m))
      in case relationRef ctx tblName of
-            Nothing ->
-                baseFacts
-                    { Core.factBarriers =
-                        Core.factBarriers baseFacts
-                            ++ [ Core.ScopedBarrier
-                                    Core.GlobalScope
-                                    Core.UnknownDMLBarrier
-                                    (Just (TE.decodeUtf8 (unsafeSliceSource ctx tblSpan)))
-                               ]
-                    }
+            Nothing -> appendFactBarriers [unknownDmlBarrier ctx tblSpan] baseFacts
             Just target ->
                 let readFacts = visitorReads visitor [] Core.ReadData
                     cols = mergeColumns ctx m
@@ -409,11 +386,7 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                             , Core.dataWriteReads = readFacts
                             , Core.dataWriteOnly = False
                             }
-                    facts1 =
-                        baseFacts
-                            { Core.factOps = Core.factOps baseFacts ++ [Core.WriteDataOp dw]
-                            , Core.factBarriers = addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)
-                            }
+                    facts1 = appendFactOps [Core.WriteDataOp dw] (appendUnmodeledBarriers visitor [] baseFacts)
                  in mergeNested facts1 nested
 
 mergeColumns :: AnalysisContext -> AST.MergeStmt -> [Core.Ident]
@@ -434,15 +407,13 @@ mergeColumns ctx m = dedupPreserve (concatMap clauseCols (AST.mergeClauses m))
 truncateFacts :: AnalysisContext -> AST.TruncateStmt -> Core.SemanticFacts -> Core.SemanticFacts
 truncateFacts ctx tr baseFacts
     | null (AST.truncateTables tr) =
-        baseFacts
-            { Core.factBarriers =
-                Core.factBarriers baseFacts
-                    ++ [ Core.ScopedBarrier
-                            Core.GlobalScope
-                            Core.UnknownTruncateBarrier
-                            (Just (TE.decodeUtf8 (unitSource ctx)))
-                       ]
-            }
+        appendFactBarriers
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnknownTruncateBarrier
+                (Just (TE.decodeUtf8 (unitSource ctx)))
+            ]
+            baseFacts
     | otherwise = Foldable.foldl' step baseFacts (AST.truncateTables tr)
     where
         behavior =
@@ -455,7 +426,8 @@ truncateFacts ctx tr baseFacts
                 else Core.ContinueIdentity
         step acc (L sp tblName) = case relationRef ctx tblName of
             Just target ->
-                let dw =
+                appendFactOps
+                    [ Core.WriteDataOp
                         Core.DataWrite
                             { Core.dataWriteTarget = target
                             , Core.dataWriteKind = Core.TruncateWrite behavior identity
@@ -464,17 +436,16 @@ truncateFacts ctx tr baseFacts
                             , Core.dataWriteReads = []
                             , Core.dataWriteOnly = AST.truncateOnly tr
                             }
-                 in acc {Core.factOps = Core.factOps acc ++ [Core.WriteDataOp dw]}
+                    ]
+                    acc
             Nothing ->
-                acc
-                    { Core.factBarriers =
-                        Core.factBarriers acc
-                            ++ [ Core.ScopedBarrier
-                                    Core.GlobalScope
-                                    Core.UnknownTruncateBarrier
-                                    (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
-                               ]
-                    }
+                appendFactBarriers
+                    [ Core.ScopedBarrier
+                        Core.GlobalScope
+                        Core.UnknownTruncateBarrier
+                        (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
+                    ]
+                    acc
 
 -- | Extract COPY table/query reads or writes and fence unmodeled external effects.
 copyFacts ::
@@ -489,70 +460,69 @@ copyFacts analyzeStmt ctx visitor cp baseFacts =
             [ Core.ScopedBarrier Core.GlobalScope Core.UnknownStatementBarrier (Just "external COPY effects")
             | isExternal (AST.copyTarget cp)
             ]
-        acc0 = baseFacts {Core.factBarriers = Core.factBarriers baseFacts ++ extBarriers}
+        acc0 = appendFactBarriers extBarriers baseFacts
      in case (AST.copyDirection cp, AST.copySource cp) of
-            (AST.CopyTo, AST.CopySourceTable (L sp tblName) cols) ->
-                let colIdents = map (canonicalIdent ctx IdentColumn . locValue) cols
-                 in case relationRef ctx tblName of
-                        Just target ->
-                            acc0
-                                { Core.factOps =
-                                    Core.factOps acc0 ++ [Core.ReadOp (Core.ReadFact target Core.ReadData colIdents False)]
-                                }
-                        Nothing ->
-                            acc0
-                                { Core.factBarriers =
-                                    Core.factBarriers acc0
-                                        ++ [ Core.ScopedBarrier
-                                                Core.GlobalScope
-                                                Core.UnknownDMLBarrier
-                                                (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
-                                           ]
-                                }
+            (AST.CopyTo, AST.CopySourceTable tbl cols) ->
+                copyTableReadFacts ctx tbl cols acc0
             (AST.CopyTo, AST.CopySourceQuery q) ->
-                let nested = analyzeNested analyzeStmt ctx False (AST.StatementQuery q)
-                    readFacts = visitorReads visitor [] Core.ReadData
-                    acc1 =
-                        acc0
-                            { Core.factOps = Core.factOps acc0 ++ map Core.ReadOp readFacts
-                            , Core.factBarriers = addUnmodeledBarriers visitor [] (Core.factBarriers acc0)
-                            }
-                 in mergeNested acc1 nested
-            (AST.CopyFrom, AST.CopySourceTable (L sp tblName) cols) ->
-                let colIdents = map (canonicalIdent ctx IdentColumn . locValue) cols
-                 in case relationRef ctx tblName of
-                        Just target ->
-                            let dw =
-                                    Core.DataWrite
-                                        { Core.dataWriteTarget = target
-                                        , Core.dataWriteKind = Core.InsertWrite Core.ConflictError
-                                        , Core.dataWriteColumns = colIdents
-                                        , Core.dataWriteUnqualifiedColumns = []
-                                        , Core.dataWriteReads = []
-                                        , Core.dataWriteOnly = False
-                                        }
-                             in acc0 {Core.factOps = Core.factOps acc0 ++ [Core.WriteDataOp dw]}
-                        Nothing ->
-                            acc0
-                                { Core.factBarriers =
-                                    Core.factBarriers acc0
-                                        ++ [ Core.ScopedBarrier
-                                                Core.GlobalScope
-                                                Core.UnknownDMLBarrier
-                                                (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
-                                           ]
-                                }
+                copyQueryReadFacts analyzeStmt ctx visitor q acc0
+            (AST.CopyFrom, AST.CopySourceTable tbl cols) ->
+                copyTableWriteFacts ctx tbl cols acc0
             (AST.CopyFrom, AST.CopySourceQuery (L sp _)) ->
-                acc0
-                    { Core.factBarriers =
-                        Core.factBarriers acc0
-                            ++ [ Core.ScopedBarrier
-                                    Core.GlobalScope
-                                    Core.UnknownDMLBarrier
-                                    (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
-                               ]
-                    }
+                appendFactBarriers [unknownDmlBarrier ctx sp] acc0
     where
         isExternal (AST.CopyFile _) = True
         isExternal (AST.CopyProgram _) = True
         isExternal _ = False
+
+copyTableReadFacts ::
+    AnalysisContext ->
+    Located AST.Name ->
+    [Located AST.NamePart] ->
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+copyTableReadFacts ctx (L sp tblName) cols acc =
+    let colIdents = map (canonicalIdent ctx IdentColumn . locValue) cols
+     in case relationRef ctx tblName of
+            Just target ->
+                appendFactOps
+                    [Core.ReadOp (Core.ReadFact target Core.ReadData colIdents False)]
+                    acc
+            Nothing -> appendFactBarriers [unknownDmlBarrier ctx sp] acc
+
+copyTableWriteFacts ::
+    AnalysisContext ->
+    Located AST.Name ->
+    [Located AST.NamePart] ->
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+copyTableWriteFacts ctx (L sp tblName) cols acc =
+    let colIdents = map (canonicalIdent ctx IdentColumn . locValue) cols
+     in case relationRef ctx tblName of
+            Just target ->
+                appendFactOps
+                    [ Core.WriteDataOp
+                        Core.DataWrite
+                            { Core.dataWriteTarget = target
+                            , Core.dataWriteKind = Core.InsertWrite Core.ConflictError
+                            , Core.dataWriteColumns = colIdents
+                            , Core.dataWriteUnqualifiedColumns = []
+                            , Core.dataWriteReads = []
+                            , Core.dataWriteOnly = False
+                            }
+                    ]
+                    acc
+            Nothing -> appendFactBarriers [unknownDmlBarrier ctx sp] acc
+
+copyQueryReadFacts ::
+    (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
+    AnalysisContext ->
+    VisitorState ->
+    Located AST.Query ->
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+copyQueryReadFacts analyzeStmt ctx visitor q acc =
+    let nested = analyzeNested analyzeStmt ctx False (AST.StatementQuery q)
+        readFacts = visitorReads visitor [] Core.ReadData
+        acc1 = appendFactOps (map Core.ReadOp readFacts) acc
+     in mergeNested (appendUnmodeledBarriers visitor [] acc1) nested

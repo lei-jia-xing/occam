@@ -132,6 +132,7 @@ library
                     , Occam.Frontend.Semantics.DDL.AlterDrop
                     , Occam.Frontend.Semantics.DDL.Create
                     , Occam.Frontend.Semantics.DML
+                    , Occam.Frontend.Semantics.Facts
                     , Occam.Frontend.Semantics.Nested
                     , Occam.Frontend.Semantics.Expr
                     , Occam.Frontend.Semantics.Pure

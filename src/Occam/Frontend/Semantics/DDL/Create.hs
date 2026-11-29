@@ -28,6 +28,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable qualified as Foldable
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
+import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Vector qualified as V
@@ -57,8 +58,9 @@ import Occam.Frontend.Lexer (
     isTriviaToken,
     lexSQL,
  )
-import Occam.Frontend.Parser (ParsedScript (..), parseScript)
+import Occam.Frontend.Parser (ParsedScript (parsedScriptStatements), parseScript)
 import Occam.Frontend.Semantics.Expr (exprColumns)
+import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps, defineOrBarrier)
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
 import Occam.Frontend.Semantics.Pure (dedupPreserve, indexColumnIdent)
 import Occam.Frontend.Semantics.Query (
@@ -224,11 +226,10 @@ columnDefinition ctx col =
             AST.ColumnConstraintUnique ->
                 (nn, hd, gen, refs, Core.UniqueConstraint mConstraintName [colName] : cons)
             AST.ColumnConstraintReferences (L _ fkRef) ->
-                case foreignKey ctx fkRef [colName] of
-                    Just fk ->
-                        let fk' = fk {Core.foreignKeyName = mConstraintName}
-                         in (nn, hd, gen, fk' : refs, cons)
-                    Nothing -> acc
+                maybe
+                    acc
+                    (\fk -> (nn, hd, gen, fk {Core.foreignKeyName = mConstraintName} : refs, cons))
+                    (foreignKey ctx fkRef [colName])
             AST.ColumnConstraintCheck (L _ expr) ->
                 ( nn
                 , hd
@@ -256,11 +257,11 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
         cons = reverse revCons
         cols =
             if null cols0
-                then case AST.createTableAs ct of
-                    Just (L _ q) -> case queryOutputColumns ctx q of
-                        Just out -> [Core.ColumnDef c False False False [] | c <- out]
-                        Nothing -> []
-                    Nothing -> []
+                then
+                    maybe
+                        []
+                        (map (\c -> Core.ColumnDef c False False False []))
+                        (AST.createTableAs ct >>= queryOutputColumns ctx . locValue)
                 else cols0
         transactional = semTableTransactional (dialectSemantics (ctxProfile ctx)) temporary
     pure
@@ -284,9 +285,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
                 let (c, ccons) = columnDefinition ctx cdef
                  in (c : colsAcc, reverse ccons ++ consAcc)
             AST.TableElementConstraint (L _ tc) ->
-                case constraintFromTable ctx tc of
-                    Just c -> (colsAcc, c : consAcc)
-                    Nothing -> (colsAcc, consAcc)
+                maybe (colsAcc, consAcc) (\c -> (colsAcc, c : consAcc)) (constraintFromTable ctx tc)
             _ -> (colsAcc, consAcc)
 
 parseOnCommit :: [Located AST.TableOption] -> Maybe Core.OnCommitAction
@@ -308,19 +307,17 @@ createTableFacts ::
     Core.SemanticFacts ->
     Core.SemanticFacts
 createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
-    let (partParent, unmodeledPart) = case AST.createTablePartitionOf ct of
-            Nothing -> (Nothing, False)
-            Just (L _ tp) -> case relationRef ctx (locValue (AST.tablePartitionParent tp)) of
-                Just ref -> (Just ref, False)
-                Nothing -> (Nothing, True)
+    let partParent =
+            AST.createTablePartitionOf ct
+                >>= relationRef ctx . locValue . AST.tablePartitionParent . locValue
+        unmodeledPart = isJust (AST.createTablePartitionOf ct) && isNothing partParent
         (inheritParents, unmodeledInherit) = extractInheritParents (AST.createTableOptions ct)
-        unmodeledParent = unmodeledPart || unmodeledInherit
         parentBarriers =
             [ Core.ScopedBarrier
                 Core.GlobalScope
                 Core.UnknownDDLBarrier
                 (Just "unmodeled inherited or partitioned table effects")
-            | unmodeledParent
+            | unmodeledPart || unmodeledInherit
             ]
         withData = AST.createTableWithData ct /= Just False
         nested =
@@ -336,59 +333,68 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             | ref <- maybeToList partParent ++ inheritParents
             ]
         sources = sources0 ++ parentSources
-        (ddlOps, ddlBarriers) = case tableDefinition ctx createStmt ct sources likeRef partParent inheritParents of
-            Just tbl ->
-                let fkConstraintReads =
-                        [ Core.ReadOp
-                            (Core.ReadFact (Core.foreignKeyParent fk) Core.ReadSchema (Core.foreignKeyParentColumns fk) False)
-                        | Core.ForeignKeyConstraint fk <- Core.tableConstraints tbl
-                        ]
-                    fkColReads =
-                        [ Core.ReadOp
-                            (Core.ReadFact (Core.foreignKeyParent fk) Core.ReadSchema (Core.foreignKeyParentColumns fk) False)
-                        | col <- Core.tableColumns tbl
-                        , fk <- Core.columnReferences col
-                        ]
-                 in (fkConstraintReads ++ fkColReads ++ [Core.DefineTableOp tbl], [])
-            Nothing ->
-                ( []
-                ,
-                    [ Core.ScopedBarrier
-                        Core.GlobalScope
-                        Core.UnknownDDLBarrier
-                        (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.createTableName ct)))))
-                    ]
-                )
+        (ddlOps, ddlBarriers) =
+            tableCatalogEffects ctx createStmt ct sources likeRef partParent inheritParents
         barriers' =
             addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts ++ parentBarriers ++ ddlBarriers)
-        facts1 =
-            baseFacts
-                { Core.factOps = Core.factOps baseFacts ++ ddlOps
-                , Core.factBarriers = barriers'
-                }
-     in mergeNested facts1 nested
+     in mergeNested (appendFactOps ddlOps (appendFactBarriers barriers' baseFacts)) nested
     where
         extractLike (L _ (AST.TableElementConstraint (L _ (AST.TableConstraintLike (L _ likeName) _)))) =
             relationRef ctx likeName
         extractLike _ = Nothing
 
         extractInheritParents opts =
-            let exprs =
-                    [ e
-                    | L _ opt <- opts
-                    , map (T.toUpper . unquoteNamePart . locValue) (AST.tableOptionName opt) == ["INHERITS"]
-                    , Just (L _ val) <- [AST.tableOptionValue opt]
-                    , e <- unwrapExprList val
-                    ]
-             in foldr step ([], False) exprs
+            foldr
+                step
+                ([], False)
+                [ e
+                | L _ opt <- opts
+                , map (T.toUpper . unquoteNamePart . locValue) (AST.tableOptionName opt) == ["INHERITS"]
+                , Just (L _ val) <- [AST.tableOptionValue opt]
+                , e <- unwrapExprList val
+                ]
             where
                 unwrapExprList (AST.ExprTuple es) = map locValue es
                 unwrapExprList (AST.ExprParen (L _ e)) = [e]
                 unwrapExprList e = [e]
-                step (AST.ExprColumn (L _ name)) (acc, failed) = case relationRef ctx name of
-                    Just ref -> (ref : acc, failed)
-                    Nothing -> (acc, True)
+                step (AST.ExprColumn (L _ name)) (acc, failed) =
+                    maybe (acc, True) (\ref -> (ref : acc, failed)) (relationRef ctx name)
                 step _ (acc, _) = (acc, True)
+
+tableCatalogEffects ::
+    AnalysisContext ->
+    AST.CreateStmt ->
+    AST.CreateTable ->
+    [Core.ReadFact] ->
+    Maybe Core.NameRef ->
+    Maybe Core.NameRef ->
+    [Core.NameRef] ->
+    ([Core.CatalogOp], [Core.ScopedBarrier])
+tableCatalogEffects ctx createStmt ct sources likeRef partParent inheritParents =
+    case tableDefinition ctx createStmt ct sources likeRef partParent inheritParents of
+        Just tbl ->
+            ( map Core.ReadOp (tableForeignKeyReads tbl) ++ [Core.DefineTableOp tbl]
+            , []
+            )
+        Nothing ->
+            ( []
+            ,
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownDDLBarrier
+                    (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.createTableName ct)))))
+                ]
+            )
+
+tableForeignKeyReads :: Core.TableDef -> [Core.ReadFact]
+tableForeignKeyReads tbl =
+    [ Core.ReadFact (Core.foreignKeyParent fk) Core.ReadSchema (Core.foreignKeyParentColumns fk) False
+    | Core.ForeignKeyConstraint fk <- Core.tableConstraints tbl
+    ]
+        ++ [ Core.ReadFact (Core.foreignKeyParent fk) Core.ReadSchema (Core.foreignKeyParentColumns fk) False
+           | col <- Core.tableColumns tbl
+           , fk <- Core.columnReferences col
+           ]
 
 -- | Extract view definition/read facts, output lineage, and opaque-body barriers.
 createViewFacts ::
@@ -414,65 +420,82 @@ createViewFacts analyzeStmt ctx visitor createStmt cv baseFacts =
             | not materialized && not (null nested)
             ]
         sources = visitorReads visitor excluded sourceMode
-        (ops', defBarriers) = case definitionName ctx (AST.createTemp createStmt) (locValue (AST.createViewName cv)) of
-            Just (name, temporary) ->
-                let explicitCols =
-                        if null (AST.createViewColumns cv)
-                            then Nothing
-                            else Just (map (canonicalIdent ctx IdentColumn . locValue) (AST.createViewColumns cv))
-                    (cols, lineage, condCols, opaqueBarriers) = case AST.createViewBody cv of
-                        AST.ViewBodyQuery (L _ q) ->
-                            let c = fromMaybe (fromMaybe [] (queryOutputColumns ctx q)) explicitCols
-                                (lin, cond) = extractViewLineage ctx q explicitCols visitor excluded
-                             in (c, lin, cond, [])
-                        AST.ViewBodyOpaque _ ->
-                            ( fromMaybe [] explicitCols
-                            , []
-                            , []
-                            ,
-                                [ Core.ScopedBarrier Core.GlobalScope Core.UnknownViewBarrier (Just (TE.decodeUtf8 (unitSource ctx)))
-                                ]
-                            )
-                    viewDef =
-                        Core.ViewDef
-                            { Core.viewName = name
-                            , Core.viewTemporary = temporary
-                            , Core.viewMaterialized = materialized
-                            , Core.viewColumns = cols
-                            , Core.viewSources = sources
-                            , Core.viewIfNotExists = AST.createViewIfNotExists cv
-                            , Core.viewOrReplace = AST.createOrReplace createStmt
-                            , Core.viewColumnLineage = lineage
-                            , Core.viewConditionColumns = condCols
-                            }
-                    toBarrier =
-                        [ Core.ScopedBarrier
-                            Core.GlobalScope
-                            Core.WriteThroughViewBarrier
-                            (Just "unmodeled persistent CREATE VIEW ... TO routing")
-                        | isJust (AST.createViewTo cv)
-                        ]
-                 in ([Core.DefineViewOp viewDef], opaqueBarriers ++ toBarrier)
-            Nothing ->
-                ( []
-                ,
-                    [ Core.ScopedBarrier
-                        Core.GlobalScope
-                        Core.UnknownViewBarrier
-                        (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.createViewName cv)))))
-                    ]
-                )
+        (ops', defBarriers) = viewCatalogEffects ctx visitor excluded createStmt cv sources
         barriers' =
             addUnmodeledBarriers
                 visitor
                 excluded
                 (Core.factBarriers baseFacts ++ nonMatCteBarriers ++ defBarriers)
-        facts1 =
-            baseFacts
-                { Core.factOps = Core.factOps baseFacts ++ ops'
-                , Core.factBarriers = barriers'
-                }
-     in if materialized then mergeNested facts1 nested else facts1
+        facts = appendFactOps ops' (appendFactBarriers barriers' baseFacts)
+     in if materialized then mergeNested facts nested else facts
+
+viewCatalogEffects ::
+    AnalysisContext ->
+    VisitorState ->
+    [ByteSpan] ->
+    AST.CreateStmt ->
+    AST.CreateView ->
+    [Core.ReadFact] ->
+    ([Core.CatalogOp], [Core.ScopedBarrier])
+viewCatalogEffects ctx visitor excluded createStmt cv sources =
+    case definitionName ctx (AST.createTemp createStmt) (locValue (AST.createViewName cv)) of
+        Just (name, temporary) ->
+            let explicitCols =
+                    if null (AST.createViewColumns cv)
+                        then Nothing
+                        else Just (map (canonicalIdent ctx IdentColumn . locValue) (AST.createViewColumns cv))
+                (cols, lineage, condCols, opaqueBarriers) =
+                    viewColumnEffects ctx visitor excluded cv explicitCols
+                viewDef =
+                    Core.ViewDef
+                        { Core.viewName = name
+                        , Core.viewTemporary = temporary
+                        , Core.viewMaterialized = AST.createViewMaterialized cv
+                        , Core.viewColumns = cols
+                        , Core.viewSources = sources
+                        , Core.viewIfNotExists = AST.createViewIfNotExists cv
+                        , Core.viewOrReplace = AST.createOrReplace createStmt
+                        , Core.viewColumnLineage = lineage
+                        , Core.viewConditionColumns = condCols
+                        }
+                toBarrier =
+                    [ Core.ScopedBarrier
+                        Core.GlobalScope
+                        Core.WriteThroughViewBarrier
+                        (Just "unmodeled persistent CREATE VIEW ... TO routing")
+                    | isJust (AST.createViewTo cv)
+                    ]
+             in ([Core.DefineViewOp viewDef], opaqueBarriers ++ toBarrier)
+        Nothing ->
+            ( []
+            ,
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownViewBarrier
+                    (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.createViewName cv)))))
+                ]
+            )
+
+viewColumnEffects ::
+    AnalysisContext ->
+    VisitorState ->
+    [ByteSpan] ->
+    AST.CreateView ->
+    Maybe [Core.Ident] ->
+    ([Core.Ident], [Core.ViewColumnLineage], [Core.SourceColumn], [Core.ScopedBarrier])
+viewColumnEffects ctx visitor excluded cv explicitCols = case AST.createViewBody cv of
+    AST.ViewBodyQuery (L _ q) ->
+        let cols = fromMaybe [] (explicitCols <|> queryOutputColumns ctx q)
+            (lineage, condCols) = extractViewLineage ctx q explicitCols visitor excluded
+         in (cols, lineage, condCols, [])
+    AST.ViewBodyOpaque _ ->
+        ( fromMaybe [] explicitCols
+        , []
+        , []
+        ,
+            [ Core.ScopedBarrier Core.GlobalScope Core.UnknownViewBarrier (Just (TE.decodeUtf8 (unitSource ctx)))
+            ]
+        )
 
 -- | Extract an index definition and key-column reads, fencing unknown targets.
 createIndexFacts ::
@@ -485,34 +508,44 @@ createIndexFacts ::
 createIndexFacts ctx visitor createStmt ci baseFacts =
     let mTable = relationRef ctx (locValue (AST.createIndexTable ci))
         mIndexName = AST.createIndexName ci >>= nameFromAST ctx IdentOther . locValue
-        (ops', idxBarriers) = case (mIndexName, mTable) of
-            (Just idxName, Just tbl) ->
-                let cols = mapMaybe (indexColumnIdent ctx . locValue) (AST.createIndexKeys ci)
-                    hasExpr = any (isNothing . indexColumnIdent ctx . locValue) (AST.createIndexKeys ci)
-                    idxDef =
-                        Core.IndexDef
-                            { Core.indexRef = indexRef ctx idxName (Just tbl)
-                            , Core.indexTable = tbl
-                            , Core.indexColumns = cols
-                            , Core.indexUnique = AST.createUnique createStmt
-                            , Core.indexPredicate = isJust (AST.createIndexWhere ci)
-                            , Core.indexExpression = hasExpr
-                            , Core.indexIfNotExists = False
-                            , Core.indexSchemaPlacement = indexSchemaPlacement ctx
-                            }
-                 in ([Core.DefineIndexOp idxDef], [])
-            _ ->
-                ( []
-                ,
-                    [ Core.ScopedBarrier Core.GlobalScope Core.UnknownIndexBarrier (Just (TE.decodeUtf8 (unitSource ctx)))
-                    ]
-                )
+        (ops', idxBarriers) = indexCatalogEffects ctx createStmt ci mIndexName mTable
         barriers' =
             addUnmodeledBarriers
                 visitor
                 [locSpan (AST.createIndexTable ci)]
                 (Core.factBarriers baseFacts ++ idxBarriers)
-     in baseFacts {Core.factOps = Core.factOps baseFacts ++ ops', Core.factBarriers = barriers'}
+     in appendFactOps ops' (appendFactBarriers barriers' baseFacts)
+
+indexCatalogEffects ::
+    AnalysisContext ->
+    AST.CreateStmt ->
+    AST.CreateIndex ->
+    Maybe Core.Name ->
+    Maybe Core.NameRef ->
+    ([Core.CatalogOp], [Core.ScopedBarrier])
+indexCatalogEffects ctx createStmt ci mIndexName mTable = case (mIndexName, mTable) of
+    (Just idxName, Just tbl) ->
+        ([Core.DefineIndexOp (indexDefinition ctx createStmt ci idxName tbl)], [])
+    _ ->
+        ( []
+        ,
+            [ Core.ScopedBarrier Core.GlobalScope Core.UnknownIndexBarrier (Just (TE.decodeUtf8 (unitSource ctx)))
+            ]
+        )
+
+indexDefinition ::
+    AnalysisContext -> AST.CreateStmt -> AST.CreateIndex -> Core.Name -> Core.NameRef -> Core.IndexDef
+indexDefinition ctx createStmt ci idxName tbl =
+    Core.IndexDef
+        { Core.indexRef = indexRef ctx idxName (Just tbl)
+        , Core.indexTable = tbl
+        , Core.indexColumns = mapMaybe (indexColumnIdent ctx . locValue) (AST.createIndexKeys ci)
+        , Core.indexUnique = AST.createUnique createStmt
+        , Core.indexPredicate = isJust (AST.createIndexWhere ci)
+        , Core.indexExpression = any (isNothing . indexColumnIdent ctx . locValue) (AST.createIndexKeys ci)
+        , Core.indexIfNotExists = False
+        , Core.indexSchemaPlacement = indexSchemaPlacement ctx
+        }
 
 -- | Extract trigger definition dependencies from its table, condition, and body.
 createTriggerFacts ::
@@ -522,91 +555,103 @@ createTriggerFacts ::
     AST.CreateTrigger ->
     Core.SemanticFacts ->
     Core.SemanticFacts
-createTriggerFacts analyzeStmt ctx createStmt tr baseFacts =
-    let mTable = relationRef ctx (locValue (AST.createTriggerTable tr))
-        mTriggerName = nameFromAST ctx IdentOther (locValue (AST.createTriggerName tr))
-     in case (mTriggerName, mTable) of
-            (Just trgName, Just tbl) ->
-                let trg = triggerRef ctx trgName tbl
-                    timing = case fmap (T.toUpper . TE.decodeUtf8 . locValue) (AST.createTriggerTiming tr) of
-                        Just "AFTER" -> Core.TriggerAfter
-                        Just "INSTEAD" -> Core.TriggerInsteadOf
-                        _ -> Core.TriggerBefore
-                    events = map (triggerEvent . locValue) (AST.createTriggerEvents tr)
-                    forEachRow = case fmap locValue (AST.createTriggerGranularity tr) of
-                        Just AST.TriggerForEachRow -> True
-                        Just AST.TriggerForEachStatement -> False
-                        Nothing -> semDefaultTriggerForEachRow (dialectSemantics (ctxProfile ctx))
-                    whenReads = case AST.createTriggerWhen tr of
-                        Nothing -> []
-                        Just (L _ cond) ->
-                            let st = runAnalysisVisitor ctx True [] [] Nothing (wrapCondQuery cond)
-                             in visitorReads st [] Core.ReadData
-                    body = triggerBody analyzeStmt ctx tr
-                    trgDef =
-                        Core.TriggerDef
-                            { Core.triggerRef = trg
-                            , Core.triggerTable = tbl
-                            , Core.triggerTiming = timing
-                            , Core.triggerEvents = events
-                            , Core.triggerForEachRow = forEachRow
-                            , Core.triggerWhenReads = whenReads
-                            , Core.triggerBody = body
-                            , Core.triggerReferencedTable = Nothing
-                            , Core.triggerTemporary = AST.createTemp createStmt
-                            , Core.triggerIfNotExists = False
-                            , Core.triggerOrReplace = AST.createOrReplace createStmt
-                            }
-                 in baseFacts {Core.factOps = Core.factOps baseFacts ++ [Core.DefineTriggerOp trgDef]}
-            _ ->
-                baseFacts
-                    { Core.factBarriers =
-                        Core.factBarriers baseFacts
-                            ++ [ Core.ScopedBarrier
-                                    Core.GlobalScope
-                                    Core.UnknownTriggerBarrier
-                                    (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.createTriggerName tr)))))
-                               ]
-                    }
+createTriggerFacts analyzeStmt ctx createStmt tr =
+    defineOrBarrier
+        (Core.DefineTriggerOp <$> triggerDefinition analyzeStmt ctx createStmt tr)
+        ( Core.ScopedBarrier
+            Core.GlobalScope
+            Core.UnknownTriggerBarrier
+            (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.createTriggerName tr)))))
+        )
+
+triggerDefinition ::
+    (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
+    AnalysisContext ->
+    AST.CreateStmt ->
+    AST.CreateTrigger ->
+    Maybe Core.TriggerDef
+triggerDefinition analyzeStmt ctx createStmt tr = do
+    trgName <- nameFromAST ctx IdentOther (locValue (AST.createTriggerName tr))
+    tbl <- relationRef ctx (locValue (AST.createTriggerTable tr))
+    pure
+        Core.TriggerDef
+            { Core.triggerRef = triggerRef ctx trgName tbl
+            , Core.triggerTable = tbl
+            , Core.triggerTiming = triggerTiming tr
+            , Core.triggerEvents = map (triggerEvent . locValue) (AST.createTriggerEvents tr)
+            , Core.triggerForEachRow = triggerForEachRow ctx tr
+            , Core.triggerWhenReads = triggerWhenReads ctx tr
+            , Core.triggerBody = triggerBody analyzeStmt ctx tr
+            , Core.triggerReferencedTable = Nothing
+            , Core.triggerTemporary = AST.createTemp createStmt
+            , Core.triggerIfNotExists = False
+            , Core.triggerOrReplace = AST.createOrReplace createStmt
+            }
+
+triggerTiming :: AST.CreateTrigger -> Core.TriggerTiming
+triggerTiming tr = case fmap (T.toUpper . TE.decodeUtf8 . locValue) (AST.createTriggerTiming tr) of
+    Just "AFTER" -> Core.TriggerAfter
+    Just "INSTEAD" -> Core.TriggerInsteadOf
+    _ -> Core.TriggerBefore
+
+triggerForEachRow :: AnalysisContext -> AST.CreateTrigger -> Bool
+triggerForEachRow ctx tr = case fmap locValue (AST.createTriggerGranularity tr) of
+    Just AST.TriggerForEachRow -> True
+    Just AST.TriggerForEachStatement -> False
+    Nothing -> semDefaultTriggerForEachRow (dialectSemantics (ctxProfile ctx))
+
+triggerWhenReads :: AnalysisContext -> AST.CreateTrigger -> [Core.ReadFact]
+triggerWhenReads ctx tr = case AST.createTriggerWhen tr of
+    Nothing -> []
+    Just (L _ cond) ->
+        let visitor = runAnalysisVisitor ctx True [] [] Nothing (wrapCondQuery cond)
+         in visitorReads visitor [] Core.ReadData
+
+triggerEvent :: ByteString -> Core.TriggerEvent
+triggerEvent raw = case T.toUpper (TE.decodeUtf8 raw) of
+    "INSERT" -> Core.TriggerInsert
+    "UPDATE" -> Core.TriggerUpdate []
+    "DELETE" -> Core.TriggerDelete
+    "TRUNCATE" -> Core.TriggerTruncate
+    _ -> Core.TriggerInsert
+
+wrapCondQuery :: AST.Expr -> AST.Statement
+wrapCondQuery cond = AST.StatementQuery (L emptySpan (conditionQuery cond))
     where
-        triggerEvent raw = case T.toUpper (TE.decodeUtf8 raw) of
-            "INSERT" -> Core.TriggerInsert
-            "UPDATE" -> Core.TriggerUpdate []
-            "DELETE" -> Core.TriggerDelete
-            "TRUNCATE" -> Core.TriggerTruncate
-            _ -> Core.TriggerInsert
-        wrapCondQuery cond =
-            AST.StatementQuery
-                ( L
-                    (ByteSpan 0 0)
-                    AST.Query
-                        { AST.queryWith = Nothing
-                        , AST.queryBody =
-                            L
-                                (ByteSpan 0 0)
-                                ( AST.QueryBodySelect
-                                    AST.SelectCore
-                                        { AST.selectQuantifier = AST.SelectDefault
-                                        , AST.selectItems = []
-                                        , AST.selectInto = Nothing
-                                        , AST.selectFrom = Nothing
-                                        , AST.selectWhere = Just (L (ByteSpan 0 0) cond)
-                                        , AST.selectPrewhere = Nothing
-                                        , AST.selectGroupBy = []
-                                        , AST.selectHaving = Nothing
-                                        , AST.selectWindows = []
-                                        , AST.selectQualify = Nothing
-                                        }
-                                )
-                        , AST.queryOrderBy = []
-                        , AST.queryLimit = Nothing
-                        , AST.queryOffset = Nothing
-                        , AST.queryFetch = Nothing
-                        , AST.queryFor = Nothing
-                        , AST.querySettings = Nothing
-                        , AST.queryFormat = Nothing
-                        }
-                )
+        emptySpan = ByteSpan 0 0
+
+conditionQuery :: AST.Expr -> AST.Query
+conditionQuery cond =
+    AST.Query
+        { AST.queryWith = Nothing
+        , AST.queryBody = L emptySpan (AST.QueryBodySelect (conditionSelect cond))
+        , AST.queryOrderBy = []
+        , AST.queryLimit = Nothing
+        , AST.queryOffset = Nothing
+        , AST.queryFetch = Nothing
+        , AST.queryFor = Nothing
+        , AST.querySettings = Nothing
+        , AST.queryFormat = Nothing
+        }
+    where
+        emptySpan = ByteSpan 0 0
+
+conditionSelect :: AST.Expr -> AST.SelectCore
+conditionSelect cond =
+    AST.SelectCore
+        { AST.selectQuantifier = AST.SelectDefault
+        , AST.selectItems = []
+        , AST.selectInto = Nothing
+        , AST.selectFrom = Nothing
+        , AST.selectWhere = Just (L emptySpan cond)
+        , AST.selectPrewhere = Nothing
+        , AST.selectGroupBy = []
+        , AST.selectHaving = Nothing
+        , AST.selectWindows = []
+        , AST.selectQualify = Nothing
+        }
+    where
+        emptySpan = ByteSpan 0 0
 
 triggerBody ::
     (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
@@ -614,13 +659,12 @@ triggerBody ::
     AST.CreateTrigger ->
     Core.TriggerBody
 triggerBody analyzeStmt ctx tr
-    | Just (L _ fnName) <- AST.createTriggerExecute tr =
-        case nameFromAST ctx IdentOther fnName of
-            Just fn ->
-                Core.TriggerFunction
-                    fn
-                    (map (TE.decodeUtf8 . unsafeSliceSource ctx . locSpan) (AST.createTriggerExecuteArgs tr))
-            Nothing -> Core.TriggerOpaque
+    | Just (L _ fnName) <- AST.createTriggerExecute tr
+    , Just fn <- nameFromAST ctx IdentOther fnName =
+        Core.TriggerFunction
+            fn
+            (map (TE.decodeUtf8 . unsafeSliceSource ctx . locSpan) (AST.createTriggerExecuteArgs tr))
+    | Just (L _ _) <- AST.createTriggerExecute tr = Core.TriggerOpaque
     | otherwise =
         let bodySpan = AST.opaqueBodySpan (AST.createTriggerBody tr)
             bodyBytes = fromMaybe BS.empty (sliceSource ctx bodySpan)
@@ -635,31 +679,40 @@ triggerBody analyzeStmt ctx tr
                     , ctxColumnIR = False
                     , ctxSyntaxEdits = False
                     }
-         in case parseScript (ctxProfile ctx) interiorBytes of
-                Right (ParsedScript stmts) ->
-                    Core.TriggerInline (concatMap (triggerEffectsFromFacts . analyzeStmt subCtx . locValue) stmts)
-                Left _ -> Core.TriggerOpaque
+         in either
+                (const Core.TriggerOpaque)
+                ( Core.TriggerInline
+                    . concatMap (triggerEffectsFromFacts . analyzeStmt subCtx . locValue)
+                    . parsedScriptStatements
+                )
+                (parseScript (ctxProfile ctx) interiorBytes)
 
 -- | Strip outer @BEGIN ... END@ block tokens if present in a trigger body slice.
 stripTriggerBlock :: DialectProfile -> ByteString -> ByteString
 stripTriggerBlock profile bytes =
-    let res = lexSQL profile bytes
-     in case lexError res of
-            Just _ -> bytes
-            Nothing ->
-                let toks = V.filter (not . isTriviaToken . locValue) (lexTokens res)
-                    n = V.length toks
-                 in if n >= 2
-                        && isWord "BEGIN" (V.head toks)
-                        && isWord "END" (V.last toks)
-                        then
-                            let start = spanEnd (locSpan (V.head toks))
-                                end = spanStart (locSpan (V.last toks))
-                             in if start <= end then BS.take (end - start) (BS.drop start bytes) else bytes
-                        else bytes
+    case lexError res of
+        Just _ -> bytes
+        Nothing -> stripBlockTokens bytes (V.toList (V.filter (not . isTriviaToken . locValue) (lexTokens res)))
     where
-        isWord kw (L _ (TokWord wt)) = isNothing (wordQuote wt) && asciiEqCI kw (wordRaw wt)
+        res = lexSQL profile bytes
+
+stripBlockTokens :: ByteString -> [Located Token] -> ByteString
+stripBlockTokens bytes = \case
+    [] -> bytes
+    L startSpan first : rest
+        | L endSpan lastToken : _ <- reverse rest
+        , isWord "BEGIN" first
+        , isWord "END" lastToken ->
+            sliceBetween bytes (spanEnd startSpan) (spanStart endSpan)
+    _ -> bytes
+    where
+        isWord kw (TokWord wt) = isNothing (wordQuote wt) && asciiEqCI kw (wordRaw wt)
         isWord _ _ = False
+
+sliceBetween :: ByteString -> Int -> Int -> ByteString
+sliceBetween bytes start end
+    | start <= end = BS.take (end - start) (BS.drop start bytes)
+    | otherwise = bytes
 
 triggerEffectsFromFacts :: Core.SemanticFacts -> [Core.TriggerEffect]
 triggerEffectsFromFacts facts =
@@ -678,14 +731,7 @@ triggerEffectsFromFacts facts =
         opEffects = \case
             Core.ReadOp r -> [Core.TriggerRead r]
             Core.WriteDataOp w ->
-                let readEffs = map Core.TriggerRead (Core.dataWriteReads w)
-                    dmlEv = case Core.dataWriteKind w of
-                        Core.InsertWrite _ -> Core.DmlInsert (Core.dataWriteTarget w) (Core.dataWriteColumns w)
-                        Core.UpdateWrite _ -> Core.DmlUpdate (Core.dataWriteTarget w) (Core.dataWriteColumns w)
-                        Core.MergeWrite -> Core.DmlMerge (Core.dataWriteTarget w) (Core.dataWriteColumns w)
-                        Core.DeleteWrite scope -> Core.DmlDelete (Core.dataWriteTarget w) scope
-                        Core.TruncateWrite beh _ -> Core.DmlTruncate (Core.dataWriteTarget w) beh
-                 in readEffs ++ [Core.TriggerDml dmlEv]
+                map Core.TriggerRead (Core.dataWriteReads w) ++ [Core.TriggerDml (dmlEventFromWrite w)]
             Core.WriteSequenceOp sw -> [Core.TriggerWriteSequence sw]
             _ ->
                 [ Core.TriggerBarrier
@@ -696,38 +742,40 @@ triggerEffectsFromFacts facts =
                     )
                 ]
 
+dmlEventFromWrite :: Core.DataWrite -> Core.DmlEvent
+dmlEventFromWrite write = case Core.dataWriteKind write of
+    Core.InsertWrite _ -> Core.DmlInsert (Core.dataWriteTarget write) (Core.dataWriteColumns write)
+    Core.UpdateWrite _ -> Core.DmlUpdate (Core.dataWriteTarget write) (Core.dataWriteColumns write)
+    Core.MergeWrite -> Core.DmlMerge (Core.dataWriteTarget write) (Core.dataWriteColumns write)
+    Core.DeleteWrite scope -> Core.DmlDelete (Core.dataWriteTarget write) scope
+    Core.TruncateWrite behavior _ -> Core.DmlTruncate (Core.dataWriteTarget write) behavior
+
 -- | Record a sequence definition with dialect-specific transactional behavior.
 createSequenceFacts ::
     AnalysisContext -> AST.CreateStmt -> AST.CreateSequence -> Core.SemanticFacts -> Core.SemanticFacts
-createSequenceFacts ctx createStmt cs baseFacts =
-    case definitionName ctx (AST.createTemp createStmt) (locValue (AST.createSequenceName cs)) of
-        Just (name, temp) ->
-            let seqDef =
-                    Core.SequenceDef
-                        { Core.sequenceName = name
-                        , Core.sequenceTemporary = temp
-                        , Core.sequenceTransactional = ctxDialect ctx `notElem` [MySQL, MariaDB, ClickHouse]
-                        }
-             in baseFacts {Core.factOps = Core.factOps baseFacts ++ [Core.DefineSequenceOp seqDef]}
-        Nothing ->
-            baseFacts
-                { Core.factBarriers =
-                    Core.factBarriers baseFacts
-                        ++ [Core.ScopedBarrier Core.GlobalScope Core.UnknownDDLBarrier (Just (TE.decodeUtf8 (unitSource ctx)))]
-                }
+createSequenceFacts ctx createStmt cs =
+    defineOrBarrier
+        ( Core.DefineSequenceOp . sequenceDefinition ctx
+            <$> definitionName ctx (AST.createTemp createStmt) (locValue (AST.createSequenceName cs))
+        )
+        (unknownDDLBarrier ctx)
+
+sequenceDefinition :: AnalysisContext -> (Core.Name, Bool) -> Core.SequenceDef
+sequenceDefinition ctx (name, temporary) =
+    Core.SequenceDef
+        { Core.sequenceName = name
+        , Core.sequenceTemporary = temporary
+        , Core.sequenceTransactional = ctxDialect ctx `notElem` [MySQL, MariaDB, ClickHouse]
+        }
 
 -- | Record a schema definition or a conservative barrier for an unknown name.
 createSchemaFacts :: AnalysisContext -> AST.CreateSchema -> Core.SemanticFacts -> Core.SemanticFacts
-createSchemaFacts ctx cs baseFacts =
-    case AST.createSchemaName cs >>= nameFromAST ctx IdentRelation . locValue of
-        Just name ->
-            baseFacts {Core.factOps = Core.factOps baseFacts ++ [Core.DefineSchemaOp (Core.SchemaDef name)]}
-        Nothing ->
-            baseFacts
-                { Core.factBarriers =
-                    Core.factBarriers baseFacts
-                        ++ [Core.ScopedBarrier Core.GlobalScope Core.UnknownDDLBarrier (Just (TE.decodeUtf8 (unitSource ctx)))]
-                }
+createSchemaFacts ctx cs =
+    defineOrBarrier
+        ( Core.DefineSchemaOp . Core.SchemaDef
+            <$> (AST.createSchemaName cs >>= nameFromAST ctx IdentRelation . locValue)
+        )
+        (unknownDDLBarrier ctx)
 
 -- | Model supported database creation as a schema definition; fence other forms.
 createDatabaseFacts ::
@@ -736,25 +784,24 @@ createDatabaseFacts ctx createStmt db baseFacts
     | ctxDialect ctx `elem` [MySQL, MariaDB, ClickHouse]
     , not (AST.createOrReplace createStmt)
     , null (AST.createDatabaseOptions db) =
-        case nameFromAST ctx IdentRelation (locValue (AST.createDatabaseName db)) of
-            Just name ->
-                baseFacts {Core.factOps = Core.factOps baseFacts ++ [Core.DefineSchemaOp (Core.SchemaDef name)]}
-            Nothing ->
-                baseFacts
-                    { Core.factBarriers =
-                        Core.factBarriers baseFacts
-                            ++ [Core.ScopedBarrier Core.GlobalScope Core.UnknownDDLBarrier (Just (TE.decodeUtf8 (unitSource ctx)))]
-                    }
-    | otherwise =
-        baseFacts
-            { Core.factBarriers =
-                Core.factBarriers baseFacts
-                    ++ [ Core.ScopedBarrier
-                            Core.GlobalScope
-                            Core.UnknownStatementBarrier
-                            (Just (TE.decodeUtf8 (unitSource ctx)))
-                       ]
-            }
+        defineOrBarrier
+            ( Core.DefineSchemaOp . Core.SchemaDef
+                <$> nameFromAST ctx IdentRelation (locValue (AST.createDatabaseName db))
+            )
+            (unknownDDLBarrier ctx)
+            baseFacts
+    | otherwise = appendFactBarriers [unknownStatementBarrier ctx] baseFacts
+
+unknownDDLBarrier :: AnalysisContext -> Core.ScopedBarrier
+unknownDDLBarrier ctx =
+    Core.ScopedBarrier Core.GlobalScope Core.UnknownDDLBarrier (Just (TE.decodeUtf8 (unitSource ctx)))
+
+unknownStatementBarrier :: AnalysisContext -> Core.ScopedBarrier
+unknownStatementBarrier ctx =
+    Core.ScopedBarrier
+        Core.GlobalScope
+        Core.UnknownStatementBarrier
+        (Just (TE.decodeUtf8 (unitSource ctx)))
 
 -- | Retain macro-body reads and barriers for relation sources the visitor cannot model.
 createMacroFacts ::
@@ -763,10 +810,7 @@ createMacroFacts _ctx visitor cm baseFacts =
     let excluded = [locSpan (AST.createMacroName cm)]
         readFacts = visitorReads visitor excluded Core.ReadData
         barriers' = addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts)
-     in baseFacts
-            { Core.factOps = Core.factOps baseFacts ++ map Core.ReadOp readFacts
-            , Core.factBarriers = barriers'
-            }
+     in appendFactOps (map Core.ReadOp readFacts) (appendFactBarriers barriers' baseFacts)
 
 -- | Model a virtual table and known SQLite shadow tables, fencing its backing relation.
 createVirtualTableFacts ::
@@ -777,80 +821,73 @@ createVirtualTableFacts ::
     Core.SemanticFacts
 createVirtualTableFacts ctx visitor cvt baseFacts =
     let excluded = [locSpan (AST.createVirtualTableName cvt)]
-        mDef = definitionName ctx False (locValue (AST.createVirtualTableName cvt))
-        mRef = relationRef ctx (locValue (AST.createVirtualTableName cvt))
-        modSuffixes = virtualTableShadowSuffixes (locValue (AST.createVirtualTableModule cvt))
-        (ops', trgBarriers) = case (mDef, mRef) of
-            (Just (tblName, temp), Just target) ->
-                let txFlag = semTableTransactional (dialectSemantics (ctxProfile ctx)) temp
-                    tbl =
-                        Core.TableDef
-                            { Core.tableName = tblName
-                            , Core.tableTemporary = temp
-                            , Core.tableTransactional = txFlag
-                            , Core.tableColumns = []
-                            , Core.tableConstraints = []
-                            , Core.tableSources = []
-                            , Core.tableLike = Nothing
-                            , Core.tablePartitionParent = Nothing
-                            , Core.tableInheritParents = []
-                            , Core.tableOnCommit = Nothing
-                            , Core.tableIfNotExists = AST.createVirtualTableIfNotExists cvt
-                            , Core.tableOrReplace = False
-                            }
-                    shadowOps =
-                        [ Core.DefineTableOp
-                            Core.TableDef
-                                { Core.tableName = shadowName
-                                , Core.tableTemporary = temp
-                                , Core.tableTransactional = txFlag
-                                , Core.tableColumns = []
-                                , Core.tableConstraints = []
-                                , Core.tableSources = [Core.ReadFact target Core.ReadSchema [] False]
-                                , Core.tableLike = Nothing
-                                , Core.tablePartitionParent = Just target
-                                , Core.tableInheritParents = []
-                                , Core.tableOnCommit = Nothing
-                                , Core.tableIfNotExists = AST.createVirtualTableIfNotExists cvt
-                                , Core.tableOrReplace = False
-                                }
-                        | suffix <- modSuffixes
-                        , Just shadowName <- [appendShadowSuffix tblName suffix]
-                        ]
-                 in ( Core.DefineTableOp tbl : shadowOps
-                    ,
-                        [ Core.ScopedBarrier
-                            (Core.RelationScope target)
-                            Core.UnknownStatementBarrier
-                            (Just (TE.decodeUtf8 (unitSource ctx)))
-                        ]
-                    )
-            _ ->
-                ( []
-                ,
-                    [ Core.ScopedBarrier
-                        Core.GlobalScope
+        (ops', trgBarriers) = virtualTableEffects ctx cvt
+        barriers' = addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts ++ trgBarriers)
+     in appendFactOps ops' (appendFactBarriers barriers' baseFacts)
+
+virtualTableEffects ::
+    AnalysisContext -> AST.CreateVirtualTable -> ([Core.CatalogOp], [Core.ScopedBarrier])
+virtualTableEffects ctx cvt =
+    case ( definitionName ctx False (locValue (AST.createVirtualTableName cvt))
+         , relationRef ctx (locValue (AST.createVirtualTableName cvt))
+         ) of
+        (Just (name, temporary), Just target) ->
+            let tbl = virtualTableDefinition ctx cvt name temporary
+                suffixes = virtualTableShadowSuffixes (locValue (AST.createVirtualTableModule cvt))
+                shadows = mapMaybe (virtualShadowTable tbl target) suffixes
+                barrier =
+                    Core.ScopedBarrier
+                        (Core.RelationScope target)
                         Core.UnknownStatementBarrier
                         (Just (TE.decodeUtf8 (unitSource ctx)))
-                    ]
-                )
-        barriers' = addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts ++ trgBarriers)
-     in baseFacts {Core.factOps = Core.factOps baseFacts ++ ops', Core.factBarriers = barriers'}
-    where
-        virtualTableShadowSuffixes modName = case listToMaybe (reverse (AST.nameParts modName)) of
-            Just (L _ part) -> case T.toLower (unquoteNamePart part) of
-                "fts3" -> ["content", "segments", "segdir", "docsize", "stat"]
-                "fts4" -> ["content", "segments", "segdir", "docsize", "stat"]
-                "fts5" -> ["data", "idx", "content", "docsize", "config"]
-                "rtree" -> ["rowid", "node", "parent"]
-                "rtree_i32" -> ["rowid", "node", "parent"]
-                "geopoly" -> ["rowid", "node", "parent"]
-                _ -> []
-            Nothing -> []
-        appendShadowSuffix (Core.Name parts) suffix = case reverse parts of
-            Core.Ident lastTxt : revPrefix ->
-                Just (Core.Name (reverse (Core.Ident (lastTxt <> "_" <> suffix) : revPrefix)))
-            [] -> Nothing
+             in (Core.DefineTableOp tbl : map Core.DefineTableOp shadows, [barrier])
+        _ -> ([], [unknownStatementBarrier ctx])
+
+virtualTableDefinition ::
+    AnalysisContext -> AST.CreateVirtualTable -> Core.Name -> Bool -> Core.TableDef
+virtualTableDefinition ctx cvt name temporary =
+    Core.TableDef
+        { Core.tableName = name
+        , Core.tableTemporary = temporary
+        , Core.tableTransactional = semTableTransactional (dialectSemantics (ctxProfile ctx)) temporary
+        , Core.tableColumns = []
+        , Core.tableConstraints = []
+        , Core.tableSources = []
+        , Core.tableLike = Nothing
+        , Core.tablePartitionParent = Nothing
+        , Core.tableInheritParents = []
+        , Core.tableOnCommit = Nothing
+        , Core.tableIfNotExists = AST.createVirtualTableIfNotExists cvt
+        , Core.tableOrReplace = False
+        }
+
+virtualShadowTable :: Core.TableDef -> Core.NameRef -> Text -> Maybe Core.TableDef
+virtualShadowTable tbl target suffix = do
+    shadowName <- appendShadowSuffix (Core.tableName tbl) suffix
+    pure
+        tbl
+            { Core.tableName = shadowName
+            , Core.tableSources = [Core.ReadFact target Core.ReadSchema [] False]
+            , Core.tablePartitionParent = Just target
+            }
+
+virtualTableShadowSuffixes :: AST.Name -> [Text]
+virtualTableShadowSuffixes modName = case listToMaybe (reverse (AST.nameParts modName)) of
+    Just (L _ part) -> case T.toLower (unquoteNamePart part) of
+        "fts3" -> ["content", "segments", "segdir", "docsize", "stat"]
+        "fts4" -> ["content", "segments", "segdir", "docsize", "stat"]
+        "fts5" -> ["data", "idx", "content", "docsize", "config"]
+        "rtree" -> ["rowid", "node", "parent"]
+        "rtree_i32" -> ["rowid", "node", "parent"]
+        "geopoly" -> ["rowid", "node", "parent"]
+        _ -> []
+    Nothing -> []
+
+appendShadowSuffix :: Core.Name -> Text -> Maybe Core.Name
+appendShadowSuffix (Core.Name parts) suffix = case reverse parts of
+    Core.Ident lastTxt : revPrefix ->
+        Just (Core.Name (reverse (Core.Ident (lastTxt <> "_" <> suffix) : revPrefix)))
+    [] -> Nothing
 
 -- | Extract scoped semantic facts for PostgreSQL @CREATE [OR REPLACE] RULE@.
 createRuleFacts ::
@@ -866,108 +903,107 @@ createRuleFacts analyzeStmt ctx visitor crRule baseFacts =
         excluded = [tblSpan]
         whereCols = maybe [] (exprColumns ctx . locValue) (AST.createRuleWhere crRule)
      in case relationRef ctx tblName of
-            Nothing ->
-                baseFacts
-                    { Core.factBarriers =
-                        Core.factBarriers baseFacts
-                            ++ [ Core.ScopedBarrier
-                                    Core.GlobalScope
-                                    Core.UnknownStatementBarrier
-                                    (Just (TE.decodeUtf8 (unitSource ctx)))
-                               ]
-                    }
+            Nothing -> appendFactBarriers [unknownStatementBarrier ctx] baseFacts
             Just target ->
                 let targetRead = Core.ReadOp (Core.ReadFact target Core.ReadSchema whereCols False)
                     whereReads = map Core.ReadOp (visitorReads visitor excluded Core.ReadData)
-                    targetBarrier =
-                        Core.ScopedBarrier
-                            (Core.RelationScope target)
-                            Core.UnknownDDLBarrier
-                            (Just ("CREATE RULE on " <> rawTable))
-                    (actionOps, actionBarriers) = case AST.createRuleAction crRule of
-                        Nothing -> ([], [])
-                        Just (L _ (AST.StatementNotify _)) -> ([], [])
-                        Just (L _ actStmt) ->
-                            let af = analyzeStmt ctx actStmt
-                                touchedRefs = concatMap opRelationRefs (Core.factOps af)
-                                extraRefBarriers =
-                                    [ Core.ScopedBarrier
-                                        (Core.RelationScope r)
-                                        Core.UnknownDDLBarrier
-                                        (Just ("CREATE RULE action on " <> rawTable))
-                                    | r <- dedupPreserve (filter (/= target) touchedRefs)
-                                    ]
-                                extraReadOps =
-                                    [ Core.ReadOp (Core.ReadFact r Core.ReadSchema [] False)
-                                    | r <- dedupPreserve (filter (/= target) touchedRefs)
-                                    ]
-                                propagatedBarriers =
-                                    [ b
-                                    | b <- Core.factBarriers af
-                                    , case Core.barrierScope b of
-                                        Core.RelationScope r -> r /= target
-                                        _ -> True
-                                    ]
-                                txOrSessionBarrier =
-                                    [ Core.ScopedBarrier
-                                        Core.GlobalScope
-                                        Core.UnknownDDLBarrier
-                                        (Just ("CREATE RULE side-effect action on " <> rawTable))
-                                    | not (null (Core.factSession af))
-                                        || not (null (Core.factPreTx af))
-                                        || not (null (Core.factPostTx af))
-                                    ]
-                             in (extraReadOps, extraRefBarriers ++ propagatedBarriers ++ txOrSessionBarrier)
-                 in baseFacts
-                        { Core.factOps = Core.factOps baseFacts ++ (targetRead : whereReads) ++ actionOps
-                        , Core.factBarriers =
-                            addUnmodeledBarriers
-                                visitor
-                                excluded
-                                (Core.factBarriers baseFacts ++ [targetBarrier] ++ actionBarriers)
-                        }
-    where
-        opRelationRefs = \case
-            Core.ReadOp r -> [Core.readSource r]
-            Core.WriteDataOp w -> Core.dataWriteTarget w : map Core.readSource (Core.dataWriteReads w)
-            _ -> []
+                    (actionOps, actionBarriers) =
+                        ruleActionEffects analyzeStmt ctx rawTable target (AST.createRuleAction crRule)
+                    barriers' =
+                        addUnmodeledBarriers
+                            visitor
+                            excluded
+                            (Core.factBarriers baseFacts ++ [ruleTargetBarrier rawTable target] ++ actionBarriers)
+                 in appendFactOps ((targetRead : whereReads) ++ actionOps) (appendFactBarriers barriers' baseFacts)
+
+ruleTargetBarrier :: Text -> Core.NameRef -> Core.ScopedBarrier
+ruleTargetBarrier rawTable target =
+    Core.ScopedBarrier
+        (Core.RelationScope target)
+        Core.UnknownDDLBarrier
+        (Just ("CREATE RULE on " <> rawTable))
+
+ruleActionEffects ::
+    (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
+    AnalysisContext ->
+    Text ->
+    Core.NameRef ->
+    Maybe (Located AST.Statement) ->
+    ([Core.CatalogOp], [Core.ScopedBarrier])
+ruleActionEffects analyzeStmt ctx rawTable target = \case
+    Nothing -> ([], [])
+    Just (L _ (AST.StatementNotify _)) -> ([], [])
+    Just (L _ actStmt) ->
+        let facts = analyzeStmt ctx actStmt
+            otherRefs = dedupPreserve (concatMap (filter (/= target) . opRelationRefs) (Core.factOps facts))
+            extraReadOps =
+                [ Core.ReadOp (Core.ReadFact ref Core.ReadSchema [] False)
+                | ref <- otherRefs
+                ]
+            extraRefBarriers =
+                [ Core.ScopedBarrier
+                    (Core.RelationScope ref)
+                    Core.UnknownDDLBarrier
+                    (Just ("CREATE RULE action on " <> rawTable))
+                | ref <- otherRefs
+                ]
+            propagatedBarriers = filter (propagateRuleBarrier target) (Core.factBarriers facts)
+            sideEffectBarrier =
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownDDLBarrier
+                    (Just ("CREATE RULE side-effect action on " <> rawTable))
+                | hasRuleSideEffects facts
+                ]
+         in (extraReadOps, extraRefBarriers ++ propagatedBarriers ++ sideEffectBarrier)
+
+propagateRuleBarrier :: Core.NameRef -> Core.ScopedBarrier -> Bool
+propagateRuleBarrier target barrier = case Core.barrierScope barrier of
+    Core.RelationScope ref -> ref /= target
+    _ -> True
+
+hasRuleSideEffects :: Core.SemanticFacts -> Bool
+hasRuleSideEffects facts =
+    not (null (Core.factSession facts))
+        || not (null (Core.factPreTx facts))
+        || not (null (Core.factPostTx facts))
+
+opRelationRefs :: Core.CatalogOp -> [Core.NameRef]
+opRelationRefs = \case
+    Core.ReadOp readFact -> [Core.readSource readFact]
+    Core.WriteDataOp write -> Core.dataWriteTarget write : map Core.readSource (Core.dataWriteReads write)
+    _ -> []
 
 -- | Extract source reads and a scoped barrier for @CREATE STATISTICS@.
 createStatisticsFacts ::
     AnalysisContext -> AST.CreateStatistics -> Core.SemanticFacts -> Core.SemanticFacts
-createStatisticsFacts ctx cs baseFacts = case AST.createStatisticsFrom cs of
-    Just (L sp tblName) -> case relationRef ctx tblName of
-        Just target ->
-            let cols = concatMap (exprColumns ctx . locValue) (AST.createStatisticsColumns cs)
-                dedupCols = dedupPreserve cols
-             in baseFacts
-                    { Core.factOps =
-                        Core.factOps baseFacts ++ [Core.ReadOp (Core.ReadFact target Core.ReadSchema dedupCols False)]
-                    , Core.factBarriers =
-                        Core.factBarriers baseFacts
-                            ++ [ Core.ScopedBarrier
-                                    (Core.RelationScope target)
-                                    Core.UnknownDDLBarrier
-                                    (Just ("CREATE STATISTICS on " <> TE.decodeUtf8 (unsafeSliceSource ctx sp)))
-                               ]
-                    }
-        Nothing ->
-            baseFacts
-                { Core.factBarriers =
-                    Core.factBarriers baseFacts
-                        ++ [ Core.ScopedBarrier
-                                Core.GlobalScope
-                                Core.UnknownStatementBarrier
-                                (Just (TE.decodeUtf8 (unitSource ctx)))
-                           ]
-                }
-    Nothing ->
-        baseFacts
-            { Core.factBarriers =
-                Core.factBarriers baseFacts
-                    ++ [ Core.ScopedBarrier
-                            Core.GlobalScope
-                            Core.UnknownStatementBarrier
-                            (Just (TE.decodeUtf8 (unitSource ctx)))
-                       ]
-            }
+createStatisticsFacts ctx cs baseFacts =
+    let (ops, barriers) = statisticsEffects ctx cs
+     in appendFactOps ops (appendFactBarriers barriers baseFacts)
+
+statisticsEffects ::
+    AnalysisContext -> AST.CreateStatistics -> ([Core.CatalogOp], [Core.ScopedBarrier])
+statisticsEffects ctx cs =
+    maybe ([], [unknownStatementBarrier ctx]) withSource (AST.createStatisticsFrom cs)
+    where
+        withSource (L sp tblName) =
+            maybe
+                ([], [unknownStatementBarrier ctx])
+                (statisticsTargetEffects ctx cs sp)
+                (relationRef ctx tblName)
+
+statisticsTargetEffects ::
+    AnalysisContext ->
+    AST.CreateStatistics ->
+    ByteSpan ->
+    Core.NameRef ->
+    ([Core.CatalogOp], [Core.ScopedBarrier])
+statisticsTargetEffects ctx cs sp target =
+    let cols = dedupPreserve (concatMap (exprColumns ctx . locValue) (AST.createStatisticsColumns cs))
+        readOp = Core.ReadOp (Core.ReadFact target Core.ReadSchema cols False)
+        barrier =
+            Core.ScopedBarrier
+                (Core.RelationScope target)
+                Core.UnknownDDLBarrier
+                (Just ("CREATE STATISTICS on " <> TE.decodeUtf8 (unsafeSliceSource ctx sp)))
+     in ([readOp], [barrier])

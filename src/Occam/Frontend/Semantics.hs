@@ -52,6 +52,7 @@ import Occam.Frontend.Semantics.DML (
     updateFacts,
     valuesMarkerSpans,
  )
+import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps)
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
 import Occam.Frontend.Semantics.Query (
     VisitorState (..),
@@ -195,10 +196,9 @@ analyzeStatement ctx stmt =
                 (any (\b -> Core.barrierScope b == Core.UserVariableScope varName) (Core.factBarriers factsWithBody))
             ]
         dedupedOps = dedupSequenceWrites (Core.factOps factsWithBody)
-     in factsWithBody
-            { Core.factOps = dedupedOps
-            , Core.factBarriers = Core.factBarriers factsWithBody ++ sessionBarriers ++ userVarBarriers
-            }
+     in appendFactBarriers
+            (sessionBarriers ++ userVarBarriers)
+            factsWithBody {Core.factOps = dedupedOps}
 
 dedupSequenceWrites :: [Core.CatalogOp] -> [Core.CatalogOp]
 dedupSequenceWrites = reverse . fst . Foldable.foldl' step ([], Set.empty)
@@ -255,10 +255,9 @@ dispatchStatement ctx visitor stmt baseFacts = case stmt of
         (transactionFacts ctx tx baseFacts, False)
     AST.StatementExplain _ ->
         let readFacts = visitorReads visitor [] Core.ReadSchema
-         in ( baseFacts
-                { Core.factOps = Core.factOps baseFacts ++ map Core.ReadOp readFacts
-                , Core.factBarriers = addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)
-                }
+         in ( appendFactOps
+                (map Core.ReadOp readFacts)
+                (appendFactBarriers (addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)) baseFacts)
             , False
             )
     AST.StatementOptimize (L _ opt)
@@ -266,13 +265,12 @@ dispatchStatement ctx visitor stmt baseFacts = case stmt of
         , L _ table <- AST.optimizeTable opt
         , length (AST.nameParts table) `elem` [1, 2]
         , Just target <- relationRef ctx table ->
-            ( baseFacts
-                { Core.factOps =
-                    Core.factOps baseFacts ++ [Core.ReadOp (Core.ReadFact target Core.ReadData [] False)]
-                , Core.factBarriers =
-                    Core.factBarriers baseFacts
-                        ++ [Core.ScopedBarrier (Core.RelationScope target) Core.UnknownAlterBarrier (Just "OPTIMIZE TABLE")]
-                }
+            ( appendFactOps
+                [Core.ReadOp (Core.ReadFact target Core.ReadData [] False)]
+                ( appendFactBarriers
+                    [Core.ScopedBarrier (Core.RelationScope target) Core.UnknownAlterBarrier (Just "OPTIMIZE TABLE")]
+                    baseFacts
+                )
             , False
             )
     AST.StatementAttach (L _ (AST.AttachObject kindTok (L _ table) _))

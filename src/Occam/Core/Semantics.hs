@@ -1,3 +1,5 @@
+{-# LANGUAGE DeriveGeneric #-}
+
 -- | Semantic facts, session/transaction effects, triggers, and barriers.
 module Occam.Core.Semantics (
     SearchPathEntry (..),
@@ -23,6 +25,7 @@ module Occam.Core.Semantics (
 
 import Data.Map.Strict (Map)
 import Data.Text (Text)
+import GHC.Generics (Generic)
 import Occam.Core.Schema (
     AlterTable,
     ConstraintRef,
@@ -251,4 +254,4 @@ data SemanticFacts = SemanticFacts
     , factPostTx :: ![TxEffect]
     , factBarriers :: ![ScopedBarrier]
     }
-    deriving (Eq, Show)
+    deriving (Eq, Show, Generic)
