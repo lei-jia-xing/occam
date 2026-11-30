@@ -327,16 +327,17 @@ matchEditsToCols source = go
             | otherwise = (Core.columnName c, Nothing) : go cs (sp : rest)
 
         editMatchesCol col s e = case sliceSpan (ByteSpan s e) source of
-            Nothing -> False
-            Just bs -> case lexSQLStrict sqliteProfile bs of
-                Left _ -> False
-                Right toks ->
-                    let sig = dropLeadingCommaAndTrivia (V.toList toks)
-                     in case sig of
-                            (L _ (TokWord wt) : _) ->
-                                let rawName = unquoteNamePart (AST.NamePart (wordRaw wt) (isJust (wordQuote wt)))
-                                 in asciiEqText (Core.identText (Core.columnName col)) rawName
-                            _ -> False
+            Just bs
+                | Right toks <- lexSQLStrict sqliteProfile bs ->
+                    columnNameMatches col (dropLeadingCommaAndTrivia (V.toList toks))
+            _ -> False
+
+        columnNameMatches col = \case
+            (L _ (TokWord wt) : _) ->
+                asciiEqText
+                    (Core.identText (Core.columnName col))
+                    (unquoteNamePart (AST.NamePart (wordRaw wt) (isJust (wordQuote wt))))
+            _ -> False
 
         dropLeadingCommaAndTrivia = \case
             (L _ TokComma : rest) -> dropLeadingCommaAndTrivia rest

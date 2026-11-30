@@ -293,32 +293,42 @@ readServerLog opts mode internalLog initOffset initInode sinceIso retcode stderr
             IO (Bool, Text)
         pollLogs maybeCrash stepReader = do
             started <- getCurrentTime
-            let waitSecs = if maybeCrash then logWaitSeconds else 0.0
-                go curOff curInode accFile = do
+            let waitSecs
+                    | maybeCrash = logWaitSeconds
+                    | otherwise = 0.0
+            poll started waitSecs initOffset initInode ""
+            where
+                poll started waitSecs curOff curInode accFile = do
                     (ok, nextOffset, nextInode, combinedTxt, nextFile) <-
                         stepReader curOff curInode accFile
-                    if not ok
-                        then pure (False, combinedTxt)
-                        else do
-                            let evidence = extractDbmsEvidence dbms combinedTxt stderrTxt retcode
-                                faults = erFaults evidence
-                                candidates = erCandidateLines evidence
-                                doneMatch
-                                    | T.null expectedSignature = not (null faults)
-                                    | otherwise =
-                                        not (null faults)
-                                            && fst
-                                                ( matchExpectedSignature
-                                                    expectedSignature
-                                                    (T.unlines (map feDetail faults <> candidates))
-                                                )
-                            now <- getCurrentTime
-                            if doneMatch || realToFrac (diffUTCTime now started) >= waitSecs
+                    if ok
+                        then
+                            if doneMatch combinedTxt
                                 then pure (True, combinedTxt)
-                                else do
-                                    threadDelay logPollIntervalMicros
-                                    go nextOffset nextInode nextFile
-            go initOffset initInode ""
+                                else checkTimeout started waitSecs nextOffset nextInode combinedTxt nextFile
+                        else pure (False, combinedTxt)
+
+                checkTimeout started waitSecs nextOffset nextInode combinedTxt nextFile = do
+                    now <- getCurrentTime
+                    if realToFrac (diffUTCTime now started) >= waitSecs
+                        then pure (True, combinedTxt)
+                        else do
+                            threadDelay logPollIntervalMicros
+                            poll started waitSecs nextOffset nextInode nextFile
+
+        doneMatch combinedTxt
+            | T.null expectedSignature = not (null faults)
+            | otherwise =
+                not (null faults)
+                    && fst
+                        ( matchExpectedSignature
+                            expectedSignature
+                            (T.unlines (map feDetail faults <> candidates))
+                        )
+            where
+                evidence = extractDbmsEvidence dbms combinedTxt stderrTxt retcode
+                faults = erFaults evidence
+                candidates = erCandidateLines evidence
 
 evaluateStderrOutcome ::
     OracleOptions ->

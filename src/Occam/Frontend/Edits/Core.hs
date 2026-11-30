@@ -280,45 +280,53 @@ preserving at least one survivor. Exact port of Rust @list_chunk_ranges@.
 listChunkRanges :: Text -> [(Int, Int)] -> EditM ()
 listChunkRanges label spans = do
     ctx <- askCtx
-    let !total = length spans
     when (ctxChunkEdits ctx && total >= 3 && spansOrdered spans) do
         ti <- askTokens
-        let !clabel = chunkLabel label
-            !indexedSpans = VU.fromListN total spans
-            spanAt = (indexedSpans VU.!)
-            loopLevel !level =
-                let !groups = (1 :: Int) `shiftL` level
-                 in when (groups > 0 && groups <= total) do
-                        let !base = total `div` groups
-                            !extra = total `mod` groups
-                            loopGroup !group !startIdx
-                                | group >= groups = pure ()
-                                | otherwise =
-                                    let !size = base + (if group < extra then 1 else 0)
-                                     in when (size >= 2) do
-                                            let !endIdx = startIdx + size
-                                                (gapStart, gapEnd, rangeStart, rangeEnd) =
-                                                    if startIdx == 0
-                                                        then
-                                                            ( snd (spanAt (endIdx - 1))
-                                                            , fst (spanAt endIdx)
-                                                            , fst (spanAt 0)
-                                                            , fst (spanAt endIdx)
-                                                            )
-                                                        else
-                                                            ( snd (spanAt (startIdx - 1))
-                                                            , fst (spanAt startIdx)
-                                                            , snd (spanAt (startIdx - 1))
-                                                            , snd (spanAt (endIdx - 1))
-                                                            )
-                                            when (gapStart < gapEnd) $
-                                                case findComma ti gapStart gapEnd of
-                                                    Just _ -> addEditBytes rangeStart rangeEnd "" EditList clabel
-                                                    Nothing -> pure ()
-                                            loopGroup (group + 1) endIdx
-                        loopGroup 0 0
-                        loopLevel (level + 1)
-        loopLevel 1
+        let !indexedSpans = VU.fromListN total spans
+        loopLevels ti (chunkLabel label) (indexedSpans VU.!) 1
+    where
+        !total = length spans
+
+        loopLevels ti clabel spanAt !level
+            | groups <= 0 || groups > total = pure ()
+            | otherwise = do
+                loopGroup ti clabel spanAt groups base extra 0 0
+                loopLevels ti clabel spanAt (level + 1)
+            where
+                !groups = (1 :: Int) `shiftL` level
+                !base = total `div` groups
+                !extra = total `mod` groups
+
+        loopGroup ti clabel spanAt groups base extra !group !startIdx
+            | group >= groups = pure ()
+            | size < 2 = loopGroup ti clabel spanAt groups base extra (group + 1) endIdx
+            | otherwise = do
+                addChunkEdit ti clabel (chunkGaps spanAt startIdx endIdx)
+                loopGroup ti clabel spanAt groups base extra (group + 1) endIdx
+            where
+                !size = base + if group < extra then 1 else 0
+                !endIdx = startIdx + size
+
+        chunkGaps spanAt startIdx endIdx
+            | startIdx == 0 =
+                ( snd (spanAt (endIdx - 1))
+                , fst (spanAt endIdx)
+                , fst (spanAt 0)
+                , fst (spanAt endIdx)
+                )
+            | otherwise =
+                ( snd (spanAt (startIdx - 1))
+                , fst (spanAt startIdx)
+                , snd (spanAt (startIdx - 1))
+                , snd (spanAt (endIdx - 1))
+                )
+
+        addChunkEdit ti clabel (gapStart, gapEnd, rangeStart, rangeEnd)
+            | gapStart >= gapEnd = pure ()
+            | otherwise =
+                case findComma ti gapStart gapEnd of
+                    Just _ -> addEditBytes rangeStart rangeEnd "" EditList clabel
+                    Nothing -> pure ()
 
 spansOrdered :: [(Int, Int)] -> Bool
 spansOrdered [] = True

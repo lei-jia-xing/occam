@@ -876,17 +876,17 @@ decodeJsonBaseline orig bytes = do
         _ -> Nothing
 
 extractSigDict :: Text -> Object -> Maybe BaselineRef
-extractSigDict raw origObj =
-    let targetObj = case KM.lookup "crash_signature" origObj of
+extractSigDict raw origObj
+    | isJust mId || isJust mHash = Just (BaselineRef raw mId mHash mCat)
+    | otherwise = Nothing
+    where
+        targetObj = case KM.lookup "crash_signature" origObj of
             Just (Object inner) -> inner
             _ -> origObj
         mId = kmText "id" targetObj
         mHash = kmText "hash" targetObj
         mCat = kmText "category" targetObj
-     in if isJust mId || isJust mHash
-            then Just (BaselineRef raw mId mHash mCat)
-            else Nothing
-    where
+
         kmText k obj = case KM.lookup k obj of
             Just (String t) -> Just t
             _ -> Nothing

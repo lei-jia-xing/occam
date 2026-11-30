@@ -104,54 +104,55 @@ parseSetTransactionModes acc = do
 
 parseSetTransactionMode :: P ByteString
 parseSetTransactionMode = do
-    (_, raw) <-
-        currentWord >>= maybe (unexpectedHere "expected a transaction mode") pure
-    if asciiEqCI "ISOLATION" raw
-        then do
+    (_, raw) <- currentWord >>= maybe (unexpectedHere "expected a transaction mode") pure
+    parseMode raw
+    where
+        parseMode raw
+            | asciiEqCI "ISOLATION" raw = isolationLevel
+            | asciiEqCI "READ" raw = readWriteMode
+            | asciiEqCI "DEFERRABLE" raw = advanceTok $> "DEFERRABLE"
+            | asciiEqCI "NOT" raw = do
+                _ <- advanceTok
+                _ <- expectWordCI "DEFERRABLE"
+                pure "NOT DEFERRABLE"
+            | asciiEqCI "SNAPSHOT" raw = snapshotMode
+            | otherwise = unexpectedHere "expected a SET TRANSACTION mode"
+
+        isolationLevel = do
             _ <- advanceTok
             _ <- expectWordCI "LEVEL"
-            level <- nextTransactionWord
-            case level of
-                "SERIALIZABLE" -> pure "ISOLATION LEVEL SERIALIZABLE"
-                "REPEATABLE" -> do
-                    _ <- expectWordCI "READ"
-                    pure "ISOLATION LEVEL REPEATABLE READ"
-                "READ" -> do
-                    committed <- nextTransactionWord
-                    if committed `elem` ["COMMITTED", "UNCOMMITTED"]
-                        then pure ("ISOLATION LEVEL READ " <> committed)
-                        else unexpectedHere "expected COMMITTED or UNCOMMITTED"
-                _ ->
-                    unexpectedHere
-                        "expected SERIALIZABLE, REPEATABLE READ, READ COMMITTED, or READ UNCOMMITTED"
-        else
-            if asciiEqCI "READ" raw
-                then do
-                    _ <- advanceTok
-                    mode <- nextTransactionWord
-                    if mode `elem` ["WRITE", "ONLY"]
-                        then pure ("READ " <> mode)
-                        else unexpectedHere "expected WRITE or ONLY"
-                else
-                    if asciiEqCI "DEFERRABLE" raw
-                        then advanceTok $> "DEFERRABLE"
-                        else
-                            if asciiEqCI "NOT" raw
-                                then do
-                                    _ <- advanceTok
-                                    _ <- expectWordCI "DEFERRABLE"
-                                    pure "NOT DEFERRABLE"
-                                else
-                                    if asciiEqCI "SNAPSHOT" raw
-                                        then do
-                                            snapTok <- advanceTok
-                                            requireDialectP [PostgreSQL] (locSpan snapTok) "SET TRANSACTION SNAPSHOT"
-                                            litTok <- advanceTok
-                                            case locValue litTok of
-                                                TokLiteral kind litRaw
-                                                    | kind /= LitNumber -> pure ("SNAPSHOT " <> litRaw)
-                                                _ -> unexpectedHere "expected a snapshot string literal after SNAPSHOT"
-                                        else unexpectedHere "expected a SET TRANSACTION mode"
+            nextTransactionWord >>= isolationName
+
+        isolationName "SERIALIZABLE" = pure "ISOLATION LEVEL SERIALIZABLE"
+        isolationName "REPEATABLE" = do
+            _ <- expectWordCI "READ"
+            pure "ISOLATION LEVEL REPEATABLE READ"
+        isolationName "READ" = nextTransactionWord >>= isolationReadLevel
+        isolationName _ =
+            unexpectedHere
+                "expected SERIALIZABLE, REPEATABLE READ, READ COMMITTED, or READ UNCOMMITTED"
+
+        isolationReadLevel committed
+            | committed `elem` ["COMMITTED", "UNCOMMITTED"] = pure ("ISOLATION LEVEL READ " <> committed)
+            | otherwise = unexpectedHere "expected COMMITTED or UNCOMMITTED"
+
+        readWriteMode = do
+            _ <- advanceTok
+            mode <- nextTransactionWord
+            readWriteTarget mode
+
+        readWriteTarget mode
+            | mode `elem` ["WRITE", "ONLY"] = pure ("READ " <> mode)
+            | otherwise = unexpectedHere "expected WRITE or ONLY"
+
+        snapshotMode = do
+            snapTok <- advanceTok
+            requireDialectP [PostgreSQL] (locSpan snapTok) "SET TRANSACTION SNAPSHOT"
+            litTok <- advanceTok
+            case locValue litTok of
+                TokLiteral kind litRaw
+                    | kind /= LitNumber -> pure ("SNAPSHOT " <> litRaw)
+                _ -> unexpectedHere "expected a snapshot string literal after SNAPSHOT"
 
 nextTransactionWord :: P ByteString
 nextTransactionWord =

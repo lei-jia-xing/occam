@@ -655,42 +655,46 @@ parseJoinClause = withLocated do
     target <- case kind of
         JoinArray bool -> JoinTargetArray <$> parseArrayJoinItems bool
         _ -> JoinTargetTable <$> parseTableRef
-    constraint <-
-        if natural
-            then do
-                when (kind == JoinCross) do
-                    sp <- currentSpan
-                    requireDialectP [SQLite] sp "NATURAL CROSS JOIN"
-                peekTok >>= traverse_ \(L sp tok) ->
-                    when (maybe False (wordIn ["ON", "USING"]) (headWordOf tok)) $
-                        throwParse ParseUnsupported sp "NATURAL JOIN does not accept ON/USING"
-                pure Nothing
-            else case kind of
-                JoinArray _ -> pure Nothing
-                JoinCross -> do
-                    dialect <- gets (dialectId . psProfile)
-                    if dialect `elem` [SQLite, MySQL, MariaDB]
-                        then parseJoinConstraint
-                        else do
-                            peekTok >>= traverse_ \(L sp tok) ->
-                                when (maybe False (wordIn ["ON", "USING"]) (headWordOf tok)) $
-                                    throwParse ParseUnsupported sp "CROSS JOIN does not accept ON/USING"
-                            pure Nothing
-                _ -> do
-                    mConstraint <- parseJoinConstraint
-                    when (isNothing mConstraint) do
-                        dialect <- gets (dialectId . psProfile)
-                        let needsCondition =
-                                dialect `elem` [PostgreSQL, DuckDB, ClickHouse]
-                                    || case kind of
-                                        JoinLeft -> dialect `elem` [MySQL, MariaDB]
-                                        JoinRight -> dialect `elem` [MySQL, MariaDB]
-                                        JoinAsof _ -> True
-                                        _ -> False
-                        when needsCondition $
-                            unexpectedHere "JOIN requires ON or USING"
-                    pure mConstraint
+    constraint <- parseConstraint natural kind
     pure (JoinClause natural globalFlag strictness kind target constraint)
+    where
+        parseConstraint True kind = do
+            when (kind == JoinCross) do
+                sp <- currentSpan
+                requireDialectP [SQLite] sp "NATURAL CROSS JOIN"
+            rejectJoinConstraint
+                ["ON", "USING"]
+                "NATURAL JOIN does not accept ON/USING"
+            pure Nothing
+        parseConstraint False (JoinArray _) = pure Nothing
+        parseConstraint False JoinCross = do
+            dialect <- gets (dialectId . psProfile)
+            if dialect `elem` [SQLite, MySQL, MariaDB]
+                then parseJoinConstraint
+                else do
+                    rejectJoinConstraint
+                        ["ON", "USING"]
+                        "CROSS JOIN does not accept ON/USING"
+                    pure Nothing
+        parseConstraint False kind = do
+            mConstraint <- parseJoinConstraint
+            when (isNothing mConstraint) do
+                dialect <- gets (dialectId . psProfile)
+                when (needsCondition dialect kind) $
+                    unexpectedHere "JOIN requires ON or USING"
+            pure mConstraint
+
+        rejectJoinConstraint forbidden message =
+            peekTok >>= traverse_ \(L sp tok) ->
+                when (maybe False (wordIn forbidden) (headWordOf tok)) $
+                    throwParse ParseUnsupported sp message
+
+        needsCondition dialect kind
+            | dialect `elem` [PostgreSQL, DuckDB, ClickHouse] = True
+            | JoinLeft <- kind = dialect `elem` [MySQL, MariaDB]
+            | JoinRight <- kind = dialect `elem` [MySQL, MariaDB]
+            | JoinAsof _ <- kind = True
+            | otherwise = False
 
 data ParsedJoinKind = ParsedJoinKind
     { pjkKind :: !JoinKind

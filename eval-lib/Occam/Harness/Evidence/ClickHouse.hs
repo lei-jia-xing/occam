@@ -4,6 +4,7 @@ module Occam.Harness.Evidence.ClickHouse (
 ) where
 
 import Control.Applicative ((<|>))
+import Control.Monad (guard)
 import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
@@ -172,30 +173,25 @@ parseClickHouseSupervisorExit line = case T.breakOn "clickhouse-server terminate
 parseClickHouseLogLine :: Text -> Maybe (Text, Text, Text)
 parseClickHouseLogLine line = do
     let (tsTok, afterTs) = splitChTs line
-    if T.null tsTok
-        then Nothing
-        else do
-            afterOpenB <- T.stripPrefix "[" afterTs
-            let (tid, afterTid) = T.break (== ']') afterOpenB
-            afterCloseB <- T.stripPrefix "]" afterTid >>= skipWs1
-            if T.null (T.strip tid) || not (T.all isDigit (T.strip tid))
-                then Nothing
-                else do
-                    afterOpenBrace <- T.stripPrefix "{" afterCloseB
-                    let (_qid, afterQid) = T.break (== '}') afterOpenBrace
-                    afterCloseBrace <- T.stripPrefix "}" afterQid >>= skipWs1
-                    afterLt <- T.stripPrefix "<" afterCloseBrace
-                    let (lvl, afterLvl) = T.break (== '>') afterLt
-                    afterGt <- T.stripPrefix ">" afterLvl
-                    if T.null lvl || not (T.all isAlpha lvl)
-                        then Nothing
-                        else
-                            let afterWs = T.dropWhile isSpace afterGt
-                             in case T.breakOn ":" afterWs of
-                                    (comp, afterColon)
-                                        | not (T.null afterColon) ->
-                                            Just (lvl, T.strip comp, T.strip (T.drop 1 afterColon))
-                                    _ -> Nothing
+    guard (not (T.null tsTok))
+    afterOpenB <- T.stripPrefix "[" afterTs
+    let (tid, afterTid) = T.break (== ']') afterOpenB
+        tidText = T.strip tid
+    afterCloseB <- T.stripPrefix "]" afterTid >>= skipWs1
+    guard (not (T.null tidText) && T.all isDigit tidText)
+    afterOpenBrace <- T.stripPrefix "{" afterCloseB
+    let (_qid, afterQid) = T.break (== '}') afterOpenBrace
+    afterCloseBrace <- T.stripPrefix "}" afterQid >>= skipWs1
+    afterLt <- T.stripPrefix "<" afterCloseBrace
+    let (lvl, afterLvl) = T.break (== '>') afterLt
+    afterGt <- T.stripPrefix ">" afterLvl
+    guard (not (T.null lvl) && T.all isAlpha lvl)
+    let afterWs = T.dropWhile isSpace afterGt
+    case T.breakOn ":" afterWs of
+        (comp, afterColon)
+            | not (T.null afterColon) ->
+                Just (lvl, T.strip comp, T.strip (T.drop 1 afterColon))
+        _ -> Nothing
     where
         splitChTs s
             | matchesDateTemplate "DDDD.DD.DDWDD:DD:DD" s =

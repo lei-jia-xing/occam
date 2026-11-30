@@ -134,32 +134,29 @@ parseCopy = withLocated do
             ParseUnsupported
             (locSpan tok)
             "COPY (query) only supports TO"
-    target <-
-        peekTok >>= \case
-            Just (L sp (TokLiteral kind raw)) -> advanceTok $> CopyFile (L sp (Literal kind raw))
-            Just (L _ (TokWord wt))
-                | Just uw <- unquotedWord wt ->
-                    let raw = wordRaw uw
-                     in if asciiEqCI "STDIN" raw
-                            then advanceTok $> CopyStdin
-                            else
-                                if asciiEqCI "STDOUT" raw
-                                    then advanceTok $> CopyStdout
-                                    else
-                                        if asciiEqCI "PROGRAM" raw
-                                            then do
-                                                _ <- advanceTok
-                                                litTok <- advanceTok
-                                                case locValue litTok of
-                                                    TokLiteral kind s -> pure (CopyProgram (L (locSpan litTok) (Literal kind s)))
-                                                    _ -> unexpectedHere "expected a program string"
-                                            else unexpectedHere "expected a COPY target"
-            _ -> unexpectedHere "expected a COPY target"
+    target <- peekTok >>= parseTarget
     CopyStmt source direction target <$> parseCopyOptions
     where
         isQueryCopy = \case
             CopySourceQuery _ -> True
             CopySourceTable _ _ -> False
+
+        parseTarget = \case
+            Just (L sp (TokLiteral kind raw)) -> advanceTok $> CopyFile (L sp (Literal kind raw))
+            Just (L _ (TokWord wt))
+                | Just uw <- unquotedWord wt -> parseWordTarget (wordRaw uw)
+            _ -> unexpectedHere "expected a COPY target"
+
+        parseWordTarget raw
+            | asciiEqCI "STDIN" raw = advanceTok $> CopyStdin
+            | asciiEqCI "STDOUT" raw = advanceTok $> CopyStdout
+            | asciiEqCI "PROGRAM" raw = do
+                _ <- advanceTok
+                litTok <- advanceTok
+                case locValue litTok of
+                    TokLiteral kind s -> pure (CopyProgram (L (locSpan litTok) (Literal kind s)))
+                    _ -> unexpectedHere "expected a program string"
+            | otherwise = unexpectedHere "expected a COPY target"
 
 parseCopyOptions :: P [Located CopyOption]
 parseCopyOptions = do

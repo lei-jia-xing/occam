@@ -508,44 +508,51 @@ summarizeDecisionLog path
 -- | Purely summarize JSONL bytes from @oracle_decisions.jsonl@.
 summarizeDecisionLogBytes :: BS.ByteString -> DecisionSummary
 summarizeDecisionLogBytes raw =
-    let rawLines = T.lines (TE.decodeUtf8With TEE.lenientDecode raw)
-        (ds, revSigs, _) = Foldable.foldl' step (emptyDecisionSummary, [], Set.empty) rawLines
+    let (ds, revSigs, _) = Foldable.foldl' step (emptyDecisionSummary, [], Set.empty) rawLines
      in ds {dsUniqueFaultSignatures = reverse revSigs}
     where
-        step acc@(ds, revSigs, seen) rawLine =
-            let stripped = T.strip rawLine
-             in if T.null stripped
-                    then acc
-                    else case eitherDecodeStrict' (TE.encodeUtf8 stripped) :: Either String Object of
-                        Left _ -> acc
-                        Right rec ->
-                            let totalCalls = dsTotalCalls ds + 1
-                                acceptedDelta = if kmText rec "verdict" == Just "accepted" then 1 else 0
-                                (cfDelta, hnfDelta, meDelta) = case kmText rec "classification" of
-                                    Just "confirmed_fault" -> (1, 0, 0)
-                                    Just "healthy_no_fault" -> (0, 1, 0)
-                                    Just "missing_evidence" -> (0, 0, 1)
-                                    _ -> (0, 0, 0)
-                                slipDelta = case KM.lookup "slippage" rec of
-                                    Just (Object sObj) | KM.lookup "slipped" sObj == Just (Bool True) -> 1
-                                    _ -> 0
-                                (revSigs', seen') = case KM.lookup "crash_signature" rec of
-                                    Just (Object cObj) -> case kmText cObj "id" of
-                                        Just sid
-                                            | not (T.null sid) && Set.notMember sid seen ->
-                                                (sid : revSigs, Set.insert sid seen)
-                                        _ -> (revSigs, seen)
-                                    _ -> (revSigs, seen)
-                                ds' =
-                                    ds
-                                        { dsTotalCalls = totalCalls
-                                        , dsAcceptedCalls = dsAcceptedCalls ds + acceptedDelta
-                                        , dsConfirmedFaults = dsConfirmedFaults ds + cfDelta
-                                        , dsHealthyNoFault = dsHealthyNoFault ds + hnfDelta
-                                        , dsMissingEvidence = dsMissingEvidence ds + meDelta
-                                        , dsSlippageEvents = dsSlippageEvents ds + slipDelta
-                                        }
-                             in (ds', revSigs', seen')
+        rawLines = T.lines (TE.decodeUtf8With TEE.lenientDecode raw)
+
+        step acc@(ds, revSigs, seen) rawLine
+            | T.null stripped = acc
+            | otherwise =
+                case eitherDecodeStrict' (TE.encodeUtf8 stripped) :: Either String Object of
+                    Left _ -> acc
+                    Right rec ->
+                        let (revSigs', seen') = recordSignature revSigs seen rec
+                         in (recordCall ds rec, revSigs', seen')
+            where
+                stripped = T.strip rawLine
+
+        recordCall ds rec =
+            ds
+                { dsTotalCalls = dsTotalCalls ds + 1
+                , dsAcceptedCalls = dsAcceptedCalls ds + acceptedDelta
+                , dsConfirmedFaults = dsConfirmedFaults ds + cfDelta
+                , dsHealthyNoFault = dsHealthyNoFault ds + hnfDelta
+                , dsMissingEvidence = dsMissingEvidence ds + meDelta
+                , dsSlippageEvents = dsSlippageEvents ds + slipDelta
+                }
+            where
+                acceptedDelta
+                    | kmText rec "verdict" == Just "accepted" = 1
+                    | otherwise = 0
+                (cfDelta, hnfDelta, meDelta) = case kmText rec "classification" of
+                    Just "confirmed_fault" -> (1, 0, 0)
+                    Just "healthy_no_fault" -> (0, 1, 0)
+                    Just "missing_evidence" -> (0, 0, 1)
+                    _ -> (0, 0, 0)
+                slipDelta = case KM.lookup "slippage" rec of
+                    Just (Object sObj) | KM.lookup "slipped" sObj == Just (Bool True) -> 1
+                    _ -> 0
+
+        recordSignature revSigs seen rec
+            | Just (Object cObj) <- KM.lookup "crash_signature" rec
+            , Just sid <- kmText cObj "id"
+            , not (T.null sid)
+            , Set.notMember sid seen =
+                (sid : revSigs, Set.insert sid seen)
+            | otherwise = (revSigs, seen)
 
 kmText :: Object -> Key.Key -> Maybe Text
 kmText obj k = case KM.lookup k obj of

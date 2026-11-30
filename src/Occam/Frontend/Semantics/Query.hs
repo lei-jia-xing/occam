@@ -1246,12 +1246,10 @@ extractViewLineage ctx query mExplicitCols visitor excluded
             AST.JoinTargetArray _ -> False
 
         itemLineage relations colScope outCol (L _ item) =
-            case selectItemNonStarExpr item >>= collectExprColParts of
-                Nothing -> Core.ViewColumnLineage outCol Nothing
-                Just parts ->
-                    case traverse (resolvePartList relations colScope) parts of
-                        Nothing -> Core.ViewColumnLineage outCol Nothing
-                        Just resolved -> Core.ViewColumnLineage outCol (Just (dedupPreserve (concat resolved)))
+            Core.ViewColumnLineage outCol $ do
+                parts <- selectItemNonStarExpr item >>= collectExprColParts
+                resolved <- traverse (resolvePartList relations colScope) parts
+                pure (dedupPreserve (concat resolved))
 
         resolvePartList relations colScope parts = case reverse parts of
             colPart : revQual ->

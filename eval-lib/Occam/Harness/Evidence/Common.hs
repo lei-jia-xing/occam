@@ -24,6 +24,7 @@ module Occam.Harness.Evidence.Common (
 ) where
 
 import Control.Applicative ((<|>))
+import Control.Monad (guard)
 import Data.Char (isDigit, isSpace)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
@@ -188,53 +189,47 @@ parseUbsanRuntime s = case T.breakOn ": runtime error: " s of
 
 -- | Parse a glibc\/GNU-style @Assertion \`expr' failed.@ diagnostic (optionally anchored to start of text).
 parseCAssertion :: Bool -> Text -> Maybe AssertionDetails
-parseCAssertion anchored line =
-    let (beforeAssert, rest) = T.breakOn "Assertion `" line
-     in if T.null rest
-            then Nothing
-            else do
-                let afterTick = T.drop 11 rest
-                expr <- splitAssertExpr afterTick
-                let (mFile, mLine, mFunc) = parseOptionalPrefix beforeAssert
-                if anchored && not (T.null (T.stripEnd beforeAssert)) && isNothingPref mFile
-                    then Nothing
-                    else pure (AssertionDetails mFile mLine mFunc (Just (T.unwords (T.words expr))))
+parseCAssertion anchored line = do
+    guard (not (T.null rest))
+    expr <- splitAssertExpr (T.drop 11 rest)
+    guard (not anchored || T.null (T.stripEnd beforeAssert) || isJust mFile)
+    pure (AssertionDetails mFile mLine mFunc (Just (T.unwords (T.words expr))))
     where
-        isNothingPref Nothing = True
-        isNothingPref (Just _) = False
+        emptyPrefix = (Nothing, Nothing, Nothing)
+        (beforeAssert, rest) = T.breakOn "Assertion `" line
+        (mFile, mLine, mFunc) = parseOptionalPrefix beforeAssert
 
-        splitAssertExpr s = case T.breakOn "' failed." s of
-            (ex, suf) | suf == "' failed." -> Just ex
-            _ -> case T.breakOn "' failed" s of
-                (ex, suf) | suf == "' failed" -> Just ex
-                _ -> Nothing
+        splitAssertExpr s
+            | suffix == "' failed." = Just expr
+            | suffixShort == "' failed" = Just exprShort
+            | otherwise = Nothing
+            where
+                (expr, suffix) = T.breakOn "' failed." s
+                (exprShort, suffixShort) = T.breakOn "' failed" s
 
         parseOptionalPrefix pref
-            | T.null (T.strip pref) = (Nothing, Nothing, Nothing)
-            | otherwise = case T.breakOn ": " pref of
-                (progTok, afterProg)
-                    | not (T.null afterProg) && not (T.any (\c -> isSpace c || c == ':') progTok) ->
-                        parseFileLineFunc (T.drop 2 afterProg)
-                _ -> parseFileLineFunc pref
+            | T.null (T.strip pref) = emptyPrefix
+            | not (T.null afterProg)
+            , not (T.any (\c -> isSpace c || c == ':') progTok) =
+                parseFileLineFunc (T.drop 2 afterProg)
+            | otherwise = parseFileLineFunc pref
+            where
+                (progTok, afterProg) = T.breakOn ": " pref
 
-        parseFileLineFunc s =
-            let trimmed = T.stripEnd s
+        parseFileLineFunc s
+            | T.null fileLinePrefix = emptyPrefix
+            | T.null fPrefix || T.null lineDigits || not (T.all isDigit lineDigits) = emptyPrefix
+            | otherwise =
+                ( normalizeSourcePath False (T.dropEnd 1 fPrefix)
+                , readMaybe (T.unpack lineDigits)
+                , Just (T.strip funcTok)
+                )
+            where
+                trimmed = T.stripEnd s
                 noColon = fromMaybe trimmed (T.stripSuffix ":" trimmed)
-             in case T.breakOnEnd ": " noColon of
-                    (fileLinePrefix, funcTok)
-                        | not (T.null fileLinePrefix) ->
-                            let flTok = T.stripEnd (T.dropEnd 2 fileLinePrefix)
-                             in case T.breakOnEnd ":" flTok of
-                                    (fPref, lineDigits)
-                                        | not (T.null fPref)
-                                            && not (T.null lineDigits)
-                                            && T.all isDigit lineDigits ->
-                                            ( normalizeSourcePath False (T.dropEnd 1 fPref)
-                                            , readMaybe (T.unpack lineDigits)
-                                            , Just (T.strip funcTok)
-                                            )
-                                    _ -> (Nothing, Nothing, Nothing)
-                    _ -> (Nothing, Nothing, Nothing)
+                (fileLinePrefix, funcTok) = T.breakOnEnd ": " noColon
+                fileLine = T.stripEnd (T.dropEnd 2 fileLinePrefix)
+                (fPrefix, lineDigits) = T.breakOnEnd ":" fileLine
 
 -- | Parse a BSD\/musl\/macOS @Assertion failed: (expr), function fn, file f, line N.@ diagnostic line.
 parseBsdAssertion :: Text -> Maybe AssertionDetails

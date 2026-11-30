@@ -315,31 +315,32 @@ distinctEdits bodyStart core = do
             firstItem : _ -> maybe unitEnd fst (selectItemSpan ctx ti firstItem)
             [] -> unitEnd
 
+        addDistinctEdit tok nextTok =
+            addClauseEdit
+                SafeClause
+                (spanStart (locSpan tok))
+                (spanStart (locSpan nextTok))
+                ""
+                "remove-distinct"
+
         removeKeyword keyword from nextEnd =
             forM_ (findKeywordBetween ti keyword from limitPos) \(idx, tok) ->
                 forM_ (nextSignificant ti (idx + 1) nextEnd) \(_, nextTok) ->
-                    addClauseEdit
-                        SafeClause
-                        (spanStart (locSpan tok))
-                        (spanStart (locSpan nextTok))
-                        ""
-                        "remove-distinct"
+                    addDistinctEdit tok nextTok
 
         removeDistinctOn dIdx dTok =
             forM_ (nextSignificant ti (dIdx + 1) limitPos) \(onIdx, onTok) ->
                 when (isWordCI "ON" onTok) $
-                    forM_ (nextSignificant ti (onIdx + 1) limitPos) \(pIdx, pTok) ->
-                        case (locValue pTok, tiParens ti V.!? pIdx) of
-                            (TokLParen, Just (Just pair)) ->
-                                let !afterIdx = partitionPoint (\t -> spanStart (locSpan t) < spanEnd pair) (tiTokens ti)
-                                 in forM_ (nextSignificant ti afterIdx unitEnd) \(_, nextTok) ->
-                                        addClauseEdit
-                                            SafeClause
-                                            (spanStart (locSpan dTok))
-                                            (spanStart (locSpan nextTok))
-                                            ""
-                                            "remove-distinct"
-                            _ -> pure ()
+                    removeDistinctOnBody (onIdx + 1) dTok
+
+        removeDistinctOnBody afterOn dTok =
+            forM_ (nextSignificant ti afterOn limitPos) \(pIdx, pTok) ->
+                case (locValue pTok, tiParens ti V.!? pIdx) of
+                    (TokLParen, Just (Just pair)) ->
+                        let !afterIdx = partitionPoint (\t -> spanStart (locSpan t) < spanEnd pair) (tiTokens ti)
+                         in forM_ (nextSignificant ti afterIdx unitEnd) \(_, nextTok) ->
+                                addDistinctEdit dTok nextTok
+                    _ -> pure ()
      in forM_ (findKeywordBetween ti "SELECT" bodyStart unitEnd) \(_, selTok) ->
             let !selEnd = spanEnd (locSpan selTok)
              in case AST.selectQuantifier core of
