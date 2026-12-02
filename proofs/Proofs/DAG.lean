@@ -126,6 +126,35 @@ theorem mem_backwardSlice_self (G : DAG) (v : StmtId) :
   rw [backwardSlice.eq_def, List.mem_eraseDups]
   exact List.Mem.head _
 
+/-- With no dependency edges, a closure retains exactly the seed's members. -/
+theorem mem_closeSet_of_edgeless (G : DAG) (roots : List StmtId) (hroots : roots ⊆ G.stmts)
+    (hedgeless : ∀ r ∈ G.stmts, G.deps r = []) (v : StmtId) :
+    v ∈ closeSet G roots ↔ v ∈ roots := by
+  rw [closeSet, List.mem_eraseDups, List.mem_flatMap]
+  constructor
+  · rintro ⟨r, hr, hv⟩
+    rw [backwardSlice.eq_def, hedgeless r (hroots hr), List.mem_eraseDups] at hv
+    have heq : v = r := by simpa using hv
+    subst v
+    exact hr
+  · intro hv
+    exact ⟨v, hv, mem_backwardSlice_self G v⟩
+
+/-- At a fixed snapshot, closure and unrestricted probes select the same first
+    accepting seed on an edgeless graph. The predicate depends on retained members. -/
+theorem find?_closure_schedule_of_edgeless (G : DAG) (seeds : List (List StmtId))
+    (hseeds : ∀ roots ∈ seeds, roots ⊆ G.stmts) (hedgeless : ∀ r ∈ G.stmts, G.deps r = [])
+    (accept : (StmtId → Prop) → Bool) :
+    (seeds.find? fun roots => accept (fun v => v ∈ closeSet G roots)) =
+      (seeds.find? fun roots => accept (fun v => v ∈ roots)) := by
+  induction seeds with
+  | nil => rfl
+  | cons roots rest ih =>
+    have hsame : (fun v => v ∈ closeSet G roots) = (fun v => v ∈ roots) :=
+      funext fun v => propext (mem_closeSet_of_edgeless G roots (hseeds roots (by simp)) hedgeless v)
+    have hrest := ih (fun seed hs => hseeds seed (List.Mem.tail _ hs))
+    simp [List.find?_cons, hsame, hrest]
+
 theorem backwardSlice_step (G : DAG) {r w : StmtId} (hw : w ∈ G.deps r) (hlt : w < r) :
     backwardSlice G w ⊆ backwardSlice G r := by
   intro x hx

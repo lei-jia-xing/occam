@@ -176,8 +176,16 @@ reduceIterationWithEvidence env initialSQL priorEvidence priorFullFixedPoint = d
                     else pure sliced
             searched <-
                 runPrimaryStatementSearch env effectiveStatementPolicy sliced searchInput searchAnalysis
+            -- An edgeless closure projects each seed to itself. If the pass
+            -- did not shrink the input, restarting unrestricted would replay
+            -- the same schedule against exactly the same statement extents.
+            let equivalentSearch =
+                    searched == searchInput
+                        && maybe False ((== 0) . graphEdgeCount . analyzedGraph) searchAnalysis
             fallback <-
-                if unrestrictedClosure && (not useEarlyUnrestricted || searched /= searchInput)
+                if unrestrictedClosure
+                    && (not useEarlyUnrestricted || searched /= searchInput)
+                    && not equivalentSearch
                     then runUnrestrictedSearch env effectiveStatementPolicy searched
                     else pure searched
             (out, ev) <- runInterleaveStages env priorEvidence fallback

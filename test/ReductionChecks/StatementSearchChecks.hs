@@ -40,6 +40,7 @@ import Occam.Proposals (
  )
 import Occam.Reducer (
     ReductionConfig (..),
+    ReductionEvidence (evidenceAuditMinimal),
     ReductionResult (..),
     ReductionStage (..),
     StageEvent (..),
@@ -110,6 +111,28 @@ checks =
             (BSC.pack "SELECT id FROM \"mixed\";\n")
             postgres
         assertEqual "SQLite folds quoted identifiers for closure" sql sqlite
+    , testCase "An edgeless closure replays unrestricted search only after a shrink" $ do
+        let sql = "SELECT 1;\nSELECT 2;\nSELECT 3;\n"
+            smaller = "SELECT 1;\nSELECT 3;\n"
+            config =
+                (defaultReductionConfigFor SQLite)
+                    { reductionSlicing = False
+                    , reductionGroupProposals = False
+                    }
+            run accepts expected expectedFallbacks = do
+                pool <- predicatePool accepts
+                stages <- newIORef []
+                let report (StageStarted stage) = modifyIORef' stages (stage :)
+                    report StageFinished {} = pure ()
+                ReductionResult reduced evidence <- reduceSQLWithEvidence report config nullLogger pool sql
+                started <- readIORef stages
+                assertEqual "reduced bytes" expected reduced
+                assertBool "statement audit still runs" (StageStatementAudit `elem` started)
+                assertEqual "unrestricted search stage count" expectedFallbacks $
+                    length (filter (== StageUnrestrictedFallback) started)
+                assertBool "audit evidence remains available" (maybe False evidenceAuditMinimal evidence)
+        run (== sql) sql 0
+        run (\candidate -> candidate == sql || candidate == smaller) smaller 1
     , testCase "An unchanged globally fenced slice tries unrestricted deletion before closure" $ do
         let sql = "CREATE TABLE noise (id INT); SELECT frobnicate(1);"
             config = defaultReductionConfigFor SQLite

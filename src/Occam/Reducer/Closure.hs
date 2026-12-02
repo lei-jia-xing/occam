@@ -27,7 +27,7 @@ import Occam.Dependency (DependencyGraph (..))
 import Occam.Logger (Logger, logDebug', logInfo', nullLogger)
 import Occam.Pool (OraclePool)
 import Occam.Reducer.Config (StatementSearchPolicy (..))
-import Occam.Reducer.DDMin (searchStatementsWithCert)
+import Occam.Reducer.DDMin (plainCandidate, searchStatementsWithCert)
 import Occam.Reducer.Statement (
     closeSetFast,
     isValidClosureFast,
@@ -238,18 +238,12 @@ closureSearchWithAnalysis ::
     SQLAnalysis ->
     IO ByteString
 closureSearchWithAnalysis tracker cert policy logger pool sql analysis =
-    let statements = analyzedStatements analysis
-     in if null statements
-            then pure sql
-            else do
-                retained <-
-                    closureDdminWithCert
-                        tracker
-                        cert
-                        policy
-                        logger
-                        pool
-                        sql
-                        statements
-                        (analyzedGraph analysis)
-                pure (statementSQL sql statements retained)
+    case analyzedStatements analysis of
+        [] -> pure sql
+        statements -> do
+            let graph = analyzedGraph analysis
+            retained <-
+                if graphEdgeCount graph == 0
+                    then searchStatementsWithCert tracker cert policy plainCandidate pool sql statements statements
+                    else closureDdminWithCert tracker cert policy logger pool sql statements graph
+            pure (statementSQL sql statements retained)
