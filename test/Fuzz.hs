@@ -3,7 +3,7 @@ module Fuzz (generativeFuzzTests) where
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable qualified as Foldable
-import Data.List (nub)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -232,7 +232,15 @@ genSelect tbl@TableDef {..} = do
     cond <- genBoolExpr 2 tbl
     orderCol <- elements tableCols
     limitN <- chooseInt (1, 20)
-    let colList = T.intercalate ", " (nub (map colName cols))
+    let uniqueColNames =
+            reverse . snd $
+                Foldable.foldl'
+                    ( \(seen, acc) name ->
+                        if Set.member name seen then (seen, acc) else (Set.insert name seen, name : acc)
+                    )
+                    (Set.empty, [])
+                    (map colName cols)
+        colList = T.intercalate ", " uniqueColNames
     pure $
         "SELECT "
             <> colList

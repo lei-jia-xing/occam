@@ -9,6 +9,7 @@ module Occam.Frontend.Columns.Assemble.Scope (
 
 import Data.Char (isAsciiUpper, toLower)
 import Data.Foldable qualified as Foldable
+import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
@@ -51,15 +52,14 @@ tableInSchema (Core.Name parts) (Core.Name schemaParts) = case (parts, schemaPar
     ([], _) -> False
     (_, []) -> False
     (_, [singleSchema])
-        | length parts >= 2 ->
-            let prefix = init parts
-             in prefix == [singleSchema]
-                    || case reverse prefix of
-                        (lastPref : _) -> identAsciiEq lastPref singleSchema
-                        [] -> False
+        | Just (prefix, _) <- unsnoc parts
+        , not (null prefix) ->
+            prefix == [singleSchema]
+                || maybe False ((`identAsciiEq` singleSchema) . snd) (unsnoc prefix)
     (_, schemas)
-        | length parts >= 2 && length parts - 1 == length schemas ->
-            init parts == schemas
+        | Just (prefix, _) <- unsnoc parts
+        , length prefix == length schemas ->
+            prefix == schemas
     ([_], [singleSchema]) ->
         let s = Core.identText singleSchema
          in textAsciiEq s "public" || textAsciiEq s "main" || textAsciiEq s "dbo"

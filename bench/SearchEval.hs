@@ -284,14 +284,14 @@ runWorkloadArm tmpDir mBudget wl (armName, arm) = do
             let calls = if point.cacheHit then previous else previous + 1
              in (calls, point {callIndex = calls})
         bestAt cap =
-            minimum
-                ( initBytes
-                    : [ p.candidateBytes
-                      | p <- curve
-                      , p.accepted
-                      , p.callIndex <= cap
-                      ]
-                )
+            foldl'
+                min
+                initBytes
+                [ p.candidateBytes
+                | p <- curve
+                , p.accepted
+                , p.callIndex <= cap
+                ]
     pure
         RunMetrics
             { rmArm = armName

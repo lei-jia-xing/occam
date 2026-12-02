@@ -249,7 +249,10 @@ pipelineBehaviorTests =
                 "columnIR overrides syntaxOnly for PRAGMA"
                 [[SetSqliteForeignKeys True], [], []]
                 colSessions
-            assertBool "columnIR overrides syntaxOnly for BEGIN" (not (null (colPreTx !! 1)))
+            case colPreTx of
+                [_, beginPreTx, _] ->
+                    assertBool "columnIR overrides syntaxOnly for BEGIN" (not (null beginPreTx))
+                _ -> assertFailure ("expected 3 statements, got " <> show (length colPreTx))
         , testCase "emits exact absolute spans for ClickHouse PREWHERE/SETTINGS and DuckDB QUALIFY" do
             let chSql = encodeUtf8 "SELECT '前置'; SELECT x FROM t PREWHERE /* c */ x > 0 SETTINGS max_threads = 1;"
                 chOpts = (defaultParseOptions ClickHouse) {parseSyntaxEdits = True, parseSyntaxOnly = True}

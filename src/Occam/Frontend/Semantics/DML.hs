@@ -13,6 +13,7 @@ module Occam.Frontend.Semantics.DML (
 
 import Control.Applicative ((<|>))
 import Data.Foldable qualified as Foldable
+import Data.List (unsnoc)
 import Data.Maybe (isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text.Encoding qualified as TE
@@ -284,16 +285,10 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
     where
         assignmentColumnTarget astName = do
             folded <- nameParts ctx IdentColumn astName
-            case reverse folded of
-                colIdent : revQual ->
-                    let qualTexts =
-                            zipWith
-                                (\_ (L _ p) -> canonicalIdentText ctx IdentRelation p)
-                                revQual
-                                (AST.nameParts astName)
-                        qual = [canonicalIdentText ctx IdentRelation (locValue p) | p <- init (AST.nameParts astName)]
-                     in Just (if null qualTexts then Nothing else Just qual, colIdent)
-                [] -> Nothing
+            (_, colIdent) <- unsnoc folded
+            (qualParts, _) <- unsnoc (AST.nameParts astName)
+            let qual = [canonicalIdentText ctx IdentRelation (locValue p) | p <- qualParts]
+            pure (if null qual then Nothing else Just qual, colIdent)
         splitCols src = Foldable.foldl' step ([], [])
             where
                 step (cs, ucs) (Nothing, c) =

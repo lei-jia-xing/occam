@@ -30,6 +30,7 @@ module Occam.Dependency.Query (
 ) where
 
 import Data.Foldable qualified as Foldable
+import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set (Set)
@@ -542,9 +543,9 @@ resolveUsingIndex session catalog tableKey (UsingIndexConstraint name index role
         unqualifiedIndexKeys = resolveIndexKeys session catalog (NamedIndex (Name [index]))
         tableName = relationKeyName tableKey
         -- Resolve unqualified index in table's schema or current schema.
-        tableSchemaIndexKeys = case nameParts tableName of
-            _schema : _table : _ ->
-                resolveIndexKeys session catalog (NamedIndex (Name (init (nameParts tableName) ++ [index])))
+        tableSchemaIndexKeys = case unsnoc (nameParts tableName) of
+            Just (prefixParts@(_ : _), _) ->
+                resolveIndexKeys session catalog (NamedIndex (Name (prefixParts ++ [index])))
             _ -> []
         indexKeys = case placement of
             IndexTableSchema | not (null tableSchemaIndexKeys) -> tableSchemaIndexKeys

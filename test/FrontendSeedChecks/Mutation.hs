@@ -9,7 +9,7 @@ module FrontendSeedChecks.Mutation (
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
-import Data.Maybe (isJust, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Vector qualified as V
 import FrontendAstInvariants (invariantViolations, validateStatementInvariants)
 import FrontendSeedChecks.Corpus (contextLabel, seedLabel, sliceOrEmpty, spanWithin)
@@ -378,7 +378,7 @@ propTailTruncation cases =
     forAllBlind (genTruncation cases) $ \(seedCase, profile, segmentIndex, cut) ->
         let sql = seedCaseSql seedCase
             truncated = BS.take cut sql
-            prefixAnchor = seedCasePrefixes seedCase !! (segmentIndex - 1)
+            prefixAnchor = anchorAt segmentIndex (seedCasePrefixes seedCase)
             context =
                 mutationContext
                     seedCase
@@ -398,8 +398,8 @@ propTailTruncation cases =
 propMiddleCorruption :: [SeedCase] -> Property
 propMiddleCorruption cases =
     forAllBlind (genMiddle cases) $ \(seedCase, profile, boundary, mutation) ->
-        let prefixAnchor = seedCasePrefixes seedCase !! (boundary - 1)
-            suffixAnchor = seedCaseSuffixes seedCase !! (boundary - 1)
+        let prefixAnchor = anchorAt boundary (seedCasePrefixes seedCase)
+            suffixAnchor = anchorAt boundary (seedCaseSuffixes seedCase)
             changes = mutationBytes mutation
             corrupt = prefixAnchor <> changes <> "\n" <> suffixAnchor
             suffixOffset = BS.length prefixAnchor + BS.length changes + 1
@@ -435,8 +435,8 @@ propMiddleCorruption cases =
 propLexicalCorruption :: [SeedCase] -> Property
 propLexicalCorruption cases =
     forAllBlind (genLexical cases) $ \(seedCase, profile, boundary, mutation) ->
-        let prefixAnchor = seedCasePrefixes seedCase !! (boundary - 1)
-            suffixAnchor = seedCaseSuffixes seedCase !! (boundary - 1)
+        let prefixAnchor = anchorAt boundary (seedCasePrefixes seedCase)
+            suffixAnchor = anchorAt boundary (seedCaseSuffixes seedCase)
             corrupt = prefixAnchor <> mutationBytes mutation <> "\n" <> suffixAnchor
             context =
                 mutationContext
@@ -537,3 +537,6 @@ assertSingleStatementValid label profile sql =
         Right (ParsedScript statements) -> do
             assertEqual (label <> ": statement count") 1 (length statements)
             for_ statements (validateStatementInvariants sql)
+
+anchorAt :: Int -> [ByteString] -> ByteString
+anchorAt idx xs = fromMaybe BS.empty (listToMaybe (drop (idx - 1) xs))

@@ -16,7 +16,9 @@ module Occam.Dependency.Barrier (
 ) where
 
 import Data.Foldable qualified as Foldable
+import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (Name (..))
@@ -42,13 +44,12 @@ import Occam.Dependency.State (
 -- | Schema barrier keys inferred from multi-part relation qualifiers.
 relationSchemaBarrierKeys :: RelationKey -> [BarrierKey]
 relationSchemaBarrierKeys (RelationKey _ name) =
-    case nameParts name of
-        [] -> []
-        [_] -> []
-        parts ->
-            let prefixes = [Name (take n parts) | n <- [1 .. length parts - 1]]
-                lastPrefix = [Name [last (init parts)]]
+    case unsnoc (nameParts name) of
+        Just (prefixParts@(_ : _), _) ->
+            let prefixes = [Name (take n (nameParts name)) | n <- [1 .. length prefixParts]]
+                lastPrefix = [Name [lastPart] | (_, lastPart) <- maybeToList (unsnoc prefixParts)]
              in map SchemaBarrierKey (dedupe (prefixes ++ lastPrefix))
+        _ -> []
 
 -- | Deduplicate an 'Ord' list via set conversion.
 dedupe :: (Ord a) => [a] -> [a]

@@ -22,7 +22,7 @@ module Occam.Dependency.Resolve (
     resolveObjectKeys,
 ) where
 
-import Data.List (find)
+import Data.List (find, unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Occam.Core.Schema (
@@ -75,8 +75,9 @@ qualifyReferenceName = qualifyObjectName
 -- | Qualify the target name of a @RENAME@ operation, preserving the old schema when unqualified.
 qualifyRenameName :: Name -> Name -> Name
 qualifyRenameName (Name oldParts) newName@(Name newParts)
-    | length oldParts > 1 && length newParts == 1 =
-        Name (init oldParts ++ newParts)
+    | Just (prefixParts@(_ : _), _) <- unsnoc oldParts
+    , [_] <- newParts =
+        Name (prefixParts ++ newParts)
     | otherwise = newName
 
 -- | Fallback 'RelationKey' derived solely from session rules when no matching catalog entry exists.

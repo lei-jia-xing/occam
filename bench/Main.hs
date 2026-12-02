@@ -7,7 +7,7 @@ import Control.Monad (forM, forM_, unless)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
-import Data.List (intercalate, stripPrefix)
+import Data.List (intercalate, stripPrefix, unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
@@ -529,6 +529,8 @@ runTimingBenchmarks = do
         targets512 = drop (length ids512 - 8) ids512
         stmts512 = map unitStatement units512
         keptEven = Set.fromList [stmtId stmt | (i, stmt) <- zip [0 :: Int ..] stmts512, even i]
+    target64 <- maybe (die "missing 64-statement benchmark target") (pure . snd) (unsnoc targets64)
+    target512 <- maybe (die "missing 512-statement benchmark target") (pure . snd) (unsnoc targets512)
     cache <- newCache Map.empty
     let candidateKey = BSC.pack "SELECT * FROM t0 WHERE a = 1;"
         nonExistentKey = BSC.pack "SELECT * FROM non_existent WHERE x = 999;"
@@ -615,10 +617,10 @@ runTimingBenchmarks = do
                     ]
                 , bgroup
                     "backward-slice"
-                    [ bench "64" $ whnf (Set.size . flip backwardSlice graph64) (last targets64)
+                    [ bench "64" $ whnf (Set.size . flip backwardSlice graph64) target64
                     , bcompare "$NF == \"64\" && $(NF-1) == \"backward-slice\"" $
                         bench "512" $
-                            whnf (Set.size . flip backwardSlice graph512) (last targets512)
+                            whnf (Set.size . flip backwardSlice graph512) target512
                     ]
                 , bgroup
                     "close-set"

@@ -147,7 +147,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for process-group reaping, budg
 make build        # Build Haskell library and occam binary
 make test         # Run Haskell test & fuzz suites (-Werror)
 make weeder       # Detect dead code across built components from .hie files
-make check        # Full gate: fmt, hlint, build, weeder, tests, harness tests, Lean 4 proofs
+make stan         # Run curated static analysis checks from .stan.toml and .hie files
+make check        # Full gate: fmt, hlint, build, weeder, stan, tests, harness tests, Lean 4 proofs
 ```
 
 `cabal.project` applies `-Werror -fwrite-ide-info` consistently and sets package optimization to

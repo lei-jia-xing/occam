@@ -14,6 +14,7 @@ module Occam.Dependency.Rename (
 ) where
 
 import Data.Foldable qualified as Foldable
+import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
@@ -279,8 +280,8 @@ renameIndexKey :: IndexSchemaPlacement -> RelationKey -> IndexKey -> IndexKey
 renameIndexKey _ new (TableIndexKey _ ident) = TableIndexKey new ident
 renameIndexKey IndexTableSchema new (NamedIndexKey name)
     | [_] <- nameParts name
-    , newParts@(_ : _ : _) <- nameParts (relationKeyName new) =
-        NamedIndexKey (Name (init newParts ++ nameParts name))
+    , Just (prefixParts@(_ : _), _) <- unsnoc (nameParts (relationKeyName new)) =
+        NamedIndexKey (Name (prefixParts ++ nameParts name))
 renameIndexKey _ _ key = key
 
 moveRelationTrigger ::

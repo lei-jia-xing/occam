@@ -146,8 +146,8 @@ isSqliteErrorStart stripped =
             Just r ->
                 let afterLine = case T.stripPrefix " near line " r of
                         Just rLine ->
-                            let digits = T.takeWhile isDigit rLine
-                             in if T.null digits then r else T.drop (T.length digits) rLine
+                            let (digits, restAfter) = T.span isDigit rLine
+                             in if T.null digits then r else restAfter
                         Nothing -> r
                  in case T.stripPrefix ":" afterLine of
                         Just _ -> True

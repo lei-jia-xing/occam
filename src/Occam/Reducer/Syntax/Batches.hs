@@ -170,7 +170,9 @@ combineLiteralEdits sql first rest =
         }
     where
         ordered = sortOn parserEditStart (first : rest)
-        start = minimum (map parserEditStart ordered)
+        start = case ordered of
+            (s : _) -> parserEditStart s
+            [] -> parserEditStart first
         (end, parts) = Foldable.foldl' append (start, []) ordered
         append (previous, acc) edit =
             ( parserEditEnd edit

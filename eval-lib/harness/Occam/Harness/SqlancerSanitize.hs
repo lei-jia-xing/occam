@@ -8,6 +8,7 @@ module Occam.Harness.SqlancerSanitize (
 ) where
 
 import Control.Applicative ((<|>))
+import Control.Monad (guard)
 import Data.Aeson (ToJSON (..), Value (..), object, (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
@@ -209,13 +210,10 @@ matchesEllipsisMore :: Text -> Bool
 matchesEllipsisMore body = fromBool do
     afterDots <- T.stripPrefix "..." body
     afterWs1 <- skipWs1 afterDots
-    let digits = T.takeWhile isDigit afterWs1
-        afterDigits = T.drop (T.length digits) afterWs1
-    if T.null digits
-        then Nothing
-        else do
-            afterWs2 <- skipWs1 afterDigits
-            if afterWs2 == "more" then Just () else Nothing
+    let (digits, afterDigits) = T.span isDigit afterWs1
+    guard (not (T.null digits))
+    afterWs2 <- skipWs1 afterDigits
+    guard (afterWs2 == "more")
 
 isDbLifecycle :: Maybe Text -> Text -> Bool
 isDbLifecycle loggedDb stripped =
@@ -276,8 +274,9 @@ eatDbPattern loggedDb txt =
 
         matchGeneratedDb s = do
             rest <- stripPrefixCI "database" s
-            let digits = T.takeWhile isDigit rest
-            if T.null digits then Nothing else Just (T.drop (T.length digits) rest)
+            let (digits, afterDigits) = T.span isDigit rest
+            guard (not (T.null digits))
+            pure afterDigits
 
         matchLoggedDb s = case loggedDb of
             Just dbName | not (T.null dbName) -> stripPrefixCI dbName s
@@ -289,11 +288,12 @@ consumeOptionalSemicolonEnd txt =
      in if T.null t || t == ";" then Just () else Nothing
 
 stripPrefixCI :: Text -> Text -> Maybe Text
-stripPrefixCI prefix txt
-    | T.length txt < T.length prefix = Nothing
-    | otherwise =
-        let (hd, tl) = T.splitAt (T.length prefix) txt
-         in if T.map toLower hd == T.map toLower prefix then Just tl else Nothing
+stripPrefixCI prefix txt = case T.uncons prefix of
+    Nothing -> Just txt
+    Just (pc, prest) -> do
+        (tc, trest) <- T.uncons txt
+        guard (toLower pc == toLower tc)
+        stripPrefixCI prest trest
 
 isWordChar :: Char -> Bool
 isWordChar c = isAsciiLower c || isAsciiUpper c || isDigit c || c == '_'

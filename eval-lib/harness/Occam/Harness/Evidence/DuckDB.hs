@@ -276,8 +276,8 @@ consumeDuckDbNonfatalError header linesAfter =
 isDuckDbLineEcho :: Text -> Bool
 isDuckDbLineEcho s = case T.stripPrefix "LINE " s of
     Just r ->
-        let d = T.takeWhile isDigit r
-         in not (T.null d) && ":" `T.isPrefixOf` T.drop (T.length d) r
+        let (d, afterD) = T.span isDigit r
+         in not (T.null d) && ":" `T.isPrefixOf` afterD
     Nothing -> False
 
 isDuckDbCaretEnd :: Text -> Bool

@@ -490,14 +490,16 @@ boundaryRegressions =
             let sql =
                     "CREATE FUNCTION f() RETURNS void AS BEGIN FOR i IN 1..10 LOOP WHILE x > 0 LOOP SELECT i; END LOOP; END LOOP; END; SELECT 1;"
             units <- either (assertFailure . show) pure (splitSQL (dialectProfile PostgreSQL) sql)
-            assertEqual "function and trailing statement" 2 (length units)
-            assertEqual "trailing statement" "SELECT 1" (sliceUnit sql (last units))
+            case units of
+                [_, trailing] -> assertEqual "trailing statement" "SELECT 1" (sliceUnit sql trailing)
+                _ -> assertFailure ("expected 2 statements, got " <> show (length units))
         , testCase "unquoted end alias and column names do not close blocks" $ do
             let sql =
                     "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT end AS end FROM t; INSERT INTO log VALUES (1); END; SELECT 2;"
             units <- either (assertFailure . show) pure (splitSQL (dialectProfile SQLite) sql)
-            assertEqual "trigger and trailing statement" 2 (length units)
-            assertEqual "trailing statement" "SELECT 2" (sliceUnit sql (last units))
+            case units of
+                [_, trailing] -> assertEqual "trailing statement" "SELECT 2" (sliceUnit sql trailing)
+                _ -> assertFailure ("expected 2 statements, got " <> show (length units))
         , testCase "custom delimiters split attached words without changing ordinary dollar identifiers" $ do
             for_ [MySQL, MariaDB] $ \dialect -> do
                 let sql =

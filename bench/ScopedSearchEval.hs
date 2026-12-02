@@ -75,7 +75,7 @@ fixtures =
         100
     , Fixture
         "path-1000"
-        (indexed (take 1000 (cycle [0, 1])))
+        (indexed (concat (replicate 500 [0, 1])))
         (indexed (replicate 1000 1))
         (foldr (\i children -> [Node (scope [i, i + 1] (not . IntSet.null)) children]) [] [0 .. 998])
         Nothing

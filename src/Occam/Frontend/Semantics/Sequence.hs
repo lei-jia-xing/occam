@@ -12,6 +12,7 @@ module Occam.Frontend.Semantics.Sequence (
 ) where
 
 import Data.Foldable qualified as Foldable
+import Data.List (unsnoc)
 import Data.Maybe (isJust)
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -103,9 +104,7 @@ sequenceRefFromExpr rules = \case
 sequenceFunctionEffect ::
     SQLDialect -> Bool -> IdentifierRules -> AST.FunctionCall -> Maybe SequenceEffect
 sequenceFunctionEffect dialect pureEnabled rules fn = do
-    L _ identPart <- case AST.nameParts (locValue (AST.functionName fn)) of
-        [] -> Nothing
-        parts -> Just (last parts)
+    (_, L _ identPart) <- unsnoc (AST.nameParts (locValue (AST.functionName fn)))
     let rawLower = T.toLower (unquoteNamePart identPart)
     seqOp <- case rawLower of
         "nextval" -> Just ("nextval" :: Text)

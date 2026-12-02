@@ -727,15 +727,16 @@ resolveHarnessBinary = do
                             [takeDirectory (takeDirectory occPath) </> "occam-harness" </> "occam-harness"]
                     _ -> []
                 exeDir = takeDirectory exePath
+                upDirs n p = if n <= (0 :: Int) then p else upDirs (n - 1) (takeDirectory p)
                 exeSibs =
                     [ takeDirectory (takeDirectory exeDir) </> "occam-harness" </> "occam-harness"
-                    , iterate takeDirectory exeDir !! 4
+                    , upDirs 4 exeDir
                         </> "x"
                         </> "occam-harness"
                         </> "build"
                         </> "occam-harness"
                         </> "occam-harness"
-                    , iterate takeDirectory exeDir !! 5
+                    , upDirs 5 exeDir
                         </> "x"
                         </> "occam-harness"
                         </> "opt"

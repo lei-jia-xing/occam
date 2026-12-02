@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics (
 ) where
 
 import Data.Foldable qualified as Foldable
+import Data.List (unsnoc)
 import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -396,9 +397,10 @@ commentFacts ctx cmt baseFacts = case AST.commentTargetKind cmt of
             scopedRel target [] "COMMENT ON relation"
         | kind == AST.CommentColumn
         , Just (L _ (AST.Name parts)) <- AST.commentTarget cmt
-        , length parts >= 2
-        , Just target <- relationRef ctx (AST.Name (init parts)) ->
-            let colIdent = canonicalIdent ctx IdentColumn (locValue (last parts))
+        , Just (relParts, lastPart) <- unsnoc parts
+        , not (null relParts)
+        , Just target <- relationRef ctx (AST.Name relParts) ->
+            let colIdent = canonicalIdent ctx IdentColumn (locValue lastPart)
              in scopedRel target [colIdent] "COMMENT ON column"
         | kind `elem` [AST.CommentTrigger, AST.CommentPolicy, AST.CommentRule, AST.CommentConstraint]
         , Just (L _ tblName) <- AST.commentOnTable cmt

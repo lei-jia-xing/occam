@@ -106,18 +106,17 @@ normalizeVolatileTokens = T.unwords . T.words . replaceTokens
 
         stripHex t = case T.stripPrefix "0x" t of
             Just after0x ->
-                let digits = T.takeWhile isHexDigit after0x
-                 in if T.null digits then Nothing else Just (T.drop (T.length digits) after0x)
+                let (digits, afterHex) = T.span isHexDigit after0x
+                 in if T.null digits then Nothing else Just afterHex
             Nothing -> Nothing
 
         stripUuid t =
             let cand = T.take 36 t
                 after = T.drop 36 t
-                beforeOk = True
                 afterOk = case T.uncons after of
                     Nothing -> True
                     Just (c, _) -> not (isAlphaNum c || c == '_')
-             in if T.length cand == 36 && beforeOk && afterOk && isUuidShape (T.unpack cand)
+             in if T.compareLength cand 36 == EQ && afterOk && isUuidShape (T.unpack cand)
                     then Just after
                     else Nothing
 
@@ -140,13 +139,11 @@ normalizeVolatileTokens = T.unwords . T.words . replaceTokens
 
         stripPid t = do
             afterKw <- T.stripPrefix "PID" t
-            let ws = T.takeWhile isSpace afterKw
+            let (ws, afterWs) = T.span isSpace afterKw
             if T.null ws
                 then Nothing
                 else do
-                    let afterWs = T.drop (T.length ws) afterKw
-                        digits = T.takeWhile isDigit afterWs
-                        afterDigits = T.drop (T.length digits) afterWs
+                    let (digits, afterDigits) = T.span isDigit afterWs
                     if T.null digits || maybe False ((\c -> isAlphaNum c || c == '_') . fst) (T.uncons afterDigits)
                         then Nothing
                         else Just afterDigits
@@ -211,17 +208,17 @@ parseStackFrame rawLine =
 parseAsanFrame :: Text -> Maybe Text
 parseAsanFrame line = do
     afterHash <- T.stripPrefix "#" line
-    let frameNum = T.takeWhile isDigit afterHash
+    let (frameNum, afterFrame) = T.span isDigit afterHash
     if T.null frameNum
         then Nothing
         else do
-            afterNum <- skipWs1 (T.drop (T.length frameNum) afterHash)
+            afterNum <- skipWs1 afterFrame
             after0x <- T.stripPrefix "0x" afterNum
-            let hexAddr = T.takeWhile isHexDigit after0x
+            let (hexAddr, afterHex) = T.span isHexDigit after0x
             if T.null hexAddr
                 then Nothing
                 else do
-                    afterAddr <- skipWs1 (T.drop (T.length hexAddr) after0x)
+                    afterAddr <- skipWs1 afterHex
                     case T.stripPrefix "in" afterAddr >>= skipWs1 of
                         Just rest -> parseAsanIn rest
                         Nothing -> parseAsanModOnly afterAddr
@@ -335,12 +332,11 @@ parseClickHouseFrame line =
             | otherwise = s
 
         spanClickHouseNum s =
-            let d1 = T.takeWhile isDigit s
-                r1 = T.drop (T.length d1) s
+            let (d1, r1) = T.span isDigit s
              in case T.stripPrefix "." r1 of
                     Just r2 ->
-                        let d2 = T.takeWhile isDigit r2
-                         in if T.null d2 then (d1, r1) else (d1 <> "." <> d2, T.drop (T.length d2) r2)
+                        let (d2, r3) = T.span isDigit r2
+                         in if T.null d2 then (d1, r1) else (d1 <> "." <> d2, r3)
                     Nothing -> (d1, r1)
 
         stripAtAddr txt = case T.breakOnEnd " @ 0x" txt of
@@ -382,7 +378,7 @@ parseClickHouseFrame line =
 
 stripChTimestampLine :: Text -> Maybe Text
 stripChTimestampLine s
-    | T.length s >= 19
+    | T.compareLength s 19 /= LT
         && isChDate (T.unpack (T.take 19 s)) = do
         let (_, openB) = T.breakOn "[" s
         if T.null openB

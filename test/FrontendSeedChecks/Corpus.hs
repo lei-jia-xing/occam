@@ -31,6 +31,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (for_)
 import Data.Foldable qualified as Foldable
+import Data.List (unsnoc)
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -597,7 +598,7 @@ assertCleanLexer label profile sql = do
         )
     assertBool
         (label <> ": lexer consumes the whole input")
-        (null tokens' || spanEnd (locSpan (last tokens')) == BS.length sql)
+        (maybe True ((== BS.length sql) . spanEnd . locSpan . snd) (unsnoc tokens'))
     assertEqual
         (label <> ": lexer byte round-trip")
         sql

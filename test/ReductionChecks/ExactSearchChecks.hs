@@ -6,7 +6,8 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
-import Data.List (find, nub, sortOn, subsequences)
+import Data.List (find, sortOn, subsequences)
+import Data.Set qualified as Set
 import Occam.Certificate (buildEarlyRejectCertifier, missingDefinitionCertificate)
 import Occam.Core (OracleOutcome (..))
 import Occam.Oracle.Sqlite (generateSqliteContractWithTrace, sqliteContractOracle)
@@ -57,7 +58,8 @@ checks =
                 provesRejection rejected candidate =
                     matchesCertificate candidate rejected
                         && not (any isAccepted (filter (matchesCertificate candidate) masks))
-                expected = minimum [cost mask | mask <- masks, isAccepted mask]
+            expected <-
+                requireMinimum "expected at least one accepted mask" [cost mask | mask <- masks, isAccepted mask]
             forM_ [certificate, const Nothing] $ \explain -> do
                 calls <- newIORef []
                 let oracle mask = do
@@ -68,7 +70,7 @@ checks =
                 assertEqual "conclusive search" ExactOptimal (exactStatus result)
                 assertBool "result accepted" (isAccepted (exactKept result))
                 assertEqual "same weight as exhaustive optimum" expected (cost (exactKept result))
-                assertEqual "no repeated probes" observed (nub observed)
+                assertEqual "no repeated probes" (length observed) (Set.size (Set.fromList observed))
     , testCase "Exact search can cross a single-deletion fixed point" $ do
         let weights = IntMap.fromList [(1, 5), (2, 4), (3, 1)]
             domain = IntMap.keysSet weights
@@ -158,7 +160,10 @@ checks =
                 when
                     (matchesCertificate certificate kept)
                     (assertEqual "every matching native completion rejects" OracleRejected outcome)
-        let expected = minimum [BS.length (render kept) | (kept, OracleAccepted) <- outcomes]
+        expected <-
+            requireMinimum
+                "expected at least one accepted subset"
+                [BS.length (render kept) | (kept, OracleAccepted) <- outcomes]
         pool <- outcomePool oracle
         (candidate, result) <- searchExactAcceptedStatements Nothing pool sql statements explain
         closeOraclePool pool
@@ -179,3 +184,8 @@ checks =
 
 subsets :: IntSet -> [IntSet]
 subsets = map IntSet.fromList . subsequences . IntSet.toAscList
+
+requireMinimum :: (Ord a, Num a) => String -> [a] -> IO a
+requireMinimum label = \case
+    [] -> assertFailure label >> pure 0
+    (x : xs) -> pure (foldl' min x xs)

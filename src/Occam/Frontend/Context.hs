@@ -253,9 +253,7 @@ unitSource ctx = unsafeSliceSpan (ctxUnitSpan ctx) (ctxSource ctx)
 unquoteNamePart :: AST.NamePart -> Text
 unquoteNamePart (AST.NamePart raw quoted)
     | not quoted = text
-    | T.length text >= 4
-    , let (pfx, rest) = T.splitAt 3 text
-    , pfx == "U&\"" || pfx == "u&\""
+    | Just rest <- stripUnicodePrefix text
     , Just (interior, '"') <- T.unsnoc rest =
         T.replace "\"\"" "\"" interior
     | otherwise = case (T.uncons text, T.unsnoc (T.drop 1 text)) of
@@ -265,6 +263,9 @@ unquoteNamePart (AST.NamePart raw quoted)
         _ -> text
     where
         text = TE.decodeUtf8 raw
+        stripUnicodePrefix t = case T.stripPrefix "U&\"" t of
+            Just rest -> Just rest
+            Nothing -> T.stripPrefix "u&\"" t
 
 {- | Unquote a SQL quoted string or identifier literal, returning 'Nothing' if
 delimiters do not match or backslash escapes are present.

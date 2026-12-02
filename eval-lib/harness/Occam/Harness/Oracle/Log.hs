@@ -277,7 +277,7 @@ readContainerStdoutLogs cname sinceIso = do
 
 tailText :: Int -> Text -> Text
 tailText limit txt
-    | T.length txt <= limit = txt
+    | T.compareLength txt limit /= GT = txt
     | otherwise = T.takeEnd limit txt
 
 nonEmptyText :: Text -> Maybe Text

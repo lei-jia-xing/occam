@@ -572,9 +572,9 @@ parseSysVarName ctx raw = do
         foldOne idx part =
             let cls = if idx + 1 < n then IdentRelation else IdentOther
                 trimmed = T.strip part
-             in if T.isPrefixOf "`" trimmed && T.isSuffixOf "`" trimmed && T.length trimmed >= 2
-                    then Just (foldIdentText (ctxIdentRules ctx) cls True (T.drop 1 (T.dropEnd 1 trimmed)))
-                    else Just (foldIdentText (ctxIdentRules ctx) cls False trimmed)
+             in case T.stripPrefix "`" trimmed >>= T.stripSuffix "`" of
+                    Just inner -> Just (foldIdentText (ctxIdentRules ctx) cls True inner)
+                    Nothing -> Just (foldIdentText (ctxIdentRules ctx) cls False trimmed)
     Core.Name <$> zipWithM foldOne [0 ..] parts
 
 searchPathValue :: AnalysisContext -> [AST.Expr] -> Maybe Core.SearchPathValue

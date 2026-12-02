@@ -16,7 +16,6 @@ module Occam.Frontend.Columns.Analysis (
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum, isAsciiUpper, toLower)
-import Data.List (nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing, listToMaybe, mapMaybe)
@@ -521,13 +520,19 @@ recoverStars readsList = \case
         let stmt = unwrapExplainAnalyze rawStmt
             (starredRefs, unknownSource) = collectStmtStars (dialectId profile) rules stmt
             matched =
-                nub
+                ordNub
                     [ nr
                     | nr <- emptyColReads
                     , any (starMatchesRead nr) starredRefs
                     ]
          in (matched, unknownSource)
     where
+        ordNub = go Set.empty
+            where
+                go _ [] = []
+                go seen (x : xs)
+                    | Set.member x seen = go seen xs
+                    | otherwise = x : go (Set.insert x seen) xs
         emptyColReads =
             [ Core.readSource r
             | r <- readsList

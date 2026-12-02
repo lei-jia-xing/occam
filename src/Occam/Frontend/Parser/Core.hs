@@ -112,6 +112,7 @@ import Data.ByteString (ByteString)
 import Data.Foldable as Foldable (find, foldl', traverse_)
 import Data.Functor (($>))
 import Data.HashSet qualified as HashSet
+import Data.List (unsnoc)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text.Encoding qualified as TE
@@ -319,8 +320,7 @@ wordIn ws raw = any (`asciiEqCI` raw) ws
 
 -- | Last element of a list, if any.
 lastMaybe :: [a] -> Maybe a
-lastMaybe [] = Nothing
-lastMaybe xs = Just (last xs)
+lastMaybe = fmap snd . unsnoc
 
 -- ---------------------------------------------------------------------------
 -- Spans and token primitives

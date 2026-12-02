@@ -21,6 +21,7 @@ import System.Process (
     waitForProcess,
  )
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure)
+import Text.Read (readMaybe)
 
 import BatchRunnerChecks.Support
 
@@ -125,7 +126,7 @@ testBatchLocalEmbeddedRealOccam = withTempDir "occam-batch-e2e" \td -> do
         =<< doesFileExist (outProfiles </> "aggregated_stats.json")
 
     -- C) run_config_hash checkpoint invalidation on resume (--timeout changed 30 -> 25)
-    callsBeforeResume <- read <$> readStrictText engCounter :: IO Int
+    callsBeforeResume <- readCounterFile engCounter
     (ecResSame, _, _, errResSame) <-
         runHarnessJson
             envList
@@ -153,7 +154,7 @@ testBatchLocalEmbeddedRealOccam = withTempDir "occam-batch-e2e" \td -> do
             , outProfiles
             ]
     assertEqual ("same-hash resume failed: " <> errResSame) ExitSuccess ecResSame
-    callsAfterSame <- read <$> readStrictText engCounter :: IO Int
+    callsAfterSame <- readCounterFile engCounter
     assertEqual "identical run_config_hash makes zero engine calls" callsBeforeResume callsAfterSame
 
     (ecResChanged, _, _, errResChanged) <-
@@ -183,7 +184,7 @@ testBatchLocalEmbeddedRealOccam = withTempDir "occam-batch-e2e" \td -> do
             , outProfiles
             ]
     assertEqual ("changed-hash resume failed: " <> errResChanged) ExitSuccess ecResChanged
-    callsAfterChanged <- read <$> readStrictText engCounter :: IO Int
+    callsAfterChanged <- readCounterFile engCounter
     assertBool "changed run_config_hash must re-execute job" (callsAfterChanged > callsAfterSame)
 
     -- D) --max-oracle-executions cap -> JobCensored
@@ -451,3 +452,8 @@ testBatchLocalEmbeddedSigintResume = withTempDir "occam-batch-sigint" \td -> do
     (ecRes, sumRes, outRes, errRes) <- runHarnessJson envList resumeArgs
     assertEqual ("SIGINT resume failed: " <> outRes <> errRes) ExitSuccess ecRes
     assertRunCounts "sigint resume" outDir sumRes 2 2 0 0
+
+readCounterFile :: FilePath -> IO Int
+readCounterFile path = do
+    raw <- readStrictText path
+    maybe (assertFailure ("invalid counter in " <> path <> ": " <> raw) >> pure 0) pure (readMaybe raw)

@@ -1,0 +1,150 @@
+# Curated Stan (Haskell STatic ANalyser) checks.
+#
+# Stan's default ruleset produces ~2k low-signal observations on strict Haskell
+# codebases (infinite-list guards for reverse/length/sum, `_` pattern matching,
+# large tuples, Char8.pack). We opt out of everything first and enable only
+# high-signal partial-function and complexity/correctness checks.
+
+[[check]]
+type = "Exclude"
+scope = "all"
+filter = "all"
+
+# --- Partial functions ------------------------------------------------------
+
+[[check]]
+type = "Include"
+id = "STAN-0001" # head
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0002" # tail
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0003" # init
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0004" # last
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0005" # (!!)
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0006" # cycle
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0007" # genericIndex
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0008" # fromJust
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0009" # read
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0013" # maximum
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0014" # minimum
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0015" # maximumBy
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0016" # minimumBy
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0017" # foldl1
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0018" # foldl1'
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0019" # foldr1
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0020" # Data.List.NonEmpty.fromList
+scope = "all"
+
+# --- High-signal anti-patterns ----------------------------------------------
+
+[[check]]
+type = "Include"
+id = "STAN-0201" # [0 .. length xs] off-by-one
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0202" # lazy Data.Foldable.foldl
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0204" # slow HashMap size
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0205" # slow HashSet size
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0207" # Foldable misuse on Maybe/Either/tuples
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0208" # O(n) Data.Text.length
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0209" # O(n^2) Data.List.nub
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0211" # FilePath </> on URLs
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0214" # explicit comparison instead of Ord compare
+scope = "all"
+
+[[check]]
+type = "Include"
+id = "STAN-0301" # Missing fixity declaration
+scope = "all"

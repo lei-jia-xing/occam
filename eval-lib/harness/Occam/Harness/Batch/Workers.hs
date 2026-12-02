@@ -28,7 +28,7 @@ import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', readIORef)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -73,7 +73,7 @@ initWorkers cfg opts plan runTag stopRef spawnedRef = do
         nWorkers = settings.workers
         externals = plan.externalContainers
     forM [0 .. nWorkers - 1] \wid -> do
-        let mExt = if wid < length externals then Just (externals !! wid) else Nothing
+        let mExt = listToMaybe (drop wid externals)
             backend
                 | pOpts.localEmbedded = BackendLocalEmbedded opts.engineBin
                 | Just ext <- mExt = BackendExternal ext

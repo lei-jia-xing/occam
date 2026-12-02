@@ -13,6 +13,7 @@ import Data.IntSet (IntSet)
 import Data.IntSet qualified as IS
 import Data.Text (Text)
 import Data.Text qualified as T
+import Text.Read (readMaybe)
 
 data Anchor
     = AnchorStart
@@ -219,17 +220,20 @@ expandBounds atom minRep (Just maxRep)
         pure (ASTSeq (replicate minRep atom <> replicate (maxRep - minRep) (ASTOpt atom)))
 
 parseBraceCount :: String -> Maybe (Int, Maybe Int, String)
-parseBraceCount src =
+parseBraceCount src = do
     let (mDigits, rest1) = span isDigit src
-     in case (mDigits, rest1) of
-            (_ : _, '}' : after) -> Just (read mDigits, Just (read mDigits), after)
-            (_ : _, ',' : '}' : after) -> Just (read mDigits, Nothing, after)
-            (_ : _, ',' : rest2) ->
-                let (nDigits, rest3) = span isDigit rest2
-                 in case (nDigits, rest3) of
-                        (_ : _, '}' : after) -> Just (read mDigits, Just (read nDigits), after)
-                        _ -> Nothing
-            _ -> Nothing
+    mVal <- readMaybe mDigits
+    case rest1 of
+        '}' : after -> Just (mVal, Just mVal, after)
+        ',' : '}' : after -> Just (mVal, Nothing, after)
+        ',' : rest2 -> do
+            let (nDigits, rest3) = span isDigit rest2
+            case rest3 of
+                '}' : after -> do
+                    nVal <- readMaybe nDigits
+                    Just (mVal, Just nVal, after)
+                _ -> Nothing
+        _ -> Nothing
 
 parseAtom :: String -> Either String (AST, String)
 parseAtom [] = Left "Unexpected end of regex"

@@ -6,7 +6,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.IORef (modifyIORef', newIORef, readIORef)
-import Data.List (elemIndex, subsequences)
+import Data.List (elemIndex, subsequences, unsnoc)
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text.Encoding qualified as TE
@@ -227,8 +227,10 @@ checks =
         forM_ (subsequences edits) $ \available -> do
             let selected = selectIndependentEdits available
                 best =
-                    maximum
-                        (0 : [saved | editsToApply <- subsequences available, Just saved <- [renderedSavings editsToApply]])
+                    foldl'
+                        max
+                        0
+                        [saved | editsToApply <- subsequences available, Just saved <- [renderedSavings editsToApply]]
                 actual = if null selected then Just 0 else renderedSavings selected
             assertEqual ("available edits: " <> show available) (Just best) actual
     , testCase "ColumnAtomic refreshes bundles cleanly after EditList and AST batching in same statement" $ do
@@ -634,7 +636,7 @@ checks =
                    in "SELECT " <> value <> " WHERE " <> value <> " = " <> value <> ";"
                 | index <- [1 :: Int .. 42]
                 ]
-            earlier = init statements
+            earlier = maybe [] fst (unsnoc statements)
             sql = BSC.unlines statements
             expected = BSC.unlines (earlier ++ ["SELECT 42;"])
             accepts candidate =

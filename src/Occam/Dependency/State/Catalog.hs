@@ -48,6 +48,7 @@ module Occam.Dependency.State.Catalog (
 ) where
 
 import Data.Foldable qualified as Foldable
+import Data.List (unsnoc)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
@@ -466,7 +467,4 @@ nameSuffix (Name requested) (Name stored) =
         && drop (length stored - length requested) stored == requested
 
 nameLast :: Name -> Maybe Ident
-nameLast (Name parts) =
-    case parts of
-        [] -> Nothing
-        xs -> Just (last xs)
+nameLast (Name parts) = snd <$> unsnoc parts

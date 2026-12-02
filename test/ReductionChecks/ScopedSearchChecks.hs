@@ -98,8 +98,11 @@ checks =
                 localRounds domain table' =
                     let cheaper = sortOn cost (filter (/= domain) (masks domain))
                      in maybe (length cheaper) (+ 1) (findIndex (`Set.member` table') cheaper)
-                expectedRounds = maximum (0 : zipWith localRounds domains accepting)
-                expectedCost = minimum [cost kept | kept <- masks (IntMap.keysSet weights), and (verdicts kept)]
+                expectedRounds = foldl' max 0 (zipWith localRounds domains accepting)
+            expectedCost <-
+                case [cost kept | kept <- masks (IntMap.keysSet weights), and (verdicts kept)] of
+                    [] -> assertFailure "expected at least one globally acceptable subset" >> pure 0
+                    (c : cs) -> pure (foldl' min c cs)
             result <- searchScopedBlocksFromAccepted weights blocks observe
             observed <- readIORef queries
             case result of

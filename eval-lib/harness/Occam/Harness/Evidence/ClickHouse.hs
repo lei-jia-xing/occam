@@ -10,6 +10,7 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Occam.Harness.Evidence.Common (
+    afterMarker,
     clickHouseConnectionLostPhrases,
     hasAsanInLine,
     looksLikeBacktraceLine,
@@ -160,15 +161,11 @@ extractClickHouseEvidence serverLogText stderrText =
                 compOpt = if T.null comp then Nothing else Just comp
 
 parseClickHouseSupervisorExit :: Text -> Maybe Int
-parseClickHouseSupervisorExit line = case T.breakOn "clickhouse-server terminated (exit status: " line of
-    (_, rest)
-        | not (T.null rest) ->
-            let after = T.drop 42 rest
-                digits = T.takeWhile isDigit after
-             in case T.stripPrefix ")" (T.drop (T.length digits) after) of
-                    Just _ | not (T.null digits) -> readMaybe (T.unpack digits)
-                    _ -> Nothing
-    _ -> Nothing
+parseClickHouseSupervisorExit line = do
+    after <- afterMarker "clickhouse-server terminated (exit status: " line
+    let (digits, afterDigits) = T.span isDigit after
+    guard (not (T.null digits) && ")" `T.isPrefixOf` afterDigits)
+    readMaybe (T.unpack digits)
 
 parseClickHouseLogLine :: Text -> Maybe (Text, Text, Text)
 parseClickHouseLogLine line = do
@@ -256,8 +253,8 @@ splitQuerySignal msg = case T.breakOn "(query:" msg of
                     headValid = not (T.null headTok) && T.all (\c -> isAlphaNum c || c `elem` (" _-" :: String)) headTok
                  in case T.stripPrefix "(" parenRest of
                         Just inP ->
-                            let digits = T.takeWhile isDigit inP
-                             in headValid && not (T.null digits) && T.drop (T.length digits) inP == ")"
+                            let (digits, afterDigits) = T.span isDigit inP
+                             in headValid && not (T.null digits) && afterDigits == ")"
                         Nothing -> headValid
     _ -> Nothing
 
@@ -266,9 +263,9 @@ parseReceivedSignalPhrase txt = do
     after <- T.stripPrefix "Received signal " txt
     case T.break (== '(') after of
         (_desc, afterParen)
-            | not (T.null afterParen) ->
-                let digits = T.takeWhile isDigit (T.drop 1 afterParen)
-                 in if not (T.null digits) && ")" `T.isPrefixOf` T.drop (T.length digits) (T.drop 1 afterParen)
+            | Just inP <- T.stripPrefix "(" afterParen ->
+                let (digits, afterDigits) = T.span isDigit inP
+                 in if not (T.null digits) && ")" `T.isPrefixOf` afterDigits
                         then readMaybe (T.unpack digits)
                         else Nothing
         _ ->
@@ -292,10 +289,6 @@ parseChAssertion :: Text -> Maybe AssertionDetails
 parseChAssertion msg
     | "chassert" `T.isInfixOf` msg && "failed" `T.isInfixOf` msg =
         Just (AssertionDetails Nothing Nothing Nothing (Just (T.unwords (T.words msg))))
-    | Just rest <- findSuffix "Assertion failure:" msg <|> findSuffix "Assertion failure " msg =
+    | Just rest <- afterMarker "Assertion failure:" msg <|> afterMarker "Assertion failure " msg =
         Just (AssertionDetails Nothing Nothing Nothing (Just (T.unwords (T.words rest))))
     | otherwise = Nothing
-    where
-        findSuffix p s = case T.breakOn p s of
-            (_, r) | not (T.null r) -> Just (T.drop (T.length p) r)
-            _ -> Nothing

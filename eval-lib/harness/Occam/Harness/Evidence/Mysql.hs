@@ -154,7 +154,7 @@ parseMysqlLogHeader dbms line = do
                     | otherwise = Nothing
 
         isIso8601Z tok =
-            T.length tok >= 20
+            T.compareLength tok 20 /= LT
                 && T.isSuffixOf "Z" tok
                 && matchesDateTemplate "DDDD-DD-DDTDD:DD:DD" tok
 
@@ -182,7 +182,7 @@ parseMysqlLogHeader dbms line = do
 
         readMyCode s = case readBracketToken s of
             Just (tok, rest)
-                | "MY-" `T.isPrefixOf` tok && T.length tok == 9 && T.all isDigit (T.drop 3 tok) ->
+                | "MY-" `T.isPrefixOf` tok && T.compareLength tok 9 == EQ && T.all isDigit (T.drop 3 tok) ->
                     (Just tok, rest)
             _ -> (Nothing, s)
 

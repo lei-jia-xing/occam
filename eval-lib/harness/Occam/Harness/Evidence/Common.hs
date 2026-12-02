@@ -139,7 +139,10 @@ looksLikeBacktraceLine rawLine =
 -- | Split @haystack@ on the first occurrence of @marker@, returning text before and after it.
 splitOnFirst :: Text -> Text -> Maybe (Text, Text)
 splitOnFirst marker s = case T.breakOn marker s of
-    (before, rest) | not (T.null rest) -> Just (before, T.drop (T.length marker) rest)
+    (before, rest)
+        | not (T.null rest)
+        , Just after <- T.stripPrefix marker rest ->
+            Just (before, after)
     _ -> Nothing
 
 -- | Return the suffix immediately after the first occurrence of @marker@.

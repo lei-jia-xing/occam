@@ -9,6 +9,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Occam.Harness.Evidence.Common (
+    afterMarker,
     hasAsanInLine,
     makeFault,
     matchesDateTemplate,
@@ -180,8 +181,8 @@ isPgExcludedSeverity sev msg =
                 || hasCmdColon "parse " m
         hasCmdColon p m = case T.stripPrefix p m of
             Just rest ->
-                let tok = T.takeWhile (not . isSpace) rest
-                 in not (T.null tok) && ":" `T.isPrefixOf` T.drop (T.length tok) rest
+                let (tok, afterTok) = T.span (not . isSpace) rest
+                 in not (T.null tok) && ":" `T.isPrefixOf` afterTok
             Nothing -> False
 
 isPgCsvStart :: Text -> Bool
@@ -256,8 +257,7 @@ parsePgStderrLine line = do
 
         stripPgPid txt = case T.stripPrefix "[" txt of
             Just r ->
-                let digits = T.takeWhile isDigit r
-                    afterD = T.drop (T.length digits) r
+                let (digits, afterD) = T.span isDigit r
                  in case T.stripPrefix "]" afterD of
                         Just afterB
                             | not (T.null digits) ->
@@ -343,12 +343,8 @@ parsePgChildExit msg = do
     if code > 0 then Just (cPid, code) else Nothing
 
 parsePgChildPrefix :: Text -> Maybe (Int, Text)
-parsePgChildPrefix msg = case T.breakOn "server process (PID " msg of
-    (_, rest)
-        | not (T.null rest) ->
-            let after = T.drop 20 rest
-                digits = T.takeWhile isDigit after
-             in do
-                    pid <- if T.null digits then Nothing else readMaybe (T.unpack digits)
-                    pure (pid, T.drop (T.length digits) after)
-    _ -> Nothing
+parsePgChildPrefix msg = do
+    after <- afterMarker "server process (PID " msg
+    let (digits, rest) = T.span isDigit after
+    pid <- if T.null digits then Nothing else readMaybe (T.unpack digits)
+    pure (pid, rest)

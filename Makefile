@@ -1,4 +1,4 @@
-.PHONY: all build build-check test syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder dhall-gen dhall-check harness-check census-check proof-check check hooks dev clean completions install-completions
+.PHONY: all build build-check test syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder stan dhall-gen dhall-check harness-check census-check proof-check check hooks dev clean completions install-completions
 
 all: build
 
@@ -76,6 +76,13 @@ weeder:
 		nix develop --command weeder --require-hs-files --hie-directory dist-newstyle -N; \
 	fi
 
+stan:
+	@if command -v stan >/dev/null 2>&1; then \
+		stan --hiedir=dist-newstyle --cabal-file-path=occam.cabal -s; \
+	else \
+		nix develop --command stan --hiedir=dist-newstyle --cabal-file-path=occam.cabal -s; \
+	fi
+
 harness-check:
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		shellcheck -S style harness/*.sh; \
@@ -141,7 +148,7 @@ dhall-check:
 census-check:
 	cabal run -v0 occam-harness -- barrier-census benchmarks/real_fuzz_corpus --check > /dev/null
 
-check: fmt-check lint build-check weeder dhall-check test harness-check census-check proof-check
+check: fmt-check lint build-check weeder stan dhall-check test harness-check census-check proof-check
 
 
 hooks:

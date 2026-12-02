@@ -4,7 +4,7 @@ module Occam.Dependency.Enforcement (
 ) where
 
 import Data.Foldable qualified as Foldable
-import Data.List (find)
+import Data.List (find, unsnoc)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -78,16 +78,15 @@ resolveTableKey initial catalog ref
             ]
         searchKeys = namespaceKeys ++ searchPathKeys ++ [direct]
         firstExisting = find (`Map.member` catalog) searchKeys
-        uniqueSuffix
-            | null lowerParts = Nothing
-            | otherwise =
-                case [ key
-                     | key@(TableKey False stored) <- Map.keys catalog
-                     , not (null stored)
-                     , last stored == last lowerParts
-                     ] of
-                    [key] -> Just key
-                    _ -> Nothing
+        uniqueSuffix = do
+            (_, targetLast) <- unsnoc lowerParts
+            case [ key
+                 | key@(TableKey False stored) <- Map.keys catalog
+                 , Just (_, storedLast) <- [unsnoc stored]
+                 , storedLast == targetLast
+                 ] of
+                [key] -> Just key
+                _ -> Nothing
         orElse (Just key) _ = Just key
         orElse Nothing fallback = fallback
 
