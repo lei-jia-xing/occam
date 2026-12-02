@@ -294,8 +294,9 @@ statementOrderParser =
         ( long "statement-order"
             <> metavar "ORDER"
             <> help
-                "Statement ddmin search order: ranked-fallback (default), ranked, byte-weighted, complement-first, or subset-first"
-            <> completeWith ["ranked-fallback", "ranked", "byte-weighted", "complement-first", "subset-first"]
+                "Statement ddmin search order: ranked (default), ranked-fallback, byte-weighted, complement-first, subset-first, or bisect"
+            <> completeWith
+                ["ranked", "ranked-fallback", "byte-weighted", "complement-first", "subset-first", "bisect"]
         )
         <|> pure (rawStatementOrder defaultRawOptions)
 

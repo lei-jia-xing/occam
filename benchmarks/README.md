@@ -104,6 +104,35 @@ fixed to the canonical estimated-byte, bounded-preference-4, monotonic-resume
 policy; retired partition/serial/cursor/stable-tie ablation modes regressed calls
 by 25–97%, while quota 2/8 differed from quota 4 by at most 2%.
 
+To compare the default with `ranked-fallback`, `byte-weighted`, and `bisect`, run
+`"$bin" --external-search-eval 32 /tmp/search-calls-32.json +RTS -N1 -RTS`.
+Use `16`, `64`, or `unlimited` to repeat at other budgets. In a one-worker
+comparison with caching enabled, always selecting `ranked` gave the same
+uncapped final sizes as `ranked-fallback` on 21 black-box workloads and 34
+SQLite/DuckDB fixtures, with 1341 versus 1347 and 1073 versus 1074 calls,
+respectively. The native endpoints were identical at caps 32 and 64. The
+black-box cohort had one larger checkpoint at each cap with `ranked`. The
+largest relative increase was 66 to 77 bytes at cap 64, where another case
+improved from 531 to 404 bytes. `bisect` used 717 calls on the native cohort
+and left three larger endpoints, including a script with 35 instead of 3
+statements. Both `ranked-fallback` and `bisect` remain selectable with
+`--statement-order`.
+
+Separate ablations with `ranked` held fixed support semantic groups and prefix
+search in the default pipeline. Disabling groups increased native calls from
+1073 to 1215 and gave five larger checkpoints at cap 32. Disabling prefix
+search increased black-box calls from 1341 to 1397. At cap 32, one ClickHouse
+case grew from 5 to 37 statements and five black-box workloads got smaller.
+In the native cohort with traces hidden, disabling prefix search instead
+reduced uncapped calls from 2817 to 2726 with the same final sizes. Disabling
+rejection certificates when traces were available increased uncapped calls
+from 1073 to 2818 with the same final sizes.
+
+A separate `ranked` ablation disabled lane preference and singleton resumption
+together. It increased uncapped black-box calls from 1341 to 2746 for the same
+final sizes. At cap 32 it also produced three larger native checkpoints. The
+default `ranked` policy continues to use both scheduling rules.
+
 `--group-proposals-baseline` and `--group-proposals-noloc-baseline` exercise
 noncontiguous dependency and transaction proposals. A local projection-on/off
 comparison reduced tx-noop-block calls from 160 to 24 (precise) and 156 to 24

@@ -6,7 +6,7 @@ let defaults
     = { timeout = 10.0
       , jobs = 1
       , strategy = T.Strategy.full
-      , statement_order = T.StatementOrder.ranked-fallback
+      , statement_order = T.StatementOrder.ranked
       , column_mode = T.ColumnMode.off
       , slicing = True
       , closure = True
@@ -82,6 +82,7 @@ let statementOrderText =
           , byte-weighted = "byte-weighted"
           , complement-first = "complement-first"
           , subset-first = "subset-first"
+          , bisect = "bisect"
           }
           o
 

@@ -8,7 +8,7 @@ let DbmsId =
 let Strategy = < full | ddmin-only | audit-only >
 
 let StatementOrder =
-      < ranked-fallback | ranked | byte-weighted | complement-first | subset-first >
+      < ranked-fallback | ranked | byte-weighted | complement-first | subset-first | bisect >
 
 let ColumnMode = < off | atomic >
 

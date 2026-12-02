@@ -156,7 +156,9 @@ parseStatementOrder s = case map toLower s of
     "subset-first" -> Right StatementSubsetFirst
     "complement-first" -> Right StatementComplementFirst
     "byte-weighted" -> Right StatementByteWeighted
-    _ -> Left "Expected ranked-fallback, ranked, byte-weighted, complement-first, or subset-first"
+    "bisect" -> Right StatementBisect
+    _ ->
+        Left "Expected ranked-fallback, ranked, byte-weighted, complement-first, subset-first, or bisect"
 
 -- | Parse a CLI @--column-mode@ string (@off@ or @atomic@).
 parseColumnMode :: String -> Either String ColumnMode
@@ -233,7 +235,7 @@ defaultRawOptions =
         , rawSlicing = Default True
         , rawClosure = Default True
         , rawIntraStatement = Default False
-        , rawStatementOrder = Default statementRankedFallback
+        , rawStatementOrder = Default statementRanked
         , rawLiteralBatches = Default False
         , rawAstBatching = Default False
         , rawAdaptiveValues = Default False

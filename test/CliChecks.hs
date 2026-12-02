@@ -379,7 +379,7 @@ tests =
                     assertEqual "default strategy" (Just (String "full")) (Map.lookup "strategy" defaults)
                     assertEqual
                         "default statement_order"
-                        (Just (String "ranked-fallback"))
+                        (Just (String "ranked"))
                         (Map.lookup "statement_order" defaults)
                     assertEqual "default literal_batches" (Just (Bool False)) (Map.lookup "literal_batches" defaults)
                     assertEqual "default ast_batching" (Just (Bool False)) (Map.lookup "ast_batching" defaults)
@@ -679,6 +679,7 @@ tests =
                 assertBool "completion includes subset-first" ("subset-first" `isInfixOf` ordCompOut)
                 assertBool "completion includes complement-first" ("complement-first" `isInfixOf` ordCompOut)
                 assertBool "completion includes byte-weighted" ("byte-weighted" `isInfixOf` ordCompOut)
+                assertBool "completion includes bisect" ("bisect" `isInfixOf` ordCompOut)
 
                 (code, _, err) <-
                     runOccamCLI
@@ -688,7 +689,7 @@ tests =
                         , "--dialect"
                         , "sqlite"
                         , "--statement-order"
-                        , "complement-first"
+                        , "bisect"
                         , "--intra-statement"
                         , "--literal-batches"
                         , "--adaptive-values"
@@ -705,7 +706,9 @@ tests =
                 case eitherDecodeStrict' statsBytes :: Either String Value of
                     Left e -> assertFailure ("stats.json did not decode: " ++ e)
                     Right val -> do
-                        assertBool "stats missing statement_order" ("\"complement-first\"" `BSC.isInfixOf` statsBytes)
+                        assertBool
+                            "stats missing statement_order"
+                            ("\"statement_order\":\"bisect\"" `BSC.isInfixOf` statsBytes)
                         assertBool "stats missing literal_batches" ("\"literal_batches\":true" `BSC.isInfixOf` statsBytes)
                         assertBool "stats missing adaptive_values" ("\"adaptive_values\":true" `BSC.isInfixOf` statsBytes)
                         let _ = val

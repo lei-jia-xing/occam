@@ -121,6 +121,7 @@ Run `occam --help` for the full flag list, or use `--list-dialects`, `--list-str
 | `--timeout` / `--budget` / `--max-oracle-executions` | Per-probe timeout (`10s` default), total wall-time budget, uncached attempt cap |
 | `-j, --jobs N` | Max concurrent oracle/reset executions (`1` default; caller must isolate DB state) |
 | `--strategy STRATEGY` | `full` (default), `ddmin-only`, or `audit-only` |
+| `--statement-order ORDER` | `ranked` (default). `ranked-fallback` enables the former slice-based switch. `bisect` trades some joint-deletion coverage for fewer probes on many inputs. |
 | `--config FILE` | Load JSON option presets (e.g. from `config/generated/profiles/*.json`); explicit CLI flags override |
 | `--intra-statement` / `--column-mode MODE` | Opt-in exact-span intra-statement reduction and atomic column co-reduction (`off`\|`atomic`) |
 | `--completion bash\|zsh\|fish` | Emit shell completion script |
