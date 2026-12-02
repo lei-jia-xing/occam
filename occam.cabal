@@ -75,6 +75,7 @@ library
                     , Occam.Proposals
                     , Occam.Reducer
                     , Occam.Reducer.Exact
+                    , Occam.Reducer.Scoped
                     , Occam.Slicer
                     , Occam.Frontend.AST
                     , Occam.Frontend.Columns
@@ -359,6 +360,7 @@ test-suite occam-test
                     , ReductionChecks.BatchAndDeferralChecks
                     , ReductionChecks.CertificateChecks
                     , ReductionChecks.ExactSearchChecks
+                    , ReductionChecks.ScopedSearchChecks
                     , ReductionChecks.StatementSearchChecks
                     , ReductionChecks.Support
                     , ReductionChecks.SyntaxAndColumnChecks

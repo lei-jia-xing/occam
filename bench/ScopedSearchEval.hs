@@ -2,54 +2,97 @@
 module ScopedSearchEval (runScopedSearchEval, runScopedProbe) where
 
 import Control.Exception (evaluate)
-import Control.Monad (forM, unless)
+import Control.Monad (forM, forM_, unless)
+import Control.Monad.Trans.State.Strict (StateT (..))
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IntMap.Strict (IntMap)
+import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
-import Data.List (find, minimumBy, nub, sortOn, subsequences, transpose)
+import Data.List (find, sortOn, subsequences, transpose, uncons)
 import Data.Map.Strict qualified as Map
-import Data.Ord (comparing)
+import Data.Set qualified as Set
+import Data.Tree (Forest, Tree (Node), flatten)
 import GHC.Clock (getMonotonicTimeNSec)
+import Numeric.Natural (Natural)
+import Occam.Reducer.Scoped (ScopedSolution (..), ScopedTable (..), solveScopedForest)
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..), die, exitWith)
 import System.Process (readProcessWithExitCode)
 
+data Scope = Scope
+    { scopeEdits :: !IntSet
+    , scopeOracle :: !(IntSet -> Bool)
+    , scopeAdmissible :: !(IntSet -> Bool)
+    }
+
 data Fixture = Fixture
     { name :: !String
-    , colors :: ![Int]
-    , weights :: ![Int]
-    , scopes :: ![([Int], [Bool] -> Bool)]
-    , admissible :: !(IntSet -> Bool)
+    , colors :: !(IntMap Int)
+    , weights :: !(IntMap Natural)
+    , scopes :: !(Forest Scope)
+    , scalarSearch :: !(Maybe Search)
+    , expectedCost :: !Natural
     }
 
 fixtures :: [Fixture]
 fixtures =
     [ Fixture
         "disjoint"
-        (concat (replicate 3 [0, 1, 2]))
-        [1 .. 9]
-        [ ([0, 1, 2], \m -> m == [True, True, True] || m == [False, False, False])
-        , ([3, 4, 5], or)
-        , ([6, 7, 8], \m -> m == [True, True, True] || m == [False, True, False])
+        (indexed (concat (replicate 3 [0, 1, 2])))
+        (indexed [1 .. 9])
+        [ leaf (scope [0, 1, 2] (\kept -> IntSet.null kept || IntSet.size kept == 3))
+        , leaf (scope [3, 4, 5] (not . IntSet.null))
+        , leaf
+            ( (scope [6, 7, 8] (\kept -> IntSet.size kept == 3 || kept == IntSet.singleton 7))
+                { scopeAdmissible = IntSet.member 7
+                }
+            )
         ]
-        (IntSet.member 7)
+        (Just searchDisjoint)
+        12
     , Fixture
         "star"
-        (0 : replicate 6 1)
-        (replicate 7 1)
-        [([0, i], \m -> m == [True, True] || m == [False, i /= 2]) | i <- [1 .. 6]]
-        (const True)
+        (indexed (0 : replicate 6 1))
+        (indexed (replicate 7 1))
+        [Node (edge 1) [leaf (edge i) | i <- [2 .. 6]]]
+        (Just searchScalar)
+        5
+    , Fixture
+        "disjoint-300"
+        (indexed (concat (replicate 100 [0, 1, 2])))
+        (indexed (replicate 300 1))
+        [leaf (scope [i, i + 1, i + 2] (not . IntSet.null)) | i <- [0, 3 .. 297]]
+        (Just searchDisjoint)
+        100
+    , Fixture
+        "path-1000"
+        (indexed (take 1000 (cycle [0, 1])))
+        (indexed (replicate 1000 1))
+        (foldr (\i children -> [Node (scope [i, i + 1] (not . IntSet.null)) children]) [] [0 .. 998])
+        Nothing
+        -- The 500 disjoint edges (0,1), (2,3), ... each require one endpoint.
+        -- Keeping all odd IDs attains that bound.
+        500
     ]
+    where
+        indexed = IntMap.fromDistinctAscList . zip [0 ..]
+        leaf local = Node local []
+        scope ids oracle = Scope (IntSet.fromDistinctAscList ids) oracle (const True)
+        edge i = scope [0, i] $ \kept ->
+            let leafKept = IntSet.member i kept
+             in if IntSet.member 0 kept then leafKept else leafKept == (i /= 2)
 
 runScopedProbe :: String -> String -> String -> IO ()
 runScopedProbe fixtureName protocol bits = do
     fixture <- maybe (die "Unknown scoped fixture") pure (find ((== fixtureName) . name) fixtures)
-    unless (length bits == length (weights fixture) && all (`elem` ("01" :: String)) bits) $
+    let domain = IntMap.keys (weights fixture)
+    unless (length bits == length domain && all (`elem` ("01" :: String)) bits) $
         die "Invalid edit mask"
-    let kept = IntSet.fromDistinctAscList [i | (i, '1') <- zip [0 ..] bits]
-        verdicts = [check (project kept scope) | (scope, check) <- scopes fixture]
+    let kept = IntSet.fromDistinctAscList [i | (i, '1') <- zip domain bits]
+        verdicts = [scopeOracle local (project local kept) | local <- allScopes fixture]
     case protocol of
         "vector" -> putStrLn (encodeBits verdicts)
         "scalar" -> pure ()
@@ -60,15 +103,29 @@ runScopedSearchEval :: FilePath -> IO ()
 runScopedSearchEval output = do
     exe <- getExecutablePath
     reports <- forM fixtures $ \fixture -> do
-        let scopeColors = map (colors fixture !!)
-        unless (all (\(scope, _) -> let c = scopeColors scope in c == nub c) (scopes fixture)) $
-            die "Invalid scoped coloring"
+        forM_ (allScopes fixture) $ \local -> do
+            let ids = scopeEdits local
+                localColors = IntMap.restrictKeys (colors fixture) ids
+            unless
+                ( IntMap.keysSet localColors == ids
+                    && IntSet.size (IntSet.fromList (IntMap.elems localColors)) == IntSet.size ids
+                )
+                $ die "Invalid scoped coloring"
         vector <- observeRun exe fixture "vector" recoverVector
-        let scalarSearch = if name fixture == "disjoint" then recoverDisjoint else searchScalar
-        scalar <- observeRun exe fixture "scalar" scalarSearch
-        unless (cost fixture (fst vector) == cost fixture (fst scalar)) $
-            die "Scalar and vector costs disagree"
-        pure (object ["fixture" .= name fixture, "scalar" .= snd scalar, "vector" .= snd vector])
+        scalar <- traverse (observeRun exe fixture "scalar") (scalarSearch fixture)
+        unless (cost fixture (fst vector) == expectedCost fixture) $
+            die ("Vector cost disagrees with the known optimum for " ++ name fixture)
+        forM_ scalar $ \(kept, _) ->
+            unless (cost fixture kept == cost fixture (fst vector)) $
+                die "Scalar and vector costs disagree"
+        pure $
+            object
+                [ "fixture" .= name fixture
+                , "edit_count" .= IntMap.size (weights fixture)
+                , "scope_count" .= length (allScopes fixture)
+                , "scalar" .= fmap snd scalar
+                , "vector" .= snd vector
+                ]
     LBS.writeFile output (encode reports)
 
 type Observe = IntSet -> IO (Bool, [Bool])
@@ -78,13 +135,18 @@ observeRun :: FilePath -> Fixture -> String -> Search -> IO (IntSet, Value)
 observeRun exe fixture protocol search = do
     runStart <- getMonotonicTimeNSec
     metrics <- newIORef (0 :: Int, 0 :: Int, 0 :: Int, 0 :: Double)
-    let domain = IntSet.fromDistinctAscList [0 .. length (weights fixture) - 1]
+    let domain = IntMap.keysSet (weights fixture)
+        scopeCount = length (allScopes fixture)
         observe kept = do
             start <- getMonotonicTimeNSec
             (exit, out, err) <-
                 readProcessWithExitCode
                     exe
-                    ["--scoped-probe", name fixture, protocol, encodeBits (project kept (IntSet.toAscList domain))]
+                    [ "--scoped-probe"
+                    , name fixture
+                    , protocol
+                    , encodeBits [IntSet.member i kept | i <- IntSet.toAscList domain]
+                    ]
                     ""
             end <- getMonotonicTimeNSec
             accepted <- case exit of
@@ -95,7 +157,7 @@ observeRun exe fixture protocol search = do
                 "scalar" | null out -> pure []
                 "vector"
                     | [line] <- lines out
-                    , length line == length (scopes fixture)
+                    , length line == scopeCount
                     , all (`elem` ("01" :: String)) line
                     , let results = map (== '1') line
                     , and results == accepted ->
@@ -127,71 +189,94 @@ observeRun exe fixture protocol search = do
 
 recoverVector :: Search
 recoverVector fixture observe initial = do
-    let colorIds = nub (colors fixture)
-        toMask enabled = IntSet.fromDistinctAscList [i | (i, c) <- zip [0 ..] (colors fixture), IntSet.member c enabled]
+    let colorIds = IntSet.fromList (IntMap.elems (colors fixture))
+        toMask enabled = IntMap.keysSet (IntMap.filter (`IntSet.member` enabled) (colors fixture))
         probes = map toMask (subsets colorIds)
+        domain = IntMap.keysSet (weights fixture)
     observations <- forM probes $ \kept ->
-        if kept == domainOf fixture then pure initial else snd <$> observe kept
-    let table scope = (scope,) . Map.fromList . zip (map (`project` scope) probes)
-        tables = zipWith table (map fst (scopes fixture)) (transpose observations)
-    unless (all (\(scope, entries) -> Map.size entries == 2 ^ length scope) tables) $
+        if kept == domain then pure initial else snd <$> observe kept
+    let attach local = StateT $ \columns -> do
+            (verdicts, rest) <- uncons columns
+            pure ((local, verdicts), rest)
+    case runStateT (traverse (traverse attach) (scopes fixture)) (transpose observations) of
+        Just (observed, []) -> do
+            tables <- traverse (traverse (recoverTable probes)) observed
+            solve fixture tables
+        _ -> die "Scoped observations do not match the declared forest"
+
+recoverTable :: [IntSet] -> (Scope, [Bool]) -> IO ScopedTable
+recoverTable probes (local, verdicts) = do
+    let rows =
+            Map.fromListWith
+                Set.union
+                [(project local kept, Set.singleton verdict) | (kept, verdict) <- zip probes verdicts]
+    unless (toInteger (Map.size rows) == 2 ^ IntSet.size (scopeEdits local)) $
         die "Color probes did not cover every local assignment"
-    solve fixture tables
+    unless (all ((== 1) . Set.size) rows) $
+        die "A scoped check changed verdict with its local assignment fixed"
+    pure (ScopedTable (scopeEdits local) (Map.keysSet (Map.filterWithKey accepted rows)))
+    where
+        accepted kept verdictsForMask = scopeAdmissible local kept && Set.member True verdictsForMask
 
-recoverDisjoint :: Search
-recoverDisjoint fixture observe _ = do
-    let domain = domainOf fixture
-    tables <- forM (scopes fixture) $ \(scope, _) -> do
-        let allLocal = IntSet.fromList scope
-            outside = domain `IntSet.difference` allLocal
-        entries <- forM (subsets scope) $ \kept -> do
-            accepted <- if kept == allLocal then pure True else fst <$> observe (IntSet.union outside kept)
-            pure (project kept scope, accepted)
-        pure (scope, Map.fromList entries)
-    solve fixture tables
+searchDisjoint :: Search
+searchDisjoint fixture observe _ = do
+    let locals = allScopes fixture
+        domains = map scopeEdits locals
+        domain = IntMap.keysSet (weights fixture)
+    unless (sum (map IntSet.size domains) == IntSet.size (IntSet.unions domains)) $
+        die "Blockwise scalar search requires disjoint scopes"
+    results <- forM locals $ \local -> do
+        let localDomain = scopeEdits local
+            outside = domain `IntSet.difference` localDomain
+        searchCheapest fixture observe localDomain outside (scopeAdmissible local)
+    pure (IntSet.unions (map fst results), sum (map snd results))
 
-solve :: Fixture -> [([Int], Map.Map [Bool] Bool)] -> IO (IntSet, Double)
+solve :: Fixture -> Forest ScopedTable -> IO (IntSet, Double)
 solve fixture tables = do
     start <- getMonotonicTimeNSec
-    let feasible kept =
-            admissible fixture kept
-                && all (\(scope, table) -> Map.lookup (project kept scope) table == Just True) tables
-    kept <-
-        evaluate
-            ( minimumBy
-                (comparing (cost fixture))
-                (filter feasible (subsets (IntSet.toAscList (domainOf fixture))))
-            )
+    solution <- case solveScopedForest (weights fixture) tables of
+        Left err -> die ("Invalid scoped forest: " ++ show err)
+        Right Nothing -> die "No admissible accepted mask in scoped tables"
+        Right (Just result) -> evaluate result
     end <- getMonotonicTimeNSec
-    pure (kept, seconds start end)
+    unless (scopedCost solution == cost fixture (scopedKept solution)) $
+        die "Scoped solution cost disagrees with its retained edits"
+    pure (scopedKept solution, seconds start end)
 
 searchScalar :: Search
-searchScalar fixture observe _ = do
+searchScalar fixture observe _ =
+    searchCheapest fixture observe (IntMap.keysSet (weights fixture)) IntSet.empty (admissible fixture)
+
+-- The first accepted candidate is optimal within the declared domain.
+searchCheapest :: Fixture -> Observe -> IntSet -> IntSet -> (IntSet -> Bool) -> IO (IntSet, Double)
+searchCheapest fixture observe domain outside allowed = do
     start <- getMonotonicTimeNSec
-    let domain = domainOf fixture
-        candidates = sortOn (cost fixture) (filter (admissible fixture) (subsets (IntSet.toAscList domain)))
-        firstAccepted [] = pure domain
+    let candidates = sortOn (cost fixture) (filter allowed (subsets domain))
+        firstAccepted [] = die "No admissible accepted mask in scalar search"
         firstAccepted (kept : rest)
             | kept == domain = pure domain
             | otherwise = do
-                (accepted, _) <- observe kept
+                accepted <- fst <$> observe (IntSet.union outside kept)
                 if accepted then pure kept else firstAccepted rest
     _ <- evaluate (length candidates)
     end <- getMonotonicTimeNSec
     kept <- firstAccepted candidates
     pure (kept, seconds start end)
 
-domainOf :: Fixture -> IntSet
-domainOf = IntSet.fromDistinctAscList . zipWith const [0 ..] . weights
+allScopes :: Fixture -> [Scope]
+allScopes = concatMap flatten . scopes
 
-cost :: Fixture -> IntSet -> Int
-cost fixture kept = sum [w | (i, w) <- zip [0 ..] (weights fixture), IntSet.member i kept]
+admissible :: Fixture -> IntSet -> Bool
+admissible fixture kept = all (\local -> scopeAdmissible local (project local kept)) (allScopes fixture)
 
-subsets :: [Int] -> [IntSet]
-subsets = map IntSet.fromList . subsequences
+project :: Scope -> IntSet -> IntSet
+project local = IntSet.intersection (scopeEdits local)
 
-project :: IntSet -> [Int] -> [Bool]
-project kept = map (`IntSet.member` kept)
+cost :: Fixture -> IntSet -> Natural
+cost fixture = sum . IntMap.restrictKeys (weights fixture)
+
+subsets :: IntSet -> [IntSet]
+subsets = map IntSet.fromDistinctAscList . subsequences . IntSet.toAscList
 
 encodeBits :: [Bool] -> String
 encodeBits = map (\b -> if b then '1' else '0')

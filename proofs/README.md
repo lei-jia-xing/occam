@@ -11,6 +11,7 @@ Machine-checked Lean 4 proofs for the abstract reduction model (zero `sorry`):
 - [`Proofs/QueryBounds.lean`](Proofs/QueryBounds.lean) proves the exponential black-box query lower bound and the QuickXplain bounds under upward closure on a fixed edit domain.
 - [`Proofs/RejectionCertificates.lean`](Proofs/RejectionCertificates.lean) proves sound audit skips with valid signed certificates and bounds the number of distinct bounded-width certificates in an exact search.
 - [`Proofs/ScopedOracle.lean`](Proofs/ScopedOracle.lean) proves exact optimization over independent disjoint blocks, local predicate recovery from complete scoped observations, and the scalar lower bound on a star.
+- [`Proofs/ScopedDecomposition.lean`](Proofs/ScopedDecomposition.lean) proves that the separator recurrence finds a feasible minimum or establishes infeasibility. It also proves that unique edit introductions let compatible local rows reconstruct a global mask.
 
 ## Running
 
