@@ -1,18 +1,22 @@
 module ReductionChecks.ScopedSearchChecks (checks) where
 
 import Control.Monad (forM_)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
-import Data.List (sortOn, subsequences)
+import Data.List (findIndex, sortOn, subsequences)
 import Data.Maybe (listToMaybe)
 import Data.Set qualified as Set
 import Data.Tree (Forest, Tree (Node), flatten)
 import Numeric.Natural (Natural)
 import Occam.Reducer.Scoped (
+    ScopedBlock (..),
+    ScopedSearchError (..),
     ScopedSolution (..),
     ScopedSolveError (..),
     ScopedTable (..),
+    searchScopedBlocksFromAccepted,
     solveScopedForest,
  )
 import Test.Tasty (TestTree)
@@ -79,6 +83,72 @@ checks =
             "empty-scope contradiction"
             (Right Nothing)
             (solveScopedForest weights [leaf (table [] [])])
+    , testCase "Synchronized scoped search matches exhaustive minima and the slowest local search" $ do
+        let weights = IntMap.fromList [(2, 1), (5, 2), (9, 1), (12, 2), (17, 10)]
+            domains = map IntSet.fromList [[2, 5], [9, 12]]
+            blocks = [ScopedBlock domain (const True) | domain <- domains]
+            cost = sum . IntMap.restrictKeys weights
+            masks = map IntSet.fromDistinctAscList . subsequences . IntSet.toAscList
+            tables domain =
+                [Set.insert domain (Set.fromList other) | other <- subsequences (filter (/= domain) (masks domain))]
+        forM_ (traverse tables domains) $ \accepting -> do
+            queries <- newIORef []
+            let verdicts kept = zipWith (\domain table' -> Set.member (IntSet.intersection domain kept) table') domains accepting
+                observe kept = modifyIORef' queries (kept :) >> pure (Just (verdicts kept))
+                localRounds domain table' =
+                    let cheaper = sortOn cost (filter (/= domain) (masks domain))
+                     in maybe (length cheaper) (+ 1) (findIndex (`Set.member` table') cheaper)
+                expectedRounds = maximum (0 : zipWith localRounds domains accepting)
+                expectedCost = minimum [cost kept | kept <- masks (IntMap.keysSet weights), and (verdicts kept)]
+            result <- searchScopedBlocksFromAccepted weights blocks observe
+            observed <- readIORef queries
+            case result of
+                Right (Just solution) -> do
+                    assertEqual "globally minimum retained cost" expectedCost (scopedCost solution)
+                    assertBool "globally acceptable" (and (verdicts (scopedKept solution)))
+                    assertBool "unconstrained edit removed" (IntSet.notMember 17 (scopedKept solution))
+                _ -> assertFailure (show result)
+            assertEqual "one round per trial of the slowest block" expectedRounds (length observed)
+    , testCase "Synchronized scoped search lazily reaches cheap masks in a wide block" $ do
+        let weights = IntMap.fromDistinctAscList [(i, fromIntegral i) | i <- [1 .. 80]]
+            blocks = [ScopedBlock (IntMap.keysSet weights) (const True)]
+        queries <- newIORef []
+        result <- searchScopedBlocksFromAccepted weights blocks $ \kept -> do
+            modifyIORef' queries (kept :)
+            pure (Just [not (IntSet.null kept)])
+        assertEqual "cheapest nonempty mask" (Right (Just (ScopedSolution (IntSet.singleton 1) 1))) result
+        readIORef queries
+            >>= assertEqual "exactly the two cheapest masks" [IntSet.singleton 1, IntSet.empty]
+    , testCase "Synchronized scoped search respects local constraints and the known full mask" $ do
+        let weights = IntMap.fromList [(1, 0), (2, 4)]
+            zero = ScopedBlock (IntSet.singleton 1) (const True)
+            emptyOnly = ScopedBlock (IntSet.singleton 2) IntSet.null
+        queries <- newIORef []
+        let observe kept = modifyIORef' queries (kept :) >> pure (Just [True, False])
+        result <- searchScopedBlocksFromAccepted weights [zero, emptyOnly] observe
+        assertEqual "an inadmissible full mask cannot rescue an exhausted block" (Right Nothing) result
+        readIORef queries
+            >>= assertEqual "a known tied minimum is fixed from the start" [IntSet.singleton 1]
+        solved <- searchScopedBlocksFromAccepted weights [zero] (const (assertFailure "already optimal"))
+        assertEqual
+            "zero-cost known solution needs no probe"
+            (Right (Just (ScopedSolution (IntSet.singleton 1) 0)))
+            solved
+    , testCase "Synchronized scoped search detects invalid blocks and observations" $ do
+        let weights = IntMap.fromList [(1, 0), (2, 1)]
+            block edit = ScopedBlock (IntSet.singleton edit) (const True)
+            search = searchScopedBlocksFromAccepted weights
+            unexpected = const (assertFailure "invalid blocks should be rejected before probing")
+        search [block 1, block 1] unexpected
+            >>= assertEqual "overlapping blocks" (Left (OverlappingBlockEdits (IntSet.singleton 1)))
+        search [block 3] unexpected
+            >>= assertEqual "unknown edit" (Left (UnknownBlockEdits (IntSet.singleton 3)))
+        search [block 2] (const (pure Nothing))
+            >>= assertEqual "inconclusive probe" (Left InconclusiveBlockProbe)
+        search [block 2] (const (pure (Just [True, False])))
+            >>= assertEqual "invalid verdict count" (Left (WrongBlockVerdictCount 1 2))
+        search [block 1, block 2] (const (pure (Just [False, True])))
+            >>= assertEqual "a solved block's projection is pinned" (Left (RejectedSolvedBlock 0))
     ]
 
 compareWithExhaustion :: IntMap Natural -> Forest ScopedTable -> IO ()

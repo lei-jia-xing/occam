@@ -12,6 +12,7 @@ Machine-checked Lean 4 proofs for the abstract reduction model (zero `sorry`):
 - [`Proofs/RejectionCertificates.lean`](Proofs/RejectionCertificates.lean) proves sound audit skips with valid signed certificates and bounds the number of distinct bounded-width certificates in an exact search.
 - [`Proofs/ScopedOracle.lean`](Proofs/ScopedOracle.lean) proves exact optimization over independent disjoint blocks, local predicate recovery from complete scoped observations, and the scalar lower bound on a star.
 - [`Proofs/ScopedDecomposition.lean`](Proofs/ScopedDecomposition.lean) proves that the separator recurrence finds a feasible minimum or establishes infeasibility. It also proves that unique edit introductions let compatible local rows reconstruct a global mask.
+- [`Proofs/ScopedBlockSearch.lean`](Proofs/ScopedBlockSearch.lean) proves complete cost-ordered mask enumeration, local optimality with an optional accepted incumbent, and the synchronized search bound of `2^w - 1` rounds for known all-kept verdicts and maximum block width `w`.
 
 ## Running
 

@@ -17,7 +17,13 @@ import Data.Set qualified as Set
 import Data.Tree (Forest, Tree (Node), flatten)
 import GHC.Clock (getMonotonicTimeNSec)
 import Numeric.Natural (Natural)
-import Occam.Reducer.Scoped (ScopedSolution (..), ScopedTable (..), solveScopedForest)
+import Occam.Reducer.Scoped (
+    ScopedBlock (..),
+    ScopedSolution (..),
+    ScopedTable (..),
+    searchScopedBlocksFromAccepted,
+    solveScopedForest,
+ )
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..), die, exitWith)
 import System.Process (readProcessWithExitCode)
@@ -103,7 +109,8 @@ runScopedSearchEval :: FilePath -> IO ()
 runScopedSearchEval output = do
     exe <- getExecutablePath
     reports <- forM fixtures $ \fixture -> do
-        forM_ (allScopes fixture) $ \local -> do
+        let locals = allScopes fixture
+        forM_ locals $ \local -> do
             let ids = scopeEdits local
                 localColors = IntMap.restrictKeys (colors fixture) ids
             unless
@@ -113,18 +120,26 @@ runScopedSearchEval output = do
                 $ die "Invalid scoped coloring"
         vector <- observeRun exe fixture "vector" recoverVector
         scalar <- traverse (observeRun exe fixture "scalar") (scalarSearch fixture)
+        blockVector <-
+            if disjointScopes locals
+                then Just <$> observeRun exe fixture "vector" searchBlockVector
+                else pure Nothing
         unless (cost fixture (fst vector) == expectedCost fixture) $
             die ("Vector cost disagrees with the known optimum for " ++ name fixture)
         forM_ scalar $ \(kept, _) ->
             unless (cost fixture kept == cost fixture (fst vector)) $
                 die "Scalar and vector costs disagree"
+        forM_ blockVector $ \(kept, _) ->
+            unless (cost fixture kept == cost fixture (fst vector)) $
+                die "Synchronized block search and complete tables disagree"
         pure $
             object
                 [ "fixture" .= name fixture
                 , "edit_count" .= IntMap.size (weights fixture)
-                , "scope_count" .= length (allScopes fixture)
+                , "scope_count" .= length locals
                 , "scalar" .= fmap snd scalar
                 , "vector" .= snd vector
+                , "block_vector" .= fmap snd blockVector
                 ]
     LBS.writeFile output (encode reports)
 
@@ -221,9 +236,8 @@ recoverTable probes (local, verdicts) = do
 searchDisjoint :: Search
 searchDisjoint fixture observe _ = do
     let locals = allScopes fixture
-        domains = map scopeEdits locals
         domain = IntMap.keysSet (weights fixture)
-    unless (sum (map IntSet.size domains) == IntSet.size (IntSet.unions domains)) $
+    unless (disjointScopes locals) $
         die "Blockwise scalar search requires disjoint scopes"
     results <- forM locals $ \local -> do
         let localDomain = scopeEdits local
@@ -231,17 +245,37 @@ searchDisjoint fixture observe _ = do
         searchCheapest fixture observe localDomain outside (scopeAdmissible local)
     pure (IntSet.unions (map fst results), sum (map snd results))
 
+searchBlockVector :: Search
+searchBlockVector fixture observe _ = do
+    start <- getMonotonicTimeNSec
+    observationTime <- newIORef 0
+    let observeVector mask = do
+            before <- getMonotonicTimeNSec
+            (_, verdicts) <- observe mask
+            after <- getMonotonicTimeNSec
+            modifyIORef' observationTime (+ (after - before))
+            pure (Just verdicts)
+        blocks = [ScopedBlock (scopeEdits local) (scopeAdmissible local) | local <- allScopes fixture]
+    result <- searchScopedBlocksFromAccepted (weights fixture) blocks observeVector
+    solution <- requireSolution result
+    end <- getMonotonicTimeNSec
+    observed <- readIORef observationTime
+    pure (scopedKept solution, seconds start (end - observed))
+
 solve :: Fixture -> Forest ScopedTable -> IO (IntSet, Double)
 solve fixture tables = do
     start <- getMonotonicTimeNSec
-    solution <- case solveScopedForest (weights fixture) tables of
-        Left err -> die ("Invalid scoped forest: " ++ show err)
-        Right Nothing -> die "No admissible accepted mask in scoped tables"
-        Right (Just result) -> evaluate result
+    solution <- requireSolution (solveScopedForest (weights fixture) tables)
     end <- getMonotonicTimeNSec
     unless (scopedCost solution == cost fixture (scopedKept solution)) $
         die "Scoped solution cost disagrees with its retained edits"
     pure (scopedKept solution, seconds start end)
+
+requireSolution :: (Show e) => Either e (Maybe ScopedSolution) -> IO ScopedSolution
+requireSolution = \case
+    Left err -> die ("Invalid scoped search: " ++ show err)
+    Right Nothing -> die "No admissible accepted mask in scoped search"
+    Right (Just solution) -> evaluate solution
 
 searchScalar :: Search
 searchScalar fixture observe _ =
@@ -265,6 +299,11 @@ searchCheapest fixture observe domain outside allowed = do
 
 allScopes :: Fixture -> [Scope]
 allScopes = concatMap flatten . scopes
+
+disjointScopes :: [Scope] -> Bool
+disjointScopes locals = sum (map IntSet.size domains) == IntSet.size (IntSet.unions domains)
+    where
+        domains = map scopeEdits locals
 
 admissible :: Fixture -> IntSet -> Bool
 admissible fixture kept = all (\local -> scopeAdmissible local (project local kept)) (allScopes fixture)

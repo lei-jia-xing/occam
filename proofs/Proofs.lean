@@ -7,6 +7,7 @@ import Proofs.QueryBounds
 import Proofs.RejectionCertificates
 import Proofs.ScopedOracle
 import Proofs.ScopedDecomposition
+import Proofs.ScopedBlockSearch
 import Proofs.Reduction
 import Proofs.Minimality
 import Proofs.OrderedWindow
