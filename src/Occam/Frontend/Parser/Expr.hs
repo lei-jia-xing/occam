@@ -277,21 +277,14 @@ parseInfix desc lhs = case infixDescKind desc of
                 pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsNormalized negated mForm lhs))
             lift (unexpectedHere "expected NULL, TRUE, FALSE, UNKNOWN, DISTINCT FROM, or NORMALIZED after IS")
         where
-            tryParseIsNormalized = do
-                mNorm <- matchWordCI "NORMALIZED"
-                case mNorm of
-                    Just tok -> pure (Just (Nothing, tok))
-                    Nothing -> do
-                        isFormThenNorm <- wordIsAt 1 "NORMALIZED"
-                        if isFormThenNorm
-                            then do
-                                mForm <- parseNormalizationForm
-                                case mForm of
-                                    Just form -> do
-                                        tok <- expectWordCI "NORMALIZED"
-                                        pure (Just (Just form, tok))
-                                    Nothing -> pure Nothing
-                            else pure Nothing
+            tryParseIsNormalized = evalContT do
+                onWordTok "NORMALIZED" \tok -> pure (Just (Nothing, tok))
+                isFormThenNorm <- lift (wordIsAt 1 "NORMALIZED")
+                unless isFormThenNorm (earlyExit Nothing)
+                lift $
+                    parseNormalizationForm >>= traverse \form -> do
+                        tok <- expectWordCI "NORMALIZED"
+                        pure (Just form, tok)
     InfixBetween negated -> do
         when negated (void (expectWordCI "NOT"))
         _ <- expectWordCI "BETWEEN"
@@ -857,14 +850,9 @@ parsePositionExpr = do
     hasInGrammar <- asksGrammar ((/= Unsupported) . exprPositionIn . gramExpr)
     minCommaArgs <- asksGrammar (exprPositionMinCommaArgs . gramExpr)
     allowCmp <- asksGrammar (exprPositionInAllowCompare . gramExpr)
-    let checkFallback argCount sp = case (hasInGrammar, minCommaArgs) of
-            (False, _) -> pure ()
-            (True, Nothing) ->
-                throwParse ParseUnexpectedToken sp "POSITION requires IN syntax"
-            (True, Just minArgs)
-                | argCount < minArgs ->
-                    throwParse ParseUnexpectedToken sp "POSITION requires at least two arguments"
-                | otherwise -> pure ()
+    let fallbackToCall = do
+            modify' (\st -> st {psPos = saved})
+            ExprCall <$> (parseName >>= parseFunctionCallTail)
         mkPlainCall args =
             ExprCall
                 <$> locatedSpanning
@@ -883,66 +871,67 @@ parsePositionExpr = do
                         , functionOver = Nothing
                         }
     if not hasInGrammar
-        then do
-            mClose <- peekToken
-            isDistAll <-
-                (||)
-                    <$> wordIsCurrent "DISTINCT"
-                    <*> ( (&&)
-                            <$> wordIsCurrent "ALL"
-                            <*> (maybe False ((`notElem` [TokRParen, TokComma]) . locValue) <$> peekTokAt 1)
-                        )
-            let isSpecialPrefix = mClose `elem` [Just TokRParen, Just TokStar] || isDistAll
-            if isSpecialPrefix
-                then do
-                    modify' (\st -> st {psPos = saved})
-                    ExprCall <$> (parseName >>= parseFunctionCallTail)
-                else do
-                    firstExpr0 <- parseExprPrec (precCompare + 1)
-                    _lhsCmp <- parsePositionCompareLhs firstExpr0
-                    mIn <- matchWordCI "IN"
-                    case mIn of
-                        Just inTok -> do
-                            nextTok <- peekToken
-                            if nextTok == Just TokLParen
-                                then do
-                                    modify' (\st -> st {psPos = saved})
-                                    ExprCall <$> (parseName >>= parseFunctionCallTail)
-                                else do
-                                    _ <-
-                                        requireSupport
-                                            (exprPositionIn . gramExpr)
-                                            (locSpan inTok)
-                                            "POSITION(... IN ...)"
-                                    pure (ExprTuple [])
-                        Nothing -> do
-                            modify' (\st -> st {psPos = saved})
-                            ExprCall <$> (parseName >>= parseFunctionCallTail)
-        else do
-            mClose <- peekToken
-            case mClose of
-                Just TokRParen -> do
-                    checkFallback 0 (locSpan posName)
-                    _ <- advanceTok
-                    mkPlainCall []
-                _ -> do
-                    firstExpr0 <- parseExprPrec (precCompare + 1)
-                    lhsCmp <- if allowCmp then parsePositionCompareLhs firstExpr0 else pure firstExpr0
-                    mIn <- matchWordCI "IN"
-                    case mIn of
-                        Just _ -> do
-                            haystack <- parseExpr
-                            _ <- expectTok TokRParen
-                            let toArg e = L (locSpan e) (FunctionArgExpr e)
-                            mkPlainCall [toArg lhsCmp, toArg haystack]
-                        Nothing -> do
-                            firstExpr <- infixLoop 0 lhsCmp
-                            let firstArg = L (locSpan firstExpr) (FunctionArgExpr firstExpr)
-                            restArgs <- fromMaybe [] <$> whenTok TokComma (parseCommaSeparated parseFunctionArg)
-                            checkFallback (1 + length restArgs) (locSpan posName)
-                            _ <- expectTok TokRParen
-                            mkPlainCall (firstArg : restArgs)
+        then parsePositionNoIn fallbackToCall
+        else parsePositionWithIn posName minCommaArgs allowCmp mkPlainCall
     where
+        parsePositionNoIn fallbackToCall = evalContT do
+            mClose <- lift peekToken
+            isDistAll <-
+                lift $
+                    (||)
+                        <$> wordIsCurrent "DISTINCT"
+                        <*> ( (&&)
+                                <$> wordIsCurrent "ALL"
+                                <*> (maybe False ((`notElem` [TokRParen, TokComma]) . locValue) <$> peekTokAt 1)
+                            )
+            when (mClose `elem` [Just TokRParen, Just TokStar] || isDistAll) (lift fallbackToCall >>= earlyExit)
+            lift do
+                firstExpr0 <- parseExprPrec (precCompare + 1)
+                _lhsCmp <- parsePositionCompareLhs firstExpr0
+                matchWordCI "IN" >>= \case
+                    Nothing -> fallbackToCall
+                    Just inTok -> do
+                        nextTok <- peekToken
+                        if nextTok == Just TokLParen
+                            then fallbackToCall
+                            else do
+                                _ <-
+                                    requireSupport
+                                        (exprPositionIn . gramExpr)
+                                        (locSpan inTok)
+                                        "POSITION(... IN ...)"
+                                pure (ExprTuple [])
+
+        parsePositionWithIn posName minCommaArgs allowCmp mkPlainCall = evalContT do
+            onTok TokRParen do
+                checkFallback 0 (locSpan posName)
+                mkPlainCall []
+            lift do
+                firstExpr0 <- parseExprPrec (precCompare + 1)
+                lhsCmp <- if allowCmp then parsePositionCompareLhs firstExpr0 else pure firstExpr0
+                matchWordCI "IN" >>= \case
+                    Just _ -> do
+                        haystack <- parseExpr
+                        _ <- expectTok TokRParen
+                        let toArg e = L (locSpan e) (FunctionArgExpr e)
+                        mkPlainCall [toArg lhsCmp, toArg haystack]
+                    Nothing -> do
+                        firstExpr <- infixLoop 0 lhsCmp
+                        let firstArg = L (locSpan firstExpr) (FunctionArgExpr firstExpr)
+                        restArgs <- fromMaybe [] <$> whenTok TokComma (parseCommaSeparated parseFunctionArg)
+                        checkFallback (1 + length restArgs) (locSpan posName)
+                        _ <- expectTok TokRParen
+                        mkPlainCall (firstArg : restArgs)
+            where
+                checkFallback :: Int -> ByteSpan -> P ()
+                checkFallback argCount sp = case minCommaArgs of
+                    Nothing ->
+                        throwParse ParseUnexpectedToken sp "POSITION requires IN syntax"
+                    Just minArgs
+                        | argCount < minArgs ->
+                            throwParse ParseUnexpectedToken sp "POSITION requires at least two arguments"
+                        | otherwise -> pure ()
+
         parsePositionCompareLhs lhs = do
             mDesc <- peekInfix
             case mDesc of
@@ -1151,57 +1140,54 @@ isAllowedNamedFunc allowed (Name [L _ (NamePart raw False)]) =
 isAllowedNamedFunc _ _ = False
 
 parseFunctionArg :: P (Located FunctionArg)
-parseFunctionArg = withLocated do
-    mt <- peekTok
-    case mt of
-        Just (L _ TokStar) -> advanceTok $> FunctionArgStar
-        _ -> do
-            isVariadic <- wordIsCurrent "VARIADIC"
-            nextVal <- fmap locValue <$> peekTokAt 1
-            let startsVariadicExpr =
-                    isVariadic
-                        && maybe
-                            False
-                            (`notElem` [TokComma, TokRParen, TokDot, TokColonEq, TokEqualsGreater])
-                            nextVal
-            if startsVariadicExpr
+parseFunctionArg = withLocated $ evalContT do
+    onTok TokStar (pure FunctionArgStar)
+    isVariadic <- lift (wordIsCurrent "VARIADIC")
+    nextVal <- fmap locValue <$> lift (peekTokAt 1)
+    let startsVariadicExpr =
+            isVariadic
+                && maybe False (`notElem` [TokComma, TokRParen, TokDot, TokColonEq, TokEqualsGreater]) nextVal
+    when startsVariadicExpr do
+        arg <- lift do
+            vTok <- expectWordCI "VARIADIC"
+            _ <- requireSupport (builtinVariadicArg . gramBuiltins) (locSpan vTok) "VARIADIC argument"
+            FunctionArgVariadic <$> parseExpr
+        earlyExit arg
+    exitIfJust tryParseNamedArg pure
+    lift do
+        e <- parseExpr
+        parseOptionalArgNullTreatment e
+    where
+        tryParseNamedArg = do
+            mNamed <- currentWord
+            mAssign <- fmap locValue <$> peekTokAt 1
+            namedStyle <- asksGrammar (exprNamedArgStyle . gramExpr)
+            let isNamedAssign = case (mAssign, namedStyle) of
+                    (Just TokColonEq, s) -> s `elem` [NamedArgColonEq, NamedArgColonEqOrArrow]
+                    (Just TokEqualsGreater, s) -> s `elem` [NamedArgArrow, NamedArgColonEqOrArrow]
+                    _ -> False
+            if isJust mNamed && isNamedAssign
                 then do
-                    vTok <- expectWordCI "VARIADIC"
-                    _ <- requireSupport (builtinVariadicArg . gramBuiltins) (locSpan vTok) "VARIADIC argument"
-                    FunctionArgVariadic <$> parseExpr
+                    namePart <- parseNamePart
+                    _ <- advanceTok
+                    Just . FunctionArgNamed namePart <$> parseExpr
+                else pure Nothing
+
+        parseOptionalArgNullTreatment e = do
+            allowArgNulls <- allowSupport (builtinArgNullTreatment . gramBuiltins)
+            isNullKw <-
+                if allowArgNulls
+                    then (||) <$> wordIsCurrent "RESPECT" <*> wordIsCurrent "IGNORE"
+                    else pure False
+            isNullMod <- if isNullKw then wordIsAt 1 "NULLS" else pure False
+            if not isNullMod
+                then pure (FunctionArgExpr e)
                 else do
-                    mNamed <- currentWord
-                    mAssign <- peekTokAt 1
-                    namedStyle <- asksGrammar (exprNamedArgStyle . gramExpr)
-                    case (mNamed, mAssign, namedStyle) of
-                        (Just _, Just (L _ TokColonEq), s)
-                            | s `elem` [NamedArgColonEq, NamedArgColonEqOrArrow] -> do
-                                namePart <- parseNamePart
-                                _ <- advanceTok
-                                FunctionArgNamed namePart <$> parseExpr
-                        (Just _, Just (L _ TokEqualsGreater), s)
-                            | s `elem` [NamedArgArrow, NamedArgColonEqOrArrow] -> do
-                                namePart <- parseNamePart
-                                _ <- advanceTok
-                                FunctionArgNamed namePart <$> parseExpr
-                        _ -> do
-                            e <- parseExpr
-                            allowArgNulls <- allowSupport (builtinArgNullTreatment . gramBuiltins)
-                            if allowArgNulls
-                                then do
-                                    isNullKw <-
-                                        (||) <$> wordIsCurrent "RESPECT" <*> wordIsCurrent "IGNORE"
-                                    isNullMod <- (isNullKw &&) <$> wordIsAt 1 "NULLS"
-                                    if isNullMod
-                                        then do
-                                            mRespect <- matchWordCI "RESPECT"
-                                            treatment <- case mRespect of
-                                                Just _ -> pure NullTreatmentRespect
-                                                Nothing -> expectWordCI "IGNORE" $> NullTreatmentIgnore
-                                            _ <- expectWordCI "NULLS"
-                                            pure (FunctionArgNulls e treatment)
-                                        else pure (FunctionArgExpr e)
-                                else pure (FunctionArgExpr e)
+                    treatment <-
+                        matchWordCI "RESPECT"
+                            >>= maybe (expectWordCI "IGNORE" $> NullTreatmentIgnore) (const (pure NullTreatmentRespect))
+                    _ <- expectWordCI "NULLS"
+                    pure (FunctionArgNulls e treatment)
 
 -- | Parse a window name or parenthesized window specification.
 parseWindowRef :: P WindowRef

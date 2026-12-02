@@ -24,7 +24,9 @@ module Occam.Dependency.Define (
 
 import Control.Monad (unless)
 import Control.Monad.Trans.State.Strict (State, get, modify')
+import Data.Foldable (for_)
 import Data.Foldable qualified as Foldable
+import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, isJust, listToMaybe, maybeToList)
 import Data.Set (Set)
@@ -351,8 +353,9 @@ processDefineIndex sid definition = do
         -- Resolve unqualified index in table's schema or current schema.
         indexKeys = case (indexRef definition, indexSchemaPlacement definition, tableKeys) of
             (NamedIndex name@(Name [_]), IndexTableSchema, tableKey : _)
-                | length (nameParts (relationKeyName tableKey)) > 1 ->
-                    [NamedIndexKey (Name (init (nameParts (relationKeyName tableKey)) ++ nameParts name))]
+                | Just (schemaParts, _) <- unsnoc (nameParts (relationKeyName tableKey))
+                , not (null schemaParts) ->
+                    [NamedIndexKey (Name (schemaParts ++ nameParts name))]
             _ -> resolveIndexKeys session catalog (indexRef definition)
         tableDeps =
             Set.unions
@@ -676,47 +679,42 @@ processDefineStatistics sid definition = do
         tableKeys = resolveRelationKeys session catalog (statsTable definition)
     case tableKeys of
         _ : _ : _ -> modify' ambiguousMutation
-        _ ->
-            modify' $ \eval ->
-                let tableDeps =
-                        Set.unions
-                            [ relationReadDeps session catalog tableKey ReadSchema (statsColumns definition) False
-                            | tableKey <- tableKeys
-                            ]
-                    existingDeps = maybe Set.empty statsStateDeps existing
-                    deps = tableDeps `Set.union` existingDeps `Set.union` schemaPrefixDeps catalog name
-                    touches = statsTouchKeys name (listToMaybe tableKeys)
-                    eval1 = addTouches touches (addDeps deps eval)
-                 in if statsIfNotExists definition && isJust existing
-                        then eval1
-                        else case tableKeys of
-                            [tableKey] ->
-                                modifyCatalog
-                                    ( \c ->
-                                        let c0 =
-                                                maybe
-                                                    c
-                                                    ( \oldState ->
-                                                        modifyRelation
-                                                            (statsStateTable oldState)
-                                                            (\rel -> rel {relStatistics = Set.delete name (relStatistics rel)})
-                                                            c
-                                                    )
-                                                    existing
-                                            newState =
-                                                StatisticsState
-                                                    (Just sid)
-                                                    tableKey
-                                                    (statsColumns definition)
-                                                    Set.empty
-                                                    Nothing
-                                         in modifyRelation
-                                                tableKey
-                                                (\rel -> rel {relStatistics = Set.insert name (relStatistics rel)})
-                                                (c0 & #catalogStatistics %~ Map.insert name newState)
-                                    )
-                                    eval1
-                            _ -> eval1
+        _ -> do
+            let tableDeps =
+                    Set.unions
+                        [ relationReadDeps session catalog tableKey ReadSchema (statsColumns definition) False
+                        | tableKey <- tableKeys
+                        ]
+                existingDeps = maybe Set.empty statsStateDeps existing
+                deps = tableDeps `Set.union` existingDeps `Set.union` schemaPrefixDeps catalog name
+                touches = statsTouchKeys name (listToMaybe tableKeys)
+            modify' (addTouches touches . addDeps deps)
+            unless (statsIfNotExists definition && isJust existing) $
+                for_
+                    (listToMaybe tableKeys)
+                    (modify' . modifyCatalog . installStatisticsCatalog sid definition name existing)
+
+installStatisticsCatalog ::
+    StatementId ->
+    StatisticsDef ->
+    Name ->
+    Maybe StatisticsState ->
+    RelationKey ->
+    Catalog ->
+    Catalog
+installStatisticsCatalog sid definition name existing tableKey catalog =
+    let detached =
+            maybe
+                catalog
+                (\old -> modifyRelation (statsStateTable old) (updateStats Set.delete) catalog)
+                existing
+        newState = StatisticsState (Just sid) tableKey (statsColumns definition) Set.empty Nothing
+     in modifyRelation
+            tableKey
+            (updateStats Set.insert)
+            (detached & #catalogStatistics %~ Map.insert name newState)
+    where
+        updateStats f rel = rel {relStatistics = f name (relStatistics rel)}
 
 -- | Record dependencies and attach type\/domain usages from a column or expression.
 processReadType :: StatementId -> TypeRefOp -> State Eval ()
@@ -726,40 +724,44 @@ processReadType _sid op =
             catalog = evalCatalog eval
             (deps, matchedTypes, matchedDomains) =
                 resolveTypeOrDomainDeps session catalog [typeRefName op]
+            touches =
+                concatMap typeTouchKeys (Set.toList matchedTypes)
+                    ++ concatMap domainTouchKeys (Set.toList matchedDomains)
          in if Set.null matchedTypes && Set.null matchedDomains
                 then eval
                 else
-                    let touches =
-                            concatMap typeTouchKeys (Set.toList matchedTypes)
-                                ++ concatMap domainTouchKeys (Set.toList matchedDomains)
-                        attachOwner catalog0 = case typeRefOwner op of
-                            Nothing -> catalog0
-                            Just ownerRef ->
-                                Foldable.foldl'
-                                    (\c key -> modifyRelation key attachRel c)
-                                    catalog0
-                                    (resolveRelationKeys session catalog0 ownerRef)
-                        attachRel rel = case typeRefColumn op of
-                            Just col ->
-                                rel
-                                    { relColumnTypes =
-                                        if Set.null matchedTypes
-                                            then relColumnTypes rel
-                                            else Map.insertWith Set.union col matchedTypes (relColumnTypes rel)
-                                    , relColumnDomains =
-                                        if Set.null matchedDomains
-                                            then relColumnDomains rel
-                                            else Map.insertWith Set.union col matchedDomains (relColumnDomains rel)
-                                    }
-                            Nothing ->
-                                rel
-                                    { relTableTypes = Set.union matchedTypes (relTableTypes rel)
-                                    , relTableDomains = Set.union matchedDomains (relTableDomains rel)
-                                    }
-                     in eval
-                            & addDeps deps
-                            & addTouches touches
-                            & modifyCatalog attachOwner
+                    eval
+                        & addDeps deps
+                        & addTouches touches
+                        & modifyCatalog (attachTypeRefOwner session op matchedTypes matchedDomains)
+
+attachTypeRefOwner :: SessionState -> TypeRefOp -> Set Name -> Set Name -> Catalog -> Catalog
+attachTypeRefOwner session op matchedTypes matchedDomains catalog0 =
+    case typeRefOwner op of
+        Nothing -> catalog0
+        Just ownerRef ->
+            Foldable.foldl'
+                (\cat key -> modifyRelation key (attachToRelation op matchedTypes matchedDomains) cat)
+                catalog0
+                (resolveRelationKeys session catalog0 ownerRef)
+
+attachToRelation :: TypeRefOp -> Set Name -> Set Name -> RelationState -> RelationState
+attachToRelation op matchedTypes matchedDomains rel =
+    case typeRefColumn op of
+        Just col ->
+            rel
+                { relColumnTypes = unionColumnMap matchedTypes col (relColumnTypes rel)
+                , relColumnDomains = unionColumnMap matchedDomains col (relColumnDomains rel)
+                }
+        Nothing ->
+            rel
+                { relTableTypes = Set.union matchedTypes (relTableTypes rel)
+                , relTableDomains = Set.union matchedDomains (relTableDomains rel)
+                }
+    where
+        unionColumnMap values col existingMap
+            | Set.null values = existingMap
+            | otherwise = Map.insertWith Set.union col values existingMap
 
 -- | Install a schema definition and depend on its previous state.
 processDefineSchema :: StatementId -> SchemaDef -> State Eval ()

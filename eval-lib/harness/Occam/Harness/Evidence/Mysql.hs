@@ -5,11 +5,14 @@ module Occam.Harness.Evidence.Mysql (
 ) where
 
 import Control.Applicative ((<|>))
+import Control.Monad (guard)
 import Data.Char (isAlpha, isDigit, isHexDigit, isSpace)
+import Data.Foldable (asum)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Occam.Harness.Evidence.Common (
+    afterMarker,
     connectionLostPhrasesForDbms,
     hasAsanInLine,
     makeFault,
@@ -103,21 +106,19 @@ extractMysqlFamilyEvidence dbms serverLogText stderrText =
              in go rest False False (maybe faults (: faults) mFault) (line : cands) sups
 
 parseMysqlSupervisorExit :: Text -> Maybe Int
-parseMysqlSupervisorExit line =
-    parseSuffix "mysqld-debug terminated (exit status: "
-        <|> parseSuffix "mariadbd-debug terminated (exit status: "
-        <|> parseSuffix "mysqld terminated (exit status: "
-        <|> parseSuffix "mariadbd terminated (exit status: "
+parseMysqlSupervisorExit line = asum (map parseSuffix markers)
     where
-        parseSuffix marker = case T.breakOn marker line of
-            (_, rest)
-                | not (T.null rest) ->
-                    let after = T.drop (T.length marker) rest
-                        digits = T.takeWhile isDigit after
-                     in case T.stripPrefix ")" (T.drop (T.length digits) after) of
-                            Just _ | not (T.null digits) -> readMaybe (T.unpack digits)
-                            _ -> Nothing
-            _ -> Nothing
+        markers =
+            [ "mysqld-debug terminated (exit status: "
+            , "mariadbd-debug terminated (exit status: "
+            , "mysqld terminated (exit status: "
+            , "mariadbd terminated (exit status: "
+            ]
+        parseSuffix marker = do
+            after <- afterMarker marker line
+            let (digits, rest) = T.span isDigit after
+            guard (not (T.null digits) && ")" `T.isPrefixOf` rest)
+            readMaybe (T.unpack digits)
 
 parseMysqlLogHeader :: DbmsKind -> Text -> Maybe (Text, Maybe Text, Maybe Text, Text)
 parseMysqlLogHeader dbms line = do
@@ -127,35 +128,30 @@ parseMysqlLogHeader dbms line = do
     let (mTid, afterTid) = stripThreadId afterTs
     _ <- mTid <|> Just ()
     (level, afterLevel) <- readBracketToken afterTid
-    if T.all isAlpha level && not (T.null level)
-        then do
-            let (mCode, afterCode) = readMyCode afterLevel
-                afterSubLvl = case dbms of
-                    DbmsMariaDb -> stripSublevel afterCode
-                    _ -> afterCode
-                (mSubsys, msg) = readBracketOpt afterSubLvl
-            pure (level, mCode, mSubsys, msg)
-        else Nothing
+    guard (T.all isAlpha level && not (T.null level))
+    let (mCode, afterCode) = readMyCode afterLevel
+        afterSubLvl = case dbms of
+            DbmsMariaDb -> stripSublevel afterCode
+            _ -> afterCode
+        (mSubsys, msg) = readBracketOpt afterSubLvl
+    pure (level, mCode, mSubsys, msg)
     where
         stripMysql80Ts s = case T.break isSpace s of
             (tsTok, rest)
                 | isIso8601Z tsTok && not (T.null rest) -> Just (T.dropWhile isSpace rest)
             _ -> Nothing
 
-        stripMariadbTs s =
-            let tsLen
+        stripMariadbTs s = do
+            baseLen <- tsLen
+            let rest = T.drop baseLen s
+                afterSub = maybe rest (T.dropWhile isDigit) (T.stripPrefix "." rest)
+                afterZ = fromMaybe afterSub (T.stripPrefix "Z" afterSub)
+            skipWs1 afterZ
+            where
+                tsLen
                     | isMysqlTs19 s = Just 19
                     | isMariaShortTs s = Just 15
                     | otherwise = Nothing
-             in case tsLen of
-                    Nothing -> Nothing
-                    Just baseLen ->
-                        let rest = T.drop baseLen s
-                            afterSub = case T.stripPrefix "." rest of
-                                Just r -> T.dropWhile isDigit r
-                                Nothing -> rest
-                            afterZ = fromMaybe afterSub (T.stripPrefix "Z" afterSub)
-                         in skipWs1 afterZ
 
         isIso8601Z tok =
             T.length tok >= 20
@@ -199,16 +195,11 @@ parseMysqlLogHeader dbms line = do
             _ -> (Nothing, s)
 
 isMysqlQueryEcho :: Text -> Bool
-isMysqlQueryEcho line = case T.stripPrefix "Query" line of
-    Nothing -> False
-    Just rest ->
-        let afterWs = T.dropWhile isSpace rest
-         in case T.stripPrefix "(" afterWs of
-                Just inP ->
-                    let hx = T.takeWhile isHexOrX inP
-                        afterHx = T.drop (T.length hx) inP
-                     in not (T.null hx) && "):" `T.isPrefixOf` afterHx
-                Nothing -> False
+isMysqlQueryEcho line = isJust do
+    afterQuery <- T.stripPrefix "Query" line
+    inP <- T.stripPrefix "(" (T.dropWhile isSpace afterQuery)
+    let (hx, afterHx) = T.span isHexOrX inP
+    guard (not (T.null hx) && "):" `T.isPrefixOf` afterHx)
     where
         isHexOrX c = isHexDigit c || c == 'x' || c == 'X'
 
@@ -216,12 +207,8 @@ hasAbortedConn :: Text -> Bool
 hasAbortedConn msg = hasAbortedDigits msg && "Aborted connection " `T.isInfixOf` msg
 
 hasAbortedDigits :: Text -> Bool
-hasAbortedDigits msg = case T.breakOn "Aborted connection " msg of
-    (_, rest)
-        | not (T.null rest) ->
-            let digits = T.takeWhile isDigit (T.drop 19 rest)
-             in not (T.null digits)
-    _ -> False
+hasAbortedDigits msg =
+    maybe False (not . T.null . T.takeWhile isDigit) (afterMarker "Aborted connection " msg)
 
 parseMysqlFault :: DbmsKind -> Text -> Text -> Maybe Text -> Maybe Text -> Maybe FaultEvent
 parseMysqlFault dbms line msg mCode mSubsys
@@ -241,18 +228,14 @@ parseMysqlFault dbms line msg mCode mSubsys
                 }
 
 parseMysqlSignal :: Text -> Maybe Int
-parseMysqlSignal line =
-    afterMarker "mysqld got signal "
-        <|> afterMarker "mariadbd got signal "
-        <|> afterMarker "Fatal signal "
-        <|> afterMarker "Got signal "
+parseMysqlSignal line = asum (map parseSignalAfter markers)
     where
-        afterMarker m = case T.breakOn m line of
-            (_, rest)
-                | not (T.null rest) ->
-                    let d = T.takeWhile isDigit (T.drop (T.length m) rest)
-                     in if T.null d then Nothing else readMaybe (T.unpack d)
-            _ -> Nothing
+        markers = ["mysqld got signal ", "mariadbd got signal ", "Fatal signal ", "Got signal "]
+        parseSignalAfter marker = do
+            after <- afterMarker marker line
+            let digits = T.takeWhile isDigit after
+            guard (not (T.null digits))
+            readMaybe (T.unpack digits)
 
 parseMysqlAssertion :: Text -> Maybe AssertionDetails
 parseMysqlAssertion msg =
@@ -262,58 +245,52 @@ parseMysqlAssertion msg =
         <|> parseCAssertion False msg
         <|> parseBsdAssertion msg
     where
-        parseAssertFailureColon s = case T.breakOn "Assertion failure:" s of
-            (_, rest)
-                | not (T.null rest) ->
-                    let after = T.dropWhile isSpace (T.drop 18 rest)
-                        (fPart, rest1) = T.break (== ':') after
-                        (lDigits, rest2) = T.break (== ':') (T.drop 1 rest1)
-                     in if not (T.null fPart)
-                            && not (T.any isSpace fPart)
-                            && not (T.null lDigits)
-                            && T.all isDigit lDigits
-                            && ":" `T.isPrefixOf` rest2
-                            then
-                                Just
-                                    AssertionDetails
-                                        { assertFile = normalizeSourcePath False fPart
-                                        , assertLine = readMaybe (T.unpack lDigits)
-                                        , assertFunction = Nothing
-                                        , assertExpression = Just (T.unwords (T.words (T.drop 1 rest2)))
-                                        }
-                            else Nothing
-            _ -> Nothing
+        parseAssertFailureColon s = do
+            after <- afterMarker "Assertion failure:" s
+            let (fPart, rest1) = T.break (== ':') (T.dropWhile isSpace after)
+            afterFileColon <- T.stripPrefix ":" rest1
+            let (lDigits, rest2) = T.break (== ':') afterFileColon
+            afterLineColon <- T.stripPrefix ":" rest2
+            guard
+                ( not (T.null fPart)
+                    && not (T.any isSpace fPart)
+                    && not (T.null lDigits)
+                    && T.all isDigit lDigits
+                )
+            pure
+                AssertionDetails
+                    { assertFile = normalizeSourcePath False fPart
+                    , assertLine = readMaybe (T.unpack lDigits)
+                    , assertFunction = Nothing
+                    , assertExpression = Just (T.unwords (T.words afterLineColon))
+                    }
 
-        parseInnoFileLine s = case T.breakOn "Assertion failure " s of
-            (_, rest) | not (T.null rest) -> do
-                let after = T.dropWhile isSpace (T.drop 18 rest)
-                afterIn <- T.stripPrefix "in " after
-                let afterThread = case T.stripPrefix "thread " afterIn of
-                        Just rt ->
-                            let afterTid = T.dropWhile (not . isSpace) rt
-                                afterWs = T.dropWhile isSpace afterTid
-                             in fromMaybe afterIn (T.stripPrefix "in " afterWs)
-                        Nothing -> afterIn
-                afterFileKw <- T.stripPrefix "file " afterThread
-                let fName = T.takeWhile (not . isSpace) afterFileKw
-                afterWs <- skipWs1 (T.drop (T.length fName) afterFileKw)
-                afterLineKw <- T.stripPrefix "line " afterWs
-                let digits = T.takeWhile isDigit afterLineKw
-                lNum <- if T.null digits then Nothing else readMaybe (T.unpack digits)
-                pure
-                    AssertionDetails
-                        { assertFile = normalizeSourcePath False fName
-                        , assertLine = Just lNum
-                        , assertFunction = Nothing
-                        , assertExpression = Nothing
-                        }
-            _ -> Nothing
+        parseInnoFileLine s = do
+            afterMarkerTxt <- afterMarker "Assertion failure " s
+            afterIn <- T.stripPrefix "in " (T.dropWhile isSpace afterMarkerTxt)
+            let afterThread = stripThreadClause afterIn
+            afterFileKw <- T.stripPrefix "file " afterThread
+            let (fName, afterFile) = T.break isSpace afterFileKw
+            afterWs <- skipWs1 afterFile
+            afterLineKw <- T.stripPrefix "line " afterWs
+            let digits = T.takeWhile isDigit afterLineKw
+            guard (not (T.null digits))
+            lNum <- readMaybe (T.unpack digits)
+            pure
+                AssertionDetails
+                    { assertFile = normalizeSourcePath False fName
+                    , assertLine = Just lNum
+                    , assertFunction = Nothing
+                    , assertExpression = Nothing
+                    }
+            where
+                stripThreadClause txt = fromMaybe txt do
+                    rt <- T.stripPrefix "thread " txt
+                    let afterTid = T.dropWhile (not . isSpace) rt
+                    T.stripPrefix "in " (T.dropWhile isSpace afterTid)
 
-        parseFailingAssert s = case T.breakOn "Failing assertion:" s of
-            (_, rest)
-                | not (T.null rest) ->
-                    let expr = T.unwords (T.words (T.drop 18 rest))
-                     in if T.null expr
-                            then Nothing
-                            else Just (AssertionDetails Nothing Nothing Nothing (Just expr))
-            _ -> Nothing
+        parseFailingAssert s = do
+            after <- afterMarker "Failing assertion:" s
+            let expr = T.unwords (T.words after)
+            guard (not (T.null expr))
+            pure (AssertionDetails Nothing Nothing Nothing (Just expr))

@@ -1,6 +1,7 @@
 -- | Shared line splitting, sanitizer/assertion parsers, and fault builders for DBMS crash evidence.
 module Occam.Harness.Evidence.Common (
     EmbeddedSanitizerContext (..),
+    afterMarker,
     applyEmbeddedProcessSignal,
     clickHouseConnectionLostPhrases,
     connectionLostPhrasesForDbms,
@@ -21,6 +22,7 @@ module Occam.Harness.Evidence.Common (
     pgCrashShutdownPhrases,
     skipWs1,
     splitLinesPy,
+    splitOnFirst,
 ) where
 
 import Control.Applicative ((<|>))
@@ -134,58 +136,58 @@ looksLikeBacktraceLine rawLine =
                 Nothing -> False
         srcExts = [".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".y", ".l"]
 
+-- | Split @haystack@ on the first occurrence of @marker@, returning text before and after it.
+splitOnFirst :: Text -> Text -> Maybe (Text, Text)
+splitOnFirst marker s = case T.breakOn marker s of
+    (before, rest) | not (T.null rest) -> Just (before, T.drop (T.length marker) rest)
+    _ -> Nothing
+
+-- | Return the suffix immediately after the first occurrence of @marker@.
+afterMarker :: Text -> Text -> Maybe Text
+afterMarker marker = fmap snd . splitOnFirst marker
+
 -- | Return 'True' when a log line contains an inline @AddressSanitizer:@ diagnostic banner.
 hasAsanInLine :: Text -> Bool
-hasAsanInLine ln = case T.breakOn "AddressSanitizer:" ln of
-    (_, rest)
-        | not (T.null rest) ->
-            let tok = T.takeWhile (\c -> not (isSpace c) && c /= ':') (T.dropWhile isSpace (T.drop 17 rest))
-             in not (T.null tok)
-    _ -> False
+hasAsanInLine ln = isJust do
+    afterColon <- afterMarker "AddressSanitizer:" ln
+    let tok = T.takeWhile (\c -> not (isSpace c) && c /= ':') (T.dropWhile isSpace afterColon)
+    guard (not (T.null tok))
 
 -- | Parse an @==PID==ERROR: AddressSanitizer: <kind>@ header line to extract the sanitizer fault kind.
 parseAsanBanner :: Text -> Maybe Text
-parseAsanBanner s =
-    let rest0 = case T.stripPrefix "==" s of
-            Just r ->
-                let digits = T.takeWhile isDigit r
-                    r1 = T.drop (T.length digits) r
-                 in case T.stripPrefix "==ERROR:" r1 <|> T.stripPrefix "== ERROR:" r1 of
-                        Just afterErr | not (T.null digits) -> T.dropWhile isSpace afterErr
-                        _ -> s
-            Nothing -> s
-     in case T.stripPrefix "AddressSanitizer:" rest0 of
-            Just afterColon ->
-                let kind = T.takeWhile (\c -> not (isSpace c) && c /= ':') (T.dropWhile isSpace afterColon)
-                 in if T.null kind then Nothing else Just kind
-            Nothing -> Nothing
+parseAsanBanner s = do
+    afterColon <- T.stripPrefix "AddressSanitizer:" rest0
+    let kind = T.takeWhile (\c -> not (isSpace c) && c /= ':') (T.dropWhile isSpace afterColon)
+    guard (not (T.null kind))
+    pure kind
+    where
+        rest0 = fromMaybe s do
+            r <- T.stripPrefix "==" s
+            let (digits, r1) = T.span isDigit r
+            guard (not (T.null digits))
+            afterErr <- T.stripPrefix "==ERROR:" r1 <|> T.stripPrefix "== ERROR:" r1
+            pure (T.dropWhile isSpace afterErr)
 
 -- | Extract the trailing summary payload from a @SUMMARY: AddressSanitizer:@ or @UndefinedBehaviorSanitizer:@ line.
 parseAsanSummary :: Text -> Maybe Text
-parseAsanSummary s = case T.stripPrefix "SUMMARY:" s of
-    Nothing -> Nothing
-    Just rest ->
-        let afterWs = T.dropWhile isSpace rest
-         in if "AddressSanitizer:" `T.isPrefixOf` afterWs || "UndefinedBehaviorSanitizer:" `T.isPrefixOf` afterWs
-                then Just afterWs
-                else Nothing
+parseAsanSummary s = do
+    rest <- T.stripPrefix "SUMMARY:" s
+    let afterWs = T.dropWhile isSpace rest
+    guard
+        ("AddressSanitizer:" `T.isPrefixOf` afterWs || "UndefinedBehaviorSanitizer:" `T.isPrefixOf` afterWs)
+    pure afterWs
 
 -- | Parse a @file:line:col: runtime error: ...@ UBSan diagnostic line into its message text.
 parseUbsanRuntime :: Text -> Maybe Text
-parseUbsanRuntime s = case T.breakOn ": runtime error: " s of
-    (locPrefix, rest)
-        | not (T.null rest) ->
-            let msg = T.strip (T.drop 17 rest)
-                parts = T.splitOn ":" locPrefix
-             in case reverse parts of
-                    (colOrLine : lineOrFile : _)
-                        | not (T.null colOrLine)
-                            && T.all isDigit colOrLine
-                            && not (T.null lineOrFile)
-                            && not (T.null msg) ->
-                            Just msg
-                    _ -> Nothing
-    _ -> Nothing
+parseUbsanRuntime s = do
+    (locPrefix, afterErr) <- splitOnFirst ": runtime error: " s
+    let msg = T.strip afterErr
+    guard (not (T.null msg))
+    case reverse (T.splitOn ":" locPrefix) of
+        (colOrLine : lineOrFile : _)
+            | not (T.null colOrLine) && T.all isDigit colOrLine && not (T.null lineOrFile) ->
+                Just msg
+        _ -> Nothing
 
 -- | Parse a glibc\/GNU-style @Assertion \`expr' failed.@ diagnostic (optionally anchored to start of text).
 parseCAssertion :: Bool -> Text -> Maybe AssertionDetails
@@ -235,27 +237,20 @@ parseCAssertion anchored line = do
 parseBsdAssertion :: Text -> Maybe AssertionDetails
 parseBsdAssertion line = do
     afterHead <- T.stripPrefix "Assertion failed:" (T.strip line)
-    let afterWs = T.dropWhile isSpace afterHead
-    afterOpen <- T.stripPrefix "(" afterWs
-    (expr, afterClose) <- splitOn "), function " afterOpen
-    (funcName, afterFunc) <- splitOn ", file " afterClose
-    (fName, afterFile) <- splitOn ", line " afterFunc
+    afterOpen <- T.stripPrefix "(" (T.dropWhile isSpace afterHead)
+    (expr, afterClose) <- splitOnFirst "), function " afterOpen
+    (funcName, afterFunc) <- splitOnFirst ", file " afterClose
+    (fName, afterFile) <- splitOnFirst ", line " afterFunc
     let digitsRaw = T.stripEnd afterFile
         digits = fromMaybe digitsRaw (T.stripSuffix "." digitsRaw)
-    if not (T.null digits) && T.all isDigit digits
-        then
-            Just
-                AssertionDetails
-                    { assertFile = normalizeSourcePath False (T.strip fName)
-                    , assertLine = readMaybe (T.unpack digits)
-                    , assertFunction = Just (T.strip funcName)
-                    , assertExpression = Just (T.unwords (T.words expr))
-                    }
-        else Nothing
-    where
-        splitOn delim s = case T.breakOn delim s of
-            (before, rest) | not (T.null rest) -> Just (before, T.drop (T.length delim) rest)
-            _ -> Nothing
+    guard (not (T.null digits) && T.all isDigit digits)
+    pure
+        AssertionDetails
+            { assertFile = normalizeSourcePath False (T.strip fName)
+            , assertLine = readMaybe (T.unpack digits)
+            , assertFunction = Just (T.strip funcName)
+            , assertExpression = Just (T.unwords (T.words expr))
+            }
 
 -- | Construct a baseline 'FaultEvent' with optional metadata fields cleared.
 makeFault :: DbmsKind -> Text -> Text -> FaultPayload -> FaultEvent

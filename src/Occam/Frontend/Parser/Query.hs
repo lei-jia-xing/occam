@@ -146,40 +146,7 @@ parseQueryTail = execStateT go (QueryTailInfo [] Nothing Nothing Nothing Nothing
                             "ORDER BY"
                             (expectWordCI "BY" *> parseCommaSeparated parseOrderItem)
                             (\items acc -> acc {queryTailOrder = items})
-                    | asciiEqCI "LIMIT" w -> do
-                        tok <- lift advanceTok
-                        lim <- lift parseLimitClause
-                        allowLimitBy <- lift (allowSupport (qryLimitBy . gramQuery))
-                        byImmediate <- lift (wordIsCurrent "BY")
-                        when (byImmediate && not allowLimitBy) $
-                            void (lift (requireSupport (qryLimitBy . gramQuery) (locSpan tok) "LIMIT ... BY"))
-                        if allowLimitBy && byImmediate
-                            then setLimitBy tok lim Nothing
-                            else do
-                                mOff <-
-                                    if allowLimitBy
-                                        then lift (whenWord "OFFSET" (parseExpr <* matchAnyWordCI ["ROW", "ROWS"]))
-                                        else pure Nothing
-                                case mOff of
-                                    Just offExpr -> do
-                                        byAfterOff <- lift (wordIsCurrent "BY")
-                                        if byAfterOff
-                                            then setLimitBy tok lim (Just offExpr)
-                                            else do
-                                                curLim <- gets queryTailLimit
-                                                curOff <- gets queryTailOffset
-                                                when (isJust curLim) $
-                                                    lift (unexpectedUnsupported tok "duplicate LIMIT clause")
-                                                when (isJust curOff) $
-                                                    lift (unexpectedUnsupported tok "duplicate OFFSET clause")
-                                                modify' (\acc -> acc {queryTailLimit = Just lim, queryTailOffset = Just offExpr})
-                                                go
-                                    Nothing -> do
-                                        curLim <- gets queryTailLimit
-                                        when (isJust curLim) $
-                                            lift (unexpectedUnsupported tok "duplicate LIMIT clause")
-                                        modify' (\acc -> acc {queryTailLimit = Just lim})
-                                        go
+                    | asciiEqCI "LIMIT" w -> handleLimitTail
                     | asciiEqCI "OFFSET" w ->
                         setUniqueMaybe
                             queryTailOffset
@@ -214,6 +181,43 @@ parseQueryTail = execStateT go (QueryTailInfo [] Nothing Nothing Nothing Nothing
                                 parseSelectInto
                                 (\into acc -> acc {queryTailInto = Just into})
                 _ -> pure ()
+
+        handleLimitTail = do
+            tok <- lift advanceTok
+            lim <- lift parseLimitClause
+            allowLimitBy <- lift (allowSupport (qryLimitBy . gramQuery))
+            byImmediate <- lift (wordIsCurrent "BY")
+            when (byImmediate && not allowLimitBy) $
+                void (lift (requireSupport (qryLimitBy . gramQuery) (locSpan tok) "LIMIT ... BY"))
+            if allowLimitBy && byImmediate
+                then setLimitBy tok lim Nothing
+                else handleLimitAfterExpr tok lim allowLimitBy
+
+        handleLimitAfterExpr tok lim allowLimitBy = do
+            mOff <-
+                if allowLimitBy
+                    then lift (whenWord "OFFSET" (parseExpr <* matchAnyWordCI ["ROW", "ROWS"]))
+                    else pure Nothing
+            case mOff of
+                Nothing -> do
+                    curLim <- gets queryTailLimit
+                    when (isJust curLim) $
+                        lift (unexpectedUnsupported tok "duplicate LIMIT clause")
+                    modify' (\acc -> acc {queryTailLimit = Just lim})
+                    go
+                Just offExpr -> do
+                    byAfterOff <- lift (wordIsCurrent "BY")
+                    if byAfterOff
+                        then setLimitBy tok lim (Just offExpr)
+                        else do
+                            curLim <- gets queryTailLimit
+                            curOff <- gets queryTailOffset
+                            when (isJust curLim) $
+                                lift (unexpectedUnsupported tok "duplicate LIMIT clause")
+                            when (isJust curOff) $
+                                lift (unexpectedUnsupported tok "duplicate OFFSET clause")
+                            modify' (\acc -> acc {queryTailLimit = Just lim, queryTailOffset = Just offExpr})
+                            go
 
         setLimitBy tok lim mOff = do
             cur <- gets queryTailLimitBy
@@ -848,44 +852,43 @@ parseTableSource = evalContT do
     lift parseTableSourceBase
 
 parseTableSourceBase :: P (Located TableSource)
-parseTableSourceBase = do
-    mt <- peekTok
-    case mt of
+parseTableSourceBase =
+    peekTok >>= \case
         Just (L _ TokLParen) -> withLocated $ inParens do
             isQuery <- queryStartsAt 0
             if isQuery
                 then TableSourceSubquery <$> inSubqueryP parseQuery
                 else TableSourceParens <$> parseFromClause
-        Just (L tokSp (TokWord wt))
+        Just (L tokSp (TokWord wt)) -> parseWordTableSource tokSp wt
+        _ -> unexpectedHere "expected a table name or subquery"
+    where
+        parseWordTableSource tokSp wt
             | Just uw <- unquotedWord wt
-            , asciiEqCI "VALUES" (wordRaw uw) -> do
+            , asciiEqCI "VALUES" (wordRaw uw) = do
                 _ <- requireSupport (qryFromValues . gramQuery) tokSp "FROM VALUES"
                 rows <- parseValuesRows
                 locatedSpanning tokSp (TableSourceValues rows)
-            | otherwise -> do
+            | otherwise = do
                 allowOnly <- allowSupport (qryFromOnly . gramQuery)
                 when (allowOnly && maybe False (asciiEqCI "ONLY" . wordRaw) (unquotedWord wt)) $
                     throwParse ParseUnexpectedToken tokSp "ONLY cannot be used as an unquoted relation name here"
                 name <- parseName
-                mSpecial <- tryParseSpecialTableFunc exprCallbacks name
-                case mSpecial of
-                    Just tbl -> pure tbl
-                    Nothing -> do
-                        next <- peekTok
-                        case next of
-                            Just (L _ TokLParen) -> do
-                                tvfPolicy <- asksGrammar (qryTableFunctions . gramQuery)
-                                case tvfPolicy of
-                                    TVFAny -> pure ()
-                                    TVFOnly allowed ->
-                                        unless (isAllowedTvf allowed (locValue name)) $
-                                            throwParse
-                                                ParseUnsupported
-                                                (locSpan name)
-                                                "table-valued functions in FROM are not supported in this dialect"
-                                rewrap TableSourceFunction <$> parseFunctionCallTail name
-                            _ -> pure (L (locSpan name) (TableSourceName name))
-        _ -> unexpectedHere "expected a table name or subquery"
-    where
+                tryParseSpecialTableFunc exprCallbacks name >>= maybe (parseRelationOrTvf name) pure
+
+        parseRelationOrTvf name =
+            peekTok >>= \case
+                Just (L _ TokLParen) -> do
+                    tvfPolicy <- asksGrammar (qryTableFunctions . gramQuery)
+                    case tvfPolicy of
+                        TVFAny -> pure ()
+                        TVFOnly allowed ->
+                            unless (isAllowedTvf allowed (locValue name)) $
+                                throwParse
+                                    ParseUnsupported
+                                    (locSpan name)
+                                    "table-valued functions in FROM are not supported in this dialect"
+                    rewrap TableSourceFunction <$> parseFunctionCallTail name
+                _ -> pure (L (locSpan name) (TableSourceName name))
+
         isAllowedTvf allowed (Name [L _ (NamePart raw False)]) = Set.member (asciiUpperBS raw) allowed
         isAllowedTvf _ _ = False

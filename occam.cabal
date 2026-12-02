@@ -175,6 +175,8 @@ library
     Occam.Frontend.Parser.Expr
     Occam.Frontend.Parser.Query
     Occam.Frontend.Parser.SpecialFuncs
+    Occam.Frontend.Parser.SpecialFuncs.Common
+    Occam.Frontend.Parser.SpecialFuncs.Json
     Occam.Frontend.Parser.Stmt
     Occam.Frontend.Parser.Stmt.DML
     Occam.Frontend.Parser.Stmt.Session

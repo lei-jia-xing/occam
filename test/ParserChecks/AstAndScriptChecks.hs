@@ -45,202 +45,165 @@ dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
         [ testCase "MySQL index prefix is a structured IndexKeyPart, not a function call" $ do
-            stmt <-
-                parseSingle
-                    mysqlProfile
-                    (BSC.pack "CREATE TABLE t (b VARCHAR(10) BINARY, KEY idx (b(5)));")
-            case stmt of
-                L _ (StatementCreate create) ->
-                    case locValue (createObject (locValue create)) of
-                        CreateTableObject table ->
-                            case createTableElements table of
-                                [L _ (TableElementColumn column), L _ (TableElementConstraint constraint)] -> do
-                                    let columnDef = locValue column
-                                    assertBool
-                                        "column BINARY attribute"
-                                        (any (isBinaryConstraint . locValue) (columnConstraints columnDef))
-                                    case columnType columnDef of
-                                        Just (L _ typeName) ->
-                                            assertEqual
-                                                "VARCHAR argument count"
-                                                1
-                                                (length (typeNameArgs typeName))
-                                        Nothing -> assertFailure "expected a VARCHAR column type"
-                                    case locValue constraint of
-                                        TableConstraintIndex _ keys ->
-                                            case keys of
-                                                [L _ key] -> do
-                                                    case locValue (indexKeyExpr key) of
-                                                        ExprColumn (L _ (Name [L _ part])) ->
-                                                            assertEqual "indexed column" "b" (namePartRaw part)
-                                                        other ->
-                                                            assertFailure
-                                                                ("expected index column expression, got " <> show other)
-                                                    case indexKeyPrefixLength key of
-                                                        Just prefixExpr -> assertNumberLiteral "5" prefixExpr
-                                                        Nothing -> assertFailure "expected a structured prefix length"
-                                                _ -> assertFailure ("expected one key part, got " <> show (length keys))
-                                        other -> assertFailure ("expected a KEY table constraint, got " <> show other)
-                                _ -> assertFailure "expected a column element followed by a KEY element"
-                        other -> assertFailure ("expected CREATE TABLE, got " <> show other)
-                other -> assertFailure ("expected a CREATE statement, got " <> show other)
+            table <-
+                expectCreateTable
+                    =<< parseSingle
+                        mysqlProfile
+                        (BSC.pack "CREATE TABLE t (b VARCHAR(10) BINARY, KEY idx (b(5)));")
+            (columnDef, constraint) <- case createTableElements table of
+                [L _ (TableElementColumn col), L _ (TableElementConstraint c)] -> pure (locValue col, locValue c)
+                _ -> assertFailure "expected a column element followed by a KEY element"
+            assertBool
+                "column BINARY attribute"
+                (any (isBinaryConstraint . locValue) (columnConstraints columnDef))
+            L _ typeName <- expectJust "expected a VARCHAR column type" (columnType columnDef)
+            assertEqual "VARCHAR argument count" 1 (length (typeNameArgs typeName))
+            L _ key <- case constraint of
+                TableConstraintIndex _ [k] -> pure k
+                TableConstraintIndex _ keys -> assertFailure ("expected one key part, got " <> show (length keys))
+                other -> assertFailure ("expected a KEY table constraint, got " <> show other)
+            case locValue (indexKeyExpr key) of
+                ExprColumn (L _ (Name [L _ part])) ->
+                    assertEqual "indexed column" "b" (namePartRaw part)
+                other ->
+                    assertFailure ("expected index column expression, got " <> show other)
+            prefixExpr <- expectJust "expected a structured prefix length" (indexKeyPrefixLength key)
+            assertNumberLiteral "5" prefixExpr
         , testCase "ClickHouse data.:Int64 is a typed path cast node" $ do
             expr <- singleSelectExpr clickhouseProfile (BSC.pack "SELECT data.:Int64 FROM t;")
-            case locValue expr of
-                ExprCast CastDotColon operand typeName -> do
-                    assertColumn "data" operand
-                    case typeNameParts (locValue typeName) of
-                        [L _ part] -> assertEqual "cast type" "Int64" (namePartRaw part)
-                        parts -> assertFailure ("expected one type part, got " <> show (length parts))
+            (operand, typeName) <- case locValue expr of
+                ExprCast CastDotColon op ty -> pure (op, locValue ty)
                 other -> assertFailure ("expected a dot-colon cast, got " <> show other)
+            assertColumn "data" operand
+            case typeNameParts typeName of
+                [L _ part] -> assertEqual "cast type" "Int64" (namePartRaw part)
+                parts -> assertFailure ("expected one type part, got " <> show (length parts))
         , testCase "SQLite PRAGMA keeps the qualified name and bare value" $ do
             stmt <- parseSingle sqliteProfile (BSC.pack "PRAGMA main.foreign_keys = ON;")
-            case stmt of
-                L _ (StatementPragma (L _ (PragmaStmt (L _ (Name nameParts')) value))) -> do
-                    assertEqual "qualified pragma name parts" 2 (length nameParts')
-                    case value of
-                        Just (PragmaBare (L _ raw)) -> assertEqual "bare pragma value" "ON" raw
-                        other -> assertFailure ("expected a bare PRAGMA value, got " <> show other)
+            (nameParts', value) <- case stmt of
+                L _ (StatementPragma (L _ (PragmaStmt (L _ (Name nps)) val))) -> pure (nps, val)
                 other -> assertFailure ("expected a PRAGMA statement, got " <> show other)
+            assertEqual "qualified pragma name parts" 2 (length nameParts')
+            case value of
+                Just (PragmaBare (L _ raw)) -> assertEqual "bare pragma value" "ON" raw
+                other -> assertFailure ("expected a bare PRAGMA value, got " <> show other)
         , testCase "DuckDB E'...' literal keeps its escape-literal lexical kind" $ do
             expr <- singleSelectExpr duckdbProfile (BSC.pack "SELECT E'a\\n';")
             case locValue expr of
                 ExprLiteral (Literal LitEscapeString raw) -> assertEqual "escape literal spelling" "E'a\\n'" raw
                 other -> assertFailure ("expected an escape string literal, got " <> show other)
         , testCase "ClickHouse ARRAY JOIN produces a join node with an array target" $ do
-            core <- parseSelect clickhouseProfile (BSC.pack "SELECT * FROM t ARRAY JOIN [];")
-            case selectFrom core of
-                Just (FromClause [L _ tableRef]) ->
-                    case tableRefJoins tableRef of
-                        [L _ join] -> do
-                            assertEqual "join kind" (JoinArray False) (joinKind join)
-                            case joinTarget join of
-                                JoinTargetArray items -> assertEqual "array join item count" 1 (length items)
-                                other -> assertFailure ("expected an array join target, got " <> show other)
-                        joins -> assertFailure ("expected one join clause, got " <> show (length joins))
-                other -> assertFailure ("expected one FROM item, got " <> show other)
+            tableRef <-
+                expectSingleFromRef =<< parseSelect clickhouseProfile (BSC.pack "SELECT * FROM t ARRAY JOIN [];")
+            L _ join <- case tableRefJoins tableRef of
+                [j] -> pure j
+                joins -> assertFailure ("expected one join clause, got " <> show (length joins))
+            assertEqual "join kind" (JoinArray False) (joinKind join)
+            case joinTarget join of
+                JoinTargetArray items -> assertEqual "array join item count" 1 (length items)
+                other -> assertFailure ("expected an array join target, got " <> show other)
         , testCase "DuckDB PIVOT keeps ON, IN, and GROUP BY columns separate" $ do
             stmt <- parseSingle duckdbProfile (BSC.pack "PIVOT t ON a IN (1, 2) GROUP BY b;")
-            case stmt of
-                L _ (StatementPivot (L _ pivot)) -> do
-                    assertEqual "PIVOT flag" False (pivotIsUnpivot pivot)
-                    assertEqual "pivot ON count" 1 (length (pivotOn pivot))
-                    assertEqual "pivot IN count" 2 (length (pivotIn pivot))
-                    assertEqual "pivot GROUP BY count" 1 (length (pivotGroupBy pivot))
+            pivot <- case stmt of
+                L _ (StatementPivot (L _ p)) -> pure p
                 other -> assertFailure ("expected a PIVOT statement, got " <> show other)
+            assertEqual "PIVOT flag" False (pivotIsUnpivot pivot)
+            assertEqual "pivot ON count" 1 (length (pivotOn pivot))
+            assertEqual "pivot IN count" 2 (length (pivotIn pivot))
+            assertEqual "pivot GROUP BY count" 1 (length (pivotGroupBy pivot))
         , testCase "PostgreSQL TABLESAMPLE keeps amount, seed, and exact spans" $ do
             let sql = BSC.pack "SELECT a FROM t TABLESAMPLE SYSTEM (10) REPEATABLE (42);"
-            core <- parseSelect postgresqlProfile sql
-            case selectFrom core of
-                Just (FromClause [L _ tableRef]) ->
-                    case tableRefSample tableRef of
-                        Just (L sampleSpan (TableSample method amount percent repeatable _offset)) -> do
-                            assertEqual "sample span" (ByteSpan 16 55) sampleSpan
-                            assertSlice sql sampleSpan "TABLESAMPLE SYSTEM (10) REPEATABLE (42)"
-                            assertEqual "method" "SYSTEM" (locValue method)
-                            assertEqual "method span" (ByteSpan 28 34) (locSpan method)
-                            assertEqual "percent flag" False percent
-                            assertEqual "amount span" (ByteSpan 36 38) (locSpan amount)
-                            assertSlice sql (locSpan amount) "10"
-                            case repeatable of
-                                Just seed -> do
-                                    assertEqual "seed span" (ByteSpan 52 54) (locSpan seed)
-                                    assertSlice sql (locSpan seed) "42"
-                                Nothing -> assertFailure "expected a REPEATABLE seed"
-                        Nothing -> assertFailure "expected a TABLESAMPLE clause"
-                other -> assertFailure ("expected one FROM item, got " <> show other)
+            tableRef <- expectSingleFromRef =<< parseSelect postgresqlProfile sql
+            L sampleSpan (TableSample method amount percent repeatable _offset) <-
+                expectJust "expected a TABLESAMPLE clause" (tableRefSample tableRef)
+            assertEqual "sample span" (ByteSpan 16 55) sampleSpan
+            assertSlice sql sampleSpan "TABLESAMPLE SYSTEM (10) REPEATABLE (42)"
+            assertEqual "method" "SYSTEM" (locValue method)
+            assertEqual "method span" (ByteSpan 28 34) (locSpan method)
+            assertEqual "percent flag" False percent
+            assertEqual "amount span" (ByteSpan 36 38) (locSpan amount)
+            assertSlice sql (locSpan amount) "10"
+            seed <- expectJust "expected a REPEATABLE seed" repeatable
+            assertEqual "seed span" (ByteSpan 52 54) (locSpan seed)
+            assertSlice sql (locSpan seed) "42"
         , testCase "PostgreSQL TABLESAMPLE percent suffix is structural" $ do
             let sql = BSC.pack "SELECT a FROM t TABLESAMPLE BERNOULLI (50%) REPEATABLE (42);"
-            core <- parseSelect postgresqlProfile sql
-            case selectFrom core of
-                Just (FromClause [L _ tableRef]) ->
-                    case tableRefSample tableRef of
-                        Just (L sampleSpan (TableSample method amount percent repeatable _offset)) -> do
-                            assertEqual "sample span" (ByteSpan 16 59) sampleSpan
-                            assertSlice sql sampleSpan "TABLESAMPLE BERNOULLI (50%) REPEATABLE (42)"
-                            assertEqual "method" "BERNOULLI" (locValue method)
-                            assertEqual "method span" (ByteSpan 28 37) (locSpan method)
-                            assertEqual "percent flag" True percent
-                            assertEqual "amount span" (ByteSpan 39 41) (locSpan amount)
-                            assertSlice sql (locSpan amount) "50"
-                            case repeatable of
-                                Just seed -> assertSlice sql (locSpan seed) "42"
-                                Nothing -> assertFailure "expected a REPEATABLE seed"
-                        Nothing -> assertFailure "expected a TABLESAMPLE clause"
-                other -> assertFailure ("expected one FROM item, got " <> show other)
+            tableRef <- expectSingleFromRef =<< parseSelect postgresqlProfile sql
+            L sampleSpan (TableSample method amount percent repeatable _offset) <-
+                expectJust "expected a TABLESAMPLE clause" (tableRefSample tableRef)
+            assertEqual "sample span" (ByteSpan 16 59) sampleSpan
+            assertSlice sql sampleSpan "TABLESAMPLE BERNOULLI (50%) REPEATABLE (42)"
+            assertEqual "method" "BERNOULLI" (locValue method)
+            assertEqual "method span" (ByteSpan 28 37) (locSpan method)
+            assertEqual "percent flag" True percent
+            assertEqual "amount span" (ByteSpan 39 41) (locSpan amount)
+            assertSlice sql (locSpan amount) "50"
+            seed <- expectJust "expected a REPEATABLE seed" repeatable
+            assertSlice sql (locSpan seed) "42"
         , testCase "GROUPING SETS keeps the empty set as GroupByParens []" $ do
             let sql = BSC.pack "SELECT a FROM t GROUP BY GROUPING SETS ((a), ());"
             core <- parseSelect postgresqlProfile sql
-            case selectGroupBy core of
+            (setsSpan, firstSpan, innerSpan, inner, emptySpan) <- case selectGroupBy core of
                 [ L
-                        setsSpan
-                        ( GroupByGroupingSets
-                                [ L firstSpan (GroupByParens [L innerSpan (GroupByExpr inner)])
-                                    , L emptySpan (GroupByParens [])
-                                    ]
-                            )
-                    ] -> do
-                        assertEqual "grouping sets span" (ByteSpan 25 48) setsSpan
-                        assertSlice sql setsSpan "GROUPING SETS ((a), ())"
-                        assertEqual "first set span" (ByteSpan 40 43) firstSpan
-                        assertSlice sql firstSpan "(a)"
-                        assertEqual "inner expression span" (ByteSpan 41 42) innerSpan
-                        assertColumn "a" inner
-                        assertEqual "empty set span" (ByteSpan 45 47) emptySpan
-                        assertSlice sql emptySpan "()"
+                        sSp
+                        (GroupByGroupingSets [L fSp (GroupByParens [L iSp (GroupByExpr inr)]), L eSp (GroupByParens [])])
+                    ] ->
+                        pure (sSp, fSp, iSp, inr, eSp)
                 other -> assertFailure ("unexpected GROUP BY shape: " <> show other)
+            assertEqual "grouping sets span" (ByteSpan 25 48) setsSpan
+            assertSlice sql setsSpan "GROUPING SETS ((a), ())"
+            assertEqual "first set span" (ByteSpan 40 43) firstSpan
+            assertSlice sql firstSpan "(a)"
+            assertEqual "inner expression span" (ByteSpan 41 42) innerSpan
+            assertColumn "a" inner
+            assertEqual "empty set span" (ByteSpan 45 47) emptySpan
+            assertSlice sql emptySpan "()"
         , testCase "ROLLUP and CUBE are structural comma-separated group-by items" $ do
             let sql = BSC.pack "SELECT a FROM t GROUP BY ROLLUP (a, b), CUBE (a, b);"
             core <- parseSelect duckdbProfile sql
-            case selectGroupBy core of
-                [ L rollupSpan (GroupByRollup [L aSpan (GroupByExpr a), L bSpan (GroupByExpr b)])
-                    , L cubeSpan (GroupByCube [L cSpan (GroupByExpr c), L dSpan (GroupByExpr d)])
-                    ] -> do
-                        assertEqual "rollup span" (ByteSpan 25 38) rollupSpan
-                        assertSlice sql rollupSpan "ROLLUP (a, b)"
-                        assertEqual "rollup a span" (ByteSpan 33 34) aSpan
-                        assertColumn "a" a
-                        assertEqual "rollup b span" (ByteSpan 36 37) bSpan
-                        assertColumn "b" b
-                        assertEqual "cube span" (ByteSpan 40 51) cubeSpan
-                        assertSlice sql cubeSpan "CUBE (a, b)"
-                        assertEqual "cube a span" (ByteSpan 46 47) cSpan
-                        assertColumn "a" c
-                        assertEqual "cube b span" (ByteSpan 49 50) dSpan
-                        assertColumn "b" d
+            (rollupSpan, aSpan, a, bSpan, b, cubeSpan, cSpan, c, dSpan, d) <- case selectGroupBy core of
+                [ L rSp (GroupByRollup [L aSp (GroupByExpr aE), L bSp (GroupByExpr bE)])
+                    , L cSp' (GroupByCube [L cSp (GroupByExpr cE), L dSp (GroupByExpr dE)])
+                    ] -> pure (rSp, aSp, aE, bSp, bE, cSp', cSp, cE, dSp, dE)
                 other -> assertFailure ("unexpected ROLLUP/CUBE shape: " <> show other)
+            assertEqual "rollup span" (ByteSpan 25 38) rollupSpan
+            assertSlice sql rollupSpan "ROLLUP (a, b)"
+            assertEqual "rollup a span" (ByteSpan 33 34) aSpan
+            assertColumn "a" a
+            assertEqual "rollup b span" (ByteSpan 36 37) bSpan
+            assertColumn "b" b
+            assertEqual "cube span" (ByteSpan 40 51) cubeSpan
+            assertSlice sql cubeSpan "CUBE (a, b)"
+            assertEqual "cube a span" (ByteSpan 46 47) cSpan
+            assertColumn "a" c
+            assertEqual "cube b span" (ByteSpan 49 50) dSpan
+            assertColumn "b" d
         , testCase "ALTER TABLE ADD INDEX keeps the index name" $ do
             stmt <- parseSingle mysqlProfile (BSC.pack "ALTER TABLE t ADD INDEX idx (a);")
-            case stmt of
-                L _ (StatementAlter (L _ alter)) ->
-                    case alterActions alter of
-                        [L _ (AlterAddIndex mName keys)] -> do
-                            case mName of
-                                Just (L _ part) -> assertEqual "index name" "idx" (namePartRaw part)
-                                Nothing -> assertFailure "expected an index name"
-                            assertEqual "key count" 1 (length keys)
-                        other -> assertFailure ("unexpected ALTER actions: " <> show other)
+            (mName, keys) <- case stmt of
+                L _ (StatementAlter (L _ alter)) -> case alterActions alter of
+                    [L _ (AlterAddIndex mn ks)] -> pure (mn, ks)
+                    other -> assertFailure ("unexpected ALTER actions: " <> show other)
                 other -> assertFailure ("expected ALTER TABLE, got " <> show other)
+            L _ part <- expectJust "expected an index name" mName
+            assertEqual "index name" "idx" (namePartRaw part)
+            assertEqual "key count" 1 (length keys)
         , testCase "DuckDB ATTACH IF NOT EXISTS records the flag and alias" $ do
             stmt <- parseSingle duckdbProfile (BSC.pack "ATTACH IF NOT EXISTS 'file.db' AS file_db;")
-            case locValue stmt of
-                StatementAttach (L _ (AttachDatabase _ alias ifNotExists)) -> do
-                    assertEqual "if-not-exists flag" True ifNotExists
-                    case alias of
-                        Just (L _ part) -> assertEqual "alias" "file_db" (namePartRaw part)
-                        Nothing -> assertFailure "expected an ATTACH alias"
+            (alias, ifNotExists) <- case locValue stmt of
+                StatementAttach (L _ (AttachDatabase _ al ine)) -> pure (al, ine)
                 other -> assertFailure ("expected ATTACH, got " <> show other)
+            assertEqual "if-not-exists flag" True ifNotExists
+            L _ part <- expectJust "expected an ATTACH alias" alias
+            assertEqual "alias" "file_db" (namePartRaw part)
         , testCase "DuckDB parenthesized view body is parsed as a query" $ do
-            stmt <- parseSingle duckdbProfile (BSC.pack "CREATE VIEW v AS (SELECT 1);")
-            case locValue stmt of
-                StatementCreate (L _ create) ->
-                    case locValue (createObject create) of
-                        CreateViewObject view ->
-                            case createViewBody view of
-                                ViewBodyQuery _ -> pure ()
-                                other -> assertFailure ("expected a query view body, got " <> show other)
-                        other -> assertFailure ("expected CREATE VIEW, got " <> show other)
-                other -> assertFailure ("expected CREATE, got " <> show other)
+            obj <- expectCreateObject =<< parseSingle duckdbProfile (BSC.pack "CREATE VIEW v AS (SELECT 1);")
+            view <- case obj of
+                CreateViewObject v -> pure v
+                other -> assertFailure ("expected CREATE VIEW, got " <> show other)
+            case createViewBody view of
+                ViewBodyQuery _ -> pure ()
+                other -> assertFailure ("expected a query view body, got " <> show other)
         ]
     where
         isBinaryConstraint ColumnConstraintBinary = True
@@ -269,7 +232,7 @@ reviewedRegressions =
             assertRejected postgresqlProfile "SELECT CAST(x AS TIMESTAMP WITH TIME TYPO);"
         , testCase "client directives are classified by the splitter" $ do
             let sql = "DELIMITER $$\nCOMMIT$$\nDELIMITER ;\nSELECT 2;"
-            rows <- either (assertFailure . show) pure (parseScriptUnits mysqlProfile sql)
+            rows <- expectRight "parseScriptUnits" (parseScriptUnits mysqlProfile sql)
             case map snd rows of
                 [ Right (L _ (StatementDelimiter (L argSpan "$$")))
                     , Right (L _ (StatementTransaction _))
@@ -284,7 +247,7 @@ reviewedRegressions =
             mapM_ (assertRejected mysqlProfile) ["DELIMITER", "DELIMITER;", "DELIMITER \nSELECT 1;"]
         , testCase "per-unit API preserves valid statements around syntax errors" $ do
             let sql = "SELECT 1; SELECT * FROM; SELECT 2; @'broken"
-            rows <- either (assertFailure . show) pure (parseScriptUnits mysqlProfile sql)
+            rows <- expectRight "parseScriptUnits" (parseScriptUnits mysqlProfile sql)
             case map snd rows of
                 [Right first, Left failure, Right third, Left lexical] -> do
                     assertSlice sql (locSpan first) "SELECT 1"
@@ -585,14 +548,11 @@ grammarGapTests =
                 "INSERT INTO t (a) VALUES (1) AS new ON DUPLICATE KEY UPDATE a = new.a"
         , testCase "DuckDB struct literals and TRY_CAST" $ do
             stmt <- parseSingleChecked duckdbProfile "SELECT {'a': 1, 'b': 2}, {}, TRY_CAST(col AS INT) FROM t"
-            case locValue stmt of
-                StatementQuery (L _ q) -> case locValue (queryBody q) of
-                    QueryBodySelect core -> case map (locValue . selectItemExpr . locValue) (selectItems core) of
-                        [ExprStruct fields, ExprStruct [], ExprCast CastTryFunction _ _] ->
-                            assertEqual "struct field count" 2 (length fields)
-                        other -> assertFailure ("unexpected DuckDB projections: " <> show other)
-                    other -> assertFailure ("expected SELECT, got " <> show other)
-                other -> assertFailure ("expected query, got " <> show other)
+            core <- expectSelect stmt
+            case map (locValue . selectItemExpr . locValue) (selectItems core) of
+                [ExprStruct fields, ExprStruct [], ExprCast CastTryFunction _ _] ->
+                    assertEqual "struct field count" 2 (length fields)
+                other -> assertFailure ("unexpected DuckDB projections: " <> show other)
             assertRejected postgresqlProfile "SELECT {'a': 1}"
             assertRejected postgresqlProfile "SELECT TRY_CAST(col AS INT) FROM t"
         , testCase "PostgreSQL SET ROLE, SET SESSION AUTHORIZATION, SET TRANSACTION SNAPSHOT" $ do
@@ -771,28 +731,23 @@ grammarGapTests =
                 other -> assertFailure ("expected InsertStmt, got " <> show other)
         , testCase "Ordered-set aggregates WITHIN GROUP (ORDER BY ...) and MariaDB OVER requirement" $ do
             forM_ [postgresqlProfile, duckdbProfile] $ \prof -> do
-                stmt <- parseSingleChecked prof "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY a DESC) FROM t"
-                case locValue stmt of
-                    StatementQuery (L _ q) -> case locValue (queryBody q) of
-                        QueryBodySelect core -> case map (locValue . selectItemExpr . locValue) (selectItems core) of
-                            [ExprCall (L _ fc)] ->
-                                assertEqual "within group order items" 1 (length (functionWithinGroup fc))
-                            other -> assertFailure ("expected ExprCall, got " <> show other)
-                        other -> assertFailure ("expected SELECT, got " <> show other)
-                    other -> assertFailure ("expected Query, got " <> show other)
-            mariaStmt <-
-                parseSingleChecked
-                    mariadbProfile
-                    "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY a DESC) OVER () FROM t"
-            case locValue mariaStmt of
-                StatementQuery (L _ q) -> case locValue (queryBody q) of
-                    QueryBodySelect core -> case map (locValue . selectItemExpr . locValue) (selectItems core) of
-                        [ExprCall (L _ fc)] -> do
-                            assertEqual "MariaDB within group order items" 1 (length (functionWithinGroup fc))
-                            assertBool "MariaDB within group OVER present" (isJust (functionOver fc))
-                        other -> assertFailure ("expected ExprCall, got " <> show other)
-                    other -> assertFailure ("expected SELECT, got " <> show other)
-                other -> assertFailure ("expected Query, got " <> show other)
+                expr <-
+                    expectSelectSingleItemExpr
+                        =<< parseSingleChecked prof "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY a DESC) FROM t"
+                case locValue expr of
+                    ExprCall (L _ fc) ->
+                        assertEqual "within group order items" 1 (length (functionWithinGroup fc))
+                    other -> assertFailure ("expected ExprCall, got " <> show other)
+            mariaExpr <-
+                expectSelectSingleItemExpr
+                    =<< parseSingleChecked
+                        mariadbProfile
+                        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY a DESC) OVER () FROM t"
+            case locValue mariaExpr of
+                ExprCall (L _ fc) -> do
+                    assertEqual "MariaDB within group order items" 1 (length (functionWithinGroup fc))
+                    assertBool "MariaDB within group OVER present" (isJust (functionOver fc))
+                other -> assertFailure ("expected ExprCall, got " <> show other)
             assertRejected mariadbProfile "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY a DESC) FROM t"
             forM_ [sqliteProfile, mysqlProfile, clickhouseProfile] $ \prof -> do
                 assertRejected prof "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY a DESC) FROM t"
@@ -951,18 +906,16 @@ scriptTests =
                 (parseScript sqliteProfile "-- only a comment\n/* and a block */\n;\n")
         , testCase "parseUnit consumes exactly one split unit" $ do
             let sql = BSC.pack "SELECT 1; -- c\nSELECT 2;"
-            case splitSQL sqliteProfile sql of
-                Left err -> assertFailure ("unexpected split error: " <> show err)
-                Right units ->
-                    case units of
-                        [firstUnit, secondUnit] -> do
-                            firstStmt <- either (assertFailure . show) pure (parseUnit sqliteProfile firstUnit)
-                            secondStmt <- either (assertFailure . show) pure (parseUnit sqliteProfile secondUnit)
-                            assertEqual "first unit span" (ByteSpan 0 8) (locSpan firstStmt)
-                            assertEqual "second unit span" (ByteSpan 15 23) (locSpan secondStmt)
-                            assertSlice sql (locSpan firstStmt) "SELECT 1"
-                            assertSlice sql (locSpan secondStmt) "SELECT 2"
-                        _ -> assertFailure ("expected two split units, got " <> show (length units))
+            units <- expectRight "unexpected split error" (splitSQL sqliteProfile sql)
+            (firstUnit, secondUnit) <- case units of
+                [u1, u2] -> pure (u1, u2)
+                _ -> assertFailure ("expected two split units, got " <> show (length units))
+            firstStmt <- expectRight "parseUnit 1" (parseUnit sqliteProfile firstUnit)
+            secondStmt <- expectRight "parseUnit 2" (parseUnit sqliteProfile secondUnit)
+            assertEqual "first unit span" (ByteSpan 0 8) (locSpan firstStmt)
+            assertEqual "second unit span" (ByteSpan 15 23) (locSpan secondStmt)
+            assertSlice sql (locSpan firstStmt) "SELECT 1"
+            assertSlice sql (locSpan secondStmt) "SELECT 2"
         , testCase "script parsing is deterministic" $ do
             let sql =
                     BSC.pack

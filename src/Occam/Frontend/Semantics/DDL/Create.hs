@@ -31,6 +31,7 @@ import Control.Applicative ((<|>))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable qualified as Foldable
+import Data.List (unsnoc)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -134,8 +135,10 @@ triggerRef ctx name table
 -- | Preserve the old schema prefix when a rename supplies only a new final name.
 qualifyRename :: Core.Name -> Core.Name -> Core.Name
 qualifyRename old new
-    | length (Core.nameParts new) == 1 && length (Core.nameParts old) > 1 =
-        Core.Name (init (Core.nameParts old) ++ Core.nameParts new)
+    | [_] <- Core.nameParts new
+    , Just (schemaParts, _) <- unsnoc (Core.nameParts old)
+    , not (null schemaParts) =
+        Core.Name (schemaParts ++ Core.nameParts new)
     | otherwise = new
 
 -- | Convert an optional parsed foreign-key action, defaulting absence to NO ACTION.

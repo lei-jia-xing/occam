@@ -269,7 +269,7 @@ isInertPadding = scan . BS.dropWhile isAsciiWhitespace
     where
         scan bytes
             | BS.null bytes = True
-            | BS.head bytes == 59 = isInertPadding (BS.tail bytes)
+            | Just rest <- BS.stripPrefix ";" bytes = isInertPadding rest
             | Just line <- BS.stripPrefix "--" bytes =
                 case BS.uncons (BS.dropWhile (\b -> b /= 10 && b /= 13) line) of
                     Nothing -> True
@@ -277,13 +277,13 @@ isInertPadding = scan . BS.dropWhile isAsciiWhitespace
                     Just (13, rest) -> maybe False isInertPadding (BS.stripPrefix "\n" rest)
                     _ -> False
             | Just block <- BS.stripPrefix "/*" bytes
-            , not (BS.null block)
-            , BS.head block /= 33
-            , BS.head block /= 43
+            , Just (firstByte, _) <- BS.uncons block
+            , firstByte /= 33
+            , firstByte /= 43
             , let (body, rest) = BS.breakSubstring "*/" block
-            , not (BS.null rest)
+            , Just afterEnd <- BS.stripPrefix "*/" rest
             , not ("/*" `BS.isInfixOf` body) =
-                isInertPadding (BS.drop 2 rest)
+                isInertPadding afterEnd
             | otherwise = False
 
 uniqueDefiner :: Int -> IntSet -> Maybe Int

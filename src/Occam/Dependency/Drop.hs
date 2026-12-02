@@ -175,66 +175,64 @@ dropRelation sid mode reference = do
                         }
 
 dropIndex :: IndexRef -> State Eval ()
-dropIndex reference = do
-    eval <- get
-    let session = evalSession eval
-        keys = resolveIndexKeys session (evalCatalog eval) reference
-    case keys of
-        _ : _ : _ -> modify' ambiguousMutation
-        [] -> pure ()
-        [key] ->
-            modify' $ \current ->
-                case Map.lookup key (catalogIndexes (evalCatalog current)) of
-                    Nothing -> current
-                    Just state ->
-                        let currentCatalog = evalCatalog current
-                            tableDeps = maybe Set.empty (relationAllDeps session currentCatalog) (indexStateTable state)
-                            deps = definitionDeps (indexDefinition state) (indexRestoredBy state) `Set.union` tableDeps
-                            catalog1 = deleteIndex key currentCatalog
-                            catalog2 =
-                                maybe
-                                    catalog1
-                                    ( \tableKey ->
-                                        modifyRelation
-                                            tableKey
-                                            (\relation -> relation {relIndexes = Set.delete key (relIndexes relation)})
-                                            catalog1
-                                    )
-                                    (indexStateTable state)
-                         in (addTouches (indexTouchKeys key (indexStateTable state)) (addDeps deps current))
-                                { evalCatalog = catalog2
-                                }
+dropIndex reference =
+    dropTableOwned
+        TableOwnedDropSpec
+            { ownedResolve = \session catalog -> resolveIndexKeys session catalog reference
+            , ownedLookup = \key -> Map.lookup key . catalogIndexes
+            , ownedDelete = deleteIndex
+            , ownedTouches = indexTouchKeys
+            , ownedTable = indexStateTable
+            , ownedDeps = \state -> definitionDeps (indexDefinition state) (indexRestoredBy state)
+            , ownedDetach = \key rel -> rel {relIndexes = Set.delete key (relIndexes rel)}
+            }
 
 dropTrigger :: TriggerRef -> State Eval ()
-dropTrigger reference = do
+dropTrigger reference =
+    dropTableOwned
+        TableOwnedDropSpec
+            { ownedResolve = \session catalog -> resolveTriggerKeys session catalog reference
+            , ownedLookup = \key -> Map.lookup key . catalogTriggers
+            , ownedDelete = deleteTrigger
+            , ownedTouches = triggerTouchKeys
+            , ownedTable = triggerStateTable
+            , ownedDeps = \state -> definitionDeps (triggerDefinition state) (triggerRestoredBy state)
+            , ownedDetach = \key rel -> rel {relTriggers = Set.delete key (relTriggers rel)}
+            }
+
+data TableOwnedDropSpec key st = TableOwnedDropSpec
+    { ownedResolve :: SessionState -> Catalog -> [key]
+    , ownedLookup :: key -> Catalog -> Maybe st
+    , ownedDelete :: key -> Catalog -> Catalog
+    , ownedTouches :: key -> Maybe RelationKey -> [BarrierKey]
+    , ownedTable :: st -> Maybe RelationKey
+    , ownedDeps :: st -> Set StatementId
+    , ownedDetach :: key -> RelationState -> RelationState
+    }
+
+dropTableOwned :: TableOwnedDropSpec key st -> State Eval ()
+dropTableOwned spec = do
     eval <- get
-    let session = evalSession eval
-        keys = resolveTriggerKeys session (evalCatalog eval) reference
+    let keys = ownedResolve spec (evalSession eval) (evalCatalog eval)
     case keys of
         _ : _ : _ -> modify' ambiguousMutation
+        [key] -> modify' (applyDrop key)
         [] -> pure ()
-        [key] ->
-            modify' $ \current ->
-                case Map.lookup key (catalogTriggers (evalCatalog current)) of
+    where
+        applyDrop key current =
+            let catalog = evalCatalog current
+                session = evalSession current
+             in case ownedLookup spec key catalog of
                     Nothing -> current
                     Just state ->
-                        let currentCatalog = evalCatalog current
-                            tableDeps = maybe Set.empty (relationAllDeps session currentCatalog) (triggerStateTable state)
-                            deps = definitionDeps (triggerDefinition state) (triggerRestoredBy state) `Set.union` tableDeps
-                            catalog1 = deleteTrigger key currentCatalog
-                            catalog2 =
-                                maybe
-                                    catalog1
-                                    ( \tableKey ->
-                                        modifyRelation
-                                            tableKey
-                                            (\relation -> relation {relTriggers = Set.delete key (relTriggers relation)})
-                                            catalog1
-                                    )
-                                    (triggerStateTable state)
-                         in (addTouches (triggerTouchKeys key (triggerStateTable state)) (addDeps deps current))
-                                { evalCatalog = catalog2
-                                }
+                        let mTable = ownedTable spec state
+                            tableDeps = maybe Set.empty (relationAllDeps session catalog) mTable
+                            deps = ownedDeps spec state `Set.union` tableDeps
+                            detach = maybe id (\tk -> modifyRelation tk (ownedDetach spec key)) mTable
+                         in current
+                                & addTouches (ownedTouches spec key mTable)
+                                & addDeps deps
+                                & modifyCatalog (detach . ownedDelete spec key)
 
 dropSequence :: NameRef -> State Eval ()
 dropSequence reference =
@@ -255,50 +253,64 @@ dropSequence reference =
                 _ -> eval
 
 dropType :: StatementId -> DropMode -> Name -> State Eval ()
-dropType sid mode name = do
-    initial <- get
-    let session = evalSession initial
-        catalog = evalCatalog initial
-        keys = resolveTypeKeys session catalog name
-    case keys of
-        _ : _ : _ -> modify' ambiguousMutation
-        _ -> Foldable.traverse_ dropOneType keys
-    where
-        dropOneType key =
-            modify' $ \eval ->
-                let catalog = evalCatalog eval
-                    mState = Map.lookup key (catalogTypes catalog)
-                    deps0 = maybe Set.empty (const (typeStateAllDeps catalog key)) mState
-                    blocked = hasTypeDependents key catalog
-                    eval1 = addTouches (typeTouchKeys key) (addDeps deps0 eval)
-                 in if mode == DropRestrict && blocked
-                        then eval1
-                        else
-                            let (catalog1, extraTouches, extraDeps) = cascadeDropItemWithTouches (Just sid) (Left key) catalog
-                             in (addTouches extraTouches (addDeps extraDeps eval1)) {evalCatalog = catalog1}
+dropType sid mode name =
+    dropTypeLike
+        sid
+        mode
+        TypeLikeDropSpec
+            { typeLikeResolve = \session catalog -> resolveTypeKeys session catalog name
+            , typeLikeMember = \key -> Map.member key . catalogTypes
+            , typeLikeDeps = typeStateAllDeps
+            , typeLikeBlocked = hasTypeDependents
+            , typeLikeTouches = typeTouchKeys
+            , typeLikeTag = Left
+            }
 
 dropDomain :: StatementId -> DropMode -> Name -> State Eval ()
-dropDomain sid mode name = do
+dropDomain sid mode name =
+    dropTypeLike
+        sid
+        mode
+        TypeLikeDropSpec
+            { typeLikeResolve = \session catalog -> resolveDomainKeys session catalog name
+            , typeLikeMember = \key -> Map.member key . catalogDomains
+            , typeLikeDeps = domainStateAllDeps
+            , typeLikeBlocked = hasDomainDependents
+            , typeLikeTouches = domainTouchKeys
+            , typeLikeTag = Right
+            }
+
+data TypeLikeDropSpec = TypeLikeDropSpec
+    { typeLikeResolve :: SessionState -> Catalog -> [Name]
+    , typeLikeMember :: Name -> Catalog -> Bool
+    , typeLikeDeps :: Catalog -> Name -> Set StatementId
+    , typeLikeBlocked :: Name -> Catalog -> Bool
+    , typeLikeTouches :: Name -> [BarrierKey]
+    , typeLikeTag :: Name -> Either Name Name
+    }
+
+dropTypeLike :: StatementId -> DropMode -> TypeLikeDropSpec -> State Eval ()
+dropTypeLike sid mode spec = do
     initial <- get
-    let session = evalSession initial
-        catalog = evalCatalog initial
-        keys = resolveDomainKeys session catalog name
+    let keys = typeLikeResolve spec (evalSession initial) (evalCatalog initial)
     case keys of
         _ : _ : _ -> modify' ambiguousMutation
-        _ -> Foldable.traverse_ dropOneDomain keys
+        _ -> Foldable.traverse_ (modify' . dropEntry) keys
     where
-        dropOneDomain key =
-            modify' $ \eval ->
-                let catalog = evalCatalog eval
-                    mState = Map.lookup key (catalogDomains catalog)
-                    deps0 = maybe Set.empty (const (domainStateAllDeps catalog key)) mState
-                    blocked = hasDomainDependents key catalog
-                    eval1 = addTouches (domainTouchKeys key) (addDeps deps0 eval)
-                 in if mode == DropRestrict && blocked
-                        then eval1
-                        else
-                            let (catalog1, extraTouches, extraDeps) = cascadeDropItemWithTouches (Just sid) (Right key) catalog
-                             in (addTouches extraTouches (addDeps extraDeps eval1)) {evalCatalog = catalog1}
+        dropEntry key eval =
+            let catalog = evalCatalog eval
+                deps0 =
+                    if typeLikeMember spec key catalog
+                        then typeLikeDeps spec catalog key
+                        else Set.empty
+                blocked = typeLikeBlocked spec key catalog
+                eval1 = addTouches (typeLikeTouches spec key) (addDeps deps0 eval)
+             in if mode == DropRestrict && blocked
+                    then eval1
+                    else
+                        let (catalog1, extraTouches, extraDeps) =
+                                cascadeDropItemWithTouches (Just sid) (typeLikeTag spec key) catalog
+                         in (addTouches extraTouches (addDeps extraDeps eval1)) {evalCatalog = catalog1}
 
 dropStatistics :: Name -> State Eval ()
 dropStatistics name = do
@@ -392,47 +404,40 @@ cascadeDropItemWithTouches mSid root initialCatalog = go Set.empty root (initial
 
 stripTypeFromRelations ::
     Maybe StatementId -> Name -> Catalog -> (Catalog, [BarrierKey], Set StatementId)
-stripTypeFromRelations mSid typeKey catalog =
-    let relPairs = Map.toList (catalogRelations catalog)
-     in Foldable.foldl' step (catalog, [], Set.empty) relPairs
-    where
-        step (cat, touches, depsAcc) (relKey, rel) =
-            let droppedCols = Map.keysSet (Map.filter (Set.member typeKey) (relColumnTypes rel))
-                hadTableRef = Set.member typeKey (relTableTypes rel)
-             in if Set.null droppedCols && not hadTableRef
-                    then (cat, touches, depsAcc)
-                    else
-                        let (cat', newTouches, newDeps) =
-                                removeDroppedColsStats
-                                    mSid
-                                    droppedCols
-                                    hadTableRef
-                                    relKey
-                                    (rel {relTableTypes = Set.delete typeKey (relTableTypes rel)})
-                                    cat
-                         in (cat', touches ++ newTouches, depsAcc `Set.union` newDeps)
+stripTypeFromRelations =
+    stripRefFromRelations
+        relColumnTypes
+        relTableTypes
+        (\typeKey rel -> rel {relTableTypes = Set.delete typeKey (relTableTypes rel)})
 
 stripDomainFromRelations ::
     Maybe StatementId -> Name -> Catalog -> (Catalog, [BarrierKey], Set StatementId)
-stripDomainFromRelations mSid domainKey catalog =
-    let relPairs = Map.toList (catalogRelations catalog)
-     in Foldable.foldl' step (catalog, [], Set.empty) relPairs
+stripDomainFromRelations =
+    stripRefFromRelations
+        relColumnDomains
+        relTableDomains
+        (\domainKey rel -> rel {relTableDomains = Set.delete domainKey (relTableDomains rel)})
+
+stripRefFromRelations ::
+    (RelationState -> Map.Map Ident (Set Name)) ->
+    (RelationState -> Set Name) ->
+    (Name -> RelationState -> RelationState) ->
+    Maybe StatementId ->
+    Name ->
+    Catalog ->
+    (Catalog, [BarrierKey], Set StatementId)
+stripRefFromRelations colRefs tableRefs deleteTableRef mSid key catalog =
+    Foldable.foldl' step (catalog, [], Set.empty) (Map.toList (catalogRelations catalog))
     where
-        step (cat, touches, depsAcc) (relKey, rel) =
-            let droppedCols = Map.keysSet (Map.filter (Set.member domainKey) (relColumnDomains rel))
-                hadTableRef = Set.member domainKey (relTableDomains rel)
-             in if Set.null droppedCols && not hadTableRef
-                    then (cat, touches, depsAcc)
-                    else
-                        let (cat', newTouches, newDeps) =
-                                removeDroppedColsStats
-                                    mSid
-                                    droppedCols
-                                    hadTableRef
-                                    relKey
-                                    (rel {relTableDomains = Set.delete domainKey (relTableDomains rel)})
-                                    cat
-                         in (cat', touches ++ newTouches, depsAcc `Set.union` newDeps)
+        step (cat, touches, depsAcc) (relKey, rel)
+            | Set.null droppedCols && not hadTableRef = (cat, touches, depsAcc)
+            | otherwise =
+                let (cat', newTouches, newDeps) =
+                        removeDroppedColsStats mSid droppedCols hadTableRef relKey (deleteTableRef key rel) cat
+                 in (cat', touches ++ newTouches, depsAcc `Set.union` newDeps)
+            where
+                droppedCols = Map.keysSet (Map.filter (Set.member key) (colRefs rel))
+                hadTableRef = Set.member key (tableRefs rel)
 
 removeDroppedColsStats ::
     Maybe StatementId ->
