@@ -391,9 +391,11 @@ benchmark occam-bench
                     , ResultBaseline.Statement
                     , ResultBaseline.Syntax
                     , ResultBaseline.SyntaxFixtures
+                    , SearchEval
                     , Paths_occam
     autogen-modules:  Paths_occam
     main-is:          Main.hs
     build-depends:    occam
                     , occam:occam-oracle
                     , tasty-bench >= 0.3 && < 0.6
+                    , temporary >= 1.3 && < 1.4

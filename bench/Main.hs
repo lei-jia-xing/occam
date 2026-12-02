@@ -118,6 +118,7 @@ import ResultBaseline (
     runValuesScheduleBaseline,
     runWorkerBaseline,
  )
+import SearchEval (runExternalSearchEval)
 import System.Directory (doesFileExist)
 import System.Environment (getArgs)
 import System.Exit (ExitCode (..), die)
@@ -406,6 +407,11 @@ main :: IO ()
 main = do
     args <- getArgs
     case args of
+        ["--external-search-eval", budget, out]
+            | Just (Nothing, callLimit) <- parseSearchLimits budget ->
+                runExternalSearchEval callLimit out
+        "--external-search-eval" : _ ->
+            die "Usage: occam-bench --external-search-eval (unlimited|CALLS >= 4) OUTPUT.json"
         ["--result-baseline", count, out]
             | Just pairs <- readMaybe count
             , pairs >= 2

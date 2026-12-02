@@ -8,6 +8,9 @@ Machine-checked Lean 4 proofs for the abstract reduction model (zero `sorry`):
 - [`Proofs/Reduction.lean`](Proofs/Reduction.lean): reduction measure monotonicity, well-founded termination, and fixed-point convergence.
 - [`Proofs/Minimality.lean`](Proofs/Minimality.lean) proves audit and closure 1-minimality and the need to observe each distinct single deletion when certifying 1-minimality from Boolean oracle answers alone.
 - [`Proofs/TraceProjection.lean`](Proofs/TraceProjection.lean) verifies a local checker for statement deletions. With deterministic effects determined by declared reads, the checker preserves the ordered oracle events and can use an earlier writer of the same value.
+- [`Proofs/QueryBounds.lean`](Proofs/QueryBounds.lean) proves the exponential black-box query lower bound and the QuickXplain bounds under upward closure on a fixed edit domain.
+- [`Proofs/RejectionCertificates.lean`](Proofs/RejectionCertificates.lean) proves sound audit skips with valid signed certificates and bounds the number of distinct bounded-width certificates in an exact search.
+- [`Proofs/ScopedOracle.lean`](Proofs/ScopedOracle.lean) proves exact optimization over independent disjoint blocks, local predicate recovery from complete scoped observations, and the scalar lower bound on a star.
 
 ## Running
 
@@ -20,3 +23,5 @@ cd proofs && lake build
 ## Scope
 
 The proofs cover abstract DAGs, reduction algorithms, and deterministic traces. Applying the trace result to a runner requires justifying that the declared reads determine every modeled write and event and that the recorded events determine the oracle verdict. The [architecture notes](../docs/ARCHITECTURE.md#5-verification-boundaries) describe the evidence for the Haskell frontend and external DBMS execution.
+
+For the query bounds, the execution contract must establish a fixed edit domain and conclusive deterministic responses. QuickXplain also requires upward closure within that domain. Certificate reuse requires evidence about every completion covered by the certificate. Scoped recovery requires a complete vector even on aggregate rejection and a locality guarantee for each reported component.

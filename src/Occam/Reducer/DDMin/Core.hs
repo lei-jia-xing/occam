@@ -123,12 +123,14 @@ commitSeedAcceptance pool lane tag (kept, saved) = do
     recordAcceptedBytesSaved (poolMetricsStore pool) tag saved
     pure (lane, kept, saved)
 
--- | Memoize an oracle outcome for @sql@ in the DDMin run's feedback table.
+-- | Memoize a conclusive oracle outcome for @sql@ in the DDMin run's feedback table.
 recordDDMinVerdict :: DDMinEnv -> ByteString -> OracleOutcome -> IO ()
-recordDDMinVerdict env sql outcome =
-    modifyIORef' (fbEvaluated (ddFeedback env)) (HashMap.insert sql verdict)
+recordDDMinVerdict env sql = \case
+    OracleAccepted -> remember CandidateAccepted
+    OracleRejected -> remember CandidateRejected
+    OracleInconclusive -> pure ()
     where
-        verdict = if outcome == OracleAccepted then CandidateAccepted else CandidateRejected
+        remember verdict = modifyIORef' (fbEvaluated (ddFeedback env)) (HashMap.insert sql verdict)
 
 -- | Project, early-reject, deduplicate, and classify one candidate seed before oracle testing.
 classifyDDMinSeed ::

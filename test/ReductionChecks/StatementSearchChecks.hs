@@ -60,7 +60,23 @@ import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
 checks :: [TestTree]
 checks =
-    [ testCase "Same-named unused table is not a false dependency" $ do
+    [ testCase "Bisect leaves singleton deletions to the statement audit after a failed split" $ do
+        let sql = BSC.unlines ["SELECT 1;", "SELECT 2;", "SELECT 3;", "SELECT 4;"]
+            config =
+                (defaultReductionConfigFor SQLite)
+                    { reductionSlicing = False
+                    , reductionGroupProposals = False
+                    , reductionClosure = False
+                    , reductionStatementSearch = StatementBisect
+                    }
+            accepts candidate = all (`BSC.isInfixOf` candidate) ["SELECT 1;", "SELECT 4;"]
+        searchPool <- predicatePool accepts
+        coarse <- statementDdminWithOrder StatementBisect SQLite searchPool sql
+        assertEqual "both coarse complements rejected" sql coarse
+        pipelinePool <- predicatePool accepts
+        reduced <- reduceSQLWithConfig config nullLogger pipelinePool sql
+        assertEqual "audit removes the two middle statements" "SELECT 1;\nSELECT 4;\n" reduced
+    , testCase "Same-named unused table is not a false dependency" $ do
         let sql =
                 BSC.unlines
                     [ "CREATE TABLE needed (id INT);"

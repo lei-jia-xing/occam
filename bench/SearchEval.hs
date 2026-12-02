@@ -1,0 +1,602 @@
+{-# LANGUAGE OverloadedRecordDot #-}
+
+{- | Empirical single-worker external-oracle search benchmark covering synthetic
+  64-statement shapes, coupled noncontiguous groups, nonmonotone constraints,
+  all six SQL dialects, and native SQLite contracts used purely as black-box
+  predicates.
+-}
+module SearchEval (
+    runExternalSearchEval,
+) where
+
+import Control.Monad (forM, unless)
+import Data.Aeson (ToJSON (..), Value, encode, object, (.=))
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BSC
+import Data.ByteString.Lazy qualified as LBS
+import Data.List (mapAccumL)
+import Data.Maybe (isNothing)
+import Data.Set qualified as Set
+import Data.Text qualified as T
+import GHC.Clock (getMonotonicTimeNSec)
+import Occam.Core (
+    OracleOutcome (..),
+    Statement (..),
+ )
+import Occam.Evaluation (
+    EvaluationConfig (..),
+    EvaluationMetrics (..),
+    EvaluationPoint (..),
+    EvaluationRequest (..),
+    EvaluationResult (..),
+    ReductionActionResult (..),
+    minimalityClaimName,
+    runEvaluationRequestWithObserver,
+ )
+import Occam.Logger (nullLogger)
+import Occam.Metrics (MetricPolicy (..))
+import Occam.Oracle (
+    OracleObservation (..),
+    OracleObservationDetails (..),
+ )
+import Occam.Oracle.Sqlite (generateSqliteContract, sqliteContractOracle)
+import Occam.Parser (
+    ParsedSQL (..),
+    SQLDialect (..),
+    StatementUnit (..),
+    defaultParseOptions,
+    dialectName,
+    parseSQL,
+ )
+import Occam.Pool (poolOracle, reportCandidateCount)
+import Occam.Reducer (
+    ReductionConfig (..),
+    ReductionResult (..),
+    StatementSearchPolicy (..),
+    cutRemovedStatementIds,
+    defaultReductionConfigFor,
+    reduceSQLWithEvidence,
+    reductionSearchPolicy,
+ )
+import System.Exit (ExitCode (..), die)
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
+import Text.Printf (printf)
+
+data SearchArm = Pipeline !ReductionConfig | AuditOnly | MonotoneQuickXplain
+
+data SearchWorkload = SearchWorkload
+    { wlName :: !String
+    , wlCategory :: !String
+    , wlDialect :: !SQLDialect
+    , wlInput :: !ByteString
+    , wlOracle :: !(ByteString -> IO OracleOutcome)
+    , wlUpwardClosed :: !Bool
+    }
+
+data RunMetrics = RunMetrics
+    { rmArm :: !String
+    , rmWorkload :: !String
+    , rmCategory :: !String
+    , rmDialect :: !String
+    , rmStatus :: !String
+    , rmInitialBytes :: !Int
+    , rmInitialStmts :: !Int
+    , rmFinalBytes :: !Int
+    , rmFinalStmts :: !Int
+    , rmPhysicalCalls :: !Int
+    , rmSearchCalls :: !Int
+    , rmBest16 :: !Int
+    , rmBest32 :: !Int
+    , rmBest64 :: !Int
+    , rmBest128 :: !Int
+    , rmAuditCompleted :: !Bool
+    , rmOneMinimalVerified :: !Bool
+    , rmMinimalityClaim :: !String
+    , rmTotalSeconds :: !Double
+    , rmCurve :: ![EvaluationPoint]
+    }
+
+instance ToJSON RunMetrics where
+    toJSON rm =
+        object
+            [ "arm" .= rmArm rm
+            , "workload" .= rmWorkload rm
+            , "category" .= rmCategory rm
+            , "dialect" .= rmDialect rm
+            , "status" .= rmStatus rm
+            , "initial_bytes" .= rmInitialBytes rm
+            , "initial_statements" .= rmInitialStmts rm
+            , "final_bytes" .= rmFinalBytes rm
+            , "final_statements" .= rmFinalStmts rm
+            , "physical_calls" .= rmPhysicalCalls rm
+            , "search_calls" .= rmSearchCalls rm
+            , "best_bytes_at_16" .= rmBest16 rm
+            , "best_bytes_at_32" .= rmBest32 rm
+            , "best_bytes_at_64" .= rmBest64 rm
+            , "best_bytes_at_128" .= rmBest128 rm
+            , "audit_completed" .= rmAuditCompleted rm
+            , "one_minimal_verified" .= rmOneMinimalVerified rm
+            , "minimality_claim" .= rmMinimalityClaim rm
+            , "total_seconds" .= rmTotalSeconds rm
+            , "curve" .= rmCurve rm
+            ]
+
+runExternalSearchEval :: Maybe Int -> FilePath -> IO ()
+runExternalSearchEval mBudget outPath = do
+    workloads <- buildWorkloads
+    putStrLn $
+        "=== External Oracle Search Evaluation (jobs=1, workloads="
+            ++ show (length workloads)
+            ++ ", call_budget="
+            ++ maybe "unlimited" show mBudget
+            ++ ") ==="
+    withSystemTempDirectory "occam-search-eval" $ \tmpDir -> do
+        allResults <- forM workloads $ \wl -> do
+            armRuns <- forM (buildArms wl) $ runWorkloadArm tmpDir mBudget wl
+            pure (wl, armRuns)
+        printSummaryTable allResults
+        let reportJson :: Value
+            reportJson =
+                object
+                    [ "call_budget" .= mBudget
+                    , "jobs" .= (1 :: Int)
+                    , "curve_call_index" .= ("physical_executions_including_preflight" :: T.Text)
+                    , "runs" .= concatMap snd allResults
+                    ]
+        LBS.writeFile outPath (encode reportJson)
+        putStrLn $ "\nSaved detailed report to " ++ outPath
+
+buildArms :: SearchWorkload -> [(String, SearchArm)]
+buildArms wl =
+    [ ("full-baseline", Pipeline defaults)
+    , ("bisect", Pipeline bisect)
+    , ("bisect-nogrp", Pipeline (bisect {reductionGroupProposals = False}))
+    , ("audit-only", AuditOnly)
+    ]
+        ++ [("quickxplain", MonotoneQuickXplain) | wlUpwardClosed wl]
+    where
+        defaults = defaultReductionConfigFor (wlDialect wl)
+        bisect = defaults {reductionStatementSearch = StatementBisect}
+
+runWorkloadArm ::
+    FilePath -> Maybe Int -> SearchWorkload -> (String, SearchArm) -> IO RunMetrics
+runWorkloadArm tmpDir mBudget wl (armName, arm) = do
+    let oracle = wlOracle wl
+        observe onStart candidate = do
+            onStart
+            started <- getMonotonicTimeNSec
+            outcome <- oracle candidate
+            ended <- getMonotonicTimeNSec
+            let obs = case outcome of
+                    OracleAccepted -> OracleFinished ExitSuccess
+                    OracleRejected -> OracleFinished (ExitFailure 1)
+                    OracleInconclusive -> OracleTimedOut
+                elapsed = fromIntegral ((ended - started) `div` 1000)
+            pure
+                OracleObservationDetails
+                    { detailedObservation = obs
+                    , totalElapsedMicros = elapsed
+                    , resetElapsedMicros = 0
+                    , oracleElapsedMicros = Just elapsed
+                    }
+
+    preflight <- observe (pure ()) (wlInput wl)
+    unless (detailedObservation preflight == OracleFinished ExitSuccess) $
+        die $
+            "Preflight failed on workload " ++ wlName wl
+
+    initial <- parseUnitsFor wl (wlInput wl)
+    let initCount = length initial
+        policy = case arm of
+            Pipeline cfg -> reductionSearchPolicy cfg
+            _ -> T.pack armName
+        req =
+            EvaluationRequest
+                { onProgress = \_ -> pure ()
+                , metricsPolicy = Just (MetricPolicy policy "off" 1)
+                , config =
+                    EvaluationConfig
+                        { cacheEnabled = True
+                        , jobs = 1
+                        , totalTimeoutMicros = Nothing
+                        , maxOracleExecutions = mBudget
+                        , preflightMicros = totalElapsedMicros preflight
+                        , preflightAttempts = 1
+                        , preflightResetMicros = Just 0
+                        , preflightOracleMicros = oracleElapsedMicros preflight
+                        , initialStatements = Just initCount
+                        }
+                , dialect = wlDialect wl
+                , oracleConfig = ()
+                , preflightObservation = Just (detailedObservation preflight)
+                , logger = nullLogger
+                , initialSQL = wlInput wl
+                , checkpoint = tmpDir </> (wlName wl ++ "_" ++ armName ++ ".sql")
+                , action = \reporter logger pool -> case arm of
+                    Pipeline cfg -> do
+                        ReductionResult reduced ev <-
+                            reduceSQLWithEvidence reporter cfg logger pool (wlInput wl)
+                        pure (ReductionActionResult reduced ev)
+                    AuditOnly -> pure (ReductionActionResult (wlInput wl) Nothing)
+                    MonotoneQuickXplain -> do
+                        let cut = cutTo (wlInput wl) initial
+                            accepts kept = do
+                                let bytes = cut kept
+                                reportCandidateCount pool bytes (length kept)
+                                (== OracleAccepted) <$> poolOracle pool bytes
+                        kept <- quickXplain accepts initial
+                        pure (ReductionActionResult (cut kept) Nothing)
+                , collectCurve = True
+                }
+    res <- runEvaluationRequestWithObserver 5000000 observe req
+    final <- parseUnitsFor wl res.sql
+    oneMinimal <- verifyOneMinimal oracle res.sql final
+    let m = res.metrics
+        initBytes = BS.length (wlInput wl)
+        -- With one worker each retired cache miss is one physical search execution.
+        -- The curve starts with preflight and ends before final validation.
+        curve = snd (mapAccumL countPhysical 1 m.curve)
+        countPhysical previous point =
+            let calls = if point.cacheHit then previous else previous + 1
+             in (calls, point {callIndex = calls})
+        bestAt cap =
+            minimum
+                ( initBytes
+                    : [ p.candidateBytes
+                      | p <- curve
+                      , p.accepted
+                      , p.callIndex <= cap
+                      ]
+                )
+    pure
+        RunMetrics
+            { rmArm = armName
+            , rmWorkload = wlName wl
+            , rmCategory = wlCategory wl
+            , rmDialect = T.unpack (dialectName (wlDialect wl))
+            , rmStatus = show m.runStatus
+            , rmInitialBytes = initBytes
+            , rmInitialStmts = initCount
+            , rmFinalBytes = BS.length res.sql
+            , rmFinalStmts = length final
+            , rmPhysicalCalls = 1 + m.databaseObservations + m.validationDatabaseObservations
+            , rmSearchCalls = m.databaseObservations
+            , rmBest16 = bestAt 16
+            , rmBest32 = bestAt 32
+            , rmBest64 = bestAt 64
+            , rmBest128 = bestAt 128
+            , rmAuditCompleted = m.auditCompleted
+            , rmOneMinimalVerified = oneMinimal
+            , rmMinimalityClaim = T.unpack (minimalityClaimName m.minimalityClaim)
+            , rmTotalSeconds = m.totalSeconds
+            , rmCurve = curve
+            }
+
+parseUnitsFor :: SearchWorkload -> ByteString -> IO [Statement]
+parseUnitsFor wl sql =
+    parseSQL (defaultParseOptions (wlDialect wl)) sql >>= \case
+        Right parsed
+            | all (isNothing . unitParseError) (parsedUnits parsed) ->
+                pure (map unitStatement (parsedUnits parsed))
+        _ -> die ("SQL parse failed on workload " ++ wlName wl)
+
+cutTo :: ByteString -> [Statement] -> [Statement] -> ByteString
+cutTo sql statements kept = cutRemovedStatementIds sql statements (Set.fromList (map stmtId kept))
+
+verifyOneMinimal :: (ByteString -> IO OracleOutcome) -> ByteString -> [Statement] -> IO Bool
+verifyOneMinimal oracle sql statements = do
+    accepted <- oracle sql
+    if accepted == OracleAccepted then go [] statements else pure False
+    where
+        go _ [] = pure True
+        go before (stmt : after) = do
+            outcome <- oracle (cutTo sql statements (before ++ after))
+            if outcome == OracleRejected then go (stmt : before) after else pure False
+
+-- Mirrors qxCore in Proofs/QueryBounds.lean. Each recursive call has a rejected
+-- background and a known accepted union of the background and candidates.
+quickXplain :: ([Statement] -> IO Bool) -> [Statement] -> IO [Statement]
+quickXplain accepts initial = do
+    emptyAccepted <- accepts []
+    if emptyAccepted then pure [] else explain [] initial
+    where
+        explain _ [] = pure []
+        explain _ units@[_] = pure units
+        explain background units = do
+            let (left, right) = splitAt (length units `div` 2) units
+            leftAccepted <- accepts (background ++ left)
+            if leftAccepted
+                then explain background left
+                else do
+                    neededRight <- explain (background ++ left) right
+                    rightAccepted <- accepts (background ++ neededRight)
+                    if rightAccepted
+                        then pure neededRight
+                        else (++ neededRight) <$> explain (background ++ neededRight) left
+
+-- ---------------------------------------------------------------------------
+-- Workloads
+-- ---------------------------------------------------------------------------
+
+buildWorkloads :: IO [SearchWorkload]
+buildWorkloads = do
+    let s64 = select64SQL 64
+    pg27 <- BS.readFile "benchmarks/real_fuzz_corpus/pg_stack_overflow_27stmts.sql"
+    pgMcv <- BS.readFile "benchmarks/real_fuzz_corpus/pg_fuzzer_mcv_clauses.sql"
+    mysql99 <- BS.readFile "benchmarks/real_fuzz_corpus/mysql_squirrel_bug99421.sql"
+    maria27 <-
+        BS.readFile "benchmarks/real_fuzz_corpus/mariadb_mdev27238_optimizer_trace_json_assert.sql"
+    duckFk <- BS.readFile "benchmarks/real_fuzz_corpus/duckdb_info_schema_fk_bind_column.sql"
+    chMv <- BS.readFile "benchmarks/real_fuzz_corpus/clickhouse_mv_loop_table_func_segv.sql"
+    sqliteFts <- BS.readFile "benchmarks/real_fuzz_corpus/sqlite_fuzz_fts5_savepoint.sql"
+    cte01 <- BS.readFile "benchmarks/corpus/01_cte_recursive_analytics.sql"
+    tx02 <- BS.readFile "benchmarks/corpus/02_transaction_savepoint_churn.sql"
+
+    cte01Ext <- mkSqliteContractOracle (padNoise SQLite cte01 24)
+    tx02Ext <- mkSqliteContractOracle tx02
+    fkWrappersExt <- mkSqliteContractOracle noncontigFkSql
+
+    pure
+        [ upwardClosedSelects "select64-all-required" [1 .. 64]
+        , upwardClosedSelects "select64-sparse-4" [4, 21, 39, 58]
+        , blackBox
+            "select64-sparse4-pair"
+            "select64"
+            SQLite
+            s64
+            ( \bs ->
+                let okReq = all ((`BS.isInfixOf` bs) . selectTok) [4, 21, 39, 58]
+                    p10 = selectTok 10 `BS.isInfixOf` bs
+                    p50 = selectTok 50 `BS.isInfixOf` bs
+                 in parseCheck SQLite bs (okReq && (p10 == p50))
+            )
+        , upwardClosedSelects "select64-even-32" [2, 4 .. 64]
+        , blackBox
+            "select64-blocks-4x2"
+            "select64"
+            SQLite
+            s64
+            ( \bs ->
+                let okReq = all ((`BS.isInfixOf` bs) . selectTok) [1, 16, 32, 64]
+                    pairs = [(3, 41), (11, 49), (19, 55), (27, 61)]
+                    okPairs = all (\(a, b) -> (selectTok a `BS.isInfixOf` bs) == (selectTok b `BS.isInfixOf` bs)) pairs
+                 in parseCheck SQLite bs (okReq && okPairs)
+            )
+        , blackBox
+            "select64-nonmonotone"
+            "select64"
+            SQLite
+            s64
+            ( \bs ->
+                let okReq = all ((`BS.isInfixOf` bs) . selectTok) [2, 20, 40]
+                    p05 = selectTok 5 `BS.isInfixOf` bs
+                    p10 = selectTok 10 `BS.isInfixOf` bs
+                    p30 = selectTok 30 `BS.isInfixOf` bs
+                    p31 = selectTok 31 `BS.isInfixOf` bs
+                    okNonmono = (not p10 || p05) && (p05 == p10) && (p30 || p31)
+                 in parseCheck SQLite bs (okReq && okNonmono)
+            )
+        , blackBox
+            "pg-stack-overflow-27"
+            "dialect-ext"
+            PostgreSQL
+            pg27
+            ( \bs ->
+                let ok =
+                        "CREATE TABLE t0" `BS.isInfixOf` bs
+                            && "CREATE STATISTICS s5" `BS.isInfixOf` bs
+                            && countSubstr "ANALYZE" bs >= 3
+                 in parseCheck PostgreSQL bs ok
+            )
+        , blackBox
+            "pg-mcv-padded"
+            "dialect-ext"
+            PostgreSQL
+            (padNoise PostgreSQL pgMcv 20)
+            (requireTokens PostgreSQL ["CREATE TABLE t0", "CREATE STATISTICS", "ANALYZE", "t0.c2"])
+        , blackBox
+            "mysql-99421-padded"
+            "dialect-ext"
+            MySQL
+            (padNoise MySQL mysql99 20)
+            (requireTokens MySQL ["CREATE TABLE v0", "UPDATE v0", "CREATE INDEX v2"])
+        , blackBox
+            "mariadb-mdev27238-padded"
+            "dialect-ext"
+            MariaDB
+            (padNoise MariaDB maria27 20)
+            (requireTokens MariaDB ["optimizer_trace=1", "CREATE TABLE t", "SELECT a FROM t"])
+        , blackBox
+            "duckdb-fk-padded"
+            "dialect-ext"
+            DuckDB
+            (padNoise DuckDB duckFk 20)
+            ( requireTokens
+                DuckDB
+                ["CREATE TABLE students", "CREATE TABLE exams", "referential_constraints", "STRING_AGG"]
+            )
+        , blackBox
+            "clickhouse-mv-loop-padded"
+            "dialect-ext"
+            ClickHouse
+            (padNoise ClickHouse chMv 20)
+            ( requireTokens
+                ClickHouse
+                ["CREATE TABLE src", "CREATE TABLE dst", "mv_loop_join", "loop(currentDatabase()"]
+            )
+        , blackBox
+            "sqlite-fts5-padded"
+            "dialect-ext"
+            SQLite
+            (padNoise SQLite sqliteFts 20)
+            (requireTokens SQLite ["fts4", "automerge=1", "DROP TABLE vt1"])
+        , blackBox
+            "sqlite-db-01-cte-padded"
+            "native-ext"
+            SQLite
+            (padNoise SQLite cte01 24)
+            cte01Ext
+        , blackBox
+            "sqlite-db-02-tx"
+            "native-ext"
+            SQLite
+            tx02
+            tx02Ext
+        , blackBox
+            "sqlite-db-noncontig-fk"
+            "native-ext"
+            SQLite
+            noncontigFkSql
+            fkWrappersExt
+        ]
+
+blackBox ::
+    String -> String -> SQLDialect -> ByteString -> (ByteString -> IO OracleOutcome) -> SearchWorkload
+blackBox name category dialect sql oracle = SearchWorkload name category dialect sql oracle False
+
+-- The domain consists only of source-order subsets of distinct literal SELECTs.
+-- Each required token survives exactly when its corresponding statement is kept.
+upwardClosedSelects :: String -> [Int] -> SearchWorkload
+upwardClosedSelects name required =
+    SearchWorkload name "select64" SQLite (select64SQL 64) oracle True
+    where
+        oracle sql =
+            pure $ if all ((`BS.isInfixOf` sql) . selectTok) required then OracleAccepted else OracleRejected
+
+selectTok :: Int -> ByteString
+selectTok n = BSC.pack (printf "SELECT %02d;" n)
+
+select64SQL :: Int -> ByteString
+select64SQL n = BSC.pack (unlines [printf "SELECT %02d;" i | i <- [1 .. n]])
+
+parseCheck :: SQLDialect -> ByteString -> Bool -> IO OracleOutcome
+parseCheck _ _ False = pure OracleRejected
+parseCheck dialect bs True =
+    parseSQL (defaultParseOptions dialect) bs >>= \case
+        Right parsed
+            | let units = parsedUnits parsed
+            , not (null units)
+            , all (isNothing . unitParseError) units ->
+                pure OracleAccepted
+        _ -> pure OracleRejected
+
+requireTokens :: SQLDialect -> [ByteString] -> ByteString -> IO OracleOutcome
+requireTokens dialect toks bs = parseCheck dialect bs (all (`BS.isInfixOf` bs) toks)
+
+countSubstr :: ByteString -> ByteString -> Int
+countSubstr needle = go 0
+    where
+        go !acc hay
+            | BS.null hay = acc
+            | otherwise =
+                let (_, rest) = BS.breakSubstring needle hay
+                 in if BS.null rest
+                        then acc
+                        else go (acc + 1) (BS.drop (BS.length needle) rest)
+
+padNoise :: SQLDialect -> ByteString -> Int -> ByteString
+padNoise dialect core n =
+    let prefix = unlines [noiseStmt i | i <- [1 .. n `div` 2]]
+        suffix = unlines [noiseStmt i | i <- [n `div` 2 + 1 .. n]]
+     in BSC.pack prefix <> "\n" <> core <> "\n" <> BSC.pack suffix
+    where
+        noiseStmt i = case dialect of
+            ClickHouse ->
+                "CREATE TABLE noise_tbl_"
+                    ++ show i
+                    ++ " (x Int32) ENGINE = MergeTree ORDER BY x;\n"
+                    ++ "INSERT INTO noise_tbl_"
+                    ++ show i
+                    ++ " VALUES ("
+                    ++ show i
+                    ++ ");"
+            _ ->
+                "CREATE TABLE noise_tbl_"
+                    ++ show i
+                    ++ " (x INT);\n"
+                    ++ "INSERT INTO noise_tbl_"
+                    ++ show i
+                    ++ " VALUES ("
+                    ++ show i
+                    ++ ");"
+
+noncontigFkSql :: ByteString
+noncontigFkSql =
+    BSC.pack $
+        unlines $
+            [ "CREATE TABLE p(id INT PRIMARY KEY);"
+            , "CREATE TABLE c(pid INT REFERENCES p(id) ON DELETE CASCADE);"
+            ]
+                ++ concatMap
+                    ( \i ->
+                        [ "BEGIN;"
+                        , "INSERT INTO p VALUES (" ++ show (2 * i - 1) ++ "), (" ++ show (2 * i) ++ ");"
+                        , "INSERT INTO c VALUES (" ++ show (2 * i - 1) ++ "), (" ++ show (2 * i) ++ ");"
+                        , "COMMIT;"
+                        ]
+                    )
+                    [1 .. 6 :: Int]
+                ++ [ "PRAGMA foreign_keys = ON;"
+                   , "DELETE FROM p WHERE id = 1;"
+                   , "SELECT count(*) AS answer FROM c;"
+                   , "CREATE TABLE tail(x INT);"
+                   ]
+
+mkSqliteContractOracle :: ByteString -> IO (ByteString -> IO OracleOutcome)
+mkSqliteContractOracle seedSql = do
+    contract <-
+        generateSqliteContract seedSql
+            >>= either (die . T.unpack) pure
+    pure (sqliteContractOracle contract)
+
+-- ---------------------------------------------------------------------------
+-- Reporting
+-- ---------------------------------------------------------------------------
+
+printSummaryTable :: [(SearchWorkload, [RunMetrics])] -> IO ()
+printSummaryTable grouped = do
+    putStrLn ""
+    putStrLn $
+        printf
+            "%-26s %-16s %6s %7s %7s %7s %7s %6s %5s %5s"
+            ("workload" :: String)
+            ("arm" :: String)
+            ("calls" :: String)
+            ("fin_B" :: String)
+            ("fin_S" :: String)
+            ("B@32" :: String)
+            ("B@64" :: String)
+            ("match" :: String)
+            ("aud" :: String)
+            ("1min" :: String)
+    putStrLn (replicate 100 '-')
+    mapM_ printGroup grouped
+    where
+        printGroup (_, runs) = do
+            let targetBytes = case runs of
+                    r : _ -> rmFinalBytes r
+                    [] -> 0
+            mapM_ (printRow targetBytes) runs
+            putStrLn (replicate 100 '-')
+        printRow targetBytes r =
+            let mMatch =
+                    if rmInitialBytes r <= targetBytes
+                        then "1"
+                        else case [p.callIndex | p <- rmCurve r, p.accepted, p.candidateBytes <= targetBytes] of
+                            (c : _) -> show c
+                            [] -> "-"
+             in putStrLn $
+                    printf
+                        "%-26s %-16s %6d %7d %7d %7d %7d %6s %5s %5s"
+                        (take 26 (rmWorkload r))
+                        (take 16 (rmArm r))
+                        (rmPhysicalCalls r)
+                        (rmFinalBytes r)
+                        (rmFinalStmts r)
+                        (rmBest32 r)
+                        (rmBest64 r)
+                        mMatch
+                        (if rmAuditCompleted r then "yes" else "no" :: String)
+                        (if rmOneMinimalVerified r then "yes" else "no" :: String)

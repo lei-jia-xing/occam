@@ -105,7 +105,9 @@ searchDDMinWithCert ::
     [Statement] ->
     IO [Statement]
 searchDDMinWithCert tracker cert policy feedback buildCandidate pool baseSQL allStatements initial =
-    ddminLoop env 2 emptyLaneState initialLen initial
+    case effectivePolicy of
+        StatementBisect -> bisectComplements env initialLen initial
+        _ -> ddminLoop env 2 emptyLaneState initialLen initial
     where
         effectivePolicy = case policy of
             StatementRankedFallback -> StatementByteWeighted
@@ -122,6 +124,18 @@ searchDDMinWithCert tracker cert policy feedback buildCandidate pool baseSQL all
                 , ddAllStatements = allStatements
                 }
         initialLen = BS.length (cutRemovedStatementInts baseSQL allStatements (statementIdsInt initial))
+
+{- | Repeat a balanced split after each accepted deletion. A split with no
+accepted complement ends the coarse search. The pipeline owns singleton audit.
+-}
+bisectComplements :: DDMinEnv -> Int -> [Statement] -> IO [Statement]
+bisectComplements env currentLen current@(_ : _ : _) = do
+    let chunks = partitionChunks 2 current
+    accepted <- tryDDMinComplements env current (statementIdsInt current) currentLen chunks
+    case accepted of
+        Nothing -> pure current
+        Just (_, kept, saved) -> bisectComplements env (currentLen - saved) kept
+bisectComplements _ _ current = pure current
 
 ddminLoop :: DDMinEnv -> Int -> LaneState -> Int -> [Statement] -> IO [Statement]
 ddminLoop _ _ _ _ [] = pure []

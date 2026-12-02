@@ -71,6 +71,7 @@ reductionSearchPolicy config =
             StatementByteWeighted -> "+complement-first-byte-weighted"
             StatementRanked -> "+ranked-pref-4-resume-mono"
             StatementRankedFallback -> "+fallback-ranked-pref-4-resume-mono-m8-s10"
+            StatementBisect -> "+bisect"
 
 groupProposalsPolicy :: Bool -> T.Text
 groupProposalsPolicy False = ""
@@ -129,6 +130,7 @@ data StatementSearchPolicy
     | StatementByteWeighted
     | StatementRanked
     | StatementRankedFallback
+    | StatementBisect
     deriving (Eq, Show)
 
 statementRanked :: StatementSearchPolicy
@@ -143,6 +145,7 @@ statementSearchPolicyName StatementComplementFirst = "complement-first"
 statementSearchPolicyName StatementByteWeighted = "byte-weighted"
 statementSearchPolicyName StatementRanked = "ranked"
 statementSearchPolicyName StatementRankedFallback = "ranked-fallback"
+statementSearchPolicyName StatementBisect = "bisect"
 
 -- | Which literal replacement variants run in the regular sweep before stalling.
 data LiteralDeferralMode

@@ -2,6 +2,10 @@
 -- Import modules here that should be built as part of the library.
 import Proofs.DAG
 import Proofs.EditIntervals
+import Proofs.MaskUtils
+import Proofs.QueryBounds
+import Proofs.RejectionCertificates
+import Proofs.ScopedOracle
 import Proofs.Reduction
 import Proofs.Minimality
 import Proofs.OrderedWindow
