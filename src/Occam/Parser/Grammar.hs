@@ -22,6 +22,7 @@ module Occam.Parser.Grammar (
     IndexGrammar (..),
     TriggerBodyStyle (..),
     RoutineSyntaxStyle (..),
+    TypeDdlStyle (..),
     ObjectDdlGrammar (..),
     AlterGrammar (..),
     DropGrammar (..),
@@ -44,6 +45,7 @@ module Occam.Parser.Grammar (
     CallStyle (..),
     ReindexStyle (..),
     UtilityGrammar (..),
+    SetValueRule (..),
     SessionGrammar (..),
     TxBeginStyle (..),
     TxModeStyle (..),
@@ -271,9 +273,16 @@ data RoutineSyntaxStyle
     | RoutineClickHouseLambdaStyle
     deriving (Eq, Ord, Show, Read, Enum, Bounded)
 
+-- | Syntax family for @CREATE TYPE@.
+data TypeDdlStyle
+    = TypeDdlNone
+    | TypeDdlPg
+    | TypeDdlDuckDB
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
 {- | Declarative non-table @CREATE@ object rules.
 Upstream doc: https://www.postgresql.org/docs/18/sql-commands.html
-Upstream source: REL_18_0 gram.y#L4707,#L5900,#L6014,#L8195,#L8360; mysql-8.4.11 sql_yacc.yy#L3269; v26.8.7.19-lts ParserCreateQuery.cpp#L1565
+Upstream source: REL_18_0 gram.y#L4707,#L5900,#L6014,#L6390,#L8195,#L8360,#L11617; mysql-8.4.11 sql_yacc.yy#L3269; v26.8.7.19-lts ParserCreateQuery.cpp#L1565
 -}
 data ObjectDdlGrammar = ObjectDdlGrammar
     { objSpecs :: !(Map ObjectTargetKind CreateObjectSpec)
@@ -295,12 +304,14 @@ data ObjectDdlGrammar = ObjectDdlGrammar
     , objRoutineStyle :: !RoutineSyntaxStyle
     , objRoutineRejectReservedName :: !Bool
     , objRoutineParamModes :: !(Set ByteString)
+    , objTypeStyle :: !TypeDdlStyle
+    , objTypeIfNotExists :: !Support
     }
     deriving (Eq, Ord, Show)
 
-{- | Declarative @ALTER TABLE / VIEW / ...@ rules.
+{- | Declarative @ALTER TABLE / VIEW / TYPE / DOMAIN / STATISTICS@ rules.
 Upstream doc: https://www.postgresql.org/docs/18/sql-altertable.html
-Upstream source: REL_18_0 gram.y#L2094; mysql-8.4.11 sql_yacc.yy#L7947; mariadb-11.4.13 sql_yacc.yy#L7200; v26.8.7.19-lts ParserAlterQuery.cpp#L27
+Upstream source: REL_18_0 gram.y#L2094,#L3265,#L4775,#L6583,#L10381,#L11630; mysql-8.4.11 sql_yacc.yy#L7947; mariadb-11.4.13 sql_yacc.yy#L7200; v26.8.7.19-lts ParserAlterQuery.cpp#L27
 -}
 data AlterGrammar = AlterGrammar
     { alterView :: !Support
@@ -310,6 +321,9 @@ data AlterGrammar = AlterGrammar
     , alterViewReset :: !Support
     , alterViewOwnerTo :: !Support
     , alterViewAsQuery :: !Support
+    , alterType :: !Support
+    , alterDomain :: !Support
+    , alterStatistics :: !Support
     , alterTableModifySetting :: !Support
     , alterTableModifyColumn :: !Support
     , alterTableColumnPosition :: !Support
@@ -328,6 +342,8 @@ data AlterGrammar = AlterGrammar
     , alterColumnGeneratedIdentity :: !Support
     , alterColumnOptions :: !Support
     , alterColumnTypeUsing :: !Support
+    , alterTableOnly :: !Support
+    , alterTableStar :: !Support
     , alterSingleActionOnly :: !Bool
     , alterForbidMultiWithRename :: !Bool
     }
@@ -521,6 +537,7 @@ data ExprGrammar = ExprGrammar
     , exprListComprehension :: !Support
     , exprIntervalStyle :: !IntervalStyle
     , exprSignedIntTypeSuffix :: !Bool
+    , exprStructTypeArgs :: !Support
     }
     deriving (Eq, Ord, Show)
 
@@ -608,9 +625,17 @@ data UtilityGrammar = UtilityGrammar
     }
     deriving (Eq, Ord, Show)
 
+-- | Value syntax accepted on the RHS of @SET name = ...@.
+data SetValueRule
+    = SetValueExpr
+    | SetValueExprRejectBare !(Set ByteString)
+    | SetValuePgVar
+    | SetValueLiteralOnly
+    deriving (Eq, Ord, Show)
+
 {- | Declarative session, @PRAGMA@, @SET@, @RESET@, and privilege rules.
 Upstream doc: https://www.postgresql.org/docs/18/sql-set.html
-Upstream source: REL_18_0 gram.y#L1606,#L1898,#L11096,#L12454; mysql-8.4.11 sql_yacc.yy#L2403; mariadb-11.4.13 sql_yacc.yy#L16607; v1.5.5 parser.cpp#L221
+Upstream source: REL_18_0 gram.y#L1606,#L1898,#L11096,#L12454; mysql-8.4.11 sql_yacc.yy#L2403,#L15780; mariadb-11.4.13 sql_yacc.yy#L16607; v1.5.5 parser.cpp#L221
 -}
 data SessionGrammar = SessionGrammar
     { sessPragma :: !Support
@@ -619,6 +644,10 @@ data SessionGrammar = SessionGrammar
     , sessPragmaAllowBind :: !Bool
     , sessGrantRevoke :: !Support
     , sessSet :: !Support
+    , sessSetScopes :: !(Set ByteString)
+    , sessSetAllowTo :: !Support
+    , sessSetBareKeywords :: !(Set ByteString)
+    , sessSetValueRule :: !SetValueRule
     , sessSetTransaction :: !Support
     , sessSetGlobalTransaction :: !Support
     , sessSetSessionCharacteristics :: !Support
@@ -686,7 +715,7 @@ data JsonTableExistsBehaviorStyle
 
 {- | Declarative keyword-syntax and modifier rules for dialect built-in functions.
 Upstream doc: https://www.postgresql.org/docs/18/functions.html
-Upstream source: REL_18_0 gram.y#L15747,#L17058; mysql-8.4.11 sql_yacc.yy#L10529,#L10639; mariadb-11.4.13 sql_yacc.yy#L1168
+Upstream source: REL_18_0 gram.y#L15747,#L17058; mysql-8.4.11 sql_yacc.yy#L10529,#L10639,#L11077,#L11483; mariadb-11.4.13 sql_yacc.yy#L1168,#L11004,#L11349,#L11377
 -}
 data BuiltinGrammar = BuiltinGrammar
     { builtinExtract :: !Support
@@ -733,6 +762,8 @@ data BuiltinGrammar = BuiltinGrammar
     , builtinCallDistinctFuncs :: !(Maybe (Set ByteString))
     , builtinCallAllFuncs :: !(Maybe (Set ByteString))
     , builtinCallOrderByFuncs :: !(Maybe (Set ByteString))
+    , builtinCallSeparatorFuncs :: !(Maybe (Set ByteString))
+    , builtinCallLimitFuncs :: !(Maybe (Set ByteString))
     , builtinVariadicArg :: !Support
     , builtinCurriedCall :: !Support
     , builtinRespectIgnoreNulls :: !Support
@@ -877,6 +908,8 @@ defaultBaseGrammar =
                 , objRoutineStyle = RoutineUnsupported
                 , objRoutineRejectReservedName = False
                 , objRoutineParamModes = Set.empty
+                , objTypeStyle = TypeDdlNone
+                , objTypeIfNotExists = Unsupported
                 }
         , gramAlter =
             AlterGrammar
@@ -887,6 +920,9 @@ defaultBaseGrammar =
                 , alterViewReset = Unsupported
                 , alterViewOwnerTo = Unsupported
                 , alterViewAsQuery = Unsupported
+                , alterType = Unsupported
+                , alterDomain = Unsupported
+                , alterStatistics = Unsupported
                 , alterTableModifySetting = Unsupported
                 , alterTableModifyColumn = Unsupported
                 , alterTableColumnPosition = Unsupported
@@ -905,6 +941,8 @@ defaultBaseGrammar =
                 , alterColumnGeneratedIdentity = Unsupported
                 , alterColumnOptions = Unsupported
                 , alterColumnTypeUsing = Unsupported
+                , alterTableOnly = Unsupported
+                , alterTableStar = Unsupported
                 , alterSingleActionOnly = False
                 , alterForbidMultiWithRename = False
                 }
@@ -1023,6 +1061,7 @@ defaultBaseGrammar =
                 , exprListComprehension = Unsupported
                 , exprIntervalStyle = IntervalNone
                 , exprSignedIntTypeSuffix = False
+                , exprStructTypeArgs = Unsupported
                 }
         , gramUtility =
             UtilityGrammar
@@ -1067,6 +1106,10 @@ defaultBaseGrammar =
                 , sessPragmaAllowBind = True
                 , sessGrantRevoke = Unsupported
                 , sessSet = Unsupported
+                , sessSetScopes = Set.empty
+                , sessSetAllowTo = Unsupported
+                , sessSetBareKeywords = Set.empty
+                , sessSetValueRule = SetValueExpr
                 , sessSetTransaction = Unsupported
                 , sessSetGlobalTransaction = Unsupported
                 , sessSetSessionCharacteristics = Unsupported
@@ -1141,6 +1184,8 @@ defaultBaseGrammar =
                 , builtinCallDistinctFuncs = Nothing
                 , builtinCallAllFuncs = Nothing
                 , builtinCallOrderByFuncs = Nothing
+                , builtinCallSeparatorFuncs = Just Set.empty
+                , builtinCallLimitFuncs = Just Set.empty
                 , builtinVariadicArg = Unsupported
                 , builtinCurriedCall = Unsupported
                 , builtinRespectIgnoreNulls = Unsupported

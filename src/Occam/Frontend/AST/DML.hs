@@ -117,6 +117,7 @@ data DeleteTarget = DeleteTarget
 -- | MERGE source, ON condition, WHEN clauses, and RETURNING.
 data MergeStmt = MergeStmt
     { mergeWith :: !(Maybe (Located WithClause))
+    , mergeOnly :: !Bool
     , mergeTarget :: !(Located Name)
     , mergeTargetAlias :: !(Maybe (Located Alias))
     , mergeSource :: !(Located TableRef)

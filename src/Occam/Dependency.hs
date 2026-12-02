@@ -28,7 +28,10 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (Statement (..), StatementId (..))
 import Occam.Dependency.Alter (
+    processAlterDomain,
+    processAlterStatistics,
     processAlterTable,
+    processAlterType,
     processAttachInherit,
     processAttachPartition,
     processDetachInherit,
@@ -36,13 +39,16 @@ import Occam.Dependency.Alter (
  )
 import Occam.Dependency.Barrier (barrierKeysForScope, lastBarrierDeps, touchersForBarrier)
 import Occam.Dependency.Define (
+    processDefineDomain,
     processDefineIndex,
     processDefineSchema,
     processDefineSequence,
+    processDefineStatistics,
     processDefineTable,
     processDefineTrigger,
     processDefineType,
     processDefineView,
+    processReadType,
  )
 import Occam.Dependency.Drop (processDrop)
 import Occam.Dependency.Enforcement (cascadeWrites)
@@ -206,11 +212,17 @@ processOp sid op =
         DefineTriggerOp definition -> processDefineTrigger sid definition
         DefineSequenceOp definition -> processDefineSequence sid definition
         DefineTypeOp definition -> processDefineType sid definition
+        DefineDomainOp definition -> processDefineDomain sid definition
+        DefineStatisticsOp definition -> processDefineStatistics sid definition
         DefineSchemaOp definition -> processDefineSchema sid definition
         ReadOp readFact -> modify' (`processRead` readFact)
+        ReadTypeOp typeRef -> processReadType sid typeRef
         WriteDataOp write -> processDataWrite sid write
         WriteSequenceOp write -> processSequenceWrite sid write
         AlterTableOp alter -> processAlterTable sid alter
+        AlterTypeOp alter -> processAlterType sid alter
+        AlterDomainOp alter -> processAlterDomain sid alter
+        AlterStatisticsOp alter -> processAlterStatistics sid alter
         AttachPartitionOp link -> processAttachPartition sid link
         DetachPartitionOp link -> processDetachPartition sid link
         AttachInheritOp link -> processAttachInherit sid link

@@ -908,4 +908,38 @@ checks =
         assertBool "keeps required table t with column a" (BSC.isInfixOf "a INT" reduced)
         assertBool "unneeded column b is dropped" (not (BSC.isInfixOf "b INT" reduced))
         assertBool "keeps scoped barrier" (BSC.isInfixOf "CREATE VIRTUAL TABLE vt" reduced)
+    , testCase
+        "end-to-end PostgreSQL reduction slices Type, Domain, and Statistics cleanly around unrelated DDL"
+        $ do
+            pool <-
+                predicatePool
+                    ( \candidate ->
+                        BSC.isInfixOf "CREATE TYPE mood" candidate
+                            && BSC.isInfixOf "CREATE DOMAIN posint" candidate
+                            && BSC.isInfixOf "CREATE TABLE t" candidate
+                            && BSC.isInfixOf "SELECT x, y FROM t" candidate
+                    )
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE unrelated (u INT);"
+                        , "INSERT INTO unrelated VALUES (99);"
+                        , "CREATE TYPE mood AS ENUM ('a', 'b');"
+                        , "CREATE DOMAIN posint AS INT CHECK (VALUE > 0);"
+                        , "CREATE TABLE t (x mood, y posint);"
+                        , "CREATE STATISTICS st_t ON x, y FROM t;"
+                        , "ALTER STATISTICS st_t SET STATISTICS 100;"
+                        , "INSERT INTO t VALUES ('a', 7);"
+                        , "SELECT u FROM unrelated;"
+                        , "SELECT x, y FROM t;"
+                        ]
+            let config = defaultReductionConfigFor PostgreSQL
+            reduced <- reduceSQLWithConfig config nullLogger pool sql
+            assertBool "retains CREATE TYPE mood" (BSC.isInfixOf "CREATE TYPE mood" reduced)
+            assertBool "retains CREATE DOMAIN posint" (BSC.isInfixOf "CREATE DOMAIN posint" reduced)
+            assertBool "retains CREATE TABLE t" (BSC.isInfixOf "CREATE TABLE t" reduced)
+            assertBool "retains target SELECT x, y FROM t" (BSC.isInfixOf "SELECT x, y FROM t" reduced)
+            assertBool "eliminates unrelated table" (not (BSC.isInfixOf "unrelated" reduced))
+            assertBool
+                "eliminates unreferenced statistics DDL"
+                (not (BSC.isInfixOf "CREATE STATISTICS st_t" reduced))
     ]

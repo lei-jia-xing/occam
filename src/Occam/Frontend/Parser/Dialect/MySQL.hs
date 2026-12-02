@@ -1,7 +1,7 @@
 {- | Declarative grammar profile for MySQL 8.4.
 
 Upstream doc: https://dev.mysql.com/doc/refman/8.4/en/sql-statements.html
-Upstream source tag: mysql-8.4.11 (sql/sql_yacc.yy#L2403,#L3269,#L7947,#L9672,#L10467,#L12720,#L12733,#L13064, sql/sql_lex.cc#L1502,#L1912)
+Upstream source tag: mysql-8.4.11 (sql/sql_yacc.yy#L2403,#L3269,#L7947,#L9672,#L10467,#L11077,#L11483,#L12720,#L12733,#L13064,#L15780, sql/sql_lex.cc#L1502,#L1912)
 -}
 module Occam.Frontend.Parser.Dialect.MySQL (
     mysqlGrammar,

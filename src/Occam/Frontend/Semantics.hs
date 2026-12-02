@@ -33,6 +33,7 @@ import Occam.Frontend.Semantics.DDL (
     alterFacts,
     analyzeFacts,
     createDatabaseFacts,
+    createDomainFacts,
     createIndexFacts,
     createMacroFacts,
     createPolicyFacts,
@@ -42,6 +43,7 @@ import Occam.Frontend.Semantics.DDL (
     createStatisticsFacts,
     createTableFacts,
     createTriggerFacts,
+    createTypeFacts,
     createViewFacts,
     createVirtualTableFacts,
     dropFacts,
@@ -67,6 +69,7 @@ import Occam.Frontend.Semantics.Query (
     runAnalysisVisitor,
     selectIntoDefinition,
     visitorReads,
+    visitorTypeNames,
  )
 import Occam.Frontend.Semantics.Sequence (
     SequenceState (..),
@@ -211,10 +214,26 @@ analyzeStatement ctx stmt =
             , not
                 (any (\b -> Core.barrierScope b == Core.UserVariableScope varName) (Core.factBarriers factsWithBody))
             ]
-        dedupedOps = dedupSequenceWrites (Core.factOps factsWithBody)
+        visitorTypeOps =
+            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing)
+            | shouldEmitVisitorTypeOps stmt
+            , nm <- visitorTypeNames visitor
+            ]
+        dedupedOps = dedupSequenceWrites (Core.factOps factsWithBody) ++ visitorTypeOps
      in appendFactBarriers
             (sessionBarriers ++ userVarBarriers)
             factsWithBody {Core.factOps = dedupedOps}
+
+shouldEmitVisitorTypeOps :: AST.Statement -> Bool
+shouldEmitVisitorTypeOps = \case
+    AST.StatementCreate (L _ cr) -> case locValue (AST.createObject cr) of
+        AST.CreateTableObject _ -> False
+        AST.CreateDomainObject _ -> False
+        AST.CreateTypeObject _ -> False
+        AST.CreateStatisticsObject _ -> False
+        _ -> True
+    AST.StatementAlter (L _ al) -> AST.alterObject al == AST.AlterObjectView
+    _ -> True
 
 dedupSequenceWrites :: [Core.CatalogOp] -> [Core.CatalogOp]
 dedupSequenceWrites = reverse . fst . Foldable.foldl' step ([], Set.empty)
@@ -395,6 +414,18 @@ commentFacts ctx cmt baseFacts = case AST.commentTargetKind cmt of
                     (Just ("COMMENT ON SCHEMA " <> Core.nameText sName))
                 ]
                 baseFacts
+        | kind == AST.CommentType
+        , Just (L _ nm) <- AST.commentTarget cmt
+        , Just tName <- nameFromAST ctx IdentRelation nm ->
+            scopedObj (Core.ObjectType tName) ("COMMENT ON TYPE " <> Core.nameText tName)
+        | kind == AST.CommentDomain
+        , Just (L _ nm) <- AST.commentTarget cmt
+        , Just dName <- nameFromAST ctx IdentRelation nm ->
+            scopedObj (Core.ObjectDomain dName) ("COMMENT ON DOMAIN " <> Core.nameText dName)
+        | kind == AST.CommentStatistics
+        , Just (L _ nm) <- AST.commentTarget cmt
+        , Just stName <- nameFromAST ctx IdentRelation nm ->
+            scopedObj (Core.ObjectStatistics stName) ("COMMENT ON STATISTICS " <> Core.nameText stName)
     _ ->
         appendFactBarriers
             [ Core.ScopedBarrier
@@ -404,6 +435,10 @@ commentFacts ctx cmt baseFacts = case AST.commentTargetKind cmt of
             ]
             baseFacts
     where
+        scopedObj objRef detail =
+            appendFactBarriers
+                [Core.ScopedBarrier (Core.ObjectScope objRef) Core.UnknownDDLBarrier (Just detail)]
+                baseFacts
         scopedRel target cols detail =
             appendFactOps
                 [Core.ReadOp (Core.ReadFact target Core.ReadSchema cols False)]
@@ -668,7 +703,9 @@ createFacts ctx visitor cr baseFacts = case locValue (AST.createObject cr) of
     AST.CreateVirtualTableObject cvt -> createVirtualTableFacts ctx visitor cvt baseFacts
     AST.CreateRuleObject crRule -> createRuleFacts analyzeStatement ctx visitor crRule baseFacts
     AST.CreatePolicyObject cp -> createPolicyFacts ctx visitor cp baseFacts
-    AST.CreateStatisticsObject cs -> createStatisticsFacts ctx cs baseFacts
+    AST.CreateDomainObject cd -> createDomainFacts ctx visitor cd baseFacts
+    AST.CreateTypeObject ct -> createTypeFacts ctx visitor cr ct baseFacts
+    AST.CreateStatisticsObject cs -> createStatisticsFacts ctx visitor cs baseFacts
     _ ->
         baseFacts
             { Core.factBarriers =

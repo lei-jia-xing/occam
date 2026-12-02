@@ -142,6 +142,8 @@ sequenceFunctionEffect dialect pureEnabled rules fn = do
             AST.functionDistinct fn
                 || not (null (AST.functionParamArgs fn))
                 || not (null (AST.functionOrderBy fn))
+                || isJust (AST.functionSeparator fn)
+                || isJust (AST.functionLimit fn)
                 || not (null (AST.functionWithinGroup fn))
                 || isJust (AST.functionFilter fn)
                 || isJust (AST.functionNullTreatment fn)
@@ -182,6 +184,8 @@ recordSequenceExpr ctx sp expr st = case sequenceExprEffect ctx expr of
                     AST.functionDistinct fn
                         || not (null (AST.functionParamArgs fn))
                         || not (null (AST.functionOrderBy fn))
+                        || isJust (AST.functionSeparator fn)
+                        || isJust (AST.functionLimit fn)
                         || not (null (AST.functionWithinGroup fn))
                         || isJust (AST.functionFilter fn)
                 needsWin = isJust (AST.functionOver fn)
@@ -307,7 +311,14 @@ visitFunctionCallSeq ctx fn st0 =
                 (\acc (L _ oi) -> let L s e = AST.orderExpr oi in visitExprSeq ctx s e acc)
                 st2
                 (AST.functionWithinGroup fn)
-        st4 = maybe st3 (\(L s e) -> visitExprSeq ctx s e st3) (AST.functionFilter fn)
+        st3a = maybe st3 (\(L s e) -> visitExprSeq ctx s e st3) (AST.functionSeparator fn)
+        st3b = case AST.functionLimit fn of
+            Nothing -> st3a
+            Just (L _ lim) ->
+                let L s1 e1 = AST.funcLimitFirst lim
+                    st' = visitExprSeq ctx s1 e1 st3a
+                 in maybe st' (\(L s2 e2) -> visitExprSeq ctx s2 e2 st') (AST.funcLimitSecond lim)
+        st4 = maybe st3b (\(L s e) -> visitExprSeq ctx s e st3b) (AST.functionFilter fn)
      in case AST.functionOver fn of
             Just (AST.WindowRefSpec spec) -> visitWindowSpecSeq ctx spec st4
             _ -> st4
@@ -386,7 +397,7 @@ visitQuerySeq ctx q st0 =
             AST.QueryBodyFrom sc -> visitSelectCoreSeq sc acc
             AST.QueryBodySet _ _ (L _ l) (L _ r) -> visitQueryBodySeq r (visitQueryBodySeq l acc)
             AST.QueryBodyValues rows -> Foldable.foldl' (Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a)) acc rows
-            AST.QueryBodyTable _ -> acc
+            AST.QueryBodyTable _ _ -> acc
             AST.QueryBodyParen (L _ iq) -> visitQuerySeq ctx iq acc
         visitLimitSeq lim acc =
             let a1 = let L s e = AST.limitFirst lim in visitExprSeq ctx s e acc

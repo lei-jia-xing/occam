@@ -302,7 +302,7 @@ postgresqlBuiltins =
                     \plainto_tsquery point polygon popen quote_ident quote_literal \
                     \quote_nullable radius range_agg range_intersect_agg range_merge \
                     \regexp_count regexp_instr regexp_like regexp_match regexp_replace \
-                    \regexp_split_to_array regexp_substr row_to_json scale set_bit \
+                    \regexp_split_to_array regexp_substr row row_to_json scale set_bit \
                     \set_byte setweight sha224 sha256 sha384 sha512 shobj_description \
                     \split_part starts_with string_agg string_to_array strip strpos \
                     \substr_count substring_index text_to_tsvector timestamp_cmp to_ascii \
@@ -395,7 +395,7 @@ mysqlSharedPureFuncs =
             \json_set json_storage_free json_storage_size json_type json_unquote json_valid \
             \last_day locate make_set makedate maketime md5 microsecond mid minute month \
             \monthname name_const nullif oct ord period_add period_diff point polygon quarter \
-            \quote regexp_instr regexp_like regexp_replace regexp_substr reverse right rpad \
+            \quote regexp_instr regexp_like regexp_replace regexp_substr reverse right row rpad \
             \rtrim sec_to_time second sha sha1 sha2 soundex space sqrt srid st_asbinary \
             \st_astext st_buffer st_contains st_convexhull st_crosses st_difference \
             \st_disjoint st_distance st_envelope st_equals st_geomfromtext st_geomfromwkb \
@@ -458,7 +458,7 @@ mariadbBuiltins =
                     \json_object_to_array json_value lengthb lpad_oracle ltrim_oracle \
                     \natural_sort_key nvl nvl2 rpad_oracle rtrim_oracle sformat to_char \
                     \trim_oracle"
-        , catVolatileReadOnly = mysqlSharedVolatileFuncs <> wordsSet "sys_guid"
+        , catVolatileReadOnly = mysqlSharedVolatileFuncs <> wordsSet "password sys_guid"
         , catSequence = wordsSet "nextval lastval setval"
         , catSequenceRequiresSystemSchema = False
         , catTableGenerator = wordsSet "json_table"

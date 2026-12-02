@@ -1,7 +1,7 @@
 {- | CREATE dispatch and schema-object parsers.
 
 Upstream docs & tag-pinned sources:
-- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L4707,#L5900,#L6014,#L8195,#L8360,#L11286): https://www.postgresql.org/docs/18/sql-commands.html
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L4707,#L5900,#L6014,#L6390,#L8195,#L8360,#L11286,#L11617): https://www.postgresql.org/docs/18/sql-commands.html
 - MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L3269): https://dev.mysql.com/doc/refman/8.4/en/create-view.html
 - MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L2494): https://mariadb.com/kb/en/data-definition/
 - SQLite 3.53 (version-3.53.3, src/parse.y#L211): https://www.sqlite.org/lang_createindex.html
@@ -46,9 +46,11 @@ import Occam.Parser.Grammar (
     IndexGrammar (..),
     ObjectDdlGrammar (..),
     ObjectTargetKind (..),
+    QueryGrammar (..),
     RoutineSyntaxStyle (..),
     TableGrammar (..),
     TriggerBodyStyle (..),
+    TypeDdlStyle (..),
     createSpecOf,
  )
 
@@ -108,6 +110,7 @@ toCreateTargetKind objRaw isMat = case objRaw of
     "PROCEDURE" -> Just ObjProcedure
     "AGGREGATE" -> Just ObjAggregate
     "EXTENSION" -> Just ObjExtension
+    "DOMAIN" -> Just ObjDomain
     "TYPE" -> Just ObjType
     "DICTIONARY" -> Just ObjDictionary
     "SECRET" -> Just ObjSecret
@@ -139,7 +142,9 @@ parseCreateObject upper objTok flags =
             "PROCEDURE" -> requireObj ObjProcedure "CREATE PROCEDURE" (CreateProcedureObject <$> parseCreateRoutine True)
             "AGGREGATE" -> requireObj ObjAggregate "CREATE AGGREGATE" (CreateAggregateObject <$> parseCreateAggregate)
             "EXTENSION" -> requireObj ObjExtension "CREATE EXTENSION" (CreateExtensionObject <$> parseCreateExtension)
-            "TYPE" -> requireObj ObjType "CREATE TYPE" (CreateTypeObject <$> parseCreateType)
+            "DOMAIN" -> requireObj ObjDomain "CREATE DOMAIN" (CreateDomainObject <$> parseCreateDomain)
+            "TYPE" ->
+                requireObj ObjType "CREATE TYPE" (CreateTypeObject <$> parseCreateType (isJust (cfOrReplace flags)))
             "DICTIONARY" -> requireObj ObjDictionary "CREATE DICTIONARY" (CreateDictionaryObject <$> parseCreateDictionary)
             "SECRET" ->
                 requireObj
@@ -290,7 +295,8 @@ parseCreateIndex = do
                     *> parseName
     mMethodBefore <- parseIndexUsing
     _ <- expectWordCI "ON"
-    table <- parseName
+    (table, _only) <-
+        parseRelationExprIfSupported (qryFromOnly . gramQuery) (qryFromDescendantStar . gramQuery)
     mMethod <- parseIndexUsing
     keys <- parseIndexKeyList
     includes <-
@@ -432,12 +438,147 @@ parseCreateExtension = do
                 Nothing -> pure ()
                 Just _ -> advanceTok *> skipRemainingTokens
 
-parseCreateType :: P CreateType
-parseCreateType = do
+parseCreateType :: Bool -> P CreateType
+parseCreateType isOrReplace = do
+    typeStyle <- asksGrammar (objTypeStyle . gramObjects)
+    mIfNotExists <- whenWordTok "IF" \ifTok -> do
+        _ <- requireSupport (objTypeIfNotExists . gramObjects) (locSpan ifTok) "CREATE TYPE IF NOT EXISTS"
+        _ <- expectWordsCI ["NOT", "EXISTS"]
+        pure True
+    let ifNotExists = fromMaybe False mIfNotExists
+    when (isOrReplace && ifNotExists) $
+        unexpectedHere "cannot specify both OR REPLACE and IF NOT EXISTS in CREATE TYPE"
     name <- parseName
-    body <- parseOpaqueToEnd OpaqueTypeBody
-    let mBody = if spanIsEmpty (opaqueBodySpan body) then Nothing else Just body
-    pure (CreateType name mBody)
+    kind <- case typeStyle of
+        TypeDdlNone ->
+            unexpectedHere "CREATE TYPE is not supported by this dialect"
+        TypeDdlPg ->
+            peekToken >>= \case
+                Nothing -> pure CreateTypeShell
+                Just TokLParen -> CreateTypeOpaque <$> parseParenOpaque OpaqueTypeBody
+                _ -> do
+                    _ <- expectWordCI "AS"
+                    evalContT do
+                        onWord "ENUM" $
+                            CreateTypeEnum <$> inParens (parseOptionalCommaList parsePgEnumValue)
+                        onWord "RANGE" (uncurry CreateTypeRange <$> parseRangeTypeBody)
+                        onTok
+                            TokLParen
+                            (CreateTypeComposite <$> parseOptionalCommaList parseTypeAttribute <* expectTok TokRParen)
+                        lift (unexpectedHere "expected ENUM, RANGE, or '(' after CREATE TYPE ... AS")
+        TypeDdlDuckDB -> do
+            _ <- expectWordCI "AS"
+            evalContT do
+                onWord "ENUM" $
+                    inParens do
+                        isQuery <- startsEnumQuery
+                        if isQuery
+                            then CreateTypeEnumQuery <$> parseQuery
+                            else CreateTypeEnum <$> parseOptionalCommaList parseExpr
+                lift (CreateTypeAlias <$> parseTypeName)
+    pure (CreateType name ifNotExists kind)
+    where
+        parsePgEnumValue = do
+            mt <- peekTok
+            case mt of
+                Just (L _ (TokLiteral litKind _))
+                    | litKind `elem` [LitString, LitEscapeString, LitUnicodeString, LitDollarString] ->
+                        parseExpr
+                _ -> unexpectedHere "expected string literal in CREATE TYPE ... AS ENUM"
+        startsEnumQuery =
+            peekToken >>= \case
+                Just TokLParen -> pure True
+                _ ->
+                    or
+                        <$> traverse wordIsCurrent ["SELECT", "WITH", "VALUES", "FROM"]
+        parseTypeAttribute = withLocated (TypeAttribute <$> parseNamePart <*> parseTypeName)
+        parseParenOpaque opaqueKind = do
+            lp <- expectTok TokLParen
+            consumeBalancedParens 1
+            end <- lastConsumedEnd
+            pure (OpaqueBody (ByteSpan (spanStart (locSpan lp)) end) opaqueKind)
+        parseRangeTypeBody = do
+            lp <- expectTok TokLParen
+            mSub <- scanRangeOptions Nothing (1 :: Int)
+            end <- lastConsumedEnd
+            pure (mSub, OpaqueBody (ByteSpan (spanStart (locSpan lp)) end) OpaqueTypeBody)
+        scanRangeOptions mSub !depth
+            | depth <= 0 = pure mSub
+            | otherwise = do
+                isSubKey <-
+                    if depth == 1
+                        then (&&) <$> wordIsCurrent "SUBTYPE" <*> fmap (== Just TokEq) (fmap locValue <$> peekTokAt 1)
+                        else pure False
+                if isSubKey
+                    then do
+                        _ <- advanceTok
+                        _ <- expectTok TokEq
+                        subTy <- parseTypeName
+                        scanRangeOptions (Just subTy) depth
+                    else
+                        peekTok >>= \case
+                            Nothing -> unexpectedHere "unclosed '(' in CREATE TYPE ... AS RANGE"
+                            Just (L _ TokLParen) -> advanceTok *> scanRangeOptions mSub (depth + 1)
+                            Just (L _ TokRParen) -> advanceTok *> scanRangeOptions mSub (depth - 1)
+                            Just _ -> advanceTok *> scanRangeOptions mSub depth
+        consumeBalancedParens :: Int -> P ()
+        consumeBalancedParens !depth
+            | depth <= 0 = pure ()
+            | otherwise =
+                peekTok >>= \case
+                    Nothing -> unexpectedHere "unclosed '(' in CREATE TYPE"
+                    Just (L _ TokLParen) -> advanceTok *> consumeBalancedParens (depth + 1)
+                    Just (L _ TokRParen) -> advanceTok *> consumeBalancedParens (depth - 1)
+                    Just _ -> advanceTok *> consumeBalancedParens depth
+
+parseCreateDomain :: P CreateDomain
+parseCreateDomain = do
+    name <- parseName
+    _ <- matchWordCI "AS"
+    baseType <- parseTypeName
+    (mDef, checks) <- parseDomainQuals Nothing []
+    pure (CreateDomain name baseType mDef (reverse checks))
+    where
+        parseDomainQuals mDef checks =
+            currentWord >>= \case
+                Just (_, raw)
+                    | asciiEqCI "CONSTRAINT" raw -> do
+                        _ <- advanceTok
+                        _ <- parseNamePart
+                        parseDomainConstraint mDef checks
+                    | asciiEqCI "CHECK" raw -> do
+                        chk <- advanceTok *> inParens parseExpr
+                        parseDomainNoInherit
+                        parseDomainQuals mDef (chk : checks)
+                    | asciiEqCI "DEFAULT" raw -> do
+                        def <- advanceTok *> parseExpr
+                        parseDomainQuals (Just def) checks
+                    | asciiEqCI "COLLATE" raw -> do
+                        _ <- advanceTok
+                        _ <- parseName
+                        parseDomainQuals mDef checks
+                    | asciiEqCI "NOT" raw -> do
+                        _ <- advanceTok
+                        _ <- expectWordCI "NULL"
+                        parseDomainQuals mDef checks
+                    | asciiEqCI "NULL" raw -> do
+                        _ <- advanceTok
+                        parseDomainQuals mDef checks
+                _ -> pure (mDef, checks)
+        parseDomainConstraint mDef checks =
+            evalContT do
+                onWord "CHECK" do
+                    chk <- inParens parseExpr
+                    parseDomainNoInherit
+                    parseDomainQuals mDef (chk : checks)
+                onWord "NOT" do
+                    _ <- expectWordCI "NULL"
+                    parseDomainQuals mDef checks
+                onWord "NULL" (parseDomainQuals mDef checks)
+                lift (unexpectedHere "expected CHECK, NOT NULL, or NULL after CONSTRAINT in CREATE DOMAIN")
+        parseDomainNoInherit = do
+            isNoInh <- (&&) <$> wordIsCurrent "NO" <*> wordIsAt 1 "INHERIT"
+            when isNoInh (void (expectWordsCI ["NO", "INHERIT"]))
 
 parseCreateDictionary :: P CreateDictionary
 parseCreateDictionary = do
@@ -476,12 +617,20 @@ parseCreateSecret isPersistent isOrReplace = do
 parseCreateStatistics :: P CreateStatistics
 parseCreateStatistics = do
     ifNotExists <- parseIfNotExists
-    name <- parseName
+    unnamed <-
+        if ifNotExists
+            then pure False
+            else do
+                isOn <- wordIsCurrent "ON"
+                isLParen <- (== Just TokLParen) <$> peekToken
+                pure (isOn || isLParen)
+    name <- if unnamed then pure Nothing else Just <$> parseName
     kinds <- parseOptParenNonEmptyList parseNamePart
     _ <- expectWordCI "ON"
     columns <- parseCommaSeparated parseExpr
-    fromTable <- whenWord "FROM" parseName
-    pure (CreateStatistics name ifNotExists kinds columns fromTable)
+    _ <- expectWordCI "FROM"
+    (fromTable, _only) <- parseRelationExpr
+    pure (CreateStatistics name ifNotExists kinds columns (Just fromTable))
 
 parseCreateMacro :: P CreateMacro
 parseCreateMacro = do

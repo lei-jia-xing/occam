@@ -15,6 +15,7 @@ module Occam.Frontend.AST.Expr (
     SpecialFuncKind (..),
     SpecialFuncCall (..),
     FunctionCall (..),
+    FunctionLimit (..),
     NullTreatment (..),
     FunctionArg (..),
     CaseExpr (..),
@@ -259,10 +260,20 @@ data FunctionCall = FunctionCall
     , functionDistinct :: !Bool
     , functionArgs :: ![Located FunctionArg]
     , functionOrderBy :: ![Located OrderItem]
+    , functionSeparator :: !(Maybe (Located Expr))
+    , functionLimit :: !(Maybe (Located FunctionLimit))
     , functionWithinGroup :: ![Located OrderItem]
     , functionFilter :: !(Maybe (Located Expr))
     , functionNullTreatment :: !(Maybe NullTreatment)
     , functionOver :: !(Maybe WindowRef)
+    }
+    deriving (Eq, Show)
+
+-- | MariaDB @LIMIT [offset,] count | LIMIT count OFFSET offset@ inside @GROUP_CONCAT(...)@.
+data FunctionLimit = FunctionLimit
+    { funcLimitFirst :: !(Located Expr)
+    , funcLimitSecond :: !(Maybe (Located Expr))
+    , funcLimitOffsetStyle :: !Bool
     }
     deriving (Eq, Show)
 
@@ -357,9 +368,10 @@ data TypeName = TypeName
     }
     deriving (Eq, Show)
 
--- | Type argument parsed either as a nested type or as an expression.
+-- | Type argument parsed as a nested type, named struct field, or expression.
 data TypeArg
     = TypeArgType !(Located TypeName)
+    | TypeArgField !(Located NamePart) !(Located TypeName)
     | TypeArgExpr !(Located Expr)
     deriving (Eq, Show)
 

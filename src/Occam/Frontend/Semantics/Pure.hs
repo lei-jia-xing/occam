@@ -13,13 +13,15 @@ module Occam.Frontend.Semantics.Pure (
     pragmaBool,
     pragmaSessionValue,
     dedupPreserve,
+    collectAstTypeNames,
+    typeNameCoreRefs,
 ) where
 
 import Control.Monad (guard)
 import Data.ByteString qualified as BS
 import Data.Char (isDigit)
 import Data.Foldable qualified as Foldable
-import Data.Maybe (isNothing)
+import Data.Maybe (isNothing, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -33,12 +35,20 @@ import Occam.Frontend.Context (
     IdentifierClass (..),
     canonicalIdent,
     foldIdentText,
+    nameFromAST,
     unquoteLiteral,
     unquoteNamePart,
     unsafeSliceSource,
  )
 import Occam.Frontend.Lexer (LiteralKind (..))
 import Occam.Frontend.Span (Located (..))
+import Occam.Parser.Dialect (DialectProfile (dialectGrammar))
+import Occam.Parser.Grammar (
+    CreateObjectSpec (..),
+    ObjectTargetKind (..),
+    createSpecOf,
+    isSupported,
+ )
 import Occam.Parser.Types (SQLDialect (..))
 import Text.Read (readMaybe)
 
@@ -160,6 +170,8 @@ isEmptyClickHouseTuple = \case
         | null (AST.functionParamArgs fn)
         , Nothing <- AST.functionOver fn
         , Nothing <- AST.functionFilter fn
+        , Nothing <- AST.functionSeparator fn
+        , Nothing <- AST.functionLimit fn
         , null (AST.functionWithinGroup fn)
         , Nothing <- AST.functionNullTreatment fn
         , null (AST.functionOrderBy fn)
@@ -175,6 +187,8 @@ isValuesMarker fn =
     null (AST.functionParamArgs fn)
         && isNothing (AST.functionOver fn)
         && isNothing (AST.functionFilter fn)
+        && isNothing (AST.functionSeparator fn)
+        && isNothing (AST.functionLimit fn)
         && null (AST.functionWithinGroup fn)
         && isNothing (AST.functionNullTreatment fn)
         && null (AST.functionOrderBy fn)
@@ -343,3 +357,27 @@ dedupPreserve = reverse . fst . Foldable.foldl' step ([], Set.empty)
         step (acc, seen) x
             | Set.member x seen = (acc, seen)
             | otherwise = (x : acc, Set.insert x seen)
+
+-- | Flatten a 'AST.TypeName' together with all nested 'AST.TypeName' arguments.
+collectAstTypeNames :: AST.TypeName -> [AST.TypeName]
+collectAstTypeNames ty = ty : concatMap (collectArg . locValue) (AST.typeNameArgs ty)
+    where
+        collectArg = \case
+            AST.TypeArgType (L _ inner) -> collectAstTypeNames inner
+            AST.TypeArgField _ (L _ inner) -> collectAstTypeNames inner
+            AST.TypeArgExpr _ -> []
+
+dialectSupportsTypeOrDomain :: AnalysisContext -> Bool
+dialectSupportsTypeOrDomain ctx =
+    let g = dialectGrammar (ctxProfile ctx)
+     in isSupported (cosCreate (createSpecOf g ObjType))
+            || isSupported (cosCreate (createSpecOf g ObjDomain))
+
+-- | Convert a 'AST.TypeName' and its nested type arguments into deduplicated 'Core.Name' references.
+typeNameCoreRefs :: AnalysisContext -> AST.TypeName -> [Core.Name]
+typeNameCoreRefs ctx tn
+    | not (dialectSupportsTypeOrDomain ctx) = []
+    | otherwise =
+        dedupPreserve
+            . mapMaybe (nameFromAST ctx IdentRelation . AST.Name . AST.typeNameParts)
+            $ collectAstTypeNames tn

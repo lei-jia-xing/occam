@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.DDL.Create (
     foreignKey,
     constraintFromTable,
     columnDefinition,
+    columnDefinitionTypeRefs,
     tableDefinition,
     createTableFacts,
     createViewFacts,
@@ -22,6 +23,8 @@ module Occam.Frontend.Semantics.DDL.Create (
     createRuleFacts,
     createPolicyFacts,
     createStatisticsFacts,
+    createTypeFacts,
+    createDomainFacts,
 ) where
 
 import Control.Applicative ((<|>))
@@ -60,7 +63,7 @@ import Occam.Frontend.Lexer (
     lexSQL,
  )
 import Occam.Frontend.Parser (ParsedScript (parsedScriptStatements), parseScript)
-import Occam.Frontend.Semantics.Expr (exprColumns)
+import Occam.Frontend.Semantics.Expr (exprColumns, exprTypeNames)
 import Occam.Frontend.Semantics.Facts (
     appendFactBarriers,
     appendFactOps,
@@ -68,7 +71,7 @@ import Occam.Frontend.Semantics.Facts (
     replaceFactBarriers,
  )
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
-import Occam.Frontend.Semantics.Pure (dedupPreserve, indexColumnIdent)
+import Occam.Frontend.Semantics.Pure (dedupPreserve, indexColumnIdent, typeNameCoreRefs)
 import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
@@ -76,6 +79,7 @@ import Occam.Frontend.Semantics.Query (
     queryOutputColumns,
     runAnalysisVisitor,
     visitorReads,
+    visitorTypeNames,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanStart)
 import Occam.Parser.Dialect (
@@ -348,11 +352,16 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             | ref <- maybeToList partParent ++ inheritParents
             ]
         sources = sources0 ++ parentSources
+        ctasTypeOps =
+            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing)
+            | isJust (AST.createTableAs ct)
+            , nm <- dedupPreserve (visitorTypeNames visitor)
+            ]
         (ddlOps, ddlBarriers) =
             tableCatalogEffects ctx createStmt ct sources likeRef partParent inheritParents
         barriers' =
             addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts ++ parentBarriers ++ ddlBarriers)
-     in mergeNested (appendFactOps ddlOps (replaceFactBarriers barriers' baseFacts)) nested
+     in mergeNested (appendFactOps (ddlOps ++ ctasTypeOps) (replaceFactBarriers barriers' baseFacts)) nested
     where
         extractLike (L _ (AST.TableElementConstraint (L _ (AST.TableConstraintLike (L _ likeName) _)))) =
             relationRef ctx likeName
@@ -388,7 +397,9 @@ tableCatalogEffects ::
 tableCatalogEffects ctx createStmt ct sources likeRef partParent inheritParents =
     case tableDefinition ctx createStmt ct sources likeRef partParent inheritParents of
         Just tbl ->
-            ( map Core.ReadOp (tableForeignKeyReads tbl) ++ [Core.DefineTableOp tbl]
+            ( map Core.ReadOp (tableForeignKeyReads tbl)
+                ++ [Core.DefineTableOp tbl]
+                ++ tableTypeRefOps ctx ct
             , []
             )
         Nothing ->
@@ -400,6 +411,43 @@ tableCatalogEffects ctx createStmt ct sources likeRef partParent inheritParents 
                     (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.createTableName ct)))))
                 ]
             )
+
+tableTypeRefOps :: AnalysisContext -> AST.CreateTable -> [Core.CatalogOp]
+tableTypeRefOps ctx ct = case relationRef ctx (locValue (AST.createTableName ct)) of
+    Nothing -> []
+    Just tblRef -> concatMap (stepElem tblRef) (AST.createTableElements ct)
+    where
+        stepElem tblRef (L _ el) = case el of
+            AST.TableElementColumn (L _ cdef) ->
+                columnDefinitionTypeRefs ctx tblRef cdef
+            AST.TableElementConstraint (L _ (AST.TableConstraintCheck _ (L _ expr))) ->
+                [ Core.ReadTypeOp (Core.TypeRefOp nm (Just tblRef) Nothing)
+                | nm <- exprTypeNames ctx expr
+                ]
+            _ -> []
+
+-- | Extract column-owned 'Core.ReadTypeOp' dependencies from a single column definition.
+columnDefinitionTypeRefs :: AnalysisContext -> Core.NameRef -> AST.ColumnDef -> [Core.CatalogOp]
+columnDefinitionTypeRefs ctx tableRef cdef =
+    let colIdent = canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef))
+        tyNames = maybe [] (typeNameCoreRefs ctx . locValue) (AST.columnType cdef)
+        conNames = concatMap (columnConstraintTypes . locValue) (AST.columnConstraints cdef)
+     in [ Core.ReadTypeOp (Core.TypeRefOp nm (Just tableRef) (Just colIdent))
+        | nm <- dedupPreserve (tyNames ++ conNames)
+        ]
+    where
+        columnConstraintTypes = \case
+            AST.ColumnConstraintNamed _ inner -> columnConstraintTypes inner
+            AST.ColumnConstraintOnConflict inner _ -> columnConstraintTypes inner
+            AST.ColumnConstraintDefault (L _ e) -> exprTypeNames ctx e
+            AST.ColumnConstraintCheck (L _ e) -> exprTypeNames ctx e
+            AST.ColumnConstraintGenerated _ (L _ e) -> exprTypeNames ctx e
+            AST.ColumnConstraintOnUpdate (L _ e) -> exprTypeNames ctx e
+            AST.ColumnConstraintEphemeral (Just (L _ e)) -> exprTypeNames ctx e
+            AST.ColumnConstraintMaterialized (L _ e) -> exprTypeNames ctx e
+            AST.ColumnConstraintAlias (L _ e) -> exprTypeNames ctx e
+            AST.ColumnConstraintTtl (L _ e) -> exprTypeNames ctx e
+            _ -> []
 
 tableForeignKeyReads :: Core.TableDef -> [Core.ReadFact]
 tableForeignKeyReads tbl =
@@ -991,39 +1039,131 @@ opRelationRefs = \case
     Core.WriteDataOp write -> Core.dataWriteTarget write : map Core.readSource (Core.dataWriteReads write)
     _ -> []
 
--- | Extract source reads and a scoped barrier for @CREATE STATISTICS@.
+-- | Extract relation reads, type dependencies, and catalog definition for @CREATE STATISTICS@.
 createStatisticsFacts ::
-    AnalysisContext -> AST.CreateStatistics -> Core.SemanticFacts -> Core.SemanticFacts
-createStatisticsFacts ctx cs baseFacts =
-    let (ops, barriers) = statisticsEffects ctx cs
-     in appendFactOps ops (appendFactBarriers barriers baseFacts)
-
-statisticsEffects ::
-    AnalysisContext -> AST.CreateStatistics -> ([Core.CatalogOp], [Core.ScopedBarrier])
-statisticsEffects ctx cs =
-    maybe ([], [unknownStatementBarrier ctx]) withSource (AST.createStatisticsFrom cs)
-    where
-        withSource (L sp tblName) =
-            maybe
-                ([], [unknownStatementBarrier ctx])
-                (statisticsTargetEffects ctx cs sp)
-                (relationRef ctx tblName)
-
-statisticsTargetEffects ::
     AnalysisContext ->
+    VisitorState ->
     AST.CreateStatistics ->
-    ByteSpan ->
-    Core.NameRef ->
-    ([Core.CatalogOp], [Core.ScopedBarrier])
-statisticsTargetEffects ctx cs sp target =
-    let cols = dedupPreserve (concatMap (exprColumns ctx . locValue) (AST.createStatisticsColumns cs))
-        readOp = Core.ReadOp (Core.ReadFact target Core.ReadSchema cols False)
-        barrier =
-            Core.ScopedBarrier
-                (Core.RelationScope target)
-                Core.UnknownDDLBarrier
-                (Just ("CREATE STATISTICS on " <> TE.decodeUtf8 (unsafeSliceSource ctx sp)))
-     in ([readOp], [barrier])
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+createStatisticsFacts ctx visitor cs baseFacts =
+    case AST.createStatisticsFrom cs of
+        Nothing -> appendFactBarriers [unknownStatementBarrier ctx] baseFacts
+        Just (L tblSpan tblName) ->
+            case relationRef ctx tblName of
+                Nothing -> appendFactBarriers [unknownStatementBarrier ctx] baseFacts
+                Just target ->
+                    let cols = dedupPreserve (concatMap (exprColumns ctx . locValue) (AST.createStatisticsColumns cs))
+                        stName =
+                            fromMaybe
+                                (syntheticStatsName ctx cs target)
+                                (AST.createStatisticsName cs >>= nameFromAST ctx IdentRelation . locValue)
+                        excluded = tblSpan : maybeToList (locSpan <$> AST.createStatisticsName cs)
+                        exprReads = map Core.ReadOp (visitorReads visitor excluded Core.ReadData)
+                        typeOps =
+                            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing)
+                            | nm <- visitorTypeNames visitor
+                            ]
+                        defOp =
+                            Core.DefineStatisticsOp
+                                Core.StatisticsDef
+                                    { Core.statsName = stName
+                                    , Core.statsTable = target
+                                    , Core.statsColumns = cols
+                                    , Core.statsIfNotExists = AST.createStatisticsIfNotExists cs
+                                    }
+                        barriers' = addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts)
+                     in appendFactOps (exprReads ++ typeOps ++ [defOp]) (replaceFactBarriers barriers' baseFacts)
+
+syntheticStatsName :: AnalysisContext -> AST.CreateStatistics -> Core.NameRef -> Core.Name
+syntheticStatsName ctx cs target =
+    let exprKey =
+            T.intercalate
+                ","
+                [ T.unwords (T.words (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
+                | L sp _ <- AST.createStatisticsColumns cs
+                ]
+     in case reverse (Core.nameParts (Core.nameRefName target)) of
+            Core.Ident relTxt : revQual ->
+                Core.Name (reverse (Core.Ident ("__stats_" <> relTxt <> ":" <> exprKey) : revQual))
+            [] ->
+                Core.Name [Core.Ident ("__stats_:" <> exprKey)]
+
+-- | Extract catalog definition, referenced types, and query reads for @CREATE TYPE@.
+createTypeFacts ::
+    AnalysisContext ->
+    VisitorState ->
+    AST.CreateStmt ->
+    AST.CreateType ->
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+createTypeFacts ctx visitor cr ct baseFacts =
+    case definitionName ctx (AST.createTemp cr) (locValue (AST.createTypeName ct)) of
+        Nothing -> appendFactBarriers [unknownStatementBarrier ctx] baseFacts
+        Just (name, temp) ->
+            let excluded = [locSpan (AST.createTypeName ct)]
+                kind = AST.createTypeKind ct
+                refTypes = dedupPreserve $ case kind of
+                    AST.CreateTypeComposite attrs ->
+                        concatMap (typeNameCoreRefs ctx . locValue . AST.typeAttrType . locValue) attrs
+                    AST.CreateTypeRange mSub _ ->
+                        maybe [] (typeNameCoreRefs ctx . locValue) mSub
+                    AST.CreateTypeAlias (L _ tn) ->
+                        typeNameCoreRefs ctx tn
+                    AST.CreateTypeEnum _ ->
+                        visitorTypeNames visitor
+                    AST.CreateTypeEnumQuery _ ->
+                        visitorTypeNames visitor
+                    AST.CreateTypeShell -> []
+                    AST.CreateTypeOpaque _ -> []
+                sources = case kind of
+                    AST.CreateTypeEnumQuery _ -> visitorReads visitor excluded Core.ReadData
+                    _ -> []
+                typeDef =
+                    Core.TypeDef
+                        { Core.typeName = name
+                        , Core.typeTemporary = temp
+                        , Core.typeOrReplace = AST.createOrReplace cr
+                        , Core.typeIfNotExists = AST.createTypeIfNotExists ct
+                        , Core.typeReferencedTypes = refTypes
+                        , Core.typeSources = sources
+                        }
+                opaqueBarriers = case kind of
+                    AST.CreateTypeOpaque _ ->
+                        [ Core.ScopedBarrier
+                            (Core.ObjectScope (Core.ObjectType name))
+                            Core.UnknownDDLBarrier
+                            (Just ("CREATE TYPE " <> Core.nameText name))
+                        ]
+                    _ -> []
+                barriers' =
+                    addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts ++ opaqueBarriers)
+             in appendFactOps [Core.DefineTypeOp typeDef] (replaceFactBarriers barriers' baseFacts)
+
+-- | Extract catalog definition, base/check type dependencies, and expr reads for @CREATE DOMAIN@.
+createDomainFacts ::
+    AnalysisContext ->
+    VisitorState ->
+    AST.CreateDomain ->
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+createDomainFacts ctx visitor cd baseFacts =
+    case ( nameFromAST ctx IdentRelation (locValue (AST.createDomainName cd))
+         , typeNameCoreRefs ctx (locValue (AST.createDomainType cd))
+         ) of
+        (Just name, baseTy : restBaseTys) ->
+            let excluded = [locSpan (AST.createDomainName cd)]
+                domDef =
+                    Core.DomainDef
+                        { Core.domainName = name
+                        , Core.domainBaseType = baseTy
+                        , Core.domainReferencedTypes = dedupPreserve (restBaseTys ++ visitorTypeNames visitor)
+                        }
+                exprReads = map Core.ReadOp (visitorReads visitor excluded Core.ReadData)
+                barriers' = addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts)
+             in appendFactOps (exprReads ++ [Core.DefineDomainOp domDef]) (replaceFactBarriers barriers' baseFacts)
+        _ ->
+            appendFactBarriers [unknownStatementBarrier ctx] baseFacts
 
 -- | Extract scoped semantic facts for PostgreSQL @CREATE POLICY@.
 createPolicyFacts ::

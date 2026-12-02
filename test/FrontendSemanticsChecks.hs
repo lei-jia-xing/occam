@@ -6,7 +6,13 @@ import Data.ByteString.Char8 qualified as BSC
 import Data.IntSet qualified as IntSet
 import Occam.Core (
     AlterChange (..),
+    AlterDomainAction (..),
+    AlterDomainDef (..),
+    AlterStatisticsAction (..),
+    AlterStatisticsDef (..),
     AlterTable (..),
+    AlterTypeAction (..),
+    AlterTypeDef (..),
     BarrierReason (..),
     BarrierScope (..),
     BeginPolicy (..),
@@ -16,10 +22,15 @@ import Occam.Core (
     Constraint (..),
     DataWrite (..),
     DeleteScope (..),
+    DomainDef (..),
+    DropMode (..),
+    DropObject (..),
+    DropOp (..),
     Ident (..),
     IndexUniqueness (..),
     Name (..),
     NameRef (..),
+    ObjectRef (..),
     ReadFact (..),
     ReadMode (..),
     ScopedBarrier (..),
@@ -30,6 +41,7 @@ import Occam.Core (
     SessionScope (..),
     SessionValue (..),
     SourceColumn (..),
+    StatisticsDef (..),
     TableDef (..),
     TriggerBody (..),
     TriggerDef (..),
@@ -37,6 +49,8 @@ import Occam.Core (
     TriggerEvent (..),
     TriggerTiming (..),
     TxEffect (..),
+    TypeDef (..),
+    TypeRefOp (..),
     ViewColumnLineage (..),
     ViewDef (..),
     WriteKind (..),
@@ -51,6 +65,7 @@ import Occam.Parser (
  )
 import Occam.Parser.Dialect (DialectProfile (dialectGrammar), dialectProfile)
 import Occam.Parser.Grammar (
+    AlterGrammar (..),
     CreateObjectSpec (..),
     DropGrammar (..),
     DropObjectSpec (..),
@@ -641,11 +656,36 @@ postgresRulePartitionAndOnlyTests =
             fSel <- parseSingleFacts PostgreSQL "SELECT a FROM ONLY t;"
             assertEqual "SELECT ONLY" [True] (map readOnly (readFacts fSel))
 
+            fSelParen <- parseSingleFacts PostgreSQL "SELECT a FROM ONLY (t);"
+            assertEqual "SELECT ONLY (t)" [True] (map readOnly (readFacts fSelParen))
+
+            fTblOnly <- parseSingleFacts PostgreSQL "TABLE ONLY (t);"
+            assertEqual "TABLE ONLY (t)" [True] (map readOnly (readFacts fTblOnly))
+
             fUpd <- parseSingleFacts PostgreSQL "UPDATE ONLY t SET a = 1;"
             assertEqual "UPDATE ONLY" [True] (map dataWriteOnly (writeFacts fUpd))
 
+            fUpdParen <- parseSingleFacts PostgreSQL "UPDATE ONLY (t) SET a = 1;"
+            assertEqual "UPDATE ONLY (t)" [True] (map dataWriteOnly (writeFacts fUpdParen))
+
             fDel <- parseSingleFacts PostgreSQL "DELETE FROM ONLY t WHERE a = 1;"
             assertEqual "DELETE ONLY" [True] (map dataWriteOnly (writeFacts fDel))
+
+            fDelParen <- parseSingleFacts PostgreSQL "DELETE FROM ONLY (t) WHERE a = 1;"
+            assertEqual "DELETE ONLY (t)" [True] (map dataWriteOnly (writeFacts fDelParen))
+
+            fMrg <-
+                parseSingleFacts
+                    PostgreSQL
+                    "MERGE INTO ONLY (t) m USING ONLY (u) s ON m.id = s.id WHEN MATCHED THEN DELETE;"
+            assertEqual "MERGE target ONLY" [True] (map dataWriteOnly (writeFacts fMrg))
+            assertEqual
+                "MERGE target and USING ONLY (u) reads"
+                [(plainRef [Ident "t"], True), (plainRef [Ident "u"], True)]
+                [(readSource r, readOnly r) | w <- writeFacts fMrg, r <- dataWriteReads w]
+
+            fTrunc <- parseSingleFacts PostgreSQL "TRUNCATE t1, ONLY (t2);"
+            assertEqual "TRUNCATE mixed ONLY" [False, True] (map dataWriteOnly (writeFacts fTrunc))
         , testCase "writable CTE WITH ... DELETE emits CTE ops before outer DELETE" do
             facts <-
                 parseSingleFacts
@@ -975,6 +1015,30 @@ phase4And5ScopedBarrierTests =
                 assertNoGlobal fCmtSch "COMMENT ON SCHEMA"
                 assertHasBarrier fCmtSch (SchemaScope (Name [Ident "s"])) UnknownDDLBarrier "COMMENT ON SCHEMA"
 
+                fCmtType <- parseSingleFacts PostgreSQL "COMMENT ON TYPE s.mood IS 'doc';"
+                assertNoGlobal fCmtType "COMMENT ON TYPE"
+                assertHasBarrier
+                    fCmtType
+                    (ObjectScope (ObjectType (Name [Ident "s", Ident "mood"])))
+                    UnknownDDLBarrier
+                    "COMMENT ON TYPE"
+
+                fCmtDom <- parseSingleFacts PostgreSQL "COMMENT ON DOMAIN posint IS 'doc';"
+                assertNoGlobal fCmtDom "COMMENT ON DOMAIN"
+                assertHasBarrier
+                    fCmtDom
+                    (ObjectScope (ObjectDomain (Name [Ident "posint"])))
+                    UnknownDDLBarrier
+                    "COMMENT ON DOMAIN"
+
+                fCmtSt <- parseSingleFacts PostgreSQL "COMMENT ON STATISTICS st IS 'doc';"
+                assertNoGlobal fCmtSt "COMMENT ON STATISTICS"
+                assertHasBarrier
+                    fCmtSt
+                    (ObjectScope (ObjectStatistics (Name [Ident "st"])))
+                    UnknownDDLBarrier
+                    "COMMENT ON STATISTICS"
+
                 fCmtDb <- parseSingleFacts PostgreSQL "COMMENT ON DATABASE db IS 'doc';"
                 assertHasBarrier fCmtDb GlobalScope UnknownStatementBarrier "COMMENT ON DATABASE"
 
@@ -1112,10 +1176,88 @@ phase4And5ScopedBarrierTests =
                 assertHasBarrier fCallMy GlobalScope UnknownStatementBarrier "MySQL CALL"
 
                 fType <- parseSingleFacts PostgreSQL "CREATE TYPE mood AS ENUM ('a', 'b');"
-                assertHasBarrier fType GlobalScope UnknownStatementBarrier "CREATE TYPE"
+                assertNoGlobal fType "CREATE TYPE ENUM"
+                assertEqual "CREATE TYPE ENUM barriers" [] (factBarriers fType)
+                assertEqual
+                    "CREATE TYPE ENUM ops"
+                    [DefineTypeOp (TypeDef (Name [Ident "mood"]) False False False [] [])]
+                    (factOps fType)
+
+                fTypeOpaque <- parseSingleFacts PostgreSQL "CREATE TYPE box (INPUT = box_in, OUTPUT = box_out);"
+                assertNoGlobal fTypeOpaque "CREATE TYPE opaque"
+                assertHasBarrier
+                    fTypeOpaque
+                    (ObjectScope (ObjectType (Name [Ident "box"])))
+                    UnknownDDLBarrier
+                    "CREATE TYPE opaque"
+
+                fDom <- parseSingleFacts PostgreSQL "CREATE DOMAIN posint AS INT CHECK (VALUE > 0);"
+                assertEqual "CREATE DOMAIN barriers" [] (factBarriers fDom)
+                assertEqual
+                    "CREATE DOMAIN ops"
+                    [DefineDomainOp (DomainDef (Name [Ident "posint"]) (Name [Ident "int"]) [])]
+                    (factOps fDom)
+
+                fStat <- parseSingleFacts PostgreSQL "CREATE STATISTICS s0 ON a, b FROM t;"
+                assertEqual "CREATE STATISTICS barriers" [] (factBarriers fStat)
+                assertEqual
+                    "CREATE STATISTICS ops"
+                    [ DefineStatisticsOp
+                        (StatisticsDef (Name [Ident "s0"]) (plainRef [Ident "t"]) [Ident "a", Ident "b"] False)
+                    ]
+                    (factOps fStat)
+
+                fAltType <- parseSingleFacts PostgreSQL "ALTER TYPE s.comp ADD ATTRIBUTE z mood CASCADE;"
+                assertEqual "ALTER TYPE barriers" [] (factBarriers fAltType)
+                assertEqual
+                    "ALTER TYPE ops"
+                    [ AlterTypeOp
+                        ( AlterTypeDef
+                            (Name [Ident "s", Ident "comp"])
+                            (AlterTypeAddAttribute (Ident "z") (Just (Name [Ident "mood"])))
+                        )
+                    ]
+                    (factOps fAltType)
+
+                fAltDom <-
+                    parseSingleFacts PostgreSQL "ALTER DOMAIN posint DROP CONSTRAINT IF EXISTS pos_chk CASCADE;"
+                assertEqual "ALTER DOMAIN barriers" [] (factBarriers fAltDom)
+                assertEqual
+                    "ALTER DOMAIN ops"
+                    [ AlterDomainOp
+                        ( AlterDomainDef
+                            (Name [Ident "posint"])
+                            (AlterDomainDropConstraint (Ident "pos_chk") DropCascade True)
+                        )
+                    ]
+                    (factOps fAltDom)
+
+                fAltStat <- parseSingleFacts PostgreSQL "ALTER STATISTICS IF EXISTS st SET STATISTICS 250;"
+                assertEqual "ALTER STATISTICS barriers" [] (factBarriers fAltStat)
+                assertEqual
+                    "ALTER STATISTICS ops"
+                    [ AlterStatisticsOp
+                        (AlterStatisticsDef (Name [Ident "st"]) True (AlterStatisticsSetStatistics (Just 250)))
+                    ]
+                    (factOps fAltStat)
+
+                fTblType <- parseSingleFacts PostgreSQL "CREATE TABLE t (x mood);"
+                assertBool
+                    "CREATE TABLE emits owned ReadTypeOp for column type"
+                    ( ReadTypeOp
+                        (TypeRefOp (Name [Ident "mood"]) (Just (plainRef [Ident "t"])) (Just (Ident "x")))
+                        `elem` factOps fTblType
+                    )
 
                 fDropStat <- parseSingleFacts PostgreSQL "DROP STATISTICS s0;"
-                assertHasBarrier fDropStat GlobalScope UnknownStatementBarrier "DROP STATISTICS"
+                assertEqual "DROP STATISTICS barriers" [] (factBarriers fDropStat)
+                assertEqual
+                    "DROP STATISTICS ops"
+                    [DropCatalogOp (DropOp [DropStatistics (Name [Ident "s0"])] DropRestrict)]
+                    (factOps fDropStat)
+
+                fDropFn <- parseSingleFacts PostgreSQL "DROP FUNCTION f(int);"
+                assertHasBarrier fDropFn GlobalScope UnknownStatementBarrier "DROP FUNCTION"
 
                 fSetUnk <- parseSingleFacts PostgreSQL "SET work_mem = '64MB';"
                 assertHasBarrier fSetUnk GlobalScope UnknownSessionEffectBarrier "unmodeled SET"
@@ -1238,14 +1380,61 @@ phase4And5ScopedBarrierTests =
 
             -- Native constructs must never hit Unknown*Barrier.
             let pgG = dialectGrammar (dialectProfile PostgreSQL)
+                duckG = dialectGrammar (dialectProfile DuckDB)
             assertEqual
                 "PostgreSQL ObjSchema Create tier"
                 Native
                 (cosCreate (createSpecOf pgG ObjSchema))
+            assertEqual
+                "PostgreSQL ObjStatistics Create tier"
+                Native
+                (cosCreate (createSpecOf pgG ObjStatistics))
+            assertEqual
+                "PostgreSQL ObjStatistics Drop tier"
+                Native
+                (dosDrop (dropSpecOf pgG ObjStatistics))
+            assertEqual
+                "PostgreSQL ObjType Create tier"
+                Native
+                (cosCreate (createSpecOf pgG ObjType))
+            assertEqual
+                "PostgreSQL ObjType Drop tier"
+                Native
+                (dosDrop (dropSpecOf pgG ObjType))
+            assertEqual
+                "PostgreSQL ObjDomain Create tier"
+                Native
+                (cosCreate (createSpecOf pgG ObjDomain))
+            assertEqual
+                "PostgreSQL ObjDomain Drop tier"
+                Native
+                (dosDrop (dropSpecOf pgG ObjDomain))
+            assertEqual "PostgreSQL alterType tier" Native (alterType (gramAlter pgG))
+            assertEqual "PostgreSQL alterDomain tier" Native (alterDomain (gramAlter pgG))
+            assertEqual "PostgreSQL alterStatistics tier" Native (alterStatistics (gramAlter pgG))
+            assertEqual
+                "DuckDB ObjType Create tier"
+                Native
+                (cosCreate (createSpecOf duckG ObjType))
+            assertEqual
+                "DuckDB ObjType Drop tier"
+                Native
+                (dosDrop (dropSpecOf duckG ObjType))
             assertNativeNoUnknown PostgreSQL "CREATE SCHEMA s;"
             assertNativeNoUnknown PostgreSQL "DROP SCHEMA s;"
             assertNativeNoUnknown PostgreSQL "CREATE SEQUENCE seq1;"
             assertNativeNoUnknown PostgreSQL "DROP SEQUENCE seq1;"
+            assertNativeNoUnknown PostgreSQL "CREATE STATISTICS s ON a, b FROM t;"
+            assertNativeNoUnknown PostgreSQL "ALTER STATISTICS s SET STATISTICS 100;"
+            assertNativeNoUnknown PostgreSQL "DROP STATISTICS s;"
+            assertNativeNoUnknown PostgreSQL "CREATE TYPE mood AS ENUM ('a', 'b');"
+            assertNativeNoUnknown PostgreSQL "ALTER TYPE mood ADD VALUE 'c';"
+            assertNativeNoUnknown PostgreSQL "DROP TYPE mood;"
+            assertNativeNoUnknown PostgreSQL "CREATE DOMAIN posint AS INT CHECK (VALUE > 0);"
+            assertNativeNoUnknown PostgreSQL "ALTER DOMAIN posint SET DEFAULT 1;"
+            assertNativeNoUnknown PostgreSQL "DROP DOMAIN posint;"
+            assertNativeNoUnknown DuckDB "CREATE TYPE mood AS ENUM ('a', 'b');"
+            assertNativeNoUnknown DuckDB "DROP TYPE mood;"
             assertNativeNoUnknown PostgreSQL "REFRESH MATERIALIZED VIEW mv;"
             assertNativeNoUnknown PostgreSQL "TRUNCATE TABLE t;"
             assertNativeNoUnknown MySQL "CREATE DATABASE d1;"
@@ -1254,14 +1443,6 @@ phase4And5ScopedBarrierTests =
             assertNativeNoUnknown ClickHouse "EXISTS TABLE t;"
 
             -- Unmodeled DDL/Utility constructs must be declared ParseOnly (not Native) and fence conservatively.
-            assertEqual
-                "PostgreSQL ObjStatistics Create tier"
-                ParseOnly
-                (cosCreate (createSpecOf pgG ObjStatistics))
-            assertEqual
-                "PostgreSQL ObjStatistics Drop tier"
-                ParseOnly
-                (dosDrop (dropSpecOf pgG ObjStatistics))
             assertEqual
                 "PostgreSQL ObjFunction Drop tier"
                 ParseOnly
@@ -1272,8 +1453,6 @@ phase4And5ScopedBarrierTests =
             assertEqual "PostgreSQL utilAnalyze tier" ParseOnly (utilAnalyze (gramUtility pgG))
             assertParseOnlyFenced PostgreSQL "SHOW server_version;"
             assertParseOnlyFenced PostgreSQL "COMMENT ON TABLE t IS 'doc';"
-            assertParseOnlyFenced PostgreSQL "CREATE STATISTICS s ON a, b FROM t;"
-            assertParseOnlyFenced PostgreSQL "DROP STATISTICS s;"
             assertParseOnlyFenced PostgreSQL "DROP FUNCTION f(int);"
             assertParseOnlyFenced ClickHouse "OPTIMIZE TABLE t FINAL;"
             assertParseOnlyFenced ClickHouse "SHOW TABLES;"

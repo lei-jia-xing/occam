@@ -27,29 +27,44 @@ import Occam.Core.Schema (
     DropObject (..),
     DropOp (..),
     ForeignKey (..),
+    Ident,
     IndexRef,
     Name (..),
     NameRef,
     RelationKind (..),
     TriggerRef,
+    lowerIdent,
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
+    domainTouchKeys,
     indexTouchKeys,
     relationTouchKeys,
     schemaTouchKeys,
     sequenceTouchKeys,
+    statsTouchKeys,
     triggerTouchKeys,
     typeTouchKeys,
  )
-import Occam.Dependency.Query (allForeignKeys, relationAllDeps, relationConstraintDeps)
+import Occam.Dependency.Query (
+    allForeignKeys,
+    domainStateAllDeps,
+    domainStateDeps,
+    relationAllDeps,
+    relationConstraintDeps,
+    statsStateDeps,
+    typeStateAllDeps,
+    typeStateDeps,
+ )
 import Occam.Dependency.Resolve (
-    qualifyObjectName,
     relationFallbackKey,
+    resolveDomainKeys,
     resolveIndexKeys,
     resolveRelationKeys,
     resolveSequenceKeys,
+    resolveStatisticsKeys,
     resolveTriggerKeys,
+    resolveTypeKeys,
  )
 import Occam.Dependency.State (
     BarrierKey (..),
@@ -57,6 +72,7 @@ import Occam.Dependency.State (
     ConstraintKey,
     ConstraintState (..),
     DefinitionState (..),
+    DomainState (..),
     Eval (..),
     IndexKey (..),
     IndexState (..),
@@ -65,17 +81,22 @@ import Occam.Dependency.State (
     SequenceKey (..),
     SequenceState (..),
     SessionState (sessViewsBoundToRelations),
+    StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
+    TypeState (..),
     addDeps,
     addTouch,
     addTouches,
     ambiguousMutation,
     clearRelationObjects,
     deleteConstraint,
+    deleteDomain,
     deleteIndex,
     deleteSequence,
+    deleteStatistics,
     deleteTrigger,
+    deleteType,
     lookupRelation,
     modifyCatalog,
     modifyRelation,
@@ -100,7 +121,7 @@ definitionStateDeps state =
     definitionDeps (definitionStatement state) (definitionRestoredBy state)
 
 -- | Delete named type or schema definitions from a catalog map.
-deleteDefinitions :: [Name] -> Map.Map Name DefinitionState -> Map.Map Name DefinitionState
+deleteDefinitions :: [Name] -> Map.Map Name a -> Map.Map Name a
 deleteDefinitions names definitions = Foldable.foldl' (flip Map.delete) definitions names
 
 -- | Record a schema write on relations whose unqualified resolution might be affected by the drop.
@@ -127,7 +148,9 @@ dropOne sid mode object =
         DropIndex reference -> dropIndex reference
         DropTrigger reference -> dropTrigger reference
         DropSequence reference -> dropSequence reference
-        DropType name -> dropType name
+        DropType name -> dropType sid mode name
+        DropDomain name -> dropDomain sid mode name
+        DropStatistics name -> dropStatistics name
         DropSchema name -> dropSchema sid mode name
 
 dropRelation :: StatementId -> DropMode -> NameRef -> State Eval ()
@@ -232,16 +255,243 @@ dropSequence reference =
                                 & modifyCatalog (deleteSequence key)
                 _ -> eval
 
-dropType :: Name -> State Eval ()
-dropType name =
-    modify' $ \eval ->
-        let catalog = evalCatalog eval
-            key = qualifyObjectName (evalSession eval) name
-            deps = maybe Set.empty definitionStateDeps (Map.lookup key (catalogTypes catalog))
-         in eval
-                & addTouches (typeTouchKeys key)
-                & addDeps deps
-                & modifyCatalog (#catalogTypes %~ Map.delete key)
+dropType :: StatementId -> DropMode -> Name -> State Eval ()
+dropType sid mode name = do
+    initial <- get
+    let session = evalSession initial
+        catalog = evalCatalog initial
+        keys = resolveTypeKeys session catalog name
+    case keys of
+        _ : _ : _ -> modify' ambiguousMutation
+        _ -> Foldable.traverse_ dropOneType keys
+    where
+        dropOneType key =
+            modify' $ \eval ->
+                let catalog = evalCatalog eval
+                    mState = Map.lookup key (catalogTypes catalog)
+                    deps0 = maybe Set.empty (const (typeStateAllDeps catalog key)) mState
+                    blocked = hasTypeDependents key catalog
+                    eval1 = addTouches (typeTouchKeys key) (addDeps deps0 eval)
+                 in if mode == DropRestrict && blocked
+                        then eval1
+                        else
+                            let (catalog1, extraTouches, extraDeps) = cascadeDropItemWithTouches (Just sid) (Left key) catalog
+                             in (addTouches extraTouches (addDeps extraDeps eval1)) {evalCatalog = catalog1}
+
+dropDomain :: StatementId -> DropMode -> Name -> State Eval ()
+dropDomain sid mode name = do
+    initial <- get
+    let session = evalSession initial
+        catalog = evalCatalog initial
+        keys = resolveDomainKeys session catalog name
+    case keys of
+        _ : _ : _ -> modify' ambiguousMutation
+        _ -> Foldable.traverse_ dropOneDomain keys
+    where
+        dropOneDomain key =
+            modify' $ \eval ->
+                let catalog = evalCatalog eval
+                    mState = Map.lookup key (catalogDomains catalog)
+                    deps0 = maybe Set.empty (const (domainStateAllDeps catalog key)) mState
+                    blocked = hasDomainDependents key catalog
+                    eval1 = addTouches (domainTouchKeys key) (addDeps deps0 eval)
+                 in if mode == DropRestrict && blocked
+                        then eval1
+                        else
+                            let (catalog1, extraTouches, extraDeps) = cascadeDropItemWithTouches (Just sid) (Right key) catalog
+                             in (addTouches extraTouches (addDeps extraDeps eval1)) {evalCatalog = catalog1}
+
+dropStatistics :: Name -> State Eval ()
+dropStatistics name = do
+    initial <- get
+    let session = evalSession initial
+        catalog = evalCatalog initial
+        keys = resolveStatisticsKeys session catalog name
+    case keys of
+        _ : _ : _ -> modify' ambiguousMutation
+        _ -> Foldable.traverse_ dropOneStats keys
+    where
+        dropOneStats key =
+            modify' $ \eval ->
+                let catalog = evalCatalog eval
+                    mState = Map.lookup key (catalogStatistics catalog)
+                    deps = maybe Set.empty statsStateDeps mState
+                    touches = statsTouchKeys key (statsStateTable <$> mState)
+                 in eval
+                        & addTouches touches
+                        & addDeps deps
+                        & modifyCatalog (deleteStatistics key)
+
+hasTypeDependents :: Name -> Catalog -> Bool
+hasTypeDependents key catalog =
+    any (Set.member key . typeStateDepTypes) (Map.elems (Map.delete key (catalogTypes catalog)))
+        || any (Set.member key . domainStateDepTypes) (Map.elems (catalogDomains catalog))
+        || any relUsesType (Map.elems (catalogRelations catalog))
+    where
+        relUsesType rel =
+            Set.member key (relTableTypes rel)
+                || any (Set.member key) (Map.elems (relColumnTypes rel))
+
+hasDomainDependents :: Name -> Catalog -> Bool
+hasDomainDependents key catalog =
+    any (Set.member key . typeStateDepDomains) (Map.elems (catalogTypes catalog))
+        || any (Set.member key . domainStateDepDomains) (Map.elems (Map.delete key (catalogDomains catalog)))
+        || any relUsesDomain (Map.elems (catalogRelations catalog))
+    where
+        relUsesDomain rel =
+            Set.member key (relTableDomains rel)
+                || any (Set.member key) (Map.elems (relColumnDomains rel))
+
+cascadeDropItem :: Maybe StatementId -> Either Name Name -> Catalog -> Catalog
+cascadeDropItem mSid root cat = let (c1, _, _) = cascadeDropItemWithTouches mSid root cat in c1
+
+cascadeDropItemWithTouches ::
+    Maybe StatementId -> Either Name Name -> Catalog -> (Catalog, [BarrierKey], Set StatementId)
+cascadeDropItemWithTouches mSid root initialCatalog = go Set.empty root (initialCatalog, [], Set.empty)
+    where
+        go seen item (catalog, touches, depsAcc)
+            | Set.member item seen = (catalog, touches, depsAcc)
+            | otherwise =
+                let seen' = Set.insert item seen
+                    (catalog1, itemTouches, itemDeps, depItems) = case item of
+                        Left typeKey ->
+                            let depTypes =
+                                    [ Left tKey
+                                    | (tKey, st) <- Map.toList (catalogTypes catalog)
+                                    , tKey /= typeKey
+                                    , Set.member typeKey (typeStateDepTypes st)
+                                    ]
+                                depDomains =
+                                    [ Right dKey
+                                    | (dKey, st) <- Map.toList (catalogDomains catalog)
+                                    , Set.member typeKey (domainStateDepTypes st)
+                                    ]
+                                selfDeps = typeStateAllDeps catalog typeKey
+                                c0 = deleteType typeKey catalog
+                                (c1, relTouches, relDeps) = stripTypeFromRelations mSid typeKey c0
+                             in (c1, typeTouchKeys typeKey ++ relTouches, selfDeps `Set.union` relDeps, depTypes ++ depDomains)
+                        Right domainKey ->
+                            let depTypes =
+                                    [ Left tKey
+                                    | (tKey, st) <- Map.toList (catalogTypes catalog)
+                                    , Set.member domainKey (typeStateDepDomains st)
+                                    ]
+                                depDomains =
+                                    [ Right dKey
+                                    | (dKey, st) <- Map.toList (catalogDomains catalog)
+                                    , dKey /= domainKey
+                                    , Set.member domainKey (domainStateDepDomains st)
+                                    ]
+                                selfDeps = domainStateAllDeps catalog domainKey
+                                c0 = deleteDomain domainKey catalog
+                                (c1, relTouches, relDeps) = stripDomainFromRelations mSid domainKey c0
+                             in (c1, domainTouchKeys domainKey ++ relTouches, selfDeps `Set.union` relDeps, depTypes ++ depDomains)
+                 in Foldable.foldl'
+                        (flip (go seen'))
+                        (catalog1, touches ++ itemTouches, depsAcc `Set.union` itemDeps)
+                        depItems
+
+stripTypeFromRelations ::
+    Maybe StatementId -> Name -> Catalog -> (Catalog, [BarrierKey], Set StatementId)
+stripTypeFromRelations mSid typeKey catalog =
+    let relPairs = Map.toList (catalogRelations catalog)
+     in Foldable.foldl' step (catalog, [], Set.empty) relPairs
+    where
+        step (cat, touches, depsAcc) (relKey, rel) =
+            let droppedCols = Map.keysSet (Map.filter (Set.member typeKey) (relColumnTypes rel))
+                hadTableRef = Set.member typeKey (relTableTypes rel)
+             in if Set.null droppedCols && not hadTableRef
+                    then (cat, touches, depsAcc)
+                    else
+                        let (cat', newTouches, newDeps) =
+                                removeDroppedColsStats
+                                    mSid
+                                    droppedCols
+                                    hadTableRef
+                                    relKey
+                                    (rel {relTableTypes = Set.delete typeKey (relTableTypes rel)})
+                                    cat
+                         in (cat', touches ++ newTouches, depsAcc `Set.union` newDeps)
+
+stripDomainFromRelations ::
+    Maybe StatementId -> Name -> Catalog -> (Catalog, [BarrierKey], Set StatementId)
+stripDomainFromRelations mSid domainKey catalog =
+    let relPairs = Map.toList (catalogRelations catalog)
+     in Foldable.foldl' step (catalog, [], Set.empty) relPairs
+    where
+        step (cat, touches, depsAcc) (relKey, rel) =
+            let droppedCols = Map.keysSet (Map.filter (Set.member domainKey) (relColumnDomains rel))
+                hadTableRef = Set.member domainKey (relTableDomains rel)
+             in if Set.null droppedCols && not hadTableRef
+                    then (cat, touches, depsAcc)
+                    else
+                        let (cat', newTouches, newDeps) =
+                                removeDroppedColsStats
+                                    mSid
+                                    droppedCols
+                                    hadTableRef
+                                    relKey
+                                    (rel {relTableDomains = Set.delete domainKey (relTableDomains rel)})
+                                    cat
+                         in (cat', touches ++ newTouches, depsAcc `Set.union` newDeps)
+
+removeDroppedColsStats ::
+    Maybe StatementId ->
+    Set Ident ->
+    Bool ->
+    RelationKey ->
+    RelationState ->
+    Catalog ->
+    (Catalog, [BarrierKey], Set StatementId)
+removeDroppedColsStats mSid droppedCols hadTableRef relKey rel catalog =
+    let droppedLowers = Set.map lowerIdent droppedCols
+        dropStats =
+            [ sName
+            | sName <- Set.toList (relStatistics rel)
+            , Just st <- [Map.lookup sName (catalogStatistics catalog)]
+            , any ((`Set.member` droppedLowers) . lowerIdent) (statsStateColumns st)
+            ]
+        dropIndexes =
+            [ idxKey
+            | idxKey <- Set.toList (relIndexes rel)
+            , Just st <- [Map.lookup idxKey (catalogIndexes catalog)]
+            , indexStateTable st == Just relKey
+            , any ((`Set.member` droppedLowers) . lowerIdent) (indexStateColumns st)
+            ]
+        rel1 =
+            rel
+                { relColumns = relColumns rel `Set.difference` droppedCols
+                , relColumnWrites = Map.withoutKeys (relColumnWrites rel) droppedCols
+                , relColumnTypes = Map.withoutKeys (relColumnTypes rel) droppedCols
+                , relColumnDomains = Map.withoutKeys (relColumnDomains rel) droppedCols
+                , relStatistics = relStatistics rel `Set.difference` Set.fromList dropStats
+                , relIndexes = relIndexes rel `Set.difference` Set.fromList dropIndexes
+                , relSchemaWrites = maybe id Set.insert mSid (relSchemaWrites rel)
+                }
+        c1 = Foldable.foldl' (flip deleteStatistics) catalog dropStats
+        c2 = Foldable.foldl' (flip deleteIndex) c1 dropIndexes
+        touches =
+            relationTouchKeys relKey
+                ++ concatMap (\sName -> statsTouchKeys sName (Just relKey)) dropStats
+                ++ concatMap (\idxKey -> indexTouchKeys idxKey (Just relKey)) dropIndexes
+        relDeps =
+            definitionDeps (relDefinition rel) (relRestoredBy rel)
+                `Set.union` (if hadTableRef then relationConstraintDeps catalog rel else Set.empty)
+                `Set.union` Set.unions
+                    [ Map.findWithDefault Set.empty col (relColumnWrites rel)
+                    | col <- Set.toList droppedCols
+                    ]
+                `Set.union` Set.unions
+                    [ statsStateDeps st
+                    | sName <- dropStats
+                    , Just st <- [Map.lookup sName (catalogStatistics catalog)]
+                    ]
+                `Set.union` Set.unions
+                    [ definitionDeps (indexDefinition st) (indexRestoredBy st)
+                    | idxKey <- dropIndexes
+                    , Just st <- [Map.lookup idxKey (catalogIndexes catalog)]
+                    ]
+     in (c2 {catalogRelations = Map.insert relKey rel1 (catalogRelations c2)}, touches, relDeps)
 
 dropSchema :: StatementId -> DropMode -> Name -> State Eval ()
 dropSchema sid mode key =
@@ -256,7 +506,7 @@ dropSchema sid mode key =
                 DropCascade ->
                     Foldable.foldl'
                         (flip (markResolutionChange sid))
-                        (removeSchemaCascade session key catalog)
+                        (removeSchemaCascadeWith (Just sid) session key catalog)
                         (contentsRelations contents)
                 DropRestrict
                     -- A non-empty schema makes the server reject the drop, so the catalog must stay unchanged.
@@ -316,6 +566,8 @@ data SchemaContents = SchemaContents
     , contentsIndexes :: ![IndexKey]
     , contentsTriggers :: ![TriggerKey]
     , contentsTypes :: ![Name]
+    , contentsDomains :: ![Name]
+    , contentsStatistics :: ![Name]
     , contentsSchemas :: ![Name]
     }
 
@@ -348,6 +600,16 @@ schemaContents catalog schema =
             | name <- Map.keys (catalogTypes catalog)
             , schemaContains schema name
             ]
+        , contentsDomains =
+            [ name
+            | name <- Map.keys (catalogDomains catalog)
+            , schemaContains schema name
+            ]
+        , contentsStatistics =
+            [ name
+            | name <- Map.keys (catalogStatistics catalog)
+            , schemaContains schema name
+            ]
         , contentsSchemas =
             [ name
             | name <- Map.keys (catalogSchemas catalog)
@@ -363,6 +625,8 @@ schemaContentsEmpty contents =
         && null (contentsIndexes contents)
         && null (contentsTriggers contents)
         && null (contentsTypes contents)
+        && null (contentsDomains contents)
+        && null (contentsStatistics contents)
         && null (contentsSchemas contents)
 
 -- | Collect definition, write, and relation dependencies of schema contents.
@@ -399,9 +663,19 @@ schemaContentsDeps session catalog contents =
             , Just state <- [Map.lookup triggerKey (catalogTriggers catalog)]
             ]
         `Set.union` Set.unions
-            [ definitionStateDeps state
+            [ typeStateDeps state
             | typeName <- contentsTypes contents
             , Just state <- [Map.lookup typeName (catalogTypes catalog)]
+            ]
+        `Set.union` Set.unions
+            [ domainStateDeps state
+            | domainName <- contentsDomains contents
+            , Just state <- [Map.lookup domainName (catalogDomains catalog)]
+            ]
+        `Set.union` Set.unions
+            [ statsStateDeps state
+            | statsName <- contentsStatistics contents
+            , Just state <- [Map.lookup statsName (catalogStatistics catalog)]
             ]
         `Set.union` Set.unions
             [ definitionStateDeps state
@@ -411,7 +685,10 @@ schemaContentsDeps session catalog contents =
 
 -- | Remove all tracked objects under a schema, including dependent relations.
 removeSchemaCascade :: SessionState -> Name -> Catalog -> Catalog
-removeSchemaCascade session schema catalog =
+removeSchemaCascade = removeSchemaCascadeWith Nothing
+
+removeSchemaCascadeWith :: Maybe StatementId -> SessionState -> Name -> Catalog -> Catalog
+removeSchemaCascadeWith mSid session schema catalog =
     let contents = schemaContents catalog schema
         catalog1 =
             Foldable.foldl'
@@ -421,9 +698,22 @@ removeSchemaCascade session schema catalog =
         catalog2 = Foldable.foldl' (flip deleteSequence) catalog1 (contentsSequences contents)
         catalog3 = Foldable.foldl' (flip deleteIndex) catalog2 (contentsIndexes contents)
         catalog4 = Foldable.foldl' (flip deleteTrigger) catalog3 (contentsTriggers contents)
-     in catalog4
+        catalog5 = Foldable.foldl' (flip deleteStatistics) catalog4 (contentsStatistics contents)
+        catalog6 =
+            Foldable.foldl'
+                (\cat typeName -> cascadeDropItem mSid (Left typeName) cat)
+                catalog5
+                (contentsTypes contents)
+        catalog7 =
+            Foldable.foldl'
+                (\cat domainName -> cascadeDropItem mSid (Right domainName) cat)
+                catalog6
+                (contentsDomains contents)
+     in catalog7
             & #catalogTypes
             %~ deleteDefinitions (contentsTypes contents)
+            & #catalogDomains
+            %~ deleteDefinitions (contentsDomains contents)
             & #catalogSchemas
             %~ deleteDefinitions (contentsSchemas contents)
 

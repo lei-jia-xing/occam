@@ -27,10 +27,14 @@ import Data.Map.Strict (Map)
 import Data.Text (Text)
 import GHC.Generics (Generic)
 import Occam.Core.Schema (
+    AlterDomainDef,
+    AlterStatisticsDef,
     AlterTable,
+    AlterTypeDef,
     ConstraintRef,
     DataWrite,
     DmlEvent,
+    DomainDef,
     DropOp,
     Ident,
     IndexDef,
@@ -44,9 +48,11 @@ import Occam.Core.Schema (
     SchemaDef,
     SequenceDef,
     SequenceWrite,
+    StatisticsDef,
     TableDef,
     TriggerRef,
     TypeDef,
+    TypeRefOp,
     ViewDef,
  )
 
@@ -128,11 +134,17 @@ data CatalogOp
     | DefineTriggerOp !TriggerDef
     | DefineSequenceOp !SequenceDef
     | DefineTypeOp !TypeDef
+    | DefineDomainOp !DomainDef
+    | DefineStatisticsOp !StatisticsDef
     | DefineSchemaOp !SchemaDef
     | ReadOp !ReadFact
+    | ReadTypeOp !TypeRefOp
     | WriteDataOp !DataWrite
     | WriteSequenceOp !SequenceWrite
     | AlterTableOp !AlterTable
+    | AlterTypeOp !AlterTypeDef
+    | AlterDomainOp !AlterDomainDef
+    | AlterStatisticsOp !AlterStatisticsDef
     | AttachPartitionOp !PartitionLink
     | DetachPartitionOp !PartitionLink
     | AttachInheritOp !PartitionLink
@@ -223,6 +235,8 @@ data ObjectRef
     | ObjectTrigger !TriggerRef
     | ObjectSequence !NameRef
     | ObjectType !Name
+    | ObjectDomain !Name
+    | ObjectStatistics !Name
     | ObjectSchema !Name
     | ObjectConstraint !ConstraintRef
     deriving (Eq, Ord, Show)

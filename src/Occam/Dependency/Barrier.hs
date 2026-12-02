@@ -8,6 +8,8 @@ module Occam.Dependency.Barrier (
     triggerTouchKeys,
     sequenceTouchKeys,
     typeTouchKeys,
+    domainTouchKeys,
+    statsTouchKeys,
     schemaTouchKeys,
     barrierKeysForScope,
     lastBarrierDeps,
@@ -85,6 +87,13 @@ sequenceTouchKeys key = [ObjectBarrierKey (BarrierSequenceKey key)]
 -- | Barrier touch keys affected by custom type DDL.
 typeTouchKeys :: Name -> [BarrierKey]
 typeTouchKeys name = [ObjectBarrierKey (BarrierTypeKey name)]
+
+domainTouchKeys :: Name -> [BarrierKey]
+domainTouchKeys name = [ObjectBarrierKey (BarrierDomainKey name)]
+
+statsTouchKeys :: Name -> Maybe RelationKey -> [BarrierKey]
+statsTouchKeys name table =
+    ObjectBarrierKey (BarrierStatisticsKey name) : maybe [] relationTouchKeys table
 
 -- | Barrier touch keys affected by schema DDL.
 schemaTouchKeys :: Name -> [BarrierKey]

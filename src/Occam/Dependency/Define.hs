@@ -15,9 +15,14 @@ module Occam.Dependency.Define (
     processDefineTrigger,
     processDefineSequence,
     processDefineType,
+    processDefineDomain,
+    processDefineStatistics,
     processDefineSchema,
+    processReadType,
+    resolveTypeOrDomainDeps,
 ) where
 
+import Control.Monad (unless)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
@@ -29,6 +34,7 @@ import Occam.Core.Schema (
     ColumnDef (..),
     Constraint (..),
     DmlEvent (..),
+    DomainDef (..),
     ForeignKey (..),
     IndexDef (..),
     IndexRef (..),
@@ -42,8 +48,10 @@ import Occam.Core.Schema (
     SchemaDef (..),
     SequenceDef (..),
     SequenceWrite (..),
+    StatisticsDef (..),
     TableDef (..),
     TypeDef (..),
+    TypeRefOp (..),
     ViewDef (..),
     nameText,
  )
@@ -57,31 +65,41 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
+    domainTouchKeys,
     indexTouchKeys,
     relationTouchKeys,
     schemaTouchKeys,
     sequenceTouchKeys,
+    statsTouchKeys,
     triggerTouchKeys,
     typeTouchKeys,
  )
 import Occam.Dependency.Query (
+    domainStateAllDeps,
+    domainStateDeps,
     installConstraints,
     relationAllDeps,
     relationReadDeps,
     schemaPrefixDeps,
+    statsStateDeps,
+    typeStateAllDeps,
+    typeStateDeps,
  )
 import Occam.Dependency.Resolve (
     qualifyDefinitionName,
     qualifyObjectName,
+    resolveDomainKeys,
     resolveIndexKeys,
     resolveRelationKeys,
     resolveSequenceKeys,
     resolveTriggerKeys,
+    resolveTypeKeys,
     resolveViewSourceKeys,
  )
 import Occam.Dependency.State (
     Catalog (..),
     DefinitionState (..),
+    DomainState (..),
     Eval (..),
     IndexKey (..),
     IndexState (..),
@@ -90,8 +108,10 @@ import Occam.Dependency.State (
     SequenceKey (..),
     SequenceState (..),
     SessionState,
+    StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
+    TypeState (..),
     addBarrier,
     addDeps,
     addTouches,
@@ -561,22 +581,185 @@ processDefineSequence sid definition =
                 & addDeps (existingDeps `Set.union` schemaPrefixDeps catalog (sequenceKeyName key))
                 & modifyCatalog (#catalogSequences %~ Map.insert key state)
 
--- | Install a type definition and depend on any prior definition it replaces.
+resolveTypeOrDomainDeps ::
+    SessionState -> Catalog -> [Name] -> (Set StatementId, Set Name, Set Name)
+resolveTypeOrDomainDeps session catalog =
+    Foldable.foldl' collect (Set.empty, Set.empty, Set.empty)
+    where
+        collect (depsAcc, typesAcc, domainsAcc) name =
+            let matchedTypes =
+                    [ k
+                    | k <- resolveTypeKeys session catalog name
+                    , Map.member k (catalogTypes catalog)
+                    ]
+                matchedDomains =
+                    [ k
+                    | k <- resolveDomainKeys session catalog name
+                    , Map.member k (catalogDomains catalog)
+                    ]
+                deps =
+                    Set.unions
+                        ( [typeStateAllDeps catalog k | k <- matchedTypes]
+                            ++ [domainStateAllDeps catalog k | k <- matchedDomains]
+                        )
+             in ( depsAcc `Set.union` deps
+                , typesAcc `Set.union` Set.fromList matchedTypes
+                , domainsAcc `Set.union` Set.fromList matchedDomains
+                )
+
+-- | Install a type definition into the catalog with dependency and touch tracking.
 processDefineType :: StatementId -> TypeDef -> State Eval ()
-processDefineType sid definition =
+processDefineType sid definition = do
+    unless (null (typeSources definition)) $
+        modify' (\eval -> Foldable.foldl' processRead eval (typeSources definition))
+    initial <- get
+    let session = evalSession initial
+        catalog = evalCatalog initial
+        name = qualifyDefinitionName session (typeName definition) (typeTemporary definition)
+        existing = Map.lookup name (catalogTypes catalog)
+        (refDeps, depTypes, depDomains) =
+            resolveTypeOrDomainDeps session catalog (typeReferencedTypes definition)
+        depTouches =
+            concatMap typeTouchKeys (Set.toList depTypes)
+                ++ concatMap domainTouchKeys (Set.toList depDomains)
+        deps =
+            maybe Set.empty typeStateDeps existing
+                `Set.union` refDeps
+                `Set.union` schemaPrefixDeps catalog name
     modify' $ \eval ->
-        let catalog = evalCatalog eval
-            name = qualifyObjectName (evalSession eval) (typeName definition)
-            existing = Map.lookup name (catalogTypes catalog)
-            existingDeps =
-                maybe
-                    Set.empty
-                    (\state -> definitionDeps (definitionStatement state) (definitionRestoredBy state))
-                    existing
+        let eval1 = addTouches (typeTouchKeys name ++ depTouches) (addDeps deps eval)
+         in if typeIfNotExists definition && isJust existing
+                then eval1
+                else
+                    modifyCatalog
+                        ( #catalogTypes
+                            %~ Map.insert name (TypeState (Just sid) Set.empty Nothing depTypes depDomains)
+                        )
+                        eval1
+
+-- | Install a domain definition into the catalog with base-type and dependency tracking.
+processDefineDomain :: StatementId -> DomainDef -> State Eval ()
+processDefineDomain sid definition =
+    modify' $ \eval ->
+        let session = evalSession eval
+            catalog = evalCatalog eval
+            name = qualifyObjectName session (domainName definition)
+            existing = Map.lookup name (catalogDomains catalog)
+            (refDeps, depTypes, depDomains) =
+                resolveTypeOrDomainDeps
+                    session
+                    catalog
+                    (domainBaseType definition : domainReferencedTypes definition)
+            depTouches =
+                concatMap typeTouchKeys (Set.toList depTypes)
+                    ++ concatMap domainTouchKeys (Set.toList depDomains)
+            deps =
+                maybe Set.empty domainStateDeps existing
+                    `Set.union` refDeps
+                    `Set.union` schemaPrefixDeps catalog name
          in eval
-                & addTouches (typeTouchKeys name)
-                & addDeps (existingDeps `Set.union` schemaPrefixDeps catalog name)
-                & modifyCatalog (#catalogTypes %~ Map.insert name (DefinitionState (Just sid) Nothing))
+                & addDeps deps
+                & addTouches (domainTouchKeys name ++ depTouches)
+                & modifyCatalog
+                    ( #catalogDomains
+                        %~ Map.insert name (DomainState (Just sid) Set.empty Nothing depTypes depDomains)
+                    )
+
+-- | Install an extended statistics object attached to its target relation.
+processDefineStatistics :: StatementId -> StatisticsDef -> State Eval ()
+processDefineStatistics sid definition = do
+    initial <- get
+    let session = evalSession initial
+        catalog = evalCatalog initial
+        name = qualifyObjectName session (statsName definition)
+        existing = Map.lookup name (catalogStatistics catalog)
+        tableKeys = resolveRelationKeys session catalog (statsTable definition)
+    case tableKeys of
+        _ : _ : _ -> modify' ambiguousMutation
+        _ ->
+            modify' $ \eval ->
+                let tableDeps =
+                        Set.unions
+                            [ relationReadDeps session catalog tableKey ReadSchema (statsColumns definition) False
+                            | tableKey <- tableKeys
+                            ]
+                    existingDeps = maybe Set.empty statsStateDeps existing
+                    deps = tableDeps `Set.union` existingDeps `Set.union` schemaPrefixDeps catalog name
+                    touches = statsTouchKeys name (listToMaybe tableKeys)
+                    eval1 = addTouches touches (addDeps deps eval)
+                 in if statsIfNotExists definition && isJust existing
+                        then eval1
+                        else case tableKeys of
+                            [tableKey] ->
+                                modifyCatalog
+                                    ( \c ->
+                                        let c0 =
+                                                maybe
+                                                    c
+                                                    ( \oldState ->
+                                                        modifyRelation
+                                                            (statsStateTable oldState)
+                                                            (\rel -> rel {relStatistics = Set.delete name (relStatistics rel)})
+                                                            c
+                                                    )
+                                                    existing
+                                            newState =
+                                                StatisticsState
+                                                    (Just sid)
+                                                    tableKey
+                                                    (statsColumns definition)
+                                                    Set.empty
+                                                    Nothing
+                                         in modifyRelation
+                                                tableKey
+                                                (\rel -> rel {relStatistics = Set.insert name (relStatistics rel)})
+                                                (c0 & #catalogStatistics %~ Map.insert name newState)
+                                    )
+                                    eval1
+                            _ -> eval1
+
+-- | Record dependencies and attach type\/domain usages from a column or expression.
+processReadType :: StatementId -> TypeRefOp -> State Eval ()
+processReadType _sid op =
+    modify' $ \eval ->
+        let session = evalSession eval
+            catalog = evalCatalog eval
+            (deps, matchedTypes, matchedDomains) =
+                resolveTypeOrDomainDeps session catalog [typeRefName op]
+         in if Set.null matchedTypes && Set.null matchedDomains
+                then eval
+                else
+                    let touches =
+                            concatMap typeTouchKeys (Set.toList matchedTypes)
+                                ++ concatMap domainTouchKeys (Set.toList matchedDomains)
+                        attachOwner catalog0 = case typeRefOwner op of
+                            Nothing -> catalog0
+                            Just ownerRef ->
+                                Foldable.foldl'
+                                    (\c key -> modifyRelation key attachRel c)
+                                    catalog0
+                                    (resolveRelationKeys session catalog0 ownerRef)
+                        attachRel rel = case typeRefColumn op of
+                            Just col ->
+                                rel
+                                    { relColumnTypes =
+                                        if Set.null matchedTypes
+                                            then relColumnTypes rel
+                                            else Map.insertWith Set.union col matchedTypes (relColumnTypes rel)
+                                    , relColumnDomains =
+                                        if Set.null matchedDomains
+                                            then relColumnDomains rel
+                                            else Map.insertWith Set.union col matchedDomains (relColumnDomains rel)
+                                    }
+                            Nothing ->
+                                rel
+                                    { relTableTypes = Set.union matchedTypes (relTableTypes rel)
+                                    , relTableDomains = Set.union matchedDomains (relTableDomains rel)
+                                    }
+                     in eval
+                            & addDeps deps
+                            & addTouches touches
+                            & modifyCatalog attachOwner
 
 -- | Install a schema definition and depend on its previous state.
 processDefineSchema :: StatementId -> SchemaDef -> State Eval ()

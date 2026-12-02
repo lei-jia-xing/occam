@@ -31,6 +31,7 @@ module Occam.Frontend.AST.Statement (
     PrepareSource (..),
     ExecuteStmt (..),
     DeallocateStmt (..),
+    TruncateTarget (..),
     TruncateStmt (..),
     PivotStmt (..),
     OptimizeStmt (..),
@@ -344,10 +345,16 @@ data DeallocateStmt = DeallocateStmt
     }
     deriving (Eq, Ord, Show)
 
+-- | One relation target inside a @TRUNCATE@ statement.
+data TruncateTarget = TruncateTarget
+    { truncateTargetOnly :: !Bool
+    , truncateTargetName :: !(Located Name)
+    }
+    deriving (Eq, Ord, Show)
+
 -- | TRUNCATE targets and identity/behavior flags.
 data TruncateStmt = TruncateStmt
-    { truncateOnly :: !Bool
-    , truncateTables :: ![Located Name]
+    { truncateTargets :: ![Located TruncateTarget]
     , truncateRestartIdentity :: !(Maybe Bool)
     , truncateBehavior :: !(Maybe DropBehavior)
     }
@@ -403,6 +410,8 @@ data CommentTargetKind
     | CommentSchema
     | CommentDatabase
     | CommentType
+    | CommentDomain
+    | CommentStatistics
     | CommentTrigger
     | CommentPolicy
     | CommentRule

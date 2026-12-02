@@ -13,6 +13,9 @@ module Occam.Dependency.Resolve (
     resolveIndexKeys,
     resolveTriggerKeys,
     resolveSchemaObjectName,
+    resolveTypeKeys,
+    resolveDomainKeys,
+    resolveStatisticsKeys,
     schemaIndexNames,
     schemaTriggerNames,
     resolveConstraintKeys,
@@ -294,7 +297,26 @@ resolveObjectKeys session catalog objectRef =
             map BarrierTriggerKey (resolveTriggerKeys session catalog trigger)
         Core.ObjectSequence sequenceRef ->
             map BarrierSequenceKey (resolveSequenceKeys session catalog sequenceRef)
-        Core.ObjectType name -> [BarrierTypeKey name]
+        Core.ObjectType name -> map BarrierTypeKey (resolveTypeKeys session catalog name)
+        Core.ObjectDomain name -> map BarrierDomainKey (resolveDomainKeys session catalog name)
+        Core.ObjectStatistics name -> map BarrierStatisticsKey (resolveStatisticsKeys session catalog name)
         Core.ObjectSchema name -> [BarrierSchemaKey name]
         Core.ObjectConstraint constraintRef ->
             map BarrierConstraintKey (resolveConstraintKeys session catalog constraintRef)
+
+resolveTypeKeys :: SessionState -> Catalog -> Name -> [Name]
+resolveTypeKeys session catalog name@(Name parts) =
+    case parts of
+        [_]
+            | let tempKey = qualifyDefinitionName session name True
+            , Map.member tempKey (catalogTypes catalog) ->
+                [tempKey]
+        _ -> resolveSchemaObjectName session (Map.keys (catalogTypes catalog)) name
+
+resolveDomainKeys :: SessionState -> Catalog -> Name -> [Name]
+resolveDomainKeys session catalog =
+    resolveSchemaObjectName session (Map.keys (catalogDomains catalog))
+
+resolveStatisticsKeys :: SessionState -> Catalog -> Name -> [Name]
+resolveStatisticsKeys session catalog =
+    resolveSchemaObjectName session (Map.keys (catalogStatistics catalog))

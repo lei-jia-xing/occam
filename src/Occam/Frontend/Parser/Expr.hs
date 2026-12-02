@@ -875,6 +875,8 @@ parsePositionExpr = do
                         , functionDistinct = False
                         , functionArgs = args
                         , functionOrderBy = []
+                        , functionSeparator = Nothing
+                        , functionLimit = Nothing
                         , functionWithinGroup = []
                         , functionFilter = Nothing
                         , functionNullTreatment = Nothing
@@ -953,23 +955,31 @@ parsePositionExpr = do
 parseExistsExpr :: P Expr
 parseExistsExpr = expectWordCI "EXISTS" *> (ExprExists <$> inParens parseQueryHook)
 
--- | Parse arguments, ordering, FILTER, NULL treatment, and OVER after the name.
+-- | Parse arguments, ordering, SEPARATOR, LIMIT, FILTER, NULL treatment, and OVER after the name.
 parseFunctionCallTail :: Located Name -> P (Located FunctionCall)
 parseFunctionCallTail name = do
     _ <- expectTok TokLParen
-    (distinct, args, orderBy) <- parseCallBody name
+    (distinct, args, orderBy, sep, lim) <- parseCallBody name
     _ <- expectTok TokRParen
     mSecond <- peekTok
     case mSecond of
-        Just (L sp TokLParen) | not distinct && null orderBy -> do
+        Just (L sp TokLParen) | not distinct && null orderBy && isNothing sep && isNothing lim -> do
             _ <- requireSupport (builtinCurriedCall . gramBuiltins) sp "curried function call"
             _ <- advanceTok
-            (distinct2, args2, orderBy2) <- parseCallBody name
+            (distinct2, args2, orderBy2, sep2, lim2) <- parseCallBody name
             _ <- expectTok TokRParen
-            finishFunctionCallWith name args distinct2 args2 orderBy2
-        _ -> finishFunctionCallWith name [] distinct args orderBy
+            finishFunctionCallWith name args distinct2 args2 orderBy2 sep2 lim2
+        _ -> finishFunctionCallWith name [] distinct args orderBy sep lim
 
-parseCallBody :: Located Name -> P (Bool, [Located FunctionArg], [Located OrderItem])
+parseCallBody ::
+    Located Name ->
+    P
+        ( Bool
+        , [Located FunctionArg]
+        , [Located OrderItem]
+        , Maybe (Located Expr)
+        , Maybe (Located FunctionLimit)
+        )
 parseCallBody name = do
     mDistinct <- matchWordCI "DISTINCT"
     for_ mDistinct \tok ->
@@ -996,7 +1006,23 @@ parseCallBody name = do
                 pure (Just tok, items)
     for_ mOrdTok \tok ->
         requireCallModifier builtinCallOrderByFuncs (locSpan tok) "ORDER BY in function call"
-    pure (isJust mDistinct, args, orderBy)
+    sepExpr <- whenWordTok "SEPARATOR" \sepTok -> do
+        requireCallModifier builtinCallSeparatorFuncs (locSpan sepTok) "SEPARATOR in function call"
+        parseSeparatorTextLiteral
+    limExpr <- whenWordTok "LIMIT" \limTok -> do
+        requireCallModifier builtinCallLimitFuncs (locSpan limTok) "LIMIT in function call"
+        lim <- do
+            e1 <- parseExpr
+            mComma <- matchTok TokComma
+            case mComma of
+                Just _ -> do
+                    e2 <- parseExpr
+                    pure (FunctionLimit e1 (Just e2) False)
+                Nothing -> do
+                    mOff <- whenWord "OFFSET" parseExpr
+                    pure (FunctionLimit e1 mOff (isJust mOff))
+        locatedSpanning (locSpan limTok) lim
+    pure (isJust mDistinct, args, orderBy, sepExpr, limExpr)
     where
         requireCallModifier sel sp label = do
             mAllowed <- asksGrammar (sel . gramBuiltins)
@@ -1006,6 +1032,18 @@ parseCallBody name = do
                         throwParse ParseUnsupported sp (label <> " is not supported on this function")
                 )
                 mAllowed
+        parseSeparatorTextLiteral =
+            peekTok >>= \case
+                Just (L litSp (TokLiteral kind raw))
+                    | isTextStringLiteral kind raw ->
+                        advanceTok $> L litSp (ExprLiteral (Literal kind raw))
+                _ -> unexpectedHere "expected string literal after SEPARATOR"
+        isTextStringLiteral kind raw =
+            kind `elem` [LitString, LitHexString, LitBitString]
+                || ( kind == LitNumber
+                        && let pfx = BS.take 2 raw
+                            in asciiEqCI "0x" pfx || asciiEqCI "0b" pfx
+                   )
 
 parseFunctionArgList :: P [Located FunctionArg]
 parseFunctionArgList = do
@@ -1025,8 +1063,10 @@ finishFunctionCallWith ::
     Bool ->
     [Located FunctionArg] ->
     [Located OrderItem] ->
+    Maybe (Located Expr) ->
+    Maybe (Located FunctionLimit) ->
     P (Located FunctionCall)
-finishFunctionCallWith name paramArgs distinct args orderBy = do
+finishFunctionCallWith name paramArgs distinct args orderBy sep lim = do
     isWithinGroup <- (&&) <$> wordIsCurrent "WITHIN" <*> wordIsAt 1 "GROUP"
     (withinTok, withinGroup) <-
         if isWithinGroup
@@ -1076,6 +1116,8 @@ finishFunctionCallWith name paramArgs distinct args orderBy = do
             , functionDistinct = distinct
             , functionArgs = args
             , functionOrderBy = orderBy
+            , functionSeparator = sep
+            , functionLimit = lim
             , functionWithinGroup = withinGroup
             , functionFilter = filterExpr
             , functionNullTreatment = nullTreatment
@@ -1249,18 +1291,29 @@ parseSettingItem = withLocated do
 parseTypeName :: P (Located TypeName)
 parseTypeName = withLocated do
     name <- parseName
-    argsBefore <- parseOptParenList parseTypeArg
+    allowStruct <- allowSupport (exprStructTypeArgs . gramExpr)
+    let argParser = case nameParts (locValue name) of
+            [L _ (NamePart raw False)]
+                | allowStruct && wordIn ["STRUCT", "UNION"] raw ->
+                    parseStructTypeArg
+            _ -> parseTypeArg
+    argsBefore <- parseOptParenList argParser
     allowSignedIntSuffix <-
         if null argsBefore && isSignedOrUnsigned (nameParts (locValue name))
             then asksGrammar (exprSignedIntTypeSuffix . gramExpr)
             else pure False
     suffix <- parseTypeSuffix allowSignedIntSuffix []
-    args <- if null argsBefore then parseOptParenList parseTypeArg else pure argsBefore
+    args <- if null argsBefore then parseOptParenList argParser else pure argsBefore
     dims <- parseArrayDims 0
     pure (TypeName (nameParts (locValue name)) args suffix dims)
     where
         isSignedOrUnsigned [L _ (NamePart raw False)] = wordIn ["SIGNED", "UNSIGNED"] raw
         isSignedOrUnsigned _ = False
+
+parseStructTypeArg :: P (Located TypeArg)
+parseStructTypeArg = withLocated do
+    fieldName <- parseNamePart
+    TypeArgField fieldName <$> parseTypeName
 
 parseTypeArg :: P (Located TypeArg)
 parseTypeArg = withLocated do

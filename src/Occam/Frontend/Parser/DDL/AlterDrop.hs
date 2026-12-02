@@ -1,7 +1,7 @@
 {- | DROP and ALTER statement parsers.
 
 Upstream docs & tag-pinned sources:
-- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L2094,#L6916): https://www.postgresql.org/docs/18/sql-altertable.html
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L2094,#L3265,#L4775,#L6583,#L6916,#L10381,#L11630): https://www.postgresql.org/docs/18/sql-altertable.html
 - MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L7947,#L12733): https://dev.mysql.com/doc/refman/8.4/en/alter-table.html
 - MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L7200,#L13028): https://mariadb.com/kb/en/alter-table/
 - SQLite 3.53 (version-3.53.3, src/parse.y#L1698): https://www.sqlite.org/lang_altertable.html
@@ -42,7 +42,7 @@ import Occam.Frontend.Parser.DDL.CreateTable (
  )
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query (parseQuery)
-import Occam.Frontend.Span (Located (..), mergeSpan)
+import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan, spanStart)
 import Occam.Parser.Grammar (
     AlterGrammar (..),
     DropGrammar (dropSpecs),
@@ -83,6 +83,7 @@ dropTargetKind = \case
     DropPolicy -> ObjPolicy
     DropRule -> ObjRule
     DropMacro -> ObjMacro
+    DropDomain -> ObjDomain
     DropType -> ObjType
     DropDictionary -> ObjDictionary
     DropSecret -> ObjSecret
@@ -246,6 +247,7 @@ parseDropObjectWord upper objTok =
             "POLICY" -> step ObjPolicy DropPolicy
             "RULE" -> step ObjRule DropRule
             "MACRO" -> step ObjMacro DropMacro
+            "DOMAIN" -> step ObjDomain DropDomain
             "TYPE" -> step ObjType DropType
             "DICTIONARY" -> step ObjDictionary DropDictionary
             "SECRET" -> step ObjSecret DropSecret
@@ -258,40 +260,53 @@ parseDropObjectWord upper objTok =
 -- ALTER
 -- ---------------------------------------------------------------------------
 
--- | Parse ALTER TABLE or ALTER VIEW with one or more actions.
+-- | Parse ALTER TABLE, VIEW, TYPE, DOMAIN, or STATISTICS with actions.
 parseAlter :: P (Located AlterStmt)
 parseAlter = withLocated do
     _ <- expectWordCI "ALTER"
     objectKind <-
-        matchAnyWordCI ["TABLE", "VIEW"] >>= \case
-            Just (_, word)
+        matchAnyWordCI ["TABLE", "VIEW", "TYPE", "DOMAIN", "STATISTICS"] >>= \case
+            Just (tok, word)
                 | asciiEqCI "VIEW" word -> do
-                    sp <- currentSpan
-                    _ <- requireSupport (alterView . gramAlter) sp "ALTER VIEW"
+                    _ <- requireSupport (alterView . gramAlter) (locSpan tok) "ALTER VIEW"
                     pure AlterObjectView
+                | asciiEqCI "TYPE" word -> do
+                    _ <- requireSupport (alterType . gramAlter) (locSpan tok) "ALTER TYPE"
+                    pure AlterObjectType
+                | asciiEqCI "DOMAIN" word -> do
+                    _ <- requireSupport (alterDomain . gramAlter) (locSpan tok) "ALTER DOMAIN"
+                    pure AlterObjectDomain
+                | asciiEqCI "STATISTICS" word -> do
+                    _ <- requireSupport (alterStatistics . gramAlter) (locSpan tok) "ALTER STATISTICS"
+                    pure AlterObjectStatistics
                 | otherwise -> pure AlterObjectTable
             Nothing ->
                 peekTok
                     >>= maybe
-                        (unexpectedHere "expected TABLE or VIEW after ALTER")
-                        (`unexpectedUnsupported` "only ALTER TABLE and ALTER VIEW are supported")
+                        (unexpectedHere "expected TABLE, VIEW, TYPE, DOMAIN, or STATISTICS after ALTER")
+                        (`unexpectedUnsupported` "unsupported ALTER target")
     ifExists <- parseIfExists
-    only <- case objectKind of
-        AlterObjectTable -> isJust <$> matchWordCI "ONLY"
-        AlterObjectView -> pure False
-    table <- parseName
+    when (ifExists && objectKind `elem` [AlterObjectType, AlterObjectDomain]) $
+        unexpectedHere "IF EXISTS is not supported on ALTER TYPE or ALTER DOMAIN"
+    (table, only) <- case objectKind of
+        AlterObjectTable ->
+            parseRelationExprIfSupported (alterTableOnly . gramAlter) (alterTableStar . gramAlter)
+        _ -> (,False) <$> parseName
     validatePgRelationName table
     parseOptionalOnCluster
     actions <- case objectKind of
         AlterObjectTable -> parseCommaSeparated parseAlterAction
         AlterObjectView -> (: []) <$> parseAlterViewAction
+        AlterObjectType -> parseAlterTypeActions
+        AlterObjectDomain -> (: []) <$> parseAlterDomainAction
+        AlterObjectStatistics -> (: []) <$> parseAlterStatsAction ifExists
     settings <- case objectKind of
         AlterObjectTable ->
             fromMaybe [] <$> whenWordTok "SETTINGS" \tok -> do
                 _ <-
                     requireSupport (tblOptSettings . tblOptions . gramTable) (locSpan tok) "ALTER TABLE ... SETTINGS"
                 parseCommaSeparated parseSettingItem
-        AlterObjectView -> pure []
+        _ -> pure []
     forbidMultiRename <- asksGrammar (alterForbidMultiWithRename . gramAlter)
     case actions of
         firstAct : _ : _
@@ -306,6 +321,163 @@ parseAlter = withLocated do
         isPgStandaloneRename (L _ (AlterRenameTable _)) = True
         isPgStandaloneRename (L _ (AlterRenameColumn _ _)) = True
         isPgStandaloneRename _ = False
+
+parseAlterTypeActions :: P [Located AlterAction]
+parseAlterTypeActions = do
+    isSingle <-
+        (||)
+            <$> ((||) <$> wordIsCurrent "RENAME" <*> wordIsCurrent "OWNER")
+            <*> ( (||)
+                    <$> wordIsCurrent "SET"
+                    <*> ( (||)
+                            <$> ((&&) <$> wordIsCurrent "ADD" <*> wordIsAt 1 "VALUE")
+                            <*> ((&&) <$> wordIsCurrent "DROP" <*> wordIsAt 1 "VALUE")
+                        )
+                )
+    if isSingle
+        then (: []) <$> withLocated parseSingleTypeAction
+        else parseCommaSeparated (withLocated parseCompositeTypeCmd)
+    where
+        parseSingleTypeAction = evalContT do
+            onWord "RENAME" $ evalContT do
+                onWord "TO" (AlterRenameTable <$> parseName)
+                onWord "VALUE" $
+                    AlterTypeRenameValue <$> parseEnumString <*> (expectWordCI "TO" *> parseEnumString)
+                onWord "ATTRIBUTE" $
+                    AlterRenameColumn
+                        <$> parseNamePart
+                        <*> (expectWordCI "TO" *> parseNamePart)
+                        <* parseDropBehavior
+                lift (unexpectedHere "expected TO, VALUE, or ATTRIBUTE after ALTER TYPE ... RENAME")
+            onWord "OWNER" (expectWordCI "TO" *> (AlterOwnerTo <$> parseName))
+            onWord "SET" $ evalContT do
+                onWord "SCHEMA" (AlterSetSchema <$> parseName)
+                onTok TokLParen do
+                    lpSp <- currentSpan
+                    consumeBalanced 1
+                    end <- lastConsumedEnd
+                    pure (AlterTypeSetOptions (OpaqueBody (ByteSpan (spanStart lpSp) end) OpaqueTypeBody))
+                lift (unexpectedHere "expected SCHEMA or '(' after ALTER TYPE ... SET")
+            onWord "ADD" do
+                _ <- expectWordCI "VALUE"
+                _ <- whenWord "IF" (expectWordsCI ["NOT", "EXISTS"])
+                val <- parseEnumString
+                rel <- evalContT do
+                    onWord "BEFORE" (Just <$> parseEnumString)
+                    onWord "AFTER" (Just <$> parseEnumString)
+                    pure Nothing
+                pure (AlterTypeAddValue val rel)
+            onWord "DROP" (expectWordCI "VALUE" *> (AlterTypeDropValue <$> parseEnumString))
+            lift (unexpectedHere "expected an ALTER TYPE action")
+        parseCompositeTypeCmd = evalContT do
+            onWord "ADD" do
+                _ <- expectWordCI "ATTRIBUTE"
+                attr <- withLocated (TypeAttribute <$> parseNamePart <*> parseTypeName)
+                AlterTypeAddAttribute attr <$> parseDropBehavior
+            onWord "DROP" do
+                _ <- expectWordCI "ATTRIBUTE"
+                ifEx <- parseIfExists
+                col <- parseNamePart
+                AlterTypeDropAttribute ifEx col <$> parseDropBehavior
+            onWord "ALTER" do
+                _ <- expectWordCI "ATTRIBUTE"
+                col <- parseNamePart
+                _ <- whenWord "SET" (expectWordCI "DATA")
+                _ <- expectWordCI "TYPE"
+                ty <- parseTypeName
+                AlterTypeAlterAttribute col ty <$> parseDropBehavior
+            lift (unexpectedHere "expected ADD/DROP/ALTER ATTRIBUTE in ALTER TYPE")
+        parseEnumString = do
+            mt <- peekTok
+            case mt of
+                Just (L _ (TokLiteral litKind _))
+                    | litKind `elem` [LitString, LitEscapeString, LitUnicodeString, LitDollarString] ->
+                        parseExpr
+                _ -> unexpectedHere "expected enum string literal in ALTER TYPE"
+        consumeBalanced :: Int -> P ()
+        consumeBalanced !depth
+            | depth <= 0 = pure ()
+            | otherwise =
+                peekTok >>= \case
+                    Nothing -> unexpectedHere "unclosed '(' in ALTER TYPE ... SET"
+                    Just (L _ TokLParen) -> advanceTok *> consumeBalanced (depth + 1)
+                    Just (L _ TokRParen) -> advanceTok *> consumeBalanced (depth - 1)
+                    Just _ -> advanceTok *> consumeBalanced depth
+
+parseAlterDomainAction :: P (Located AlterAction)
+parseAlterDomainAction = withLocated $ evalContT do
+    onWord "SET" $ evalContT do
+        onWord "DEFAULT" (AlterDomainSetDefault <$> parseExpr)
+        onWord "NOT" (expectWordCI "NULL" $> AlterDomainSetNotNull)
+        onWord "SCHEMA" (AlterSetSchema <$> parseName)
+        lift (unexpectedHere "expected DEFAULT, NOT NULL, or SCHEMA after ALTER DOMAIN ... SET")
+    onWord "DROP" $ evalContT do
+        onWord "DEFAULT" (pure AlterDomainDropDefault)
+        onWord "NOT" (expectWordCI "NULL" $> AlterDomainDropNotNull)
+        onWord "CONSTRAINT" do
+            ifEx <- parseIfExists
+            cName <- parseNamePart
+            AlterDomainDropConstraint ifEx cName <$> parseDropBehavior
+        lift (unexpectedHere "expected DEFAULT, NOT NULL, or CONSTRAINT after ALTER DOMAIN ... DROP")
+    onWord "ADD" do
+        mName <- whenWord "CONSTRAINT" parseNamePart
+        evalContT do
+            onWord "CHECK" do
+                chk <- inParens parseExpr
+                parseConstraintAttributes
+                pure (AlterDomainAddConstraint mName (Just chk))
+            onWord "NOT" do
+                _ <- expectWordCI "NULL"
+                parseConstraintAttributes
+                pure (AlterDomainAddConstraint mName Nothing)
+            lift (unexpectedHere "expected CHECK or NOT NULL in ALTER DOMAIN ... ADD")
+    onWord "RENAME" $ evalContT do
+        onWord "CONSTRAINT" $
+            AlterDomainRenameConstraint <$> parseNamePart <*> (expectWordCI "TO" *> parseNamePart)
+        onWord "TO" (AlterRenameTable <$> parseName)
+        lift (unexpectedHere "expected CONSTRAINT or TO after ALTER DOMAIN ... RENAME")
+    onWord "VALIDATE" (expectWordCI "CONSTRAINT" *> (AlterDomainValidateConstraint <$> parseNamePart))
+    onWord "OWNER" (expectWordCI "TO" *> (AlterOwnerTo <$> parseName))
+    lift (unexpectedHere "expected an ALTER DOMAIN action")
+    where
+        parseConstraintAttributes = go
+            where
+                go =
+                    currentWord >>= \case
+                        Just (_, raw)
+                            | asciiEqCI "NOT" raw -> do
+                                isAttr <- (||) <$> wordIsAt 1 "VALID" <*> wordIsAt 1 "DEFERRABLE"
+                                when isAttr (advanceTok *> advanceTok *> go)
+                            | wordIn ["VALID", "DEFERRABLE"] raw -> advanceTok *> go
+                            | asciiEqCI "NO" raw -> do
+                                isInh <- wordIsAt 1 "INHERIT"
+                                when isInh (void (expectWordsCI ["NO", "INHERIT"]) *> go)
+                            | asciiEqCI "INITIALLY" raw -> do
+                                isMode <- (||) <$> wordIsAt 1 "DEFERRED" <*> wordIsAt 1 "IMMEDIATE"
+                                when isMode (advanceTok *> advanceTok *> go)
+                        _ -> pure ()
+
+parseAlterStatsAction :: Bool -> P (Located AlterAction)
+parseAlterStatsAction ifExists = withLocated $ evalContT do
+    onWord "SET" $ evalContT do
+        onWord "STATISTICS" $
+            evalContT do
+                onWord "DEFAULT" (pure (AlterStatsSetTarget Nothing))
+                lift (AlterStatsSetTarget . Just <$> parseExpr)
+        onWord "SCHEMA" do
+            when ifExists $
+                unexpectedHere "IF EXISTS is only supported with ALTER STATISTICS ... SET STATISTICS"
+            AlterSetSchema <$> parseName
+        lift (unexpectedHere "expected STATISTICS or SCHEMA after ALTER STATISTICS ... SET")
+    onWord "OWNER" do
+        when ifExists $
+            unexpectedHere "IF EXISTS is only supported with ALTER STATISTICS ... SET STATISTICS"
+        expectWordCI "TO" *> (AlterOwnerTo <$> parseName)
+    onWord "RENAME" do
+        when ifExists $
+            unexpectedHere "IF EXISTS is only supported with ALTER STATISTICS ... SET STATISTICS"
+        expectWordCI "TO" *> (AlterRenameTable <$> parseName)
+    lift (unexpectedHere "expected SET STATISTICS, SET SCHEMA, OWNER TO, or RENAME TO")
 
 parseAlterViewAction :: P (Located AlterAction)
 parseAlterViewAction = withLocated $ evalContT do

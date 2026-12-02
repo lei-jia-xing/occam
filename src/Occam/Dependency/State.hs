@@ -23,6 +23,9 @@ module Occam.Dependency.State (
     ConstraintState (..),
     -- | Definition and last-rollback markers for a type or schema.
     DefinitionState (..),
+    TypeState (..),
+    DomainState (..),
+    StatisticsState (..),
     -- | Catalog maps and derived indexes used during dependency scanning.
     Catalog (..),
     -- | Catalog with all object maps empty and derived indexes initialized.
@@ -69,6 +72,9 @@ module Occam.Dependency.State (
     deleteSequence,
     -- | Delete a constraint and remove its relation/FK references.
     deleteConstraint,
+    deleteType,
+    deleteDomain,
+    deleteStatistics,
     -- | Delete a relation and all indexes, triggers, and constraints it owns.
     clearRelationObjects,
     -- State modification helpers

@@ -135,7 +135,7 @@ foldGenerationChange chain implicit change gen = case change of
             , fsAll = fsAll gen || implicit
             }
     Core.AddConstraint c -> foldConstraint chain c gen
-    Core.AlterColumn col _ referenced repositions ->
+    Core.AlterColumn col _ referenced repositions _ ->
         gen
             { fsTouched = Set.union (fsTouched gen) (Set.fromList (col : referenced))
             , fsAll = fsAll gen || repositions

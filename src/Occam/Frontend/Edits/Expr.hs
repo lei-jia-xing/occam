@@ -401,6 +401,9 @@ visitExpr visitQuery expr@(L sp node) = do
                 AST.FunctionArgNulls e _ -> visitExpr visitQuery e
                 AST.FunctionArgStar -> pure ()
             forM_ (AST.functionOrderBy fc) (visitExpr visitQuery . AST.orderExpr . locValue)
+            forM_ (AST.functionLimit fc) \(L _ lim) -> do
+                visitExpr visitQuery (AST.funcLimitFirst lim)
+                traverse_ (visitExpr visitQuery) (AST.funcLimitSecond lim)
             forM_ (AST.functionWithinGroup fc) (visitExpr visitQuery . AST.orderExpr . locValue)
             traverse_ (visitExpr visitQuery) (AST.functionFilter fc)
             forM_ (AST.functionOver fc) \case

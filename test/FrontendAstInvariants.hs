@@ -59,6 +59,7 @@ deriving instance Data NormalizationForm
 deriving instance Data SpecialFuncKind
 deriving instance Data SpecialFuncCall
 deriving instance Data FunctionCall
+deriving instance Data FunctionLimit
 deriving instance Data NullTreatment
 deriving instance Data FunctionArg
 deriving instance Data CaseExpr
@@ -121,6 +122,9 @@ deriving instance Data CreateStmt
 deriving instance Data CreateObject
 deriving instance Data CreateExtension
 deriving instance Data CreateType
+deriving instance Data CreateTypeKind
+deriving instance Data TypeAttribute
+deriving instance Data CreateDomain
 deriving instance Data CreateDictionary
 deriving instance Data CreateSecret
 deriving instance Data CreateTable
@@ -200,6 +204,7 @@ deriving instance Data PrepareStmt
 deriving instance Data PrepareSource
 deriving instance Data ExecuteStmt
 deriving instance Data DeallocateStmt
+deriving instance Data TruncateTarget
 deriving instance Data TruncateStmt
 deriving instance Data PivotStmt
 deriving instance Data OptimizeStmt

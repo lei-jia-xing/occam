@@ -224,7 +224,7 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
                 collectQueryBody depth l acc
                     & collectQueryBody depth r
             AST.QueryBodyValues rows -> collectValueRows depth rows acc
-            AST.QueryBodyTable _ -> acc
+            AST.QueryBodyTable _ _ -> acc
             AST.QueryBodyParen (L _ iq) -> collectQuery depth iq acc
 
         collectSelect depth sc acc =

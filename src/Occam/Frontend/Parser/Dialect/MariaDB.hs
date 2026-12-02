@@ -1,7 +1,7 @@
 {- | Declarative grammar profile for MariaDB 11.4.
 
 Upstream doc: https://mariadb.com/kb/en/sql-statements/
-Upstream source tag: mariadb-11.4.13 (sql/sql_yacc.yy#L2494,#L6101,#L7200,#L8657,#L13028,#L13194,#L18347, sql/sql_lex.cc#L2094,#L2397)
+Upstream source tag: mariadb-11.4.13 (sql/sql_yacc.yy#L2494,#L6101,#L7200,#L8657,#L11004,#L11349,#L11377,#L13028,#L13194,#L18347, sql/sql_lex.cc#L2094,#L2397)
 -}
 module Occam.Frontend.Parser.Dialect.MariaDB (
     mariadbGrammar,
@@ -83,6 +83,7 @@ mariadbGrammar =
                 , builtinJsonTableExistsBehaviors = JsonTableExistsNone
                 , builtinCallDistinctFuncs = Just (Set.insert "JSON_ARRAYAGG" mysqlFamilyDistinctFuncs)
                 , builtinCallOrderByFuncs = Just (Set.fromList ["GROUP_CONCAT", "JSON_ARRAYAGG"])
+                , builtinCallLimitFuncs = Just (Set.fromList ["GROUP_CONCAT", "JSON_ARRAYAGG"])
                 , builtinNiladicFuncs =
                     Set.insert "CURRENT_ROLE" (builtinNiladicFuncs (gramBuiltins mysqlFamilyGrammar))
                 }

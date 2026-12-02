@@ -78,6 +78,12 @@ module Occam.Frontend.Parser.Core (
     expectWordPart,
     parseNamePart,
     parseName,
+    pgReservedKeywords,
+    parsePgColIdName,
+    parseOnlyTarget,
+    parseRelationExpr,
+    parseRelationExprIfSupported,
+    parseRelationExprWithStar,
     parseOptionalColumnNames,
     parseOptionalAlias,
     parseAlias,
@@ -510,6 +516,182 @@ parseName = do
             L _ TokDot <- MaybeT peekTok
             L _ (TokWord _) <- MaybeT (peekTokAt 1)
             lift (Just <$> advanceTok)
+
+{- | PostgreSQL 18 @reserved_keyword@ set (@REL_18_0@ @gram.y#L18136-#L18215@).
+Unquoted words in this set are rejected at the leading @ColId@ position of
+@ONLY@ relation targets, while still remaining valid after @.@ (@ColLabel@).
+-}
+pgReservedKeywords :: HashSet.HashSet ByteString
+pgReservedKeywords =
+    HashSet.fromList
+        [ "ALL"
+        , "ANALYSE"
+        , "ANALYZE"
+        , "AND"
+        , "ANY"
+        , "ARRAY"
+        , "AS"
+        , "ASC"
+        , "ASYMMETRIC"
+        , "BOTH"
+        , "CASE"
+        , "CAST"
+        , "CHECK"
+        , "COLLATE"
+        , "COLUMN"
+        , "CONSTRAINT"
+        , "CREATE"
+        , "CURRENT_CATALOG"
+        , "CURRENT_DATE"
+        , "CURRENT_ROLE"
+        , "CURRENT_TIME"
+        , "CURRENT_TIMESTAMP"
+        , "CURRENT_USER"
+        , "DEFAULT"
+        , "DEFERRABLE"
+        , "DESC"
+        , "DISTINCT"
+        , "DO"
+        , "ELSE"
+        , "END"
+        , "EXCEPT"
+        , "FALSE"
+        , "FETCH"
+        , "FOR"
+        , "FOREIGN"
+        , "FROM"
+        , "GRANT"
+        , "GROUP"
+        , "HAVING"
+        , "IN"
+        , "INITIALLY"
+        , "INTERSECT"
+        , "INTO"
+        , "LATERAL"
+        , "LEADING"
+        , "LIMIT"
+        , "LOCALTIME"
+        , "LOCALTIMESTAMP"
+        , "NOT"
+        , "NULL"
+        , "OFFSET"
+        , "ON"
+        , "ONLY"
+        , "OR"
+        , "ORDER"
+        , "PLACING"
+        , "PRIMARY"
+        , "REFERENCES"
+        , "RETURNING"
+        , "SELECT"
+        , "SESSION_USER"
+        , "SOME"
+        , "SYMMETRIC"
+        , "SYSTEM_USER"
+        , "TABLE"
+        , "THEN"
+        , "TO"
+        , "TRAILING"
+        , "TRUE"
+        , "UNION"
+        , "UNIQUE"
+        , "USER"
+        , "USING"
+        , "VARIADIC"
+        , "WHEN"
+        , "WHERE"
+        , "WINDOW"
+        , "WITH"
+        ]
+
+{- | Parse a PostgreSQL @qualified_name@ (@REL_18_0@ @gram.y#L17309@), enforcing
+@ColId@ on the first component by rejecting unquoted 'pgReservedKeywords'.
+-}
+parsePgColIdName :: P (Located Name)
+parsePgColIdName = do
+    first <- parseNamePart
+    let NamePart raw quoted = locValue first
+    when (not quoted && HashSet.member (asciiUpperBS raw) pgReservedKeywords) $
+        throwParse ParseUnexpectedToken (locSpan first) "reserved keyword is not valid as a relation name"
+    rest <- manyPrefix dotWordAhead parseNamePart
+    let parts = first : rest
+        sp = Foldable.foldl' (\acc p -> mergeSpan acc (locSpan p)) (locSpan first) rest
+    pure (L sp (Name parts))
+    where
+        dotWordAhead = runMaybeT do
+            L _ TokDot <- MaybeT peekTok
+            L _ (TokWord _) <- MaybeT (peekTokAt 1)
+            lift (Just <$> advanceTok)
+
+{- | Parse the @qualified_name@ or @( qualified_name )@ target following @ONLY@
+(@REL_18_0@ @gram.y#L13936@).
+-}
+parseOnlyTarget :: P (Located Name)
+parseOnlyTarget = do
+    hasParens <- (== Just TokLParen) <$> peekToken
+    if hasParens then inParens parsePgColIdName else parsePgColIdName
+
+{- | Parse a PostgreSQL @relation_expr@ (@REL_18_0@ @gram.y#L13922,#L13936@):
+@qualified_name@, @qualified_name *@, @ONLY qualified_name@, or
+@ONLY ( qualified_name )@. Returns @(relationName, onlyFlag)@.
+-}
+parseRelationExpr :: P (Located Name, Bool)
+parseRelationExpr = do
+    (name, onlyFlag, _) <-
+        parseRelationExprWithStar
+            (const Native)
+            (const Native)
+            "ONLY relation modifier"
+            "table * descendant marker"
+    pure (name, onlyFlag)
+
+{- | Dialect-gated 'parseRelationExpr' using @Support@ selectors for @ONLY@ and
+trailing @*@. When @onlyGate@ is 'Unsupported', an unquoted @ONLY@ token is
+parsed as an ordinary relation identifier for dialects like MySQL, MariaDB,
+SQLite, and ClickHouse.
+-}
+parseRelationExprIfSupported ::
+    (GrammarProfile -> Support) ->
+    (GrammarProfile -> Support) ->
+    P (Located Name, Bool)
+parseRelationExprIfSupported onlyGate starGate = do
+    (name, onlyFlag, _) <-
+        parseRelationExprWithStar
+            onlyGate
+            starGate
+            "ONLY relation modifier"
+            "table * descendant marker"
+    pure (name, onlyFlag)
+
+{- | Dialect-gated @relation_expr@ parser returning @(name, onlyFlag, starFlag)@.
+@ONLY@ and trailing @*@ are mutually exclusive per @REL_18_0@
+@extended_relation_expr@ (@gram.y#L13936@).
+-}
+parseRelationExprWithStar ::
+    (GrammarProfile -> Support) ->
+    (GrammarProfile -> Support) ->
+    Text ->
+    Text ->
+    P (Located Name, Bool, Bool)
+parseRelationExprWithStar onlyGate starGate onlyLabel starLabel = do
+    allowOnly <- allowSupport onlyGate
+    mOnlyName <-
+        if allowOnly
+            then whenWordTok "ONLY" \tok -> do
+                _ <- requireSupport onlyGate (locSpan tok) onlyLabel
+                parseOnlyTarget
+            else pure Nothing
+    case mOnlyName of
+        Just name -> pure (name, True, False)
+        Nothing -> do
+            name <- parseName
+            desc <-
+                matchTok TokStar >>= \case
+                    Just starTok -> do
+                        _ <- requireSupport starGate (locSpan starTok) starLabel
+                        pure True
+                    Nothing -> pure False
+            pure (name, False, desc)
 
 -- | Optional parenthesized column-name list.
 parseOptionalColumnNames :: P [Located NamePart]

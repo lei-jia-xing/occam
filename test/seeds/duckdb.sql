@@ -144,3 +144,13 @@ CREATE TABLE seed_duck_sum (id INT, v INT);
 SUMMARIZE seed_duck_sum;
 -- @unit
 VACUUM (ANALYZE) seed_duck_sum (v);
+
+-- Phase 6 DuckDB STRUCT/UNION & ENUM query types
+-- @case: duckdb_phase6_struct_enum_query
+-- @dialects: duckdb
+-- @units: sql=;,sql=;,sql=;
+CREATE OR REPLACE TEMP TYPE seed_duck_enum AS ENUM (SELECT a FROM t);
+-- @unit
+CREATE TYPE IF NOT EXISTS seed_duck_struct AS STRUCT(a INT, b UNION(k TEXT));
+-- @unit
+DROP TYPE IF EXISTS seed_duck_struct CASCADE;

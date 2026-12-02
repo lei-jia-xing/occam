@@ -2,7 +2,7 @@
 
 Upstream docs & tag-pinned sources:
 - PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L1606,#L1898,#L11096,#L12454): https://www.postgresql.org/docs/18/sql-set.html
-- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L2403): https://dev.mysql.com/doc/refman/8.4/en/set-variable.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L2403,#L15780): https://dev.mysql.com/doc/refman/8.4/en/set-variable.html
 - MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L16607): https://mariadb.com/kb/en/set/
 - SQLite 3.53 (version-3.53.3, src/parse.y#L181): https://www.sqlite.org/lang_transaction.html
 - DuckDB 1.5 (v1.5.5, src/parser/parser.cpp#L221): https://duckdb.org/docs/1.5/sql/statements/set
@@ -25,7 +25,9 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable (traverse_)
 import Data.Functor (($>))
+import Data.HashSet qualified as HashSet
 import Data.Maybe (isJust, isNothing, maybeToList)
+import Data.Set qualified as Set
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Statement
 import Occam.Frontend.Lexer hiding (LiteralKind)
@@ -36,6 +38,7 @@ import Occam.Frontend.Span (ByteSpan, Located (..), mergeSpan)
 import Occam.Parser.Grammar (
     GrammarProfile (..),
     SessionGrammar (..),
+    SetValueRule (..),
     TransactionGrammar (..),
     TxBeginStyle (..),
     TxModeStyle (..),
@@ -125,14 +128,17 @@ parseSet :: P (Located SetStmt)
 parseSet = withLocated do
     tok <- expectWordCI "SET"
     _ <- requireSupport (sessSet . gramSession) (locSpan tok) "SET"
+    allowedScopes <- asksGrammar (sessSetScopes . gramSession)
     isSessionAuth <- (&&) <$> wordIsCurrent "SESSION" <*> wordIsAt 1 "AUTHORIZATION"
+    let matchScoped w s =
+            when (Set.member w allowedScopes) $ onWord w (pure s)
     scope <-
         if isSessionAuth
             then pure SetScopeNone
             else evalContT do
-                onWord "SESSION" (pure SetScopeSession)
-                onWord "LOCAL" (pure SetScopeLocal)
-                onWord "GLOBAL" (pure SetScopeGlobal)
+                matchScoped "SESSION" SetScopeSession
+                matchScoped "LOCAL" SetScopeLocal
+                matchScoped "GLOBAL" SetScopeGlobal
                 pure SetScopeNone
     transactionModes <- evalContT do
         onWordTok "TRANSACTION" \txTok -> do
@@ -286,7 +292,9 @@ parseSetItem hasExplicitScope = withLocated $ evalContT do
             _ -> SetTargetName <$> parseName
         (values, toSyntax) <- evalContT do
             onTok TokEq (liftValues False)
-            onWord "TO" (liftValues True)
+            onWordTok "TO" \toTok -> do
+                _ <- requireSupport (sessSetAllowTo . gramSession) (locSpan toTok) "SET ... TO"
+                liftValues True
             lift (unexpectedHere "expected '=' or TO in SET")
         pure (SetItem target values toSyntax)
     where
@@ -296,13 +304,96 @@ parseSetItem hasExplicitScope = withLocated $ evalContT do
             pure (first : more, isTo)
 
 parseSetValue :: P (Located Expr)
-parseSetValue =
-    peekTok >>= \case
+parseSetValue = do
+    sess <- asksGrammar gramSession
+    mt <- peekTok
+    case mt of
         Just (L sp (TokWord wt))
             | Just uw <- unquotedWord wt
-            , isBareSetValue (wordRaw uw) ->
+            , Set.member (asciiUpperBS (wordRaw uw)) (sessSetBareKeywords sess) ->
                 advanceTok $> L sp (ExprBareKeyword (L sp (wordRaw uw)))
-        _ -> parseExpr
+        _ -> case sessSetValueRule sess of
+            SetValueExpr -> parseExpr
+            SetValueExprRejectBare rejected -> case mt of
+                Just (L sp (TokWord wt))
+                    | Just uw <- unquotedWord wt
+                    , Set.member (asciiUpperBS (wordRaw uw)) rejected ->
+                        throwParse ParseUnsupported sp "unexpected reserved keyword in SET"
+                _ -> parseExpr
+            SetValuePgVar -> parsePgSetVar mt
+            SetValueLiteralOnly -> parseLiteralSetVar mt
+    where
+        parseSignedNumberLit op = do
+            tok <- advanceTok
+            let sp = locSpan tok
+            peekTok >>= \case
+                Just (L numSp (TokLiteral LitNumber raw)) -> do
+                    _ <- advanceTok
+                    let numExpr = L numSp (ExprLiteral (Literal LitNumber raw))
+                    pure (L (mergeSpan sp numSp) (ExprUnary op numExpr))
+                _ -> throwParse ParseUnexpectedToken sp "expected numeric literal after sign in SET"
+
+        parsePgSetVar = \case
+            Just (L sp (TokLiteral kind raw))
+                | isPgVarLiteralKind kind ->
+                    advanceTok $> L sp (ExprLiteral (Literal kind raw))
+            Just (L _ TokPlus) -> parseSignedNumberLit UnaryPositive
+            Just (L _ TokMinus) -> parseSignedNumberLit UnaryNegate
+            Just (L sp (TokWord wt)) -> case unquotedWord wt of
+                Nothing -> parseSingleIdentSetExpr
+                Just uw -> parsePgSetWord sp (wordRaw uw)
+            _ -> unexpectedHere "expected a SET value"
+
+        parsePgSetWord sp raw
+            | asciiEqCI "DEFAULT" raw = advanceTok $> L sp ExprDefault
+            | asciiEqCI "TRUE" raw = advanceTok $> L sp (ExprBoolean True)
+            | asciiEqCI "FALSE" raw = advanceTok $> L sp (ExprBoolean False)
+            | HashSet.member (asciiUpperBS raw) pgReservedKeywords =
+                throwParse ParseUnexpectedToken sp "reserved keyword is not valid as a SET value"
+            | otherwise = parseSingleIdentSetExpr
+
+        parseSingleIdentSetExpr = do
+            part <- parseNamePart
+            pure (L (locSpan part) (ExprColumn (L (locSpan part) (Name [part]))))
+
+        parseLiteralSetVar = \case
+            Just (L sp (TokLiteral kind raw))
+                | isLiteralOnlySetKind kind ->
+                    advanceTok $> L sp (ExprLiteral (Literal kind raw))
+            Just (L _ TokPlus) -> parseSignedNumberLit UnaryPositive
+            Just (L _ TokMinus) -> parseSignedNumberLit UnaryNegate
+            Just (L sp (TokWord wt))
+                | Just uw <- unquotedWord wt ->
+                    parseLiteralSetWord sp (wordRaw uw)
+            _ -> unexpectedHere "expected a literal SET value"
+
+        parseLiteralSetWord sp raw
+            | asciiEqCI "DEFAULT" raw = advanceTok $> L sp ExprDefault
+            | asciiEqCI "TRUE" raw = advanceTok $> L sp (ExprBoolean True)
+            | asciiEqCI "FALSE" raw = advanceTok $> L sp (ExprBoolean False)
+            | asciiEqCI "NULL" raw = advanceTok $> L sp ExprNull
+            | otherwise =
+                throwParse ParseUnexpectedToken sp "SET value must be a literal, boolean, NULL, or DEFAULT"
+
+        isPgVarLiteralKind = \case
+            LitNumber -> True
+            LitString -> True
+            LitEscapeString -> True
+            LitUnicodeString -> True
+            LitDollarString -> True
+            LitNationalString -> True
+            LitHexString -> False
+            LitBitString -> False
+
+        isLiteralOnlySetKind = \case
+            LitNumber -> True
+            LitString -> True
+            LitEscapeString -> True
+            LitDollarString -> True
+            LitUnicodeString -> False
+            LitNationalString -> False
+            LitHexString -> False
+            LitBitString -> False
 
 parseSetValueList :: P [Located Expr]
 parseSetValueList = do
@@ -327,9 +418,6 @@ commaStartsSetTarget = do
         (Just (L _ TokComma), Just _, Just (L _ (TokWord wt))) ->
             maybe False (asciiEqCI "TO" . wordRaw) (unquotedWord wt)
         _ -> False
-
-isBareSetValue :: ByteString -> Bool
-isBareSetValue = wordIn ["ON", "OFF", "YES", "NO", "MEMORY", "ALL", "NONE"]
 
 -- | Parse supported RESET forms, including role/session targets where available.
 parseReset :: P (Located ResetStmt)

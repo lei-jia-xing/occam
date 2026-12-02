@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.Query (
     runAnalysisVisitor,
     visitorRelations,
     visitorReads,
+    visitorTypeNames,
     updateVisitorReads,
     hasUnmodeledRelation,
     addUnmodeledBarriers,
@@ -75,6 +76,7 @@ import Occam.Frontend.Semantics.Pure (
     isEmptyClickHouseTuple,
     isNonNullScalarLiteral,
     isUnconditionalCountExpr,
+    typeNameCoreRefs,
  )
 import Occam.Frontend.Semantics.Sequence (
     SequenceState,
@@ -155,6 +157,7 @@ data VisitorState = VisitorState
     , vsPendingDerivedLimits :: !(Maybe (ByteSpan, Int, Int))
     , vsSequences :: !(Maybe SequenceState)
     , vsUserVars :: ![Core.Ident]
+    , vsTypeNames :: ![Core.Name]
     }
 
 type VisitM = State VisitorState
@@ -189,6 +192,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsPendingDerivedLimits = Nothing
         , vsSequences = mSeq
         , vsUserVars = []
+        , vsTypeNames = []
         }
 
 -- | Run the scoped AST visitor over a top-level statement.
@@ -210,6 +214,7 @@ runAnalysisVisitor ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq stmt =
             , vsColumns = reverse (vsColumns st)
             , vsWholeRows = reverse (vsWholeRows st)
             , vsUserVars = reverse (vsUserVars st)
+            , vsTypeNames = reverse (vsTypeNames st)
             , vsUnmodeledRelationSpans = reverse (vsUnmodeledRelationSpans st)
             }
 
@@ -448,7 +453,7 @@ visitMerge m = do
                 canonicalIdentText ctx IdentRelation . locValue . AST.aliasName . locValue
                     <$> AST.mergeTargetAlias m
             targetParts = map Core.identText . Core.nameParts . Core.nameRefName <$> mRef
-        recordRelationWith mRef tblSpan factorIdx aliasTxt False
+        recordRelationWith mRef tblSpan factorIdx aliasTxt (AST.mergeOnly m)
         recordAliasOpt (AST.mergeTargetAlias m) targetParts
     visitTableRef (locValue (AST.mergeSource m))
     visitLocatedExpr (AST.mergeOn m)
@@ -542,6 +547,14 @@ visitCreate cr = case locValue (AST.createObject cr) of
         recordRelationWith (relationRef ctx tName) tSpan 0 Nothing False
         traverse_ visitLocatedExpr (AST.createPolicyUsing cp)
         traverse_ visitLocatedExpr (AST.createPolicyWithCheck cp)
+    AST.CreateDomainObject cd -> do
+        traverse_ visitLocatedExpr (AST.createDomainDefault cd)
+        traverse_ visitLocatedExpr (AST.createDomainChecks cd)
+    AST.CreateTypeObject ct -> case AST.createTypeKind ct of
+        AST.CreateTypeEnumQuery (L _ q) -> visitQuery q
+        _ -> pure ()
+    AST.CreateStatisticsObject cs ->
+        traverse_ visitLocatedExpr (AST.createStatisticsColumns cs)
     _ -> pure ()
 
 visitColumnDef :: AST.ColumnDef -> VisitM ()
@@ -573,6 +586,13 @@ visitTableConstraint = \case
 
 visitAlter :: AST.AlterStmt -> VisitM ()
 visitAlter alt = case AST.alterObject alt of
+    AST.AlterObjectType -> pure ()
+    AST.AlterObjectStatistics -> pure ()
+    AST.AlterObjectDomain ->
+        forM_ (AST.alterActions alt) \(L _ action) -> case action of
+            AST.AlterDomainSetDefault e -> visitLocatedExpr e
+            AST.AlterDomainAddConstraint _ mChk -> traverse_ visitLocatedExpr mChk
+            _ -> pure ()
     AST.AlterObjectView -> do
         ctx <- gets vsContext
         let L vSpan vName = AST.alterTable alt
@@ -685,9 +705,9 @@ visitQuery q = do
 
 recordTableCommands :: ByteSpan -> AST.QueryBody -> VisitM ()
 recordTableCommands sp = \case
-    AST.QueryBodyTable (L tblSp name) -> do
+    AST.QueryBodyTable (L tblSp name) onlyFlag -> do
         ctx <- gets vsContext
-        recordRelationWith (relationRef ctx name) tblSp 0 Nothing False
+        recordRelationWith (relationRef ctx name) tblSp 0 Nothing onlyFlag
         modify' (\s -> s {vsWholeRows = WholeRowSource tblSp : vsWholeRows s})
     AST.QueryBodySet _ _ (L spL l) (L spR r) -> do
         recordTableCommands spL l
@@ -702,7 +722,7 @@ visitQueryBody = \case
     AST.QueryBodyFrom sc -> visitSelectCore sc
     AST.QueryBodySet _ _ (L _ l) (L _ r) -> visitQueryBody l >> visitQueryBody r
     AST.QueryBodyValues rows -> traverse_ (traverse_ visitLocatedExpr) rows
-    AST.QueryBodyTable _ -> pure ()
+    AST.QueryBodyTable _ _ -> pure ()
     AST.QueryBodyParen (L _ iq) -> visitQuery iq
 
 visitSelectCore :: AST.SelectCore -> VisitM ()
@@ -871,11 +891,20 @@ visitFunctionCallArgs :: AST.FunctionCall -> VisitM ()
 visitFunctionCallArgs fn = do
     traverse_ visitFunctionArg (AST.functionParamArgs fn ++ AST.functionArgs fn)
     traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.functionOrderBy fn)
+    traverse_ visitLocatedExpr (AST.functionSeparator fn)
+    forM_ (AST.functionLimit fn) \(L _ lim) -> do
+        visitLocatedExpr (AST.funcLimitFirst lim)
+        traverse_ visitLocatedExpr (AST.funcLimitSecond lim)
     traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.functionWithinGroup fn)
     traverse_ visitLocatedExpr (AST.functionFilter fn)
     case AST.functionOver fn of
         Just (AST.WindowRefSpec spec) -> visitWindowSpec spec
         _ -> pure ()
+
+recordTypeName :: AST.TypeName -> VisitM ()
+recordTypeName ty = do
+    ctx <- gets vsContext
+    modify' \s -> s {vsTypeNames = reverse (typeNameCoreRefs ctx ty) ++ vsTypeNames s}
 
 visitWindowSpec :: AST.WindowSpec -> VisitM ()
 visitWindowSpec spec = do
@@ -935,7 +964,7 @@ visitLocatedExpr (L sp expr) = do
     case expr of
         AST.ExprUnary _ e -> visitLocatedExpr e
         AST.ExprBinary _ l r -> visitLocatedExpr l >> visitLocatedExpr r
-        AST.ExprCast _ e _ -> visitLocatedExpr e
+        AST.ExprCast _ e (L _ ty) -> recordTypeName ty >> visitLocatedExpr e
         AST.ExprCastExpr e1 e2 -> visitLocatedExpr e1 >> visitLocatedExpr e2
         AST.ExprLambda _ e -> visitLocatedExpr e
         AST.ExprSubscript e m1 m2 -> visitLocatedExpr e >> traverse_ visitLocatedExpr m1 >> traverse_ visitLocatedExpr m2
@@ -944,6 +973,7 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprFieldStar e -> visitLocatedExpr e
         AST.ExprCall (L _ fn) -> visitFunctionCallArgs fn
         AST.ExprSpecialFunc sc -> do
+            traverse_ (recordTypeName . locValue) (AST.specialFuncTypes sc)
             traverse_ visitLocatedExpr (AST.specialFuncExprs sc)
             traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.specialFuncOrderBy sc)
             traverse_ visitLocatedExpr (AST.specialFuncFilter sc)
@@ -1094,6 +1124,10 @@ visitorReads st excluded mode =
        in Core.ReadFact ref mode cols (relOnly usage)
     | (ref, usage) <- visitorRelations st excluded
     ]
+
+-- | Deduplicated user type\/domain names collected from casts and special built-in types.
+visitorTypeNames :: VisitorState -> [Core.Name]
+visitorTypeNames = dedupPreserve . vsTypeNames
 
 -- | Convert visited physical relations into 'Core.ReadFact's for @UPDATE@ (skipping unreferenced unconditional targets).
 updateVisitorReads ::

@@ -101,7 +101,7 @@ data QueryBody
         !(Located QueryBody)
         !(Located QueryBody)
     | QueryBodyValues ![[Located Expr]]
-    | QueryBodyTable !(Located Name)
+    | QueryBodyTable !(Located Name) !Bool
     | QueryBodyFrom !SelectCore
     | QueryBodyParen !(Located Query)
     deriving (Eq, Show)

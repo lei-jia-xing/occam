@@ -170,6 +170,128 @@ round2AuditParserTests =
                 , "SELECT TRIM(DISTINCT s), TRIM(ALL s), TRIM(LEADING 'x' FROM s, 'y'), TRIM(FROM s, 'y') FROM t;"
                 ]
                 (acceptValid ClickHouse)
+            for_
+                [ "SELECT GROUP_CONCAT(DISTINCT a ORDER BY b DESC SEPARATOR ';') FROM t;"
+                , "SELECT GROUP_CONCAT(a SEPARATOR 0x2c) FROM t;"
+                , "SET SESSION x = 1;"
+                , "SET LOCAL x = 1;"
+                , "SET GLOBAL x = 1;"
+                , "SET x = ON;"
+                , "SET x = OFF;"
+                , "SET x = YES;"
+                , "SET x = NO;"
+                , "SET x = MEMORY;"
+                , "SET x = ALL;"
+                , "SET x = NONE;"
+                ]
+                (\sql -> acceptValid MySQL sql *> acceptValid MariaDB sql)
+            for_
+                [ "SELECT GROUP_CONCAT(a SEPARATOR ',' LIMIT 2) FROM t;"
+                , "SELECT GROUP_CONCAT(a ORDER BY a LIMIT 1, 2) FROM t;"
+                , "SELECT GROUP_CONCAT(a ORDER BY a LIMIT 2 OFFSET 1) FROM t;"
+                , "SELECT PASSWORD('abc');"
+                ]
+                (acceptValid MariaDB)
+            for_
+                [ "SET SESSION x = 1;"
+                , "SET LOCAL x = 1;"
+                , "SET x TO 1;"
+                , "SET x = ON;"
+                , "SET x = OFF;"
+                , "SET x = YES;"
+                , "SET x = NO;"
+                , "SET x = MEMORY;"
+                , "SET x = NONE;"
+                , "CREATE TYPE shell_t;"
+                , "CREATE TYPE comp_t AS (a INT, b TEXT COLLATE \"C\");"
+                , "CREATE TYPE empty_comp AS ();"
+                , "CREATE TYPE empty_enum AS ENUM ();"
+                , "CREATE TYPE flt_range AS RANGE (subtype = float8);"
+                , "ALTER TYPE comp_t ADD ATTRIBUTE c mood CASCADE, ALTER ATTRIBUTE a SET DATA TYPE BIGINT;"
+                , "ALTER TYPE comp_t DROP ATTRIBUTE IF EXISTS b RESTRICT;"
+                , "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'c' BEFORE 'b';"
+                , "ALTER TYPE mood RENAME VALUE 'a' TO 'x';"
+                , "CREATE DOMAIN d_int INT DEFAULT 0 COLLATE \"C\" CONSTRAINT c1 CHECK (VALUE > 0) NO INHERIT NOT NULL;"
+                , "ALTER DOMAIN d_int ADD CONSTRAINT c2 CHECK (VALUE < 100) NOT VALID;"
+                , "ALTER DOMAIN d_int RENAME CONSTRAINT c2 TO c2_new;"
+                , "ALTER DOMAIN d_int VALIDATE CONSTRAINT c2_new;"
+                , "CREATE STATISTICS IF NOT EXISTS s1 (dependencies, ndistinct) ON a, (a + b) FROM ONLY t;"
+                , "CREATE STATISTICS IF NOT EXISTS s2 (mcv) ON a, b FROM t *;"
+                , "CREATE STATISTICS ON a, b FROM t;"
+                , "ALTER STATISTICS IF EXISTS s1 SET STATISTICS -1;"
+                , "ALTER STATISTICS IF EXISTS s1 SET STATISTICS DEFAULT;"
+                , "ALTER STATISTICS s1 RENAME TO s2;"
+                , "DROP TYPE IF EXISTS t1, t2 CASCADE;"
+                , "DROP DOMAIN IF EXISTS d1, d2 RESTRICT;"
+                , "DROP STATISTICS IF EXISTS s1, s2 CASCADE;"
+                , "COMMENT ON TYPE s.mood IS 'enum';"
+                , "COMMENT ON DOMAIN d_int IS 'domain';"
+                , "COMMENT ON STATISTICS s2 IS 'stats';"
+                , "CREATE STATISTICS s_p ON a FROM ONLY (t);"
+                , "CREATE STATISTICS s_q ON a FROM ONLY (s.select);"
+                , "CREATE STATISTICS s_r ON a FROM ONLY (\"SELECT\");"
+                , "SELECT * FROM ONLY (t);"
+                , "SELECT * FROM ONLY (s.select) u;"
+                , "SELECT * FROM \"ONLY\";"
+                , "UPDATE ONLY (t) SET a = 1;"
+                , "DELETE FROM ONLY (t);"
+                , "MERGE INTO ONLY (t) m USING ONLY (u) src ON m.a = src.a WHEN MATCHED THEN DELETE;"
+                , "MERGE INTO t * m USING u src ON m.a = src.a WHEN MATCHED THEN DELETE;"
+                , "TRUNCATE ONLY (t);"
+                , "TRUNCATE t1, ONLY t2, ONLY (t3), t4 *;"
+                , "ALTER TABLE ONLY (t) ADD COLUMN c INT;"
+                , "ALTER TABLE IF EXISTS ONLY (t) RENAME TO t2;"
+                , "ALTER TABLE t * ADD COLUMN c INT;"
+                , "TABLE ONLY t;"
+                , "TABLE ONLY (t);"
+                , "TABLE t *;"
+                , "ANALYZE ONLY t;"
+                , "ANALYZE ONLY (t) (a);"
+                , "ANALYZE t *;"
+                , "VACUUM ONLY t;"
+                , "VACUUM ONLY (t) (a);"
+                , "VACUUM t *;"
+                , "CREATE INDEX idx_only1 ON ONLY t (a);"
+                , "CREATE INDEX idx_only2 ON ONLY (t) (a);"
+                , "CREATE INDEX idx_star ON t * (a);"
+                ]
+                (acceptValid PostgreSQL)
+            for_
+                [ "SELECT * FROM ONLY;"
+                , "ALTER TABLE only ADD COLUMN c INT;"
+                , "UPDATE only SET a = 1;"
+                , "DELETE FROM only;"
+                , "CREATE INDEX idx_bare ON only (a);"
+                ]
+                (\sql -> for_ [MySQL, MariaDB, SQLite] (`acceptValid` sql))
+            for_
+                [ "TRUNCATE only;"
+                , "TABLE only;"
+                ]
+                (\sql -> for_ [MySQL, MariaDB] (`acceptValid` sql))
+            acceptValid ClickHouse "TRUNCATE only;"
+            acceptValid ClickHouse "ALTER TABLE only ADD COLUMN c INT;"
+            acceptValid DuckDB "TRUNCATE only;"
+            acceptValid DuckDB "TABLE only;"
+            for_
+                [ "SET SESSION x = 1;"
+                , "SET GLOBAL x = 1;"
+                , "SET x TO 1;"
+                , "SET x = OFF;"
+                , "SET x = YES;"
+                , "SET x = NO;"
+                , "SET x = MEMORY;"
+                , "SET x = NONE;"
+                , "SELECT GROUP_CONCAT(a ORDER BY a) FROM t;"
+                , "CREATE OR REPLACE TEMP TYPE dyn_enum AS ENUM (SELECT x FROM tbl);"
+                , "CREATE TEMP TYPE IF NOT EXISTS dyn_enum AS ENUM (SELECT x FROM tbl);"
+                , "CREATE TYPE st_t AS STRUCT(a INT, b STRUCT(c VARCHAR));"
+                , "CREATE TYPE un_t AS UNION(a INT, b TEXT);"
+                , "CREATE TYPE dec_alias AS DECIMAL(10, 2);"
+                , "CREATE TABLE t_struct (x STRUCT(a INT, b INT[]), y UNION(k TEXT));"
+                , "DROP TYPE IF EXISTS st_t CASCADE;"
+                ]
+                (acceptValid DuckDB)
         , testCase "rejects newly hardened invalid built-in, modifier, SQL/JSON, XMLTABLE, and tx forms" $ do
             let rejectInvalid d sql =
                     assertBool
@@ -201,10 +323,48 @@ round2AuditParserTests =
                 , "SELECT * FROM XMLTABLE('//a' PASSING doc COLUMNS c INT PATH 'c' PATH 'd') AS xt;"
                 , "SELECT * FROM XMLTABLE('//a' PASSING doc COLUMNS c INT NOT NULL NULL) AS xt;"
                 , "SET GLOBAL TRANSACTION READ ONLY;"
+                , "CREATE STATISTICS ON a FROM ONLY t *;"
+                , "CREATE STATISTICS s ON a;"
+                , "CREATE STATISTICS s ON a FROM ONLY (select.t);"
+                , "SELECT * FROM ONLY t *;"
+                , "SELECT * FROM ONLY (t) *;"
+                , "SELECT * FROM ONLY f();"
+                , "SELECT * FROM ONLY (SELECT 1);"
+                , "SELECT * FROM ONLY ();"
+                , "SELECT * FROM ONLY;"
+                , "SELECT * FROM ONLY AS a;"
+                , "SELECT * FROM LATERAL ONLY (t);"
+                , "UPDATE ONLY t * SET a = 1;"
+                , "UPDATE ONLY (t) * SET a = 1;"
+                , "DELETE FROM ONLY t *;"
+                , "DELETE FROM ONLY (t) *;"
+                , "MERGE INTO ONLY t * m USING u src ON m.a = src.a WHEN MATCHED THEN DELETE;"
+                , "TRUNCATE ONLY t *;"
+                , "TRUNCATE t1, ONLY (t2) *;"
+                , "ALTER TABLE ONLY t * ADD COLUMN c INT;"
+                , "ALTER TABLE ONLY (t) * ADD COLUMN c INT;"
+                , "TABLE ONLY t *;"
+                , "ANALYZE ONLY t *;"
+                , "VACUUM ONLY t *;"
+                , "CREATE INDEX idx ON ONLY t * (a);"
                 ]
                 (rejectInvalid PostgreSQL)
-            for_ ["BEGIN READ ONLY, READ WRITE;", "START TRANSACTION READ ONLY, READ WRITE;"] $
-                rejectInvalid DuckDB
+            for_ [MySQL, MariaDB, SQLite, DuckDB, ClickHouse] \d -> do
+                rejectInvalid d "ALTER TABLE ONLY (t) ADD COLUMN c INT;"
+                rejectInvalid d "UPDATE ONLY (t) SET a = 1;"
+                rejectInvalid d "DELETE FROM ONLY (t);"
+                rejectInvalid d "SELECT * FROM t *;"
+                rejectInvalid d "CREATE INDEX idx ON ONLY t (a);"
+            for_ [MySQL, MariaDB, DuckDB, ClickHouse] (`rejectInvalid` "TRUNCATE ONLY (t);")
+            for_ [PostgreSQL, MySQL, MariaDB, DuckDB] (`rejectInvalid` "TABLE ONLY t *;")
+            for_ [MySQL, MariaDB, DuckDB] (`rejectInvalid` "TABLE ONLY (t);")
+            for_
+                [ "BEGIN READ ONLY, READ WRITE;"
+                , "START TRANSACTION READ ONLY, READ WRITE;"
+                , "SET LOCAL x = 1;"
+                , "CREATE OR REPLACE TEMP TYPE IF NOT EXISTS dyn_enum AS ENUM (SELECT x FROM tbl);"
+                ]
+                $ rejectInvalid DuckDB
             for_ [MySQL, MariaDB] \d -> do
                 rejectInvalid d "SELECT EXTRACT(EPOCH FROM d) FROM t;"
                 rejectInvalid d "SELECT EXTRACT(FOO FROM d) FROM t;"
@@ -242,13 +402,84 @@ round2AuditParserTests =
                 (rejectInvalid MariaDB)
             for_
                 [ "SELECT EXTRACT(FOO FROM d) FROM t;"
+                , "SELECT EXTRACT(DAY FROM d) OVER () FROM t;"
+                , "SELECT EXTRACT(DAY FROM d) FILTER (WHERE a > 0) FROM t;"
                 , "SELECT SUBSTRING(s FOR 2 FROM 1) FROM t;"
                 , "SELECT SUBSTRING(s, 1) OVER () FROM t;"
                 , "SELECT POSITION('a', s ORDER BY s) FROM t;"
                 , "SELECT ABS(a ORDER BY a) FROM t;"
                 , "SELECT COUNT(a ORDER BY a) FROM t;"
+                , "SELECT GROUP_CONCAT(a ORDER BY b) FROM t;"
+                , "SELECT GROUP_CONCAT(a SEPARATOR ',') FROM t;"
+                , "SET SESSION a = 1;"
+                , "SET LOCAL a = 1;"
+                , "SET GLOBAL a = 1;"
+                , "SET a TO 1;"
+                , "SET a = ON;"
+                , "SET a = OFF;"
+                , "SET a = YES;"
+                , "SET a = NO;"
+                , "SET a = MEMORY;"
+                , "SET a = ALL;"
+                , "SET a = NONE;"
                 ]
                 (rejectInvalid ClickHouse)
+            for_
+                [ "SELECT GROUP_CONCAT(a LIMIT 2) FROM t;"
+                , "SELECT GROUP_CONCAT(a SEPARATOR ',' LIMIT 2) FROM t;"
+                ]
+                (rejectInvalid MySQL)
+            for_
+                [ "SELECT GROUP_CONCAT(a SEPARATOR NULL) FROM t;"
+                , "SELECT GROUP_CONCAT(a SEPARATOR 123) FROM t;"
+                , "SELECT GROUP_CONCAT(a SEPARATOR _utf8mb4',') FROM t;"
+                , "SELECT MAX(a SEPARATOR ',') FROM t;"
+                , "SELECT GROUP_CONCAT(a LIMIT 2 SEPARATOR ',') FROM t;"
+                , "SET x TO 1;"
+                ]
+                (\sql -> rejectInvalid MySQL sql *> rejectInvalid MariaDB sql)
+            for_
+                [ "SET GLOBAL x = 1;"
+                , "SET x = ALL;"
+                , "CREATE TYPE IF NOT EXISTS t1 AS ENUM ('a');"
+                , "CREATE OR REPLACE TYPE t1 AS ENUM ('a');"
+                , "CREATE TEMP TYPE t1 AS ENUM ('a');"
+                , "ALTER TYPE IF EXISTS mood ADD VALUE 'c';"
+                , "ALTER TYPE mood ADD VALUE 123;"
+                , "ALTER TYPE mood RENAME VALUE 'a' TO 'b', ADD VALUE 'c';"
+                , "CREATE DOMAIN IF NOT EXISTS d1 AS INT;"
+                , "CREATE DOMAIN d1 AS INT CHECK (VALUE > 0) NOT VALID;"
+                , "ALTER DOMAIN IF EXISTS d1 SET NOT NULL;"
+                , "ALTER STATISTICS IF EXISTS s1 RENAME TO s2;"
+                , "ALTER STATISTICS IF EXISTS s1 SET SCHEMA s2;"
+                , "ALTER STATISTICS IF EXISTS s1 OWNER TO u;"
+                , "SELECT GROUP_CONCAT(a SEPARATOR ',') FROM t;"
+                ]
+                (rejectInvalid PostgreSQL)
+            for_
+                [ "SET x = ON;"
+                , "SET x = ALL;"
+                , "SELECT EXTRACT(DAY FROM d) OVER () FROM t;"
+                , "SELECT GROUP_CONCAT(a SEPARATOR ',') FROM t;"
+                , "SELECT GROUP_CONCAT(a LIMIT 2) FROM t;"
+                , "CREATE TYPE comp AS (a INT);"
+                , "CREATE TYPE box;"
+                , "ALTER TYPE mood ADD VALUE 'c';"
+                , "CREATE DOMAIN d1 AS INT;"
+                , "DROP DOMAIN d1;"
+                , "CREATE STATISTICS s1 ON a FROM t;"
+                , "DROP STATISTICS s1;"
+                , "DROP TYPE t1, t2;"
+                ]
+                (rejectInvalid DuckDB)
+            for_ [PostgreSQL, DuckDB] (`rejectInvalid` "SET x = 1, y = 2;")
+            for_ [MySQL, MariaDB, SQLite, ClickHouse] \d -> do
+                rejectInvalid d "CREATE TYPE t1 AS ENUM ('a');"
+                rejectInvalid d "DROP TYPE t1;"
+                rejectInvalid d "CREATE DOMAIN d1 AS INT;"
+                rejectInvalid d "DROP DOMAIN d1;"
+                rejectInvalid d "CREATE STATISTICS s1 ON a FROM t;"
+                rejectInvalid d "DROP STATISTICS s1;"
         ]
 
 boundaryRegressions :: TestTree

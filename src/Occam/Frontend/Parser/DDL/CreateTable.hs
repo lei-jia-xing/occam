@@ -678,6 +678,8 @@ parseColumnConstraint allowReferences = do
                         ["CURRENT_TIMESTAMP", "NOW", "LOCALTIME", "LOCALTIMESTAMP", "UTC_TIMESTAMP", "UTC_DATE", "UTC_TIME"]
                         raw ->
                         null (functionParamArgs fn)
+                            && isNothing (functionSeparator fn)
+                            && isNothing (functionLimit fn)
                             && null (functionWithinGroup fn)
                             && isNothing (functionFilter fn)
                             && isNothing (functionOver fn)

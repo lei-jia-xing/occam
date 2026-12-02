@@ -13,6 +13,9 @@ module Occam.Dependency.Alter (
     renameConstraintName,
     validateConstraintValue,
     indexKeyName,
+    processAlterType,
+    processAlterDomain,
+    processAlterStatistics,
 ) where
 
 import Control.Monad.Trans.State.Strict (State, get, modify')
@@ -23,51 +26,75 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
     AlterChange (..),
+    AlterDomainAction (..),
+    AlterDomainDef (..),
+    AlterStatisticsAction (..),
+    AlterStatisticsDef (..),
     AlterTable (..),
+    AlterTypeAction (..),
+    AlterTypeDef (..),
     ColumnDef (..),
     Constraint (..),
     ConstraintValidity (..),
     DropMode (..),
     ForeignKey (..),
     Ident (..),
+    Name (..),
     NameRef (..),
     PartitionLink (..),
     ReadMode (..),
     RelationKind (..),
+    lowerIdent,
  )
 import Occam.Core.Types (StatementId)
-import Occam.Dependency.Barrier (relationTouchKeys)
+import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchKeys, typeTouchKeys)
+import Occam.Dependency.Define (resolveTypeOrDomainDeps)
 import Occam.Dependency.Drop (removeRelationCascade)
 import Occam.Dependency.Query (
     allForeignKeys,
     constraintColumnsOf,
+    domainStateAllDeps,
     installConstraints,
     referencedParentColumns,
     relationAllDeps,
     relationConstraintDeps,
     relationDefinitionDeps,
     relationReadDeps,
+    schemaPrefixDeps,
+    statsStateDeps,
+    typeStateAllDeps,
     viewSourceRequirements,
  )
-import Occam.Dependency.Resolve (resolveRelationKeys)
+import Occam.Dependency.Resolve (
+    resolveDomainKeys,
+    resolveRelationKeys,
+    resolveStatisticsKeys,
+    resolveTypeKeys,
+ )
 import Occam.Dependency.State (
     Catalog (..),
     ConstraintIdentity (..),
     ConstraintKey (..),
     ConstraintState (..),
+    DomainState (..),
     Eval (..),
     IndexKey (..),
     IndexState (..),
     RelationKey (..),
     RelationState (..),
     SessionState,
+    StatisticsState (..),
+    TypeState (..),
     addDeps,
     addTouches,
     ambiguousMutation,
     deleteConstraint,
     deleteIndex,
+    deleteStatistics,
     insertRelation,
     lookupRelation,
+    modifyCatalog,
+    modifyRelation,
     nameLast,
     newRelation,
  )
@@ -297,8 +324,8 @@ applyAlterChange session sid key current change =
             applyValidateConstraint current name
         DropIndexChange name ->
             applyDropIndexChange current name
-        AlterColumn column _ _ _ ->
-            applyAlterColumn current column
+        AlterColumn column _ _ _ replacesType ->
+            applyAlterColumn current column replacesType
         OtherChange _ -> current
 
 applyAddColumn ::
@@ -325,6 +352,7 @@ applyAddColumn session sid key (catalog, relation) column constraints =
 data DropColumnEffects = DropColumnEffects
     { dceSameTableConstraints :: ![ConstraintKey]
     , dceSameTableIndexes :: ![IndexKey]
+    , dceSameTableStatistics :: ![Name]
     , dceCrossTableConstraints :: ![ConstraintKey]
     , dceSelfParentConstraints :: ![ConstraintKey]
     , dceDependentViews :: ![RelationKey]
@@ -351,6 +379,12 @@ dropColumnEffects session catalog key relation column =
                 || case constraint of
                     ForeignKeyConstraint foreignKey -> isParentColumn foreignKey
                     _ -> False
+            ]
+        sameTableStatistics =
+            [ statsName
+            | statsName <- Set.toList (relStatistics relation)
+            , Just state <- [Map.lookup statsName (catalogStatistics catalog)]
+            , any (\col -> lowerIdent col == lowerIdent column) (statsStateColumns state)
             ]
         sameTableIndexes =
             [ indexKey
@@ -379,6 +413,7 @@ dropColumnEffects session catalog key relation column =
      in DropColumnEffects
             { dceSameTableConstraints = sameTableKeys
             , dceSameTableIndexes = sameTableIndexes
+            , dceSameTableStatistics = sameTableStatistics
             , dceCrossTableConstraints = crossTableKeys
             , dceSelfParentConstraints = selfParentKeys
             , dceDependentViews = dependentViews
@@ -400,6 +435,7 @@ applyDropColumn session key (catalog, relation) column cascade =
                     then dceCrossTableConstraints effects ++ dceSelfParentConstraints effects
                     else []
         removedIndexes = dceSameTableIndexes effects
+        removedStats = dceSameTableStatistics effects
         catalog1 =
             if cascade
                 then
@@ -410,15 +446,24 @@ applyDropColumn session key (catalog, relation) column cascade =
                 else catalog
         catalog2 =
             Foldable.foldl'
-                (flip deleteIndex)
-                (Foldable.foldl' (flip deleteConstraint) catalog1 removedConstraints)
-                removedIndexes
+                (flip deleteStatistics)
+                ( Foldable.foldl'
+                    (flip deleteIndex)
+                    (Foldable.foldl' (flip deleteConstraint) catalog1 removedConstraints)
+                    removedIndexes
+                )
+                removedStats
+        colLower = lowerIdent column
+        withoutCol = Map.filterWithKey (\k _ -> lowerIdent k /= colLower)
         relation1 =
             relation
                 { relColumns = Set.delete column (relColumns relation)
                 , relColumnWrites = Map.delete column (relColumnWrites relation)
                 , relConstraints = relConstraints relation `Set.difference` Set.fromList removedConstraints
                 , relIndexes = relIndexes relation `Set.difference` Set.fromList removedIndexes
+                , relStatistics = relStatistics relation `Set.difference` Set.fromList removedStats
+                , relColumnTypes = withoutCol (relColumnTypes relation)
+                , relColumnDomains = withoutCol (relColumnDomains relation)
                 }
      in if not cascade && dceHasExternalDependents effects
             then (catalog, relation)
@@ -587,9 +632,20 @@ applyDropIndexChange (catalog, relation) name =
             }
         )
 
-applyAlterColumn :: (Catalog, RelationState) -> Ident -> (Catalog, RelationState)
-applyAlterColumn (catalog, relation) column =
-    (catalog, relation {relColumns = Set.insert column (relColumns relation)})
+applyAlterColumn :: (Catalog, RelationState) -> Ident -> Bool -> (Catalog, RelationState)
+applyAlterColumn (catalog, relation) column replacesType =
+    ( catalog
+    , relation
+        { relColumns = Set.insert column (relColumns relation)
+        , relColumnTypes =
+            if replacesType then removeCol column (relColumnTypes relation) else relColumnTypes relation
+        , relColumnDomains =
+            if replacesType then removeCol column (relColumnDomains relation) else relColumnDomains relation
+        }
+    )
+    where
+        colLower = lowerIdent column
+        removeCol _ = Map.filterWithKey (\k _ -> lowerIdent k /= colLower)
 
 -- | Replace a constraint's name while preserving its normalized definition.
 renameConstraintName :: Ident -> Constraint -> Constraint
@@ -623,3 +679,191 @@ indexKeyName indexKey =
     case indexKey of
         NamedIndexKey name -> nameLast name
         TableIndexKey _ name -> Just name
+
+renameObjectBase :: Name -> Ident -> Name
+renameObjectBase (Name parts) newIdent = case reverse parts of
+    _ : revPrefix -> Name (reverse (newIdent : revPrefix))
+    [] -> Name [newIdent]
+
+moveObjectSchema :: Name -> Name -> Name
+moveObjectSchema (Name parts) (Name schemaParts) = case reverse parts of
+    base : _ -> Name (schemaParts ++ [base])
+    [] -> Name schemaParts
+
+replaceNameInSet :: Name -> Name -> Set Name -> Set Name
+replaceNameInSet oldKey newKey s
+    | Set.member oldKey s = Set.insert newKey (Set.delete oldKey s)
+    | otherwise = s
+
+renameTypeKeyInCatalog :: Name -> Name -> TypeState -> Catalog -> Catalog
+renameTypeKeyInCatalog oldKey newKey newState catalog =
+    catalog
+        { catalogTypes =
+            Map.insert
+                newKey
+                newState
+                (Map.map fixType (Map.delete oldKey (catalogTypes catalog)))
+        , catalogDomains = Map.map fixDomain (catalogDomains catalog)
+        , catalogRelations = Map.map fixRel (catalogRelations catalog)
+        }
+    where
+        fixType st = st {typeStateDepTypes = replaceNameInSet oldKey newKey (typeStateDepTypes st)}
+        fixDomain st = st {domainStateDepTypes = replaceNameInSet oldKey newKey (domainStateDepTypes st)}
+        fixRel rel =
+            rel
+                { relTableTypes = replaceNameInSet oldKey newKey (relTableTypes rel)
+                , relColumnTypes = Map.map (replaceNameInSet oldKey newKey) (relColumnTypes rel)
+                }
+
+renameDomainKeyInCatalog :: Name -> Name -> DomainState -> Catalog -> Catalog
+renameDomainKeyInCatalog oldKey newKey newState catalog =
+    catalog
+        { catalogTypes = Map.map fixType (catalogTypes catalog)
+        , catalogDomains =
+            Map.insert
+                newKey
+                newState
+                (Map.map fixDomain (Map.delete oldKey (catalogDomains catalog)))
+        , catalogRelations = Map.map fixRel (catalogRelations catalog)
+        }
+    where
+        fixType st = st {typeStateDepDomains = replaceNameInSet oldKey newKey (typeStateDepDomains st)}
+        fixDomain st = st {domainStateDepDomains = replaceNameInSet oldKey newKey (domainStateDepDomains st)}
+        fixRel rel =
+            rel
+                { relTableDomains = replaceNameInSet oldKey newKey (relTableDomains rel)
+                , relColumnDomains = Map.map (replaceNameInSet oldKey newKey) (relColumnDomains rel)
+                }
+
+-- | Apply metadata updates and dependency tracking for @ALTER TYPE@.
+processAlterType :: StatementId -> AlterTypeDef -> State Eval ()
+processAlterType sid op = do
+    initial <- get
+    let session = evalSession initial
+        catalog = evalCatalog initial
+        candidateKeys = resolveTypeKeys session catalog (alterTypeTarget op)
+        matched =
+            [ (key, st)
+            | key <- candidateKeys
+            , Just st <- [Map.lookup key (catalogTypes catalog)]
+            ]
+        refTypeNames = case alterTypeAction op of
+            AlterTypeAddAttribute _ (Just ty) -> [ty]
+            AlterTypeAlterAttribute _ (Just ty) -> [ty]
+            _ -> []
+        (refDeps, depTypes, depDomains) = resolveTypeOrDomainDeps session catalog refTypeNames
+        targetDeps = Set.unions [typeStateAllDeps catalog k | (k, _) <- matched]
+        targetTouches =
+            concatMap typeTouchKeys candidateKeys
+                ++ concatMap typeTouchKeys (Set.toList depTypes)
+                ++ concatMap domainTouchKeys (Set.toList depDomains)
+    case matched of
+        _ : _ : _ -> modify' ambiguousMutation
+        [] -> modify' (addTouches targetTouches . addDeps (targetDeps `Set.union` refDeps))
+        [(oldKey, st)] -> do
+            let (mNewKey, extraDeps, extraTouches) = case alterTypeAction op of
+                    AlterTypeRename newIdent ->
+                        let newKey = renameObjectBase oldKey newIdent
+                         in (Just newKey, Set.empty, typeTouchKeys newKey)
+                    AlterTypeSetSchema newSchema ->
+                        let newKey = moveObjectSchema oldKey newSchema
+                         in (Just newKey, schemaPrefixDeps catalog newKey, typeTouchKeys newKey)
+                    _ -> (Nothing, Set.empty, [])
+                updatedState =
+                    st
+                        { typeStateMutations = Set.insert sid (typeStateMutations st)
+                        , typeStateDepTypes = Set.union depTypes (typeStateDepTypes st)
+                        , typeStateDepDomains = Set.union depDomains (typeStateDepDomains st)
+                        }
+                updateCatalog cat = case mNewKey of
+                    Just newKey -> renameTypeKeyInCatalog oldKey newKey updatedState cat
+                    Nothing -> cat {catalogTypes = Map.insert oldKey updatedState (catalogTypes cat)}
+            modify' $
+                addTouches (targetTouches ++ extraTouches)
+                    . addDeps (targetDeps `Set.union` refDeps `Set.union` extraDeps)
+                    . modifyCatalog updateCatalog
+
+-- | Apply metadata updates and dependency tracking for @ALTER DOMAIN@.
+processAlterDomain :: StatementId -> AlterDomainDef -> State Eval ()
+processAlterDomain sid op = do
+    initial <- get
+    let session = evalSession initial
+        catalog = evalCatalog initial
+        candidateKeys = resolveDomainKeys session catalog (alterDomainTarget op)
+        matched =
+            [ (key, st)
+            | key <- candidateKeys
+            , Just st <- [Map.lookup key (catalogDomains catalog)]
+            ]
+        targetDeps = Set.unions [domainStateAllDeps catalog k | (k, _) <- matched]
+        targetTouches = concatMap domainTouchKeys candidateKeys
+    case matched of
+        _ : _ : _ -> modify' ambiguousMutation
+        [] -> modify' (addTouches targetTouches . addDeps targetDeps)
+        [(oldKey, st)] -> do
+            let (mNewKey, extraDeps, extraTouches) = case alterDomainAction op of
+                    AlterDomainRename newIdent ->
+                        let newKey = renameObjectBase oldKey newIdent
+                         in (Just newKey, Set.empty, domainTouchKeys newKey)
+                    AlterDomainSetSchema newSchema ->
+                        let newKey = moveObjectSchema oldKey newSchema
+                         in (Just newKey, schemaPrefixDeps catalog newKey, domainTouchKeys newKey)
+                    _ -> (Nothing, Set.empty, [])
+                updatedState = st {domainStateMutations = Set.insert sid (domainStateMutations st)}
+                updateCatalog cat = case mNewKey of
+                    Just newKey -> renameDomainKeyInCatalog oldKey newKey updatedState cat
+                    Nothing -> cat {catalogDomains = Map.insert oldKey updatedState (catalogDomains cat)}
+            modify' $
+                addTouches (targetTouches ++ extraTouches)
+                    . addDeps (targetDeps `Set.union` extraDeps)
+                    . modifyCatalog updateCatalog
+
+-- | Apply metadata updates and dependency tracking for @ALTER STATISTICS@.
+processAlterStatistics :: StatementId -> AlterStatisticsDef -> State Eval ()
+processAlterStatistics sid op = do
+    initial <- get
+    let session = evalSession initial
+        catalog = evalCatalog initial
+        candidateKeys = resolveStatisticsKeys session catalog (alterStatsTarget op)
+        matched =
+            [ (key, st)
+            | key <- candidateKeys
+            , Just st <- [Map.lookup key (catalogStatistics catalog)]
+            ]
+        targetDeps = Set.unions [statsStateDeps st | (_, st) <- matched]
+        targetTouches =
+            [ tk
+            | key <- candidateKeys
+            , let mTbl = statsStateTable <$> Map.lookup key (catalogStatistics catalog)
+            , tk <- statsTouchKeys key mTbl
+            ]
+    case matched of
+        _ : _ : _ -> modify' ambiguousMutation
+        [] -> modify' (addTouches targetTouches . addDeps targetDeps)
+        [(oldKey, st)] -> do
+            let tableKey = statsStateTable st
+                (mNewKey, extraDeps, extraTouches) = case alterStatsAction op of
+                    AlterStatisticsRename newIdent ->
+                        let newKey = renameObjectBase oldKey newIdent
+                         in (Just newKey, Set.empty, statsTouchKeys newKey (Just tableKey))
+                    AlterStatisticsSetSchema newSchema ->
+                        let newKey = moveObjectSchema oldKey newSchema
+                         in (Just newKey, schemaPrefixDeps catalog newKey, statsTouchKeys newKey (Just tableKey))
+                    _ -> (Nothing, Set.empty, [])
+                updatedState = st {statsStateMutations = Set.insert sid (statsStateMutations st)}
+                updateCatalog cat = case mNewKey of
+                    Just newKey ->
+                        modifyRelation
+                            tableKey
+                            (\rel -> rel {relStatistics = Set.insert newKey (Set.delete oldKey (relStatistics rel))})
+                            ( cat
+                                { catalogStatistics =
+                                    Map.insert newKey updatedState (Map.delete oldKey (catalogStatistics cat))
+                                }
+                            )
+                    Nothing ->
+                        cat {catalogStatistics = Map.insert oldKey updatedState (catalogStatistics cat)}
+            modify' $
+                addTouches (targetTouches ++ extraTouches)
+                    . addDeps (targetDeps `Set.union` extraDeps)
+                    . modifyCatalog updateCatalog

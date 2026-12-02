@@ -19,7 +19,6 @@ module Occam.Frontend.Parser.Stmt.DML (
 import Control.Monad (when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
-import Data.Foldable (traverse_)
 import Data.Functor (void, ($>))
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Occam.Frontend.AST.DML
@@ -183,16 +182,13 @@ parseAssignment = withLocated do
 parseUpdateFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located UpdateStmt)
 parseUpdateFrom start mWith = do
     _ <- expectWordCI "UPDATE"
-    onlyTok <- matchWordCI "ONLY"
-    traverse_
-        (\tok -> requireSupport (dmlUpdateOnly . gramDml) (locSpan tok) "UPDATE ... ONLY")
-        onlyTok
-    let only = isJust onlyTok
     multiTableUpdate <- allowSupport (dmlMultiTableUpdate . gramDml)
-    targets <-
+    (only, targets) <-
         if multiTableUpdate
-            then parseFromClause
-            else FromClause . (: []) <$> withLocated (singleUpdateTarget only)
+            then (False,) <$> parseFromClause
+            else do
+                tr <- withLocated singleUpdateTarget
+                pure (tableRefOnly (locValue tr), FromClause [tr])
     _ <- expectWordCI "SET"
     assignments <- parseAssignmentList
     fromClause <- whenWordTok "FROM" \tok -> do
@@ -221,14 +217,13 @@ parseUpdateFrom start mWith = do
             , updateReturning = returning
             }
     where
-        singleUpdateTarget isOnly = do
-            name <- parseName
-            includeDescendants <-
-                matchTok TokStar >>= \case
-                    Just starTok -> do
-                        _ <- requireSupport (dmlUpdateStar . gramDml) (locSpan starTok) "UPDATE table * descendant marker"
-                        pure True
-                    Nothing -> pure False
+        singleUpdateTarget = do
+            (name, isOnly, includeDescendants) <-
+                parseRelationExprWithStar
+                    (dmlUpdateOnly . gramDml)
+                    (dmlUpdateStar . gramDml)
+                    "UPDATE ... ONLY"
+                    "UPDATE table * descendant marker"
             alias <- parseOptionalAlias False
             pure
                 (TableRef isOnly (L (locSpan name) (TableSourceName name)) includeDescendants alias False Nothing [])
@@ -240,14 +235,10 @@ parseDeleteFrom start mWith = do
     multiTableDelete <- allowSupport (dmlMultiTableDelete . gramDml)
     (only, includeDescendants, table, alias, targets, fromTables, usingClause) <-
         matchWordCI "FROM" >>= \case
-            Just _ -> do
-                onlyTok <- matchWordCI "ONLY"
-                traverse_
-                    (\tok -> requireSupport (dmlDeleteOnly . gramDml) (locSpan tok) "DELETE FROM ONLY")
-                    onlyTok
-                table <- parseName
+            Just _ ->
                 if multiTableDelete
                     then do
+                        table <- parseName
                         first <- parseDeleteTargetSuffix table
                         rest <- manyPrefix (matchTok TokComma) parseDeleteTarget
                         if deleteTargetHasStar (locValue first) || not (null rest)
@@ -259,18 +250,17 @@ parseDeleteFrom start mWith = do
                                 usingClause <- whenWord "USING" parseFromClause
                                 pure (False, False, table, alias, [first | isJust usingClause], Nothing, usingClause)
                     else do
-                        desc <-
-                            matchTok TokStar >>= \case
-                                Just starTok -> do
-                                    _ <-
-                                        requireSupport (dmlDeleteStar . gramDml) (locSpan starTok) "DELETE FROM table * descendant marker"
-                                    pure True
-                                Nothing -> pure False
+                        (table, isOnly, desc) <-
+                            parseRelationExprWithStar
+                                (dmlDeleteOnly . gramDml)
+                                (dmlDeleteStar . gramDml)
+                                "DELETE FROM ONLY"
+                                "DELETE FROM table * descendant marker"
                         alias <- parseOptionalAlias False
                         usingClause <- whenWordTok "USING" \tok -> do
                             _ <- requireSupport (dmlDeleteUsing . gramDml) (locSpan tok) "DELETE ... USING"
                             parseFromClause
-                        pure (isJust onlyTok, desc, table, alias, [], Nothing, usingClause)
+                        pure (isOnly, desc, table, alias, [], Nothing, usingClause)
             Nothing -> do
                 sp <- currentSpan
                 _ <- requireSupport (dmlMultiTableDelete . gramDml) sp "multi-table DELETE"
@@ -329,7 +319,8 @@ parseMergeFrom start mWith = do
     mergeTok <- expectWordCI "MERGE"
     _ <- requireSupport (dmlMerge . gramDml) (locSpan mergeTok) "MERGE"
     _ <- expectWordCI "INTO"
-    target <- parseName
+    (target, targetOnly) <-
+        parseRelationExprIfSupported (qryFromOnly . gramQuery) (qryFromDescendantStar . gramQuery)
     targetAlias <- parseOptionalAlias False
     _ <- expectWordCI "USING"
     source <- parseTableRef
@@ -341,6 +332,7 @@ parseMergeFrom start mWith = do
         start
         MergeStmt
             { mergeWith = mWith
+            , mergeOnly = targetOnly
             , mergeTarget = target
             , mergeTargetAlias = targetAlias
             , mergeSource = source

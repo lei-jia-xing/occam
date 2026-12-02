@@ -111,8 +111,14 @@ isDeferredOrDropOp = \case
     DefineViewOp _ -> True
     DefineTriggerOp _ -> True
     DefineIndexOp _ -> True
+    DefineTypeOp _ -> True
+    DefineDomainOp _ -> True
+    DefineStatisticsOp _ -> True
     DropCatalogOp _ -> True
     AlterTableOp _ -> True
+    AlterTypeOp _ -> True
+    AlterDomainOp _ -> True
+    AlterStatisticsOp _ -> True
     _ -> False
 
 baseRelName :: Name -> Text

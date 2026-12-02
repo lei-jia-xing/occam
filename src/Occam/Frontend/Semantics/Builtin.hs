@@ -69,6 +69,8 @@ isPureDeterministicCallInCtx ctx fn =
             AST.functionDistinct fn
                 || not (null (AST.functionParamArgs fn))
                 || not (null (AST.functionOrderBy fn))
+                || isJust (AST.functionSeparator fn)
+                || isJust (AST.functionLimit fn)
                 || not (null (AST.functionWithinGroup fn))
                 || isJust (AST.functionFilter fn)
         needsWin = isJust (AST.functionOver fn)

@@ -36,6 +36,12 @@ module Occam.Dependency.Transaction (
     stripConstraintRestored,
     restoreDefinitionMap,
     stripDefinitionRestored,
+    restoreTypeMap,
+    stripTypeRestored,
+    restoreDomainMap,
+    stripDomainRestored,
+    restoreStatisticsMap,
+    stripStatisticsRestored,
 ) where
 
 import Data.Foldable qualified as Foldable
@@ -60,6 +66,7 @@ import Occam.Dependency.State (
     ConstraintKey,
     ConstraintState (..),
     DefinitionState (..),
+    DomainState (..),
     IndexKey,
     IndexState (..),
     RelationKey (..),
@@ -69,9 +76,11 @@ import Occam.Dependency.State (
     SequenceKey,
     SequenceState (..),
     SessionState (..),
+    StatisticsState (..),
     TriggerKey,
     TriggerState (..),
     TxFrame (..),
+    TypeState (..),
     clearTransactionSession,
     lookupRelation,
     newRelation,
@@ -346,7 +355,11 @@ restoreCatalog sid snapshot current =
             , catalogForeignKeys = fks
             , catalogChildRelations = children
             , catalogTypes =
-                restoreDefinitionMap sid (catalogTypes snapshot) (catalogTypes current)
+                restoreTypeMap sid (catalogTypes snapshot) (catalogTypes current)
+            , catalogDomains =
+                restoreDomainMap sid (catalogDomains snapshot) (catalogDomains current)
+            , catalogStatistics =
+                restoreStatisticsMap sid snapshot current
             , catalogSchemas =
                 restoreDefinitionMap sid (catalogSchemas snapshot) (catalogSchemas current)
             , catalogNextUnnamedConstraint =
@@ -622,3 +635,83 @@ restoreDefinitionMap = restoreMap definitionRestorePolicy
 -- | Clear the marker recording which statement restored a definition.
 stripDefinitionRestored :: DefinitionState -> DefinitionState
 stripDefinitionRestored state = state {definitionRestoredBy = Nothing}
+
+typeRestorePolicy :: RestorePolicy TypeState
+typeRestorePolicy =
+    RestorePolicy
+        { policyMark = \sid state -> state {typeStateRestoredBy = Just sid}
+        , policyStrip = stripTypeRestored
+        , policyKeepsBoth = \_ _ -> False
+        , policyKeepsSnapshot = const False
+        , policyKeepsCurrent = const False
+        }
+
+-- | Restore user-defined type states from a transaction snapshot.
+restoreTypeMap ::
+    StatementId ->
+    Map Name TypeState ->
+    Map Name TypeState ->
+    Map Name TypeState
+restoreTypeMap = restoreMap typeRestorePolicy
+
+-- | Clear the marker recording which statement restored a type.
+stripTypeRestored :: TypeState -> TypeState
+stripTypeRestored state = state {typeStateRestoredBy = Nothing}
+
+domainRestorePolicy :: RestorePolicy DomainState
+domainRestorePolicy =
+    RestorePolicy
+        { policyMark = \sid state -> state {domainStateRestoredBy = Just sid}
+        , policyStrip = stripDomainRestored
+        , policyKeepsBoth = \_ _ -> False
+        , policyKeepsSnapshot = const False
+        , policyKeepsCurrent = const False
+        }
+
+-- | Restore domain states from a transaction snapshot.
+restoreDomainMap ::
+    StatementId ->
+    Map Name DomainState ->
+    Map Name DomainState ->
+    Map Name DomainState
+restoreDomainMap = restoreMap domainRestorePolicy
+
+-- | Clear the marker recording which statement restored a domain.
+stripDomainRestored :: DomainState -> DomainState
+stripDomainRestored state = state {domainStateRestoredBy = Nothing}
+
+statisticsRestorePolicy :: Catalog -> Catalog -> RestorePolicy StatisticsState
+statisticsRestorePolicy snapshot current =
+    RestorePolicy
+        { policyMark = \sid state -> state {statsStateRestoredBy = Just sid}
+        , policyStrip = stripStatisticsRestored
+        , policyKeepsBoth = nonTransactionalStatistics snapshot current
+        , policyKeepsSnapshot = not . statisticsTransactionalIn snapshot
+        , policyKeepsCurrent = not . statisticsTransactionalIn current
+        }
+
+-- | Restore extended statistics states using the transactional status of their owning relations.
+restoreStatisticsMap ::
+    StatementId ->
+    Catalog ->
+    Catalog ->
+    Map Name StatisticsState
+restoreStatisticsMap sid snapshot current =
+    restoreMap
+        (statisticsRestorePolicy snapshot current)
+        sid
+        (catalogStatistics snapshot)
+        (catalogStatistics current)
+
+nonTransactionalStatistics :: Catalog -> Catalog -> StatisticsState -> StatisticsState -> Bool
+nonTransactionalStatistics snapshot current left right =
+    not (statisticsTransactionalIn snapshot left)
+        || not (statisticsTransactionalIn current right)
+
+statisticsTransactionalIn :: Catalog -> StatisticsState -> Bool
+statisticsTransactionalIn catalog state =
+    maybe True relTransactional (lookupRelation catalog (statsStateTable state))
+
+-- | Clear the marker recording which statement restored a statistics object.
+stripStatisticsRestored :: StatisticsState -> StatisticsState
+stripStatisticsRestored state = state {statsStateRestoredBy = Nothing}

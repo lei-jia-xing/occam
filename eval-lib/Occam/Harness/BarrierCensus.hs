@@ -34,14 +34,14 @@ data BarrierCensusGate = BarrierCensusGate
     }
     deriving (Eq, Show)
 
--- | Post-Phase-5 real-fuzz census thresholds (strictly below baseline 40 global / 97 actions / 53 unknown-stmt).
+-- | Post-Phase-6 real-fuzz census thresholds (65 actions / 13 unknown-stmt / 20 global cases / 0 syntax errors).
 defaultRealFuzzGate :: BarrierCensusGate
 defaultRealFuzzGate =
     BarrierCensusGate
         { gateMaxSyntaxErrors = 0
         , gateMaxGlobalFenceCases = 20
-        , gateMaxBarrierActions = 76
-        , gateMaxUnknownStatementBarriers = 14
+        , gateMaxBarrierActions = 65
+        , gateMaxUnknownStatementBarriers = 13
         }
 
 data CaseCensus = CaseCensus

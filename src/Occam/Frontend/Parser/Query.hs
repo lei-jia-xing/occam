@@ -345,7 +345,9 @@ parseQueryPrimary = evalContT do
     onWordTok "VALUES" \tok -> locatedSpanning (locSpan tok) . QueryBodyValues =<< parseValueRows
     onWordTok "TABLE" \tok -> do
         _ <- requireSupport (qryStandaloneTable . gramQuery) (locSpan tok) "standalone TABLE query"
-        locatedSpanning (locSpan tok) . QueryBodyTable =<< parseName
+        (name, onlyFlag) <-
+            parseRelationExprIfSupported (qryFromOnly . gramQuery) (qryFromDescendantStar . gramQuery)
+        locatedSpanning (locSpan tok) (QueryBodyTable name onlyFlag)
     onWordTok "FROM" \tok -> do
         _ <- requireSupport (qryFromFirst . gramQuery) (locSpan tok) "FROM-first query"
         fromClause <- parseFromClause
@@ -620,26 +622,15 @@ parseFromClause = FromClause <$> parseCommaSeparated parseTableRef
 parseTableRef :: P (Located TableRef)
 parseTableRef = withLocated do
     allowOnly <- allowSupport (qryFromOnly . gramQuery)
-    onlyFlag <-
+    mOnlyName <-
         if allowOnly
-            then do
-                isOnly <- wordIsCurrent "ONLY"
-                nextTok <- peekTokAt 1
-                startsTarget <- case nextTok of
-                    Just (L _ (TokWord wt))
-                        | Just uw <- unquotedWord wt ->
-                            if asciiEqCI "AS" (wordRaw uw)
-                                then pure False
-                                else tokenStartsBareAliasP nextTok
-                        | otherwise -> pure True
-                    _ -> pure False
-                if isOnly && startsTarget
-                    then expectWordCI "ONLY" $> True
-                    else pure False
-            else pure False
-    source <- parseTableSource
-    includeDescendants <- case locValue source of
-        TableSourceName _ ->
+            then whenWordTok "ONLY" (const parseOnlyTarget)
+            else pure Nothing
+    (onlyFlag, source) <- case mOnlyName of
+        Just name -> pure (True, L (locSpan name) (TableSourceName name))
+        Nothing -> (False,) <$> parseTableSource
+    includeDescendants <- case (onlyFlag, locValue source) of
+        (False, TableSourceName _) ->
             matchTok TokStar >>= \case
                 Just starTok -> do
                     _ <-
@@ -872,6 +863,9 @@ parseTableSourceBase = do
                 rows <- parseValuesRows
                 locatedSpanning tokSp (TableSourceValues rows)
             | otherwise -> do
+                allowOnly <- allowSupport (qryFromOnly . gramQuery)
+                when (allowOnly && maybe False (asciiEqCI "ONLY" . wordRaw) (unquotedWord wt)) $
+                    throwParse ParseUnexpectedToken tokSp "ONLY cannot be used as an unquoted relation name here"
                 name <- parseName
                 mSpecial <- tryParseSpecialTableFunc exprCallbacks name
                 case mSpecial of

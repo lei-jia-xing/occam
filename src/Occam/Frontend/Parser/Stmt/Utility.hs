@@ -259,7 +259,10 @@ parseAnalyzeTables =
         _ -> pure []
 
 parseAnalyzeTable :: P (Located AnalyzeTable)
-parseAnalyzeTable = withLocated (AnalyzeTable <$> parseName <*> parseOptionalColumnNames)
+parseAnalyzeTable = withLocated do
+    (table, _only) <-
+        parseRelationExprIfSupported (qryFromOnly . gramQuery) (qryFromDescendantStar . gramQuery)
+    AnalyzeTable table <$> parseOptionalColumnNames
 
 -- | Parse SQLite @VACUUM INTO@ or PostgreSQL/DuckDB vacuum options and target.
 parseVacuum :: P (Located VacuumStmt)
@@ -287,7 +290,13 @@ parseVacuum = withLocated do
                         mInto <- wordIsCurrent "INTO"
                         if mInto
                             then pure (Nothing, [])
-                            else (,) . Just <$> parseName <*> parseOptionalColumnNames
+                            else do
+                                (tbl, _only) <-
+                                    parseRelationExprIfSupported
+                                        (qryFromOnly . gramQuery)
+                                        (qryFromDescendantStar . gramQuery)
+                                vacuumCols <- parseOptionalColumnNames
+                                pure (Just tbl, vacuumCols)
                     _ -> pure (Nothing, [])
             pure (VacuumStmt full freeze verbose analyzeOpt Nothing table cols Nothing)
 
@@ -493,11 +502,8 @@ parseTruncate = withLocated do
     _ <- whenWordTok "IF" \ifTok -> do
         _ <- requireSupport (utilTruncateIfExists . gramUtility) (locSpan ifTok) "TRUNCATE ... IF EXISTS"
         expectWordCI "EXISTS"
-    onlyTok <- whenWordTok "ONLY" \onlyT -> do
-        _ <- requireSupport (utilTruncateOnly . gramUtility) (locSpan onlyT) "TRUNCATE ... ONLY"
-        pure onlyT
-    tables <- parseCommaSeparated parseName
-    when (length tables > 1) $
+    targets <- parseCommaSeparated (withLocated parseTruncateTarget)
+    when (length targets > 1) $
         void (requireSupport (utilTruncateMulti . gramUtility) (locSpan tok) "multi-table TRUNCATE")
     parseOptionalOnCluster
     identity <- evalContT do
@@ -517,7 +523,12 @@ parseTruncate = withLocated do
     void $
         whenWordTok "SYNC" \sTok ->
             requireSupport (utilTruncateSync . gramUtility) (locSpan sTok) "TRUNCATE ... SYNC"
-    pure (TruncateStmt (isJust onlyTok) tables identity behavior)
+    pure (TruncateStmt targets identity behavior)
+    where
+        parseTruncateTarget = do
+            (tblName, isOnly) <-
+                parseRelationExprIfSupported (utilTruncateOnly . gramUtility) (qryFromDescendantStar . gramQuery)
+            pure (TruncateTarget isOnly tblName)
 
 -- | Parse DuckDB @PIVOT@ or @UNPIVOT@ into its structural clause fields.
 parsePivot :: P (Located PivotStmt)
@@ -652,6 +663,8 @@ parseComment = withLocated do
             onWord "SCHEMA" (pure CommentSchema)
             onWord "DATABASE" (pure CommentDatabase)
             onWord "TYPE" (pure CommentType)
+            onWord "DOMAIN" (pure CommentDomain)
+            onWord "STATISTICS" (pure CommentStatistics)
             onWord "TRIGGER" (pure CommentTrigger)
             onWord "POLICY" (pure CommentPolicy)
             onWord "RULE" (pure CommentRule)

@@ -267,7 +267,12 @@ visitCreateStmt visitStmt create = do
                 L _ (AST.VirtualTableExpression e) -> visitE e
         AST.CreateSchemaObject _ -> pure ()
         AST.CreateExtensionObject _ -> pure ()
-        AST.CreateTypeObject _ -> pure ()
+        AST.CreateDomainObject cd -> do
+            traverse_ visitE (AST.createDomainDefault cd)
+            mapM_ visitE (AST.createDomainChecks cd)
+        AST.CreateTypeObject ct -> case AST.createTypeKind ct of
+            AST.CreateTypeEnumQuery q -> visitQ q
+            _ -> pure ()
         AST.CreateDictionaryObject _ -> pure ()
         AST.CreateSecretObject _ -> pure ()
 
@@ -438,6 +443,8 @@ visitAlterStmt visitStmt alter = do
             visitE whereExpr
         AST.AlterViewSetOptions items -> forM_ items (visitE . AST.settingValue . locValue)
         AST.AlterViewAsQuery q -> visitQ q
+        AST.AlterDomainSetDefault e -> visitE e
+        AST.AlterDomainAddConstraint _ mChk -> traverse_ visitE mChk
         _ -> pure ()
     forM_ (AST.alterSettings alter) (visitE . AST.settingValue . locValue)
 

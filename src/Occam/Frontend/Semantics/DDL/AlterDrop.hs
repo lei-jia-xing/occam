@@ -33,21 +33,28 @@ import Occam.Frontend.Context (
  )
 import Occam.Frontend.Semantics.DDL.Create (
     columnDefinition,
+    columnDefinitionTypeRefs,
     constraintFromTable,
     indexRef,
     indexSchemaPlacement,
     qualifyRename,
     triggerRef,
  )
-import Occam.Frontend.Semantics.Expr (exprColumns)
-import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps, defineOrBarrier)
-import Occam.Frontend.Semantics.Pure (dedupPreserve, indexColumnIdent)
+import Occam.Frontend.Semantics.Expr (exprColumns, exprTypeNames)
+import Occam.Frontend.Semantics.Facts (
+    appendFactBarriers,
+    appendFactOps,
+    defineOrBarrier,
+    replaceFactBarriers,
+ )
+import Occam.Frontend.Semantics.Pure (dedupPreserve, indexColumnIdent, typeNameCoreRefs)
 import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
     extractViewLineage,
     queryOutputColumns,
     visitorReads,
+    visitorTypeNames,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd)
 import Occam.Parser.Dialect (DialectProfile (..), NamespaceRule (..), SemanticsProfile (..))
@@ -58,6 +65,7 @@ import Occam.Parser.Grammar (
     isSupported,
  )
 import Occam.Parser.Types (SQLDialect (..))
+import Text.Read (readMaybe)
 
 -- | Extract catalog drop operations and dependency barriers from a @DROP@ statement.
 dropFacts :: AnalysisContext -> AST.DropStmt -> Core.SemanticFacts -> Core.SemanticFacts
@@ -92,8 +100,6 @@ dropFacts ctx stmt baseFacts = case locValue (AST.dropObject stmt) of
                    , AST.DropMacro
                    , AST.DropAggregate
                    , AST.DropConversion
-                   , AST.DropStatistics
-                   , AST.DropType
                    , AST.DropDictionary
                    , AST.DropSecret
                    ] ->
@@ -145,6 +151,9 @@ dropObject ctx isTemp mTable kind name = case kind of
     AST.DropSequence -> Core.DropSequence . markTemp <$> relationRef ctx name
     AST.DropSchema -> Core.DropSchema <$> nameFromAST ctx IdentRelation name
     AST.DropDatabase -> Core.DropSchema <$> nameFromAST ctx IdentRelation name
+    AST.DropType -> Core.DropType <$> nameFromAST ctx IdentRelation name
+    AST.DropDomain -> Core.DropDomain <$> nameFromAST ctx IdentRelation name
+    AST.DropStatistics -> Core.DropStatistics <$> nameFromAST ctx IdentRelation name
     _ -> Nothing
     where
         markTemp ref = ref {Core.nameRefTemp = Core.nameRefTemp ref || isTemp}
@@ -182,6 +191,9 @@ alterFacts ::
     AnalysisContext -> VisitorState -> AST.AlterStmt -> Core.SemanticFacts -> Core.SemanticFacts
 alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
     AST.AlterObjectView -> alterViewFacts ctx visitor stmt baseFacts
+    AST.AlterObjectType -> alterTypeFacts ctx stmt baseFacts
+    AST.AlterObjectDomain -> alterDomainFacts ctx visitor stmt baseFacts
+    AST.AlterObjectStatistics -> alterStatsFacts ctx stmt baseFacts
     AST.AlterObjectTable -> case relationRef ctx (locValue (AST.alterTable stmt)) of
         Nothing ->
             appendFactBarriers
@@ -329,7 +341,8 @@ alterChange ctx visitor table actionSpan action =
                        in Core.AddColumn col cons
                     | L _ cdef <- cols
                     ]
-             in (chs, [], [])
+                ops = concatMap (columnDefinitionTypeRefs ctx table . locValue) cols
+             in (chs, ops, [])
         AST.AlterDropColumn _ (L _ part) mBehavior ->
             ( [Core.DropColumn (canonicalIdent ctx IdentColumn part) (mBehavior == Just AST.DropCascade)]
             , []
@@ -348,10 +361,16 @@ alterChange ctx visitor table actionSpan action =
             , []
             )
         AST.AlterAddConstraint (L _ tc) ->
-            maybe
-                unknownAlter
-                (\constraint -> ([Core.AddConstraint constraint], [], []))
-                (constraintFromTable ctx tc)
+            let checkTypeOps = case tc of
+                    AST.TableConstraintCheck _ (L _ expr) ->
+                        [ Core.ReadTypeOp (Core.TypeRefOp nm (Just table) Nothing)
+                        | nm <- exprTypeNames ctx expr
+                        ]
+                    _ -> []
+             in maybe
+                    unknownAlter
+                    (\constraint -> ([Core.AddConstraint constraint], checkTypeOps, []))
+                    (constraintFromTable ctx tc)
         AST.AlterAddIndex mName keys ->
             let idxConstraint =
                     Core.IndexConstraint
@@ -369,10 +388,14 @@ alterChange ctx visitor table actionSpan action =
         AST.AlterAlterColumn (L colSp colPart) colAct ->
             let col = canonicalIdent ctx IdentColumn colPart
                 refs = alterOpColumns ctx colAct
+                typeOps = alterOpTypeOps ctx table col colAct
+                replacesType = case colAct of
+                    AST.AlterType _ _ -> True
+                    _ -> False
                 opDetail =
                     let sliced = T.strip (TE.decodeUtf8 (unsafeSliceSource ctx (ByteSpan (spanEnd colSp) (spanEnd actionSpan))))
                      in if T.null sliced then detail else sliced
-             in ([Core.AlterColumn col opDetail refs False], [], [])
+             in ([Core.AlterColumn col opDetail refs False replacesType], typeOps, [])
         AST.AlterChangeColumn (L _ oldPart) (L _ cdef) mPos ->
             let oldName = canonicalIdent ctx IdentColumn oldPart
                 newName = canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef))
@@ -380,14 +403,16 @@ alterChange ctx visitor table actionSpan action =
                     [ Core.RenameOp (Core.RenameColumnOp table oldName newName)
                     | oldName /= newName
                     ]
-             in ([changeModifyChange ctx newName cdef mPos detail table], renameOps, [])
+                typeOps = columnDefinitionTypeRefs ctx table cdef
+             in ([changeModifyChange ctx newName cdef mPos detail table], renameOps ++ typeOps, [])
         AST.AlterModifyColumn cols mPos ->
             let chs =
                     [ let colName = canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef))
                        in changeModifyChange ctx colName cdef mPos detail table
                     | L _ cdef <- cols
                     ]
-             in (chs, [], [])
+                ops = concatMap (columnDefinitionTypeRefs ctx table . locValue) cols
+             in (chs, ops, [])
         AST.AlterRenameTable (L _ newName) ->
             case nameFromAST ctx IdentRelation newName of
                 Just n ->
@@ -396,9 +421,14 @@ alterChange ctx visitor table actionSpan action =
                             (Core.RenameRelation table (qualifyRename (Core.nameRefName table) n) (indexSchemaPlacement ctx))
                         )
                 Nothing -> unknownAlter
-        AST.AlterAttachPartition (L _ partName) _ ->
+        AST.AlterAttachPartition (L _ partName) bound ->
             case relationRef ctx partName of
-                Just child -> resolvedRelationOp (Core.AttachPartitionOp (Core.PartitionLink table child))
+                Just child ->
+                    let boundTypes =
+                            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing)
+                            | nm <- partitionBoundTypeOps ctx bound
+                            ]
+                     in ([], Core.AttachPartitionOp (Core.PartitionLink table child) : boundTypes, [])
                 Nothing -> unknownAlter
         AST.AlterDetachPartition (L _ partName) _ _ ->
             case relationRef ctx partName of
@@ -431,6 +461,7 @@ alterChange ctx visitor table actionSpan action =
                         , Just col <- [listToMaybe (reverse (Core.nameParts name))]
                         ]
                 readFacts = visitorReads visitor [] Core.ReadData
+                typeOps = [Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing) | nm <- visitorTypeNames visitor]
                 dw =
                     Core.DataWrite
                         { Core.dataWriteTarget = table
@@ -440,9 +471,10 @@ alterChange ctx visitor table actionSpan action =
                         , Core.dataWriteReads = readFacts
                         , Core.dataWriteOnly = False
                         }
-             in ([], [Core.WriteDataOp dw], [])
+             in ([], Core.WriteDataOp dw : typeOps, [])
         AST.AlterDelete _ _ ->
             let readFacts = visitorReads visitor [] Core.ReadData
+                typeOps = [Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing) | nm <- visitorTypeNames visitor]
                 dw =
                     Core.DataWrite
                         { Core.dataWriteTarget = table
@@ -452,7 +484,7 @@ alterChange ctx visitor table actionSpan action =
                         , Core.dataWriteReads = readFacts
                         , Core.dataWriteOnly = False
                         }
-             in ([], [Core.WriteDataOp dw], [])
+             in ([], Core.WriteDataOp dw : typeOps, [])
         _ -> unknownAlter
     where
         detail = TE.decodeUtf8 (unsafeSliceSource ctx actionSpan)
@@ -477,6 +509,28 @@ alterOpColumns ctx = \case
             [c | L _ opt <- opts, Just (L _ e) <- [AST.tableOptionValue opt], c <- exprColumns ctx e]
     _ -> []
 
+alterOpTypeOps ::
+    AnalysisContext -> Core.NameRef -> Core.Ident -> AST.AlterColumnAction -> [Core.CatalogOp]
+alterOpTypeOps ctx table col act =
+    [ Core.ReadTypeOp (Core.TypeRefOp nm (Just table) (Just col))
+    | nm <- dedupPreserve refs
+    ]
+    where
+        refs = case act of
+            AST.AlterType (L _ tn) mUsing ->
+                typeNameCoreRefs ctx tn ++ maybe [] (exprTypeNames ctx . locValue) mUsing
+            AST.AlterSetDefault (L _ e) -> exprTypeNames ctx e
+            AST.AlterAddIdentity _ opts ->
+                [nm | L _ opt <- opts, Just (L _ e) <- [AST.tableOptionValue opt], nm <- exprTypeNames ctx e]
+            _ -> []
+
+partitionBoundTypeOps :: AnalysisContext -> AST.PartitionBound -> [Core.Name]
+partitionBoundTypeOps ctx = \case
+    AST.PartitionBoundDefault -> []
+    AST.PartitionBoundIn es -> concatMap (exprTypeNames ctx . locValue) es
+    AST.PartitionBoundFromTo es1 es2 -> concatMap (exprTypeNames ctx . locValue) (es1 ++ es2)
+    AST.PartitionBoundWith kvs -> concatMap (exprTypeNames ctx . locValue . snd) kvs
+
 changeModifyChange ::
     AnalysisContext ->
     Core.Ident ->
@@ -487,7 +541,7 @@ changeModifyChange ::
     Core.AlterChange
 changeModifyChange ctx colName cdef mPos detail table =
     case changeModifyRefs ctx cdef table of
-        Just refs -> Core.AlterColumn colName detail refs (isJust mPos)
+        Just refs -> Core.AlterColumn colName detail refs (isJust mPos) True
         Nothing -> Core.OtherChange detail
 
 changeModifyRefs :: AnalysisContext -> AST.ColumnDef -> Core.NameRef -> Maybe [Core.Ident]
@@ -592,3 +646,203 @@ analyzeFacts ctx stmt baseFacts
                         acc
             where
                 rawName = TE.decodeUtf8 (unsafeSliceSource ctx sp)
+
+-- | Extract catalog metadata mutations and referenced types for @ALTER TYPE@.
+alterTypeFacts ::
+    AnalysisContext -> AST.AlterStmt -> Core.SemanticFacts -> Core.SemanticFacts
+alterTypeFacts ctx stmt baseFacts =
+    case nameFromAST ctx IdentRelation (locValue (AST.alterTable stmt)) of
+        Nothing -> appendFactBarriers [unknownAlterBarrier ctx] baseFacts
+        Just target ->
+            let (ops, barriers) = Foldable.foldl' (step target) ([], []) (AST.alterActions stmt)
+             in appendFactOps ops (appendFactBarriers barriers baseFacts)
+    where
+        step target (opAcc, bAcc) (L sp act) =
+            let detail = TE.decodeUtf8 (unsafeSliceSource ctx sp)
+                objBarrier =
+                    Core.ScopedBarrier
+                        (Core.ObjectScope (Core.ObjectType target))
+                        Core.UnknownDDLBarrier
+                        (Just detail)
+                mkDef a = Core.AlterTypeOp (Core.AlterTypeDef target a)
+                unknown = (opAcc, bAcc ++ [objBarrier])
+             in case act of
+                    AST.AlterRenameTable (L _ newName) ->
+                        maybe
+                            unknown
+                            (\i -> (opAcc ++ [mkDef (Core.AlterTypeRename i)], bAcc))
+                            (lastAlterIdent ctx IdentRelation newName)
+                    AST.AlterTypeRenameValue _ _ ->
+                        (opAcc ++ [mkDef Core.AlterTypeRenameValue], bAcc)
+                    AST.AlterRenameColumn (L _ oldP) (L _ newP) ->
+                        ( opAcc
+                            ++ [ mkDef
+                                    ( Core.AlterTypeRenameAttribute
+                                        (canonicalIdent ctx IdentColumn oldP)
+                                        (canonicalIdent ctx IdentColumn newP)
+                                    )
+                               ]
+                        , bAcc
+                        )
+                    AST.AlterOwnerTo _ ->
+                        (opAcc ++ [mkDef Core.AlterTypeOwnerTo], bAcc)
+                    AST.AlterSetSchema (L _ sch) ->
+                        maybe
+                            unknown
+                            (\s -> (opAcc ++ [mkDef (Core.AlterTypeSetSchema s)], bAcc))
+                            (nameFromAST ctx IdentRelation sch)
+                    AST.AlterTypeSetOptions _ ->
+                        (opAcc ++ [mkDef Core.AlterTypeSetProperty], bAcc)
+                    AST.AlterTypeAddValue _ _ ->
+                        (opAcc ++ [mkDef Core.AlterTypeAddValue], bAcc)
+                    AST.AlterTypeDropValue _ ->
+                        (opAcc ++ [mkDef Core.AlterTypeSetProperty], bAcc ++ [objBarrier])
+                    AST.AlterTypeAddAttribute (L _ attr) _ ->
+                        let col = canonicalIdent ctx IdentColumn (locValue (AST.typeAttrName attr))
+                            tys = typeNameCoreRefs ctx (locValue (AST.typeAttrType attr))
+                            extraRefs = [Core.ReadTypeOp (Core.TypeRefOp r Nothing Nothing) | r <- drop 1 tys]
+                         in (opAcc ++ [mkDef (Core.AlterTypeAddAttribute col (listToMaybe tys))] ++ extraRefs, bAcc)
+                    AST.AlterTypeDropAttribute _ (L _ col) beh ->
+                        ( opAcc ++ [mkDef (Core.AlterTypeDropAttribute (canonicalIdent ctx IdentColumn col) (dropBeh beh))]
+                        , bAcc
+                        )
+                    AST.AlterTypeAlterAttribute (L _ col) (L _ tn) _ ->
+                        let colId = canonicalIdent ctx IdentColumn col
+                            tys = typeNameCoreRefs ctx tn
+                            extraRefs = [Core.ReadTypeOp (Core.TypeRefOp r Nothing Nothing) | r <- drop 1 tys]
+                         in (opAcc ++ [mkDef (Core.AlterTypeAlterAttribute colId (listToMaybe tys))] ++ extraRefs, bAcc)
+                    _ -> unknown
+
+-- | Extract catalog metadata mutations, expression reads, and referenced types for @ALTER DOMAIN@.
+alterDomainFacts ::
+    AnalysisContext -> VisitorState -> AST.AlterStmt -> Core.SemanticFacts -> Core.SemanticFacts
+alterDomainFacts ctx visitor stmt baseFacts =
+    case nameFromAST ctx IdentRelation (locValue (AST.alterTable stmt)) of
+        Nothing -> appendFactBarriers [unknownAlterBarrier ctx] baseFacts
+        Just target ->
+            let excluded = [locSpan (AST.alterTable stmt)]
+                (ops, stepBarriers) = Foldable.foldl' (step target) ([], []) (AST.alterActions stmt)
+                typeOps =
+                    [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing)
+                    | nm <- visitorTypeNames visitor
+                    ]
+                readOps = map Core.ReadOp (visitorReads visitor excluded Core.ReadData)
+                barriers' =
+                    addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts ++ stepBarriers)
+             in appendFactOps (readOps ++ typeOps ++ ops) (replaceFactBarriers barriers' baseFacts)
+    where
+        step target (opAcc, bAcc) (L sp act) =
+            let detail = TE.decodeUtf8 (unsafeSliceSource ctx sp)
+                objBarrier =
+                    Core.ScopedBarrier
+                        (Core.ObjectScope (Core.ObjectDomain target))
+                        Core.UnknownDDLBarrier
+                        (Just detail)
+                mkDef a = Core.AlterDomainOp (Core.AlterDomainDef target a)
+                unknown = (opAcc, bAcc ++ [objBarrier])
+             in case act of
+                    AST.AlterDomainSetDefault _ -> (opAcc ++ [mkDef Core.AlterDomainSetDefault], bAcc)
+                    AST.AlterDomainDropDefault -> (opAcc ++ [mkDef Core.AlterDomainDropDefault], bAcc)
+                    AST.AlterDomainSetNotNull -> (opAcc ++ [mkDef Core.AlterDomainSetNotNull], bAcc)
+                    AST.AlterDomainDropNotNull -> (opAcc ++ [mkDef Core.AlterDomainDropNotNull], bAcc)
+                    AST.AlterDomainAddConstraint _ _ -> (opAcc ++ [mkDef Core.AlterDomainAddConstraint], bAcc)
+                    AST.AlterDomainDropConstraint ifEx (L _ cName) beh ->
+                        ( opAcc
+                            ++ [ mkDef
+                                    ( Core.AlterDomainDropConstraint
+                                        (canonicalIdent ctx IdentOther cName)
+                                        (dropBeh beh)
+                                        ifEx
+                                    )
+                               ]
+                        , bAcc
+                        )
+                    AST.AlterDomainRenameConstraint (L _ oldC) (L _ newC) ->
+                        ( opAcc
+                            ++ [ mkDef
+                                    ( Core.AlterDomainRenameConstraint
+                                        (canonicalIdent ctx IdentOther oldC)
+                                        (canonicalIdent ctx IdentOther newC)
+                                    )
+                               ]
+                        , bAcc
+                        )
+                    AST.AlterDomainValidateConstraint _ ->
+                        (opAcc ++ [mkDef Core.AlterDomainValidateConstraint], bAcc)
+                    AST.AlterRenameTable (L _ newName) ->
+                        maybe
+                            unknown
+                            (\i -> (opAcc ++ [mkDef (Core.AlterDomainRename i)], bAcc))
+                            (lastAlterIdent ctx IdentRelation newName)
+                    AST.AlterSetSchema (L _ sch) ->
+                        maybe
+                            unknown
+                            (\s -> (opAcc ++ [mkDef (Core.AlterDomainSetSchema s)], bAcc))
+                            (nameFromAST ctx IdentRelation sch)
+                    AST.AlterOwnerTo _ ->
+                        (opAcc ++ [mkDef Core.AlterDomainOwnerTo], bAcc)
+                    _ -> unknown
+
+-- | Extract catalog metadata mutations for @ALTER STATISTICS@.
+alterStatsFacts ::
+    AnalysisContext -> AST.AlterStmt -> Core.SemanticFacts -> Core.SemanticFacts
+alterStatsFacts ctx stmt baseFacts =
+    case nameFromAST ctx IdentRelation (locValue (AST.alterTable stmt)) of
+        Nothing -> appendFactBarriers [unknownAlterBarrier ctx] baseFacts
+        Just target ->
+            let (ops, barriers) = Foldable.foldl' (step target) ([], []) (AST.alterActions stmt)
+             in appendFactOps ops (appendFactBarriers barriers baseFacts)
+    where
+        ifEx = AST.alterIfExists stmt
+        step target (opAcc, bAcc) (L sp act) =
+            let detail = TE.decodeUtf8 (unsafeSliceSource ctx sp)
+                objBarrier =
+                    Core.ScopedBarrier
+                        (Core.ObjectScope (Core.ObjectStatistics target))
+                        Core.UnknownDDLBarrier
+                        (Just detail)
+                mkDef a = Core.AlterStatisticsOp (Core.AlterStatisticsDef target ifEx a)
+                unknown = (opAcc, bAcc ++ [objBarrier])
+             in case act of
+                    AST.AlterStatsSetTarget Nothing ->
+                        (opAcc ++ [mkDef (Core.AlterStatisticsSetStatistics Nothing)], bAcc)
+                    AST.AlterStatsSetTarget (Just (L _ e)) ->
+                        maybe
+                            unknown
+                            (\mInt -> (opAcc ++ [mkDef (Core.AlterStatisticsSetStatistics mInt)], bAcc))
+                            (parseStatsTarget e)
+                    AST.AlterRenameTable (L _ newName) ->
+                        maybe
+                            unknown
+                            (\i -> (opAcc ++ [mkDef (Core.AlterStatisticsRename i)], bAcc))
+                            (lastAlterIdent ctx IdentRelation newName)
+                    AST.AlterSetSchema (L _ sch) ->
+                        maybe
+                            unknown
+                            (\s -> (opAcc ++ [mkDef (Core.AlterStatisticsSetSchema s)], bAcc))
+                            (nameFromAST ctx IdentRelation sch)
+                    AST.AlterOwnerTo _ ->
+                        (opAcc ++ [mkDef Core.AlterStatisticsOwnerTo], bAcc)
+                    _ -> unknown
+
+parseStatsTarget :: AST.Expr -> Maybe (Maybe Int)
+parseStatsTarget = \case
+    AST.ExprLiteral (AST.Literal _ raw) -> Just <$> readMaybe (T.unpack (TE.decodeUtf8 raw))
+    AST.ExprUnary AST.UnaryNegate (L _ (AST.ExprLiteral (AST.Literal _ raw))) ->
+        Just . negate <$> readMaybe (T.unpack (TE.decodeUtf8 raw))
+    AST.ExprUnary AST.UnaryPositive (L _ inner) -> parseStatsTarget inner
+    AST.ExprParen (L _ inner) -> parseStatsTarget inner
+    AST.ExprDefault -> Just Nothing
+    _ -> Nothing
+
+dropBeh :: Maybe AST.DropBehavior -> Core.DropMode
+dropBeh (Just AST.DropCascade) = Core.DropCascade
+dropBeh _ = Core.DropRestrict
+
+lastAlterIdent :: AnalysisContext -> IdentifierClass -> AST.Name -> Maybe Core.Ident
+lastAlterIdent ctx cls astName =
+    nameFromAST ctx cls astName >>= listToMaybe . reverse . Core.nameParts
+
+unknownAlterBarrier :: AnalysisContext -> Core.ScopedBarrier
+unknownAlterBarrier ctx =
+    Core.ScopedBarrier Core.GlobalScope Core.UnknownAlterBarrier (Just (TE.decodeUtf8 (unitSource ctx)))

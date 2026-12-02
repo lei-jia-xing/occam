@@ -805,12 +805,60 @@ grammarGapTests =
                     assertEqual "tableRefIncludeDescendants" False (tableRefIncludeDescendants tr)
                     assertEqual "no spurious alias" Nothing (tableRefAlias tr)
                 Nothing -> assertFailure "expected TableRef"
+            onlyParenStmt <- parseSingleChecked postgresqlProfile "SELECT * FROM ONLY (s.select) u"
+            case firstTableRef onlyParenStmt of
+                Just tr -> do
+                    assertEqual "paren tableRefOnly" True (tableRefOnly tr)
+                    assertEqual "paren tableRefIncludeDescendants" False (tableRefIncludeDescendants tr)
+                    assertBool "alias u present" (isJust (tableRefAlias tr))
+                Nothing -> assertFailure "expected TableRef"
             starStmt <- parseSingleChecked postgresqlProfile "SELECT * FROM t *"
             case firstTableRef starStmt of
                 Just tr -> do
                     assertEqual "tableRefOnly" False (tableRefOnly tr)
                     assertEqual "tableRefIncludeDescendants" True (tableRefIncludeDescendants tr)
                 Nothing -> assertFailure "expected TableRef"
+            updStmt <- parseSingleChecked postgresqlProfile "UPDATE ONLY (t) SET a = 1"
+            case locValue updStmt of
+                StatementUpdate (L _ u) -> assertEqual "updateOnly" True (updateOnly u)
+                other -> assertFailure ("expected UpdateStmt, got " <> show other)
+            delStmt <- parseSingleChecked postgresqlProfile "DELETE FROM ONLY (t)"
+            case locValue delStmt of
+                StatementDelete (L _ d) -> assertEqual "deleteOnly" True (deleteOnly d)
+                other -> assertFailure ("expected DeleteStmt, got " <> show other)
+            mrgStmt <-
+                parseSingleChecked
+                    postgresqlProfile
+                    "MERGE INTO ONLY (t) m USING ONLY (u) src ON m.a = src.a WHEN MATCHED THEN DELETE"
+            case locValue mrgStmt of
+                StatementMerge (L _ m) -> do
+                    assertEqual "mergeOnly" True (mergeOnly m)
+                    assertEqual "mergeSource only" True (tableRefOnly (locValue (mergeSource m)))
+                other -> assertFailure ("expected MergeStmt, got " <> show other)
+            truncStmt <-
+                parseSingleChecked postgresqlProfile "TRUNCATE t1, ONLY t2, ONLY (t3), t4 *"
+            case locValue truncStmt of
+                StatementTruncate (L _ tr) ->
+                    assertEqual
+                        "truncate per-target ONLY flags"
+                        [False, True, True, False]
+                        (map (truncateTargetOnly . locValue) (truncateTargets tr))
+                other -> assertFailure ("expected TruncateStmt, got " <> show other)
+            altStmt <- parseSingleChecked postgresqlProfile "ALTER TABLE ONLY (t) ADD COLUMN c INT"
+            case locValue altStmt of
+                StatementAlter (L _ a) -> assertEqual "alterOnly" True (alterOnly a)
+                other -> assertFailure ("expected AlterStmt, got " <> show other)
+            tblStmt <- parseSingleChecked postgresqlProfile "TABLE ONLY (t)"
+            case locValue tblStmt of
+                StatementQuery (L _ q) -> case locValue (queryBody q) of
+                    QueryBodyTable _ isOnly -> assertEqual "QueryBodyTable only" True isOnly
+                    other -> assertFailure ("expected QueryBodyTable, got " <> show other)
+                other -> assertFailure ("expected Query, got " <> show other)
+            statStmt <- parseSingleChecked postgresqlProfile "CREATE STATISTICS s ON a FROM ONLY (t)"
+            case locValue statStmt of
+                StatementCreate (L _ CreateStmt {createObject = L _ (CreateStatisticsObject cs)}) ->
+                    assertBool "CREATE STATISTICS FROM present" (isJust (createStatisticsFrom cs))
+                other -> assertFailure ("expected CreateStatistics, got " <> show other)
             assertRejected mysqlProfile "SELECT * FROM t *"
         , testCase "MySQL/MariaDB/SQLite UPDATE and DELETE with ORDER BY and LIMIT" $ do
             upd <- parseSingleChecked mysqlProfile "UPDATE t SET a = 1 ORDER BY id LIMIT 5"

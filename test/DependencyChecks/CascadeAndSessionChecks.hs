@@ -799,4 +799,151 @@ checks =
         assertBool
             "COPY TO reads from INSERT"
             (has (StatementId 2) toDeps)
+    , testCase
+        "Type, Domain, and Statistics model dependencies, ALTER/DROP cascade, and isolate unrelated tables"
+        $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE unrelated (x INT);"
+                        , "INSERT INTO unrelated VALUES (42);"
+                        , "CREATE TYPE mood AS ENUM ('a', 'b');"
+                        , "CREATE TYPE box_t AS (m mood, k INT);"
+                        , "CREATE DOMAIN posint AS INT CHECK (VALUE > 0);"
+                        , "CREATE TABLE t (id INT, b box_t, p posint);"
+                        , "ALTER TYPE mood ADD VALUE 'c';"
+                        , "ALTER TYPE box_t ADD ATTRIBUTE note TEXT;"
+                        , "ALTER DOMAIN posint ADD CONSTRAINT small_chk CHECK (VALUE < 100);"
+                        , "CREATE STATISTICS st_t ON id, p FROM t;"
+                        , "ALTER STATISTICS st_t SET STATISTICS 200;"
+                        , "COMMENT ON TYPE mood IS 'mood comment';"
+                        , "COMMENT ON DOMAIN posint IS 'domain comment';"
+                        , "COMMENT ON STATISTICS st_t IS 'stats comment';"
+                        , "INSERT INTO t VALUES (1, ROW('a', 2, 'ok'), 5);"
+                        , "SELECT x FROM unrelated;"
+                        , "SELECT 'a'::mood;"
+                        , "SELECT p FROM t;"
+                        ]
+            graph <- analyzeParsed PostgreSQL sql
+            let unrelatedDeps = dependenciesFor (StatementId 16) graph
+                castDeps = dependenciesFor (StatementId 17) graph
+                queryTDeps = dependenciesFor (StatementId 18) graph
+            -- Unrelated query must not retain any Type/Domain/Statistics/t statements or COMMENT ON barriers.
+            mapM_
+                ( \sid ->
+                    assertBool
+                        ("unrelated query unexpectedly depends on statement " <> show sid)
+                        (not (has (StatementId sid) unrelatedDeps))
+                )
+                [3 .. 15]
+            -- Type cast query retains CREATE TYPE mood + ALTER TYPE mood ADD VALUE + COMMENT ON TYPE mood,
+            -- while excluding unrelated tables and Domain/Statistics statements.
+            assertBool "cast retains CREATE TYPE mood" (has (StatementId 3) castDeps)
+            assertBool "cast retains ALTER TYPE mood" (has (StatementId 7) castDeps)
+            assertBool "cast retains COMMENT ON TYPE mood" (has (StatementId 12) castDeps)
+            assertBool "cast excludes CREATE DOMAIN posint" (not (has (StatementId 5) castDeps))
+            assertBool "cast excludes CREATE STATISTICS st_t" (not (has (StatementId 10) castDeps))
+            -- Table query retains table, composite type, enum type, domain, and domain/type alters, plus INSERT.
+            mapM_
+                ( \sid ->
+                    assertBool
+                        ("table query missing expected dependency " <> show sid)
+                        (has (StatementId sid) queryTDeps)
+                )
+                [3, 4, 5, 6, 7, 8, 9, 15]
+            -- No global barriers anywhere across statements 1..18.
+            mapM_
+                ( \sid ->
+                    let bs = factBarriers (factsFor (StatementId sid) graph)
+                     in assertBool
+                            ("unexpected global barrier on statement " <> show sid <> ": " <> show bs)
+                            (all ((/= GlobalScope) . barrierScope) bs)
+                )
+                [1 .. 18]
+    , testCase
+        "DROP TYPE/DOMAIN CASCADE and RESTRICT, column drops, and rollback preserve catalog invariants"
+        $ do
+            let cascadeSql =
+                    BSC.unlines
+                        [ "CREATE TYPE t_base AS ENUM ('x');"
+                        , "CREATE DOMAIN d_dom AS t_base;"
+                        , "CREATE TABLE holder (v d_dom, keep INT);"
+                        , "CREATE STATISTICS st_v ON v FROM holder;"
+                        , "DROP TYPE t_base CASCADE;"
+                        , "CREATE TABLE after_drop (z INT);"
+                        , "SELECT z FROM after_drop;"
+                        ]
+                colDropSql =
+                    BSC.unlines
+                        [ "CREATE TYPE dep_t AS ENUM ('x');"
+                        , "CREATE TABLE t (a INT, b dep_t);"
+                        , "CREATE STATISTICS st_b ON b FROM t;"
+                        , "ALTER TABLE t DROP COLUMN b CASCADE;"
+                        , "SELECT a FROM t;"
+                        ]
+                rollbackSql =
+                    BSC.unlines
+                        [ "CREATE TYPE perm_t AS ENUM ('a');"
+                        , "BEGIN;"
+                        , "CREATE TYPE rolled_t AS ENUM ('b');"
+                        , "CREATE DOMAIN rolled_d AS INT;"
+                        , "CREATE TABLE tx_tbl (x INT);"
+                        , "CREATE STATISTICS rolled_s ON x FROM tx_tbl;"
+                        , "ROLLBACK;"
+                        , "SELECT 'a'::perm_t;"
+                        ]
+            gCasc <- analyzeParsed PostgreSQL cascadeSql
+            let cascDropDeps = dependenciesFor (StatementId 5) gCasc
+                afterDropDeps = dependenciesFor (StatementId 7) gCasc
+            assertBool "DROP TYPE CASCADE sees domain depending on type" (has (StatementId 2) cascDropDeps)
+            assertBool "DROP TYPE CASCADE sees holder table" (has (StatementId 3) cascDropDeps)
+            assertBool
+                "post-drop independent query ignores dropped chain"
+                (not (has (StatementId 5) afterDropDeps))
+            gCol <- analyzeParsed PostgreSQL colDropSql
+            let selA = dependenciesFor (StatementId 5) gCol
+            assertBool
+                "DROP COLUMN b CASCADE drops b and st_b without fencing SELECT a"
+                (has (StatementId 4) selA)
+            gRb <- analyzeParsed PostgreSQL rollbackSql
+            let selPerm = dependenciesFor (StatementId 8) gRb
+            assertBool
+                "rolled back Type/Domain/Statistics do not leak into subsequent cast"
+                (has (StatementId 1) selPerm)
+            assertBool "rolled back CREATE TYPE excluded after ROLLBACK" (not (has (StatementId 3) selPerm))
+            assertBool "rolled back CREATE DOMAIN excluded after ROLLBACK" (not (has (StatementId 4) selPerm))
+            assertBool
+                "rolled back CREATE STATISTICS excluded after ROLLBACK"
+                (not (has (StatementId 6) selPerm))
+    , testCase
+        "non-type ALTER COLUMN actions preserve Type and Domain dependencies across DROP RESTRICT and CASCADE"
+        $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TYPE keep_enum AS ENUM ('a', 'b');"
+                        , "CREATE DOMAIN keep_dom AS INT CHECK (VALUE > 0);"
+                        , "CREATE TABLE alt_tbl (c_enum keep_enum, c_dom keep_dom, keep INT);"
+                        , "ALTER TABLE alt_tbl ALTER COLUMN c_enum SET DEFAULT 'a', ALTER COLUMN c_dom SET NOT NULL;"
+                        , "ALTER TABLE alt_tbl ALTER COLUMN c_dom DROP DEFAULT;"
+                        , "DROP TYPE keep_enum RESTRICT;"
+                        , "DROP DOMAIN keep_dom RESTRICT;"
+                        , "SELECT 'a'::keep_enum, 1::keep_dom;"
+                        , "DROP TYPE keep_enum CASCADE;"
+                        , "DROP DOMAIN keep_dom CASCADE;"
+                        ]
+            graph <- analyzeParsed PostgreSQL sql
+            let selAfterRestrict = dependenciesFor (StatementId 8) graph
+                dropTypeCasc = dependenciesFor (StatementId 9) graph
+                dropDomCasc = dependenciesFor (StatementId 10) graph
+            assertBool
+                "DROP TYPE RESTRICT blocked after ALTER COLUMN SET DEFAULT keeps CREATE TYPE active"
+                (has (StatementId 1) selAfterRestrict)
+            assertBool
+                "DROP DOMAIN RESTRICT blocked after ALTER COLUMN SET NOT NULL / DROP DEFAULT keeps CREATE DOMAIN active"
+                (has (StatementId 2) selAfterRestrict)
+            assertBool
+                "DROP TYPE CASCADE still depends on table after ALTER COLUMN SET DEFAULT"
+                (has (StatementId 3) dropTypeCasc)
+            assertBool
+                "DROP DOMAIN CASCADE still depends on table after ALTER COLUMN SET NOT NULL / DROP DEFAULT"
+                (has (StatementId 3) dropDomCasc)
     ]

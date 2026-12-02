@@ -259,7 +259,7 @@ visitQueryBody visitStmt isTopProj (L bodySp body) = case body of
         visitQueryBody visitStmt False right
     AST.QueryBodyParen inner -> visitQuery visitStmt False inner
     AST.QueryBodyValues rows -> mapM_ (mapM_ (visitExpr (visitQuery visitStmt False))) rows
-    AST.QueryBodyTable _ -> pure ()
+    AST.QueryBodyTable _ _ -> pure ()
 
 visitSelectCore ::
     (Located AST.Statement -> EditM ()) -> Bool -> ByteSpan -> AST.SelectCore -> EditM ()
@@ -567,6 +567,9 @@ visitTableRef visitQ (L _ tr) = do
                     AST.FunctionArgNulls e _ -> visitExpr visitQ e
                     AST.FunctionArgStar -> pure ()
                 forM_ (AST.functionOrderBy fc) (visitExpr visitQ . AST.orderExpr . locValue)
+                forM_ (AST.functionLimit fc) \(L _ lim) -> do
+                    visitExpr visitQ (AST.funcLimitFirst lim)
+                    traverse_ (visitExpr visitQ) (AST.funcLimitSecond lim)
                 forM_ (AST.functionWithinGroup fc) (visitExpr visitQ . AST.orderExpr . locValue)
                 traverse_ (visitExpr visitQ) (AST.functionFilter fc)
                 forM_ (AST.functionOver fc) \case

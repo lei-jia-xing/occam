@@ -35,9 +35,11 @@ duckdbGrammar =
                         , (ObjSequence, CreateObjectSpec Native Native Native Unsupported)
                         , (ObjSchema, CreateObjectSpec Native Native Unsupported Unsupported)
                         , (ObjMacro, CreateObjectSpec Native Native Native Unsupported)
-                        , (ObjType, CreateObjectSpec ParseOnly Native Unsupported Unsupported)
+                        , (ObjType, CreateObjectSpec Native Native Native Unsupported)
                         , (ObjSecret, CreateObjectSpec ParseOnly Native Native Unsupported)
                         ]
+                , objTypeStyle = TypeDdlDuckDB
+                , objTypeIfNotExists = Native
                 }
         , gramDrop =
             (gramDrop defaultBaseGrammar)
@@ -50,7 +52,7 @@ duckdbGrammar =
                         , (ObjSchema, DropObjectSpec Native Unsupported OnTableForbidden)
                         , (ObjMacro, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
                         , (ObjFunction, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
-                        , (ObjType, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
+                        , (ObjType, DropObjectSpec Native Unsupported OnTableForbidden)
                         , (ObjSecret, DropObjectSpec ParseOnly Native OnTableForbidden)
                         ]
                 , dropMultiTarget = Unsupported
@@ -100,6 +102,7 @@ duckdbGrammar =
                 , exprStarModifiers = StarModifierDuckExclude
                 , exprListComprehension = Native
                 , exprIntervalStyle = IntervalAnyUnit
+                , exprStructTypeArgs = Native
                 }
         , gramUtility =
             (gramUtility defaultBaseGrammar)
@@ -124,6 +127,10 @@ duckdbGrammar =
                 { sessPragma = Native
                 , sessPragmaRejectDuckBareOnDeleteTruncate = True
                 , sessSet = Native
+                , sessSetScopes = Set.fromList ["SESSION", "GLOBAL"]
+                , sessSetAllowTo = Native
+                , sessSetBareKeywords = Set.fromList ["OFF", "YES", "NO", "MEMORY", "NONE"]
+                , sessSetValueRule = SetValueExprRejectBare (Set.fromList ["ON", "ALL"])
                 , sessReset = Native
                 , sessResetAll = Native
                 }

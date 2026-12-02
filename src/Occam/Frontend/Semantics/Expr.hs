@@ -1,6 +1,7 @@
 -- | Column-reference extraction helpers for expressions, upserts, and view lineage.
 module Occam.Frontend.Semantics.Expr (
     exprColumns,
+    exprTypeNames,
     conflictExprColumns,
     duplicateExprColumns,
     collectExprColParts,
@@ -24,7 +25,7 @@ import Occam.Frontend.Context (
     unquoteNamePart,
  )
 import Occam.Frontend.Semantics.Builtin (isNiladicBuiltinName)
-import Occam.Frontend.Semantics.Pure (isValuesMarker)
+import Occam.Frontend.Semantics.Pure (dedupPreserve, isValuesMarker, typeNameCoreRefs)
 import Occam.Frontend.Span (Located (..))
 
 -- | Extract distinct column identifiers referenced in expression positions within @expr@.
@@ -42,6 +43,18 @@ exprColumns ctx root = reverse (fst (go root ([], Set.empty)))
                     L _ lastPart : _ -> addCol lastPart st
                     [] -> st
             _ -> foldExprChildren go expr st
+
+-- | Extract distinct user type\/domain names referenced anywhere inside @expr@.
+exprTypeNames :: AnalysisContext -> AST.Expr -> [Core.Name]
+exprTypeNames ctx root = dedupPreserve (reverse (go root []))
+    where
+        go expr st0 =
+            let st1 = case expr of
+                    AST.ExprCast _ _ (L _ ty) -> reverse (typeNameCoreRefs ctx ty) ++ st0
+                    AST.ExprSpecialFunc sc ->
+                        reverse (concatMap (typeNameCoreRefs ctx . locValue) (AST.specialFuncTypes sc)) ++ st0
+                    _ -> st0
+             in foldExprChildren go expr st1
 
 -- | Extract column references in an @ON CONFLICT@ expression that read stored target rows (excluding @EXCLUDED.*@).
 conflictExprColumns :: AnalysisContext -> AST.Expr -> [Core.Ident]
@@ -216,10 +229,16 @@ foldFunctionCall :: (AST.Expr -> s -> s) -> AST.FunctionCall -> s -> s
 foldFunctionCall step fn st0 =
     let s1 = Foldable.foldl' foldArg st0 (AST.functionParamArgs fn ++ AST.functionArgs fn)
         s2 = Foldable.foldl' (\a (L _ oi) -> step (locValue (AST.orderExpr oi)) a) s1 (AST.functionOrderBy fn)
+        s2a = maybe s2 (flip step s2 . locValue) (AST.functionSeparator fn)
+        s2b = case AST.functionLimit fn of
+            Nothing -> s2a
+            Just (L _ lim) ->
+                let s' = step (locValue (AST.funcLimitFirst lim)) s2a
+                 in maybe s' (flip step s' . locValue) (AST.funcLimitSecond lim)
         s3 =
             Foldable.foldl'
                 (\a (L _ oi) -> step (locValue (AST.orderExpr oi)) a)
-                s2
+                s2b
                 (AST.functionWithinGroup fn)
         s4 = maybe s3 (flip step s3 . locValue) (AST.functionFilter fn)
      in case AST.functionOver fn of
@@ -274,7 +293,7 @@ foldQueryExprs step q st0 =
             AST.QueryBodyFrom sc -> foldSelectCore sc a
             AST.QueryBodySet _ _ (L _ l) (L _ r) -> foldQueryBody r (foldQueryBody l a)
             AST.QueryBodyValues rows -> Foldable.foldl' (Foldable.foldl' (\acc (L _ e) -> step e acc)) a rows
-            AST.QueryBodyTable _ -> a
+            AST.QueryBodyTable _ _ -> a
             AST.QueryBodyParen (L _ iq) -> foldQueryExprs step iq a
         foldLimit lim a =
             let a1 = step (locValue (AST.limitFirst lim)) a

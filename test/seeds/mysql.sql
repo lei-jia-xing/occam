@@ -119,3 +119,9 @@ ORDER BY label COLLATE utf8mb4_unicode_ci;
 DO 1 + 1;
 -- @unit
 SELECT DATE_ADD('2025-01-01', INTERVAL (1 + 1) DAY) AS next_day;
+
+-- Phase 6 GROUP_CONCAT SEPARATOR
+-- @case: mysql_group_concat_separator
+-- @dialects: mysql,mariadb
+-- @units: sql=;
+SELECT GROUP_CONCAT(DISTINCT a ORDER BY b DESC SEPARATOR ';') FROM t;

@@ -134,6 +134,7 @@ clickhouseGrammar =
             (gramSession defaultBaseGrammar)
                 { sessGrantRevoke = ParseOnly
                 , sessSet = Native
+                , sessSetValueRule = SetValueLiteralOnly
                 , sessSetMultipleItems = True
                 }
         , gramTx =

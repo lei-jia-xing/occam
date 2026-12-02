@@ -19,6 +19,9 @@ module Occam.Dependency.State.Catalog (
     SequenceState (..),
     ConstraintState (..),
     DefinitionState (..),
+    TypeState (..),
+    DomainState (..),
+    StatisticsState (..),
     Catalog (..),
     emptyCatalog,
     newRelation,
@@ -30,6 +33,9 @@ module Occam.Dependency.State.Catalog (
     deleteTrigger,
     deleteSequence,
     deleteConstraint,
+    deleteType,
+    deleteDomain,
+    deleteStatistics,
     clearRelationObjects,
     rebuildForeignKeys,
     rebuildChildRelations,
@@ -64,7 +70,7 @@ import Occam.Core.Schema (
  )
 import Occam.Core.Semantics (TriggerBody, TriggerEvent, TriggerTiming)
 import Occam.Core.Types (StatementId)
-import Optics.Core ((%~))
+import Optics.Core ((%~), (&))
 
 -- | Canonical key identifying a relation alongside whether it lives in a temporary namespace.
 data RelationKey = RelationKey
@@ -112,6 +118,8 @@ data ObjectKey
     | BarrierTriggerKey !TriggerKey
     | BarrierSequenceKey !SequenceKey
     | BarrierTypeKey !Name
+    | BarrierDomainKey !Name
+    | BarrierStatisticsKey !Name
     | BarrierSchemaKey !Name
     | BarrierConstraintKey !ConstraintKey
     deriving (Eq, Ord, Show)
@@ -151,6 +159,11 @@ data RelationState = RelationState
     , relIndexes :: !(Set IndexKey)
     , relTriggers :: !(Set TriggerKey)
     , relConstraints :: !(Set ConstraintKey)
+    , relStatistics :: !(Set Name)
+    , relColumnTypes :: !(Map Ident (Set Name))
+    , relColumnDomains :: !(Map Ident (Set Name))
+    , relTableTypes :: !(Set Name)
+    , relTableDomains :: !(Set Name)
     , relColumnLineage :: ![ViewColumnLineage]
     , relConditionColumns :: ![SourceColumn]
     }
@@ -198,6 +211,36 @@ data DefinitionState = DefinitionState
     }
     deriving (Eq, Show)
 
+-- | Tracked catalog metadata for a named user-defined type.
+data TypeState = TypeState
+    { typeStateDef :: !(Maybe StatementId)
+    , typeStateMutations :: !(Set StatementId)
+    , typeStateRestoredBy :: !(Maybe StatementId)
+    , typeStateDepTypes :: !(Set Name)
+    , typeStateDepDomains :: !(Set Name)
+    }
+    deriving (Eq, Show)
+
+-- | Tracked catalog metadata for a named domain.
+data DomainState = DomainState
+    { domainStateDef :: !(Maybe StatementId)
+    , domainStateMutations :: !(Set StatementId)
+    , domainStateRestoredBy :: !(Maybe StatementId)
+    , domainStateDepTypes :: !(Set Name)
+    , domainStateDepDomains :: !(Set Name)
+    }
+    deriving (Eq, Show)
+
+-- | Tracked catalog metadata for an extended statistics object.
+data StatisticsState = StatisticsState
+    { statsStateDef :: !(Maybe StatementId)
+    , statsStateTable :: !RelationKey
+    , statsStateColumns :: ![Ident]
+    , statsStateMutations :: !(Set StatementId)
+    , statsStateRestoredBy :: !(Maybe StatementId)
+    }
+    deriving (Eq, Show)
+
 data Catalog = Catalog
     { catalogRelations :: !(Map RelationKey RelationState)
     , -- True if this catalog or a restored snapshot may contain ON COMMIT actions.
@@ -209,7 +252,9 @@ data Catalog = Catalog
     , catalogConstraints :: !(Map ConstraintKey ConstraintState)
     , catalogForeignKeys :: !(Map ConstraintKey (ConstraintState, ForeignKey))
     , catalogChildRelations :: !(Set RelationKey)
-    , catalogTypes :: !(Map Name DefinitionState)
+    , catalogTypes :: !(Map Name TypeState)
+    , catalogDomains :: !(Map Name DomainState)
+    , catalogStatistics :: !(Map Name StatisticsState)
     , catalogSchemas :: !(Map Name DefinitionState)
     , catalogNextUnnamedConstraint :: !Int
     -- ^ Monotonic serial for naming unnamed constraints.
@@ -229,6 +274,8 @@ emptyCatalog =
         , catalogForeignKeys = Map.empty
         , catalogChildRelations = Set.empty
         , catalogTypes = Map.empty
+        , catalogDomains = Map.empty
+        , catalogStatistics = Map.empty
         , catalogSchemas = Map.empty
         , catalogNextUnnamedConstraint = 0
         }
@@ -255,6 +302,11 @@ newRelation kind =
         , relIndexes = Set.empty
         , relTriggers = Set.empty
         , relConstraints = Set.empty
+        , relStatistics = Set.empty
+        , relColumnTypes = Map.empty
+        , relColumnDomains = Map.empty
+        , relTableTypes = Set.empty
+        , relTableDomains = Set.empty
         , relColumnLineage = []
         , relConditionColumns = []
         }
@@ -315,6 +367,22 @@ deleteTrigger key = #catalogTriggers %~ Map.delete key
 deleteSequence :: SequenceKey -> Catalog -> Catalog
 deleteSequence key = #catalogSequences %~ Map.delete key
 
+deleteType :: Name -> Catalog -> Catalog
+deleteType key = #catalogTypes %~ Map.delete key
+
+deleteDomain :: Name -> Catalog -> Catalog
+deleteDomain key = #catalogDomains %~ Map.delete key
+
+deleteStatistics :: Name -> Catalog -> Catalog
+deleteStatistics key catalog =
+    let withoutOwner = case Map.lookup key (catalogStatistics catalog) of
+            Nothing -> catalog
+            Just st ->
+                #catalogRelations
+                    %~ Map.adjust (\rel -> rel {relStatistics = Set.delete key (relStatistics rel)}) (statsStateTable st)
+                    $ catalog
+     in withoutOwner & #catalogStatistics %~ Map.delete key
+
 deleteConstraint :: ConstraintKey -> Catalog -> Catalog
 deleteConstraint key catalog =
     let fks = catalogForeignKeys catalog
@@ -369,7 +437,9 @@ clearRelationObjects key catalog =
                     Foldable.foldl' (flip deleteTrigger) withoutIndexes (Set.toList (relTriggers relation))
                 withoutConstraints =
                     Foldable.foldl' (flip deleteConstraint) withoutTriggers (Set.toList (relConstraints relation))
-             in deleteRelation key withoutConstraints
+                withoutStats =
+                    Foldable.foldl' (flip deleteStatistics) withoutConstraints (Set.toList (relStatistics relation))
+             in deleteRelation key withoutStats
 
 -- Write signatures
 data WriteSignature

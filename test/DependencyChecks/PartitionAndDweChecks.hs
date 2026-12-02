@@ -105,6 +105,31 @@ checks =
         assertBool
             "an ONLY parent write is not recorded on the child"
             (not (has (StatementId 5) childRead))
+    , testCase "ONLY (parent) syntax also skips partition children on reads and writes" $ do
+        let sql =
+                BSC.unlines
+                    [ "CREATE TABLE p (a INT) PARTITION BY RANGE (a);"
+                    , "CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);"
+                    , "INSERT INTO c VALUES (5);"
+                    , "SELECT * FROM ONLY (p);"
+                    , "UPDATE ONLY (p) SET a = 6;"
+                    , "MERGE INTO ONLY (p) tgt USING (SELECT 1 AS a) src ON tgt.a = src.a WHEN MATCHED THEN DELETE;"
+                    , "TRUNCATE ONLY (p);"
+                    , "SELECT * FROM c;"
+                    ]
+        graph <- analyze PostgreSQL sql
+        let onlyRead = dependenciesFor (StatementId 4) graph
+            childRead = dependenciesFor (StatementId 8) graph
+        assertBool "ONLY (p) read keeps parent def" (has (StatementId 1) onlyRead)
+        assertBool
+            "ONLY (p) read skips child def and insert"
+            (not (has (StatementId 2) onlyRead) && not (has (StatementId 3) onlyRead))
+        assertBool
+            "ONLY (p) writes (UPDATE/MERGE/TRUNCATE) are not routed to child"
+            ( not (has (StatementId 5) childRead)
+                && not (has (StatementId 6) childRead)
+                && not (has (StatementId 7) childRead)
+            )
     , testCase "parent writes route into partition children" $ do
         let sql =
                 BSC.unlines

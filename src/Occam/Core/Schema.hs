@@ -1,6 +1,7 @@
 -- | Core SQL schema, DDL, DML, and identifier types.
 module Occam.Core.Schema (
     Ident (..),
+    lowerIdent,
     Name (..),
     NameRef (..),
     nameText,
@@ -27,7 +28,16 @@ module Occam.Core.Schema (
     ConstraintRef (..),
     SequenceDef (..),
     TypeDef (..),
+    DomainDef (..),
+    StatisticsDef (..),
     SchemaDef (..),
+    AlterTypeAction (..),
+    AlterTypeDef (..),
+    AlterDomainAction (..),
+    AlterDomainDef (..),
+    AlterStatisticsAction (..),
+    AlterStatisticsDef (..),
+    TypeRefOp (..),
     ConflictAction (..),
     UpdateScope (..),
     DeleteScope (..),
@@ -54,6 +64,10 @@ import Data.Text qualified as T
 -- | Unquoted or normalized SQL identifier text.
 newtype Ident = Ident {identText :: Text}
     deriving (Eq, Ord, Show)
+
+-- | Lowercase normalized 'Ident' text for case-insensitive catalog matching.
+lowerIdent :: Ident -> Text
+lowerIdent = T.toLower . identText
 
 -- | Qualified SQL object name consisting of one or more schema\/object 'Ident' parts.
 newtype Name = Name {nameParts :: [Ident]}
@@ -263,8 +277,99 @@ data SequenceDef = SequenceDef
     deriving (Eq, Show)
 
 -- | Wrapper naming a user-defined SQL type declared by @CREATE TYPE@ \/ @CREATE DOMAIN@.
-newtype TypeDef = TypeDef {typeName :: Name}
+data TypeDef = TypeDef
+    { typeName :: !Name
+    , typeTemporary :: !Bool
+    , typeOrReplace :: !Bool
+    , typeIfNotExists :: !Bool
+    , typeReferencedTypes :: ![Name]
+    , typeSources :: ![ReadFact]
+    }
     deriving (Eq, Show)
+
+-- | Metadata extracted from @CREATE DOMAIN@.
+data DomainDef = DomainDef
+    { domainName :: !Name
+    , domainBaseType :: !Name
+    , domainReferencedTypes :: ![Name]
+    }
+    deriving (Eq, Show)
+
+-- | Metadata extracted from @CREATE STATISTICS@.
+data StatisticsDef = StatisticsDef
+    { statsName :: !Name
+    , statsTable :: !NameRef
+    , statsColumns :: ![Ident]
+    , statsIfNotExists :: !Bool
+    }
+    deriving (Eq, Show)
+
+-- | Metadata-altering action on a named type via @ALTER TYPE@.
+data AlterTypeAction
+    = AlterTypeAddValue
+    | AlterTypeRenameValue
+    | AlterTypeAddAttribute !Ident !(Maybe Name)
+    | AlterTypeDropAttribute !Ident !DropMode
+    | AlterTypeAlterAttribute !Ident !(Maybe Name)
+    | AlterTypeRenameAttribute !Ident !Ident
+    | AlterTypeRename !Ident
+    | AlterTypeSetSchema !Name
+    | AlterTypeOwnerTo
+    | AlterTypeSetProperty
+    deriving (Eq, Show)
+
+-- | Catalog operation payload for @ALTER TYPE@.
+data AlterTypeDef = AlterTypeDef
+    { alterTypeTarget :: !Name
+    , alterTypeAction :: !AlterTypeAction
+    }
+    deriving (Eq, Show)
+
+-- | Metadata-altering action on a domain via @ALTER DOMAIN@.
+data AlterDomainAction
+    = AlterDomainSetDefault
+    | AlterDomainDropDefault
+    | AlterDomainSetNotNull
+    | AlterDomainDropNotNull
+    | AlterDomainAddConstraint
+    | AlterDomainDropConstraint !Ident !DropMode !Bool
+    | AlterDomainRenameConstraint !Ident !Ident
+    | AlterDomainValidateConstraint
+    | AlterDomainRename !Ident
+    | AlterDomainSetSchema !Name
+    | AlterDomainOwnerTo
+    deriving (Eq, Show)
+
+-- | Catalog operation payload for @ALTER DOMAIN@.
+data AlterDomainDef = AlterDomainDef
+    { alterDomainTarget :: !Name
+    , alterDomainAction :: !AlterDomainAction
+    }
+    deriving (Eq, Show)
+
+-- | Metadata-altering action on an extended statistics object via @ALTER STATISTICS@.
+data AlterStatisticsAction
+    = AlterStatisticsSetStatistics !(Maybe Int)
+    | AlterStatisticsRename !Ident
+    | AlterStatisticsSetSchema !Name
+    | AlterStatisticsOwnerTo
+    deriving (Eq, Show)
+
+-- | Catalog operation payload for @ALTER STATISTICS@.
+data AlterStatisticsDef = AlterStatisticsDef
+    { alterStatsTarget :: !Name
+    , alterStatsIfExists :: !Bool
+    , alterStatsAction :: !AlterStatisticsAction
+    }
+    deriving (Eq, Show)
+
+-- | Type or domain reference attached to a relation column or expression.
+data TypeRefOp = TypeRefOp
+    { typeRefName :: !Name
+    , typeRefOwner :: !(Maybe NameRef)
+    , typeRefColumn :: !(Maybe Ident)
+    }
+    deriving (Eq, Ord, Show)
 
 -- | Wrapper naming a schema declared by @CREATE SCHEMA@.
 newtype SchemaDef = SchemaDef {schemaName :: Name}
@@ -311,7 +416,8 @@ data AlterChange
     | RenameConstraint !Ident !Ident
     | ValidateConstraint !Ident
     | DropIndexChange !Ident
-    | AlterColumn !Ident !Text ![Ident] !Bool
+    | -- | Column name, action detail, referenced columns, repositions column order, replaces declared type/domain.
+      AlterColumn !Ident !Text ![Ident] !Bool !Bool
     | OtherChange !Text
     deriving (Eq, Show)
 
@@ -342,6 +448,8 @@ data DropObject
     | DropTrigger !TriggerRef
     | DropSequence !NameRef
     | DropType !Name
+    | DropDomain !Name
+    | DropStatistics !Name
     | DropSchema !Name
     deriving (Eq, Ord, Show)
 

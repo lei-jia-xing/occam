@@ -2,6 +2,7 @@
 
 Upstream doc (MySQL 8.4): https://dev.mysql.com/doc/refman/8.4/en/sql-statements.html
 Upstream doc (MariaDB 11.4): https://mariadb.com/kb/en/sql-statements/
+Upstream source tags: mysql-8.4.11 (sql/sql_yacc.yy#L11077,#L11483,#L15780); mariadb-11.4.13 (sql/sql_yacc.yy#L11004,#L11349)
 -}
 module Occam.Frontend.Parser.Dialect.MySQLFamily (
     mysqlFamilyGrammar,
@@ -143,6 +144,9 @@ mysqlFamilyGrammar =
             (gramSession defaultBaseGrammar)
                 { sessGrantRevoke = ParseOnly
                 , sessSet = Native
+                , sessSetScopes = Set.fromList ["SESSION", "LOCAL", "GLOBAL"]
+                , sessSetAllowTo = Unsupported
+                , sessSetBareKeywords = Set.fromList ["ON", "OFF", "YES", "NO", "MEMORY", "ALL", "NONE"]
                 , sessSetTransaction = Native
                 , sessSetGlobalTransaction = Native
                 , sessSetNames = Native
@@ -180,6 +184,7 @@ mysqlFamilyGrammar =
                 , builtinCallDistinctFuncs = Just mysqlFamilyDistinctFuncs
                 , builtinCallAllFuncs = Just mysqlFamilyAllFuncs
                 , builtinCallOrderByFuncs = Just (Set.singleton "GROUP_CONCAT")
+                , builtinCallSeparatorFuncs = Just (Set.singleton "GROUP_CONCAT")
                 , builtinNiladicFuncs =
                     Set.fromList
                         [ "CURRENT_TIMESTAMP"

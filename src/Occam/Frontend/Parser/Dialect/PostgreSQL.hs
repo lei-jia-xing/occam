@@ -1,7 +1,7 @@
 {- | Declarative grammar profile for PostgreSQL 18.
 
 Upstream doc: https://www.postgresql.org/docs/18/sql-commands.html
-Upstream source tag: REL_18_0 (src/backend/parser/gram.y#L991,#L2094,#L3612,#L4707,#L5900,#L6916,#L7150,#L9297,#L11908,#L12239,#L12823,#L14824, src/backend/parser/scan.l#L213,#L285,#L328)
+Upstream source tag: REL_18_0 (src/backend/parser/gram.y#L991,#L2094,#L3265,#L3612,#L4707,#L4775,#L5900,#L6390,#L6583,#L6916,#L7126,#L7150,#L8195,#L9297,#L10381,#L11617,#L11630,#L11908,#L11940,#L12021,#L12239,#L12427,#L12497,#L12573,#L12823,#L12970,#L13922,#L13936,#L13961,#L14824,#L18136, src/backend/parser/scan.l#L213,#L285,#L328)
 -}
 module Occam.Frontend.Parser.Dialect.PostgreSQL (
     postgresqlGrammar,
@@ -55,7 +55,7 @@ postgresqlGrammar =
                         , (ObjSequence, CreateObjectSpec Native Unsupported Native Native)
                         , (ObjSchema, CreateObjectSpec Native Unsupported Unsupported Unsupported)
                         , (ObjDatabase, CreateObjectSpec ParseOnly Unsupported Unsupported Unsupported)
-                        , (ObjStatistics, CreateObjectSpec ParseOnly Unsupported Unsupported Unsupported)
+                        , (ObjStatistics, CreateObjectSpec Native Unsupported Unsupported Unsupported)
                         , (ObjPolicy, CreateObjectSpec ParseOnly Unsupported Unsupported Unsupported)
                         , (ObjRule, CreateObjectSpec ParseOnly ParseOnly Unsupported Unsupported)
                         , (ObjTrigger, CreateObjectSpec Native Native Unsupported Unsupported)
@@ -63,7 +63,8 @@ postgresqlGrammar =
                         , (ObjProcedure, CreateObjectSpec ParseOnly Native Unsupported Unsupported)
                         , (ObjAggregate, CreateObjectSpec ParseOnly ParseOnly Unsupported Unsupported)
                         , (ObjExtension, CreateObjectSpec ParseOnly Unsupported Unsupported Unsupported)
-                        , (ObjType, CreateObjectSpec ParseOnly Unsupported Unsupported Unsupported)
+                        , (ObjDomain, CreateObjectSpec Native Unsupported Unsupported Unsupported)
+                        , (ObjType, CreateObjectSpec Native Unsupported Unsupported Unsupported)
                         ]
                 , objTriggerInsteadOf = Native
                 , objTriggerReferencing = Native
@@ -76,6 +77,7 @@ postgresqlGrammar =
                 , objTriggerBody = TriggerBodyPgExecute
                 , objRoutineStyle = RoutinePgStyle
                 , objRoutineParamModes = Set.fromList ["IN", "OUT", "INOUT", "VARIADIC"]
+                , objTypeStyle = TypeDdlPg
                 }
         , gramAlter =
             (gramAlter defaultBaseGrammar)
@@ -85,6 +87,9 @@ postgresqlGrammar =
                 , alterViewSet = ParseOnly
                 , alterViewReset = ParseOnly
                 , alterViewOwnerTo = ParseOnly
+                , alterType = Native
+                , alterDomain = Native
+                , alterStatistics = Native
                 , alterTablePartitionInherit = Native
                 , alterTableOwnerTo = ParseOnly
                 , alterTableSetLogged = ParseOnly
@@ -92,6 +97,8 @@ postgresqlGrammar =
                 , alterColumnGeneratedIdentity = Native
                 , alterColumnOptions = ParseOnly
                 , alterColumnTypeUsing = Native
+                , alterTableOnly = Native
+                , alterTableStar = Native
                 , alterForbidMultiWithRename = True
                 }
         , gramDrop =
@@ -105,7 +112,7 @@ postgresqlGrammar =
                         , (ObjSequence, DropObjectSpec Native Unsupported OnTableForbidden)
                         , (ObjSchema, DropObjectSpec Native Unsupported OnTableForbidden)
                         , (ObjDatabase, DropObjectSpec Native Unsupported OnTableForbidden)
-                        , (ObjStatistics, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
+                        , (ObjStatistics, DropObjectSpec Native Unsupported OnTableForbidden)
                         , (ObjTrigger, DropObjectSpec Native Unsupported OnTableRequired)
                         , (ObjPolicy, DropObjectSpec ParseOnly Unsupported OnTableRequired)
                         , (ObjRule, DropObjectSpec ParseOnly Unsupported OnTableRequired)
@@ -113,7 +120,8 @@ postgresqlGrammar =
                         , (ObjProcedure, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
                         , (ObjAggregate, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
                         , (ObjConversion, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
-                        , (ObjType, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
+                        , (ObjDomain, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjType, DropObjectSpec Native Unsupported OnTableForbidden)
                         ]
                 , dropRoutineArgTypes = ParseOnly
                 }
@@ -193,6 +201,10 @@ postgresqlGrammar =
             (gramSession defaultBaseGrammar)
                 { sessGrantRevoke = ParseOnly
                 , sessSet = Native
+                , sessSetScopes = Set.fromList ["SESSION", "LOCAL"]
+                , sessSetAllowTo = Native
+                , sessSetBareKeywords = Set.fromList ["ON", "OFF", "YES", "NO", "MEMORY", "NONE"]
+                , sessSetValueRule = SetValuePgVar
                 , sessSetTransaction = Native
                 , sessSetSessionCharacteristics = Native
                 , sessSetTxSnapshot = ParseOnly

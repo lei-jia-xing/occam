@@ -22,6 +22,8 @@ module Occam.Frontend.Semantics.DDL (
     createRuleFacts,
     createPolicyFacts,
     createStatisticsFacts,
+    createTypeFacts,
+    createDomainFacts,
     dropFacts,
     alterFacts,
     renameTableFacts,

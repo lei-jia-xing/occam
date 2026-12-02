@@ -40,7 +40,9 @@ import Occam.Core.Schema (
     ReadFact (readSource),
     RefreshOp (refreshTarget),
     RenameOp (..),
+    StatisticsDef (statsTable),
     TableDef (tableName),
+    TypeRefOp (typeRefOwner),
     ViewDef (viewName),
     nameText,
  )
@@ -294,7 +296,9 @@ opRelations = \case
     DefineViewOp vd -> [canonName (viewName vd)]
     DefineIndexOp idx -> [canonName (nameRefName (indexTable idx))]
     DefineTriggerOp tr -> [canonName (nameRefName (triggerTable tr))]
+    DefineStatisticsOp st -> [canonName (nameRefName (statsTable st))]
     ReadOp rf -> [canonName (nameRefName (readSource rf))]
+    ReadTypeOp tr -> maybe [] (\nr -> [canonName (nameRefName nr)]) (typeRefOwner tr)
     WriteDataOp dw -> [canonName (nameRefName (dataWriteTarget dw))]
     AlterTableOp at -> [canonName (nameRefName (alterTableTarget at))]
     AttachPartitionOp pl -> [canonName (nameRefName (linkChild pl))]

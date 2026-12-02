@@ -364,3 +364,73 @@ START TRANSACTION READ ONLY, READ WRITE;
 -- @dialects: postgresql
 -- @units: sql=;
 SET GLOBAL TRANSACTION READ ONLY;
+
+-- @case: invalid_pg_create_type_ine
+-- @dialects: postgresql
+-- @units: sql=;
+CREATE TYPE IF NOT EXISTS t1 AS ENUM ('a');
+
+-- @case: invalid_pg_alter_type_if_exists
+-- @dialects: postgresql
+-- @units: sql=;
+ALTER TYPE IF EXISTS mood ADD VALUE 'c';
+
+-- @case: invalid_pg_create_domain_not_valid
+-- @dialects: postgresql
+-- @units: sql=;
+CREATE DOMAIN d1 AS INT CHECK (VALUE > 0) NOT VALID;
+
+-- @case: invalid_pg_alter_stats_if_exists_rename
+-- @dialects: postgresql
+-- @units: sql=;
+ALTER STATISTICS IF EXISTS s1 RENAME TO s2;
+
+-- @case: invalid_pg_set_global
+-- @dialects: postgresql
+-- @units: sql=;
+SET GLOBAL x = 1;
+
+-- @case: invalid_duckdb_set_on
+-- @dialects: duckdb
+-- @units: sql=;
+SET x = ON;
+
+-- @case: invalid_mysql_group_concat_limit
+-- @dialects: mysql
+-- @units: sql=;
+SELECT GROUP_CONCAT(a ORDER BY a LIMIT 2) FROM t;
+
+-- @case: invalid_mysql_family_group_concat_sep_null
+-- @dialects: mysql,mariadb
+-- @units: sql=;
+SELECT GROUP_CONCAT(a SEPARATOR NULL) FROM t;
+
+-- @case: invalid_mariadb_group_concat_limit_before_sep
+-- @dialects: mariadb
+-- @units: sql=;
+SELECT GROUP_CONCAT(a LIMIT 2 SEPARATOR ',') FROM t;
+
+-- @case: invalid_clickhouse_set_session
+-- @dialects: clickhouse
+-- @units: sql=;
+SET SESSION x = 1;
+
+-- @case: invalid_clickhouse_duckdb_extract_over
+-- @dialects: clickhouse,duckdb
+-- @units: sql=;
+SELECT EXTRACT(DAY FROM d) OVER () FROM t;
+
+-- @case: invalid_duckdb_create_type_replace_if_not_exists
+-- @dialects: duckdb
+-- @units: sql=;
+CREATE OR REPLACE TYPE IF NOT EXISTS t1 AS ENUM ('a');
+
+-- @case: invalid_pg_set_null
+-- @dialects: postgresql
+-- @units: sql=;
+SET x = NULL;
+
+-- @case: invalid_clickhouse_set_ident
+-- @dialects: clickhouse
+-- @units: sql=;
+SET x = foo;

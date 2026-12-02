@@ -1,10 +1,13 @@
 -- | Differential syntax properties and targeted SQL grammar generators.
 module SyntaxAlignmentChecks.Differential (differentialFuzzTests) where
 
+import Control.Exception (bracket)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
+import Data.Either (isLeft, isRight)
 import Data.Text.Encoding qualified as TE
+import Database.SQLite3 qualified as Sqlite
 import ExtraEngineOracles (
     ExtraOracles (..),
     MysqlServer,
@@ -23,10 +26,15 @@ import Occam.Parser.Dialect (
     sqliteProfile,
  )
 import PgQueryOracle (pgQueryParseCheck)
-import SyntaxAlignmentChecks.Engine (duckdbExtractOne, sqliteSyntaxCheckWithSchema)
+import SyntaxAlignmentChecks.Engine (
+    duckdbExtractOne,
+    sqlitePrepareSyntaxCheck,
+    sqliteSyntaxCheckWithSchema,
+ )
 import System.IO.Unsafe (unsafePerformIO)
 import Test.QuickCheck (Gen, Property, counterexample, elements, forAll, oneof)
 import Test.Tasty (TestTree, localOption, testGroup)
+import Test.Tasty.HUnit (assertBool, testCase)
 import Test.Tasty.QuickCheck (QuickCheckTests (..), testProperty)
 
 -- ---------------------------------------------------------------------------
@@ -51,6 +59,12 @@ differentialFuzzTests pgAvail extraOracles =
                     , testProperty
                         "PostgreSQL vs libpg_query: special built-ins (valid & malformed)"
                         (propPgDiff (genSpecialBuiltinsSql PostgreSQL))
+                    , testProperty
+                        "PostgreSQL vs libpg_query: Type/Domain/Statistics DDL & SET syntax"
+                        (propPgDiff (genSecondaryAndSetSql PostgreSQL))
+                    , testProperty
+                        "PostgreSQL vs libpg_query: ONLY (<name>) and relation_expr syntax"
+                        (propPgDiff genPgRelationExprSql)
                     ]
                 else []
           )
@@ -69,6 +83,9 @@ differentialFuzzTests pgAvail extraOracles =
                , testProperty
                     "DuckDB vs duckdb_extract_statements: special built-ins (valid & malformed)"
                     (propDuckDiff (genSpecialBuiltinsSql DuckDB))
+               , testProperty
+                    "DuckDB vs duckdb_extract_statements: Type/Domain/Statistics DDL & SET syntax"
+                    (propDuckDiff (genSecondaryAndSetSql DuckDB))
                , testProperty "SQLite vs sqlite3_prepare: JOIN combinations" (propSqliteDiff genJoinSql)
                , testProperty
                     "SQLite vs sqlite3_prepare: CREATE modifiers & objects"
@@ -84,6 +101,24 @@ differentialFuzzTests pgAvail extraOracles =
                , testProperty
                     "SQLite vs sqlite3_prepare: special built-ins (valid & malformed)"
                     (propSqliteDiff (genSpecialBuiltinsSql SQLite))
+               , testProperty
+                    "SQLite vs sqlite3_prepare: rejects unsupported Type/Domain/Statistics DDL"
+                    (propSqliteDiff genSecondaryDdlSql)
+               , testCase "SQLite sqlitePrepareSyntaxCheck catches trailing syntax errors and long DDL prefixes" $
+                    bracket (Sqlite.open ":memory:") Sqlite.close \db -> do
+                        r1 <- sqlitePrepareSyntaxCheck db "ALTER TABLE missing ADD COLUMN x INT; SELECT (((;"
+                        assertBool ("expected trailing syntax error, got " <> show r1) (isLeft r1)
+                        assertBool
+                            "Occam also rejects"
+                            (isLeft (parseScript sqliteProfile "ALTER TABLE missing ADD COLUMN x INT; SELECT (((;"))
+                        r2 <-
+                            sqlitePrepareSyntaxCheck
+                                db
+                                "CREATE TRIGGER tr AFTER INSERT ON missing BEGIN SELECT 1; END; SELECT 2;"
+                        assertBool ("trigger body should not fake END syntax error: " <> show r2) (isRight r2)
+                        let longCommentDdl = "/* " <> BS.replicate 600 120 <> " */ CREATE TABLE t_long (a INT); SELECT a FROM t_long;"
+                        r3 <- sqlitePrepareSyntaxCheck db longCommentDdl
+                        assertBool ("long comment DDL failed: " <> show r3) (isRight r3)
                ]
             ++ ( case oracleMySQL extraOracles of
                     Just srv ->
@@ -108,6 +143,9 @@ differentialFuzzTests pgAvail extraOracles =
                         , testProperty
                             "MySQL 8.4 vs mysqld: special built-ins (valid & malformed)"
                             (propMysqlFamilyDiff "MySQL 8.4" mysqlProfile srv (genSpecialBuiltinsSql MySQL))
+                        , testProperty
+                            "MySQL 8.4 vs mysqld: rejects Type/Domain/Statistics DDL & SET TO"
+                            (propMysqlFamilyDiff "MySQL 8.4" mysqlProfile srv genMySqlSetAndSecondarySql)
                         ]
                     Nothing -> []
                )
@@ -134,10 +172,13 @@ differentialFuzzTests pgAvail extraOracles =
                         , testProperty
                             "MariaDB 11.4 vs mariadbd: special built-ins (valid & malformed)"
                             (propMysqlFamilyDiff "MariaDB 11.4" mariadbProfile srv (genSpecialBuiltinsSql MariaDB))
+                        , testProperty
+                            "MariaDB 11.4 vs mariadbd: rejects Type/Domain/Statistics DDL & SET TO"
+                            (propMysqlFamilyDiff "MariaDB 11.4" mariadbProfile srv genMySqlSetAndSecondarySql)
                         ]
                     Nothing -> []
                )
-            ++ [ localOption (QuickCheckTests 50) $
+            ++ [ localOption (QuickCheckTests 100) $
                     testGroup
                         "ClickHouse 26.8 vs clickhouse format"
                         [ testProperty
@@ -161,6 +202,9 @@ differentialFuzzTests pgAvail extraOracles =
                         , testProperty
                             "special built-ins (valid & malformed)"
                             (propClickHouseDiff (genSpecialBuiltinsSql ClickHouse))
+                        , testProperty
+                            "Type/Domain/Statistics DDL & SET syntax"
+                            (propClickHouseDiff (genSecondaryAndSetSql ClickHouse))
                         ]
                | oracleClickHouse extraOracles
                ]
@@ -717,5 +761,129 @@ genSpecialBuiltinsSql dialect =
                     , "SELECT POSITION(a = 1 IN s) FROM t;"
                     , "SELECT SUBSTRING() FROM t;"
                     , "SELECT TRIM() FROM t;"
+                    , "SELECT GROUP_CONCAT(DISTINCT a ORDER BY b DESC SEPARATOR ';') FROM t;"
+                    , "SELECT GROUP_CONCAT(a SEPARATOR ',') FROM t;"
+                    , "SELECT GROUP_CONCAT(a SEPARATOR NULL) FROM t;"
+                    , "SELECT GROUP_CONCAT(a SEPARATOR 123) FROM t;"
+                    , "SELECT GROUP_CONCAT(a SEPARATOR _utf8mb4',') FROM t;"
+                    , "SELECT GROUP_CONCAT(a ORDER BY a LIMIT 2) FROM t;"
+                    , "SELECT GROUP_CONCAT(a SEPARATOR ',' LIMIT 2 OFFSET 1) FROM t;"
+                    , "SELECT GROUP_CONCAT(a LIMIT 2 SEPARATOR ',') FROM t;"
+                    , "SELECT MAX(a SEPARATOR ',') FROM t;"
                     ]
                ]
+            ++ ["SELECT PASSWORD('abc');" | dialect == MariaDB]
+            ++ ["SELECT EXTRACT(DAY FROM d) OVER () FROM t;" | dialect /= PostgreSQL]
+            ++ [ "SELECT EXTRACT(DAY FROM d) FILTER (WHERE a > 0) FROM t;"
+               | dialect `elem` [MySQL, MariaDB, ClickHouse]
+               ]
+
+genSecondaryDdlSql :: Gen ByteString
+genSecondaryDdlSql =
+    elements
+        [ "CREATE TYPE mood AS ENUM ('a', 'b');"
+        , "CREATE TYPE IF NOT EXISTS mood AS ENUM ('a');"
+        , "CREATE OR REPLACE TEMP TYPE IF NOT EXISTS dyn_e AS ENUM (SELECT a FROM t);"
+        , "CREATE TYPE st_t AS STRUCT(a INT, b TEXT);"
+        , "CREATE TYPE un_t AS UNION(a INT, b TEXT);"
+        , "CREATE TYPE comp AS (a INT, b TEXT);"
+        , "CREATE TYPE shell_t;"
+        , "ALTER TYPE IF EXISTS mood ADD VALUE 'c';"
+        , "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'c' AFTER 'b';"
+        , "ALTER TYPE comp ADD ATTRIBUTE c TEXT CASCADE;"
+        , "ALTER TYPE mood RENAME VALUE 'a' TO 'b', ADD VALUE 'c';"
+        , "DROP TYPE IF EXISTS mood;"
+        , "CREATE DOMAIN posint AS INT CHECK (VALUE > 0) NOT NULL;"
+        , "CREATE DOMAIN bad_d AS INT CHECK (VALUE > 0) NOT VALID;"
+        , "ALTER DOMAIN posint ADD CONSTRAINT c1 CHECK (VALUE < 100) NOT VALID;"
+        , "ALTER DOMAIN IF EXISTS posint DROP DEFAULT;"
+        , "DROP DOMAIN IF EXISTS d1, d2 CASCADE;"
+        , "CREATE STATISTICS IF NOT EXISTS s0 ON a, b FROM t;"
+        , "CREATE STATISTICS ON (a + 1), b FROM ONLY t;"
+        , "CREATE STATISTICS ON (a + 1), b FROM ONLY (t);"
+        , "CREATE STATISTICS s_sel ON a FROM ONLY (s.select);"
+        , "CREATE STATISTICS s_bad ON a FROM ONLY (select.t);"
+        , "CREATE STATISTICS s_nofrom ON a;"
+        , "CREATE STATISTICS ON (a + 1), b FROM t *;"
+        , "CREATE STATISTICS ON (a + 1), b FROM ONLY t *;"
+        , "ALTER STATISTICS IF EXISTS s0 SET STATISTICS -1;"
+        , "ALTER STATISTICS IF EXISTS s0 RENAME TO s1;"
+        , "DROP STATISTICS IF EXISTS s0;"
+        ]
+
+genSecondaryAndSetSql :: SQLDialect -> Gen ByteString
+genSecondaryAndSetSql _dialect =
+    oneof
+        [ genSecondaryDdlSql
+        , elements
+            [ "SET SESSION my_var = 1;"
+            , "SET LOCAL my_var = 1;"
+            , "SET GLOBAL my_var = 1;"
+            , "SET my_var TO 1;"
+            , "SET my_var = ON;"
+            , "SET my_var = OFF;"
+            , "SET my_var = YES;"
+            , "SET my_var = NO;"
+            , "SET my_var = MEMORY;"
+            , "SET my_var = ALL;"
+            , "SET my_var = NONE;"
+            , "SET my_var = 1, other_var = 'ok';"
+            ]
+        ]
+
+genMySqlSetAndSecondarySql :: Gen ByteString
+genMySqlSetAndSecondarySql =
+    oneof
+        [ genSecondaryDdlSql
+        , elements
+            [ "SET x TO 1;"
+            , "SET GLOBAL @@session.autocommit = 0;"
+            ]
+        ]
+
+genPgRelationExprSql :: Gen ByteString
+genPgRelationExprSql =
+    elements
+        [ "SELECT * FROM ONLY t;"
+        , "SELECT * FROM ONLY (t);"
+        , "SELECT * FROM ONLY (s.select);"
+        , "SELECT * FROM ONLY (select.t);"
+        , "SELECT * FROM ONLY (\"SELECT\");"
+        , "SELECT * FROM ONLY t *;"
+        , "SELECT * FROM ONLY (t) *;"
+        , "SELECT * FROM ONLY f();"
+        , "SELECT * FROM ONLY (SELECT 1);"
+        , "SELECT * FROM ONLY;"
+        , "SELECT * FROM ONLY AS a;"
+        , "SELECT * FROM LATERAL ONLY (t);"
+        , "TABLE ONLY t;"
+        , "TABLE ONLY (t);"
+        , "TABLE t *;"
+        , "TABLE ONLY t *;"
+        , "UPDATE ONLY (t) SET a = 1;"
+        , "UPDATE ONLY t * SET a = 1;"
+        , "DELETE FROM ONLY (t);"
+        , "DELETE FROM ONLY t *;"
+        , "MERGE INTO ONLY (t) m USING ONLY (u) src ON m.a = src.a WHEN MATCHED THEN DELETE;"
+        , "MERGE INTO t * m USING u src ON m.a = src.a WHEN MATCHED THEN DELETE;"
+        , "MERGE INTO ONLY t * m USING u src ON m.a = src.a WHEN MATCHED THEN DELETE;"
+        , "TRUNCATE ONLY (t);"
+        , "TRUNCATE t1, ONLY t2, ONLY (t3), t4 *;"
+        , "TRUNCATE ONLY t *;"
+        , "TRUNCATE t1, ONLY (t2) *;"
+        , "ALTER TABLE ONLY (t) ADD COLUMN c INT;"
+        , "ALTER TABLE IF EXISTS ONLY (t) RENAME TO t2;"
+        , "ALTER TABLE t * ADD COLUMN c INT;"
+        , "ALTER TABLE ONLY t * ADD COLUMN c INT;"
+        , "ANALYZE ONLY t;"
+        , "ANALYZE ONLY (t) (a);"
+        , "ANALYZE ONLY t *;"
+        , "VACUUM ONLY (t);"
+        , "VACUUM ONLY t *;"
+        , "CREATE INDEX idx ON ONLY (t) (a);"
+        , "CREATE INDEX idx ON t * (a);"
+        , "CREATE INDEX idx ON ONLY t * (a);"
+        , "CREATE INDEX idx ON ONLY (a);"
+        , "CREATE STATISTICS s ON a FROM ONLY (t);"
+        , "CREATE STATISTICS s ON a;"
+        ]

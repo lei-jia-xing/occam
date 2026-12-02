@@ -102,3 +102,9 @@ CREATE TABLE seed_maria_ver (
 ) WITH SYSTEM VERSIONING;
 -- @unit
 DO 1 + 1;
+
+-- Phase 6 MariaDB GROUP_CONCAT LIMIT + PASSWORD()
+-- @case: mariadb_group_concat_limit_password
+-- @dialects: mariadb
+-- @units: sql=;
+SELECT GROUP_CONCAT(a ORDER BY a SEPARATOR ',' LIMIT 2 OFFSET 1), PASSWORD('abc') FROM t;

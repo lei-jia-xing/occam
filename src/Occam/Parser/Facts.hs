@@ -10,11 +10,15 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Occam.Core.Schema (
     AlterChange (..),
+    AlterDomainDef (..),
+    AlterStatisticsDef (..),
     AlterTable (..),
+    AlterTypeDef (..),
     ConflictAction (..),
     ConstraintRef (..),
     DataWrite (..),
     DmlEvent (..),
+    DomainDef (..),
     DropMode (..),
     DropObject (..),
     DropOp (..),
@@ -32,6 +36,7 @@ import Occam.Core.Schema (
     SchemaDef (..),
     SequenceDef (..),
     SequenceWrite (..),
+    StatisticsDef (..),
     TableDef (..),
     TriggerRef (..),
     TypeDef (..),
@@ -97,6 +102,7 @@ opReads (ReadOp r) = [r]
 opReads (WriteDataOp w) = dataWriteReads w
 opReads (DefineTableOp t) = tableSources t
 opReads (DefineViewOp v) = viewSources v
+opReads (DefineTypeOp t) = typeSources t
 opReads _ = []
 
 opWrites :: CatalogOp -> [Value]
@@ -134,7 +140,12 @@ opDdl (DefineTriggerOp t) =
     ]
 opDdl (DefineSequenceOp s) = [ddlOpJson "create-sequence" (nameText (sequenceName s))]
 opDdl (DefineTypeOp t) = [ddlOpJson "create-type" (nameText (typeName t))]
+opDdl (DefineDomainOp d) = [ddlOpJson "create-domain" (nameText (domainName d))]
+opDdl (DefineStatisticsOp s) = [ddlOpJson "create-statistics" (nameText (statsName s))]
 opDdl (DefineSchemaOp s) = [ddlOpJson "create-schema" (nameText (schemaName s))]
+opDdl (AlterTypeOp a) = [ddlOpJson "alter-type" (nameText (alterTypeTarget a))]
+opDdl (AlterDomainOp a) = [ddlOpJson "alter-domain" (nameText (alterDomainTarget a))]
+opDdl (AlterStatisticsOp a) = [ddlOpJson "alter-statistics" (nameText (alterStatsTarget a))]
 opDdl (AlterTableOp a) =
     [ object
         [ "op" .= ("alter-table" :: T.Text)
@@ -209,6 +220,8 @@ dropObjectJson mode obj =
             DropTrigger t -> ("drop-trigger", triggerRefName t)
             DropSequence s -> ("drop-sequence", nameText (nameRefName s))
             DropType t -> ("drop-type", nameText t)
+            DropDomain d -> ("drop-domain", nameText d)
+            DropStatistics s -> ("drop-statistics", nameText s)
             DropSchema s -> ("drop-schema", nameText s)
         relKindName TableRelation = "drop-table"
         relKindName ViewRelation = "drop-view"
@@ -288,6 +301,8 @@ objectRefName (ObjectIndex i) = "index:" <> indexRefName i
 objectRefName (ObjectTrigger t) = "trigger:" <> triggerRefName t
 objectRefName (ObjectSequence s) = "sequence:" <> nameText (nameRefName s)
 objectRefName (ObjectType t) = "type:" <> nameText t
+objectRefName (ObjectDomain d) = "domain:" <> nameText d
+objectRefName (ObjectStatistics s) = "statistics:" <> nameText s
 objectRefName (ObjectSchema s) = "schema:" <> nameText s
 objectRefName (ObjectConstraint (ConstraintRef t n)) = "constraint:" <> nameText (nameRefName t) <> "." <> identText n
 

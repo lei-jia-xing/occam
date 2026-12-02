@@ -6,6 +6,13 @@ module Occam.Dependency.Query (
     constraintColumnsOf,
     referencedParentColumns,
     relationIndexDeps,
+    relationStatisticsDeps,
+    relationTypeDomainDeps,
+    typeStateDeps,
+    domainStateDeps,
+    statsStateDeps,
+    typeStateAllDeps,
+    domainStateAllDeps,
     relationTriggerDeps,
     childrenOf,
     partitionChildrenOf,
@@ -54,11 +61,14 @@ import Occam.Dependency.State (
     ConstraintKey (..),
     ConstraintState (..),
     DefinitionState (..),
+    DomainState (..),
     IndexState (..),
     RelationKey (..),
     RelationState (..),
     SessionState,
+    StatisticsState (..),
     TriggerState (..),
+    TypeState (..),
     lookupRelation,
     newRelation,
  )
@@ -166,6 +176,79 @@ relationIndexDeps catalog relation =
         ]
 
 -- | Dependency edges for all triggers currently attached to @relation@.
+typeStateDeps :: TypeState -> Set StatementId
+typeStateDeps st =
+    Set.fromList (catMaybes [typeStateDef st, typeStateRestoredBy st])
+        `Set.union` typeStateMutations st
+
+domainStateDeps :: DomainState -> Set StatementId
+domainStateDeps st =
+    Set.fromList (catMaybes [domainStateDef st, domainStateRestoredBy st])
+        `Set.union` domainStateMutations st
+
+statsStateDeps :: StatisticsState -> Set StatementId
+statsStateDeps st =
+    Set.fromList (catMaybes [statsStateDef st, statsStateRestoredBy st])
+        `Set.union` statsStateMutations st
+
+typeStateAllDeps :: Catalog -> Name -> Set StatementId
+typeStateAllDeps catalog = goType Set.empty
+    where
+        goType seen name
+            | Set.member (Left name) seen = Set.empty
+            | Just st <- Map.lookup name (catalogTypes catalog) =
+                let seen' = Set.insert (Left name) seen
+                 in typeStateDeps st
+                        `Set.union` Set.unions [goType seen' dep | dep <- Set.toList (typeStateDepTypes st)]
+                        `Set.union` Set.unions [goDomain seen' dep | dep <- Set.toList (typeStateDepDomains st)]
+            | otherwise = Set.empty
+        goDomain seen name
+            | Set.member (Right name) seen = Set.empty
+            | Just st <- Map.lookup name (catalogDomains catalog) =
+                let seen' = Set.insert (Right name) seen
+                 in domainStateDeps st
+                        `Set.union` Set.unions [goType seen' dep | dep <- Set.toList (domainStateDepTypes st)]
+                        `Set.union` Set.unions [goDomain seen' dep | dep <- Set.toList (domainStateDepDomains st)]
+            | otherwise = Set.empty
+
+domainStateAllDeps :: Catalog -> Name -> Set StatementId
+domainStateAllDeps catalog = goDomain Set.empty
+    where
+        goType seen name
+            | Set.member (Left name) seen = Set.empty
+            | Just st <- Map.lookup name (catalogTypes catalog) =
+                let seen' = Set.insert (Left name) seen
+                 in typeStateDeps st
+                        `Set.union` Set.unions [goType seen' dep | dep <- Set.toList (typeStateDepTypes st)]
+                        `Set.union` Set.unions [goDomain seen' dep | dep <- Set.toList (typeStateDepDomains st)]
+            | otherwise = Set.empty
+        goDomain seen name
+            | Set.member (Right name) seen = Set.empty
+            | Just st <- Map.lookup name (catalogDomains catalog) =
+                let seen' = Set.insert (Right name) seen
+                 in domainStateDeps st
+                        `Set.union` Set.unions [goType seen' dep | dep <- Set.toList (domainStateDepTypes st)]
+                        `Set.union` Set.unions [goDomain seen' dep | dep <- Set.toList (domainStateDepDomains st)]
+            | otherwise = Set.empty
+
+relationStatisticsDeps :: Catalog -> RelationState -> Set StatementId
+relationStatisticsDeps catalog relation =
+    Set.unions
+        [ statsStateDeps st
+        | name <- Set.toList (relStatistics relation)
+        , Just st <- [Map.lookup name (catalogStatistics catalog)]
+        ]
+
+relationTypeDomainDeps :: Catalog -> RelationState -> Set StatementId
+relationTypeDomainDeps catalog relation =
+    Set.unions
+        ( [typeStateAllDeps catalog name | name <- Set.toList typeNames]
+            ++ [domainStateAllDeps catalog name | name <- Set.toList domainNames]
+        )
+    where
+        typeNames = relTableTypes relation `Set.union` Set.unions (Map.elems (relColumnTypes relation))
+        domainNames = relTableDomains relation `Set.union` Set.unions (Map.elems (relColumnDomains relation))
+
 relationTriggerDeps :: Catalog -> RelationState -> Set StatementId
 relationTriggerDeps catalog relation =
     Set.unions
@@ -297,7 +380,15 @@ relationReadDeps session catalog key mode columns only =
             | Set.member current seen = Set.empty
             | Just relation <- lookupRelation catalog current =
                 let seen' = Set.insert current seen
-                    base = relationDefinitionDeps catalog current `Set.union` relationIndexDeps catalog relation
+                    statsDeps =
+                        if currentMode == ReadSchema
+                            then Set.empty
+                            else relationStatisticsDeps catalog relation
+                    base =
+                        relationDefinitionDeps catalog current
+                            `Set.union` relationIndexDeps catalog relation
+                            `Set.union` statsDeps
+                            `Set.union` relationTypeDomainDeps catalog relation
                     dataDeps = readModeDataDeps session catalog current relation currentMode currentCols
                     sourceDeps = viewReadDeps seen' current relation currentCols
                     childDeps = childReadDeps seen' current currentMode currentCols
@@ -349,6 +440,8 @@ relationWriteDeps session catalog key kind columns
         let base =
                 relationDefinitionDeps catalog key
                     `Set.union` relationIndexDeps catalog relation
+                    `Set.union` relationStatisticsDeps catalog relation
+                    `Set.union` relationTypeDomainDeps catalog relation
                     `Set.union` relationTriggerDeps catalog relation
             writes = writeKindDataDeps session catalog key relation kind columns
             sourceDeps = viewWriteSourceDeps session catalog relation

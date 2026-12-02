@@ -707,7 +707,7 @@ collectStmtStars dialect rules = walkStmt Set.empty
             AST.QueryBodyParen (L _ q) -> walkQuery ctes q
             AST.QueryBodyValues rows ->
                 combineStar (concatMap (map (walkExpr ctes . locValue)) rows)
-            AST.QueryBodyTable (L _ name) ->
+            AST.QueryBodyTable (L _ name) _ ->
                 case AST.nameParts name of
                     [part] | Set.member (cteIdent part) ctes -> ([], False)
                     _ -> case namePartsWith rules IdentRelation name of

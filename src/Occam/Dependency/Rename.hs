@@ -50,6 +50,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationState (..),
     SessionState,
+    StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
     addDeps,
@@ -154,16 +155,19 @@ renameRelationColumns :: Ident -> Ident -> StatementId -> RelationState -> Relat
 renameRelationColumns from to sid relation =
     relation
         { relColumns = Set.insert to (Set.delete from (relColumns relation))
-        , relColumnWrites = renameWrites (relColumnWrites relation)
+        , relColumnWrites = renameColMap Set.union (relColumnWrites relation)
+        , relColumnTypes = renameColMap Set.union (relColumnTypes relation)
+        , relColumnDomains = renameColMap Set.union (relColumnDomains relation)
         , relSchemaWrites = Set.insert sid (relSchemaWrites relation)
         , relColumnLineage = map renameLineage (relColumnLineage relation)
         }
     where
-        renameWrites writesMap =
+        renameColMap :: forall a. (a -> a -> a) -> Map.Map Ident a -> Map.Map Ident a
+        renameColMap mergeFn m =
             maybe
-                writesMap
-                (\writes -> Map.insertWith Set.union to writes (Map.delete from writesMap))
-                (Map.lookup from writesMap)
+                m
+                (\val -> Map.insertWith mergeFn to val (Map.delete from m))
+                (Map.lookup from m)
         renameLineage lineage
             | lineageColumn lineage == from = lineage {lineageColumn = to}
             | otherwise = lineage
@@ -178,6 +182,7 @@ renameCatalogColumns session currentCatalog key renameColumn
             currentCatalog
                 { catalogConstraints = Map.map renameConstraint (catalogConstraints currentCatalog)
                 , catalogIndexes = Map.map renameIndex (catalogIndexes currentCatalog)
+                , catalogStatistics = Map.map renameStatistics (catalogStatistics currentCatalog)
                 , catalogTriggers =
                     Map.map
                         (renameTriggerColumns session currentCatalog key renameColumn)
@@ -198,8 +203,12 @@ renameCatalogColumns session currentCatalog key renameColumn
             | indexStateTable state == Just key =
                 state {indexStateColumns = map renameColumn (indexStateColumns state)}
             | otherwise = state
+        renameStatistics state
+            | statsStateTable state == key =
+                state {statsStateColumns = map renameColumn (statsStateColumns state)}
+            | otherwise = state
 
--- | Re-key attached indexes and triggers when renaming a relation to @newKey@.
+-- | Re-key attached indexes, triggers, constraints, and statistics when renaming a relation to @newKey@.
 moveRelationObjects ::
     IndexSchemaPlacement ->
     StatementId ->
@@ -209,7 +218,7 @@ moveRelationObjects ::
     Catalog ->
     (Catalog, RelationState)
 moveRelationObjects placement _sid _oldKey newKey relation catalog =
-    (catalog3, relation1)
+    (catalog4, relation1)
     where
         (catalog1, newIndexes) =
             Foldable.foldl'
@@ -226,12 +235,24 @@ moveRelationObjects placement _sid _oldKey newKey relation catalog =
                 (moveRelationConstraint newKey)
                 (catalog2, Set.empty)
                 (Set.toList (relConstraints relation))
+        catalog4 =
+            Foldable.foldl'
+                (moveRelationStatistics newKey)
+                catalog3
+                (Set.toList (relStatistics relation))
         relation1 =
             relation
                 { relIndexes = newIndexes
                 , relTriggers = newTriggers
                 , relConstraints = newConstraints
                 }
+
+moveRelationStatistics :: RelationKey -> Catalog -> Name -> Catalog
+moveRelationStatistics newKey catalog statsName =
+    catalog
+        { catalogStatistics =
+            Map.adjust (\st -> st {statsStateTable = newKey}) statsName (catalogStatistics catalog)
+        }
 
 moveRelationIndex ::
     IndexSchemaPlacement ->

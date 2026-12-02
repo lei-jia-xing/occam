@@ -429,6 +429,7 @@ propMiddleCorruption cases =
                         ++ expectNoLexIssues (context <> " lexer") lexedInput
                         ++ tokenLayoutIssues (context <> " lexer") corrupt lexedInput
                         ++ walkerIssues (context <> " AST") corrupt profile
+                        ++ middleRejectionIssues context corrupt profile boundary unitCount
          in counterexample (context <> "\n" <> unlines issues) (null issues)
 
 propLexicalCorruption :: [SeedCase] -> Property
@@ -450,11 +451,68 @@ propLexicalCorruption cases =
                         ++ prefixIssues profile corrupt (context <> " prefix") prefixAnchor boundary units
                         ++ tokenLayoutIssues (context <> " lexer") corrupt lexedInput
                         ++ if mutationLexical mutation
-                            then localLexIssues (context <> " lexer") corrupt lexedInput units
+                            then
+                                localLexIssues (context <> " lexer") corrupt lexedInput units
+                                    ++ lexicalRejectionIssues context corrupt profile boundary lexedInput
                             else
                                 nonLexicalIssues (context <> " lexer") corrupt lexedInput units
                                     ++ walkerIssues (context <> " AST") corrupt profile
+                                    ++ unclosedParenRejectionIssues context corrupt profile boundary
          in counterexample (context <> "\n" <> unlines issues) (null issues)
+
+middleRejectionIssues :: String -> ByteString -> DialectProfile -> Int -> Int -> [String]
+middleRejectionIssues label sql profile boundary unitCount =
+    [ label <> ": parseScript unexpectedly succeeded on corrupted script"
+    | Right _ <- [parseScript profile sql]
+    ]
+        ++ case parseScriptUnits profile sql of
+            Left err -> [label <> ": parseScriptUnits rejected valid UTF-8: " <> show err]
+            Right parsedUnits ->
+                [ label <> ": expected " <> show (unitCount + 1) <> " parsed units, got " <> show (length parsedUnits)
+                | length parsedUnits /= unitCount + 1
+                ]
+                    ++ [ label <> ": prefix unit " <> show i <> " failed to parse: " <> show err
+                       | (i, (_, Left err)) <- zip [0 .. boundary - 1] parsedUnits
+                       ]
+                    ++ [ label <> ": corrupted target unit unexpectedly parsed cleanly"
+                       | (_, Right _) <- take 1 (drop boundary parsedUnits)
+                       ]
+                    ++ [ label <> ": suffix unit " <> show i <> " failed to parse: " <> show err
+                       | (i, (_, Left err)) <- zip [boundary + 1 ..] (drop (boundary + 1) parsedUnits)
+                       ]
+
+lexicalRejectionIssues :: String -> ByteString -> DialectProfile -> Int -> Lexed -> [String]
+lexicalRejectionIssues label sql profile boundary lexedInput =
+    case lexedError lexedInput of
+        Nothing -> []
+        Just _ ->
+            [ label <> ": parseScript unexpectedly succeeded with an active lex error"
+            | Right _ <- [parseScript profile sql]
+            ]
+                ++ case parseScriptUnits profile sql of
+                    Left err -> [label <> ": parseScriptUnits failed unexpectedly: " <> show err]
+                    Right parsedUnits ->
+                        [ label <> ": prefix unit " <> show i <> " failed to parse: " <> show err
+                        | (i, (_, Left err)) <- zip [0 .. boundary - 1] parsedUnits
+                        ]
+                            ++ [ label <> ": corrupted trailing unit unexpectedly parsed cleanly"
+                               | (_, Right _) <- take 1 (reverse parsedUnits)
+                               ]
+
+unclosedParenRejectionIssues :: String -> ByteString -> DialectProfile -> Int -> [String]
+unclosedParenRejectionIssues label sql profile boundary =
+    [ label <> ": parseScript unexpectedly succeeded with unclosed parenthesis"
+    | Right _ <- [parseScript profile sql]
+    ]
+        ++ case parseScriptUnits profile sql of
+            Left err -> [label <> ": parseScriptUnits failed unexpectedly: " <> show err]
+            Right parsedUnits ->
+                [ label <> ": prefix unit " <> show i <> " failed to parse: " <> show err
+                | (i, (_, Left err)) <- zip [0 .. boundary - 1] parsedUnits
+                ]
+                    ++ [ label <> ": target unit at boundary unexpectedly parsed cleanly"
+                       | (_, Right _) <- take 1 (drop boundary parsedUnits)
+                       ]
 
 -- ---------------------------------------------------------------------------
 -- Focused in-memory walker coverage

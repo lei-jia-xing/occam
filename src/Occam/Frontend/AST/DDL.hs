@@ -4,6 +4,9 @@ module Occam.Frontend.AST.DDL (
     CreateObject (..),
     CreateExtension (..),
     CreateType (..),
+    CreateTypeKind (..),
+    TypeAttribute (..),
+    CreateDomain (..),
     CreateDictionary (..),
     CreateSecret (..),
     CreateTable (..),
@@ -98,6 +101,7 @@ data CreateObject
     | CreateAggregateObject !CreateAggregate
     | CreateVirtualTableObject !CreateVirtualTable
     | CreateExtensionObject !CreateExtension
+    | CreateDomainObject !CreateDomain
     | CreateTypeObject !CreateType
     | CreateDictionaryObject !CreateDictionary
     | CreateSecretObject !CreateSecret
@@ -110,12 +114,40 @@ data CreateExtension = CreateExtension
     }
     deriving (Eq, Ord, Show)
 
--- | PostgreSQL / DuckDB @CREATE [OR REPLACE] TYPE name ...@.
+-- | PostgreSQL / DuckDB @CREATE [OR REPLACE] TYPE [IF NOT EXISTS] name ...@.
 data CreateType = CreateType
     { createTypeName :: !(Located Name)
-    , createTypeBody :: !(Maybe OpaqueBody)
+    , createTypeIfNotExists :: !Bool
+    , createTypeKind :: !CreateTypeKind
     }
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Show)
+
+-- | Structural body of a @CREATE TYPE@ definition.
+data CreateTypeKind
+    = CreateTypeShell
+    | CreateTypeEnum ![Located Expr]
+    | CreateTypeEnumQuery !(Located Query)
+    | CreateTypeComposite ![Located TypeAttribute]
+    | CreateTypeRange !(Maybe (Located TypeName)) !OpaqueBody
+    | CreateTypeAlias !(Located TypeName)
+    | CreateTypeOpaque !OpaqueBody
+    deriving (Eq, Show)
+
+-- | Name and type of a composite-type attribute.
+data TypeAttribute = TypeAttribute
+    { typeAttrName :: !(Located NamePart)
+    , typeAttrType :: !(Located TypeName)
+    }
+    deriving (Eq, Show)
+
+-- | PostgreSQL @CREATE DOMAIN name [AS] data_type [DEFAULT expr] [CHECK (expr) ...]@.
+data CreateDomain = CreateDomain
+    { createDomainName :: !(Located Name)
+    , createDomainType :: !(Located TypeName)
+    , createDomainDefault :: !(Maybe (Located Expr))
+    , createDomainChecks :: ![Located Expr]
+    }
+    deriving (Eq, Show)
 
 -- | ClickHouse @CREATE [OR REPLACE] DICTIONARY [IF NOT EXISTS] name ...@.
 data CreateDictionary = CreateDictionary
@@ -361,7 +393,7 @@ data CreateDatabase = CreateDatabase
 
 -- | Extended statistics target, requested kinds/columns, and optional source table.
 data CreateStatistics = CreateStatistics
-    { createStatisticsName :: !(Located Name)
+    { createStatisticsName :: !(Maybe (Located Name))
     , createStatisticsIfNotExists :: !Bool
     , createStatisticsKinds :: ![Located NamePart]
     , createStatisticsColumns :: ![Located Expr]
@@ -506,6 +538,7 @@ data DropObject
     | DropPolicy
     | DropRule
     | DropMacro
+    | DropDomain
     | DropType
     | DropDictionary
     | DropSecret
@@ -528,13 +561,16 @@ data AlterStmt = AlterStmt
     }
     deriving (Eq, Show)
 
--- | Whether an ALTER target is a table or a view.
+-- | Target object kind accepted by @ALTER@.
 data AlterObject
     = AlterObjectTable
     | AlterObjectView
+    | AlterObjectType
+    | AlterObjectDomain
+    | AlterObjectStatistics
     deriving (Eq, Ord, Show)
 
--- | One ALTER TABLE or ALTER VIEW action.
+-- | One ALTER TABLE, VIEW, TYPE, DOMAIN, or STATISTICS action.
 data AlterAction
     = AlterAddColumn !Bool ![Located ColumnDef] !(Maybe (Located ColumnPosition))
     | AlterAddConstraint !(Located TableConstraint)
@@ -559,10 +595,27 @@ data AlterAction
     | AlterUpdate ![Located Assignment] ![Located Expr] !(Located Expr)
     | AlterDelete ![Located Expr] !(Located Expr)
     | AlterOwnerTo !(Located Name)
+    | AlterSetSchema !(Located Name)
     | AlterViewSetOptions ![Located SettingItem]
     | AlterViewResetOptions ![Located NamePart]
     | AlterViewAsQuery !(Located Query)
     | AlterRowLevelSecurity !RlsAction
+    | AlterTypeAddValue !(Located Expr) !(Maybe (Located Expr))
+    | AlterTypeRenameValue !(Located Expr) !(Located Expr)
+    | AlterTypeDropValue !(Located Expr)
+    | AlterTypeAddAttribute !(Located TypeAttribute) !(Maybe DropBehavior)
+    | AlterTypeDropAttribute !Bool !(Located NamePart) !(Maybe DropBehavior)
+    | AlterTypeAlterAttribute !(Located NamePart) !(Located TypeName) !(Maybe DropBehavior)
+    | AlterTypeSetOptions !OpaqueBody
+    | AlterDomainSetDefault !(Located Expr)
+    | AlterDomainDropDefault
+    | AlterDomainSetNotNull
+    | AlterDomainDropNotNull
+    | AlterDomainAddConstraint !(Maybe (Located NamePart)) !(Maybe (Located Expr))
+    | AlterDomainDropConstraint !Bool !(Located NamePart) !(Maybe DropBehavior)
+    | AlterDomainRenameConstraint !(Located NamePart) !(Located NamePart)
+    | AlterDomainValidateConstraint !(Located NamePart)
+    | AlterStatsSetTarget !(Maybe (Located Expr))
     deriving (Eq, Show)
 
 -- | MySQL/MariaDB column placement in ALTER TABLE ADD/MODIFY/CHANGE COLUMN.

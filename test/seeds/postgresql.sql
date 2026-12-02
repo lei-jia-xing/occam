@@ -222,3 +222,20 @@ CREATE TABLE seed_pg_pol2 (id INT PRIMARY KEY, grp INT);
 CREATE POLICY seed_pg_pol2_p ON seed_pg_pol2 FOR SELECT USING (grp > 0);
 -- @unit
 DROP POLICY seed_pg_pol2_p ON seed_pg_pol2;
+
+-- @case: pg_phase6_type_domain_stats
+-- @dialects: postgresql
+-- @units: sql=;,sql=;,sql=;,sql=;,sql=;,sql=;,sql=;
+CREATE TYPE seed_pg_comp AS (a INT, b TEXT COLLATE "C");
+-- @unit
+CREATE DOMAIN seed_pg_pos AS INT CHECK (VALUE > 0) NOT NULL;
+-- @unit
+ALTER DOMAIN seed_pg_pos ADD CONSTRAINT chk_top CHECK (VALUE < 100) NOT VALID;
+-- @unit
+CREATE STATISTICS seed_pg_st ON a FROM t;
+-- @unit
+ALTER STATISTICS IF EXISTS seed_pg_st SET STATISTICS 200;
+-- @unit
+DROP STATISTICS IF EXISTS seed_pg_st;
+-- @unit
+DROP DOMAIN seed_pg_pos CASCADE;

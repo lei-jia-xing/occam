@@ -388,7 +388,7 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                             , Core.dataWriteColumns = cols
                             , Core.dataWriteUnqualifiedColumns = []
                             , Core.dataWriteReads = readFacts
-                            , Core.dataWriteOnly = False
+                            , Core.dataWriteOnly = AST.mergeOnly m
                             }
                     facts1 = appendFactOps [Core.WriteDataOp dw] (appendUnmodeledBarriers visitor [] baseFacts)
                  in mergeNested facts1 nested
@@ -410,7 +410,7 @@ mergeColumns ctx m = dedupPreserve (concatMap clauseCols (AST.mergeClauses m))
 -- | Convert each resolved TRUNCATE target into a write fact with its modifiers.
 truncateFacts :: AnalysisContext -> AST.TruncateStmt -> Core.SemanticFacts -> Core.SemanticFacts
 truncateFacts ctx tr baseFacts
-    | null (AST.truncateTables tr) =
+    | null (AST.truncateTargets tr) =
         appendFactBarriers
             [ Core.ScopedBarrier
                 Core.GlobalScope
@@ -418,7 +418,7 @@ truncateFacts ctx tr baseFacts
                 (Just (TE.decodeUtf8 (unitSource ctx)))
             ]
             baseFacts
-    | otherwise = Foldable.foldl' step baseFacts (AST.truncateTables tr)
+    | otherwise = Foldable.foldl' step baseFacts (AST.truncateTargets tr)
     where
         behavior =
             if AST.truncateBehavior tr == Just AST.DropCascade
@@ -428,28 +428,30 @@ truncateFacts ctx tr baseFacts
             if AST.truncateRestartIdentity tr == Just True
                 then Core.RestartIdentity
                 else Core.ContinueIdentity
-        step acc (L sp tblName) = case relationRef ctx tblName of
-            Just target ->
-                appendFactOps
-                    [ Core.WriteDataOp
-                        Core.DataWrite
-                            { Core.dataWriteTarget = target
-                            , Core.dataWriteKind = Core.TruncateWrite behavior identity
-                            , Core.dataWriteColumns = []
-                            , Core.dataWriteUnqualifiedColumns = []
-                            , Core.dataWriteReads = []
-                            , Core.dataWriteOnly = AST.truncateOnly tr
-                            }
-                    ]
-                    acc
-            Nothing ->
-                appendFactBarriers
-                    [ Core.ScopedBarrier
-                        Core.GlobalScope
-                        Core.UnknownTruncateBarrier
-                        (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
-                    ]
-                    acc
+        step acc (L _ targetItem) =
+            let L sp tblName = AST.truncateTargetName targetItem
+             in case relationRef ctx tblName of
+                    Just target ->
+                        appendFactOps
+                            [ Core.WriteDataOp
+                                Core.DataWrite
+                                    { Core.dataWriteTarget = target
+                                    , Core.dataWriteKind = Core.TruncateWrite behavior identity
+                                    , Core.dataWriteColumns = []
+                                    , Core.dataWriteUnqualifiedColumns = []
+                                    , Core.dataWriteReads = []
+                                    , Core.dataWriteOnly = AST.truncateTargetOnly targetItem
+                                    }
+                            ]
+                            acc
+                    Nothing ->
+                        appendFactBarriers
+                            [ Core.ScopedBarrier
+                                Core.GlobalScope
+                                Core.UnknownTruncateBarrier
+                                (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
+                            ]
+                            acc
 
 -- | Extract COPY table/query reads or writes and fence unmodeled external effects.
 copyFacts ::
