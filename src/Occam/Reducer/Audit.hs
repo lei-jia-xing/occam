@@ -42,7 +42,7 @@ import Occam.Pool (
     reportCandidateCount,
     testOrderedGenerated,
  )
-import Occam.Reducer.Statement (statementIdsInt)
+import Occam.Reducer.Statement (statementDeletionExtents, statementIdsInt)
 import Occam.Reducer.Support (
     StatementParser,
     buildCertifierTracked,
@@ -111,12 +111,10 @@ statementAuditWithCert earlyReject tracker mTrace logger parse pool initialSQL =
             let statements = map unitStatement units
                 start = spanStartByte . stmtSpan
                 firstOffset = maybe 0 start (listToMaybe statements)
-                ends = map start (drop 1 statements) ++ [BS.length initialSQL]
                 extents =
-                    zipWith
-                        (\stmt end -> StatementExtent (unStatementId (stmtId stmt)) (end - start stmt))
-                        statements
-                        ends
+                    [ StatementExtent (unStatementId (stmtId stmt)) bytes
+                    | (stmt, bytes) <- statementDeletionExtents initialSQL statements
+                    ]
                 !initialKept = statementIdsInt statements
                 !initialCount = length statements
             cert <- buildCertifierTracked earlyReject tracker initialSQL units mTrace

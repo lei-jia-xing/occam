@@ -70,6 +70,47 @@ theorem validCert_exactCert (P : List Bool → Bool) (m : List Bool) (hRej : P m
   have heq : m = m' := (matchesCert_exactCert_iff hmLen.symm).mp hMatch
   simpa [heq] using hRej
 
+/-- The upper mask keeps every position kept by the lower mask. -/
+def extendsKept : List Bool → List Bool → Prop
+  | [], [] => True
+  | a :: as, b :: bs => (a = true → b = true) ∧ extendsKept as bs
+  | _, _ => False
+
+/-- If the cheapest completion matches a certificate, any extension that
+    escapes it must flip one of its pinned deletions. This justifies the
+    optimizer branching only on those pins. -/
+theorem escapes_matching_certificate_by_keeping_pin (c : SignedCert) (lower upper : List Bool)
+    (hExtends : extendsKept lower upper)
+    (hLower : matchesCert c lower = true) (hUpper : matchesCert c upper = false) :
+    ∃ i : Nat, c[i]? = some (some false) ∧ lower[i]? = some false ∧ upper[i]? = some true := by
+  induction c generalizing lower upper with
+  | nil =>
+    cases lower <;> cases upper <;> simp [extendsKept, matchesCert] at hExtends hLower hUpper
+  | cons pin rest ih =>
+    cases lower with
+    | nil => simp [matchesCert] at hLower
+    | cons a as =>
+      cases upper with
+      | nil => simp [extendsKept] at hExtends
+      | cons b bs =>
+        rcases hExtends with ⟨hHead, hTail⟩
+        have liftPin (h : ∃ i : Nat, rest[i]? = some (some false) ∧
+            as[i]? = some false ∧ bs[i]? = some true) :
+            ∃ i : Nat, (pin :: rest)[i]? = some (some false) ∧
+              (a :: as)[i]? = some false ∧ (b :: bs)[i]? = some true := by
+          obtain ⟨i, hc, ha, hb⟩ := h
+          exact ⟨i + 1, by simpa using hc, by simpa using ha, by simpa using hb⟩
+        cases pin with
+        | none => exact liftPin (ih as bs hTail hLower hUpper)
+        | some pinned =>
+          simp only [matchesCert, Bool.and_eq_true, beq_iff_eq] at hLower
+          rcases hLower with ⟨rfl, hMatched⟩
+          by_cases hEq : pinned = b
+          · exact liftPin (ih as bs hTail hMatched (by simpa [matchesCert, hEq] using hUpper))
+          · have ha : pinned = false := by cases pinned <;> simp_all
+            have hb : b = true := by cases b <;> simp_all
+            exact ⟨0, by simp [ha], by simp [ha], by simp [hb]⟩
+
 /-! ## 1. Sound Reuse in Singleton Audit -/
 
 /-- Delete unit at position `i` (`false` at `i`), keeping all other bits intact. -/

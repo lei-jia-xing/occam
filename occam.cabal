@@ -74,6 +74,7 @@ library
                     , Occam.Oracle
                     , Occam.Proposals
                     , Occam.Reducer
+                    , Occam.Reducer.Exact
                     , Occam.Slicer
                     , Occam.Frontend.AST
                     , Occam.Frontend.Columns
@@ -152,6 +153,7 @@ library
                     , Occam.Frontend.Semantics.Session
                     , Occam.Frontend.Splitter.Delimiter
                     , Occam.Certificate.MissingDef
+                    , Occam.Certificate.Signed
                     , Occam.Certificate.PrefixCache
                     , Occam.Json
                     , Occam.Parser.Facts
@@ -356,6 +358,7 @@ test-suite occam-test
                     , ReductionChecks
                     , ReductionChecks.BatchAndDeferralChecks
                     , ReductionChecks.CertificateChecks
+                    , ReductionChecks.ExactSearchChecks
                     , ReductionChecks.StatementSearchChecks
                     , ReductionChecks.Support
                     , ReductionChecks.SyntaxAndColumnChecks
@@ -392,10 +395,12 @@ benchmark occam-bench
                     , ResultBaseline.Syntax
                     , ResultBaseline.SyntaxFixtures
                     , SearchEval
+                    , ScopedSearchEval
                     , Paths_occam
     autogen-modules:  Paths_occam
     main-is:          Main.hs
     build-depends:    occam
                     , occam:occam-oracle
                     , tasty-bench >= 0.3 && < 0.6
+                    , process
                     , temporary >= 1.3 && < 1.4

@@ -15,11 +15,16 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as LBS
-import Data.List (mapAccumL)
-import Data.Maybe (isNothing)
+import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IntSet (IntSet)
+import Data.IntSet qualified as IntSet
+import Data.List (find, mapAccumL)
+import Data.Maybe (isNothing, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import GHC.Clock (getMonotonicTimeNSec)
+import Numeric.Natural (Natural)
+import Occam.Certificate (buildEarlyRejectCertifier, missingDefinitionCertificate)
 import Occam.Core (
     OracleOutcome (..),
     Statement (..),
@@ -40,7 +45,11 @@ import Occam.Oracle (
     OracleObservation (..),
     OracleObservationDetails (..),
  )
-import Occam.Oracle.Sqlite (generateSqliteContract, sqliteContractOracle)
+import Occam.Oracle.Sqlite (
+    generateSqliteContract,
+    generateSqliteContractWithTrace,
+    sqliteContractOracle,
+ )
 import Occam.Parser (
     ParsedSQL (..),
     SQLDialect (..),
@@ -49,22 +58,34 @@ import Occam.Parser (
     dialectName,
     parseSQL,
  )
-import Occam.Pool (poolOracle, reportCandidateCount)
+import Occam.Pool (poolMetricsStore, poolOracle, reportCandidateCount)
 import Occam.Reducer (
     ReductionConfig (..),
     ReductionResult (..),
     StatementSearchPolicy (..),
     cutRemovedStatementIds,
     defaultReductionConfigFor,
+    parseStatementsFast,
     reduceSQLWithEvidence,
     reductionSearchPolicy,
+ )
+import Occam.Reducer.Exact (
+    ExactSearchResult (..),
+    ExactSearchStatus (ExactOptimal),
+    RejectionCertificate (..),
+    exactStatementAuditEvidence,
+    searchExactAcceptedStatements,
  )
 import System.Exit (ExitCode (..), die)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Text.Printf (printf)
 
-data SearchArm = Pipeline !ReductionConfig | AuditOnly | MonotoneQuickXplain
+data SearchArm
+    = Pipeline !ReductionConfig
+    | AuditOnly
+    | MonotoneQuickXplain
+    | ExactSearch !(IntSet -> Maybe RejectionCertificate)
 
 data SearchWorkload = SearchWorkload
     { wlName :: !String
@@ -73,6 +94,7 @@ data SearchWorkload = SearchWorkload
     , wlInput :: !ByteString
     , wlOracle :: !(ByteString -> IO OracleOutcome)
     , wlUpwardClosed :: !Bool
+    , wlExactArms :: ![(String, SearchArm)]
     }
 
 data RunMetrics = RunMetrics
@@ -96,6 +118,7 @@ data RunMetrics = RunMetrics
     , rmMinimalityClaim :: !String
     , rmTotalSeconds :: !Double
     , rmCurve :: ![EvaluationPoint]
+    , rmExactSearch :: !(Maybe Value)
     }
 
 instance ToJSON RunMetrics where
@@ -121,6 +144,7 @@ instance ToJSON RunMetrics where
             , "minimality_claim" .= rmMinimalityClaim rm
             , "total_seconds" .= rmTotalSeconds rm
             , "curve" .= rmCurve rm
+            , "exact_search" .= rmExactSearch rm
             ]
 
 runExternalSearchEval :: Maybe Int -> FilePath -> IO ()
@@ -142,6 +166,7 @@ runExternalSearchEval mBudget outPath = do
                 object
                     [ "call_budget" .= mBudget
                     , "jobs" .= (1 :: Int)
+                    , "exact_node_budget" .= exactNodeBudget
                     , "curve_call_index" .= ("physical_executions_including_preflight" :: T.Text)
                     , "runs" .= concatMap snd allResults
                     ]
@@ -156,9 +181,13 @@ buildArms wl =
     , ("audit-only", AuditOnly)
     ]
         ++ [("quickxplain", MonotoneQuickXplain) | wlUpwardClosed wl]
+        ++ wlExactArms wl
     where
         defaults = defaultReductionConfigFor (wlDialect wl)
         bisect = defaults {reductionStatementSearch = StatementBisect}
+
+exactNodeBudget :: Natural
+exactNodeBudget = 100000
 
 runWorkloadArm ::
     FilePath -> Maybe Int -> SearchWorkload -> (String, SearchArm) -> IO RunMetrics
@@ -188,6 +217,7 @@ runWorkloadArm tmpDir mBudget wl (armName, arm) = do
             "Preflight failed on workload " ++ wlName wl
 
     initial <- parseUnitsFor wl (wlInput wl)
+    exactRun <- newIORef Nothing
     let initCount = length initial
         policy = case arm of
             Pipeline cfg -> reductionSearchPolicy cfg
@@ -228,11 +258,23 @@ runWorkloadArm tmpDir mBudget wl (armName, arm) = do
                                 (== OracleAccepted) <$> poolOracle pool bytes
                         kept <- quickXplain accepts initial
                         pure (ReductionActionResult (cut kept) Nothing)
+                    ExactSearch explain -> do
+                        (reduced, exact) <-
+                            searchExactAcceptedStatements (Just exactNodeBudget) pool (wlInput wl) initial explain
+                        writeIORef exactRun (Just (reduced, exact))
+                        evidence <-
+                            if exactStatus exact == ExactOptimal
+                                then do
+                                    (_, reparsed) <- parseStatementsFast (poolMetricsStore pool) (wlDialect wl) reduced
+                                    pure (exactStatementAuditEvidence (wlInput wl) initial reduced (map unitStatement reparsed) exact)
+                                else pure Nothing
+                        pure (ReductionActionResult reduced evidence)
                 , collectCurve = True
                 }
     res <- runEvaluationRequestWithObserver 5000000 observe req
     final <- parseUnitsFor wl res.sql
     oneMinimal <- verifyOneMinimal oracle res.sql final
+    exactResult <- readIORef exactRun
     let m = res.metrics
         initBytes = BS.length (wlInput wl)
         -- With one worker each retired cache miss is one physical search execution.
@@ -272,7 +314,22 @@ runWorkloadArm tmpDir mBudget wl (armName, arm) = do
             , rmMinimalityClaim = T.unpack (minimalityClaimName m.minimalityClaim)
             , rmTotalSeconds = m.totalSeconds
             , rmCurve = curve
+            , rmExactSearch = fmap (exactSummary res.sql m.validationPassed m.auditSkipped) exactResult
             }
+
+exactSummary :: ByteString -> Bool -> Bool -> (ByteString, ExactSearchResult) -> Value
+exactSummary final validationPassed auditReused (sql, stats) =
+    object
+        [ "status" .= show (exactStatus stats)
+        , "fixed_domain_optimum_verified"
+            .= (exactStatus stats == ExactOptimal && validationPassed && sql == final)
+        , "audit_reused_optimality" .= auditReused
+        , "probes" .= exactProbes stats
+        , "optimizer_nodes" .= exactSolverNodes stats
+        , "optimizer_seconds" .= (fromIntegral (exactSolverNanos stats) / 1.0e9 :: Double)
+        , "certificate_widths" .= exactCertificateWidths stats
+        , "exact_fallback_rejections" .= exactFallbackRejections stats
+        ]
 
 parseUnitsFor :: SearchWorkload -> ByteString -> IO [Statement]
 parseUnitsFor wl sql =
@@ -334,25 +391,21 @@ buildWorkloads = do
     cte01 <- BS.readFile "benchmarks/corpus/01_cte_recursive_analytics.sql"
     tx02 <- BS.readFile "benchmarks/corpus/02_transaction_savepoint_churn.sql"
 
-    cte01Ext <- mkSqliteContractOracle (padNoise SQLite cte01 24)
-    tx02Ext <- mkSqliteContractOracle tx02
-    fkWrappersExt <- mkSqliteContractOracle noncontigFkSql
-
-    pure
-        [ upwardClosedSelects "select64-all-required" [1 .. 64]
-        , upwardClosedSelects "select64-sparse-4" [4, 21, 39, 58]
-        , blackBox
-            "select64-sparse4-pair"
-            "select64"
-            SQLite
-            s64
-            ( \bs ->
-                let okReq = all ((`BS.isInfixOf` bs) . selectTok) [4, 21, 39, 58]
-                    p10 = selectTok 10 `BS.isInfixOf` bs
-                    p50 = selectTok 50 `BS.isInfixOf` bs
-                 in parseCheck SQLite bs (okReq && (p10 == p50))
+    cte01Ext <- nativeWorkload "sqlite-db-01-cte-padded" (padNoise SQLite cte01 24)
+    tx02Ext <- nativeWorkload "sqlite-db-02-tx" tx02
+    fkWrappersExt <- nativeWorkload "sqlite-db-noncontig-fk" noncontigFkSql
+    nativeCorpus <-
+        traverse
+            ( \name -> BS.readFile ("benchmarks/corpus/" ++ name ++ ".sql") >>= nativeWorkload ("sqlite-db-" ++ name)
             )
-        , upwardClosedSelects "select64-even-32" [2, 4 .. 64]
+            ["04_multitable_diamond_dag", "05_upsert_conflict", "06_views_and_aggregates"]
+    nativeCertificate <- nativeCertificateWorkload
+
+    pure $
+        [ selectContract "select64-all-required" 64 [1 .. 64] []
+        , selectContract "select64-sparse-4" 64 [4, 21, 39, 58] []
+        , selectContract "select64-sparse4-pair" 64 [4, 21, 39, 58] [(10, 50)]
+        , selectContract "select64-even-32" 64 [2, 4 .. 64] []
         , blackBox
             "select64-blocks-4x2"
             "select64"
@@ -432,38 +485,67 @@ buildWorkloads = do
             SQLite
             (padNoise SQLite sqliteFts 20)
             (requireTokens SQLite ["fts4", "automerge=1", "DROP TABLE vt1"])
-        , blackBox
-            "sqlite-db-01-cte-padded"
-            "native-ext"
-            SQLite
-            (padNoise SQLite cte01 24)
-            cte01Ext
-        , blackBox
-            "sqlite-db-02-tx"
-            "native-ext"
-            SQLite
-            tx02
-            tx02Ext
-        , blackBox
-            "sqlite-db-noncontig-fk"
-            "native-ext"
-            SQLite
-            noncontigFkSql
-            fkWrappersExt
+        , cte01Ext
+        , tx02Ext
+        , fkWrappersExt
+        , withVerdictControl (selectContract "select8-sparse2-pairs" 8 [2, 6] [(1, 8), (2, 5)])
+        , nativeCertificate
         ]
+            ++ nativeCorpus
 
 blackBox ::
     String -> String -> SQLDialect -> ByteString -> (ByteString -> IO OracleOutcome) -> SearchWorkload
-blackBox name category dialect sql oracle = SearchWorkload name category dialect sql oracle False
+blackBox name category dialect sql oracle = SearchWorkload name category dialect sql oracle False []
 
 -- The domain consists only of source-order subsets of distinct literal SELECTs.
 -- Each required token survives exactly when its corresponding statement is kept.
-upwardClosedSelects :: String -> [Int] -> SearchWorkload
-upwardClosedSelects name required =
-    SearchWorkload name "select64" SQLite (select64SQL 64) oracle True
+selectContract :: String -> Int -> [Int] -> [(Int, Int)] -> SearchWorkload
+selectContract name count required pairs =
+    SearchWorkload
+        name
+        ("select" ++ show count)
+        SQLite
+        (select64SQL count)
+        oracle
+        (null pairs)
+        [("exact-certified", ExactSearch explain)]
     where
         oracle sql =
-            pure $ if all ((`BS.isInfixOf` sql) . selectTok) required then OracleAccepted else OracleRejected
+            let present i = selectTok i `BS.isInfixOf` sql
+                requiredPresent = all present required
+             in if null pairs
+                    then pure (if requiredPresent then OracleAccepted else OracleRejected)
+                    else parseCheck SQLite sql (requiredPresent && all (\(a, b) -> present a == present b) pairs)
+        explain kept
+            | Just sid <- find (`IntSet.notMember` kept) required =
+                Just (RejectionCertificate IntSet.empty (IntSet.singleton sid))
+            | otherwise =
+                listToMaybe
+                    [ RejectionCertificate (IntSet.singleton keptId) (IntSet.singleton deletedId)
+                    | (a, b) <- pairs
+                    , (keptId, deletedId) <- [(a, b), (b, a)]
+                    , IntSet.member keptId kept
+                    , IntSet.notMember deletedId kept
+                    ]
+
+withVerdictControl :: SearchWorkload -> SearchWorkload
+withVerdictControl wl = wl {wlExactArms = wlExactArms wl ++ [("exact-verdicts", ExactSearch (const Nothing))]}
+
+nativeCertificateWorkload :: IO SearchWorkload
+nativeCertificateWorkload = do
+    let sql =
+            "CREATE TABLE t(v INT);\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n"
+                <> "SELECT sum(v) AS total FROM t;\nCREATE TABLE unused(v INT);\n"
+    parsed <- parseSQL (defaultParseOptions SQLite) sql >>= either (die . show) pure
+    (contract, trace) <- generateSqliteContractWithTrace 2000000 sql >>= either (die . T.unpack) pure
+    let explain = missingDefinitionCertificate (buildEarlyRejectCertifier sql (parsedUnits parsed) (Just trace))
+        wl = blackBox "sqlite-missing-definition" "native-ext" SQLite sql (sqliteContractOracle contract)
+    pure (withVerdictControl wl {wlExactArms = [("exact-certified", ExactSearch explain)]})
+
+nativeWorkload :: String -> ByteString -> IO SearchWorkload
+nativeWorkload name sql = do
+    contract <- generateSqliteContract sql >>= either (die . T.unpack) pure
+    pure (blackBox name "native-ext" SQLite sql (sqliteContractOracle contract))
 
 selectTok :: Int -> ByteString
 selectTok n = BSC.pack (printf "SELECT %02d;" n)
@@ -543,13 +625,6 @@ noncontigFkSql =
                    , "SELECT count(*) AS answer FROM c;"
                    , "CREATE TABLE tail(x INT);"
                    ]
-
-mkSqliteContractOracle :: ByteString -> IO (ByteString -> IO OracleOutcome)
-mkSqliteContractOracle seedSql = do
-    contract <-
-        generateSqliteContract seedSql
-            >>= either (die . T.unpack) pure
-    pure (sqliteContractOracle contract)
 
 -- ---------------------------------------------------------------------------
 -- Reporting

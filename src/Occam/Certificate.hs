@@ -12,6 +12,7 @@ module Occam.Certificate (
     buildEarlyRejectCertifier,
     checkEarlyRejection,
     checkEarlyRejectionIds,
+    missingDefinitionCertificate,
     checkEarlyRejectionBytes,
     checkEarlyRejectionSyntaxEdit,
     newEarlyRejectTracker,
@@ -42,6 +43,7 @@ import Occam.Certificate.PrefixCache (
     newFailingPrefixCache,
     recordFailingPrefix,
  )
+import Occam.Certificate.Signed (RejectionCertificate (..))
 import Occam.Core.Types (
     EarlyRejectReason (..),
     ResultTrace (..),
@@ -337,6 +339,19 @@ hasMissingDefinition cert kept
             case IntMap.lookup sid requirements of
                 Nothing -> rest
                 Just reqs -> any (IntSet.disjoint kept) reqs || rest
+
+{- | Extract the signed form of a missing-definition proof. The certifier and
+retained IDs must refer to the same accepted native result snapshot.
+-}
+missingDefinitionCertificate :: EarlyRejectCertifier -> IntSet -> Maybe RejectionCertificate
+missingDefinitionCertificate cert kept
+    | not (certEnabled cert) = Nothing
+    | otherwise = IntSet.foldr checkSid Nothing kept
+    where
+        checkSid sid rest =
+            case IntMap.lookup sid (certMissingDefReqs cert) >>= Foldable.find (IntSet.disjoint kept) of
+                Nothing -> rest
+                Just definers -> Just (RejectionCertificate (IntSet.singleton sid) definers)
 
 -- | Byte-exact prefix certificate check against engine-verified prefix slices.
 checkEarlyRejectionBytes :: EarlyRejectCertifier -> ByteString -> Maybe EarlyRejectReason

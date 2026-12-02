@@ -12,6 +12,7 @@ module Occam.Reducer.Statement (
     partitionStatementsByBytes,
     partitionStatementsByWeights,
     statementSpanBytes,
+    statementDeletionExtents,
     statementIds,
     statementIdsInt,
 ) where
@@ -93,6 +94,14 @@ cutRemovedStatementInts baseSQL allStatements keptInts =
 cutRemovedStatements :: ByteString -> [Statement] -> [Statement] -> ByteString
 cutRemovedStatements baseSQL allStatements keptStatements =
     cutRemovedStatementInts baseSQL allStatements (statementIdsInt keptStatements)
+
+-- | Each deletion removes the statement's bytes through the next start or EOF.
+statementDeletionExtents :: ByteString -> [Statement] -> [(Statement, Int)]
+statementDeletionExtents sql statements =
+    zipWith (\stmt end -> (stmt, end - start stmt)) statements ends
+    where
+        start = spanStartByte . stmtSpan
+        ends = map start (drop 1 statements) ++ [BS.length sql]
 
 -- | Split a list into at most n approximately equal, contiguous chunks.
 partitionChunks :: Int -> [a] -> [[a]]

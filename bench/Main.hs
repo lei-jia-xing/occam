@@ -118,6 +118,7 @@ import ResultBaseline (
     runValuesScheduleBaseline,
     runWorkerBaseline,
  )
+import ScopedSearchEval (runScopedProbe, runScopedSearchEval)
 import SearchEval (runExternalSearchEval)
 import System.Directory (doesFileExist)
 import System.Environment (getArgs)
@@ -407,6 +408,10 @@ main :: IO ()
 main = do
     args <- getArgs
     case args of
+        ["--scoped-search-eval", out] -> runScopedSearchEval out
+        "--scoped-search-eval" : _ -> die "Usage: occam-bench --scoped-search-eval OUTPUT.json"
+        ["--scoped-probe", fixture, protocol, bits] -> runScopedProbe fixture protocol bits
+        "--scoped-probe" : _ -> die "Invalid scoped probe arguments"
         ["--external-search-eval", budget, out]
             | Just (Nothing, callLimit) <- parseSearchLimits budget ->
                 runExternalSearchEval callLimit out
