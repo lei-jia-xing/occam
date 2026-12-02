@@ -36,6 +36,17 @@ module Occam.Frontend.AST.Statement (
     OptimizeStmt (..),
     ShowStmt (..),
     RefreshMaterializedViewStmt (..),
+    CommentTargetKind (..),
+    CommentStmt (..),
+    DoStmt (..),
+    CallStmt (..),
+    ReindexKind (..),
+    ReindexStmt (..),
+    InstallStmt (..),
+    DescribeTarget (..),
+    DescribeStmt (..),
+    ExchangeStmt (..),
+    ExistsObjStmt (..),
 ) where
 
 import Data.ByteString (ByteString)
@@ -84,6 +95,15 @@ data Statement
     | StatementOptimize !(Located OptimizeStmt)
     | StatementShow !(Located ShowStmt)
     | StatementRefreshMaterializedView !(Located RefreshMaterializedViewStmt)
+    | StatementComment !(Located CommentStmt)
+    | StatementDo !(Located DoStmt)
+    | StatementCall !(Located CallStmt)
+    | StatementReindex !(Located ReindexStmt)
+    | StatementInstall !(Located InstallStmt)
+    | StatementDescribe !(Located DescribeStmt)
+    | StatementSystem !(Located OpaqueBody)
+    | StatementExchange !(Located ExchangeStmt)
+    | StatementExists !(Located ExistsObjStmt)
     deriving (Eq, Show)
 
 -- | PostgreSQL notification channel and optional payload expression.
@@ -369,5 +389,105 @@ data RefreshMaterializedViewStmt = RefreshMaterializedViewStmt
     { refreshConcurrently :: !Bool
     , refreshName :: !(Located Name)
     , refreshWithData :: !Bool
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Object kind targeted by a @COMMENT ON@ statement.
+data CommentTargetKind
+    = CommentTable
+    | CommentColumn
+    | CommentView
+    | CommentMaterializedView
+    | CommentIndex
+    | CommentSequence
+    | CommentSchema
+    | CommentDatabase
+    | CommentType
+    | CommentTrigger
+    | CommentPolicy
+    | CommentRule
+    | CommentConstraint
+    | CommentFunction
+    | CommentProcedure
+    | CommentMacro
+    | CommentOther
+    deriving (Eq, Ord, Show)
+
+-- | PostgreSQL / DuckDB @COMMENT ON <kind> target [ON table] IS 'text' | NULL@.
+data CommentStmt = CommentStmt
+    { commentTargetKind :: !CommentTargetKind
+    , commentTarget :: !(Maybe (Located Name))
+    , commentOnTable :: !(Maybe (Located Name))
+    , commentText :: !(Maybe (Located Literal))
+    }
+    deriving (Eq, Ord, Show)
+
+-- | PostgreSQL @DO [LANGUAGE lang] code@ or MySQL/MariaDB @DO expr [, ...]@.
+data DoStmt
+    = DoBlock !OpaqueBody
+    | DoExprs ![Located Expr]
+    deriving (Eq, Show)
+
+-- | @CALL name ([args])@ or MySQL/MariaDB parenless @CALL name@.
+data CallStmt = CallStmt
+    { callTarget :: !(Located Name)
+    , callArgs :: ![Located FunctionArg]
+    }
+    deriving (Eq, Show)
+
+-- | Object kind targeted by @REINDEX@.
+data ReindexKind
+    = ReindexIndex
+    | ReindexTable
+    | ReindexSchema
+    | ReindexDatabase
+    | ReindexSystem
+    | ReindexUnspecified
+    deriving (Eq, Ord, Show)
+
+-- | PostgreSQL / SQLite @REINDEX@ statement.
+data ReindexStmt = ReindexStmt
+    { reindexKind :: !ReindexKind
+    , reindexConcurrently :: !Bool
+    , reindexTarget :: !(Maybe (Located Name))
+    }
+    deriving (Eq, Ord, Show)
+
+-- | DuckDB @[FORCE] INSTALL name [FROM repo]@ or @LOAD name@.
+data InstallStmt = InstallStmt
+    { installIsLoad :: !Bool
+    , installForce :: !Bool
+    , installName :: !(Located ByteString)
+    , installFrom :: !(Maybe (Located ByteString))
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Target parsed after @DESCRIBE@ / @DESC@ / @SUMMARIZE@.
+data DescribeTarget
+    = DescribeRelation !(Located Name)
+    | DescribeQuery !(Located Query)
+    | DescribeTableFunction !(Located FunctionCall)
+    deriving (Eq, Show)
+
+-- | @DESCRIBE@ / @DESC@ / DuckDB @SUMMARIZE@ statement.
+data DescribeStmt = DescribeStmt
+    { describeIsSummarize :: !Bool
+    , describeTarget :: !(Maybe DescribeTarget)
+    }
+    deriving (Eq, Show)
+
+-- | ClickHouse @EXCHANGE TABLES|DICTIONARIES a AND b [ON CLUSTER c]@.
+data ExchangeStmt = ExchangeStmt
+    { exchangeIsDictionary :: !Bool
+    , exchangeFirst :: !(Located Name)
+    , exchangeSecond :: !(Located Name)
+    }
+    deriving (Eq, Ord, Show)
+
+-- | ClickHouse @EXISTS [TEMPORARY] TABLE|VIEW|DICTIONARY|DATABASE name@.
+data ExistsObjStmt = ExistsObjStmt
+    { existsIsTemporary :: !Bool
+    , existsKind :: !(Located ByteString)
+    , existsTarget :: !(Located Name)
     }
     deriving (Eq, Ord, Show)

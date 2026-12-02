@@ -442,6 +442,7 @@ recoverInserts sem edits raw parsed =
                     | otherwise = case AST.insertSource insert of
                         AST.InsertDefaultValues -> (ShapeNeutral, [])
                         AST.InsertQuery _ -> (ShapeSelectSource, [])
+                        AST.InsertFormat _ _ -> (ShapeExotic, [])
                         AST.InsertValues astRows ->
                             (ShapePlainValues, map V.fromList (recoverRows sh table astRows))
 
@@ -568,18 +569,37 @@ collectStmtStars dialect rules = walkStmt Set.empty
                 AST.CopySourceQuery (L _ q) -> walkQuery ctes q
                 _ -> ([], False)
             AST.StatementExplain (L _ ex) -> walkStmt ctes (locValue (AST.explainStatement ex))
+            AST.StatementDo (L _ (AST.DoExprs es)) -> combineStar [walkExpr ctes (locValue e) | e <- es]
+            AST.StatementCall (L _ call) -> combineStar [walkArg (locValue a) | a <- AST.callArgs call]
+            AST.StatementDescribe (L _ desc) -> case AST.describeTarget desc of
+                Just (AST.DescribeQuery (L _ q)) -> walkQuery ctes q
+                Just (AST.DescribeRelation (L _ name)) -> case namePartsWith rules IdentRelation name of
+                    Just parts -> ([relationFromParts dialect parts], False)
+                    Nothing -> ([], True)
+                Just (AST.DescribeTableFunction (L _ fn)) ->
+                    walkExpr ctes (AST.ExprCall (L (ByteSpan 0 0) fn))
+                Nothing -> ([], False)
             _ -> ([], False)
+            where
+                walkArg = \case
+                    AST.FunctionArgExpr (L _ e) -> walkExpr ctes e
+                    AST.FunctionArgNamed _ (L _ e) -> walkExpr ctes e
+                    AST.FunctionArgVariadic (L _ e) -> walkExpr ctes e
+                    AST.FunctionArgNulls (L _ e) _ -> walkExpr ctes e
+                    AST.FunctionArgStar -> ([], False)
 
         walkInsert ctes ins =
             let ctes' = maybe ctes ((`withCteNames` ctes) . locValue) (AST.insertWith ins)
                 withAcc = maybe ([], False) (walkWith ctes . locValue) (AST.insertWith ins)
+                settingsAcc = combineStar [walkExpr ctes' (locValue (AST.settingValue si)) | L _ si <- AST.insertSettings ins]
                 srcAcc = case AST.insertSource ins of
                     AST.InsertQuery (L _ q) -> walkQuery ctes' q
                     AST.InsertValues rows -> combineStar (concatMap (map (walkExpr ctes' . locValue)) rows)
                     AST.InsertDefaultValues -> ([], False)
+                    AST.InsertFormat _ _ -> ([], False)
                 retAcc =
                     combineStar [walkExpr ctes' (locValue (AST.selectItemExpr it)) | L _ it <- AST.insertReturning ins]
-             in combineStar [withAcc, srcAcc, retAcc]
+             in combineStar [withAcc, settingsAcc, srcAcc, retAcc]
 
         walkUpdate ctes upd =
             let ctes' = maybe ctes ((`withCteNames` ctes) . locValue) (AST.updateWith upd)
@@ -662,13 +682,21 @@ collectStmtStars dialect rules = walkStmt Set.empty
                 bodyAcc = walkQueryBody ctes' (locValue (AST.queryBody q))
                 orderAcc = combineStar [walkExpr ctes' (locValue (AST.orderExpr oi)) | L _ oi <- AST.queryOrderBy q]
                 limAcc = maybe ([], False) (walkLimit ctes' . locValue) (AST.queryLimit q)
+                limByAcc = maybe ([], False) (walkLimitBy ctes' . locValue) (AST.queryLimitBy q)
                 offAcc = maybe ([], False) (walkExpr ctes' . locValue) (AST.queryOffset q)
-             in combineStar [withAcc, bodyAcc, orderAcc, limAcc, offAcc]
+             in combineStar [withAcc, bodyAcc, orderAcc, limAcc, limByAcc, offAcc]
 
         walkLimit ctes lim =
             combineStar
                 [ walkExpr ctes (locValue (AST.limitFirst lim))
                 , maybe ([], False) (walkExpr ctes . locValue) (AST.limitSecond lim)
+                ]
+
+        walkLimitBy ctes lb =
+            combineStar
+                [ walkLimit ctes (locValue (AST.limitByLimit lb))
+                , maybe ([], False) (walkExpr ctes . locValue) (AST.limitByOffset lb)
+                , combineStar [walkExpr ctes (locValue e) | e <- AST.limitByExprs lb]
                 ]
 
         walkQueryBody ctes = \case
@@ -694,12 +722,16 @@ collectStmtStars dialect rules = walkStmt Set.empty
                 havAcc = maybe ([], False) (walkExpr ctes . locValue) (AST.selectHaving core)
              in combineStar [subAcc, projAcc, whereAcc, preAcc, havAcc]
 
-        walkSelectItem ctes entries item = case locValue (AST.selectItemExpr item) of
-            AST.ExprStar -> ([nr | BaseFrom nr _ <- entries], False)
-            AST.ExprQualifiedStar (L _ qName) -> qualifiedStar entries qName
-            AST.ExprFieldStar (L _ inner) ->
-                combineStar [([], True), walkExpr ctes inner]
-            other -> walkExpr ctes other
+        walkSelectItem ctes entries item = walkStar (locValue (AST.selectItemExpr item))
+            where
+                walkStar = \case
+                    AST.ExprStar -> ([nr | BaseFrom nr _ <- entries], False)
+                    AST.ExprQualifiedStar (L _ qName) -> qualifiedStar entries qName
+                    AST.ExprFieldStar (L _ inner) ->
+                        combineStar [([], True), walkExpr ctes inner]
+                    AST.ExprWildcardModifier (L _ base) _ repls ->
+                        combineStar (walkStar base : [walkExpr ctes (locValue e) | (e, _) <- repls])
+                    other -> walkExpr ctes other
 
         qualifiedStar entries qName = case namePartsWith rules IdentRelation qName of
             Nothing -> ([], True)
@@ -748,7 +780,9 @@ collectStmtStars dialect rules = walkStmt Set.empty
             AST.TableSourceValues rows ->
                 (aliasedEntries mAlias, combineStar (concatMap (map (walkExpr ctes . locValue)) rows))
             AST.TableSourceFunction (L _ fc) ->
-                (aliasedEntries mAlias, walkFuncArgs ctes (AST.functionArgs fc))
+                (aliasedEntries mAlias, walkFuncArgs ctes (AST.functionParamArgs fc ++ AST.functionArgs fc))
+            AST.TableSourceSpecialFunc _ exprs ->
+                (aliasedEntries mAlias, combineStar [walkExpr ctes (locValue e) | e <- exprs])
             where
                 aliasedEntries ma = maybe [] (\a -> [OpaqueAlias a]) (aliasText ma)
                 namedSource cs ma name
@@ -780,6 +814,8 @@ collectStmtStars dialect rules = walkStmt Set.empty
                 walkArg = \case
                     AST.FunctionArgExpr (L _ e) -> walkExpr ctes e
                     AST.FunctionArgNamed _ (L _ e) -> walkExpr ctes e
+                    AST.FunctionArgVariadic (L _ e) -> walkExpr ctes e
+                    AST.FunctionArgNulls (L _ e) _ -> walkExpr ctes e
                     AST.FunctionArgStar -> ([], False)
 
         walkExpr ctes = \case
@@ -799,9 +835,15 @@ collectStmtStars dialect rules = walkStmt Set.empty
             AST.ExprFieldStar (L _ e) -> walkExpr ctes e
             AST.ExprCall (L _ fc) ->
                 combineStar
-                    [ walkFuncArgs ctes (AST.functionArgs fc)
+                    [ walkFuncArgs ctes (AST.functionParamArgs fc ++ AST.functionArgs fc)
                     , maybe ([], False) (walkExpr ctes . locValue) (AST.functionFilter fc)
                     ]
+            AST.ExprIsNormalized _ _ (L _ e) -> walkExpr ctes e
+            AST.ExprSpecialFunc sc ->
+                combineStar
+                    ( [walkExpr ctes (locValue e) | e <- AST.specialFuncExprs sc]
+                        ++ [maybe ([], False) (walkExpr ctes . locValue) (AST.specialFuncFilter sc)]
+                    )
             AST.ExprCase ce ->
                 combineStar $
                     maybe ([], False) (walkExpr ctes . locValue) (AST.caseOperand ce)
@@ -833,6 +875,15 @@ collectStmtStars dialect rules = walkStmt Set.empty
             AST.ExprSubquery (L _ q) -> walkQuery ctes q
             AST.ExprParen (L _ e) -> walkExpr ctes e
             AST.ExprCollate (L _ e) _ -> walkExpr ctes e
+            AST.ExprInterval (L _ e) _ -> walkExpr ctes e
+            AST.ExprWildcardModifier (L _ base) _ repls ->
+                combineStar (walkExpr ctes base : [walkExpr ctes (locValue e) | (e, _) <- repls])
+            AST.ExprListComprehension (L _ body) _ (L _ listExpr) mCond ->
+                combineStar
+                    [ walkExpr ctes body
+                    , walkExpr ctes listExpr
+                    , maybe ([], False) (walkExpr ctes . locValue) mCond
+                    ]
             _ -> ([], False)
 
 -- ---------------------------------------------------------------------------

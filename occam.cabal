@@ -87,7 +87,9 @@ library
                     , Occam.Frontend.Span
                     , Occam.Frontend.Splitter
                     , Occam.Parser
+                    , Occam.Parser.Builtins
                     , Occam.Parser.Dialect
+                    , Occam.Parser.Grammar
                     , Occam.Pool
                     , Occam.UI
                     , Occam.Version
@@ -122,12 +124,21 @@ library
                     , Occam.Frontend.Parser.DDL.AlterDrop
                     , Occam.Frontend.Parser.DDL.CreateObject
                     , Occam.Frontend.Parser.DDL.CreateTable
+                    , Occam.Frontend.Parser.Dialect.ClickHouse
+                    , Occam.Frontend.Parser.Dialect.DuckDB
+                    , Occam.Frontend.Parser.Dialect.MariaDB
+                    , Occam.Frontend.Parser.Dialect.MySQL
+                    , Occam.Frontend.Parser.Dialect.MySQLFamily
+                    , Occam.Frontend.Parser.Dialect.PostgreSQL
+                    , Occam.Frontend.Parser.Dialect.SQLite
                     , Occam.Frontend.Parser.Expr
                     , Occam.Frontend.Parser.Query
+                    , Occam.Frontend.Parser.SpecialFuncs
                     , Occam.Frontend.Parser.Stmt
                     , Occam.Frontend.Parser.Stmt.DML
                     , Occam.Frontend.Parser.Stmt.Session
                     , Occam.Frontend.Parser.Stmt.Utility
+                    , Occam.Frontend.Semantics.Builtin
                     , Occam.Frontend.Semantics.DDL
                     , Occam.Frontend.Semantics.DDL.AlterDrop
                     , Occam.Frontend.Semantics.DDL.Create

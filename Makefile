@@ -1,4 +1,4 @@
-.PHONY: all build build-check test syntax-check bench microbench bench-product flamegraph fmt fmt-check lint dhall-gen dhall-check harness-check proof-check check hooks dev clean completions install-completions
+.PHONY: all build build-check test syntax-check bench microbench bench-product flamegraph fmt fmt-check lint dhall-gen dhall-check harness-check census-check proof-check check hooks dev clean completions install-completions
 
 all: build
 
@@ -121,7 +121,10 @@ dhall-check:
 		nix develop .#dhall --command bash -c "$$chk_cmd"; \
 	fi
 
-check: fmt-check lint build-check dhall-check test harness-check proof-check
+census-check:
+	cabal run -v0 occam-harness -- barrier-census benchmarks/real_fuzz_corpus --check > /dev/null
+
+check: fmt-check lint build-check dhall-check test harness-check census-check proof-check
 
 
 hooks:

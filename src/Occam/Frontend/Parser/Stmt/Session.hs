@@ -1,4 +1,13 @@
--- | Session, privilege, lock, and transaction statement parsers.
+{- | Session, privilege, lock, and transaction statement parsers.
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L1606,#L1898,#L11096,#L12454): https://www.postgresql.org/docs/18/sql-set.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L2403): https://dev.mysql.com/doc/refman/8.4/en/set-variable.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L16607): https://mariadb.com/kb/en/set/
+- SQLite 3.53 (version-3.53.3, src/parse.y#L181): https://www.sqlite.org/lang_transaction.html
+- DuckDB 1.5 (v1.5.5, src/parser/parser.cpp#L221): https://duckdb.org/docs/1.5/sql/statements/set
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/ParserSystemQuery.cpp#L268): https://clickhouse.com/docs/sql-reference/statements/misc
+-}
 module Occam.Frontend.Parser.Stmt.Session (
     parsePragma,
     parseSet,
@@ -12,7 +21,6 @@ module Occam.Frontend.Parser.Stmt.Session (
 import Control.Monad (guard, join, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
-import Control.Monad.Trans.State.Strict (gets)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable (traverse_)
@@ -25,14 +33,19 @@ import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.DDL (parseDropBehavior)
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Span (ByteSpan, Located (..), mergeSpan)
-import Occam.Parser.Dialect (DialectFeature (..), DialectProfile (..))
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Parser.Grammar (
+    GrammarProfile (..),
+    SessionGrammar (..),
+    TransactionGrammar (..),
+    TxBeginStyle (..),
+    TxModeStyle (..),
+ )
 
 -- | Parse a dialect-supported @PRAGMA@ assignment with its raw or expression value.
 parsePragma :: P (Located PragmaStmt)
 parsePragma = withLocated do
     tok <- expectWordCI "PRAGMA"
-    requireFeatureP FeaturePragmas (locSpan tok) "PRAGMA"
+    _ <- requireSupport (sessPragma . gramSession) (locSpan tok) "PRAGMA"
     name <- parseName
     value <- evalContT do
         onTok TokEq (Just <$> parsePragmaValueAfterEq)
@@ -42,27 +55,67 @@ parsePragma = withLocated do
 
 parsePragmaValueAfterEq :: P PragmaValue
 parsePragmaValueAfterEq = do
-    sqlite <- isDialect SQLite
-    if sqlite
+    sess <- asksGrammar gramSession
+    if sessPragmaAllowSqliteBareWords sess
         then
             currentWord >>= \case
                 Just (tok, raw) -> advanceTok $> PragmaBare (L (locSpan tok) raw)
-                Nothing -> PragmaValueExpr <$> parseExpr
+                Nothing -> do
+                    expr <- parseExpr
+                    unless (sessPragmaAllowBind sess || not (containsBindParam (locValue expr))) $
+                        throwParse ParseUnsupported (locSpan expr) "bind parameters are not allowed in PRAGMA"
+                    unless (isValidSqlitePragmaExpr False (locValue expr)) $
+                        throwParse
+                            ParseUnsupported
+                            (locSpan expr)
+                            "SQLite PRAGMA requires a literal, signed number, or bare word"
+                    pure (PragmaValueExpr expr)
         else do
-            currentWord >>= traverse_ \(tok, raw) ->
-                when (wordIn ["ON", "DELETE", "TRUNCATE"] raw) $
-                    unexpectedUnsupported tok "SQLite bare PRAGMA keyword value is not supported in DuckDB"
-            PragmaValueExpr <$> parseExpr
+            when (sessPragmaRejectDuckBareOnDeleteTruncate sess) $
+                currentWord >>= traverse_ \(tok, raw) ->
+                    when (wordIn ["ON", "DELETE", "TRUNCATE"] raw) $
+                        unexpectedUnsupported tok "SQLite bare PRAGMA keyword value is not supported in DuckDB"
+            expr <- parseExpr
+            unless (sessPragmaAllowBind sess || not (containsBindParam (locValue expr))) $
+                throwParse ParseUnsupported (locSpan expr) "bind parameters are not allowed in PRAGMA"
+            pure (PragmaValueExpr expr)
 
 parsePragmaParenthesized :: P PragmaValue
 parsePragmaParenthesized = do
-    sqlite <- isDialect SQLite
-    if sqlite
+    sess <- asksGrammar gramSession
+    if sessPragmaAllowSqliteBareWords sess
         then
             currentWord >>= \case
                 Just (tok, raw) | isBarePragmaValue raw -> advanceTok $> PragmaBare (L (locSpan tok) raw)
-                _ -> PragmaValueExpr <$> parseExpr
-        else PragmaValueExpr <$> parseExpr
+                _ -> do
+                    expr <- parseExpr
+                    unless (sessPragmaAllowBind sess || not (containsBindParam (locValue expr))) $
+                        throwParse ParseUnsupported (locSpan expr) "bind parameters are not allowed in PRAGMA"
+                    unless (isValidSqlitePragmaExpr True (locValue expr)) $
+                        throwParse
+                            ParseUnsupported
+                            (locSpan expr)
+                            "SQLite PRAGMA(...) argument must be a literal, signed number, or table name"
+                    pure (PragmaValueExpr expr)
+        else do
+            expr <- parseExpr
+            unless (sessPragmaAllowBind sess || not (containsBindParam (locValue expr))) $
+                throwParse ParseUnsupported (locSpan expr) "bind parameters are not allowed in PRAGMA"
+            pure (PragmaValueExpr expr)
+
+containsBindParam :: Expr -> Bool
+containsBindParam = \case
+    ExprParam _ _ -> True
+    ExprUnary _ (L _ e) -> containsBindParam e
+    ExprParen (L _ e) -> containsBindParam e
+    _ -> False
+
+isValidSqlitePragmaExpr :: Bool -> Expr -> Bool
+isValidSqlitePragmaExpr allowName = \case
+    ExprLiteral _ -> True
+    ExprUnary op (L _ (ExprLiteral (Literal LitNumber _))) -> op `elem` [UnaryPositive, UnaryNegate]
+    ExprColumn (L _ (Name [_])) -> allowName
+    _ -> False
 
 isBarePragmaValue :: ByteString -> Bool
 isBarePragmaValue = wordIn ["ON", "OFF", "YES", "NO", "TRUE", "FALSE", "MEMORY", "WAL", "DELETE", "TRUNCATE"]
@@ -71,7 +124,7 @@ isBarePragmaValue = wordIn ["ON", "OFF", "YES", "NO", "TRUE", "FALSE", "MEMORY",
 parseSet :: P (Located SetStmt)
 parseSet = withLocated do
     tok <- expectWordCI "SET"
-    requireDialectP [PostgreSQL, MySQL, MariaDB, DuckDB, ClickHouse] (locSpan tok) "SET"
+    _ <- requireSupport (sessSet . gramSession) (locSpan tok) "SET"
     isSessionAuth <- (&&) <$> wordIsCurrent "SESSION" <*> wordIsAt 1 "AUTHORIZATION"
     scope <-
         if isSessionAuth
@@ -83,7 +136,20 @@ parseSet = withLocated do
                 pure SetScopeNone
     transactionModes <- evalContT do
         onWordTok "TRANSACTION" \txTok -> do
-            requireDialectP [PostgreSQL, MySQL, MariaDB] (locSpan txTok) "SET TRANSACTION"
+            when (scope == SetScopeGlobal) $
+                void
+                    (requireSupport (sessSetGlobalTransaction . gramSession) (locSpan txTok) "SET GLOBAL TRANSACTION")
+            _ <- requireSupport (sessSetTransaction . gramSession) (locSpan txTok) "SET TRANSACTION"
+            Just <$> parseSetTransactionModes []
+        onWordTok "CHARACTERISTICS" \charTok -> do
+            unless (scope == SetScopeSession) $
+                throwParse ParseUnexpectedToken (locSpan charTok) "CHARACTERISTICS requires SET SESSION"
+            _ <-
+                requireSupport
+                    (sessSetSessionCharacteristics . gramSession)
+                    (locSpan charTok)
+                    "SET SESSION CHARACTERISTICS"
+            _ <- expectWordsCI ["AS", "TRANSACTION"]
             Just <$> parseSetTransactionModes []
         pure Nothing
     case transactionModes of
@@ -147,7 +213,7 @@ parseSetTransactionMode = do
 
         snapshotMode = do
             snapTok <- advanceTok
-            requireDialectP [PostgreSQL] (locSpan snapTok) "SET TRANSACTION SNAPSHOT"
+            _ <- requireSupport (sessSetTxSnapshot . gramSession) (locSpan snapTok) "SET TRANSACTION SNAPSHOT"
             litTok <- advanceTok
             case locValue litTok of
                 TokLiteral kind litRaw
@@ -167,7 +233,7 @@ parseSetItems hasExplicitScope = (:) <$> parseSetItem hasExplicitScope <*> go
             matchTok TokComma >>= \case
                 Nothing -> pure []
                 Just _ -> do
-                    multiple <- allowsMultipleSetItems
+                    multiple <- asksGrammar (sessSetMultipleItems . gramSession)
                     if multiple
                         then (:) <$> parseSetItem False <*> go
                         else
@@ -175,15 +241,12 @@ parseSetItems hasExplicitScope = (:) <$> parseSetItem hasExplicitScope <*> go
                                 Nothing -> pure []
                                 Just tok -> unexpectedUnsupported tok "multiple SET targets are not supported by this dialect"
 
-allowsMultipleSetItems :: P Bool
-allowsMultipleSetItems = gets ((`elem` [MySQL, MariaDB, ClickHouse]) . dialectId . psProfile)
-
 parseSetItem :: Bool -> P (Located SetItem)
 parseSetItem hasExplicitScope = withLocated $ evalContT do
     onWordTok "NAMES" \tok -> do
         when hasExplicitScope $
             throwParse ParseUnexpectedToken (locSpan tok) "SET NAMES cannot take a GLOBAL/SESSION scope prefix"
-        requireDialectP [MySQL, MariaDB] (locSpan tok) "SET NAMES"
+        _ <- requireSupport (sessSetNames . gramSession) (locSpan tok) "SET NAMES"
         cs <- parseSetValue
         coll <- whenWord "COLLATE" parseSetValue
         pure (SetItem (SetTargetSpecial (L (locSpan tok) "NAMES")) (cs : maybeToList coll) False)
@@ -193,18 +256,18 @@ parseSetItem hasExplicitScope = withLocated $ evalContT do
                 ParseUnexpectedToken
                 (locSpan tok)
                 "SET CHARACTER SET cannot take a GLOBAL/SESSION scope prefix"
-        requireDialectP [MySQL, MariaDB] (locSpan tok) "SET CHARACTER SET"
+        _ <- requireSupport (sessSetCharset . gramSession) (locSpan tok) "SET CHARACTER SET"
         when (asciiEqCI "CHARACTER" hit) (void (expectWordCI "SET"))
         cs <- parseSetValue
         pure (SetItem (SetTargetSpecial (L (locSpan tok) "CHARSET")) [cs] False)
     onWordTok "ROLE" \tok -> do
-        requireDialectP [PostgreSQL] (locSpan tok) "SET ROLE"
+        _ <- requireSupport (sessSetRole . gramSession) (locSpan tok) "SET ROLE"
         roleVal <- parseSetValue
         pure (SetItem (SetTargetSpecial (L (locSpan tok) "ROLE")) [roleVal] False)
     isSessionAuth <- lift ((&&) <$> wordIsCurrent "SESSION" <*> wordIsAt 1 "AUTHORIZATION")
     when isSessionAuth $
         onWordTok "SESSION" \sessTok -> do
-            requireDialectP [PostgreSQL] (locSpan sessTok) "SET SESSION AUTHORIZATION"
+            _ <- requireSupport (sessSetSessionAuth . gramSession) (locSpan sessTok) "SET SESSION AUTHORIZATION"
             authTok <- expectWordCI "AUTHORIZATION"
             val <- parseSetValue
             let targetSpan = mergeSpan (locSpan sessTok) (locSpan authTok)
@@ -243,7 +306,7 @@ parseSetValue =
 
 parseSetValueList :: P [Located Expr]
 parseSetValueList = do
-    multiple <- allowsMultipleSetItems
+    multiple <- asksGrammar (sessSetMultipleItems . gramSession)
     if multiple
         then pure []
         else do
@@ -252,7 +315,7 @@ parseSetValueList = do
 
 {- | True when the upcoming comma introduces a second SET target
 (@, name =@ or @, name TO@) rather than another value for the current
-target. Multi-target SET is MySQL/MariaDB/ClickHouse only.
+target.
 -}
 commaStartsSetTarget :: P Bool
 commaStartsSetTarget = do
@@ -272,18 +335,19 @@ isBareSetValue = wordIn ["ON", "OFF", "YES", "NO", "MEMORY", "ALL", "NONE"]
 parseReset :: P (Located ResetStmt)
 parseReset = withLocated do
     tok <- expectWordCI "RESET"
-    requireDialectP [PostgreSQL, DuckDB] (locSpan tok) "RESET"
+    _ <- requireSupport (sessReset . gramSession) (locSpan tok) "RESET"
     evalContT do
         onWordTok "ALL" \allTok -> do
-            requireDialectP [PostgreSQL, DuckDB] (locSpan allTok) "RESET ALL"
+            _ <- requireSupport (sessResetAll . gramSession) (locSpan allTok) "RESET ALL"
             pure ResetAll
         onWordTok "ROLE" \roleTok -> do
-            requireDialectP [PostgreSQL] (locSpan roleTok) "RESET ROLE"
+            _ <- requireSupport (sessResetRole . gramSession) (locSpan roleTok) "RESET ROLE"
             pure ResetRole
         isSessionAuth <- lift ((&&) <$> wordIsCurrent "SESSION" <*> wordIsAt 1 "AUTHORIZATION")
         when isSessionAuth $
             onWordTok "SESSION" \sessTok -> do
-                requireDialectP [PostgreSQL] (locSpan sessTok) "RESET SESSION AUTHORIZATION"
+                _ <-
+                    requireSupport (sessResetSessionAuth . gramSession) (locSpan sessTok) "RESET SESSION AUTHORIZATION"
                 expectWordCI "AUTHORIZATION" $> ResetSessionAuthorization
         lift do
             mt <- peekTok
@@ -297,7 +361,7 @@ parseReset = withLocated do
 parseLockTables :: P (Located LockTablesStmt)
 parseLockTables = withLocated do
     tok <- expectWordCI "LOCK"
-    requireDialectP [MySQL, MariaDB] (locSpan tok) "LOCK TABLES"
+    _ <- requireSupport (sessLockUnlockTables . gramSession) (locSpan tok) "LOCK TABLES"
     _ <-
         matchAnyWordCI ["TABLES", "TABLE"]
             >>= maybe (unexpectedHere "expected TABLES or TABLE after LOCK") pure
@@ -325,7 +389,7 @@ parseLockTableItem = withLocated do
 parseUnlockTables :: P (Located Statement)
 parseUnlockTables = withLocated do
     tok <- expectWordCI "UNLOCK"
-    requireDialectP [MySQL, MariaDB] (locSpan tok) "UNLOCK TABLES"
+    _ <- requireSupport (sessLockUnlockTables . gramSession) (locSpan tok) "UNLOCK TABLES"
     _ <-
         matchAnyWordCI ["TABLES", "TABLE"]
             >>= maybe (unexpectedHere "expected TABLES or TABLE after UNLOCK") pure
@@ -335,10 +399,11 @@ parseUnlockTables = withLocated do
 parseGrant :: Bool -> P (Located GrantStmt)
 parseGrant isRevoke = withLocated do
     tok <- expectWordCI (if isRevoke then "REVOKE" else "GRANT")
-    requireDialectP
-        [PostgreSQL, MySQL, MariaDB, ClickHouse]
-        (locSpan tok)
-        (if isRevoke then "REVOKE" else "GRANT")
+    _ <-
+        requireSupport
+            (sessGrantRevoke . gramSession)
+            (locSpan tok)
+            (if isRevoke then "REVOKE" else "GRANT")
     privileges <- parseCommaSeparated parseGrantPrivilege
     objectName <- whenWord "ON" do
         _ <- matchAnyWordCI ["TABLE", "FUNCTION", "PROCEDURE", "DATABASE", "SCHEMA", "SEQUENCE"]
@@ -384,31 +449,42 @@ parseGrant isRevoke = withLocated do
 parseTransaction :: P (Located TransactionStmt)
 parseTransaction = withLocated $ evalContT do
     onWord "BEGIN" do
-        sqlite <- isDialect SQLite
-        modes <-
-            if sqlite
-                then do
-                    mode <- matchAnyWordCI ["DEFERRED", "IMMEDIATE", "EXCLUSIVE"]
-                    _ <- matchWordCI "TRANSACTION"
-                    pure (maybeToList (TransactionBeginLock . asciiUpperBS . snd <$> mode))
-                else do
-                    _ <- matchAnyWordCI ["WORK", "TRANSACTION"]
-                    postgres <- isDialect PostgreSQL
-                    if postgres then parseTransactionModes PostgreSQL else pure []
+        beginStyle <- asksGrammar (txBeginStyle . gramTx)
+        allowBeginModes <- asksGrammar (txBeginModes . gramTx)
+        modeStyle <- asksGrammar (txModes . gramTx)
+        modes <- case beginStyle of
+            TxBeginSqliteLocks -> do
+                mode <- matchAnyWordCI ["DEFERRED", "IMMEDIATE", "EXCLUSIVE"]
+                _ <- matchWordCI "TRANSACTION"
+                pure (maybeToList (TransactionBeginLock . asciiUpperBS . snd <$> mode))
+            TxBeginPgModes -> do
+                _ <- matchAnyWordCI ["WORK", "TRANSACTION"]
+                parseTransactionModes TxModePg
+            TxBeginStandard -> do
+                _ <- matchAnyWordCI ["WORK", "TRANSACTION"]
+                if allowBeginModes then parseTransactionModes modeStyle else pure []
+            TxBeginWorkOnly -> do
+                _ <- matchWordCI "WORK"
+                if allowBeginModes then parseTransactionModes modeStyle else pure []
+            TxBeginRequireTransaction -> do
+                _ <- expectWordCI "TRANSACTION"
+                if allowBeginModes then parseTransactionModes modeStyle else pure []
         pure (TransactionStmt TransactionBegin Nothing modes Nothing)
-    onWord "START" do
+    onWordTok "START" \tok -> do
+        _ <- requireSupport (txStart . gramTx) (locSpan tok) "START TRANSACTION"
         _ <- expectWordCI "TRANSACTION"
-        dialect <- gets (dialectId . psProfile)
-        modes <- parseTransactionModes dialect
+        modeStyle <- asksGrammar (txModes . gramTx)
+        modes <- parseTransactionModes modeStyle
         pure (TransactionStmt TransactionStart Nothing modes Nothing)
     onWord "COMMIT" do
-        _ <- matchAnyWordCI ["WORK", "TRANSACTION"]
+        parseCommitRollbackSuffix
         TransactionStmt TransactionCommit Nothing [] <$> parseChainClause
-    onWord "END" do
-        _ <- matchAnyWordCI ["WORK", "TRANSACTION"]
+    onWordTok "END" \tok -> do
+        _ <- requireSupport (txEnd . gramTx) (locSpan tok) "END transaction"
+        parseCommitRollbackSuffix
         TransactionStmt TransactionEnd Nothing [] <$> parseChainClause
     onWord "ROLLBACK" do
-        _ <- matchAnyWordCI ["WORK", "TRANSACTION"]
+        parseCommitRollbackSuffix
         evalContT do
             onWordTok "TO" \toTok -> do
                 requireSavepointSupport (locSpan toTok)
@@ -422,23 +498,47 @@ parseTransaction = withLocated $ evalContT do
         pure (TransactionStmt TransactionSavepoint (Just namePart) [] Nothing)
     onWordTok "RELEASE" \tok -> do
         requireSavepointSupport (locSpan tok)
-        _ <- matchWordCI "SAVEPOINT"
+        reqSavepoint <- asksGrammar (txReleaseRequireSavepoint . gramTx)
+        if reqSavepoint
+            then void (expectWordCI "SAVEPOINT")
+            else void (matchWordCI "SAVEPOINT")
         namePart <- parseNamePart
         pure (TransactionStmt TransactionReleaseSavepoint (Just namePart) [] Nothing)
     lift (unexpectedHere "expected a transaction command")
 
 requireSavepointSupport :: ByteSpan -> P ()
-requireSavepointSupport sp = requireDialectP [PostgreSQL, MySQL, MariaDB, SQLite] sp "SAVEPOINT"
+requireSavepointSupport sp =
+    void (requireSupport (txSavepoint . gramTx) sp "SAVEPOINT")
 
-parseTransactionModes :: SQLDialect -> P [TransactionMode]
-parseTransactionModes dialect
-    | dialect `elem` [PostgreSQL, MySQL, MariaDB] =
-        peekTok >>= \case
-            Nothing -> pure []
-            Just _ -> (:) <$> parseMode <*> manyPrefix separator parseMode
-    | otherwise = pure []
+parseCommitRollbackSuffix :: P ()
+parseCommitRollbackSuffix = do
+    mWork <- whenWordTok "WORK" \tok ->
+        requireSupport (txCommitRollbackWork . gramTx) (locSpan tok) "WORK"
+    when (isNothing mWork) $
+        void $
+            whenWordTok "TRANSACTION" \tok ->
+                requireSupport (txCommitRollbackTransaction . gramTx) (locSpan tok) "TRANSACTION"
+
+parseTransactionModes :: TxModeStyle -> P [TransactionMode]
+parseTransactionModes TxModeNone = pure []
+parseTransactionModes TxModeReadOnlyWrite =
+    peekTok >>= \case
+        Nothing -> pure []
+        Just _ -> (: []) <$> parseReadOnlyWriteMode
+parseTransactionModes style =
+    peekTok >>= \case
+        Nothing -> pure []
+        Just _ -> do
+            modes <- (:) <$> parseMode <*> manyPrefix separator parseMode
+            when
+                ( not postgres
+                    && TransactionReadOnly True `elem` modes
+                    && TransactionReadOnly False `elem` modes
+                )
+                (unexpectedHere "conflicting READ ONLY and READ WRITE transaction modes")
+            pure modes
     where
-        postgres = dialect == PostgreSQL
+        postgres = style == TxModePg
         separator =
             matchTok TokComma >>= \case
                 Just _ -> pure (Just ())
@@ -475,5 +575,14 @@ parseTransactionModes dialect
                     (expectWordsCI ["CONSISTENT", "SNAPSHOT"] $> TransactionUnmodeledMode "WITH CONSISTENT SNAPSHOT")
             lift (unexpectedHere "expected a transaction mode")
 
+parseReadOnlyWriteMode :: P TransactionMode
+parseReadOnlyWriteMode = do
+    _ <- expectWordCI "READ"
+    (_, access) <-
+        matchAnyWordCI ["ONLY", "WRITE"] >>= maybe (unexpectedHere "expected ONLY or WRITE") pure
+    pure (TransactionReadOnly (asciiEqCI "ONLY" access))
+
 parseChainClause :: P (Maybe Bool)
-parseChainClause = whenWord "AND" (isNothing <$> matchWordCI "NO" <* expectWordCI "CHAIN")
+parseChainClause = whenWordTok "AND" \tok -> do
+    _ <- requireSupport (txChain . gramTx) (locSpan tok) "AND [NO] CHAIN"
+    isNothing <$> matchWordCI "NO" <* expectWordCI "CHAIN"

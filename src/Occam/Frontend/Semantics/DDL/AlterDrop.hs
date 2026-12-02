@@ -50,6 +50,13 @@ import Occam.Frontend.Semantics.Query (
     visitorReads,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd)
+import Occam.Parser.Dialect (DialectProfile (..), NamespaceRule (..), SemanticsProfile (..))
+import Occam.Parser.Grammar (
+    GrammarProfile (..),
+    TableGrammar (..),
+    TableOptionGrammar (..),
+    isSupported,
+ )
 import Occam.Parser.Types (SQLDialect (..))
 
 -- | Extract catalog drop operations and dependency barriers from a @DROP@ statement.
@@ -58,15 +65,37 @@ dropFacts ctx stmt baseFacts = case locValue (AST.dropObject stmt) of
     AST.DropTrigger ->
         recordDropOrBarrier ctx Core.DropRestrict (dropTriggerObjects ctx stmt) baseFacts
     objKind
+        | objKind `elem` [AST.DropPolicy, AST.DropRule] ->
+            case AST.dropOnTable stmt >>= relationRef ctx . locValue of
+                Just target ->
+                    appendFactOps
+                        [Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)]
+                        ( appendFactBarriers
+                            [ Core.ScopedBarrier
+                                (Core.RelationScope target)
+                                Core.UnknownDropBarrier
+                                (Just (TE.decodeUtf8 (unitSource ctx)))
+                            ]
+                            baseFacts
+                        )
+                Nothing ->
+                    appendFactBarriers
+                        [ Core.ScopedBarrier
+                            Core.GlobalScope
+                            Core.UnknownStatementBarrier
+                            (Just (TE.decodeUtf8 (unitSource ctx)))
+                        ]
+                        baseFacts
         | objKind
             `elem` [ AST.DropFunction
                    , AST.DropProcedure
                    , AST.DropMacro
                    , AST.DropAggregate
                    , AST.DropConversion
-                   , AST.DropPolicy
-                   , AST.DropRule
                    , AST.DropStatistics
+                   , AST.DropType
+                   , AST.DropDictionary
+                   , AST.DropSecret
                    ] ->
             appendFactBarriers
                 [ Core.ScopedBarrier
@@ -127,7 +156,7 @@ dropMode :: AnalysisContext -> AST.DropStmt -> AST.DropObject -> Core.DropMode
 dropMode ctx stmt objKind
     | AST.dropBehavior stmt == Just AST.DropCascade = Core.DropCascade
     | objKind `elem` [AST.DropSchema, AST.DropDatabase]
-        && ctxDialect ctx `elem` [MySQL, MariaDB, ClickHouse] =
+        && semNamespaceRule (dialectSemantics (ctxProfile ctx)) == NamespaceOneLevel =
         Core.DropCascade
     | otherwise = Core.DropRestrict
 
@@ -192,8 +221,24 @@ alterViewFacts ctx visitor stmt baseFacts = case map locValue (AST.alterActions 
         alterViewRenameFacts ctx stmt newName baseFacts
     [AST.AlterRenameColumn (L _ oldPart) (L _ newPart)] ->
         alterViewRenameColumnFacts ctx stmt oldPart newPart baseFacts
+    [action]
+        | isViewScopedAction action
+        , Just target <- relationRef ctx (locValue (AST.alterTable stmt)) ->
+            appendFactBarriers
+                [ Core.ScopedBarrier
+                    (Core.RelationScope target)
+                    Core.UnknownViewBarrier
+                    (Just (TE.decodeUtf8 (unitSource ctx)))
+                ]
+                baseFacts
     _ ->
         appendFactBarriers [unknownViewBarrier ctx] baseFacts
+    where
+        isViewScopedAction = \case
+            AST.AlterViewSetOptions _ -> True
+            AST.AlterViewResetOptions _ -> True
+            AST.AlterOwnerTo _ -> True
+            _ -> False
 
 alterViewQueryFacts ::
     AnalysisContext ->
@@ -368,10 +413,11 @@ alterChange ctx visitor table actionSpan action =
                 Just parent -> resolvedRelationOp (Core.DetachInheritOp (Core.PartitionLink parent table))
                 Nothing -> unknownAlter
         AST.AlterTableOption (L _ opt)
-            | ctxDialect ctx `elem` [MySQL, MariaDB]
+            | isSupported (tblOptMySQLCommon (tblOptions (gramTable (dialectGrammar (ctxProfile ctx)))))
             , map (T.toUpper . unquoteNamePart . locValue) (AST.tableOptionName opt)
                 `elem` [["ALGORITHM"], ["LOCK"]] ->
                 unknownRelationAlter
+        AST.AlterOwnerTo _ -> unknownRelationAlter
         AST.AlterMaterializeTtl -> unknownRelationAlter
         AST.AlterModifySetting _ -> unknownRelationAlter
         AST.AlterSetLogged _ -> unknownRelationAlter
@@ -461,6 +507,9 @@ changeModifyRefs ctx cdef table =
             AST.ColumnConstraintGenerated _ (L _ e) -> Just (pushList st (exprColumns ctx e))
             AST.ColumnConstraintOnUpdate (L _ e) -> Just (pushList st (exprColumns ctx e))
             AST.ColumnConstraintEphemeral (Just (L _ e)) -> Just (pushList st (exprColumns ctx e))
+            AST.ColumnConstraintMaterialized (L _ e) -> Just (pushList st (exprColumns ctx e))
+            AST.ColumnConstraintAlias (L _ e) -> Just (pushList st (exprColumns ctx e))
+            AST.ColumnConstraintTtl (L _ e) -> Just (pushList st (exprColumns ctx e))
             AST.ColumnConstraintIdentity _ opts ->
                 Just
                     ( pushList

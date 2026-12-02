@@ -148,3 +148,13 @@ SELECT grp,
 FROM seed_sq_win
 GROUP BY grp, id, val
 ORDER BY id;
+
+-- Phase 4 SQLite REINDEX bare target
+-- @case: sqlite_phase4_reindex_table
+-- @dialects: sqlite
+-- @units: sql=;,sql=;,sql=;
+CREATE TABLE seed_lite_reidx (id INTEGER PRIMARY KEY, v TEXT);
+-- @unit
+CREATE INDEX seed_lite_reidx_v ON seed_lite_reidx (v);
+-- @unit
+REINDEX seed_lite_reidx_v;

@@ -24,6 +24,7 @@ module Occam.Frontend.AST.Query (
     ArrayJoinItem (..),
     JoinConstraint (..),
     LimitClause (..),
+    LimitByClause (..),
     FetchClause (..),
     ForClause (..),
     ForStrength (..),
@@ -46,11 +47,20 @@ data Query = Query
     , queryBody :: !(Located QueryBody)
     , queryOrderBy :: ![Located OrderItem]
     , queryLimit :: !(Maybe (Located LimitClause))
+    , queryLimitBy :: !(Maybe (Located LimitByClause))
     , queryOffset :: !(Maybe (Located Expr))
     , queryFetch :: !(Maybe (Located FetchClause))
     , queryFor :: !(Maybe (Located ForClause))
     , querySettings :: !(Maybe (Located [Located SettingItem]))
     , queryFormat :: !(Maybe (Located NamePart))
+    }
+    deriving (Eq, Show)
+
+-- | ClickHouse @LIMIT ... [OFFSET ...] BY exprs@ per-group row-limit clause.
+data LimitByClause = LimitByClause
+    { limitByLimit :: !(Located LimitClause)
+    , limitByOffset :: !(Maybe (Located Expr))
+    , limitByExprs :: ![Located Expr]
     }
     deriving (Eq, Show)
 
@@ -119,6 +129,7 @@ data SelectCore = SelectCore
     , selectWhere :: !(Maybe (Located Expr))
     , selectPrewhere :: !(Maybe (Located (Located Expr)))
     , selectGroupBy :: ![Located GroupByItem]
+    , selectGroupByTotals :: !Bool
     , selectHaving :: !(Maybe (Located Expr))
     , selectWindows :: ![Located WindowDef]
     , selectQualify :: !(Maybe (Located (Located Expr)))
@@ -204,6 +215,7 @@ data TableSource
     | TableSourceSubquery !(Located Query)
     | TableSourceValues ![[Located Expr]]
     | TableSourceFunction !(Located FunctionCall)
+    | TableSourceSpecialFunc !(Located Name) ![Located Expr]
     | TableSourceParens !FromClause
     | TableSourceLateral !(Located TableSource)
     deriving (Eq, Show)

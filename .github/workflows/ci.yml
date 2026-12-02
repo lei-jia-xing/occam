@@ -83,6 +83,9 @@ jobs:
       - name: Run harness contract tests
         run: make harness-check
 
+      - name: Run barrier census gate
+        run: make census-check
+
       - name: Run benchmarks
         run: make bench bench-product
 

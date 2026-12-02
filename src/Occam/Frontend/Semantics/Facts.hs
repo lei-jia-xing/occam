@@ -7,11 +7,12 @@ module Occam.Frontend.Semantics.Facts (
     appendFactPreTx,
     appendFactPostTx,
     appendFactBarriers,
+    replaceFactBarriers,
     defineOrBarrier,
 ) where
 
 import Occam.Core.Semantics qualified as Core
-import Optics.Core ((%~), (&))
+import Optics.Core ((%~), (&), (.~))
 
 -- | Append catalog operations after the operations already recorded.
 appendFactOps :: [Core.CatalogOp] -> Core.SemanticFacts -> Core.SemanticFacts
@@ -32,6 +33,10 @@ appendFactPostTx effects facts = facts & #factPostTx %~ (++ effects)
 -- | Append conservatism barriers after the barriers already recorded.
 appendFactBarriers :: [Core.ScopedBarrier] -> Core.SemanticFacts -> Core.SemanticFacts
 appendFactBarriers barriers facts = facts & #factBarriers %~ (++ barriers)
+
+-- | Replace conservatism barriers in a SemanticFacts record.
+replaceFactBarriers :: [Core.ScopedBarrier] -> Core.SemanticFacts -> Core.SemanticFacts
+replaceFactBarriers barriers facts = facts & #factBarriers .~ barriers
 
 -- | Record a resolved definition, or conservatively fence an unresolved one.
 defineOrBarrier ::

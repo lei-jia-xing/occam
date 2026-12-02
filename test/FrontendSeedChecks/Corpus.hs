@@ -14,8 +14,10 @@ module FrontendSeedChecks.Corpus (
     mysqlFamilyCrossRejectTest,
     sqliteTest,
     sqliteInvalidTest,
+    sqliteCrossRejectTest,
     duckdbTest,
     duckdbInvalidTest,
+    duckdbCrossRejectTest,
     seedLabel,
     contextLabel,
     spanWithin,
@@ -97,6 +99,7 @@ import Occam.Parser (
     dialectProfile,
  )
 import PgQueryOracle (PgSyntaxError (..), pgQuerySplitCheck)
+import SyntaxAlignmentChecks.Engine (duckdbExtractOne, sqlitePrepareSyntaxCheck)
 import System.Directory (doesDirectoryExist)
 import System.Environment (lookupEnv)
 import Test.Tasty (TestTree)
@@ -339,6 +342,19 @@ sqliteInvalidTest seedCase = testCase (seedLabel seedCase) $ do
                     (seedLabel seedCase <> ": expected SQLite syntax error, got: " <> show err)
                     isSyntaxErr
 
+sqliteCrossRejectTest :: SeedCase -> TestTree
+sqliteCrossRejectTest seedCase = testCase (seedLabel seedCase) $ do
+    result <-
+        bracket (Sqlite.open ":memory:") Sqlite.close \db ->
+            sqlitePrepareSyntaxCheck db (seedCaseSql seedCase)
+    case result of
+        Left _ -> pure ()
+        Right () ->
+            assertFailure
+                ( seedLabel seedCase
+                    <> ": non-SQLite seed was accepted by SQLite while rejected by Occam"
+                )
+
 duckdbTest :: SeedCase -> TestTree
 duckdbTest seedCase = testCase (seedLabel seedCase) $ do
     result <- duckdbSyntaxCount (seedCaseSql seedCase)
@@ -362,6 +378,30 @@ duckdbInvalidTest seedCase = testCase (seedLabel seedCase) $ do
                     <> show count
                     <> " statements)"
                 )
+
+duckdbCrossRejectTest :: SeedCase -> TestTree
+duckdbCrossRejectTest seedCase = testCase (seedLabel seedCase) $ do
+    result <- duckdbExtractOne (seedCaseSql seedCase)
+    if seedCaseId seedCase `elem` duckdbCatalogOnlyCrossSeeds
+        then
+            -- libduckdb parses TypeName '_utf8mb4''...''' / _latin1'...' as a custom
+            -- type name whose charset is only rejected at bind/catalog resolution.
+            assertBool
+                (seedLabel seedCase <> ": expected DuckDB catalog-only cross-seed parse")
+                (case result of Right _ -> True; Left _ -> False)
+        else case result of
+            Left _ -> pure ()
+            Right _ ->
+                assertFailure
+                    ( seedLabel seedCase
+                        <> ": non-DuckDB seed was accepted by DuckDB while rejected by Occam"
+                    )
+
+duckdbCatalogOnlyCrossSeeds :: [Text]
+duckdbCatalogOnlyCrossSeeds =
+    [ "mysql_utf8_introducer_cast"
+    , "mariadb_utf8_introducer_cast"
+    ]
 
 seedLabel :: SeedCase -> String
 seedLabel seedCase =

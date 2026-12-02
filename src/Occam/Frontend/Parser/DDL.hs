@@ -4,6 +4,7 @@ module Occam.Frontend.Parser.DDL (
     parseDrop,
     parseAlter,
     parseIfNotExists,
+    parseOptionalOnCluster,
     parseIfExists,
     parseDropBehavior,
     parseColumnDef,
@@ -21,6 +22,7 @@ import Occam.Frontend.Parser.DDL.CreateObject (parseCreate)
 import Occam.Frontend.Parser.DDL.CreateTable (
     parseColumnDef,
     parseIfNotExists,
+    parseOptionalOnCluster,
     parseTableConstraint,
     parseTableOption,
  )

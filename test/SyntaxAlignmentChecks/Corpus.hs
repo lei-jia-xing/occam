@@ -12,14 +12,12 @@ import Database.SQLite3 qualified as Sqlite
 import ExtraEngineOracles (
     ExtraOracles (..),
     MysqlServer,
+    clickhouseLocalQuery,
     clickhouseSyntaxCheck,
-    clickhouseSyntaxCheckSingle,
     mysqlSyntaxCheckIsolated,
  )
 import FrontendCorpusChecks (CorpusCase (..), loadRealFuzzCorpus, loadRegressionCases)
 import Occam.Frontend.Parser (ParsedScript (..), parseScript)
-import Occam.Frontend.Span (sliceSpan)
-import Occam.Frontend.Splitter (SplitUnit (..), splitSQL)
 import Occam.Parser (SQLDialect (..))
 import Occam.Parser.Dialect (
     DialectProfile,
@@ -96,29 +94,18 @@ realFuzzCorpusAlignment pgAvail extraOracles =
                     assertEqual "SQLite real_fuzz_corpus count" 12 (length sqliteCases)
                     forM_ sqliteCases \item -> do
                         _ <- parseCorpusStmts sqliteProfile item
-                        bracket (Sqlite.open ":memory:") Sqlite.close \db ->
-                            case splitSQL sqliteProfile (corpusSql item) of
-                                Left lexErr ->
-                                    assertFailure (T.unpack (corpusId item) <> ": splitSQL failed: " <> show lexErr)
-                                Right units ->
-                                    forM_ (zip [1 :: Int ..] units) \(idx, unit) ->
-                                        case sliceSpan (splitUnitSpan unit) (corpusSql item) of
-                                            Nothing ->
-                                                assertFailure (T.unpack (corpusId item) <> ": invalid split span")
-                                            Just unitSql -> do
-                                                res <- sqlitePrepareSyntaxCheck db unitSql
-                                                case res of
-                                                    Left synErr ->
-                                                        assertFailure
-                                                            ( T.unpack (corpusId item)
-                                                                <> " stmt #"
-                                                                <> show idx
-                                                                <> ": SQLite syntax error: "
-                                                                <> T.unpack synErr
-                                                                <> "\nSQL: "
-                                                                <> BSC.unpack unitSql
-                                                            )
-                                                    Right () -> pure ()
+                        bracket (Sqlite.open ":memory:") Sqlite.close \db -> do
+                            res <- sqlitePrepareSyntaxCheck db (corpusSql item)
+                            case res of
+                                Left synErr ->
+                                    assertFailure
+                                        ( T.unpack (corpusId item)
+                                            <> ": SQLite syntax error: "
+                                            <> T.unpack synErr
+                                            <> "\nSQL: "
+                                            <> BSC.unpack (corpusSql item)
+                                        )
+                                Right () -> pure ()
                ]
             ++ [ testCase "ClickHouse (10 cases) accepted by both Occam and clickhouse format" $ do
                     cases <- either assertFailure pure =<< loadRealFuzzCorpus "benchmarks/real_fuzz_corpus"
@@ -126,28 +113,34 @@ realFuzzCorpusAlignment pgAvail extraOracles =
                     assertEqual "ClickHouse real_fuzz_corpus count" 10 (length chCases)
                     forM_ chCases \item -> do
                         _ <- parseCorpusStmts clickhouseProfile item
-                        case splitSQL clickhouseProfile (corpusSql item) of
-                            Left lexErr ->
-                                assertFailure (T.unpack (corpusId item) <> ": splitSQL failed: " <> show lexErr)
-                            Right units ->
-                                forM_ (zip [1 :: Int ..] units) \(idx, unit) ->
-                                    case sliceSpan (splitUnitSpan unit) (corpusSql item) of
-                                        Nothing ->
-                                            assertFailure (T.unpack (corpusId item) <> ": invalid split span")
-                                        Just unitSql -> do
-                                            res <- clickhouseSyntaxCheckSingle unitSql
-                                            case res of
-                                                Left synErr ->
-                                                    assertFailure
-                                                        ( T.unpack (corpusId item)
-                                                            <> " stmt #"
-                                                            <> show idx
-                                                            <> ": ClickHouse syntax error: "
-                                                            <> T.unpack synErr
-                                                            <> "\nSQL: "
-                                                            <> BSC.unpack unitSql
-                                                        )
-                                                Right () -> pure ()
+                        if corpusId item == "clickhouse_json_shared_variant_size_segv"
+                            then do
+                                -- ClickHouse programs/format/Format.cpp:294 (v26.8.7.19-lts) terminates
+                                -- inline INSERT ... VALUES payloads at the first '\n', while the final
+                                -- SELECT triggers an upstream runtime segfault in clickhouse local.
+                                let ls = BSC.lines (corpusSql item)
+                                    prefixSql = BSC.unlines (take 8 ls)
+                                    tailSql = BSC.unlines (drop 8 ls)
+                                either
+                                    (assertFailure . (\e -> T.unpack (corpusId item) <> " prefix: " <> T.unpack e))
+                                    (const (pure ()))
+                                    =<< clickhouseLocalQuery prefixSql
+                                either
+                                    (assertFailure . (\e -> T.unpack (corpusId item) <> " tail: " <> T.unpack e))
+                                    pure
+                                    =<< clickhouseSyntaxCheck tailSql
+                            else do
+                                res <- clickhouseSyntaxCheck (corpusSql item)
+                                case res of
+                                    Left synErr ->
+                                        assertFailure
+                                            ( T.unpack (corpusId item)
+                                                <> ": ClickHouse syntax error: "
+                                                <> T.unpack synErr
+                                                <> "\nSQL: "
+                                                <> BSC.unpack (corpusSql item)
+                                            )
+                                    Right () -> pure ()
                | oracleClickHouse extraOracles
                ]
             ++ [ testCase "MySQL 8.4 (15 cases) parse with zero MySQL syntax errors" $ do
@@ -220,6 +213,16 @@ regressionCorpusAlignment pgAvail extraOracles =
                     mismatches <- withDuckDBConn (`collectDuckMismatches` duckCases)
                     assertEqual
                         ("DuckDB regression mismatches (" <> show (length mismatches) <> "):\n" <> unlines mismatches)
+                        []
+                        mismatches
+               ]
+            ++ [ testCase "SQLite regression cases match sqlite3_prepare acceptance" $ do
+                    cases <- either assertFailure pure =<< loadRegressionCases "test/seeds/regression_cases.sql"
+                    let sqliteCases = filter ((== SQLite) . corpusDialect) cases
+                    assertBool "SQLite regression cases non-empty" (not (null sqliteCases))
+                    mismatches <- collectSqliteMismatches sqliteCases
+                    assertEqual
+                        ("SQLite regression mismatches (" <> show (length mismatches) <> "):\n" <> unlines mismatches)
                         []
                         mismatches
                ]
@@ -354,6 +357,34 @@ collectDuckMismatches extract (item : rest) = do
                     <> show sql
                 ]
     (here ++) <$> collectDuckMismatches extract rest
+
+collectSqliteMismatches :: [CorpusCase] -> IO [String]
+collectSqliteMismatches [] = pure []
+collectSqliteMismatches (item : rest) = do
+    let sql = corpusSql item
+        cid = T.unpack (corpusId item)
+        occamRes = parseScript sqliteProfile sql
+    sqliteRes <- bracket (Sqlite.open ":memory:") Sqlite.close (`sqlitePrepareSyntaxCheck` sql)
+    let here = case (occamRes, sqliteRes) of
+            (Right _, Right ()) -> []
+            (Left _, Left _) -> []
+            (Right (ParsedScript stmts), Left err) ->
+                [ cid
+                    <> ": OVER-ACCEPTED by Occam ("
+                    <> show (length stmts)
+                    <> " stmts), rejected by SQLite: "
+                    <> T.unpack err
+                    <> " | sql="
+                    <> show sql
+                ]
+            (Left err, Right ()) ->
+                [ cid
+                    <> ": UNDER-ACCEPTED by Occam ("
+                    <> show err
+                    <> "), accepted by SQLite | sql="
+                    <> show sql
+                ]
+    (here ++) <$> collectSqliteMismatches rest
 
 collectClickHouseMismatches :: [CorpusCase] -> IO [String]
 collectClickHouseMismatches [] = pure []

@@ -1,4 +1,13 @@
--- | DML statement parsers (INSERT/REPLACE, UPDATE, DELETE, MERGE, USE).
+{- | DML statement parsers (INSERT/REPLACE, UPDATE, DELETE, MERGE, USE).
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L12239,#L12427,#L12497,#L12573): https://www.postgresql.org/docs/18/dml.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L13064,#L13389,#L13445): https://dev.mysql.com/doc/refman/8.4/en/sql-data-manipulation-statements.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L13194): https://mariadb.com/kb/en/data-manipulation/
+- SQLite 3.53 (version-3.53.3, src/parse.y#L1114): https://www.sqlite.org/lang_insert.html
+- DuckDB 1.5 (v1.5.5, src/parser/parser.cpp#L221): https://duckdb.org/docs/1.5/sql/statements/insert
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/ParserInsertQuery.cpp#L48,#L181,#L203): https://clickhouse.com/docs/sql-reference/statements/insert-into
+-}
 module Occam.Frontend.Parser.Stmt.DML (
     parseInsertFrom,
     parseUpdateFrom,
@@ -7,12 +16,11 @@ module Occam.Frontend.Parser.Stmt.DML (
     parseUse,
 ) where
 
-import Control.Monad (unless, when)
+import Control.Monad (when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
-import Control.Monad.Trans.State.Strict (gets)
 import Data.Foldable (traverse_)
-import Data.Functor (($>))
+import Data.Functor (void, ($>))
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Occam.Frontend.AST.DML
 import Occam.Frontend.AST.Expr
@@ -21,9 +29,13 @@ import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query
-import Occam.Frontend.Span (ByteSpan, Located (..))
-import Occam.Parser.Dialect (DialectFeature (..), DialectProfile (..))
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Frontend.Span (ByteSpan, Located (..), spanIsEmpty)
+import Occam.Parser.Grammar (
+    DmlGrammar (..),
+    GrammarProfile (..),
+    QueryGrammar (..),
+    ValuesRowStyle (..),
+ )
 
 -- | Parse INSERT or REPLACE after the optional WITH clause, using @start@ for its full span.
 parseInsertFrom :: Bool -> ByteSpan -> Maybe (Located WithClause) -> P (Located InsertStmt)
@@ -32,14 +44,14 @@ parseInsertFrom isReplace start mWith = do
         if isReplace
             then do
                 tok <- expectWordCI "REPLACE"
-                requireDialectP [SQLite, MySQL, MariaDB] (locSpan tok) "REPLACE"
+                _ <- requireSupport (dmlReplace . gramDml) (locSpan tok) "REPLACE"
                 when (isJust mWith) $
-                    requireDialectP [SQLite] (locSpan tok) "WITH ... REPLACE"
+                    void (requireSupport (dmlWithReplace . gramDml) (locSpan tok) "WITH ... REPLACE")
                 pure Nothing
             else do
                 _ <- expectWordCI "INSERT"
                 whenWordTok "OR" \orTok -> do
-                    requireDialectP [SQLite] (locSpan orTok) "INSERT OR"
+                    _ <- requireSupport (dmlInsertOrAction . gramDml) (locSpan orTok) "INSERT OR"
                     action <- evalContT do
                         onWord "ROLLBACK" (pure InsertOrRollback)
                         onWord "ABORT" (pure InsertOrAbort)
@@ -52,36 +64,50 @@ parseInsertFrom isReplace start mWith = do
     table <- parseName
     partitions <-
         fromMaybe [] <$> whenWordTok "PARTITION" \pTok -> do
-            requireDialectP [MySQL, MariaDB] (locSpan pTok) "INSERT ... PARTITION"
+            _ <- requireSupport (dmlInsertPartition . gramDml) (locSpan pTok) "INSERT ... PARTITION"
             parseParenList parseNamePart
     alias <- parseOptionalAlias False
     opening <- peekToken
     parenQuery <- if opening == Just TokLParen then queryStartsAt 1 else pure False
     columns <- if parenQuery then pure [] else parseOptionalColumnNames
+    settings <-
+        fromMaybe [] <$> whenWordTok "SETTINGS" \sTok -> do
+            _ <- requireSupport (qrySettings . gramQuery) (locSpan sTok) "INSERT ... SETTINGS"
+            parseCommaSeparated parseSettingItem
     source <- evalContT do
         onWord "DEFAULT" (expectWordCI "VALUES" $> InsertDefaultValues)
         onWord "VALUES" (InsertValues <$> parseInsertValueRows)
+        onWordTok "FORMAT" \fmtTok -> do
+            _ <- requireSupport (dmlInsertFormat . gramDml) (locSpan fmtTok) "INSERT ... FORMAT"
+            fmtName <- parseNamePart
+            body <- parseOpaqueToEnd OpaqueInsertData
+            let mBody = if spanIsEmpty (opaqueBodySpan body) then Nothing else Just body
+            pure (InsertFormat fmtName mBody)
         lift do
             next <- peekToken
             isQuery <- queryStartsAt 0
             if next == Just TokLParen || isQuery
                 then InsertQuery <$> parseQuery
-                else unexpectedHere "expected VALUES, DEFAULT VALUES, or a query in INSERT"
+                else unexpectedHere "expected VALUES, DEFAULT VALUES, FORMAT, or a query in INSERT"
     valuesAlias <- case source of
         InsertValues _ ->
             whenWordTok "AS" \asTok -> do
-                requireDialectP [MySQL] (locSpan asTok) "INSERT ... VALUES ... AS row_alias"
+                _ <-
+                    requireSupport
+                        (dmlInsertValuesRowAlias . gramDml)
+                        (locSpan asTok)
+                        "INSERT ... VALUES ... AS row_alias"
                 parseAlias True
         _ -> pure Nothing
     (onConflictClause, onDuplicateClause) <-
         fromMaybe (Nothing, Nothing) <$> whenWordTok "ON" \tok -> evalContT do
             onWord "CONFLICT" do
-                requireFeatureP FeatureOnConflict (locSpan tok) "ON CONFLICT"
+                _ <- requireSupport (dmlOnConflict . gramDml) (locSpan tok) "ON CONFLICT"
                 clause <- parseOnConflictClause (locSpan tok)
                 pure (Just clause, Nothing)
             lift do
                 _ <- expectWordCI "DUPLICATE"
-                requireFeatureP FeatureOnDuplicateKeyUpdate (locSpan tok) "ON DUPLICATE KEY UPDATE"
+                _ <- requireSupport (dmlOnDuplicateKey . gramDml) (locSpan tok) "ON DUPLICATE KEY UPDATE"
                 expectWordsCI ["KEY", "UPDATE"]
                 assignments <- parseAssignmentList
                 pure (Nothing, Just assignments)
@@ -95,6 +121,7 @@ parseInsertFrom isReplace start mWith = do
             , insertPartitions = partitions
             , insertAlias = alias
             , insertColumns = columns
+            , insertSettings = settings
             , insertSource = source
             , insertValuesAlias = valuesAlias
             , insertOnConflict = onConflictClause
@@ -105,17 +132,20 @@ parseInsertFrom isReplace start mWith = do
 
 -- | MySQL allows @VALUES ROW(...)@ rows; other dialects use @VALUES (...)@.
 parseInsertValueRows :: P [[Located Expr]]
-parseInsertValueRows = parseCommaSeparated do
-    mysql <- isDialect MySQL
-    isRow <- if mysql then wordIsCurrent "ROW" else pure False
-    if isRow
-        then expectWordCI "ROW" *> inParens (parseOptionalCommaList parseExpr)
-        else parseParenList parseExpr
+parseInsertValueRows = do
+    rowStyle <- asksGrammar (dmlInsertRowStyle . gramDml)
+    parseCommaSeparated do
+        isRow <- case rowStyle of
+            ValuesMySQLRowKeyword -> wordIsCurrent "ROW"
+            ValuesParenRow -> pure False
+        if isRow
+            then expectWordCI "ROW" *> inParens (parseOptionalCommaList parseExpr)
+            else parseParenList parseExpr
 
 parseOnConflictClause :: ByteSpan -> P (Located OnConflictClause)
 parseOnConflictClause start = do
     constraint <- whenWordTok "ON" \tok -> do
-        requireDialectP [PostgreSQL] (locSpan tok) "ON CONFLICT ON CONSTRAINT"
+        _ <- requireSupport (dmlOnConflictOnConstraint . gramDml) (locSpan tok) "ON CONFLICT ON CONSTRAINT"
         expectWordCI "CONSTRAINT" *> parseNamePart
     keys <- parseOptParenNonEmptyList parseIndexKeyPart
     whereExpr <- whenWord "WHERE" parseExpr
@@ -128,16 +158,16 @@ parseOnConflictClause start = do
     locatedSpanning start (OnConflictClause constraint keys whereExpr action)
 
 parseOptionalReturning :: P [Located SelectItem]
-parseOptionalReturning = parseOptionalReturningFor True
+parseOptionalReturning = parseOptionalReturningFor False
 
 parseOptionalReturningFor :: Bool -> P [Located SelectItem]
-parseOptionalReturningFor allowMariadb =
+parseOptionalReturningFor isUpdate =
     fromMaybe [] <$> whenWordTok "RETURNING" \tok -> do
-        requireFeatureP FeatureReturningClause (locSpan tok) "RETURNING"
-        unless allowMariadb do
-            dialect <- gets (dialectId . psProfile)
-            when (dialect == MariaDB) $
-                throwParse ParseUnsupported (locSpan tok) "UPDATE ... RETURNING is not supported by mariadb"
+        _ <-
+            requireSupport
+                ((if isUpdate then dmlUpdateReturning else dmlReturning) . gramDml)
+                (locSpan tok)
+                (if isUpdate then "UPDATE ... RETURNING" else "RETURNING")
         parseCommaSeparated parseSelectItem
 
 parseAssignmentList :: P [Located Assignment]
@@ -155,28 +185,28 @@ parseUpdateFrom start mWith = do
     _ <- expectWordCI "UPDATE"
     onlyTok <- matchWordCI "ONLY"
     traverse_
-        (\tok -> requireDialectP [PostgreSQL] (locSpan tok) "UPDATE ... ONLY")
+        (\tok -> requireSupport (dmlUpdateOnly . gramDml) (locSpan tok) "UPDATE ... ONLY")
         onlyTok
     let only = isJust onlyTok
-    mysqlLike <- isMySQLFamily
+    multiTableUpdate <- allowSupport (dmlMultiTableUpdate . gramDml)
     targets <-
-        if mysqlLike
+        if multiTableUpdate
             then parseFromClause
             else FromClause . (: []) <$> withLocated (singleUpdateTarget only)
     _ <- expectWordCI "SET"
     assignments <- parseAssignmentList
     fromClause <- whenWordTok "FROM" \tok -> do
-        requireDialectP [PostgreSQL, DuckDB, SQLite] (locSpan tok) "UPDATE ... FROM"
+        _ <- requireSupport (dmlUpdateFrom . gramDml) (locSpan tok) "UPDATE ... FROM"
         parseFromClause
     whereExpr <- whenWord "WHERE" parseExpr
     orderBy <-
         fromMaybe [] <$> whenWordTok "ORDER" \tok -> do
-            requireDialectP [MySQL, MariaDB, SQLite] (locSpan tok) "UPDATE ... ORDER BY"
+            _ <- requireSupport (dmlUpdateOrderLimit . gramDml) (locSpan tok) "UPDATE ... ORDER BY"
             expectWordCI "BY" *> parseCommaSeparated parseOrderItem
     limitClause <- whenWordTok "LIMIT" \tok -> do
-        requireDialectP [MySQL, MariaDB, SQLite] (locSpan tok) "UPDATE ... LIMIT"
+        _ <- requireSupport (dmlUpdateOrderLimit . gramDml) (locSpan tok) "UPDATE ... LIMIT"
         parseLimitClause
-    returning <- parseOptionalReturningFor False
+    returning <- parseOptionalReturningFor True
     locatedSpanning
         start
         UpdateStmt
@@ -196,7 +226,7 @@ parseUpdateFrom start mWith = do
             includeDescendants <-
                 matchTok TokStar >>= \case
                     Just starTok -> do
-                        requireDialectP [PostgreSQL] (locSpan starTok) "UPDATE table * descendant marker"
+                        _ <- requireSupport (dmlUpdateStar . gramDml) (locSpan starTok) "UPDATE table * descendant marker"
                         pure True
                     Nothing -> pure False
             alias <- parseOptionalAlias False
@@ -207,14 +237,16 @@ parseUpdateFrom start mWith = do
 parseDeleteFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located DeleteStmt)
 parseDeleteFrom start mWith = do
     _ <- expectWordCI "DELETE"
-    mysqlLike <- isMySQLFamily
+    multiTableDelete <- allowSupport (dmlMultiTableDelete . gramDml)
     (only, includeDescendants, table, alias, targets, fromTables, usingClause) <-
         matchWordCI "FROM" >>= \case
             Just _ -> do
                 onlyTok <- matchWordCI "ONLY"
-                traverse_ (\tok -> requireDialectP [PostgreSQL] (locSpan tok) "DELETE FROM ONLY") onlyTok
+                traverse_
+                    (\tok -> requireSupport (dmlDeleteOnly . gramDml) (locSpan tok) "DELETE FROM ONLY")
+                    onlyTok
                 table <- parseName
-                if mysqlLike
+                if multiTableDelete
                     then do
                         first <- parseDeleteTargetSuffix table
                         rest <- manyPrefix (matchTok TokComma) parseDeleteTarget
@@ -230,24 +262,25 @@ parseDeleteFrom start mWith = do
                         desc <-
                             matchTok TokStar >>= \case
                                 Just starTok -> do
-                                    requireDialectP [PostgreSQL] (locSpan starTok) "DELETE FROM table * descendant marker"
+                                    _ <-
+                                        requireSupport (dmlDeleteStar . gramDml) (locSpan starTok) "DELETE FROM table * descendant marker"
                                     pure True
                                 Nothing -> pure False
                         alias <- parseOptionalAlias False
                         usingClause <- whenWordTok "USING" \tok -> do
-                            requireDialectP [PostgreSQL, DuckDB] (locSpan tok) "DELETE ... USING"
+                            _ <- requireSupport (dmlDeleteUsing . gramDml) (locSpan tok) "DELETE ... USING"
                             parseFromClause
                         pure (isJust onlyTok, desc, table, alias, [], Nothing, usingClause)
             Nothing -> do
                 sp <- currentSpan
-                requireDialectP [MySQL, MariaDB] sp "multi-table DELETE"
+                _ <- requireSupport (dmlMultiTableDelete . gramDml) sp "multi-table DELETE"
                 first <- parseDeleteTarget
                 rest <- manyPrefix (matchTok TokComma) parseDeleteTarget
                 fromClause <- expectWordCI "FROM" *> parseFromClause
                 pure
                     (False, False, deleteTargetName (locValue first), Nothing, first : rest, Just fromClause, Nothing)
     whereExpr <- whenWord "WHERE" parseExpr
-    let isMysqlMultiTable = mysqlLike && (isJust usingClause || isJust fromTables)
+    let isMysqlMultiTable = multiTableDelete && (isJust usingClause || isJust fromTables)
     orderBy <-
         fromMaybe [] <$> whenWordTok "ORDER" \tok -> do
             when isMysqlMultiTable $
@@ -255,7 +288,7 @@ parseDeleteFrom start mWith = do
                     ParseUnsupported
                     (locSpan tok)
                     "multi-table DELETE does not support ORDER BY in MySQL/MariaDB"
-            requireDialectP [MySQL, MariaDB, SQLite] (locSpan tok) "DELETE ... ORDER BY"
+            _ <- requireSupport (dmlDeleteOrderLimit . gramDml) (locSpan tok) "DELETE ... ORDER BY"
             expectWordCI "BY" *> parseCommaSeparated parseOrderItem
     limitClause <- whenWordTok "LIMIT" \tok -> do
         when isMysqlMultiTable $
@@ -263,7 +296,7 @@ parseDeleteFrom start mWith = do
                 ParseUnsupported
                 (locSpan tok)
                 "multi-table DELETE does not support LIMIT in MySQL/MariaDB"
-        requireDialectP [MySQL, MariaDB, SQLite] (locSpan tok) "DELETE ... LIMIT"
+        _ <- requireSupport (dmlDeleteOrderLimit . gramDml) (locSpan tok) "DELETE ... LIMIT"
         parseLimitClause
     returning <- parseOptionalReturning
     when (isMysqlMultiTable && not (null returning)) $
@@ -290,14 +323,11 @@ parseDeleteFrom start mWith = do
             star <- whenTok TokDot (expectTok TokStar)
             locatedSpanning (locSpan name) (DeleteTarget name (isJust star))
 
-isMySQLFamily :: P Bool
-isMySQLFamily = gets ((`elem` [MySQL, MariaDB]) . dialectId . psProfile)
-
 -- | Parse a feature-gated @MERGE INTO@ statement with its WHEN clauses.
 parseMergeFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located MergeStmt)
 parseMergeFrom start mWith = do
     mergeTok <- expectWordCI "MERGE"
-    requireFeatureP FeatureMergeStatement (locSpan mergeTok) "MERGE"
+    _ <- requireSupport (dmlMerge . gramDml) (locSpan mergeTok) "MERGE"
     _ <- expectWordCI "INTO"
     target <- parseName
     targetAlias <- parseOptionalAlias False
@@ -348,5 +378,5 @@ parseMergeClause = withLocated do
 parseUse :: P (Located Name)
 parseUse = do
     tok <- expectWordCI "USE"
-    requireDialectP [MySQL, MariaDB, DuckDB, ClickHouse] (locSpan tok) "USE"
+    _ <- requireSupport (dmlUseNamespace . gramDml) (locSpan tok) "USE"
     parseName

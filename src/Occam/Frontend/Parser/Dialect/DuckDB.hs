@@ -1,0 +1,167 @@
+{- | Declarative grammar profile for DuckDB 1.5.
+
+Upstream doc: https://duckdb.org/docs/1.5/sql/statements/overview
+Upstream source tag: v1.5.5 (src/parser/parser.cpp#L31,#L46,#L221, third_party/libpg_query/grammar/grammar.y#L178)
+-}
+module Occam.Frontend.Parser.Dialect.DuckDB (
+    duckdbGrammar,
+) where
+
+import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
+import Occam.Parser.Grammar
+
+-- | Declarative grammar profile for DuckDB 1.5.5 (@v1.5.5@).
+duckdbGrammar :: GrammarProfile
+duckdbGrammar =
+    defaultBaseGrammar
+        { gramTable =
+            (gramTable defaultBaseGrammar)
+                { tblForeignKeyDeferrable = Native
+                , tblForeignKeyTiming = Native
+                , tblForeignKeyForbiddenActions = Set.fromList ["CASCADE", "SET NULL", "SET DEFAULT"]
+                }
+        , gramIndex =
+            (gramIndex defaultBaseGrammar)
+                { idxUsingMethod = Native
+                }
+        , gramObjects =
+            (gramObjects defaultBaseGrammar)
+                { objSpecs =
+                    Map.fromList
+                        [ (ObjTable, CreateObjectSpec Native Native Native Unsupported)
+                        , (ObjIndex, CreateObjectSpec Native Unsupported Unsupported Unsupported)
+                        , (ObjView, CreateObjectSpec Native Native Native Unsupported)
+                        , (ObjSequence, CreateObjectSpec Native Native Native Unsupported)
+                        , (ObjSchema, CreateObjectSpec Native Native Unsupported Unsupported)
+                        , (ObjMacro, CreateObjectSpec Native Native Native Unsupported)
+                        , (ObjType, CreateObjectSpec ParseOnly Native Unsupported Unsupported)
+                        , (ObjSecret, CreateObjectSpec ParseOnly Native Native Unsupported)
+                        ]
+                }
+        , gramDrop =
+            (gramDrop defaultBaseGrammar)
+                { dropSpecs =
+                    Map.fromList
+                        [ (ObjTable, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjIndex, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjView, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjSequence, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjSchema, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjMacro, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
+                        , (ObjFunction, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
+                        , (ObjType, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
+                        , (ObjSecret, DropObjectSpec ParseOnly Native OnTableForbidden)
+                        ]
+                , dropMultiTarget = Unsupported
+                }
+        , gramQuery =
+            (gramQuery defaultBaseGrammar)
+                { qryStandaloneTable = Native
+                , qryFromFirst = Native
+                , qryFromValues = Native
+                , qryDistinctOn = Native
+                , qryGroupByAll = Native
+                , qryGroupingSetsCubeRollup = Native
+                , qryQualify = Native
+                , qrySelectIntoMode = SelectIntoTable
+                , qryFetch = Native
+                , qryTrailingComma = TrailingCommaAlways
+                , qryFromTableSample = Native
+                , qryLateral = Native
+                , qryJoinInnerNeedsCondition = True
+                , qryJoinOuterNeedsCondition = True
+                , qryJoinAsof = Native
+                , qryJoinAsofRight = Native
+                }
+        , gramDml =
+            (gramDml defaultBaseGrammar)
+                { dmlOnConflict = Native
+                , dmlReturning = Native
+                , dmlUpdateReturning = Native
+                , dmlMerge = Native
+                , dmlUpdateFrom = Native
+                , dmlDeleteUsing = Native
+                , dmlUseNamespace = Native
+                }
+        , gramExpr =
+            (gramExpr defaultBaseGrammar)
+                { exprColonCast = Native
+                , exprDuckStructLiteral = Native
+                , exprTryCast = Native
+                , exprPositionIn = Native
+                , exprPositionInAllowCompare = True
+                , exprWithinGroup = Native
+                , exprAggregateFilter = Native
+                , exprForbidCommonSubexprModifiers = True
+                , exprNullsOrder = Native
+                , exprNamedArgStyle = NamedArgColonEqOrArrow
+                , exprBitwiseGenericPrec = True
+                , exprStarModifiers = StarModifierDuckExclude
+                , exprListComprehension = Native
+                , exprIntervalStyle = IntervalAnyUnit
+                }
+        , gramUtility =
+            (gramUtility defaultBaseGrammar)
+                { utilCopy = Native
+                , utilCopyQuery = Native
+                , utilAnalyze = ParseOnly
+                , utilVacuum = VacuumPgDuck
+                , utilAttachDetach = AttachDetachDuckDB
+                , utilPrepareStyle = PrepareAsStatement
+                , utilPrepareExecuteDeallocate = Native
+                , utilTruncate = Native
+                , utilPivotUnpivot = Native
+                , utilShow = ParseOnly
+                , utilCommentOn = ParseOnly
+                , utilCall = CallRequireParens
+                , utilInstallLoad = ParseOnly
+                , utilDescribe = Native
+                , utilSummarize = Native
+                }
+        , gramSession =
+            (gramSession defaultBaseGrammar)
+                { sessPragma = Native
+                , sessPragmaRejectDuckBareOnDeleteTruncate = True
+                , sessSet = Native
+                , sessReset = Native
+                , sessResetAll = Native
+                }
+        , gramTx =
+            (gramTx defaultBaseGrammar)
+                { txModes = TxModeReadOnlyWrite
+                , txBeginModes = True
+                }
+        , gramBuiltins =
+            (gramBuiltins defaultBaseGrammar)
+                { builtinExtract = Native
+                , builtinExtractFieldStyle = ExtractFieldIdentOrString
+                , builtinExtractAllowEmpty = True
+                , builtinSubstringFrom = Native
+                , builtinSubstringForOnly = Native
+                , builtinSubstringForBeforeFrom = Native
+                , builtinTrimFrom = Native
+                , builtinTrimAllowEmptyCharsFrom = Native
+                , builtinTrimMultiAfterFrom = Native
+                , builtinOverlay = Native
+                , builtinOverlayRequirePlacing = True
+                , builtinTreat = Native
+                , builtinJsonArrayAggDistinct = Native
+                , builtinJsonArrayAggAll = Native
+                , builtinVariadicArg = Native
+                , builtinArgNullTreatment = Native
+                , builtinNiladicFuncs =
+                    Set.fromList
+                        [ "CURRENT_TIMESTAMP"
+                        , "CURRENT_DATE"
+                        , "CURRENT_TIME"
+                        , "LOCALTIME"
+                        , "LOCALTIMESTAMP"
+                        , "CURRENT_USER"
+                        , "CURRENT_ROLE"
+                        , "SESSION_USER"
+                        , "CURRENT_CATALOG"
+                        , "CURRENT_SCHEMA"
+                        ]
+                }
+        }

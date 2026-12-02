@@ -1,4 +1,11 @@
--- | Token and lex-result types shared by the lexer and its consumers.
+{- | Token and lex-result types shared by the lexer and its consumers.
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/scan.l#L213,#L261,#L301,#L841): https://www.postgresql.org/docs/18/sql-syntax-lexical.html
+- MySQL 8.4 / MariaDB 11.4 (mysql-8.4.11 sql/sql_lex.cc#L1502; mariadb-11.4.13 sql/sql_lex.cc#L2094): https://dev.mysql.com/doc/refman/8.4/en/language-structure.html
+- SQLite 3.53 (version-3.53.3, src/tokenize.c#L29,#L33,#L38): https://www.sqlite.org/lang_expr.html
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/Lexer.cpp#L127,#L263,#L454): https://clickhouse.com/docs/reference/syntax.md
+-}
 module Occam.Frontend.Lexer.Token (
     QuoteKind (..),
     WordToken (..),
@@ -25,6 +32,7 @@ import Occam.Frontend.Span (Located)
 -- | Identifier quote style.
 data QuoteKind
     = QuoteDouble
+    | QuoteUnicodeDouble
     | QuoteBacktick
     | QuoteBracket
     deriving (Eq, Ord, Show)
@@ -42,6 +50,7 @@ data LiteralKind
     = LitNumber
     | LitString
     | LitEscapeString
+    | LitUnicodeString
     | LitDollarString
     | LitHexString
     | LitBitString
@@ -76,6 +85,7 @@ data Token
     | TokDoubleColon
     | TokDotColon
     | TokColonEq
+    | TokEqualsGreater
     | TokColon
     | TokArrow
     | TokDoubleArrow

@@ -1,0 +1,1192 @@
+{- | Typed declarative per-DBMS grammar profiles.
+
+Each DBMS module under @Occam.Frontend.Parser.Dialect.*@ populates a
+'GrammarProfile' targeting the latest stable upstream grammar without a runtime
+server-version axis or scattered boolean dialect checks.
+-}
+module Occam.Parser.Grammar (
+    Support (..),
+    isSupported,
+    ObjectTargetKind (..),
+    OnTablePolicy (..),
+    CreateObjectSpec (..),
+    unsupportedCreateSpec,
+    DropObjectSpec (..),
+    unsupportedDropSpec,
+    StatsParamKind (..),
+    StatisticsGrammar (..),
+    EngineClauseMode (..),
+    DefaultExprPolicy (..),
+    TableOptionGrammar (..),
+    TableGrammar (..),
+    IndexGrammar (..),
+    TriggerBodyStyle (..),
+    RoutineSyntaxStyle (..),
+    ObjectDdlGrammar (..),
+    AlterGrammar (..),
+    DropGrammar (..),
+    RowLockingGrammar (..),
+    SelectTrailingCommaRule (..),
+    SelectIntoMode (..),
+    ValuesRowStyle (..),
+    TableValuedFuncPolicy (..),
+    QueryGrammar (..),
+    DmlGrammar (..),
+    NamedArgStyle (..),
+    OverFuncRestriction (..),
+    StarModifierStyle (..),
+    IntervalStyle (..),
+    ExprGrammar (..),
+    VacuumStyle (..),
+    AttachDetachStyle (..),
+    PrepareStyle (..),
+    DoStyle (..),
+    CallStyle (..),
+    ReindexStyle (..),
+    UtilityGrammar (..),
+    SessionGrammar (..),
+    TxBeginStyle (..),
+    TxModeStyle (..),
+    TransactionGrammar (..),
+    ExtractFieldStyle (..),
+    JsonTableExistsBehaviorStyle (..),
+    BuiltinGrammar (..),
+    SplitterGrammar (..),
+    GrammarProfile (..),
+    defaultBaseGrammar,
+    createSpecOf,
+    dropSpecOf,
+) where
+
+import Data.ByteString (ByteString)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Set (Set)
+import Data.Set qualified as Set
+
+{- | Tri-state support tier for a syntactic production or clause.
+
+* 'Native': parsed AND modeled cleanly into semantic facts (zero global fence).
+* 'ParseOnly': parsed faithfully according to upstream grammar, conservatively
+  fenced with narrowest sound barrier scope in semantics.
+* 'Unsupported': rejected at parse time (@ParseUnsupported@).
+-}
+data Support
+    = Native
+    | ParseOnly
+    | Unsupported
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | True when a syntactic construct is accepted by the parser ('Native' or 'ParseOnly').
+isSupported :: Support -> Bool
+isSupported = (/= Unsupported)
+
+-- | Object kinds handled declaratively across CREATE and DROP grammar specs.
+data ObjectTargetKind
+    = ObjTable
+    | ObjIndex
+    | ObjView
+    | ObjMaterializedView
+    | ObjSequence
+    | ObjSchema
+    | ObjDatabase
+    | ObjStatistics
+    | ObjMacro
+    | ObjPolicy
+    | ObjRule
+    | ObjTrigger
+    | ObjFunction
+    | ObjProcedure
+    | ObjAggregate
+    | ObjExtension
+    | ObjConversion
+    | ObjEvent
+    | ObjDomain
+    | ObjType
+    | ObjDictionary
+    | ObjSecret
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Whether @DROP <obj> ... ON <table>@ is forbidden, optional, or required.
+data OnTablePolicy
+    = OnTableForbidden
+    | OnTableOptional
+    | OnTableRequired
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Declarative CREATE support matrix for one 'ObjectTargetKind'.
+data CreateObjectSpec = CreateObjectSpec
+    { cosCreate :: !Support
+    , cosOrReplace :: !Support
+    , cosTemporary :: !Support
+    , cosUnlogged :: !Support
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Baseline unsupported CREATE spec.
+unsupportedCreateSpec :: CreateObjectSpec
+unsupportedCreateSpec =
+    CreateObjectSpec
+        { cosCreate = Unsupported
+        , cosOrReplace = Unsupported
+        , cosTemporary = Unsupported
+        , cosUnlogged = Unsupported
+        }
+
+-- | Declarative DROP support matrix for one 'ObjectTargetKind'.
+data DropObjectSpec = DropObjectSpec
+    { dosDrop :: !Support
+    , dosTemporary :: !Support
+    , dosOnTable :: !OnTablePolicy
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Baseline unsupported DROP spec.
+unsupportedDropSpec :: DropObjectSpec
+unsupportedDropSpec =
+    DropObjectSpec
+        { dosDrop = Unsupported
+        , dosTemporary = Unsupported
+        , dosOnTable = OnTableForbidden
+        }
+
+-- | Shape of optimizer-statistics parameter lists.
+data StatsParamKind
+    = StatsParamNone
+    | StatsParamPg
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+{- | Declarative specification for @CREATE/DROP STATISTICS@.
+Upstream doc: https://www.postgresql.org/docs/18/sql-createstatistics.html
+Upstream source: REL_18_0 gram.y#L4707
+-}
+data StatisticsGrammar = StatisticsGrammar
+    { statsParamKind :: !StatsParamKind
+    , statsSupportedKinds :: !(Set ByteString)
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Syntax form of the table/view @ENGINE@ clause.
+data EngineClauseMode
+    = EngineNone
+    | EngineTableOption
+    | EngineClickHouseExpr
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Dialect validation rule for column @DEFAULT@ expressions.
+data DefaultExprPolicy
+    = DefaultExprAny
+    | DefaultExprMySQLValid
+    | DefaultExprSqliteLiteralOrParen
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+{- | Declarative table-option rules shared by @CREATE TABLE@ and @ALTER TABLE@.
+Upstream doc: https://www.postgresql.org/docs/18/sql-createtable.html
+Upstream source: REL_18_0 gram.y#L3612,#L3814; mysql-8.4.11 sql_yacc.yy#L3217; mariadb-11.4.13 sql_yacc.yy#L2494,#L6101; v26.8.7.19-lts ParserCreateQuery.cpp#L750
+-}
+data TableOptionGrammar = TableOptionGrammar
+    { tblOptAllowComma :: !Bool
+    , tblOptEngineMode :: !EngineClauseMode
+    , tblOptCharset :: !Support
+    , tblOptAutoIncrement :: !Support
+    , tblOptMySQLCommon :: !Support
+    , tblOptMySQLOnly :: !Support
+    , tblOptClickHouseClauses :: !Support
+    , tblOptSqliteStrict :: !Support
+    , tblOptSqliteRowid :: !Support
+    , tblOptPgInherits :: !Support
+    , tblOptPgPartitionBy :: !Support
+    , tblOptSettings :: !Support
+    }
+    deriving (Eq, Ord, Show)
+
+{- | Declarative @CREATE TABLE@, column definition, and constraint rules.
+Upstream doc: https://www.postgresql.org/docs/18/sql-createtable.html
+Upstream source: REL_18_0 gram.y#L3612,#L3814; mysql-8.4.11 sql_yacc.yy#L3217; mariadb-11.4.13 sql_yacc.yy#L2494,#L6101; version-3.53.3 parse.y#L208; v26.8.7.19-lts ParserCreateQuery.cpp#L599,#L750,#L1354
+-}
+data TableGrammar = TableGrammar
+    { tblVirtualTable :: !Support
+    , tblTempKeywordAllowed :: !Support
+    , tblEmptyColumnList :: !Support
+    , tblPartitionOf :: !Support
+    , tblCtasColumnList :: !Support
+    , tblCtasWithData :: !Support
+    , tblMaxRelationParts :: !(Maybe Int)
+    , tblColumnConstraintNamed :: !Support
+    , tblColumnDefaultPolicy :: !DefaultExprPolicy
+    , tblColumnSortedPrimaryKey :: !Support
+    , tblColumnKeyAttr :: !Support
+    , tblColumnGeneratedIdentity :: !Support
+    , tblColumnOnUpdate :: !Support
+    , tblColumnEphemeral :: !Support
+    , tblColumnSettings :: !Support
+    , tblColumnOnConflict :: !Support
+    , tblForeignKeyAllowSchemaQual :: !Support
+    , tblForeignKeyDeferrable :: !Support
+    , tblForeignKeyTiming :: !Support
+    , tblForeignKeyForbiddenActions :: !(Set ByteString)
+    , tblInlineIndexMethod :: !Support
+    , tblInlineFulltextIndex :: !Support
+    , tblInlineConstraintUsingIndex :: !Support
+    , tblInlineSkippingIndex :: !Support
+    , tblInlineProjection :: !Support
+    , tblPeriodFor :: !Support
+    , tblGeneratedRowStartEnd :: !Support
+    , tblClickHouseColumnClauses :: !Support
+    , tblPartitionSpecs :: !Support
+    , tblOptions :: !TableOptionGrammar
+    }
+    deriving (Eq, Ord, Show)
+
+{- | Declarative @CREATE INDEX@ and index key-part grammar.
+Upstream doc: https://www.postgresql.org/docs/18/sql-createindex.html
+Upstream source: REL_18_0 gram.y#L4707; version-3.53.3 parse.y#L211
+-}
+data IndexGrammar = IndexGrammar
+    { idxUnnamed :: !Support
+    , idxFulltext :: !Support
+    , idxUsingMethod :: !Support
+    , idxInclude :: !Support
+    , idxNullsNotDistinct :: !Support
+    , idxWherePredicate :: !Support
+    , idxPrefixLength :: !Support
+    , idxExpressionKeys :: !Support
+    , idxClickHouseTypeGranularity :: !Support
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Body form of @CREATE TRIGGER@.
+data TriggerBodyStyle
+    = TriggerBodyUnsupported
+    | TriggerBodyPgExecute
+    | TriggerBodySqliteBeginEnd
+    | TriggerBodyOpaque
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Parameter/body syntax style of @CREATE FUNCTION / PROCEDURE@.
+data RoutineSyntaxStyle
+    = RoutineUnsupported
+    | RoutinePgStyle
+    | RoutineMySQLFamilyStyle
+    | RoutineClickHouseLambdaStyle
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+{- | Declarative non-table @CREATE@ object rules.
+Upstream doc: https://www.postgresql.org/docs/18/sql-commands.html
+Upstream source: REL_18_0 gram.y#L4707,#L5900,#L6014,#L8195,#L8360; mysql-8.4.11 sql_yacc.yy#L3269; v26.8.7.19-lts ParserCreateQuery.cpp#L1565
+-}
+data ObjectDdlGrammar = ObjectDdlGrammar
+    { objSpecs :: !(Map ObjectTargetKind CreateObjectSpec)
+    , objViewAlgorithm :: !Support
+    , objViewTo :: !Support
+    , objViewEngine :: !Support
+    , objViewSettings :: !Support
+    , objMatViewPopulate :: !Support
+    , objTriggerInsteadOf :: !Support
+    , objTriggerReferencing :: !Support
+    , objTriggerOptionalEach :: !Bool
+    , objTriggerRequireForEach :: !Bool
+    , objTriggerForEachStatement :: !Support
+    , objTriggerWhen :: !Support
+    , objTriggerWhenRequireParen :: !Bool
+    , objTriggerTruncate :: !Support
+    , objTriggerMultiEvent :: !Support
+    , objTriggerBody :: !TriggerBodyStyle
+    , objRoutineStyle :: !RoutineSyntaxStyle
+    , objRoutineRejectReservedName :: !Bool
+    , objRoutineParamModes :: !(Set ByteString)
+    }
+    deriving (Eq, Ord, Show)
+
+{- | Declarative @ALTER TABLE / VIEW / ...@ rules.
+Upstream doc: https://www.postgresql.org/docs/18/sql-altertable.html
+Upstream source: REL_18_0 gram.y#L2094; mysql-8.4.11 sql_yacc.yy#L7947; mariadb-11.4.13 sql_yacc.yy#L7200; v26.8.7.19-lts ParserAlterQuery.cpp#L27
+-}
+data AlterGrammar = AlterGrammar
+    { alterView :: !Support
+    , alterViewRename :: !Support
+    , alterViewAlterColumn :: !Support
+    , alterViewSet :: !Support
+    , alterViewReset :: !Support
+    , alterViewOwnerTo :: !Support
+    , alterViewAsQuery :: !Support
+    , alterTableModifySetting :: !Support
+    , alterTableModifyColumn :: !Support
+    , alterTableColumnPosition :: !Support
+    , alterTableColumnSyntaxCH :: !Bool
+    , alterTableChangeColumn :: !Support
+    , alterTableMaterializeTtl :: !Support
+    , alterTablePartitionInherit :: !Support
+    , alterTableOwnerTo :: !Support
+    , alterTableSetLogged :: !Support
+    , alterTableUpdateDelete :: !Support
+    , alterTableRls :: !Support
+    , alterTableAddIndex :: !Support
+    , alterTableAddOnlyColumn :: !Bool
+    , alterTableDropOnlyColumn :: !Bool
+    , alterTableOptionWords :: !(Set ByteString)
+    , alterColumnGeneratedIdentity :: !Support
+    , alterColumnOptions :: !Support
+    , alterColumnTypeUsing :: !Support
+    , alterSingleActionOnly :: !Bool
+    , alterForbidMultiWithRename :: !Bool
+    }
+    deriving (Eq, Ord, Show)
+
+{- | Declarative @DROP@ rules.
+Upstream doc: https://www.postgresql.org/docs/18/sql-droptable.html
+Upstream source: REL_18_0 gram.y#L6916; mysql-8.4.11 sql_yacc.yy#L12733; mariadb-11.4.13 sql_yacc.yy#L13028; v26.8.7.19-lts ParserDropQuery.cpp#L188
+-}
+data DropGrammar = DropGrammar
+    { dropSpecs :: !(Map ObjectTargetKind DropObjectSpec)
+    , dropBehavior :: !Support
+    , dropSync :: !Support
+    , dropMultiTarget :: !Support
+    , dropRoutineArgTypes :: !Support
+    }
+    deriving (Eq, Ord, Show)
+
+{- | Declarative row-locking clause support (@FOR UPDATE/SHARE/...@).
+Upstream doc: https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-SHARE
+-}
+data RowLockingGrammar = RowLockingGrammar
+    { lockSupported :: !Support
+    , lockForShare :: !Support
+    , lockForNoKeyUpdate :: !Support
+    , lockForKeyShare :: !Support
+    , lockOfTables :: !Support
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Trailing comma allowance in @SELECT@ projection lists.
+data SelectTrailingCommaRule
+    = TrailingCommaNever
+    | TrailingCommaAlways
+    | TrailingCommaUnaliasedOnly
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Syntax of @VALUES@ row constructors.
+data ValuesRowStyle
+    = ValuesParenRow
+    | ValuesMySQLRowKeyword
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Policy for table-valued functions in @FROM@.
+data TableValuedFuncPolicy
+    = TVFAny
+    | TVFOnly !(Set ByteString)
+    deriving (Eq, Ord, Show)
+
+-- | Form of @SELECT ... INTO ...@ destination.
+data SelectIntoMode
+    = SelectIntoNone
+    | SelectIntoTable
+    | SelectIntoVariables
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+{- | Declarative @SELECT@ / @VALUES@ / @JOIN@ / @FROM@ grammar rules.
+Upstream doc: https://www.postgresql.org/docs/18/sql-select.html
+Upstream source: REL_18_0 gram.y#L12823,#L13011; mysql-8.4.11 sql_yacc.yy#L9672; mariadb-11.4.13 sql_yacc.yy#L8657; version-3.53.3 parse.y#L609; v1.5.5 parser.cpp#L221; v26.8.7.19-lts ParserSelectQuery.cpp#L249,#L536,#L653
+-}
+data QueryGrammar = QueryGrammar
+    { qryStandaloneTable :: !Support
+    , qryFromFirst :: !Support
+    , qryFromValues :: !Support
+    , qryDistinctOn :: !Support
+    , qryGroupByAll :: !Support
+    , qryGroupingSetsCubeRollup :: !Support
+    , qryPrewhere :: !Support
+    , qrySettings :: !Support
+    , qryFormat :: !Support
+    , qryWithTotals :: !Support
+    , qryLimitBy :: !Support
+    , qryQualify :: !Support
+    , qrySelectIntoMode :: !SelectIntoMode
+    , qrySelectIntoInSubquery :: !Support
+    , qryLimitComma :: !Support
+    , qryFetch :: !Support
+    , qryRowLocking :: !RowLockingGrammar
+    , qryTrailingComma :: !SelectTrailingCommaRule
+    , qryValuesStyle :: !ValuesRowStyle
+    , qryFromOnly :: !Support
+    , qryFromDescendantStar :: !Support
+    , qryFromFinal :: !Support
+    , qryFromTableSample :: !Support
+    , qryFromSampleClickHouse :: !Support
+    , qryLateral :: !Support
+    , qryTableFunctions :: !TableValuedFuncPolicy
+    , qryJoinFull :: !Support
+    , qryJoinNaturalCross :: !Support
+    , qryJoinCrossAllowsConstraint :: !Support
+    , qryJoinInnerNeedsCondition :: !Bool
+    , qryJoinOuterNeedsCondition :: !Bool
+    , qryJoinArray :: !Support
+    , qryJoinAsof :: !Support
+    , qryJoinAsofRight :: !Support
+    , qryJoinClickHouseModifiers :: !Support
+    }
+    deriving (Eq, Ord, Show)
+
+{- | Declarative @INSERT@ / @UPDATE@ / @DELETE@ / @MERGE@ rules.
+Upstream doc: https://www.postgresql.org/docs/18/dml.html
+Upstream source: REL_18_0 gram.y#L12239,#L12427,#L12497,#L12573; mysql-8.4.11 sql_yacc.yy#L13064,#L13389,#L13445; mariadb-11.4.13 sql_yacc.yy#L13194; version-3.53.3 parse.y#L1114; v26.8.7.19-lts ParserInsertQuery.cpp#L48
+-}
+data DmlGrammar = DmlGrammar
+    { dmlReplace :: !Support
+    , dmlWithReplace :: !Support
+    , dmlInsertOrAction :: !Support
+    , dmlInsertPartition :: !Support
+    , dmlInsertValuesRowAlias :: !Support
+    , dmlInsertRowStyle :: !ValuesRowStyle
+    , dmlOnConflict :: !Support
+    , dmlOnConflictOnConstraint :: !Support
+    , dmlOnDuplicateKey :: !Support
+    , dmlReturning :: !Support
+    , dmlUpdateReturning :: !Support
+    , dmlMerge :: !Support
+    , dmlUpdateOnly :: !Support
+    , dmlUpdateStar :: !Support
+    , dmlUpdateFrom :: !Support
+    , dmlUpdateOrderLimit :: !Support
+    , dmlDeleteOnly :: !Support
+    , dmlDeleteStar :: !Support
+    , dmlDeleteUsing :: !Support
+    , dmlMultiTableUpdate :: !Support
+    , dmlMultiTableDelete :: !Support
+    , dmlDeleteOrderLimit :: !Support
+    , dmlUseNamespace :: !Support
+    , dmlInsertFormat :: !Support
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Named argument separator syntax in function calls.
+data NamedArgStyle
+    = NamedArgNone
+    | NamedArgColonEq
+    | NamedArgArrow
+    | NamedArgColonEqOrArrow
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | @OVER (...)@ function allowlist policy.
+data OverFuncRestriction
+    = OverFuncUnrestricted
+    | OverFuncRestricted !(Set ByteString)
+    deriving (Eq, Ord, Show)
+
+-- | Dialect syntax for wildcard column exclusion/replacement modifiers.
+data StarModifierStyle
+    = StarModifierNone
+    | StarModifierDuckExclude
+    | StarModifierClickHouseExcept
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Syntax of SQL @INTERVAL@ expressions.
+data IntervalStyle
+    = IntervalNone
+    | IntervalLiteral
+    | IntervalExprUnit
+    | IntervalAnyUnit
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+{- | Declarative expression, operator, cast, and aggregate/window modifier rules.
+Upstream doc: https://www.postgresql.org/docs/18/sql-expressions.html
+Upstream source: REL_18_0 gram.y#L14824,#L14945,#L15747; mysql-8.4.11 sql_yacc.yy#L10278,#L10467,#L10529,#L10651; mariadb-11.4.13 sql_yacc.yy#L1168; v26.8.7.19-lts Lexer.cpp#L454
+-}
+data ExprGrammar = ExprGrammar
+    { exprColonCast :: !Support
+    , exprDotColonCast :: !Support
+    , exprTupleFieldIndex :: !Support
+    , exprCompositeWildcard :: !Support
+    , exprColonEqAssign :: !Support
+    , exprEmptyInList :: !Support
+    , exprCharsetStringIntroducer :: !Support
+    , exprLambdaArrow :: !Support
+    , exprDuckStructLiteral :: !Support
+    , exprClickHouseTwoArgCast :: !Support
+    , exprTryCast :: !Support
+    , exprPositionIn :: !Support
+    , exprPositionMinCommaArgs :: !(Maybe Int)
+    , exprPositionInAllowCompare :: !Bool
+    , exprWithinGroup :: !Support
+    , exprWithinGroupRequireOver :: !Bool
+    , exprAggregateFilter :: !Support
+    , exprForbidCommonSubexprModifiers :: !Bool
+    , exprOverRestrictedFuncs :: !OverFuncRestriction
+    , exprNullsOrder :: !Support
+    , exprNamedArgStyle :: !NamedArgStyle
+    , exprCaretIsBitXor :: !Bool
+    , exprBitwiseGenericPrec :: !Bool
+    , exprNotForbidsHigherPrec :: !Bool
+    , exprStarModifiers :: !StarModifierStyle
+    , exprListComprehension :: !Support
+    , exprIntervalStyle :: !IntervalStyle
+    , exprSignedIntTypeSuffix :: !Bool
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Variant of @VACUUM@ statement syntax.
+data VacuumStyle
+    = VacuumNone
+    | VacuumSqlite
+    | VacuumPgDuck
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Variant of @ATTACH@ / @DETACH@ statement syntax.
+data AttachDetachStyle
+    = AttachDetachNone
+    | AttachDetachSqlite
+    | AttachDetachDuckDB
+    | AttachDetachClickHouse
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Variant of @PREPARE@ statement syntax.
+data PrepareStyle
+    = PrepareNone
+    | PrepareAsStatement
+    | PrepareFromExprAny
+    | PrepareFromStringOrUserVar
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Variant of @DO@ statement syntax.
+data DoStyle
+    = DoNone
+    | DoPgBlock
+    | DoExprList
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Variant of @CALL@ statement syntax.
+data CallStyle
+    = CallNone
+    | CallRequireParens
+    | CallOptionalParens
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Variant of @REINDEX@ statement syntax.
+data ReindexStyle
+    = ReindexNone
+    | ReindexSqlite
+    | ReindexPg
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+{- | Declarative utility statement rules (@COPY@, @ANALYZE@, @VACUUM@, @TRUNCATE@, etc.).
+Upstream doc: https://www.postgresql.org/docs/18/sql-commands.html
+Upstream source: REL_18_0 gram.y#L1150,#L3385,#L4925,#L7126,#L7150,#L9145,#L9297,#L11908,#L11940,#L12049,#L12107,#L12137; mysql-8.4.11 sql_yacc.yy#L2557,#L3820,#L12720; mariadb-11.4.13 sql_yacc.yy#L8264; version-3.53.3 parse.y#L1705,#L1869; v26.8.7.19-lts ParserOptimizeQuery.cpp#L26, ParserSystemQuery.cpp#L268
+-}
+data UtilityGrammar = UtilityGrammar
+    { utilRefreshMatView :: !Support
+    , utilCopy :: !Support
+    , utilCopyQuery :: !Support
+    , utilAnalyze :: !Support
+    , utilVacuum :: !VacuumStyle
+    , utilAttachDetach :: !AttachDetachStyle
+    , utilPrepareStyle :: !PrepareStyle
+    , utilPrepareExecuteDeallocate :: !Support
+    , utilPrepareTypedParams :: !Support
+    , utilTruncate :: !Support
+    , utilTruncateOnly :: !Support
+    , utilTruncateMulti :: !Support
+    , utilTruncateIdentity :: !Support
+    , utilTruncateCascade :: !Support
+    , utilTruncateIfExists :: !Support
+    , utilTruncateSync :: !Support
+    , utilPivotUnpivot :: !Support
+    , utilNotify :: !Support
+    , utilRenameTable :: !Support
+    , utilOptimizeTable :: !Support
+    , utilShow :: !Support
+    , utilClickHouseOnCluster :: !Support
+    , utilCommentOn :: !Support
+    , utilDo :: !DoStyle
+    , utilCall :: !CallStyle
+    , utilReindex :: !ReindexStyle
+    , utilInstallLoad :: !Support
+    , utilDescribe :: !Support
+    , utilSummarize :: !Support
+    , utilSystemStmt :: !Support
+    , utilExchange :: !Support
+    , utilExistsObj :: !Support
+    }
+    deriving (Eq, Ord, Show)
+
+{- | Declarative session, @PRAGMA@, @SET@, @RESET@, and privilege rules.
+Upstream doc: https://www.postgresql.org/docs/18/sql-set.html
+Upstream source: REL_18_0 gram.y#L1606,#L1898,#L11096,#L12454; mysql-8.4.11 sql_yacc.yy#L2403; mariadb-11.4.13 sql_yacc.yy#L16607; v1.5.5 parser.cpp#L221
+-}
+data SessionGrammar = SessionGrammar
+    { sessPragma :: !Support
+    , sessPragmaAllowSqliteBareWords :: !Bool
+    , sessPragmaRejectDuckBareOnDeleteTruncate :: !Bool
+    , sessPragmaAllowBind :: !Bool
+    , sessGrantRevoke :: !Support
+    , sessSet :: !Support
+    , sessSetTransaction :: !Support
+    , sessSetGlobalTransaction :: !Support
+    , sessSetSessionCharacteristics :: !Support
+    , sessSetTxSnapshot :: !Support
+    , sessSetNames :: !Support
+    , sessSetCharset :: !Support
+    , sessSetRole :: !Support
+    , sessSetSessionAuth :: !Support
+    , sessReset :: !Support
+    , sessResetAll :: !Support
+    , sessResetRole :: !Support
+    , sessResetSessionAuth :: !Support
+    , sessLockUnlockTables :: !Support
+    , sessSetMultipleItems :: !Bool
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Variant of @BEGIN@ transaction statement modes.
+data TxBeginStyle
+    = TxBeginStandard
+    | TxBeginWorkOnly
+    | TxBeginRequireTransaction
+    | TxBeginSqliteLocks
+    | TxBeginPgModes
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Variant of @SET TRANSACTION@ / @START TRANSACTION@ mode lists.
+data TxModeStyle
+    = TxModeNone
+    | TxModeReadOnlyWrite
+    | TxModePg
+    | TxModeMySQLFamily
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+{- | Declarative transaction and savepoint rules.
+Upstream doc: https://www.postgresql.org/docs/18/sql-begin.html
+Upstream source: REL_18_0 gram.y#L991; version-3.53.3 parse.y#L181
+-}
+data TransactionGrammar = TransactionGrammar
+    { txBeginStyle :: !TxBeginStyle
+    , txModes :: !TxModeStyle
+    , txBeginModes :: !Bool
+    , txSavepoint :: !Support
+    , txReleaseRequireSavepoint :: !Bool
+    , txStart :: !Support
+    , txEnd :: !Support
+    , txChain :: !Support
+    , txCommitRollbackWork :: !Support
+    , txCommitRollbackTransaction :: !Support
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Accepted token form for the field argument inside @EXTRACT(field FROM expr)@.
+data ExtractFieldStyle
+    = ExtractFieldIdentOrString
+    | ExtractFieldAllowed !(Set ByteString)
+    deriving (Eq, Ord, Show)
+
+-- | Accepted error/empty behavior clauses for @JSON_TABLE@ @EXISTS@ columns.
+data JsonTableExistsBehaviorStyle
+    = JsonTableExistsNone
+    | JsonTableExistsPgBoolOnly
+    | JsonTableExistsMySQLDefaultNullError
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+{- | Declarative keyword-syntax and modifier rules for dialect built-in functions.
+Upstream doc: https://www.postgresql.org/docs/18/functions.html
+Upstream source: REL_18_0 gram.y#L15747,#L17058; mysql-8.4.11 sql_yacc.yy#L10529,#L10639; mariadb-11.4.13 sql_yacc.yy#L1168
+-}
+data BuiltinGrammar = BuiltinGrammar
+    { builtinExtract :: !Support
+    , builtinExtractFieldStyle :: !ExtractFieldStyle
+    , builtinExtractAllowEmpty :: !Bool
+    , builtinExtractAllowRegularCall :: !Bool
+    , builtinSubstringFrom :: !Support
+    , builtinSubstringAliasSubstr :: !Bool
+    , builtinSubstringForOnly :: !Support
+    , builtinSubstringForBeforeFrom :: !Support
+    , builtinSubstringSimilar :: !Support
+    , builtinSubstringCommaRange :: !(Maybe (Int, Maybe Int))
+    , builtinTrimFrom :: !Support
+    , builtinTrimAllowEmptyCharsFrom :: !Support
+    , builtinTrimRequireCharsAfterMode :: !Bool
+    , builtinTrimRequireModeForChars :: !Bool
+    , builtinTrimMultiAfterFrom :: !Support
+    , builtinTrimMaxPlainArgs :: !(Maybe Int)
+    , builtinOverlay :: !Support
+    , builtinOverlayAllowEmpty :: !Bool
+    , builtinOverlayRequirePlacing :: !Bool
+    , builtinNormalize :: !Support
+    , builtinTreat :: !Support
+    , builtinXml :: !Support
+    , builtinXmlTable :: !Support
+    , builtinSqlJsonClauses :: !Support
+    , builtinJsonValueReturning :: !Support
+    , builtinJsonValueReturningTypes :: !(Maybe (Set ByteString))
+    , builtinJsonValueRequireTwoArgs :: !Bool
+    , builtinJsonValueDisallowEmptyOrBoolBehaviors :: !Bool
+    , builtinJsonObjectAggRequireTwoCommaArgs :: !Bool
+    , builtinJsonArrayAggNoOrderBy :: !Bool
+    , builtinJsonArrayAggCommaRange :: !(Maybe (Int, Maybe Int))
+    , builtinJsonArrayAggDistinct :: !Support
+    , builtinJsonArrayAggAll :: !Support
+    , builtinJsonArrayAggOrderLimit :: !Support
+    , builtinJsonTable :: !Support
+    , builtinJsonTableOptionalPath :: !Support
+    , builtinJsonTableExistsBehaviors :: !JsonTableExistsBehaviorStyle
+    , builtinJsonTableAnyOrderBehaviors :: !Bool
+    , builtinJsonTableAllowEmptyBehaviors :: !Bool
+    , builtinJsonTableTopLevelOnError :: !Support
+    , builtinSpecialCommaAllowDistinct :: !Bool
+    , builtinCallDistinctFuncs :: !(Maybe (Set ByteString))
+    , builtinCallAllFuncs :: !(Maybe (Set ByteString))
+    , builtinCallOrderByFuncs :: !(Maybe (Set ByteString))
+    , builtinVariadicArg :: !Support
+    , builtinCurriedCall :: !Support
+    , builtinRespectIgnoreNulls :: !Support
+    , builtinArgNullTreatment :: !Support
+    , builtinWithinGroupFuncs :: !(Maybe (Set ByteString))
+    , builtinNiladicFuncs :: !(Set ByteString)
+    }
+    deriving (Eq, Ord, Show)
+
+{- | Declarative unit-splitting rules consumed by @Occam.Frontend.Splitter@.
+Upstream doc: https://www.postgresql.org/docs/18/sql-syntax-lexical.html#SQL-SYNTAX-DOLLAR-QUOTING
+Upstream source: REL_18_0 gram.y#L6014,#L8360, scan.l#L285; mysql-8.4.11 sql_yacc.yy#L2403; mariadb-11.4.13 sql_yacc.yy#L18347; version-3.53.3 parse.y#L181; v1.5.5 grammar.y#L178; v26.8.7.19-lts Lexer.cpp#L127
+-}
+data SplitterGrammar = SplitterGrammar
+    { splitCreateNonCompoundWords :: !(Set ByteString)
+    , splitAllowBeginAtomic :: !Support
+    , splitAllowAnonymousBeginBlock :: !Bool
+    , splitEndLoopClosesWhileFor :: !Bool
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Top-level declarative grammar profile attached to a 'DialectProfile'.
+data GrammarProfile = GrammarProfile
+    { gramStats :: !StatisticsGrammar
+    , gramTable :: !TableGrammar
+    , gramIndex :: !IndexGrammar
+    , gramObjects :: !ObjectDdlGrammar
+    , gramAlter :: !AlterGrammar
+    , gramDrop :: !DropGrammar
+    , gramQuery :: !QueryGrammar
+    , gramDml :: !DmlGrammar
+    , gramExpr :: !ExprGrammar
+    , gramUtility :: !UtilityGrammar
+    , gramSession :: !SessionGrammar
+    , gramTx :: !TransactionGrammar
+    , gramBuiltins :: !BuiltinGrammar
+    , gramSplitter :: !SplitterGrammar
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Look up CREATE policy for a target object kind, defaulting to unsupported.
+createSpecOf :: GrammarProfile -> ObjectTargetKind -> CreateObjectSpec
+createSpecOf gram kind =
+    Map.findWithDefault unsupportedCreateSpec kind (objSpecs (gramObjects gram))
+
+-- | Look up DROP policy for a target object kind, defaulting to unsupported.
+dropSpecOf :: GrammarProfile -> ObjectTargetKind -> DropObjectSpec
+dropSpecOf gram kind =
+    Map.findWithDefault unsupportedDropSpec kind (dropSpecs (gramDrop gram))
+
+-- | ANSI-core baseline with all optional/dialect extensions set to 'Unsupported'.
+defaultBaseGrammar :: GrammarProfile
+defaultBaseGrammar =
+    GrammarProfile
+        { gramStats =
+            StatisticsGrammar
+                { statsParamKind = StatsParamNone
+                , statsSupportedKinds = Set.empty
+                }
+        , gramTable =
+            TableGrammar
+                { tblVirtualTable = Unsupported
+                , tblTempKeywordAllowed = Native
+                , tblEmptyColumnList = Unsupported
+                , tblPartitionOf = Unsupported
+                , tblCtasColumnList = Native
+                , tblCtasWithData = Unsupported
+                , tblMaxRelationParts = Nothing
+                , tblColumnConstraintNamed = Native
+                , tblColumnDefaultPolicy = DefaultExprAny
+                , tblColumnSortedPrimaryKey = Unsupported
+                , tblColumnKeyAttr = Unsupported
+                , tblColumnGeneratedIdentity = Unsupported
+                , tblColumnOnUpdate = Unsupported
+                , tblColumnEphemeral = Unsupported
+                , tblColumnSettings = Unsupported
+                , tblColumnOnConflict = Unsupported
+                , tblForeignKeyAllowSchemaQual = Native
+                , tblForeignKeyDeferrable = Unsupported
+                , tblForeignKeyTiming = Unsupported
+                , tblForeignKeyForbiddenActions = Set.empty
+                , tblInlineIndexMethod = Unsupported
+                , tblInlineFulltextIndex = Unsupported
+                , tblInlineConstraintUsingIndex = Unsupported
+                , tblInlineSkippingIndex = Unsupported
+                , tblInlineProjection = Unsupported
+                , tblPeriodFor = Unsupported
+                , tblGeneratedRowStartEnd = Unsupported
+                , tblClickHouseColumnClauses = Unsupported
+                , tblPartitionSpecs = Unsupported
+                , tblOptions =
+                    TableOptionGrammar
+                        { tblOptAllowComma = True
+                        , tblOptEngineMode = EngineNone
+                        , tblOptCharset = Unsupported
+                        , tblOptAutoIncrement = Unsupported
+                        , tblOptMySQLCommon = Unsupported
+                        , tblOptMySQLOnly = Unsupported
+                        , tblOptClickHouseClauses = Unsupported
+                        , tblOptSqliteStrict = Unsupported
+                        , tblOptSqliteRowid = Unsupported
+                        , tblOptPgInherits = Unsupported
+                        , tblOptPgPartitionBy = Unsupported
+                        , tblOptSettings = Unsupported
+                        }
+                }
+        , gramIndex =
+            IndexGrammar
+                { idxUnnamed = Unsupported
+                , idxFulltext = Unsupported
+                , idxUsingMethod = Unsupported
+                , idxInclude = Unsupported
+                , idxNullsNotDistinct = Unsupported
+                , idxWherePredicate = Unsupported
+                , idxPrefixLength = Unsupported
+                , idxExpressionKeys = Native
+                , idxClickHouseTypeGranularity = Unsupported
+                }
+        , gramObjects =
+            ObjectDdlGrammar
+                { objSpecs =
+                    Map.fromList
+                        [ (ObjTable, CreateObjectSpec Native Unsupported Native Unsupported)
+                        , (ObjIndex, CreateObjectSpec Native Unsupported Unsupported Unsupported)
+                        , (ObjView, CreateObjectSpec Native Unsupported Unsupported Unsupported)
+                        ]
+                , objViewAlgorithm = Unsupported
+                , objViewTo = Unsupported
+                , objViewEngine = Unsupported
+                , objViewSettings = Unsupported
+                , objMatViewPopulate = Unsupported
+                , objTriggerInsteadOf = Unsupported
+                , objTriggerReferencing = Unsupported
+                , objTriggerOptionalEach = False
+                , objTriggerRequireForEach = False
+                , objTriggerForEachStatement = Unsupported
+                , objTriggerWhen = Unsupported
+                , objTriggerWhenRequireParen = False
+                , objTriggerTruncate = Unsupported
+                , objTriggerMultiEvent = Unsupported
+                , objTriggerBody = TriggerBodyUnsupported
+                , objRoutineStyle = RoutineUnsupported
+                , objRoutineRejectReservedName = False
+                , objRoutineParamModes = Set.empty
+                }
+        , gramAlter =
+            AlterGrammar
+                { alterView = Unsupported
+                , alterViewRename = Unsupported
+                , alterViewAlterColumn = Unsupported
+                , alterViewSet = Unsupported
+                , alterViewReset = Unsupported
+                , alterViewOwnerTo = Unsupported
+                , alterViewAsQuery = Unsupported
+                , alterTableModifySetting = Unsupported
+                , alterTableModifyColumn = Unsupported
+                , alterTableColumnPosition = Unsupported
+                , alterTableColumnSyntaxCH = False
+                , alterTableChangeColumn = Unsupported
+                , alterTableMaterializeTtl = Unsupported
+                , alterTablePartitionInherit = Unsupported
+                , alterTableOwnerTo = Unsupported
+                , alterTableSetLogged = Unsupported
+                , alterTableUpdateDelete = Unsupported
+                , alterTableRls = Unsupported
+                , alterTableAddIndex = Unsupported
+                , alterTableAddOnlyColumn = False
+                , alterTableDropOnlyColumn = False
+                , alterTableOptionWords = Set.empty
+                , alterColumnGeneratedIdentity = Unsupported
+                , alterColumnOptions = Unsupported
+                , alterColumnTypeUsing = Unsupported
+                , alterSingleActionOnly = False
+                , alterForbidMultiWithRename = False
+                }
+        , gramDrop =
+            DropGrammar
+                { dropSpecs =
+                    Map.fromList
+                        [ (ObjTable, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjIndex, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjView, DropObjectSpec Native Unsupported OnTableForbidden)
+                        ]
+                , dropBehavior = ParseOnly
+                , dropSync = Unsupported
+                , dropMultiTarget = Native
+                , dropRoutineArgTypes = Unsupported
+                }
+        , gramQuery =
+            QueryGrammar
+                { qryStandaloneTable = Unsupported
+                , qryFromFirst = Unsupported
+                , qryFromValues = Unsupported
+                , qryDistinctOn = Unsupported
+                , qryGroupByAll = Unsupported
+                , qryGroupingSetsCubeRollup = Unsupported
+                , qryPrewhere = Unsupported
+                , qrySettings = Unsupported
+                , qryFormat = Unsupported
+                , qryWithTotals = Unsupported
+                , qryLimitBy = Unsupported
+                , qryQualify = Unsupported
+                , qrySelectIntoMode = SelectIntoNone
+                , qrySelectIntoInSubquery = Native
+                , qryLimitComma = Unsupported
+                , qryFetch = Unsupported
+                , qryRowLocking =
+                    RowLockingGrammar
+                        { lockSupported = Unsupported
+                        , lockForShare = Unsupported
+                        , lockForNoKeyUpdate = Unsupported
+                        , lockForKeyShare = Unsupported
+                        , lockOfTables = Unsupported
+                        }
+                , qryTrailingComma = TrailingCommaNever
+                , qryValuesStyle = ValuesParenRow
+                , qryFromOnly = Unsupported
+                , qryFromDescendantStar = Unsupported
+                , qryFromFinal = Unsupported
+                , qryFromTableSample = Unsupported
+                , qryFromSampleClickHouse = Unsupported
+                , qryLateral = Unsupported
+                , qryTableFunctions = TVFAny
+                , qryJoinFull = Native
+                , qryJoinNaturalCross = Unsupported
+                , qryJoinCrossAllowsConstraint = Unsupported
+                , qryJoinInnerNeedsCondition = False
+                , qryJoinOuterNeedsCondition = False
+                , qryJoinArray = Unsupported
+                , qryJoinAsof = Unsupported
+                , qryJoinAsofRight = Unsupported
+                , qryJoinClickHouseModifiers = Unsupported
+                }
+        , gramDml =
+            DmlGrammar
+                { dmlReplace = Unsupported
+                , dmlWithReplace = Unsupported
+                , dmlInsertOrAction = Unsupported
+                , dmlInsertPartition = Unsupported
+                , dmlInsertValuesRowAlias = Unsupported
+                , dmlInsertRowStyle = ValuesParenRow
+                , dmlOnConflict = Unsupported
+                , dmlOnConflictOnConstraint = Unsupported
+                , dmlOnDuplicateKey = Unsupported
+                , dmlReturning = Unsupported
+                , dmlUpdateReturning = Unsupported
+                , dmlMerge = Unsupported
+                , dmlUpdateOnly = Unsupported
+                , dmlUpdateStar = Unsupported
+                , dmlUpdateFrom = Unsupported
+                , dmlUpdateOrderLimit = Unsupported
+                , dmlDeleteOnly = Unsupported
+                , dmlDeleteStar = Unsupported
+                , dmlDeleteUsing = Unsupported
+                , dmlMultiTableUpdate = Unsupported
+                , dmlMultiTableDelete = Unsupported
+                , dmlDeleteOrderLimit = Unsupported
+                , dmlUseNamespace = Unsupported
+                , dmlInsertFormat = Unsupported
+                }
+        , gramExpr =
+            ExprGrammar
+                { exprColonCast = Unsupported
+                , exprDotColonCast = Unsupported
+                , exprTupleFieldIndex = Unsupported
+                , exprCompositeWildcard = Unsupported
+                , exprColonEqAssign = Unsupported
+                , exprEmptyInList = Unsupported
+                , exprCharsetStringIntroducer = Unsupported
+                , exprLambdaArrow = Unsupported
+                , exprDuckStructLiteral = Unsupported
+                , exprClickHouseTwoArgCast = Unsupported
+                , exprTryCast = Unsupported
+                , exprPositionIn = Unsupported
+                , exprPositionMinCommaArgs = Nothing
+                , exprPositionInAllowCompare = False
+                , exprWithinGroup = Unsupported
+                , exprWithinGroupRequireOver = False
+                , exprAggregateFilter = Unsupported
+                , exprForbidCommonSubexprModifiers = False
+                , exprOverRestrictedFuncs = OverFuncUnrestricted
+                , exprNullsOrder = Unsupported
+                , exprNamedArgStyle = NamedArgNone
+                , exprCaretIsBitXor = False
+                , exprBitwiseGenericPrec = False
+                , exprNotForbidsHigherPrec = False
+                , exprStarModifiers = StarModifierNone
+                , exprListComprehension = Unsupported
+                , exprIntervalStyle = IntervalNone
+                , exprSignedIntTypeSuffix = False
+                }
+        , gramUtility =
+            UtilityGrammar
+                { utilRefreshMatView = Unsupported
+                , utilCopy = Unsupported
+                , utilCopyQuery = Unsupported
+                , utilAnalyze = Unsupported
+                , utilVacuum = VacuumNone
+                , utilAttachDetach = AttachDetachNone
+                , utilPrepareStyle = PrepareNone
+                , utilPrepareExecuteDeallocate = Unsupported
+                , utilPrepareTypedParams = Unsupported
+                , utilTruncate = Unsupported
+                , utilTruncateOnly = Unsupported
+                , utilTruncateMulti = Unsupported
+                , utilTruncateIdentity = Unsupported
+                , utilTruncateCascade = Unsupported
+                , utilTruncateIfExists = Unsupported
+                , utilTruncateSync = Unsupported
+                , utilPivotUnpivot = Unsupported
+                , utilNotify = Unsupported
+                , utilRenameTable = Unsupported
+                , utilOptimizeTable = Unsupported
+                , utilShow = Unsupported
+                , utilClickHouseOnCluster = Unsupported
+                , utilCommentOn = Unsupported
+                , utilDo = DoNone
+                , utilCall = CallNone
+                , utilReindex = ReindexNone
+                , utilInstallLoad = Unsupported
+                , utilDescribe = Unsupported
+                , utilSummarize = Unsupported
+                , utilSystemStmt = Unsupported
+                , utilExchange = Unsupported
+                , utilExistsObj = Unsupported
+                }
+        , gramSession =
+            SessionGrammar
+                { sessPragma = Unsupported
+                , sessPragmaAllowSqliteBareWords = False
+                , sessPragmaRejectDuckBareOnDeleteTruncate = False
+                , sessPragmaAllowBind = True
+                , sessGrantRevoke = Unsupported
+                , sessSet = Unsupported
+                , sessSetTransaction = Unsupported
+                , sessSetGlobalTransaction = Unsupported
+                , sessSetSessionCharacteristics = Unsupported
+                , sessSetTxSnapshot = Unsupported
+                , sessSetNames = Unsupported
+                , sessSetCharset = Unsupported
+                , sessSetRole = Unsupported
+                , sessSetSessionAuth = Unsupported
+                , sessReset = Unsupported
+                , sessResetAll = Unsupported
+                , sessResetRole = Unsupported
+                , sessResetSessionAuth = Unsupported
+                , sessLockUnlockTables = Unsupported
+                , sessSetMultipleItems = False
+                }
+        , gramTx =
+            TransactionGrammar
+                { txBeginStyle = TxBeginStandard
+                , txModes = TxModeNone
+                , txBeginModes = False
+                , txSavepoint = Unsupported
+                , txReleaseRequireSavepoint = False
+                , txStart = Native
+                , txEnd = Native
+                , txChain = Unsupported
+                , txCommitRollbackWork = Native
+                , txCommitRollbackTransaction = Native
+                }
+        , gramBuiltins =
+            BuiltinGrammar
+                { builtinExtract = Unsupported
+                , builtinExtractFieldStyle = ExtractFieldAllowed Set.empty
+                , builtinExtractAllowEmpty = False
+                , builtinExtractAllowRegularCall = False
+                , builtinSubstringFrom = Unsupported
+                , builtinSubstringAliasSubstr = False
+                , builtinSubstringForOnly = Unsupported
+                , builtinSubstringForBeforeFrom = Unsupported
+                , builtinSubstringSimilar = Unsupported
+                , builtinSubstringCommaRange = Nothing
+                , builtinTrimFrom = Unsupported
+                , builtinTrimAllowEmptyCharsFrom = Unsupported
+                , builtinTrimRequireCharsAfterMode = False
+                , builtinTrimRequireModeForChars = False
+                , builtinTrimMultiAfterFrom = Unsupported
+                , builtinTrimMaxPlainArgs = Nothing
+                , builtinOverlay = Unsupported
+                , builtinOverlayAllowEmpty = False
+                , builtinOverlayRequirePlacing = False
+                , builtinNormalize = Unsupported
+                , builtinTreat = Unsupported
+                , builtinXml = Unsupported
+                , builtinXmlTable = Unsupported
+                , builtinSqlJsonClauses = Unsupported
+                , builtinJsonValueReturning = Unsupported
+                , builtinJsonValueReturningTypes = Nothing
+                , builtinJsonValueRequireTwoArgs = False
+                , builtinJsonValueDisallowEmptyOrBoolBehaviors = False
+                , builtinJsonObjectAggRequireTwoCommaArgs = False
+                , builtinJsonArrayAggNoOrderBy = False
+                , builtinJsonArrayAggCommaRange = Nothing
+                , builtinJsonArrayAggDistinct = Unsupported
+                , builtinJsonArrayAggAll = Unsupported
+                , builtinJsonArrayAggOrderLimit = Unsupported
+                , builtinJsonTable = Unsupported
+                , builtinJsonTableOptionalPath = Unsupported
+                , builtinJsonTableExistsBehaviors = JsonTableExistsNone
+                , builtinJsonTableAnyOrderBehaviors = False
+                , builtinJsonTableAllowEmptyBehaviors = False
+                , builtinJsonTableTopLevelOnError = Unsupported
+                , builtinSpecialCommaAllowDistinct = False
+                , builtinCallDistinctFuncs = Nothing
+                , builtinCallAllFuncs = Nothing
+                , builtinCallOrderByFuncs = Nothing
+                , builtinVariadicArg = Unsupported
+                , builtinCurriedCall = Unsupported
+                , builtinRespectIgnoreNulls = Unsupported
+                , builtinArgNullTreatment = Unsupported
+                , builtinWithinGroupFuncs = Nothing
+                , builtinNiladicFuncs = Set.empty
+                }
+        , gramSplitter =
+            SplitterGrammar
+                { splitCreateNonCompoundWords =
+                    Set.fromList
+                        [ "TABLE"
+                        , "VIEW"
+                        , "MATERIALIZED"
+                        , "INDEX"
+                        , "UNIQUE"
+                        , "FULLTEXT"
+                        , "SPATIAL"
+                        , "SCHEMA"
+                        , "DATABASE"
+                        , "SEQUENCE"
+                        , "MACRO"
+                        , "POLICY"
+                        , "RULE"
+                        , "STATISTICS"
+                        , "EXTENSION"
+                        , "AGGREGATE"
+                        , "TYPE"
+                        , "DOMAIN"
+                        , "SERVER"
+                        , "USER"
+                        , "ROLE"
+                        , "CONVERSION"
+                        , "OPERATOR"
+                        , "CAST"
+                        , "FOREIGN"
+                        , "TABLESPACE"
+                        , "COLLATION"
+                        , "PUBLICATION"
+                        , "SUBSCRIPTION"
+                        , "TEXT"
+                        , "DICTIONARY"
+                        , "SECRET"
+                        ]
+                , splitAllowBeginAtomic = Unsupported
+                , splitAllowAnonymousBeginBlock = False
+                , splitEndLoopClosesWhileFor = False
+                }
+        }

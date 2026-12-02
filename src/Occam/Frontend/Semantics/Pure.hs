@@ -1,17 +1,11 @@
 -- | Pure built-in predicates, table-function classifiers, and scalar value decoders.
 module Occam.Frontend.Semantics.Pure (
     TableFunctionKind (..),
-    isPureTableGeneratorName,
-    isPureTableGenerator,
-    isFileTableFunctionName,
-    isFileTableFunction,
-    classifyTableFunction,
     extractPathsFromFunctionArgs,
     isNonNullScalarLiteral,
     isUnconditionalCountExpr,
     isEmptyClickHouseTuple,
     isValuesMarker,
-    isNiladicSqlFunction,
     indexColumnIdent,
     decodeStringLiteral,
     exprBool,
@@ -55,61 +49,6 @@ data TableFunctionKind
     | Unmodeled
     deriving (Eq, Show)
 
--- | Built-in pure row generators that introduce no external catalog dependency.
-isPureTableGeneratorName :: Text -> Bool
-isPureTableGeneratorName name =
-    T.toLower name
-        `elem` [ "generate_series"
-               , "generate_subscripts"
-               , "range"
-               , "repeat"
-               , "unnest"
-               , "numbers"
-               , "numbers_mt"
-               , "zeros"
-               , "zeros_mt"
-               ]
-
-builtinTableFunctionIdent :: AST.Name -> Maybe Text
-builtinTableFunctionIdent (AST.Name parts) = case parts of
-    [L _ part] -> Just (unquoteNamePart part)
-    [L _ schema, L _ part]
-        | T.toLower (unquoteNamePart schema) == "pg_catalog" -> Just (unquoteNamePart part)
-    _ -> Nothing
-
--- | True when @name@ refers to a built-in pure table generator.
-isPureTableGenerator :: AST.Name -> Bool
-isPureTableGenerator = maybe False isPureTableGeneratorName . builtinTableFunctionIdent
-
--- | Built-in file-reading table functions (DuckDB / ClickHouse).
-isFileTableFunctionName :: Text -> Bool
-isFileTableFunctionName name =
-    T.toLower name
-        `elem` [ "read_parquet"
-               , "read_csv"
-               , "read_csv_auto"
-               , "read_json"
-               , "read_json_auto"
-               , "read_ndjson"
-               , "read_ndjson_auto"
-               , "parquet_scan"
-               , "scan_parquet"
-               , "glob"
-               ]
-
--- | True when @name@ refers to a file-reading table function.
-isFileTableFunction :: AST.Name -> Bool
-isFileTableFunction = maybe False isFileTableFunctionName . builtinTableFunctionIdent
-
--- | Classify a table-valued function call in @FROM@ as pure, file-backed, or unmodeled.
-classifyTableFunction :: AST.Name -> [AST.FunctionArg] -> TableFunctionKind
-classifyTableFunction name args
-    | isPureTableGenerator name = PureGenerator
-    | isFileTableFunction name = case extractPathsFromFunctionArgs args of
-        [] -> Unmodeled
-        paths -> FileTable paths
-    | otherwise = Unmodeled
-
 isPathParamName :: Text -> Bool
 isPathParamName name = T.toLower name `elem` ["files", "filename", "path", "paths"]
 
@@ -119,6 +58,8 @@ extractPathsFromFunctionArgs args = firstPositional ++ namedPaths
     where
         firstPositional = case args of
             AST.FunctionArgExpr (L _ expr) : _ -> collectStringLiterals expr
+            AST.FunctionArgVariadic (L _ expr) : _ -> collectStringLiterals expr
+            AST.FunctionArgNulls (L _ expr) _ : _ -> collectStringLiterals expr
             _ -> []
         namedPaths = concatMap collectNamed args
         collectNamed = \case
@@ -130,6 +71,8 @@ collectStringLiterals :: AST.Expr -> [Text]
 collectStringLiterals = \case
     AST.ExprLiteral lit
         | Just txt <- decodeStringLiteral lit -> [txt]
+    AST.ExprUnicodeEscape (L _ lit) _
+        | Just txt <- decodeStringLiteral lit -> [txt]
     AST.ExprArray elems -> concatMap (collectStringLiterals . locValue) elems
     _ -> []
 
@@ -139,6 +82,12 @@ decodeStringLiteral (AST.Literal kind raw) = case kind of
     LitString -> unquoteSingleOrDouble (TE.decodeUtf8 raw)
     LitNationalString -> unquotePrefixed 'n' (TE.decodeUtf8 raw)
     LitEscapeString -> unquotePrefixed 'e' (TE.decodeUtf8 raw)
+    LitUnicodeString -> do
+        let txt = TE.decodeUtf8 raw
+        (p1, rest1) <- T.uncons txt
+        (p2, rest2) <- T.uncons rest1
+        guard ((p1 == 'u' || p1 == 'U') && p2 == '&')
+        unquoteSingleOrDouble rest2
     LitDollarString -> unquoteDollar (TE.decodeUtf8 raw)
     _ -> Nothing
     where
@@ -166,6 +115,8 @@ isNonNullScalarLiteral :: AST.Expr -> Bool
 isNonNullScalarLiteral = \case
     AST.ExprLiteral (AST.Literal kind _) -> kind /= LitBitString
     AST.ExprTypedString {} -> True
+    AST.ExprInterval (L _ inner) _ -> isNonNullScalarLiteral inner
+    AST.ExprUnicodeEscape {} -> True
     AST.ExprBoolean _ -> True
     AST.ExprUnary AST.UnaryNegate (L _ inner) -> isNonNullScalarLiteral inner
     AST.ExprUnary AST.UnaryPositive (L _ inner) -> isNonNullScalarLiteral inner
@@ -178,6 +129,7 @@ isUnconditionalCountExpr ctx expr pureTableEnabled
     | AST.ExprCall (L _ fn) <- expr
     , Just ident <- countIdent (locValue (AST.functionName fn))
     , matchesName ident "count"
+    , null (AST.functionParamArgs fn)
     , null (AST.functionOrderBy fn)
     , null (AST.functionWithinGroup fn)
     , Nothing <- AST.functionFilter fn
@@ -205,7 +157,8 @@ isUnconditionalCountExpr ctx expr pureTableEnabled
 isEmptyClickHouseTuple :: AST.Expr -> Bool
 isEmptyClickHouseTuple = \case
     AST.ExprCall (L _ fn)
-        | Nothing <- AST.functionOver fn
+        | null (AST.functionParamArgs fn)
+        , Nothing <- AST.functionOver fn
         , Nothing <- AST.functionFilter fn
         , null (AST.functionWithinGroup fn)
         , Nothing <- AST.functionNullTreatment fn
@@ -219,7 +172,8 @@ isEmptyClickHouseTuple = \case
 -- | True when @fn@ is the MySQL/MariaDB @VALUES(col)@ proposed-row marker in @ON DUPLICATE KEY UPDATE@.
 isValuesMarker :: AST.FunctionCall -> Bool
 isValuesMarker fn =
-    isNothing (AST.functionOver fn)
+    null (AST.functionParamArgs fn)
+        && isNothing (AST.functionOver fn)
         && isNothing (AST.functionFilter fn)
         && null (AST.functionWithinGroup fn)
         && isNothing (AST.functionNullTreatment fn)
@@ -228,22 +182,6 @@ isValuesMarker fn =
         && case locValue (AST.functionName fn) of
             AST.Name [L _ (AST.NamePart raw False)] -> T.toLower (TE.decodeUtf8 raw) == "values"
             _ -> False
-
--- | True for SQL-standard niladic function keywords (e.g. @CURRENT_TIMESTAMP@) parsed without parentheses.
-isNiladicSqlFunction :: Text -> Bool
-isNiladicSqlFunction name =
-    T.toLower name
-        `elem` [ "current_timestamp"
-               , "current_date"
-               , "current_time"
-               , "localtime"
-               , "localtimestamp"
-               , "current_user"
-               , "session_user"
-               , "current_catalog"
-               , "current_role"
-               , "current_schema"
-               ]
 
 -- | Extract the column identifier of a plain or MySQL prefix-length index key part.
 indexColumnIdent :: AnalysisContext -> AST.IndexKeyPart -> Maybe Core.Ident
@@ -296,6 +234,11 @@ exprValue ctx = \case
         let txt = TE.decodeUtf8 raw
          in maybe (Core.SessionText txt) Core.SessionInteger (readMaybe (T.unpack txt))
     AST.ExprLiteral lit ->
+        maybe
+            (Core.SessionText (TE.decodeUtf8 (AST.literalRaw lit)))
+            Core.SessionText
+            (decodeStringLiteral lit)
+    AST.ExprUnicodeEscape (L _ lit) _ ->
         maybe
             (Core.SessionText (TE.decodeUtf8 (AST.literalRaw lit)))
             Core.SessionText

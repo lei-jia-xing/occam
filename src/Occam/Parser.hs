@@ -6,16 +6,20 @@ module Occam.Parser (
     applyCaseFolding,
     LexicalProfile (..),
     IdentifierProfile (..),
-    DialectFeature (..),
+    Support (..),
+    BuiltinSemanticClass (..),
+    lookupBuiltinClass,
+    BuiltinGrammar (..),
+    GrammarProfile (..),
     NamespaceRule (..),
     IndexScopeRule (..),
     TriggerScopeRule (..),
+    PragmaForeignKeyPolicy (..),
     SemanticsProfile (..),
     DialectProfile (..),
     allDialectProfiles,
     dialectProfile,
     lookupDialectByName,
-    dialectHasFeature,
     ServerConfig (..),
     defaultServerConfig,
     ParseOptions (..),
@@ -70,23 +74,24 @@ import Occam.Frontend.OracleProof (
 import Occam.Frontend.Pipeline (parseFrontend)
 import Occam.Frontend.Splitter (countSQLStatements)
 import Occam.Metrics (MetricsStore, ParseKind (..), recordParseTiming)
+import Occam.Parser.Builtins (BuiltinSemanticClass (..), lookupBuiltinClass)
 import Occam.Parser.Dialect (
     CaseFolding (..),
-    DialectFeature (..),
     DialectProfile (..),
     IdentifierProfile (..),
     IndexScopeRule (..),
     LexicalProfile (..),
     NamespaceRule (..),
+    PragmaForeignKeyPolicy (..),
     SemanticsProfile (..),
     TriggerScopeRule (..),
     allDialectProfiles,
     applyCaseFolding,
-    dialectHasFeature,
     dialectProfile,
     lookupDialectByName,
  )
 import Occam.Parser.Facts (factDumpJson)
+import Occam.Parser.Grammar (BuiltinGrammar (..), GrammarProfile (..), Support (..))
 import Occam.Parser.Types (
     ParseOptions (..),
     ParsedSQL (..),

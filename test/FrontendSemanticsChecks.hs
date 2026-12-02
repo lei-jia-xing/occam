@@ -1,5 +1,6 @@
 module FrontendSemanticsChecks (tests) where
 
+import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.IntSet qualified as IntSet
@@ -8,6 +9,7 @@ import Occam.Core (
     AlterTable (..),
     BarrierReason (..),
     BarrierScope (..),
+    BeginPolicy (..),
     CatalogOp (..),
     ColumnDef (..),
     ConflictAction (..),
@@ -47,6 +49,18 @@ import Occam.Parser (
     SQLDialect (..),
     defaultParseOptions,
  )
+import Occam.Parser.Dialect (DialectProfile (dialectGrammar), dialectProfile)
+import Occam.Parser.Grammar (
+    CreateObjectSpec (..),
+    DropGrammar (..),
+    DropObjectSpec (..),
+    GrammarProfile (..),
+    ObjectTargetKind (..),
+    Support (..),
+    UtilityGrammar (..),
+    createSpecOf,
+    dropSpecOf,
+ )
 import Occam.Slicer (backwardSliceFast)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
@@ -63,6 +77,46 @@ tests =
         , postgresRulePartitionAndOnlyTests
         , duckdbSemanticsTests
         , clickhouseSemanticsTests
+        , builtinFunctionSemanticsTests
+        , phase4And5ScopedBarrierTests
+        , round2AuditSemanticsTests
+        ]
+
+round2AuditSemanticsTests :: TestTree
+round2AuditSemanticsTests =
+    testGroup
+        "Round 2 audit semantics"
+        [ testCase "DuckDB BEGIN/START TRANSACTION READ ONLY/WRITE sets TxSetReadOnly semantics" $ do
+            fBegin <- parseSingleFacts DuckDB "BEGIN READ ONLY;"
+            assertEqual "BEGIN READ ONLY preTx" [TxBegin BeginError] (factPreTx fBegin)
+            assertEqual "BEGIN READ ONLY postTx" [TxSetReadOnly True] (factPostTx fBegin)
+            fStart <- parseSingleFacts DuckDB "START TRANSACTION READ WRITE;"
+            assertEqual "START TRANSACTION READ WRITE preTx" [TxBegin BeginError] (factPreTx fStart)
+            assertEqual "START TRANSACTION READ WRITE postTx" [TxSetReadOnly False] (factPostTx fStart)
+        , testCase "PostgreSQL SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY emits session RO effect" $ do
+            fRo <- parseSingleFacts PostgreSQL "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;"
+            assertEqual
+                "SET SESSION CHARACTERISTICS READ ONLY"
+                [SetVariable ScopeSession (Name [Ident "default_transaction_read_only"]) (SessionBool True)]
+                (factSession fRo)
+        , testCase "Round 2 special built-ins preserve read column lineage across clauses" $ do
+            fPg <-
+                parseSingleFacts
+                    PostgreSQL
+                    "SELECT SUBSTRING(s FOR n FROM pos), POSITION(a = 1 IN s) FROM t;"
+            let pgReadCols = map (\(ReadFact _ _ cols _) -> cols) (readFacts fPg)
+            assertEqual
+                "PG special built-in reads"
+                [[Ident "s", Ident "n", Ident "pos", Ident "a"]]
+                pgReadCols
+            fMa <- parseSingleFacts MariaDB "SELECT JSON_ARRAYAGG(DISTINCT v ORDER BY v LIMIT k) FROM t;"
+            let maReadCols = map (\(ReadFact _ _ cols _) -> cols) (readFacts fMa)
+            assertEqual
+                "MariaDB JSON_ARRAYAGG LIMIT reads"
+                [[Ident "v", Ident "k"]]
+                maReadCols
+            fRel <- parseSingleFacts MySQL "RELEASE SAVEPOINT sp1;"
+            assertEqual "MySQL RELEASE SAVEPOINT" [TxReleaseSavepoint (Ident "sp1")] (factPostTx fRel)
         ]
 
 parseUnits :: SQLDialect -> ByteString -> IO [StatementUnit]
@@ -666,6 +720,18 @@ duckdbSemanticsTests =
                 "SetNamespace"
                 [SetNamespace ScopeSession [Ident "cat", Ident "sch"]]
                 (factSession facts)
+        , testCase "END commits and PRAGMA foreign_key_checks sets session FK checks declaratively" do
+            fEnd <- parseSingleFacts DuckDB "END;"
+            assertEqual "END post-tx commit" [TxCommit False] (factPostTx fEnd)
+
+            fStart <- parseSingleFacts DuckDB "START TRANSACTION;"
+            assertEqual "START TRANSACTION BeginError" [TxBegin BeginError] (factPreTx fStart)
+
+            fFk <- parseSingleFacts DuckDB "PRAGMA foreign_key_checks = 1;"
+            assertEqual
+                "DuckDB SetForeignKeyChecks"
+                [SetForeignKeyChecks ScopeSession True]
+                (factSession fFk)
         ]
 
 -- ---------------------------------------------------------------------------
@@ -715,4 +781,501 @@ clickhouseSemanticsTests =
                     ClickHouse
                     "CREATE TABLE t (a Int32) ENGINE = MergeTree ORDER BY tuple();"
             assertEqual "no barriers on ORDER BY tuple()" [] (factBarriers f2)
+        , testCase "ClickHouse BEGIN TRANSACTION/COMMIT/ROLLBACK emit empty tx effects declaratively" do
+            fBeg <- parseSingleFacts ClickHouse "BEGIN TRANSACTION;"
+            assertEqual "BEGIN TRANSACTION preTx empty" [] (factPreTx fBeg)
+            fCom <- parseSingleFacts ClickHouse "COMMIT;"
+            assertEqual "COMMIT postTx empty" [] (factPostTx fCom)
+            fRol <- parseSingleFacts ClickHouse "ROLLBACK;"
+            assertEqual "ROLLBACK postTx empty" [] (factPostTx fRol)
+        ]
+
+builtinFunctionSemanticsTests :: TestTree
+builtinFunctionSemanticsTests =
+    testGroup
+        "Phase 3 built-in semantics & barrier discipline"
+        [ testCase
+            "pure deterministic, volatile read-only, ClickHouse combinators, and keyword built-ins emit zero global barriers"
+            do
+                let checkNoBarrier dialect sql = do
+                        facts <- parseSingleFacts dialect sql
+                        assertEqual (show dialect <> " " <> BSC.unpack sql) [] (factBarriers facts)
+                checkNoBarrier
+                    PostgreSQL
+                    "SELECT abs(a), CURRENT_TIMESTAMP, pg_stat_get_buf_alloc(0), EXTRACT(YEAR FROM d), XMLELEMENT(NAME r, a), JSON_OBJECT('k' VALUE a) FROM t;"
+                checkNoBarrier
+                    MySQL
+                    "SELECT UPPER(s), NOW(), JSON_VALUE(doc, '$.a' RETURNING SIGNED DEFAULT 0 ON EMPTY), x FROM t, JSON_TABLE(doc, '$[*]' COLUMNS (x INT PATH '$.x')) AS jt;"
+                checkNoBarrier
+                    MariaDB
+                    "SELECT SUBSTRING(s FROM 1 FOR 2), MEDIAN(x) WITHIN GROUP (ORDER BY x) OVER () FROM t;"
+                checkNoBarrier SQLite "SELECT lower(s), CURRENT_TIMESTAMP, total(x) FROM t;"
+                checkNoBarrier
+                    DuckDB
+                    "SELECT list_transform(xs, x -> x + 1), first_value(x IGNORE NULLS) OVER (), TODAY() FROM t;"
+                checkNoBarrier ClickHouse "SELECT sumIf(x, p), quantileExactState(0.5)(x), now() FROM t;"
+        , testCase "dialect-scoped niladic built-ins read columns in non-supporting dialects" do
+            fSqlite <- parseSingleFacts SQLite "SELECT localtime, current_catalog FROM t;"
+            assertEqual
+                "SQLite treats localtime and current_catalog as columns"
+                [ReadFact (plainRef [Ident "t"]) ReadData [Ident "localtime", Ident "current_catalog"] False]
+                (readFacts fSqlite)
+            assertEqual "SQLite reads emit no barriers" [] (factBarriers fSqlite)
+
+            fPg <- parseSingleFacts PostgreSQL "SELECT LOCALTIME, CURRENT_CATALOG FROM t;"
+            assertEqual
+                "PostgreSQL recognizes LOCALTIME and CURRENT_CATALOG as niladic built-ins"
+                [ReadFact (plainRef [Ident "t"]) ReadData [] False]
+                (readFacts fPg)
+            assertEqual "PG niladic built-ins emit no barriers" [] (factBarriers fPg)
+        , testCase
+            "routine DDL shadowing, ExternalIO, and SessionEffect built-ins stay conservatively fenced"
+            do
+                let assertHasUnknownBarrier facts label =
+                        assertBool
+                            ("expected UnknownStatementBarrier for " <> label)
+                            ( any
+                                (\b -> barrierScope b == GlobalScope && barrierReason b == UnknownStatementBarrier)
+                                (factBarriers facts)
+                            )
+                mapM_
+                    ( \(d, sql) -> parseSingleFacts d sql >>= \f -> assertHasUnknownBarrier f (show d <> ": " <> BSC.unpack sql)
+                    )
+                    [ (PostgreSQL, "SELECT custom_udf(a) FROM t;")
+                    , (PostgreSQL, "SELECT pg_read_file('/etc/passwd');")
+                    , (PostgreSQL, "SELECT pg_sleep(1);")
+                    , (PostgreSQL, "SELECT set_config('search_path', 'public', true);")
+                    , (MySQL, "SELECT LOAD_FILE('/tmp/x');")
+                    , (MySQL, "SELECT GET_LOCK('k', 1);")
+                    , (SQLite, "SELECT load_extension('foo');")
+                    , (SQLite, "SELECT usleep(10);")
+                    , (DuckDB, "SELECT write_log('hi');")
+                    , (DuckDB, "SELECT getenv('HOME');")
+                    , (ClickHouse, "SELECT sleep(1);")
+                    , (ClickHouse, "SELECT arrayJoin([1, 2]);")
+                    ]
+
+                fDynParquet <- parseSingleFacts DuckDB "SELECT * FROM read_parquet(dynamic_path_col);"
+                assertBool
+                    "dynamic read_parquet emits UnmodeledRelationSourceBarrier"
+                    ( any
+                        (\b -> barrierScope b == GlobalScope && barrierReason b == UnmodeledRelationSourceBarrier)
+                        (factBarriers fDynParquet)
+                    )
+
+                units <-
+                    parseUnits
+                        PostgreSQL
+                        ( BSC.unlines
+                            [ "CREATE TABLE t (x INT);"
+                            , "CREATE FUNCTION abs(INT) RETURNS INT AS 'SELECT 1;' LANGUAGE SQL;"
+                            , "SELECT abs(x) FROM t;"
+                            ]
+                        )
+                case map (fmap factSemantics . unitFacts) units of
+                    [Just _, Just _, Just fAfterShadow] ->
+                        assertHasUnknownBarrier fAfterShadow "CREATE FUNCTION shadowed abs()"
+                    other -> assertFailure ("expected 3 units, got " <> show (length other))
+        ]
+
+phase4And5ScopedBarrierTests :: TestTree
+phase4And5ScopedBarrierTests =
+    testGroup
+        "Phase 4 semantics and Phase 5 scoped barrier audit"
+        [ testCase "wildcard modifiers, list comprehensions, LIMIT BY, WITH TOTALS, and CH generated columns" do
+            fWild <- parseSingleFacts DuckDB "SELECT * EXCLUDE (a) REPLACE (b + 1 AS b) FROM t;"
+            assertEqual "wildcard modifier emits no barriers" [] (factBarriers fWild)
+            assertEqual
+                "wildcard modifier preserves whole-row read on t"
+                [ReadFact (plainRef [Ident "t"]) ReadData [] False]
+                (readFacts fWild)
+
+            fWildJoin <-
+                parseSingleFacts
+                    DuckDB
+                    "SELECT t.* EXCLUDE (a) REPLACE (u.x + 1 AS b) FROM t JOIN u ON t.id = u.id;"
+            assertEqual "joined wildcard modifier emits no barriers" [] (factBarriers fWildJoin)
+            assertEqual
+                "joined wildcard modifier keeps whole-row on t and replacement reads on u"
+                [ ReadFact (plainRef [Ident "t"]) ReadData [] False
+                , ReadFact (plainRef [Ident "u"]) ReadData [Ident "x", Ident "id"] False
+                ]
+                (readFacts fWildJoin)
+
+            fComp <- parseSingleFacts DuckDB "SELECT [x + 1 FOR x IN xs IF flag > 0] FROM t;"
+            assertEqual "list comprehension emits no barriers" [] (factBarriers fComp)
+            assertEqual
+                "list comprehension collects body/list/predicate column reads"
+                [ReadFact (plainRef [Ident "t"]) ReadData [Ident "x", Ident "xs", Ident "flag"] False]
+                (readFacts fComp)
+
+            fLimBy <- parseSingleFacts ClickHouse "SELECT count(*) FROM t LIMIT 1 BY a;"
+            assertEqual "LIMIT BY emits no barriers" [] (factBarriers fLimBy)
+            assertEqual
+                "LIMIT BY degrades ReadRowCount/ReadRowExistence to ReadData"
+                [ReadFact (plainRef [Ident "t"]) ReadData [Ident "a"] False]
+                (readFacts fLimBy)
+
+            fTotals <- parseSingleFacts ClickHouse "SELECT count(*) FROM t GROUP BY a WITH TOTALS;"
+            assertEqual "WITH TOTALS degrades to ReadData" [ReadData] (map readMode (readFacts fTotals))
+
+            fChDdl <-
+                parseSingleFacts
+                    ClickHouse
+                    "CREATE TABLE t (a Int32, b Int32 MATERIALIZED a + 1 CODEC(LZ4), c Int32 ALIAS a + b) ENGINE = MergeTree ORDER BY a;"
+            assertEqual "CH generated columns emit no barriers" [] (factBarriers fChDdl)
+            case tableDefs fChDdl of
+                [td] ->
+                    assertEqual
+                        "MATERIALIZED and ALIAS mark columnHasDefault and columnGenerated"
+                        [(Ident "a", False, False), (Ident "b", True, True), (Ident "c", True, True)]
+                        [(columnName c, columnHasDefault c, columnGenerated c) | c <- tableColumns td]
+                other -> assertFailure ("expected 1 TableDef, got " <> show other)
+        , testCase
+            "optimizer metadata, COMMENT ON, POLICY/RULE, VACUUM, REINDEX, DESCRIBE, EXISTS, EXCHANGE, DO, and CALL obey invariant scopes"
+            do
+                let assertHasBarrier facts scope reason label =
+                        assertBool
+                            (label <> ": expected barrier " <> show (scope, reason) <> ", got " <> show (factBarriers facts))
+                            (any (\b -> barrierScope b == scope && barrierReason b == reason) (factBarriers facts))
+                    assertNoGlobal facts label =
+                        assertBool
+                            (label <> ": unexpected GlobalScope barrier in " <> show (factBarriers facts))
+                            (all ((/= GlobalScope) . barrierScope) (factBarriers facts))
+
+                -- COMMENT ON variants
+                fCmtTbl <- parseSingleFacts PostgreSQL "COMMENT ON TABLE t IS 'doc';"
+                assertNoGlobal fCmtTbl "COMMENT ON TABLE"
+                assertEqual
+                    "COMMENT ON TABLE reads schema"
+                    [ReadFact (plainRef [Ident "t"]) ReadSchema [] False]
+                    (readFacts fCmtTbl)
+                assertHasBarrier fCmtTbl (RelationScope (plainRef [Ident "t"])) UnknownDDLBarrier "COMMENT ON TABLE"
+
+                fCmtCol <- parseSingleFacts DuckDB "COMMENT ON COLUMN s.t.c IS NULL;"
+                assertNoGlobal fCmtCol "COMMENT ON COLUMN"
+                assertEqual
+                    "COMMENT ON COLUMN reads s.t.c schema"
+                    [ReadFact (plainRef [Ident "s", Ident "t"]) ReadSchema [Ident "c"] False]
+                    (readFacts fCmtCol)
+                assertHasBarrier
+                    fCmtCol
+                    (RelationScope (plainRef [Ident "s", Ident "t"]))
+                    UnknownDDLBarrier
+                    "COMMENT ON COLUMN"
+
+                fCmtPol <- parseSingleFacts PostgreSQL "COMMENT ON POLICY p ON t IS 'rls';"
+                assertNoGlobal fCmtPol "COMMENT ON POLICY"
+                assertEqual
+                    "COMMENT ON POLICY reads t schema"
+                    [ReadFact (plainRef [Ident "t"]) ReadSchema [] False]
+                    (readFacts fCmtPol)
+
+                fCmtSch <- parseSingleFacts PostgreSQL "COMMENT ON SCHEMA s IS 'doc';"
+                assertNoGlobal fCmtSch "COMMENT ON SCHEMA"
+                assertHasBarrier fCmtSch (SchemaScope (Name [Ident "s"])) UnknownDDLBarrier "COMMENT ON SCHEMA"
+
+                fCmtDb <- parseSingleFacts PostgreSQL "COMMENT ON DATABASE db IS 'doc';"
+                assertHasBarrier fCmtDb GlobalScope UnknownStatementBarrier "COMMENT ON DATABASE"
+
+                -- POLICY & RULE DDL
+                fPol <- parseSingleFacts PostgreSQL "CREATE POLICY p ON t FOR SELECT USING (a > 0);"
+                assertNoGlobal fPol "CREATE POLICY"
+                assertEqual
+                    "CREATE POLICY reads t schema"
+                    [ReadFact (plainRef [Ident "t"]) ReadSchema [Ident "a"] False]
+                    (readFacts fPol)
+                assertHasBarrier fPol (RelationScope (plainRef [Ident "t"])) UnknownDDLBarrier "CREATE POLICY"
+
+                fDropPol <- parseSingleFacts PostgreSQL "DROP POLICY p ON t;"
+                assertNoGlobal fDropPol "DROP POLICY"
+                assertEqual
+                    "DROP POLICY reads t schema"
+                    [ReadFact (plainRef [Ident "t"]) ReadSchema [] False]
+                    (readFacts fDropPol)
+                assertHasBarrier fDropPol (RelationScope (plainRef [Ident "t"])) UnknownDropBarrier "DROP POLICY"
+
+                fDropRule <- parseSingleFacts PostgreSQL "DROP RULE r ON t;"
+                assertNoGlobal fDropRule "DROP RULE"
+                assertEqual
+                    "DROP RULE reads t schema"
+                    [ReadFact (plainRef [Ident "t"]) ReadSchema [] False]
+                    (readFacts fDropRule)
+
+                -- VACUUM & REINDEX
+                fVac <- parseSingleFacts PostgreSQL "VACUUM t;"
+                assertNoGlobal fVac "VACUUM t"
+                assertEqual
+                    "VACUUM t reads schema"
+                    [ReadFact (plainRef [Ident "t"]) ReadSchema [] False]
+                    (readFacts fVac)
+                assertHasBarrier fVac (RelationScope (plainRef [Ident "t"])) UnknownDDLBarrier "VACUUM t"
+
+                fVacAn <- parseSingleFacts PostgreSQL "VACUUM (ANALYZE) t (a);"
+                assertNoGlobal fVacAn "VACUUM (ANALYZE) t (a)"
+                assertEqual
+                    "VACUUM ANALYZE reads data"
+                    [ReadFact (plainRef [Ident "t"]) ReadData [Ident "a"] False]
+                    (readFacts fVacAn)
+
+                fVacGlobal <- parseSingleFacts PostgreSQL "VACUUM;"
+                assertHasBarrier fVacGlobal GlobalScope UnknownStatementBarrier "bare VACUUM"
+
+                fVacInto <- parseSingleFacts SQLite "VACUUM main INTO 'backup.db';"
+                assertHasBarrier fVacInto GlobalScope UnknownStatementBarrier "VACUUM INTO"
+
+                fRdxTbl <- parseSingleFacts PostgreSQL "REINDEX TABLE t;"
+                assertNoGlobal fRdxTbl "REINDEX TABLE"
+                assertEqual
+                    "REINDEX TABLE reads schema"
+                    [ReadFact (plainRef [Ident "t"]) ReadSchema [] False]
+                    (readFacts fRdxTbl)
+                assertHasBarrier fRdxTbl (RelationScope (plainRef [Ident "t"])) UnknownDDLBarrier "REINDEX TABLE"
+
+                fRdxSch <- parseSingleFacts PostgreSQL "REINDEX SCHEMA s;"
+                assertHasBarrier fRdxSch GlobalScope UnknownDDLBarrier "REINDEX SCHEMA"
+
+                fRdxSq <- parseSingleFacts SQLite "REINDEX;"
+                assertHasBarrier fRdxSq GlobalScope UnknownDDLBarrier "SQLite REINDEX"
+
+                -- DESCRIBE / SUMMARIZE / EXISTS / EXCHANGE
+                fDescRel <- parseSingleFacts DuckDB "DESCRIBE t;"
+                assertEqual "DESCRIBE t has zero barriers" [] (factBarriers fDescRel)
+                assertEqual
+                    "DESCRIBE t reads schema"
+                    [ReadFact (plainRef [Ident "t"]) ReadSchema [] False]
+                    (readFacts fDescRel)
+
+                fSumRel <- parseSingleFacts DuckDB "SUMMARIZE t;"
+                assertEqual "SUMMARIZE t has zero barriers" [] (factBarriers fSumRel)
+                assertEqual
+                    "SUMMARIZE t reads data"
+                    [ReadFact (plainRef [Ident "t"]) ReadData [] False]
+                    (readFacts fSumRel)
+
+                fDescCh <- parseSingleFacts ClickHouse "DESCRIBE numbers(5);"
+                assertEqual "DESCRIBE numbers(5) has zero barriers" [] (factBarriers fDescCh)
+
+                fDescQ <- parseSingleFacts DuckDB "DESCRIBE (SELECT abs(a) FROM t);"
+                assertEqual "DESCRIBE query with pure builtin has zero barriers" [] (factBarriers fDescQ)
+                assertEqual
+                    "DESCRIBE query reads schema"
+                    [ReadFact (plainRef [Ident "t"]) ReadSchema [Ident "a"] False]
+                    (readFacts fDescQ)
+
+                fDescBare <- parseSingleFacts DuckDB "DESCRIBE;"
+                assertHasBarrier fDescBare GlobalScope UnknownStatementBarrier "bare DESCRIBE"
+
+                fExTbl <- parseSingleFacts ClickHouse "EXISTS TABLE t;"
+                assertEqual "EXISTS TABLE has zero barriers" [] (factBarriers fExTbl)
+                assertEqual
+                    "EXISTS TABLE reads schema"
+                    [ReadFact (plainRef [Ident "t"]) ReadSchema [] False]
+                    (readFacts fExTbl)
+
+                fExDict <- parseSingleFacts ClickHouse "EXISTS DICTIONARY d;"
+                assertHasBarrier fExDict GlobalScope UnknownStatementBarrier "EXISTS DICTIONARY"
+
+                fExchTbl <- parseSingleFacts ClickHouse "EXCHANGE TABLES t1 AND t2;"
+                assertNoGlobal fExchTbl "EXCHANGE TABLES"
+                assertEqual
+                    "EXCHANGE TABLES reads both schemas"
+                    [ ReadFact (plainRef [Ident "t1"]) ReadSchema [] False
+                    , ReadFact (plainRef [Ident "t2"]) ReadSchema [] False
+                    ]
+                    (readFacts fExchTbl)
+                assertHasBarrier
+                    fExchTbl
+                    (RelationScope (plainRef [Ident "t1"]))
+                    UnknownDDLBarrier
+                    "EXCHANGE TABLES t1"
+                assertHasBarrier
+                    fExchTbl
+                    (RelationScope (plainRef [Ident "t2"]))
+                    UnknownDDLBarrier
+                    "EXCHANGE TABLES t2"
+
+                fExchDict <- parseSingleFacts ClickHouse "EXCHANGE DICTIONARIES d1 AND d2;"
+                assertHasBarrier fExchDict GlobalScope UnknownStatementBarrier "EXCHANGE DICTIONARIES"
+
+                -- DO / CALL / opaque session & extensions
+                fDoPure <- parseSingleFacts MySQL "DO 1 + 1, (SELECT a FROM t);"
+                assertEqual "MySQL pure DO has zero barriers" [] (factBarriers fDoPure)
+
+                fDoSide <- parseSingleFacts MySQL "DO GET_LOCK('k', 1);"
+                assertHasBarrier fDoSide GlobalScope UnknownStatementBarrier "MySQL DO GET_LOCK"
+
+                fDoPg <- parseSingleFacts PostgreSQL "DO $$ BEGIN NULL; END $$;"
+                assertHasBarrier fDoPg GlobalScope UnknownStatementBarrier "PG DO block"
+
+                fCallMy <- parseSingleFacts MySQL "CALL p(1);"
+                assertHasBarrier fCallMy GlobalScope UnknownStatementBarrier "MySQL CALL"
+
+                fType <- parseSingleFacts PostgreSQL "CREATE TYPE mood AS ENUM ('a', 'b');"
+                assertHasBarrier fType GlobalScope UnknownStatementBarrier "CREATE TYPE"
+
+                fDropStat <- parseSingleFacts PostgreSQL "DROP STATISTICS s0;"
+                assertHasBarrier fDropStat GlobalScope UnknownStatementBarrier "DROP STATISTICS"
+
+                fSetUnk <- parseSingleFacts PostgreSQL "SET work_mem = '64MB';"
+                assertHasBarrier fSetUnk GlobalScope UnknownSessionEffectBarrier "unmodeled SET"
+
+                fRstUnk <- parseSingleFacts PostgreSQL "RESET work_mem;"
+                assertHasBarrier fRstUnk GlobalScope UnknownSessionEffectBarrier "unmodeled RESET"
+        , testCase "scoped metadata DDL isolates unrelated tables during backward slicing" do
+            let script =
+                    BSC.unlines
+                        [ "CREATE TABLE u (x INT);"
+                        , "INSERT INTO u VALUES (1);"
+                        , "CREATE TABLE t (a INT);"
+                        , "COMMENT ON TABLE t IS 'doc';"
+                        , "CREATE POLICY p ON t FOR SELECT USING (a > 0);"
+                        , "VACUUM t;"
+                        , "REINDEX TABLE t;"
+                        , "SELECT x FROM u;"
+                        ]
+            case parseFrontend (defaultParseOptions PostgreSQL) script of
+                Left err -> assertFailure (show err)
+                Right parsed -> do
+                    let graph = analyzeStatements (parsedInitialSession parsed) (parsedUnits parsed)
+                        deps = backwardSliceFast 8 graph
+                    assertEqual
+                        "slice of SELECT x FROM u keeps only statements 1, 2, 8"
+                        (IntSet.fromList [1, 2, 8])
+                        deps
+        , testCase "VACUUM (ANALYZE 'off') reads schema only while VACUUM (ANALYZE 'on') reads data" do
+            fOff <- parseSingleFacts PostgreSQL "VACUUM (ANALYZE 'off') t;"
+            assertEqual
+                "ANALYZE 'off' uses ReadSchema"
+                [ReadOp (ReadFact (plainRef [Ident "t"]) ReadSchema [] False)]
+                (factOps fOff)
+            fOn <- parseSingleFacts PostgreSQL "VACUUM (ANALYZE 'on') t;"
+            assertEqual
+                "ANALYZE 'on' uses ReadData"
+                [ReadOp (ReadFact (plainRef [Ident "t"]) ReadData [] False)]
+                (factOps fOn)
+        , testCase "Create and Explain extractors never duplicate pre-existing barriers" do
+            forM_ [PostgreSQL, MySQL, SQLite] \d -> do
+                ft <- parseSingleFacts d "CREATE TABLE t (x TIMESTAMP DEFAULT CURRENT_TIMESTAMP);"
+                assertEqual (show d <> " CREATE TABLE barrier count") 1 (length (factBarriers ft))
+            fi <- parseSingleFacts PostgreSQL "CREATE INDEX idx ON t (custom_fn(x));"
+            assertEqual "CREATE INDEX barrier count" 1 (length (factBarriers fi))
+            fv <- parseSingleFacts PostgreSQL "CREATE VIEW v AS SELECT custom_fn(1);"
+            assertEqual "CREATE VIEW barrier count" 1 (length (factBarriers fv))
+            fvt <- parseSingleFacts SQLite "CREATE VIRTUAL TABLE vt USING fts5(a);"
+            assertEqual "CREATE VIRTUAL TABLE barrier count" 1 (length (factBarriers fvt))
+            fr <- parseSingleFacts PostgreSQL "CREATE RULE r AS ON INSERT TO t DO ALSO SELECT custom_fn(1);"
+            assertEqual "CREATE RULE barrier count" 2 (length (factBarriers fr))
+            assertEqual
+                "CREATE RULE UnknownStatementBarrier count"
+                1
+                (length [b | b <- factBarriers fr, barrierReason b == UnknownStatementBarrier])
+            assertEqual
+                "CREATE RULE UnknownDDLBarrier count"
+                1
+                (length [b | b <- factBarriers fr, barrierReason b == UnknownDDLBarrier])
+            fp <- parseSingleFacts PostgreSQL "CREATE POLICY p ON t USING (custom_fn(a) > 0);"
+            assertEqual "CREATE POLICY barrier count" 2 (length (factBarriers fp))
+            assertEqual
+                "CREATE POLICY UnknownStatementBarrier count"
+                1
+                (length [b | b <- factBarriers fp, barrierReason b == UnknownStatementBarrier])
+            assertEqual
+                "CREATE POLICY UnknownDDLBarrier count"
+                1
+                (length [b | b <- factBarriers fp, barrierReason b == UnknownDDLBarrier])
+            fePlan <- parseSingleFacts PostgreSQL "EXPLAIN SELECT custom_fn(1) FROM t;"
+            assertEqual "EXPLAIN barrier count" 0 (length (factBarriers fePlan))
+            fe <- parseSingleFacts PostgreSQL "EXPLAIN ANALYZE SELECT custom_fn(1) FROM t;"
+            assertEqual "EXPLAIN ANALYZE barrier count" 1 (length (factBarriers fe))
+        , testCase "ALTER TABLE/VIEW OWNER TO and view options scope barriers to the target relation" do
+            fTblOwn <- parseSingleFacts PostgreSQL "ALTER TABLE t OWNER TO u;"
+            assertEqual
+                "ALTER TABLE OWNER TO scopes to RelationScope t"
+                [ScopedBarrier (RelationScope (plainRef [Ident "t"])) UnknownAlterBarrier (Just "OWNER TO u")]
+                (factBarriers fTblOwn)
+            fViewOwn <- parseSingleFacts PostgreSQL "ALTER VIEW v OWNER TO u;"
+            assertEqual
+                "ALTER VIEW OWNER TO scopes to RelationScope v"
+                [ ScopedBarrier
+                    (RelationScope (plainRef [Ident "v"]))
+                    UnknownViewBarrier
+                    (Just "ALTER VIEW v OWNER TO u")
+                ]
+                (factBarriers fViewOwn)
+            fViewSet <- parseSingleFacts PostgreSQL "ALTER VIEW v SET (security_invoker = true);"
+            assertEqual
+                "ALTER VIEW SET scopes to RelationScope v"
+                [ ScopedBarrier
+                    (RelationScope (plainRef [Ident "v"]))
+                    UnknownViewBarrier
+                    (Just "ALTER VIEW v SET (security_invoker = true)")
+                ]
+                (factBarriers fViewSet)
+        , testCase "GrammarProfile Native vs ParseOnly invariant holds across modeled and fenced constructs" do
+            let isUnknownBarrier b =
+                    barrierReason b
+                        `elem` [ UnknownStatementBarrier
+                               , UnknownDDLBarrier
+                               , UnknownAlterBarrier
+                               , UnknownViewBarrier
+                               ]
+                assertNativeNoUnknown dialect sql = do
+                    f <- parseSingleFacts dialect sql
+                    assertBool
+                        ( show dialect
+                            <> " Native construct emitted unknown barrier: "
+                            <> show sql
+                            <> " => "
+                            <> show (factBarriers f)
+                        )
+                        (not (any isUnknownBarrier (factBarriers f)))
+                assertParseOnlyFenced dialect sql = do
+                    f <- parseSingleFacts dialect sql
+                    assertBool
+                        (show dialect <> " ParseOnly construct must emit at least one barrier: " <> show sql)
+                        (not (null (factBarriers f)))
+
+            -- Native constructs must never hit Unknown*Barrier.
+            let pgG = dialectGrammar (dialectProfile PostgreSQL)
+            assertEqual
+                "PostgreSQL ObjSchema Create tier"
+                Native
+                (cosCreate (createSpecOf pgG ObjSchema))
+            assertNativeNoUnknown PostgreSQL "CREATE SCHEMA s;"
+            assertNativeNoUnknown PostgreSQL "DROP SCHEMA s;"
+            assertNativeNoUnknown PostgreSQL "CREATE SEQUENCE seq1;"
+            assertNativeNoUnknown PostgreSQL "DROP SEQUENCE seq1;"
+            assertNativeNoUnknown PostgreSQL "REFRESH MATERIALIZED VIEW mv;"
+            assertNativeNoUnknown PostgreSQL "TRUNCATE TABLE t;"
+            assertNativeNoUnknown MySQL "CREATE DATABASE d1;"
+            assertNativeNoUnknown MySQL "RENAME TABLE t1 TO t2;"
+            assertNativeNoUnknown DuckDB "SUMMARIZE t;"
+            assertNativeNoUnknown ClickHouse "EXISTS TABLE t;"
+
+            -- Unmodeled DDL/Utility constructs must be declared ParseOnly (not Native) and fence conservatively.
+            assertEqual
+                "PostgreSQL ObjStatistics Create tier"
+                ParseOnly
+                (cosCreate (createSpecOf pgG ObjStatistics))
+            assertEqual
+                "PostgreSQL ObjStatistics Drop tier"
+                ParseOnly
+                (dosDrop (dropSpecOf pgG ObjStatistics))
+            assertEqual
+                "PostgreSQL ObjFunction Drop tier"
+                ParseOnly
+                (dosDrop (dropSpecOf pgG ObjFunction))
+            assertEqual "PostgreSQL dropRoutineArgTypes tier" ParseOnly (dropRoutineArgTypes (gramDrop pgG))
+            assertEqual "PostgreSQL utilShow tier" ParseOnly (utilShow (gramUtility pgG))
+            assertEqual "PostgreSQL utilCommentOn tier" ParseOnly (utilCommentOn (gramUtility pgG))
+            assertEqual "PostgreSQL utilAnalyze tier" ParseOnly (utilAnalyze (gramUtility pgG))
+            assertParseOnlyFenced PostgreSQL "SHOW server_version;"
+            assertParseOnlyFenced PostgreSQL "COMMENT ON TABLE t IS 'doc';"
+            assertParseOnlyFenced PostgreSQL "CREATE STATISTICS s ON a, b FROM t;"
+            assertParseOnlyFenced PostgreSQL "DROP STATISTICS s;"
+            assertParseOnlyFenced PostgreSQL "DROP FUNCTION f(int);"
+            assertParseOnlyFenced ClickHouse "OPTIMIZE TABLE t FINAL;"
+            assertParseOnlyFenced ClickHouse "SHOW TABLES;"
+            assertParseOnlyFenced DuckDB "INSTALL tpch;"
         ]

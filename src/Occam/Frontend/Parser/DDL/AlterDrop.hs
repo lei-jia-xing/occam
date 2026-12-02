@@ -1,4 +1,13 @@
--- | DROP and ALTER statement parsers.
+{- | DROP and ALTER statement parsers.
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L2094,#L6916): https://www.postgresql.org/docs/18/sql-altertable.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L7947,#L12733): https://dev.mysql.com/doc/refman/8.4/en/alter-table.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L7200,#L13028): https://mariadb.com/kb/en/alter-table/
+- SQLite 3.53 (version-3.53.3, src/parse.y#L1698): https://www.sqlite.org/lang_altertable.html
+- DuckDB 1.5 (v1.5.5, src/parser/parser.cpp#L221): https://duckdb.org/docs/1.5/sql/statements/alter_table
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/ParserAlterQuery.cpp#L27, src/Parsers/ParserDropQuery.cpp#L188): https://clickhouse.com/docs/sql-reference/statements/alter
+-}
 module Occam.Frontend.Parser.DDL.AlterDrop (
     parseDrop,
     parseAlter,
@@ -6,13 +15,14 @@ module Occam.Frontend.Parser.DDL.AlterDrop (
     parseDropBehavior,
 ) where
 
-import Control.Monad (when)
+import Control.Monad (unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Data.ByteString (ByteString)
 import Data.Foldable (traverse_)
-import Data.Functor (($>))
+import Data.Functor (void, ($>))
 import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Set qualified as Set
 import Occam.Frontend.AST.DDL
 import Occam.Frontend.AST.DML (Assignment (..))
 import Occam.Frontend.AST.Expr
@@ -23,6 +33,7 @@ import Occam.Frontend.Parser.DDL.CreateTable (
     parseColumnDef,
     parseColumnDefWith,
     parseIfNotExists,
+    parseOptionalOnCluster,
     parsePartitionBoundSpec,
     parseTableConstraint,
     parseTableOption,
@@ -32,8 +43,19 @@ import Occam.Frontend.Parser.DDL.CreateTable (
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query (parseQuery)
 import Occam.Frontend.Span (Located (..), mergeSpan)
-import Occam.Parser.Dialect (DialectFeature (..))
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Parser.Grammar (
+    AlterGrammar (..),
+    DropGrammar (dropSpecs),
+    DropObjectSpec (..),
+    GrammarProfile (..),
+    ObjectTargetKind (..),
+    OnTablePolicy (..),
+    TableGrammar (..),
+    TableOptionGrammar (..),
+    dropSpecOf,
+    isSupported,
+ )
+import Occam.Parser.Grammar qualified as Grammar
 
 -- | Consume optional @IF EXISTS@ and report whether it occurred.
 parseIfExists :: P Bool
@@ -43,13 +65,40 @@ parseIfExists = isJust <$> whenWord "IF" (expectWordCI "EXISTS")
 -- DROP
 -- ---------------------------------------------------------------------------
 
+dropTargetKind :: DropObject -> ObjectTargetKind
+dropTargetKind = \case
+    DropTable -> ObjTable
+    DropIndex -> ObjIndex
+    DropView -> ObjView
+    DropMaterializedView -> ObjMaterializedView
+    DropSequence -> ObjSequence
+    DropSchema -> ObjSchema
+    DropDatabase -> ObjDatabase
+    DropTrigger -> ObjTrigger
+    DropFunction -> ObjFunction
+    DropProcedure -> ObjProcedure
+    DropAggregate -> ObjAggregate
+    DropStatistics -> ObjStatistics
+    DropConversion -> ObjConversion
+    DropPolicy -> ObjPolicy
+    DropRule -> ObjRule
+    DropMacro -> ObjMacro
+    DropType -> ObjType
+    DropDictionary -> ObjDictionary
+    DropSecret -> ObjSecret
+
 -- | Parse a DROP statement with IF EXISTS, name list, and behavior.
 parseDrop :: P (Located DropStmt)
 parseDrop = withLocated do
     _ <- expectWordCI "DROP"
     tempTokOpt <- matchWordCI "TEMPORARY"
+    persistentTokOpt <- if isJust tempTokOpt then pure Nothing else matchWordCI "PERSISTENT"
     traverse_
-        (\tok -> requireDialectP [MySQL, MariaDB, ClickHouse] (locSpan tok) "DROP TEMPORARY")
+        ( \tok -> do
+            anyTemp <- asksGrammar (any (isSupported . dosTemporary) . dropSpecs . gramDrop)
+            unless anyTemp $
+                throwParse ParseUnsupported (locSpan tok) "DROP TEMPORARY is not supported"
+        )
         tempTokOpt
     (objTok, objRaw) <-
         currentWord >>= maybe (unexpectedHere "expected an object type after DROP") pure
@@ -58,92 +107,148 @@ parseDrop = withLocated do
         if upper == "MATERIALIZED"
             then do
                 materializedTok <- expectWordCI "MATERIALIZED"
-                requireFeatureP FeatureDropMaterializedViews (locSpan materializedTok) "DROP MATERIALIZED VIEW"
+                _ <-
+                    requireSupport
+                        (dosDrop . flip dropSpecOf ObjMaterializedView)
+                        (locSpan materializedTok)
+                        "DROP MATERIALIZED VIEW"
                 viewTok <- expectWordCI "VIEW"
                 pure (DropMaterializedView, mergeSpan (locSpan materializedTok) (locSpan viewTok))
             else (,locSpan objTok) <$> parseDropObjectWord upper objTok
+    let kind = dropTargetKind dropObj
     traverse_
-        ( \tok -> case dropObj of
-            DropTable -> requireDialectP [MySQL, MariaDB, ClickHouse] (locSpan tok) "DROP TEMPORARY TABLE"
-            DropView -> requireDialectP [ClickHouse] (locSpan tok) "DROP TEMPORARY VIEW"
-            DropSequence -> requireDialectP [MariaDB] (locSpan tok) "DROP TEMPORARY SEQUENCE"
-            _ -> throwParse ParseUnsupported (locSpan tok) "TEMPORARY is only valid for DROP TABLE/VIEW/SEQUENCE"
+        ( \tok ->
+            requireSupport
+                (dosTemporary . flip dropSpecOf kind)
+                (locSpan tok)
+                ("DROP TEMPORARY " <> decodeBS upper)
         )
         tempTokOpt
+    traverse_
+        ( \tok -> do
+            when (dropObj /= DropSecret) $
+                throwParse
+                    ParseUnsupported
+                    (locSpan tok)
+                    ("DROP PERSISTENT " <> decodeBS upper <> " is not supported")
+            void
+                (requireSupport (dosTemporary . flip dropSpecOf ObjSecret) (locSpan tok) "DROP PERSISTENT SECRET")
+        )
+        persistentTokOpt
     ifExists <- parseIfExists
-    names <- parseCommaSeparated parseName
-    onTable <- whenWordTok "ON" \tok -> do
-        case dropObj of
-            DropIndex ->
-                requireDialectP [MySQL, MariaDB, ClickHouse] (locSpan tok) "DROP INDEX ... ON table"
-            DropTrigger ->
-                requireDialectP [PostgreSQL] (locSpan tok) "DROP TRIGGER ... ON table"
-            DropPolicy ->
-                requireDialectP [PostgreSQL] (locSpan tok) "DROP POLICY ... ON table"
-            DropRule ->
-                requireDialectP [PostgreSQL] (locSpan tok) "DROP RULE ... ON table"
-            _ ->
-                unexpectedUnsupported tok "DROP ... ON table is not valid for this object type"
-        parseName
-    mysqlLike <- (||) <$> isDialect MySQL <*> isDialect MariaDB
-    ch <- isDialect ClickHouse
-    let isIndexDrop = case dropObj of
-            DropIndex -> True
-            _ -> False
-        requiresOn = case dropObj of
-            DropTrigger -> True
-            DropPolicy -> True
-            DropRule -> True
-            _ -> False
+    let parseDropTarget = do
+            name <- parseName
+            when (dropObj `elem` [DropFunction, DropProcedure, DropAggregate]) $
+                peekTok >>= \case
+                    Just (L lpSp TokLParen) -> do
+                        _ <-
+                            requireSupport
+                                (Grammar.dropRoutineArgTypes . gramDrop)
+                                lpSp
+                                ("DROP " <> decodeBS upper <> " argument list")
+                        _ <- advanceTok
+                        parseDropRoutineArgList (dropObj == DropAggregate)
+                    _ -> pure ()
+            pure name
+    names <- parseCommaSeparated parseDropTarget
+    when (length names > 1) $
+        void (requireSupport (Grammar.dropMultiTarget . gramDrop) objSpan "multi-target DROP")
+    when (dropObj == DropSecret) $
+        void (whenWord "FROM" parseNamePart)
+    spec <- asksGrammar (`dropSpecOf` kind)
+    isOnCluster <- (&&) <$> wordIsAt 0 "ON" <*> wordIsAt 1 "CLUSTER"
+    onTable <-
+        if dosOnTable spec == OnTableForbidden && isOnCluster
+            then pure Nothing
+            else whenWordTok "ON" \tok -> do
+                when (dosOnTable spec == OnTableForbidden) $
+                    unexpectedUnsupported tok "DROP ... ON table is not supported for this object type"
+                parseName
     when
-        ((mysqlLike || ch) && isIndexDrop && isNothing onTable)
-        (throwParse ParseUnsupported objSpan "DROP INDEX requires ON table in MySQL/MariaDB/ClickHouse")
-    postgres <- isDialect PostgreSQL
-    when
-        (postgres && requiresOn && isNothing onTable)
-        (throwParse ParseUnsupported objSpan "DROP TRIGGER/POLICY/RULE requires ON table in PostgreSQL")
+        (dosOnTable spec == OnTableRequired && isNothing onTable)
+        (throwParse ParseUnsupported objSpan ("DROP " <> decodeBS upper <> " requires ON table"))
+    parseOptionalOnCluster
     behavior <- parseDropBehavior
-    sqlite <- isDialect SQLite
-    when (sqlite && isJust behavior) $
-        throwParse ParseUnsupported objSpan "SQLite does not support CASCADE or RESTRICT in DROP"
+    when (isJust behavior) do
+        void (requireSupport (Grammar.dropBehavior . gramDrop) objSpan "DROP ... CASCADE/RESTRICT")
     syncFlag <-
         isJust <$> whenWordTok "SYNC" \tok ->
-            requireDialectP [ClickHouse] (locSpan tok) "DROP ... SYNC"
+            requireSupport (Grammar.dropSync . gramDrop) (locSpan tok) "DROP ... SYNC"
     pure (DropStmt (isJust tempTokOpt) (L objSpan dropObj) ifExists names onTable behavior syncFlag)
+    where
+        parseDropRoutineArgList :: Bool -> P ()
+        parseDropRoutineArgList allowStar = do
+            mt <- peekToken
+            isOrderBy <- (&&) <$> wordIsAt 0 "ORDER" <*> wordIsAt 1 "BY"
+            case mt of
+                Just TokRParen -> void advanceTok
+                Just TokStar
+                    | allowStar -> do
+                        void advanceTok
+                        void (expectTok TokRParen)
+                _ -> do
+                    unless isOrderBy $
+                        void (parseCommaSeparated parseDropRoutineArg)
+                    void $ whenWord "ORDER" do
+                        _ <- expectWordCI "BY"
+                        void (parseCommaSeparated parseDropRoutineArg)
+                    void (expectTok TokRParen)
+
+        parseDropRoutineArg :: P ()
+        parseDropRoutineArg = do
+            void (matchAnyWordCI ["IN", "OUT", "INOUT", "VARIADIC"])
+            mw0 <- currentWord
+            mw1 <- wordAt 1
+            isBy2 <- wordIsAt 2 "BY"
+            let isTypeFollow w0 w1 =
+                    wordIn
+                        [ "PRECISION"
+                        , "VARYING"
+                        , "UNSIGNED"
+                        , "ZEROFILL"
+                        , "SIGNED"
+                        , "CHARACTER"
+                        , "COLLATE"
+                        , "WITH"
+                        , "WITHOUT"
+                        , "ARRAY"
+                        ]
+                        w1
+                        || (asciiEqCI "ORDER" w1 && isBy2)
+                        || ( asciiEqCI "INTERVAL" w0
+                                && wordIn ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"] w1
+                           )
+            case (mw0, mw1) of
+                (Just (_, w0), Just (_, w1))
+                    | not (asciiEqCI "SETOF" w0)
+                    , not (isTypeFollow w0 w1) ->
+                        void parseNamePart *> void parseTypeName
+                _ -> void parseTypeName
 
 parseDropObjectWord :: ByteString -> SpannedToken -> P DropObject
 parseDropObjectWord upper objTok =
     let sp = locSpan objTok
-        step p = advanceTok *> p
+        step kind obj =
+            advanceTok *> requireSupport (dosDrop . flip dropSpecOf kind) sp ("DROP " <> decodeBS upper) $> obj
      in case upper of
-            "TABLE" -> step (pure DropTable)
-            "INDEX" ->
-                step
-                    ( requireDialectP [PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse] sp "DROP INDEX"
-                        $> DropIndex
-                    )
-            "VIEW" -> step (pure DropView)
-            "SEQUENCE" -> step (requireFeatureP FeatureSequenceDDL sp "DROP SEQUENCE" $> DropSequence)
-            "SCHEMA" ->
-                step
-                    (requireDialectP [PostgreSQL, MySQL, MariaDB, DuckDB] sp "DROP SCHEMA" $> DropSchema)
-            "DATABASE" ->
-                step
-                    (requireDialectP [PostgreSQL, MySQL, MariaDB, ClickHouse] sp "DROP DATABASE" $> DropDatabase)
-            "TRIGGER" ->
-                step (requireDialectP [PostgreSQL, MySQL, MariaDB, SQLite] sp "DROP TRIGGER" $> DropTrigger)
-            "FUNCTION" ->
-                step
-                    (requireDialectP [PostgreSQL, MySQL, MariaDB, DuckDB, ClickHouse] sp "DROP FUNCTION" $> DropFunction)
-            "PROCEDURE" ->
-                step (requireDialectP [PostgreSQL, MySQL, MariaDB] sp "DROP PROCEDURE" $> DropProcedure)
-            "AGGREGATE" ->
-                step (requireDialectP [PostgreSQL] sp "DROP AGGREGATE" $> DropAggregate)
-            "STATISTICS" -> step (requireFeatureP FeatureCreateStatistics sp "DROP STATISTICS" $> DropStatistics)
-            "CONVERSION" -> step (requireDialectP [PostgreSQL] sp "DROP CONVERSION" $> DropConversion)
-            "POLICY" -> step (requireDialectP [PostgreSQL] sp "DROP POLICY" $> DropPolicy)
-            "RULE" -> step (requireDialectP [PostgreSQL] sp "DROP RULE" $> DropRule)
-            "MACRO" -> step (requireFeatureP FeatureCreateMacro sp "DROP MACRO" $> DropMacro)
+            "TABLE" -> step ObjTable DropTable
+            "INDEX" -> step ObjIndex DropIndex
+            "VIEW" -> step ObjView DropView
+            "SEQUENCE" -> step ObjSequence DropSequence
+            "SCHEMA" -> step ObjSchema DropSchema
+            "DATABASE" -> step ObjDatabase DropDatabase
+            "TRIGGER" -> step ObjTrigger DropTrigger
+            "FUNCTION" -> step ObjFunction DropFunction
+            "PROCEDURE" -> step ObjProcedure DropProcedure
+            "AGGREGATE" -> step ObjAggregate DropAggregate
+            "STATISTICS" -> step ObjStatistics DropStatistics
+            "CONVERSION" -> step ObjConversion DropConversion
+            "POLICY" -> step ObjPolicy DropPolicy
+            "RULE" -> step ObjRule DropRule
+            "MACRO" -> step ObjMacro DropMacro
+            "TYPE" -> step ObjType DropType
+            "DICTIONARY" -> step ObjDictionary DropDictionary
+            "SECRET" -> step ObjSecret DropSecret
             _ ->
                 unexpectedUnsupported
                     objTok
@@ -162,7 +267,7 @@ parseAlter = withLocated do
             Just (_, word)
                 | asciiEqCI "VIEW" word -> do
                     sp <- currentSpan
-                    requireDialectP [PostgreSQL, MySQL, MariaDB] sp "ALTER VIEW"
+                    _ <- requireSupport (alterView . gramAlter) sp "ALTER VIEW"
                     pure AlterObjectView
                 | otherwise -> pure AlterObjectTable
             Nothing ->
@@ -176,19 +281,21 @@ parseAlter = withLocated do
         AlterObjectView -> pure False
     table <- parseName
     validatePgRelationName table
+    parseOptionalOnCluster
     actions <- case objectKind of
         AlterObjectTable -> parseCommaSeparated parseAlterAction
         AlterObjectView -> (: []) <$> parseAlterViewAction
     settings <- case objectKind of
         AlterObjectTable ->
             fromMaybe [] <$> whenWordTok "SETTINGS" \tok -> do
-                requireFeatureP FeaturePrewhereSettings (locSpan tok) "ALTER TABLE ... SETTINGS"
+                _ <-
+                    requireSupport (tblOptSettings . tblOptions . gramTable) (locSpan tok) "ALTER TABLE ... SETTINGS"
                 parseCommaSeparated parseSettingItem
         AlterObjectView -> pure []
-    pg <- isDialect PostgreSQL
+    forbidMultiRename <- asksGrammar (alterForbidMultiWithRename . gramAlter)
     case actions of
         firstAct : _ : _
-            | pg && any isPgStandaloneRename actions ->
+            | forbidMultiRename && any isPgStandaloneRename actions ->
                 throwParse
                     ParseUnsupported
                     (locSpan firstAct)
@@ -203,28 +310,28 @@ parseAlter = withLocated do
 parseAlterViewAction :: P (Located AlterAction)
 parseAlterViewAction = withLocated $ evalContT do
     onWordTok "RENAME" \tok -> do
-        requireDialectP [PostgreSQL] (locSpan tok) "ALTER VIEW ... RENAME"
+        _ <- requireSupport (alterViewRename . gramAlter) (locSpan tok) "ALTER VIEW ... RENAME"
         evalContT do
             onWord "COLUMN" (AlterRenameColumn <$> parseNamePart <*> (expectWordCI "TO" *> parseNamePart))
             lift (expectWordCI "TO" *> (AlterRenameTable <$> parseName))
     onWordTok "ALTER" \tok -> do
-        requireDialectP [PostgreSQL] (locSpan tok) "ALTER VIEW ... ALTER COLUMN"
+        _ <- requireSupport (alterViewAlterColumn . gramAlter) (locSpan tok) "ALTER VIEW ... ALTER COLUMN"
         _ <- matchWordCI "COLUMN"
         namePart <- parseNamePart
         evalContT do
             onWord "SET" (expectWordCI "DEFAULT" *> (AlterAlterColumn namePart . AlterSetDefault <$> parseExpr))
             lift (expectWordsCI ["DROP", "DEFAULT"] $> AlterAlterColumn namePart AlterDropDefault)
     onWordTok "SET" \tok -> do
-        requireDialectP [PostgreSQL] (locSpan tok) "ALTER VIEW ... SET"
+        _ <- requireSupport (alterViewSet . gramAlter) (locSpan tok) "ALTER VIEW ... SET"
         AlterViewSetOptions <$> parseParenList parseSettingItem
     onWordTok "RESET" \tok -> do
-        requireDialectP [PostgreSQL] (locSpan tok) "ALTER VIEW ... RESET"
+        _ <- requireSupport (alterViewReset . gramAlter) (locSpan tok) "ALTER VIEW ... RESET"
         AlterViewResetOptions <$> parseParenList parseNamePart
     onWordTok "OWNER" \tok -> do
-        requireDialectP [PostgreSQL] (locSpan tok) "ALTER VIEW ... OWNER TO"
+        _ <- requireSupport (alterViewOwnerTo . gramAlter) (locSpan tok) "ALTER VIEW ... OWNER TO"
         expectWordCI "TO" *> (AlterOwnerTo <$> parseName)
     onWordTok "AS" \tok -> do
-        requireDialectP [MySQL, MariaDB] (locSpan tok) "ALTER VIEW ... AS query"
+        _ <- requireSupport (alterViewAsQuery . gramAlter) (locSpan tok) "ALTER VIEW ... AS query"
         AlterViewAsQuery <$> parseQuery
     lift (unexpectedHere "expected an ALTER VIEW action")
 
@@ -236,26 +343,39 @@ parseAlterAction = withLocated $ evalContT do
     onWord "ALTER" parseAlterColumn
     onWordTok "MODIFY" \tok -> evalContT do
         onWordTok "SETTING" \settingTok -> do
-            requireDialectP [ClickHouse] (locSpan settingTok) "ALTER TABLE ... MODIFY SETTING"
+            _ <-
+                requireSupport
+                    (alterTableModifySetting . gramAlter)
+                    (locSpan settingTok)
+                    "ALTER TABLE ... MODIFY SETTING"
             AlterModifySetting <$> parseCommaSeparated parseSettingItem
         lift do
-            requireDialectP [MySQL, MariaDB, ClickHouse] (locSpan tok) "ALTER TABLE ... MODIFY"
+            _ <- requireSupport (alterTableModifyColumn . gramAlter) (locSpan tok) "ALTER TABLE ... MODIFY"
             _ <- matchWordCI "COLUMN"
-            mysqlLike <- (||) <$> isDialect MySQL <*> isDialect MariaDB
-            col <- parseColumnDefWith (ColumnDefOpts mysqlLike (not mysqlLike))
-            pos <- if mysqlLike then parseOptionalColumnPosition else pure Nothing
+            allowPos <- allowSupport (alterTableColumnPosition . gramAlter)
+            isCH <- asksGrammar (alterTableColumnSyntaxCH . gramAlter)
+            col <- parseColumnDefWith (ColumnDefOpts allowPos isCH)
+            pos <- if allowPos then parseOptionalColumnPosition else pure Nothing
             pure (AlterModifyColumn [col] pos)
     onWordTok "CHANGE" \tok -> do
-        requireDialectP [MySQL, MariaDB] (locSpan tok) "ALTER TABLE ... CHANGE"
+        _ <- requireSupport (alterTableChangeColumn . gramAlter) (locSpan tok) "ALTER TABLE ... CHANGE"
         _ <- matchWordCI "COLUMN"
         oldName <- parseNamePart
         col <- parseColumnDefWith (ColumnDefOpts True False)
         AlterChangeColumn oldName col <$> parseOptionalColumnPosition
     onWordTok "MATERIALIZE" \tok -> do
-        requireDialectP [ClickHouse] (locSpan tok) "ALTER TABLE ... MATERIALIZE TTL"
+        _ <-
+            requireSupport
+                (alterTableMaterializeTtl . gramAlter)
+                (locSpan tok)
+                "ALTER TABLE ... MATERIALIZE TTL"
         expectWordCI "TTL" $> AlterMaterializeTtl
     onWordTok "ATTACH" \tok -> do
-        requireFeatureP FeatureAlterPartitionInherit (locSpan tok) "ALTER TABLE ... ATTACH PARTITION"
+        _ <-
+            requireSupport
+                (alterTablePartitionInherit . gramAlter)
+                (locSpan tok)
+                "ALTER TABLE ... ATTACH PARTITION"
         _ <- expectWordCI "PARTITION"
         part <- parseName
         bound <- evalContT do
@@ -265,35 +385,39 @@ parseAlterAction = withLocated $ evalContT do
                 parsePartitionBoundSpec
         pure (AlterAttachPartition part bound)
     onWordTok "DETACH" \tok -> do
-        requireFeatureP FeatureAlterPartitionInherit (locSpan tok) "ALTER TABLE ... DETACH PARTITION"
+        _ <-
+            requireSupport
+                (alterTablePartitionInherit . gramAlter)
+                (locSpan tok)
+                "ALTER TABLE ... DETACH PARTITION"
         _ <- expectWordCI "PARTITION"
         part <- parseName
         concurrently <- isJust <$> matchWordCI "CONCURRENTLY"
         finalize <- isJust <$> matchWordCI "FINALIZE"
         pure (AlterDetachPartition part concurrently finalize)
     onWordTok "INHERIT" \tok -> do
-        requireFeatureP FeatureAlterPartitionInherit (locSpan tok) "ALTER TABLE ... INHERIT"
+        _ <- requireSupport (alterTablePartitionInherit . gramAlter) (locSpan tok) "ALTER TABLE ... INHERIT"
         parent <- parseName
         validatePgRelationName parent
         pure (AlterInherit parent)
     onWordTok "OWNER" \tok -> do
-        requireDialectP [PostgreSQL] (locSpan tok) "ALTER TABLE ... OWNER TO"
+        _ <- requireSupport (alterTableOwnerTo . gramAlter) (locSpan tok) "ALTER TABLE ... OWNER TO"
         expectWordCI "TO" *> (AlterOwnerTo <$> parseName)
     onWordTok "SET" \tok -> do
-        requireDialectP [PostgreSQL] (locSpan tok) "ALTER TABLE ... SET"
+        _ <- requireSupport (alterTableSetLogged . gramAlter) (locSpan tok) "ALTER TABLE ... SET"
         evalContT do
             onWord "LOGGED" (pure (AlterSetLogged True))
             onWord "UNLOGGED" (pure (AlterSetLogged False))
             lift (unexpectedHere "expected LOGGED or UNLOGGED after ALTER TABLE ... SET")
     onWordTok "UPDATE" \tok -> do
-        requireDialectP [ClickHouse] (locSpan tok) "ALTER TABLE ... UPDATE"
+        _ <- requireSupport (alterTableUpdateDelete . gramAlter) (locSpan tok) "ALTER TABLE ... UPDATE"
         assignments <- parseAlterAssignmentList
         partitions <-
             fromMaybe [] <$> whenWord "IN" (expectWordCI "PARTITION" *> parseCommaSeparated parseExpr)
         _ <- expectWordCI "WHERE"
         AlterUpdate assignments partitions <$> parseExpr
     onWordTok "DELETE" \tok -> do
-        requireDialectP [ClickHouse] (locSpan tok) "ALTER TABLE ... DELETE"
+        _ <- requireSupport (alterTableUpdateDelete . gramAlter) (locSpan tok) "ALTER TABLE ... DELETE"
         partitions <-
             fromMaybe [] <$> whenWord "IN" (expectWordCI "PARTITION" *> parseCommaSeparated parseExpr)
         _ <- expectWordCI "WHERE"
@@ -303,7 +427,8 @@ parseAlterAction = withLocated $ evalContT do
     onWordTok "FORCE" (`pgRls` RlsForce)
     onWordTok "NO" \tok -> evalContT do
         onWord "INHERIT" do
-            requireFeatureP FeatureAlterPartitionInherit (locSpan tok) "ALTER TABLE ... NO INHERIT"
+            _ <-
+                requireSupport (alterTablePartitionInherit . gramAlter) (locSpan tok) "ALTER TABLE ... NO INHERIT"
             parent <- parseName
             validatePgRelationName parent
             pure (AlterNoInherit parent)
@@ -312,33 +437,14 @@ parseAlterAction = withLocated $ evalContT do
         currentWord >>= \case
             Nothing -> unexpectedHere "expected an ALTER TABLE action"
             Just (tok, raw) -> do
-                mysql <- isDialect MySQL
-                mariadb <- isDialect MariaDB
-                if (mysql || mariadb) && wordIn mysqlAlterOptionWords raw
+                optWords <- asksGrammar (alterTableOptionWords . gramAlter)
+                if Set.member (asciiUpperBS raw) optWords
                     then AlterTableOption <$> parseTableOption
                     else throwParse ParseUnsupported (locSpan tok) ("unsupported ALTER TABLE action " <> decodeBS raw)
     where
         pgRls tok act = do
-            requireDialectP [PostgreSQL] (locSpan tok) "ROW LEVEL SECURITY"
+            _ <- requireSupport (alterTableRls . gramAlter) (locSpan tok) "ROW LEVEL SECURITY"
             expectWordsCI ["ROW", "LEVEL", "SECURITY"] $> AlterRowLevelSecurity act
-        mysqlAlterOptionWords =
-            [ "ALGORITHM"
-            , "LOCK"
-            , "ENGINE"
-            , "CHARSET"
-            , "CHARACTER"
-            , "DEFAULT"
-            , "COLLATE"
-            , "ROW_FORMAT"
-            , "AUTO_INCREMENT"
-            , "COMMENT"
-            , "KEY_BLOCK_SIZE"
-            , "PACK_KEYS"
-            , "STATS_PERSISTENT"
-            , "STATS_AUTO_RECALC"
-            , "DELAY_KEY_WRITE"
-            , "COMPRESSION"
-            ]
 
 parseAlterAssignmentList :: P [Located Assignment]
 parseAlterAssignmentList = parseCommaSeparated parseAlterAssignment
@@ -360,24 +466,24 @@ parseAlterAdd = evalContT do
                 currentHeadWord >>= \case
                     Just w
                         | wordIn ["CONSTRAINT", "PRIMARY", "FOREIGN", "CHECK", "UNIQUE", "FULLTEXT", "LIKE"] w -> do
-                            rejectSQLiteAlterAdd
+                            rejectAddOnlyColumn
                             AlterAddConstraint <$> parseTableConstraint
                         | wordIn ["INDEX", "KEY"] w -> do
-                            rejectSQLiteAlterAdd
+                            rejectAddOnlyColumn
                             sp <- currentSpan
-                            requireDialectP [MySQL, MariaDB] sp "ALTER TABLE ... ADD INDEX"
+                            _ <- requireSupport (alterTableAddIndex . gramAlter) sp "ALTER TABLE ... ADD INDEX"
                             uncurry AlterAddIndex <$> parseAlterAddIndexBody
                     _ -> parseAlterAddColumns
             _ -> parseAlterAddColumns
     where
-        rejectSQLiteAlterAdd = do
-            sqlite <- isDialect SQLite
-            when sqlite $ do
+        rejectAddOnlyColumn = do
+            addOnlyCol <- asksGrammar (alterTableAddOnlyColumn . gramAlter)
+            when addOnlyCol $ do
                 sp <- currentSpan
                 throwParse
                     ParseUnsupported
                     sp
-                    "SQLite supports only ALTER TABLE ... ADD COLUMN"
+                    "dialect supports only ALTER TABLE ... ADD COLUMN"
 
 parseAlterAddColumns :: P AlterAction
 parseAlterAddColumns = do
@@ -389,9 +495,9 @@ parseAlterAddColumns = do
             cols <- parseParenList parseColumnDef
             pure (AlterAddColumn ifNotExists cols Nothing)
         _ -> do
-            mysqlLike <- (||) <$> isDialect MySQL <*> isDialect MariaDB
-            col <- parseColumnDefWith (ColumnDefOpts mysqlLike True)
-            pos <- if mysqlLike then parseOptionalColumnPosition else pure Nothing
+            allowPos <- allowSupport (alterTableColumnPosition . gramAlter)
+            col <- parseColumnDefWith (ColumnDefOpts allowPos True)
+            pos <- if allowPos then parseOptionalColumnPosition else pure Nothing
             pure (AlterAddColumn ifNotExists [col] pos)
 
 parseOptionalColumnPosition :: P (Maybe (Located ColumnPosition))
@@ -413,29 +519,29 @@ parseAlterDrop :: P AlterAction
 parseAlterDrop = evalContT do
     onWord "COLUMN" (AlterDropColumn <$> parseIfExists <*> parseNamePart <*> parseDropBehavior)
     onWordTok "CONSTRAINT" \tok -> do
-        rejectSQLiteAlterDrop tok
+        rejectDropOnlyColumn tok
         AlterDropConstraint <$> parseIfExists <*> parseNamePart <*> parseDropBehavior
     onWordTok "INDEX" \tok -> do
-        rejectSQLiteAlterDrop tok
+        rejectDropOnlyColumn tok
         AlterDropIndex <$> parseIfExists <*> parseNamePart <*> parseDropBehavior
     onWordTok "KEY" \tok -> do
-        rejectSQLiteAlterDrop tok
+        rejectDropOnlyColumn tok
         AlterDropIndex <$> parseIfExists <*> parseNamePart <*> parseDropBehavior
     onWordTok "PRIMARY" \tok -> do
-        rejectSQLiteAlterDrop tok
+        rejectDropOnlyColumn tok
         expectWordCI "KEY" $> AlterDropPrimaryKey
     onWordTok "FOREIGN" \tok -> do
-        rejectSQLiteAlterDrop tok
+        rejectDropOnlyColumn tok
         expectWordCI "KEY" *> (AlterDropConstraint False <$> parseNamePart <*> parseDropBehavior)
     lift (AlterDropColumn <$> parseIfExists <*> parseNamePart <*> parseDropBehavior)
     where
-        rejectSQLiteAlterDrop tok = do
-            sqlite <- isDialect SQLite
-            when sqlite $
+        rejectDropOnlyColumn tok = do
+            dropOnlyCol <- asksGrammar (alterTableDropOnlyColumn . gramAlter)
+            when dropOnlyCol $
                 throwParse
                     ParseUnsupported
                     (locSpan tok)
-                    "SQLite supports only ALTER TABLE ... DROP [COLUMN]"
+                    "dialect supports only ALTER TABLE ... DROP [COLUMN]"
 
 parseAlterRename :: P AlterAction
 parseAlterRename = evalContT do
@@ -460,7 +566,11 @@ parseAlterColumn = do
             lift (expectWordsCI ["NOT", "NULL"] $> AlterDropNotNull)
         onWord "TYPE" parseAlterType
         onWordTok "ADD" \tok -> do
-            requireDialectP [PostgreSQL] (locSpan tok) "ALTER COLUMN ... ADD GENERATED AS IDENTITY"
+            _ <-
+                requireSupport
+                    (alterColumnGeneratedIdentity . gramAlter)
+                    (locSpan tok)
+                    "ALTER COLUMN ... ADD GENERATED AS IDENTITY"
             _ <- expectWordCI "GENERATED"
             isAlways <- evalContT do
                 onWord "ALWAYS" (pure True)
@@ -470,7 +580,7 @@ parseAlterColumn = do
             opts <- whenTok TokLParen (parseTableOptionList [] <* expectTok TokRParen)
             pure (AlterAddIdentity isAlways (maybe [] reverse opts))
         onWordTok "OPTIONS" \tok -> do
-            requireDialectP [PostgreSQL] (locSpan tok) "ALTER COLUMN ... OPTIONS"
+            _ <- requireSupport (alterColumnOptions . gramAlter) (locSpan tok) "ALTER COLUMN ... OPTIONS"
             AlterColumnOptions <$> parseParenList parseGenericOption
         lift (unexpectedHere "expected SET, DROP, TYPE, ADD, or OPTIONS after ALTER COLUMN name")
     pure (AlterAlterColumn namePart action)
@@ -478,7 +588,8 @@ parseAlterColumn = do
         parseAlterType = do
             ty <- parseTypeName
             usingExpr <- whenWordTok "USING" \tok -> do
-                requireDialectP [PostgreSQL] (locSpan tok) "ALTER COLUMN ... TYPE ... USING"
+                _ <-
+                    requireSupport (alterColumnTypeUsing . gramAlter) (locSpan tok) "ALTER COLUMN ... TYPE ... USING"
                 parseExpr
             pure (AlterType ty usingExpr)
 

@@ -1,4 +1,13 @@
--- | CREATE dispatch and schema-object parsers.
+{- | CREATE dispatch and schema-object parsers.
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L4707,#L5900,#L6014,#L8195,#L8360,#L11286): https://www.postgresql.org/docs/18/sql-commands.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L3269): https://dev.mysql.com/doc/refman/8.4/en/create-view.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L2494): https://mariadb.com/kb/en/data-definition/
+- SQLite 3.53 (version-3.53.3, src/parse.y#L211): https://www.sqlite.org/lang_createindex.html
+- DuckDB 1.5 (v1.5.5, src/parser/parser.cpp#L221): https://duckdb.org/docs/1.5/sql/statements/overview
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/ParserCreateQuery.cpp#L1565,#L1960): https://clickhouse.com/docs/sql-reference/statements/create/view
+-}
 module Occam.Frontend.Parser.DDL.CreateObject (
     parseCreate,
 ) where
@@ -13,6 +22,7 @@ import Data.Foldable (traverse_)
 import Data.Functor (($>))
 import Data.HashSet qualified as HashSet
 import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Set qualified as Set
 import Occam.Frontend.AST.DDL
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
@@ -22,6 +32,7 @@ import Occam.Frontend.Parser.DDL.CreateTable (
     parseColumnDef,
     parseCreateTable,
     parseIfNotExists,
+    parseOptionalOnCluster,
     parseOptionalWithData,
     parseTableOption,
     parseTableOptionList,
@@ -29,8 +40,17 @@ import Occam.Frontend.Parser.DDL.CreateTable (
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query
 import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan, spanIsEmpty, spanStart)
-import Occam.Parser.Dialect (DialectFeature (..))
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Parser.Grammar (
+    CreateObjectSpec (..),
+    GrammarProfile (..),
+    IndexGrammar (..),
+    ObjectDdlGrammar (..),
+    ObjectTargetKind (..),
+    RoutineSyntaxStyle (..),
+    TableGrammar (..),
+    TriggerBodyStyle (..),
+    createSpecOf,
+ )
 
 -- ---------------------------------------------------------------------------
 -- CREATE
@@ -39,6 +59,7 @@ import Occam.Parser.Types (SQLDialect (..))
 data CreateFlags = CreateFlags
     { cfOrReplace :: !(Maybe ByteSpan)
     , cfTemp :: !(Maybe ByteSpan)
+    , cfPersistent :: !(Maybe ByteSpan)
     , cfUnlogged :: !(Maybe ByteSpan)
     , cfUnique :: !(Maybe ByteSpan)
     , cfFulltext :: !(Maybe ByteSpan)
@@ -48,7 +69,7 @@ data CreateFlags = CreateFlags
     }
 
 emptyCreateFlags :: CreateFlags
-emptyCreateFlags = CreateFlags Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+emptyCreateFlags = CreateFlags Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
 
 -- | Parse a CREATE statement and its dialect-specific object form.
 parseCreate :: P (Located CreateStmt)
@@ -70,10 +91,34 @@ parseCreate = withLocated do
             , createObject = obj
             }
 
+toCreateTargetKind :: ByteString -> Bool -> Maybe ObjectTargetKind
+toCreateTargetKind objRaw isMat = case objRaw of
+    "TABLE" -> Just ObjTable
+    "INDEX" -> Just ObjIndex
+    "VIEW" -> Just (if isMat then ObjMaterializedView else ObjView)
+    "SEQUENCE" -> Just ObjSequence
+    "SCHEMA" -> Just ObjSchema
+    "DATABASE" -> Just ObjDatabase
+    "STATISTICS" -> Just ObjStatistics
+    "MACRO" -> Just ObjMacro
+    "POLICY" -> Just ObjPolicy
+    "RULE" -> Just ObjRule
+    "TRIGGER" -> Just ObjTrigger
+    "FUNCTION" -> Just ObjFunction
+    "PROCEDURE" -> Just ObjProcedure
+    "AGGREGATE" -> Just ObjAggregate
+    "EXTENSION" -> Just ObjExtension
+    "TYPE" -> Just ObjType
+    "DICTIONARY" -> Just ObjDictionary
+    "SECRET" -> Just ObjSecret
+    _ -> Nothing
+
 parseCreateObject :: ByteString -> SpannedToken -> CreateFlags -> P (Located CreateObject)
 parseCreateObject upper objTok flags =
     let sp = locSpan objTok
         build p = advanceTok *> p >>= locatedSpanning sp
+        requireObj kind label p =
+            build (requireSupport (cosCreate . flip createSpecOf kind) sp label *> p)
      in case upper of
             "TABLE" ->
                 build $
@@ -82,59 +127,25 @@ parseCreateObject upper objTok flags =
                         else CreateTableObject <$> parseCreateTable
             "INDEX" -> build (CreateIndexObject <$> parseCreateIndex)
             "VIEW" -> build (CreateViewObject <$> parseCreateView (isJust (cfMaterialized flags)))
-            "SEQUENCE" ->
-                build
-                    ( requireFeatureP FeatureSequenceDDL sp "CREATE SEQUENCE"
-                        *> (CreateSequenceObject <$> parseCreateSequence)
-                    )
-            "SCHEMA" ->
-                build
-                    ( requireDialectP [PostgreSQL, MySQL, MariaDB, DuckDB] sp "CREATE SCHEMA"
-                        *> (CreateSchemaObject <$> parseCreateSchema)
-                    )
-            "DATABASE" ->
-                build
-                    ( requireDialectP [PostgreSQL, MySQL, MariaDB, ClickHouse] sp "CREATE DATABASE"
-                        *> (CreateDatabaseObject <$> parseCreateDatabase)
-                    )
-            "STATISTICS" ->
-                build
-                    ( requireFeatureP FeatureCreateStatistics sp "CREATE STATISTICS"
-                        *> (CreateStatisticsObject <$> parseCreateStatistics)
-                    )
-            "MACRO" ->
-                build
-                    (requireFeatureP FeatureCreateMacro sp "CREATE MACRO" *> (CreateMacroObject <$> parseCreateMacro))
-            "POLICY" ->
-                build
-                    (requireDialectP [PostgreSQL] sp "CREATE POLICY" *> (CreatePolicyObject <$> parseCreatePolicy))
-            "RULE" ->
-                build (requireDialectP [PostgreSQL] sp "CREATE RULE" *> (CreateRuleObject <$> parseCreateRule))
-            "TRIGGER" ->
-                build
-                    ( requireDialectP [PostgreSQL, MySQL, MariaDB, SQLite] sp "CREATE TRIGGER"
-                        *> (CreateTriggerObject <$> parseCreateTrigger)
-                    )
-            "FUNCTION" ->
-                build
-                    ( requireDialectP [PostgreSQL, MySQL, MariaDB, ClickHouse] sp "CREATE FUNCTION"
-                        *> (CreateFunctionObject <$> parseCreateRoutine False)
-                    )
-            "PROCEDURE" ->
-                build
-                    ( requireDialectP [PostgreSQL, MySQL, MariaDB] sp "CREATE PROCEDURE"
-                        *> (CreateProcedureObject <$> parseCreateRoutine True)
-                    )
-            "AGGREGATE" ->
-                build
-                    ( requireDialectP [PostgreSQL] sp "CREATE AGGREGATE"
-                        *> (CreateAggregateObject <$> parseCreateAggregate)
-                    )
-            "EXTENSION" ->
-                build
-                    ( requireDialectP [PostgreSQL] sp "CREATE EXTENSION"
-                        *> (CreateExtensionObject <$> parseCreateExtension)
-                    )
+            "SEQUENCE" -> requireObj ObjSequence "CREATE SEQUENCE" (CreateSequenceObject <$> parseCreateSequence)
+            "SCHEMA" -> requireObj ObjSchema "CREATE SCHEMA" (CreateSchemaObject <$> parseCreateSchema)
+            "DATABASE" -> requireObj ObjDatabase "CREATE DATABASE" (CreateDatabaseObject <$> parseCreateDatabase)
+            "STATISTICS" -> requireObj ObjStatistics "CREATE STATISTICS" (CreateStatisticsObject <$> parseCreateStatistics)
+            "MACRO" -> requireObj ObjMacro "CREATE MACRO" (CreateMacroObject <$> parseCreateMacro)
+            "POLICY" -> requireObj ObjPolicy "CREATE POLICY" (CreatePolicyObject <$> parseCreatePolicy)
+            "RULE" -> requireObj ObjRule "CREATE RULE" (CreateRuleObject <$> parseCreateRule)
+            "TRIGGER" -> requireObj ObjTrigger "CREATE TRIGGER" (CreateTriggerObject <$> parseCreateTrigger)
+            "FUNCTION" -> requireObj ObjFunction "CREATE FUNCTION" (CreateFunctionObject <$> parseCreateRoutine False)
+            "PROCEDURE" -> requireObj ObjProcedure "CREATE PROCEDURE" (CreateProcedureObject <$> parseCreateRoutine True)
+            "AGGREGATE" -> requireObj ObjAggregate "CREATE AGGREGATE" (CreateAggregateObject <$> parseCreateAggregate)
+            "EXTENSION" -> requireObj ObjExtension "CREATE EXTENSION" (CreateExtensionObject <$> parseCreateExtension)
+            "TYPE" -> requireObj ObjType "CREATE TYPE" (CreateTypeObject <$> parseCreateType)
+            "DICTIONARY" -> requireObj ObjDictionary "CREATE DICTIONARY" (CreateDictionaryObject <$> parseCreateDictionary)
+            "SECRET" ->
+                requireObj
+                    ObjSecret
+                    "CREATE SECRET"
+                    (CreateSecretObject <$> parseCreateSecret (isJust (cfPersistent flags)) (isJust (cfOrReplace flags)))
             _ ->
                 unexpectedUnsupported
                     objTok
@@ -151,12 +162,15 @@ parseCreateFlags flags = do
             parseCreateFlags flags {cfOrReplace = Just (locSpan orTok)}
         else evalContT do
             onWords ["TEMP", "TEMPORARY"] \tok hit -> do
-                when (asciiEqCI "TEMP" hit) $ do
-                    requireDialectP
-                        [PostgreSQL, SQLite, DuckDB]
-                        (locSpan tok)
-                        "TEMP spelling (use TEMPORARY in MySQL/MariaDB/ClickHouse)"
+                when (asciiEqCI "TEMP" hit) $
+                    void $
+                        requireSupport
+                            (tblTempKeywordAllowed . gramTable)
+                            (locSpan tok)
+                            "TEMP spelling (use TEMPORARY in MySQL/MariaDB/ClickHouse)"
                 parseCreateFlags flags {cfTemp = Just (locSpan tok)}
+            onWordTok "PERSISTENT" \tok ->
+                parseCreateFlags flags {cfPersistent = Just (locSpan tok)}
             onWordTok "UNLOGGED" \tok ->
                 parseCreateFlags flags {cfUnlogged = Just (locSpan tok)}
             onWordTok "UNIQUE" \tok ->
@@ -168,7 +182,7 @@ parseCreateFlags flags = do
             onWordTok "VIRTUAL" \tok ->
                 parseCreateFlags flags {cfVirtual = Just (locSpan tok)}
             onWordTok "ALGORITHM" \tok -> do
-                requireDialectP [MySQL, MariaDB] (locSpan tok) "CREATE ALGORITHM"
+                _ <- requireSupport (objViewAlgorithm . gramObjects) (locSpan tok) "CREATE ALGORITHM"
                 _ <- matchTok TokEq
                 (valTok, valRaw) <-
                     currentWord >>= maybe (unexpectedHere "expected algorithm name after ALGORITHM") pure
@@ -191,6 +205,7 @@ validateCreateFlags :: CreateFlags -> ByteString -> P ()
 validateCreateFlags flags objRaw = do
     traverse_ checkOrReplace (cfOrReplace flags)
     traverse_ checkTemp (cfTemp flags)
+    traverse_ checkPersistent (cfPersistent flags)
     traverse_ checkUnlogged (cfUnlogged flags)
     traverse_ checkMat (cfMaterialized flags)
     traverse_ checkUnique (cfUnique flags)
@@ -198,54 +213,67 @@ validateCreateFlags flags objRaw = do
     traverse_ checkVirtual (cfVirtual flags)
     traverse_ checkAlgorithm (cfAlgorithm flags)
     where
-        checkOrReplace sp = case objRaw of
-            "TABLE" -> requireDialectP [DuckDB, ClickHouse, MariaDB] sp "CREATE OR REPLACE TABLE"
-            "INDEX" -> requireDialectP [MariaDB] sp "CREATE OR REPLACE INDEX"
-            "VIEW"
-                | isJust (cfMaterialized flags) ->
-                    requireDialectP [ClickHouse] sp "CREATE OR REPLACE MATERIALIZED VIEW"
-                | otherwise ->
-                    requireDialectP [PostgreSQL, MySQL, MariaDB, DuckDB, ClickHouse] sp "CREATE OR REPLACE VIEW"
-            "FUNCTION" -> requireDialectP [PostgreSQL, MariaDB, ClickHouse] sp "CREATE OR REPLACE FUNCTION"
-            "PROCEDURE" -> requireDialectP [PostgreSQL, MariaDB] sp "CREATE OR REPLACE PROCEDURE"
-            "AGGREGATE" -> requireDialectP [PostgreSQL] sp "CREATE OR REPLACE AGGREGATE"
-            "TRIGGER" -> requireDialectP [PostgreSQL, MariaDB] sp "CREATE OR REPLACE TRIGGER"
-            "SEQUENCE" -> requireDialectP [MariaDB, DuckDB] sp "CREATE OR REPLACE SEQUENCE"
-            "DATABASE" -> requireDialectP [MariaDB] sp "CREATE OR REPLACE DATABASE"
-            "SCHEMA" -> requireDialectP [DuckDB, MariaDB] sp "CREATE OR REPLACE SCHEMA"
-            "MACRO" -> requireDialectP [DuckDB] sp "CREATE OR REPLACE MACRO"
-            "RULE" -> requireDialectP [PostgreSQL] sp "CREATE OR REPLACE RULE"
-            _ -> throwParse ParseUnsupported sp ("CREATE OR REPLACE " <> decodeBS objRaw <> " is not supported")
-        checkTemp sp = case objRaw of
-            "TABLE" -> pure ()
-            "VIEW"
-                | isJust (cfMaterialized flags) ->
-                    throwParse ParseUnsupported sp "CREATE TEMPORARY MATERIALIZED VIEW is not supported"
-                | otherwise ->
-                    requireDialectP [PostgreSQL, SQLite, DuckDB, ClickHouse] sp "TEMP VIEW"
-            "SEQUENCE" -> requireDialectP [PostgreSQL, DuckDB, MariaDB] sp "TEMP SEQUENCE"
-            "MACRO" -> requireDialectP [DuckDB] sp "TEMP MACRO"
-            "POLICY" -> throwParse ParseUnsupported sp "CREATE TEMP POLICY is not valid in PostgreSQL"
-            _ -> throwParse ParseUnsupported sp ("CREATE TEMP " <> decodeBS objRaw <> " is not supported")
-        checkUnlogged sp = case objRaw of
-            "TABLE" -> requireDialectP [PostgreSQL] sp "CREATE UNLOGGED TABLE"
-            "SEQUENCE" -> requireDialectP [PostgreSQL] sp "CREATE UNLOGGED SEQUENCE"
-            _ -> throwParse ParseUnsupported sp ("CREATE UNLOGGED " <> decodeBS objRaw <> " is not supported")
+        mKind = toCreateTargetKind objRaw (isJust (cfMaterialized flags))
+        objLabel =
+            if objRaw == "VIEW" && isJust (cfMaterialized flags)
+                then "MATERIALIZED VIEW"
+                else decodeBS objRaw
+        checkOrReplace sp = case mKind of
+            Just kind ->
+                void $
+                    requireSupport
+                        (cosOrReplace . flip createSpecOf kind)
+                        sp
+                        ("CREATE OR REPLACE " <> objLabel)
+            Nothing ->
+                throwParse ParseUnsupported sp ("CREATE OR REPLACE " <> objLabel <> " is not supported")
+        checkTemp sp
+            | objRaw == "VIEW" && isJust (cfMaterialized flags) =
+                throwParse ParseUnsupported sp "CREATE TEMPORARY MATERIALIZED VIEW is not supported"
+            | Just kind <- mKind =
+                void $
+                    requireSupport
+                        (cosTemporary . flip createSpecOf kind)
+                        sp
+                        ("CREATE TEMP " <> objLabel)
+            | otherwise =
+                throwParse ParseUnsupported sp ("CREATE TEMP " <> objLabel <> " is not supported")
+        checkPersistent sp
+            | objRaw == "SECRET" =
+                void $
+                    requireSupport
+                        (cosTemporary . flip createSpecOf ObjSecret)
+                        sp
+                        "CREATE PERSISTENT SECRET"
+            | otherwise =
+                throwParse ParseUnsupported sp "PERSISTENT is only valid for CREATE SECRET"
+        checkUnlogged sp = case mKind of
+            Just kind ->
+                void $
+                    requireSupport
+                        (cosUnlogged . flip createSpecOf kind)
+                        sp
+                        ("CREATE UNLOGGED " <> objLabel)
+            Nothing ->
+                throwParse ParseUnsupported sp ("CREATE UNLOGGED " <> objLabel <> " is not supported")
         checkMat sp
-            | objRaw == "VIEW" = requireFeatureP FeatureMaterializedViews sp "CREATE MATERIALIZED VIEW"
+            | objRaw == "VIEW" =
+                void
+                    (requireSupport (cosCreate . flip createSpecOf ObjMaterializedView) sp "CREATE MATERIALIZED VIEW")
             | otherwise = throwParse ParseUnsupported sp "MATERIALIZED is only valid for CREATE VIEW"
         checkUnique sp
             | objRaw == "INDEX" = pure ()
             | otherwise = throwParse ParseUnsupported sp "UNIQUE is only valid for CREATE INDEX"
         checkFulltext sp
-            | objRaw == "INDEX" = requireFeatureP FeatureFulltextIndex sp "CREATE FULLTEXT INDEX"
+            | objRaw == "INDEX" = void (requireSupport (idxFulltext . gramIndex) sp "CREATE FULLTEXT INDEX")
             | otherwise = throwParse ParseUnsupported sp "FULLTEXT is only valid for CREATE INDEX"
         checkVirtual sp
             | objRaw == "TABLE" =
-                requireFeatureP FeatureVirtualTables sp "CREATE VIRTUAL TABLE"
+                void (requireSupport (tblVirtualTable . gramTable) sp "CREATE VIRTUAL TABLE")
             | otherwise = throwParse ParseUnsupported sp "VIRTUAL is only valid for CREATE TABLE"
         checkAlgorithm alg
-            | objRaw == "VIEW" = requireDialectP [MySQL, MariaDB] (locSpan alg) "CREATE ALGORITHM VIEW"
+            | objRaw == "VIEW" =
+                void (requireSupport (objViewAlgorithm . gramObjects) (locSpan alg) "CREATE ALGORITHM VIEW")
             | otherwise = throwParse ParseUnsupported (locSpan alg) "ALGORITHM is only valid for CREATE VIEW"
 
 parseCreateIndex :: P CreateIndex
@@ -253,11 +281,12 @@ parseCreateIndex = do
     noName <- wordIsCurrent "ON"
     when noName $ do
         sp <- currentSpan
-        requireDialectP [PostgreSQL] sp "unnamed CREATE INDEX"
+        _ <- requireSupport (idxUnnamed . gramIndex) sp "unnamed CREATE INDEX"
+        pure ()
     name <- if noName then pure Nothing else Just <$> parseName
     let parseIndexUsing =
             whenWordTok "USING" \tok ->
-                requireDialectP [PostgreSQL, MySQL, MariaDB, DuckDB] (locSpan tok) "CREATE INDEX ... USING"
+                requireSupport (idxUsingMethod . gramIndex) (locSpan tok) "CREATE INDEX ... USING"
                     *> parseName
     mMethodBefore <- parseIndexUsing
     _ <- expectWordCI "ON"
@@ -266,14 +295,14 @@ parseCreateIndex = do
     keys <- parseIndexKeyList
     includes <-
         fromMaybe [] <$> whenWordTok "INCLUDE" \tok -> do
-            requireDialectP [PostgreSQL] (locSpan tok) "CREATE INDEX ... INCLUDE"
+            _ <- requireSupport (idxInclude . gramIndex) (locSpan tok) "CREATE INDEX ... INCLUDE"
             parseParenList parseNamePart
     mMethodAfter <- parseIndexUsing
     whereExpr <- whenWordTok "WHERE" \tok -> do
-        requireDialectP [PostgreSQL, SQLite] (locSpan tok) "CREATE INDEX ... WHERE"
+        _ <- requireSupport (idxWherePredicate . gramIndex) (locSpan tok) "CREATE INDEX ... WHERE"
         parseExpr
-    ch <- isDialect ClickHouse
-    when ch $
+    chGran <- allowSupport (idxClickHouseTypeGranularity . gramIndex)
+    when chGran $
         void $
             whenWord "TYPE" (parseTypeName *> whenWord "GRANULARITY" parseExpr)
     pure
@@ -297,6 +326,7 @@ parseCreateView :: Bool -> P CreateView
 parseCreateView materialized = do
     ifNotExists <- parseIfNotExists
     name <- parseName
+    parseOptionalOnCluster
     cols <- parseOptionalColumnNames
     ViewOptAcc mTo engine settings populate <-
         execStateT parseViewOptions (ViewOptAcc Nothing Nothing [] False)
@@ -331,14 +361,14 @@ parseCreateView materialized = do
                     | asciiEqCI "TO" w -> do
                         target <- lift do
                             tok <- expectWordCI "TO"
-                            requireDialectP [ClickHouse] (locSpan tok) "CREATE VIEW ... TO"
+                            _ <- requireSupport (objViewTo . gramObjects) (locSpan tok) "CREATE VIEW ... TO"
                             parseName
                         modify' (\s -> s {voTo = Just target})
                         parseViewOptions
                     | asciiEqCI "ENGINE" w -> do
                         body <- lift do
                             tok <- expectWordCI "ENGINE"
-                            requireFeatureP FeatureEngineClause (locSpan tok) "ENGINE clause"
+                            _ <- requireSupport (objViewEngine . gramObjects) (locSpan tok) "ENGINE clause"
                             _ <- matchTok TokEq
                             b <- parseOpaqueUntil OpaqueEngineExpression ["AS", "SETTINGS", "TO", "POPULATE"]
                             when (spanIsEmpty (opaqueBodySpan b)) (unexpectedHere "expected an ENGINE expression")
@@ -348,14 +378,18 @@ parseCreateView materialized = do
                     | asciiEqCI "SETTINGS" w -> do
                         items <- lift do
                             tok <- expectWordCI "SETTINGS"
-                            requireFeatureP FeaturePrewhereSettings (locSpan tok) "SETTINGS"
+                            _ <- requireSupport (objViewSettings . gramObjects) (locSpan tok) "SETTINGS"
                             parseCommaSeparated parseSettingItem
                         modify' (\s -> s {voSettings = reverse items ++ voSettings s})
                         parseViewOptions
                     | asciiEqCI "POPULATE" w -> do
                         lift do
                             tok <- expectWordCI "POPULATE"
-                            requireDialectP [ClickHouse] (locSpan tok) "CREATE MATERIALIZED VIEW ... POPULATE"
+                            _ <-
+                                requireSupport
+                                    (objMatViewPopulate . gramObjects)
+                                    (locSpan tok)
+                                    "CREATE MATERIALIZED VIEW ... POPULATE"
                             unless materialized $
                                 throwParse ParseUnsupported (locSpan tok) "POPULATE is only valid for materialized views"
                         modify' (\s -> s {voPopulate = True})
@@ -381,6 +415,7 @@ parseCreateDatabase :: P CreateDatabase
 parseCreateDatabase = do
     ifNotExists <- parseIfNotExists
     name <- parseName
+    parseOptionalOnCluster
     options <- parseTableOptionList []
     pure (CreateDatabase name ifNotExists (reverse options))
 
@@ -396,6 +431,47 @@ parseCreateExtension = do
             peekTok >>= \case
                 Nothing -> pure ()
                 Just _ -> advanceTok *> skipRemainingTokens
+
+parseCreateType :: P CreateType
+parseCreateType = do
+    name <- parseName
+    body <- parseOpaqueToEnd OpaqueTypeBody
+    let mBody = if spanIsEmpty (opaqueBodySpan body) then Nothing else Just body
+    pure (CreateType name mBody)
+
+parseCreateDictionary :: P CreateDictionary
+parseCreateDictionary = do
+    ifNotExists <- parseIfNotExists
+    name <- parseName
+    parseOptionalOnCluster
+    body <- parseOpaqueToEnd OpaqueDictionaryBody
+    when (spanIsEmpty (opaqueBodySpan body)) (unexpectedHere "expected a dictionary definition")
+    pure (CreateDictionary name ifNotExists body)
+
+parseCreateSecret :: Bool -> Bool -> P CreateSecret
+parseCreateSecret isPersistent isOrReplace = do
+    ifNotExists <- parseIfNotExists
+    when (isOrReplace && ifNotExists) $
+        unexpectedHere "cannot specify both OR REPLACE and IF NOT EXISTS in CREATE SECRET"
+    mName <-
+        peekToken >>= \case
+            Just TokLParen -> pure Nothing
+            _ -> Just <$> parseNamePart
+    lp <- expectTok TokLParen
+    consumeBalanced 1
+    end <- lastConsumedEnd
+    let body = OpaqueBody (ByteSpan (spanStart (locSpan lp)) end) OpaqueSecretBody
+    pure (CreateSecret mName isPersistent ifNotExists body)
+    where
+        consumeBalanced :: Int -> P ()
+        consumeBalanced !depth
+            | depth <= 0 = pure ()
+            | otherwise =
+                peekTok >>= \case
+                    Nothing -> unexpectedHere "unclosed '(' in CREATE SECRET"
+                    Just (L _ TokLParen) -> advanceTok *> consumeBalanced (depth + 1)
+                    Just (L _ TokRParen) -> advanceTok *> consumeBalanced (depth - 1)
+                    Just _ -> advanceTok *> consumeBalanced depth
 
 parseCreateStatistics :: P CreateStatistics
 parseCreateStatistics = do
@@ -496,37 +572,41 @@ parseCreateTrigger = do
     timing <-
         matchAnyWordCI ["BEFORE", "AFTER", "INSTEAD"] >>= traverse \(L sp _, tw) -> do
             when (asciiEqCI "INSTEAD" tw) do
-                requireDialectP [PostgreSQL, SQLite] sp "INSTEAD OF trigger"
+                _ <- requireSupport (objTriggerInsteadOf . gramObjects) sp "INSTEAD OF trigger"
                 void (expectWordCI "OF")
             pure (L sp tw)
     events <- parseTriggerEvents []
     _ <- expectWordCI "ON"
     table <- parseName
     _ <- whenWordTok "REFERENCING" \tok -> do
-        requireDialectP [PostgreSQL] (locSpan tok) "CREATE TRIGGER ... REFERENCING"
+        _ <-
+            requireSupport (objTriggerReferencing . gramObjects) (locSpan tok) "CREATE TRIGGER ... REFERENCING"
         parseTriggerReferencing
     granularity <- whenWordTok "FOR" \tok -> do
-        pg <- isDialect PostgreSQL
-        if pg
+        optionalEach <- asksGrammar (objTriggerOptionalEach . gramObjects)
+        if optionalEach
             then void (matchWordCI "EACH")
             else void (expectWordCI "EACH")
         mode <- evalContT do
             onWord "ROW" (pure TriggerForEachRow)
             onWordTok "STATEMENT" \statement ->
-                requireDialectP [PostgreSQL] (locSpan statement) "FOR EACH STATEMENT" $> TriggerForEachStatement
+                requireSupport (objTriggerForEachStatement . gramObjects) (locSpan statement) "FOR EACH STATEMENT"
+                    $> TriggerForEachStatement
             lift (unexpectedHere "expected ROW or STATEMENT")
         locatedSpanning (locSpan tok) mode
-    mysqlLike <- (||) <$> isDialect MySQL <*> isDialect MariaDB
-    when (mysqlLike && isNothing granularity) $
-        unexpectedHere "MySQL/MariaDB triggers require FOR EACH ROW"
+    reqForEach <- asksGrammar (objTriggerRequireForEach . gramObjects)
+    when (reqForEach && isNothing granularity) $
+        unexpectedHere "triggers require FOR EACH ROW in this dialect"
     whenExpr <- whenWordTok "WHEN" \tok -> do
-        requireDialectP [PostgreSQL, SQLite] (locSpan tok) "CREATE TRIGGER ... WHEN"
-        pg <- isDialect PostgreSQL
-        if pg then inParens parseExpr else parseExpr
+        _ <- requireSupport (objTriggerWhen . gramObjects) (locSpan tok) "CREATE TRIGGER ... WHEN"
+        reqParen <- asksGrammar (objTriggerWhenRequireParen . gramObjects)
+        if reqParen then inParens parseExpr else parseExpr
+    triggerBody <- asksGrammar (objTriggerBody . gramObjects)
     mExecute <- matchWordCI "EXECUTE"
     (executeName, executeArgs, body) <- case mExecute of
         Just exTok -> do
-            requireDialectP [PostgreSQL] (locSpan exTok) "CREATE TRIGGER ... EXECUTE"
+            when (triggerBody /= TriggerBodyPgExecute) $
+                throwParse ParseUnsupported (locSpan exTok) "CREATE TRIGGER ... EXECUTE is not supported"
             evalContT do
                 onWord "FUNCTION" (pure ())
                 lift (void (expectWordCI "PROCEDURE"))
@@ -534,18 +614,22 @@ parseCreateTrigger = do
             args <- parseOptParenList parseExpr
             end <- lastConsumedEnd
             pure (Just fn, args, OpaqueBody (ByteSpan (spanStart (locSpan exTok)) end) OpaqueTriggerBody)
-        Nothing -> do
-            pg <- isDialect PostgreSQL
-            when pg $
+        Nothing -> case triggerBody of
+            TriggerBodyPgExecute ->
                 unexpectedHere "PostgreSQL triggers require EXECUTE FUNCTION or EXECUTE PROCEDURE"
-            sqlite <- isDialect SQLite
-            when sqlite do
+            TriggerBodySqliteBeginEnd -> do
                 startsBegin <- wordIsCurrent "BEGIN"
                 unless startsBegin $
                     unexpectedHere "SQLite triggers require a BEGIN ... END body"
-            opaque <- parseOpaqueToEnd OpaqueTriggerBody
-            when (spanIsEmpty (opaqueBodySpan opaque)) (unexpectedHere "expected a trigger body")
-            pure (Nothing, [], opaque)
+                opaque <- parseOpaqueToEnd OpaqueTriggerBody
+                when (spanIsEmpty (opaqueBodySpan opaque)) (unexpectedHere "expected a trigger body")
+                pure (Nothing, [], opaque)
+            TriggerBodyOpaque -> do
+                opaque <- parseOpaqueToEnd OpaqueTriggerBody
+                when (spanIsEmpty (opaqueBodySpan opaque)) (unexpectedHere "expected a trigger body")
+                pure (Nothing, [], opaque)
+            TriggerBodyUnsupported ->
+                unexpectedHere "triggers are not supported"
     pure
         CreateTrigger
             { createTriggerName = name
@@ -573,13 +657,17 @@ parseCreateTrigger = do
                 Nothing -> unexpectedHere "expected a trigger event"
                 Just (L sp _, eventWord) -> do
                     when (asciiEqCI "TRUNCATE" eventWord) $
-                        requireDialectP [PostgreSQL] sp "TRUNCATE trigger event"
+                        void (requireSupport (objTriggerTruncate . gramObjects) sp "TRUNCATE trigger event")
                     when (asciiEqCI "UPDATE" eventWord) $
                         void $
                             whenWord "OF" (unexpectedHere "UPDATE OF trigger events are not supported")
                     matchWordCI "OR" >>= \case
                         Just orTok -> do
-                            requireDialectP [PostgreSQL] (locSpan orTok) "multiple OR trigger events"
+                            _ <-
+                                requireSupport
+                                    (objTriggerMultiEvent . gramObjects)
+                                    (locSpan orTok)
+                                    "multiple OR trigger events"
                             parseTriggerEvents (L sp eventWord : acc)
                         Nothing -> pure (reverse (L sp eventWord : acc))
 
@@ -592,12 +680,12 @@ data RoutineAcc = RoutineAcc
 parseCreateRoutine :: Bool -> P CreateRoutine
 parseCreateRoutine isProcedure = do
     name <- parseName
-    mysqlLike <- (||) <$> isDialect MySQL <*> isDialect MariaDB
-    when (mysqlLike && hasUnquotedReservedRoutineName (locValue name)) $
+    objGram <- asksGrammar gramObjects
+    when (objRoutineRejectReservedName objGram && hasUnquotedReservedRoutineName (locValue name)) $
         throwParse ParseUnexpectedToken (locSpan name) "reserved keyword cannot be used as routine name"
-    ch <- isDialect ClickHouse
-    if ch
-        then do
+    case objRoutineStyle objGram of
+        RoutineClickHouseLambdaStyle -> do
+            parseOptionalOnCluster
             _ <- expectWordCI "AS"
             body <- parseOpaqueToEnd OpaqueFunctionBody
             when
@@ -611,11 +699,11 @@ parseCreateRoutine isProcedure = do
                     , createRoutineLanguage = Nothing
                     , createRoutineBody = body
                     }
-        else do
+        style -> do
             params <- parseOptionalParenList parseRoutineParam
             RoutineAcc returnsType language mBody <-
-                execStateT parseClauses (RoutineAcc Nothing Nothing Nothing)
-            when (mysqlLike && not isProcedure && isNothing returnsType) $
+                execStateT (parseClauses style) (RoutineAcc Nothing Nothing Nothing)
+            when (style == RoutineMySQLFamilyStyle && not isProcedure && isNothing returnsType) $
                 unexpectedHere "MySQL/MariaDB CREATE FUNCTION requires RETURNS"
             body <- maybe (unexpectedHere "expected a routine body") pure mBody
             when (spanIsEmpty (opaqueBodySpan body)) (unexpectedHere "expected a routine body")
@@ -672,43 +760,46 @@ parseCreateRoutine isProcedure = do
             , "END"
             , "RETURN"
             ]
-        parseClauses :: StateT RoutineAcc P ()
-        parseClauses =
+        parseClauses :: RoutineSyntaxStyle -> StateT RoutineAcc P ()
+        parseClauses style =
             lift currentHeadWord >>= \case
                 Nothing -> pure ()
                 Just w
                     | asciiEqCI "RETURNS" w -> do
                         ty <- lift (expectWordCI "RETURNS" *> parseTypeName)
                         modify' (\s -> s {raReturns = Just ty})
-                        parseClauses
+                        parseClauses style
                     | asciiEqCI "LANGUAGE" w -> do
                         lang <- lift (expectWordCI "LANGUAGE" *> parseNamePart)
                         modify' (\s -> s {raLanguage = Just lang})
-                        parseClauses
+                        parseClauses style
                     | asciiEqCI "AS" w -> do
                         body' <- lift do
                             asTok <- expectWordCI "AS"
-                            requireDialectP [PostgreSQL] (locSpan asTok) "routine AS body"
+                            when (style /= RoutinePgStyle) $
+                                throwParse ParseUnsupported (locSpan asTok) "routine AS body is not supported"
                             parsePostgreSQLRoutineBody
                         modify' (\s -> s {raBody = Just body'})
-                        parseClauses
+                        parseClauses style
                     | wordIn ["BEGIN", "DECLARE", "RETURN"] w -> do
                         body <- lift (parseOpaqueToEnd OpaqueFunctionBody)
                         modify' (\s -> s {raBody = Just body})
                     | wordIn ["DETERMINISTIC", "IMMUTABLE", "STABLE", "VOLATILE", "STRICT", "LEAKPROOF", "WINDOW"] w ->
-                        lift advanceTok *> parseClauses
+                        lift advanceTok *> parseClauses style
                     | asciiEqCI "SECURITY" w ->
-                        lift (expectWordCI "SECURITY" *> matchAnyWordCI ["DEFINER", "INVOKER"]) *> parseClauses
+                        lift (expectWordCI "SECURITY" *> matchAnyWordCI ["DEFINER", "INVOKER"]) *> parseClauses style
                     | asciiEqCI "SQL" w ->
-                        lift (expectWordsCI ["SQL", "SECURITY"] *> matchAnyWordCI ["DEFINER", "INVOKER"]) *> parseClauses
+                        lift (expectWordsCI ["SQL", "SECURITY"] *> matchAnyWordCI ["DEFINER", "INVOKER"])
+                            *> parseClauses style
                     | wordIn ["COST", "ROWS"] w ->
-                        lift (advanceTok *> parseExpr) *> parseClauses
+                        lift (advanceTok *> parseExpr) *> parseClauses style
                     | asciiEqCI "PARALLEL" w ->
-                        lift (expectWordCI "PARALLEL" *> matchAnyWordCI ["SAFE", "RESTRICTED", "UNSAFE"]) *> parseClauses
+                        lift (expectWordCI "PARALLEL" *> matchAnyWordCI ["SAFE", "RESTRICTED", "UNSAFE"])
+                            *> parseClauses style
                     | asciiEqCI "CALLED" w ->
-                        lift (expectWordsCI ["CALLED", "ON", "NULL", "INPUT"]) *> parseClauses
+                        lift (expectWordsCI ["CALLED", "ON", "NULL", "INPUT"]) *> parseClauses style
                     | asciiEqCI "COMMENT" w ->
-                        lift (expectWordCI "COMMENT" *> parseExpr) *> parseClauses
+                        lift (expectWordCI "COMMENT" *> parseExpr) *> parseClauses style
                     | otherwise -> lift (unexpectedHere "expected a routine clause")
 
         parsePostgreSQLRoutineBody =
@@ -727,6 +818,13 @@ parseCreateRoutine isProcedure = do
 parseRoutineParam :: P (Located RoutineParam)
 parseRoutineParam = withLocated do
     mode <- fmap (\(L sp _, w) -> L sp w) <$> matchAnyWordCI ["IN", "OUT", "INOUT", "VARIADIC"]
+    allowedModes <- asksGrammar (objRoutineParamModes . gramObjects)
+    traverse_
+        ( \(L mSp mRaw) ->
+            unless (Set.null allowedModes || Set.member (asciiUpperBS mRaw) allowedModes) $
+                throwParse ParseUnsupported mSp ("routine parameter mode " <> decodeBS mRaw <> " is not supported")
+        )
+        mode
     mw0 <- currentWord
     mw1 <- wordAt 1
     (mName, typeName) <- case (mw0, mw1) of

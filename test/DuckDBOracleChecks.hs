@@ -9,11 +9,10 @@ import Occam.Core (OracleOutcome (..), ResultStatement (..))
 import Occam.Oracle (OracleObservation (..))
 import Occam.Oracle.DuckDB (
     DuckDBContract (..),
-    duckdbContractObservation,
     duckdbContractObservationTimeout,
-    duckdbContractOracle,
-    executeDuckDBCandidate,
-    generateDuckDBContract,
+    duckdbContractOracleTimeout,
+    executeDuckDBCandidateTimeout,
+    generateDuckDBContractTimeout,
     generateDuckDBContractWithResultStatement,
     generateDuckDBContractWithTrace,
     isDuckDBAvailable,
@@ -25,6 +24,9 @@ import Occam.Reducer (statementAudit)
 import System.Exit (ExitCode (..))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
+
+testDuckDBTimeoutMicros :: Int
+testDuckDBTimeoutMicros = 2000000
 
 tests :: TestTree
 tests =
@@ -38,7 +40,7 @@ tests =
                     \CREATE TABLE items (id INT, name TEXT, active BOOLEAN);\n\
                     \INSERT INTO items VALUES (add_ten(32), 'widget', true);\n\
                     \SELECT id, name, active FROM items;"
-            res <- executeDuckDBCandidate sql
+            res <- executeDuckDBCandidateTimeout testDuckDBTimeoutMicros sql
             assertEqual "rowset matches" (Right [[Number 42, String "widget", Bool True]]) res
         , testCase "duckdbContractOracle accepts matching and rejects invalid SQL" $ do
             available <- isDuckDBAvailable
@@ -47,11 +49,11 @@ tests =
                     "CREATE TABLE items (id INT, name TEXT);\n\
                     \INSERT INTO items VALUES (1, 'widget');\n\
                     \SELECT * FROM items;"
-            contractRes <- generateDuckDBContract sql
+            contractRes <- generateDuckDBContractTimeout testDuckDBTimeoutMicros sql
             case contractRes of
                 Left err -> assertFailure (T.unpack err)
                 Right contract -> do
-                    let oracle = duckdbContractOracle contract
+                    let oracle = duckdbContractOracleTimeout testDuckDBTimeoutMicros contract
                     o1 <- oracle sql
                     assertEqual "original accepts" OracleAccepted o1
                     o2 <- oracle "SYNTAX ERROR;"
@@ -62,11 +64,11 @@ tests =
                     assertEqual "empty candidate rejects" OracleRejected o4
         , testCase "DuckDB preserves an empty final result and its column names" $ do
             let sql = "SELECT 1 AS earlier; SELECT 2 AS answer WHERE FALSE;"
-            contractRes <- generateDuckDBContract sql
+            contractRes <- generateDuckDBContractTimeout testDuckDBTimeoutMicros sql
             case contractRes of
                 Left err -> assertFailure (T.unpack err)
                 Right contract -> do
-                    let oracle = duckdbContractOracle contract
+                    let oracle = duckdbContractOracleTimeout testDuckDBTimeoutMicros contract
                     empty <- oracle "SELECT 2 AS answer WHERE FALSE;"
                     dropped <- oracle "SELECT 1 AS earlier;"
                     renamed <- oracle "SELECT 2 AS other WHERE FALSE;"
@@ -84,20 +86,30 @@ tests =
                     "SELECT 1.23::DECIMAL(4,2) AS small, -98765.4321::DECIMAL(9,4) AS medium, "
                         <> "123456789.123456789::DECIMAL(18,9) AS large, "
                         <> "-123456789012345678901234567890.12345679::DECIMAL(38,8) AS wide;"
-            contract <- generateDuckDBContract source >>= either (assertFailure . T.unpack) pure
+            contract <-
+                generateDuckDBContractTimeout testDuckDBTimeoutMicros source
+                    >>= either (assertFailure . T.unpack) pure
             assertEqual
                 "contract survives JSON round trip"
                 (Right contract)
                 (eitherDecodeStrict' (BSL.toStrict (encode contract)))
-            exact <- duckdbContractOracle contract source
-            different <- duckdbContractOracle contract changed
+            exact <- duckdbContractOracleTimeout testDuckDBTimeoutMicros contract source
+            different <- duckdbContractOracleTimeout testDuckDBTimeoutMicros contract changed
             assertEqual "all four integer storage widths match" OracleAccepted exact
             assertEqual "one unit of the last place differs" OracleRejected different
             empty <-
-                generateDuckDBContract "SELECT NULL::DECIMAL(4,2) AS n WHERE FALSE;"
+                generateDuckDBContractTimeout testDuckDBTimeoutMicros "SELECT NULL::DECIMAL(4,2) AS n WHERE FALSE;"
                     >>= either (assertFailure . T.unpack) pure
-            wrongWidth <- duckdbContractOracle empty "SELECT NULL::DECIMAL(5,2) AS n WHERE FALSE;"
-            wrongScale <- duckdbContractOracle empty "SELECT NULL::DECIMAL(4,1) AS n WHERE FALSE;"
+            wrongWidth <-
+                duckdbContractOracleTimeout
+                    testDuckDBTimeoutMicros
+                    empty
+                    "SELECT NULL::DECIMAL(5,2) AS n WHERE FALSE;"
+            wrongScale <-
+                duckdbContractOracleTimeout
+                    testDuckDBTimeoutMicros
+                    empty
+                    "SELECT NULL::DECIMAL(4,1) AS n WHERE FALSE;"
             assertEqual "empty columns retain precision" OracleRejected wrongWidth
             assertEqual "empty columns retain scale" OracleRejected wrongScale
         , testCase "DuckDB decodes only the last result set and still executes trailing statements" $ do
@@ -107,16 +119,24 @@ tests =
                 Left err -> assertFailure (T.unpack err)
                 Right (contract, location) -> do
                     assertEqual "result statement precedes trailing DDL" (ResultStatement 3 1) location
-                    matched <- duckdbContractOracle contract "SELECT 42 AS answer;"
-                    failed <- duckdbContractOracle contract "SELECT 42 AS answer; DROP TABLE nonexistent;"
-                    changedType <- duckdbContractOracle contract "SELECT [1, 2] AS answer;"
+                    matched <- duckdbContractOracleTimeout testDuckDBTimeoutMicros contract "SELECT 42 AS answer;"
+                    failed <-
+                        duckdbContractOracleTimeout
+                            testDuckDBTimeoutMicros
+                            contract
+                            "SELECT 42 AS answer; DROP TABLE nonexistent;"
+                    changedType <-
+                        duckdbContractOracleTimeout testDuckDBTimeoutMicros contract "SELECT [1, 2] AS answer;"
                     assertEqual
                         "an unsupported type cannot match the supported contract type"
                         OracleRejected
                         changedType
                     assertEqual "unsupported intermediate types do not affect matching" OracleAccepted matched
                     assertEqual "trailing execution errors reject the candidate" OracleRejected failed
-            unsupported <- generateDuckDBContract "SELECT 42 AS answer; SELECT [1, 2] AS answer;"
+            unsupported <-
+                generateDuckDBContractTimeout
+                    testDuckDBTimeoutMicros
+                    "SELECT 42 AS answer; SELECT [1, 2] AS answer;"
             case unsupported of
                 Left err ->
                     assertBool
@@ -124,12 +144,23 @@ tests =
                         ("Unsupported DuckDB result column types" `T.isInfixOf` err)
                 Right _ -> assertFailure "accepted an unsupported final result type"
         , testCase "DuckDB preserves typed rows and string bytes after a NUL" $ do
-            result <- generateDuckDBContract "SELECT 'a' || chr(0) || 'b' AS s, NULL::BIGINT AS v;"
+            result <-
+                generateDuckDBContractTimeout
+                    testDuckDBTimeoutMicros
+                    "SELECT 'a' || chr(0) || 'b' AS s, NULL::BIGINT AS v;"
             case result of
                 Left err -> assertFailure (T.unpack err)
                 Right contract -> do
-                    changed <- duckdbContractOracle contract "SELECT 'a' || chr(0) || 'c' AS s, NULL::BIGINT AS v;"
-                    retyped <- duckdbContractOracle contract "SELECT 'a' || chr(0) || 'b' AS s, NULL::INTEGER AS v;"
+                    changed <-
+                        duckdbContractOracleTimeout
+                            testDuckDBTimeoutMicros
+                            contract
+                            "SELECT 'a' || chr(0) || 'c' AS s, NULL::BIGINT AS v;"
+                    retyped <-
+                        duckdbContractOracleTimeout
+                            testDuckDBTimeoutMicros
+                            contract
+                            "SELECT 'a' || chr(0) || 'b' AS s, NULL::INTEGER AS v;"
                     assertEqual "preserve bytes following the NUL" OracleRejected changed
                     assertEqual "preserve column types for NULL values" OracleRejected retyped
         , testCase "DuckDB native matcher compares exact typed values across chunks" $ do
@@ -191,7 +222,7 @@ tests =
                     assertEqual "the checkpoint remains pristine" (OracleFinished ExitSuccess, Just originalTrace)
                         =<< observe original
         , testCase "DuckDB interrupts a long-running inline query" $ do
-            result <- generateDuckDBContract "SELECT 1 AS a;"
+            result <- generateDuckDBContractTimeout testDuckDBTimeoutMicros "SELECT 1 AS a;"
             case result of
                 Left err -> assertFailure (T.unpack err)
                 Right contract -> do
@@ -205,11 +236,11 @@ tests =
             available <- isDuckDBAvailable
             assertBool "DuckDB library must be detected and available" available
             let sql = "CREATE TABLE t (a INT);\nSELECT * FROM t;"
-            contractRes <- generateDuckDBContract sql
+            contractRes <- generateDuckDBContractTimeout testDuckDBTimeoutMicros sql
             case contractRes of
                 Left err -> assertFailure (T.unpack err)
                 Right contract -> do
-                    observation <- duckdbContractObservation contract "SYNTAX ERROR;"
+                    observation <- duckdbContractObservationTimeout testDuckDBTimeoutMicros contract "SYNTAX ERROR;"
                     assertEqual "SQL error is a definite rejection" (OracleFinished (ExitFailure 1)) observation
         , testCase "in-process DuckDB reduction removes dead noise table and dead macro" $ do
             available <- isDuckDBAvailable
@@ -222,11 +253,11 @@ tests =
                     \CREATE TABLE target (a INT);\n\
                     \INSERT INTO target VALUES (live_macro(41));\n\
                     \SELECT * FROM target;"
-            contractRes <- generateDuckDBContract sql
+            contractRes <- generateDuckDBContractTimeout testDuckDBTimeoutMicros sql
             case contractRes of
                 Left err -> assertFailure (T.unpack err)
                 Right contract -> do
-                    let oracle = duckdbContractOracle contract
+                    let oracle = duckdbContractOracleTimeout testDuckDBTimeoutMicros contract
                     reduced <- withPredicatePool 1 True (fmap (== OracleAccepted) . oracle) $ \pool ->
                         statementAudit DuckDB pool sql
                     assertBool "noise removed" (not (BSC.isInfixOf "noise" reduced))
@@ -238,12 +269,12 @@ tests =
             available <- isDuckDBAvailable
             assertBool "DuckDB library must be detected and available" available
             let sql = "SELECT sum(v) FROM generate_series(1, 5) AS t(v);"
-            contractRes <- generateDuckDBContract sql
+            contractRes <- generateDuckDBContractTimeout testDuckDBTimeoutMicros sql
             case contractRes of
                 Left err -> assertFailure (T.unpack err)
                 Right contract -> do
                     assertEqual "contract rowset matches" [[Number 15]] (contractExpectedRows contract)
-                    let oracle = duckdbContractOracle contract
+                    let oracle = duckdbContractOracleTimeout testDuckDBTimeoutMicros contract
                     o1 <- oracle sql
                     assertEqual "original accepts" OracleAccepted o1
         ]

@@ -6,6 +6,7 @@ import FrontendSeedChecks.Corpus (
     chCrossRejectTest,
     chInvalidTest,
     chPositiveTest,
+    duckdbCrossRejectTest,
     duckdbInvalidTest,
     duckdbTest,
     invalidTest,
@@ -17,6 +18,7 @@ import FrontendSeedChecks.Corpus (
     pgInvalidTest,
     pgPositiveTest,
     positiveTest,
+    sqliteCrossRejectTest,
     sqliteInvalidTest,
     sqliteTest,
  )
@@ -48,8 +50,10 @@ tests extraOracles = do
         pgCrossReject = filter (notElem PostgreSQL . seedCaseDialects) positive
         sqlitePositive = filter (elem SQLite . seedCaseDialects) positive
         sqliteInvalid = filter (elem SQLite . seedCaseDialects) invalid
+        sqliteCrossReject = filter (notElem SQLite . seedCaseDialects) positive
         duckdbPositive = filter (elem DuckDB . seedCaseDialects) positive
         duckdbInvalid = filter (elem DuckDB . seedCaseDialects) invalid
+        duckdbCrossReject = filter (notElem DuckDB . seedCaseDialects) positive
         chPositive = filter (elem ClickHouse . seedCaseDialects) positive
         chInvalid = filter (elem ClickHouse . seedCaseDialects) invalid
         chCrossReject = filter (notElem ClickHouse . seedCaseDialects) positive
@@ -79,11 +83,13 @@ tests extraOracles = do
                 "in-process SQLite alignment"
                 [ testGroup "positive execution" (map sqliteTest sqlitePositive)
                 , testGroup "invalid syntax reject" (map sqliteInvalidTest sqliteInvalid)
+                , testGroup "cross-dialect non-SQLite seeds" (map sqliteCrossRejectTest sqliteCrossReject)
                 ]
             , testGroup
                 "DuckDB syntax extraction alignment"
                 [ testGroup "positive seeds" (map duckdbTest duckdbPositive)
                 , testGroup "invalid seeds" (map duckdbInvalidTest duckdbInvalid)
+                , testGroup "cross-dialect non-DuckDB seeds" (map duckdbCrossRejectTest duckdbCrossReject)
                 ]
             , testGroup
                 "ClickHouse clickhouse-format alignment"

@@ -1,5 +1,10 @@
 -- | Static barrier and dependency counts for a corpus of SQL fixtures.
-module Occam.Harness.BarrierCensus (barrierCensus) where
+module Occam.Harness.BarrierCensus (
+    BarrierCensusGate (..),
+    defaultRealFuzzGate,
+    barrierCensus,
+    checkBarrierCensus,
+) where
 
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT)
@@ -7,10 +12,10 @@ import Data.Aeson (ToJSON (..), Value, object, (.=))
 import Data.Bifunctor (first)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Occam.Core (BarrierScope (..), ScopedBarrier (..), SemanticFacts (..))
+import Occam.Core (BarrierReason (..), BarrierScope (..), ScopedBarrier (..), SemanticFacts (..))
 import Occam.Dependency (DependencyGraph (..), analyzeStatements)
 import Occam.Harness.Corpus (CorpusCase (..), loadRealFuzzCorpus)
 import Occam.Parser (
@@ -20,6 +25,24 @@ import Occam.Parser (
     dialectName,
     parseSQL,
  )
+
+data BarrierCensusGate = BarrierCensusGate
+    { gateMaxSyntaxErrors :: !Int
+    , gateMaxGlobalFenceCases :: !Int
+    , gateMaxBarrierActions :: !Int
+    , gateMaxUnknownStatementBarriers :: !Int
+    }
+    deriving (Eq, Show)
+
+-- | Post-Phase-5 real-fuzz census thresholds (strictly below baseline 40 global / 97 actions / 53 unknown-stmt).
+defaultRealFuzzGate :: BarrierCensusGate
+defaultRealFuzzGate =
+    BarrierCensusGate
+        { gateMaxSyntaxErrors = 0
+        , gateMaxGlobalFenceCases = 20
+        , gateMaxBarrierActions = 76
+        , gateMaxUnknownStatementBarriers = 14
+        }
 
 data CaseCensus = CaseCensus
     { caseId :: !Text
@@ -51,17 +74,60 @@ instance ToJSON CaseCensus where
 
 -- | Analyze the corpus with the production frontend and dependency model.
 barrierCensus :: FilePath -> IO (Either String Value)
-barrierCensus dir = runExceptT do
+barrierCensus = fmap (fmap fst) . analyzeCorpusCensus
+
+-- | Analyze the corpus and validate all metrics against @gate@.
+checkBarrierCensus :: BarrierCensusGate -> FilePath -> IO (Either String Value)
+checkBarrierCensus gate dir = do
+    res <- analyzeCorpusCensus dir
+    pure $ case res of
+        Left err -> Left err
+        Right (report, rows) -> case validateRows gate rows of
+            [] -> Right report
+            errs -> Left (unlines errs)
+
+analyzeCorpusCensus :: FilePath -> IO (Either String (Value, [CaseCensus]))
+analyzeCorpusCensus dir = runExceptT do
     cases <- ExceptT (loadRealFuzzCorpus dir)
     rows <- traverse analyzeCase cases
     let byDialect = Map.fromListWith (<>) [(caseDialect row, [row]) | row <- rows]
-    pure $
-        object
-            [ "schema_version" .= (1 :: Int)
-            , "overall" .= summarize rows
-            , "by_dialect" .= Map.map summarize byDialect
-            , "cases" .= rows
-            ]
+        report =
+            object
+                [ "schema_version" .= (1 :: Int)
+                , "overall" .= summarize rows
+                , "by_dialect" .= Map.map summarize byDialect
+                , "cases" .= rows
+                ]
+    pure (report, rows)
+
+validateRows :: BarrierCensusGate -> [CaseCensus] -> [String]
+validateRows gate rows =
+    concat
+        [ [ "syntax_errors " <> show synErrs <> " exceeds gate " <> show (gateMaxSyntaxErrors gate)
+          | synErrs > gateMaxSyntaxErrors gate
+          ]
+        , [ "cases_with_global_fences "
+                <> show globalFences
+                <> " exceeds gate "
+                <> show (gateMaxGlobalFenceCases gate)
+          | globalFences > gateMaxGlobalFenceCases gate
+          ]
+        , [ "barrier_actions " <> show actions <> " exceeds gate " <> show (gateMaxBarrierActions gate)
+          | actions > gateMaxBarrierActions gate
+          ]
+        , [ "UnknownStatementBarrier "
+                <> show unknownStmt
+                <> " exceeds gate "
+                <> show (gateMaxUnknownStatementBarriers gate)
+          | unknownStmt > gateMaxUnknownStatementBarriers gate
+          ]
+        ]
+    where
+        synErrs = sum (map caseSyntaxErrors rows)
+        globalFences = length (filter caseHasGlobalFence rows)
+        actions = sum (map caseBarrierActions rows)
+        reasonKey = T.pack (show UnknownStatementBarrier)
+        unknownStmt = fromMaybe 0 (Map.lookup reasonKey (Map.unionsWith (+) (map caseDeclaredByReason rows)))
 
 analyzeCase :: CorpusCase -> ExceptT String IO CaseCensus
 analyzeCase item = do

@@ -1,4 +1,13 @@
--- | Top-level statement splitter; keeps compound routine/trigger/CASE blocks whole.
+{- | Top-level statement splitter; keeps compound routine/trigger/CASE blocks whole.
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L6014,#L8360, src/backend/parser/scan.l#L285): https://www.postgresql.org/docs/18/sql-syntax-lexical.html#SQL-SYNTAX-DOLLAR-QUOTING
+- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L2403, client/mysql.cc delimiter): https://dev.mysql.com/doc/refman/8.4/en/stored-programs-defining.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L18347, client/mariadb.cc delimiter): https://mariadb.com/kb/en/delimiters/
+- SQLite 3.53 (version-3.53.3, src/parse.y#L181): https://www.sqlite.org/lang_createtrigger.html
+- DuckDB 1.5 (v1.5.5, src/parser/parser.cpp#L221, third_party/libpg_query/grammar/grammar.y#L178): https://duckdb.org/docs/1.5/sql/statements/overview
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/Lexer.cpp#L127): https://clickhouse.com/docs/reference/syntax.md
+-}
 module Occam.Frontend.Splitter (
     SplitUnit (..),
     splitSQL,
@@ -9,6 +18,7 @@ module Occam.Frontend.Splitter (
 import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Set qualified as Set
 import Data.Vector (Vector)
 import Data.Vector qualified as V
 import Occam.Frontend.Lexer (
@@ -20,6 +30,7 @@ import Occam.Frontend.Lexer (
     Token (..),
     WordToken (..),
     asciiEqCI,
+    asciiUpperBS,
     isTriviaToken,
     lexSQL,
  )
@@ -31,42 +42,7 @@ import Occam.Frontend.Splitter.Delimiter (
     parseDelimiterDirective,
  )
 import Occam.Parser.Dialect (DialectProfile (..), LexicalProfile (..))
-import Occam.Parser.Types (SQLDialect (..))
-
-isNonCompoundCreateTarget :: Keyword -> Bool
-isNonCompoundCreateTarget kw =
-    kw
-        `elem` [ KwTable
-               , KwView
-               , KwIndex
-               , KwSchema
-               , KwDatabase
-               , KwSequence
-               , KwRule
-               , KwConversion
-               , KwStatistics
-               ]
-
-isNonCompoundCreateWord :: ByteString -> Bool
-isNonCompoundCreateWord raw =
-    any
-        (asciiEqCI raw)
-        [ "POLICY"
-        , "TYPE"
-        , "DOMAIN"
-        , "EXTENSION"
-        , "AGGREGATE"
-        , "OPERATOR"
-        , "CAST"
-        , "FOREIGN"
-        , "USER"
-        , "ROLE"
-        , "TABLESPACE"
-        , "COLLATION"
-        , "PUBLICATION"
-        , "SUBSCRIPTION"
-        , "TEXT"
-        ]
+import Occam.Parser.Grammar (GrammarProfile (..), SplitterGrammar (..), isSupported)
 
 isPrevKeyword :: Keyword -> Maybe Token -> Bool
 isPrevKeyword expected = \case
@@ -122,10 +98,10 @@ isClauseFor = \case
         kw `elem` [KwEach, KwUpdate, KwShare, KwKey, KwNo, KwSystemTime]
     _ -> False
 
-closesBlock :: SQLDialect -> Keyword -> BlockKind -> Bool
-closesBlock dialect kw block = case kw of
+closesBlock :: SplitterGrammar -> Keyword -> BlockKind -> Bool
+closesBlock sg kw block = case kw of
     KwIf -> block == BlockIf
-    KwLoop -> block == BlockLoop || (dialect == PostgreSQL && block `elem` [BlockWhile, BlockFor])
+    KwLoop -> block == BlockLoop || (splitEndLoopClosesWhileFor sg && block `elem` [BlockWhile, BlockFor])
     KwWhile -> block == BlockWhile
     KwRepeat -> block == BlockRepeat
     KwFor -> block == BlockFor
@@ -206,8 +182,8 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
         !n = V.length vec
         !sqlLen = BS.length sql
         !lp = dialectLexical profile
-        !dialect = dialectId profile
-        !supportsDelimiter = dialect == MySQL || dialect == MariaDB
+        !sg = gramSplitter (dialectGrammar profile)
+        !supportsDelimiter = lexDelimiterDirective lp
         !compoundEnabled = lexCompoundBlocks lp
 
         initState =
@@ -371,14 +347,16 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
                     Just KwProcedure -> st {ssHeaderKind = HeaderAllowCompound}
                     Just KwFunction -> st {ssHeaderKind = HeaderAllowCompound}
                     Nothing | asciiEqCI (wordRaw wt) "EVENT" -> st {ssHeaderKind = HeaderAllowCompound}
-                    Just kw | isNonCompoundCreateTarget kw -> st {ssHeaderKind = HeaderDisallowCompound}
-                    Nothing | isNonCompoundCreateWord (wordRaw wt) -> st {ssHeaderKind = HeaderDisallowCompound}
+                    _
+                        | Set.member (asciiUpperBS (wordRaw wt)) (splitCreateNonCompoundWords sg) ->
+                            st {ssHeaderKind = HeaderDisallowCompound}
                     _ -> st
                 HeaderAlter -> case mKw of
                     Nothing | asciiEqCI (wordRaw wt) "EVENT" -> st {ssHeaderKind = HeaderAllowCompound}
                     Nothing | asciiEqCI (wordRaw wt) "DEFINER" -> st
-                    Just kw | isNonCompoundCreateTarget kw -> st {ssHeaderKind = HeaderDisallowCompound}
-                    Nothing | isNonCompoundCreateWord (wordRaw wt) -> st {ssHeaderKind = HeaderDisallowCompound}
+                    _
+                        | Set.member (asciiUpperBS (wordRaw wt)) (splitCreateNonCompoundWords sg) ->
+                            st {ssHeaderKind = HeaderDisallowCompound}
                     _ -> st
                 _ -> st
 
@@ -403,11 +381,14 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
                     <$ guard
                         ( if null stack
                             then
-                                (isFirst && dialect == MariaDB && not (isTransactionBegin (nextTwoNonTriviaToks (i + 1))))
+                                ( isFirst
+                                    && splitAllowAnonymousBeginBlock sg
+                                    && not (isTransactionBegin (nextTwoNonTriviaToks (i + 1)))
+                                )
                                     || ( ssHeaderKind st == HeaderAllowCompound
                                             && (not (isBeginExcludedPrev prev) || startsBodyAfterAs prev (i + 1))
                                        )
-                                    || isBeginAtomic (i + 1)
+                                    || (isSupported (splitAllowBeginAtomic sg) && isBeginAtomic (i + 1))
                             else isCompoundStmtStart prev
                         )
             KwCase ->
@@ -440,7 +421,7 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
             top : rest
                 | Just nextIdx <- nextNonTriviaFrom (i + 1)
                 , TokWord WordToken {wordQuote = Nothing, wordKeyword = Just nextKw} <- locValue (tokAt nextIdx)
-                , closesBlock dialect nextKw top
+                , closesBlock sg nextKw top
                 , startsClosure || top `elem` [BlockCase, BlockRepeat] ->
                     advance (nextIdx + 1) (locValue (tokAt nextIdx)) st {ssBlockStack = rest}
                 | top == BlockCase || (top == BlockBegin && startsClosure) ->

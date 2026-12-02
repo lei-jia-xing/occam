@@ -59,17 +59,21 @@ valuesMarkerSpans = concatMap (go . AST.assignValue . locValue)
     where
         go (L sp expr) = case expr of
             AST.ExprCall (L _ fn)
-                | isValuesMarker fn -> sp : concatMap argSpans (AST.functionArgs fn)
-                | otherwise -> concatMap argSpans (AST.functionArgs fn)
+                | isValuesMarker fn -> sp : concatMap argSpans (AST.functionParamArgs fn ++ AST.functionArgs fn)
+                | otherwise -> concatMap argSpans (AST.functionParamArgs fn ++ AST.functionArgs fn)
             AST.ExprUnary _ e -> go e
             AST.ExprBinary _ l r -> go l ++ go r
             AST.ExprParen e -> go e
             AST.ExprCast _ e _ -> go e
+            AST.ExprIsNormalized _ _ e -> go e
+            AST.ExprSpecialFunc sc -> concatMap go (AST.specialFuncExprs sc)
             AST.ExprCase (AST.CaseExpr mOp whens mElse) ->
                 maybe [] go mOp ++ concatMap (\(c, r) -> go c ++ go r) whens ++ maybe [] go mElse
             _ -> []
         argSpans (L _ (AST.FunctionArgExpr e)) = go e
         argSpans (L _ (AST.FunctionArgNamed _ e)) = go e
+        argSpans (L _ (AST.FunctionArgVariadic e)) = go e
+        argSpans (L _ (AST.FunctionArgNulls e _)) = go e
         argSpans _ = []
 
 insertConflict :: AST.InsertStmt -> Core.ConflictAction

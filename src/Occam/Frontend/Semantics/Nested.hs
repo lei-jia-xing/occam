@@ -72,10 +72,20 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             AST.StatementCreate (L _ cr) -> collectCreate depth acc cr
             AST.StatementCopy (L _ cp) -> collectCopy depth acc cp
             AST.StatementSet (L _ st) -> collectSet depth acc st
+            AST.StatementDo (L _ (AST.DoExprs es)) -> collectLocatedExprs depth es acc
+            AST.StatementCall (L _ call) ->
+                Foldable.foldl' (collectFunctionArg depth) acc (AST.callArgs call)
+            AST.StatementDescribe (L _ desc) -> case AST.describeTarget desc of
+                Just (AST.DescribeQuery (L _ q)) -> collectQuery depth q acc
+                Just (AST.DescribeTableFunction (L _ fn)) -> collectFn depth fn acc
+                _ -> acc
+            AST.StatementVacuum (L _ vac) ->
+                maybe acc (\e -> collectLocatedExpr depth e acc) (AST.vacuumInto vac)
             _ -> acc
 
         collectInsert depth acc ins =
             collectOptionalWith depth acc (AST.insertWith ins)
+                & collectSettings depth (AST.insertSettings ins)
                 & collectInsertSource depth ins
                 & maybe id (collectOnConflict depth . locValue) (AST.insertOnConflict ins)
                 & maybe id (collectAssignments depth) (AST.insertOnDuplicate ins)
@@ -85,6 +95,7 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             AST.InsertValues rows -> collectValueRows depth rows acc
             AST.InsertQuery (L _ q) -> collectQuery depth q acc
             AST.InsertDefaultValues -> acc
+            AST.InsertFormat _ _ -> acc
 
         collectUpdate depth acc upd =
             collectOptionalWith depth acc (AST.updateWith upd)
@@ -119,6 +130,10 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
                 case AST.createViewBody cv of
                     AST.ViewBodyQuery (L _ q) -> collectQuery depth q acc
                     AST.ViewBodyOpaque _ -> acc
+            AST.CreatePolicyObject cp ->
+                acc
+                    & maybe id (collectLocatedExpr depth) (AST.createPolicyUsing cp)
+                    & maybe id (collectLocatedExpr depth) (AST.createPolicyWithCheck cp)
             _ -> acc
 
         collectCopy depth acc cp = case AST.copySource cp of
@@ -178,9 +193,15 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
                 & collectQueryBody depth (locValue (AST.queryBody q))
                 & collectOrderItems depth (AST.queryOrderBy q)
                 & maybe id (collectLimit depth . locValue) (AST.queryLimit q)
+                & maybe id (collectLimitBy depth . locValue) (AST.queryLimitBy q)
                 & maybe id (collectLocatedExpr depth) (AST.queryOffset q)
                 & collectFetch depth (AST.queryFetch q)
                 & maybe id (collectSettings depth . locValue) (AST.querySettings q)
+
+        collectLimitBy depth lb acc =
+            collectLimit depth (locValue (AST.limitByLimit lb)) acc
+                & maybe id (collectLocatedExpr depth) (AST.limitByOffset lb)
+                & collectLocatedExprs depth (AST.limitByExprs lb)
 
         collectFetch depth mFetch acc = case mFetch of
             Nothing -> acc
@@ -258,6 +279,7 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             AST.TableSourceSubquery (L _ q) -> collectQuery depth q acc
             AST.TableSourceValues rows -> collectValueRows depth rows acc
             AST.TableSourceFunction (L _ fn) -> collectFn depth fn acc
+            AST.TableSourceSpecialFunc _ exprs -> collectLocatedExprs depth exprs acc
             AST.TableSourceParens fc -> collectFrom depth fc acc
             AST.TableSourceLateral (L _ inner) -> collectTableSource depth acc inner
 
@@ -286,7 +308,7 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             _ -> acc
 
         collectFn depth fn acc =
-            Foldable.foldl' (collectFunctionArg depth) acc (AST.functionArgs fn)
+            Foldable.foldl' (collectFunctionArg depth) acc (AST.functionParamArgs fn ++ AST.functionArgs fn)
                 & collectOrderItems depth (AST.functionOrderBy fn)
                 & collectOrderItems depth (AST.functionWithinGroup fn)
                 & maybe id (collectLocatedExpr depth) (AST.functionFilter fn)
@@ -295,6 +317,8 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
         collectFunctionArg depth acc (L _ arg) = case arg of
             AST.FunctionArgExpr (L _ e) -> collectExpr depth e acc
             AST.FunctionArgNamed _ (L _ e) -> collectExpr depth e acc
+            AST.FunctionArgVariadic (L _ e) -> collectExpr depth e acc
+            AST.FunctionArgNulls (L _ e) _ -> collectExpr depth e acc
             AST.FunctionArgStar -> acc
 
         collectWindowRef depth ref acc = case ref of
@@ -352,6 +376,12 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             AST.ExprFieldIndex (L _ e) _ -> collectExpr depth e acc
             AST.ExprFieldStar (L _ e) -> collectExpr depth e acc
             AST.ExprCall (L _ fn) -> collectFn depth fn acc
+            AST.ExprIsNormalized _ _ (L _ e) -> collectExpr depth e acc
+            AST.ExprSpecialFunc sc ->
+                collectLocatedExprs depth (AST.specialFuncExprs sc) acc
+                    & collectOrderItems depth (AST.specialFuncOrderBy sc)
+                    & maybe id (collectLocatedExpr depth) (AST.specialFuncFilter sc)
+                    & collectWindowRef depth (AST.specialFuncOver sc)
             AST.ExprCase caseExpr -> collectCase depth caseExpr acc
             AST.ExprExists (L _ q) -> collectQuery depth q acc
             AST.ExprIsNull _ (L _ e) -> collectExpr depth e acc
@@ -388,6 +418,17 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             AST.ExprSubquery (L _ q) -> collectQuery depth q acc
             AST.ExprParen (L _ e) -> collectExpr depth e acc
             AST.ExprCollate (L _ e) _ -> collectExpr depth e acc
+            AST.ExprInterval (L _ e) _ -> collectExpr depth e acc
+            AST.ExprWildcardModifier base _ repls ->
+                foldr
+                    (\(e, _) a -> collectLocatedExpr depth e a)
+                    (collectLocatedExpr depth base acc)
+                    repls
+            AST.ExprListComprehension body _ listExpr mCond ->
+                collectLocatedExpr
+                    depth
+                    body
+                    (collectLocatedExpr depth listExpr (maybe acc (\c -> collectLocatedExpr depth c acc) mCond))
             _ -> acc
 
         collectCase depth (AST.CaseExpr mOp whens mElse) acc =

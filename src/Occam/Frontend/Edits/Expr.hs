@@ -42,8 +42,10 @@ import Occam.Frontend.Edits.Tokens (
     precedingSpace,
     topLevelKeyword,
  )
-import Occam.Frontend.Lexer (LiteralKind (..), Token (..), asciiEqCI)
+import Occam.Frontend.Lexer (LiteralKind (..), Token (..))
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
+import Occam.Parser.Builtins (isDialectNiladicBuiltin)
+import Occam.Parser.Dialect (DialectProfile (dialectGrammar))
 import Occam.Parser.Types (SQLDialect (..))
 
 -- | Compute the source byte range @(start, end)@ for expressions supported by Rust's @expression_source_span@.
@@ -51,6 +53,7 @@ exprSpan :: AnalysisContext -> TokenIndex -> Located AST.Expr -> Maybe (Int, Int
 exprSpan ctx ti (L sp node) = case node of
     AST.ExprLiteral _ -> Just absSp
     AST.ExprTypedString {} -> Just absSp
+    AST.ExprUnicodeEscape {} -> Just absSp
     AST.ExprNull -> Just absSp
     AST.ExprBoolean _ -> Just absSp
     AST.ExprParam AST.ParamPositional _ -> Just absSp
@@ -115,6 +118,10 @@ exprSpan ctx ti (L sp node) = case node of
             || isJust (AST.functionFilter fc) ->
             Nothing
         | otherwise -> Just absSp
+    AST.ExprIsNormalized _ _ inner -> exprSpan ctx ti inner >> Just absSp
+    AST.ExprListComprehension {} -> Just absSp
+    AST.ExprInterval inner _ -> exprSpan ctx ti inner >> Just absSp
+    AST.ExprSpecialFunc _ -> Just absSp
     _ -> Nothing
     where
         !absSp = absTuple ctx sp
@@ -125,7 +132,7 @@ sliceExpr ctx ti expr = exprSpan ctx ti expr >>= sliceAbs (ctxSource ctx)
 
 -- | Source byte range for a function argument (excluding bare @*@).
 functionArgSpan :: AnalysisContext -> TokenIndex -> Located AST.FunctionArg -> Maybe (Int, Int)
-functionArgSpan ctx ti (L _ arg) = case arg of
+functionArgSpan ctx ti (L argSp arg) = case arg of
     AST.FunctionArgExpr (L qSp (AST.ExprQualifiedStar _)) -> Just (absTuple ctx qSp)
     AST.FunctionArgExpr e -> exprSpan ctx ti e
     AST.FunctionArgStar -> Nothing
@@ -133,6 +140,8 @@ functionArgSpan ctx ti (L _ arg) = case arg of
         (_, eEnd) <- exprSpan ctx ti e
         let (nStart, _) = absTuple ctx (locSpan namePart)
         pure (nStart, eEnd)
+    AST.FunctionArgVariadic e -> exprSpan ctx ti e >> Just (absTuple ctx argSp)
+    AST.FunctionArgNulls e _ -> exprSpan ctx ti e >> Just (absTuple ctx argSp)
 
 -- | Span of the scalar literal if @query@ is a bare @SELECT <literal>@ with no FROM or WHERE.
 scalarLiteralSpan :: AST.Query -> Maybe ByteSpan
@@ -168,7 +177,7 @@ addScalarEdit sp isString = do
 
 isStringLiteral :: AST.Literal -> Bool
 isStringLiteral lit =
-    AST.literalKind lit == LitString || BS.isPrefixOf "'" (AST.literalRaw lit)
+    AST.literalKind lit `elem` [LitString, LitUnicodeString] || BS.isPrefixOf "'" (AST.literalRaw lit)
 
 -- | Emit window specification clause and list edits for an inline @OVER (...)@ window.
 windowSpecEdits :: AST.WindowSpec -> Int -> EditM ()
@@ -358,11 +367,17 @@ visitExpr visitQuery expr@(L sp node) = do
             forM_ (duplicateTreatmentRange ti nameEnd unitEnd) \(kwStart, nextStart) ->
                 addClauseEdit SafeClause kwStart nextStart "" "remove-distinct"
             listEdits "remove-function_argument" (AST.functionArgs fc) (pure . functionArgSpan ctx ti)
-            forM_ (exprSpan ctx ti expr) \(start, end) ->
+            forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ (AST.functionArgs fc) \arg ->
-                    forM_ (functionArgSpan ctx ti arg) \aSpan ->
-                        forM_ (sliceAbs src aSpan) \repl ->
+                    let unwrapArg = case locValue arg of
+                            AST.FunctionArgVariadic inner -> exprSpan ctx ti inner
+                            AST.FunctionArgNulls inner _ -> exprSpan ctx ti inner
+                            _ -> functionArgSpan ctx ti arg
+                     in forM_ (unwrapArg >>= sliceAbs src) \repl ->
                             addExprEdit UnwrapExpr start end repl "simplify-function_to_argument"
+                forM_ (AST.functionParamArgs fc) \arg ->
+                    forM_ (functionArgSpan ctx ti arg >>= sliceAbs src) \repl ->
+                        addExprEdit UnwrapExpr start end repl "simplify-function_to_argument"
             case AST.functionOver fc of
                 Just (AST.WindowRefSpec spec) ->
                     let !afterNameIdx = partitionPoint (\t -> spanStart (locSpan t) < nameEnd) (tiTokens ti)
@@ -379,14 +394,30 @@ visitExpr visitQuery expr@(L sp node) = do
             forM_ (exprSpan ctx ti expr) \(start, end) ->
                 forM_ ["0", "1"] \repl ->
                     addExprEdit AggressiveExpr start end repl "simplify-function_literal"
-            forM_ (AST.functionArgs fc) \(L _ arg) -> case arg of
+            forM_ (AST.functionParamArgs fc ++ AST.functionArgs fc) \(L _ arg) -> case arg of
                 AST.FunctionArgExpr e -> visitExpr visitQuery e
                 AST.FunctionArgNamed _ e -> visitExpr visitQuery e
+                AST.FunctionArgVariadic e -> visitExpr visitQuery e
+                AST.FunctionArgNulls e _ -> visitExpr visitQuery e
                 AST.FunctionArgStar -> pure ()
             forM_ (AST.functionOrderBy fc) (visitExpr visitQuery . AST.orderExpr . locValue)
             forM_ (AST.functionWithinGroup fc) (visitExpr visitQuery . AST.orderExpr . locValue)
             traverse_ (visitExpr visitQuery) (AST.functionFilter fc)
             forM_ (AST.functionOver fc) \case
+                AST.WindowRefSpec spec -> visitWindowSpec visitQuery spec
+                AST.WindowRefName _ -> pure ()
+        AST.ExprIsNormalized _ _ inner -> visitExpr visitQuery inner
+        AST.ExprSpecialFunc sc -> do
+            forM_ (exprSpan ctx ti expr) \(start, end) -> do
+                forM_ (AST.specialFuncExprs sc) \inner ->
+                    forM_ (sliceExpr ctx ti inner) \repl ->
+                        addExprEdit UnwrapExpr start end repl "simplify-function_to_argument"
+                forM_ ["0", "1"] \repl ->
+                    addExprEdit AggressiveExpr start end repl "simplify-function_literal"
+            mapM_ (visitExpr visitQuery) (AST.specialFuncExprs sc)
+            forM_ (AST.specialFuncOrderBy sc) (visitExpr visitQuery . AST.orderExpr . locValue)
+            traverse_ (visitExpr visitQuery) (AST.specialFuncFilter sc)
+            forM_ (AST.specialFuncOver sc) \case
                 AST.WindowRefSpec spec -> visitWindowSpec visitQuery spec
                 AST.WindowRefName _ -> pure ()
         AST.ExprCast style inner ty -> do
@@ -413,6 +444,7 @@ visitExpr visitQuery expr@(L sp node) = do
         AST.ExprBoolean _ -> addScalarEdit sp False
         AST.ExprParam AST.ParamPositional _ -> addScalarEdit sp False
         AST.ExprCharsetString _ (L litSp lit) -> addScalarEdit litSp (isStringLiteral lit)
+        AST.ExprUnicodeEscape (L _ lit) _ -> addScalarEdit sp (isStringLiteral lit)
         AST.ExprTypedString {} -> pure ()
         AST.ExprLambda _ body -> visitExpr visitQuery body
         AST.ExprSubscript base lo hi -> do
@@ -435,8 +467,16 @@ visitExpr visitQuery expr@(L sp node) = do
         AST.ExprStruct fields -> forM_ fields \(_, v) ->
             visitExpr visitQuery v
         AST.ExprCollate inner _ -> visitExpr visitQuery inner
+        AST.ExprInterval inner _ -> visitExpr visitQuery inner
+        AST.ExprWildcardModifier base _ repls -> do
+            visitExpr visitQuery base
+            forM_ repls (visitExpr visitQuery . fst)
+        AST.ExprListComprehension body _ listExpr mCond -> do
+            visitExpr visitQuery body
+            visitExpr visitQuery listExpr
+            traverse_ (visitExpr visitQuery) mCond
         AST.ExprColumn (L _ (AST.Name [L _ (AST.NamePart raw False)]))
-            | isNiladicFunction (ctxDialect ctx) raw ->
+            | isDialectNiladicBuiltin (dialectGrammar (ctxProfile ctx)) raw ->
                 let (start, end) = absTuple ctx sp
                  in forM_ ["0", "1"] \repl ->
                         addExprEdit AggressiveExpr start end repl "simplify-function_literal"
@@ -467,22 +507,3 @@ visitWindowSpec visitQuery spec = do
             AST.BoundPreceding e -> visitExpr visitQuery e
             AST.BoundFollowing e -> visitExpr visitQuery e
             _ -> pure ()
-
-isNiladicFunction :: SQLDialect -> ByteString -> Bool
-isNiladicFunction dialect raw =
-    any (`asciiEqCI` raw) commonNiladic
-        || (dialect == PostgreSQL && any (`asciiEqCI` raw) pgNiladic)
-    where
-        commonNiladic =
-            [ "CURRENT_TIMESTAMP"
-            , "CURRENT_TIME"
-            , "CURRENT_DATE"
-            , "LOCALTIME"
-            , "LOCALTIMESTAMP"
-            ]
-        pgNiladic =
-            [ "CURRENT_CATALOG"
-            , "CURRENT_USER"
-            , "SESSION_USER"
-            , "USER"
-            ]

@@ -1,6 +1,15 @@
 {-# LANGUAGE MagicHash #-}
 
--- | SQL keyword classifications, dialect tables, and ASCII helpers.
+{- | SQL keyword classifications, dialect tables, and ASCII helpers.
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L991, src/include/parser/kwlist.h): https://www.postgresql.org/docs/18/sql-keywords-appendix.html
+- MySQL 8.4 (mysql-8.4.11, sql/lex.h, sql/sql_lex.cc): https://dev.mysql.com/doc/refman/8.4/en/keywords.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/lex.h, sql/sql_lex.cc): https://mariadb.com/kb/en/reserved-words/
+- SQLite 3.53 (version-3.53.3, tool/mkkeywordhash.c, src/parse.y#L211): https://www.sqlite.org/lang_keywords.html
+- DuckDB 1.5 (v1.5.5, duckdb_keywords()): https://duckdb.org/docs/1.5/sql/dialect/keywords_and_identifiers
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/CommonParsers.h, src/Parsers/ParserSelectQuery.cpp#L249): https://clickhouse.com/docs/reference/syntax.md
+-}
 module Occam.Frontend.Lexer.Keyword (
     Keyword (..),
     keywordText,

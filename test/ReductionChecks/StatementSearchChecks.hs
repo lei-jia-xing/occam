@@ -95,9 +95,9 @@ checks =
             postgres
         assertEqual "SQLite folds quoted identifiers for closure" sql sqlite
     , testCase "An unchanged globally fenced slice tries unrestricted deletion before closure" $ do
-        let sql = "CREATE TABLE noise (id INT); SELECT sum(1);"
+        let sql = "CREATE TABLE noise (id INT); SELECT frobnicate(1);"
             config = defaultReductionConfigFor SQLite
-        pool <- predicatePool (BSC.isInfixOf "SELECT sum(1)")
+        pool <- predicatePool (BSC.isInfixOf "SELECT frobnicate(1)")
         stages <- newIORef []
         let report (StageStarted stage) = modifyIORef' stages (stage :)
             report StageFinished {} = pure ()
@@ -123,8 +123,8 @@ checks =
             [sql, expected]
             (take 2 attempted)
     , testCase "A relaxed global slice requires oracle acceptance" $ do
-        let sql = "CREATE TABLE noise (x INT);SELECT sum(1);"
-            proposal = "SELECT sum(1);"
+        let sql = "CREATE TABLE noise (x INT);SELECT frobnicate(1);"
+            proposal = "SELECT frobnicate(1);"
             config = defaultReductionConfigFor SQLite
             locate bytes = pure (if bytes == sql then Just (ResultStatement 2 1) else Nothing)
             run acceptsProposal = do
@@ -143,8 +143,8 @@ checks =
         assertEqual "accepted proposal is used" proposal =<< run True
         assertEqual "rejected proposal is discarded" sql =<< run False
     , testCase "Rejected relaxed slice retries with opaque roots" $ do
-        let primary = "SELECT sum(1);"
-            retry = "SELECT sum(2);" <> primary
+        let primary = "SELECT frobnicate(1);"
+            retry = "SELECT frobnicate(2);" <> primary
             sql = "CREATE TABLE noise (x INT);" <> retry
             config = defaultReductionConfigFor SQLite
             locate bytes = pure (if bytes == sql then Just (ResultStatement 3 2) else Nothing)

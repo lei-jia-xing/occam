@@ -89,3 +89,16 @@ SELECT _utf8mb4'héllo' AS label,
        CAST(_utf8mb4'wörld' AS CHAR(16)) AS casted,
        CONCAT(_utf8mb4'héllo', '!') AS joined
 ORDER BY label COLLATE utf8mb4_unicode_ci;
+
+-- Phase 4 MariaDB temporal row start/end
+-- @case: mariadb_phase4_system_versioned
+-- @dialects: mariadb
+-- @units: sql=;,sql=;
+CREATE TABLE seed_maria_ver (
+    id INT PRIMARY KEY,
+    s TIMESTAMP(6) GENERATED ALWAYS AS ROW START,
+    e TIMESTAMP(6) GENERATED ALWAYS AS ROW END,
+    PERIOD FOR SYSTEM_TIME (s, e)
+) WITH SYSTEM VERSIONING;
+-- @unit
+DO 1 + 1;

@@ -1,4 +1,13 @@
--- | Query, CTE, SELECT, FROM/JOIN, and query-tail parsers.
+{- | Query, CTE, SELECT, FROM/JOIN, and query-tail parsers.
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L12823,#L13011): https://www.postgresql.org/docs/18/sql-select.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L9672): https://dev.mysql.com/doc/refman/8.4/en/select.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L8657): https://mariadb.com/kb/en/select/
+- SQLite 3.53 (version-3.53.3, src/parse.y#L609): https://www.sqlite.org/lang_select.html
+- DuckDB 1.5 (v1.5.5, src/parser/parser.cpp#L221): https://duckdb.org/docs/1.5/sql/query_syntax/select
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/ParserSelectQuery.cpp#L249,#L536,#L653, src/Parsers/ParserQueryWithOutput.cpp#L183): https://clickhouse.com/docs/sql-reference/statements/select
+-}
 module Occam.Frontend.Parser.Query (
     parseQuery,
     parseQueryRest,
@@ -11,7 +20,7 @@ module Occam.Frontend.Parser.Query (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (unless, when)
+import Control.Monad (unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Control.Monad.Trans.State.Strict (StateT, execStateT, gets, modify')
@@ -20,15 +29,25 @@ import Data.Either (partitionEithers)
 import Data.Foldable (traverse_)
 import Data.Functor (($>))
 import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Set qualified as Set
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import Occam.Frontend.AST.Statement
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr
+import Occam.Frontend.Parser.SpecialFuncs (tryParseSpecialTableFunc)
 import Occam.Frontend.Span (ByteSpan, Located (..), mergeSpan)
-import Occam.Parser.Dialect (DialectFeature (..), DialectProfile (..))
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Parser.Grammar (
+    GrammarProfile (..),
+    QueryGrammar (..),
+    RowLockingGrammar (..),
+    SelectIntoMode (..),
+    SelectTrailingCommaRule (..),
+    TableValuedFuncPolicy (..),
+    ValuesRowStyle (..),
+    isSupported,
+ )
 
 -- ---------------------------------------------------------------------------
 -- WITH and queries
@@ -94,6 +113,7 @@ parseQueryRest start mWith = do
             , queryBody = bodyWithInto
             , queryOrderBy = queryTailOrder tailInfo
             , queryLimit = queryTailLimit tailInfo
+            , queryLimitBy = queryTailLimitBy tailInfo
             , queryOffset = queryTailOffset tailInfo
             , queryFetch = queryTailFetch tailInfo
             , queryFor = queryTailFor tailInfo
@@ -104,6 +124,7 @@ parseQueryRest start mWith = do
 data QueryTailInfo = QueryTailInfo
     { queryTailOrder :: ![Located OrderItem]
     , queryTailLimit :: !(Maybe (Located LimitClause))
+    , queryTailLimitBy :: !(Maybe (Located LimitByClause))
     , queryTailOffset :: !(Maybe (Located Expr))
     , queryTailFetch :: !(Maybe (Located FetchClause))
     , queryTailFor :: !(Maybe (Located ForClause))
@@ -113,7 +134,7 @@ data QueryTailInfo = QueryTailInfo
     }
 
 parseQueryTail :: P QueryTailInfo
-parseQueryTail = execStateT go (QueryTailInfo [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
+parseQueryTail = execStateT go (QueryTailInfo [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
     where
         go :: StateT QueryTailInfo P ()
         go =
@@ -125,8 +146,40 @@ parseQueryTail = execStateT go (QueryTailInfo [] Nothing Nothing Nothing Nothing
                             "ORDER BY"
                             (expectWordCI "BY" *> parseCommaSeparated parseOrderItem)
                             (\items acc -> acc {queryTailOrder = items})
-                    | asciiEqCI "LIMIT" w ->
-                        setUniqueMaybe queryTailLimit "LIMIT" parseLimitClause (\c acc -> acc {queryTailLimit = Just c})
+                    | asciiEqCI "LIMIT" w -> do
+                        tok <- lift advanceTok
+                        lim <- lift parseLimitClause
+                        allowLimitBy <- lift (allowSupport (qryLimitBy . gramQuery))
+                        byImmediate <- lift (wordIsCurrent "BY")
+                        when (byImmediate && not allowLimitBy) $
+                            void (lift (requireSupport (qryLimitBy . gramQuery) (locSpan tok) "LIMIT ... BY"))
+                        if allowLimitBy && byImmediate
+                            then setLimitBy tok lim Nothing
+                            else do
+                                mOff <-
+                                    if allowLimitBy
+                                        then lift (whenWord "OFFSET" (parseExpr <* matchAnyWordCI ["ROW", "ROWS"]))
+                                        else pure Nothing
+                                case mOff of
+                                    Just offExpr -> do
+                                        byAfterOff <- lift (wordIsCurrent "BY")
+                                        if byAfterOff
+                                            then setLimitBy tok lim (Just offExpr)
+                                            else do
+                                                curLim <- gets queryTailLimit
+                                                curOff <- gets queryTailOffset
+                                                when (isJust curLim) $
+                                                    lift (unexpectedUnsupported tok "duplicate LIMIT clause")
+                                                when (isJust curOff) $
+                                                    lift (unexpectedUnsupported tok "duplicate OFFSET clause")
+                                                modify' (\acc -> acc {queryTailLimit = Just lim, queryTailOffset = Just offExpr})
+                                                go
+                                    Nothing -> do
+                                        curLim <- gets queryTailLimit
+                                        when (isJust curLim) $
+                                            lift (unexpectedUnsupported tok "duplicate LIMIT clause")
+                                        modify' (\acc -> acc {queryTailLimit = Just lim})
+                                        go
                     | asciiEqCI "OFFSET" w ->
                         setUniqueMaybe
                             queryTailOffset
@@ -140,7 +193,7 @@ parseQueryTail = execStateT go (QueryTailInfo [] Nothing Nothing Nothing Nothing
                             queryTailSettings
                             "SETTINGS"
                             ( \tok ->
-                                requireFeatureP FeaturePrewhereSettings (locSpan tok) "SETTINGS"
+                                requireSupport (qrySettings . gramQuery) (locSpan tok) "SETTINGS"
                                     *> (parseCommaSeparated parseSettingItem >>= locatedSpanning (locSpan tok))
                             )
                             (\items acc -> acc {queryTailSettings = Just items})
@@ -148,12 +201,12 @@ parseQueryTail = execStateT go (QueryTailInfo [] Nothing Nothing Nothing Nothing
                         setUniqueMaybeWithTok
                             queryTailFormat
                             "FORMAT"
-                            (\tok -> requireDialectP [ClickHouse] (locSpan tok) "FORMAT clause" *> parseNamePart)
+                            (\tok -> requireSupport (qryFormat . gramQuery) (locSpan tok) "FORMAT clause" *> parseNamePart)
                             (\fmt acc -> acc {queryTailFormat = Just fmt})
                     | asciiEqCI "FOR" w ->
                         setUniqueMaybe queryTailFor "locking" parseForClause (\c acc -> acc {queryTailFor = Just c})
                     | asciiEqCI "INTO" w -> do
-                        enabled <- lift (hasFeatureP FeatureSelectIntoUserVar)
+                        enabled <- (== SelectIntoVariables) <$> lift (asksGrammar (qrySelectIntoMode . gramQuery))
                         when enabled $
                             setUniqueMaybeWithTok
                                 queryTailInto
@@ -161,6 +214,19 @@ parseQueryTail = execStateT go (QueryTailInfo [] Nothing Nothing Nothing Nothing
                                 parseSelectInto
                                 (\into acc -> acc {queryTailInto = Just into})
                 _ -> pure ()
+
+        setLimitBy tok lim mOff = do
+            cur <- gets queryTailLimitBy
+            curLim <- gets queryTailLimit
+            curOff <- gets queryTailOffset
+            when (isJust cur) $ lift (unexpectedUnsupported tok "duplicate LIMIT BY clause")
+            when (isJust curLim || isJust curOff) $
+                lift (unexpectedUnsupported tok "LIMIT ... BY must precede LIMIT and OFFSET")
+            _ <- lift (expectWordCI "BY")
+            exprs <- lift (parseCommaSeparated parseExpr)
+            lb <- lift (locatedSpanning (locSpan tok) (LimitByClause lim mOff exprs))
+            modify' (\acc -> acc {queryTailLimitBy = Just lb})
+            go
 
         setUniqueMaybe proj label p = setUniqueMaybeWithTok proj label (const p)
         setUniqueMaybeWithTok proj label p set = do
@@ -187,10 +253,7 @@ parseLimitClause = withLocated do
     mComma <- matchTok TokComma
     mSecond <- case mComma of
         Just commaTok -> do
-            requireDialectP
-                [MySQL, MariaDB, SQLite, ClickHouse]
-                (locSpan commaTok)
-                "LIMIT offset, count"
+            _ <- requireSupport (qryLimitComma . gramQuery) (locSpan commaTok) "LIMIT offset, count"
             Just <$> parseExpr
         Nothing -> pure Nothing
     pure (LimitClause first mSecond (isJust mSecond))
@@ -198,7 +261,7 @@ parseLimitClause = withLocated do
 parseFetchClause :: P (Located FetchClause)
 parseFetchClause = do
     start <- currentSpan
-    requireDialectP [PostgreSQL, DuckDB] start "FETCH clause"
+    _ <- requireSupport (qryFetch . gramQuery) start "FETCH clause"
     withLocated do
         _ <- matchAnyWordCI ["FIRST", "NEXT"]
         mw <- currentHeadWord
@@ -216,23 +279,31 @@ parseFetchClause = do
 parseForClause :: P (Located ForClause)
 parseForClause = do
     start <- currentSpan
-    requireDialectP [PostgreSQL, MySQL, MariaDB] start "FOR locking clause"
+    _ <- requireSupport (lockSupported . qryRowLocking . gramQuery) start "FOR locking clause"
     withLocated do
         strength <- evalContT do
             onWord "UPDATE" (pure ForUpdate)
             onWordTok "SHARE" \tok ->
-                requireDialectP [PostgreSQL, MySQL] (locSpan tok) "FOR SHARE" $> ForShare
+                requireSupport (lockForShare . qryRowLocking . gramQuery) (locSpan tok) "FOR SHARE" $> ForShare
             onWordTok "NO" \tok -> do
-                requireDialectP [PostgreSQL] (locSpan tok) "FOR NO KEY UPDATE"
+                _ <-
+                    requireSupport
+                        (lockForNoKeyUpdate . qryRowLocking . gramQuery)
+                        (locSpan tok)
+                        "FOR NO KEY UPDATE"
                 expectWordsCI ["KEY", "UPDATE"] $> ForNoKeyUpdate
             lift do
                 tok <- expectWordCI "KEY"
-                requireDialectP [PostgreSQL] (locSpan tok) "FOR KEY SHARE"
+                _ <-
+                    requireSupport
+                        (lockForKeyShare . qryRowLocking . gramQuery)
+                        (locSpan tok)
+                        "FOR KEY SHARE"
                 expectWordCI "SHARE" $> ForKeyShare
         tables <-
             fromMaybe []
                 <$> whenWordTok "OF" \ofTok ->
-                    requireDialectP [PostgreSQL, MySQL] (locSpan ofTok) "FOR UPDATE/SHARE OF"
+                    requireSupport (lockOfTables . qryRowLocking . gramQuery) (locSpan ofTok) "FOR UPDATE/SHARE OF"
                         *> parseCommaSeparated parseName
         noWait <- isJust <$> matchWordCI "NOWAIT"
         skipLocked <- isJust <$> whenWord "SKIP" (expectWordCI "LOCKED")
@@ -273,10 +344,10 @@ parseQueryPrimary = evalContT do
     onWordTok "SELECT" \tok -> locatedSpanning (locSpan tok) . QueryBodySelect =<< parseSelectCore
     onWordTok "VALUES" \tok -> locatedSpanning (locSpan tok) . QueryBodyValues =<< parseValueRows
     onWordTok "TABLE" \tok -> do
-        requireDialectP [PostgreSQL, MySQL, MariaDB, DuckDB] (locSpan tok) "standalone TABLE query"
+        _ <- requireSupport (qryStandaloneTable . gramQuery) (locSpan tok) "standalone TABLE query"
         locatedSpanning (locSpan tok) . QueryBodyTable =<< parseName
     onWordTok "FROM" \tok -> do
-        requireDialectP [DuckDB, ClickHouse] (locSpan tok) "FROM-first query"
+        _ <- requireSupport (qryFromFirst . gramQuery) (locSpan tok) "FROM-first query"
         fromClause <- parseFromClause
         (quantifier, items) <- fromMaybe (SelectDefault, []) <$> whenWord "SELECT" parseProjection
         core <- parseSelectCoreTail quantifier items Nothing (Just fromClause)
@@ -292,10 +363,10 @@ parseValuesRows = expectWordCI "VALUES" *> parseValueRows
 
 parseValueRows :: P [[Located Expr]]
 parseValueRows = do
-    mysql <- isDialect MySQL
-    if mysql
-        then parseCommaSeparated parseMySQLRow
-        else parseCommaSeparated (parseParenList parseExpr)
+    rowStyle <- asksGrammar (qryValuesStyle . gramQuery)
+    case rowStyle of
+        ValuesMySQLRowKeyword -> parseCommaSeparated parseMySQLRow
+        ValuesParenRow -> parseCommaSeparated (parseParenList parseExpr)
     where
         parseMySQLRow = do
             _ <- expectWordCI "ROW"
@@ -322,7 +393,7 @@ parseGroupByItem = do
             pure (current && maybe False ((== TokLParen) . locValue) mnext)
 
         groupingConstruct tok what ctor = do
-            requireDialectP [PostgreSQL, DuckDB, ClickHouse] (locSpan tok) what
+            _ <- requireSupport (qryGroupingSetsCubeRollup . gramQuery) (locSpan tok) what
             items <- parseParenList parseGroupByItem
             locatedSpanning (locSpan tok) (ctor items)
 
@@ -360,10 +431,19 @@ parseSelectCoreTail quantifier items into fromClause = do
     (whereExpr, prewhereExpr) <- parseWherePrewhere Nothing Nothing
     groupBy <-
         fromMaybe [] <$> whenWord "GROUP" (expectWordCI "BY" *> parseCommaSeparated parseGroupByItem)
+    isWithTotals <- (&&) <$> wordIsCurrent "WITH" <*> wordIsAt 1 "TOTALS"
+    withTotals <-
+        if not (null groupBy) && isWithTotals
+            then do
+                tok <- expectWordCI "WITH"
+                _ <- expectWordCI "TOTALS"
+                _ <- requireSupport (qryWithTotals . gramQuery) (locSpan tok) "GROUP BY ... WITH TOTALS"
+                pure True
+            else pure False
     havingExpr <- whenWord "HAVING" parseExpr
     windows <- fromMaybe [] <$> whenWord "WINDOW" (parseCommaSeparated parseWindowDef)
     qualifyExpr <- whenWordTok "QUALIFY" \tok ->
-        requireFeatureP FeatureQualifyClause (locSpan tok) "QUALIFY"
+        requireSupport (qryQualify . gramQuery) (locSpan tok) "QUALIFY"
             *> (parseExpr >>= locatedSpanning (locSpan tok))
     pure
         SelectCore
@@ -374,6 +454,7 @@ parseSelectCoreTail quantifier items into fromClause = do
             , selectWhere = whereExpr
             , selectPrewhere = prewhereExpr
             , selectGroupBy = groupBy
+            , selectGroupByTotals = withTotals
             , selectHaving = havingExpr
             , selectWindows = windows
             , selectQualify = qualifyExpr
@@ -382,41 +463,40 @@ parseSelectCoreTail quantifier items into fromClause = do
 -- | Parse a PostgreSQL table destination or a MySQL/MariaDB variable list.
 parseSelectInto :: SpannedToken -> P (Located SelectInto)
 parseSelectInto tok = do
-    dialect <- gets (dialectId . psProfile)
     subDepth <- gets psSubqueryDepth
-    when (dialect == MariaDB && subDepth > 0) $
-        throwParse
-            ParseUnsupported
-            (locSpan tok)
-            "SELECT ... INTO is not allowed inside subqueries in MariaDB"
-    intoVariables <- hasFeatureP FeatureSelectIntoUserVar
-    destination <-
-        if intoVariables
-            then do
-                targets <- parseCommaSeparated parseIntoTarget
-                pure $ case partitionEithers targets of
-                    (userVars, []) -> SelectIntoUserVars userVars
-                    (_, firstSpVar : _) ->
-                        SelectInto (L (locSpan firstSpVar) (Name [firstSpVar])) SelectIntoPersistent False
-            else do
-                requireFeatureP FeatureSelectIntoCreatesTable (locSpan tok) "SELECT INTO table"
-                scope <- evalContT do
-                    onWords ["TEMP", "TEMPORARY"] \_ _ -> pure SelectIntoTemporary
-                    onWord "UNLOGGED" (pure SelectIntoUnlogged)
-                    pure SelectIntoPersistent
-                tableKeyword <- isJust <$> matchWordCI "TABLE"
-                table <- parseName
-                pure (SelectInto table scope tableKeyword)
+    when (subDepth > 0) do
+        _ <-
+            requireSupport (qrySelectIntoInSubquery . gramQuery) (locSpan tok) "SELECT ... INTO in subqueries"
+        pure ()
+    mode <- asksGrammar (qrySelectIntoMode . gramQuery)
+    destination <- case mode of
+        SelectIntoNone ->
+            throwParse ParseUnsupported (locSpan tok) "SELECT INTO is not supported"
+        SelectIntoVariables -> do
+            targets <- parseCommaSeparated parseIntoTarget
+            pure $ case partitionEithers targets of
+                (userVars, []) -> SelectIntoUserVars userVars
+                (_, firstSpVar : _) ->
+                    SelectInto (L (locSpan firstSpVar) (Name [firstSpVar])) SelectIntoPersistent False
+        SelectIntoTable -> do
+            scope <- evalContT do
+                onWords ["TEMP", "TEMPORARY"] \_ _ -> pure SelectIntoTemporary
+                onWord "UNLOGGED" (pure SelectIntoUnlogged)
+                pure SelectIntoPersistent
+            tableKeyword <- isJust <$> matchWordCI "TABLE"
+            table <- parseName
+            pure (SelectInto table scope tableKeyword)
     locatedSpanning (locSpan tok) destination
     where
         parseIntoTarget :: P (Either (Located ByteString) (Located NamePart))
         parseIntoTarget =
             peekTok >>= \case
                 Just (L sp (TokUserVar raw)) -> advanceTok $> Left (L sp raw)
-                Just mt@(L sp (TokWord wt))
-                    | isJust (wordQuote wt)
-                        || (tokenStartsBareAlias (Just mt) && not (wordIn ["OUTFILE", "DUMPFILE"] (wordRaw wt))) ->
-                        advanceTok $> Right (L sp (NamePart (wordRaw wt) (isJust (wordQuote wt))))
+                Just mt@(L sp (TokWord wt)) -> do
+                    bare <- tokenStartsBareAliasP (Just mt)
+                    if isJust (wordQuote wt) || (bare && not (wordIn ["OUTFILE", "DUMPFILE"] (wordRaw wt)))
+                        then advanceTok $> Right (L sp (NamePart (wordRaw wt) (isJust (wordQuote wt))))
+                        else unexpectedHere "expected a variable in SELECT INTO"
                 _ -> unexpectedHere "expected a variable in SELECT INTO"
 
 parseSelectQuantifier :: P SelectQuantifier
@@ -424,7 +504,7 @@ parseSelectQuantifier = evalContT do
     onWord "ALL" (pure SelectAll)
     onWord "DISTINCT" $ evalContT do
         onWordTok "ON" \tok -> do
-            requireDialectP [PostgreSQL, DuckDB, ClickHouse] (locSpan tok) "DISTINCT ON"
+            _ <- requireSupport (qryDistinctOn . gramQuery) (locSpan tok) "DISTINCT ON"
             SelectDistinctOn <$> parseParenList parseExpr
         pure SelectDistinct
     pure SelectDefault
@@ -432,35 +512,48 @@ parseSelectQuantifier = evalContT do
 parseSelectItems :: P [Located SelectItem]
 parseSelectItems = do
     mt <- peekTok
-    case mt of
-        Nothing -> unexpectedHere "expected a projection expression"
+    startsClause <- case mt of
         Just (L _ tok)
-            | Just w <- headWordOf tok
-            , isSelectClauseWord w ->
-                unexpectedHere "expected a projection expression"
-            | otherwise -> do
-                item <- parseSelectItem
-                (item :) <$> go (isJust (selectItemAlias (locValue item)))
+            | Just w <- headWordOf tok -> isSelectClauseWordP w
+        _ -> pure False
+    if isNothing mt || startsClause
+        then unexpectedHere "expected a projection expression"
+        else do
+            item <- parseSelectItem
+            (item :) <$> go (isJust (selectItemAlias (locValue item)))
     where
         go lastHadAlias =
             matchTok TokComma >>= \case
                 Nothing -> pure []
                 Just _ -> do
-                    duck <- isDialect DuckDB
-                    ch <- isDialect ClickHouse
-                    let trailing = duck || (ch && not lastHadAlias)
+                    trailingRule <- asksGrammar (qryTrailingComma . gramQuery)
+                    let trailing = case trailingRule of
+                            TrailingCommaNever -> False
+                            TrailingCommaAlways -> True
+                            TrailingCommaUnaliasedOnly -> not lastHadAlias
                     mt <- peekTok
-                    case mt of
-                        Just tok
-                            | isSelectListEnd tok ->
-                                if trailing
-                                    then pure []
-                                    else unexpectedHere "expected a projection expression"
-                        _ -> do
+                    listEnd <- maybe (pure False) isSelectListEnd mt
+                    if listEnd
+                        then
+                            if trailing
+                                then pure []
+                                else unexpectedHere "expected a projection expression"
+                        else do
                             item <- parseSelectItem
                             (item :) <$> go (isJust (selectItemAlias (locValue item)))
-        isSelectListEnd (L _ TokRParen) = True
-        isSelectListEnd (L _ tok) = maybe False isSelectClauseWord (headWordOf tok)
+        isSelectListEnd (L _ TokRParen) = pure True
+        isSelectListEnd (L _ tok) = maybe (pure False) isSelectClauseWordP (headWordOf tok)
+
+isSelectClauseWordP :: ByteString -> P Bool
+isSelectClauseWordP w
+    | isSelectClauseWord w = pure True
+    | otherwise = do
+        qry <- asksGrammar gramQuery
+        pure $ case asciiUpperBS w of
+            "PREWHERE" -> isSupported (qryPrewhere qry)
+            "QUALIFY" -> isSupported (qryQualify qry)
+            "SETTINGS" -> isSupported (qrySettings qry)
+            _ -> False
 
 isSelectClauseWord :: ByteString -> Bool
 isSelectClauseWord =
@@ -470,9 +563,6 @@ isSelectClauseWord =
         , "GROUP"
         , "HAVING"
         , "WINDOW"
-        , "QUALIFY"
-        , "PREWHERE"
-        , "SETTINGS"
         , "ORDER"
         , "LIMIT"
         , "OFFSET"
@@ -488,7 +578,7 @@ isSelectClauseWord =
 parseSelectItem :: P (Located SelectItem)
 parseSelectItem = withLocated do
     expr <- parseExpr
-    clickhouseFormat <- (&&) <$> isDialect ClickHouse <*> wordIsCurrent "FORMAT"
+    clickhouseFormat <- (&&) <$> allowSupport (qryFormat . gramQuery) <*> wordIsCurrent "FORMAT"
     if clickhouseFormat
         then pure (SelectItem expr Nothing False)
         else evalContT do
@@ -509,7 +599,7 @@ parseWherePrewhere whereExpr prewhereExpr = evalContT do
         expr <- parseExpr
         parseWherePrewhere (Just expr) prewhereExpr
     onWordTok "PREWHERE" \tok -> do
-        requireFeatureP FeaturePrewhereSettings (locSpan tok) "PREWHERE"
+        _ <- requireSupport (qryPrewhere . gramQuery) (locSpan tok) "PREWHERE"
         when (isJust prewhereExpr) (unexpectedHere "duplicate PREWHERE clause")
         expr <- parseExpr >>= locatedSpanning (locSpan tok)
         parseWherePrewhere whereExpr (Just expr)
@@ -529,18 +619,20 @@ parseFromClause = FromClause <$> parseCommaSeparated parseTableRef
 -- | Parse one table source with ONLY/descendant markers, sample, alias, FINAL, and joins.
 parseTableRef :: P (Located TableRef)
 parseTableRef = withLocated do
-    pg <- isDialect PostgreSQL
+    allowOnly <- allowSupport (qryFromOnly . gramQuery)
     onlyFlag <-
-        if pg
+        if allowOnly
             then do
                 isOnly <- wordIsCurrent "ONLY"
                 nextTok <- peekTokAt 1
-                let startsTarget = case nextTok of
-                        Just (L _ (TokWord wt))
-                            | Just uw <- unquotedWord wt ->
-                                not (asciiEqCI "AS" (wordRaw uw)) && tokenStartsBareAlias nextTok
-                            | otherwise -> True
-                        _ -> False
+                startsTarget <- case nextTok of
+                    Just (L _ (TokWord wt))
+                        | Just uw <- unquotedWord wt ->
+                            if asciiEqCI "AS" (wordRaw uw)
+                                then pure False
+                                else tokenStartsBareAliasP nextTok
+                        | otherwise -> pure True
+                    _ -> pure False
                 if isOnly && startsTarget
                     then expectWordCI "ONLY" $> True
                     else pure False
@@ -550,7 +642,8 @@ parseTableRef = withLocated do
         TableSourceName _ ->
             matchTok TokStar >>= \case
                 Just starTok -> do
-                    requireDialectP [PostgreSQL] (locSpan starTok) "table * descendant marker"
+                    _ <-
+                        requireSupport (qryFromDescendantStar . gramQuery) (locSpan starTok) "table * descendant marker"
                     pure True
                 Nothing -> pure False
         _ -> pure False
@@ -562,31 +655,31 @@ parseTableRef = withLocated do
     finalFlag <-
         isJust
             <$> whenWordTok "FINAL" \tok ->
-                requireDialectP [ClickHouse] (locSpan tok) "FINAL modifier" $> ()
-    clickhouse <- isDialect ClickHouse
-    sample3 <- if clickhouse then parseTableSample else pure Nothing
+                requireSupport (qryFromFinal . gramQuery) (locSpan tok) "FINAL modifier" $> ()
+    chSample <- allowSupport (qryFromSampleClickHouse . gramQuery)
+    sample3 <- if chSample then parseTableSample else pure Nothing
     joins <- manyWhile isJoinStart parseJoinClause
     pure
         (TableRef onlyFlag source includeDescendants alias finalFlag (sample1 <|> sample2 <|> sample3) joins)
     where
         isJoinStart = do
-            dialect <- gets (dialectId . psProfile)
+            qryGram <- asksGrammar gramQuery
             mw <- currentHeadWord
             pure $ case mw of
                 Nothing -> False
                 Just w ->
                     wordIn ["JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "NATURAL", "ARRAY", "GLOBAL"] w
-                        || (dialect `notElem` [MySQL, MariaDB] && asciiEqCI "FULL" w)
-                        || (dialect `elem` [DuckDB, ClickHouse] && asciiEqCI "ASOF" w)
-                        || (dialect == ClickHouse && wordIn ["ALL", "ANY", "SEMI", "ANTI"] w)
+                        || (isSupported (qryJoinFull qryGram) && asciiEqCI "FULL" w)
+                        || (isSupported (qryJoinAsof qryGram) && asciiEqCI "ASOF" w)
+                        || (isSupported (qryJoinClickHouseModifiers qryGram) && wordIn ["ALL", "ANY", "SEMI", "ANTI"] w)
 
 parseTableSample :: P (Maybe (Located TableSample))
 parseTableSample = do
-    clickhouse <- isDialect ClickHouse
-    if clickhouse then parseClickHouseSample else parseTablesample
+    chSample <- allowSupport (qryFromSampleClickHouse . gramQuery)
+    if chSample then parseClickHouseSample else parseTablesample
     where
         parseTablesample = whenWordTok "TABLESAMPLE" \tok -> do
-            requireDialectP [PostgreSQL, DuckDB] (locSpan tok) "TABLESAMPLE"
+            _ <- requireSupport (qryFromTableSample . gramQuery) (locSpan tok) "TABLESAMPLE"
             mw <- currentWord
             method <- case mw of
                 Just (mTok, w) -> advanceTok $> L (locSpan mTok) w
@@ -624,11 +717,11 @@ parseJoinClause = withLocated do
     natural <- isJust <$> matchWordCI "NATURAL"
     mGlobalSpan <-
         whenWordTok "GLOBAL" \tok ->
-            requireDialectP [ClickHouse] (locSpan tok) "GLOBAL JOIN" $> locSpan tok
+            requireSupport (qryJoinClickHouseModifiers . gramQuery) (locSpan tok) "GLOBAL JOIN" $> locSpan tok
     let globalFlag = isJust mGlobalSpan
     strictness <- fmap (\(L sp _, w) -> L sp w) <$> matchAnyWordCI ["ALL", "ANY", "SEMI", "ANTI"]
     traverse_
-        (\(L sp _) -> requireDialectP [ClickHouse] sp "join strictness")
+        (\(L sp _) -> requireSupport (qryJoinClickHouseModifiers . gramQuery) sp "join strictness")
         strictness
     ParsedJoinKind {pjkKind = kind, pjkExplicitInner = explicitInner, pjkAsofBeforeDir = asofBeforeDir} <-
         parseJoinKind
@@ -661,15 +754,16 @@ parseJoinClause = withLocated do
         parseConstraint True kind = do
             when (kind == JoinCross) do
                 sp <- currentSpan
-                requireDialectP [SQLite] sp "NATURAL CROSS JOIN"
+                _ <- requireSupport (qryJoinNaturalCross . gramQuery) sp "NATURAL CROSS JOIN"
+                pure ()
             rejectJoinConstraint
                 ["ON", "USING"]
                 "NATURAL JOIN does not accept ON/USING"
             pure Nothing
         parseConstraint False (JoinArray _) = pure Nothing
         parseConstraint False JoinCross = do
-            dialect <- gets (dialectId . psProfile)
-            if dialect `elem` [SQLite, MySQL, MariaDB]
+            crossConstraint <- allowSupport (qryJoinCrossAllowsConstraint . gramQuery)
+            if crossConstraint
                 then parseJoinConstraint
                 else do
                     rejectJoinConstraint
@@ -679,8 +773,8 @@ parseJoinClause = withLocated do
         parseConstraint False kind = do
             mConstraint <- parseJoinConstraint
             when (isNothing mConstraint) do
-                dialect <- gets (dialectId . psProfile)
-                when (needsCondition dialect kind) $
+                qryGram <- asksGrammar gramQuery
+                when (needsCondition qryGram kind) $
                     unexpectedHere "JOIN requires ON or USING"
             pure mConstraint
 
@@ -689,12 +783,14 @@ parseJoinClause = withLocated do
                 when (maybe False (wordIn forbidden) (headWordOf tok)) $
                     throwParse ParseUnsupported sp message
 
-        needsCondition dialect kind
-            | dialect `elem` [PostgreSQL, DuckDB, ClickHouse] = True
-            | JoinLeft <- kind = dialect `elem` [MySQL, MariaDB]
-            | JoinRight <- kind = dialect `elem` [MySQL, MariaDB]
-            | JoinAsof _ <- kind = True
-            | otherwise = False
+        needsCondition qryGram = \case
+            JoinInner -> qryJoinInnerNeedsCondition qryGram
+            JoinLeft -> qryJoinOuterNeedsCondition qryGram
+            JoinRight -> qryJoinOuterNeedsCondition qryGram
+            JoinFull -> qryJoinOuterNeedsCondition qryGram
+            JoinAsof _ -> True
+            JoinCross -> False
+            JoinArray _ -> False
 
 data ParsedJoinKind = ParsedJoinKind
     { pjkKind :: !JoinKind
@@ -708,24 +804,26 @@ parseJoinKind = evalContT do
     onWord "INNER" (expectWordCI "JOIN" $> ParsedJoinKind JoinInner True False)
     onWordTok "LEFT" \tok -> evalContT do
         onWord "ARRAY" do
-            requireDialectP [ClickHouse] (locSpan tok) "LEFT ARRAY JOIN"
+            _ <- requireSupport (qryJoinArray . gramQuery) (locSpan tok) "LEFT ARRAY JOIN"
             expectWordCI "JOIN" $> ParsedJoinKind (JoinArray True) False False
         onWord "ASOF" do
-            requireDialectP [ClickHouse] (locSpan tok) "LEFT ASOF JOIN"
+            _ <- requireSupport (qryJoinClickHouseModifiers . gramQuery) (locSpan tok) "LEFT ASOF JOIN"
             expectWordCI "JOIN" $> ParsedJoinKind (JoinAsof False) False False
         lift (matchWordCI "OUTER" *> expectWordCI "JOIN" $> ParsedJoinKind JoinLeft False False)
     onWord "RIGHT" (matchWordCI "OUTER" *> expectWordCI "JOIN" $> ParsedJoinKind JoinRight False False)
     onWordTok "FULL" \tok -> do
-        requireDialectP [PostgreSQL, SQLite, DuckDB, ClickHouse] (locSpan tok) "FULL JOIN"
+        _ <- requireSupport (qryJoinFull . gramQuery) (locSpan tok) "FULL JOIN"
         matchWordCI "OUTER" *> expectWordCI "JOIN" $> ParsedJoinKind JoinFull False False
     onWord "CROSS" (expectWordCI "JOIN" $> ParsedJoinKind JoinCross False False)
     onWordTok "ARRAY" \tok -> do
-        requireDialectP [ClickHouse] (locSpan tok) "ARRAY JOIN"
+        _ <- requireSupport (qryJoinArray . gramQuery) (locSpan tok) "ARRAY JOIN"
         expectWordCI "JOIN" $> ParsedJoinKind (JoinArray False) False False
     onWordTok "ASOF" \tok -> do
-        requireDialectP [DuckDB, ClickHouse] (locSpan tok) "ASOF JOIN"
+        _ <- requireSupport (qryJoinAsof . gramQuery) (locSpan tok) "ASOF JOIN"
         mRight <- matchWordCI "RIGHT"
-        traverse_ (\rTok -> requireDialectP [DuckDB] (locSpan rTok) "ASOF RIGHT JOIN") mRight
+        traverse_
+            (\rTok -> requireSupport (qryJoinAsofRight . gramQuery) (locSpan rTok) "ASOF RIGHT JOIN")
+            mRight
         mLeft <- if isJust mRight then pure Nothing else matchWordCI "LEFT"
         expectWordCI "JOIN"
             $> ParsedJoinKind (JoinAsof (isJust mRight)) False (isJust mRight || isJust mLeft)
@@ -741,7 +839,8 @@ parseArrayJoinItem = withLocated do
         onWord "AS" (Just <$> parseNamePart)
         lift do
             mt <- peekTok
-            if tokenStartsBareAlias mt then Just <$> parseNamePart else pure Nothing
+            startsBare <- tokenStartsBareAliasP mt
+            if startsBare then Just <$> parseNamePart else pure Nothing
     pure (ArrayJoinItem expr alias)
 
 parseJoinConstraint :: P (Maybe JoinConstraint)
@@ -753,10 +852,7 @@ parseJoinConstraint = evalContT do
 parseTableSource :: P (Located TableSource)
 parseTableSource = evalContT do
     onWordTok "LATERAL" \tok -> do
-        requireDialectP
-            [PostgreSQL, MySQL, DuckDB]
-            (locSpan tok)
-            "LATERAL table source"
+        _ <- requireSupport (qryLateral . gramQuery) (locSpan tok) "LATERAL table source"
         parseTableSourceBase >>= locatedSpanning (locSpan tok) . TableSourceLateral
     lift parseTableSourceBase
 
@@ -772,23 +868,30 @@ parseTableSourceBase = do
         Just (L tokSp (TokWord wt))
             | Just uw <- unquotedWord wt
             , asciiEqCI "VALUES" (wordRaw uw) -> do
-                requireDialectP [DuckDB] tokSp "FROM VALUES"
+                _ <- requireSupport (qryFromValues . gramQuery) tokSp "FROM VALUES"
                 rows <- parseValuesRows
                 locatedSpanning tokSp (TableSourceValues rows)
             | otherwise -> do
                 name <- parseName
-                next <- peekTok
-                case next of
-                    Just (L _ TokLParen) -> do
-                        mysqlLike <- (||) <$> isDialect MySQL <*> isDialect MariaDB
-                        when (mysqlLike && not (isMySQLTableFunction (locValue name))) $
-                            throwParse
-                                ParseUnsupported
-                                (locSpan name)
-                                "table-valued functions in FROM are not supported in MySQL/MariaDB"
-                        rewrap TableSourceFunction <$> parseFunctionCallTail name
-                    _ -> pure (L (locSpan name) (TableSourceName name))
+                mSpecial <- tryParseSpecialTableFunc exprCallbacks name
+                case mSpecial of
+                    Just tbl -> pure tbl
+                    Nothing -> do
+                        next <- peekTok
+                        case next of
+                            Just (L _ TokLParen) -> do
+                                tvfPolicy <- asksGrammar (qryTableFunctions . gramQuery)
+                                case tvfPolicy of
+                                    TVFAny -> pure ()
+                                    TVFOnly allowed ->
+                                        unless (isAllowedTvf allowed (locValue name)) $
+                                            throwParse
+                                                ParseUnsupported
+                                                (locSpan name)
+                                                "table-valued functions in FROM are not supported in this dialect"
+                                rewrap TableSourceFunction <$> parseFunctionCallTail name
+                            _ -> pure (L (locSpan name) (TableSourceName name))
         _ -> unexpectedHere "expected a table name or subquery"
     where
-        isMySQLTableFunction (Name [L _ (NamePart raw False)]) = asciiEqCI "JSON_TABLE" raw
-        isMySQLTableFunction _ = False
+        isAllowedTvf allowed (Name [L _ (NamePart raw False)]) = Set.member (asciiUpperBS raw) allowed
+        isAllowedTvf _ _ = False

@@ -1,0 +1,129 @@
+{- | Declarative grammar profile for SQLite 3.53.
+
+Upstream doc: https://www.sqlite.org/lang.html
+Upstream source tag: version-3.53.3 (src/parse.y#L181,#L609,#L1114,#L1705,#L1869, src/tokenize.c#L289,#L321,#L499,#L509,#L552)
+-}
+module Occam.Frontend.Parser.Dialect.SQLite (
+    sqliteGrammar,
+) where
+
+import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
+import Occam.Parser.Grammar
+
+-- | Declarative grammar profile for SQLite 3.53.3 (@version-3.53.3@).
+sqliteGrammar :: GrammarProfile
+sqliteGrammar =
+    defaultBaseGrammar
+        { gramTable =
+            (gramTable defaultBaseGrammar)
+                { tblVirtualTable = Native
+                , tblCtasColumnList = Unsupported
+                , tblColumnDefaultPolicy = DefaultExprSqliteLiteralOrParen
+                , tblColumnSortedPrimaryKey = Native
+                , tblColumnOnConflict = Native
+                , tblForeignKeyAllowSchemaQual = Unsupported
+                , tblForeignKeyDeferrable = Native
+                , tblForeignKeyTiming = Native
+                , tblOptions =
+                    (tblOptions (gramTable defaultBaseGrammar))
+                        { tblOptSqliteStrict = Native
+                        , tblOptSqliteRowid = Native
+                        }
+                }
+        , gramIndex =
+            (gramIndex defaultBaseGrammar)
+                { idxWherePredicate = Native
+                }
+        , gramObjects =
+            (gramObjects defaultBaseGrammar)
+                { objSpecs =
+                    Map.fromList
+                        [ (ObjTable, CreateObjectSpec Native Unsupported Native Unsupported)
+                        , (ObjIndex, CreateObjectSpec Native Unsupported Unsupported Unsupported)
+                        , (ObjView, CreateObjectSpec Native Unsupported Native Unsupported)
+                        , (ObjTrigger, CreateObjectSpec Native Unsupported Unsupported Unsupported)
+                        ]
+                , objTriggerInsteadOf = Native
+                , objTriggerWhen = Native
+                , objTriggerBody = TriggerBodySqliteBeginEnd
+                }
+        , gramAlter =
+            (gramAlter defaultBaseGrammar)
+                { alterTableAddOnlyColumn = True
+                , alterTableDropOnlyColumn = True
+                }
+        , gramDrop =
+            (gramDrop defaultBaseGrammar)
+                { dropSpecs =
+                    Map.fromList
+                        [ (ObjTable, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjIndex, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjView, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjTrigger, DropObjectSpec Native Unsupported OnTableForbidden)
+                        ]
+                , dropBehavior = Unsupported
+                , dropMultiTarget = Unsupported
+                }
+        , gramQuery =
+            (gramQuery defaultBaseGrammar)
+                { qryLimitComma = Native
+                , qryJoinNaturalCross = Native
+                , qryJoinCrossAllowsConstraint = Native
+                }
+        , gramDml =
+            (gramDml defaultBaseGrammar)
+                { dmlReplace = Native
+                , dmlWithReplace = Native
+                , dmlInsertOrAction = Native
+                , dmlOnConflict = Native
+                , dmlReturning = Native
+                , dmlUpdateReturning = Native
+                , dmlUpdateFrom = Native
+                , dmlUpdateOrderLimit = Native
+                , dmlDeleteOrderLimit = Native
+                }
+        , gramExpr =
+            (gramExpr defaultBaseGrammar)
+                { exprEmptyInList = Native
+                , exprAggregateFilter = Native
+                , exprNullsOrder = Native
+                , exprBitwiseGenericPrec = True
+                , exprSignedIntTypeSuffix = True
+                }
+        , gramUtility =
+            (gramUtility defaultBaseGrammar)
+                { utilAnalyze = ParseOnly
+                , utilVacuum = VacuumSqlite
+                , utilAttachDetach = AttachDetachSqlite
+                , utilReindex = ReindexSqlite
+                }
+        , gramSession =
+            (gramSession defaultBaseGrammar)
+                { sessPragma = Native
+                , sessPragmaAllowSqliteBareWords = True
+                , sessPragmaAllowBind = False
+                }
+        , gramTx =
+            (gramTx defaultBaseGrammar)
+                { txBeginStyle = TxBeginSqliteLocks
+                , txModes = TxModeNone
+                , txSavepoint = Native
+                , txStart = Unsupported
+                , txEnd = Native
+                , txChain = Unsupported
+                , txCommitRollbackWork = Unsupported
+                , txCommitRollbackTransaction = Native
+                }
+        , gramBuiltins =
+            (gramBuiltins defaultBaseGrammar)
+                { builtinJsonArrayAggDistinct = Native
+                , builtinJsonArrayAggAll = Native
+                , builtinNiladicFuncs =
+                    Set.fromList
+                        [ "CURRENT_TIMESTAMP"
+                        , "CURRENT_DATE"
+                        , "CURRENT_TIME"
+                        ]
+                }
+        }

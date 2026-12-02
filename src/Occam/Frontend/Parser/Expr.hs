@@ -1,4 +1,13 @@
--- | Pratt expression parser plus type names, windows, ordering, and index keys.
+{- | Pratt expression parser plus type names, windows, ordering, and index keys.
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L14824,#L14945,#L15747): https://www.postgresql.org/docs/18/sql-expressions.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L10278,#L10467,#L10529,#L10651): https://dev.mysql.com/doc/refman/8.4/en/expressions.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L1168): https://mariadb.com/kb/en/expressions/
+- SQLite 3.53 (version-3.53.3, src/parse.y): https://www.sqlite.org/lang_expr.html
+- DuckDB 1.5 (v1.5.5, third_party/libpg_query/grammar/grammar.y#L160): https://duckdb.org/docs/1.5/sql/expressions/overview
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/Lexer.cpp#L454): https://clickhouse.com/docs/sql-reference/syntax#expressions
+-}
 module Occam.Frontend.Parser.Expr (
     precOther,
     precMul,
@@ -12,29 +21,46 @@ module Occam.Frontend.Parser.Expr (
     parseNullsOrder,
     parseSettingItem,
     parseFunctionCallTail,
+    parseFunctionArg,
     parseIndexKeyList,
     parseIndexKeyPart,
     parseOptionalConstraintName,
+    exprCallbacks,
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (guard, join, replicateM, void, when)
+import Control.Monad (guard, join, replicateM, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
-import Control.Monad.Trans.State.Strict (gets)
+import Control.Monad.Trans.State.Strict (gets, modify')
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.Foldable (find, traverse_)
+import Data.Foldable (find, for_, traverse_)
 import Data.Functor (($>))
 import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Set qualified as Set
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
+import Occam.Frontend.Parser.SpecialFuncs (
+    ExprCallbacks (..),
+    parseNormalizationForm,
+    tryParseSpecialScalarFunc,
+ )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan, spanEnd, spanStart)
-import Occam.Parser.Dialect (DialectFeature (..), DialectProfile (..))
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Parser.Grammar (
+    BuiltinGrammar (..),
+    ExprGrammar (..),
+    GrammarProfile (..),
+    IndexGrammar (..),
+    IntervalStyle (..),
+    NamedArgStyle (..),
+    OverFuncRestriction (..),
+    StarModifierStyle (..),
+    Support (..),
+ )
 
 -- ---------------------------------------------------------------------------
 -- Pratt expression parser
@@ -123,8 +149,8 @@ peekInfix = runMaybeT (wordInfix <|> tokInfix)
 
         tokInfix = do
             L _ tok <- MaybeT peekTok
-            dialect <- lift (gets (dialectId . psProfile))
-            MaybeT (pure (tokenInfix dialect tok))
+            exprGram <- lift (asksGrammar gramExpr)
+            MaybeT (pure (tokenInfix exprGram tok))
 
         wordTable =
             [ ("OR", plain OpOr precOr)
@@ -150,8 +176,8 @@ peekInfix = runMaybeT (wordInfix <|> tokInfix)
             , ("RLIKE", InfixLike True LikeRegexp)
             ]
 
-tokenInfix :: SQLDialect -> Token -> Maybe InfixDesc
-tokenInfix dialect = \case
+tokenInfix :: ExprGrammar -> Token -> Maybe InfixDesc
+tokenInfix exprGram = \case
     TokEq -> plain OpEq precCompare
     TokPlus -> plain OpAdd precAdd
     TokMinus -> plain OpSub precAdd
@@ -160,13 +186,13 @@ tokenInfix dialect = \case
     TokArrow -> plain OpJsonGet precConcat
     TokDoubleArrow -> plain OpJsonGetText precConcat
     TokColonEq -> Just (InfixDesc (InfixBinary (OpCustom ":=")) 0 True)
-    TokOperator raw -> operatorInfix dialect raw
+    TokOperator raw -> operatorInfix exprGram raw
     _ -> Nothing
     where
         plain op prec = Just (InfixDesc (InfixBinary op) prec (op == OpPow))
 
-operatorInfix :: SQLDialect -> ByteString -> Maybe InfixDesc
-operatorInfix dialect = \case
+operatorInfix :: ExprGrammar -> ByteString -> Maybe InfixDesc
+operatorInfix exprGram = \case
     "<" -> binary OpLt precCompare
     "<=" -> binary OpLtEq precCompare
     ">" -> binary OpGt precCompare
@@ -191,7 +217,7 @@ operatorInfix dialect = \case
     "#>>" -> binary OpJsonPathGetText precConcat
     "%" -> binary OpMod precMul
     "^"
-        | dialect `elem` [MySQL, MariaDB] -> binary OpBitXor precPow
+        | exprCaretIsBitXor exprGram -> binary OpBitXor precPow
         | otherwise -> binary OpPow precPow
     "**" -> binary OpPow precPow
     "<<" -> binary OpShiftLeft (bitwise precShift)
@@ -203,15 +229,18 @@ operatorInfix dialect = \case
     where
         binary op prec = Just (InfixDesc (InfixBinary op) prec (op == OpPow))
         bitwise prec
-            | dialect `elem` [PostgreSQL, DuckDB, SQLite] = precOther
+            | exprBitwiseGenericPrec exprGram = precOther
             | otherwise = prec
 
 parseInfix :: InfixDesc -> Located Expr -> P (Located Expr)
 parseInfix desc lhs = case infixDescKind desc of
     InfixBinary op -> do
         _ <- advanceTok
-        when (op == OpCustom ":=") $
-            requireDialectP [MySQL, MariaDB] (locSpan lhs) "':=' assignment"
+        when (op == OpCustom ":=") do
+            _ <- requireSupport (exprColonEqAssign . gramExpr) (locSpan lhs) "':=' assignment"
+            case locValue lhs of
+                ExprParam ParamUser _ -> pure ()
+                _ -> throwParse ParseUnsupported (locSpan lhs) "':=' assignment requires a @user_variable target"
         mQuantifier <- currentHeadWord
         case mQuantifier of
             Just q
@@ -243,7 +272,26 @@ parseInfix desc lhs = case infixDescKind desc of
             onWordTok "TRUE" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsTrue negated lhs))
             onWordTok "FALSE" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsFalse negated lhs))
             onWordTok "UNKNOWN" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsUnknown negated lhs))
-            lift (unexpectedHere "expected NULL, TRUE, FALSE, UNKNOWN, or DISTINCT FROM after IS")
+            exitIfJust tryParseIsNormalized \(mForm, tok) -> do
+                _ <- requireSupport (builtinNormalize . gramBuiltins) (locSpan tok) "IS NORMALIZED"
+                pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsNormalized negated mForm lhs))
+            lift (unexpectedHere "expected NULL, TRUE, FALSE, UNKNOWN, DISTINCT FROM, or NORMALIZED after IS")
+        where
+            tryParseIsNormalized = do
+                mNorm <- matchWordCI "NORMALIZED"
+                case mNorm of
+                    Just tok -> pure (Just (Nothing, tok))
+                    Nothing -> do
+                        isFormThenNorm <- wordIsAt 1 "NORMALIZED"
+                        if isFormThenNorm
+                            then do
+                                mForm <- parseNormalizationForm
+                                case mForm of
+                                    Just form -> do
+                                        tok <- expectWordCI "NORMALIZED"
+                                        pure (Just (Just form, tok))
+                                    Nothing -> pure Nothing
+                            else pure Nothing
     InfixBetween negated -> do
         when negated (void (expectWordCI "NOT"))
         _ <- expectWordCI "BETWEEN"
@@ -262,7 +310,7 @@ parseInfix desc lhs = case infixDescKind desc of
                     mClose <- peekToken
                     items <- case mClose of
                         Just TokRParen -> do
-                            requireDialectP [SQLite] (locSpan lhs) "empty IN () list"
+                            _ <- requireSupport (exprEmptyInList . gramExpr) (locSpan lhs) "empty IN () list"
                             pure []
                         _ -> parseCommaSeparated parseExpr
                     pure (ExprInList negated lhs items)
@@ -300,12 +348,12 @@ tryPostfix minPrec lhs = runMaybeT do
     case tok of
         TokDoubleColon -> lift do
             t <- expectTok TokDoubleColon
-            requireFeatureP FeatureColonCast (locSpan t) ":: cast"
+            _ <- requireSupport (exprColonCast . gramExpr) (locSpan t) ":: cast"
             typeName <- parseTypeName
             pure (L (mergeSpan (locSpan lhs) (locSpan typeName)) (ExprCast CastDoubleColon lhs typeName))
         TokDotColon -> lift do
             t <- expectTok TokDotColon
-            requireDialectP [ClickHouse] (locSpan t) ".: typed path cast"
+            _ <- requireSupport (exprDotColonCast . gramExpr) (locSpan t) ".: typed path cast"
             typeName <- parseTypeName
             pure (L (mergeSpan (locSpan lhs) (locSpan typeName)) (ExprCast CastDotColon lhs typeName))
         TokLBracket -> lift do
@@ -323,11 +371,13 @@ tryPostfix minPrec lhs = runMaybeT do
             _ <- expectTok TokDot
             peekTok >>= \case
                 Just (L sp TokStar) -> do
-                    requireDialectP [PostgreSQL] sp "composite .* expansion"
-                    advanceTok *> locatedSpanning (locSpan lhs) (ExprFieldStar lhs)
+                    _ <- requireSupport (exprCompositeWildcard . gramExpr) sp "composite .* expansion"
+                    _ <- advanceTok
+                    base <- locatedSpanning (locSpan lhs) (ExprFieldStar lhs)
+                    parseOptionalWildcardModifier base
                 Just (L sp (TokLiteral LitNumber raw))
                     | BS.all (\b -> b >= 48 && b <= 57) raw -> do
-                        requireDialectP [ClickHouse] sp "tuple field index"
+                        _ <- requireSupport (exprTupleFieldIndex . gramExpr) sp "tuple field index"
                         advanceTok *> locatedSpanning (locSpan lhs) (ExprFieldIndex lhs (L sp raw))
                 _ -> do
                     part <- parseNamePart
@@ -349,17 +399,26 @@ parsePrefix minPrec = do
     case mt of
         Nothing -> unexpectedHere "expected an expression"
         Just (L sp tok) -> case tok of
-            TokLiteral kind raw -> patternExpr sp (ExprLiteral (Literal kind raw))
+            TokLiteral kind raw -> do
+                _ <- advanceTok
+                let mainLit = L sp (Literal kind raw)
+                case kind of
+                    LitUnicodeString -> do
+                        mEsc <- whenWord "UESCAPE" parseUnicodeEscapeLiteral
+                        pure $ case mEsc of
+                            Just esc@(L escSp _) -> L (mergeSpan sp escSp) (ExprUnicodeEscape mainLit esc)
+                            Nothing -> L sp (ExprLiteral (Literal kind raw))
+                    _ -> pure (L sp (ExprLiteral (Literal kind raw)))
             TokParam raw -> patternExpr sp (ExprParam ParamPositional raw)
             TokQuestion -> patternExpr sp (ExprParam ParamPositional "?")
             TokUserVar raw -> patternExpr sp (ExprParam ParamUser raw)
             TokSysVar raw -> patternExpr sp (ExprParam ParamSystem raw)
-            TokStar -> patternExpr sp ExprStar
+            TokStar -> advanceTok *> parseOptionalWildcardModifier (L sp ExprStar)
             TokPlus -> unaryExpr UnaryPositive precUnary
             TokMinus -> unaryExpr UnaryNegate precUnary
             TokOperator "~" -> unaryExpr UnaryBitNot precUnary
             TokLParen -> parseParenExpr
-            TokLBracket -> parseBracketArray
+            TokLBracket -> parseBracketExpr
             TokLBrace -> parseStructLiteral
             TokWord wt -> case unquotedWord wt of
                 Just uw -> parseWordExpr minPrec sp (wordRaw uw)
@@ -367,6 +426,12 @@ parsePrefix minPrec = do
             _ -> unexpectedHere "expected an expression"
     where
         patternExpr sp value = advanceTok $> L sp value
+        parseUnicodeEscapeLiteral = do
+            mt <- peekTok
+            case mt of
+                Just (L escSp (TokLiteral LitString escRaw)) ->
+                    advanceTok $> L escSp (Literal LitString escRaw)
+                _ -> unexpectedHere "expected single-quoted string literal after UESCAPE"
         unaryExpr op prec = do
             start <- currentSpan
             _ <- advanceTok
@@ -380,8 +445,8 @@ parseWordExpr minPrec sp raw
     | asciiEqCI "FALSE" raw = advanceTok $> L sp (ExprBoolean False)
     | asciiEqCI "DEFAULT" raw = advanceTok $> L sp ExprDefault
     | asciiEqCI "NOT" raw = do
-        mysqlLike <- gets ((`elem` [MySQL, MariaDB]) . dialectId . psProfile)
-        when (mysqlLike && minPrec > precNot) $
+        notForbidsHigher <- asksGrammar (exprNotForbidsHigherPrec . gramExpr)
+        when (notForbidsHigher && minPrec > precNot) $
             throwParse ParseUnexpectedToken sp "NOT requires parentheses in this operand"
         _ <- advanceTok
         operand <- parseExprPrec precNot
@@ -413,13 +478,13 @@ parseWordExpr minPrec sp raw
                 _ <- advanceTok
                 pure (L (mergeSpan sp litSp) (ExprTypedString raw (L litSp (Literal LitString litRaw))))
             _ -> parseName >>= nameSuffix
+    | asciiEqCI "INTERVAL" raw = parseIntervalExpr
     | BS.isPrefixOf "_" raw = do
-        mysql <- isDialect MySQL
-        mariadb <- isDialect MariaDB
+        allowCharset <- allowSupport (exprCharsetStringIntroducer . gramExpr)
         mNext <- peekTokAt 1
         case mNext of
             Just (L litSp (TokLiteral kind litRaw))
-                | (mysql || mariadb) && kind /= LitNumber -> do
+                | allowCharset && kind /= LitNumber -> do
                     _ <- advanceTok
                     _ <- advanceTok
                     pure (L (mergeSpan sp litSp) (ExprCharsetString raw (L litSp (Literal kind litRaw))))
@@ -427,15 +492,160 @@ parseWordExpr minPrec sp raw
     | otherwise = parseNameOrLambda
     where
         parseNameOrLambda = do
-            ch <- isDialect ClickHouse
+            allowLambda <- allowSupport (exprLambdaArrow . gramExpr)
             mArrow <- peekTokAt 1
             case mArrow of
-                Just (L _ TokArrow) | ch -> do
+                Just (L _ TokArrow) | allowLambda -> do
                     param <- parseNamePart
                     _ <- expectTok TokArrow
                     body <- parseExpr
                     pure (L (mergeSpan (locSpan param) (locSpan body)) (ExprLambda [param] body))
                 _ -> parseName >>= nameSuffix
+
+        parseIntervalExpr = do
+            style <- asksGrammar (exprIntervalStyle . gramExpr)
+            case style of
+                IntervalNone -> parseName >>= nameSuffix
+                IntervalLiteral ->
+                    peekTokAt 1 >>= \case
+                        Just (L litSp (TokLiteral LitString litRaw)) -> do
+                            _ <- advanceTok
+                            _ <- advanceTok
+                            mUnit <- parseOptionalPgIntervalUnit
+                            endOff <- lastConsumedEnd
+                            pure
+                                ( L
+                                    (ByteSpan (spanStart sp) endOff)
+                                    (ExprInterval (L litSp (ExprLiteral (Literal LitString litRaw))) mUnit)
+                                )
+                        _ -> parseName >>= nameSuffix
+                IntervalExprUnit ->
+                    tryP
+                        ( do
+                            _ <- advanceTok
+                            inner <- parseExprPrec precUnary
+                            (uTok, uWord) <-
+                                matchAnyWordCI mysqlIntervalUnits
+                                    >>= maybe (unexpectedHere "expected interval unit") pure
+                            pure (L (mergeSpan sp (locSpan uTok)) (ExprInterval inner (Just (L (locSpan uTok) uWord))))
+                        )
+                        >>= maybe (parseName >>= nameSuffix) pure
+                IntervalAnyUnit ->
+                    peekTokAt 1 >>= \case
+                        Just (L litSp (TokLiteral LitString litRaw)) -> do
+                            _ <- advanceTok
+                            _ <- advanceTok
+                            mUnit <- parseOptionalAnyIntervalUnit
+                            endOff <- lastConsumedEnd
+                            pure
+                                ( L
+                                    (ByteSpan (spanStart sp) endOff)
+                                    (ExprInterval (L litSp (ExprLiteral (Literal LitString litRaw))) mUnit)
+                                )
+                        _ ->
+                            tryP
+                                ( do
+                                    _ <- advanceTok
+                                    inner <- parseExprPrec precUnary
+                                    mUnit <- parseOptionalAnyIntervalUnit
+                                    unitTok <- maybe (unexpectedHere "expected interval unit") pure mUnit
+                                    endOff <- lastConsumedEnd
+                                    pure (L (ByteSpan (spanStart sp) endOff) (ExprInterval inner (Just unitTok)))
+                                )
+                                >>= maybe (parseName >>= nameSuffix) pure
+
+        parseOptionalPgIntervalUnit =
+            matchAnyWordCI pgIntervalUnits >>= \case
+                Nothing -> pure Nothing
+                Just (uTok, uWord) -> do
+                    void (whenTok TokLParen (parseExpr <* expectTok TokRParen))
+                    void
+                        ( whenWord
+                            "TO"
+                            ( matchAnyWordCI pgIntervalUnits
+                                >>= maybe
+                                    (unexpectedHere "expected interval unit after TO")
+                                    (\_ -> void (whenTok TokLParen (parseExpr <* expectTok TokRParen)))
+                            )
+                        )
+                    pure (Just (L (locSpan uTok) uWord))
+
+        parseOptionalAnyIntervalUnit =
+            matchAnyWordCI anyIntervalUnits >>= \case
+                Nothing -> pure Nothing
+                Just (uTok, uWord) -> do
+                    void
+                        ( whenWord
+                            "TO"
+                            (matchAnyWordCI anyIntervalUnits >>= maybe (unexpectedHere "expected interval unit after TO") pure)
+                        )
+                    pure (Just (L (locSpan uTok) uWord))
+
+        pgIntervalUnits = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"]
+        mysqlIntervalUnits =
+            [ "MICROSECOND"
+            , "SECOND"
+            , "MINUTE"
+            , "HOUR"
+            , "DAY"
+            , "WEEK"
+            , "MONTH"
+            , "QUARTER"
+            , "YEAR"
+            , "SECOND_MICROSECOND"
+            , "MINUTE_MICROSECOND"
+            , "MINUTE_SECOND"
+            , "HOUR_MICROSECOND"
+            , "HOUR_SECOND"
+            , "HOUR_MINUTE"
+            , "DAY_MICROSECOND"
+            , "DAY_SECOND"
+            , "DAY_MINUTE"
+            , "DAY_HOUR"
+            , "YEAR_MONTH"
+            ]
+        anyIntervalUnits =
+            [ "NANOSECOND"
+            , "NANOSECONDS"
+            , "MICROSECOND"
+            , "MICROSECONDS"
+            , "MILLISECOND"
+            , "MILLISECONDS"
+            , "SECOND"
+            , "SECONDS"
+            , "MINUTE"
+            , "MINUTES"
+            , "HOUR"
+            , "HOURS"
+            , "DAY"
+            , "DAYS"
+            , "WEEK"
+            , "WEEKS"
+            , "MONTH"
+            , "MONTHS"
+            , "QUARTER"
+            , "QUARTERS"
+            , "YEAR"
+            , "YEARS"
+            , "DECADE"
+            , "DECADES"
+            , "CENTURY"
+            , "CENTURIES"
+            , "MILLENNIUM"
+            , "MILLENNIA"
+            ]
+
+exprCallbacks :: ExprCallbacks
+exprCallbacks =
+    ExprCallbacks
+        { ecExpr = parseExpr
+        , ecExprPrec = parseExprPrec
+        , ecTypeName = parseTypeName
+        , ecOrderItem = parseOrderItem
+        , ecWindowRef = parseWindowRef
+        , ecCallTail = parseFunctionCallTail
+        , ecComparePrec = precCompare
+        }
 
 nameSuffix :: Located Name -> P (Located Expr)
 nameSuffix name = do
@@ -445,9 +655,83 @@ nameSuffix name = do
         (Just (L _ TokDot), Just (L _ TokStar)) -> do
             _ <- advanceTok
             star <- advanceTok
-            pure (L (mergeSpan (locSpan name) (locSpan star)) (ExprQualifiedStar name))
-        (Just (L _ TokLParen), _) -> rewrap ExprCall <$> parseFunctionCallTail name
+            parseOptionalWildcardModifier (L (mergeSpan (locSpan name) (locSpan star)) (ExprQualifiedStar name))
+        (Just (L _ TokLParen), _) ->
+            tryParseSpecialScalarFunc exprCallbacks name
+                >>= maybe (rewrap ExprCall <$> parseFunctionCallTail name) pure
         _ -> pure (L (locSpan name) (ExprColumn name))
+
+parseOptionalWildcardModifier :: Located Expr -> P (Located Expr)
+parseOptionalWildcardModifier baseExpr = do
+    style <- asksGrammar (exprStarModifiers . gramExpr)
+    case style of
+        StarModifierNone -> pure baseExpr
+        StarModifierDuckExclude -> do
+            excluded <- fromMaybe [] <$> whenWord "EXCLUDE" parseExcludeCols
+            replaced <- fromMaybe [] <$> whenWord "REPLACE" parseReplaceItems
+            finishWildcardMod excluded replaced
+        StarModifierClickHouseExcept -> do
+            (excluded, replaced) <- parseClickHouseWildcardMods Nothing Nothing
+            finishWildcardMod (fromMaybe [] excluded) (fromMaybe [] replaced)
+    where
+        finishWildcardMod [] [] = pure baseExpr
+        finishWildcardMod excluded replaced =
+            locatedSpanning (locSpan baseExpr) (ExprWildcardModifier baseExpr excluded replaced)
+
+        parseExcludeCols =
+            peekToken >>= \case
+                Just TokLParen -> parseParenList parseNamePart
+                _ -> (: []) <$> parseNamePart
+
+        parseClickHouseExceptCols =
+            peekToken >>= \case
+                Just TokLParen -> parseParenList parseClickHouseExceptItem
+                _ -> (: []) <$> parseClickHouseExceptItem
+
+        parseClickHouseExceptItem =
+            peekTok >>= \case
+                Just (L sp (TokLiteral LitString raw)) ->
+                    advanceTok $> L sp (NamePart raw True)
+                _ -> parseNamePart
+
+        parseReplaceItems = parseParenList parseReplaceItem
+        parseReplaceItem = do
+            expr <- parseExpr
+            _ <- expectWordCI "AS"
+            col <- parseNamePart
+            pure (expr, col)
+
+        parseClickHouseWildcardMods mExcl mRepl =
+            currentHeadWord >>= \case
+                Just w
+                    | isNothing mExcl && asciiEqCI "EXCEPT" w -> do
+                        isExceptMod <- isClickHouseExceptStart
+                        if isExceptMod
+                            then do
+                                _ <- advanceTok
+                                cols <- parseClickHouseExceptCols
+                                parseClickHouseWildcardMods (Just cols) mRepl
+                            else pure (mExcl, mRepl)
+                    | isNothing mRepl && asciiEqCI "REPLACE" w -> do
+                        hasLParen <- (== Just TokLParen) . fmap locValue <$> peekTokAt 1
+                        if hasLParen
+                            then do
+                                _ <- advanceTok
+                                repls <- parseReplaceItems
+                                parseClickHouseWildcardMods mExcl (Just repls)
+                            else pure (mExcl, mRepl)
+                _ -> pure (mExcl, mRepl)
+
+        isClickHouseExceptStart = do
+            m1 <- peekTokAt 1
+            case m1 of
+                Just (L _ TokLParen) -> not <$> queryStartsAt 2
+                Just (L _ (TokLiteral LitString _)) -> pure True
+                Just (L _ (TokWord wt)) -> case unquotedWord wt of
+                    Just uw ->
+                        pure (not (wordIn ["SELECT", "ALL", "DISTINCT", "VALUES", "WITH", "FROM"] (wordRaw uw)))
+                    Nothing -> pure True
+                _ -> pure False
 
 parseParenExpr :: P (Located Expr)
 parseParenExpr = do
@@ -464,10 +748,10 @@ parseParenExpr = do
                         matchTok TokComma >>= \case
                             Nothing -> pure (ExprParen first)
                             Just _ -> ExprTuple . (first :) <$> parseCommaSeparated parseExpr
-    ch <- isDialect ClickHouse
+    allowLambda <- allowSupport (exprLambdaArrow . gramExpr)
     mArrow <- peekTok
     case (mArrow, extractLambdaParams (locValue parenExpr)) of
-        (Just (L _ TokArrow), Just params) | ch -> do
+        (Just (L _ TokArrow), Just params) | allowLambda -> do
             _ <- advanceTok
             body <- parseExpr
             pure (L (mergeSpan (locSpan parenExpr) (locSpan body)) (ExprLambda params body))
@@ -482,8 +766,29 @@ parseParenExpr = do
             L _ (ExprColumn (L _ (Name [part]))) -> Just part
             _ -> Nothing
 
-parseBracketArray :: P (Located Expr)
-parseBracketArray = withLocated (ExprArray <$> parseBracketArrayItems)
+parseBracketExpr :: P (Located Expr)
+parseBracketExpr = withLocated do
+    _ <- expectTok TokLBracket
+    mClose <- peekToken
+    case mClose of
+        Just TokRBracket -> advanceTok $> ExprArray []
+        _ -> do
+            first <- parseExpr
+            isFor <- wordIsCurrent "FOR"
+            if isFor
+                then do
+                    forTok <- expectWordCI "FOR"
+                    _ <- requireSupport (exprListComprehension . gramExpr) (locSpan forTok) "list comprehension"
+                    varName <- parseNamePart
+                    _ <- expectWordCI "IN"
+                    listExpr <- parseExpr
+                    cond <- whenWord "IF" parseExpr
+                    _ <- expectTok TokRBracket
+                    pure (ExprListComprehension first varName listExpr cond)
+                else do
+                    rest <- fromMaybe [] <$> whenTok TokComma (parseCommaSeparated parseExpr)
+                    _ <- expectTok TokRBracket
+                    pure (ExprArray (first : rest))
 
 parseBracketArrayItems :: P [Located Expr]
 parseBracketArrayItems = do
@@ -499,7 +804,7 @@ parseBracketArrayItems = do
 parseStructLiteral :: P (Located Expr)
 parseStructLiteral = withLocated do
     lbrace <- expectTok TokLBrace
-    requireDialectP [DuckDB] (locSpan lbrace) "struct literal"
+    _ <- requireSupport (exprDuckStructLiteral . gramExpr) (locSpan lbrace) "struct literal"
     mClose <- peekToken
     fields <- case mClose of
         Just TokRBrace -> pure []
@@ -530,7 +835,8 @@ parseCastExpr =
         expr <- parseExpr
         matchTok TokComma >>= \case
             Just _ -> do
-                requireDialectP [ClickHouse] (locSpan expr) "two-argument CAST(expr, type)"
+                _ <-
+                    requireSupport (exprClickHouseTwoArgCast . gramExpr) (locSpan expr) "two-argument CAST(expr, type)"
                 ExprCastExpr expr <$> parseExpr
             Nothing -> ExprCast CastFunction expr <$> (expectWordCI "AS" *> parseTypeName)
 
@@ -538,37 +844,111 @@ parseCastExpr =
 parseTryCastExpr :: P Expr
 parseTryCastExpr = do
     tok <- expectWordCI "TRY_CAST"
-    requireDialectP [DuckDB] (locSpan tok) "TRY_CAST"
+    _ <- requireSupport (exprTryCast . gramExpr) (locSpan tok) "TRY_CAST"
     inParens do
         expr <- parseExpr
         ExprCast CastTryFunction expr <$> (expectWordCI "AS" *> parseTypeName)
 
 parsePositionExpr :: P Expr
 parsePositionExpr = do
+    saved <- gets psPos
     posName <- parseName
     _ <- expectTok TokLParen
-    mClose <- peekToken
-    case mClose of
-        Just TokRParen -> ExprCall <$> finishFunctionCall posName False [] []
-        _ -> do
-            firstExpr0 <- parseExprPrec (precCompare + 1)
-            mIn <- matchWordCI "IN"
-            case mIn of
-                Just inTok -> do
-                    requireDialectP
-                        [PostgreSQL, MySQL, MariaDB, DuckDB]
-                        (locSpan inTok)
-                        "POSITION(... IN ...)"
-                    haystack <- parseExpr
-                    let toArg e = L (locSpan e) (FunctionArgExpr e)
-                    ExprCall <$> finishFunctionCall posName False [toArg firstExpr0, toArg haystack] []
-                Nothing -> do
-                    firstExpr <- infixLoop 0 firstExpr0
-                    let firstArg = L (locSpan firstExpr) (FunctionArgExpr firstExpr)
-                    restArgs <- fromMaybe [] <$> whenTok TokComma (parseCommaSeparated parseFunctionArg)
-                    orderBy <-
-                        fromMaybe [] <$> whenWord "ORDER" (expectWordCI "BY" *> parseCommaSeparated parseOrderItem)
-                    ExprCall <$> finishFunctionCall posName False (firstArg : restArgs) orderBy
+    hasInGrammar <- asksGrammar ((/= Unsupported) . exprPositionIn . gramExpr)
+    minCommaArgs <- asksGrammar (exprPositionMinCommaArgs . gramExpr)
+    allowCmp <- asksGrammar (exprPositionInAllowCompare . gramExpr)
+    let checkFallback argCount sp = case (hasInGrammar, minCommaArgs) of
+            (False, _) -> pure ()
+            (True, Nothing) ->
+                throwParse ParseUnexpectedToken sp "POSITION requires IN syntax"
+            (True, Just minArgs)
+                | argCount < minArgs ->
+                    throwParse ParseUnexpectedToken sp "POSITION requires at least two arguments"
+                | otherwise -> pure ()
+        mkPlainCall args =
+            ExprCall
+                <$> locatedSpanning
+                    (locSpan posName)
+                    FunctionCall
+                        { functionName = posName
+                        , functionParamArgs = []
+                        , functionDistinct = False
+                        , functionArgs = args
+                        , functionOrderBy = []
+                        , functionWithinGroup = []
+                        , functionFilter = Nothing
+                        , functionNullTreatment = Nothing
+                        , functionOver = Nothing
+                        }
+    if not hasInGrammar
+        then do
+            mClose <- peekToken
+            isDistAll <-
+                (||)
+                    <$> wordIsCurrent "DISTINCT"
+                    <*> ( (&&)
+                            <$> wordIsCurrent "ALL"
+                            <*> (maybe False ((`notElem` [TokRParen, TokComma]) . locValue) <$> peekTokAt 1)
+                        )
+            let isSpecialPrefix = mClose `elem` [Just TokRParen, Just TokStar] || isDistAll
+            if isSpecialPrefix
+                then do
+                    modify' (\st -> st {psPos = saved})
+                    ExprCall <$> (parseName >>= parseFunctionCallTail)
+                else do
+                    firstExpr0 <- parseExprPrec (precCompare + 1)
+                    _lhsCmp <- parsePositionCompareLhs firstExpr0
+                    mIn <- matchWordCI "IN"
+                    case mIn of
+                        Just inTok -> do
+                            nextTok <- peekToken
+                            if nextTok == Just TokLParen
+                                then do
+                                    modify' (\st -> st {psPos = saved})
+                                    ExprCall <$> (parseName >>= parseFunctionCallTail)
+                                else do
+                                    _ <-
+                                        requireSupport
+                                            (exprPositionIn . gramExpr)
+                                            (locSpan inTok)
+                                            "POSITION(... IN ...)"
+                                    pure (ExprTuple [])
+                        Nothing -> do
+                            modify' (\st -> st {psPos = saved})
+                            ExprCall <$> (parseName >>= parseFunctionCallTail)
+        else do
+            mClose <- peekToken
+            case mClose of
+                Just TokRParen -> do
+                    checkFallback 0 (locSpan posName)
+                    _ <- advanceTok
+                    mkPlainCall []
+                _ -> do
+                    firstExpr0 <- parseExprPrec (precCompare + 1)
+                    lhsCmp <- if allowCmp then parsePositionCompareLhs firstExpr0 else pure firstExpr0
+                    mIn <- matchWordCI "IN"
+                    case mIn of
+                        Just _ -> do
+                            haystack <- parseExpr
+                            _ <- expectTok TokRParen
+                            let toArg e = L (locSpan e) (FunctionArgExpr e)
+                            mkPlainCall [toArg lhsCmp, toArg haystack]
+                        Nothing -> do
+                            firstExpr <- infixLoop 0 lhsCmp
+                            let firstArg = L (locSpan firstExpr) (FunctionArgExpr firstExpr)
+                            restArgs <- fromMaybe [] <$> whenTok TokComma (parseCommaSeparated parseFunctionArg)
+                            checkFallback (1 + length restArgs) (locSpan posName)
+                            _ <- expectTok TokRParen
+                            mkPlainCall (firstArg : restArgs)
+    where
+        parsePositionCompareLhs lhs = do
+            mDesc <- peekInfix
+            case mDesc of
+                Just desc
+                    | InfixBinary _ <- infixDescKind desc
+                    , infixDescPrecedence desc == precCompare ->
+                        parseInfix desc lhs >>= parsePositionCompareLhs
+                _ -> pure lhs
 
 parseExistsExpr :: P Expr
 parseExistsExpr = expectWordCI "EXISTS" *> (ExprExists <$> inParens parseQueryHook)
@@ -577,34 +957,104 @@ parseExistsExpr = expectWordCI "EXISTS" *> (ExprExists <$> inParens parseQueryHo
 parseFunctionCallTail :: Located Name -> P (Located FunctionCall)
 parseFunctionCallTail name = do
     _ <- expectTok TokLParen
-    distinct <- isJust <$> matchWordCI "DISTINCT"
-    _ <- matchWordCI "ALL"
-    args <- parseOptionalCommaList parseFunctionArg
-    orderBy <-
-        fromMaybe [] <$> whenWord "ORDER" (expectWordCI "BY" *> parseCommaSeparated parseOrderItem)
-    finishFunctionCall name distinct args orderBy
-
-finishFunctionCall ::
-    Located Name -> Bool -> [Located FunctionArg] -> [Located OrderItem] -> P (Located FunctionCall)
-finishFunctionCall name distinct args orderBy = do
+    (distinct, args, orderBy) <- parseCallBody name
     _ <- expectTok TokRParen
+    mSecond <- peekTok
+    case mSecond of
+        Just (L sp TokLParen) | not distinct && null orderBy -> do
+            _ <- requireSupport (builtinCurriedCall . gramBuiltins) sp "curried function call"
+            _ <- advanceTok
+            (distinct2, args2, orderBy2) <- parseCallBody name
+            _ <- expectTok TokRParen
+            finishFunctionCallWith name args distinct2 args2 orderBy2
+        _ -> finishFunctionCallWith name [] distinct args orderBy
+
+parseCallBody :: Located Name -> P (Bool, [Located FunctionArg], [Located OrderItem])
+parseCallBody name = do
+    mDistinct <- matchWordCI "DISTINCT"
+    for_ mDistinct \tok ->
+        requireCallModifier builtinCallDistinctFuncs (locSpan tok) "DISTINCT in function call"
+    mAll <-
+        if isJust mDistinct
+            then pure Nothing
+            else do
+                next1 <- peekTokAt 1
+                case fmap locValue next1 of
+                    Just TokRParen -> pure Nothing
+                    Just TokComma -> pure Nothing
+                    _ -> matchWordCI "ALL"
+    for_ mAll \tok ->
+        requireCallModifier builtinCallAllFuncs (locSpan tok) "ALL in function call"
+    args <- parseFunctionArgList
+    (mOrdTok, orderBy) <- do
+        mTok <- matchWordCI "ORDER"
+        case mTok of
+            Nothing -> pure (Nothing, [])
+            Just tok -> do
+                _ <- expectWordCI "BY"
+                items <- parseCommaSeparated parseOrderItem
+                pure (Just tok, items)
+    for_ mOrdTok \tok ->
+        requireCallModifier builtinCallOrderByFuncs (locSpan tok) "ORDER BY in function call"
+    pure (isJust mDistinct, args, orderBy)
+    where
+        requireCallModifier sel sp label = do
+            mAllowed <- asksGrammar (sel . gramBuiltins)
+            traverse_
+                ( \allowed ->
+                    unless (isAllowedNamedFunc allowed (locValue name)) $
+                        throwParse ParseUnsupported sp (label <> " is not supported on this function")
+                )
+                mAllowed
+
+parseFunctionArgList :: P [Located FunctionArg]
+parseFunctionArgList = do
+    args <- parseOptionalCommaList parseFunctionArg
+    case reverse args of
+        _ : earlier
+            | Just (L badSp _) <- find (isVariadicArg . locValue) earlier ->
+                throwParse ParseUnexpectedToken badSp "VARIADIC argument must be the last argument"
+        _ -> pure args
+    where
+        isVariadicArg (FunctionArgVariadic _) = True
+        isVariadicArg _ = False
+
+finishFunctionCallWith ::
+    Located Name ->
+    [Located FunctionArg] ->
+    Bool ->
+    [Located FunctionArg] ->
+    [Located OrderItem] ->
+    P (Located FunctionCall)
+finishFunctionCallWith name paramArgs distinct args orderBy = do
     isWithinGroup <- (&&) <$> wordIsCurrent "WITHIN" <*> wordIsAt 1 "GROUP"
     (withinTok, withinGroup) <-
         if isWithinGroup
             then do
                 tok <- expectWordCI "WITHIN"
-                requireDialectP [PostgreSQL, DuckDB, MariaDB] (locSpan tok) "WITHIN GROUP"
+                _ <- requireSupport (exprWithinGroup . gramExpr) (locSpan tok) "WITHIN GROUP"
                 rejectCommonSubexprModifier tok "WITHIN GROUP"
+                allowedWg <- asksGrammar (builtinWithinGroupFuncs . gramBuiltins)
+                traverse_
+                    ( \allowed ->
+                        unless (isAllowedNamedFunc allowed (locValue name)) $
+                            throwParse
+                                ParseUnsupported
+                                (locSpan tok)
+                                "WITHIN GROUP is not supported on this function"
+                    )
+                    allowedWg
                 _ <- expectWordCI "GROUP"
                 items <- inParens (expectWordsCI ["ORDER", "BY"] *> parseCommaSeparated parseOrderItem)
                 pure (Just (locSpan tok), items)
             else pure (Nothing, [])
     nullTreatment <-
-        matchAnyWordCI ["RESPECT", "IGNORE"] >>= traverse \(_, word) -> do
+        matchAnyWordCI ["RESPECT", "IGNORE"] >>= traverse \(tok, word) -> do
+            _ <- requireSupport (builtinRespectIgnoreNulls . gramBuiltins) (locSpan tok) "RESPECT/IGNORE NULLS"
             _ <- expectWordCI "NULLS"
             pure (if asciiEqCI "RESPECT" word then NullTreatmentRespect else NullTreatmentIgnore)
     filterExpr <- whenWordTok "FILTER" \tok -> do
-        requireDialectP [PostgreSQL, SQLite, DuckDB, ClickHouse] (locSpan tok) "aggregate FILTER clause"
+        _ <- requireSupport (exprAggregateFilter . gramExpr) (locSpan tok) "aggregate FILTER clause"
         rejectCommonSubexprModifier tok "FILTER"
         inParens (expectWordCI "WHERE" *> parseExpr)
     overRef <- whenWordTok "OVER" \tok -> do
@@ -613,15 +1063,16 @@ finishFunctionCall name distinct args orderBy = do
         parseWindowRef
     traverse_
         ( \wSpan -> do
-            mariadb <- isDialect MariaDB
-            when (mariadb && isNothing overRef) $
-                throwParse ParseUnsupported wSpan "MariaDB WITHIN GROUP requires OVER (...)"
+            requireOver <- asksGrammar (exprWithinGroupRequireOver . gramExpr)
+            when (requireOver && isNothing overRef) $
+                throwParse ParseUnsupported wSpan "WITHIN GROUP requires OVER (...)"
         )
         withinTok
     locatedSpanning
         (locSpan name)
         FunctionCall
             { functionName = name
+            , functionParamArgs = paramArgs
             , functionDistinct = distinct
             , functionArgs = args
             , functionOrderBy = orderBy
@@ -632,8 +1083,8 @@ finishFunctionCall name distinct args orderBy = do
             }
     where
         rejectCommonSubexprModifier tok clause = do
-            pgOrDuck <- (||) <$> isDialect PostgreSQL <*> isDialect DuckDB
-            when (pgOrDuck && isPgCommonSubexpr (locValue name)) $
+            forbidSubexprMod <- asksGrammar (exprForbidCommonSubexprModifiers . gramExpr)
+            when (forbidSubexprMod && isPgCommonSubexpr (locValue name)) $
                 throwParse
                     ParseUnsupported
                     (locSpan tok)
@@ -642,53 +1093,20 @@ finishFunctionCall name distinct args orderBy = do
             wordIn ["COALESCE", "GREATEST", "LEAST", "NULLIF"] raw
         isPgCommonSubexpr _ = False
         rejectDisallowedMySQLOver tok = do
-            dialect <- gets (dialectId . psProfile)
-            when (dialect `elem` [MySQL, MariaDB] && not (isMySQLFamilyOverFunc dialect (locValue name))) $
-                throwParse
-                    ParseUnsupported
-                    (locSpan tok)
-                    ( "OVER is only valid on aggregate/window functions in "
-                        <> decodeBS (if dialect == MySQL then "mysql" else "mariadb")
-                    )
-        isMySQLFamilyOverFunc dialect (Name [L _ (NamePart raw False)]) =
-            wordIn mysqlWindowAggFuncs raw || (dialect == MariaDB && wordIn mariadbExtraWindowFuncs raw)
-        isMySQLFamilyOverFunc _ _ = False
-        mysqlWindowAggFuncs =
-            [ "AVG"
-            , "BIT_AND"
-            , "BIT_OR"
-            , "BIT_XOR"
-            , "COUNT"
-            , "CUME_DIST"
-            , "DENSE_RANK"
-            , "FIRST_VALUE"
-            , "GROUP_CONCAT"
-            , "JSON_ARRAYAGG"
-            , "JSON_OBJECTAGG"
-            , "LAG"
-            , "LAST_VALUE"
-            , "LEAD"
-            , "MAX"
-            , "MIN"
-            , "NTH_VALUE"
-            , "NTILE"
-            , "PERCENT_RANK"
-            , "RANK"
-            , "ROW_NUMBER"
-            , "STD"
-            , "STDDEV"
-            , "STDDEV_POP"
-            , "STDDEV_SAMP"
-            , "SUM"
-            , "VAR_POP"
-            , "VAR_SAMP"
-            , "VARIANCE"
-            ]
-        mariadbExtraWindowFuncs =
-            [ "MEDIAN"
-            , "PERCENTILE_CONT"
-            , "PERCENTILE_DISC"
-            ]
+            restr <- asksGrammar (exprOverRestrictedFuncs . gramExpr)
+            case restr of
+                OverFuncUnrestricted -> pure ()
+                OverFuncRestricted allowed ->
+                    unless (isAllowedNamedFunc allowed (locValue name)) $
+                        throwParse
+                            ParseUnsupported
+                            (locSpan tok)
+                            "OVER is only valid on aggregate/window functions"
+
+isAllowedNamedFunc :: Set.Set ByteString -> Name -> Bool
+isAllowedNamedFunc allowed (Name [L _ (NamePart raw False)]) =
+    Set.member (asciiUpperBS raw) allowed
+isAllowedNamedFunc _ _ = False
 
 parseFunctionArg :: P (Located FunctionArg)
 parseFunctionArg = withLocated do
@@ -696,14 +1114,52 @@ parseFunctionArg = withLocated do
     case mt of
         Just (L _ TokStar) -> advanceTok $> FunctionArgStar
         _ -> do
-            mNamed <- currentWord
-            mColonEq <- peekTokAt 1
-            case (mNamed, mColonEq) of
-                (Just _, Just (L _ TokColonEq)) -> do
-                    namePart <- parseNamePart
-                    _ <- expectTok TokColonEq
-                    FunctionArgNamed namePart <$> parseExpr
-                _ -> FunctionArgExpr <$> parseExpr
+            isVariadic <- wordIsCurrent "VARIADIC"
+            nextVal <- fmap locValue <$> peekTokAt 1
+            let startsVariadicExpr =
+                    isVariadic
+                        && maybe
+                            False
+                            (`notElem` [TokComma, TokRParen, TokDot, TokColonEq, TokEqualsGreater])
+                            nextVal
+            if startsVariadicExpr
+                then do
+                    vTok <- expectWordCI "VARIADIC"
+                    _ <- requireSupport (builtinVariadicArg . gramBuiltins) (locSpan vTok) "VARIADIC argument"
+                    FunctionArgVariadic <$> parseExpr
+                else do
+                    mNamed <- currentWord
+                    mAssign <- peekTokAt 1
+                    namedStyle <- asksGrammar (exprNamedArgStyle . gramExpr)
+                    case (mNamed, mAssign, namedStyle) of
+                        (Just _, Just (L _ TokColonEq), s)
+                            | s `elem` [NamedArgColonEq, NamedArgColonEqOrArrow] -> do
+                                namePart <- parseNamePart
+                                _ <- advanceTok
+                                FunctionArgNamed namePart <$> parseExpr
+                        (Just _, Just (L _ TokEqualsGreater), s)
+                            | s `elem` [NamedArgArrow, NamedArgColonEqOrArrow] -> do
+                                namePart <- parseNamePart
+                                _ <- advanceTok
+                                FunctionArgNamed namePart <$> parseExpr
+                        _ -> do
+                            e <- parseExpr
+                            allowArgNulls <- allowSupport (builtinArgNullTreatment . gramBuiltins)
+                            if allowArgNulls
+                                then do
+                                    isNullKw <-
+                                        (||) <$> wordIsCurrent "RESPECT" <*> wordIsCurrent "IGNORE"
+                                    isNullMod <- (isNullKw &&) <$> wordIsAt 1 "NULLS"
+                                    if isNullMod
+                                        then do
+                                            mRespect <- matchWordCI "RESPECT"
+                                            treatment <- case mRespect of
+                                                Just _ -> pure NullTreatmentRespect
+                                                Nothing -> expectWordCI "IGNORE" $> NullTreatmentIgnore
+                                            _ <- expectWordCI "NULLS"
+                                            pure (FunctionArgNulls e treatment)
+                                        else pure (FunctionArgExpr e)
+                                else pure (FunctionArgExpr e)
 
 -- | Parse a window name or parenthesized window specification.
 parseWindowRef :: P WindowRef
@@ -770,7 +1226,7 @@ parseSortDirection = evalContT do
 parseNullsOrder :: P (Maybe NullsOrder)
 parseNullsOrder = evalContT do
     onWordTok "NULLS" \tok -> do
-        requireDialectP [PostgreSQL, SQLite, DuckDB, ClickHouse] (locSpan tok) "NULLS FIRST/LAST"
+        _ <- requireSupport (exprNullsOrder . gramExpr) (locSpan tok) "NULLS FIRST/LAST"
         evalContT do
             onWord "FIRST" (pure (Just NullsFirst))
             lift (expectWordCI "LAST" $> Just NullsLast)
@@ -794,10 +1250,17 @@ parseTypeName :: P (Located TypeName)
 parseTypeName = withLocated do
     name <- parseName
     argsBefore <- parseOptParenList parseTypeArg
-    suffix <- parseTypeSuffix []
+    allowSignedIntSuffix <-
+        if null argsBefore && isSignedOrUnsigned (nameParts (locValue name))
+            then asksGrammar (exprSignedIntTypeSuffix . gramExpr)
+            else pure False
+    suffix <- parseTypeSuffix allowSignedIntSuffix []
     args <- if null argsBefore then parseOptParenList parseTypeArg else pure argsBefore
     dims <- parseArrayDims 0
     pure (TypeName (nameParts (locValue name)) args suffix dims)
+    where
+        isSignedOrUnsigned [L _ (NamePart raw False)] = wordIn ["SIGNED", "UNSIGNED"] raw
+        isSignedOrUnsigned _ = False
 
 parseTypeArg :: P (Located TypeArg)
 parseTypeArg = withLocated do
@@ -809,13 +1272,15 @@ parseTypeArg = withLocated do
         (Just (L _ (TokWord _)), _) -> TypeArgType <$> parseTypeName
         _ -> TypeArgExpr <$> parseExpr
 
-parseTypeSuffix :: [Located NamePart] -> P [Located NamePart]
-parseTypeSuffix acc = do
+parseTypeSuffix :: Bool -> [Located NamePart] -> P [Located NamePart]
+parseTypeSuffix allowSignedInt acc = do
     mw <- currentWord
     case mw of
         Just (_, raw)
+            | allowSignedInt && wordIn ["INT", "INTEGER"] raw ->
+                parseNamePart >>= \part -> parseTypeSuffix False (part : acc)
             | wordIn ["UNSIGNED", "ZEROFILL", "SIGNED", "PRECISION", "VARYING", "ARRAY"] raw ->
-                parseNamePart >>= \part -> parseTypeSuffix (part : acc)
+                parseNamePart >>= \part -> parseTypeSuffix False (part : acc)
             | asciiEqCI "CHARACTER" raw -> do
                 isSet <- wordIsAt 1 "SET"
                 if isSet
@@ -824,19 +1289,19 @@ parseTypeSuffix acc = do
                         setPart <- parseNamePart
                         name <- parseName
                         let setParts = setPart : nameParts (locValue name)
-                        parseTypeSuffix (reverse setParts ++ (characterPart : acc))
-                    else parseNamePart >>= \part -> parseTypeSuffix (part : acc)
+                        parseTypeSuffix False (reverse setParts ++ (characterPart : acc))
+                    else parseNamePart >>= \part -> parseTypeSuffix False (part : acc)
             | asciiEqCI "COLLATE" raw -> do
                 collatePart <- parseNamePart
                 name <- parseName
-                parseTypeSuffix (reverse (nameParts (locValue name)) ++ (collatePart : acc))
+                parseTypeSuffix False (reverse (nameParts (locValue name)) ++ (collatePart : acc))
             | asciiEqCI "WITHOUT" raw || asciiEqCI "WITH" raw -> do
                 isTime <- wordIsAt 1 "TIME"
                 isZone <- wordIsAt 2 "ZONE"
                 if isTime && isZone
                     then do
                         parts <- replicateM 3 parseNamePart
-                        parseTypeSuffix (reverse parts ++ acc)
+                        parseTypeSuffix False (reverse parts ++ acc)
                     else pure (reverse acc)
         _ -> pure (reverse acc)
 
@@ -874,26 +1339,26 @@ parseIndexKeyPart = withLocated do
     mt <- peekTok
     (expr, prefix) <- case mt of
         Just (L lpSp TokLParen) -> do
-            mariadb <- isDialect MariaDB
-            when mariadb $
-                throwParse ParseUnsupported lpSp "expression index keys are not supported by MariaDB"
+            allowExprKeys <- allowSupport (idxExpressionKeys . gramIndex)
+            unless allowExprKeys $
+                throwParse ParseUnsupported lpSp "expression index keys are not supported in this dialect"
             (,Nothing) <$> parseExpr
         Just (L _ (TokWord _)) -> do
             name <- parseName
             next <- peekToken
             open1 <- peekTokAt 1
             open2 <- peekTokAt 2
-            hasPrefixFeature <- hasFeatureP FeatureIndexLengthPrefix
+            allowPrefix <- allowSupport (idxPrefixLength . gramIndex)
             case (next, open1, open2) of
                 (Just TokLParen, Just (L _ (TokLiteral LitNumber raw)), Just (L _ TokRParen))
-                    | hasPrefixFeature
+                    | allowPrefix
                     , length (nameParts (locValue name)) == 1
                     , not (BS.null raw)
                     , BS.all (\b -> b >= 48 && b <= 57) raw -> do
                         prefixExpr <- inParens parseExpr
                         pure (L (locSpan name) (ExprColumn name), Just prefixExpr)
                 (Just TokLParen, _, _) -> do
-                    when hasPrefixFeature $
+                    when allowPrefix $
                         throwParse
                             ParseUnsupported
                             (locSpan name)

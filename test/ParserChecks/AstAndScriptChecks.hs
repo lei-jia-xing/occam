@@ -12,13 +12,11 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.List (isPrefixOf, sort)
 import Data.Maybe (isJust)
-import Data.Set qualified as Set
 import FrontendAstInvariants (validateStatementInvariants)
 import Occam.Frontend.Parser
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Frontend.Splitter (splitSQL)
 import Occam.Parser.Dialect (
-    DialectFeature (..),
     DialectProfile (..),
     clickhouseProfile,
     duckdbProfile,
@@ -26,6 +24,11 @@ import Occam.Parser.Dialect (
     mysqlProfile,
     postgresqlProfile,
     sqliteProfile,
+ )
+import Occam.Parser.Grammar (
+    GrammarProfile (..),
+    QueryGrammar (..),
+    SelectIntoMode (..),
  )
 import ParserChecks.Support
 import System.Directory (doesDirectoryExist, listDirectory)
@@ -518,7 +521,13 @@ reviewedRegressions =
                     other -> assertFailure (show other)
             let custom =
                     postgresqlProfile
-                        { dialectFeatures = Set.delete FeatureSelectIntoCreatesTable (dialectFeatures postgresqlProfile)
+                        { dialectGrammar =
+                            (dialectGrammar postgresqlProfile)
+                                { gramQuery =
+                                    (gramQuery (dialectGrammar postgresqlProfile))
+                                        { qrySelectIntoMode = SelectIntoNone
+                                        }
+                                }
                         }
             assertRejected custom "SELECT 1 INTO t"
         ]

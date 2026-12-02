@@ -9,16 +9,23 @@ module SyntaxAlignmentChecks.Engine (
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception (bracket, try)
+import Control.Monad (void, when)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
+import Data.Char (toUpper)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Word (Word8)
 import Database.SQLite3 qualified as Sqlite
+import Database.SQLite3.Bindings qualified as SqliteBindings
+import Database.SQLite3.Bindings.Types qualified as SqliteTypes
+import Database.SQLite3.Direct qualified as SqliteDirect
 import Foreign.C.String (peekCString)
 import Foreign.Marshal.Alloc (alloca)
-import Foreign.Ptr (nullPtr)
-import Foreign.Storable (peek)
+import Foreign.Ptr (minusPtr, nullPtr, plusPtr)
+import Foreign.Storable (peek, peekByteOff, poke)
 import FrontendCorpusChecks (CorpusCase (..))
 import Occam.Frontend.Parser (ParsedScript (..), parseScript)
 import Occam.Oracle.DuckDB.FFI (
@@ -116,25 +123,70 @@ sqliteSyntaxCheckWithSchema sql =
                  in if isCatalogOnly then Right () else Left details
 
 sqlitePrepareSyntaxCheck :: Sqlite.Database -> ByteString -> IO (Either Text ())
-sqlitePrepareSyntaxCheck db unitSql = do
-    res <-
-        try
-            ( bracket (Sqlite.prepare db (TE.decodeUtf8 unitSql)) Sqlite.finalize \_ ->
-                pure ()
-            ) ::
-            IO (Either Sqlite.SQLError ())
-    pure $ case res of
-        Right () -> Right ()
-        Left err ->
-            let details = Sqlite.sqlErrorDetails err
-                lower = T.toLower details
-                isSyntax =
-                    any
-                        (`T.isInfixOf` lower)
-                        [ "syntax error"
-                        , "incomplete input"
-                        , "unrecognized token"
-                        , "natural join"
-                        , "cannot have both on and using"
-                        ]
-             in if isSyntax then Left details else Right ()
+sqlitePrepareSyntaxCheck (SqliteDirect.Database pdb) rawSql
+    | BS.elem 0 rawSql = pure (Left "NUL byte in SQL input")
+    | BS.null rawSql = pure (Right ())
+    | otherwise =
+        BS.useAsCStringLen rawSql \(basePtr, totalLen) ->
+            alloca \ppStmt ->
+                alloca \ppTail ->
+                    go (basePtr `plusPtr` totalLen) ppStmt ppTail basePtr
+    where
+        go endPtr ppStmt ppTail curPtr
+            | curPtr >= endPtr = pure (Right ())
+            | otherwise = do
+                poke ppStmt nullPtr
+                poke ppTail nullPtr
+                let remaining = fromIntegral (endPtr `minusPtr` curPtr)
+                rc <- SqliteBindings.c_sqlite3_prepare_v2 pdb curPtr remaining ppStmt ppTail
+                stmtPtr <- peek ppStmt
+                tailPtr <- peek ppTail
+                ddl <- isDdlPrefix curPtr endPtr
+                when (rc == SqliteTypes.CError 0 && stmtPtr /= nullPtr && ddl) $
+                    void (SqliteBindings.c_sqlite3_step stmtPtr)
+                when (stmtPtr /= nullPtr) $
+                    void (SqliteBindings.c_sqlite3_finalize stmtPtr)
+                case rc of
+                    SqliteTypes.CError 0 ->
+                        if tailPtr == nullPtr || tailPtr <= curPtr
+                            then pure (Right ())
+                            else go endPtr ppStmt ppTail tailPtr
+                    _ -> do
+                        details <- T.pack <$> (peekCString =<< SqliteBindings.c_sqlite3_errmsg pdb)
+                        let lower = T.toLower details
+                            isSyntax =
+                                any
+                                    (`T.isInfixOf` lower)
+                                    [ "syntax error"
+                                    , "incomplete input"
+                                    , "unrecognized token"
+                                    , "natural join"
+                                    , "cannot have both on and using"
+                                    ]
+                        if isSyntax
+                            then pure (Left details)
+                            else
+                                if tailPtr /= nullPtr && tailPtr > curPtr
+                                    then do
+                                        prevByte :: Word8 <- peekByteOff tailPtr (-1)
+                                        if prevByte == 59
+                                            then go endPtr ppStmt ppTail tailPtr
+                                            else pure (Right ())
+                                    else pure (Right ())
+        isDdlPrefix curPtr endPtr = do
+            let maxLen = min 512 (endPtr `minusPtr` curPtr)
+            bytes <- mapM (peekByteOff curPtr) [0 .. maxLen - 1] :: IO [Word8]
+            let stripped = skipWsComments bytes
+                word = map (toUpper . toEnum . fromIntegral) (takeWhile isIdentByte stripped)
+            pure (word `elem` ["CREATE", "ALTER", "DROP"])
+        isIdentByte b =
+            (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        skipWsComments [] = []
+        skipWsComments (b : bs)
+            | b `elem` [9, 10, 12, 13, 32] = skipWsComments bs
+        skipWsComments (45 : 45 : bs) = skipWsComments (drop 1 (dropWhile (/= 10) bs))
+        skipWsComments (47 : 42 : bs) = skipBlockComment bs
+        skipWsComments bs = bs
+        skipBlockComment [] = []
+        skipBlockComment (42 : 47 : bs) = skipWsComments bs
+        skipBlockComment (_ : bs) = skipBlockComment bs

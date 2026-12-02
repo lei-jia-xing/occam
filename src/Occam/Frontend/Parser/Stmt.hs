@@ -1,4 +1,13 @@
--- | Statement dispatch facade routing top-level SQL statements to domain parsers.
+{- | Statement dispatch facade routing top-level SQL statements to domain parsers.
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L991): https://www.postgresql.org/docs/18/sql-commands.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L2403): https://dev.mysql.com/doc/refman/8.4/en/sql-statements.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L18347): https://mariadb.com/kb/en/sql-statements/
+- SQLite 3.53 (version-3.53.3, src/parse.y#L181): https://www.sqlite.org/lang.html
+- DuckDB 1.5 (v1.5.5, third_party/libpg_query/grammar/grammar.y#L178): https://duckdb.org/docs/1.5/sql/statements/overview
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/ParserQueryWithOutput.cpp#L74): https://clickhouse.com/docs/sql-reference/statements
+-}
 module Occam.Frontend.Parser.Stmt (
     parseStatement,
 ) where
@@ -30,18 +39,27 @@ import Occam.Frontend.Parser.Stmt.Session (
 import Occam.Frontend.Parser.Stmt.Utility (
     parseAnalyze,
     parseAttach,
+    parseCall,
+    parseComment,
     parseCopy,
     parseDeallocate,
+    parseDescribe,
     parseDetach,
+    parseDo,
+    parseExchange,
     parseExecute,
+    parseExistsObj,
     parseExplain,
+    parseInstallLoad,
     parseNotify,
     parseOptimize,
     parsePivot,
     parsePrepare,
     parseRefreshMaterializedView,
+    parseReindex,
     parseRenameTable,
     parseShow,
+    parseSystem,
     parseTruncate,
     parseVacuum,
  )
@@ -131,6 +149,19 @@ parseNoWithStatement = do
             , ("OPTIMIZE", rewrap StatementOptimize <$> parseOptimize)
             , ("SHOW", rewrap StatementShow <$> parseShow)
             , ("REFRESH", rewrap StatementRefreshMaterializedView <$> parseRefreshMaterializedView)
+            , ("COMMENT", rewrap StatementComment <$> parseComment)
+            , ("DO", rewrap StatementDo <$> parseDo)
+            , ("CALL", rewrap StatementCall <$> parseCall)
+            , ("REINDEX", rewrap StatementReindex <$> parseReindex)
+            , ("INSTALL", rewrap StatementInstall <$> parseInstallLoad False False)
+            , ("FORCE", rewrap StatementInstall <$> parseInstallLoad True False)
+            , ("LOAD", rewrap StatementInstall <$> parseInstallLoad False True)
+            , ("DESCRIBE", rewrap StatementDescribe <$> parseDescribe False)
+            , ("DESC", rewrap StatementDescribe <$> parseDescribe False)
+            , ("SUMMARIZE", rewrap StatementDescribe <$> parseDescribe True)
+            , ("SYSTEM", rewrap StatementSystem <$> parseSystem)
+            , ("EXCHANGE", rewrap StatementExchange <$> parseExchange)
+            , ("EXISTS", rewrap StatementExists <$> parseExistsObj)
             , ("BEGIN", tx)
             , ("START", tx)
             , ("COMMIT", tx)

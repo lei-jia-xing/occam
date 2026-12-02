@@ -1,19 +1,27 @@
--- | Dialect profiles: lexical rules, keywords, folding, features, and semantics.
+{- | Dialect profiles: lexical rules, keywords, folding, declarative grammar, and semantics.
+
+Upstream docs & tag-pinned sources (provenance only, zero runtime version axis):
+- PostgreSQL 18 (REL_18_0, src/backend/parser/scan.l#L213,#L250,#L285,#L328,#L841,#L856): https://www.postgresql.org/docs/18/sql-syntax-lexical.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_lex.cc#L1502,#L1912,#L1930): https://dev.mysql.com/doc/refman/8.4/en/language-structure.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_lex.cc#L2094,#L2397,#L2413): https://mariadb.com/kb/en/sql-language-structure/
+- SQLite 3.53 (version-3.53.3, src/tokenize.c#L33,#L38,#L289,#L321,#L499,#L509,#L552): https://www.sqlite.org/lang_expr.html
+- DuckDB 1.5 (v1.5.5, src/parser/parser.cpp#L31,#L46,#L221): https://duckdb.org/docs/1.5/sql/dialect/keywords_and_identifiers
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/Lexer.cpp#L127,#L263,#L265,#L295,#L454): https://clickhouse.com/docs/reference/syntax.md
+-}
 module Occam.Parser.Dialect (
     CaseFolding (..),
     applyCaseFolding,
     LexicalProfile (..),
     IdentifierProfile (..),
-    DialectFeature (..),
     NamespaceRule (..),
     IndexScopeRule (..),
     TriggerScopeRule (..),
+    PragmaForeignKeyPolicy (..),
     SemanticsProfile (..),
     DialectProfile (..),
     allDialectProfiles,
     dialectProfile,
     lookupDialectByName,
-    dialectHasFeature,
     postgresqlProfile,
     mysqlProfile,
     mariadbProfile,
@@ -30,6 +38,13 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Occam.Core.Semantics (BeginPolicy (..))
+import Occam.Frontend.Parser.Dialect.ClickHouse (clickhouseGrammar)
+import Occam.Frontend.Parser.Dialect.DuckDB (duckdbGrammar)
+import Occam.Frontend.Parser.Dialect.MariaDB (mariadbGrammar)
+import Occam.Frontend.Parser.Dialect.MySQL (mysqlGrammar)
+import Occam.Frontend.Parser.Dialect.PostgreSQL (postgresqlGrammar)
+import Occam.Frontend.Parser.Dialect.SQLite (sqliteGrammar)
+import Occam.Parser.Grammar (GrammarProfile)
 import Occam.Parser.Types (SQLDialect (..), dialectName)
 
 -- | Identifier case-folding transformation applied per dialect and quote status.
@@ -56,15 +71,25 @@ data LexicalProfile = LexicalProfile
     , lexDollarQuoting :: !Bool
     , lexNestedBlockComments :: !Bool
     , lexHashComments :: !Bool
+    , lexSlashSlashComments :: !Bool
+    , lexDashDashRequiresSpace :: !Bool
     , lexConditionalComments :: !Bool
     , lexEscapeStrings :: !Bool
+    , lexHexStringPrefix :: !Bool
+    , lexBitStringPrefix :: !Bool
+    , lexNationalStringPrefix :: !Bool
+    , lexUnicodeEscapes :: !Bool
     , lexBackslashEscapesInSingleQuote :: !Bool
     , lexDollarParameters :: !Bool
+    , lexDollarNamedParameters :: !Bool
     , lexNamedParameters :: !Bool
     , lexNumberedQuestionParameters :: !Bool
     , lexQuestionOperators :: !Bool
     , lexUserVariables :: !Bool
+    , lexDotColon :: !Bool
+    , lexEqualsGreater :: !Bool
     , lexCompoundBlocks :: !Bool
+    , lexDelimiterDirective :: !Bool
     }
     deriving (Eq, Show)
 
@@ -75,34 +100,6 @@ data IdentifierProfile = IdentifierProfile
     , identSupportsLowerCaseTableNames :: !Bool
     }
     deriving (Eq, Show)
-
--- | Modular grammar & semantic capability flags gated per dialect.
-data DialectFeature
-    = FeatureSelectIntoCreatesTable
-    | FeatureSelectIntoUserVar
-    | FeatureReturningClause
-    | FeatureIndexLengthPrefix
-    | FeaturePragmas
-    | FeatureCreateMacro
-    | FeaturePivotUnpivot
-    | FeatureQualifyClause
-    | FeaturePrewhereSettings
-    | FeatureEngineClause
-    | FeatureAttachDetach
-    | FeatureOnDuplicateKeyUpdate
-    | FeatureOnConflict
-    | FeatureMergeStatement
-    | FeatureCopyStatement
-    | FeatureCreateStatistics
-    | FeatureAlterPartitionInherit
-    | FeatureFulltextIndex
-    | FeatureVirtualTables
-    | FeatureSequenceDDL
-    | FeatureMaterializedViews
-    | FeatureDropMaterializedViews
-    | FeaturePreparedStatements
-    | FeatureColonCast
-    deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | How @USE@ / @search_path@ modifies object resolution namespaces.
 data NamespaceRule
@@ -124,6 +121,12 @@ data TriggerScopeRule
     | TriggerTableScoped
     deriving (Eq, Ord, Show)
 
+-- | How @PRAGMA@ foreign-key checks map into core session state.
+data PragmaForeignKeyPolicy
+    = PragmaForeignKeySessionChecks
+    | PragmaForeignKeySqlite
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
 -- | Session and catalog semantic rules for a dialect.
 data SemanticsProfile = SemanticsProfile
     { semDefaultForeignKeyChecks :: !Bool
@@ -131,6 +134,8 @@ data SemanticsProfile = SemanticsProfile
     , semSequenceTransactional :: !Bool
     , semImplicitDdlCommit :: !Bool
     , semBeginPolicy :: !BeginPolicy
+    , semTransactionsSupported :: !Bool
+    , semPragmaForeignKeyPolicy :: !PragmaForeignKeyPolicy
     , semNamespaceRule :: !NamespaceRule
     , semIndexScope :: !IndexScopeRule
     , semTriggerScope :: !TriggerScopeRule
@@ -149,7 +154,7 @@ data DialectProfile = DialectProfile
     , dialectLexical :: !LexicalProfile
     , dialectIdentifiers :: !IdentifierProfile
     , dialectKeywords :: !(Set Text)
-    , dialectFeatures :: !(Set DialectFeature)
+    , dialectGrammar :: !GrammarProfile
     , dialectSemantics :: !SemanticsProfile
     }
 
@@ -185,11 +190,10 @@ dialectAliasMap =
 lookupDialectByName :: Text -> Maybe SQLDialect
 lookupDialectByName raw = Map.lookup (T.toLower raw) dialectAliasMap
 
--- | Whether a dialect declares a grammar feature.
-dialectHasFeature :: SQLDialect -> DialectFeature -> Bool
-dialectHasFeature dialect feature =
-    Set.member feature (dialectFeatures (dialectProfile dialect))
-
+{- | PostgreSQL 18 profile.
+Upstream doc: https://www.postgresql.org/docs/18/sql-syntax-lexical.html
+Upstream source: REL_18_0 (src/backend/parser/scan.l#L213,#L250,#L285,#L328,#L841,#L856)
+-}
 postgresqlProfile :: DialectProfile
 postgresqlProfile =
     DialectProfile
@@ -203,15 +207,25 @@ postgresqlProfile =
                 , lexDollarQuoting = True
                 , lexNestedBlockComments = True
                 , lexHashComments = False
+                , lexSlashSlashComments = False
+                , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
                 , lexEscapeStrings = True
+                , lexHexStringPrefix = True
+                , lexBitStringPrefix = True
+                , lexNationalStringPrefix = True
+                , lexUnicodeEscapes = True
                 , lexBackslashEscapesInSingleQuote = False
                 , lexDollarParameters = True
+                , lexDollarNamedParameters = False
                 , lexNamedParameters = False
                 , lexNumberedQuestionParameters = False
                 , lexQuestionOperators = True
                 , lexUserVariables = False
+                , lexDotColon = False
+                , lexEqualsGreater = True
                 , lexCompoundBlocks = True
+                , lexDelimiterDirective = False
                 }
         , dialectIdentifiers =
             IdentifierProfile
@@ -235,21 +249,7 @@ postgresqlProfile =
                 , "STATISTICS"
                 , "VARIADIC"
                 ]
-        , dialectFeatures =
-            Set.fromList
-                [ FeatureSelectIntoCreatesTable
-                , FeatureReturningClause
-                , FeatureOnConflict
-                , FeatureMergeStatement
-                , FeatureCopyStatement
-                , FeatureCreateStatistics
-                , FeatureAlterPartitionInherit
-                , FeatureSequenceDDL
-                , FeatureMaterializedViews
-                , FeatureDropMaterializedViews
-                , FeaturePreparedStatements
-                , FeatureColonCast
-                ]
+        , dialectGrammar = postgresqlGrammar
         , dialectSemantics =
             SemanticsProfile
                 { semDefaultForeignKeyChecks = True
@@ -257,6 +257,8 @@ postgresqlProfile =
                 , semSequenceTransactional = False
                 , semImplicitDdlCommit = False
                 , semBeginPolicy = BeginWarn
+                , semTransactionsSupported = True
+                , semPragmaForeignKeyPolicy = PragmaForeignKeySessionChecks
                 , semNamespaceRule = NamespaceSearchPath
                 , semIndexScope = IndexSchemaScoped
                 , semTriggerScope = TriggerTableScoped
@@ -268,6 +270,11 @@ postgresqlProfile =
                 }
         }
 
+{- | Shared MySQL 8.4 / MariaDB 11.4 lexical configuration.
+Upstream doc (MySQL 8.4): https://dev.mysql.com/doc/refman/8.4/en/language-structure.html
+Upstream doc (MariaDB 11.4): https://mariadb.com/kb/en/sql-language-structure/
+Upstream source: mysql-8.4.11 (sql/sql_lex.cc#L1502,#L1912,#L1930), mariadb-11.4.13 (sql/sql_lex.cc#L2094,#L2397,#L2413)
+-}
 mysqlSharedLexical :: LexicalProfile
 mysqlSharedLexical =
     LexicalProfile
@@ -276,15 +283,25 @@ mysqlSharedLexical =
         , lexDollarQuoting = False
         , lexNestedBlockComments = False
         , lexHashComments = True
+        , lexSlashSlashComments = False
+        , lexDashDashRequiresSpace = True
         , lexConditionalComments = True
         , lexEscapeStrings = False
+        , lexHexStringPrefix = True
+        , lexBitStringPrefix = True
+        , lexNationalStringPrefix = True
+        , lexUnicodeEscapes = False
         , lexBackslashEscapesInSingleQuote = True
         , lexDollarParameters = False
+        , lexDollarNamedParameters = False
         , lexNamedParameters = False
         , lexNumberedQuestionParameters = False
         , lexQuestionOperators = False
         , lexUserVariables = True
+        , lexDotColon = False
+        , lexEqualsGreater = False
         , lexCompoundBlocks = True
+        , lexDelimiterDirective = True
         }
 
 mysqlSharedSemantics :: SemanticsProfile
@@ -295,6 +312,8 @@ mysqlSharedSemantics =
         , semSequenceTransactional = False
         , semImplicitDdlCommit = True
         , semBeginPolicy = BeginCommitActive
+        , semTransactionsSupported = True
+        , semPragmaForeignKeyPolicy = PragmaForeignKeySessionChecks
         , semNamespaceRule = NamespaceOneLevel
         , semIndexScope = IndexTableOwned
         , semTriggerScope = TriggerSchemaScoped
@@ -305,6 +324,10 @@ mysqlSharedSemantics =
         , semViewsBoundToRelations = False
         }
 
+{- | MySQL 8.4 profile.
+Upstream doc: https://dev.mysql.com/doc/refman/8.4/en/sql-statements.html
+Upstream source: mysql-8.4.11 (sql/sql_yacc.yy#L2403)
+-}
 mysqlProfile :: DialectProfile
 mysqlProfile =
     DialectProfile
@@ -333,18 +356,14 @@ mysqlProfile =
                 , "UNLOCK"
                 , "XOR"
                 ]
-        , dialectFeatures =
-            Set.fromList
-                [ FeatureSelectIntoUserVar
-                , FeatureIndexLengthPrefix
-                , FeatureEngineClause
-                , FeatureOnDuplicateKeyUpdate
-                , FeatureFulltextIndex
-                , FeaturePreparedStatements
-                ]
+        , dialectGrammar = mysqlGrammar
         , dialectSemantics = mysqlSharedSemantics
         }
 
+{- | MariaDB 11.4 profile.
+Upstream doc: https://mariadb.com/kb/en/sql-statements/
+Upstream source: mariadb-11.4.13 (sql/sql_yacc.yy#L18347)
+-}
 mariadbProfile :: DialectProfile
 mariadbProfile =
     DialectProfile
@@ -362,13 +381,14 @@ mariadbProfile =
             Set.union
                 (dialectKeywords mysqlProfile)
                 (Set.fromList ["RETURNING", "SEQUENCE"])
-        , dialectFeatures =
-            Set.union
-                (dialectFeatures mysqlProfile)
-                (Set.fromList [FeatureReturningClause, FeatureSequenceDDL])
+        , dialectGrammar = mariadbGrammar
         , dialectSemantics = mysqlSharedSemantics
         }
 
+{- | SQLite 3.53 profile.
+Upstream doc: https://www.sqlite.org/lang_expr.html
+Upstream source: version-3.53.3 (src/tokenize.c#L33,#L38,#L289,#L321,#L499,#L509,#L552)
+-}
 sqliteProfile :: DialectProfile
 sqliteProfile =
     DialectProfile
@@ -382,15 +402,25 @@ sqliteProfile =
                 , lexDollarQuoting = False
                 , lexNestedBlockComments = False
                 , lexHashComments = False
+                , lexSlashSlashComments = False
+                , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
                 , lexEscapeStrings = False
+                , lexHexStringPrefix = True
+                , lexBitStringPrefix = False
+                , lexNationalStringPrefix = False
+                , lexUnicodeEscapes = False
                 , lexBackslashEscapesInSingleQuote = False
                 , lexDollarParameters = True
+                , lexDollarNamedParameters = True
                 , lexNamedParameters = True
                 , lexNumberedQuestionParameters = True
                 , lexQuestionOperators = False
                 , lexUserVariables = False
+                , lexDotColon = False
+                , lexEqualsGreater = False
                 , lexCompoundBlocks = True
+                , lexDelimiterDirective = False
                 }
         , dialectIdentifiers =
             IdentifierProfile
@@ -412,14 +442,7 @@ sqliteProfile =
                 , "VACUUM"
                 , "VIRTUAL"
                 ]
-        , dialectFeatures =
-            Set.fromList
-                [ FeatureReturningClause
-                , FeaturePragmas
-                , FeatureAttachDetach
-                , FeatureOnConflict
-                , FeatureVirtualTables
-                ]
+        , dialectGrammar = sqliteGrammar
         , dialectSemantics =
             SemanticsProfile
                 { semDefaultForeignKeyChecks = False
@@ -427,6 +450,8 @@ sqliteProfile =
                 , semSequenceTransactional = False
                 , semImplicitDdlCommit = False
                 , semBeginPolicy = BeginError
+                , semTransactionsSupported = True
+                , semPragmaForeignKeyPolicy = PragmaForeignKeySqlite
                 , semNamespaceRule = NamespaceNone
                 , semIndexScope = IndexSchemaScoped
                 , semTriggerScope = TriggerSchemaScoped
@@ -438,6 +463,10 @@ sqliteProfile =
                 }
         }
 
+{- | DuckDB 1.5 profile.
+Upstream doc: https://duckdb.org/docs/1.5/sql/dialect/keywords_and_identifiers
+Upstream source: v1.5.5 (src/parser/parser.cpp#L31,#L46,#L221)
+-}
 duckdbProfile :: DialectProfile
 duckdbProfile =
     DialectProfile
@@ -451,15 +480,25 @@ duckdbProfile =
                 , lexDollarQuoting = True
                 , lexNestedBlockComments = True
                 , lexHashComments = False
+                , lexSlashSlashComments = False
+                , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
                 , lexEscapeStrings = True
+                , lexHexStringPrefix = True
+                , lexBitStringPrefix = True
+                , lexNationalStringPrefix = True
+                , lexUnicodeEscapes = False
                 , lexBackslashEscapesInSingleQuote = False
                 , lexDollarParameters = True
+                , lexDollarNamedParameters = True
                 , lexNamedParameters = False
                 , lexNumberedQuestionParameters = False
                 , lexQuestionOperators = False
                 , lexUserVariables = False
+                , lexDotColon = False
+                , lexEqualsGreater = True
                 , lexCompoundBlocks = False
+                , lexDelimiterDirective = False
                 }
         , dialectIdentifiers =
             IdentifierProfile
@@ -482,21 +521,7 @@ duckdbProfile =
                 , "RETURNING"
                 , "UNPIVOT"
                 ]
-        , dialectFeatures =
-            Set.fromList
-                [ FeatureReturningClause
-                , FeaturePragmas
-                , FeatureCreateMacro
-                , FeaturePivotUnpivot
-                , FeatureQualifyClause
-                , FeatureAttachDetach
-                , FeatureOnConflict
-                , FeatureMergeStatement
-                , FeatureCopyStatement
-                , FeatureSequenceDDL
-                , FeaturePreparedStatements
-                , FeatureColonCast
-                ]
+        , dialectGrammar = duckdbGrammar
         , dialectSemantics =
             SemanticsProfile
                 { semDefaultForeignKeyChecks = True
@@ -504,6 +529,8 @@ duckdbProfile =
                 , semSequenceTransactional = False
                 , semImplicitDdlCommit = False
                 , semBeginPolicy = BeginError
+                , semTransactionsSupported = True
+                , semPragmaForeignKeyPolicy = PragmaForeignKeySessionChecks
                 , semNamespaceRule = NamespaceTwoPartDuckDB
                 , semIndexScope = IndexSchemaScoped
                 , semTriggerScope = TriggerSchemaScoped
@@ -515,6 +542,10 @@ duckdbProfile =
                 }
         }
 
+{- | ClickHouse 26.8 LTS profile.
+Upstream doc: https://clickhouse.com/docs/reference/syntax.md
+Upstream source: v26.8.7.19-lts (src/Parsers/Lexer.cpp#L127,#L263,#L265,#L295,#L454)
+-}
 clickhouseProfile :: DialectProfile
 clickhouseProfile =
     DialectProfile
@@ -528,15 +559,25 @@ clickhouseProfile =
                 , lexDollarQuoting = True
                 , lexNestedBlockComments = True
                 , lexHashComments = False
+                , lexSlashSlashComments = True
+                , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
                 , lexEscapeStrings = False
+                , lexHexStringPrefix = True
+                , lexBitStringPrefix = True
+                , lexNationalStringPrefix = False
+                , lexUnicodeEscapes = False
                 , lexBackslashEscapesInSingleQuote = True
                 , lexDollarParameters = False
+                , lexDollarNamedParameters = False
                 , lexNamedParameters = False
                 , lexNumberedQuestionParameters = False
                 , lexQuestionOperators = False
                 , lexUserVariables = False
+                , lexDotColon = True
+                , lexEqualsGreater = False
                 , lexCompoundBlocks = False
+                , lexDelimiterDirective = False
                 }
         , dialectIdentifiers =
             IdentifierProfile
@@ -557,15 +598,7 @@ clickhouseProfile =
                 , "SETTINGS"
                 , "TTL"
                 ]
-        , dialectFeatures =
-            Set.fromList
-                [ FeaturePrewhereSettings
-                , FeatureEngineClause
-                , FeatureAttachDetach
-                , FeatureMaterializedViews
-                , FeatureQualifyClause
-                , FeatureColonCast
-                ]
+        , dialectGrammar = clickhouseGrammar
         , dialectSemantics =
             SemanticsProfile
                 { semDefaultForeignKeyChecks = True
@@ -573,6 +606,8 @@ clickhouseProfile =
                 , semSequenceTransactional = False
                 , semImplicitDdlCommit = False
                 , semBeginPolicy = BeginWarn
+                , semTransactionsSupported = False
+                , semPragmaForeignKeyPolicy = PragmaForeignKeySessionChecks
                 , semNamespaceRule = NamespaceOneLevel
                 , semIndexScope = IndexSchemaScoped
                 , semTriggerScope = TriggerSchemaScoped

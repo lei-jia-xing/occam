@@ -33,10 +33,11 @@ import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
+import Data.Char (isDigit, toLower)
 import Data.Foldable (for_)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, sortOn)
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (isJust)
 import Data.Ord (Down (..))
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -46,9 +47,6 @@ import Data.Word (Word32)
 import Foreign.C.String (CString, peekCString, withCString)
 import Foreign.C.Types (CInt (..), CUInt (..), CULong (..))
 import Foreign.Ptr (FunPtr, Ptr, castFunPtr, nullPtr)
-import Occam.Frontend.Span (sliceSpan)
-import Occam.Frontend.Splitter (SplitUnit (..), splitSQL)
-import Occam.Parser.Dialect (mariadbProfile, mysqlProfile)
 import System.Directory (
     createDirectory,
     doesDirectoryExist,
@@ -738,9 +736,6 @@ mysqlSyntaxCheckIsolatedWith extraCodes srv sql =
     withMVar (srvConnLock srv) \conn -> do
         let engine = srvEngine srv
             api = srvApi srv
-            profile = case engine of
-                EngineMySQL -> mysqlProfile
-                EngineMariaDB -> mariadbProfile
             resetReadOnly =
                 when (engine == EngineMySQL) $
                     voidRight
@@ -763,12 +758,20 @@ mysqlSyntaxCheckIsolatedWith extraCodes srv sql =
                         )
         resetReadOnly
         voidRight (execRawQuery [] engine api conn setupIsolated)
-        ( case splitSQL profile sql of
-                Left lexErr ->
-                    pure (Left (MysqlSyntaxError 1064 (T.pack (show lexErr))))
-                Right units ->
-                    let sqlUnits = [u | u <- units, isNothing (splitUnitDelimiterDirective u)]
-                     in runUnitsSequential engine api conn sqlUnits
+        ( if BS.elem 0 sql
+                then pure (Left (MysqlSyntaxError 1064 "NUL byte in SQL input"))
+                else
+                    if hasDelimiterDirective sql
+                        then runMysqlSyntaxClient extraCodes engine srv sql
+                        else do
+                            res <- execRawQueryStatus extraCodes engine api conn sql
+                            case res of
+                                Left err -> pure (Left err)
+                                Right True
+                                    | BS.elem 59 sql -> do
+                                        voidRight (execRawQuery [] engine api conn setupIsolated)
+                                        runMysqlSyntaxClient extraCodes engine srv sql
+                                Right _ -> pure (Right ())
             )
             `finally` restoreDefault
     where
@@ -777,15 +780,75 @@ mysqlSyntaxCheckIsolatedWith extraCodes srv sql =
                 Right () -> pure ()
                 Left err ->
                     ioError (userError ("Unexpected setup/cleanup syntax error: " <> show err))
-        runUnitsSequential _ _ _ [] = pure (Right ())
-        runUnitsSequential engine api conn (u : us) =
-            case sliceSpan (splitUnitSpan u) sql of
-                Nothing -> pure (Left (MysqlSyntaxError 1064 "invalid unit span"))
-                Just unitSql -> do
-                    res <- execRawQuery extraCodes engine api conn unitSql
-                    case res of
-                        Left err -> pure (Left err)
-                        Right () -> runUnitsSequential engine api conn us
+
+hasDelimiterDirective :: ByteString -> Bool
+hasDelimiterDirective = any isDelimiterLine . BSC.lines
+    where
+        isDelimiterLine rawLine =
+            let trimmed = BS.dropWhile (\b -> b == 32 || b == 9 || b == 13) rawLine
+                prefix = map toLower (BSC.unpack (BS.take 9 trimmed))
+             in prefix == "delimiter"
+                    && case BS.drop 9 trimmed of
+                        rest -> BS.null rest || BS.head rest `elem` [32, 9, 13]
+
+runMysqlSyntaxClient ::
+    [Word32] ->
+    MysqlEngine ->
+    MysqlServer ->
+    ByteString ->
+    IO (Either MysqlSyntaxError ())
+runMysqlSyntaxClient extraCodes engine srv sql =
+    case srvClientBin srv of
+        Nothing ->
+            ioError (userError "MySQL/MariaDB client binary unavailable for DELIMITER/multi-statement check")
+        Just clientBin -> do
+            (code, out, err) <-
+                runBinaryStdin
+                    clientBin
+                    ["-S", srvSocket srv, "-u", "root", "--batch", "--force", "occam_case"]
+                    sql
+            pure (classifyClientOutput extraCodes engine code (out <> err))
+
+classifyClientOutput ::
+    [Word32] ->
+    MysqlEngine ->
+    ExitCode ->
+    ByteString ->
+    Either MysqlSyntaxError ()
+classifyClientOutput extraCodes engine code rawOut =
+    case findSyntaxError parsedLines of
+        Just synErr -> Left synErr
+        Nothing
+            | code /= ExitSuccess && not (any hasNumericError parsedLines) ->
+                Left (MysqlSyntaxError 1064 (T.strip decoded))
+            | "delimiter must be followed" `T.isInfixOf` T.toLower decoded ->
+                Left (MysqlSyntaxError 1064 (T.strip decoded))
+            | otherwise -> Right ()
+    where
+        decoded = TE.decodeUtf8With lenientDecode rawOut
+        parsedLines = T.lines decoded
+        hasNumericError :: Text -> Bool
+        hasNumericError line = isJust (parseNumericError line)
+        findSyntaxError [] = Nothing
+        findSyntaxError (ln : rest) =
+            case parseNumericError ln of
+                Just (errCode, msg)
+                    | isSyntaxErrorCode extraCodes engine errCode ->
+                        Just (MysqlSyntaxError errCode msg)
+                    | otherwise -> findSyntaxError rest
+                Nothing
+                    | "ERROR:" `T.isPrefixOf` T.stripStart ln ->
+                        Just (MysqlSyntaxError 1064 (T.strip ln))
+                    | otherwise -> findSyntaxError rest
+        parseNumericError :: Text -> Maybe (Word32, Text)
+        parseNumericError ln = do
+            afterPrefix <- T.stripPrefix "ERROR " (T.stripStart ln)
+            let (digits, _) = T.span isDigit afterPrefix
+            if T.null digits
+                then Nothing
+                else case reads (T.unpack digits) of
+                    [(n, "")] -> Just (n, T.strip ln)
+                    _ -> Nothing
 
 mysqlClientScriptCheck :: MysqlServer -> ByteString -> IO (Either Text ())
 mysqlClientScriptCheck srv scriptSql =
@@ -853,14 +916,27 @@ execRawQuery ::
     Ptr MYSQL ->
     ByteString ->
     IO (Either MysqlSyntaxError ())
-execRawQuery extraCodes engine api conn sql
+execRawQuery extraCodes engine api conn sql =
+    void <$> execRawQueryStatus extraCodes engine api conn sql
+
+{- | Execute SQL directly and return @Right False@ when all statements drained cleanly,
+or @Right True@ when a non-syntax runtime error stopped multi-statement execution early.
+-}
+execRawQueryStatus ::
+    [Word32] ->
+    MysqlEngine ->
+    MariadbAPI ->
+    Ptr MYSQL ->
+    ByteString ->
+    IO (Either MysqlSyntaxError Bool)
+execRawQueryStatus extraCodes engine api conn sql
     | BS.null sql = pure (Left (MysqlSyntaxError 1065 "Query was empty"))
     | BS.elem 0 sql = pure (Left (MysqlSyntaxError 1064 "NUL byte in SQL input"))
     | otherwise =
         BS.useAsCStringLen sql \(ptr, len) -> do
             rc <- apiRealQuery api conn ptr (fromIntegral len)
             if rc /= 0
-                then classifyCurrentError extraCodes engine api conn
+                then fmap (const True) <$> classifyCurrentError extraCodes engine api conn
                 else drainResults extraCodes engine api conn
 
 drainResults ::
@@ -868,15 +944,20 @@ drainResults ::
     MysqlEngine ->
     MariadbAPI ->
     Ptr MYSQL ->
-    IO (Either MysqlSyntaxError ())
+    IO (Either MysqlSyntaxError Bool)
 drainResults extraCodes engine api conn = do
     resPtr <- apiStoreResult api conn
     when (resPtr /= nullPtr) (apiFreeResult api resPtr)
     nr <- apiNextResult api conn
     case nr of
-        -1 -> pure (Right ())
+        -1 -> pure (Right False)
         0 -> drainResults extraCodes engine api conn
-        _ -> classifyCurrentError extraCodes engine api conn
+        _ -> fmap (const True) <$> classifyCurrentError extraCodes engine api conn
+
+isSyntaxErrorCode :: [Word32] -> MysqlEngine -> Word32 -> Bool
+isSyntaxErrorCode extraCodes engine code =
+    code `elem` (1064 : 1065 : 1149 : extraCodes)
+        || (engine == EngineMySQL && code `elem` [6036, 6037])
 
 classifyCurrentError ::
     [Word32] ->
@@ -889,11 +970,8 @@ classifyCurrentError extraCodes engine api conn = do
     msg <- T.pack <$> (peekCString =<< apiError api conn)
     when (code >= 2000 && code < 3000) $
         ioError (userError ("MySQL/MariaDB transport error " <> show code <> ": " <> T.unpack msg))
-    let isSyntax =
-            code `elem` (1064 : 1065 : 1149 : extraCodes)
-                || (engine == EngineMySQL && code `elem` [6036, 6037])
     pure $
-        if isSyntax
+        if isSyntaxErrorCode extraCodes engine code
             then Left (MysqlSyntaxError code msg)
             else Right ()
 

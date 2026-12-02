@@ -26,6 +26,7 @@ data InsertStmt = InsertStmt
     , insertPartitions :: ![Located NamePart]
     , insertAlias :: !(Maybe (Located Alias))
     , insertColumns :: ![Located NamePart]
+    , insertSettings :: ![Located SettingItem]
     , insertSource :: !InsertSource
     , insertValuesAlias :: !(Maybe (Located Alias))
     , insertOnConflict :: !(Maybe (Located OnConflictClause))
@@ -44,11 +45,12 @@ data InsertOrAction
     | InsertOrReplace
     deriving (Eq, Ord, Show)
 
--- | INSERT input rows, query, or explicit default-values form.
+-- | INSERT input rows, query, explicit default-values, or ClickHouse FORMAT form.
 data InsertSource
     = InsertValues ![[Located Expr]]
     | InsertQuery !(Located Query)
     | InsertDefaultValues
+    | InsertFormat !(Located NamePart) !(Maybe OpaqueBody)
     deriving (Eq, Show)
 
 -- | Conflict target and optional predicate paired with its resolution action.

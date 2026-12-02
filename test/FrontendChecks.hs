@@ -4,11 +4,13 @@ import Control.Monad ((>=>))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
+import Data.Either (isLeft)
 import Data.Foldable (for_)
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text.Encoding qualified as TE
 import Data.Vector qualified as V
+import FrontendAstInvariants (validateStatementInvariants)
 import Occam.Frontend.Lexer (
     Keyword (..),
     LexError (..),
@@ -30,6 +32,7 @@ import Occam.Frontend.OracleProof (
     duckdbReplayUnits,
     oracleCacheKey,
  )
+import Occam.Frontend.Parser (ParsedScript (..), parseScript)
 import Occam.Frontend.Span (
     ByteSpan (..),
     Located (..),
@@ -78,6 +81,174 @@ tests =
         , splitterTests
         , boundaryRegressions
         , oracleProofTests
+        , builtinFunctionParserTests
+        , phase4GrammarParserTests
+        , round2AuditParserTests
+        ]
+
+round2AuditParserTests :: TestTree
+round2AuditParserTests =
+    testGroup
+        "Round 2 audit: special built-ins, call modifiers, SQL/JSON, XMLTABLE, and transactions"
+        [ testCase "accepts newly audited valid syntax across all 6 dialects" $ do
+            let acceptValid d sql = do
+                    let prof = dialectProfile d
+                        bs = BSC.pack sql
+                    case parseScript prof bs of
+                        Left err -> assertFailure (show d <> " unexpectedly rejected: " <> sql <> " -> " <> show err)
+                        Right script -> for_ (parsedScriptStatements script) (validateStatementInvariants bs)
+            for_ [PostgreSQL, DuckDB] \d -> do
+                acceptValid d "SELECT SUBSTRING(s FOR 2 FROM 1) FROM t;"
+                acceptValid d "SELECT SUBSTRING(a = b FROM 1) FROM t;"
+                acceptValid d "SELECT SUBSTRING(a = b FOR 2) FROM t;"
+                acceptValid d "SELECT SUBSTRING() FROM t;"
+                acceptValid d "SELECT TRIM(LEADING 'x' FROM s, 'y') FROM t;"
+                acceptValid d "SELECT EXTRACT(\"TIME\" FROM d), EXTRACT('YEAR' FROM d), EXTRACT(FOO FROM d) FROM t;"
+            for_ [PostgreSQL, DuckDB, ClickHouse] (`acceptValid` "SELECT POSITION(a = 1 IN s) FROM t;")
+            acceptValid
+                PostgreSQL
+                ( "SELECT JSON_VALUE(doc, '$.a' NULL ON EMPTY ERROR ON ERROR), "
+                    <> "JSON_EXISTS(doc, '$.a' NULL ON ERROR), "
+                    <> "JSON_EXISTS(doc, '$.a' DEFAULT 0 ON ERROR) FROM t;"
+                )
+            acceptValid
+                PostgreSQL
+                ( "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS ("
+                    <> "a INT, "
+                    <> "b INT ERROR ON ERROR, "
+                    <> "c INT EXISTS, "
+                    <> "d INT EXISTS NULL ON ERROR, "
+                    <> "e INT EXISTS PATH '$.e' DEFAULT 0 ON ERROR, "
+                    <> "NESTED '$.n' COLUMNS (f INT)"
+                    <> ") EMPTY ARRAY ON ERROR) AS jt;"
+                )
+            acceptValid
+                PostgreSQL
+                "SELECT * FROM XMLTABLE('//a' PASSING doc COLUMNS c INT NOT NULL DEFAULT 0 PATH 'c', d INT NULL PATH 'd') AS xt;"
+            acceptValid
+                PostgreSQL
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY; RELEASE sp;"
+            for_
+                [ "BEGIN READ ONLY;"
+                , "BEGIN WORK READ ONLY;"
+                , "BEGIN TRANSACTION READ WRITE;"
+                , "START TRANSACTION READ ONLY;"
+                ]
+                $ acceptValid DuckDB
+            for_
+                [ "SELECT POSITION(a IN (1, 2)) FROM t;"
+                , "SELECT POSITION(1) FROM t;"
+                , "SELECT POSITION(a ORDER BY a) FROM t;"
+                , "SELECT CAST(x AS SIGNED INT) FROM t;"
+                ]
+                (acceptValid SQLite)
+            for_
+                [ "SELECT EXTRACT(SQL_TSI_QUARTER FROM d) FROM t;"
+                , "SELECT SUBSTR(a = b FROM 1) FROM t;"
+                , "SELECT JSON_VALUE(doc, '$.a' RETURNING CHAR(10) CHARACTER SET utf8mb4) FROM t;"
+                , "SELECT JSON_VALUE(doc, '$.a' RETURNING SIGNED INT) FROM t;"
+                , "SELECT JSON_VALUE(doc, '$.a' RETURNING UNSIGNED INTEGER) FROM t;"
+                , "SELECT JSON_VALUE(doc, '$.a' RETURNING DECIMAL(10, 2)) FROM t;"
+                , "SELECT JSON_ARRAYAGG(ALL v) FROM t;"
+                , "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT EXISTS PATH '$.a' DEFAULT 0 ON EMPTY ERROR ON ERROR, b INT PATH '$.b' ERROR ON ERROR NULL ON EMPTY)) AS jt;"
+                , "SELECT CAST(x AS SIGNED INT) FROM t;"
+                , "SET GLOBAL TRANSACTION READ ONLY; RELEASE SAVEPOINT sp;"
+                ]
+                (acceptValid MySQL)
+            for_
+                [ "SELECT JSON_ARRAYAGG(DISTINCT v ORDER BY v LIMIT 1) FROM t;"
+                , "SELECT JSON_ARRAYAGG(DISTINCT v ORDER BY v LIMIT 1, 2) FROM t;"
+                , "SELECT JSON_ARRAYAGG(DISTINCT v ORDER BY v LIMIT 2 OFFSET 1) FROM t;"
+                , "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT PATH '$.a' ERROR ON ERROR NULL ON EMPTY)) AS jt;"
+                , "SELECT CAST(x AS UNSIGNED INTEGER) FROM t;"
+                , "RELEASE SAVEPOINT sp;"
+                ]
+                (acceptValid MariaDB)
+            for_
+                [ "SELECT EXTRACT(EPOCH FROM d), EXTRACT(TIMEZONE_HOUR FROM d), EXTRACT(SQL_TSI_QUARTER FROM d) FROM t;"
+                , "SELECT SUBSTRING(DISTINCT s, 1), SUBSTRING(ALL s, 1), SUBSTRING(a = b FROM 1) FROM t;"
+                , "SELECT TRIM(DISTINCT s), TRIM(ALL s), TRIM(LEADING 'x' FROM s, 'y'), TRIM(FROM s, 'y') FROM t;"
+                ]
+                (acceptValid ClickHouse)
+        , testCase "rejects newly hardened invalid built-in, modifier, SQL/JSON, XMLTABLE, and tx forms" $ do
+            let rejectInvalid d sql =
+                    assertBool
+                        (show d <> " unexpectedly accepted: " <> sql)
+                        (isLeft (parseScript (dialectProfile d) (BSC.pack sql)))
+            for_ [PostgreSQL, DuckDB, MySQL, MariaDB, ClickHouse] \d -> do
+                rejectInvalid d "SELECT EXTRACT(TIME FROM d) FROM t;"
+                rejectInvalid d "SELECT SUBSTRING(s, 1 ORDER BY s) FROM t;"
+                rejectInvalid d "SELECT TRIM(s ORDER BY s) FROM t;"
+                rejectInvalid d "SELECT OVERLAY(s, 'y', 2 ORDER BY s) FROM t;"
+            for_ [PostgreSQL, DuckDB] \d -> do
+                rejectInvalid d "SELECT EXTRACT(INTERVAL FROM d) FROM t;"
+                rejectInvalid d "SELECT EXTRACT(SELECT FROM d) FROM t;"
+                rejectInvalid d "SELECT SUBSTRING(DISTINCT s, 1) FROM t;"
+                rejectInvalid d "SELECT SUBSTRING(s, 1) FILTER (WHERE true) FROM t;"
+                rejectInvalid d "SELECT SUBSTRING(s, 1) OVER () FROM t;"
+                rejectInvalid d "SELECT TRIM(DISTINCT s) FROM t;"
+                rejectInvalid d "SELECT OVERLAY(s, 'y', 2) OVER () FROM t;"
+            for_
+                [ "SELECT JSON_OBJECT('k', v) OVER () FROM t;"
+                , "SELECT JSON_ARRAY(1, 2) OVER () FROM t;"
+                , "SELECT JSON_VALUE(doc, '$.a' ERROR ON ERROR NULL ON EMPTY) FROM t;"
+                , "SELECT JSON_VALUE(doc, '$.a' NULL ON EMPTY DEFAULT 0 ON EMPTY) FROM t;"
+                , "SELECT JSON_EXISTS(doc, '$.a' ERROR ON ERROR FALSE ON ERROR) FROM t;"
+                , "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT '$.a')) AS jt;"
+                , "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT PATH '$.a') EMPTY ARRAY ON EMPTY) AS jt;"
+                , "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT PATH '$.a') ERROR ON ERROR EMPTY ARRAY ON ERROR) AS jt;"
+                , "SELECT * FROM XMLTABLE('//a' PASSING doc) AS xt;"
+                , "SELECT * FROM XMLTABLE('//a' PASSING doc COLUMNS c INT PATH 'c' PATH 'd') AS xt;"
+                , "SELECT * FROM XMLTABLE('//a' PASSING doc COLUMNS c INT NOT NULL NULL) AS xt;"
+                , "SET GLOBAL TRANSACTION READ ONLY;"
+                ]
+                (rejectInvalid PostgreSQL)
+            for_ ["BEGIN READ ONLY, READ WRITE;", "START TRANSACTION READ ONLY, READ WRITE;"] $
+                rejectInvalid DuckDB
+            for_ [MySQL, MariaDB] \d -> do
+                rejectInvalid d "SELECT EXTRACT(EPOCH FROM d) FROM t;"
+                rejectInvalid d "SELECT EXTRACT(FOO FROM d) FROM t;"
+                rejectInvalid d "SELECT SUBSTRING(s FOR 2 FROM 1) FROM t;"
+                rejectInvalid d "SELECT SUBSTRING(DISTINCT s, 1) FROM t;"
+                rejectInvalid d "SELECT TRIM(DISTINCT s) FROM t;"
+                rejectInvalid d "SELECT TRIM(LEADING 'x' FROM s, 'y') FROM t;"
+                rejectInvalid d "SELECT POSITION(a = 1 IN s) FROM t;"
+                rejectInvalid d "SELECT ABS(DISTINCT a) FROM t;"
+                rejectInvalid d "SELECT LOWER(ALL s) FROM t;"
+                rejectInvalid d "SELECT ABS(a ORDER BY a) FROM t;"
+                rejectInvalid d "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT '$.a')) AS jt;"
+                rejectInvalid
+                    d
+                    "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT PATH '$.a' EMPTY ARRAY ON EMPTY)) AS jt;"
+                rejectInvalid
+                    d
+                    "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT PATH '$.a') ERROR ON ERROR) AS jt;"
+                rejectInvalid d "RELEASE sp;"
+                rejectInvalid d "START TRANSACTION READ ONLY, READ WRITE;"
+            for_
+                [ "SELECT JSON_VALUE(doc, '$.a' RETURNING INT) FROM t;"
+                , "SELECT JSON_VALUE(doc, '$.a' RETURNING JSONB) FROM t;"
+                , "SELECT JSON_VALUE(doc, '$.a' ERROR ON ERROR NULL ON EMPTY) FROM t;"
+                , "SELECT JSON_VALUE(doc, '$.a' NULL ON EMPTY DEFAULT 0 ON EMPTY) FROM t;"
+                , "SELECT JSON_ARRAYAGG(DISTINCT v) FROM t;"
+                , "SELECT JSON_ARRAYAGG(v LIMIT 1) FROM t;"
+                , "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT EXISTS PATH '$.a' FALSE ON ERROR)) AS jt;"
+                ]
+                (rejectInvalid MySQL)
+            for_
+                [ "SELECT JSON_ARRAYAGG(ALL v) FROM t;"
+                , "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT EXISTS PATH '$.a' ERROR ON ERROR)) AS jt;"
+                ]
+                (rejectInvalid MariaDB)
+            for_
+                [ "SELECT EXTRACT(FOO FROM d) FROM t;"
+                , "SELECT SUBSTRING(s FOR 2 FROM 1) FROM t;"
+                , "SELECT SUBSTRING(s, 1) OVER () FROM t;"
+                , "SELECT POSITION('a', s ORDER BY s) FROM t;"
+                , "SELECT ABS(a ORDER BY a) FROM t;"
+                , "SELECT COUNT(a ORDER BY a) FROM t;"
+                ]
+                (rejectInvalid ClickHouse)
         ]
 
 boundaryRegressions :: TestTree
@@ -429,6 +600,153 @@ lexerTests =
                 , TokWord (WordToken "a" Nothing Nothing)
                 ]
                 toks
+        , testCase "dialect isolation: MySQL/MariaDB -- requires whitespace, control char, or EOF" $ do
+            for_ [MySQL, MariaDB] $ \d -> do
+                let noSpace = lexSQL (dialectProfile d) "SELECT 1--1"
+                    noSpaceToks = map locValue (nonTriviaTokens noSpace)
+                    noSpaceComments = filter (isCommentToken . locValue) (V.toList (lexTokens noSpace))
+                assertEqual (show d <> " SELECT 1--1 has no comment") [] noSpaceComments
+                assertEqual
+                    (show d <> " SELECT 1--1 splits minus ops")
+                    [ TokWord (WordToken "SELECT" Nothing (Just KwSelect))
+                    , TokLiteral LitNumber "1"
+                    , TokMinus
+                    , TokMinus
+                    , TokLiteral LitNumber "1"
+                    ]
+                    noSpaceToks
+                for_ ["SELECT 1-- c\n, 2", "SELECT 1--\t c\n, 2", "SELECT 1--"] $ \commented -> do
+                    let res = lexSQL (dialectProfile d) commented
+                        comments = filter (isCommentToken . locValue) (V.toList (lexTokens res))
+                    assertEqual
+                        (show d <> " comment token for " <> show commented)
+                        [TokTrivia TriviaLineComment]
+                        (map locValue comments)
+            for_ [PostgreSQL, SQLite, DuckDB, ClickHouse] $ \d -> do
+                let res = lexSQL (dialectProfile d) "SELECT 1--1"
+                    toks = map locValue (nonTriviaTokens res)
+                    comments = filter (isCommentToken . locValue) (V.toList (lexTokens res))
+                assertEqual (show d <> " always comments --1") [TokTrivia TriviaLineComment] (map locValue comments)
+                assertEqual
+                    (show d <> " omits --1 from tokens")
+                    [TokWord (WordToken "SELECT" Nothing (Just KwSelect)), TokLiteral LitNumber "1"]
+                    toks
+        , testCase "dialect isolation: literal prefixes X', B', N', and PG U&'...' / U&\"...\"" $ do
+            for_ [PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse] $ \d -> do
+                let toks = map locValue (nonTriviaTokens (lexSQL (dialectProfile d) "SELECT X'0a'"))
+                assertEqual
+                    (show d <> " lexes X'0a'")
+                    [TokWord (WordToken "SELECT" Nothing (Just KwSelect)), TokLiteral LitHexString "X'0a'"]
+                    toks
+            for_ [PostgreSQL, MySQL, MariaDB, DuckDB, ClickHouse] $ \d -> do
+                let toks = map locValue (nonTriviaTokens (lexSQL (dialectProfile d) "SELECT B'01'"))
+                assertEqual
+                    (show d <> " lexes B'01'")
+                    [TokWord (WordToken "SELECT" Nothing (Just KwSelect)), TokLiteral LitBitString "B'01'"]
+                    toks
+            assertEqual
+                "SQLite does not treat B'01' as bit string"
+                [ TokWord (WordToken "SELECT" Nothing (Just KwSelect))
+                , TokWord (WordToken "B" Nothing Nothing)
+                , TokLiteral LitString "'01'"
+                ]
+                (map locValue (nonTriviaTokens (lexSQL (dialectProfile SQLite) "SELECT B'01'")))
+            for_ [PostgreSQL, MySQL, MariaDB, DuckDB] $ \d -> do
+                let toks = map locValue (nonTriviaTokens (lexSQL (dialectProfile d) "SELECT N'abc'"))
+                assertEqual
+                    (show d <> " lexes N'abc'")
+                    [TokWord (WordToken "SELECT" Nothing (Just KwSelect)), TokLiteral LitNationalString "N'abc'"]
+                    toks
+            for_ [SQLite, ClickHouse] $ \d -> do
+                let toks = map locValue (nonTriviaTokens (lexSQL (dialectProfile d) "SELECT N'abc'"))
+                assertEqual
+                    (show d <> " does not treat N'abc' as national string")
+                    [ TokWord (WordToken "SELECT" Nothing (Just KwSelect))
+                    , TokWord (WordToken "N" Nothing Nothing)
+                    , TokLiteral LitString "'abc'"
+                    ]
+                    toks
+            let pgToks =
+                    map locValue (nonTriviaTokens (lexSQL (dialectProfile PostgreSQL) "SELECT U&'a!0061', U&\"col\""))
+            assertEqual
+                "PostgreSQL lexes U&'...' and U&\"...\""
+                [ TokWord (WordToken "SELECT" Nothing (Just KwSelect))
+                , TokLiteral LitUnicodeString "U&'a!0061'"
+                , TokComma
+                , TokWord (WordToken "U&\"col\"" (Just QuoteUnicodeDouble) Nothing)
+                ]
+                pgToks
+            for_ [MySQL, MariaDB, SQLite, DuckDB, ClickHouse] $ \d -> do
+                let toks = map locValue (nonTriviaTokens (lexSQL (dialectProfile d) "SELECT U&'a', U&\"b\""))
+                assertBool
+                    (show d <> " must not lex LitUnicodeString or QuoteUnicodeDouble")
+                    ( not
+                        ( any
+                            ( \case
+                                TokLiteral LitUnicodeString _ -> True
+                                TokWord WordToken {wordQuote = Just QuoteUnicodeDouble} -> True
+                                _ -> False
+                            )
+                            toks
+                        )
+                    )
+        , testCase "dialect isolation: // line comment, .: tuple op, => named args, and $foo params" $ do
+            let chSlash = lexSQL (dialectProfile ClickHouse) "SELECT 1 // note\n, 2"
+            assertEqual
+                "ClickHouse treats // as line comment"
+                [ TokWord (WordToken "SELECT" Nothing (Just KwSelect))
+                , TokLiteral LitNumber "1"
+                , TokComma
+                , TokLiteral LitNumber "2"
+                ]
+                (map locValue (nonTriviaTokens chSlash))
+            for_ [PostgreSQL, MySQL, MariaDB, SQLite, DuckDB] $ \d -> do
+                let vals = map locValue (nonTriviaTokens (lexSQL (dialectProfile d) "SELECT 1 // note\n, 2"))
+                assertBool (show d <> " preserves token after //") (any (isWordRaw "note") vals)
+            let chDotColon = map locValue (nonTriviaTokens (lexSQL (dialectProfile ClickHouse) "SELECT tup.:1"))
+            assertBool "ClickHouse lexes TokDotColon" (TokDotColon `elem` chDotColon)
+            for_ [PostgreSQL, MySQL, MariaDB, SQLite, DuckDB] $ \d -> do
+                let vals = map locValue (nonTriviaTokens (lexSQL (dialectProfile d) "SELECT tup.:1"))
+                assertBool
+                    (show d <> " splits .: into TokDot and TokColon")
+                    (TokDot `elem` vals && TokColon `elem` vals && TokDotColon `notElem` vals)
+            for_ [PostgreSQL, DuckDB] $ \d -> do
+                let vals = map locValue (nonTriviaTokens (lexSQL (dialectProfile d) "SELECT f(a => 1)"))
+                assertBool (show d <> " lexes TokEqualsGreater") (TokEqualsGreater `elem` vals)
+            for_ [MySQL, MariaDB, SQLite, ClickHouse] $ \d -> do
+                let vals = map locValue (nonTriviaTokens (lexSQL (dialectProfile d) "SELECT f(a => 1)"))
+                assertBool
+                    (show d <> " splits => into TokEq and '>'")
+                    (TokEqualsGreater `notElem` vals && TokEq `elem` vals)
+            for_ [SQLite, DuckDB] $ \d -> do
+                let vals = map locValue (nonTriviaTokens (lexSQL (dialectProfile d) "SELECT $foo"))
+                assertBool (show d <> " lexes named $foo parameter") (TokParam "$foo" `elem` vals)
+            for_ [PostgreSQL, MySQL, MariaDB, ClickHouse] $ \d -> do
+                let vals = map locValue (nonTriviaTokens (lexSQL (dialectProfile d) "SELECT $foo"))
+                assertBool (show d <> " does not lex named $foo parameter") (TokParam "$foo" `notElem` vals)
+        , testCase "parser + invariants: U&'...' UESCAPE '!', named => args, and gated rejections" $ do
+            let pgSql = "SELECT U&'a!0061' UESCAPE '!', U&\"my col\", f(a => 1);"
+            case parseScript (dialectProfile PostgreSQL) pgSql of
+                Left err -> assertFailure ("PostgreSQL parse failed: " <> show err)
+                Right parsed -> do
+                    assertEqual "PG stmt count" 1 (length (parsedScriptStatements parsed))
+                    for_ (parsedScriptStatements parsed) (validateStatementInvariants pgSql)
+            let duckSql = "SELECT f(a => 1);"
+            case parseScript (dialectProfile DuckDB) duckSql of
+                Left err -> assertFailure ("DuckDB parse failed: " <> show err)
+                Right parsed -> for_ (parsedScriptStatements parsed) (validateStatementInvariants duckSql)
+            for_ [MySQL, MariaDB] $ \d ->
+                assertBool (show d <> " parses SELECT 1--1;") $
+                    case parseScript (dialectProfile d) "SELECT 1--1;" of
+                        Right p -> length (parsedScriptStatements p) == 1
+                        Left _ -> False
+            for_ [PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse] $ \d ->
+                assertBool
+                    (show d <> " rejects SELECT 1 => 2;")
+                    (isLeft (parseScript (dialectProfile d) "SELECT 1 => 2;"))
+            assertBool "SQLite rejects B'01'" (isLeft (parseScript (dialectProfile SQLite) "SELECT B'01';"))
+            for_ [SQLite, ClickHouse] $ \d ->
+                assertBool (show d <> " rejects N'abc'") (isLeft (parseScript (dialectProfile d) "SELECT N'abc';"))
         , testProperty
             "lexSQL round-trips arbitrary generated SQL snippets across all dialects"
             propLexRoundTrip
@@ -614,6 +932,304 @@ splitterTests =
                 Right units ->
                     assertFailure
                         ("expected 2 units (does not split inside broken trigger), got " <> show (length units))
+        , testCase
+            "dialect isolation: BEGIN ATOMIC (PG), anonymous BEGIN (MariaDB), and non-compound CREATE targets"
+            $ do
+                let atomicSql = "BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;"
+                case splitSQL (dialectProfile PostgreSQL) atomicSql of
+                    Left err -> assertFailure (show err)
+                    Right [u0, u1] -> do
+                        assertEqual "PG atomic block" "BEGIN ATOMIC SELECT 1; SELECT 2; END" (sliceUnit atomicSql u0)
+                        assertEqual "PG trailing stmt" "SELECT 3" (sliceUnit atomicSql u1)
+                    Right units -> assertFailure ("PG expected 2 units for BEGIN ATOMIC, got " <> show (length units))
+                for_ [SQLite, MySQL] $ \d ->
+                    case splitSQL (dialectProfile d) atomicSql of
+                        Left err -> assertFailure (show err)
+                        Right units -> assertEqual (show d <> " splits BEGIN ATOMIC on semicolons") 4 (length units)
+                let mariaAnon = "BEGIN NOT ATOMIC SELECT 1; SELECT 2; END; SELECT 3;"
+                case splitSQL (dialectProfile MariaDB) mariaAnon of
+                    Left err -> assertFailure (show err)
+                    Right [u0, u1] -> do
+                        assertEqual
+                            "MariaDB anonymous BEGIN block"
+                            "BEGIN NOT ATOMIC SELECT 1; SELECT 2; END"
+                            (sliceUnit mariaAnon u0)
+                        assertEqual "MariaDB trailing stmt" "SELECT 3" (sliceUnit mariaAnon u1)
+                    Right units -> assertFailure ("MariaDB expected 2 units, got " <> show (length units))
+                case splitSQL (dialectProfile MySQL) mariaAnon of
+                    Left err -> assertFailure (show err)
+                    Right units -> assertEqual "MySQL splits top-level BEGIN NOT ATOMIC" 4 (length units)
+                for_
+                    [ (DuckDB, "CREATE SECRET begin; SELECT 2;")
+                    , (ClickHouse, "CREATE DICTIONARY begin; SELECT 2;")
+                    , (PostgreSQL, "CREATE CONVERSION begin; SELECT 2;")
+                    , (PostgreSQL, "CREATE TABLESPACE begin; SELECT 2;")
+                    , (PostgreSQL, "CREATE PUBLICATION begin; SELECT 2;")
+                    ]
+                    $ \(d, sql) ->
+                        case splitSQL (dialectProfile d) sql of
+                            Left err -> assertFailure (show err)
+                            Right units -> assertEqual (show d <> " non-compound " <> BSC.unpack sql) 2 (length units)
+        ]
+
+builtinFunctionParserTests :: TestTree
+builtinFunctionParserTests =
+    testGroup
+        "Phase 3 built-in function syntax & AST invariants"
+        [ testCase
+            "PostgreSQL special keyword functions, XML, SQL/JSON, VARIADIC, and named args pass + validate invariants"
+            $ do
+                let sql =
+                        BSC.unlines
+                            [ "SELECT EXTRACT(YEAR FROM d), SUBSTRING(s FROM 1 FOR 3), SUBSTRING(s SIMILAR 'a%' ESCAPE '#'), TRIM(LEADING 'x' FROM s), OVERLAY(s PLACING 'y' FROM 2 FOR 1), NORMALIZE(s, NFC), s IS NOT NFKD NORMALIZED, TREAT(j AS json) FROM t;"
+                            , "SELECT XMLELEMENT(NAME row, XMLATTRIBUTES(id AS attr), name), XMLFOREST(a AS x, b), XMLPARSE(DOCUMENT '<a/>' STRIP WHITESPACE), XMLPI(NAME php, 'echo 1'), XMLROOT(x, VERSION '1.0', STANDALONE YES), XMLSERIALIZE(DOCUMENT x AS text NO INDENT) FROM t;"
+                            , "SELECT JSON_OBJECT('k' VALUE v NULL ON NULL WITH UNIQUE KEYS RETURNING jsonb), JSON_ARRAY(SELECT a FROM t), JSON_EXISTS(doc, '$.a' PASSING 1 AS p FALSE ON ERROR), JSON_QUERY(doc, '$.*' WITH UNCONDITIONAL WRAPPER KEEP QUOTES EMPTY ARRAY ON EMPTY), JSON_VALUE(doc, '$.n' RETURNING INT DEFAULT 0 ON EMPTY NULL ON ERROR), JSON_OBJECTAGG(k VALUE v NULL ON NULL), JSON_ARRAYAGG(v ORDER BY v NULL ON NULL), JSON_SCALAR(1), JSON_SERIALIZE(doc RETURNING text) FROM t;"
+                            , "SELECT jt.x, xt.y FROM JSON_TABLE(doc, '$.items[*]' COLUMNS (id FOR ORDINALITY, x INT PATH '$.x' DEFAULT 0 ON EMPTY)) AS jt, XMLTABLE('/root/item' PASSING xml_doc COLUMNS y TEXT PATH '@name' NOT NULL) AS xt;"
+                            , "SELECT f(VARIADIC ARRAY[1, 2]), f(1, a => 2, b := 3);"
+                            ]
+                case parseScript (dialectProfile PostgreSQL) sql of
+                    Left err -> assertFailure ("PostgreSQL built-in parse failed: " <> show err)
+                    Right parsed -> do
+                        assertEqual "PG statement count" 5 (length (parsedScriptStatements parsed))
+                        for_ (parsedScriptStatements parsed) (validateStatementInvariants sql)
+        , testCase
+            "dialect named-arg, VARIADIC, curried, NULLS treatment, and keyword built-in gates reject invalid dialects"
+            $ do
+                let acceptValid d sql =
+                        case parseScript (dialectProfile d) sql of
+                            Left err -> assertFailure (show d <> " failed on valid " <> BSC.unpack sql <> ": " <> show err)
+                            Right parsed -> for_ (parsedScriptStatements parsed) (validateStatementInvariants sql)
+                    rejectInvalid d sql =
+                        assertBool
+                            (show d <> " must reject " <> BSC.unpack sql)
+                            (isLeft (parseScript (dialectProfile d) sql))
+
+                acceptValid DuckDB "SELECT f(VARIADIC [1, 2]);"
+                acceptValid
+                    DuckDB
+                    "SELECT f(a := 1, b => 2), first_value(x IGNORE NULLS) OVER () FROM t;"
+                rejectInvalid DuckDB "SELECT s IS NORMALIZED FROM t;"
+                rejectInvalid PostgreSQL "SELECT f(VARIADIC xs, 1);"
+                for_ [MySQL, MariaDB, SQLite, ClickHouse] $ \d -> do
+                    rejectInvalid d "SELECT f(VARIADIC xs);"
+                    rejectInvalid d "SELECT f(a => 1);"
+                    rejectInvalid d "SELECT f(a := 1);"
+
+                acceptValid
+                    MySQL
+                    "SELECT (@u := 1), EXTRACT(YEAR FROM d), TRIM(BOTH ' ' FROM s), FIRST_VALUE(x) RESPECT NULLS OVER (), JSON_VALUE(doc, '$.x' RETURNING SIGNED DEFAULT 0 ON EMPTY) FROM t, JSON_TABLE(doc, '$[*]' COLUMNS (a INT PATH '$.a')) AS jt;"
+                acceptValid
+                    MariaDB
+                    "SELECT (@u := 1), MEDIAN(x) WITHIN GROUP (ORDER BY x) OVER (), x FROM t, JSON_TABLE(doc, '$[*]' COLUMNS (a INT PATH '$.a')) AS jt;"
+                rejectInvalid MariaDB "SELECT SUM(x) WITHIN GROUP (ORDER BY x) OVER () FROM t;"
+                rejectInvalid MariaDB "SELECT FIRST_VALUE(x) RESPECT NULLS OVER () FROM t;"
+                rejectInvalid PostgreSQL "SELECT FIRST_VALUE(x) RESPECT NULLS OVER () FROM t;"
+                rejectInvalid SQLite "SELECT FIRST_VALUE(x) RESPECT NULLS OVER () FROM t;"
+
+                acceptValid
+                    ClickHouse
+                    "SELECT quantile(0.5)(x), sumIf(x, p), any(x) RESPECT NULLS, EXTRACT(YEAR FROM d), extract(s, 'a.*') FROM t;"
+                rejectInvalid PostgreSQL "SELECT quantile(0.5)(x) FROM t;"
+                rejectInvalid DuckDB "SELECT quantile(0.5)(x) FROM t;"
+
+                for_
+                    [ "SELECT EXTRACT(YEAR FROM d);"
+                    , "SELECT SUBSTRING(s FROM 1 FOR 2);"
+                    , "SELECT TRIM(LEADING 'a' FROM s);"
+                    , "SELECT OVERLAY(s PLACING 'a' FROM 1);"
+                    , "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT PATH '$.a')) AS jt;"
+                    ]
+                    $ \sql ->
+                        rejectInvalid SQLite sql
+
+                acceptValid
+                    PostgreSQL
+                    "SELECT NORMALIZE(s), JSON_OBJECT(RETURNING jsonb), JSON_OBJECT('k' VALUE v FORMAT JSON), JSON_VALUE(doc FORMAT JSON, '$.a' NULL ON EMPTY ERROR ON ERROR), JSON_QUERY(doc FORMAT JSON, '$.a' RETURNING jsonb), JSON_OBJECTAGG(k : v FORMAT JSON), JSON_ARRAYAGG(v FORMAT JSON), JSON_SERIALIZE(doc FORMAT JSON), XMLSERIALIZE(DOCUMENT x AS text INDENT) FROM t;"
+                acceptValid DuckDB "SELECT JSON_ARRAYAGG(v ORDER BY v), SUBSTRING(s FOR 2) FROM t;"
+                acceptValid
+                    MariaDB
+                    "SELECT JSON_ARRAYAGG(v ORDER BY v), SUBSTR(s FROM 1 FOR 2), JSON_OBJECTAGG(k, v) FROM t;"
+                acceptValid
+                    MySQL
+                    "SELECT JSON_VALUE(doc, '$.a' NULL ON EMPTY), SUBSTR(s FROM 1 FOR 2), JSON_OBJECTAGG(k, v) FROM t;"
+                acceptValid
+                    ClickHouse
+                    "SELECT POSITION('a' IN s), POSITION('a', s), EXTRACT(), TRIM(FROM s) FROM t;"
+
+                for_
+                    [ "SELECT NORMALIZE(s, BAD_FORM) FROM t;"
+                    , "SELECT NORMALIZE() FROM t;"
+                    , "SELECT TREAT(x, INT) FROM t;"
+                    , "SELECT TREAT() FROM t;"
+                    , "SELECT EXTRACT(123 FROM d) FROM t;"
+                    , "SELECT EXTRACT() FROM t;"
+                    , "SELECT SUBSTRING(s SIMILAR 'a%') FROM t;"
+                    , "SELECT TRIM() FROM t;"
+                    , "SELECT POSITION('a', s) FROM t;"
+                    , "SELECT XMLSERIALIZE(DOCUMENT s AS text NO) FROM t;"
+                    , "SELECT * FROM XMLTABLE('//a' PASSING doc COLUMNS c INT PATH 'c' NOT NULL NULL) AS xt;"
+                    , "SELECT JSON_OBJECT('k' VALUE v, 'x') FROM t;"
+                    , "SELECT JSON_OBJECT(NULL ON NULL) FROM t;"
+                    , "SELECT JSON_ARRAY(NULL ON NULL) FROM t;"
+                    , "SELECT JSON_VALUE(doc, '$.a', 1) FROM t;"
+                    , "SELECT JSON_EXISTS(doc, '$.a' WITH WRAPPER) FROM t;"
+                    , "SELECT JSON_EXISTS(doc, '$.a' RETURNING INT) FROM t;"
+                    , "SELECT JSON_OBJECTAGG(k, v) FROM t;"
+                    , "SELECT JSON_ARRAYAGG(v, a) FROM t;"
+                    , "SELECT JSON_SCALAR(1 RETURNING INT) FROM t;"
+                    , "SELECT JSON_SERIALIZE(doc, 2) FROM t;"
+                    ]
+                    $ \sql ->
+                        rejectInvalid PostgreSQL sql
+                for_
+                    [ "SELECT TREAT(x, INT) FROM t;"
+                    , "SELECT OVERLAY(s, 'y', 2) FROM t;"
+                    , "SELECT OVERLAY() FROM t;"
+                    , "SELECT SUBSTRING(s SIMILAR 'a%' ESCAPE '#') FROM t;"
+                    , "SELECT POSITION('a', s) FROM t;"
+                    , "COMMIT AND CHAIN;"
+                    ]
+                    $ \sql ->
+                        rejectInvalid DuckDB sql
+                for_
+                    [ "SELECT EXTRACT('YEAR' FROM d) FROM t;"
+                    , "SELECT SUBSTRING(s) FROM t;"
+                    , "SELECT TRIM(FROM s) FROM t;"
+                    , "SELECT TRIM(s, 'x') FROM t;"
+                    , "SELECT JSON_VALUE(doc, '$.a' EMPTY ON ERROR) FROM t;"
+                    , "SELECT JSON_ARRAYAGG(v ORDER BY v) FROM t;"
+                    , "SELECT JSON_OBJECTAGG(k) FROM t;"
+                    , "BEGIN TRANSACTION;"
+                    , "END;"
+                    ]
+                    $ \sql ->
+                        rejectInvalid MySQL sql
+                for_
+                    [ "SELECT TRIM('x' FROM s) FROM t;"
+                    , "SELECT TRIM(LEADING FROM s) FROM t;"
+                    , "SELECT POSITION() FROM t;"
+                    , "SELECT JSON_ARRAYAGG(v ORDER BY v) FROM t;"
+                    , "BEGIN;"
+                    , "END;"
+                    ]
+                    $ \sql ->
+                        rejectInvalid ClickHouse sql
+                rejectInvalid SQLite "START TRANSACTION;"
+        ]
+
+phase4GrammarParserTests :: TestTree
+phase4GrammarParserTests =
+    testGroup
+        "Phase 4 grammar alignment and AST invariants"
+        [ testCase
+            "wildcard modifiers, list comprehensions, LIMIT BY, and WITH TOTALS parse and gate strictly"
+            do
+                let acceptValid d sql =
+                        case parseScript (dialectProfile d) sql of
+                            Left err -> assertFailure (show d <> " failed on valid " <> BSC.unpack sql <> ": " <> show err)
+                            Right parsed -> for_ (parsedScriptStatements parsed) (validateStatementInvariants sql)
+                    rejectInvalid d sql =
+                        assertBool
+                            (show d <> " must reject " <> BSC.unpack sql)
+                            (isLeft (parseScript (dialectProfile d) sql))
+
+                acceptValid DuckDB "SELECT * EXCLUDE (a), t.* EXCLUDE b REPLACE (a + 1 AS a) FROM t;"
+                acceptValid DuckDB "SELECT [x + 1 FOR x IN [1, 2, 3] IF x > 1];"
+                rejectInvalid DuckDB "SELECT * EXCEPT (a) FROM t;"
+                rejectInvalid DuckDB "SELECT * REPLACE (a + 1 AS a) EXCLUDE (b) FROM t;"
+                rejectInvalid DuckDB "SELECT ARRAY[x FOR x IN [1, 2]];"
+
+                acceptValid
+                    ClickHouse
+                    "SELECT * EXCEPT (a), t.* EXCEPT 'b', * REPLACE (a + 1 AS a) EXCEPT (c) FROM t;"
+                acceptValid
+                    ClickHouse
+                    "SELECT a, count(*) FROM t GROUP BY a WITH TOTALS LIMIT 2 OFFSET 1 BY a LIMIT 5;"
+                acceptValid ClickHouse "SELECT a FROM t LIMIT 1, 2 BY a;"
+                rejectInvalid ClickHouse "SELECT * EXCLUDE (a) FROM t;"
+                rejectInvalid ClickHouse "SELECT a FROM t LIMIT 5 LIMIT 2 BY a;"
+                rejectInvalid ClickHouse "SELECT [x FOR x IN [1, 2]];"
+
+                for_ [PostgreSQL, MySQL, MariaDB, SQLite] \d -> do
+                    rejectInvalid d "SELECT * EXCLUDE (a) FROM t;"
+                    rejectInvalid d "SELECT * EXCEPT (a) FROM t;"
+                    rejectInvalid d "SELECT [x FOR x IN [1, 2]];"
+                    rejectInvalid d "SELECT a FROM t LIMIT 2 BY a;"
+                    rejectInvalid d "SELECT a FROM t GROUP BY a WITH TOTALS;"
+        , testCase "Phase 4 DDL and utility statements enforce dialect gating and invariants" do
+            let acceptValid d sql =
+                    case parseScript (dialectProfile d) sql of
+                        Left err -> assertFailure (show d <> " failed on valid " <> BSC.unpack sql <> ": " <> show err)
+                        Right parsed -> for_ (parsedScriptStatements parsed) (validateStatementInvariants sql)
+                rejectInvalid d sql =
+                    assertBool
+                        (show d <> " must reject " <> BSC.unpack sql)
+                        (isLeft (parseScript (dialectProfile d) sql))
+
+            acceptValid
+                ClickHouse
+                "CREATE TABLE t (a Int32, b Int32 MATERIALIZED a + 1 CODEC(LZ4) TTL d + INTERVAL 1 DAY, c Int32 ALIAS a + b) ENGINE = MergeTree ORDER BY a;"
+            acceptValid ClickHouse "INSERT INTO t (a, b) SETTINGS async_insert = 1 FORMAT Values (1, 2);"
+            acceptValid ClickHouse "INSERT INTO t FORMAT JSONEachRow {\"a\": 1};"
+            acceptValid
+                ClickHouse
+                "CREATE DICTIONARY d (id UInt64, v String) PRIMARY KEY id SOURCE(HTTP(url 'http://localhost')) LAYOUT(FLAT()) LIFETIME(1);"
+            acceptValid ClickHouse "DROP DICTIONARY IF EXISTS d ON CLUSTER c1 SYNC;"
+            acceptValid ClickHouse "DROP TABLE IF EXISTS t1, t2 ON CLUSTER c1 SYNC;"
+            acceptValid ClickHouse "TRUNCATE TABLE IF EXISTS t1 ON CLUSTER c1 SYNC;"
+            acceptValid ClickHouse "EXCHANGE TABLES a AND b ON CLUSTER c1;"
+            acceptValid ClickHouse "EXCHANGE DICTIONARIES d1 AND d2;"
+            acceptValid ClickHouse "EXISTS TEMPORARY TABLE t1;"
+            acceptValid ClickHouse "EXISTS DICTIONARY d1;"
+            acceptValid ClickHouse "SYSTEM RELOAD DICTIONARY d1 ON CLUSTER c1;"
+            acceptValid ClickHouse "DESCRIBE numbers(5);"
+            acceptValid ClickHouse "DESCRIBE TABLE t FORMAT Null;"
+            rejectInvalid ClickHouse "CREATE TYPE mood AS ENUM ('a', 'b');"
+
+            acceptValid DuckDB "CREATE OR REPLACE SECRET s (TYPE S3);"
+            acceptValid DuckDB "CREATE PERSISTENT SECRET IF NOT EXISTS (TYPE S3);"
+            rejectInvalid DuckDB "CREATE OR REPLACE SECRET IF NOT EXISTS s (TYPE S3);"
+            acceptValid DuckDB "DROP PERSISTENT SECRET IF EXISTS s FROM local_storage;"
+            acceptValid DuckDB "CREATE TYPE mood AS ENUM ('a', 'b');"
+            acceptValid DuckDB "COMMENT ON TABLE t IS 'doc';"
+            acceptValid DuckDB "COMMENT ON COLUMN t.a IS NULL;"
+            acceptValid DuckDB "FORCE INSTALL httpfs; LOAD 'httpfs';"
+            acceptValid DuckDB "DESCRIBE;"
+            acceptValid DuckDB "SUMMARIZE t;"
+            rejectInvalid DuckDB "SUMMARIZE;"
+            rejectInvalid DuckDB "CALL f;"
+            rejectInvalid DuckDB "REINDEX TABLE t;"
+            rejectInvalid DuckDB "DO 1;"
+
+            acceptValid PostgreSQL "CREATE TYPE mood AS ENUM ('a', 'b');"
+            acceptValid PostgreSQL "DROP TYPE IF EXISTS mood CASCADE;"
+            acceptValid PostgreSQL "DROP TABLE IF EXISTS t1, t2 CASCADE;"
+            acceptValid PostgreSQL "COMMENT ON POLICY p ON t IS 'rls';"
+            acceptValid PostgreSQL "DO LANGUAGE plpgsql $$ BEGIN NULL; END $$;"
+            acceptValid PostgreSQL "CALL p(1, 'a');"
+            acceptValid PostgreSQL "REINDEX INDEX CONCURRENTLY idx;"
+            acceptValid PostgreSQL "REINDEX TABLE t;"
+            acceptValid PostgreSQL "REFRESH MATERIALIZED VIEW CONCURRENTLY mv WITH NO DATA;"
+
+            acceptValid MySQL "DO 1, 2;"
+            acceptValid MySQL "CALL p(); CALL p;"
+            acceptValid MySQL "DROP TABLE IF EXISTS t1, t2;"
+            acceptValid
+                MySQL
+                "CREATE TABLE t (id INT, s DATETIME(6), e DATETIME(6)) PARTITION BY HASH(id) PARTITIONS 4;"
+            rejectInvalid
+                MySQL
+                "CREATE TABLE t (id INT, s DATETIME(6), e DATETIME(6), PERIOD FOR SYSTEM_TIME (s, e)) WITH SYSTEM VERSIONING;"
+
+            acceptValid
+                MariaDB
+                "CREATE TABLE t (id INT, s TIMESTAMP(6) GENERATED ALWAYS AS ROW START, e TIMESTAMP(6) GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME (s, e)) WITH SYSTEM VERSIONING;"
+            acceptValid MariaDB "DO 1 + 1; CALL p;"
+            acceptValid MariaDB "DROP SEQUENCE IF EXISTS s1, s2;"
+
+            acceptValid SQLite "REINDEX; REINDEX main.t;"
+            rejectInvalid SQLite "DROP TABLE t1, t2;"
+            rejectInvalid SQLite "CALL p();"
         ]
 
 sliceUnit :: ByteString -> SplitUnit -> ByteString

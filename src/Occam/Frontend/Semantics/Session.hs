@@ -1,6 +1,5 @@
 -- | Session, transaction, SET, RESET, USE, and PRAGMA semantic extraction.
 module Occam.Frontend.Semantics.Session (
-    guardTransactionDialect,
     transactionFacts,
     pragmaFacts,
     useFacts,
@@ -12,7 +11,7 @@ import Control.Monad (zipWithM)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable qualified as Foldable
-import Data.Maybe (isJust, isNothing, listToMaybe)
+import Data.Maybe (isNothing, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -56,24 +55,37 @@ import Occam.Frontend.Semantics.Query (
     visitorReads,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
-import Occam.Parser.Dialect (DialectProfile (..), SemanticsProfile (..))
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Parser.Dialect (
+    DialectProfile (..),
+    NamespaceRule (..),
+    PragmaForeignKeyPolicy (..),
+    SemanticsProfile (..),
+ )
+import Occam.Parser.Grammar (GrammarProfile (..), Support (..), TransactionGrammar (..))
 
--- | Dialect guard matching the transaction spellings supported across reducer paths.
-guardTransactionDialect :: SQLDialect -> AST.TransactionStmt -> Bool
-guardTransactionDialect dialect stmt
-    | dialect == ClickHouse = False
-    | dialect == SQLite && AST.transactionCommand stmt == AST.TransactionStart = False
-    | dialect `elem` [DuckDB, SQLite] && isJust (AST.transactionChain stmt) = False
-    | dialect `notElem` [PostgreSQL, SQLite] && AST.transactionCommand stmt == AST.TransactionEnd =
-        False
-    | otherwise = True
+-- | Declarative transaction support check driven by 'SemanticsProfile' and 'TransactionGrammar'.
+supportsTransactionStmt :: DialectProfile -> AST.TransactionStmt -> Bool
+supportsTransactionStmt profile stmt
+    | not (semTransactionsSupported (dialectSemantics profile)) = False
+    | otherwise = case AST.transactionCommand stmt of
+        AST.TransactionBegin -> True
+        AST.TransactionStart -> txStart txGram /= Unsupported
+        AST.TransactionEnd -> txEnd txGram /= Unsupported
+        AST.TransactionCommit -> chainOk
+        AST.TransactionRollback -> chainOk
+        AST.TransactionRollbackTo -> savepointOk
+        AST.TransactionSavepoint -> savepointOk
+        AST.TransactionReleaseSavepoint -> savepointOk
+    where
+        txGram = gramTx (dialectGrammar profile)
+        chainOk = isNothing (AST.transactionChain stmt) || txChain txGram /= Unsupported
+        savepointOk = txSavepoint txGram /= Unsupported
 
 -- | Extract transaction control effects and barriers for a 'AST.TransactionStmt'.
 transactionFacts ::
     AnalysisContext -> AST.TransactionStmt -> Core.SemanticFacts -> Core.SemanticFacts
 transactionFacts ctx stmt baseFacts
-    | not (guardTransactionDialect (ctxDialect ctx) stmt) = baseFacts
+    | not (supportsTransactionStmt profile stmt) = baseFacts
     | otherwise = case AST.transactionCommand stmt of
         AST.TransactionBegin -> beginFacts
         AST.TransactionStart -> beginFacts
@@ -118,7 +130,8 @@ pragmaFacts ctx stmt baseFacts =
     case pragmaNameText stmt of
         Nothing -> pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) baseFacts
         Just name
-            | name == "foreign_key_checks" && ctxDialect ctx == SQLite ->
+            | name == "foreign_key_checks"
+                && semPragmaForeignKeyPolicy (dialectSemantics (ctxProfile ctx)) == PragmaForeignKeySqlite ->
                 pragmaInertResult baseFacts
             | name `elem` ["foreign_keys", "foreign_key_checks"] ->
                 pragmaForeignKeyFacts ctx name mValue baseFacts
@@ -144,9 +157,9 @@ pragmaForeignKeyFacts ctx name mValue baseFacts
     | Nothing <- mValue = pragmaInertResult baseFacts
     | Just value <- mValue
     , Just enabled <- pragmaBool value =
-        let effect
-                | ctxDialect ctx == SQLite = Core.SetSqliteForeignKeys enabled
-                | otherwise = Core.SetForeignKeyChecks Core.ScopeSession enabled
+        let effect = case semPragmaForeignKeyPolicy (dialectSemantics (ctxProfile ctx)) of
+                PragmaForeignKeySqlite -> Core.SetSqliteForeignKeys enabled
+                PragmaForeignKeySessionChecks -> Core.SetForeignKeyChecks Core.ScopeSession enabled
          in pragmaSessionResult [effect] False baseFacts
     | otherwise = pragmaBarrierResult (Just name) baseFacts
 
@@ -187,9 +200,9 @@ useFacts ctx (L sp astName) baseFacts =
 useNamespace :: AnalysisContext -> AST.Name -> Maybe [Core.Ident]
 useNamespace ctx astName = do
     parts <- nameParts ctx IdentRelation astName
-    case ctxDialect ctx of
-        d | d `elem` [MySQL, MariaDB, ClickHouse] && length parts == 1 -> Just parts
-        DuckDB | length parts == 2 -> Just parts
+    case semNamespaceRule (dialectSemantics (ctxProfile ctx)) of
+        NamespaceOneLevel | length parts == 1 -> Just parts
+        NamespaceTwoPartDuckDB | length parts == 2 -> Just parts
         _ -> Nothing
 
 -- | Extract session reset effects and barriers for a @RESET@ statement.

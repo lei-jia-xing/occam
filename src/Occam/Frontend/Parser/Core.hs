@@ -1,4 +1,13 @@
--- | Parser monad, trivia-free token primitives, and dialect gates.
+{- | Parser monad, trivia-free token primitives, and dialect gates.
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L914,#L991): https://www.postgresql.org/docs/18/sql-syntax.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L2403): https://dev.mysql.com/doc/refman/8.4/en/sql-statements.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L18347): https://mariadb.com/kb/en/sql-statements/
+- SQLite 3.53 (version-3.53.3, src/parse.y#L181): https://www.sqlite.org/syntax.html
+- DuckDB 1.5 (v1.5.5, src/parser/parser.cpp#L221, third_party/libpg_query/grammar/grammar.y#L178): https://duckdb.org/docs/1.5/sql/statements/overview
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/ParserQueryWithOutput.cpp#L74): https://clickhouse.com/docs/reference/syntax.md
+-}
 module Occam.Frontend.Parser.Core (
     -- * Public error and result types
     ParseErrorKind (..),
@@ -18,6 +27,7 @@ module Occam.Frontend.Parser.Core (
     expectStatementEnd,
 
     -- * Control-flow and list combinators
+    tryP,
     earlyExit,
     exitIfJust,
     onWord,
@@ -72,33 +82,33 @@ module Occam.Frontend.Parser.Core (
     parseOptionalAlias,
     parseAlias,
     tokenStartsBareAlias,
+    tokenStartsBareAliasP,
     parseCommaSeparated,
     parseOptionalCommaList,
     queryStartsAt,
     isStatementStartWord,
 
-    -- * Dialect gating
-    hasFeatureP,
-    requireFeatureP,
-    requireDialectP,
-    isDialect,
+    -- * Grammar profile gating
+    asksGrammar,
+    supportOf,
+    allowSupport,
+    requireSupport,
 
     -- * Opaque body scanners
     parseOpaqueToEnd,
     parseOpaqueUntil,
 ) where
 
-import Control.Monad (guard, join, unless)
+import Control.Monad (guard, join, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (ContT (..), evalContT)
 import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
-import Control.Monad.Trans.State.Strict (StateT (..), evalStateT, get, gets, modify')
+import Control.Monad.Trans.State.Strict (StateT (..), evalStateT, get, gets, modify', put)
 import Data.ByteString (ByteString)
 import Data.Foldable as Foldable (find, foldl', traverse_)
 import Data.Functor (($>))
 import Data.HashSet qualified as HashSet
 import Data.Maybe (fromMaybe, isJust)
-import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -122,11 +132,14 @@ import Occam.Frontend.Span (
     spanEnd,
     spanStart,
  )
-import Occam.Parser.Dialect (
-    DialectFeature,
-    DialectProfile (..),
+import Occam.Parser.Dialect (DialectProfile (..))
+import Occam.Parser.Grammar (
+    GrammarProfile (..),
+    QueryGrammar (..),
+    Support (..),
+    UtilityGrammar (..),
+    isSupported,
  )
-import Occam.Parser.Types (SQLDialect (ClickHouse, DuckDB, MariaDB, MySQL))
 
 -- ---------------------------------------------------------------------------
 -- Public error and result types
@@ -158,9 +171,10 @@ newtype ParsedScript = ParsedScript
 -- Parser monad and hooks
 -- ---------------------------------------------------------------------------
 
--- | Dialect, remaining tokens, end offset, and recursion hooks.
+-- | Dialect, active grammar profile, remaining tokens, end offset, and recursion hooks.
 data PState = PState
     { psProfile :: !DialectProfile
+    , psGrammar :: !GrammarProfile
     , psTokens :: !(Vector SpannedToken)
     , psPos :: !Int
     , psEndOffset :: !Int
@@ -182,7 +196,7 @@ runParser ::
     P a ->
     Either ParseError a
 runParser profile tokens endOffset parseQ parseS action =
-    evalStateT action (PState profile tokens 0 endOffset 0 parseQ parseS)
+    evalStateT action (PState profile (dialectGrammar profile) tokens 0 endOffset 0 parseQ parseS)
 
 -- | Run @action@ with increased subquery nesting depth for dialect-specific checks.
 inSubqueryP :: P a -> P a
@@ -208,6 +222,14 @@ throwParse kind sp msg = lift (Left (ParseError kind sp msg))
 -- ---------------------------------------------------------------------------
 -- Control-flow and list combinators
 -- ---------------------------------------------------------------------------
+
+-- | Try running a parser action, restoring parser state on failure.
+tryP :: P a -> P (Maybe a)
+tryP action = do
+    st <- get
+    case runStateT action st of
+        Right (a, st') -> put st' $> Just a
+        Left _ -> pure Nothing
 
 -- | Abort the current 'ContT' block with a result.
 earlyExit :: (Monad m) => r -> ContT r m a
@@ -504,19 +526,24 @@ parseOptionalAlias allowColumns = evalContT do
             then Just <$> parseAlias allowColumns
             else pure Nothing
 
--- | Dialect-aware check for whether a token can start an implicit alias.
+-- | Grammar-aware check for whether a token can start an implicit alias.
 tokenStartsBareAliasP :: Maybe SpannedToken -> P Bool
 tokenStartsBareAliasP mt = case mt of
     Just (L _ (TokWord wt))
         | Nothing <- wordQuote wt -> do
             let upper = asciiUpperBS (wordRaw wt)
-            dialect <- gets (dialectId . psProfile)
-            if upper == "ASOF"
-                then pure (dialect `notElem` [DuckDB, ClickHouse])
-                else
-                    if upper == "FULL" && dialect `elem` [MySQL, MariaDB]
-                        then pure True
-                        else pure (tokenStartsBareAlias mt)
+            qry <- asksGrammar gramQuery
+            util <- asksGrammar gramUtility
+            case upper of
+                "ASOF" -> pure (not (isSupported (qryJoinAsof qry)))
+                "FULL" | not (isSupported (qryJoinFull qry)) -> pure True
+                "FORMAT" -> pure (not (isSupported (qryFormat qry)))
+                "PREWHERE" -> pure (not (isSupported (qryPrewhere qry)))
+                "QUALIFY" -> pure (not (isSupported (qryQualify qry)))
+                "SETTINGS" -> pure (not (isSupported (qrySettings qry)))
+                "PIVOT" -> pure (not (isSupported (utilPivotUnpivot util)))
+                "UNPIVOT" -> pure (not (isSupported (utilPivotUnpivot util)))
+                _ -> pure (tokenStartsBareAlias mt)
     _ -> pure (tokenStartsBareAlias mt)
 
 -- | Parse one alias, optionally with a parenthesized column list.
@@ -541,9 +568,6 @@ reservedAliasWords =
         , "GROUP"
         , "HAVING"
         , "WINDOW"
-        , "QUALIFY"
-        , "PREWHERE"
-        , "SETTINGS"
         , "ORDER"
         , "LIMIT"
         , "OFFSET"
@@ -650,8 +674,6 @@ reservedAliasWords =
         , "ANTI"
         , "SEMI"
         , "LATERAL"
-        , "PIVOT"
-        , "UNPIVOT"
         , "FINAL"
         , "GLOBAL"
         , "SOME"
@@ -675,9 +697,9 @@ parseOptionalCommaList item = do
 -}
 queryStartsAt :: Int -> P Bool
 queryStartsAt offset = do
-    PState {psProfile, psTokens, psPos} <- get
+    PState {psGrammar, psTokens, psPos} <- get
     let token !i = locValue <$> (psTokens V.!? i)
-        fromFirst = dialectId psProfile `elem` [DuckDB, ClickHouse]
+        fromFirst = isSupported (qryFromFirst (gramQuery psGrammar))
         startsQuery =
             maybe
                 False
@@ -757,33 +779,45 @@ statementStartWords =
         , "TRUNCATE"
         , "PIVOT"
         , "UNPIVOT"
+        , "REFRESH"
+        , "COMMENT"
+        , "DO"
+        , "CALL"
+        , "REINDEX"
+        , "INSTALL"
+        , "LOAD"
+        , "DESCRIBE"
+        , "DESC"
+        , "SUMMARIZE"
+        , "SYSTEM"
+        , "EXCHANGE"
+        , "EXISTS"
         ]
 
 -- ---------------------------------------------------------------------------
--- Dialect gating
+-- Grammar profile gating
 -- ---------------------------------------------------------------------------
 
--- | Check the active profile, including capability overrides.
-hasFeatureP :: DialectFeature -> P Bool
-hasFeatureP feature = gets (Set.member feature . dialectFeatures . psProfile)
+-- | Read a field or sub-profile from the active 'GrammarProfile'.
+asksGrammar :: (GrammarProfile -> a) -> P a
+asksGrammar f = gets (f . psGrammar)
 
--- | Require a dialect capability, reporting the caller's construct at @sp@.
-requireFeatureP :: DialectFeature -> ByteSpan -> Text -> P ()
-requireFeatureP feature sp what = do
-    profile <- gets psProfile
-    unless (Set.member feature (dialectFeatures profile)) $
+-- | Read a tri-state 'Support' value from the active 'GrammarProfile'.
+supportOf :: (GrammarProfile -> Support) -> P Support
+supportOf = asksGrammar
+
+-- | True when a tri-state 'Support' field is accepted ('Native' or 'ParseOnly').
+allowSupport :: (GrammarProfile -> Support) -> P Bool
+allowSupport f = isSupported <$> asksGrammar f
+
+-- | Require a 'Support' field not to be 'Unsupported', failing with 'ParseUnsupported' otherwise.
+requireSupport :: (GrammarProfile -> Support) -> ByteSpan -> Text -> P Support
+requireSupport f sp what = do
+    sup <- asksGrammar f
+    when (sup == Unsupported) $ do
+        profile <- gets psProfile
         throwParse ParseUnsupported sp (what <> " is not supported by " <> dialectCanonicalName profile)
-
--- | Require one of the listed concrete dialects.
-requireDialectP :: [SQLDialect] -> ByteSpan -> Text -> P ()
-requireDialectP allowed sp what = do
-    profile <- gets psProfile
-    unless (dialectId profile `elem` allowed) $
-        throwParse ParseUnsupported sp (what <> " is not supported by " <> dialectCanonicalName profile)
-
--- | True when the active dialect is @d@.
-isDialect :: SQLDialect -> P Bool
-isDialect d = gets ((== d) . dialectId . psProfile)
+    pure sup
 
 -- ---------------------------------------------------------------------------
 -- Opaque body scanners
@@ -862,6 +896,7 @@ describeToken = \case
     TokDoubleColon -> "'::'"
     TokDotColon -> "'. :'"
     TokColonEq -> "':='"
+    TokEqualsGreater -> "'=>'"
     TokColon -> "':'"
     TokArrow -> "'->'"
     TokDoubleArrow -> "'->>'"

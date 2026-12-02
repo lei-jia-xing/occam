@@ -67,6 +67,7 @@ visitStatementAt isNested stmt = do
         AST.StatementInsert (L insSp ins) -> do
             forM_ (AST.insertWith ins) withClauseEdits
             forM_ (AST.insertWith ins) (visitWithClause visitNestedStmt)
+            forM_ (AST.insertSettings ins) (visitE . AST.settingValue . locValue)
             case AST.insertSource ins of
                 AST.InsertValues rows -> do
                     when (length rows > 1) do
@@ -84,6 +85,7 @@ visitStatementAt isNested stmt = do
                     mapM_ (mapM_ visitE) rows
                 AST.InsertQuery q -> visitQ q
                 AST.InsertDefaultValues -> pure ()
+                AST.InsertFormat _ _ -> pure ()
             forM_ (AST.insertOnConflict ins) \(L _ oc) -> do
                 forM_ (AST.onConflictKeys oc) \(L _ kp) -> do
                     visitE (AST.indexKeyExpr kp)
@@ -221,6 +223,22 @@ visitStatementAt isNested stmt = do
         AST.StatementShow (L _ s) -> do
             traverse_ visitE (AST.showLike s)
             traverse_ visitE (AST.showWhere s)
+        AST.StatementDo (L _ d) -> case d of
+            AST.DoBlock _ -> pure ()
+            AST.DoExprs es -> mapM_ visitE es
+        AST.StatementCall (L _ call) ->
+            forM_ (AST.callArgs call) \(L _ arg) -> case arg of
+                AST.FunctionArgExpr e -> visitE e
+                AST.FunctionArgNamed _ e -> visitE e
+                AST.FunctionArgVariadic e -> visitE e
+                AST.FunctionArgNulls e _ -> visitE e
+                AST.FunctionArgStar -> pure ()
+        AST.StatementDescribe (L _ desc) ->
+            forM_ (AST.describeTarget desc) \case
+                AST.DescribeRelation _ -> pure ()
+                AST.DescribeQuery q -> visitQ q
+                AST.DescribeTableFunction fn@(L fnSp _) ->
+                    visitE (L fnSp (AST.ExprCall fn))
         AST.StatementDelimiter _ -> pure ()
         AST.StatementDrop _ -> pure ()
         AST.StatementReset _ -> pure ()
@@ -235,6 +253,12 @@ visitStatementAt isNested stmt = do
         AST.StatementTruncate _ -> pure ()
         AST.StatementRenameTable _ -> pure ()
         AST.StatementRefreshMaterializedView _ -> pure ()
+        AST.StatementComment _ -> pure ()
+        AST.StatementReindex _ -> pure ()
+        AST.StatementInstall _ -> pure ()
+        AST.StatementSystem _ -> pure ()
+        AST.StatementExchange _ -> pure ()
+        AST.StatementExists _ -> pure ()
 
 assignmentSpan :: AnalysisContext -> TokenIndex -> Located AST.Assignment -> Maybe (Int, Int)
 assignmentSpan ctx ti (L _ a) = do

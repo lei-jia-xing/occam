@@ -23,7 +23,8 @@ import Occam.Frontend.Context (
     isVariableIdent,
     unquoteNamePart,
  )
-import Occam.Frontend.Semantics.Pure (isNiladicSqlFunction, isValuesMarker)
+import Occam.Frontend.Semantics.Builtin (isNiladicBuiltinName)
+import Occam.Frontend.Semantics.Pure (isValuesMarker)
 import Occam.Frontend.Span (Located (..))
 
 -- | Extract distinct column identifiers referenced in expression positions within @expr@.
@@ -35,7 +36,7 @@ exprColumns ctx root = reverse (fst (go root ([], Set.empty)))
              in if Set.member ident seen then (acc, seen) else (ident : acc, Set.insert ident seen)
         go expr st = case expr of
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
-                [L _ (AST.NamePart raw False)] | isNiladicSqlFunction (TE.decodeUtf8 raw) -> st
+                [L _ part] | isNiladicBuiltinName ctx part -> st
                 L _ first : _ | isVariableIdent first -> st
                 _ -> case reverse parts of
                     L _ lastPart : _ -> addCol lastPart st
@@ -55,7 +56,7 @@ conflictExprColumns ctx root =
                     Nothing -> (col : ord, Map.insert col (not isExcluded) m)
         go expr st = case expr of
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
-                [L _ (AST.NamePart raw False)] | isNiladicSqlFunction (TE.decodeUtf8 raw) -> st
+                [L _ part] | isNiladicBuiltinName ctx part -> st
                 L _ first : _ | isVariableIdent first -> st
                 [L _ single] -> record single False st
                 L _ first : _ ->
@@ -84,7 +85,7 @@ duplicateExprColumns ctx root mRowAlias =
                 let depth' = if isValuesMarker fn then valuesDepth + 1 else valuesDepth
                  in foldFunctionCall (go depth') fn st
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
-                [L _ (AST.NamePart raw False)] | isNiladicSqlFunction (TE.decodeUtf8 raw) -> st
+                [L _ part] | isNiladicBuiltinName ctx part -> st
                 L _ first : _ | isVariableIdent first -> st
                 [L _ single] -> record single (valuesDepth > 0) st
                 L _ first : _ ->
@@ -101,26 +102,30 @@ duplicateExprColumns ctx root mRowAlias =
             _ -> foldExprChildren (go valuesDepth) expr st
 
 -- | Extract column name-part paths for view column lineage; returns 'Nothing' on unmodeled expressions.
-collectExprColParts :: AST.Expr -> Maybe [[AST.NamePart]]
-collectExprColParts = fmap reverse . go []
+collectExprColParts :: AnalysisContext -> AST.Expr -> Maybe [[AST.NamePart]]
+collectExprColParts ctx = fmap reverse . go []
     where
         go acc = \case
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
-                [L _ (AST.NamePart raw False)] | isNiladicSqlFunction (TE.decodeUtf8 raw) -> Just acc
+                [L _ part] | isNiladicBuiltinName ctx part -> Just acc
                 L _ first : _ | isVariableIdent first -> Nothing
                 [] -> Nothing
                 _ -> Just (map locValue parts : acc)
             AST.ExprLiteral _ -> Just acc
             AST.ExprTypedString {} -> Just acc
+            AST.ExprUnicodeEscape {} -> Just acc
+            AST.ExprCharsetString {} -> Just acc
             AST.ExprNull -> Just acc
             AST.ExprBoolean _ -> Just acc
             AST.ExprUnary _ (L _ e) -> go acc e
             AST.ExprBinary _ (L _ l) (L _ r) -> go acc l >>= (`go` r)
             AST.ExprParen (L _ e) -> go acc e
             AST.ExprCast style (L _ e) _
-                | style `elem` [AST.CastFunction, AST.CastDoubleColon, AST.CastTryFunction] ->
+                | style `elem` [AST.CastFunction, AST.CastDoubleColon, AST.CastTryFunction, AST.CastTreat] ->
                     go acc e
             AST.ExprCollate (L _ e) _ -> go acc e
+            AST.ExprInterval (L _ e) _ -> go acc e
+            AST.ExprIsNormalized _ _ (L _ e) -> go acc e
             AST.ExprIsNull _ (L _ e) -> go acc e
             AST.ExprIsTrue _ (L _ e) -> go acc e
             AST.ExprIsFalse _ (L _ e) -> go acc e
@@ -134,12 +139,19 @@ collectExprColParts = fmap reverse . go []
             AST.ExprCall (L _ fn)
                 | Nothing <- AST.functionOver fn
                 , Nothing <- AST.functionFilter fn ->
-                    foldM visitArg acc (AST.functionArgs fn)
+                    foldM visitArg acc (AST.functionParamArgs fn ++ AST.functionArgs fn)
                 where
                     visitArg a (L _ arg) = case arg of
                         AST.FunctionArgExpr (L _ e) -> go a e
                         AST.FunctionArgNamed _ (L _ e) -> go a e
+                        AST.FunctionArgVariadic (L _ e) -> go a e
+                        AST.FunctionArgNulls (L _ e) _ -> go a e
                         AST.FunctionArgStar -> Nothing
+            AST.ExprSpecialFunc sc
+                | Nothing <- AST.specialFuncOver sc
+                , Nothing <- AST.specialFuncFilter sc ->
+                    foldM (\a (L _ e) -> go a e) acc (AST.specialFuncExprs sc)
+                        >>= \a1 -> foldM (\a (L _ oi) -> go a (locValue (AST.orderExpr oi))) a1 (AST.specialFuncOrderBy sc)
             AST.ExprLike _ likeOp (L _ e) (L _ pat) _
                 | likeOp `elem` [AST.LikeLike, AST.LikeILike] ->
                     go acc e >>= (`go` pat)
@@ -160,6 +172,15 @@ foldExprChildren step expr st = case expr of
     AST.ExprFieldIndex (L _ e) _ -> step e st
     AST.ExprFieldStar (L _ e) -> step e st
     AST.ExprCall (L _ fn) -> foldFunctionCall step fn st
+    AST.ExprIsNormalized _ _ (L _ e) -> step e st
+    AST.ExprSpecialFunc sc ->
+        let s1 = Foldable.foldl' (\a (L _ e) -> step e a) st (AST.specialFuncExprs sc)
+            s2 =
+                Foldable.foldl' (\a (L _ oi) -> step (locValue (AST.orderExpr oi)) a) s1 (AST.specialFuncOrderBy sc)
+            s3 = maybe s2 (flip step s2 . locValue) (AST.specialFuncFilter sc)
+         in case AST.specialFuncOver sc of
+                Just (AST.WindowRefSpec spec) -> foldWindowSpec step spec s3
+                _ -> s3
     AST.ExprCase (AST.CaseExpr mOp whens mElse) ->
         let s1 = maybe st (flip step st . locValue) mOp
             s2 = Foldable.foldl' (\a (L _ c, L _ r) -> step r (step c a)) s1 whens
@@ -183,11 +204,17 @@ foldExprChildren step expr st = case expr of
     AST.ExprSubquery (L _ q) -> foldQueryExprs step q st
     AST.ExprParen (L _ e) -> step e st
     AST.ExprCollate (L _ e) _ -> step e st
+    AST.ExprInterval (L _ e) _ -> step e st
+    AST.ExprWildcardModifier (L _ base) _ repls ->
+        Foldable.foldl' (\a (L _ e, _) -> step e a) (step base st) repls
+    AST.ExprListComprehension (L _ body) _ (L _ listExpr) mCond ->
+        let s1 = step listExpr (step body st)
+         in maybe s1 (flip step s1 . locValue) mCond
     _ -> st
 
 foldFunctionCall :: (AST.Expr -> s -> s) -> AST.FunctionCall -> s -> s
 foldFunctionCall step fn st0 =
-    let s1 = Foldable.foldl' foldArg st0 (AST.functionArgs fn)
+    let s1 = Foldable.foldl' foldArg st0 (AST.functionParamArgs fn ++ AST.functionArgs fn)
         s2 = Foldable.foldl' (\a (L _ oi) -> step (locValue (AST.orderExpr oi)) a) s1 (AST.functionOrderBy fn)
         s3 =
             Foldable.foldl'
@@ -202,6 +229,8 @@ foldFunctionCall step fn st0 =
         foldArg a (L _ arg) = case arg of
             AST.FunctionArgExpr (L _ e) -> step e a
             AST.FunctionArgNamed _ (L _ e) -> step e a
+            AST.FunctionArgVariadic (L _ e) -> step e a
+            AST.FunctionArgNulls (L _ e) _ -> step e a
             AST.FunctionArgStar -> a
 
 foldWindowSpec :: (AST.Expr -> s -> s) -> AST.WindowSpec -> s -> s
@@ -224,13 +253,18 @@ foldQueryExprs step q st0 =
         s2 = foldQueryBody (locValue (AST.queryBody q)) s1
         s3 = Foldable.foldl' (\a (L _ oi) -> step (locValue (AST.orderExpr oi)) a) s2 (AST.queryOrderBy q)
         s4 = maybe s3 (flip foldLimit s3 . locValue) (AST.queryLimit q)
-        s5 = maybe s4 (flip step s4 . locValue) (AST.queryOffset q)
+        s4b = maybe s4 (flip foldLimitBy s4 . locValue) (AST.queryLimitBy q)
+        s5 = maybe s4b (flip step s4b . locValue) (AST.queryOffset q)
         s6 = maybe s5 (maybe s5 (flip step s5 . locValue) . AST.fetchCount . locValue) (AST.queryFetch q)
      in maybe
             s6
             (Foldable.foldl' (\a (L _ si) -> step (locValue (AST.settingValue si)) a) s6 . locValue)
             (AST.querySettings q)
     where
+        foldLimitBy lb a =
+            let a1 = foldLimit (locValue (AST.limitByLimit lb)) a
+                a2 = maybe a1 (flip step a1 . locValue) (AST.limitByOffset lb)
+             in Foldable.foldl' (\acc (L _ e) -> step e acc) a2 (AST.limitByExprs lb)
         foldWith w a =
             Foldable.foldl' (\acc (L _ cte) -> foldCteBody (locValue (AST.cteBody cte)) acc) a (AST.withCtes w)
         foldCteBody (AST.CteQuery (L _ iq)) a = foldQueryExprs step iq a
@@ -284,6 +318,7 @@ foldQueryExprs step q st0 =
             AST.TableSourceSubquery (L _ iq) -> foldQueryExprs step iq a
             AST.TableSourceValues rows -> Foldable.foldl' (Foldable.foldl' (\acc (L _ e) -> step e acc)) a rows
             AST.TableSourceFunction (L _ fn) -> foldFunctionCall step fn a
+            AST.TableSourceSpecialFunc _ exprs -> Foldable.foldl' (\acc (L _ e) -> step e acc) a exprs
             AST.TableSourceParens fc -> foldFrom a fc
             AST.TableSourceLateral (L _ inner) -> foldTableSource a inner
         foldSample a smp =

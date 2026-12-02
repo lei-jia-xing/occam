@@ -1,4 +1,13 @@
--- | Byte-oriented SQL scanning implementation.
+{- | Byte-oriented SQL scanning implementation.
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/scan.l#L213,#L250,#L254,#L258,#L261,#L272,#L285,#L295,#L301,#L328,#L794,#L841,#L856): https://www.postgresql.org/docs/18/sql-syntax-lexical.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_lex.cc#L1502,#L1912,#L1930): https://dev.mysql.com/doc/refman/8.4/en/comments.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_lex.cc#L2094,#L2397,#L2413): https://mariadb.com/kb/en/comment-syntax/
+- SQLite 3.53 (version-3.53.3, src/tokenize.c#L289,#L321,#L499,#L509,#L552): https://www.sqlite.org/lang_comment.html
+- DuckDB 1.5 (v1.5.5, src/parser/parser.cpp#L31,#L46): https://duckdb.org/docs/1.5/sql/dialect/keywords_and_identifiers
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/Lexer.cpp#L127,#L263,#L265,#L295,#L454): https://clickhouse.com/docs/reference/syntax.md
+-}
 module Occam.Frontend.Lexer.Scan (
     lexSQL,
     lexSQLStrict,
@@ -31,7 +40,6 @@ import Occam.Frontend.Lexer.Token (
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), unsafeSliceSpan, validateUtf8)
 import Occam.Parser.Dialect (DialectProfile (..), LexicalProfile (..))
-import Occam.Parser.Types (SQLDialect (..))
 
 -- | Strict lexer returning 'Left' on any lexical error (including invalid UTF-8).
 lexSQLStrict :: DialectProfile -> ByteString -> Either LexError (Vector SpannedToken)
@@ -128,14 +136,24 @@ scanAll profile kwTable bs = do
             | idx < len = Just (at idx)
             | otherwise = Nothing
 
+        {-# INLINE isMySQLDashDashFollow #-}
+        isMySQLDashDashFollow !b = b <= 32 || b == 127
+
         loop :: Int -> ST s LexResult
         loop !i
             | i >= len = finishWith Nothing
             | isAsciiWhitespace b0 =
                 let !endPos = scanWhile isAsciiWhitespace (i + 1)
                  in emitSpan i endPos (TokTrivia TriviaWhitespace)
-            -- Line comments: --
-            | b0 == 45 && hasByteAt (i + 1) 45 =
+            -- Line comments: -- (MySQL/MariaDB require space/control or EOF after --)
+            | b0 == 45
+            , hasByteAt (i + 1) 45
+            , not (lexDashDashRequiresSpace lp)
+                || i + 2 >= len
+                || isMySQLDashDashFollow (at (i + 2)) =
+                emitSpan i (scanLineComment (i + 2)) (TokTrivia TriviaLineComment)
+            -- Double-slash line comments: // (ClickHouse)
+            | b0 == 47 && hasByteAt (i + 1) 47 && lexSlashSlashComments lp =
                 emitSpan i (scanLineComment (i + 2)) (TokTrivia TriviaLineComment)
             -- Hash line comments: # (MySQL / MariaDB)
             | b0 == 35 && lexHashComments lp =
@@ -161,7 +179,7 @@ scanAll profile kwTable bs = do
                                 "unterminated block comment"
                                 mEnd
                                 (const (TokTrivia TriviaBlockComment))
-            -- Prefix strings: E'...', X'...', B'...', N'...'
+            -- Prefix strings: E'...', X'...', B'...', N'...', U&'...', U&"..."
             | (b0 == 69 || b0 == 101) && lexEscapeStrings lp && hasByteAt (i + 1) 39 =
                 scanEmit
                     i
@@ -169,27 +187,41 @@ scanAll profile kwTable bs = do
                     "unterminated escape string literal"
                     (scanSingleQuoted True (i + 2))
                     (TokLiteral LitEscapeString . slice i)
-            | (b0 == 88 || b0 == 120) && hasByteAt (i + 1) 39 =
+            | (b0 == 88 || b0 == 120) && lexHexStringPrefix lp && hasByteAt (i + 1) 39 =
                 scanEmit
                     i
                     LexUnterminatedString
                     "unterminated hex string literal"
                     (scanSingleQuoted False (i + 2))
                     (TokLiteral LitHexString . slice i)
-            | (b0 == 66 || b0 == 98) && hasByteAt (i + 1) 39 =
+            | (b0 == 66 || b0 == 98) && lexBitStringPrefix lp && hasByteAt (i + 1) 39 =
                 scanEmit
                     i
                     LexUnterminatedString
                     "unterminated bit string literal"
                     (scanSingleQuoted False (i + 2))
                     (TokLiteral LitBitString . slice i)
-            | (b0 == 78 || b0 == 110) && hasByteAt (i + 1) 39 =
+            | (b0 == 78 || b0 == 110) && lexNationalStringPrefix lp && hasByteAt (i + 1) 39 =
                 scanEmit
                     i
                     LexUnterminatedString
                     "unterminated national string literal"
                     (scanSingleQuoted (lexBackslashEscapesInSingleQuote lp) (i + 2))
                     (TokLiteral LitNationalString . slice i)
+            | (b0 == 85 || b0 == 117) && lexUnicodeEscapes lp && hasByteAt (i + 1) 38 && hasByteAt (i + 2) 39 =
+                scanEmit
+                    i
+                    LexUnterminatedString
+                    "unterminated Unicode escape string literal"
+                    (scanSingleQuoted False (i + 3))
+                    (TokLiteral LitUnicodeString . slice i)
+            | (b0 == 85 || b0 == 117) && lexUnicodeEscapes lp && hasByteAt (i + 1) 38 && hasByteAt (i + 2) 34 =
+                scanEmit
+                    i
+                    LexUnterminatedIdent
+                    "unterminated Unicode escape identifier"
+                    (scanDoubleQuoted False (i + 3))
+                    (\e -> TokWord (WordToken (slice i e) (Just QuoteUnicodeDouble) Nothing))
             -- Single-quoted string literal
             | b0 == 39 =
                 scanEmit
@@ -304,7 +336,7 @@ scanAll profile kwTable bs = do
                  in if hasByteAt tagEnd 36
                         then scanDollarBody i (tagEnd + 1) (slice i (tagEnd + 1))
                         else
-                            if lexDollarParameters lp && (lexNamedParameters lp || dialectId profile == DuckDB)
+                            if lexDollarParameters lp && lexDollarNamedParameters lp
                                 then emitSpan i tagEnd (TokParam (slice i tagEnd))
                                 else emitOp i 1
             | lexDollarParameters lp
@@ -473,7 +505,7 @@ scanAll profile kwTable bs = do
             43 -> emitSpan i (i + 1) TokPlus
             47 -> emitSpan i (i + 1) TokSlash
             46
-                | hasByteAt (i + 1) 58 -> emitSpan i (i + 2) TokDotColon
+                | lexDotColon lp && hasByteAt (i + 1) 58 -> emitSpan i (i + 2) TokDotColon
                 | hasByteAt (i + 1) 46 -> emitOp i 2
                 | otherwise -> emitSpan i (i + 1) TokDot
             58
@@ -493,7 +525,8 @@ scanAll profile kwTable bs = do
                 | hasByteAt (i + 1) 42 -> emitOp i 2
                 | otherwise -> emitSpan i (i + 1) TokStar
             61
-                | hasByteAt (i + 1) 61 || hasByteAt (i + 1) 62 -> emitOp i 2
+                | lexEqualsGreater lp && hasByteAt (i + 1) 62 -> emitSpan i (i + 2) TokEqualsGreater
+                | hasByteAt (i + 1) 61 -> emitOp i 2
                 | otherwise -> emitSpan i (i + 1) TokEq
             60
                 -- <=>, <<=, <<, <=, <>, <@, <->, <

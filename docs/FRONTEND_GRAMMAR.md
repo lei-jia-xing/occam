@@ -10,8 +10,9 @@ span-annotated AST; it does not execute SQL or model catalog state.
   time. There is no version field, flag, or profile: a dialect means the
   current grammar, not a pinned release.
 - A `DialectProfile` decides lexical rules, keywords, identifier folding, and
-  `DialectFeature` gates. There is no generic fallback grammar; a production
-  outside the active dialect is a `ParseUnsupported` error.
+  its declarative `GrammarProfile` (`Occam.Parser.Grammar`). There is no generic
+  fallback grammar; a construct marked `Unsupported` (or outside the active
+  dialect) fails with `ParseUnsupported` / `ParseUnexpectedToken`.
 - `parseScript` returns the first error and omits client delimiter directives.
   `parseScriptUnits` returns each split unit with its own parse result and span,
   including recognized delimiter directives. Invalid UTF-8 fails the whole
@@ -19,17 +20,18 @@ span-annotated AST; it does not execute SQL or model catalog state.
 
 ## Grammar references
 
-One canonical latest-stable entry point per dialect; topic pages are reached
-from these indexes.
+One canonical latest-stable entry point per dialect (provenance only; zero
+runtime version axis); topic pages and pinned grammar sources are referenced
+from these releases:
 
-| Dialect | Official grammar index |
-| --- | --- |
-| PostgreSQL | <https://www.postgresql.org/docs/current/sql-commands.html> |
-| MySQL | <https://dev.mysql.com/doc/refman/en/sql-statements.html> |
-| MariaDB | <https://mariadb.com/kb/en/sql-statements/> |
-| SQLite | <https://sqlite.org/lang.html> |
-| DuckDB | <https://duckdb.org/docs/stable/sql/statements/overview> |
-| ClickHouse | <https://clickhouse.com/docs/sql-reference/statements> |
+| Dialect | Pinned release / tag | Official grammar index |
+| --- | --- | --- |
+| PostgreSQL 18 | `REL_18_0` | <https://www.postgresql.org/docs/18/sql-commands.html> |
+| MySQL 8.4 | `mysql-8.4.11` | <https://dev.mysql.com/doc/refman/8.4/en/sql-statements.html> |
+| MariaDB 11.4 | `mariadb-11.4.13` | <https://mariadb.com/kb/en/sql-statements/> |
+| SQLite 3.53 | `version-3.53.3` | <https://www.sqlite.org/lang.html> |
+| DuckDB 1.5 | `v1.5.5` | <https://duckdb.org/docs/1.5/sql/statements/overview> |
+| ClickHouse 26.8 LTS | `v26.8.7.19-lts` | <https://clickhouse.com/docs/reference/syntax.md> |
 
 ## Module map
 
@@ -46,10 +48,13 @@ from these indexes.
 | `Occam.Frontend.AST.Statement` | Statement sum type and session/utility statement nodes. |
 | `Occam.Frontend.Parser` | Entry points `parseUnit`/`parseScript`; handles trivia stripping, delimiter directives, and statement-end checks. |
 | `Occam.Frontend.Parser.Core` | `P` monad, token/name primitives, list combinators, dialect gates, opaque-body scanners. |
-| `Occam.Frontend.Parser.Expr` | Pratt expressions, type names, windows, ordering, index keys. |
-| `Occam.Frontend.Parser.Query` | WITH/CTE, SELECT, VALUES/TABLE/FROM-first bodies, FROM/JOIN, query tail. |
-| `Occam.Frontend.Parser.Stmt` | Statement dispatch, INSERT/UPDATE/DELETE/MERGE, session/utility statements. |
-| `Occam.Frontend.Parser.DDL` | CREATE/DROP/ALTER and column/table definitions. |
+| `Occam.Parser.Grammar` | Declarative `GrammarProfile` (`Support` = `Native \| ParseOnly \| Unsupported`) across tables, queries, expressions, DDL, DML, utilities, and built-ins. |
+| `Occam.Parser.Builtins` | Declarative per-DBMS built-in function registry (`FnPureDeterministic`, `FnVolatileReadOnly`, `FnSequence`, `FnTableGenerator`, `FnExternalIO`, `FnSessionEffect`). |
+| `Occam.Frontend.Parser.Expr` | Pratt expressions, `INTERVAL` syntax modes, type names, windows, ordering, index keys. |
+| `Occam.Frontend.Parser.SpecialFuncs` | SQL keyword-argument built-in functions (`EXTRACT`, `SUBSTRING`, `TRIM`, `OVERLAY`, `XML*`, `JSON_*`, `JSON_TABLE`), curried calls, `VARIADIC`, named args. |
+| `Occam.Frontend.Parser.Query` | WITH/CTE, SELECT (incl. `* EXCLUDE/EXCEPT/REPLACE`), VALUES/TABLE/FROM-first bodies, FROM/JOIN, query tail (`WITH TOTALS`, `LIMIT BY`, `FORMAT`). |
+| `Occam.Frontend.Parser.Stmt` | Statement dispatch, INSERT/UPDATE/DELETE/MERGE, session/utility statements (`COMMENT`, `VACUUM`, `REINDEX`, `DO`, `CALL`, `DESCRIBE`/`SUMMARIZE`, `EXISTS`, `EXCHANGE`). |
+| `Occam.Frontend.Parser.DDL` | CREATE/DROP/ALTER, column/table definitions (incl. MariaDB `ROW START/END`, CH `MATERIALIZED`/`ALIAS`). |
 | `Occam.Frontend.Context` | Per-statement analysis context, identifier normalization, and source slicing. |
 | `Occam.Frontend.Semantics.*` | Pure-Haskell semantic fact extraction (catalog ops, session/tx effects, barriers). |
 | `Occam.Frontend.Edits.*` | Exact-span intra-statement edit generation with typed priority tiers (`EditTier`). |
@@ -83,9 +88,13 @@ from these indexes.
 
 ## Dialect dispatch
 
-`Occam.Parser.Dialect` provides the lexical profile and feature set. Parser
-code asserts them with `requireDialectP` or `requireFeatureP`; both report
-`ParseUnsupported` with the offending construct and dialect name.
+`Occam.Parser.Dialect` supplies each dialect's `LexicalProfile`,
+`IdentifierProfile`, keyword table, declarative `GrammarProfile`
+(`Occam.Parser.Grammar`, with tri-state `Support = Native | ParseOnly | Unsupported`),
+declarative built-in catalog (`Occam.Parser.Builtins`), and `SemanticsProfile`.
+Parser productions query `GrammarProfile` / `BuiltinCatalog` via
+`requireSupport`, `allowSupport`, `asksGrammar`, and `requireBuiltinP`,
+reporting `ParseUnsupported` with the offending construct and dialect name.
 
 | Feature | PostgreSQL | MySQL | MariaDB | SQLite | DuckDB | ClickHouse |
 | --- | :-: | :-: | :-: | :-: | :-: | :-: |
@@ -206,29 +215,34 @@ code asserts them with `requireDialectP` or `requireFeatureP`; both report
 Unsupported forms fail with `ParseUnsupported` or `ParseUnexpectedToken`; they
 are not silently re-emitted as opaque bodies unless listed as opaque.
 
-- Cross-dialect: `CREATE TYPE/DOMAIN/EXTENSION/AGGREGATE/OPERATOR/COLLATION/
-  CONVERSION/ROLE/USER/TABLESPACE/PUBLICATION/SUBSCRIPTION/SERVER/FOREIGN
-  TABLE/EVENT`, `GRANT`/`REVOKE`, `COMMENT`, `CALL`/`DO`, `REFRESH
-  MATERIALIZED VIEW`, `CREATE INDEX CONCURRENTLY`/`IF NOT EXISTS`, and
-  multi-action `ALTER TABLE` forms beyond the `AlterAction` constructors.
-- PostgreSQL: `SELECT INTO` variants other than the table form, `VACUUM
-  (options)`, `ALTER TABLE ... SET STATISTICS/SET (...)/USING/OWNER/SET
-  SCHEMA`, `ALTER TABLE ... VALIDATE CONSTRAINT`, `CREATE TABLE ... LIKE`
+- Cross-dialect: `CREATE/DROP` for `DOMAIN`/`OPERATOR`/`COLLATION`/
+  `ROLE`/`USER`/`TABLESPACE`/`PUBLICATION`/`SUBSCRIPTION`/`SERVER`/`FOREIGN
+  TABLE`/`EVENT`, and `ALTER` forms outside `AlterAction`
+  (while `CREATE/DROP TYPE/AGGREGATE/CONVERSION/EXTENSION`, `GRANT`/`REVOKE`,
+  `COMMENT ON`, `CALL`/`DO`, `REFRESH MATERIALIZED VIEW`, `CREATE INDEX
+  CONCURRENTLY`/`IF NOT EXISTS`, and `DROP FUNCTION`/`PROCEDURE`/`AGGREGATE`
+  argument signatures are parsed, with unmodeled objects fenced via
+  `ParseOnly` scoped barriers).
+- PostgreSQL: `SELECT INTO` variants other than the table form, `ALTER TABLE
+  ... SET STATISTICS`/`SET (...)`/`VALIDATE CONSTRAINT`, `CREATE TABLE ... LIKE`
   outside the parenthesized element list, and `DROP TABLE`/`DROP INDEX`
-  option combinations outside the AST fields.
-- MySQL/MariaDB: `INSERT ... SET`, `INSERT IGNORE`, `LOAD DATA`, `LOCK/UNLOCK
-  TABLES`, `HANDLER`, `CREATE/DROP EVENT`, `CREATE/DROP SPATIAL`, `CHECK
-  TABLE`, and full `SHOW` grammar. `RETURNING` is rejected for MySQL.
-- SQLite: trigger bodies are opaque; `ALTER TABLE` is limited to ADD/DROP/
-  RENAME COLUMN and RENAME TO; complex `CREATE VIRTUAL TABLE` module arguments
-  may degrade to expression/column nodes; there is no `DELETE ... USING`.
-- DuckDB: `CREATE SECRET`, `CREATE TYPE`, external-resource DDL, `ATTACH`
-  options and `ATTACH OR REPLACE`, `SUMMARIZE`/`DESCRIBE`, and extension DDL.
-  `DETACH ... IF EXISTS` is accepted but not independently verified against
-  an engine grammar page.
-- ClickHouse: `CREATE DICTIONARY`, `SYSTEM`, `KILL`, `EXISTS`, `WATCH`,
-  `EXCHANGE`, `ON CLUSTER` clauses, `CREATE TABLE ... AS table_function`,
-  `ALTER TABLE ... FREEZE/UNFREEZE` and other actions outside `AlterAction`.
+  option combinations outside the AST fields (`VACUUM (...)` options and
+  `ALTER TABLE/VIEW ... OWNER TO` / `SET LOGGED` / `DISABLE TRIGGER` /
+  row-level security are parsed).
+- MySQL/MariaDB: `INSERT IGNORE`, `LOAD DATA`, `HANDLER`, `CREATE/DROP EVENT`,
+  `CREATE/DROP SPATIAL`, `CHECK TABLE`, and multi-option `SHOW` forms beyond
+  `ShowStmt`. `RETURNING` is rejected for MySQL and supported for MariaDB.
+- SQLite: trigger bodies are parsed as statements only inside `BEGIN ... END`;
+  `ALTER TABLE` is limited to ADD/DROP/RENAME COLUMN and RENAME TO; complex
+  `CREATE VIRTUAL TABLE` module arguments may degrade to expression/column
+  nodes; there is no `DELETE ... USING`.
+- DuckDB: external-resource DDL outside `INSTALL`/`LOAD`/`CREATE SECRET`/
+  `CREATE TYPE` (`ATTACH`/`DETACH ... IF EXISTS`, `SUMMARIZE`/`DESCRIBE`,
+  `PIVOT`/`UNPIVOT`, and `CREATE SECRET`/`TYPE` are parsed).
+- ClickHouse: `KILL`, `WATCH`, `ALTER TABLE ... FREEZE/UNFREEZE` and other
+  actions outside `AlterAction` (`CREATE DICTIONARY`, `SYSTEM`, `EXISTS`,
+  `EXCHANGE TABLES`/`DICTIONARIES`, `ON CLUSTER`, and `CREATE TABLE ... AS
+  table_function` are parsed).
 - Over-accepted in the current grammar:
   - `NULLS FIRST`/`LAST`, `OVER`, and bracket array literals still parse broadly
     in expression position (though `FILTER`/`OVER`/`WITHIN GROUP` are now rejected on
@@ -239,13 +253,16 @@ are not silently re-emitted as opaque bodies unless listed as opaque.
     PostgreSQL, DuckDB, and (with `OVER`) MariaDB, `FILTER` is gated to PostgreSQL/SQLite/DuckDB/ClickHouse,
     `CREATE [TEMP|TEMPORARY|UNLOGGED]` is validated per object type and dialect, and
     PostgreSQL `ALTER TABLE RENAME` is rejected when combined with other actions.
-  - Remaining broader productions: multi-name `DROP TABLE`, SQLite `REFERENCES schema.t`
-    and `CREATE TABLE (cols) AS SELECT`, and some `ALTER TABLE` action combinations are
-    broader than individual engines' own grammars.
-- Lexical over-acceptance: MySQL/MariaDB `--` starts a line comment even without
-  the following whitespace/control byte their lexers require; `N'...'`,
-  `B'...'`, and `X'...'` literals are lexed for every dialect; and
-  `U&"..."`/`U&'...'` PostgreSQL Unicode escapes are not recognized as a unit.
+  - Dialect-gated structures: multi-name `DROP TABLE` (`dropMultiTarget = Unsupported` on
+    SQLite/DuckDB), SQLite `REFERENCES schema.t` (`tblForeignKeyAllowSchemaQual = Unsupported`),
+    SQLite `CREATE TABLE (cols) AS SELECT` (`tblCtasColumnList = Unsupported`), transaction
+    verbs/clauses (`TransactionGrammar`), and keyword built-ins (`SpecialFuncs.hs`) are now
+    gated per engine; remaining broader productions are primarily obscure `ALTER TABLE` action
+    combinations and minor utility suboptions.
+- Lexical isolation (`LexicalProfile`): MySQL/MariaDB `--` requires a following
+  whitespace/control byte (`lexDashDashRequiresSpace = True`), prefixed
+  `B'`/`X'`/`N'`/`E'` and `U&'...'`/`U&"..."` literals are dialect-gated, and
+  ClickHouse `.:`, PG/DuckDB `=>`, and SQLite `[...]` are gated per dialect.
 
 ## Seed conformance corpus
 
@@ -255,14 +272,14 @@ SQL whose blocks can also be fed directly to the real engine CLIs.
 
 | File | Cases | Units | Status |
 | --- | ---: | ---: | --- |
-| `test/seeds/postgresql.sql` | 17 | 41 | representative branches + shared cases |
-| `test/seeds/mysql.sql` | 9 | 20 | representative branches + shared cases |
-| `test/seeds/mariadb.sql` | 10 | 21 | representative branches + shared cases |
-| `test/seeds/sqlite.sql` | 13 | 32 | representative branches + shared cases |
-| `test/seeds/duckdb.sql` | 12 | 29 | representative branches + shared cases |
-| `test/seeds/clickhouse.sql` | 13 | 25 | representative branches + shared cases |
-| `test/seeds/invalid.sql` | 16 | 16 | curated parser rejects |
-| **Total** | **90** | **184** | **FULL — validated live against all six engines** |
+| `test/seeds/postgresql.sql` | 19 | 52 | representative branches + shared cases |
+| `test/seeds/mysql.sql` | 10 | 22 | representative branches + shared cases |
+| `test/seeds/mariadb.sql` | 11 | 23 | representative branches + shared cases |
+| `test/seeds/sqlite.sql` | 14 | 35 | representative branches + shared cases |
+| `test/seeds/duckdb.sql` | 14 | 35 | representative branches + shared cases |
+| `test/seeds/clickhouse.sql` | 15 | 33 | representative branches + shared cases |
+| `test/seeds/invalid.sql` | 71 | 71 | curated parser rejects |
+| **Total** | **154** | **271** | **FULL — validated live against all six engines** |
 
 ### Block format
 
@@ -298,13 +315,13 @@ Dockerfiles and zero test-oracle linkage in production binaries.
 
 | Dialect | Representative branches covered | Explicitly not yet covered |
 | --- | --- | --- |
-| PostgreSQL | identity/generated/`UNLOGGED` table DDL; `INCLUDE` + partial index; `CREATE STATISTICS`; materialized views + `REFRESH`; range partitions; RLS/`POLICY`/`RULE`; `ON CONFLICT (key)` & `ON CONSTRAINT`; shared `MERGE`; `COPY`; `PREPARE`/`EXECUTE`/`DEALLOCATE`; transaction modes/savepoints; `FILTER`, `WITHIN GROUP`, `FOR NO KEY UPDATE SKIP LOCKED`, `DISTINCT ON`; dollar/E/UTF-8 lexical; sequence/view/rename/CTE/`RETURNING`/`LIMIT` | broader `ALTER TABLE` action combinations; `CREATE DOMAIN`/`TYPE`/`OPERATOR`/`CONVERSION` edge options |
-| MySQL | table options, prefix/fulltext keys, MySQL 8.0 collation; shared fulltext/hash index and `ALTER ... ALGORITHM`; before-insert trigger; `ON DUPLICATE KEY UPDATE`; multi-table `UPDATE`; `VALUES ROW`; `DELIMITER $$` procedure, `//` function, and glued `AS a$$` tail; UTF-8 introducer/cast; shared view, rename, recursive CTE, comma/offset limits | view algorithms and standalone `ALTER` DDL; multi-table `DELETE`; utility `PREPARE`/`SET`/`EXPLAIN`/`ANALYZE`/`OPTIMIZE`/`SHOW`; JSON query forms; window aggregates; `INSERT ... RETURNING` is a curated reject only |
-| MariaDB | shared sequence with PostgreSQL/DuckDB; shared fulltext/hash index with MySQL; shared `ALTER ... ALGORITHM`; `INSERT ... RETURNING` shared with PostgreSQL/SQLite/DuckDB; `WITHIN GROUP (ORDER BY ...) OVER ()`; `PREPARE ... FROM` expression; `//` routine and glued `$$` tail; UTF-8 introducer/cast; shared view/rename/recursive CTE/limits | `UPDATE`/`DELETE ... RETURNING`; `TABLE` query; virtual-column `ALTER`; utility `SET`/`ANALYZE`/`OPTIMIZE`; JSON/fulltext query forms |
-| SQLite | `STRICT` table; shared partial index; `ALTER ADD`/`DROP`/`RENAME COLUMN`; upsert + `RETURNING`; opaque trigger body; `PRAGMA`/`ATTACH`/`DETACH`/`VACUUM`; `BEGIN IMMEDIATE` + savepoints; window aggregates + `FILTER`; recursive CTE; comma vs `OFFSET` limits; bracket vs double-quote + UTF-8/blob lexical; shared view | virtual tables/FTS (deliberately excluded until optional build features are verified); `RIGHT`/`FULL` joins |
-| DuckDB | `CREATE MACRO`, `CREATE OR REPLACE` table/macro; shared view; `INSERT`/`DELETE`/`UPDATE ... FROM ... RETURNING`; `FROM`-first query; `PIVOT`; `QUALIFY`; `ASOF RIGHT JOIN`; `ATTACH`/`DETACH`/`PRAGMA`/`PREPARE`/`EXECUTE`/`DEALLOCATE`; `COPY`; `GROUPING SETS`; nested block comments, dollar/E lexical, sequence/merge/upsert/rename/CTE/limits | nested `STRUCT`/`LIST` probes (removed as ambiguous for the initial corpus); temporal/ASOF edge variants |
-| ClickHouse | MergeTree with projection/TTL/settings; `CREATE [OR REPLACE] FUNCTION` lambda; materialized view `TO`; `INSERT SELECT`; `ALTER ... UPDATE`/`DELETE`; `OPTIMIZE ... FINAL`; `FROM`-first query; `PREWHERE`/`ARRAY JOIN`/`SETTINGS`/`FORMAT`; `FILTER`; `.:` typed path cast; `arrayMap` lambda; `GLOBAL`/`ANY`/`ANTI`/`SEMI`/`ASOF` joins; `GROUPING SETS` and trailing select-list comma; `DETACH`/`ATTACH`; UTF-8/cast/bare select; `DISTINCT ON`, `QUALIFY`, view | JSON/Dynamic options; `FORMAT` variants beyond `Null`; `ON CLUSTER` |
-| Curated rejects | `DELIMITER;`; malformed `ALTER ... DROP KEY`; `BEFORE SELECT` trigger; missing routine body; `BEGIN FOOBAR`; ClickHouse `DROP MATERIALIZED VIEW`; SQLite `DELETE ... USING`; MySQL `INSERT ... RETURNING`; DuckDB `SAVEPOINT`; `NATURAL JOIN ... ON/USING`; non-locking `FOR UPDATE`; `CREATE TEMP POLICY`; PG multi-action `ALTER RENAME`; SQLite/MySQL and bare MariaDB `WITHIN GROUP`; `CROSS JOIN ... ON` | None — all six target engines are validated live via `occam-test` in `.#syntax` |
+| PostgreSQL | identity/generated/`UNLOGGED` table DDL; `INCLUDE` + partial index; `CREATE STATISTICS`; materialized views + `REFRESH`; range partitions; RLS/`POLICY`/`RULE`; `COMMENT ON` (table/view/column/type/policy/schema); `VACUUM` options; `REINDEX`; `ON CONFLICT (key)` & `ON CONSTRAINT`; shared `MERGE`; `COPY`; `PREPARE`/`EXECUTE`/`DEALLOCATE`; transaction modes/savepoints; `FILTER`, `WITHIN GROUP`, `FOR NO KEY UPDATE SKIP LOCKED`, `DISTINCT ON`; dollar/E/U&/UTF-8 lexical; sequence/view/rename/CTE/`RETURNING`/`LIMIT` | broader `ALTER TABLE` action combinations; `CREATE DOMAIN`/`TYPE`/`OPERATOR`/`CONVERSION` edge options |
+| MySQL | table options, prefix/fulltext keys, MySQL 8.0/8.4 collation; shared fulltext/hash index and `ALTER ... ALGORITHM`; before-insert trigger; `ON DUPLICATE KEY UPDATE`; multi-table `UPDATE`; `VALUES ROW`; `DO` & `INTERVAL <expr> <unit>`; `DELIMITER $$` procedure, `//` function, and glued `AS a$$` tail; UTF-8 introducer/cast; shared view, rename, recursive CTE, comma/offset limits | view algorithms and standalone `ALTER` DDL; multi-table `DELETE`; utility `PREPARE`/`SET`/`EXPLAIN`/`ANALYZE`/`OPTIMIZE`/`SHOW`; JSON query forms; window aggregates; `INSERT ... RETURNING` is a curated reject only |
+| MariaDB | shared sequence with PostgreSQL/DuckDB; shared fulltext/hash index with MySQL; shared `ALTER ... ALGORITHM`; `GENERATED ALWAYS AS ROW START/END` + `PERIOD FOR SYSTEM_TIME` + `WITH SYSTEM VERSIONING`; `INSERT ... RETURNING` shared with PostgreSQL/SQLite/DuckDB; `WITHIN GROUP (ORDER BY ...) OVER ()`; `PREPARE ... FROM` expression; `DO` & `INTERVAL <expr> <unit>`; `//` routine and glued `$$` tail; UTF-8 introducer/cast; shared view/rename/recursive CTE/limits | `UPDATE`/`DELETE ... RETURNING`; `TABLE` query; virtual-column `ALTER`; utility `SET`/`ANALYZE`/`OPTIMIZE`; JSON/fulltext query forms |
+| SQLite | `STRICT` table; shared partial index; `ALTER ADD`/`DROP`/`RENAME COLUMN`; upsert + `RETURNING`; opaque trigger body; `PRAGMA`/`ATTACH`/`DETACH`/`VACUUM`/`REINDEX`; `BEGIN IMMEDIATE` + savepoints; window aggregates + `FILTER`; recursive CTE; comma vs `OFFSET` limits; bracket vs double-quote + UTF-8/blob lexical; shared view | virtual tables/FTS (deliberately excluded until optional build features are verified); `RIGHT`/`FULL` joins |
+| DuckDB | `CREATE MACRO`, `CREATE OR REPLACE` table/macro; shared view; `INSERT`/`DELETE`/`UPDATE ... FROM ... RETURNING`; `FROM`-first query; `PIVOT`; `QUALIFY`; `ASOF RIGHT JOIN`; `* EXCLUDE`/`* REPLACE`; list comprehensions (`[x FOR x IN xs IF ...]`); `SUMMARIZE`/`DESCRIBE`; `VACUUM (ANALYZE)`; `ATTACH`/`DETACH`/`PRAGMA`/`PREPARE`/`EXECUTE`/`DEALLOCATE`; `COPY`; `GROUPING SETS`; nested block comments, dollar/E lexical, sequence/merge/upsert/rename/CTE/limits | nested `STRUCT`/`LIST` probes (removed as ambiguous for the initial corpus); temporal/ASOF edge variants |
+| ClickHouse | MergeTree with projection/TTL (`TTL d + INTERVAL ...`)/settings; `MATERIALIZED`/`ALIAS` generated columns; `CREATE [OR REPLACE] FUNCTION` lambda; materialized view `TO`; `INSERT ... SELECT` & `INSERT ... FORMAT`/`SETTINGS`; `ALTER ... UPDATE`/`DELETE`; `OPTIMIZE ... FINAL`; `EXCHANGE TABLES`; `EXISTS`; `DROP DICTIONARY ... ON CLUSTER`; `FROM`-first query; `PREWHERE`/`ARRAY JOIN`/`SETTINGS`/`WITH TOTALS`/`LIMIT BY`/`FORMAT`; `* EXCEPT`/`* REPLACE`; `FILTER`; `.:` typed path cast; `arrayMap` lambda; `GLOBAL`/`ANY`/`ANTI`/`SEMI`/`ASOF` joins; `GROUPING SETS` and trailing select-list comma; `DETACH`/`ATTACH`; UTF-8/cast/bare select; `DISTINCT ON`, `QUALIFY`, view | JSON/Dynamic options |
+| Curated rejects | `DELIMITER;`; malformed `ALTER ... DROP KEY`; `BEFORE SELECT` trigger; missing routine body; `BEGIN FOOBAR`; ClickHouse `DROP MATERIALIZED VIEW`; SQLite `DELETE ... USING`; MySQL `INSERT ... RETURNING`; DuckDB `SAVEPOINT`; `NATURAL JOIN ... ON/USING`; non-locking `FOR UPDATE`; `CREATE TEMP POLICY`; PG multi-action `ALTER RENAME`; SQLite/MySQL and bare MariaDB `WITHIN GROUP`; `CROSS JOIN ... ON`; cross-dialect `* EXCLUDE`/`* EXCEPT`, `LIMIT ... LIMIT BY`, non-ClickHouse `WITH TOTALS`, non-MariaDB `ROW START`, PG/SQLite `INTERVAL <n> DAY`, empty `VACUUM ()`, non-DuckDB/SQLite list comprehension; Phase 3 special built-ins & transactions (invalid `NORMALIZE` forms, non-`AS` `TREAT`, numeric/quoted `EXTRACT` fields, un-escaped `SUBSTRING ... SIMILAR`, `SUBSTRING(s FOR ...)`, empty/multi-arg `TRIM`, DuckDB bare `OVERLAY`, comma `POSITION`, dangling `XMLSERIALIZE ... NO`, `XMLTABLE ... NOT NULL NULL`, empty/mixed `JSON_OBJECT`, `JSON_EXISTS` `WRAPPER`/`RETURNING`, extra-arg/`EMPTY` `JSON_VALUE`, comma `JSON_OBJECTAGG`, unsupported `JSON_ARRAYAGG`, `JSON_SCALAR ... RETURNING`, SQLite `START TRANSACTION`, unchained `COMMIT AND CHAIN`) | None — all six target engines are validated live via `occam-test` in `.#syntax` |
 
 ## Verification
 
@@ -318,15 +335,15 @@ Dockerfiles and zero test-oracle linkage in production binaries.
   without Dockerfiles or C oracle linkage in production binaries.
 - `test/FrontendChecks.hs` covers span/UTF-8 boundaries, lexer dialect
   isolation, splitter boundaries/DELIMITER, and oracle-proof parity.
-- `test/FrontendSeedChecks.hs` runs the 6-dialect seed matrix (`90` cases /
-  `184` units) plus bidirectional positive/invalid/cross-dialect alignment across
+- `test/FrontendSeedChecks.hs` runs the 6-dialect seed matrix (`154` cases /
+  `271` units) plus bidirectional positive/invalid/cross-dialect alignment across
   all six live engines (`libpg_query`, `libduckdb`, `direct-sqlite`, plus
   ClickHouse 26.8, MySQL 8.4, and MariaDB 11.4 when `.#syntax` env vars are set).
 - `test/SyntaxAlignmentChecks.hs` checks `benchmarks/real_fuzz_corpus/*.sql`
   across all six dialects (`71` cases total), `test/seeds/regression_cases.sql`
-  (`PostgreSQL`, `DuckDB`, `ClickHouse`, `MySQL`, `MariaDB`), and 36
+  (`PostgreSQL`, `DuckDB`, `ClickHouse`, `MySQL`, `MariaDB`), and 42
   QuickCheck differential syntax fuzzing properties across all six engines
-  (100 tests each for PG/DuckDB/SQLite/MySQL/MariaDB, 25 tests each for
+  (100 tests each for PG/DuckDB/SQLite/MySQL/MariaDB, 50 tests each for
   ClickHouse).
 - `test/ParserChecks.hs` covers exact spans, precedence, error spans, dialect
   accept/reject, representative AST shapes, scripts, and all 71
@@ -336,6 +353,13 @@ Dockerfiles and zero test-oracle linkage in production binaries.
 - `test/FrontendCorpusChecks.hs` runs pure-Haskell corpus regression checks
   across all 71 `benchmarks/real_fuzz_corpus/*.sql` cases, `benchmarks/corpus/*.sql`,
   and the 528 regression SQL cases in `test/seeds/regression_cases.sql`.
+- `cabal run exe:occam-harness -- barrier-census benchmarks/real_fuzz_corpus --check`
+  (wired into `make census-check` and CI) verifies semantic barrier discipline on
+  the 71-case / 383-statement real-fuzz corpus: `syntax_errors: 0`,
+  `cases_with_global_fences: 20` (down from 40),
+  `cases_without_barrier_statements: 42`, `barrier_actions: 76` (down from 97),
+  and `UnknownStatementBarrier: 14` (down from 53), with zero circular `splitSQL`
+  pre-splitting in MySQL/MariaDB/ClickHouse oracle harnesses.
 - `cabal test occam-test --test-options='-p "Fuzz"'` runs generated reduction properties for all six
   dialects. The properties check statement counts, syntax, predicate
   preservation, size monotonicity, distractor removal, and fixed points.

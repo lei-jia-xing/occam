@@ -1,8 +1,18 @@
--- | CREATE TABLE, column, constraint, and table-option grammar.
+{- | CREATE TABLE, column, constraint, and table-option grammar.
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L3612,#L3814): https://www.postgresql.org/docs/18/sql-createtable.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L3217): https://dev.mysql.com/doc/refman/8.4/en/create-table.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L2494,#L6101): https://mariadb.com/kb/en/create-table/
+- SQLite 3.53 (version-3.53.3, src/parse.y#L208): https://www.sqlite.org/lang_createtable.html
+- DuckDB 1.5 (v1.5.5, third_party/libpg_query/grammar/grammar.y#L178): https://duckdb.org/docs/1.5/sql/statements/create_table
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/ParserCreateQuery.cpp#L599,#L750,#L1354): https://clickhouse.com/docs/sql-reference/statements/create/table
+-}
 module Occam.Frontend.Parser.DDL.CreateTable (
     ColumnDefOpts (..),
     parseCreateTable,
     parseIfNotExists,
+    parseOptionalOnCluster,
     parseColumnDef,
     parseColumnDefWith,
     parseTableConstraint,
@@ -14,14 +24,15 @@ module Occam.Frontend.Parser.DDL.CreateTable (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (join, unless, when)
+import Control.Monad (join, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Control.Monad.Trans.State.Strict (StateT, execStateT, modify')
 import Data.ByteString (ByteString)
-import Data.Foldable (find, traverse_)
+import Data.Foldable (find)
 import Data.Functor (($>))
 import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Set qualified as Set
 import Occam.Frontend.AST.DDL
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
@@ -29,19 +40,36 @@ import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query
-import Occam.Frontend.Span (ByteSpan (..), Located (..), spanIsEmpty)
-import Occam.Parser.Dialect (DialectFeature (..))
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Frontend.Span (ByteSpan (..), Located (..), spanIsEmpty, spanStart)
+import Occam.Parser.Grammar (
+    DefaultExprPolicy (..),
+    EngineClauseMode (..),
+    GrammarProfile (..),
+    TableGrammar (..),
+    TableOptionGrammar (..),
+    UtilityGrammar (..),
+ )
 
 -- | Consume @IF NOT EXISTS@ and report whether it was present.
 parseIfNotExists :: P Bool
 parseIfNotExists = isJust <$> whenWord "IF" (expectWordsCI ["NOT", "EXISTS"])
+
+-- | Consume optional ClickHouse @ON CLUSTER name@ clause when supported.
+parseOptionalOnCluster :: P ()
+parseOptionalOnCluster = do
+    hasOnCluster <- (&&) <$> wordIsCurrent "ON" <*> wordIsAt 1 "CLUSTER"
+    when hasOnCluster do
+        clTok <- expectWordCI "ON"
+        _ <- requireSupport (utilClickHouseOnCluster . gramUtility) (locSpan clTok) "ON CLUSTER"
+        _ <- expectWordCI "CLUSTER"
+        void parseNamePart
 
 data CreateTableTail = CreateTableTail
     { cttOptions :: ![Located TableOption]
     , cttEngine :: !(Maybe OpaqueBody)
     , cttSettings :: ![Located SettingItem]
     , cttPartitionBy :: !(Maybe (Located PartitionBy))
+    , cttPartitionSpec :: !(Maybe OpaqueBody)
     , cttAs :: !(Maybe (Located Query))
     , cttWithData :: !(Maybe Bool)
     }
@@ -51,17 +79,22 @@ parseCreateTable :: P CreateTable
 parseCreateTable = do
     ifNotExists <- parseIfNotExists
     name <- parseName
+    parseOptionalOnCluster
     hasParens <- (== Just TokLParen) <$> peekToken
     elements <- parseOptParenList parseTableElement
     when (hasParens && null elements) $
-        requireDialectP [PostgreSQL] (locSpan name) "empty column list in CREATE TABLE"
+        void
+            (requireSupport (tblEmptyColumnList . gramTable) (locSpan name) "empty column list in CREATE TABLE")
     partOf <-
         if hasParens
             then pure Nothing
             else whenWordTok "PARTITION" \tok -> do
-                requireDialectP [PostgreSQL] (locSpan tok) "PARTITION OF"
+                _ <- requireSupport (tblPartitionOf . gramTable) (locSpan tok) "PARTITION OF"
                 parsePartitionOf (locSpan tok)
-    tailInfo <- execStateT parseCreateTableTail (CreateTableTail [] Nothing [] Nothing Nothing Nothing)
+    tailInfo <-
+        execStateT parseCreateTableTail (CreateTableTail [] Nothing [] Nothing Nothing Nothing Nothing)
+    when (hasParens && isJust (cttAs tailInfo)) $
+        void (requireSupport (tblCtasColumnList . gramTable) (locSpan name) "CTAS column list")
     let hasBody =
             hasParens
                 || not (null elements)
@@ -80,6 +113,7 @@ parseCreateTable = do
             , createTableSettings = reverse (cttSettings tailInfo)
             , createTablePartitionOf = partOf
             , createTablePartitionBy = cttPartitionBy tailInfo
+            , createTablePartitionSpec = cttPartitionSpec tailInfo
             , createTableAs = cttAs tailInfo
             , createTableWithData = cttWithData tailInfo
             }
@@ -119,13 +153,15 @@ parseCreateTableTail =
             | asciiEqCI "SETTINGS" w -> do
                 items <- lift do
                     tok <- expectWordCI "SETTINGS"
-                    requireFeatureP FeaturePrewhereSettings (locSpan tok) "SETTINGS"
+                    _ <- requireSupport (tblOptSettings . tblOptions . gramTable) (locSpan tok) "SETTINGS"
                     parseCommaSeparated parseSettingItem
                 modify' (\s -> s {cttSettings = reverse items ++ cttSettings s})
                 parseCreateTableTail
             | asciiEqCI "PARTITION" w -> do
-                pg <- lift (isDialect PostgreSQL)
-                if pg
+                pgPart <- lift (allowSupport (tblOptPgPartitionBy . tblOptions . gramTable))
+                mysqlPart <- lift (allowSupport (tblPartitionSpecs . gramTable))
+                isPartBy <- lift (wordIsAt 1 "BY")
+                if pgPart
                     then do
                         partBy <- lift $ withLocated do
                             _ <- expectWordCI "PARTITION"
@@ -136,28 +172,33 @@ parseCreateTableTail =
                             PartitionBy (L (locSpan stratTok) stratRaw) <$> parseParenList parseExpr
                         modify' (\s -> s {cttPartitionBy = Just partBy})
                         parseCreateTableTail
-                    else do
-                        option <- lift parseTableOption
-                        modify' (\s -> s {cttOptions = option : cttOptions s})
-                        parseCreateTableTail
+                    else
+                        if mysqlPart && isPartBy
+                            then do
+                                (partBy, partSpec) <- lift parseMySQLPartitionSpec
+                                modify' (\s -> s {cttPartitionBy = Just partBy, cttPartitionSpec = partSpec})
+                                parseCreateTableTail
+                            else do
+                                option <- lift parseTableOption
+                                modify' (\s -> s {cttOptions = option : cttOptions s})
+                                parseCreateTableTail
             | asciiEqCI "ENGINE" w -> do
-                ch <- lift (isDialect ClickHouse)
-                if ch
-                    then do
+                mode <- lift (asksGrammar (tblOptEngineMode . tblOptions . gramTable))
+                case mode of
+                    EngineClickHouseExpr -> do
                         body <- lift do
-                            tok <- expectWordCI "ENGINE"
-                            requireFeatureP FeatureEngineClause (locSpan tok) "ENGINE clause"
+                            _ <- expectWordCI "ENGINE"
                             _ <- matchTok TokEq
                             b <- parseOpaqueUntil OpaqueEngineExpression ["AS", "SETTINGS", "TO", "POPULATE"]
                             when (spanIsEmpty (opaqueBodySpan b)) (unexpectedHere "expected an ENGINE expression")
                             pure b
                         modify' (\s -> s {cttEngine = Just body})
-                    else do
-                        option <- lift do
-                            currentWord >>= traverse_ \(engTok, _) ->
-                                requireFeatureP FeatureEngineClause (locSpan engTok) "ENGINE clause"
-                            parseTableOption
+                    EngineTableOption -> do
+                        option <- lift parseTableOption
                         modify' (\s -> s {cttOptions = option : cttOptions s})
+                    EngineNone -> lift do
+                        engTok <- expectWordCI "ENGINE"
+                        unexpectedUnsupported engTok "ENGINE clause is not supported"
                 parseCreateTableTail
         Nothing -> pure ()
         Just _ ->
@@ -175,20 +216,87 @@ parseCreateTableTail =
 parseTableElement :: P (Located TableElement)
 parseTableElement = do
     mw <- currentHeadWord
-    clickhouse <- isDialect ClickHouse
+    skippingIdx <- allowSupport (tblInlineSkippingIndex . gramTable)
+    periodFor <- allowSupport (tblPeriodFor . gramTable)
+    isPeriodFor <- (&&) <$> wordIsCurrent "PERIOD" <*> wordIsAt 1 "FOR"
     case mw of
         Just w
             | asciiEqCI "PROJECTION" w -> rewrap TableElementProjection <$> parseProjectionDef
-            | clickhouse && asciiEqCI "INDEX" w ->
+            | skippingIdx && asciiEqCI "INDEX" w ->
                 rewrap TableElementSkippingIndex <$> parseSkippingIndex
+            | periodFor && isPeriodFor -> parsePeriodForElement
             | startsTableConstraint w -> rewrap TableElementConstraint <$> parseTableConstraint
         _ -> rewrap TableElementColumn <$> parseColumnDef
+
+parsePeriodForElement :: P (Located TableElement)
+parsePeriodForElement = withLocated do
+    _ <- expectWordCI "PERIOD"
+    _ <- expectWordCI "FOR"
+    nextTok <- peekToken
+    mName <- case nextTok of
+        Just TokLParen -> pure Nothing
+        _ -> Just <$> parseNamePart
+    _ <- expectTok TokLParen
+    col1 <- parseNamePart
+    _ <- expectTok TokComma
+    col2 <- parseNamePart
+    _ <- expectTok TokRParen
+    pure (TableElementPeriod mName col1 col2)
+
+parseMySQLPartitionSpec :: P (Located PartitionBy, Maybe OpaqueBody)
+parseMySQLPartitionSpec = do
+    partBy <- withLocated do
+        _ <- expectWordCI "PARTITION"
+        _ <- expectWordCI "BY"
+        _ <- matchWordCI "LINEAR"
+        (stratTok, stratRaw) <-
+            matchAnyWordCI ["HASH", "KEY", "RANGE", "LIST"]
+                >>= maybe (unexpectedHere "expected HASH, KEY, RANGE, or LIST after PARTITION BY") pure
+        _ <- matchWordCI "COLUMNS"
+        _ <- whenWord "ALGORITHM" (expectTok TokEq *> parseExpr)
+        exprs <- parseOptParenList parseExpr
+        pure (PartitionBy (L (locSpan stratTok) stratRaw) exprs)
+    hasTail <-
+        (||)
+            <$> ((||) <$> wordIsCurrent "PARTITIONS" <*> wordIsCurrent "SUBPARTITION")
+            <*> ((== Just TokLParen) <$> peekToken)
+    mSpec <-
+        if hasTail
+            then do
+                start <- currentSpan
+                _ <- whenWord "PARTITIONS" parseExpr
+                _ <- whenWord "SUBPARTITION" do
+                    _ <- expectWordCI "BY"
+                    _ <- matchWordCI "LINEAR"
+                    _ <-
+                        matchAnyWordCI ["HASH", "KEY"]
+                            >>= maybe (unexpectedHere "expected HASH or KEY after SUBPARTITION BY") pure
+                    _ <- whenWord "ALGORITHM" (expectTok TokEq *> parseExpr)
+                    _ <- parseOptParenList parseExpr
+                    void (whenWord "SUBPARTITIONS" parseExpr)
+                _ <- whenTok TokLParen consumeBalancedAfterLParen
+                end <- lastConsumedEnd
+                let sp = ByteSpan (spanStart start) (max (spanStart start) end)
+                pure (if spanIsEmpty sp then Nothing else Just (OpaqueBody sp OpaquePartitionSpec))
+            else pure Nothing
+    pure (partBy, mSpec)
+    where
+        consumeBalancedAfterLParen = go (1 :: Int)
+            where
+                go !depth
+                    | depth <= 0 = pure ()
+                    | otherwise =
+                        peekTok >>= \case
+                            Nothing -> unexpectedHere "unclosed '(' in partition specification"
+                            Just (L _ TokLParen) -> advanceTok *> go (depth + 1)
+                            Just (L _ TokRParen) -> advanceTok *> go (depth - 1)
+                            Just _ -> advanceTok *> go depth
 
 -- | ClickHouse inline @INDEX name expr TYPE type(...) [GRANULARITY n]@.
 parseSkippingIndex :: P (Located SkippingIndex)
 parseSkippingIndex = withLocated do
     tok <- expectWordCI "INDEX"
-    requireDialectP [ClickHouse] (locSpan tok) "inline data-skipping index"
+    _ <- requireSupport (tblInlineSkippingIndex . gramTable) (locSpan tok) "inline data-skipping index"
     namePart <- parseNamePart
     expr <- parseExpr
     _ <- expectWordCI "TYPE"
@@ -200,7 +308,7 @@ parseSkippingIndex = withLocated do
 parseProjectionDef :: P (Located ProjectionDef)
 parseProjectionDef = withLocated do
     tok <- expectWordCI "PROJECTION"
-    requireDialectP [ClickHouse] (locSpan tok) "PROJECTION"
+    _ <- requireSupport (tblInlineProjection . gramTable) (locSpan tok) "PROJECTION"
     namePart <- parseNamePart
     ProjectionDef namePart <$> inParens parseQuery
 
@@ -221,7 +329,7 @@ parseTableConstraint = withLocated do
             using <- wordIsCurrent "USING"
             if using then pure Nothing else parseOptionalConstraintName
         parseMethod = whenWordTok "USING" \tok -> do
-            requireDialectP [MySQL, MariaDB] (locSpan tok) "index method"
+            _ <- requireSupport (tblInlineIndexMethod . gramTable) (locSpan tok) "index method"
             parseNamePart
         parseKey ctor = do
             indexName <- parseIndexName
@@ -232,7 +340,11 @@ parseTableConstraint = withLocated do
             pure (ctor (ConstraintIndexOptions cName indexName (method <|> trailingMethod)) keys)
         parseUsingIndex isPrimary = do
             usingTok <- expectWordCI "USING"
-            requireDialectP [PostgreSQL] (locSpan usingTok) "USING INDEX constraint"
+            _ <-
+                requireSupport
+                    (tblInlineConstraintUsingIndex . gramTable)
+                    (locSpan usingTok)
+                    "USING INDEX constraint"
             _ <- expectWordCI "INDEX"
             idxName <- parseNamePart
             _ <- whenWord "NOT" (expectWordCI "DEFERRABLE")
@@ -258,7 +370,7 @@ parseTableConstraint = withLocated do
         onWord "CHECK" (TableConstraintCheck cName <$> inParens parseExpr)
         onWords ["KEY", "INDEX"] \_ _ -> parseKey TableConstraintIndex
         onWordTok "FULLTEXT" \tok -> do
-            requireFeatureP FeatureFulltextIndex (locSpan tok) "FULLTEXT index"
+            _ <- requireSupport (tblInlineFulltextIndex . gramTable) (locSpan tok) "FULLTEXT index"
             _ <- matchAnyWordCI ["KEY", "INDEX"]
             parseKey TableConstraintIndex
         onWord "LIKE" (TableConstraintLike <$> parseName <*> parseTableLikeOptions)
@@ -300,19 +412,28 @@ parseColumnDefWith :: ColumnDefOpts -> P (Located ColumnDef)
 parseColumnDefWith opts = withLocated do
     namePart <- parseNamePart
     mt <- peekTok
-    mType <- if tokenStartsType mt then Just <$> parseTypeName else pure Nothing
+    startsType <- tokenStartsTypeP mt
+    mType <- if startsType then Just <$> parseTypeName else pure Nothing
     constraints <- parseColumnConstraints opts []
-    clickhouse <- isDialect ClickHouse
+    allowColSettings <- allowSupport (tblColumnSettings . gramTable)
     settings <-
-        if clickhouse
+        if allowColSettings
             then fromMaybe [] <$> whenWord "SETTINGS" (parseCommaSeparated parseSettingItem)
             else pure []
     pure (ColumnDef namePart mType constraints settings)
 
-tokenStartsType :: Maybe SpannedToken -> Bool
-tokenStartsType (Just (L _ (TokWord wt))) =
-    maybe True (not . wordIn columnConstraintStarters . wordRaw) (unquotedWord wt)
-tokenStartsType _ = False
+tokenStartsTypeP :: Maybe SpannedToken -> P Bool
+tokenStartsTypeP (Just (L _ (TokWord wt))) =
+    case unquotedWord wt of
+        Nothing -> pure True
+        Just uw -> do
+            let raw = wordRaw uw
+            if wordIn columnConstraintStarters raw
+                then pure False
+                else do
+                    allowCH <- allowSupport (tblClickHouseColumnClauses . gramTable)
+                    pure (not (allowCH && wordIn ["MATERIALIZED", "ALIAS", "CODEC", "TTL"] raw))
+tokenStartsTypeP _ = pure False
 
 columnConstraintStarters :: [ByteString]
 columnConstraintStarters =
@@ -347,14 +468,22 @@ parseColumnConstraints opts acc =
                 pure (reverse acc)
             | Just uw <- unquotedWord wt
             , asciiEqCI "SETTINGS" (wordRaw uw) -> do
-                ch <- isDialect ClickHouse
-                if ch
+                allowColSettings <- allowSupport (tblColumnSettings . gramTable)
+                if allowColSettings
                     then pure (reverse acc)
                     else unexpectedHere "expected a column constraint, ',' or ')'"
             | Just uw <- unquotedWord wt
             , asciiEqCI "EPHEMERAL" (wordRaw uw) -> do
-                ch <- isDialect ClickHouse
-                if ch
+                allowColEphemeral <- allowSupport (tblColumnEphemeral . gramTable)
+                if allowColEphemeral
+                    then do
+                        constraint <- parseColumnConstraint (cdoAllowReferences opts)
+                        parseColumnConstraints opts (constraint : acc)
+                    else unexpectedHere "expected a column constraint, ',' or ')'"
+            | Just uw <- unquotedWord wt
+            , wordIn ["MATERIALIZED", "ALIAS", "CODEC", "TTL"] (wordRaw uw) -> do
+                allowCH <- allowSupport (tblClickHouseColumnClauses . gramTable)
+                if allowCH
                     then do
                         constraint <- parseColumnConstraint (cdoAllowReferences opts)
                         parseColumnConstraints opts (constraint : acc)
@@ -370,7 +499,7 @@ parseColumnConstraint allowReferences = do
     start <- currentSpan
     locatedSpanning start =<< evalContT do
         onWordTok "CONSTRAINT" \tok -> do
-            requireNonClickHouseColumnConstraint tok "named column constraint"
+            requireStandardColumnConstraint tok "named column constraint"
             namePart <- parseNamePart
             ColumnConstraintNamed namePart . locValue <$> parseColumnConstraint allowReferences
         onWord "NOT" do
@@ -381,29 +510,38 @@ parseColumnConstraint allowReferences = do
         onWord "NULL" (withConflict ColumnConstraintNull)
         onWordTok "DEFAULT" \tok -> do
             expr <- parseExpr
-            mysql <- isDialect MySQL
-            when (mysql && not (isValidMySQLDefaultExpr (locValue expr))) $
-                throwParse
-                    ParseUnsupported
-                    (locSpan tok)
-                    "MySQL DEFAULT requires a literal, CURRENT_TIMESTAMP, or parenthesized expression"
+            defaultPolicy <- asksGrammar (tblColumnDefaultPolicy . gramTable)
+            case defaultPolicy of
+                DefaultExprAny -> pure ()
+                DefaultExprMySQLValid ->
+                    unless (isValidMySQLDefaultExpr (locValue expr)) $
+                        throwParse
+                            ParseUnsupported
+                            (locSpan tok)
+                            "MySQL DEFAULT requires a literal, CURRENT_TIMESTAMP, or parenthesized expression"
+                DefaultExprSqliteLiteralOrParen ->
+                    unless (isValidSqliteDefaultExpr (locValue expr)) $
+                        throwParse
+                            ParseUnsupported
+                            (locSpan tok)
+                            "SQLite DEFAULT requires a literal, signed number, bare identifier, or parenthesized expression"
             pure (ColumnConstraintDefault expr)
         onWord "PRIMARY" do
             _ <- expectWordCI "KEY"
             ac <- currentHeadWord
             when (maybe False (wordIn ["ASC", "DESC"]) ac) $ do
                 sp <- currentSpan
-                requireDialectP [SQLite] sp "sorted column PRIMARY KEY"
+                void (requireSupport (tblColumnSortedPrimaryKey . gramTable) sp "sorted column PRIMARY KEY")
             direction <- parseSortDirection
             withConflict (ColumnConstraintPrimaryKey direction)
         onWordTok "UNIQUE" \tok -> do
-            requireNonClickHouseColumnConstraint tok "column UNIQUE constraint"
+            requireStandardColumnConstraint tok "column UNIQUE constraint"
             matchWordCI "KEY" *> withConflict ColumnConstraintUnique
         onWordTok "CHECK" \tok -> do
-            requireNonClickHouseColumnConstraint tok "column CHECK constraint"
+            requireStandardColumnConstraint tok "column CHECK constraint"
             ColumnConstraintCheck <$> inParens parseExpr
         onWordTok "REFERENCES" \tok -> do
-            requireNonClickHouseColumnConstraint tok "column REFERENCES constraint"
+            requireStandardColumnConstraint tok "column REFERENCES constraint"
             unless allowReferences $
                 throwParse
                     ParseUnsupported
@@ -412,13 +550,14 @@ parseColumnConstraint allowReferences = do
             ColumnConstraintReferences <$> (locatedSpanning (locSpan tok) =<< parseForeignKeyRefAfter)
         onWord "COLLATE" (ColumnConstraintCollate <$> parseNameOrLiteralRaw)
         onWordTok "KEY" \tok ->
-            requireDialectP [MySQL, MariaDB] (locSpan tok) "column KEY attribute" $> ColumnConstraintKey
+            requireSupport (tblColumnKeyAttr . gramTable) (locSpan tok) "column KEY attribute"
+                $> ColumnConstraintKey
         onWord "BINARY" (pure ColumnConstraintBinary)
         onWords ["AUTO_INCREMENT", "AUTOINCREMENT"] \tok _ -> do
-            requireNonClickHouseColumnConstraint tok "AUTO_INCREMENT"
+            requireStandardColumnConstraint tok "AUTO_INCREMENT"
             pure ColumnConstraintAutoIncrement
         onWordTok "GENERATED" \tok -> do
-            requireNonClickHouseColumnConstraint tok "GENERATED column"
+            requireStandardColumnConstraint tok "GENERATED column"
             isAlways <- evalContT do
                 onWord "ALWAYS" (pure True)
                 onWord "BY" (expectWordCI "DEFAULT" $> False)
@@ -426,21 +565,34 @@ parseColumnConstraint allowReferences = do
             _ <- expectWordCI "AS"
             evalContT do
                 onWordTok "IDENTITY" \idTok -> do
-                    requireDialectP [PostgreSQL] (locSpan idTok) "GENERATED ... AS IDENTITY"
+                    _ <-
+                        requireSupport (tblColumnGeneratedIdentity . gramTable) (locSpan idTok) "GENERATED ... AS IDENTITY"
                     opts <- whenTok TokLParen (parseTableOptionList [] <* expectTok TokRParen)
                     pure (ColumnConstraintIdentity isAlways (maybe [] reverse opts))
+                onWordTok "ROW" \rowTok -> do
+                    _ <-
+                        requireSupport
+                            (tblGeneratedRowStartEnd . gramTable)
+                            (locSpan rowTok)
+                            "GENERATED ALWAYS AS ROW START/END"
+                    unless isAlways $
+                        unexpectedHere "GENERATED BY DEFAULT does not support ROW START/END"
+                    (_, kw) <-
+                        matchAnyWordCI ["START", "END"]
+                            >>= maybe (unexpectedHere "expected START or END after ROW") pure
+                    pure (ColumnConstraintGeneratedRow (asciiEqCI "START" kw))
                 lift do
                     unless isAlways $
                         unexpectedHere "GENERATED BY DEFAULT requires AS IDENTITY"
                     parseGeneratedBody
         onWord "AS" parseGeneratedBody
         onWordTok "ON" \tok -> do
-            requireDialectP [MySQL, MariaDB] (locSpan tok) "column ON UPDATE"
+            _ <- requireSupport (tblColumnOnUpdate . gramTable) (locSpan tok) "column ON UPDATE"
             expectWordCI "UPDATE" *> (ColumnConstraintOnUpdate <$> parseExpr)
         onWord "COMMENT" (ColumnConstraintComment <$> parseExpr)
         onWord "CHARACTER" (expectWordCI "SET" *> (ColumnConstraintCharacterSet <$> parseNameOrLiteralRaw))
         onWordTok "EPHEMERAL" \tok -> do
-            requireDialectP [ClickHouse] (locSpan tok) "EPHEMERAL column"
+            _ <- requireSupport (tblColumnEphemeral . gramTable) (locSpan tok) "EPHEMERAL column"
             hasExpr <-
                 peekTok >>= \case
                     Nothing -> pure False
@@ -449,19 +601,48 @@ parseColumnConstraint allowReferences = do
                     Just (L _ (TokWord wt))
                         | Just uw <- unquotedWord wt
                         , wordIn
-                            (columnConstraintStarters ++ ["SETTINGS", "CODEC", "TTL", "EPHEMERAL", "CHARACTER", "BINARY", "KEY"])
+                            ( columnConstraintStarters
+                                ++ ["SETTINGS", "CODEC", "TTL", "EPHEMERAL", "MATERIALIZED", "ALIAS", "CHARACTER", "BINARY", "KEY"]
+                            )
                             (wordRaw uw) ->
                             pure False
                     _ -> pure True
             ColumnConstraintEphemeral <$> if hasExpr then Just <$> parseExpr else pure Nothing
+        onWordTok "MATERIALIZED" \tok -> do
+            _ <- requireSupport (tblClickHouseColumnClauses . gramTable) (locSpan tok) "MATERIALIZED column"
+            ColumnConstraintMaterialized <$> parseExpr
+        onWordTok "ALIAS" \tok -> do
+            _ <- requireSupport (tblClickHouseColumnClauses . gramTable) (locSpan tok) "ALIAS column"
+            ColumnConstraintAlias <$> parseExpr
+        onWordTok "CODEC" \tok -> do
+            _ <- requireSupport (tblClickHouseColumnClauses . gramTable) (locSpan tok) "CODEC column clause"
+            lp <- expectTok TokLParen
+            mClose <- peekToken
+            when (mClose == Just TokRParen) $
+                unexpectedHere "expected codec specification inside CODEC(...)"
+            consumeCodecParens 1
+            end <- lastConsumedEnd
+            pure (ColumnConstraintCodec (OpaqueBody (ByteSpan (spanStart (locSpan lp)) end) OpaqueCodecArgs))
+        onWordTok "TTL" \tok -> do
+            _ <- requireSupport (tblClickHouseColumnClauses . gramTable) (locSpan tok) "column TTL"
+            ColumnConstraintTtl <$> parseExpr
         lift (unexpectedHere "expected a column constraint")
     where
-        requireNonClickHouseColumnConstraint tok =
-            requireDialectP [PostgreSQL, MySQL, MariaDB, SQLite, DuckDB] (locSpan tok)
+        consumeCodecParens :: Int -> P ()
+        consumeCodecParens !depth
+            | depth <= 0 = pure ()
+            | otherwise =
+                peekTok >>= \case
+                    Nothing -> unexpectedHere "unclosed '(' in CODEC(...)"
+                    Just (L _ TokLParen) -> advanceTok *> consumeCodecParens (depth + 1)
+                    Just (L _ TokRParen) -> advanceTok *> consumeCodecParens (depth - 1)
+                    Just _ -> advanceTok *> consumeCodecParens depth
+        requireStandardColumnConstraint tok what =
+            void (requireSupport (tblColumnConstraintNamed . gramTable) (locSpan tok) what)
         withConflict constraint = do
-            sqlite <- isDialect SQLite
+            allowOnConflict <- allowSupport (tblColumnOnConflict . gramTable)
             onConflict <- (&&) <$> wordIsCurrent "ON" <*> wordIsAt 1 "CONFLICT"
-            if sqlite && onConflict
+            if allowOnConflict && onConflict
                 then do
                     expectWordsCI ["ON", "CONFLICT"]
                     action <- withLocated $ evalContT do
@@ -480,6 +661,7 @@ parseColumnConstraint allowReferences = do
             ExprBoolean _ -> True
             ExprParen _ -> True
             ExprTypedString {} -> True
+            ExprInterval (L _ inner) _ -> isValidMySQLDefaultExpr inner
             ExprCharsetString {} -> True
             ExprUnary op (L _ inner)
                 | op `elem` [UnaryPositive, UnaryNegate] ->
@@ -495,11 +677,24 @@ parseColumnConstraint allowReferences = do
                     | wordIn
                         ["CURRENT_TIMESTAMP", "NOW", "LOCALTIME", "LOCALTIMESTAMP", "UTC_TIMESTAMP", "UTC_DATE", "UTC_TIME"]
                         raw ->
-                        null (functionWithinGroup fn)
+                        null (functionParamArgs fn)
+                            && null (functionWithinGroup fn)
                             && isNothing (functionFilter fn)
                             && isNothing (functionOver fn)
                             && length (functionArgs fn) <= 1
                 _ -> False
+            _ -> False
+        isValidSqliteDefaultExpr = \case
+            ExprLiteral _ -> True
+            ExprNull -> True
+            ExprBoolean _ -> True
+            ExprParen _ -> True
+            ExprUnary op (L _ inner)
+                | op `elem` [UnaryPositive, UnaryNegate] ->
+                    case inner of
+                        ExprLiteral (Literal LitNumber _) -> True
+                        _ -> False
+            ExprColumn (L _ (Name [_])) -> True
             _ -> False
 
 parseNameOrLiteralRaw :: P (Located ByteString)
@@ -521,6 +716,13 @@ parseForeignKeyRef = withLocated (expectWordCI "REFERENCES" *> parseForeignKeyRe
 parseForeignKeyRefAfter :: P ForeignKeyRef
 parseForeignKeyRefAfter = do
     table <- parseName
+    when (length (nameParts (locValue table)) > 1) $
+        void
+            ( requireSupport
+                (tblForeignKeyAllowSchemaQual . gramTable)
+                (locSpan table)
+                "schema-qualified REFERENCES table"
+            )
     columns <- parseOptionalColumnNames
     go (ForeignKeyRef table columns Nothing Nothing Nothing Nothing Nothing)
     where
@@ -541,7 +743,7 @@ parseForeignKeyRefAfter = do
             when nextNot $
                 onWordTok "NOT" \tok -> expectWordCI "DEFERRABLE" *> parseDeferrability tok False ref
             onWordTok "INITIALLY" \tok -> do
-                requireDialectP [PostgreSQL, SQLite, DuckDB] (locSpan tok) "foreign key timing"
+                _ <- requireSupport (tblForeignKeyTiming . gramTable) (locSpan tok) "foreign key timing"
                 timing <- evalContT do
                     onWord "DEFERRED" (pure ForeignKeyInitiallyDeferred)
                     lift (expectWordCI "IMMEDIATE" $> ForeignKeyInitiallyImmediate)
@@ -549,33 +751,33 @@ parseForeignKeyRefAfter = do
             pure ref
 
         parseDeferrability tok deferrable ref = do
-            requireDialectP [PostgreSQL, SQLite, DuckDB] (locSpan tok) "foreign key deferrability"
+            _ <- requireSupport (tblForeignKeyDeferrable . gramTable) (locSpan tok) "foreign key deferrability"
             go ref {foreignKeyDeferrable = Just deferrable}
 
 parseForeignKeyAction :: P (Located ForeignKeyAction)
 parseForeignKeyAction = withLocated $ evalContT do
-    onWordTok "CASCADE" \tok -> rejectDuckDB tok "CASCADE" $> ForeignKeyAction ForeignKeyCascade
+    onWordTok "CASCADE" \tok -> rejectForbidden tok "CASCADE" $> ForeignKeyAction ForeignKeyCascade
     onWord "RESTRICT" (pure (ForeignKeyAction ForeignKeyRestrict))
     onWord "NO" (expectWordCI "ACTION" $> ForeignKeyAction ForeignKeyNoAction)
     onWordTok "SET" \tok -> do
         mNull <- matchWordCI "NULL"
         case mNull of
-            Just _ -> rejectDuckDB tok "SET NULL" $> ForeignKeyAction ForeignKeySetNull
+            Just _ -> rejectForbidden tok "SET NULL" $> ForeignKeyAction ForeignKeySetNull
             Nothing ->
-                expectWordCI "DEFAULT" *> rejectDuckDB tok "SET DEFAULT" $> ForeignKeyAction ForeignKeySetDefault
+                expectWordCI "DEFAULT" *> rejectForbidden tok "SET DEFAULT" $> ForeignKeyAction ForeignKeySetDefault
     lift (unexpectedHere "expected a foreign key action")
     where
-        rejectDuckDB tok action = do
-            duck <- isDialect DuckDB
+        rejectForbidden tok action = do
+            forbidden <- asksGrammar (tblForeignKeyForbiddenActions . gramTable)
             when
-                duck
-                (unexpectedUnsupported tok ("FOREIGN KEY ... " <> action <> " is not supported by DuckDB"))
+                (Set.member (asciiUpperBS action) forbidden)
+                (unexpectedUnsupported tok ("FOREIGN KEY ... " <> decodeBS action <> " is not supported"))
 
 -- | Parse PostgreSQL @WITH [NO] DATA@, returning 'Nothing' when absent.
 parseOptionalWithData :: P (Maybe Bool)
 parseOptionalWithData =
     whenWordTok "WITH" \tok -> do
-        requireDialectP [PostgreSQL] (locSpan tok) "WITH [NO] DATA"
+        _ <- requireSupport (tblCtasWithData . gramTable) (locSpan tok) "WITH [NO] DATA"
         noData <- isJust <$> matchWordCI "NO"
         _ <- expectWordCI "DATA"
         pure (not noData)
@@ -646,19 +848,30 @@ parseTableOption = withLocated do
 
 validateTableOptionName :: ByteSpan -> [Located NamePart] -> P ()
 validateTableOptionName sp parts
-    | anyWord "ENGINE" = requireFeatureP FeatureEngineClause sp "ENGINE table option"
+    | anyWord "ENGINE" = do
+        mode <- asksGrammar (tblOptEngineMode . tblOptions . gramTable)
+        when (mode == EngineNone) $
+            throwParse ParseUnsupported sp "ENGINE table option is not supported"
     | anyWord "CHARSET" || (anyWord "CHARACTER" && anyWord "SET") =
-        requireDialectP [MySQL, MariaDB] sp "CHARACTER SET table option"
-    | anyWord "AUTO_INCREMENT" = requireDialectP [MySQL, MariaDB] sp "AUTO_INCREMENT table option"
+        void (requireSupport (tblOptCharset . tblOptions . gramTable) sp "CHARACTER SET table option")
+    | anyWord "AUTO_INCREMENT" =
+        void
+            (requireSupport (tblOptAutoIncrement . tblOptions . gramTable) sp "AUTO_INCREMENT table option")
     | anyWord "SECONDARY_ENGINE" || anyWord "AUTOEXTEND_SIZE" =
-        requireDialectP [MySQL] sp "MySQL-only table option"
+        void (requireSupport (tblOptMySQLOnly . tblOptions . gramTable) sp "MySQL-only table option")
     | anyWord "ROW_FORMAT" || anyWord "KEY_BLOCK_SIZE" =
-        requireDialectP [MySQL, MariaDB] sp "MySQL table option"
+        void (requireSupport (tblOptMySQLCommon . tblOptions . gramTable) sp "MySQL table option")
     | anyWord "ORDER" || firstWord "BY" || anyWord "SAMPLE" || anyWord "TTL" =
-        requireDialectP [ClickHouse] sp "ClickHouse table clause"
-    | anyWord "STRICT" = requireDialectP [SQLite] sp "STRICT table option"
-    | anyWord "ROWID" = requireDialectP [SQLite] sp "SQLite table option"
-    | anyWord "INHERITS" = requireDialectP [PostgreSQL] sp "INHERITS table option"
+        void
+            (requireSupport (tblOptClickHouseClauses . tblOptions . gramTable) sp "ClickHouse table clause")
+    | anyWord "STRICT" =
+        void (requireSupport (tblOptSqliteStrict . tblOptions . gramTable) sp "STRICT table option")
+    | anyWord "ROWID" =
+        void (requireSupport (tblOptSqliteRowid . tblOptions . gramTable) sp "SQLite table option")
+    | anyWord "INHERITS" =
+        void (requireSupport (tblOptPgInherits . tblOptions . gramTable) sp "INHERITS table option")
+    | raws == ["WITH", "SYSTEM", "VERSIONING"] =
+        void (requireSupport (tblPeriodFor . gramTable) sp "WITH SYSTEM VERSIONING")
     | otherwise = pure ()
     where
         raws = map (namePartRaw . locValue) parts
@@ -680,11 +893,21 @@ parseTableOptionName = do
                         | otherwise -> pure [toPart tok]
                     Nothing -> pure []
             else
-                if asciiEqCI "NO" firstRaw
-                    then currentWord >>= maybe (pure []) (const ((: []) <$> parseNamePart))
-                    else case find (\(k, _) -> asciiEqCI k firstRaw) twoWordOptions of
-                        Just (_, second) -> optMatchedWord second
-                        Nothing -> pure []
+                if asciiEqCI "WITH" firstRaw
+                    then do
+                        isSysVer <- (&&) <$> wordIsCurrent "SYSTEM" <*> wordIsAt 1 "VERSIONING"
+                        if isSysVer
+                            then do
+                                sysTok <- expectWordCI "SYSTEM"
+                                verTok <- expectWordCI "VERSIONING"
+                                pure [toPart sysTok, toPart verTok]
+                            else pure []
+                    else
+                        if asciiEqCI "NO" firstRaw
+                            then currentWord >>= maybe (pure []) (const ((: []) <$> parseNamePart))
+                            else case find (\(k, _) -> asciiEqCI k firstRaw) twoWordOptions of
+                                Just (_, second) -> optMatchedWord second
+                                Nothing -> pure []
     pure (first : rest)
     where
         toPart tok = L (locSpan tok) (NamePart (tokenRaw tok) False)
@@ -700,6 +923,6 @@ parseTableOptionName = do
 -- | Reject PostgreSQL relation names with more than three identifier parts.
 validatePgRelationName :: Located Name -> P ()
 validatePgRelationName (L sp (Name parts)) = do
-    pg <- isDialect PostgreSQL
-    when (pg && length parts > 3) $
+    mMaxParts <- asksGrammar (tblMaxRelationParts . gramTable)
+    when (maybe False (length parts >) mMaxParts) $
         throwParse ParseUnsupported sp "improper qualified name (too many dotted names)"

@@ -261,6 +261,11 @@ unitSource ctx = unsafeSliceSpan (ctxUnitSpan ctx) (ctxSource ctx)
 unquoteNamePart :: AST.NamePart -> Text
 unquoteNamePart (AST.NamePart raw quoted)
     | not quoted = text
+    | T.length text >= 4
+    , let (pfx, rest) = T.splitAt 3 text
+    , pfx == "U&\"" || pfx == "u&\""
+    , Just (interior, '"') <- T.unsnoc rest =
+        T.replace "\"\"" "\"" interior
     | otherwise = case (T.uncons text, T.unsnoc (T.drop 1 text)) of
         (Just ('"', _), Just (interior, '"')) -> T.replace "\"\"" "\"" interior
         (Just ('`', _), Just (interior, '`')) -> T.replace "``" "`" interior

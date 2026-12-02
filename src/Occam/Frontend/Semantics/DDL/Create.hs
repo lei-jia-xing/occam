@@ -20,6 +20,7 @@ module Occam.Frontend.Semantics.DDL.Create (
     createMacroFacts,
     createVirtualTableFacts,
     createRuleFacts,
+    createPolicyFacts,
     createStatisticsFacts,
 ) where
 
@@ -60,7 +61,12 @@ import Occam.Frontend.Lexer (
  )
 import Occam.Frontend.Parser (ParsedScript (parsedScriptStatements), parseScript)
 import Occam.Frontend.Semantics.Expr (exprColumns)
-import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps, defineOrBarrier)
+import Occam.Frontend.Semantics.Facts (
+    appendFactBarriers,
+    appendFactOps,
+    defineOrBarrier,
+    replaceFactBarriers,
+ )
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
 import Occam.Frontend.Semantics.Pure (dedupPreserve, indexColumnIdent)
 import Occam.Frontend.Semantics.Query (
@@ -72,7 +78,13 @@ import Occam.Frontend.Semantics.Query (
     visitorReads,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanStart)
-import Occam.Parser.Dialect (DialectProfile (..), SemanticsProfile (..))
+import Occam.Parser.Dialect (
+    DialectProfile (..),
+    IndexScopeRule (..),
+    NamespaceRule (..),
+    SemanticsProfile (..),
+    TriggerScopeRule (..),
+ )
 import Occam.Parser.Types (SQLDialect (..))
 
 -- | True when @stmt@ forces an implicit commit in MySQL/MariaDB.
@@ -101,7 +113,7 @@ indexSchemaPlacement _ = Core.IndexTableSchema
 -- | Choose a table-scoped MySQL/MariaDB index reference or a named index reference.
 indexRef :: AnalysisContext -> Core.Name -> Maybe Core.NameRef -> Core.IndexRef
 indexRef ctx name mTable
-    | ctxDialect ctx `elem` [MySQL, MariaDB]
+    | semIndexScope (dialectSemantics (ctxProfile ctx)) == IndexTableOwned
     , Just table <- mTable
     , Just lastPart <- listToMaybe (reverse (Core.nameParts name)) =
         Core.TableIndex table lastPart
@@ -110,7 +122,7 @@ indexRef ctx name mTable
 -- | Choose PostgreSQL's table-scoped trigger reference or a standalone name.
 triggerRef :: AnalysisContext -> Core.Name -> Core.NameRef -> Core.TriggerRef
 triggerRef ctx name table
-    | ctxDialect ctx == PostgreSQL
+    | semTriggerScope (dialectSemantics (ctxProfile ctx)) == TriggerTableScoped
     , Just lastPart <- listToMaybe (reverse (Core.nameParts name)) =
         Core.TableTrigger table lastPart
     | otherwise = Core.NamedTrigger name
@@ -217,8 +229,11 @@ columnDefinition ctx col =
             AST.ColumnConstraintNotNull -> (True, hd, gen, refs, cons)
             AST.ColumnConstraintDefault _ -> (nn, True, gen, refs, cons)
             AST.ColumnConstraintGenerated _ _ -> (nn, True, True, refs, cons)
+            AST.ColumnConstraintGeneratedRow _ -> (nn, True, True, refs, cons)
             AST.ColumnConstraintIdentity _ _ -> (nn, True, True, refs, cons)
             AST.ColumnConstraintEphemeral mDef -> (nn, hd || isJust mDef, gen, refs, cons)
+            AST.ColumnConstraintMaterialized _ -> (nn, True, True, refs, cons)
+            AST.ColumnConstraintAlias _ -> (nn, True, True, refs, cons)
             AST.ColumnConstraintPrimaryKey _ ->
                 (True, hd, gen, refs, Core.PrimaryKeyConstraint mConstraintName [colName] : cons)
             AST.ColumnConstraintKey ->
@@ -337,7 +352,7 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             tableCatalogEffects ctx createStmt ct sources likeRef partParent inheritParents
         barriers' =
             addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts ++ parentBarriers ++ ddlBarriers)
-     in mergeNested (appendFactOps ddlOps (appendFactBarriers barriers' baseFacts)) nested
+     in mergeNested (appendFactOps ddlOps (replaceFactBarriers barriers' baseFacts)) nested
     where
         extractLike (L _ (AST.TableElementConstraint (L _ (AST.TableConstraintLike (L _ likeName) _)))) =
             relationRef ctx likeName
@@ -426,7 +441,7 @@ createViewFacts analyzeStmt ctx visitor createStmt cv baseFacts =
                 visitor
                 excluded
                 (Core.factBarriers baseFacts ++ nonMatCteBarriers ++ defBarriers)
-        facts = appendFactOps ops' (appendFactBarriers barriers' baseFacts)
+        facts = appendFactOps ops' (replaceFactBarriers barriers' baseFacts)
      in if materialized then mergeNested facts nested else facts
 
 viewCatalogEffects ::
@@ -514,7 +529,7 @@ createIndexFacts ctx visitor createStmt ci baseFacts =
                 visitor
                 [locSpan (AST.createIndexTable ci)]
                 (Core.factBarriers baseFacts ++ idxBarriers)
-     in appendFactOps ops' (appendFactBarriers barriers' baseFacts)
+     in appendFactOps ops' (replaceFactBarriers barriers' baseFacts)
 
 indexCatalogEffects ::
     AnalysisContext ->
@@ -627,6 +642,7 @@ conditionQuery cond =
         , AST.queryBody = L emptySpan (AST.QueryBodySelect (conditionSelect cond))
         , AST.queryOrderBy = []
         , AST.queryLimit = Nothing
+        , AST.queryLimitBy = Nothing
         , AST.queryOffset = Nothing
         , AST.queryFetch = Nothing
         , AST.queryFor = Nothing
@@ -646,6 +662,7 @@ conditionSelect cond =
         , AST.selectWhere = Just (L emptySpan cond)
         , AST.selectPrewhere = Nothing
         , AST.selectGroupBy = []
+        , AST.selectGroupByTotals = False
         , AST.selectHaving = Nothing
         , AST.selectWindows = []
         , AST.selectQualify = Nothing
@@ -781,7 +798,7 @@ createSchemaFacts ctx cs =
 createDatabaseFacts ::
     AnalysisContext -> AST.CreateStmt -> AST.CreateDatabase -> Core.SemanticFacts -> Core.SemanticFacts
 createDatabaseFacts ctx createStmt db baseFacts
-    | ctxDialect ctx `elem` [MySQL, MariaDB, ClickHouse]
+    | semNamespaceRule (dialectSemantics (ctxProfile ctx)) == NamespaceOneLevel
     , not (AST.createOrReplace createStmt)
     , null (AST.createDatabaseOptions db) =
         defineOrBarrier
@@ -810,7 +827,7 @@ createMacroFacts _ctx visitor cm baseFacts =
     let excluded = [locSpan (AST.createMacroName cm)]
         readFacts = visitorReads visitor excluded Core.ReadData
         barriers' = addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts)
-     in appendFactOps (map Core.ReadOp readFacts) (appendFactBarriers barriers' baseFacts)
+     in appendFactOps (map Core.ReadOp readFacts) (replaceFactBarriers barriers' baseFacts)
 
 -- | Model a virtual table and known SQLite shadow tables, fencing its backing relation.
 createVirtualTableFacts ::
@@ -823,7 +840,7 @@ createVirtualTableFacts ctx visitor cvt baseFacts =
     let excluded = [locSpan (AST.createVirtualTableName cvt)]
         (ops', trgBarriers) = virtualTableEffects ctx cvt
         barriers' = addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts ++ trgBarriers)
-     in appendFactOps ops' (appendFactBarriers barriers' baseFacts)
+     in appendFactOps ops' (replaceFactBarriers barriers' baseFacts)
 
 virtualTableEffects ::
     AnalysisContext -> AST.CreateVirtualTable -> ([Core.CatalogOp], [Core.ScopedBarrier])
@@ -914,7 +931,7 @@ createRuleFacts analyzeStmt ctx visitor crRule baseFacts =
                             visitor
                             excluded
                             (Core.factBarriers baseFacts ++ [ruleTargetBarrier rawTable target] ++ actionBarriers)
-                 in appendFactOps ((targetRead : whereReads) ++ actionOps) (appendFactBarriers barriers' baseFacts)
+                 in appendFactOps ((targetRead : whereReads) ++ actionOps) (replaceFactBarriers barriers' baseFacts)
 
 ruleTargetBarrier :: Text -> Core.NameRef -> Core.ScopedBarrier
 ruleTargetBarrier rawTable target =
@@ -1007,3 +1024,33 @@ statisticsTargetEffects ctx cs sp target =
                 Core.UnknownDDLBarrier
                 (Just ("CREATE STATISTICS on " <> TE.decodeUtf8 (unsafeSliceSource ctx sp)))
      in ([readOp], [barrier])
+
+-- | Extract scoped semantic facts for PostgreSQL @CREATE POLICY@.
+createPolicyFacts ::
+    AnalysisContext ->
+    VisitorState ->
+    AST.CreatePolicy ->
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+createPolicyFacts ctx visitor cp baseFacts =
+    let L tblSpan tblName = AST.createPolicyTable cp
+        rawTable = TE.decodeUtf8 (unsafeSliceSource ctx tblSpan)
+        excluded = [tblSpan]
+        predCols =
+            dedupPreserve
+                ( maybe [] (exprColumns ctx . locValue) (AST.createPolicyUsing cp)
+                    ++ maybe [] (exprColumns ctx . locValue) (AST.createPolicyWithCheck cp)
+                )
+     in case relationRef ctx tblName of
+            Nothing -> appendFactBarriers [unknownStatementBarrier ctx] baseFacts
+            Just target ->
+                let targetRead = Core.ReadOp (Core.ReadFact target Core.ReadSchema predCols False)
+                    exprReads = map Core.ReadOp (visitorReads visitor excluded Core.ReadData)
+                    policyBarrier =
+                        Core.ScopedBarrier
+                            (Core.RelationScope target)
+                            Core.UnknownDDLBarrier
+                            (Just ("CREATE POLICY on " <> rawTable))
+                    barriers' =
+                        addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts ++ [policyBarrier])
+                 in appendFactOps (targetRead : exprReads) (replaceFactBarriers barriers' baseFacts)

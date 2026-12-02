@@ -110,11 +110,14 @@ insertColumnEdits ctx tokens ins =
             Just spans -> commaDeleteSpans tokens spans
             Nothing -> []
         explicitEdits
-            | null (AST.insertColumns ins) = []
+            | null (AST.insertColumns ins) || isFormat = []
             | otherwise =
                 mapMaybe
                     (\(s, e) -> mkColumnEdit ctx s e "remove-column_insert_item")
                     (catMaybes explicitDels)
+        isFormat = case AST.insertSource ins of
+            AST.InsertFormat {} -> True
+            _ -> False
         tainted =
             isInsertTainted ins
                 || (not (null (AST.insertColumns ins)) && length explicitDels /= length (AST.insertColumns ins))
@@ -135,10 +138,14 @@ isInsertTainted :: AST.InsertStmt -> Bool
 isInsertTainted ins =
     AST.insertReplace ins
         || not (null (AST.insertPartitions ins))
+        || not (null (AST.insertSettings ins))
         || maybe False (isTaintedOrAction . locValue) (AST.insertOrAction ins)
         || isJust (AST.insertOnConflict ins)
         || isJust (AST.insertOnDuplicate ins)
         || not (null (AST.insertReturning ins))
+        || case AST.insertSource ins of
+            AST.InsertFormat {} -> True
+            _ -> False
     where
         isTaintedOrAction = \case
             AST.InsertOrIgnore -> True

@@ -36,7 +36,12 @@ import Occam.Evaluation (
     MinimalityClaim (..),
     Stats (..),
  )
-import Occam.Harness.BarrierCensus (barrierCensus)
+import Occam.Harness.BarrierCensus (
+    BarrierCensusGate (..),
+    barrierCensus,
+    checkBarrierCensus,
+    defaultRealFuzzGate,
+ )
 import Occam.Harness.BatchInputs (BatchInputOptions (..), BatchInputSource (..), loadBatchInputs)
 import Occam.Harness.Cli (HarnessCommand (..), parseHarnessArgs)
 import Occam.Harness.Collect (ArtifactSource (..), collectArtifacts, defaultCollectOptions)
@@ -245,6 +250,26 @@ tests =
                                     [KM.lookup "case_id" row | Object row <- toList cases]
                             other -> assertFailure ("Unexpected census cases: " <> show other)
                     other -> assertFailure ("Unexpected barrier census: " <> show other)
+        , testCase
+            "checkBarrierCensus passes defaultRealFuzzGate on benchmarks/real_fuzz_corpus and fails tighter bounds"
+            do
+                passRes <- checkBarrierCensus defaultRealFuzzGate "benchmarks/real_fuzz_corpus"
+                assertBool
+                    ("expected real-fuzz census gate pass, got: " <> show passRes)
+                    (either (const False) (const True) passRes)
+                let strictGate = defaultRealFuzzGate {gateMaxUnknownStatementBarriers = 0}
+                failRes <- checkBarrierCensus strictGate "benchmarks/real_fuzz_corpus"
+                assertBool
+                    ("expected strict gate failure, got: " <> show failRes)
+                    (either (const True) (const False) failRes)
+                case parseHarnessArgs ["barrier-census", "corpus_dir"] of
+                    Success (CmdBarrierCensus "corpus_dir" Nothing) -> pure ()
+                    other -> assertFailure ("expected un-gated CmdBarrierCensus, got: " <> show other)
+                case parseHarnessArgs
+                    ["barrier-census", "corpus_dir", "--check", "--max-unknown-statement-barriers", "5"] of
+                    Success (CmdBarrierCensus "corpus_dir" (Just gate)) ->
+                        assertEqual "custom max-unknown-statement-barriers" 5 (gateMaxUnknownStatementBarriers gate)
+                    other -> assertFailure ("expected gated CmdBarrierCensus, got: " <> show other)
         , testCase "metricSummary computes median/mean/min/max for odd and even counts" do
             assertEqual "empty list" Nothing (metricSummary [])
             assertEqual

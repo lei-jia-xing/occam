@@ -913,6 +913,60 @@ dialectTests =
                 "DROP TEMPORARY TABLE IF EXISTS t;"
                 ParseUnsupported
                 Nothing
+            , acceptCase
+                "PostgreSQL accepts bare aliases and columns for SETTINGS, QUALIFY, PREWHERE, PIVOT, UNPIVOT"
+                postgresqlProfile
+                "SELECT 1 settings FROM t; SELECT settings FROM t; SELECT 1, settings FROM t; SELECT 1 qualify FROM t; SELECT 1 prewhere FROM t; SELECT 1 pivot FROM t; SELECT 1 unpivot FROM t; SELECT * FROM ONLY settings;"
+            , acceptCase
+                "SQLite accepts bare aliases for SETTINGS, QUALIFY, PREWHERE, PIVOT, UNPIVOT"
+                sqliteProfile
+                "SELECT 1 settings FROM t; SELECT 1 qualify FROM t; SELECT 1 prewhere FROM t; SELECT 1 pivot FROM t; SELECT 1 unpivot FROM t;"
+            , acceptCase
+                "DuckDB accepts bare aliases for SETTINGS and PREWHERE while ClickHouse accepts PIVOT and UNPIVOT"
+                duckdbProfile
+                "SELECT 1 settings FROM t; SELECT 1 prewhere FROM t;"
+            , acceptCase
+                "ClickHouse accepts bare aliases PIVOT and UNPIVOT"
+                clickhouseProfile
+                "SELECT 1 pivot FROM t; SELECT 1 unpivot FROM t;"
+            , rejectCase
+                "ClickHouse rejects bare alias SETTINGS before FROM"
+                clickhouseProfile
+                "SELECT 1 settings FROM t;"
+                ParseUnexpectedToken
+                Nothing
+            , rejectCase
+                "DuckDB rejects bare alias QUALIFY before FROM"
+                duckdbProfile
+                "SELECT 1 qualify FROM t;"
+                ParseUnexpectedToken
+                Nothing
+            , acceptCase
+                "PostgreSQL accepts signed numeric and string-boolean VACUUM options"
+                postgresqlProfile
+                "VACUUM (PARALLEL -1) t; VACUUM (PARALLEL +2, ANALYZE 'off', VERBOSE 'no') t; VACUUM (BUFFER_USAGE_LIMIT '64MB') t;"
+            , acceptCase
+                "PostgreSQL accepts DROP FUNCTION/PROCEDURE/AGGREGATE argument signatures"
+                postgresqlProfile
+                "DROP FUNCTION f(); DROP FUNCTION f(int); DROP FUNCTION f(IN a double precision, OUT b text[]); DROP PROCEDURE p(int); DROP AGGREGATE a(*); DROP AGGREGATE a(ORDER BY int); DROP AGGREGATE a(float8 ORDER BY text);"
+            , rejectCase
+                "DuckDB rejects parenthesized DROP FUNCTION signature"
+                duckdbProfile
+                "DROP FUNCTION f(INT);"
+                ParseUnsupported
+                Nothing
+            , rejectCase
+                "ClickHouse rejects parenthesized DROP FUNCTION signature"
+                clickhouseProfile
+                "DROP FUNCTION f(Int32);"
+                ParseUnsupported
+                Nothing
+            , rejectCase
+                "MySQL rejects parenthesized DROP FUNCTION signature"
+                mysqlProfile
+                "DROP FUNCTION f(INT);"
+                ParseUnsupported
+                Nothing
             ]
         ]
     where

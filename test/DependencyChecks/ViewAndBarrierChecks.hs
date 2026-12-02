@@ -318,7 +318,7 @@ checks =
         assertBool
             "a read of an unrelated column does not depend on the update"
             (not (has (StatementId 3) (dependenciesFor (StatementId 5) graph)))
-    , testCase "sqlite abs projections fence with a global barrier" $ do
+    , testCase "sqlite abs projections keep reads without a global barrier" $ do
         let sql =
                 BSC.unlines
                     [ "CREATE TABLE unrelated (id INT);"
@@ -328,10 +328,13 @@ checks =
         graph <- analyze SQLite sql
         let deps = dependenciesFor (StatementId 3) graph
         assertBool
-            "the fenced projection still chains every prior statement"
-            (has (StatementId 1) deps && has (StatementId 2) deps)
+            "the pure-builtin projection depends on its table definition"
+            (has (StatementId 2) deps)
+        assertBool
+            "no global fence chains the unrelated table"
+            (not (has (StatementId 1) deps))
         assertEqual
-            "argument reads survive the restored fence"
+            "argument reads survive the lifted fence"
             ["a"]
             [identText column | readFact <- readsFor (StatementId 3) graph, column <- readColumns readFact]
     , testCase "unknown function calls still fence with a global barrier" $ do
@@ -346,7 +349,7 @@ checks =
         assertBool
             "the unknown call still chains every prior statement"
             (has (StatementId 1) deps && has (StatementId 2) deps)
-    , testCase "coalesce group projections fence conservatively while keeping reads" $ do
+    , testCase "coalesce group projections keep reads without a global barrier" $ do
         let sql =
                 BSC.unlines
                     [ "CREATE TABLE unrelated (id INT);"
@@ -356,13 +359,16 @@ checks =
         graph <- analyze PostgreSQL sql
         let deps = dependenciesFor (StatementId 3) graph
         assertBool
-            "the fenced projection chains prior statements conservatively"
-            (has (StatementId 1) deps && has (StatementId 2) deps)
+            "the builtin projection depends on its table definition"
+            (has (StatementId 2) deps)
+        assertBool
+            "no global fence chains the unrelated table"
+            (not (has (StatementId 1) deps))
         assertEqual
-            "grouping and argument reads survive the conservative fence"
+            "grouping and argument reads survive the lifted fence"
             ["a", "b"]
             [identText column | readFact <- readsFor (StatementId 3) graph, column <- readColumns readFact]
-    , testCase "filtered aggregate projections fence with a global barrier" $ do
+    , testCase "filtered aggregate projections keep reads without a global barrier" $ do
         let sql =
                 BSC.unlines
                     [ "CREATE TABLE unrelated (id INT);"
@@ -372,10 +378,13 @@ checks =
         graph <- analyze SQLite sql
         let deps = dependenciesFor (StatementId 3) graph
         assertBool
-            "the filtered projection still chains every prior statement"
-            (has (StatementId 1) deps && has (StatementId 2) deps)
+            "the filtered projection depends on its table definition"
+            (has (StatementId 2) deps)
+        assertBool
+            "no global fence chains the unrelated table"
+            (not (has (StatementId 1) deps))
         assertEqual
-            "argument and condition reads survive the restored fence"
+            "argument and condition reads survive the lifted fence"
             ["a", "b"]
             [identText column | readFact <- readsFor (StatementId 3) graph, column <- readColumns readFact]
     , testCase "scalar FILTER still fences with a global barrier" $ do
@@ -390,7 +399,7 @@ checks =
         assertBool
             "the scalar FILTER still chains every prior statement"
             (has (StatementId 1) deps && has (StatementId 2) deps)
-    , testCase "keyword COALESCE fences conservatively while keeping reads" $ do
+    , testCase "keyword COALESCE keeps reads without a global barrier" $ do
         let sql =
                 BSC.unlines
                     [ "CREATE TABLE unrelated (id INT);"
@@ -400,10 +409,13 @@ checks =
         graph <- analyze SQLite sql
         let deps = dependenciesFor (StatementId 3) graph
         assertBool
-            "the fenced projection chains prior statements conservatively"
-            (has (StatementId 1) deps && has (StatementId 2) deps)
+            "the builtin projection depends on its table definition"
+            (has (StatementId 2) deps)
+        assertBool
+            "no global fence chains the unrelated table"
+            (not (has (StatementId 1) deps))
         assertEqual
-            "argument reads survive the conservative fence"
+            "argument reads survive the lifted fence"
             ["a", "b"]
             [identText column | readFact <- readsFor (StatementId 3) graph, column <- readColumns readFact]
     , testCase "mysql index prefixes carry no routine fence and keep the index" $ do

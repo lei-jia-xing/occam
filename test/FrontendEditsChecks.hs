@@ -648,3 +648,27 @@ testDialectSpecificEdgeCases = do
     let mariadbNames = "SET NAMES 'utf8mb4';"
     (_, mariadbNamesEdits) <- firstUnitEdits MariaDB False mariadbNames
     assertEqual "MariaDB SET NAMES emits no edits" [] mariadbNamesEdits
+
+    let mariadbRole = "SELECT CURRENT_ROLE;"
+    (_, mariadbRoleEdits) <- firstUnitEdits MariaDB False mariadbRole
+    assertBool
+        "MariaDB niladic CURRENT_ROLE emits simplify-function_literal edit"
+        ( any
+            (\e -> parserEditLabel e == "simplify-function_literal" && parserEditReplacement e == "0")
+            mariadbRoleEdits
+        )
+
+    let duckCat = "SELECT CURRENT_CATALOG;"
+    (_, duckCatEdits) <- firstUnitEdits DuckDB False duckCat
+    assertBool
+        "DuckDB niladic CURRENT_CATALOG emits simplify-function_literal edit"
+        ( any
+            (\e -> parserEditLabel e == "simplify-function_literal" && parserEditReplacement e == "0")
+            duckCatEdits
+        )
+
+    let sqliteRole = "SELECT CURRENT_ROLE;"
+    (_, sqliteRoleEdits) <- firstUnitEdits SQLite False sqliteRole
+    assertBool
+        "SQLite CURRENT_ROLE is not treated as a niladic built-in"
+        (not (any ((== "simplify-function_literal") . parserEditLabel) sqliteRoleEdits))

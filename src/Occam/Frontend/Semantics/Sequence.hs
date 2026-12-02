@@ -30,9 +30,15 @@ import Occam.Frontend.Context (
     literalRelationName,
     unquoteNamePart,
  )
+import Occam.Frontend.Semantics.Builtin (
+    isAggregateBuiltinInCtx,
+    isNiladicBuiltinName,
+    isPureQuerySafeBuiltin,
+    isSpecialFuncQuerySafe,
+    isWindowBuiltinInCtx,
+ )
 import Occam.Frontend.Semantics.Pure (
     decodeStringLiteral,
-    isNiladicSqlFunction,
     isUnconditionalCountExpr,
     isValuesMarker,
  )
@@ -134,6 +140,7 @@ sequenceFunctionEffect dialect pureEnabled rules fn = do
             _ -> False
         hasDisallowedModifiers =
             AST.functionDistinct fn
+                || not (null (AST.functionParamArgs fn))
                 || not (null (AST.functionOrderBy fn))
                 || not (null (AST.functionWithinGroup fn))
                 || isJust (AST.functionFilter fn)
@@ -168,12 +175,29 @@ recordSequenceExpr ctx sp expr st = case sequenceExprEffect ctx expr of
     Just (SeqRead ref) -> st {seqReads = seqReads st ++ [ref]}
     Just SeqUnknown -> st {seqUnknown = True}
     Nothing -> case expr of
-        AST.ExprCall _ ->
+        AST.ExprCall (L _ fn) ->
             let isCount = isUnconditionalCountExpr ctx expr (ctxPureTableEnabled ctx)
-                ignored = isCount || inIgnoredFunctionRoot (seqIgnoredRoots st) sp
+                fnName = locValue (AST.functionName fn)
+                needsAgg =
+                    AST.functionDistinct fn
+                        || not (null (AST.functionParamArgs fn))
+                        || not (null (AST.functionOrderBy fn))
+                        || not (null (AST.functionWithinGroup fn))
+                        || isJust (AST.functionFilter fn)
+                needsWin = isJust (AST.functionOver fn)
+                validMods =
+                    (not needsAgg || isAggregateBuiltinInCtx ctx fnName)
+                        && (not needsWin || isWindowBuiltinInCtx ctx fnName)
+                isSafeBuiltin = validMods && isPureQuerySafeBuiltin ctx fnName
+                ignored = isCount || isSafeBuiltin || inIgnoredFunctionRoot (seqIgnoredRoots st) sp
              in if ignored then st else st {seqUnknown = True}
-        AST.ExprColumn (L _ (AST.Name [L _ (AST.NamePart raw False)]))
-            | isNiladicSqlFunction (TE.decodeUtf8 raw)
+        AST.ExprSpecialFunc sc ->
+            let ignored =
+                    isSpecialFuncQuerySafe ctx sc || inIgnoredFunctionRoot (seqIgnoredRoots st) sp
+             in if ignored then st else st {seqUnknown = True}
+        AST.ExprColumn (L _ (AST.Name [L _ part]))
+            | isNiladicBuiltinName ctx part
+            , not (isPureQuerySafeBuiltin ctx (AST.Name [L sp part]))
             , not (inIgnoredFunctionRoot (seqIgnoredRoots st) sp) ->
                 st {seqUnknown = True}
         _ -> st
@@ -224,6 +248,7 @@ visitExprSeq ctx sp expr st0 =
             AST.ExprFieldIndex (L s e) _ -> visitExprSeq ctx s e st1
             AST.ExprFieldStar (L s e) -> visitExprSeq ctx s e st1
             AST.ExprCall (L _ fn) -> visitFunctionCallSeq ctx fn st1
+            AST.ExprSpecialFunc sc -> visitSpecialFuncSeq ctx sc st1
             AST.ExprCase (AST.CaseExpr mOp whens mElse) ->
                 let st2 = maybe st1 (\(L s e) -> visitExprSeq ctx s e st1) mOp
                     st3 =
@@ -237,6 +262,7 @@ visitExprSeq ctx sp expr st0 =
             AST.ExprIsTrue _ (L s e) -> visitExprSeq ctx s e st1
             AST.ExprIsFalse _ (L s e) -> visitExprSeq ctx s e st1
             AST.ExprIsUnknown _ (L s e) -> visitExprSeq ctx s e st1
+            AST.ExprIsNormalized _ _ (L s e) -> visitExprSeq ctx s e st1
             AST.ExprIsDistinct _ (L s1 e1) (L s2 e2) -> visitExprSeq ctx s2 e2 (visitExprSeq ctx s1 e1 st1)
             AST.ExprBetween _ (L s e) (L s1 e1) (L s2 e2) ->
                 visitExprSeq ctx s2 e2 (visitExprSeq ctx s1 e1 (visitExprSeq ctx s e st1))
@@ -257,11 +283,20 @@ visitExprSeq ctx sp expr st0 =
             AST.ExprSubquery (L _ q) -> visitQuerySeq ctx q st1
             AST.ExprParen (L s e) -> visitExprSeq ctx s e st1
             AST.ExprCollate (L s e) _ -> visitExprSeq ctx s e st1
+            AST.ExprInterval (L s e) _ -> visitExprSeq ctx s e st1
+            AST.ExprWildcardModifier (L s base) _ repls ->
+                Foldable.foldl'
+                    (\acc (L sr er, _) -> visitExprSeq ctx sr er acc)
+                    (visitExprSeq ctx s base st1)
+                    repls
+            AST.ExprListComprehension (L s1 body) _ (L s2 listExpr) mCond ->
+                let st2 = visitExprSeq ctx s2 listExpr (visitExprSeq ctx s1 body st1)
+                 in maybe st2 (\(L s3 c) -> visitExprSeq ctx s3 c st2) mCond
             _ -> st1
 
 visitFunctionCallSeq :: AnalysisContext -> AST.FunctionCall -> SequenceState -> SequenceState
 visitFunctionCallSeq ctx fn st0 =
-    let st1 = Foldable.foldl' visitArg st0 (AST.functionArgs fn)
+    let st1 = Foldable.foldl' visitArg st0 (AST.functionParamArgs fn ++ AST.functionArgs fn)
         st2 =
             Foldable.foldl'
                 (\acc (L _ oi) -> let L s e = AST.orderExpr oi in visitExprSeq ctx s e acc)
@@ -280,7 +315,22 @@ visitFunctionCallSeq ctx fn st0 =
         visitArg acc (L _ arg) = case arg of
             AST.FunctionArgExpr (L s e) -> visitExprSeq ctx s e acc
             AST.FunctionArgNamed _ (L s e) -> visitExprSeq ctx s e acc
+            AST.FunctionArgVariadic (L s e) -> visitExprSeq ctx s e acc
+            AST.FunctionArgNulls (L s e) _ -> visitExprSeq ctx s e acc
             AST.FunctionArgStar -> acc
+
+visitSpecialFuncSeq :: AnalysisContext -> AST.SpecialFuncCall -> SequenceState -> SequenceState
+visitSpecialFuncSeq ctx sc st0 =
+    let st1 = Foldable.foldl' (\acc (L s e) -> visitExprSeq ctx s e acc) st0 (AST.specialFuncExprs sc)
+        st2 =
+            Foldable.foldl'
+                (\acc (L _ oi) -> let L s e = AST.orderExpr oi in visitExprSeq ctx s e acc)
+                st1
+                (AST.specialFuncOrderBy sc)
+        st3 = maybe st2 (\(L s e) -> visitExprSeq ctx s e st2) (AST.specialFuncFilter sc)
+     in case AST.specialFuncOver sc of
+            Just (AST.WindowRefSpec spec) -> visitWindowSpecSeq ctx spec st3
+            _ -> st3
 
 visitWindowSpecSeq :: AnalysisContext -> AST.WindowSpec -> SequenceState -> SequenceState
 visitWindowSpecSeq ctx spec st0 =
@@ -310,7 +360,8 @@ visitQuerySeq ctx q st0 =
                 st2
                 (AST.queryOrderBy q)
         st4 = maybe st3 (\(L _ lim) -> visitLimitSeq lim st3) (AST.queryLimit q)
-        st5 = maybe st4 (\(L s e) -> visitExprSeq ctx s e st4) (AST.queryOffset q)
+        st4b = maybe st4 (\(L _ lb) -> visitLimitBySeq lb st4) (AST.queryLimitBy q)
+        st5 = maybe st4b (\(L s e) -> visitExprSeq ctx s e st4b) (AST.queryOffset q)
         st6 = maybe st5 (\(L _ f) -> visitFetchSeq f st5) (AST.queryFetch q)
      in maybe
             st6
@@ -319,6 +370,10 @@ visitQuerySeq ctx q st0 =
             )
             (AST.querySettings q)
     where
+        visitLimitBySeq lb acc =
+            let a1 = visitLimitSeq (locValue (AST.limitByLimit lb)) acc
+                a2 = maybe a1 (\(L s e) -> visitExprSeq ctx s e a1) (AST.limitByOffset lb)
+             in Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a) a2 (AST.limitByExprs lb)
         visitWithSeq w =
             Foldable.foldl'
                 (\acc (L _ cte) -> visitCteBodySeq (locValue (AST.cteBody cte)) acc)
@@ -373,6 +428,7 @@ visitQuerySeq ctx q st0 =
             AST.TableSourceSubquery (L _ iq) -> visitQuerySeq ctx iq acc
             AST.TableSourceValues rows -> Foldable.foldl' (Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a)) acc rows
             AST.TableSourceFunction (L _ fn) -> visitFunctionCallSeq ctx fn acc
+            AST.TableSourceSpecialFunc _ exprs -> Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a) acc exprs
             AST.TableSourceParens fc -> visitFromSeq acc fc
             AST.TableSourceLateral (L _ inner) -> visitTableSourceSeq acc inner
         visitSampleSeq acc smp =

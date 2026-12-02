@@ -9,7 +9,7 @@ import ExtraEngineOracles (
     ExtraOracles (..),
     MysqlServer,
     clickhouseSyntaxCheck,
-    mysqlSyntaxCheck,
+    mysqlSyntaxCheckIsolated,
  )
 import Occam.Frontend.Parser (parseScript)
 import Occam.Parser (SQLDialect (..))
@@ -48,6 +48,9 @@ differentialFuzzTests pgAvail extraOracles =
                     , testProperty
                         "PostgreSQL vs libpg_query: expressions & lexical edge cases"
                         (propPgDiff genExprLexSql)
+                    , testProperty
+                        "PostgreSQL vs libpg_query: special built-ins (valid & malformed)"
+                        (propPgDiff (genSpecialBuiltinsSql PostgreSQL))
                     ]
                 else []
           )
@@ -63,6 +66,9 @@ differentialFuzzTests pgAvail extraOracles =
                , testProperty
                     "DuckDB vs duckdb_extract_statements: expressions & lexical edge cases"
                     (propDuckDiff genExprLexSql)
+               , testProperty
+                    "DuckDB vs duckdb_extract_statements: special built-ins (valid & malformed)"
+                    (propDuckDiff (genSpecialBuiltinsSql DuckDB))
                , testProperty "SQLite vs sqlite3_prepare: JOIN combinations" (propSqliteDiff genJoinSql)
                , testProperty
                     "SQLite vs sqlite3_prepare: CREATE modifiers & objects"
@@ -75,6 +81,9 @@ differentialFuzzTests pgAvail extraOracles =
                , testProperty
                     "SQLite vs sqlite3_prepare: expressions & lexical edge cases"
                     (propSqliteDiff genExprLexSql)
+               , testProperty
+                    "SQLite vs sqlite3_prepare: special built-ins (valid & malformed)"
+                    (propSqliteDiff (genSpecialBuiltinsSql SQLite))
                ]
             ++ ( case oracleMySQL extraOracles of
                     Just srv ->
@@ -96,6 +105,9 @@ differentialFuzzTests pgAvail extraOracles =
                         , testProperty
                             "MySQL 8.4 vs mysqld: PREPARE ... FROM & expressions"
                             (propMysqlFamilyDiff "MySQL 8.4" mysqlProfile srv genMySQLFamilyExprSql)
+                        , testProperty
+                            "MySQL 8.4 vs mysqld: special built-ins (valid & malformed)"
+                            (propMysqlFamilyDiff "MySQL 8.4" mysqlProfile srv (genSpecialBuiltinsSql MySQL))
                         ]
                     Nothing -> []
                )
@@ -119,10 +131,13 @@ differentialFuzzTests pgAvail extraOracles =
                         , testProperty
                             "MariaDB 11.4 vs mariadbd: PREPARE ... FROM & expressions"
                             (propMysqlFamilyDiff "MariaDB 11.4" mariadbProfile srv genMySQLFamilyExprSql)
+                        , testProperty
+                            "MariaDB 11.4 vs mariadbd: special built-ins (valid & malformed)"
+                            (propMysqlFamilyDiff "MariaDB 11.4" mariadbProfile srv (genSpecialBuiltinsSql MariaDB))
                         ]
                     Nothing -> []
                )
-            ++ [ localOption (QuickCheckTests 25) $
+            ++ [ localOption (QuickCheckTests 50) $
                     testGroup
                         "ClickHouse 26.8 vs clickhouse format"
                         [ testProperty
@@ -143,6 +158,9 @@ differentialFuzzTests pgAvail extraOracles =
                         , testProperty
                             "::, .:, -> lambdas & lexical edge cases"
                             (propClickHouseDiff genClickHouseExprLexSql)
+                        , testProperty
+                            "special built-ins (valid & malformed)"
+                            (propClickHouseDiff (genSpecialBuiltinsSql ClickHouse))
                         ]
                | oracleClickHouse extraOracles
                ]
@@ -210,7 +228,7 @@ propMysqlFamilyDiff label profile srv gen = forAll gen \sql ->
     let occamOk = case parseScript profile sql of
             Right _ -> True
             Left _ -> False
-        srvRes = unsafePerformIO (mysqlSyntaxCheck srv sql)
+        srvRes = unsafePerformIO (mysqlSyntaxCheckIsolated srv sql)
         srvOk = case srvRes of
             Right () -> True
             Left _ -> False
@@ -392,6 +410,11 @@ genExprLexSql =
         , "SELECT a FROM t LIMIT 1 OFFSET 0;"
         , "SELECT a FROM t LIMIT 0, 1;"
         , "FROM t SELECT a;"
+        , "SELECT * EXCLUDE (a) FROM t;"
+        , "SELECT * EXCEPT (a) FROM t;"
+        , "SELECT [x + 1 FOR x IN [1, 2] IF x > 0];"
+        , "COMMENT ON TABLE t IS 'note';"
+        , "REINDEX TABLE t;"
         ]
 
 genMySQLFamilyJoinSql :: Gen ByteString
@@ -411,6 +434,8 @@ genMySQLFamilyCreateSql dialect = do
     obj <-
         elements
             [ "TABLE t_new (a INT, b TEXT)"
+            , "TABLE t_part (id INT) PARTITION BY HASH(id) PARTITIONS 4"
+            , "TABLE t_ver (id INT, s TIMESTAMP(6) GENERATED ALWAYS AS ROW START, e TIMESTAMP(6) GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME (s, e)) WITH SYSTEM VERSIONING"
             , "INDEX idx_new ON t (a)"
             , "INDEX idx_expr ON t ((a + 1))"
             , "INDEX idx_call ON t (f(a))"
@@ -464,6 +489,11 @@ genMySQLFamilyExprSql =
         , "PREPARE s2 FROM CONCAT('SELECT ', 1);"
         , "RESET foreign_key_checks;"
         , "SET GLOBAL @@session.autocommit = 0;"
+        , "DO 1 + 1, 2;"
+        , "CALL p(1);"
+        , "CALL p;"
+        , "DROP TABLE IF EXISTS t1_missing, t2_missing;"
+        , "SELECT * EXCLUDE (a) FROM t;"
         ]
 
 genClickHouseJoinSql :: Gen ByteString
@@ -503,17 +533,24 @@ genClickHouseCreateSql =
                 elements
                     [ "TABLE t_ch (a Int32, b String) ENGINE = MergeTree ORDER BY a SETTINGS index_granularity = 8192"
                     , "TABLE t_ch_pk (a Int32 PRIMARY KEY, b String)"
+                    , "TABLE t_ch_gen (a Int32, b Int32 MATERIALIZED a + 1 CODEC(LZ4), c Int32 ALIAS a + b) ENGINE = MergeTree ORDER BY a"
                     , "VIEW v_ch AS SELECT a FROM t"
                     , "MATERIALIZED VIEW mv_ch TO t AS SELECT a FROM u"
+                    , "DICTIONARY dict_ch (id UInt64, v String) PRIMARY KEY id SOURCE(HTTP(url 'http://localhost')) LAYOUT(FLAT()) LIFETIME(1)"
                     , "SEQUENCE seq_ch"
                     , "DATABASE db_ch"
                     , "FUNCTION fn_ch AS (x) -> x + 1"
                     , "MACRO m_ch(x) AS x + 1"
+                    , "TYPE mood_ch AS ENUM ('a', 'b')"
                     ]
             pure ("CREATE " <> modifier <> obj <> ";")
         , elements
             [ "DROP MATERIALIZED VIEW mv_ch;"
             , "DROP VIEW v_ch SYNC;"
+            , "DROP DICTIONARY IF EXISTS dict_ch SYNC;"
+            , "EXCHANGE TABLES t AND u;"
+            , "EXISTS TABLE t;"
+            , "DESCRIBE numbers(5);"
             ]
         ]
 
@@ -535,8 +572,11 @@ genClickHouseQueryDmlSql =
         , "SELECT a AS x, FROM t;"
         , "SELECT a FROM t LIMIT 0, 1;"
         , "SELECT a FROM t LIMIT 1 OFFSET 0;"
+        , "SELECT a, count(*) FROM t GROUP BY a WITH TOTALS LIMIT 2 OFFSET 1 BY a LIMIT 5;"
+        , "SELECT a FROM t LIMIT 5 LIMIT 2 BY a;"
         , "FROM t SELECT a;"
         , "INSERT INTO t (a, b) VALUES (1, 2);"
+        , "INSERT INTO t (a, b) SETTINGS async_insert = 1 FORMAT Values (1, 2);"
         , "INSERT INTO t (a, b) SELECT a, b FROM u;"
         , "INSERT INTO t (a, b) SELECT a, b FROM u ON CONFLICT DO NOTHING;"
         , "INSERT INTO t (a, b) SELECT a, b FROM u RETURNING a;"
@@ -551,6 +591,9 @@ genClickHouseExprLexSql =
         [ "SELECT CAST(a, 'Int32') FROM t;"
         , "SELECT a::Int32 FROM t;"
         , "SELECT data.:Int64 FROM t;"
+        , "SELECT * EXCEPT (a) FROM t;"
+        , "SELECT * EXCLUDE (a) FROM t;"
+        , "SELECT * REPLACE (a + 1 AS a) EXCEPT (b) FROM t;"
         , "SELECT arrayMap(x -> x + 1, [1, 2, 3]);"
         , "SELECT arrayMap((x, y) -> x + y, [1, 2], [3, 4]);"
         , "SELECT $tag$hello 'world'$tag$;"
@@ -559,3 +602,120 @@ genClickHouseExprLexSql =
         , "SELECT /* outer /* inner */ still comment */ 1;"
         , "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b;"
         ]
+
+genSpecialBuiltinsSql :: SQLDialect -> Gen ByteString
+genSpecialBuiltinsSql dialect =
+    elements $
+        [ "SELECT NORMALIZE(s) FROM t;"
+        , "SELECT NORMALIZE(s, NFC) FROM t;"
+        , "SELECT NORMALIZE(s, BAD_FORM) FROM t;"
+        , "SELECT NORMALIZE(s, NFC, 1) FROM t;"
+        , "SELECT NORMALIZE() FROM t;"
+        , "SELECT 1 FROM t WHERE s IS NOT NFKD NORMALIZED;"
+        , "SELECT TREAT(x, y) FROM t;"
+        , "SELECT TREAT() FROM t;"
+        , "SELECT EXTRACT(YEAR FROM d) FROM t;"
+        , "SELECT EXTRACT('YEAR' FROM d) FROM t;"
+        , "SELECT EXTRACT(123 FROM d) FROM t;"
+        , "SELECT EXTRACT() FROM t;"
+        , "SELECT EXTRACT(YEAR) FROM t;"
+        , "SELECT EXTRACT(s, 'a.*') FROM t;"
+        , "SELECT SUBSTRING(s FROM 1 FOR 3) FROM t;"
+        , "SELECT SUBSTRING(s FROM 1) FROM t;"
+        , "SELECT SUBSTRING(s FOR 2) FROM t;"
+        , "SELECT SUBSTRING(s SIMILAR 'a%' ESCAPE '#') FROM t;"
+        , "SELECT SUBSTRING(s SIMILAR 'a%') FROM t;"
+        , "SELECT SUBSTRING(s, 1, 2) FROM t;"
+        , "SELECT SUBSTRING(s, 1, 2, 3) FROM t;"
+        , "SELECT SUBSTRING(s) FROM t;"
+        , "SELECT SUBSTR(s FROM 1 FOR 2) FROM t;"
+        , "SELECT SUBSTR(s) FROM t;"
+        , "SELECT TRIM(LEADING 'x' FROM s) FROM t;"
+        , "SELECT TRIM(LEADING FROM s) FROM t;"
+        , "SELECT TRIM(FROM s) FROM t;"
+        , "SELECT TRIM('x' FROM s) FROM t;"
+        , "SELECT TRIM(LEADING FROM s, 'x') FROM t;"
+        , "SELECT TRIM('x' FROM s, 'y') FROM t;"
+        , "SELECT TRIM(s, 'x') FROM t;"
+        , "SELECT TRIM(s) FROM t;"
+        , "SELECT OVERLAY(s PLACING 'y' FROM 2 FOR 1) FROM t;"
+        , "SELECT OVERLAY(s, 'y', 2) FROM t;"
+        , "SELECT OVERLAY() FROM t;"
+        , "SELECT POSITION('a', s) FROM t;"
+        , "SELECT POSITION() FROM t;"
+        , "SELECT POSITION(s) FROM t;"
+        , "SELECT XMLSERIALIZE(DOCUMENT s AS text NO INDENT) FROM t;"
+        , "SELECT XMLSERIALIZE(DOCUMENT s AS text INDENT) FROM t;"
+        , "SELECT XMLSERIALIZE(DOCUMENT s AS text NO) FROM t;"
+        , "SELECT * FROM XMLTABLE('//a' PASSING doc COLUMNS c INT PATH 'c' NOT NULL) AS xt;"
+        , "SELECT * FROM XMLTABLE('//a' PASSING doc COLUMNS c INT PATH 'c' NOT NULL NULL) AS xt;"
+        , "SELECT JSON_OBJECT('k' VALUE v FORMAT JSON) FROM t;"
+        , "SELECT JSON_OBJECT('k' VALUE v, 'x') FROM t;"
+        , "SELECT JSON_OBJECT('k' VALUE v NULL ON NULL WITH UNIQUE KEYS RETURNING jsonb) FROM t;"
+        , "SELECT JSON_OBJECT(RETURNING CHAR) FROM t;"
+        , "SELECT JSON_OBJECT(NULL ON NULL) FROM t;"
+        , "SELECT JSON_OBJECT('k', v RETURNING jsonb) FROM t;"
+        , "SELECT JSON_OBJECT('k', v) FROM t;"
+        , "SELECT JSON_ARRAY(1, 2 ABSENT ON NULL) FROM t;"
+        , "SELECT JSON_ARRAY(RETURNING CHAR) FROM t;"
+        , "SELECT JSON_ARRAY(NULL ON NULL) FROM t;"
+        , "SELECT JSON_VALUE(doc, '$.a' NULL ON EMPTY) FROM t;"
+        , "SELECT JSON_VALUE(doc, '$.a' EMPTY ON ERROR) FROM t;"
+        , "SELECT JSON_VALUE(doc FORMAT JSON, '$.a' RETURNING INT DEFAULT 0 ON EMPTY ERROR ON ERROR) FROM t;"
+        , "SELECT JSON_VALUE(doc, '$.a', 1) FROM t;"
+        , "SELECT JSON_VALUE(doc) FROM t;"
+        , "SELECT JSON_EXISTS(doc, '$.a' FALSE ON ERROR) FROM t;"
+        , "SELECT JSON_EXISTS(doc, '$.a' WITH WRAPPER) FROM t;"
+        , "SELECT JSON_EXISTS(doc, '$.a' RETURNING INT) FROM t;"
+        , "SELECT JSON_EXISTS(doc, '$.a', 1) FROM t;"
+        , "SELECT JSON_QUERY(doc FORMAT JSON, '$.*' WITH CONDITIONAL WRAPPER OMIT QUOTES) FROM t;"
+        , "SELECT JSON_QUERY(doc, '$.a', 1) FROM t;"
+        , "SELECT JSON_OBJECTAGG(k : v FORMAT JSON) FROM t;"
+        , "SELECT JSON_OBJECTAGG(k, v) FROM t;"
+        , "SELECT JSON_OBJECTAGG(k) FROM t;"
+        , "SELECT JSON_ARRAYAGG(v FORMAT JSON) FROM t;"
+        , "SELECT JSON_ARRAYAGG(v ORDER BY v) FROM t;"
+        , "SELECT JSON_ARRAYAGG(v, a) FROM t;"
+        , "SELECT JSON_ARRAYAGG() FROM t;"
+        , "SELECT JSON_SCALAR(1) FROM t;"
+        , "SELECT JSON_SCALAR(1 RETURNING INT) FROM t;"
+        , "SELECT JSON_SCALAR(1, 2) FROM t;"
+        , "SELECT JSON_SERIALIZE(doc FORMAT JSON) FROM t;"
+        , "SELECT JSON_SERIALIZE(doc, 2) FROM t;"
+        , "SELECT EXTRACT(TIME FROM d) FROM t;"
+        , "SELECT EXTRACT(FOO FROM d) FROM t;"
+        , "SELECT SUBSTRING(s FOR 2 FROM 1) FROM t;"
+        , "SELECT SUBSTRING(a = b FROM 1) FROM t;"
+        , "SELECT SUBSTRING(DISTINCT s, 1) FROM t;"
+        , "SELECT TRIM(DISTINCT s) FROM t;"
+        , "SELECT TRIM(LEADING 'x' FROM s, 'y') FROM t;"
+        , "SELECT OVERLAY(s, 'y', 2 ORDER BY s) FROM t;"
+        , "SELECT ABS(DISTINCT a) FROM t;"
+        , "SELECT JSON_VALUE(doc, '$.a' RETURNING INT) FROM t;"
+        , "SELECT JSON_VALUE(doc, '$.a' RETURNING SIGNED INT) FROM t;"
+        , "SELECT JSON_VALUE(doc, '$.a' ERROR ON ERROR NULL ON EMPTY) FROM t;"
+        , "SELECT JSON_VALUE(doc, '$.a' NULL ON EMPTY DEFAULT 0 ON EMPTY) FROM t;"
+        , "SELECT JSON_ARRAYAGG(DISTINCT v ORDER BY v LIMIT 1) FROM t;"
+        , "SELECT JSON_ARRAYAGG(ALL v) FROM t;"
+        , "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT '$.a')) AS jt;"
+        , "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT EXISTS PATH '$.a' ERROR ON ERROR)) AS jt;"
+        , "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (a INT PATH '$.a') ERROR ON ERROR) AS jt;"
+        , "SELECT * FROM XMLTABLE('//a' PASSING doc) AS xt;"
+        , "SELECT * FROM XMLTABLE('//a' PASSING doc COLUMNS c INT NOT NULL DEFAULT 0 PATH 'c') AS xt;"
+        , "SELECT * FROM XMLTABLE('//a' PASSING doc COLUMNS c INT NOT NULL NULL) AS xt;"
+        ]
+            -- ClickHouse allows `func(arg AS alias)` in ordinary calls; MySQL/MariaDB reserve INT
+            -- as a type keyword in bare argument position; SQLite parses `POSITION('a' IN s)` and
+            -- `POSITION(a = 1 IN s)` as `... IN table_s` and checks scalar arity on SUBSTRING()/TRIM()
+            -- at prepare time.
+            ++ ["SELECT TREAT(x AS INT) FROM t;" | dialect /= ClickHouse]
+            ++ ["SELECT TREAT(x, INT) FROM t;" | dialect `notElem` [MySQL, MariaDB]]
+            ++ [ sql
+               | dialect /= SQLite
+               , sql <-
+                    [ "SELECT POSITION('a' IN s) FROM t;"
+                    , "SELECT POSITION(a = 1 IN s) FROM t;"
+                    , "SELECT SUBSTRING() FROM t;"
+                    , "SELECT TRIM() FROM t;"
+                    ]
+               ]

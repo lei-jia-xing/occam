@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics (
 ) where
 
 import Data.Foldable qualified as Foldable
+import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -21,6 +22,9 @@ import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
 import Occam.Frontend.Context (
     AnalysisContext (..),
+    IdentifierClass (..),
+    canonicalIdent,
+    nameFromAST,
     relationRef,
     unitSource,
     unwrapExplainAnalyze,
@@ -31,6 +35,7 @@ import Occam.Frontend.Semantics.DDL (
     createDatabaseFacts,
     createIndexFacts,
     createMacroFacts,
+    createPolicyFacts,
     createRuleFacts,
     createSchemaFacts,
     createSequenceFacts,
@@ -52,7 +57,7 @@ import Occam.Frontend.Semantics.DML (
     updateFacts,
     valuesMarkerSpans,
  )
-import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps)
+import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps, replaceFactBarriers)
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
 import Occam.Frontend.Semantics.Query (
     VisitorState (..),
@@ -77,7 +82,13 @@ import Occam.Frontend.Semantics.Session (
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Parser.Dialect (DialectProfile (..), SemanticsProfile (..))
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Parser.Grammar (
+    AttachDetachStyle (..),
+    DmlGrammar (..),
+    GrammarProfile (..),
+    UtilityGrammar (..),
+    isSupported,
+ )
 
 -- | Empty 'Core.SemanticFacts' with no catalog ops, session effects, tx effects, or barriers.
 emptySemanticFacts :: Core.SemanticFacts
@@ -95,7 +106,7 @@ statementSemantics ctx rawStmt
 
 analyzeStatement :: AnalysisContext -> AST.Statement -> Core.SemanticFacts
 analyzeStatement ctx stmt =
-    let dialect = ctxDialect ctx
+    let grammar = dialectGrammar (ctxProfile ctx)
         isPlainExplain = case stmt of
             AST.StatementExplain _ -> True
             _ -> False
@@ -107,11 +118,14 @@ analyzeStatement ctx stmt =
             AST.StatementDelete _ -> True
             AST.StatementMerge _ -> True
             AST.StatementCopy _ -> True
+            AST.StatementDo (L _ (AST.DoExprs _)) -> True
+            AST.StatementDescribe (L _ desc) -> isJust (AST.describeTarget desc)
+            AST.StatementCall _ -> True
             _ -> False
         seqIgnoredRoots = case stmt of
             AST.StatementInsert (L _ ins)
                 | ctxPureTableEnabled ctx
-                , dialect `elem` [MySQL, MariaDB]
+                , isSupported (dmlOnDuplicateKey (gramDml grammar))
                 , Just assigns <- AST.insertOnDuplicate ins ->
                     valuesMarkerSpans assigns
             _ -> []
@@ -137,6 +151,8 @@ analyzeStatement ctx stmt =
             AST.StatementMerge _ -> True
             AST.StatementCopy _ -> True
             AST.StatementExplain _ -> True
+            AST.StatementDo (L _ (AST.DoExprs _)) -> True
+            AST.StatementDescribe (L _ desc) -> isJust (AST.describeTarget desc)
             _ -> False
         deferredFn = vsHasFunction visitor && not allowsDeferredCall
         fnBarriers =
@@ -257,11 +273,11 @@ dispatchStatement ctx visitor stmt baseFacts = case stmt of
         let readFacts = visitorReads visitor [] Core.ReadSchema
          in ( appendFactOps
                 (map Core.ReadOp readFacts)
-                (appendFactBarriers (addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)) baseFacts)
+                (replaceFactBarriers (addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)) baseFacts)
             , False
             )
     AST.StatementOptimize (L _ opt)
-        | ctxDialect ctx == ClickHouse
+        | isSupported (utilOptimizeTable (gramUtility (dialectGrammar (ctxProfile ctx))))
         , L _ table <- AST.optimizeTable opt
         , length (AST.nameParts table) `elem` [1, 2]
         , Just target <- relationRef ctx table ->
@@ -274,7 +290,7 @@ dispatchStatement ctx visitor stmt baseFacts = case stmt of
             , False
             )
     AST.StatementAttach (L _ (AST.AttachObject kindTok (L _ table) _))
-        | ctxDialect ctx == ClickHouse
+        | utilAttachDetach (gramUtility (dialectGrammar (ctxProfile ctx))) == AttachDetachClickHouse
         , T.toUpper (TE.decodeUtf8 (locValue kindTok)) == "TABLE"
         , Just target <- relationRef ctx table ->
             ( baseFacts
@@ -291,7 +307,7 @@ dispatchStatement ctx visitor stmt baseFacts = case stmt of
             , False
             )
     AST.StatementDetach (L _ (AST.DetachObject kindTok (L _ table) _ _))
-        | ctxDialect ctx == ClickHouse
+        | utilAttachDetach (gramUtility (dialectGrammar (ctxProfile ctx))) == AttachDetachClickHouse
         , T.toUpper (TE.decodeUtf8 (locValue kindTok)) == "TABLE"
         , Just target <- relationRef ctx table ->
             ( baseFacts
@@ -325,18 +341,266 @@ dispatchStatement ctx visitor stmt baseFacts = case stmt of
                     }
                 , False
                 )
+    AST.StatementComment (L _ cmt) ->
+        (commentFacts ctx cmt baseFacts, False)
+    AST.StatementVacuum (L _ vac) ->
+        (vacuumFacts analyzeStatement ctx visitor vac baseFacts, False)
+    AST.StatementReindex (L _ rdx) ->
+        (reindexFacts ctx rdx baseFacts, False)
+    AST.StatementDescribe (L _ desc) ->
+        (describeFacts analyzeStatement ctx visitor desc baseFacts, False)
+    AST.StatementExists (L _ ex) ->
+        (existsFacts ctx ex baseFacts, False)
+    AST.StatementExchange (L _ ex) ->
+        (exchangeFacts ctx ex baseFacts, False)
+    AST.StatementDo (L _ d) ->
+        (doFacts analyzeStatement ctx visitor d baseFacts, False)
+    AST.StatementCall _ ->
+        (callFacts ctx visitor baseFacts, False)
     _ ->
-        ( baseFacts
-            { Core.factBarriers =
-                Core.factBarriers baseFacts
-                    ++ [ Core.ScopedBarrier
-                            Core.GlobalScope
-                            Core.UnknownStatementBarrier
-                            (Just (TE.decodeUtf8 (unitSource ctx)))
-                       ]
-            }
+        ( appendFactBarriers
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnknownStatementBarrier
+                (Just (TE.decodeUtf8 (unitSource ctx)))
+            ]
+            baseFacts
         , False
         )
+
+commentFacts :: AnalysisContext -> AST.CommentStmt -> Core.SemanticFacts -> Core.SemanticFacts
+commentFacts ctx cmt baseFacts = case AST.commentTargetKind cmt of
+    kind
+        | kind `elem` [AST.CommentTable, AST.CommentView, AST.CommentMaterializedView]
+        , Just (L _ nm) <- AST.commentTarget cmt
+        , Just target <- relationRef ctx nm ->
+            scopedRel target [] "COMMENT ON relation"
+        | kind == AST.CommentColumn
+        , Just (L _ (AST.Name parts)) <- AST.commentTarget cmt
+        , length parts >= 2
+        , Just target <- relationRef ctx (AST.Name (init parts)) ->
+            let colIdent = canonicalIdent ctx IdentColumn (locValue (last parts))
+             in scopedRel target [colIdent] "COMMENT ON column"
+        | kind `elem` [AST.CommentTrigger, AST.CommentPolicy, AST.CommentRule, AST.CommentConstraint]
+        , Just (L _ tblName) <- AST.commentOnTable cmt
+        , Just target <- relationRef ctx tblName ->
+            scopedRel target [] "COMMENT ON table object"
+        | kind == AST.CommentSchema
+        , Just (L _ nm) <- AST.commentTarget cmt
+        , Just sName <- nameFromAST ctx IdentRelation nm ->
+            appendFactBarriers
+                [ Core.ScopedBarrier
+                    (Core.SchemaScope sName)
+                    Core.UnknownDDLBarrier
+                    (Just ("COMMENT ON SCHEMA " <> Core.nameText sName))
+                ]
+                baseFacts
+    _ ->
+        appendFactBarriers
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnknownStatementBarrier
+                (Just (TE.decodeUtf8 (unitSource ctx)))
+            ]
+            baseFacts
+    where
+        scopedRel target cols detail =
+            appendFactOps
+                [Core.ReadOp (Core.ReadFact target Core.ReadSchema cols False)]
+                ( appendFactBarriers
+                    [Core.ScopedBarrier (Core.RelationScope target) Core.UnknownDDLBarrier (Just detail)]
+                    baseFacts
+                )
+
+vacuumFacts ::
+    (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
+    AnalysisContext ->
+    VisitorState ->
+    AST.VacuumStmt ->
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+vacuumFacts analyzeStmt ctx visitor vac baseFacts
+    | isNothing (AST.vacuumInto vac)
+    , Just (L _ tblName) <- AST.vacuumTable vac
+    , Just target <- relationRef ctx tblName =
+        let cols = map (canonicalIdent ctx IdentColumn . locValue) (AST.vacuumColumns vac)
+            mode =
+                if AST.vacuumAnalyze vac || not (null cols)
+                    then Core.ReadData
+                    else Core.ReadSchema
+         in appendFactOps
+                [Core.ReadOp (Core.ReadFact target mode cols False)]
+                ( appendFactBarriers
+                    [Core.ScopedBarrier (Core.RelationScope target) Core.UnknownDDLBarrier (Just "VACUUM on relation")]
+                    baseFacts
+                )
+    | otherwise =
+        let readFacts = visitorReads visitor [] Core.ReadData
+            nested = analyzeNested analyzeStmt ctx False (AST.StatementVacuum (L (ByteSpan 0 0) vac))
+            barriers' =
+                addUnmodeledBarriers
+                    visitor
+                    []
+                    ( Core.factBarriers baseFacts
+                        ++ [ Core.ScopedBarrier
+                                Core.GlobalScope
+                                Core.UnknownStatementBarrier
+                                (Just (TE.decodeUtf8 (unitSource ctx)))
+                           ]
+                    )
+            facts1 =
+                baseFacts
+                    { Core.factOps = Core.factOps baseFacts ++ map Core.ReadOp readFacts
+                    , Core.factBarriers = barriers'
+                    }
+         in mergeNested facts1 nested
+
+reindexFacts :: AnalysisContext -> AST.ReindexStmt -> Core.SemanticFacts -> Core.SemanticFacts
+reindexFacts ctx rdx baseFacts
+    | AST.reindexKind rdx == AST.ReindexTable
+    , Just (L _ tblName) <- AST.reindexTarget rdx
+    , Just target <- relationRef ctx tblName =
+        appendFactOps
+            [Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)]
+            ( appendFactBarriers
+                [Core.ScopedBarrier (Core.RelationScope target) Core.UnknownDDLBarrier (Just "REINDEX TABLE")]
+                baseFacts
+            )
+    | otherwise =
+        appendFactBarriers
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnknownDDLBarrier
+                (Just (TE.decodeUtf8 (unitSource ctx)))
+            ]
+            baseFacts
+
+describeFacts ::
+    (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
+    AnalysisContext ->
+    VisitorState ->
+    AST.DescribeStmt ->
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+describeFacts analyzeStmt ctx visitor desc baseFacts =
+    let mode = if AST.describeIsSummarize desc then Core.ReadData else Core.ReadSchema
+     in case AST.describeTarget desc of
+            Just (AST.DescribeRelation (L _ tblName)) ->
+                case relationRef ctx tblName of
+                    Just target ->
+                        appendFactOps [Core.ReadOp (Core.ReadFact target mode [] False)] baseFacts
+                    Nothing ->
+                        appendFactBarriers
+                            [ Core.ScopedBarrier
+                                Core.GlobalScope
+                                Core.UnknownStatementBarrier
+                                (Just (TE.decodeUtf8 (unitSource ctx)))
+                            ]
+                            baseFacts
+            Just (AST.DescribeQuery _) ->
+                let readFacts = visitorReads visitor [] mode
+                    nested = analyzeNested analyzeStmt ctx False (AST.StatementDescribe (L (ByteSpan 0 0) desc))
+                    barriers' = addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)
+                    facts1 =
+                        baseFacts
+                            { Core.factOps = Core.factOps baseFacts ++ map Core.ReadOp readFacts
+                            , Core.factBarriers = barriers'
+                            }
+                 in mergeNested facts1 nested
+            Just (AST.DescribeTableFunction _) ->
+                let readFacts = visitorReads visitor [] mode
+                    barriers' = addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)
+                 in baseFacts
+                        { Core.factOps = Core.factOps baseFacts ++ map Core.ReadOp readFacts
+                        , Core.factBarriers = barriers'
+                        }
+            Nothing ->
+                appendFactBarriers
+                    [ Core.ScopedBarrier
+                        Core.GlobalScope
+                        Core.UnknownStatementBarrier
+                        (Just (TE.decodeUtf8 (unitSource ctx)))
+                    ]
+                    baseFacts
+
+existsFacts :: AnalysisContext -> AST.ExistsObjStmt -> Core.SemanticFacts -> Core.SemanticFacts
+existsFacts ctx ex baseFacts
+    | T.toUpper (TE.decodeUtf8 (locValue (AST.existsKind ex))) `elem` ["TABLE", "VIEW"]
+    , Just target <- relationRef ctx (locValue (AST.existsTarget ex)) =
+        appendFactOps [Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)] baseFacts
+    | otherwise =
+        appendFactBarriers
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnknownStatementBarrier
+                (Just (TE.decodeUtf8 (unitSource ctx)))
+            ]
+            baseFacts
+
+exchangeFacts :: AnalysisContext -> AST.ExchangeStmt -> Core.SemanticFacts -> Core.SemanticFacts
+exchangeFacts ctx ex baseFacts
+    | not (AST.exchangeIsDictionary ex)
+    , Just t1 <- relationRef ctx (locValue (AST.exchangeFirst ex))
+    , Just t2 <- relationRef ctx (locValue (AST.exchangeSecond ex)) =
+        appendFactOps
+            [ Core.ReadOp (Core.ReadFact t1 Core.ReadSchema [] False)
+            , Core.ReadOp (Core.ReadFact t2 Core.ReadSchema [] False)
+            ]
+            ( appendFactBarriers
+                [ Core.ScopedBarrier (Core.RelationScope t1) Core.UnknownDDLBarrier (Just "EXCHANGE TABLES")
+                , Core.ScopedBarrier (Core.RelationScope t2) Core.UnknownDDLBarrier (Just "EXCHANGE TABLES")
+                ]
+                baseFacts
+            )
+    | otherwise =
+        appendFactBarriers
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnknownStatementBarrier
+                (Just (TE.decodeUtf8 (unitSource ctx)))
+            ]
+            baseFacts
+
+doFacts ::
+    (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
+    AnalysisContext ->
+    VisitorState ->
+    AST.DoStmt ->
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+doFacts analyzeStmt ctx visitor d baseFacts = case d of
+    AST.DoBlock _ ->
+        appendFactBarriers
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnknownStatementBarrier
+                (Just (TE.decodeUtf8 (unitSource ctx)))
+            ]
+            baseFacts
+    AST.DoExprs _ ->
+        let readFacts = visitorReads visitor [] Core.ReadData
+            nested = analyzeNested analyzeStmt ctx False (AST.StatementDo (L (ByteSpan 0 0) d))
+            barriers' = addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)
+            facts1 =
+                baseFacts
+                    { Core.factOps = Core.factOps baseFacts ++ map Core.ReadOp readFacts
+                    , Core.factBarriers = barriers'
+                    }
+         in mergeNested facts1 nested
+
+callFacts :: AnalysisContext -> VisitorState -> Core.SemanticFacts -> Core.SemanticFacts
+callFacts ctx visitor baseFacts =
+    let readFacts = visitorReads visitor [] Core.ReadData
+        callBarrier =
+            Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnknownStatementBarrier
+                (Just (TE.decodeUtf8 (unitSource ctx)))
+        barriers' = addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts ++ [callBarrier])
+     in baseFacts
+            { Core.factOps = Core.factOps baseFacts ++ map Core.ReadOp readFacts
+            , Core.factBarriers = barriers'
+            }
 
 queryFacts ::
     AnalysisContext -> VisitorState -> AST.Query -> Core.SemanticFacts -> Core.SemanticFacts
@@ -403,6 +667,7 @@ createFacts ctx visitor cr baseFacts = case locValue (AST.createObject cr) of
     AST.CreateMacroObject cm -> createMacroFacts ctx visitor cm baseFacts
     AST.CreateVirtualTableObject cvt -> createVirtualTableFacts ctx visitor cvt baseFacts
     AST.CreateRuleObject crRule -> createRuleFacts analyzeStatement ctx visitor crRule baseFacts
+    AST.CreatePolicyObject cp -> createPolicyFacts ctx visitor cp baseFacts
     AST.CreateStatisticsObject cs -> createStatisticsFacts ctx cs baseFacts
     _ ->
         baseFacts

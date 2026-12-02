@@ -3,6 +3,9 @@ module Occam.Frontend.AST.DDL (
     CreateStmt (..),
     CreateObject (..),
     CreateExtension (..),
+    CreateType (..),
+    CreateDictionary (..),
+    CreateSecret (..),
     CreateTable (..),
     PartitionBy (..),
     PartitionBound (..),
@@ -58,7 +61,7 @@ import Occam.Frontend.AST.DML (Assignment (..))
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import {-# SOURCE #-} Occam.Frontend.AST.Statement (Statement)
-import Occam.Frontend.Span (ByteSpan, Located)
+import Occam.Frontend.Span (Located)
 
 -- ---------------------------------------------------------------------------
 -- DDL
@@ -95,12 +98,39 @@ data CreateObject
     | CreateAggregateObject !CreateAggregate
     | CreateVirtualTableObject !CreateVirtualTable
     | CreateExtensionObject !CreateExtension
+    | CreateTypeObject !CreateType
+    | CreateDictionaryObject !CreateDictionary
+    | CreateSecretObject !CreateSecret
     deriving (Eq, Show)
 
 -- | PostgreSQL @CREATE EXTENSION [IF NOT EXISTS] name ...@.
 data CreateExtension = CreateExtension
     { createExtensionName :: !(Located NamePart)
     , createExtensionIfNotExists :: !Bool
+    }
+    deriving (Eq, Ord, Show)
+
+-- | PostgreSQL / DuckDB @CREATE [OR REPLACE] TYPE name ...@.
+data CreateType = CreateType
+    { createTypeName :: !(Located Name)
+    , createTypeBody :: !(Maybe OpaqueBody)
+    }
+    deriving (Eq, Ord, Show)
+
+-- | ClickHouse @CREATE [OR REPLACE] DICTIONARY [IF NOT EXISTS] name ...@.
+data CreateDictionary = CreateDictionary
+    { createDictionaryName :: !(Located Name)
+    , createDictionaryIfNotExists :: !Bool
+    , createDictionaryBody :: !OpaqueBody
+    }
+    deriving (Eq, Ord, Show)
+
+-- | DuckDB @CREATE [OR REPLACE] [TEMPORARY|PERSISTENT] SECRET [IF NOT EXISTS] [name] (...)@.
+data CreateSecret = CreateSecret
+    { createSecretName :: !(Maybe (Located NamePart))
+    , createSecretPersistent :: !Bool
+    , createSecretIfNotExists :: !Bool
+    , createSecretBody :: !OpaqueBody
     }
     deriving (Eq, Ord, Show)
 
@@ -114,6 +144,7 @@ data CreateTable = CreateTable
     , createTableSettings :: ![Located SettingItem]
     , createTablePartitionOf :: !(Maybe (Located TablePartition))
     , createTablePartitionBy :: !(Maybe (Located PartitionBy))
+    , createTablePartitionSpec :: !(Maybe OpaqueBody)
     , createTableAs :: !(Maybe (Located Query))
     , createTableWithData :: !(Maybe Bool)
     }
@@ -147,6 +178,7 @@ data TableElement
     | TableElementConstraint !(Located TableConstraint)
     | TableElementProjection !(Located ProjectionDef)
     | TableElementSkippingIndex !(Located SkippingIndex)
+    | TableElementPeriod !(Maybe (Located NamePart)) !(Located NamePart) !(Located NamePart)
     deriving (Eq, Show)
 
 -- | ClickHouse inline data-skipping index definition.
@@ -189,12 +221,17 @@ data ColumnConstraint
     | ColumnConstraintBinary
     | ColumnConstraintAutoIncrement
     | ColumnConstraintGenerated !Bool !(Located Expr)
+    | ColumnConstraintGeneratedRow !Bool
     | ColumnConstraintIdentity !Bool ![Located TableOption]
     | ColumnConstraintOnConflict !ColumnConstraint !(Located ColumnConflictAction)
     | ColumnConstraintOnUpdate !(Located Expr)
     | ColumnConstraintComment !(Located Expr)
     | ColumnConstraintCharacterSet !(Located ByteString)
     | ColumnConstraintEphemeral !(Maybe (Located Expr))
+    | ColumnConstraintMaterialized !(Located Expr)
+    | ColumnConstraintAlias !(Located Expr)
+    | ColumnConstraintCodec !OpaqueBody
+    | ColumnConstraintTtl !(Located Expr)
     deriving (Eq, Show)
 
 -- | SQLite conflict-resolution algorithm for a column constraint.
@@ -297,22 +334,6 @@ data ViewBody
     = ViewBodyQuery !(Located Query)
     | ViewBodyOpaque !OpaqueBody
     deriving (Eq, Show)
-
--- | Byte range of a body that is intentionally not parsed.
-data OpaqueBody = OpaqueBody
-    { opaqueBodySpan :: !ByteSpan
-    , opaqueBodyKind :: !OpaqueKind
-    }
-    deriving (Eq, Ord, Show)
-
--- | Role of a byte range retained without parsing its body grammar.
-data OpaqueKind
-    = OpaqueFunctionBody
-    | OpaqueProcedureBody
-    | OpaqueTriggerBody
-    | OpaqueEngineExpression
-    | OpaqueViewBody
-    deriving (Eq, Ord, Show)
 
 -- | Sequence name and options from a @CREATE SEQUENCE@ statement.
 data CreateSequence = CreateSequence
@@ -485,6 +506,9 @@ data DropObject
     | DropPolicy
     | DropRule
     | DropMacro
+    | DropType
+    | DropDictionary
+    | DropSecret
     deriving (Eq, Ord, Show)
 
 -- | Dependency behavior requested when dropping an object with dependents.

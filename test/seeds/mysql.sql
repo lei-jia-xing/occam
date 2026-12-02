@@ -111,3 +111,11 @@ SELECT _utf8mb4'héllo' AS label,
        CAST(_utf8mb4'wörld' AS CHAR(16)) AS casted,
        CONCAT(_utf8mb4'héllo', '!') AS joined
 ORDER BY label COLLATE utf8mb4_unicode_ci;
+
+-- Phase 4 DO + INTERVAL(expr, unit)
+-- @case: mysql_phase4_do_interval_expr
+-- @dialects: mysql,mariadb
+-- @units: sql=;,sql=;
+DO 1 + 1;
+-- @unit
+SELECT DATE_ADD('2025-01-01', INTERVAL (1 + 1) DAY) AS next_day;

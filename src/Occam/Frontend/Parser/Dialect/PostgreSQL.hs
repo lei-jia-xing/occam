@@ -1,0 +1,263 @@
+{- | Declarative grammar profile for PostgreSQL 18.
+
+Upstream doc: https://www.postgresql.org/docs/18/sql-commands.html
+Upstream source tag: REL_18_0 (src/backend/parser/gram.y#L991,#L2094,#L3612,#L4707,#L5900,#L6916,#L7150,#L9297,#L11908,#L12239,#L12823,#L14824, src/backend/parser/scan.l#L213,#L285,#L328)
+-}
+module Occam.Frontend.Parser.Dialect.PostgreSQL (
+    postgresqlGrammar,
+) where
+
+import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
+import Occam.Parser.Grammar
+
+-- | Declarative grammar profile for PostgreSQL 18 (@REL_18_0@).
+postgresqlGrammar :: GrammarProfile
+postgresqlGrammar =
+    defaultBaseGrammar
+        { gramStats =
+            StatisticsGrammar
+                { statsParamKind = StatsParamPg
+                , statsSupportedKinds = Set.fromList ["NDISTINCT", "DEPENDENCIES", "MCV"]
+                }
+        , gramTable =
+            (gramTable defaultBaseGrammar)
+                { tblEmptyColumnList = Native
+                , tblPartitionOf = Native
+                , tblCtasWithData = Native
+                , tblMaxRelationParts = Just 3
+                , tblColumnGeneratedIdentity = Native
+                , tblForeignKeyDeferrable = Native
+                , tblForeignKeyTiming = Native
+                , tblInlineConstraintUsingIndex = Native
+                , tblOptions =
+                    (tblOptions (gramTable defaultBaseGrammar))
+                        { tblOptPgInherits = Native
+                        , tblOptPgPartitionBy = Native
+                        }
+                }
+        , gramIndex =
+            (gramIndex defaultBaseGrammar)
+                { idxUnnamed = Native
+                , idxUsingMethod = Native
+                , idxInclude = Native
+                , idxNullsNotDistinct = Native
+                , idxWherePredicate = Native
+                }
+        , gramObjects =
+            (gramObjects defaultBaseGrammar)
+                { objSpecs =
+                    Map.fromList
+                        [ (ObjTable, CreateObjectSpec Native Unsupported Native Native)
+                        , (ObjIndex, CreateObjectSpec Native Unsupported Unsupported Unsupported)
+                        , (ObjView, CreateObjectSpec Native Native Native Unsupported)
+                        , (ObjMaterializedView, CreateObjectSpec Native Unsupported Unsupported Unsupported)
+                        , (ObjSequence, CreateObjectSpec Native Unsupported Native Native)
+                        , (ObjSchema, CreateObjectSpec Native Unsupported Unsupported Unsupported)
+                        , (ObjDatabase, CreateObjectSpec ParseOnly Unsupported Unsupported Unsupported)
+                        , (ObjStatistics, CreateObjectSpec ParseOnly Unsupported Unsupported Unsupported)
+                        , (ObjPolicy, CreateObjectSpec ParseOnly Unsupported Unsupported Unsupported)
+                        , (ObjRule, CreateObjectSpec ParseOnly ParseOnly Unsupported Unsupported)
+                        , (ObjTrigger, CreateObjectSpec Native Native Unsupported Unsupported)
+                        , (ObjFunction, CreateObjectSpec ParseOnly Native Unsupported Unsupported)
+                        , (ObjProcedure, CreateObjectSpec ParseOnly Native Unsupported Unsupported)
+                        , (ObjAggregate, CreateObjectSpec ParseOnly ParseOnly Unsupported Unsupported)
+                        , (ObjExtension, CreateObjectSpec ParseOnly Unsupported Unsupported Unsupported)
+                        , (ObjType, CreateObjectSpec ParseOnly Unsupported Unsupported Unsupported)
+                        ]
+                , objTriggerInsteadOf = Native
+                , objTriggerReferencing = Native
+                , objTriggerOptionalEach = True
+                , objTriggerForEachStatement = Native
+                , objTriggerWhen = Native
+                , objTriggerWhenRequireParen = True
+                , objTriggerTruncate = Native
+                , objTriggerMultiEvent = Native
+                , objTriggerBody = TriggerBodyPgExecute
+                , objRoutineStyle = RoutinePgStyle
+                , objRoutineParamModes = Set.fromList ["IN", "OUT", "INOUT", "VARIADIC"]
+                }
+        , gramAlter =
+            (gramAlter defaultBaseGrammar)
+                { alterView = Native
+                , alterViewRename = Native
+                , alterViewAlterColumn = ParseOnly
+                , alterViewSet = ParseOnly
+                , alterViewReset = ParseOnly
+                , alterViewOwnerTo = ParseOnly
+                , alterTablePartitionInherit = Native
+                , alterTableOwnerTo = ParseOnly
+                , alterTableSetLogged = ParseOnly
+                , alterTableRls = ParseOnly
+                , alterColumnGeneratedIdentity = Native
+                , alterColumnOptions = ParseOnly
+                , alterColumnTypeUsing = Native
+                , alterForbidMultiWithRename = True
+                }
+        , gramDrop =
+            (gramDrop defaultBaseGrammar)
+                { dropSpecs =
+                    Map.fromList
+                        [ (ObjTable, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjIndex, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjView, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjMaterializedView, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjSequence, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjSchema, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjDatabase, DropObjectSpec Native Unsupported OnTableForbidden)
+                        , (ObjStatistics, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
+                        , (ObjTrigger, DropObjectSpec Native Unsupported OnTableRequired)
+                        , (ObjPolicy, DropObjectSpec ParseOnly Unsupported OnTableRequired)
+                        , (ObjRule, DropObjectSpec ParseOnly Unsupported OnTableRequired)
+                        , (ObjFunction, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
+                        , (ObjProcedure, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
+                        , (ObjAggregate, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
+                        , (ObjConversion, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
+                        , (ObjType, DropObjectSpec ParseOnly Unsupported OnTableForbidden)
+                        ]
+                , dropRoutineArgTypes = ParseOnly
+                }
+        , gramQuery =
+            (gramQuery defaultBaseGrammar)
+                { qryStandaloneTable = Native
+                , qryDistinctOn = Native
+                , qryGroupingSetsCubeRollup = Native
+                , qrySelectIntoMode = SelectIntoTable
+                , qryFetch = Native
+                , qryRowLocking =
+                    RowLockingGrammar
+                        { lockSupported = Native
+                        , lockForShare = Native
+                        , lockForNoKeyUpdate = Native
+                        , lockForKeyShare = Native
+                        , lockOfTables = Native
+                        }
+                , qryFromOnly = Native
+                , qryFromDescendantStar = Native
+                , qryFromTableSample = Native
+                , qryLateral = Native
+                , qryJoinInnerNeedsCondition = True
+                , qryJoinOuterNeedsCondition = True
+                }
+        , gramDml =
+            (gramDml defaultBaseGrammar)
+                { dmlOnConflict = Native
+                , dmlOnConflictOnConstraint = Native
+                , dmlReturning = Native
+                , dmlUpdateReturning = Native
+                , dmlMerge = Native
+                , dmlUpdateOnly = Native
+                , dmlUpdateStar = Native
+                , dmlUpdateFrom = Native
+                , dmlDeleteOnly = Native
+                , dmlDeleteStar = Native
+                , dmlDeleteUsing = Native
+                }
+        , gramExpr =
+            (gramExpr defaultBaseGrammar)
+                { exprColonCast = Native
+                , exprCompositeWildcard = Native
+                , exprPositionIn = Native
+                , exprPositionInAllowCompare = True
+                , exprWithinGroup = Native
+                , exprAggregateFilter = Native
+                , exprForbidCommonSubexprModifiers = True
+                , exprNullsOrder = Native
+                , exprNamedArgStyle = NamedArgColonEqOrArrow
+                , exprBitwiseGenericPrec = True
+                , exprIntervalStyle = IntervalLiteral
+                }
+        , gramUtility =
+            (gramUtility defaultBaseGrammar)
+                { utilRefreshMatView = Native
+                , utilCopy = Native
+                , utilCopyQuery = Native
+                , utilAnalyze = ParseOnly
+                , utilVacuum = VacuumPgDuck
+                , utilPrepareStyle = PrepareAsStatement
+                , utilPrepareExecuteDeallocate = Native
+                , utilPrepareTypedParams = Native
+                , utilTruncate = Native
+                , utilTruncateOnly = Native
+                , utilTruncateMulti = Native
+                , utilTruncateIdentity = Native
+                , utilTruncateCascade = Native
+                , utilNotify = Native
+                , utilShow = ParseOnly
+                , utilCommentOn = ParseOnly
+                , utilDo = DoPgBlock
+                , utilCall = CallRequireParens
+                , utilReindex = ReindexPg
+                }
+        , gramSession =
+            (gramSession defaultBaseGrammar)
+                { sessGrantRevoke = ParseOnly
+                , sessSet = Native
+                , sessSetTransaction = Native
+                , sessSetSessionCharacteristics = Native
+                , sessSetTxSnapshot = ParseOnly
+                , sessSetRole = Native
+                , sessSetSessionAuth = Native
+                , sessReset = Native
+                , sessResetAll = Native
+                , sessResetRole = Native
+                , sessResetSessionAuth = Native
+                }
+        , gramTx =
+            (gramTx defaultBaseGrammar)
+                { txBeginStyle = TxBeginPgModes
+                , txModes = TxModePg
+                , txBeginModes = True
+                , txSavepoint = Native
+                , txStart = Native
+                , txEnd = Native
+                , txChain = Native
+                , txCommitRollbackWork = Native
+                , txCommitRollbackTransaction = Native
+                }
+        , gramBuiltins =
+            (gramBuiltins defaultBaseGrammar)
+                { builtinExtract = Native
+                , builtinExtractFieldStyle = ExtractFieldIdentOrString
+                , builtinSubstringFrom = Native
+                , builtinSubstringForOnly = Native
+                , builtinSubstringForBeforeFrom = Native
+                , builtinSubstringSimilar = Native
+                , builtinTrimFrom = Native
+                , builtinTrimAllowEmptyCharsFrom = Native
+                , builtinTrimMultiAfterFrom = Native
+                , builtinOverlay = Native
+                , builtinOverlayAllowEmpty = True
+                , builtinNormalize = Native
+                , builtinTreat = Native
+                , builtinXml = Native
+                , builtinXmlTable = Native
+                , builtinSqlJsonClauses = Native
+                , builtinJsonValueReturning = Native
+                , builtinJsonValueRequireTwoArgs = True
+                , builtinJsonTable = Native
+                , builtinJsonTableOptionalPath = Native
+                , builtinJsonTableExistsBehaviors = JsonTableExistsPgBoolOnly
+                , builtinJsonTableAllowEmptyBehaviors = True
+                , builtinJsonTableTopLevelOnError = Native
+                , builtinVariadicArg = Native
+                , builtinNiladicFuncs =
+                    Set.fromList
+                        [ "CURRENT_TIMESTAMP"
+                        , "CURRENT_DATE"
+                        , "CURRENT_TIME"
+                        , "LOCALTIME"
+                        , "LOCALTIMESTAMP"
+                        , "CURRENT_USER"
+                        , "CURRENT_ROLE"
+                        , "SESSION_USER"
+                        , "CURRENT_CATALOG"
+                        , "CURRENT_SCHEMA"
+                        ]
+                }
+        , gramSplitter =
+            (gramSplitter defaultBaseGrammar)
+                { splitAllowBeginAtomic = Native
+                , splitEndLoopClosesWhileFor = True
+                }
+        }

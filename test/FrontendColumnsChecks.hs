@@ -184,6 +184,17 @@ columnEditsTests =
                 , ("remove-column_create_def", ", b INT")
                 ]
                 edits
+        , testCase "ClickHouse INSERT FORMAT suppresses column edits and SETTINGS taints values" do
+            fmtEdits <- hsColumnEdits ClickHouse True "INSERT INTO t(a, b) FORMAT Values (1, 2);"
+            assertEqual "FORMAT Values emits zero column edits" [] fmtEdits
+            setEdits <-
+                hsColumnEdits ClickHouse True "INSERT INTO t(a, b) SETTINGS async_insert = 1 VALUES (1, 2);"
+            assertEqual
+                "SETTINGS keeps insert_item but suppresses values_item"
+                [ ("remove-column_insert_item", "a, ")
+                , ("remove-column_insert_item", ", b")
+                ]
+                setEdits
         ]
 
 -- ---------------------------------------------------------------------------

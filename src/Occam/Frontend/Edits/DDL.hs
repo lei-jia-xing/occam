@@ -142,6 +142,9 @@ colConstraintSpan ctx = \case
     AST.ColumnConstraintCharacterSet (L sp _) -> Just (absTuple ctx sp)
     AST.ColumnConstraintOnUpdate e -> Just (exprSpanForConstraint e)
     AST.ColumnConstraintEphemeral mE -> fmap exprSpanForConstraint mE
+    AST.ColumnConstraintMaterialized e -> Just (exprSpanForConstraint e)
+    AST.ColumnConstraintAlias e -> Just (exprSpanForConstraint e)
+    AST.ColumnConstraintTtl e -> Just (exprSpanForConstraint e)
     _ -> Nothing
     where
         exprSpanForConstraint (L sp node) = case node of
@@ -152,6 +155,8 @@ colConstraintSpan ctx = \case
                     endPos = case reverse (AST.functionArgs fc) of
                         L _ (AST.FunctionArgExpr e) : _ -> max ne (snd (exprSpanForConstraint e))
                         L _ (AST.FunctionArgNamed _ e) : _ -> max ne (snd (exprSpanForConstraint e))
+                        L _ (AST.FunctionArgVariadic e) : _ -> max ne (snd (exprSpanForConstraint e))
+                        L argSp (AST.FunctionArgNulls _ _) : _ -> max ne (snd (absTuple ctx argSp))
                         L argSp AST.FunctionArgStar : _ -> max ne (snd (absTuple ctx argSp))
                         [] -> ne
                  in (ns, endPos)
@@ -200,6 +205,7 @@ visitCreateStmt visitStmt create = do
                 L _ (AST.TableElementSkippingIndex (L _ idx)) -> do
                     visitE (AST.skippingIndexExpr idx)
                     traverse_ visitE (AST.skippingIndexGranularity idx)
+                L _ (AST.TableElementPeriod {}) -> pure ()
             forM_ (AST.createTableOptions ct) (visitTableOption visitE . locValue)
             traverse_ (visitOpaqueEngine visitE) (AST.createTableEngine ct)
             forM_ (AST.createTableSettings ct) (visitE . AST.settingValue . locValue)
@@ -261,6 +267,9 @@ visitCreateStmt visitStmt create = do
                 L _ (AST.VirtualTableExpression e) -> visitE e
         AST.CreateSchemaObject _ -> pure ()
         AST.CreateExtensionObject _ -> pure ()
+        AST.CreateTypeObject _ -> pure ()
+        AST.CreateDictionaryObject _ -> pure ()
+        AST.CreateSecretObject _ -> pure ()
 
 visitTableOption :: (Located AST.Expr -> EditM ()) -> AST.TableOption -> EditM ()
 visitTableOption visitE opt = do
@@ -446,6 +455,9 @@ visitColumnExprs visitE col = do
             AST.ColumnConstraintOnUpdate e -> visitE e
             AST.ColumnConstraintComment e -> visitE e
             AST.ColumnConstraintEphemeral mE -> traverse_ visitE mE
+            AST.ColumnConstraintMaterialized e -> visitE e
+            AST.ColumnConstraintAlias e -> visitE e
+            AST.ColumnConstraintTtl e -> visitE e
             AST.ColumnConstraintIdentity _ opts ->
                 forM_ opts (visitTableOption visitE . locValue)
             _ -> pure ()

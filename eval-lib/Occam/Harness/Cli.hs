@@ -16,12 +16,18 @@ import Data.Char (isSpace, toLower)
 import Data.Foldable (for_)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Occam.AtomicFile (writeAtomicLazyBytes)
 import Occam.Benchmark.BatchReport (aggregateOutDir)
-import Occam.Harness.BarrierCensus (barrierCensus)
+import Occam.Harness.BarrierCensus (
+    BarrierCensusGate (..),
+    barrierCensus,
+    checkBarrierCensus,
+    defaultRealFuzzGate,
+ )
 import Occam.Harness.Batch (BatchOptions (..), BatchSummary (..), runBatch)
 import Occam.Harness.BatchInputs (BatchInputOptions (..), BatchInputSource (..))
 import Occam.Harness.BatchPlan (
@@ -69,7 +75,7 @@ import Text.Read (readMaybe)
 -- | Supported @occam-harness@ subcommands.
 data HarnessCommand
     = CmdAggregate !Bool !FilePath
-    | CmdBarrierCensus !FilePath
+    | CmdBarrierCensus !FilePath !(Maybe BarrierCensusGate)
     | CmdBatch !(Maybe FilePath) !BatchRunArgs
     | CmdCollect !(Maybe FilePath) !CollectOptions
     | CmdOracle !(Maybe FilePath) !OracleOverrides
@@ -168,6 +174,56 @@ barrierCensusParser =
     CmdBarrierCensus
         <$> strArgument
             (metavar "CORPUS_DIR" <> help "Directory with SQL files and their .meta.json dialect metadata")
+        <*> gateParser
+    where
+        gateParser =
+            ( \check mSyn mGlob mAct mUnk ->
+                if check || any isJust [mSyn, mGlob, mAct, mUnk]
+                    then
+                        Just
+                            defaultRealFuzzGate
+                                { gateMaxSyntaxErrors = fromMaybe (gateMaxSyntaxErrors defaultRealFuzzGate) mSyn
+                                , gateMaxGlobalFenceCases =
+                                    fromMaybe (gateMaxGlobalFenceCases defaultRealFuzzGate) mGlob
+                                , gateMaxBarrierActions = fromMaybe (gateMaxBarrierActions defaultRealFuzzGate) mAct
+                                , gateMaxUnknownStatementBarriers =
+                                    fromMaybe (gateMaxUnknownStatementBarriers defaultRealFuzzGate) mUnk
+                                }
+                    else Nothing
+            )
+                <$> switch (long "check" <> help "Fail if corpus barriers regress past configured thresholds")
+                <*> optional
+                    ( option
+                        auto
+                        ( long "max-syntax-errors"
+                            <> metavar "N"
+                            <> help "Maximum allowed syntax_errors when gating"
+                        )
+                    )
+                <*> optional
+                    ( option
+                        auto
+                        ( long "max-global-fences"
+                            <> metavar "N"
+                            <> help "Maximum allowed cases_with_global_fences when gating"
+                        )
+                    )
+                <*> optional
+                    ( option
+                        auto
+                        ( long "max-barrier-actions"
+                            <> metavar "N"
+                            <> help "Maximum allowed barrier_actions when gating"
+                        )
+                    )
+                <*> optional
+                    ( option
+                        auto
+                        ( long "max-unknown-statement-barriers"
+                            <> metavar "N"
+                            <> help "Maximum allowed UnknownStatementBarrier count when gating"
+                        )
+                    )
 
 batchInputOptionsParser :: Parser BatchInputOptions
 batchInputOptionsParser =
@@ -487,8 +543,9 @@ runHarnessCommand = \case
     CmdAggregate printJson outDir -> do
         agg <- aggregateOutDir outDir
         whenTrue printJson (BSL.putStr (encode agg <> BSL.pack [10]))
-    CmdBarrierCensus corpusDir ->
-        barrierCensus corpusDir >>= either dieWith (\report -> BSL.putStr (encode report <> BSL.pack [10]))
+    CmdBarrierCensus corpusDir mGate ->
+        let runCensus = maybe (barrierCensus corpusDir) (`checkBarrierCensus` corpusDir) mGate
+         in runCensus >>= either dieWith (\report -> BSL.putStr (encode report <> BSL.pack [10]))
     CmdBatch mCfg runArgs -> do
         cfgPath <- resolveHarnessConfigPath mCfg
         cfg <- loadConfigOrDie cfgPath

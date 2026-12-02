@@ -60,14 +60,19 @@ import Occam.Frontend.Context (
     relationRef,
     unquoteNamePart,
  )
+import Occam.Frontend.Semantics.Builtin (
+    isExternalIOTableFuncInCtx,
+    isNiladicBuiltinName,
+    isPureDeterministicCallInCtx,
+    isSpecialFuncPureDeterministic,
+    isTableGeneratorNameInCtx,
+ )
 import Occam.Frontend.Semantics.Expr (collectExprColParts)
 import Occam.Frontend.Semantics.Nested (isDmlStatement)
 import Occam.Frontend.Semantics.Pure (
-    TableFunctionKind (..),
-    classifyTableFunction,
     dedupPreserve,
+    extractPathsFromFunctionArgs,
     isEmptyClickHouseTuple,
-    isNiladicSqlFunction,
     isNonNullScalarLiteral,
     isUnconditionalCountExpr,
  )
@@ -346,6 +351,16 @@ visitStatementBody = \case
         AST.CopySourceQuery (L _ q) -> visitQuery q
         AST.CopySourceTable _ _ -> pure ()
     AST.StatementExplain (L _ ex) -> visitStatement (locValue (AST.explainStatement ex))
+    AST.StatementVacuum (L _ vac) -> traverse_ visitLocatedExpr (AST.vacuumInto vac)
+    AST.StatementDo (L _ (AST.DoExprs es)) -> traverse_ visitLocatedExpr es
+    AST.StatementCall (L _ call) -> traverse_ visitFunctionArg (AST.callArgs call)
+    AST.StatementDescribe (L _ desc) -> forM_ (AST.describeTarget desc) \case
+        AST.DescribeQuery (L _ q) -> visitQuery q
+        AST.DescribeRelation (L sp name) -> do
+            ctx <- gets vsContext
+            recordRelationWith (relationRef ctx name) sp 0 Nothing False
+        AST.DescribeTableFunction fn@(L sp _) ->
+            visitLocatedExpr (L sp (AST.ExprCall fn))
     _ -> pure ()
 
 visitInsert :: AST.InsertStmt -> VisitM ()
@@ -355,10 +370,12 @@ visitInsert ins = do
     traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.insertWith ins))
     let L tblSpan tblName = AST.insertTable ins
     recordRelationWith (relationRef ctx tblName) tblSpan 0 Nothing False
+    traverse_ (visitLocatedExpr . AST.settingValue . locValue) (AST.insertSettings ins)
     case AST.insertSource ins of
         AST.InsertValues rows -> traverse_ (traverse_ visitLocatedExpr) rows
         AST.InsertQuery (L _ q) -> visitQuery q
         AST.InsertDefaultValues -> pure ()
+        AST.InsertFormat _ _ -> pure ()
     forM_ (AST.insertOnConflict ins) \(L _ occ) -> do
         traverse_ (visitLocatedExpr . AST.indexKeyExpr . locValue) (AST.onConflictKeys occ)
         traverse_ visitLocatedExpr (AST.onConflictWhere occ)
@@ -469,6 +486,7 @@ visitCreate cr = case locValue (AST.createObject cr) of
             AST.TableElementConstraint (L _ tc) -> visitTableConstraint tc
             AST.TableElementProjection (L _ proj) -> visitQuery (locValue (AST.projectionQuery proj))
             AST.TableElementSkippingIndex (L _ si) -> visitLocatedExpr (AST.skippingIndexExpr si)
+            AST.TableElementPeriod {} -> pure ()
         forM_ (AST.createTableOptions ct) \(L _ opt) ->
             traverse_ visitLocatedExpr (AST.tableOptionValue opt)
         forM_ (AST.createTableSettings ct) \(L _ si) ->
@@ -518,6 +536,12 @@ visitCreate cr = case locValue (AST.createObject cr) of
         let L tSpan tName = AST.createRuleTable crRule
         recordRelationWith (relationRef ctx tName) tSpan 0 Nothing False
         traverse_ visitLocatedExpr (AST.createRuleWhere crRule)
+    AST.CreatePolicyObject cp -> do
+        ctx <- gets vsContext
+        let L tSpan tName = AST.createPolicyTable cp
+        recordRelationWith (relationRef ctx tName) tSpan 0 Nothing False
+        traverse_ visitLocatedExpr (AST.createPolicyUsing cp)
+        traverse_ visitLocatedExpr (AST.createPolicyWithCheck cp)
     _ -> pure ()
 
 visitColumnDef :: AST.ColumnDef -> VisitM ()
@@ -533,6 +557,10 @@ visitColumnDef col = do
             AST.ColumnConstraintGenerated _ e -> visitLocatedExpr e
             AST.ColumnConstraintOnUpdate e -> visitLocatedExpr e
             AST.ColumnConstraintEphemeral mE -> traverse_ visitLocatedExpr mE
+            AST.ColumnConstraintMaterialized e -> visitLocatedExpr e
+            AST.ColumnConstraintAlias e -> visitLocatedExpr e
+            AST.ColumnConstraintTtl e -> visitLocatedExpr e
+            AST.ColumnConstraintCodec _ -> pure ()
             _ -> pure ()
 
 visitTableConstraint :: AST.TableConstraint -> VisitM ()
@@ -631,6 +659,12 @@ visitQuery q = do
     forM_ (AST.queryLimit q) \(L _ lim) -> do
         visitLocatedExpr (AST.limitFirst lim)
         traverse_ visitLocatedExpr (AST.limitSecond lim)
+    forM_ (AST.queryLimitBy q) \(L _ lb) -> do
+        let L _ lim = AST.limitByLimit lb
+        visitLocatedExpr (AST.limitFirst lim)
+        traverse_ visitLocatedExpr (AST.limitSecond lim)
+        traverse_ visitLocatedExpr (AST.limitByOffset lb)
+        traverse_ visitLocatedExpr (AST.limitByExprs lb)
     traverse_ visitLocatedExpr (AST.queryOffset q)
     forM_ (AST.queryFetch q) \(L _ f) -> traverse_ visitLocatedExpr (AST.fetchCount f)
     forM_ (AST.querySettings q) \(L _ items) ->
@@ -698,19 +732,22 @@ visitSelectCore sc = do
             modify' (\s -> s {vsSelectIntoCount = vsSelectIntoCount s + 1})
         scopeIdx <- currentAliasScope
         forM_ (AST.selectItems sc) \(L _ si) ->
-            case locValue (AST.selectItemExpr si) of
-                AST.ExprStar ->
-                    modify' (\s -> s {vsWholeRows = WholeRowProjection [] scopeIdx : vsWholeRows s})
-                AST.ExprQualifiedStar (L _ name) ->
-                    case nameParts ctx IdentRelation name of
-                        Just parts ->
-                            modify'
-                                (\s -> s {vsWholeRows = WholeRowProjection (map Core.identText parts) scopeIdx : vsWholeRows s})
-                        Nothing ->
-                            modify' (\s -> s {vsUnmodeledTableSource = True})
-                AST.ExprFieldStar _ ->
-                    modify' (\s -> s {vsUnmodeledTableSource = True})
-                _ -> pure ()
+            let recordWholeRow = \case
+                    AST.ExprStar ->
+                        modify' (\s -> s {vsWholeRows = WholeRowProjection [] scopeIdx : vsWholeRows s})
+                    AST.ExprQualifiedStar (L _ name) ->
+                        case nameParts ctx IdentRelation name of
+                            Just parts ->
+                                modify'
+                                    (\s -> s {vsWholeRows = WholeRowProjection (map Core.identText parts) scopeIdx : vsWholeRows s})
+                            Nothing ->
+                                modify' (\s -> s {vsUnmodeledTableSource = True})
+                    AST.ExprFieldStar _ ->
+                        modify' (\s -> s {vsUnmodeledTableSource = True})
+                    AST.ExprWildcardModifier (L _ inner) _ _ ->
+                        recordWholeRow inner
+                    _ -> pure ()
+             in recordWholeRow (locValue (AST.selectItemExpr si))
     case AST.selectQuantifier sc of
         AST.SelectDistinctOn exprs -> traverse_ visitLocatedExpr exprs
         _ -> pure ()
@@ -778,24 +815,33 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
                 targetParts = map Core.identText . Core.nameParts . Core.nameRefName <$> mRef
             recordRelationWith mRef nameSpan factorIdx aliasTxt onlyFlag
             recordAliasOpt mAlias targetParts
-        AST.TableSourceFunction (L fnSpan fn) -> do
-            let fnNameSpan = locSpan (AST.functionName fn)
-            case classifyTableFunction (locValue (AST.functionName fn)) (map locValue (AST.functionArgs fn)) of
-                PureGenerator -> do
-                    modify' (\s -> s {vsIgnoredRelationSpans = fnNameSpan : vsIgnoredRelationSpans s})
-                    recordAliasOpt mAlias Nothing
-                FileTable paths -> do
-                    modify' (\s -> s {vsIgnoredRelationSpans = fnNameSpan : vsIgnoredRelationSpans s})
-                    forM_ paths \path -> do
-                        let parts = [Core.Ident path]
-                        recordRelationWith (Just (relationFromParts (ctxDialect ctx) parts)) (ByteSpan 0 0) 0 Nothing False
-                    recordAliasOpt mAlias (fmap (: []) (listToMaybe paths))
-                Unmodeled -> do
-                    modify' (\s -> s {vsUnmodeledRelationSpans = fnNameSpan : vsUnmodeledRelationSpans s})
-                    recordAliasOpt mAlias Nothing
+        AST.TableSourceFunction (L _fnSpan fn) -> do
+            let fnName = locValue (AST.functionName fn)
+                fnNameSpan = locSpan (AST.functionName fn)
+                fnArgs = map locValue (AST.functionParamArgs fn ++ AST.functionArgs fn)
+                isGen = isTableGeneratorNameInCtx ctx fnName
+                isExt = isExternalIOTableFuncInCtx ctx fnName
+                paths = extractPathsFromFunctionArgs fnArgs
+            case () of
+                _
+                    | isGen -> do
+                        modify' (\s -> s {vsIgnoredRelationSpans = fnNameSpan : vsIgnoredRelationSpans s})
+                        recordAliasOpt mAlias Nothing
+                    | isExt
+                    , not (null paths) -> do
+                        modify' (\s -> s {vsIgnoredRelationSpans = fnNameSpan : vsIgnoredRelationSpans s})
+                        forM_ paths \path -> do
+                            let parts = [Core.Ident path]
+                            recordRelationWith (Just (relationFromParts (ctxDialect ctx) parts)) (ByteSpan 0 0) 0 Nothing False
+                        recordAliasOpt mAlias (fmap (: []) (listToMaybe paths))
+                    | otherwise -> do
+                        modify' (\s -> s {vsUnmodeledRelationSpans = fnNameSpan : vsUnmodeledRelationSpans s})
+                        recordAliasOpt mAlias Nothing
             visitFunctionCallArgs fn
-            where
-                _unusedFnSpan = fnSpan
+        AST.TableSourceSpecialFunc (L fnSpan _) exprs -> do
+            modify' (\s -> s {vsIgnoredRelationSpans = fnSpan : vsIgnoredRelationSpans s})
+            recordAliasOpt mAlias Nothing
+            traverse_ visitLocatedExpr exprs
         AST.TableSourceSubquery (L _ q) -> do
             scopeIdx <- currentAliasScope
             aliases <- gets vsAliases
@@ -813,12 +859,17 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
             recordAliasOpt mAlias Nothing
             visitFromClause fc
 
+visitFunctionArg :: Located AST.FunctionArg -> VisitM ()
+visitFunctionArg (L _ arg) = case arg of
+    AST.FunctionArgExpr e -> visitLocatedExpr e
+    AST.FunctionArgNamed _ e -> visitLocatedExpr e
+    AST.FunctionArgVariadic e -> visitLocatedExpr e
+    AST.FunctionArgNulls e _ -> visitLocatedExpr e
+    AST.FunctionArgStar -> pure ()
+
 visitFunctionCallArgs :: AST.FunctionCall -> VisitM ()
 visitFunctionCallArgs fn = do
-    forM_ (AST.functionArgs fn) \(L _ arg) -> case arg of
-        AST.FunctionArgExpr e -> visitLocatedExpr e
-        AST.FunctionArgNamed _ e -> visitLocatedExpr e
-        AST.FunctionArgStar -> pure ()
+    traverse_ visitFunctionArg (AST.functionParamArgs fn ++ AST.functionArgs fn)
     traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.functionOrderBy fn)
     traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.functionWithinGroup fn)
     traverse_ visitLocatedExpr (AST.functionFilter fn)
@@ -847,9 +898,14 @@ visitLocatedExpr (L sp expr) = do
     roots <- gets vsIgnoredFunctionRoots
     let ignoredFn = inIgnoredFunctionRoot roots sp
     case expr of
-        AST.ExprCall _ | not ignoredFn -> modify' (\s -> s {vsHasFunction = True})
-        AST.ExprColumn (L _ (AST.Name [L _ (AST.NamePart raw False)]))
-            | not ignoredFn && isNiladicSqlFunction (TE.decodeUtf8 raw) ->
+        AST.ExprCall (L _ fn)
+            | not ignoredFn && not (isPureDeterministicCallInCtx ctx fn) ->
+                modify' (\s -> s {vsHasFunction = True})
+        AST.ExprSpecialFunc sc
+            | not ignoredFn && not (isSpecialFuncPureDeterministic ctx sc) ->
+                modify' (\s -> s {vsHasFunction = True})
+        AST.ExprColumn (L _ (AST.Name [L _ part]))
+            | not ignoredFn && isNiladicBuiltinName ctx part ->
                 modify' (\s -> s {vsHasFunction = True})
         _ -> pure ()
     ignoredVar <- gets (elem sp . vsIgnoredUserVarSpans)
@@ -866,7 +922,7 @@ visitLocatedExpr (L sp expr) = do
         scopeIdx <- currentAliasScope
         case expr of
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
-                [L _ (AST.NamePart raw False)] | isNiladicSqlFunction (TE.decodeUtf8 raw) -> pure ()
+                [L _ part] | isNiladicBuiltinName ctx part -> pure ()
                 L _ first : _ | isVariableIdent first -> pure ()
                 [] -> pure ()
                 _ -> do
@@ -887,6 +943,13 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprFieldIndex e _ -> visitLocatedExpr e
         AST.ExprFieldStar e -> visitLocatedExpr e
         AST.ExprCall (L _ fn) -> visitFunctionCallArgs fn
+        AST.ExprSpecialFunc sc -> do
+            traverse_ visitLocatedExpr (AST.specialFuncExprs sc)
+            traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.specialFuncOrderBy sc)
+            traverse_ visitLocatedExpr (AST.specialFuncFilter sc)
+            case AST.specialFuncOver sc of
+                Just (AST.WindowRefSpec spec) -> visitWindowSpec spec
+                _ -> pure ()
         AST.ExprCase (AST.CaseExpr mOp whens mElse) -> do
             traverse_ visitLocatedExpr mOp
             forM_ whens \(c, r) -> visitLocatedExpr c >> visitLocatedExpr r
@@ -896,6 +959,7 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprIsTrue _ e -> visitLocatedExpr e
         AST.ExprIsFalse _ e -> visitLocatedExpr e
         AST.ExprIsUnknown _ e -> visitLocatedExpr e
+        AST.ExprIsNormalized _ _ e -> visitLocatedExpr e
         AST.ExprIsDistinct _ l r -> visitLocatedExpr l >> visitLocatedExpr r
         AST.ExprBetween _ e l h -> visitLocatedExpr e >> visitLocatedExpr l >> visitLocatedExpr h
         AST.ExprInList _ e xs -> visitLocatedExpr e >> traverse_ visitLocatedExpr xs
@@ -908,6 +972,11 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprSubquery (L _ q) -> visitQuery q
         AST.ExprParen e -> visitLocatedExpr e
         AST.ExprCollate e _ -> visitLocatedExpr e
+        AST.ExprInterval e _ -> visitLocatedExpr e
+        AST.ExprWildcardModifier base _ repls ->
+            visitLocatedExpr base >> traverse_ (visitLocatedExpr . fst) repls
+        AST.ExprListComprehension body _ listExpr mCond ->
+            visitLocatedExpr body >> visitLocatedExpr listExpr >> traverse_ visitLocatedExpr mCond
         _ -> pure ()
 
 -- ---------------------------------------------------------------------------
@@ -1083,6 +1152,7 @@ selectItemNonStarExpr si = case locValue (AST.selectItemExpr si) of
     AST.ExprStar -> Nothing
     AST.ExprQualifiedStar _ -> Nothing
     AST.ExprFieldStar _ -> Nothing
+    AST.ExprWildcardModifier {} -> Nothing
     e -> Just e
 
 -- | Classify a standalone query's 'Core.ReadMode' ('ReadRowCount', 'ReadRowExistence', or 'ReadData').
@@ -1090,6 +1160,7 @@ classifyQueryReadMode :: AnalysisContext -> AST.Query -> VisitorState -> Core.Re
 classifyQueryReadMode ctx query st
     | isJust (AST.queryWith query)
         || not (null (AST.queryOrderBy query))
+        || isJust (AST.queryLimitBy query)
         || isJust (AST.queryFetch query)
         || isJust (AST.queryFor query)
         || isJust (AST.querySettings query)
@@ -1122,6 +1193,7 @@ classifyQueryReadMode ctx query st
                 && isNothing (AST.selectPrewhere sc)
                 && null (AST.selectWindows sc)
                 && null (AST.selectGroupBy sc)
+                && not (AST.selectGroupByTotals sc)
 
         isUnconditionalRowCountSelect sc =
             isBasePlainSelect sc
@@ -1247,7 +1319,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
 
         itemLineage relations colScope outCol (L _ item) =
             Core.ViewColumnLineage outCol $ do
-                parts <- selectItemNonStarExpr item >>= collectExprColParts
+                parts <- selectItemNonStarExpr item >>= collectExprColParts ctx
                 resolved <- traverse (resolvePartList relations colScope) parts
                 pure (dedupPreserve (concat resolved))
 
@@ -1264,25 +1336,25 @@ extractViewLineage ctx query mExplicitCols visitor excluded
             [] -> Nothing
 
         collectCondParts sc = do
-            p1 <- maybe (Just []) (collectExprColParts . locValue) (AST.selectWhere sc)
+            p1 <- maybe (Just []) (collectExprColParts ctx . locValue) (AST.selectWhere sc)
             p2 <- case AST.selectFrom sc of
                 Nothing -> Just []
                 Just (AST.FromClause refs) -> concat <$> traverse collectFromJoinParts refs
             p3 <- concat <$> traverse (collectGroupPart . locValue) (AST.selectGroupBy sc)
-            p4 <- maybe (Just []) (collectExprColParts . locValue) (AST.selectHaving sc)
+            p4 <- maybe (Just []) (collectExprColParts ctx . locValue) (AST.selectHaving sc)
             p5 <-
                 concat
-                    <$> traverse (collectExprColParts . locValue . AST.orderExpr . locValue) (AST.queryOrderBy query)
+                    <$> traverse (collectExprColParts ctx . locValue . AST.orderExpr . locValue) (AST.queryOrderBy query)
             pure (p1 ++ p2 ++ p3 ++ p4 ++ p5)
 
         collectFromJoinParts (L _ tr) = concat <$> traverse (collectJoinParts . locValue) (AST.tableRefJoins tr)
         collectJoinParts j = case AST.joinConstraint j of
-            Just (AST.JoinOn (L _ e)) -> collectExprColParts e
+            Just (AST.JoinOn (L _ e)) -> collectExprColParts ctx e
             Just (AST.JoinUsing cols) -> Just [[locValue c] | c <- cols]
             Nothing -> Just []
 
         collectGroupPart = \case
-            AST.GroupByExpr (L _ e) -> collectExprColParts e
+            AST.GroupByExpr (L _ e) -> collectExprColParts ctx e
             _ -> Nothing
 
 -- ---------------------------------------------------------------------------

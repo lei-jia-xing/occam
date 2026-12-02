@@ -11,6 +11,9 @@ module Occam.Frontend.AST.Expr (
     LikeOp (..),
     Quantifier (..),
     CastStyle (..),
+    NormalizationForm (..),
+    SpecialFuncKind (..),
+    SpecialFuncCall (..),
     FunctionCall (..),
     NullTreatment (..),
     FunctionArg (..),
@@ -26,12 +29,14 @@ module Occam.Frontend.AST.Expr (
     TypeName (..),
     TypeArg (..),
     IndexKeyPart (..),
+    OpaqueBody (..),
+    OpaqueKind (..),
 ) where
 
 import Data.ByteString (ByteString)
 import {-# SOURCE #-} Occam.Frontend.AST.Query (Query)
 import Occam.Frontend.Lexer (LiteralKind (..))
-import Occam.Frontend.Span (Located)
+import Occam.Frontend.Span (ByteSpan, Located)
 
 -- ---------------------------------------------------------------------------
 -- Names, literals, and parameters
@@ -95,6 +100,7 @@ data Expr
     | ExprLambda ![Located NamePart] !(Located Expr)
     | ExprCharsetString !ByteString !(Located Literal)
     | ExprTypedString !ByteString !(Located Literal)
+    | ExprUnicodeEscape !(Located Literal) !(Located Literal)
     | ExprSubscript
         !(Located Expr)
         !(Maybe (Located Expr))
@@ -126,6 +132,11 @@ data Expr
     | ExprSubquery !(Located Query)
     | ExprParen !(Located Expr)
     | ExprCollate !(Located Expr) !(Located Name)
+    | ExprIsNormalized !Bool !(Maybe NormalizationForm) !(Located Expr)
+    | ExprSpecialFunc !SpecialFuncCall
+    | ExprWildcardModifier !(Located Expr) ![Located NamePart] ![(Located Expr, Located NamePart)]
+    | ExprListComprehension !(Located Expr) !(Located NamePart) !(Located Expr) !(Maybe (Located Expr))
+    | ExprInterval !(Located Expr) !(Maybe (Located ByteString))
     deriving (Eq, Show)
 
 -- | Prefix operator applied to one operand.
@@ -194,11 +205,57 @@ data CastStyle
     | CastDotColon
     | CastFunction
     | CastTryFunction
+    | CastTreat
     deriving (Eq, Ord, Show)
 
--- | Function call with aggregate/window decorations.
+-- | Unicode normalization form keyword accepted by PostgreSQL @NORMALIZE@ / @IS NORMALIZED@.
+data NormalizationForm
+    = NormNfc
+    | NormNfd
+    | NormNfkc
+    | NormNfkd
+    deriving (Eq, Ord, Show)
+
+-- | Keyword-argument SQL built-in construct modeled by 'SpecialFuncCall'.
+data SpecialFuncKind
+    = SpecialExtract
+    | SpecialSubstring
+    | SpecialTrim
+    | SpecialOverlay
+    | SpecialNormalize
+    | SpecialXmlElement
+    | SpecialXmlForest
+    | SpecialXmlParse
+    | SpecialXmlPi
+    | SpecialXmlRoot
+    | SpecialXmlSerialize
+    | SpecialJsonObject
+    | SpecialJsonArray
+    | SpecialJsonExists
+    | SpecialJsonQuery
+    | SpecialJsonValue
+    | SpecialJsonObjectAgg
+    | SpecialJsonArrayAgg
+    | SpecialJsonScalar
+    | SpecialJsonSerialize
+    deriving (Eq, Ord, Show)
+
+-- | Keyword-syntax SQL built-in call retaining all inner sub-expressions, types, and aggregate modifiers.
+data SpecialFuncCall = SpecialFuncCall
+    { specialFuncKind :: !SpecialFuncKind
+    , specialFuncName :: !(Located Name)
+    , specialFuncExprs :: ![Located Expr]
+    , specialFuncTypes :: ![Located TypeName]
+    , specialFuncOrderBy :: ![Located OrderItem]
+    , specialFuncFilter :: !(Maybe (Located Expr))
+    , specialFuncOver :: !(Maybe WindowRef)
+    }
+    deriving (Eq, Show)
+
+-- | Function call with optional curried parameter list and aggregate/window decorations.
 data FunctionCall = FunctionCall
     { functionName :: !(Located Name)
+    , functionParamArgs :: ![Located FunctionArg]
     , functionDistinct :: !Bool
     , functionArgs :: ![Located FunctionArg]
     , functionOrderBy :: ![Located OrderItem]
@@ -215,11 +272,13 @@ data NullTreatment
     | NullTreatmentIgnore
     deriving (Eq, Ord, Show)
 
--- | Function argument, including star and dialect-specific named arguments.
+-- | Function argument, including star, named, VARIADIC, and per-arg null treatment forms.
 data FunctionArg
     = FunctionArgExpr !(Located Expr)
     | FunctionArgStar
     | FunctionArgNamed !(Located NamePart) !(Located Expr)
+    | FunctionArgVariadic !(Located Expr)
+    | FunctionArgNulls !(Located Expr) !NullTreatment
     deriving (Eq, Show)
 
 -- | Simple or searched CASE expression.
@@ -312,3 +371,27 @@ data IndexKeyPart = IndexKeyPart
     , indexKeyNulls :: !(Maybe NullsOrder)
     }
     deriving (Eq, Show)
+
+-- | Byte range of a body that is intentionally not parsed.
+data OpaqueBody = OpaqueBody
+    { opaqueBodySpan :: !ByteSpan
+    , opaqueBodyKind :: !OpaqueKind
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Role of a byte range retained without parsing its body grammar.
+data OpaqueKind
+    = OpaqueFunctionBody
+    | OpaqueProcedureBody
+    | OpaqueTriggerBody
+    | OpaqueEngineExpression
+    | OpaqueViewBody
+    | OpaqueCodecArgs
+    | OpaqueDoBody
+    | OpaqueTypeBody
+    | OpaqueDictionaryBody
+    | OpaqueSecretBody
+    | OpaqueSystemStmt
+    | OpaquePartitionSpec
+    | OpaqueInsertData
+    deriving (Eq, Ord, Show)

@@ -75,6 +75,7 @@ isTopLevelSelectableQuery q = case locValue (AST.queryBody q) of
             AST.ExprStar -> True
             AST.ExprQualifiedStar _ -> True
             AST.ExprFieldStar _ -> True
+            AST.ExprWildcardModifier {} -> True
             _ -> False
 
 -- | Traverse an 'AST.Query', flagging direct 'AST.SelectCore' projections when @isTopProj@ is 'True'.
@@ -119,6 +120,12 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     forM_ (AST.queryLimit q) \(L _ lc) -> do
         visitExpr (visitQuery visitStmt False) (AST.limitFirst lc)
         traverse_ (visitExpr (visitQuery visitStmt False)) (AST.limitSecond lc)
+    forM_ (AST.queryLimitBy q) \(L _ lb) -> do
+        let L _ lc = AST.limitByLimit lb
+        visitExpr (visitQuery visitStmt False) (AST.limitFirst lc)
+        traverse_ (visitExpr (visitQuery visitStmt False)) (AST.limitSecond lc)
+        traverse_ (visitExpr (visitQuery visitStmt False)) (AST.limitByOffset lb)
+        mapM_ (visitExpr (visitQuery visitStmt False)) (AST.limitByExprs lb)
     traverse_ (visitExpr (visitQuery visitStmt False)) (AST.queryOffset q)
     forM_ (AST.queryFetch q) \(L _ fc) ->
         traverse_ (visitExpr (visitQuery visitStmt False)) (AST.fetchCount fc)
@@ -457,6 +464,7 @@ selectItemSpan ctx ti (L itemSp item) = case AST.selectItemAlias item of
         L _ AST.ExprStar -> Just (absTuple ctx itemSp)
         L _ (AST.ExprQualifiedStar _) -> Just (absTuple ctx itemSp)
         L _ (AST.ExprFieldStar base) -> exprSpan ctx ti base >> Just (absTuple ctx itemSp)
+        L _ (AST.ExprWildcardModifier {}) -> Just (absTuple ctx itemSp)
         e -> exprSpan ctx ti e
     Just alias -> do
         (s, _) <- exprSpan ctx ti (AST.selectItemExpr item)
@@ -479,6 +487,7 @@ tableFactorSpan ctx ti tr
         sourceSpan (L srcSp src) = case src of
             AST.TableSourceName _ -> Just (absTuple ctx srcSp)
             AST.TableSourceSubquery _ -> Just (absTuple ctx srcSp)
+            AST.TableSourceSpecialFunc _ _ -> Just (absTuple ctx srcSp)
             AST.TableSourceParens (AST.FromClause items) -> do
                 traverse_ (tableRefSpan ctx ti) items
                 Just (absTuple ctx srcSp)
@@ -547,13 +556,15 @@ visitTableRef visitQ (L _ tr) = do
             AST.TableSourceValues rows -> mapM_ (mapM_ (visitExpr visitQ)) rows
             AST.TableSourceFunction (L _ fc) -> do
                 ctx <- askCtx
-                forM_ (AST.functionArgs fc) \(L _ arg) -> case arg of
+                forM_ (AST.functionParamArgs fc ++ AST.functionArgs fc) \(L _ arg) -> case arg of
                     AST.FunctionArgExpr
                         (L _ (AST.ExprBinary AST.OpEq (L _ (AST.ExprColumn (L _ (AST.Name [_])))) rhs))
                             | ctxDialect ctx == DuckDB ->
                                 visitExpr visitQ rhs
                     AST.FunctionArgExpr e -> visitExpr visitQ e
                     AST.FunctionArgNamed _ e -> visitExpr visitQ e
+                    AST.FunctionArgVariadic e -> visitExpr visitQ e
+                    AST.FunctionArgNulls e _ -> visitExpr visitQ e
                     AST.FunctionArgStar -> pure ()
                 forM_ (AST.functionOrderBy fc) (visitExpr visitQ . AST.orderExpr . locValue)
                 forM_ (AST.functionWithinGroup fc) (visitExpr visitQ . AST.orderExpr . locValue)
@@ -561,6 +572,7 @@ visitTableRef visitQ (L _ tr) = do
                 forM_ (AST.functionOver fc) \case
                     AST.WindowRefSpec spec -> visitWindowSpec visitQ spec
                     AST.WindowRefName _ -> pure ()
+            AST.TableSourceSpecialFunc _ exprs -> mapM_ (visitExpr visitQ) exprs
             AST.TableSourceParens (AST.FromClause items) -> mapM_ (visitTableRef visitQ) items
             AST.TableSourceLateral inner -> visitTableSource inner
 
@@ -632,6 +644,7 @@ collectRecursivePredicateSpans ctx ti ctes =
                 concatMap (`collectTableRefPredicates` targets) items
             AST.TableSourceSubquery q -> collectQueryPredicates q targets
             AST.TableSourceLateral inner -> collectTableSourcePredicates inner targets
+            AST.TableSourceSpecialFunc {} -> []
             _ -> []
 
         tableRefRefsAny :: Located AST.TableRef -> [Text] -> Bool
@@ -653,6 +666,13 @@ collectRecursivePredicateSpans ctx ti ctes =
                 any (`tableRefRefsAny` targets) items
             AST.TableSourceSubquery q -> queryRefsAny q targets
             AST.TableSourceLateral inner -> tableSourceRefsAny inner targets
+            AST.TableSourceSpecialFunc _ exprs -> any (exprRefsAny targets . locValue) exprs
+            _ -> False
+        exprRefsAny targets = \case
+            AST.ExprSubquery q -> queryRefsAny q targets
+            AST.ExprExists q -> queryRefsAny q targets
+            AST.ExprInSubquery _ _ q -> queryRefsAny q targets
+            AST.ExprParen (L _ inner) -> exprRefsAny targets inner
             _ -> False
 
         queryRefsAny :: Located AST.Query -> [Text] -> Bool

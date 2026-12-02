@@ -1,4 +1,13 @@
--- | Utility and administrative statement parsers (EXPLAIN, COPY, ANALYZE, VACUUM, ATTACH, PREPARE, TRUNCATE, PIVOT, SHOW).
+{- | Utility and administrative statement parsers (EXPLAIN, COPY, ANALYZE, VACUUM, ATTACH, PREPARE, TRUNCATE, PIVOT, SHOW, COMMENT, DO, CALL, REINDEX, DESCRIBE, EXCHANGE).
+
+Upstream docs & tag-pinned sources:
+- PostgreSQL 18 (REL_18_0, src/backend/parser/gram.y#L1150,#L3385,#L4925,#L7126,#L7150,#L9145,#L9297,#L11908,#L11940,#L12049,#L12107,#L12137): https://www.postgresql.org/docs/18/sql-commands.html
+- MySQL 8.4 (mysql-8.4.11, sql/sql_yacc.yy#L2557,#L3820,#L12720): https://dev.mysql.com/doc/refman/8.4/en/do.html
+- MariaDB 11.4 (mariadb-11.4.13, sql/sql_yacc.yy#L8264): https://mariadb.com/kb/en/administrative-sql-statements/
+- SQLite 3.53 (version-3.53.3, src/parse.y#L1705,#L1869): https://www.sqlite.org/lang_vacuum.html
+- DuckDB 1.5 (v1.5.5, src/parser/parser.cpp#L221): https://duckdb.org/docs/1.5/sql/statements/overview
+- ClickHouse 26.8 (v26.8.7.19-lts, src/Parsers/ParserOptimizeQuery.cpp#L26, src/Parsers/ParserSystemQuery.cpp#L268): https://clickhouse.com/docs/sql-reference/statements/system
+-}
 module Occam.Frontend.Parser.Stmt.Utility (
     parseRefreshMaterializedView,
     parseExplain,
@@ -16,12 +25,22 @@ module Occam.Frontend.Parser.Stmt.Utility (
     parseRenameTable,
     parseOptimize,
     parseShow,
+    parseComment,
+    parseDo,
+    parseCall,
+    parseReindex,
+    parseInstallLoad,
+    parseDescribe,
+    parseSystem,
+    parseExchange,
+    parseExistsObj,
 ) where
 
-import Control.Monad (unless, when)
+import Control.Monad (unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.Foldable (traverse_)
 import Data.Functor (($>))
 import Data.Maybe (fromMaybe, isJust)
@@ -29,18 +48,32 @@ import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Statement
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
-import Occam.Frontend.Parser.DDL (parseDropBehavior, parseIfExists, parseIfNotExists)
+import Occam.Frontend.Parser.DDL (
+    parseDropBehavior,
+    parseIfExists,
+    parseIfNotExists,
+    parseOptionalOnCluster,
+ )
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query (parseQuery, parseSelectItem, parseTableRef)
-import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanStart)
-import Occam.Parser.Dialect (DialectFeature (..))
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanIsEmpty, spanStart)
+import Occam.Parser.Grammar (
+    AttachDetachStyle (..),
+    CallStyle (..),
+    DoStyle (..),
+    GrammarProfile (..),
+    PrepareStyle (..),
+    QueryGrammar (..),
+    ReindexStyle (..),
+    UtilityGrammar (..),
+    VacuumStyle (..),
+ )
 
 -- | Parse PostgreSQL @REFRESH MATERIALIZED VIEW@ and its concurrency/data flags.
 parseRefreshMaterializedView :: P (Located RefreshMaterializedViewStmt)
 parseRefreshMaterializedView = withLocated do
     tok <- expectWordCI "REFRESH"
-    requireDialectP [PostgreSQL] (locSpan tok) "REFRESH MATERIALIZED VIEW"
+    _ <- requireSupport (utilRefreshMatView . gramUtility) (locSpan tok) "REFRESH MATERIALIZED VIEW"
     expectWordsCI ["MATERIALIZED", "VIEW"]
     concurrently <- isJust <$> matchWordCI "CONCURRENTLY"
     name <- parseName
@@ -116,10 +149,10 @@ optionValueRaw tok = case locValue tok of
 parseCopy :: P (Located CopyStmt)
 parseCopy = withLocated do
     tok <- expectWordCI "COPY"
-    requireFeatureP FeatureCopyStatement (locSpan tok) "COPY"
+    _ <- requireSupport (utilCopy . gramUtility) (locSpan tok) "COPY"
     source <- evalContT do
         onTok TokLParen do
-            requireDialectP [PostgreSQL, DuckDB] (locSpan tok) "COPY (query)"
+            _ <- requireSupport (utilCopyQuery . gramUtility) (locSpan tok) "COPY (query)"
             query <- parseQuery
             _ <- expectTok TokRParen
             pure (CopySourceQuery query)
@@ -214,7 +247,7 @@ isKnownCopyOption =
 parseAnalyze :: P (Located AnalyzeStmt)
 parseAnalyze = withLocated do
     tok <- expectWordCI "ANALYZE"
-    requireDialectP [PostgreSQL, MySQL, MariaDB, SQLite, DuckDB] (locSpan tok) "ANALYZE"
+    _ <- requireSupport (utilAnalyze . gramUtility) (locSpan tok) "ANALYZE"
     _ <- matchWordCI "TABLE"
     verbose <- isJust <$> matchWordCI "VERBOSE"
     AnalyzeStmt verbose <$> parseAnalyzeTables
@@ -232,10 +265,10 @@ parseAnalyzeTable = withLocated (AnalyzeTable <$> parseName <*> parseOptionalCol
 parseVacuum :: P (Located VacuumStmt)
 parseVacuum = withLocated do
     tok <- expectWordCI "VACUUM"
-    requireDialectP [SQLite, PostgreSQL, DuckDB] (locSpan tok) "VACUUM"
-    sqlite <- isDialect SQLite
-    if sqlite
-        then do
+    style <- asksGrammar (utilVacuum . gramUtility)
+    case style of
+        VacuumNone -> unexpectedUnsupported tok "VACUUM is not supported by this dialect"
+        VacuumSqlite -> do
             mIntoFirst <- wordIsCurrent "INTO"
             schema <-
                 if mIntoFirst
@@ -246,7 +279,7 @@ parseVacuum = withLocated do
                             _ -> pure Nothing
             into <- whenWord "INTO" parseExpr
             pure (VacuumStmt False False False False schema Nothing [] into)
-        else do
+        VacuumPgDuck -> do
             (full, freeze, verbose, analyzeOpt) <- parseVacuumOptions
             (table, cols) <-
                 peekTok >>= \case
@@ -259,8 +292,75 @@ parseVacuum = withLocated do
             pure (VacuumStmt full freeze verbose analyzeOpt Nothing table cols Nothing)
 
 parseVacuumOptions :: P (Bool, Bool, Bool, Bool)
-parseVacuumOptions = go False False False False
+parseVacuumOptions = do
+    mOpen <- peekToken
+    if mOpen == Just TokLParen
+        then inParens do
+            opts <- parseCommaSeparated parseOneParenOpt
+            pure (foldl' mergeOpt (False, False, False, False) opts)
+        else go False False False False
     where
+        parseOneParenOpt = do
+            nameU <-
+                currentHeadWord >>= \case
+                    Just raw -> do
+                        _ <- advanceTok
+                        pure raw
+                    Nothing -> unexpectedHere "expected VACUUM option"
+            mVal <-
+                peekTok >>= \case
+                    Just (L _ TokComma) -> pure Nothing
+                    Just (L _ TokRParen) -> pure Nothing
+                    Just (L _ (TokWord wt)) -> do
+                        _ <- advanceTok
+                        pure (Just (Left (wordRaw wt)))
+                    Just (L _ TokMinus) ->
+                        peekTokAt 1 >>= \case
+                            Just (L _ (TokLiteral LitNumber r)) -> do
+                                _ <- advanceTok
+                                _ <- advanceTok
+                                pure (Just (Left ("-" <> r)))
+                            _ -> pure Nothing
+                    Just (L _ TokPlus) ->
+                        peekTokAt 1 >>= \case
+                            Just (L _ (TokLiteral LitNumber r)) -> do
+                                _ <- advanceTok
+                                _ <- advanceTok
+                                pure (Just (Left r))
+                            _ -> pure Nothing
+                    Just lit@(L _ (TokLiteral _ _)) -> do
+                        _ <- advanceTok
+                        pure (Just (Right lit))
+                    _ -> pure Nothing
+            let isBoolFalse s =
+                    asciiEqCI "FALSE" s
+                        || asciiEqCI "OFF" s
+                        || asciiEqCI "NO" s
+                        || asciiEqCI "F" s
+                        || asciiEqCI "N" s
+                        || s == "0"
+                valEnabled = case mVal of
+                    Nothing -> True
+                    Just (Left vw) -> not (isBoolFalse vw)
+                    Just (Right (L _ (TokLiteral LitNumber r))) -> r /= "0"
+                    Just (Right (L _ (TokLiteral LitString r))) ->
+                        not (isBoolFalse (unquoteStringLiteral r))
+                    Just (Right _) -> True
+            pure (nameU, valEnabled)
+        unquoteStringLiteral :: ByteString -> ByteString
+        unquoteStringLiteral raw
+            | BS.length raw >= 2
+            , let firstB = BS.head raw
+                  lastB = BS.last raw
+            , (firstB == 39 && lastB == 39) || (firstB == 34 && lastB == 34) =
+                BS.take (BS.length raw - 2) (BS.drop 1 raw)
+            | otherwise = raw
+        mergeOpt (full, freeze, verbose, analyzeOpt) (optName, enabled)
+            | asciiEqCI "FULL" optName = (enabled, freeze, verbose, analyzeOpt)
+            | asciiEqCI "FREEZE" optName = (full, enabled, verbose, analyzeOpt)
+            | asciiEqCI "VERBOSE" optName = (full, freeze, enabled, analyzeOpt)
+            | asciiEqCI "ANALYZE" optName || asciiEqCI "ANALYSE" optName = (full, freeze, verbose, enabled)
+            | otherwise = (full, freeze, verbose, analyzeOpt)
         go full freeze verbose analyzeOpt =
             currentHeadWord >>= \case
                 Just w
@@ -274,26 +374,29 @@ parseVacuumOptions = go False False False False
 parseAttach :: P (Located AttachStmt)
 parseAttach = withLocated do
     tok <- expectWordCI "ATTACH"
-    requireFeatureP FeatureAttachDetach (locSpan tok) "ATTACH"
-    ch <- isDialect ClickHouse
-    if ch
-        then do
+    style <- asksGrammar (utilAttachDetach . gramUtility)
+    case style of
+        AttachDetachNone -> unexpectedUnsupported tok "ATTACH is not supported by this dialect"
+        AttachDetachClickHouse -> do
             kind <- parseAttachObjectKind
             ifNotExists <- parseIfNotExists
             name <- parseName
+            parseOptionalOnCluster
             pure (AttachObject kind name ifNotExists)
-        else do
-            sqlite <- isDialect SQLite
+        AttachDetachSqlite -> parseAttachDb False True
+        AttachDetachDuckDB -> parseAttachDb True False
+    where
+        parseAttachDb allowIfNotExists requireAlias = do
             _ <- matchWordCI "DATABASE"
             ifNotExists <- parseIfNotExists
-            when ifNotExists $
-                requireDialectP [DuckDB] (locSpan tok) "ATTACH ... IF NOT EXISTS"
+            when (ifNotExists && not allowIfNotExists) $
+                unexpectedHere "ATTACH ... IF NOT EXISTS is not supported by this dialect"
             source <- parseExpr
             alias <-
                 whenWord "AS" parseNamePart >>= \case
                     Just a -> pure (Just a)
                     Nothing ->
-                        if sqlite
+                        if requireAlias
                             then unexpectedHere "ATTACH requires AS alias in SQLite"
                             else pure Nothing
             pure (AttachDatabase source alias ifNotExists)
@@ -310,16 +413,17 @@ parseAttachObjectKind =
 parseDetach :: P (Located DetachStmt)
 parseDetach = withLocated do
     tok <- expectWordCI "DETACH"
-    requireFeatureP FeatureAttachDetach (locSpan tok) "DETACH"
-    ch <- isDialect ClickHouse
-    if ch
-        then do
+    style <- asksGrammar (utilAttachDetach . gramUtility)
+    case style of
+        AttachDetachNone -> unexpectedUnsupported tok "DETACH is not supported by this dialect"
+        AttachDetachClickHouse -> do
             kind <- parseAttachObjectKind
             ifExists <- parseIfExists
             name <- parseName
+            parseOptionalOnCluster
             syncFlag <- isJust <$> matchWordCI "SYNC"
             pure (DetachObject kind name ifExists syncFlag)
-        else do
+        _ -> do
             _ <- matchWordCI "DATABASE"
             ifExists <- parseIfExists
             name <- parseName
@@ -333,26 +437,29 @@ parseDetach = withLocated do
 parsePrepare :: P (Located PrepareStmt)
 parsePrepare = withLocated do
     tok <- expectWordCI "PREPARE"
-    requireFeatureP FeaturePreparedStatements (locSpan tok) "PREPARE"
-    name <- parseName
-    mysql <- isDialect MySQL
-    mariadb <- isDialect MariaDB
-    if mysql || mariadb
-        then do
+    style <- asksGrammar (utilPrepareStyle . gramUtility)
+    case style of
+        PrepareNone -> unexpectedUnsupported tok "PREPARE is not supported by this dialect"
+        PrepareFromExprAny -> parsePrepareFrom False
+        PrepareFromStringOrUserVar -> parsePrepareFrom True
+        PrepareAsStatement -> do
+            name <- parseName
+            params <- parseOptParenList parseTypeName
+            unless (null params) $
+                void
+                    (requireSupport (utilPrepareTypedParams . gramUtility) (locSpan tok) "typed PREPARE parameter list")
+            PrepareStmt name params . PrepareStatement <$> (expectWordCI "AS" *> parseStatementHook)
+    where
+        parsePrepareFrom requireLitOrVar = do
+            name <- parseName
             _ <- expectWordCI "FROM"
             expr <- parseExpr
-            when (mysql && not (isMySQLPrepareSource (locValue expr))) $
+            when (requireLitOrVar && not (isMySQLPrepareSource (locValue expr))) $
                 throwParse
                     ParseUnsupported
                     (locSpan expr)
                     "MySQL PREPARE ... FROM requires a string literal or user variable"
             pure (PrepareStmt name [] (PrepareExpression expr))
-        else do
-            params <- parseOptParenList parseTypeName
-            unless (null params) $
-                requireDialectP [PostgreSQL] (locSpan tok) "typed PREPARE parameter list"
-            PrepareStmt name params . PrepareStatement <$> (expectWordCI "AS" *> parseStatementHook)
-    where
         isMySQLPrepareSource = \case
             ExprLiteral (Literal LitNumber _) -> False
             ExprLiteral _ -> True
@@ -364,14 +471,14 @@ parsePrepare = withLocated do
 parseExecute :: P (Located ExecuteStmt)
 parseExecute = withLocated do
     tok <- expectWordCI "EXECUTE"
-    requireFeatureP FeaturePreparedStatements (locSpan tok) "EXECUTE"
+    _ <- requireSupport (utilPrepareExecuteDeallocate . gramUtility) (locSpan tok) "EXECUTE"
     ExecuteStmt <$> parseName <*> parseOptParenList parseExpr
 
 -- | Parse @DEALLOCATE ALL@ or deallocation of one prepared name.
 parseDeallocate :: P (Located DeallocateStmt)
 parseDeallocate = withLocated do
     tok <- expectWordCI "DEALLOCATE"
-    requireFeatureP FeaturePreparedStatements (locSpan tok) "DEALLOCATE"
+    _ <- requireSupport (utilPrepareExecuteDeallocate . gramUtility) (locSpan tok) "DEALLOCATE"
     _ <- matchWordCI "PREPARE"
     evalContT do
         onWord "ALL" (pure (DeallocateStmt True Nothing))
@@ -381,25 +488,35 @@ parseDeallocate = withLocated do
 parseTruncate :: P (Located TruncateStmt)
 parseTruncate = withLocated do
     tok <- expectWordCI "TRUNCATE"
-    requireDialectP [PostgreSQL, MySQL, MariaDB, DuckDB, ClickHouse] (locSpan tok) "TRUNCATE"
+    _ <- requireSupport (utilTruncate . gramUtility) (locSpan tok) "TRUNCATE"
     _ <- matchWordCI "TABLE"
+    _ <- whenWordTok "IF" \ifTok -> do
+        _ <- requireSupport (utilTruncateIfExists . gramUtility) (locSpan ifTok) "TRUNCATE ... IF EXISTS"
+        expectWordCI "EXISTS"
     onlyTok <- whenWordTok "ONLY" \onlyT -> do
-        requireDialectP [PostgreSQL] (locSpan onlyT) "TRUNCATE ... ONLY"
+        _ <- requireSupport (utilTruncateOnly . gramUtility) (locSpan onlyT) "TRUNCATE ... ONLY"
         pure onlyT
     tables <- parseCommaSeparated parseName
     when (length tables > 1) $
-        requireDialectP [PostgreSQL] (locSpan tok) "multi-table TRUNCATE"
+        void (requireSupport (utilTruncateMulti . gramUtility) (locSpan tok) "multi-table TRUNCATE")
+    parseOptionalOnCluster
     identity <- evalContT do
         onWordTok "RESTART" \idTok -> do
-            requireDialectP [PostgreSQL] (locSpan idTok) "TRUNCATE ... RESTART IDENTITY"
+            _ <-
+                requireSupport (utilTruncateIdentity . gramUtility) (locSpan idTok) "TRUNCATE ... RESTART IDENTITY"
             expectWordCI "IDENTITY" $> Just True
         onWordTok "CONTINUE" \idTok -> do
-            requireDialectP [PostgreSQL] (locSpan idTok) "TRUNCATE ... CONTINUE IDENTITY"
+            _ <-
+                requireSupport (utilTruncateIdentity . gramUtility) (locSpan idTok) "TRUNCATE ... CONTINUE IDENTITY"
             expectWordCI "IDENTITY" $> Just False
         pure Nothing
     behavior <- parseDropBehavior
     when (isJust behavior) $
-        requireDialectP [PostgreSQL] (locSpan tok) "TRUNCATE ... CASCADE/RESTRICT"
+        void
+            (requireSupport (utilTruncateCascade . gramUtility) (locSpan tok) "TRUNCATE ... CASCADE/RESTRICT")
+    void $
+        whenWordTok "SYNC" \sTok ->
+            requireSupport (utilTruncateSync . gramUtility) (locSpan sTok) "TRUNCATE ... SYNC"
     pure (TruncateStmt (isJust onlyTok) tables identity behavior)
 
 -- | Parse DuckDB @PIVOT@ or @UNPIVOT@ into its structural clause fields.
@@ -410,7 +527,8 @@ parsePivot = withLocated do
             >>= maybe
                 (unexpectedHere "expected PIVOT or UNPIVOT")
                 (\(L sp _, word) -> pure (sp, asciiEqCI "UNPIVOT" word))
-    requireFeatureP FeaturePivotUnpivot headSpan (if isUnpivot then "UNPIVOT" else "PIVOT")
+    _ <-
+        requireSupport (utilPivotUnpivot . gramUtility) headSpan (if isUnpivot then "UNPIVOT" else "PIVOT")
     source <- parseTableRef
     _ <- expectWordCI "ON"
     onExprs <- parseCommaSeparated (parseExprPrec precOther)
@@ -430,7 +548,7 @@ parsePivot = withLocated do
 parseNotify :: P (Located NotifyStmt)
 parseNotify = withLocated do
     tok <- expectWordCI "NOTIFY"
-    requireDialectP [PostgreSQL] (locSpan tok) "NOTIFY"
+    _ <- requireSupport (utilNotify . gramUtility) (locSpan tok) "NOTIFY"
     channel <- parseName
     payload <- whenTok TokComma parseExpr
     pure (NotifyStmt channel payload)
@@ -440,16 +558,19 @@ parseRenameTable :: P (Located [(Located Name, Located Name)])
 parseRenameTable = withLocated do
     tok <- expectWordCI "RENAME"
     _ <- expectWordCI "TABLE"
-    requireDialectP [MySQL, MariaDB, ClickHouse] (locSpan tok) "RENAME TABLE"
-    parseCommaSeparated ((,) <$> parseName <*> (expectWordCI "TO" *> parseName))
+    _ <- requireSupport (utilRenameTable . gramUtility) (locSpan tok) "RENAME TABLE"
+    pairs <- parseCommaSeparated ((,) <$> parseName <*> (expectWordCI "TO" *> parseName))
+    parseOptionalOnCluster
+    pure pairs
 
 -- | Parse ClickHouse/MySQL @OPTIMIZE TABLE@ modifiers.
 parseOptimize :: P (Located OptimizeStmt)
 parseOptimize = withLocated do
     tok <- expectWordCI "OPTIMIZE"
-    requireDialectP [ClickHouse, MySQL, MariaDB] (locSpan tok) "OPTIMIZE TABLE"
+    _ <- requireSupport (utilOptimizeTable . gramUtility) (locSpan tok) "OPTIMIZE TABLE"
     _ <- expectWordCI "TABLE"
     table <- parseName
+    parseOptionalOnCluster
     part <- whenWord "PARTITION" parseExpr
     finalFlag <- isJust <$> matchWordCI "FINAL"
     dedup <- isJust <$> matchWordCI "DEDUPLICATE"
@@ -459,7 +580,7 @@ parseOptimize = withLocated do
 parseShow :: P (Located ShowStmt)
 parseShow = withLocated do
     tok <- expectWordCI "SHOW"
-    requireDialectP [PostgreSQL, MySQL, MariaDB, DuckDB, ClickHouse] (locSpan tok) "SHOW"
+    _ <- requireSupport (utilShow . gramUtility) (locSpan tok) "SHOW"
     isCreate <- wordIsCurrent "CREATE"
     (subject, initTarget) <-
         if isCreate
@@ -483,3 +604,276 @@ parseShow = withLocated do
     where
         isSubjectWord =
             maybe False (not . wordIn ["FROM", "IN", "LIKE", "WHERE"]) <$> currentHeadWord
+
+-- | Parse PostgreSQL / DuckDB @COMMENT ON <object> ... IS 'text' | NULL@.
+parseComment :: P (Located CommentStmt)
+parseComment = withLocated do
+    tok <- expectWordCI "COMMENT"
+    _ <- requireSupport (utilCommentOn . gramUtility) (locSpan tok) "COMMENT ON"
+    _ <- expectWordCI "ON"
+    kind <- parseCommentTargetKind
+    (mTarget, mOnTable) <- case kind of
+        CommentOther -> skipUntilIs $> (Nothing, Nothing)
+        CommentTrigger -> parseOnTableTarget
+        CommentPolicy -> parseOnTableTarget
+        CommentRule -> parseOnTableTarget
+        CommentConstraint -> do
+            tgt <- Just <$> parseName
+            _ <- expectWordCI "ON"
+            isDomain <- isJust <$> matchWordCI "DOMAIN"
+            tbl <- parseName
+            pure (tgt, if isDomain then Nothing else Just tbl)
+        CommentFunction -> parseRoutineCommentTarget
+        CommentProcedure -> parseRoutineCommentTarget
+        CommentMacro -> do
+            _ <- matchWordCI "TABLE"
+            tgt <- Just <$> parseName
+            pure (tgt, Nothing)
+        _ -> do
+            tgt <- Just <$> parseName
+            pure (tgt, Nothing)
+    _ <- expectWordCI "IS"
+    txt <- evalContT do
+        onWord "NULL" (pure Nothing)
+        lift $
+            peekTok >>= \case
+                Just (L litSp (TokLiteral litKind raw))
+                    | litKind /= LitNumber -> advanceTok $> Just (L litSp (Literal litKind raw))
+                _ -> unexpectedHere "expected string literal or NULL after COMMENT ON ... IS"
+    pure (CommentStmt kind mTarget mOnTable txt)
+    where
+        parseCommentTargetKind = evalContT do
+            onWord "TABLE" (pure CommentTable)
+            onWord "COLUMN" (pure CommentColumn)
+            onWord "VIEW" (pure CommentView)
+            onWord "MATERIALIZED" (expectWordCI "VIEW" $> CommentMaterializedView)
+            onWord "INDEX" (pure CommentIndex)
+            onWord "SEQUENCE" (pure CommentSequence)
+            onWord "SCHEMA" (pure CommentSchema)
+            onWord "DATABASE" (pure CommentDatabase)
+            onWord "TYPE" (pure CommentType)
+            onWord "TRIGGER" (pure CommentTrigger)
+            onWord "POLICY" (pure CommentPolicy)
+            onWord "RULE" (pure CommentRule)
+            onWord "CONSTRAINT" (pure CommentConstraint)
+            onWord "FUNCTION" (pure CommentFunction)
+            onWord "PROCEDURE" (pure CommentProcedure)
+            onWord "MACRO" (pure CommentMacro)
+            lift (advanceTok $> CommentOther)
+
+        parseOnTableTarget = do
+            tgt <- Just <$> parseName
+            _ <- expectWordCI "ON"
+            tbl <- Just <$> parseName
+            pure (tgt, tbl)
+
+        parseRoutineCommentTarget = do
+            tgt <- Just <$> parseName
+            void (whenTok TokLParen (consumeBalanced 1))
+            pure (tgt, Nothing)
+
+        skipUntilIs = go (0 :: Int)
+            where
+                go !depth =
+                    peekTok >>= \case
+                        Nothing -> unexpectedHere "expected IS in COMMENT ON"
+                        Just (L _ (TokWord wt))
+                            | depth == 0
+                            , Just uw <- unquotedWord wt
+                            , asciiEqCI "IS" (wordRaw uw) ->
+                                pure ()
+                        Just (L _ TokLParen) -> advanceTok *> go (depth + 1)
+                        Just (L _ TokRParen) -> advanceTok *> go (max 0 (depth - 1))
+                        Just _ -> advanceTok *> go depth
+
+        consumeBalanced :: Int -> P ()
+        consumeBalanced !depth
+            | depth <= 0 = pure ()
+            | otherwise =
+                peekTok >>= \case
+                    Nothing -> unexpectedHere "unclosed '(' in COMMENT ON"
+                    Just (L _ TokLParen) -> advanceTok *> consumeBalanced (depth + 1)
+                    Just (L _ TokRParen) -> advanceTok *> consumeBalanced (depth - 1)
+                    Just _ -> advanceTok *> consumeBalanced depth
+
+-- | Parse PostgreSQL @DO [LANGUAGE lang] code@ or MySQL/MariaDB @DO expr [, ...]@.
+parseDo :: P (Located DoStmt)
+parseDo = withLocated do
+    tok <- expectWordCI "DO"
+    style <- asksGrammar (utilDo . gramUtility)
+    case style of
+        DoNone -> unexpectedUnsupported tok "DO is not supported by this dialect"
+        DoPgBlock -> do
+            hasLang1 <- isJust <$> whenWord "LANGUAGE" parseNamePart
+            body <-
+                peekTok >>= \case
+                    Just (L litSp (TokLiteral kind _))
+                        | kind /= LitNumber -> advanceTok $> OpaqueBody litSp OpaqueDoBody
+                    _ -> unexpectedHere "expected string or dollar-quoted literal in DO"
+            unless hasLang1 $
+                void (whenWord "LANGUAGE" parseNamePart)
+            pure (DoBlock body)
+        DoExprList -> DoExprs <$> parseCommaSeparated parseExpr
+
+-- | Parse @CALL name ([args])@ or MySQL/MariaDB parenless @CALL name@.
+parseCall :: P (Located CallStmt)
+parseCall = withLocated do
+    tok <- expectWordCI "CALL"
+    style <- asksGrammar (utilCall . gramUtility)
+    case style of
+        CallNone -> unexpectedUnsupported tok "CALL is not supported by this dialect"
+        CallRequireParens -> do
+            target <- parseName
+            args <- expectTok TokLParen *> parseOptionalCommaList parseFunctionArg <* expectTok TokRParen
+            pure (CallStmt target args)
+        CallOptionalParens -> do
+            target <- parseName
+            args <- parseOptParenList parseFunctionArg
+            pure (CallStmt target args)
+
+-- | Parse PostgreSQL or SQLite @REINDEX@.
+parseReindex :: P (Located ReindexStmt)
+parseReindex = withLocated do
+    tok <- expectWordCI "REINDEX"
+    style <- asksGrammar (utilReindex . gramUtility)
+    case style of
+        ReindexNone -> unexpectedUnsupported tok "REINDEX is not supported by this dialect"
+        ReindexSqlite -> do
+            mTarget <-
+                peekTok >>= \case
+                    Just (L _ (TokWord _)) -> Just <$> parseName
+                    _ -> pure Nothing
+            pure (ReindexStmt ReindexUnspecified False mTarget)
+        ReindexPg -> do
+            void (whenTok TokLParen (consumeBalanced 1))
+            kind <- evalContT do
+                onWord "INDEX" (pure ReindexIndex)
+                onWord "TABLE" (pure ReindexTable)
+                onWord "SCHEMA" (pure ReindexSchema)
+                onWord "DATABASE" (pure ReindexDatabase)
+                onWord "SYSTEM" (pure ReindexSystem)
+                lift (unexpectedHere "expected INDEX, TABLE, SCHEMA, DATABASE, or SYSTEM after REINDEX")
+            conc <- isJust <$> matchWordCI "CONCURRENTLY"
+            target <- Just <$> parseName
+            pure (ReindexStmt kind conc target)
+    where
+        consumeBalanced :: Int -> P ()
+        consumeBalanced !depth
+            | depth <= 0 = pure ()
+            | otherwise =
+                peekTok >>= \case
+                    Nothing -> unexpectedHere "unclosed '(' in REINDEX options"
+                    Just (L _ TokLParen) -> advanceTok *> consumeBalanced (depth + 1)
+                    Just (L _ TokRParen) -> advanceTok *> consumeBalanced (depth - 1)
+                    Just _ -> advanceTok *> consumeBalanced depth
+
+-- | Parse DuckDB @[FORCE] INSTALL name [FROM repo]@ or @LOAD name@.
+parseInstallLoad :: Bool -> Bool -> P (Located InstallStmt)
+parseInstallLoad isForce isLoad = withLocated do
+    tok <-
+        if isLoad
+            then expectWordCI "LOAD"
+            else
+                if isForce
+                    then expectWordCI "FORCE" *> expectWordCI "INSTALL"
+                    else expectWordCI "INSTALL"
+    _ <-
+        requireSupport
+            (utilInstallLoad . gramUtility)
+            (locSpan tok)
+            (if isLoad then "LOAD" else "INSTALL")
+    extName <- parseNameOrLit
+    mFrom <- if isLoad then pure Nothing else whenWord "FROM" parseNameOrLit
+    pure (InstallStmt isLoad isForce extName mFrom)
+    where
+        parseNameOrLit =
+            peekTok >>= \case
+                Just (L sp (TokWord wt)) -> advanceTok $> L sp (wordRaw wt)
+                Just (L sp (TokLiteral kind raw)) | kind /= LitNumber -> advanceTok $> L sp raw
+                _ -> unexpectedHere "expected extension name or string"
+
+-- | Parse @DESCRIBE@ / @DESC@ / DuckDB @SUMMARIZE@.
+parseDescribe :: Bool -> P (Located DescribeStmt)
+parseDescribe isSummarize = withLocated do
+    _ <-
+        if isSummarize
+            then do
+                t <- expectWordCI "SUMMARIZE"
+                _ <- requireSupport (utilSummarize . gramUtility) (locSpan t) "SUMMARIZE"
+                pure t
+            else do
+                (t, _) <-
+                    matchAnyWordCI ["DESCRIBE", "DESC"]
+                        >>= maybe (unexpectedHere "expected DESCRIBE or DESC") pure
+                _ <- requireSupport (utilDescribe . gramUtility) (locSpan t) "DESCRIBE"
+                pure t
+    mt <- peekTok
+    case mt of
+        Nothing
+            | isSummarize -> unexpectedHere "SUMMARIZE requires a table or query"
+            | otherwise -> pure (DescribeStmt False Nothing)
+        Just _ -> do
+            _ <- matchWordCI "TABLE"
+            isQuery <- queryStartsAt 0
+            target <-
+                if isQuery
+                    then DescribeQuery <$> parseQuery
+                    else do
+                        name <- parseName
+                        nextTok <- peekToken
+                        if nextTok == Just TokLParen
+                            then DescribeTableFunction <$> parseFunctionCallTail name
+                            else do
+                                doStyle <- asksGrammar (utilDo . gramUtility)
+                                when (not isSummarize && doStyle == DoExprList) $
+                                    void $
+                                        peekTok >>= \case
+                                            Just (L _ (TokWord _)) -> Just <$> advanceTok
+                                            Just (L _ (TokLiteral LitString _)) -> Just <$> advanceTok
+                                            _ -> pure Nothing
+                                pure (DescribeRelation name)
+            case target of
+                DescribeQuery _ -> pure ()
+                _ -> do
+                    _ <- whenWordTok "SETTINGS" \sTok -> do
+                        _ <- requireSupport (qrySettings . gramQuery) (locSpan sTok) "DESCRIBE ... SETTINGS"
+                        parseCommaSeparated parseSettingItem
+                    void $ whenWordTok "FORMAT" \fTok -> do
+                        _ <- requireSupport (qryFormat . gramQuery) (locSpan fTok) "DESCRIBE ... FORMAT"
+                        parseNamePart
+            pure (DescribeStmt isSummarize (Just target))
+
+-- | Parse ClickHouse @SYSTEM ...@ administrative command.
+parseSystem :: P (Located OpaqueBody)
+parseSystem = withLocated do
+    tok <- expectWordCI "SYSTEM"
+    _ <- requireSupport (utilSystemStmt . gramUtility) (locSpan tok) "SYSTEM"
+    body <- parseOpaqueToEnd OpaqueSystemStmt
+    when (spanIsEmpty (opaqueBodySpan body)) (unexpectedHere "expected subcommand after SYSTEM")
+    pure body
+
+-- | Parse ClickHouse @EXCHANGE TABLES|DICTIONARIES a AND b [ON CLUSTER c]@.
+parseExchange :: P (Located ExchangeStmt)
+parseExchange = withLocated do
+    tok <- expectWordCI "EXCHANGE"
+    _ <- requireSupport (utilExchange . gramUtility) (locSpan tok) "EXCHANGE"
+    isDict <- evalContT do
+        onWord "TABLES" (pure False)
+        onWord "DICTIONARIES" (pure True)
+        lift (unexpectedHere "expected TABLES or DICTIONARIES after EXCHANGE")
+    firstName <- parseName
+    _ <- expectWordCI "AND"
+    secondName <- parseName
+    parseOptionalOnCluster
+    pure (ExchangeStmt isDict firstName secondName)
+
+-- | Parse ClickHouse @EXISTS [TEMPORARY] TABLE|VIEW|DICTIONARY|DATABASE name@.
+parseExistsObj :: P (Located ExistsObjStmt)
+parseExistsObj = withLocated do
+    tok <- expectWordCI "EXISTS"
+    _ <- requireSupport (utilExistsObj . gramUtility) (locSpan tok) "EXISTS statement"
+    isTemp <- isJust <$> matchWordCI "TEMPORARY"
+    (kindTok, kindRaw) <-
+        matchAnyWordCI ["TABLE", "VIEW", "DICTIONARY", "DATABASE"]
+            >>= maybe (unexpectedHere "expected TABLE, VIEW, DICTIONARY, or DATABASE after EXISTS") pure
+    ExistsObjStmt isTemp (L (locSpan kindTok) (asciiUpperBS kindRaw)) <$> parseName

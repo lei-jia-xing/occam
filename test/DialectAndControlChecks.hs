@@ -13,19 +13,23 @@ import Occam.Dependency (DependencyGraph, analyzeStatements)
 import Occam.Logger (nullLogger)
 import Occam.Parser (
     CaseFolding (..),
-    DialectFeature (..),
     DialectProfile (..),
     IdentifierProfile (..),
     LexicalProfile (..),
     ParsedSQL (..),
     SQLDialect (..),
     StatementUnit (..),
+    Support (..),
     allDialectProfiles,
     applyCaseFolding,
     defaultParseOptions,
-    dialectHasFeature,
     dialectProfile,
     parseSQL,
+ )
+import Occam.Parser.Grammar (
+    CreateObjectSpec (..),
+    ObjectTargetKind (..),
+    createSpecOf,
  )
 import Occam.Pool (poolOracle)
 import Occam.Reducer (
@@ -128,8 +132,8 @@ dialectProfileTests =
                         (lexDollarQuoting (dialectLexical (dialectProfile PostgreSQL)))
                     assertBool
                         "MariaDB has sequence DDL while MySQL does not"
-                        ( dialectHasFeature MariaDB FeatureSequenceDDL
-                            && not (dialectHasFeature MySQL FeatureSequenceDDL)
+                        ( cosCreate (createSpecOf (dialectGrammar (dialectProfile MariaDB)) ObjSequence) /= Unsupported
+                            && cosCreate (createSpecOf (dialectGrammar (dialectProfile MySQL)) ObjSequence) == Unsupported
                         )
                     assertEqual
                         "SQLite folds ASCII only"

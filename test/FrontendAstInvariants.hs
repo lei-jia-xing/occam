@@ -55,6 +55,9 @@ deriving instance Data BinaryOp
 deriving instance Data LikeOp
 deriving instance Data Quantifier
 deriving instance Data CastStyle
+deriving instance Data NormalizationForm
+deriving instance Data SpecialFuncKind
+deriving instance Data SpecialFuncCall
 deriving instance Data FunctionCall
 deriving instance Data NullTreatment
 deriving instance Data FunctionArg
@@ -94,6 +97,7 @@ deriving instance Data JoinTarget
 deriving instance Data ArrayJoinItem
 deriving instance Data JoinConstraint
 deriving instance Data LimitClause
+deriving instance Data LimitByClause
 deriving instance Data FetchClause
 deriving instance Data ForClause
 deriving instance Data ForStrength
@@ -116,6 +120,9 @@ deriving instance Data MergeAction
 deriving instance Data CreateStmt
 deriving instance Data CreateObject
 deriving instance Data CreateExtension
+deriving instance Data CreateType
+deriving instance Data CreateDictionary
+deriving instance Data CreateSecret
 deriving instance Data CreateTable
 deriving instance Data PartitionBy
 deriving instance Data PartitionBound
@@ -198,6 +205,17 @@ deriving instance Data PivotStmt
 deriving instance Data OptimizeStmt
 deriving instance Data ShowStmt
 deriving instance Data RefreshMaterializedViewStmt
+deriving instance Data CommentTargetKind
+deriving instance Data CommentStmt
+deriving instance Data DoStmt
+deriving instance Data CallStmt
+deriving instance Data ReindexKind
+deriving instance Data ReindexStmt
+deriving instance Data InstallStmt
+deriving instance Data DescribeTarget
+deriving instance Data DescribeStmt
+deriving instance Data ExchangeStmt
+deriving instance Data ExistsObjStmt
 
 data Box = forall a. (Data a) => Box a
 
