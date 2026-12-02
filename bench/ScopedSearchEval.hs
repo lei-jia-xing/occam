@@ -5,6 +5,7 @@ import Control.Exception (evaluate)
 import Control.Monad (forM, forM_, unless)
 import Control.Monad.Trans.State.Strict (StateT (..))
 import Data.Aeson (Value, encode, object, (.=))
+import Data.Aeson.Types (Pair)
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.IntMap.Strict (IntMap)
@@ -19,9 +20,11 @@ import GHC.Clock (getMonotonicTimeNSec)
 import Numeric.Natural (Natural)
 import Occam.Reducer.Scoped (
     ScopedBlock (..),
+    ScopedSearchResult (..),
+    ScopedSearchStatus (..),
     ScopedSolution (..),
     ScopedTable (..),
-    searchScopedBlocksFromAccepted,
+    searchScopedBlocksFromAcceptedWithBudget,
     solveScopedForest,
  )
 import System.Environment (getExecutablePath)
@@ -120,10 +123,13 @@ runScopedSearchEval output = do
                 $ die "Invalid scoped coloring"
         vector <- observeRun exe fixture "vector" recoverVector
         scalar <- traverse (observeRun exe fixture "scalar") (scalarSearch fixture)
-        blockVector <-
+        (blockVector, budgeted) <-
             if disjointScopes locals
-                then Just <$> observeRun exe fixture "vector" searchBlockVector
-                else pure Nothing
+                then do
+                    complete <- observeRun exe fixture "vector" (searchBlockVector Nothing)
+                    limited <- observeRun exe fixture "vector" (searchBlockVector (Just 1))
+                    pure (Just complete, Just limited)
+                else pure (Nothing, Nothing)
         unless (cost fixture (fst vector) == expectedCost fixture) $
             die ("Vector cost disagrees with the known optimum for " ++ name fixture)
         forM_ scalar $ \(kept, _) ->
@@ -140,11 +146,12 @@ runScopedSearchEval output = do
                 , "scalar" .= fmap snd scalar
                 , "vector" .= snd vector
                 , "block_vector" .= fmap snd blockVector
+                , "block_vector_budget_1" .= fmap snd budgeted
                 ]
     LBS.writeFile output (encode reports)
 
 type Observe = IntSet -> IO (Bool, [Bool])
-type Search = Fixture -> Observe -> [Bool] -> IO (IntSet, Double)
+type Search = Fixture -> Observe -> [Bool] -> IO (IntSet, Double, [Pair])
 
 observeRun :: FilePath -> Fixture -> String -> Search -> IO (IntSet, Value)
 observeRun exe fixture protocol search = do
@@ -183,14 +190,14 @@ observeRun exe fixture protocol search = do
             pure (accepted, verdicts)
     (initialAccepted, initialVector) <- observe domain
     unless initialAccepted (die "Scoped preflight failed")
-    (kept, localSeconds) <- search fixture observe initialVector
+    (kept, localSeconds, searchEvidence) <- search fixture observe initialVector
     (validated, _) <- observe kept
     unless (validated && admissible fixture kept) (die "Scoped result failed validation")
     (calls, bytes, rejected, elapsed) <- readIORef metrics
     runEnd <- getMonotonicTimeNSec
     pure
         ( kept
-        , object
+        , object $
             [ "physical_calls" .= calls
             , "rejections" .= rejected
             , "response_bytes" .= bytes
@@ -200,6 +207,7 @@ observeRun exe fixture protocol search = do
             , "retained_ids" .= IntSet.toAscList kept
             , "cost" .= cost fixture kept
             ]
+                ++ searchEvidence
         )
 
 recoverVector :: Search
@@ -243,10 +251,10 @@ searchDisjoint fixture observe _ = do
         let localDomain = scopeEdits local
             outside = domain `IntSet.difference` localDomain
         searchCheapest fixture observe localDomain outside (scopeAdmissible local)
-    pure (IntSet.unions (map fst results), sum (map snd results))
+    pure (IntSet.unions (map fst results), sum (map snd results), [])
 
-searchBlockVector :: Search
-searchBlockVector fixture observe _ = do
+searchBlockVector :: Maybe Natural -> Search
+searchBlockVector budget fixture observe _ = do
     start <- getMonotonicTimeNSec
     observationTime <- newIORef 0
     let observeVector mask = do
@@ -256,20 +264,39 @@ searchBlockVector fixture observe _ = do
             modifyIORef' observationTime (+ (after - before))
             pure (Just verdicts)
         blocks = [ScopedBlock (scopeEdits local) (scopeAdmissible local) | local <- allScopes fixture]
-    result <- searchScopedBlocksFromAccepted (weights fixture) blocks observeVector
-    solution <- requireSolution result
+    result <- searchScopedBlocksFromAcceptedWithBudget budget (weights fixture) blocks observeVector
+    evidence <- either (die . show) evaluate result
+    solution <-
+        maybe (die "Synchronized search has no incumbent") evaluate (scopedSearchIncumbent evidence)
     end <- getMonotonicTimeNSec
     observed <- readIORef observationTime
-    pure (scopedKept solution, seconds start (end - observed))
+    let optimum = expectedCost fixture
+        lower = scopedSearchLowerBound evidence
+        probes = scopedSearchProbes evidence
+        status = scopedSearchStatus evidence
+        budgetReached = status == ScopedSearchBudgetReached && budget == Just probes
+    unless (maybe False (<= optimum) lower && optimum <= scopedCost solution) $
+        die "Synchronized search bounds do not contain the known optimum"
+    unless (status == ScopedSearchOptimal || budgetReached) $
+        die ("Unexpected synchronized search status: " ++ show status)
+    pure
+        ( scopedKept solution
+        , seconds start (end - observed)
+        ,
+            [ "search_status" .= show status
+            , "search_probes" .= probes
+            , "lower_bound" .= lower
+            ]
+        )
 
-solve :: Fixture -> Forest ScopedTable -> IO (IntSet, Double)
+solve :: Fixture -> Forest ScopedTable -> IO (IntSet, Double, [Pair])
 solve fixture tables = do
     start <- getMonotonicTimeNSec
     solution <- requireSolution (solveScopedForest (weights fixture) tables)
     end <- getMonotonicTimeNSec
     unless (scopedCost solution == cost fixture (scopedKept solution)) $
         die "Scoped solution cost disagrees with its retained edits"
-    pure (scopedKept solution, seconds start end)
+    pure (scopedKept solution, seconds start end, [])
 
 requireSolution :: (Show e) => Either e (Maybe ScopedSolution) -> IO ScopedSolution
 requireSolution = \case
@@ -278,8 +305,10 @@ requireSolution = \case
     Right (Just solution) -> evaluate solution
 
 searchScalar :: Search
-searchScalar fixture observe _ =
-    searchCheapest fixture observe (IntMap.keysSet (weights fixture)) IntSet.empty (admissible fixture)
+searchScalar fixture observe _ = do
+    (kept, elapsed) <-
+        searchCheapest fixture observe (IntMap.keysSet (weights fixture)) IntSet.empty (admissible fixture)
+    pure (kept, elapsed, [])
 
 -- The first accepted candidate is optimal within the declared domain.
 searchCheapest :: Fixture -> Observe -> IntSet -> IntSet -> (IntSet -> Bool) -> IO (IntSet, Double)

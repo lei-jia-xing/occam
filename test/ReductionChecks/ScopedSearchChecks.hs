@@ -1,6 +1,6 @@
 module ReductionChecks.ScopedSearchChecks (checks) where
 
-import Control.Monad (forM_)
+import Control.Monad (forM, forM_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
@@ -13,10 +13,13 @@ import Numeric.Natural (Natural)
 import Occam.Reducer.Scoped (
     ScopedBlock (..),
     ScopedSearchError (..),
+    ScopedSearchResult (..),
+    ScopedSearchStatus (..),
     ScopedSolution (..),
     ScopedSolveError (..),
     ScopedTable (..),
     searchScopedBlocksFromAccepted,
+    searchScopedBlocksFromAcceptedWithBudget,
     solveScopedForest,
  )
 import Test.Tasty (TestTree)
@@ -112,6 +115,31 @@ checks =
                     assertBool "unconstrained edit removed" (IntSet.notMember 17 (scopedKept solution))
                 _ -> assertFailure (show result)
             assertEqual "one round per trial of the slowest block" expectedRounds (length observed)
+            bounds <- forM [0 .. expectedRounds] $ \budget -> do
+                writeBudgetQueries <- newIORef (0 :: Int)
+                let cappedObserve kept = modifyIORef' writeBudgetQueries (+ 1) >> pure (Just (verdicts kept))
+                    expectedStatus = if budget == expectedRounds then ScopedSearchOptimal else ScopedSearchBudgetReached
+                limited <-
+                    searchScopedBlocksFromAcceptedWithBudget (Just (fromIntegral budget)) weights blocks cappedObserve
+                calls <- readIORef writeBudgetQueries
+                case limited of
+                    Right (ScopedSearchResult status (Just solution) (Just lower) probes) -> do
+                        assertEqual "stop at the cap unless proven optimal" expectedStatus status
+                        assertEqual "attempt count" budget calls
+                        assertEqual "reported probe count" (fromIntegral calls) probes
+                        assertBool "known admissible incumbent" (and (verdicts (scopedKept solution)))
+                        assertEqual "incumbent cost" (cost (scopedKept solution)) (scopedCost solution)
+                        assertBool
+                            "the bounds contain the true optimum"
+                            (lower <= expectedCost && expectedCost <= scopedCost solution)
+                        case status of
+                            ScopedSearchOptimal ->
+                                assertEqual "exact result closes the gap" (expectedCost, expectedCost) (lower, scopedCost solution)
+                            _ -> pure ()
+                        pure (lower, scopedCost solution)
+                    _ -> assertFailure (show limited)
+            forM_ (zip bounds (drop 1 bounds)) $ \((lo, hi), (nextLo, nextHi)) ->
+                assertBool "the certified interval can only narrow" (lo <= nextLo && nextHi <= hi)
     , testCase "Synchronized scoped search lazily reaches cheap masks in a wide block" $ do
         let weights = IntMap.fromDistinctAscList [(i, fromIntegral i) | i <- [1 .. 80]]
             blocks = [ScopedBlock (IntMap.keysSet weights) (const True)]
@@ -152,6 +180,44 @@ checks =
             >>= assertEqual "invalid verdict count" (Left (WrongBlockVerdictCount 1 2))
         search [block 1, block 2] (const (pure (Just [False, True])))
             >>= assertEqual "a solved block's projection is pinned" (Left (RejectedSolvedBlock 0))
+    , testCase "Interrupted scoped search combines local acceptances from a globally rejected round" $ do
+        let weights = IntMap.fromDistinctAscList (zip [0 ..] [1 .. 9])
+            third = ScopedBlock (IntSet.fromList [6, 7, 8]) (IntSet.member 7)
+            blocks = [ScopedBlock (IntSet.fromList ids) (const True) | ids <- [[0, 1, 2], [3, 4, 5]]] ++ [third]
+            firstRound = IntSet.singleton 7
+            result =
+                ScopedSearchResult
+                    ScopedSearchBudgetReached
+                    (Just (ScopedSolution (IntSet.fromList [3, 4, 5, 7]) 23))
+                    (Just 12)
+                    1
+            observe kept = pure (if kept == firstRound then Just [True, False, True] else Nothing)
+        limited <- searchScopedBlocksFromAcceptedWithBudget (Just 1) weights blocks observe
+        assertEqual "sum of confirmed masks and next possible costs" (Right result) limited
+        unknown <- searchScopedBlocksFromAcceptedWithBudget Nothing weights blocks observe
+        assertEqual
+            "an inconclusive round preserves both bounds and counts as a probe"
+            (Right result {scopedSearchStatus = ScopedSearchInconclusive, scopedSearchProbes = 2})
+            unknown
+    , testCase "Interrupted scoped search can certify just a lower bound" $ do
+        let weights = IntMap.singleton 1 4
+            blocks = [ScopedBlock (IntSet.singleton 1) IntSet.null]
+            search budget = searchScopedBlocksFromAcceptedWithBudget (Just budget) weights blocks
+        zero <- search 0 (const (assertFailure "a zero cap must not invoke the oracle"))
+        assertEqual
+            "an inadmissible full mask cannot serve as the incumbent"
+            (Right (ScopedSearchResult ScopedSearchBudgetReached Nothing (Just 0) 0))
+            zero
+        exhausted <- search 1 (const (pure (Just [False])))
+        assertEqual
+            "infeasibility at the cap has no cost bounds"
+            (Right (ScopedSearchResult ScopedSearchInfeasible Nothing Nothing 1))
+            exhausted
+        exact <- search 1 (const (pure (Just [True])))
+        assertEqual
+            "optimality established at the cap takes precedence"
+            (Right (ScopedSearchResult ScopedSearchOptimal (Just (ScopedSolution IntSet.empty 0)) (Just 0) 1))
+            exact
     ]
 
 compareWithExhaustion :: IntMap Natural -> Forest ScopedTable -> IO ()

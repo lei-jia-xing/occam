@@ -142,6 +142,61 @@ theorem cheaperOrIncumbent_isMinimum {α : Type} (cost : α → Nat) (accept adm
       · exact Nat.le_trans (noCheaper _ ⟨incumbent, incumbentScheduled, incumbentAccepted, rfl⟩)
           (Nat.le_of_not_gt improves)
 
+private theorem remainingHead_lowerBound {α : Type} (cost : α → Nat) (accept : α → Bool)
+    (rejected : List α) (next : α) (remaining : List α)
+    (sorted : (rejected ++ next :: remaining).Pairwise (fun a b => cost a ≤ cost b))
+    (hRejected : ∀ row ∈ rejected, accept row = false)
+    (candidate : α) (hCandidate : candidate ∈ rejected ++ next :: remaining)
+    (hAccept : accept candidate = true) : cost next ≤ cost candidate := by
+  rcases List.mem_append.mp hCandidate with h | h
+  · simp [hRejected candidate h] at hAccept
+  · rcases List.mem_cons.mp h with rfl | inTail
+    · exact Nat.le_refl _
+    · have sortedRest := (List.pairwise_append.mp sorted).2.1
+      exact (List.pairwise_cons.mp sortedRest).1 candidate inTail
+
+/-- Without an admissible incumbent, the next eligible row bounds every
+feasible row, including when the search has yet to confirm any feasible row. -/
+theorem interruptedWithoutIncumbent_lowerBound {α : Type} (cost : α → Nat) (accept admissible : α → Bool)
+    (rows rejected : List α) (next : α) (remaining : List α)
+    (sorted : rows.Pairwise (fun a b => cost a ≤ cost b))
+    (frontier : rows.filter admissible = rejected ++ next :: remaining)
+    (hRejected : ∀ row ∈ rejected, accept row = false)
+    (candidate : α) (inRows : candidate ∈ rows) (eligible : admissible candidate = true)
+    (hAccept : accept candidate = true) : cost next ≤ cost candidate := by
+  have ordered := sorted.filter admissible
+  have hMem : candidate ∈ rows.filter admissible := List.mem_filter.mpr ⟨inRows, eligible⟩
+  rw [frontier] at ordered hMem
+  exact remainingHead_lowerBound cost accept rejected next remaining ordered hRejected candidate hMem hAccept
+
+/-- When only improvements on an incumbent are probed, omitted costlier rows
+are also bounded by the next trial's cost. -/
+theorem interruptedWithIncumbent_lowerBound {α : Type} (cost : α → Nat) (accept admissible : α → Bool)
+    (rows rejected : List α) (next incumbent : α) (remaining : List α)
+    (sorted : rows.Pairwise (fun a b => cost a ≤ cost b))
+    (frontier : ((rows.takeWhile fun row => decide (cost row < cost incumbent)).filter admissible) =
+      rejected ++ next :: remaining)
+    (hRejected : ∀ row ∈ rejected, accept row = false)
+    (candidate : α) (inRows : candidate ∈ rows) (eligible : admissible candidate = true)
+    (hAccept : accept candidate = true) : cost next ≤ cost candidate := by
+  rw [takeWhileCheaper_eq_filter cost (cost incumbent) rows sorted, List.filter_filter] at frontier
+  let improves (row : α) := admissible row && decide (cost row < cost incumbent)
+  by_cases hBetter : cost candidate < cost incumbent
+  · exact interruptedWithoutIncumbent_lowerBound cost accept improves rows rejected next remaining
+      sorted frontier hRejected candidate inRows (Bool.and_eq_true_iff.mpr ⟨eligible, decide_eq_true hBetter⟩) hAccept
+  · have hNext : next ∈ rows.filter improves := by rw [frontier]; simp
+    have cheap := of_decide_eq_true (Bool.and_eq_true_iff.mp (List.mem_filter.mp hNext).2).2
+    exact Nat.le_trans (Nat.le_of_lt cheap) (Nat.le_of_not_gt hBetter)
+
+private theorem sum_le_of_local_le {Block : Type} (blocks : List Block) (lower upper : Block → Nat)
+    (localLe : ∀ block ∈ blocks, lower block ≤ upper block) :
+    (blocks.map lower).sum ≤ (blocks.map upper).sum := by
+  induction blocks with
+  | nil => exact Nat.le_refl 0
+  | cons block rest ih =>
+    exact Nat.add_le_add (localLe block (by simp))
+      (ih fun b hb => localLe b (List.mem_cons_of_mem _ hb))
+
 /-- For disjoint blocks a global choice is the product of local choices, with
 additive cost. Combining the local minima therefore attains the global minimum. -/
 theorem independentMinima_isMinimum {Block : Type} (blocks : List Block)
@@ -153,15 +208,55 @@ theorem independentMinima_isMinimum {Block : Type} (blocks : List Block)
       (some (blocks.map minimumCost).sum) := by
   refine ⟨⟨minimumCost, fun block h => (hLocal block h).1, rfl⟩, ?_⟩
   rintro _ ⟨choice, valid, rfl⟩
-  have leLocal : ∀ block ∈ blocks, minimumCost block ≤ choice block :=
-    fun block h => (hLocal block h).2 _ (valid block h)
-  clear hLocal valid
-  induction blocks with
-  | nil => exact Nat.le_refl 0
-  | cons block rest ih =>
-    simp only [List.map_cons, List.sum_cons]
-    exact Nat.add_le_add (leLocal block (by simp))
-      (ih fun b hb => leLocal b (List.mem_cons_of_mem _ hb))
+  exact sum_le_of_local_le blocks minimumCost choice (fun block h => (hLocal block h).2 _ (valid block h))
+
+/-- Taking the union of local masks preserves every block's accepted
+projection. Edits outside the union are deleted. -/
+theorem disjointMasks_glue {Block Edit : Type} (blocks : List Block) (inScope : Block → Edit → Prop)
+    (keep : Block → Edit → Bool)
+    (disjoint : ∀ a ∈ blocks, ∀ b ∈ blocks, ∀ edit, inScope a edit → inScope b edit → a = b)
+    (within : ∀ block ∈ blocks, ∀ edit, keep block edit = true → inScope block edit) :
+    ∃ globalMask : Edit → Bool,
+      (∀ edit, globalMask edit = true ↔ ∃ block ∈ blocks, keep block edit = true) ∧
+      ∀ block ∈ blocks, ∀ edit, inScope block edit → globalMask edit = keep block edit := by
+  classical
+  let globalMask (edit : Edit) : Bool := decide (∃ block ∈ blocks, keep block edit = true)
+  refine ⟨globalMask, fun edit => by simp [globalMask], ?_⟩
+  intro block hBlock edit hScope
+  cases localKeep : keep block edit with
+  | true =>
+    have witness : ∃ row ∈ blocks, keep row edit = true := ⟨block, hBlock, localKeep⟩
+    simp [globalMask, witness]
+  | false =>
+    have noWitness : ¬ ∃ row ∈ blocks, keep row edit = true := by
+      rintro ⟨other, hOther, hKeep⟩
+      have hOwner := disjoint block hBlock other hOther edit hScope (within other hOther edit hKeep)
+      rw [← hOwner, localKeep] at hKeep
+      contradiction
+    simp [globalMask, noWitness]
+
+def feasibleTotal {Block Row : Type} (blocks : List Block) (feasible : Block → Row → Prop)
+    (cost : Block → Row → Nat) (total : Nat) : Prop :=
+  ∃ choice : Block → Row, (∀ block ∈ blocks, feasible block (choice block)) ∧
+    total = (blocks.map fun block => cost block (choice block)).sum
+
+theorem sumFrontiers_lowerBound {Block Row : Type} (blocks : List Block) (feasible : Block → Row → Prop)
+    (cost : Block → Row → Nat) (frontier : Block → Nat)
+    (localBound : ∀ block ∈ blocks, ∀ row, feasible block row → frontier block ≤ cost block row) :
+    ∀ total, feasibleTotal blocks feasible cost total → (blocks.map frontier).sum ≤ total := by
+  rintro _ ⟨choice, valid, rfl⟩
+  exact sum_le_of_local_le blocks frontier (fun block => cost block (choice block))
+    (fun block h => localBound block h _ (valid block h))
+
+/-- Each confirmed local choice contributes a feasible global incumbent.
+Summed frontiers and the incumbent's summed cost bracket the true optimum. -/
+theorem combinedIncumbent_bounds {Block Row : Type} (blocks : List Block) (feasible : Block → Row → Prop)
+    (cost : Block → Row → Nat) (frontier : Block → Nat) (incumbents : Block → Row)
+    (localBound : ∀ block ∈ blocks, ∀ row, feasible block row → frontier block ≤ cost block row)
+    (known : ∀ block ∈ blocks, feasible block (incumbents block)) :
+    feasibleTotal blocks feasible cost (blocks.map fun block => cost block (incumbents block)).sum ∧
+      (∀ total, feasibleTotal blocks feasible cost total → (blocks.map frontier).sum ≤ total) :=
+  ⟨⟨incumbents, known, rfl⟩, sumFrontiers_lowerBound blocks feasible cost frontier localBound⟩
 
 /-- Pending local oracle trials. A successful trial ends that block's search. -/
 def probesNeeded : List Bool → Nat
