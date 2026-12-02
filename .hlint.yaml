@@ -2,3 +2,5 @@
 - ignore: {name: "Use record puns"}
 - ignore: {name: "Use newtype instead of data"}
 - warn: {name: "Use head"}
+- functions:
+  - {name: Data.Maybe.fromJust, within: []}

@@ -10,7 +10,6 @@ module Occam.Frontend.Columns.Analysis (
     ColumnUnit (..),
     emptyColumnUnit,
     collectReads,
-    analyzeColumnUnit,
     analyzeColumnUnitWith,
 ) where
 
@@ -166,10 +165,6 @@ data PreParsedUnit = PreParsedUnit
     , ppAst :: !AST.Statement
     -- ^ Parsed AST reused by column recovery.
     }
-
--- | Reconstruct 'ColumnUnit' for one parsed 'StatementUnit'.
-analyzeColumnUnit :: ByteString -> StatementUnit -> ColumnUnit
-analyzeColumnUnit = analyzeColumnUnitWith Nothing
 
 -- | Reconstruct 'ColumnUnit', reusing a pre-parsed AST/token stream when available.
 analyzeColumnUnitWith :: Maybe PreParsedUnit -> ByteString -> StatementUnit -> ColumnUnit

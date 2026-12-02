@@ -5,7 +5,6 @@ schema/relation/dependent fences, transaction opacity, constraint and reference
 fences, positional @INSERT@/@VALUES@ binding, and site validation.
 -}
 module Occam.Frontend.Columns.Assemble (
-    assembleColumns,
     assembleColumnsWith,
     blockConstraint,
     blockRead,
@@ -57,10 +56,6 @@ import Occam.Frontend.Columns.Assemble.Types (
     blockStar,
     blockUnknown,
  )
-
--- | Assemble script-wide atomic 'ColumnTarget' bundles from parsed statement units.
-assembleColumns :: ByteString -> [StatementUnit] -> [ColumnTarget]
-assembleColumns source units = assembleColumnsWith source [(u, Nothing) | u <- units]
 
 -- | Assemble script-wide 'ColumnTarget' bundles reusing pre-parsed ASTs and token streams.
 assembleColumnsWith :: ByteString -> [(StatementUnit, Maybe PreParsedUnit)] -> [ColumnTarget]

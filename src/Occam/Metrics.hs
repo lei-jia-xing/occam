@@ -12,7 +12,6 @@ module Occam.Metrics (
     snapshotMetrics,
     recordPhysicalStart,
     recordRetired,
-    recordPhysicalCompletion,
     recordCompletedUnselected,
     recordCanceled,
     recordFailed,
@@ -20,7 +19,6 @@ module Occam.Metrics (
     recordParseTiming,
     recordCandidateBuildTiming,
     recordAcceptedBytesSaved,
-    recordOracleTiming,
     recordPhysicalCompletionAndTiming,
 ) where
 
@@ -301,12 +299,6 @@ recordRetired metricsStore tag verdict =
             RetiredInconclusive ->
                 counters {retiredInconclusive = retiredInconclusive counters + 1}
 
--- | Increment the completed physical execution counter for a candidate family.
-recordPhysicalCompletion :: Maybe MetricsStore -> FamilyTag -> IO ()
-recordPhysicalCompletion metricsStore tag =
-    withMetricsStore metricsStore \store ->
-        bumpFamily store tag \counters -> counters {physicalCompletions = physicalCompletions counters + 1}
-
 -- | Record a speculative candidate that finished execution after an earlier winner already retired.
 recordCompletedUnselected :: Maybe MetricsStore -> FamilyTag -> Int -> IO ()
 recordCompletedUnselected metricsStore tag wallMicros =
@@ -363,21 +355,6 @@ recordAcceptedBytesSaved metricsStore tag bytes =
     withMetricsStore metricsStore \store ->
         bumpFamily store tag \counters ->
             counters {acceptedBytesSaved = Just (fromMaybe 0 (acceptedBytesSaved counters) + bytes)}
-
--- | Record measured oracle and reset execution durations.
-recordOracleTiming :: Maybe MetricsStore -> FamilyTag -> Maybe Int -> Maybe Int -> IO ()
-recordOracleTiming (Just _) _ Nothing Nothing = pure ()
-recordOracleTiming metricsStore tag mOracle mReset =
-    withMetricsStore metricsStore \store ->
-        bumpFamily store tag \counters ->
-            counters
-                { oracleMicros = case mOracle of
-                    Nothing -> oracleMicros counters
-                    Just n -> Just (maybe n (+ n) (oracleMicros counters))
-                , resetMicros = case mReset of
-                    Nothing -> resetMicros counters
-                    Just n -> Just (maybe n (+ n) (resetMicros counters))
-                }
 
 -- | Atomically record both physical completion and oracle timings in a single update.
 recordPhysicalCompletionAndTiming ::

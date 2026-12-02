@@ -6,8 +6,6 @@ module Occam.Frontend.Edits.Core (
     askCtx,
     askTokens,
     askSource,
-    askUnitSpan,
-    absSpan,
     absTuple,
     sliceAbs,
 
@@ -95,15 +93,6 @@ askTokens = gets editTokens
 {-# INLINE askSource #-}
 askSource :: EditM ByteString
 askSource = gets (ctxSource . editCtx)
-
-{-# INLINE askUnitSpan #-}
-askUnitSpan :: EditM ByteSpan
-askUnitSpan = gets (ctxUnitSpan . editCtx)
-
--- | Convert an AST 'ByteSpan' to an absolute 'ByteSpan' in 'ctxSource'.
-{-# INLINE absSpan #-}
-absSpan :: AnalysisContext -> ByteSpan -> ByteSpan
-absSpan = toAbsoluteSpan
 
 -- | Convert an AST 'ByteSpan' to an absolute @(start, end)@ pair.
 {-# INLINE absTuple #-}

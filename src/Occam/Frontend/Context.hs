@@ -13,7 +13,6 @@ module Occam.Frontend.Context (
 
     -- * Source spans and slicing
     toAbsoluteSpan,
-    toAbsoluteCoreSpan,
     sliceSource,
     unsafeSliceSource,
     unitSource,
@@ -55,7 +54,6 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Vector (Vector)
 import Occam.Core.Schema qualified as Core
-import Occam.Core.Types qualified as Core
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
 import Occam.Frontend.Lexer (SpannedToken)
@@ -63,7 +61,6 @@ import Occam.Frontend.Span (
     ByteSpan (..),
     Located (..),
     sliceSpan,
-    toCoreSpan,
     unsafeSliceSpan,
  )
 import Occam.Parser.Dialect (
@@ -233,11 +230,6 @@ toAbsoluteSpan :: AnalysisContext -> ByteSpan -> ByteSpan
 toAbsoluteSpan ctx (ByteSpan s e) = ByteSpan (shift + s) (shift + e)
     where
         !shift = ctxAstSpanShift ctx
-
--- | Convert an AST 'ByteSpan' to an absolute 'Core.Span' in 'ctxSource'.
-{-# INLINE toAbsoluteCoreSpan #-}
-toAbsoluteCoreSpan :: AnalysisContext -> ByteSpan -> Core.Span
-toAbsoluteCoreSpan ctx = toCoreSpan . toAbsoluteSpan ctx
 
 -- | Checked slice of 'ctxSource' at an AST 'ByteSpan'.
 sliceSource :: AnalysisContext -> ByteSpan -> Maybe ByteString

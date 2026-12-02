@@ -1,4 +1,4 @@
-.PHONY: all build build-check test syntax-check bench microbench bench-product flamegraph fmt fmt-check lint dhall-gen dhall-check harness-check census-check proof-check check hooks dev clean completions install-completions
+.PHONY: all build build-check test syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder dhall-gen dhall-check harness-check census-check proof-check check hooks dev clean completions install-completions
 
 all: build
 
@@ -6,7 +6,7 @@ build:
 	cabal build
 
 build-check:
-	cabal build all --enable-tests
+	cabal build all --enable-tests --enable-benchmarks
 
 test:
 	cabal test all
@@ -44,6 +44,11 @@ fmt:
 	else \
 		nix develop --command fourmolu -m inplace $$(find src app test bench eval-lib -name "*.hs"); \
 	fi
+	@if command -v cabal-gild >/dev/null 2>&1; then \
+		cabal-gild --mode=format --io=occam.cabal; \
+	else \
+		nix develop --command cabal-gild --mode=format --io=occam.cabal; \
+	fi
 
 fmt-check:
 	@if command -v fourmolu >/dev/null 2>&1; then \
@@ -51,12 +56,24 @@ fmt-check:
 	else \
 		nix develop --command fourmolu --mode check $$(find src app test bench eval-lib -name "*.hs"); \
 	fi
+	@if command -v cabal-gild >/dev/null 2>&1; then \
+		cabal-gild --mode=check --input=occam.cabal; \
+	else \
+		nix develop --command cabal-gild --mode=check --input=occam.cabal; \
+	fi
 
 lint:
 	@if command -v hlint >/dev/null 2>&1; then \
-		hlint src app test bench eval-lib; \
+		hlint -j src app test bench eval-lib; \
 	else \
-		nix develop --command hlint src app test bench eval-lib; \
+		nix develop --command hlint -j src app test bench eval-lib; \
+	fi
+
+weeder:
+	@if command -v weeder >/dev/null 2>&1; then \
+		weeder --require-hs-files --hie-directory dist-newstyle -N; \
+	else \
+		nix develop --command weeder --require-hs-files --hie-directory dist-newstyle -N; \
 	fi
 
 harness-check:
@@ -124,7 +141,7 @@ dhall-check:
 census-check:
 	cabal run -v0 occam-harness -- barrier-census benchmarks/real_fuzz_corpus --check > /dev/null
 
-check: fmt-check lint build-check dhall-check test harness-check census-check proof-check
+check: fmt-check lint build-check weeder dhall-check test harness-check census-check proof-check
 
 
 hooks:

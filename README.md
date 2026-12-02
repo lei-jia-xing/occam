@@ -141,15 +141,16 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for process-group reaping, budg
 
 ## Building & Testing
 
-`nix develop` provides GHC, Cabal, Fourmolu, HLint, HLS, Lean (`elan`), DuckDB, and `libpg_query`. `nix develop .#syntax` additionally provides prebuilt ClickHouse `26.8`, MySQL `8.4`, and MariaDB `11.4` binaries for full six-engine syntax conformance without Dockerfiles. Occam has a 100% pure-Haskell SQL frontend with zero FFI/Cargo/C-toolchain dependencies in production binaries. Run `make hooks` once per checkout to install the pre-commit hook.
+`nix develop` provides GHC, Cabal, Fourmolu, `cabal-gild`, HLint, Weeder, Stan, HLS, Lean (`elan`), DuckDB, and `libpg_query`. `nix develop .#syntax` additionally provides prebuilt ClickHouse `26.8`, MySQL `8.4`, and MariaDB `11.4` binaries for full six-engine syntax conformance without Dockerfiles. Occam has a 100% pure-Haskell SQL frontend with zero FFI/Cargo/C-toolchain dependencies in production binaries. Run `make hooks` once per checkout to install the pre-commit hook.
 
 ```bash
 make build        # Build Haskell library and occam binary
 make test         # Run Haskell test & fuzz suites (-Werror)
-make check        # Full gate: fmt, hlint, build, tests, harness tests, Lean 4 proofs
+make weeder       # Detect dead code across built components from .hie files
+make check        # Full gate: fmt, hlint, build, weeder, tests, harness tests, Lean 4 proofs
 ```
 
-`cabal.project` applies `-Werror` consistently and sets package optimization to
+`cabal.project` applies `-Werror -fwrite-ide-info` consistently and sets package optimization to
 `2` for normal and CI builds. For faster local incremental builds, create an
 ignored `cabal.project.local` with:
 

@@ -1,8 +1,6 @@
 -- | Unified in-process result-oracle facade dispatching SQLite and DuckDB contract evaluators.
 module Occam.Oracle.Inline (
-    newResultStatementTracker,
     newResultTraceTracker,
-    prepareResultOracle,
     prepareResultOracleWithTrace,
     prepareResultOracleWithTraceAndFailures,
     prepareResultOracleWithValidation,
@@ -16,7 +14,7 @@ import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import GHC.Clock (getMonotonicTimeNSec)
 import Occam.Certificate (FailingPrefixCache, recordFailingPrefix)
-import Occam.Core (ResultStatement, ResultTrace, traceResultStatement)
+import Occam.Core (ResultTrace)
 import Occam.Evaluation (EvaluationObserver)
 import Occam.Oracle (OracleObservation (OracleFinished), OracleObservationDetails (..))
 import Occam.Oracle.DuckDB (
@@ -31,23 +29,6 @@ import Occam.Oracle.Sqlite (
  )
 import Occam.Parser (SQLDialect (..))
 import System.Exit (ExitCode (ExitSuccess))
-
--- | Allocate a length-bounded cache mapping candidate SQL bytes to their last 'ResultStatement'.
-newResultStatementTracker ::
-    Bool ->
-    IO (BS.ByteString -> ResultStatement -> IO (), BS.ByteString -> IO (Maybe ResultStatement))
-newResultStatementTracker False = pure (\_ _ -> pure (), const (pure Nothing))
-newResultStatementTracker True = do
-    resultStatements <- newIORef Map.empty
-    let rememberResult sql location =
-            atomicModifyIORef' resultStatements (\locations -> (Map.insert sql location locations, ()))
-        -- A later iteration can reuse a cached observation for a shorter candidate.
-        takeResult sql =
-            atomicModifyIORef' resultStatements $ \locations ->
-                ( Map.filterWithKey (\candidate _ -> BS.length candidate < BS.length sql) locations
-                , Map.lookup sql locations
-                )
-    pure (rememberResult, takeResult)
 
 -- | Allocate a size-indexed tracker storing full 'ResultTrace' evidence for current candidates.
 newResultTraceTracker ::
@@ -68,16 +49,6 @@ newResultTraceTracker True = do
                     , Map.lookup (size, sql) traces
                     )
     pure (rememberTrace, lookupTrace)
-
--- | Prepare an in-process result oracle reporting trailing 'ResultStatement' summaries.
-prepareResultOracle ::
-    (BS.ByteString -> ResultStatement -> IO ()) ->
-    SQLDialect ->
-    Int ->
-    BS.ByteString ->
-    IO (Either Text (OracleObservationDetails, EvaluationObserver))
-prepareResultOracle rememberResult =
-    prepareResultOracleWithTrace (\sql trace -> rememberResult sql (traceResultStatement trace))
 
 -- | Prepare an in-process result oracle emitting full 'ResultTrace' evidence on every evaluation.
 prepareResultOracleWithTrace ::

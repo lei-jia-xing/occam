@@ -44,6 +44,7 @@ jobs:
           path: |
             ~/.cabal/packages
             ~/.cabal/store
+            ~/.cabal/bin
             dist-newstyle
           key: ${{ runner.os }}-cabal-${{ hashFiles('**/*.cabal', 'cabal.project') }}
           restore-keys: |
@@ -63,6 +64,12 @@ jobs:
             bench/**/*.hs
             eval-lib/**/*.hs
 
+      - name: Check Cabal formatting
+        run: |
+          curl -sSL -o /tmp/cabal-gild.tar.gz https://github.com/tfausak/cabal-gild/releases/download/1.6.0.4/cabal-gild-1.6.0.4-linux-x64.tar.gz
+          mkdir -p /tmp/cabal-gild-bin && tar -xzf /tmp/cabal-gild.tar.gz -C /tmp/cabal-gild-bin
+          /tmp/cabal-gild-bin/cabal-gild --mode=check --input=occam.cabal
+
       # Manual install: haskell-actions/hlint-setup@v2 is node20-based (removed from
       # runners in fall 2026) with no newer release; 3.10 is the latest HLint.
       - name: Set up HLint
@@ -72,10 +79,19 @@ jobs:
           echo "$(dirname "$(find /tmp/hlint-bin -name hlint -type f | head -n 1)")" >> "$GITHUB_PATH"
 
       - name: Run HLint
-        run: hlint src app test bench eval-lib
+        run: hlint -j src app test bench eval-lib
 
       - name: Build all targets
         run: cabal build all --enable-tests --enable-benchmarks
+
+      - name: Check dead code with Weeder
+        run: |
+          export PATH="$HOME/.cabal/bin:$PATH"
+          if ! command -v weeder >/dev/null 2>&1; then
+            mkdir -p "$HOME/.cabal/bin"
+            cabal install weeder --constraint="weeder ==2.10.0" --installdir="$HOME/.cabal/bin" --overwrite-policy=always
+          fi
+          weeder --require-hs-files --hie-directory dist-newstyle -N
 
       - name: Run Haskell tests
         run: cabal test all --test-show-details=direct

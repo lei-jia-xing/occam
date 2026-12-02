@@ -64,6 +64,9 @@
             haskell-language-server
             fourmolu
             hlint
+            haskellPackages.cabal-gild
+            haskellPackages.weeder
+            haskellPackages.stan
             elan
             dhall-yaml
             duckdb

@@ -16,7 +16,6 @@ module Occam.Dependency.Query (
     relationTriggerDeps,
     childrenOf,
     partitionChildrenOf,
-    inheritChildrenOf,
     viewSourceRequirements,
     relationReadDeps,
     relationWriteDeps,
@@ -270,11 +269,6 @@ childrenOf session catalog key =
 partitionChildrenOf :: SessionState -> Catalog -> RelationKey -> [RelationKey]
 partitionChildrenOf session catalog key =
     childrenWith session catalog key relPartitionParents
-
--- | Inheritance children only (@INHERITS@).
-inheritChildrenOf :: SessionState -> Catalog -> RelationKey -> [RelationKey]
-inheritChildrenOf session catalog key =
-    childrenWith session catalog key relInheritParents
 
 childrenWith ::
     SessionState -> Catalog -> RelationKey -> (RelationState -> Set.Set NameRef) -> [RelationKey]

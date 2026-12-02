@@ -1,0 +1,11 @@
+roots = [
+  "Main.main",
+  "^Paths_.*",
+]
+
+root-modules = [
+  "^Occam$",
+]
+
+type-class-roots = true
+unused-types = false

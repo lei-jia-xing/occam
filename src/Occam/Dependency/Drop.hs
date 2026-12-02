@@ -10,7 +10,6 @@ module Occam.Dependency.Drop (
     schemaContents,
     schemaContentsEmpty,
     schemaContentsDeps,
-    removeSchemaCascade,
     indexKeyInSchema,
     triggerKeyInSchema,
     schemaContains,
@@ -684,9 +683,6 @@ schemaContentsDeps session catalog contents =
             ]
 
 -- | Remove all tracked objects under a schema, including dependent relations.
-removeSchemaCascade :: SessionState -> Name -> Catalog -> Catalog
-removeSchemaCascade = removeSchemaCascadeWith Nothing
-
 removeSchemaCascadeWith :: Maybe StatementId -> SessionState -> Name -> Catalog -> Catalog
 removeSchemaCascadeWith mSid session schema catalog =
     let contents = schemaContents catalog schema

@@ -9,13 +9,9 @@ module ExtraEngineOracles (
     MysqlServer,
     MysqlSyntaxError (..),
     isClickHouseAvailable,
-    isMySQLAvailable,
-    isMariaDBAvailable,
     clickhouseSyntaxCheck,
-    clickhouseSyntaxCheckSingle,
     clickhouseLocalQuery,
     withExtraOracles,
-    mysqlSyntaxCheck,
     mysqlSyntaxCheckIsolated,
     mysqlCrossRejectCheck,
     mysqlClientScriptCheck,
@@ -234,9 +230,6 @@ findMySQLBins =
             _ <- requireMariadbAPI
             pure (Just (mysqld, client))
 
-isMySQLAvailable :: IO Bool
-isMySQLAvailable = isJust <$> findMySQLBins
-
 findMariaDBBins :: IO (Maybe (FilePath, FilePath, Maybe FilePath))
 findMariaDBBins =
     lookupEnvNonEmpty "OCCAM_MARIADBD_BIN" >>= \case
@@ -263,9 +256,6 @@ findMariaDBBins =
                     pure (if exists then Just sibling else Nothing)
             _ <- requireMariadbAPI
             pure (Just (mariadbd, installDb, client))
-
-isMariaDBAvailable :: IO Bool
-isMariaDBAvailable = isJust <$> findMariaDBBins
 
 -- ---------------------------------------------------------------------------
 -- Dynamic loading of libmariadb.so.3 (zero C shim)
@@ -423,9 +413,6 @@ requireMariadbAPI =
 
 clickhouseSyntaxCheck :: ByteString -> IO (Either Text ())
 clickhouseSyntaxCheck = fmap void . runClickHouse ["format", "--quiet", "--multiquery"]
-
-clickhouseSyntaxCheckSingle :: ByteString -> IO (Either Text ())
-clickhouseSyntaxCheckSingle = fmap void . runClickHouse ["format", "--quiet"]
 
 clickhouseLocalQuery :: ByteString -> IO (Either Text Text)
 clickhouseLocalQuery = runClickHouse ["local", "--multiquery"]
@@ -711,11 +698,6 @@ stopServer srv = do
 -- ---------------------------------------------------------------------------
 -- Query execution & error classification
 -- ---------------------------------------------------------------------------
-
-mysqlSyntaxCheck :: MysqlServer -> ByteString -> IO (Either MysqlSyntaxError ())
-mysqlSyntaxCheck srv sql =
-    withMVar (srvConnLock srv) \conn ->
-        execRawQuery [] (srvEngine srv) (srvApi srv) conn sql
 
 mysqlSyntaxCheckIsolated :: MysqlServer -> ByteString -> IO (Either MysqlSyntaxError ())
 mysqlSyntaxCheckIsolated = mysqlSyntaxCheckIsolatedWith []

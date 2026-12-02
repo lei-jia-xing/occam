@@ -4,7 +4,6 @@
 module Occam.Oracle.DuckDB (
     DuckDBContract (..),
     DuckDBError (..),
-    loadDuckDBContract,
     generateDuckDBContract,
     generateDuckDBContractTimeout,
     generateDuckDBContractWithResultStatement,
@@ -14,9 +13,7 @@ module Occam.Oracle.DuckDB (
     executeDuckDBCandidateDetailedTimeout,
     duckdbContractOracle,
     duckdbContractOracleTimeout,
-    duckdbContractObservation,
     duckdbContractObservationTimeout,
-    duckdbContractObservationWithResultStatement,
     duckdbContractObservationWithTrace,
     prepareDuckDBContractObserver,
     prepareDuckDBContractObserverWithReplay,
@@ -28,18 +25,13 @@ import Data.Aeson (
     FromJSON (..),
     ToJSON (..),
     Value (..),
-    eitherDecodeStrict',
     object,
     withObject,
-    (.!=),
     (.:),
-    (.:?),
     (.=),
  )
 import Data.Bifunctor (second)
 import Data.ByteString (ByteString)
-import Data.ByteString qualified as BS
-import Data.Maybe (isJust)
 import Data.Text (Text)
 import Occam.Core (Oracle, ResultStatement (..), ResultTrace (..), traceResultStatement)
 import Occam.Oracle (OracleObservation (..), observationOutcome)
@@ -59,13 +51,11 @@ import Occam.Oracle.DuckDB.Result (encodeExpectedRows, matchResult, observeRows)
 import Occam.Oracle.Result (ResultSet (..))
 import System.Exit (ExitCode (..))
 
--- | Serializable oracle contract capturing expected DuckDB result rows, columns, types, and optional state hash.
+-- | Serializable oracle contract capturing expected DuckDB result rows, columns, and types.
 data DuckDBContract = DuckDBContract
     { contractExpectedRows :: ![[Value]]
     , contractExpectedColumns :: ![Text]
     , contractExpectedTypes :: ![Int]
-    , contractStateSha256 :: !(Maybe Text)
-    , contractCheckState :: !Bool
     }
     deriving (Eq, Show)
 
@@ -75,8 +65,6 @@ instance FromJSON DuckDBContract where
             <$> o .: "expected_rows"
             <*> o .: "expected_columns"
             <*> o .: "expected_types"
-            <*> o .:? "state_sha256"
-            <*> o .:? "check_state" .!= False
 
 instance ToJSON DuckDBContract where
     toJSON :: DuckDBContract -> Value
@@ -85,15 +73,7 @@ instance ToJSON DuckDBContract where
             [ "expected_rows" .= contractExpectedRows contract
             , "expected_columns" .= contractExpectedColumns contract
             , "expected_types" .= contractExpectedTypes contract
-            , "state_sha256" .= contractStateSha256 contract
-            , "check_state" .= contractCheckState contract
             ]
-
--- | Decode a JSON 'DuckDBContract' file from disk.
-loadDuckDBContract :: FilePath -> IO (Either String DuckDBContract)
-loadDuckDBContract path = do
-    bytes <- BS.readFile path
-    pure (eitherDecodeStrict' bytes)
 
 -- | Default per-candidate timeout in microseconds (100ms) for in-memory DuckDB execution.
 defaultDuckDBCandidateTimeoutMicros :: Int
@@ -151,8 +131,6 @@ generateDuckDBContractWithTrace micros sql = do
                     { contractExpectedRows = resultRows result
                     , contractExpectedColumns = resultColumns result
                     , contractExpectedTypes = resultColumnTypes result
-                    , contractStateSha256 = Nothing
-                    , contractCheckState = False
                     }
                 , trace
                 )
@@ -166,20 +144,10 @@ duckdbContractOracleTimeout micros contract candidate =
 duckdbContractOracle :: DuckDBContract -> Oracle
 duckdbContractOracle = duckdbContractOracleTimeout defaultDuckDBCandidateTimeoutMicros
 
--- | Observe a candidate against a 'DuckDBContract' using 'defaultDuckDBCandidateTimeoutMicros'.
-duckdbContractObservation :: DuckDBContract -> ByteString -> IO OracleObservation
-duckdbContractObservation = duckdbContractObservationTimeout defaultDuckDBCandidateTimeoutMicros
-
 -- | Observe a candidate against a 'DuckDBContract' under an explicit timeout.
 duckdbContractObservationTimeout :: Int -> DuckDBContract -> ByteString -> IO OracleObservation
 duckdbContractObservationTimeout micros contract candidate =
     fst <$> duckdbContractObservationWithTrace micros contract candidate
-
--- | Observe a candidate against a 'DuckDBContract' and summarize any resulting 'ResultStatement'.
-duckdbContractObservationWithResultStatement ::
-    Int -> DuckDBContract -> ByteString -> IO (OracleObservation, Maybe ResultStatement)
-duckdbContractObservationWithResultStatement micros contract candidate =
-    second (fmap traceResultStatement) <$> duckdbContractObservationWithTrace micros contract candidate
 
 -- | Observe a candidate against a 'DuckDBContract' and optionally capture its full 'ResultTrace'.
 duckdbContractObservationWithTrace ::
@@ -213,11 +181,7 @@ preparedObserver ::
     (ObserveResult Bool -> ByteString -> IO (ExecutionResult Bool)) ->
     ByteString ->
     IO (OracleObservation, Maybe ResultTrace)
-preparedObserver contract run
-    -- TODO: Define a reproducible database-state observation before accepting state contracts.
-    | contractCheckState contract || isJust (contractStateSha256 contract) =
-        const (pure (OracleIOFailed "DuckDB state contracts are unsupported", Nothing))
-    | otherwise = observe
+preparedObserver contract run = observe
     where
         expected = ResultSet columns types (contractExpectedRows contract)
         columns = contractExpectedColumns contract

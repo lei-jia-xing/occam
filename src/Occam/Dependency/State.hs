@@ -80,9 +80,7 @@ module Occam.Dependency.State (
     -- State modification helpers
 
     modifyCatalog,
-    modifySession,
     modifyRelation,
-    modifyEvalRelation,
     -- Write signatures and name utilities
 
     -- | Signature used to coalesce equivalent writes to one relation.
@@ -365,14 +363,6 @@ modifyRelation key f catalog =
 -- | Modify the catalog component of an evaluation accumulator.
 modifyCatalog :: (Catalog -> Catalog) -> Eval -> Eval
 modifyCatalog f eval = eval {evalCatalog = f (evalCatalog eval)}
-
--- | Modify the session component of an evaluation accumulator.
-modifySession :: (SessionState -> SessionState) -> Eval -> Eval
-modifySession f eval = eval {evalSession = f (evalSession eval)}
-
--- | Modify a relation state within an evaluation state if present.
-modifyEvalRelation :: RelationKey -> (RelationState -> RelationState) -> Eval -> Eval
-modifyEvalRelation key f = modifyCatalog (modifyRelation key f)
 
 -- | Add a global unknown-mutation barrier for an ambiguous catalog target.
 ambiguousMutation :: Eval -> Eval

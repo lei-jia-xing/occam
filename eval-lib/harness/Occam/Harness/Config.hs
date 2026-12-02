@@ -11,7 +11,6 @@ module Occam.Harness.Config (
     SquirrelRenderOptions (..),
     SquirrelSpec (..),
     decodeHarnessConfig,
-    defaultRenderOptionsForSpec,
     loadExperimentPlan,
     loadHarnessConfig,
     lookupDbmsSpec,
@@ -45,7 +44,6 @@ import Data.ByteString.Lazy qualified as BSL
 import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
@@ -303,21 +301,6 @@ data SquirrelRenderOptions = SquirrelRenderOptions
     , serverCmd :: !Text
     }
     deriving (Eq, Show)
-
--- | Build render options populated from spec defaults when available.
-defaultRenderOptionsForSpec :: SquirrelSpec -> FilePath -> SquirrelRenderOptions
-defaultRenderOptionsForSpec spec squirrelHome =
-    SquirrelRenderOptions
-        { dbms = spec.dbms
-        , squirrelHome = squirrelHome
-        , host = fromMaybe "" spec.defaultHost
-        , port = fromMaybe 0 spec.defaultPort
-        , user = fromMaybe "" spec.defaultUser
-        , password = ""
-        , socket = fromMaybe "" spec.defaultSocket
-        , dbName = fromMaybe "" spec.defaultDb
-        , serverCmd = ""
-        }
 
 -- | Decode strictly from raw @harness.json@ UTF-8 bytes.
 decodeHarnessConfig :: BS.ByteString -> Either String HarnessConfig

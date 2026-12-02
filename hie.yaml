@@ -1,5 +1,30 @@
 cradle:
   multi:
+    - path: "./src"
+      config:
+        cradle:
+          cabal:
+            component: "lib:occam"
+    - path: "./eval-lib/oracle"
+      config:
+        cradle:
+          cabal:
+            component: "occam:lib:occam-oracle"
+    - path: "./eval-lib/harness"
+      config:
+        cradle:
+          cabal:
+            component: "occam:lib:occam-harness-lib"
+    - path: "./app/HarnessMain.hs"
+      config:
+        cradle:
+          cabal:
+            component: "exe:occam-harness"
+    - path: "./app"
+      config:
+        cradle:
+          cabal:
+            component: "exe:occam"
     - path: "./test"
       config:
         cradle:
@@ -10,7 +35,3 @@ cradle:
         cradle:
           cabal:
             component: "bench:occam-bench"
-    - path: "./"
-      config:
-        cradle:
-          cabal:

@@ -36,7 +36,7 @@ backwardSliceMany roots graph@DependencyGraph {..}
          in Set.fromList (map StatementId (IntSet.toList visitedInts))
     where
         go !visited [] = visited
-        go !visited (curr : rest) =
+        go visited (curr : rest) =
             let deps = Map.findWithDefault Set.empty curr graphEdges
                 newNodes = deps `Set.difference` visited
              in if Set.null newNodes
@@ -49,7 +49,7 @@ backwardSliceManyFast roots DependencyGraph {..}
     | IntMap.null graphFastEdges =
         let legacyRoots = Set.fromList (map StatementId (IntSet.toList roots))
             goLegacy !visited [] = visited
-            goLegacy !visited (curr : rest) =
+            goLegacy visited (curr : rest) =
                 let deps = Map.findWithDefault Set.empty curr graphEdges
                     newNodes = deps `Set.difference` visited
                  in if Set.null newNodes
@@ -83,7 +83,7 @@ visitPredecessors :: IntMap IntSet -> IntSet -> IntSet -> IntSet
 visitPredecessors predecessors initialVisited roots = go initialVisited (IntSet.toList roots)
     where
         go !visited [] = visited
-        go !visited (curr : rest) =
+        go visited (curr : rest) =
             let deps = IntMap.findWithDefault IntSet.empty curr predecessors
                 newNodes = deps `IntSet.difference` visited
              in if IntSet.null newNodes

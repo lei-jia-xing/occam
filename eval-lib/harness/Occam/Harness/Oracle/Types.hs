@@ -11,7 +11,6 @@ module Occam.Harness.Oracle.Types (
     OracleOverrides (..),
     LogMode (..),
     defaultOracleOptions,
-    emptyOracleOverrides,
     verdictText,
     classificationText,
     logModeLabel,
@@ -256,26 +255,6 @@ data OracleOverrides = OracleOverrides
     -- ^ Enable verbose verdict reporting.
     }
     deriving (Eq, Show)
-
--- | Empty 'OracleOverrides' leaving all configuration fields unspecified.
-emptyOracleOverrides :: OracleOverrides
-emptyOracleOverrides =
-    OracleOverrides
-        { dbms = Nothing
-        , connection = emptyConnectionOverrides
-        , expectedSignature = Nothing
-        , baselineSignature = Nothing
-        , rejectOnSlippage = False
-        , stackFrames = Nothing
-        , printSignature = False
-        , logFile = Nothing
-        , containerLog = Nothing
-        , decisionLog = Nothing
-        , timeoutSeconds = Nothing
-        , allowStderrOnly = False
-        , allowPsqlMeta = False
-        , verbose = False
-        }
 
 -- | Active server/container log observation transport for an oracle probe.
 data LogMode

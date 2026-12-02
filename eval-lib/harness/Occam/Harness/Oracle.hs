@@ -9,7 +9,6 @@ module Occam.Harness.Oracle (
     OracleResult (..),
     OracleVerdict (..),
     defaultOracleOptions,
-    emptyOracleOverrides,
     probeCrashOracle,
     probeCrashOracleCancellable,
     resolveOracleOptions,
@@ -25,5 +24,4 @@ import Occam.Harness.Oracle.Types (
     OracleResult (..),
     OracleVerdict (..),
     defaultOracleOptions,
-    emptyOracleOverrides,
  )

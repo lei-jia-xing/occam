@@ -4,4 +4,4 @@ benchmarks: True
 
 package occam
   optimization: 2
-  ghc-options: -Werror
+  ghc-options: -Werror -fwrite-ide-info

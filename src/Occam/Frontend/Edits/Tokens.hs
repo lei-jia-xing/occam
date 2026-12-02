@@ -11,11 +11,7 @@ module Occam.Frontend.Edits.Tokens (
     -- * Token predicates
     isSignificantToken,
     isWordCI,
-    isKeywordTokenCI,
     isCommaToken,
-    isLParenToken,
-    isRParenToken,
-    isSemicolonToken,
 
     -- * Indexed lookups
     partitionPoint,
@@ -28,10 +24,6 @@ module Occam.Frontend.Edits.Tokens (
     keywordBefore,
     topLevelKeyword,
     clauseEndAfter,
-    followingWord,
-    wordsBetween,
-    keywordPairEnd,
-    groupingSetsEnd,
     tableBodyItem,
     firstWordInRange,
     columnOptionsSpan,
@@ -141,30 +133,10 @@ isWordCI expected (L _ (TokWord wt)) =
     isNothing (wordQuote wt) && asciiEqCI expected (wordRaw wt)
 isWordCI _ _ = False
 
--- | True when a token's raw source text matches @expected@ case-insensitively (unquoted word or operator).
-{-# INLINE isKeywordTokenCI #-}
-isKeywordTokenCI :: ByteString -> SpannedToken -> Bool
-isKeywordTokenCI = isWordCI
-
 {-# INLINE isCommaToken #-}
 isCommaToken :: SpannedToken -> Bool
 isCommaToken (L _ TokComma) = True
 isCommaToken _ = False
-
-{-# INLINE isLParenToken #-}
-isLParenToken :: SpannedToken -> Bool
-isLParenToken (L _ TokLParen) = True
-isLParenToken _ = False
-
-{-# INLINE isRParenToken #-}
-isRParenToken :: SpannedToken -> Bool
-isRParenToken (L _ TokRParen) = True
-isRParenToken _ = False
-
-{-# INLINE isSemicolonToken #-}
-isSemicolonToken :: SpannedToken -> Bool
-isSemicolonToken (L _ TokSemicolon) = True
-isSemicolonToken _ = False
 
 -- ---------------------------------------------------------------------------
 -- Binary search & scanning primitives
@@ -392,81 +364,6 @@ clauseEndAfter src ti bodyEnd scopeEnd followingClauses
         afterParenthesis parenEnd =
             partitionPoint (\t -> spanEnd (locSpan t) <= parenEnd) toks
 
--- | Match the next significant unquoted word @word@, returning @(nextIdx, tokenEnd)@.
-followingWord :: TokenIndex -> Int -> Int -> ByteString -> Maybe (Int, Int)
-followingWord ti idx scopeEnd expected = do
-    (foundIdx, tok) <- nextSignificant ti idx scopeEnd
-    if isWordCI expected tok
-        then Just (foundIdx + 1, spanEnd (locSpan tok))
-        else Nothing
-
--- | Verify that the significant tokens between @start@ and @end@ are exactly @words@ (case-insensitive).
-wordsBetween :: ByteString -> TokenIndex -> Int -> Int -> [ByteString] -> Bool
-wordsBetween src ti start end = go initialIdx
-    where
-        toks = tiTokens ti
-        !initialIdx = partitionPoint (\t -> spanEnd (locSpan t) <= start) toks
-        go !idx [] = case nextSignificant ti idx end of
-            Nothing -> True
-            Just _ -> False
-        go !idx (w : ws) = case nextSignificant ti idx end of
-            Nothing -> False
-            Just (foundIdx, tok) ->
-                let ByteSpan s e = locSpan tok
-                    raw = BS.take (e - s) (BS.drop s src)
-                 in asciiEqCI w raw && go (foundIdx + 1) ws
-
--- | End offset of two consecutive unquoted keywords @first second@ in @[after, scopeEnd)@.
-keywordPairEnd :: TokenIndex -> ByteString -> ByteString -> Int -> Int -> Maybe Int
-keywordPairEnd ti first second after scopeEnd = go initialIdx
-    where
-        toks = tiTokens ti
-        !tokenCount = V.length toks
-        !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < after) toks
-
-        go !idx
-            | idx >= tokenCount = Nothing
-            | tokenStart >= scopeEnd = Nothing
-            | isWordCI first tok = trySecond (idx + 1)
-            | otherwise = go (idx + 1)
-            where
-                tok = V.unsafeIndex toks idx
-                tokenStart = spanStart (locSpan tok)
-
-        trySecond idx = case nextSignificant ti idx scopeEnd of
-            Just (_, nextTok)
-                | isWordCI second nextTok -> Just (spanEnd (locSpan nextTok))
-            _ -> go idx
-
--- | End offset of @GROUPING SETS (...)@ in @[after, scopeEnd)@.
-groupingSetsEnd :: TokenIndex -> Int -> Int -> Maybe Int
-groupingSetsEnd ti after scopeEnd = go initialIdx
-    where
-        toks = tiTokens ti
-        parens = tiParens ti
-        !tokenCount = V.length toks
-        !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < after) toks
-
-        go !idx
-            | idx >= tokenCount = Nothing
-            | tokenStart >= scopeEnd = Nothing
-            | isWordCI "GROUPING" tok = afterGrouping idx
-            | otherwise = go (idx + 1)
-            where
-                tok = V.unsafeIndex toks idx
-                tokenStart = spanStart (locSpan tok)
-
-        afterGrouping groupingIdx = case nextSignificant ti (groupingIdx + 1) scopeEnd of
-            Just (setsIdx, setsTok)
-                | isWordCI "SETS" setsTok -> openParen (groupingIdx + 1) setsIdx
-            _ -> go (groupingIdx + 1)
-
-        openParen fallbackIdx setsIdx = case nextSignificant ti (setsIdx + 1) scopeEnd of
-            Just (openIdx, L _ TokLParen) -> case V.unsafeIndex parens openIdx of
-                Just pair | spanEnd pair <= scopeEnd -> Just (spanEnd pair)
-                _ -> Nothing
-            _ -> go fallbackIdx
-
 -- | Locate the top-level comma-separated item span in @[bodyStart, bodyEnd)@ containing @target@.
 tableBodyItem :: TokenIndex -> Int -> Int -> Int -> Maybe (Int, Int)
 tableBodyItem ti bodyStart bodyEnd target = go initialIdx bodyStart
@@ -645,7 +542,7 @@ valuesRowSpans ti valuesEnd scopeEnd rowCount
         parens = tiParens ti
 
         go _ 0 acc = Just (reverse acc)
-        go !idx !remaining acc = do
+        go !idx remaining acc = do
             (tokIdx, tok) <- nextSignificant ti idx scopeEnd
             (rowStart, pair) <- rowSpan tokIdx tok
             let !pairEnd = spanEnd pair

@@ -4,7 +4,6 @@
 module Occam.Oracle.Sqlite (
     SqliteContract (..),
     SqliteError (..),
-    loadSqliteContract,
     generateSqliteContract,
     generateSqliteContractTimeout,
     generateSqliteContractWithResultStatement,
@@ -16,8 +15,6 @@ module Occam.Oracle.Sqlite (
     sqliteContractOracleTimeout,
     sqliteContractObservation,
     sqliteContractObservationTimeout,
-    sqliteContractObservationWithResultStatement,
-    sqliteContractObservationWithTrace,
     prepareSqliteContractObserver,
     prepareSqliteContractObserverWithTrace,
     prepareFreshSqliteContractObserver,
@@ -30,19 +27,14 @@ import Data.Aeson (
     FromJSON (..),
     ToJSON (..),
     Value (..),
-    eitherDecodeStrict',
     object,
     withObject,
-    (.!=),
     (.:),
-    (.:?),
     (.=),
  )
 import Data.Bifunctor (second)
 import Data.ByteString (ByteString)
-import Data.ByteString qualified as BS
 import Data.Foldable (for_)
-import Data.Maybe (isJust)
 import Data.Text (Text)
 import Occam.Core (Oracle, ResultStatement (..), ResultTrace (..), traceResultStatement)
 import Occam.Oracle (OracleObservation (..), observationOutcome)
@@ -66,12 +58,10 @@ import Occam.Oracle.Sqlite.Result (
     sqlDataToValue,
  )
 
--- | Serializable oracle contract capturing expected SQLite result rows, columns, and optional state hash.
+-- | Serializable oracle contract capturing expected SQLite result rows and columns.
 data SqliteContract = SqliteContract
     { contractExpectedRows :: ![[Value]]
     , contractExpectedColumns :: ![Text]
-    , contractStateSha256 :: !(Maybe Text)
-    , contractCheckState :: !Bool
     }
     deriving (Eq, Show)
 
@@ -80,8 +70,6 @@ instance FromJSON SqliteContract where
         SqliteContract
             <$> o .: "expected_rows"
             <*> o .: "expected_columns"
-            <*> o .:? "state_sha256"
-            <*> o .:? "check_state" .!= False
 
 instance ToJSON SqliteContract where
     toJSON :: SqliteContract -> Value
@@ -89,15 +77,7 @@ instance ToJSON SqliteContract where
         object
             [ "expected_rows" .= contractExpectedRows contract
             , "expected_columns" .= contractExpectedColumns contract
-            , "state_sha256" .= contractStateSha256 contract
-            , "check_state" .= contractCheckState contract
             ]
-
--- | Decode a JSON 'SqliteContract' file from disk.
-loadSqliteContract :: FilePath -> IO (Either String SqliteContract)
-loadSqliteContract path = do
-    bytes <- BS.readFile path
-    pure (eitherDecodeStrict' bytes)
 
 -- | Default per-candidate execution timeout (100ms for in-memory SQLite).
 defaultCandidateTimeoutMicros :: Int
@@ -161,8 +141,6 @@ generateSqliteContractWithTrace micros sql =
                         ( SqliteContract
                             { contractExpectedRows = resultRows result
                             , contractExpectedColumns = resultColumns result
-                            , contractStateSha256 = Nothing
-                            , contractCheckState = False
                             }
                         , trace
                         )
@@ -200,12 +178,8 @@ prepareSqliteObserver ::
     (ByteString -> IO ()) ->
     ByteString ->
     IO (OracleObservation, Maybe ResultTrace)
-prepareSqliteObserver fresh needTrace micros contract onFailingPrefix
-    -- TODO: Define a reproducible database-state observation before accepting state contracts.
-    | contractCheckState contract || isJust (contractStateSha256 contract) =
-        const (pure (OracleIOFailed "SQLite state contracts are unsupported", Nothing))
-    | otherwise =
-        prepareSqliteResultObserver fresh needTrace micros expected onFailingPrefix
+prepareSqliteObserver fresh needTrace micros contract =
+    prepareSqliteResultObserver fresh needTrace micros expected
     where
         expected = ResultSet (contractExpectedColumns contract) [] (contractExpectedRows contract)
 
@@ -226,15 +200,3 @@ sqliteContractObservation = sqliteContractObservationTimeout defaultCandidateTim
 sqliteContractObservationTimeout :: Int -> SqliteContract -> ByteString -> IO OracleObservation
 sqliteContractObservationTimeout micros contract candidate =
     fst <$> prepareSqliteContractObserverWithTrace False micros contract (const (pure ())) candidate
-
--- | Observe a candidate against a 'SqliteContract' and summarize its final 'ResultStatement'.
-sqliteContractObservationWithResultStatement ::
-    Int -> SqliteContract -> ByteString -> IO (OracleObservation, Maybe ResultStatement)
-sqliteContractObservationWithResultStatement micros contract candidate =
-    second (fmap traceResultStatement) <$> sqliteContractObservationWithTrace micros contract candidate
-
--- | Observe a candidate against a 'SqliteContract' and optionally return a full 'ResultTrace'.
-sqliteContractObservationWithTrace ::
-    Int -> SqliteContract -> ByteString -> IO (OracleObservation, Maybe ResultTrace)
-sqliteContractObservationWithTrace micros contract =
-    prepareSqliteContractObserver micros contract (const (pure ()))

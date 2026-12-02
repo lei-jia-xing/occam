@@ -75,7 +75,6 @@ module Occam.Frontend.Parser.Core (
     matchWordCI,
     matchAnyWordCI,
     expectWordCI,
-    expectWordPart,
     parseNamePart,
     parseName,
     pgReservedKeywords,
@@ -96,7 +95,6 @@ module Occam.Frontend.Parser.Core (
 
     -- * Grammar profile gating
     asksGrammar,
-    supportOf,
     allowSupport,
     requireSupport,
 
@@ -484,15 +482,6 @@ matchAnyWordCI expected = matchNextToken \tok -> do
 expectWordCI :: ByteString -> P SpannedToken
 expectWordCI expected =
     matchWordCI expected >>= maybe (unexpectedHere ("expected keyword " <> decodeBS expected)) pure
-
--- | Consume a required keyword and return it as an unquoted name part.
-expectWordPart :: ByteString -> P (Located NamePart)
-expectWordPart expected = do
-    tok <- expectWordCI expected
-    let raw = case locValue tok of
-            TokWord wt -> wordRaw wt
-            _ -> expected
-    pure (L (locSpan tok) (NamePart raw False))
 
 -- | Consume one identifier component, preserving quotes, or fail.
 parseNamePart :: P (Located NamePart)
@@ -983,10 +972,6 @@ statementStartWords =
 -- | Read a field or sub-profile from the active 'GrammarProfile'.
 asksGrammar :: (GrammarProfile -> a) -> P a
 asksGrammar f = gets (f . psGrammar)
-
--- | Read a tri-state 'Support' value from the active 'GrammarProfile'.
-supportOf :: (GrammarProfile -> Support) -> P Support
-supportOf = asksGrammar
 
 -- | True when a tri-state 'Support' field is accepted ('Native' or 'ParseOnly').
 allowSupport :: (GrammarProfile -> Support) -> P Bool

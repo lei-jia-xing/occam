@@ -1,408 +1,463 @@
-cabal-version:      3.0
-name:               occam
-version:            0.1.0.0
-synopsis:           A Dependency-Aware Minimizer for Multi-Statement SQL
-description:        Occam is a state- and dependency-aware test case reducer for fuzz-generated multi-statement SQL using external interestingness predicates.
-license:            MIT
-license-file:       LICENSE
-author:             Hunter
-maintainer:         leij49456@gmail.com
-category:           Development, Database, Testing
-build-type:         Simple
-extra-doc-files:    README.md
-data-files:         benchmarks/corpus/*.sql
+cabal-version: 3.0
+name: occam
+version: 0.1.0.0
+synopsis: A Dependency-Aware Minimizer for Multi-Statement SQL
+description: Occam is a state- and dependency-aware test case reducer for fuzz-generated multi-statement SQL using external interestingness predicates.
+license: MIT
+license-file: LICENSE
+author: Hunter
+maintainer: leij49456@gmail.com
+category: Development, Database, Testing
+build-type: Simple
+extra-doc-files: README.md
+data-files: benchmarks/corpus/*.sql
 extra-source-files:
-    test/seeds/*.sql
+  test/seeds/*.sql
+
 source-repository head
-    type:     git
-    location: https://github.com/Hunter/occam
+  type: git
+  location: https://github.com/Hunter/occam
 
 common warnings
-    ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates
-                 -Wincomplete-uni-patterns -Wmissing-export-lists
-                 -Wmissing-home-modules -Wpartial-fields -Wredundant-constraints
+  ghc-options:
+    -Wall
+    -Wcompat
+    -Widentities
+    -Wincomplete-record-updates
+    -Wincomplete-uni-patterns
+    -Wmissing-export-lists
+    -Wmissing-home-modules
+    -Wpartial-fields
+    -Wredundant-constraints
+    -Wprepositive-qualified-module
+    -Wredundant-bang-patterns
+    -Woperator-whitespace
 
 common language
-    default-language: GHC2021
-    default-extensions:
-        BlockArguments
-        DataKinds
-        DeriveAnyClass
-        DerivingStrategies
-        DisambiguateRecordFields
-        ExplicitNamespaces
-        GADTs
-        LambdaCase
-        MonoLocalBinds
-        OverloadedStrings
-        RecordWildCards
-        RoleAnnotations
+  default-language: GHC2021
+  default-extensions:
+    BlockArguments
+    DataKinds
+    DeriveAnyClass
+    DerivingStrategies
+    DisambiguateRecordFields
+    ExplicitNamespaces
+    GADTs
+    LambdaCase
+    MonoLocalBinds
+    OverloadedStrings
+    RecordWildCards
+    RoleAnnotations
 
 common core-deps
-    build-depends:    base >= 4.18 && < 5
-                    , bytestring >= 0.11 && < 0.13
-                    , text >= 2.0 && < 2.2
-                    , containers >= 0.6 && < 0.9
-                    , transformers >= 0.5 && < 0.7
+  build-depends:
+    base >=4.18 && <5,
+    bytestring >=0.11 && <0.13,
+    containers >=0.6 && <0.9,
+    text >=2.0 && <2.2,
+    transformers >=0.5 && <0.7,
 
 common io-deps
-    build-depends:    directory >= 1.3 && < 1.4
-                    , filepath >= 1.4 && < 1.6
-                    , aeson >= 2.0 && < 2.4
+  build-depends:
+    aeson >=2.0 && <2.4,
+    directory >=1.3 && <1.4,
+    filepath >=1.4 && <1.6,
 
-    if !os(windows)
-        build-depends: unix >= 2.7 && < 2.9
+  if !os(windows)
+    build-depends: unix >=2.7 && <2.9
 
 common rts-threaded
-    ghc-options:      -threaded -rtsopts "-with-rtsopts=-N -A32m"
+  ghc-options:
+    -threaded
+    -rtsopts
+    "-with-rtsopts=-N -A32m"
 
 common rts-bench
-    ghc-options:      -threaded -rtsopts "-with-rtsopts=-T -A32m"
+  ghc-options:
+    -threaded
+    -rtsopts
+    "-with-rtsopts=-T -A32m"
 
 library
-    import:           warnings, language, core-deps, io-deps
-    exposed-modules:  Occam
-                    , Occam.AtomicFile
-                    , Occam.Cache
-                    , Occam.Certificate
-                    , Occam.Core
-                    , Occam.Facts
-                    , Occam.Dependency
-                    , Occam.Evaluation
-                    , Occam.Logger
-                    , Occam.Metrics
-                    , Occam.Oracle
-                    , Occam.Proposals
-                    , Occam.Reducer
-                    , Occam.Reducer.Exact
-                    , Occam.Reducer.Scoped
-                    , Occam.Slicer
-                    , Occam.Frontend.AST
-                    , Occam.Frontend.Columns
-                    , Occam.Frontend.Context
-                    , Occam.Frontend.Edits
-                    , Occam.Frontend.Lexer
-                    , Occam.Frontend.OracleProof
-                    , Occam.Frontend.Parser
-                    , Occam.Frontend.Pipeline
-                    , Occam.Frontend.Semantics
-                    , Occam.Frontend.Span
-                    , Occam.Frontend.Splitter
-                    , Occam.Parser
-                    , Occam.Parser.Builtins
-                    , Occam.Parser.Dialect
-                    , Occam.Parser.Grammar
-                    , Occam.Pool
-                    , Occam.UI
-                    , Occam.Version
-    other-modules:    Paths_occam
-                    , Occam.Core.Schema
-                    , Occam.Core.Semantics
-                    , Occam.Core.Oracle
-                    , Occam.Core.Types
-                    , Occam.Frontend.AST.DDL
-                    , Occam.Frontend.AST.DML
-                    , Occam.Frontend.AST.Expr
-                    , Occam.Frontend.AST.Query
-                    , Occam.Frontend.AST.Statement
-                    , Occam.Frontend.Columns.Analysis
-                    , Occam.Frontend.Columns.Assemble
-                    , Occam.Frontend.Columns.Assemble.Build
-                    , Occam.Frontend.Columns.Assemble.Scope
-                    , Occam.Frontend.Columns.Assemble.Target
-                    , Occam.Frontend.Columns.Assemble.Types
-                    , Occam.Frontend.Columns.Edits
-                    , Occam.Frontend.Edits.Core
-                    , Occam.Frontend.Edits.DDL
-                    , Occam.Frontend.Edits.Expr
-                    , Occam.Frontend.Edits.Query
-                    , Occam.Frontend.Edits.Stmt
-                    , Occam.Frontend.Edits.Tokens
-                    , Occam.Frontend.Lexer.Keyword
-                    , Occam.Frontend.Lexer.Scan
-                    , Occam.Frontend.Lexer.Token
-                    , Occam.Frontend.Parser.Core
-                    , Occam.Frontend.Parser.DDL
-                    , Occam.Frontend.Parser.DDL.AlterDrop
-                    , Occam.Frontend.Parser.DDL.CreateObject
-                    , Occam.Frontend.Parser.DDL.CreateTable
-                    , Occam.Frontend.Parser.Dialect.ClickHouse
-                    , Occam.Frontend.Parser.Dialect.DuckDB
-                    , Occam.Frontend.Parser.Dialect.MariaDB
-                    , Occam.Frontend.Parser.Dialect.MySQL
-                    , Occam.Frontend.Parser.Dialect.MySQLFamily
-                    , Occam.Frontend.Parser.Dialect.PostgreSQL
-                    , Occam.Frontend.Parser.Dialect.SQLite
-                    , Occam.Frontend.Parser.Expr
-                    , Occam.Frontend.Parser.Query
-                    , Occam.Frontend.Parser.SpecialFuncs
-                    , Occam.Frontend.Parser.Stmt
-                    , Occam.Frontend.Parser.Stmt.DML
-                    , Occam.Frontend.Parser.Stmt.Session
-                    , Occam.Frontend.Parser.Stmt.Utility
-                    , Occam.Frontend.Semantics.Builtin
-                    , Occam.Frontend.Semantics.DDL
-                    , Occam.Frontend.Semantics.DDL.AlterDrop
-                    , Occam.Frontend.Semantics.DDL.Create
-                    , Occam.Frontend.Semantics.DML
-                    , Occam.Frontend.Semantics.Facts
-                    , Occam.Frontend.Semantics.Nested
-                    , Occam.Frontend.Semantics.Expr
-                    , Occam.Frontend.Semantics.Pure
-                    , Occam.Frontend.Semantics.Query
-                    , Occam.Frontend.Semantics.Sequence
-                    , Occam.Frontend.Semantics.Session
-                    , Occam.Frontend.Splitter.Delimiter
-                    , Occam.Certificate.MissingDef
-                    , Occam.Certificate.Signed
-                    , Occam.Certificate.PrefixCache
-                    , Occam.Json
-                    , Occam.Parser.Facts
-                    , Occam.Parser.Types
-                    , Occam.Parser.Validate
-                    , Occam.Oracle.Process
-                    , Occam.Pool.Types
-                    , Occam.Pool.Window
-                    , Occam.Dependency.Alter
-                    , Occam.Dependency.Barrier
-                    , Occam.Dependency.Define
-                    , Occam.Dependency.Drop
-                    , Occam.Dependency.Enforcement
-                    , Occam.Dependency.Query
-                    , Occam.Dependency.Rename
-                    , Occam.Dependency.Resolve
-                    , Occam.Dependency.Session
-                    , Occam.Dependency.State
-                    , Occam.Dependency.State.Catalog
-                    , Occam.Dependency.Transaction
-                    , Occam.Dependency.Write
-                    , Occam.Evaluation.Execution
-                    , Occam.Evaluation.Types
-                    , Occam.Reducer.Audit
-                    , Occam.Reducer.Closure
-                    , Occam.Reducer.Config
-                    , Occam.Reducer.DDMin
-                    , Occam.Reducer.DDMin.Core
-                    , Occam.Reducer.DDMin.Ranked
-                    , Occam.Reducer.Groups
-                    , Occam.Reducer.Pipeline
-                    , Occam.Reducer.Slice
-                    , Occam.Reducer.Statement
-                    , Occam.Reducer.Support
-                    , Occam.Reducer.Syntax
-                    , Occam.Reducer.Syntax.Batches
-                    , Occam.Reducer.Syntax.Execute
-                    , Occam.Reducer.Syntax.Index
-                    , Occam.Reducer.Syntax.Snapshot
-    build-depends:    unordered-containers >= 0.2.14 && < 0.3
-                    , hashable >= 1.4 && < 1.6
-                    , process >= 1.6 && < 1.7
-                    , time >= 1.12 && < 1.17
-                    , fast-logger >= 3.1 && < 3.3
-                    , ansi-terminal >= 1.0 && < 1.2
-                    , terminal-progress-bar >= 0.4 && < 0.5
-                    , base16-bytestring >= 1.0 && < 1.1
-                    , optics-core >= 0.4.2 && < 0.5
-                    , safe-exceptions >= 0.1 && < 0.2
-                    , temporary >= 1.3 && < 1.4
-                    , vector >= 0.13 && < 0.14
-    hs-source-dirs:   src
+  import: warnings, language, core-deps, io-deps
+  exposed-modules:
+    Occam
+    Occam.AtomicFile
+    Occam.Cache
+    Occam.Certificate
+    Occam.Core
+    Occam.Dependency
+    Occam.Evaluation
+    Occam.Facts
+    Occam.Frontend.AST
+    Occam.Frontend.Columns
+    Occam.Frontend.Context
+    Occam.Frontend.Edits
+    Occam.Frontend.Lexer
+    Occam.Frontend.OracleProof
+    Occam.Frontend.Parser
+    Occam.Frontend.Pipeline
+    Occam.Frontend.Semantics
+    Occam.Frontend.Span
+    Occam.Frontend.Splitter
+    Occam.Logger
+    Occam.Metrics
+    Occam.Oracle
+    Occam.Parser
+    Occam.Parser.Builtins
+    Occam.Parser.Dialect
+    Occam.Parser.Grammar
+    Occam.Pool
+    Occam.Proposals
+    Occam.Reducer
+    Occam.Reducer.Exact
+    Occam.Reducer.Scoped
+    Occam.Slicer
+    Occam.UI
+    Occam.Version
+
+  other-modules:
+    Occam.Certificate.MissingDef
+    Occam.Certificate.PrefixCache
+    Occam.Certificate.Signed
+    Occam.Core.Oracle
+    Occam.Core.Schema
+    Occam.Core.Semantics
+    Occam.Core.Types
+    Occam.Dependency.Alter
+    Occam.Dependency.Barrier
+    Occam.Dependency.Define
+    Occam.Dependency.Drop
+    Occam.Dependency.Enforcement
+    Occam.Dependency.Query
+    Occam.Dependency.Rename
+    Occam.Dependency.Resolve
+    Occam.Dependency.Session
+    Occam.Dependency.State
+    Occam.Dependency.State.Catalog
+    Occam.Dependency.Transaction
+    Occam.Dependency.Write
+    Occam.Evaluation.Execution
+    Occam.Evaluation.Types
+    Occam.Frontend.AST.DDL
+    Occam.Frontend.AST.DML
+    Occam.Frontend.AST.Expr
+    Occam.Frontend.AST.Query
+    Occam.Frontend.AST.Statement
+    Occam.Frontend.Columns.Analysis
+    Occam.Frontend.Columns.Assemble
+    Occam.Frontend.Columns.Assemble.Build
+    Occam.Frontend.Columns.Assemble.Scope
+    Occam.Frontend.Columns.Assemble.Target
+    Occam.Frontend.Columns.Assemble.Types
+    Occam.Frontend.Columns.Edits
+    Occam.Frontend.Edits.Core
+    Occam.Frontend.Edits.DDL
+    Occam.Frontend.Edits.Expr
+    Occam.Frontend.Edits.Query
+    Occam.Frontend.Edits.Stmt
+    Occam.Frontend.Edits.Tokens
+    Occam.Frontend.Lexer.Keyword
+    Occam.Frontend.Lexer.Scan
+    Occam.Frontend.Lexer.Token
+    Occam.Frontend.Parser.Core
+    Occam.Frontend.Parser.DDL
+    Occam.Frontend.Parser.DDL.AlterDrop
+    Occam.Frontend.Parser.DDL.CreateObject
+    Occam.Frontend.Parser.DDL.CreateTable
+    Occam.Frontend.Parser.Dialect.ClickHouse
+    Occam.Frontend.Parser.Dialect.DuckDB
+    Occam.Frontend.Parser.Dialect.MariaDB
+    Occam.Frontend.Parser.Dialect.MySQL
+    Occam.Frontend.Parser.Dialect.MySQLFamily
+    Occam.Frontend.Parser.Dialect.PostgreSQL
+    Occam.Frontend.Parser.Dialect.SQLite
+    Occam.Frontend.Parser.Expr
+    Occam.Frontend.Parser.Query
+    Occam.Frontend.Parser.SpecialFuncs
+    Occam.Frontend.Parser.Stmt
+    Occam.Frontend.Parser.Stmt.DML
+    Occam.Frontend.Parser.Stmt.Session
+    Occam.Frontend.Parser.Stmt.Utility
+    Occam.Frontend.Semantics.Builtin
+    Occam.Frontend.Semantics.DDL
+    Occam.Frontend.Semantics.DDL.AlterDrop
+    Occam.Frontend.Semantics.DDL.Create
+    Occam.Frontend.Semantics.DML
+    Occam.Frontend.Semantics.Expr
+    Occam.Frontend.Semantics.Facts
+    Occam.Frontend.Semantics.Nested
+    Occam.Frontend.Semantics.Pure
+    Occam.Frontend.Semantics.Query
+    Occam.Frontend.Semantics.Sequence
+    Occam.Frontend.Semantics.Session
+    Occam.Frontend.Splitter.Delimiter
+    Occam.Json
+    Occam.Oracle.Process
+    Occam.Parser.Facts
+    Occam.Parser.Types
+    Occam.Parser.Validate
+    Occam.Pool.Types
+    Occam.Pool.Window
+    Occam.Reducer.Audit
+    Occam.Reducer.Closure
+    Occam.Reducer.Config
+    Occam.Reducer.DDMin
+    Occam.Reducer.DDMin.Core
+    Occam.Reducer.DDMin.Ranked
+    Occam.Reducer.Groups
+    Occam.Reducer.Pipeline
+    Occam.Reducer.Slice
+    Occam.Reducer.Statement
+    Occam.Reducer.Support
+    Occam.Reducer.Syntax
+    Occam.Reducer.Syntax.Batches
+    Occam.Reducer.Syntax.Execute
+    Occam.Reducer.Syntax.Index
+    Occam.Reducer.Syntax.Snapshot
+    Paths_occam
+
+  build-depends:
+    ansi-terminal >=1.0 && <1.2,
+    fast-logger >=3.1 && <3.3,
+    hashable >=1.4 && <1.6,
+    optics-core >=0.4.2 && <0.5,
+    process >=1.6 && <1.7,
+    safe-exceptions >=0.1 && <0.2,
+    temporary >=1.3 && <1.4,
+    terminal-progress-bar >=0.4 && <0.5,
+    time >=1.12 && <1.17,
+    unordered-containers >=0.2.14 && <0.3,
+    vector >=0.13 && <0.14,
+
+  hs-source-dirs: src
 
 library occam-oracle
-    import:           warnings, language, core-deps, io-deps
-    visibility:       private
-    exposed-modules:  Occam.Oracle.Inline
-                    , Occam.Oracle.Result
-                    , Occam.Oracle.Sqlite
-                    , Occam.Oracle.Sqlite.FFI
-                    , Occam.Oracle.Sqlite.Match
-                    , Occam.Oracle.Sqlite.Result
-                    , Occam.Oracle.DuckDB
-                    , Occam.Oracle.DuckDB.Execution
-                    , Occam.Oracle.DuckDB.FFI
-                    , Occam.Oracle.DuckDB.Replay
-                    , Occam.Oracle.DuckDB.Result
-    build-depends:    occam
-                    , direct-sqlite >= 2.3 && < 2.4
-                    , safe-exceptions >= 0.1 && < 0.2
-    hs-source-dirs:   eval-lib
-    c-sources:        eval-lib/cbits/duckdb_result.c
-                      eval-lib/cbits/sqlite_authorizer.c
+  import: warnings, language, core-deps, io-deps
+  visibility: private
+  exposed-modules:
+    Occam.Oracle.DuckDB
+    Occam.Oracle.DuckDB.Execution
+    Occam.Oracle.DuckDB.FFI
+    Occam.Oracle.DuckDB.Replay
+    Occam.Oracle.DuckDB.Result
+    Occam.Oracle.Inline
+    Occam.Oracle.Result
+    Occam.Oracle.Sqlite
+    Occam.Oracle.Sqlite.FFI
+    Occam.Oracle.Sqlite.Match
+    Occam.Oracle.Sqlite.Result
+
+  build-depends:
+    direct-sqlite >=2.3 && <2.4,
+    occam,
+    safe-exceptions >=0.1 && <0.2,
+
+  hs-source-dirs: eval-lib/oracle
+  c-sources:
+    eval-lib/cbits/duckdb_result.c
+    eval-lib/cbits/sqlite_authorizer.c
 
 library occam-harness-lib
-    import:           warnings, language, core-deps, io-deps
-    visibility:       private
-    exposed-modules:  Occam.Benchmark.BatchReport
-                    , Occam.Benchmark.Metrics
-                    , Occam.Harness.BarrierCensus
-                    , Occam.Harness.Batch
-                    , Occam.Harness.BatchInputs
-                    , Occam.Harness.BatchPlan
-                    , Occam.Harness.Checkpoints
-                    , Occam.Harness.Cli
-                    , Occam.Harness.Collect
-                    , Occam.Harness.Config
-                    , Occam.Harness.Corpus
-                    , Occam.Harness.DbmsExec
-                    , Occam.Harness.Evidence
-                    , Occam.Harness.Oracle
-                    , Occam.Harness.Regex
-                    , Occam.Harness.Replay
-                    , Occam.Harness.Reset
-                    , Occam.Harness.Signature
-                    , Occam.Harness.SqlancerSanitize
-    other-modules:    Occam.Harness.Batch.Jobs
-                    , Occam.Harness.Batch.Runner
-                    , Occam.Harness.Batch.Types
-                    , Occam.Harness.Batch.Workers
-                    , Occam.Harness.Evidence.ClickHouse
-                    , Occam.Harness.Evidence.Common
-                    , Occam.Harness.Evidence.DuckDB
-                    , Occam.Harness.Evidence.Mysql
-                    , Occam.Harness.Evidence.Postgres
-                    , Occam.Harness.Evidence.Sqlite
-                    , Occam.Harness.Signature.StackFrame
-                    , Occam.Harness.Oracle.Config
-                    , Occam.Harness.Oracle.Log
-                    , Occam.Harness.Oracle.Probe
-                    , Occam.Harness.Oracle.Types
-    build-depends:    occam
-                    , base16-bytestring >= 1.0 && < 1.1
-                    , cryptohash-sha256 >= 0.11 && < 0.12
-                    , optparse-applicative >= 0.17 && < 0.20
-                    , process >= 1.6 && < 1.7
-                    , safe-exceptions >= 0.1 && < 0.2
-                    , time
-    hs-source-dirs:   eval-lib
+  import: warnings, language, core-deps, io-deps
+  visibility: private
+  exposed-modules:
+    Occam.Benchmark.BatchReport
+    Occam.Benchmark.Metrics
+    Occam.Harness.BarrierCensus
+    Occam.Harness.Batch
+    Occam.Harness.BatchInputs
+    Occam.Harness.BatchPlan
+    Occam.Harness.Checkpoints
+    Occam.Harness.Cli
+    Occam.Harness.Collect
+    Occam.Harness.Config
+    Occam.Harness.Corpus
+    Occam.Harness.DbmsExec
+    Occam.Harness.Evidence
+    Occam.Harness.Oracle
+    Occam.Harness.Regex
+    Occam.Harness.Replay
+    Occam.Harness.Reset
+    Occam.Harness.Signature
+    Occam.Harness.SqlancerSanitize
+
+  other-modules:
+    Occam.Harness.Batch.Jobs
+    Occam.Harness.Batch.Runner
+    Occam.Harness.Batch.Types
+    Occam.Harness.Batch.Workers
+    Occam.Harness.Evidence.ClickHouse
+    Occam.Harness.Evidence.Common
+    Occam.Harness.Evidence.DuckDB
+    Occam.Harness.Evidence.Mysql
+    Occam.Harness.Evidence.Postgres
+    Occam.Harness.Evidence.Sqlite
+    Occam.Harness.Oracle.Config
+    Occam.Harness.Oracle.Log
+    Occam.Harness.Oracle.Probe
+    Occam.Harness.Oracle.Types
+    Occam.Harness.Signature.StackFrame
+
+  build-depends:
+    base16-bytestring >=1.0 && <1.1,
+    cryptohash-sha256 >=0.11 && <0.12,
+    occam,
+    optparse-applicative >=0.17 && <0.20,
+    process >=1.6 && <1.7,
+    safe-exceptions >=0.1 && <0.2,
+    time,
+
+  hs-source-dirs: eval-lib/harness
 
 executable occam
-    import:           warnings, language, core-deps, io-deps
-    main-is:          Main.hs
-    ghc-options:      -threaded -rtsopts "-with-rtsopts=-N1 -A16m"
-    other-modules:    Completion
-                    , Options
-                    , Options.Parser
-                    , Output
-                    , Runner
-    build-depends:    occam
-                    , occam:occam-oracle
-                    , time
-                    , optparse-applicative >= 0.17 && < 0.20
-    hs-source-dirs:   app
+  import: warnings, language, core-deps, io-deps
+  main-is: Main.hs
+  ghc-options:
+    -threaded
+    -rtsopts
+    "-with-rtsopts=-N1 -A16m"
+
+  other-modules:
+    Completion
+    Options
+    Options.Parser
+    Output
+    Runner
+
+  build-depends:
+    occam,
+    occam:occam-oracle,
+    optparse-applicative >=0.17 && <0.20,
+    time,
+
+  hs-source-dirs: app
 
 executable occam-harness
-    import:           warnings, language
-    main-is:          HarnessMain.hs
-    ghc-options:      -threaded -rtsopts "-with-rtsopts=-N1 -A16m"
-    build-depends:    base >= 4.18 && < 5
-                    , occam:occam-harness-lib
-    hs-source-dirs:   app
+  import: warnings, language
+  main-is: HarnessMain.hs
+  ghc-options:
+    -threaded
+    -rtsopts
+    "-with-rtsopts=-N1 -A16m"
+
+  build-depends:
+    base >=4.18 && <5,
+    occam:occam-harness-lib,
+
+  hs-source-dirs: app
 
 test-suite occam-test
-    import:           warnings, language, core-deps, io-deps, rts-threaded
-    type:             exitcode-stdio-1.0
-    ghc-options:      -O0
-    c-sources:        test/cbits/pg_query_shim.c
-    hs-source-dirs:   test
-    other-modules:    DialectFuzz
-                    , ExtraEngineOracles
-                    , Fuzz
-                    , MutationalFuzz
-                    , OracleAndResetChecks
-                    , PgQueryOracle
-                    , TestSupport
-                    , BenchmarkMetricsChecks
-                    , BatchReportChecks
-                    , BatchRunnerChecks
-                    , CacheChecks
-                    , BatchRunnerChecks.Collect
-                    , BatchRunnerChecks.Embedded
-                    , BatchRunnerChecks.External
-                    , BatchRunnerChecks.Managed
-                    , BatchRunnerChecks.Plan
-                    , BatchRunnerChecks.Replay
-                    , BatchRunnerChecks.Support
-                    , CliChecks
-                    , ColumnChecks
-                    , CrashEvidenceChecks
-                    , DependencyChecks
-                    , DependencyChecks.CascadeAndSessionChecks
-                    , DependencyChecks.CoreChecks
-                    , DependencyChecks.NativeSliceChecks
-                    , DependencyChecks.PartitionAndDweChecks
-                    , DependencyChecks.SnapshotModelChecks
-                    , DependencyChecks.Support
-                    , DependencyChecks.ViewAndBarrierChecks
-                    , DialectAndControlChecks
-                    , DuckDBOracleChecks
-                    , EvaluationChecks
-                    , FrontendAstInvariants
-                    , FrontendChecks
-                    , FrontendColumnsChecks
-                    , FrontendCorpusChecks
-                    , FrontendEditsChecks
-                    , FrontendFacadeChecks
-                    , FrontendPipelineChecks
-                    , FrontendSeedChecks
-                    , FrontendSeedChecks.Corpus
-                    , FrontendSeedChecks.Mutation
-                    , FrontendSeedLoader
-                    , FrontendSemanticsChecks
-                    , FuzzerDriverChecks
-                    , OracleChecks
-                    , ParserChecks
-                    , ParserChecks.AstAndScriptChecks
-                    , ParserChecks.Support
-                    , PoolChecks
-                    , PoolMetricsChecks
-                    , PropertyChecks
-                    , ReductionChecks
-                    , ReductionChecks.BatchAndDeferralChecks
-                    , ReductionChecks.CertificateChecks
-                    , ReductionChecks.ExactSearchChecks
-                    , ReductionChecks.ScopedSearchChecks
-                    , ReductionChecks.StatementSearchChecks
-                    , ReductionChecks.Support
-                    , ReductionChecks.SyntaxAndColumnChecks
-                    , SemanticAlignmentChecks
-                    , SqliteOracleChecks
-                    , SyntaxAlignmentChecks
-                    , SyntaxAlignmentChecks.Corpus
-                    , SyntaxAlignmentChecks.Differential
-                    , SyntaxAlignmentChecks.Engine
-    main-is:          Spec.hs
-    build-depends:    occam
-                    , occam:occam-oracle
-                    , occam:occam-harness-lib
-                    , process
-                    , optparse-applicative
-                    , tasty
-                    , tasty-hunit
-                    , tasty-quickcheck
-                    , QuickCheck
-                    , time
-                    , vector
-                    , direct-sqlite >= 2.3 && < 2.4
-                    , safe-exceptions >= 0.1 && < 0.2
+  import: warnings, language, core-deps, io-deps, rts-threaded
+  type: exitcode-stdio-1.0
+  ghc-options: -O0
+  c-sources: test/cbits/pg_query_shim.c
+  hs-source-dirs: test
+  other-modules:
+    BatchReportChecks
+    BatchRunnerChecks
+    BatchRunnerChecks.Collect
+    BatchRunnerChecks.Embedded
+    BatchRunnerChecks.External
+    BatchRunnerChecks.Managed
+    BatchRunnerChecks.Plan
+    BatchRunnerChecks.Replay
+    BatchRunnerChecks.Support
+    BenchmarkMetricsChecks
+    CacheChecks
+    CliChecks
+    ColumnChecks
+    CrashEvidenceChecks
+    DependencyChecks
+    DependencyChecks.CascadeAndSessionChecks
+    DependencyChecks.CoreChecks
+    DependencyChecks.NativeSliceChecks
+    DependencyChecks.PartitionAndDweChecks
+    DependencyChecks.SnapshotModelChecks
+    DependencyChecks.Support
+    DependencyChecks.ViewAndBarrierChecks
+    DialectAndControlChecks
+    DialectFuzz
+    DuckDBOracleChecks
+    EvaluationChecks
+    ExtraEngineOracles
+    FrontendAstInvariants
+    FrontendChecks
+    FrontendColumnsChecks
+    FrontendCorpusChecks
+    FrontendEditsChecks
+    FrontendFacadeChecks
+    FrontendPipelineChecks
+    FrontendSeedChecks
+    FrontendSeedChecks.Corpus
+    FrontendSeedChecks.Mutation
+    FrontendSeedLoader
+    FrontendSemanticsChecks
+    Fuzz
+    FuzzerDriverChecks
+    MutationalFuzz
+    OracleAndResetChecks
+    OracleChecks
+    ParserChecks
+    ParserChecks.AstAndScriptChecks
+    ParserChecks.Support
+    PgQueryOracle
+    PoolChecks
+    PoolMetricsChecks
+    PropertyChecks
+    ReductionChecks
+    ReductionChecks.BatchAndDeferralChecks
+    ReductionChecks.CertificateChecks
+    ReductionChecks.ExactSearchChecks
+    ReductionChecks.ScopedSearchChecks
+    ReductionChecks.StatementSearchChecks
+    ReductionChecks.Support
+    ReductionChecks.SyntaxAndColumnChecks
+    SemanticAlignmentChecks
+    SqliteOracleChecks
+    SyntaxAlignmentChecks
+    SyntaxAlignmentChecks.Corpus
+    SyntaxAlignmentChecks.Differential
+    SyntaxAlignmentChecks.Engine
+    TestSupport
+
+  main-is: Spec.hs
+  build-depends:
+    QuickCheck,
+    direct-sqlite >=2.3 && <2.4,
+    occam,
+    occam:occam-harness-lib,
+    occam:occam-oracle,
+    optparse-applicative,
+    process,
+    safe-exceptions >=0.1 && <0.2,
+    tasty,
+    tasty-hunit,
+    tasty-quickcheck,
+    time,
+    vector,
 
 benchmark occam-bench
-    import:           warnings, language, core-deps, io-deps, rts-bench
-    type:             exitcode-stdio-1.0
-    hs-source-dirs:   bench
-    other-modules:    ResultBaseline
-                    , ResultBaseline.Basic
-                    , ResultBaseline.Fixtures
-                    , ResultBaseline.Runner
-                    , ResultBaseline.Statement
-                    , ResultBaseline.Syntax
-                    , ResultBaseline.SyntaxFixtures
-                    , SearchEval
-                    , ScopedSearchEval
-                    , Paths_occam
-    autogen-modules:  Paths_occam
-    main-is:          Main.hs
-    build-depends:    occam
-                    , occam:occam-oracle
-                    , tasty-bench >= 0.3 && < 0.6
-                    , process
-                    , temporary >= 1.3 && < 1.4
+  import: warnings, language, core-deps, io-deps, rts-bench
+  type: exitcode-stdio-1.0
+  hs-source-dirs: bench
+  other-modules:
+    Paths_occam
+    ResultBaseline
+    ResultBaseline.Basic
+    ResultBaseline.Fixtures
+    ResultBaseline.Runner
+    ResultBaseline.Statement
+    ResultBaseline.Syntax
+    ResultBaseline.SyntaxFixtures
+    ScopedSearchEval
+    SearchEval
+
+  autogen-modules: Paths_occam
+  main-is: Main.hs
+  build-depends:
+    occam,
+    occam:occam-oracle,
+    process,
+    tasty-bench >=0.3 && <0.6,
+    temporary >=1.3 && <1.4,

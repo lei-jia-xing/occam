@@ -24,7 +24,6 @@ module Occam.Dependency.Transaction (
     indexTransactionalIn,
     stripIndexRestored,
     restoreTriggerMap,
-    emptyTrigger,
     nonTransactionalTrigger,
     triggerTransactionalIn,
     stripTriggerRestored,
@@ -55,8 +54,6 @@ import Occam.Core.Schema (DropMode (..), Ident, Name (..), OnCommitAction (..))
 import Occam.Core.Semantics (
     BeginPolicy (..),
     SessionValue (..),
-    TriggerBody (..),
-    TriggerTiming (..),
     TxEffect (..),
  )
 import Occam.Core.Types (StatementId)
@@ -503,11 +500,6 @@ restoreTriggerMap sid snapshot current =
         sid
         (catalogTriggers snapshot)
         (catalogTriggers current)
-
--- | Empty placeholder trigger state for dependency checks without a definition.
-emptyTrigger :: TriggerState
-emptyTrigger =
-    TriggerState Nothing Nothing TriggerBefore [] [] TriggerOpaque Nothing
 
 -- | True when either trigger version belongs to a non-transactional relation.
 nonTransactionalTrigger :: Catalog -> Catalog -> TriggerState -> TriggerState -> Bool

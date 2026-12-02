@@ -77,7 +77,7 @@ cutRemovedStatementInts baseSQL allStatements keptInts =
         chunks !cursor []
             | cursor < sourceLength = [BS.drop cursor baseSQL]
             | otherwise = []
-        chunks !cursor (stmt : rest)
+        chunks cursor (stmt : rest)
             | IntSet.member (unStatementId (stmtId stmt)) keptInts = chunks cursor rest
             | otherwise =
                 let Span start _ = stmtSpan stmt

@@ -1,7 +1,6 @@
 -- | Haskell-native target DBMS database reset for Occam (@occam-harness reset@).
 module Occam.Harness.Reset (
     ResetOptions (..),
-    defaultResetOptions,
     resetDb,
 ) where
 
@@ -24,7 +23,6 @@ import Occam.Harness.DbmsExec (
     DbmsConnection (..),
     buildDbmsCommand,
     containerRunning,
-    emptyConnectionOverrides,
     ensureContainerStarted,
     isSafeSqlIdent,
     resolveDbmsConnection,
@@ -43,15 +41,6 @@ data ResetOptions = ResetOptions
     -- ^ Maximum seconds to wait for container/server readiness before failing.
     }
     deriving (Eq, Show)
-
--- | Default 'ResetOptions' with a 30-second readiness timeout and empty connection overrides.
-defaultResetOptions :: DbmsKind -> ResetOptions
-defaultResetOptions dbms =
-    ResetOptions
-        { roDbms = dbms
-        , roConnection = emptyConnectionOverrides
-        , roMaxWaitSeconds = 30
-        }
 
 -- | Reset target database state cleanly before an oracle probe or batch evaluation phase.
 resetDb :: HarnessConfig -> ResetOptions -> IO (Either String ())

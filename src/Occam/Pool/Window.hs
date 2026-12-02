@@ -99,7 +99,7 @@ runSlidingWindow pool next retire initialResult initial = mask \restore -> do
             settleAll pool [(ord, task) | (_, _, _, ord, task) <- toList remSeq] rt
         width = poolJobsCount pool
         fill !nextOrd Nothing = pure (nextOrd, Nothing)
-        fill !nextOrd (Just pending) = do
+        fill nextOrd (Just pending) = do
             cur <- readIORef activeRef
             decisive <- readIORef firstDecisiveRef
             if Seq.length cur >= width || maybe False (< nextOrd) decisive

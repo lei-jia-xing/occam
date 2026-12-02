@@ -1,6 +1,5 @@
 -- | Barrier keys: matching, touch-key expansion, and scope lookup.
 module Occam.Dependency.Barrier (
-    barrierKeyMatches,
     relationSchemaBarrierKeys,
     dedupe,
     relationTouchKeys,
@@ -39,12 +38,6 @@ import Occam.Dependency.State (
  )
 
 -- Key matching and touch-key expansion
-
--- | Test whether two barrier keys conflict (symmetric suffix match for nested schemas).
-barrierKeyMatches :: BarrierKey -> BarrierKey -> Bool
-barrierKeyMatches (SchemaBarrierKey left) (SchemaBarrierKey right) =
-    nameSuffix left right || nameSuffix right left
-barrierKeyMatches left right = left == right
 
 -- | Schema barrier keys inferred from multi-part relation qualifiers.
 relationSchemaBarrierKeys :: RelationKey -> [BarrierKey]

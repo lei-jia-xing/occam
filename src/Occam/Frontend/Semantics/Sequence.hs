@@ -11,7 +11,6 @@ module Occam.Frontend.Semantics.Sequence (
     sequenceEffectsForStatement,
 ) where
 
-import Data.ByteString (ByteString)
 import Data.Foldable qualified as Foldable
 import Data.Maybe (isJust)
 import Data.Set (Set)
@@ -40,7 +39,6 @@ import Occam.Frontend.Semantics.Builtin (
 import Occam.Frontend.Semantics.Pure (
     decodeStringLiteral,
     isUnconditionalCountExpr,
-    isValuesMarker,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Parser.Types (SQLDialect (..))
@@ -457,10 +455,3 @@ visitQuerySeq ctx q st0 =
              in case AST.joinConstraint j of
                     Just (AST.JoinOn (L s e)) -> visitExprSeq ctx s e a1
                     _ -> a1
-
--- Keep unused import check satisfied if isValuesMarker is re-exported / used by DML
-_unusedValuesMarker :: AST.FunctionCall -> Bool
-_unusedValuesMarker = isValuesMarker
-
-_unusedByteString :: ByteString -> ByteString
-_unusedByteString = id
