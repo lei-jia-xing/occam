@@ -52,7 +52,7 @@ fixtures =
     , Fixture
         "sqlite-opaque-aggregate"
         SQLite
-        "CREATE TABLE noise(x INT); CREATE TABLE data(x INT); INSERT INTO data VALUES (19), (23); SELECT sum(x) AS answer FROM data; CREATE TABLE tail(x INT);"
+        "CREATE TABLE noise(x INT); CREATE TABLE data(x INT); INSERT INTO data VALUES (19), (23); SELECT sum(x) AS answer FROM data WHERE sqlite_log(0, '') IS NULL; CREATE TABLE tail(x INT);"
         "SELECT 42 AS answer;"
         "SELECT 42 AS different;"
         (ResultStatement 5 3)
@@ -92,7 +92,7 @@ searchFixtures =
         "SELECT 42 AS answer;"
         "SELECT 40 AS answer;"
         (ResultStatement 4 2)
-        True
+        False
     , Fixture
         "coupled-literals"
         SQLite
@@ -100,7 +100,7 @@ searchFixtures =
         "SELECT 0 AS answer, 2 AS n;"
         "SELECT 1 AS answer, 2 AS n;"
         (ResultStatement 4 2)
-        True
+        False
     ]
         ++ map requiredValuesFixture [8, 64]
         ++ map removableValuesFixture [8, 64]
@@ -148,7 +148,7 @@ columnModeCohort =
         SQLite
         [ "CREATE TABLE t(a INT, b INT, c INT);"
         , "INSERT INTO t VALUES (1, 10, 100), (2, 20, 200);"
-        , "SELECT sum(a) AS answer FROM t;"
+        , "SELECT sum(a) AS answer FROM t WHERE sqlite_log(0, '') IS NULL;"
         ]
         "SELECT 3 AS answer;"
         "SELECT 0 AS answer;"
@@ -196,7 +196,7 @@ requiredValuesFixture size =
             expected
             "SELECT 0 AS answer;"
             (ResultStatement 4 2)
-            True
+            False
 
 removableValuesFixture :: Int -> Fixture
 removableValuesFixture size =
@@ -230,7 +230,10 @@ statementFixture skewed fenced size =
                 ++ if skewed && i `mod` 8 == 0
                     then "(x TEXT DEFAULT '" ++ replicate 1024 'x' ++ "');"
                     else "(x INT);"
-        query = if fenced then "SELECT sum(x) AS answer FROM t;" else "SELECT x AS answer FROM t ORDER BY x;"
+        query =
+            if fenced
+                then "SELECT sum(x) AS answer FROM t WHERE sqlite_log(0, '') IS NULL;"
+                else "SELECT x AS answer FROM t ORDER BY x;"
         reference
             | fenced = "SELECT " ++ show (sum [1 .. size]) ++ " AS answer;"
             | otherwise =
@@ -259,7 +262,7 @@ shortNoiseFixture fenced size =
                 ++ show i
                 ++ "(a);"
         query
-            | fenced = "SELECT sum(entry_value) AS answer FROM ledger;"
+            | fenced = "SELECT sum(entry_value) AS answer FROM ledger WHERE sqlite_log(0, '') IS NULL;"
             | otherwise = "SELECT entry_value AS answer FROM ledger ORDER BY entry_value;"
         reference
             | fenced = "SELECT " ++ show (sum [1 .. size]) ++ " AS answer;"
@@ -287,7 +290,10 @@ txNoopBlocksFixture fenced size =
             , "UPDATE t SET x = x - 1;"
             , "COMMIT;"
             ]
-        query = if fenced then "SELECT sum(x) AS answer FROM t;" else "SELECT x AS answer FROM t;"
+        query =
+            if fenced
+                then "SELECT sum(x) AS answer FROM t WHERE sqlite_log(0, '') IS NULL;"
+                else "SELECT x AS answer FROM t;"
         stmts =
             ["CREATE TABLE t(x INT);", "INSERT INTO t VALUES (42);"]
                 ++ concatMap block [1 .. size]
@@ -308,7 +314,10 @@ txNoopUpdatesFixture fenced size =
             [ "UPDATE t SET x = x + 1;"
             , "UPDATE t SET x = x - 1;"
             ]
-        query = if fenced then "SELECT sum(x) AS answer FROM t;" else "SELECT x AS answer FROM t;"
+        query =
+            if fenced
+                then "SELECT sum(x) AS answer FROM t WHERE sqlite_log(0, '') IS NULL;"
+                else "SELECT x AS answer FROM t;"
         stmts =
             ["CREATE TABLE t(x INT);", "INSERT INTO t VALUES (42);"]
                 ++ concatMap pair [1 .. size]
@@ -336,7 +345,10 @@ txSavepointMixFixture fenced size =
             , "COMMIT;"
             , "CREATE TABLE noise_" ++ show i ++ "(a INT);"
             ]
-        query = if fenced then "SELECT sum(x) AS answer FROM t;" else "SELECT x AS answer FROM t;"
+        query =
+            if fenced
+                then "SELECT sum(x) AS answer FROM t WHERE sqlite_log(0, '') IS NULL;"
+                else "SELECT x AS answer FROM t;"
         stmts =
             ["CREATE TABLE t(x INT);", "INSERT INTO t VALUES (42);"]
                 ++ concatMap block [1 .. size]
@@ -370,7 +382,7 @@ subsetOnlyReturningFixture =
             "SELECT 42 AS answer;"
             "SELECT 0 AS answer;"
             (ResultStatement 16 15)
-            True
+            False
 
 scatteredTablesFixture :: Bool -> Int -> Fixture
 scatteredTablesFixture fenced size =
@@ -379,7 +391,10 @@ scatteredTablesFixture fenced size =
         phase2 i = ["INSERT INTO noise_" ++ show i ++ " VALUES (" ++ show i ++ ", 'row');"]
         phase3 i = ["CREATE INDEX idx_noise_" ++ show i ++ " ON noise_" ++ show i ++ "(k);"]
         phase4 i = ["UPDATE noise_" ++ show i ++ " SET v = 'updated';"]
-        query = if fenced then "SELECT sum(x) AS answer FROM t;" else "SELECT x AS answer FROM t ORDER BY x;"
+        query =
+            if fenced
+                then "SELECT sum(x) AS answer FROM t WHERE sqlite_log(0, '') IS NULL;"
+                else "SELECT x AS answer FROM t ORDER BY x;"
         reference
             | fenced = "SELECT " ++ show (sum [1 .. size]) ++ " AS answer;"
             | otherwise =
@@ -423,7 +438,7 @@ scatteredDeadReadFixture size =
             (BSC.pack ("SELECT " ++ show (sum [1 .. size]) ++ " AS answer;"))
             "SELECT 0 AS answer;"
             (ResultStatement total (total - 1))
-            True
+            False
 
 noncontiguousTxWrapperFkFixture :: Int -> Fixture
 noncontiguousTxWrapperFkFixture wrappers =
@@ -464,7 +479,7 @@ requiredTxBlocksFixture size =
         stmts =
             ["CREATE TABLE t(x INT);"]
                 ++ concatMap block [1 .. size]
-                ++ ["SELECT sum(x) AS answer FROM t;"]
+                ++ ["SELECT sum(x) AS answer FROM t WHERE sqlite_log(0, '') IS NULL;"]
         total = 3 * size + 2
      in Fixture
             ("required-tx-blocks-fenced-" ++ show size)
@@ -543,7 +558,7 @@ duckdbFencedFixture size =
                 ++ "); CREATE TABLE noise_"
                 ++ show i
                 ++ "(x INT);"
-        query = "SELECT sum(x) AS answer FROM t;"
+        query = "SELECT sum(x) AS answer FROM t WHERE stats(0) IS NOT NULL;"
         reference = "SELECT " ++ show (sum [1 .. size]) ++ "::HUGEINT AS answer;"
      in Fixture
             ("duckdb-fenced-statements-" ++ show size)

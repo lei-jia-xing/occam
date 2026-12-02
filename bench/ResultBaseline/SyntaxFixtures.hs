@@ -54,12 +54,12 @@ insertRowsFixture dialect mode size querySuffix =
                 DuckDB ->
                     ( "SELECT count(*) AS n, sum(CASE WHEN x <> '0' THEN 1 ELSE 0 END) AS ok FROM t;"
                     , "SELECT " ++ show rowCount ++ "::BIGINT AS n, " ++ show size ++ "::HUGEINT AS ok;"
-                    , True
+                    , False
                     )
                 _ ->
                     ( "SELECT count(*) AS n, sum(typeof(x) = 'text') AS ok FROM t;"
                     , "SELECT " ++ show rowCount ++ " AS n, " ++ show size ++ " AS ok;"
-                    , True
+                    , False
                     )
             ("half", _) ->
                 let halfSum = sum [14 :: Int | i <- [1 .. size], even i]
@@ -68,7 +68,7 @@ insertRowsFixture dialect mode size querySuffix =
                         DuckDB ->
                             "SELECT " ++ show size ++ "::BIGINT AS n, " ++ show halfSum ++ "::HUGEINT AS s;"
                         _ -> "SELECT " ++ show size ++ " AS n, " ++ show halfSum ++ " AS s;"
-                    , True
+                    , False
                     )
             ("none", _) ->
                 let fullSum = size * 14
@@ -77,7 +77,7 @@ insertRowsFixture dialect mode size querySuffix =
                         DuckDB ->
                             "SELECT " ++ show size ++ "::BIGINT AS n, " ++ show fullSum ++ "::HUGEINT AS s;"
                         _ -> "SELECT " ++ show size ++ " AS n, " ++ show fullSum ++ " AS s;"
-                    , True
+                    , False
                     )
             ("first16", _) ->
                 let headSum = min 16 size * 14
@@ -86,7 +86,7 @@ insertRowsFixture dialect mode size querySuffix =
                         DuckDB ->
                             "SELECT " ++ show size ++ "::BIGINT AS n, " ++ show headSum ++ "::HUGEINT AS s;"
                         _ -> "SELECT " ++ show size ++ " AS n, " ++ show headSum ++ " AS s;"
-                    , True
+                    , False
                     )
             ("multi-col", _) ->
                 let sumA = sum [1 .. size]
@@ -94,7 +94,7 @@ insertRowsFixture dialect mode size querySuffix =
                     , case dialect of
                         DuckDB -> "SELECT " ++ show sumA ++ "::HUGEINT AS s;"
                         _ -> "SELECT " ++ show sumA ++ " AS s;"
-                    , True
+                    , False
                     )
             _ -> error ("unknown insertRowsFixture mode: " ++ mode)
         prefix = case dialect of
@@ -136,7 +136,7 @@ coupledInsertFixture size =
         (BSC.pack ("SELECT 0 AS diff, " ++ show size ++ " AS n;"))
         "SELECT 1 AS diff, 0 AS n;"
         (ResultStatement (size + 2) (size + 1))
-        True
+        False
 
 nonzeroInsertFixture :: SQLDialect -> Int -> Fixture
 nonzeroInsertFixture dialect size =
@@ -156,7 +156,7 @@ nonzeroInsertFixture dialect size =
         )
         "SELECT 0 AS n, 0 AS ok;"
         (ResultStatement (size + 3) (size + 2))
-        True
+        False
 
 distributedBatchFixtures :: [Fixture]
 distributedBatchFixtures =
@@ -201,7 +201,7 @@ interactingLiteralFixtures =
         "SELECT 2 AS n;"
         "SELECT 0 AS n;"
         (ResultStatement 3 2)
-        True
+        False
     , Fixture
         "sqlite-interacting-unlock-clause"
         SQLite
@@ -229,7 +229,7 @@ recursiveTerminatingFixtures =
         "SELECT 6 AS answer;"
         "SELECT 0 AS answer;"
         (ResultStatement 3 2)
-        True
+        False
     , Fixture
         "duckdb-recursive-terminating"
         DuckDB
@@ -237,7 +237,7 @@ recursiveTerminatingFixtures =
         "SELECT 6::HUGEINT AS answer;"
         "SELECT 0::HUGEINT AS answer;"
         (ResultStatement 3 2)
-        True
+        False
     ]
 deferLiteralFixtures ::
     (ByteString, ByteString, ByteString, ByteString, ByteString, ByteString) -> [Fixture]
@@ -257,7 +257,7 @@ deferLiteralFixtures (txChurn, deep, diamond, upsert, views, scale64) =
         "SELECT 1 AS metric_id, 1056.7 AS calibrated_signal UNION ALL SELECT 2, -1 UNION ALL SELECT 3, 85027.5;"
         "SELECT 0 AS answer;"
         (ResultStatement 3 2)
-        True
+        False
     , Fixture
         "04_multitable_diamond_dag"
         SQLite
@@ -281,7 +281,7 @@ deferLiteralFixtures (txChurn, deep, diamond, upsert, views, scale64) =
         "SELECT 'Software' AS product_cat, 2 AS distinct_orders, 750 AS total_revenue;"
         "SELECT 0 AS answer;"
         (ResultStatement 4 3)
-        True
+        False
     , Fixture
         "scale-064"
         SQLite
@@ -289,7 +289,7 @@ deferLiteralFixtures (txChurn, deep, diamond, upsert, views, scale64) =
         "SELECT 64 AS \"count(*)\", 2080 AS \"sum(id)\";"
         "SELECT 0 AS answer;"
         (ResultStatement 6 5)
-        True
+        False
     , requiredValuesFixture 64
     , insertRowsFixture SQLite "half" 32 ""
     , insertRowsFixture SQLite "none" 32 ""
