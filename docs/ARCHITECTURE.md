@@ -63,6 +63,8 @@ External Predicate (--oracle / --reset)  OR  In-Process Result Oracle (SQLite / 
 
 For simple native table definitions, literal inserts, and constant or single-table aggregate queries, the search can partition candidates by their last result-producing statement. A constant query can run alone. When a table query keeps its definition, only earlier writes to that table can affect its result. A separate region allows every earlier statement when that definition is removed, since a catalog object of the same name can become visible. Each accepting subset has an accepting representative of equal or lower byte cost in these regions. General exact search covers scripts outside this fragment.
 
+The [Lean frontier model](../proofs/Proofs/ExactSearch.lean) proves coverage and termination of the general statement-deletion search, given deterministic oracle verdicts and sound rejection certificates. The sum of the retained extent lengths plus the fixed preamble is exactly the rendered byte count. At interruption, the smaller of the incumbent cost and the lowest bound on the complete frontier is a certified lower bound.
+
 ---
 
 ## 2. Ordered Scheduler & Caching (`src/Occam/Pool.hs`, `src/Occam/Cache.hs`)

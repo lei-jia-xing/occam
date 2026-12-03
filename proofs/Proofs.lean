@@ -5,6 +5,7 @@ import Proofs.EditIntervals
 import Proofs.MaskUtils
 import Proofs.QueryBounds
 import Proofs.RejectionCertificates
+import Proofs.ExactSearch
 import Proofs.ScopedOracle
 import Proofs.ScopedDecomposition
 import Proofs.ScopedBlockSearch
