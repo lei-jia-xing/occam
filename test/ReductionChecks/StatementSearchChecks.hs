@@ -484,12 +484,24 @@ checks =
         pool <- predicatePool (\candidate -> candidate == original || candidate == suffix)
         reduced <- statementDdminWithOrder statementRanked SQLite pool original
         assertEqual "the ranked subset lane is still searched" suffix reduced
-    , testCase "Bounded lane preference preserves subset lane opportunities" $ do
+    , testCase "Ranked round-robin tries a singleton immediately after a complement" $ do
         let original = "SELECT 10;SELECT 20;SELECT 30;SELECT 40;SELECT 50;SELECT 60;SELECT 70;SELECT 80;"
-            suffix = "SELECT 70;SELECT 80;"
-        pool <- predicatePool (\candidate -> candidate == original || candidate == suffix)
+            firstAccepted = "SELECT 50;SELECT 60;SELECT 70;SELECT 80;"
+            complement = "SELECT 70;SELECT 80;"
+            singleton = "SELECT 60;SELECT 70;SELECT 80;"
+        attempts <- newIORef []
+        pool <- outcomePool $ \candidate -> do
+            modifyIORef' attempts (candidate :)
+            pure
+                (if candidate `elem` [original, firstAccepted, singleton] then OracleAccepted else OracleRejected)
         reduced <- statementDdminWithOrder StatementRanked SQLite pool original
-        assertEqual "bounded lane preference still finds subset-only reductions" suffix reduced
+        assertEqual "the reduction keeps only accepted SQL" singleton reduced
+        tested <- reverse <$> readIORef attempts
+        let afterFirst = drop 1 (dropWhile (/= firstAccepted) tested)
+        assertEqual
+            "the complement lane gets one turn before the singleton lane"
+            [complement, singleton]
+            (take 2 afterFirst)
     , testCase "Weight-monotonic singleton resumption avoids re-testing heavier required statements" $ do
         let req :: Int -> BS.ByteString
             req i = BSC.pack ("SELECT 'required-payload-statement-" ++ show i ++ "';")

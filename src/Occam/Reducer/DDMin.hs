@@ -208,13 +208,9 @@ tryDDMinSchedule env laneState current currentWeights currentLen ((next, resume,
                     , IntSet.null remaining =
                         Just (StatementId removedId, IntMap.findWithDefault 0 removedId currentWeights)
                     | otherwise = Nothing
-                nextStreak
-                    | lsLastAcceptedLane laneState == Just acceptedLane = lsLaneStreak laneState + 1
-                    | otherwise = 1
                 nextState =
                     LaneState
                         { lsLastAcceptedLane = Just acceptedLane
-                        , lsLaneStreak = nextStreak
                         , lsResumeAnchor = anchor
                         }
 

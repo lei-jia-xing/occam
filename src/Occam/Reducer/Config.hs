@@ -69,8 +69,8 @@ reductionSearchPolicy config =
             StatementSubsetFirst -> ""
             StatementComplementFirst -> "+complement-first"
             StatementByteWeighted -> "+complement-first-byte-weighted"
-            StatementRanked -> "+ranked-pref-4-resume-mono"
-            StatementRankedFallback -> "+fallback-ranked-pref-4-resume-mono-m8-s10"
+            StatementRanked -> "+ranked-round-robin-resume-mono"
+            StatementRankedFallback -> "+fallback-ranked-round-robin-resume-mono-m8-s10"
             StatementBisect -> "+bisect"
 
 groupProposalsPolicy :: Bool -> T.Text

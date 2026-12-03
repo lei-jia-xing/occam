@@ -82,12 +82,11 @@ data SeedToken
 -- | Per-pass adaptive scheduling state carried across accepted reductions.
 data LaneState = LaneState
     { lsLastAcceptedLane :: !(Maybe StatementLane)
-    , lsLaneStreak :: !Int
     , lsResumeAnchor :: !(Maybe (StatementId, Int))
     }
 
 emptyLaneState :: LaneState
-emptyLaneState = LaneState Nothing 0 Nothing
+emptyLaneState = LaneState Nothing Nothing
 
 data DDMinEnv = DDMinEnv
     { ddTracker :: !EarlyRejectTracker

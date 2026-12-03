@@ -1,5 +1,5 @@
 {- | Canonical byte-ranked lane scheduling and unwindowed execution for DDMin.
-Lanes use estimated-byte ordering, bounded preference quota 4, and
+Lanes use estimated-byte ordering, round-robin scheduling, and
 weight-monotonic singleton resumption.
 -}
 module Occam.Reducer.DDMin.Ranked (
@@ -11,7 +11,7 @@ import Data.ByteString qualified as BS
 import Data.HashSet qualified as HashSet
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
-import Data.List (sortOn)
+import Data.List (sortOn, transpose)
 import Data.Maybe (listToMaybe)
 import Data.Ord (Down (..))
 import Occam.Core.Oracle (OracleOutcome (..))
@@ -42,19 +42,8 @@ type ScheduledSeed = (StatementLane, FamilyTag, IntSet.IntSet)
 type MixedBatchItem = (StatementLane, FamilyTag, [Statement], Int, ByteString)
 type MixedBarrier = (StatementLane, FamilyTag, [Statement], Int)
 
-mergeWeightedLanes :: [(Int, [a])] -> [a]
-mergeWeightedLanes = go False []
-    where
-        go _ [] [] = []
-        go progressed acc []
-            | progressed = go False [] (reverse acc)
-            | otherwise = []
-        go progressed acc ((q, xs) : rest) = case splitAt (max 1 q) xs of
-            ([], _) -> go progressed acc rest
-            (taken, remaining) -> taken ++ go True ((q, remaining) : acc) rest
-
-{- | Canonical ranked scheduler: estimated-byte lane ordering, bounded lane
-preference quota 4, and weight-monotonic singleton resumption.
+{- | Canonical ranked scheduler: estimated-byte lane ordering, round-robin
+interleaving, and weight-monotonic singleton resumption.
 -}
 buildRankedSchedule ::
     DDMinEnv ->
@@ -101,27 +90,20 @@ orderRankedSingletonIds laneState weightOf orderedSids = case lsResumeAnchor lan
     Nothing -> sortOn (Down . weightOf) orderedSids
 
 interleaveRankedLanes :: LaneState -> (StatementLane -> [a]) -> [a]
-interleaveRankedLanes = interleaveBoundedPreference
-
-interleaveBoundedPreference :: LaneState -> (StatementLane -> [a]) -> [a]
-interleaveBoundedPreference laneState laneQueue = case lsLastAcceptedLane laneState of
+interleaveRankedLanes laneState laneQueue = case lsLastAcceptedLane laneState of
     Nothing ->
-        -- Test both halves of the initial 2-way split before singletons/subsets,
-        -- then interleave all three lanes fairly.
-        let (headC, restC) = splitAt 2 (laneQueue LaneComplement)
-         in headC ++ mergeWeightedLanes [(1, laneQueue LaneSingleton), (1, laneQueue LaneSubset), (1, restC)]
+        -- Keep both initial complement probes before starting the cycle.
+        let (headC, restC) = splitAt 2 complements
+         in headC ++ roundRobin [singletons, subsets, restC]
     Just LaneSingleton ->
-        -- Weight-monotonic resumption probes the next singleton first; on a miss,
-        -- yield immediately to multi-statement complements and subsets.
-        mergeWeightedLanes
-            [(1, laneQueue LaneSingleton), (1, laneQueue LaneComplement), (1, laneQueue LaneSubset)]
-    Just winLane ->
-        -- Coarse winning lanes (Complement / Subset) keep bounded cyclic preference
-        -- while preserving guaranteed slots for the other two lanes.
-        let winQuota = min 4 (1 + lsLaneStreak laneState)
-            baseOrder = [LaneComplement, LaneSingleton, LaneSubset]
-            others = [(1, laneQueue l) | l <- baseOrder, l /= winLane]
-         in mergeWeightedLanes ((winQuota, laneQueue winLane) : others)
+        -- Resume from the singleton anchor without delaying the other lanes.
+        roundRobin [singletons, complements, subsets]
+    Just _ -> roundRobin [complements, singletons, subsets]
+    where
+        complements = laneQueue LaneComplement
+        singletons = laneQueue LaneSingleton
+        subsets = laneQueue LaneSubset
+        roundRobin = concat . transpose
 
 -- Unwindowed ranked stream supporting ordered concurrency (`jobs >= 1`).
 tryScheduledStream ::
