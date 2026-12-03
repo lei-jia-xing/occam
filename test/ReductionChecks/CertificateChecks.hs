@@ -157,6 +157,10 @@ checks =
                 prefixBytes n = cutRemovedStatementInts sql stmts (prefixKept n)
             assertBool "deterministic SQLite trace expected" (traceDeterministic trace)
             assertEqual
+                "the first matching prefix follows two certified rejections"
+                (Just 3)
+                (certFirstMatchingPrefixLength cert)
+            assertEqual
                 "prefix 1 (CREATE TABLE) is certified rejected"
                 (Just EarlyRejectExactPrefix)
                 (checkEarlyRejection cert (prefixKept 1) (prefixBytes 1))

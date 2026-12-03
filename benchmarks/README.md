@@ -122,6 +122,13 @@ identical results to `ranked` on all 15 pairs and established optimality in
 control, `ranked` shortened the output from 150 to 122 bytes in five calls
 under both implementations. The oracle accepted removal of the same-name table.
 
+Using the SQLite trace to select the earliest matching prefix found a
+20-byte reproducer in a nonmonotone four-statement control. Prefix bisection
+produced a 31-byte result. The earlier result took five oracle calls against
+four for bisection. On the same 15 corpus pairs, both implementations returned
+the same final sizes and used 119 calls with `ranked`, including at a 32-call
+cap per run.
+
 Separate ablations with `ranked` held fixed support semantic groups and prefix
 search in the default pipeline. Disabling groups increased native calls from
 1073 to 1215 and gave five larger checkpoints at cap 32. Disabling prefix

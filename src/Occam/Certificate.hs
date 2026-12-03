@@ -38,7 +38,7 @@ import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Word (Word64, Word8)
 import GHC.Clock (getMonotonicTimeNSec)
 import Occam.Certificate.MissingDef (buildMissingDefReqs)
@@ -69,6 +69,8 @@ data EarlyRejectCertifier = EarlyRejectCertifier
     , certBaseSQL :: !ByteString
     , certExactPrefixByteLens :: !IntSet
     , certExactPrefixLengths :: !IntSet
+    , certFirstMatchingPrefixLength :: Maybe Int
+    -- ^ The slicing stage forces the positive lookup only when searching prefixes.
     , certNonResultReady :: !Bool
     , certGuaranteedNonResult :: !IntSet
     , certProtectedResultIndex :: !(Maybe (Int, Int))
@@ -86,6 +88,7 @@ emptyEarlyRejectCertifier =
         , certBaseSQL = BS.empty
         , certExactPrefixByteLens = IntSet.empty
         , certExactPrefixLengths = IntSet.empty
+        , certFirstMatchingPrefixLength = Nothing
         , certNonResultReady = False
         , certGuaranteedNonResult = IntSet.empty
         , certProtectedResultIndex = Nothing
@@ -164,9 +167,10 @@ buildEarlyRejectCertifier baseSQL units (Just trace) =
     EarlyRejectCertifier
         { certEnabled = enabled
         , certContiguousIds = contiguousIds
-        , certBaseSQL = if IntSet.null prefixByteLens then BS.empty else baseSQL
+        , certBaseSQL = if null tracedPrefixes then BS.empty else baseSQL
         , certExactPrefixByteLens = prefixByteLens
         , certExactPrefixLengths = prefixLengths
+        , certFirstMatchingPrefixLength = firstMatchingPrefix
         , certNonResultReady = nonResultReady
         , certGuaranteedNonResult = guaranteedNonResult
         , certProtectedResultIndex = protectedResultIndex
@@ -182,13 +186,26 @@ buildEarlyRejectCertifier baseSQL units (Just trace) =
             map (Just . spanStartByte . stmtSpan . unitStatement) (drop 1 units)
                 ++ repeat Nothing
 
-        (prefixByteLens, prefixLengths) = case traceEndByteOffsets trace of
+        tracedPrefixes = case traceEndByteOffsets trace of
             Just endOffsets
                 | traceDeterministic trace
                 , totalStmts >= 2
                 , length endOffsets == totalStmts ->
-                    collectPrefixes (zip3 [0 :: Int ..] endOffsets nextStarts) IntSet.empty IntSet.empty
-            _ -> (IntSet.empty, IntSet.empty)
+                    zip3 [0 :: Int ..] endOffsets nextStarts
+            _ -> []
+
+        (prefixByteLens, prefixLengths) = collectPrefixes tracedPrefixes IntSet.empty IntSet.empty
+
+        -- The trace also certifies the first match when every earlier source
+        -- prefix is aligned and has a verified rejection.
+        firstMatchingPrefix = do
+            guard contiguousIds
+            (first, _) <- IntSet.minView (tracePrefixMatchIndices trace)
+            guard (first >= 0 && first < totalStmts)
+            (_, endByte, mNextStart) <- listToMaybe (drop first tracedPrefixes)
+            guard (IntSet.size (fst (IntSet.split (first + 1) prefixLengths)) == first)
+            guard (first == totalStmts - 1 || isJust (paddedEnd endByte mNextStart))
+            pure (first + 1)
 
         collectPrefixes [] !byteLensAcc !lensAcc = (byteLensAcc, lensAcc)
         collectPrefixes ((k, endByte, mNextStart) : rest) !byteLensAcc !lensAcc
@@ -200,17 +217,23 @@ buildEarlyRejectCertifier baseSQL units (Just trace) =
                     (!byteLens2, !lens2) = extendWithPadding k endByte mNextStart byteLens1 lensAcc
                  in collectPrefixes rest byteLens2 lens2
 
-        extendWithPadding k endByte (Just nextStart) !byteLens1 !lensAcc
+        extendWithPadding k endByte mNextStart !byteLens1 !lensAcc
+            | Just nextStart <- paddedEnd endByte mNextStart =
+                ( IntSet.insert nextStart byteLens1
+                , if contiguousIds then IntSet.insert (k + 1) lensAcc else lensAcc
+                )
+            | otherwise = (byteLens1, lensAcc)
+
+        paddedEnd endByte (Just nextStart)
             | countsMatch
+            , endByte >= 0
             , endByte <= nextStart
             , nextStart <= baseLen
             , let padding = BS.take (nextStart - endByte) (BS.drop endByte baseSQL)
             , BS.all isAsciiWhitespace padding
                 || (endByte > 0 && BS.index baseSQL (endByte - 1) == 59 && isInertPadding padding) =
-                ( IntSet.insert nextStart byteLens1
-                , if contiguousIds then IntSet.insert (k + 1) lensAcc else lensAcc
-                )
-        extendWithPadding _ _ _ !byteLens1 !lensAcc = (byteLens1, lensAcc)
+                Just nextStart
+        paddedEnd _ _ = Nothing
 
         nonResultReady =
             countsMatch

@@ -17,7 +17,7 @@ import Data.IntSet qualified as IntSet
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Occam.Certificate (
-    EarlyRejectCertifier,
+    EarlyRejectCertifier (certBaseSQL, certFirstMatchingPrefixLength),
     EarlyRejectTracker,
     checkEarlyRejectionBytesTracked,
     checkEarlyRejectionIdsTracked,
@@ -50,20 +50,24 @@ import Occam.Reducer.Support (
  )
 import Occam.Slicer (backwardSliceFast, backwardSliceManyFast)
 
--- | Binary search for the shortest interesting prefix of statements.
+{- | Propose an interesting prefix by bisection. Monotone verdicts make the
+selected prefix the shortest one.
+-}
 findInterestingPrefix ::
     OraclePool -> ByteString -> [Statement] -> IO (Maybe (Statement, ByteString, Int), Int)
 findInterestingPrefix pool baseSQL statements =
     findInterestingPrefixThrough pool baseSQL statements (length statements)
 
--- | Binary search for the shortest interesting prefix within the first @limit@ statements.
+-- | Limit prefix bisection to the first @limit@ statements.
 findInterestingPrefixThrough ::
     OraclePool -> ByteString -> [Statement] -> Int -> IO (Maybe (Statement, ByteString, Int), Int)
 findInterestingPrefixThrough pool baseSQL statements limit = do
     tracker <- newEarlyRejectTracker
     findInterestingPrefixThroughWithCert tracker emptyEarlyRejectCertifier pool baseSQL statements limit
 
--- | Like 'findInterestingPrefixThrough', applying an 'EarlyRejectTracker' and 'EarlyRejectCertifier'.
+{- | Use the shortest prefix from an aligned native trace when available.
+Confirm it with the oracle before using it as the slicing seed.
+-}
 findInterestingPrefixThroughWithCert ::
     EarlyRejectTracker ->
     EarlyRejectCertifier ->
@@ -72,9 +76,23 @@ findInterestingPrefixThroughWithCert ::
     [Statement] ->
     Int ->
     IO (Maybe (Statement, ByteString, Int), Int)
-findInterestingPrefixThroughWithCert tracker cert pool baseSQL statements limit =
-    go 1 limit Nothing 0
+findInterestingPrefixThroughWithCert tracker cert pool baseSQL statements limit
+    | Just shortest <- certFirstMatchingPrefixLength cert
+    , certBaseSQL cert == baseSQL =
+        tracedPrefix shortest
+    | otherwise = go 1 limit Nothing 0
     where
+        tracedPrefix shortest
+            | shortest > limit = pure (Nothing, 0)
+            -- The full input was accepted when the trace was recorded.
+            | shortest == length statements = pure ((,baseSQL,shortest) <$> lastMay statements, 0)
+            | otherwise = do
+                let prefix = take shortest statements
+                result <- probeInterestingPrefix tracker cert pool baseSQL statements prefix
+                case result of
+                    Just (True, candidate) -> pure ((,candidate,shortest) <$> lastMay prefix, 1)
+                    _ -> go 1 limit Nothing (maybe 0 (const 1) result)
+
         go !low !high best !tests
             | low > high = pure (best, tests)
             | otherwise = do

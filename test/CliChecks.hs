@@ -270,6 +270,14 @@ tests =
                     "SQLite result preserved"
                     "CREATE TABLE t(v INT);\nINSERT INTO t VALUES (2);\nSELECT sum(v) AS total FROM t;\n"
                     =<< BS.readFile outFile
+        , testCase "native prefix trace finds an earlier match before intervening rejections" $ do
+            let first = "SELECT 1 AS answer;\n"
+                sql = first <> "SELECT 0 AS answer;\nSELECT 2 AS answer;\nSELECT            1 AS answer;\n"
+            withCLIInput sql $ \input outFile -> do
+                (code, _, stderr) <-
+                    runOccamCLI [input, "-d", "sqlite", "--result-oracle", "--out", outFile, "--quiet"]
+                assertEqual stderr ExitSuccess code
+                assertEqual "the earliest matching prefix survives" first =<< BS.readFile outFile
         , testCase "native reduction can delete a table sharing a catalog relation's base name" $
             forM_ ["full", "exact"] $ \strategy ->
                 withCLIInput
