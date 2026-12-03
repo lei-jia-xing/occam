@@ -178,6 +178,7 @@ assertValidParsed label sql parsed = do
                             (EditExpression, TierExpr _) -> pure ()
                             (EditExpression, bad) ->
                                 assertFailure (label <> ": EditExpression missing TierExpr: " <> show (edit, bad))
+                            (EditLiteral, TierIntegerShrink) -> pure ()
                             (_, TierDefault) -> pure ()
                             (_, bad) ->
                                 assertFailure (label <> ": non-clause/expr edit has non-default tier: " <> show (edit, bad))

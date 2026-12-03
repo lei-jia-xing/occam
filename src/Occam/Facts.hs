@@ -96,6 +96,7 @@ data EditTier
     = TierDefault
     | TierClause !ClauseTier
     | TierExpr !ExprTier
+    | TierIntegerShrink
     deriving (Eq, Ord, Show, Generic)
 
 -- | Byte-span rewrite candidate emitted by the frontend AST analysis.

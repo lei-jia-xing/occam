@@ -23,6 +23,7 @@ import Occam.Facts (
     StatementUnit (..),
  )
 import Occam.Logger (nullLogger)
+import Occam.Oracle.Sqlite (generateSqliteContract, sqliteContractOracle)
 import Occam.Parser (
     ParsedSQL (..),
     ParserError (..),
@@ -467,6 +468,47 @@ checks =
             "LIMIT and the original ending survive OFFSET removal"
             "SELECT a FROM t LIMIT 1;\r\n"
             reduced
+    , testCase "Integer shrinking preserves a SQLite result after LIMIT 0 and 1 reject" $ do
+        let query bound = "SELECT column1 FROM (VALUES (1),(2),(3),(4),(5)) LIMIT " <> bound <> " OFFSET 2;"
+            original = query "10000"
+        contract <- either (assertFailure . show) pure =<< generateSqliteContract original
+        let oracle = sqliteContractOracle contract
+        candidates <- newIORef []
+        pool <- outcomePool $ \sql -> do
+            outcome <- oracle sql
+            modifyIORef' candidates ((sql, outcome) :)
+            pure outcome
+        reduced <- syntaxOnly SQLite pool original
+        assertEqual "a one-digit LIMIT suffices" (query "9") reduced
+        seen <- reverse <$> readIORef candidates
+        case map
+            (`elemIndex` seen)
+            [(query "0", OracleRejected), (query "1", OracleRejected), (reduced, OracleAccepted)] of
+            [Just zero, Just one, Just accepted] ->
+                assertBool
+                    "direct replacements were rejected before the first shrink"
+                    (zero < accepted && one < accepted)
+            _ -> assertFailure "expected to see both rejected direct replacements and an accepted shrink"
+    , testCase "Integer shrinking reaches series arguments and type lengths" $ do
+        let cases =
+                [ (DuckDB, "SELECT * FROM generate_series(1,", ");", "10000", "9")
+                , (PostgreSQL, "CREATE TABLE t(a varchar(", "));", "10000", "9")
+                , (PostgreSQL, "SELECT CAST(7 AS numeric(", ",2));", "99", "6")
+                ]
+        forM_ cases \(dialect, prefix, suffix, originalValue, shorterValue) -> do
+            let query val = prefix <> val <> suffix
+                original = query originalValue
+                shorter = query shorterValue
+            pool <- predicatePool (\sql -> sql == original || sql == shorter)
+            assertEqual (show dialect <> " reduces " <> BSC.unpack prefix) shorter
+                =<< syntaxOnly dialect pool original
+    , testCase "Integer shrinking tries the largest shorter bound after sampled halvings" $ do
+        let query bound = "SELECT 1 LIMIT " <> bound <> ";"
+            original = query "1000"
+            expected = query "999"
+        pool <- predicatePool (\sql -> sql == original || sql == expected)
+        assertEqual "the decimal boundary survives a gap in the samples" expected
+            =<< syntaxOnly SQLite pool original
     , testCase "literal scalar subqueries collapse using their exact source span" $ do
         pool <- predicatePool (BSC.isInfixOf "42")
         let prefix = TE.encodeUtf8 "-- café\n"

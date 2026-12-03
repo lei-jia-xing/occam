@@ -146,6 +146,7 @@ data EditBucket
     | PrimaryLiterals
     | DeferredLiterals
     | DeferredRecursivePredicates
+    | IntegerShrinks
     deriving (Eq, Ord, Enum)
 
 -- | Per-statement map from 'EditBucket' ordinal to queued syntax edits.
@@ -174,6 +175,8 @@ indexUnitEdits context unit =
             | key == deferredRecKey = Seq.fromList (sortOn (fromEnum . baseEditBucket) (reverse revEdits))
             | otherwise = Seq.fromList (reverse revEdits)
         insertEdit (!buckets, !seenLitSpans) edit
+            | parserEditTier edit == TierIntegerShrink =
+                (IntMap.insertWith (++) (fromEnum IntegerShrinks) [edit] buckets, seenLitSpans)
             | deferRecursive && parserEditRecursivePredicate edit =
                 (IntMap.insertWith (++) deferredRecKey [edit] buckets, seenLitSpans)
             | deferLiterals /= DeferLiteralsOff && parserEditCategory edit == EditLiteral =

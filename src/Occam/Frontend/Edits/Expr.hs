@@ -5,13 +5,16 @@ module Occam.Frontend.Edits.Expr (
     functionArgSpan,
     scalarLiteralSpan,
     addScalarEdit,
+    visitTypeArguments,
     visitExpr,
     visitWindowSpec,
 ) where
 
 import Control.Monad (forM_, guard, join, when)
+import Data.Bits (shiftR)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (traverse_)
 import Data.Maybe (catMaybes, isJust, isNothing)
 import Data.Vector qualified as V
@@ -163,17 +166,57 @@ scalarLiteralSpan q = case locValue (AST.queryBody q) of
 
 -- | Emit literal simplification edits strictly shorter than @sp@.
 addScalarEdit :: ByteSpan -> Bool -> EditM ()
-addScalarEdit sp isString = do
+addScalarEdit sp isString = addScalarReplacements sp isString replacements
+    where
+        replacements
+            | isString = [("''", False), ("'0'", True), ("NULL", True), ("0", True)]
+            | otherwise =
+                [("0", False), ("1", False), ("NULL", True), ("FALSE", True), ("TRUE", True), ("''", True)]
+
+addScalarReplacements :: ByteSpan -> Bool -> [(ByteString, Bool)] -> EditM ()
+addScalarReplacements sp isString replacements = do
     ctx <- askCtx
     let (start, end) = absTuple ctx sp
         !len = end - start
-        replacements =
-            if isString
-                then [("''", False), ("'0'", True), ("NULL", True), ("0", True)]
-                else [("0", False), ("1", False), ("NULL", True), ("FALSE", True), ("TRUE", True), ("''", True)]
     forM_ replacements \(repl, lowYield) ->
         when (BS.length repl < len) $
             addEditBytesWithFlags start end repl EditLiteral TierDefault "simplify-literal" isString lowYield
+
+{- | Sample repeated binary halvings with a stride of one bit per significant
+decimal digit. At most three positive samples survive, since @10^d < 2^(4*d)@.
+Try the largest fitting decimal as well, so a threshold between that value and
+the closest halving can still be reached. All edits strictly reduce byte length.
+-}
+addIntegerShrinks :: ByteSpan -> ByteString -> EditM ()
+addIntegerShrinks sp raw
+    | BS.length raw > 1
+    , Just (value, rest) <- BSC.readInteger raw
+    , BS.null rest
+    , value >= 2 = do
+        ctx <- askCtx
+        let (start, end) = absTuple ctx sp
+            canonical = BSC.pack (show value)
+            step n = n `shiftR` BS.length canonical
+            largest =
+                if BS.length canonical < end - start
+                    then canonical
+                    else BSC.replicate (end - start - 1) '9'
+            samples = reverse (map (BSC.pack . show) (takeWhile (>= 2) (iterate step (step value))))
+        forM_ (filter (/= largest) samples ++ [largest]) \repl ->
+            when (BS.length repl < end - start) $
+                addEditBytesWithFlags start end repl EditLiteral TierIntegerShrink "shrink-integer" False True
+    | otherwise = pure ()
+
+-- | Visit decimal precision and length arguments, including nested types.
+visitTypeArguments :: Located AST.TypeName -> EditM ()
+visitTypeArguments (L _ ty) = forM_ (AST.typeNameArgs ty) \(L _ arg) -> case arg of
+    AST.TypeArgType nested -> visitTypeArguments nested
+    AST.TypeArgField _ nested -> visitTypeArguments nested
+    AST.TypeArgExpr (L sp (AST.ExprLiteral (AST.Literal LitNumber raw)))
+        | BS.length raw > 1 && BS.all (\b -> b >= 48 && b <= 57) raw -> do
+            addScalarReplacements sp False [("0", False), ("1", False)]
+            addIntegerShrinks sp raw
+    AST.TypeArgExpr _ -> pure ()
 
 isStringLiteral :: AST.Literal -> Bool
 isStringLiteral lit =
@@ -411,6 +454,7 @@ visitExpr visitQuery expr@(L sp node) = do
                 AST.WindowRefName _ -> pure ()
         AST.ExprIsNormalized _ _ inner -> visitExpr visitQuery inner
         AST.ExprSpecialFunc sc -> do
+            mapM_ visitTypeArguments (AST.specialFuncTypes sc)
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ (AST.specialFuncExprs sc) \inner ->
                     forM_ (sliceExpr ctx ti inner) \repl ->
@@ -424,6 +468,7 @@ visitExpr visitQuery expr@(L sp node) = do
                 AST.WindowRefSpec spec -> visitWindowSpec visitQuery spec
                 AST.WindowRefName _ -> pure ()
         AST.ExprCast style inner ty -> do
+            visitTypeArguments ty
             when (style /= AST.CastDotColon) $
                 forM_ (exprSpan ctx ti expr) \(start, end) -> do
                     addTypeEdits (absTuple ctx (locSpan ty))
@@ -442,7 +487,10 @@ visitExpr visitQuery expr@(L sp node) = do
                     addExprEdit AggressiveExpr start end repl "simplify-function_literal"
             visitExpr visitQuery inner
             visitExpr visitQuery tyExpr
-        AST.ExprLiteral lit -> addScalarEdit sp (isStringLiteral lit)
+        AST.ExprLiteral lit -> do
+            addScalarEdit sp (isStringLiteral lit)
+            when (AST.literalKind lit == LitNumber) $
+                addIntegerShrinks sp (AST.literalRaw lit)
         AST.ExprNull -> addScalarEdit sp False
         AST.ExprBoolean _ -> addScalarEdit sp False
         AST.ExprParam AST.ParamPositional _ -> addScalarEdit sp False

@@ -22,6 +22,7 @@ import Occam.Logger (logInfo')
 import Occam.Metrics (FamilyTag (..), recordCandidateBuildTiming)
 import Occam.Parser (
     ColumnTarget,
+    EditTier (TierIntegerShrink),
     ParserEdit (..),
     ParserEditCategory (..),
     StatementFacts (..),
@@ -81,6 +82,7 @@ unitNonRecursiveLiterals context unit =
     | facts <- maybe [] pure (unitFacts unit)
     , edit <- factEdits facts
     , parserEditCategory edit == EditLiteral
+    , parserEditTier edit /= TierIntegerShrink
     , not (syntaxDeferRecursivePredicates context && parserEditRecursivePredicate edit)
     , syntaxShouldRun context edit
     ]

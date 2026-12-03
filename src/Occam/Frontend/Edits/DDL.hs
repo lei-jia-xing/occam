@@ -27,7 +27,7 @@ import Occam.Frontend.Edits.Core (
     askTokens,
     listEdits,
  )
-import Occam.Frontend.Edits.Expr (addScalarEdit, exprSpan, sliceExpr, visitExpr)
+import Occam.Frontend.Edits.Expr (addScalarEdit, exprSpan, sliceExpr, visitExpr, visitTypeArguments)
 import Occam.Frontend.Edits.Query (visitQuery)
 import Occam.Frontend.Edits.Tokens (
     TokenIndex (..),
@@ -268,10 +268,14 @@ visitCreateStmt visitStmt create = do
         AST.CreateSchemaObject _ -> pure ()
         AST.CreateExtensionObject _ -> pure ()
         AST.CreateDomainObject cd -> do
+            visitTypeArguments (AST.createDomainType cd)
             traverse_ visitE (AST.createDomainDefault cd)
             mapM_ visitE (AST.createDomainChecks cd)
         AST.CreateTypeObject ct -> case AST.createTypeKind ct of
             AST.CreateTypeEnumQuery q -> visitQ q
+            AST.CreateTypeComposite attrs -> mapM_ (visitTypeArguments . AST.typeAttrType . locValue) attrs
+            AST.CreateTypeRange ty _ -> traverse_ visitTypeArguments ty
+            AST.CreateTypeAlias ty -> visitTypeArguments ty
             _ -> pure ()
         AST.CreateDictionaryObject _ -> pure ()
         AST.CreateSecretObject _ -> pure ()
@@ -426,7 +430,7 @@ visitAlterStmt visitStmt alter = do
         AST.AlterChangeColumn _ (L _ col) _ -> visitColumnExprs visitE col
         AST.AlterAlterColumn _ colAct -> case colAct of
             AST.AlterSetDefault e -> visitE e
-            AST.AlterType _ mUsing -> traverse_ visitE mUsing
+            AST.AlterType ty mUsing -> visitTypeArguments ty >> traverse_ visitE mUsing
             AST.AlterAddIdentity _ opts ->
                 forM_ opts (visitTableOption visitE . locValue)
             AST.AlterColumnOptions _ -> pure ()
@@ -450,6 +454,7 @@ visitAlterStmt visitStmt alter = do
 
 visitColumnExprs :: (Located AST.Expr -> EditM ()) -> AST.ColumnDef -> EditM ()
 visitColumnExprs visitE col = do
+    traverse_ visitTypeArguments (AST.columnType col)
     forM_ (AST.columnConstraints col) (visitColConstraint . locValue)
     forM_ (AST.columnSettings col) (visitE . AST.settingValue . locValue)
     where

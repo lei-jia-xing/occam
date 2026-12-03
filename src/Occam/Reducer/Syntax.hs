@@ -6,7 +6,7 @@ module Occam.Reducer.Syntax (
 import Data.Aeson (toJSON)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.IORef (IORef, newIORef, readIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Occam.Certificate (EarlyRejectTracker, emptyEarlyRejectCertifier)
 import Occam.Core.Types (ResultTrace)
 import Occam.Logger (Logger, logDebug', logInfo')
@@ -34,6 +34,9 @@ import Occam.Reducer.Syntax.Batches (runCategoryBatches)
 import Occam.Reducer.Syntax.Execute (
     exhaustSyntaxCategory,
     exhaustSyntaxStream,
+    logAcceptedSyntaxEdit,
+    recordSyntaxTest,
+    testSyntaxCandidates,
     valuesChunkEdits,
  )
 import Occam.Reducer.Syntax.Index (
@@ -177,7 +180,17 @@ runDeferredSyntaxPasses context stats = go deferredSpecs
                 ++ [ (Just EditLiteral, deferredLiteralsStream) | syntaxDeferLiteralVariants context /= DeferLiteralsOff
                    ]
                 ++ [(Nothing, deferredRecursiveStream) | syntaxDeferRecursivePredicates context]
-        go [] sql _ _ _ = pure sql
+        -- Revisit the cheap edits before trying any more integer shrinks.
+        go [] sql units phases _ = case bucketCandidatesFrom [IntegerShrinks] phases 0 of
+            [] -> pure sql
+            edits -> do
+                (tested, elapsed, accepted) <- testSyntaxCandidates context units sql 0 (map SingleCandidate edits)
+                modifyIORef' stats (recordSyntaxTest tested elapsed accepted)
+                case accepted of
+                    Nothing -> pure sql
+                    Just (_, candidate, bytes) -> do
+                        logAcceptedSyntaxEdit context candidate sql bytes
+                        runSyntaxFixedPoint context stats bytes
         go ((mCategory, stream) : more) sql units phases bundles = do
             (nextSQL, nextUnits, nextPhases, nextBundles, accepted) <-
                 exhaustSyntaxStream context stats sql units phases bundles mCategory stream
