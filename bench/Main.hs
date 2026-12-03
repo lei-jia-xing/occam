@@ -108,8 +108,6 @@ import ResultBaseline (
     runResultBaseline,
     runSearchBaseline,
     runStatementBoundedPrefClosureBaseline,
-    runStatementFallbackBaseline,
-    runStatementFallbackNoLocBaseline,
     runStatementOrderBaseline,
     runStatementRankedBaseline,
     runStatementRankedGraphFreeBaseline,
@@ -450,8 +448,6 @@ searchModes =
     , ("--statement-ranked-baseline", runStatementRankedBaseline)
     , ("--statement-ranked-graph-free-baseline", runStatementRankedGraphFreeBaseline)
     , ("--statement-bounded-pref-closure-baseline", runStatementBoundedPrefClosureBaseline)
-    , ("--statement-fallback-baseline", runStatementFallbackBaseline)
-    , ("--statement-fallback-noloc-baseline", runStatementFallbackNoLocBaseline)
     , ("--group-proposals-baseline", runGroupProposalsBaseline)
     , ("--group-proposals-noloc-baseline", runGroupProposalsNoLocBaseline)
     , ("--early-reject-baseline", runEarlyRejectBaseline)

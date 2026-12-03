@@ -1,4 +1,4 @@
--- | Statement-search, ranked scheduling, fallback, proposal, and early-reject baselines.
+-- | Statement-search, ranked scheduling, proposal, and early-reject baselines.
 module ResultBaseline.Statement (
     runStatementYieldBaseline,
     runStatementOrderBaseline,
@@ -6,8 +6,6 @@ module ResultBaseline.Statement (
     runStatementRankedBaseline,
     runStatementRankedGraphFreeBaseline,
     runStatementBoundedPrefClosureBaseline,
-    runStatementFallbackBaseline,
-    runStatementFallbackNoLocBaseline,
     runGroupProposalsBaseline,
     runGroupProposalsNoLocBaseline,
     runEarlyRejectBaseline,
@@ -125,55 +123,6 @@ runStatementBoundedPrefClosureBaseline =
         "statement-ranked"
         statementRanked
 
-runStatementFallbackBaseline :: Int -> Maybe Int -> Maybe Int -> FilePath -> IO ()
-runStatementFallbackBaseline pairs wallLimit callLimit out =
-    runComparison
-        pairs
-        out
-        wallLimit
-        callLimit
-        (searchCensoredStatuses wallLimit callLimit)
-        ( serialArm
-            "statement-byte-weighted"
-            ( \config -> config {reductionGroupProposals = False, reductionStatementSearch = StatementByteWeighted}
-            )
-            True
-        , serialArm
-            "statement-ranked-fallback"
-            ( \config ->
-                config
-                    { reductionGroupProposals = False
-                    , reductionStatementSearch = StatementRankedFallback
-                    }
-            )
-            True
-        )
-        fallbackQualificationCohort
-
-runStatementFallbackNoLocBaseline :: Int -> Maybe Int -> Maybe Int -> FilePath -> IO ()
-runStatementFallbackNoLocBaseline pairs wallLimit callLimit out =
-    runComparison
-        pairs
-        out
-        wallLimit
-        callLimit
-        (searchCensoredStatuses wallLimit callLimit)
-        ( serialArm
-            "statement-byte-weighted-noloc"
-            ( \config -> config {reductionGroupProposals = False, reductionStatementSearch = StatementByteWeighted}
-            )
-            False
-        , serialArm
-            "statement-ranked-fallback-noloc"
-            ( \config ->
-                config
-                    { reductionGroupProposals = False
-                    , reductionStatementSearch = StatementRankedFallback
-                    }
-            )
-            False
-        )
-        fallbackNoLocCohort
 runGroupProposalsBaseline :: Int -> Maybe Int -> Maybe Int -> FilePath -> IO ()
 runGroupProposalsBaseline pairs wallLimit callLimit out =
     runComparison

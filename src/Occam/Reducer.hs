@@ -6,8 +6,6 @@ module Occam.Reducer (
     LiteralDeferralMode (..),
     StatementLane (..),
     statementRanked,
-    statementRankedFallback,
-    shouldActivateRankedFallback,
     StatementSearchPolicy (..),
     statementSearchPolicyName,
     ColumnMode (..),
@@ -90,9 +88,7 @@ import Occam.Reducer.Config (
     nullStageReporter,
     reductionSearchPolicy,
     reductionStageName,
-    shouldActivateRankedFallback,
     statementRanked,
-    statementRankedFallback,
     statementSearchPolicyName,
  )
 import Occam.Reducer.DDMin (

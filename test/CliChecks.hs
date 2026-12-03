@@ -674,7 +674,7 @@ tests =
                         , ""
                         ]
                 assertEqual "statement-order completion exit code" ExitSuccess ordCompCode
-                assertBool "completion includes ranked-fallback" ("ranked-fallback" `isInfixOf` ordCompOut)
+                assertBool "completion excludes ranked-fallback" (not ("ranked-fallback" `isInfixOf` ordCompOut))
                 assertBool "completion includes ranked" ("ranked" `isInfixOf` ordCompOut)
                 assertBool "completion includes subset-first" ("subset-first" `isInfixOf` ordCompOut)
                 assertBool "completion includes complement-first" ("complement-first" `isInfixOf` ordCompOut)

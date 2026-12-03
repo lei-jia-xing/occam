@@ -49,7 +49,6 @@ import Occam.Reducer.Config (
     ReductionStage (..),
     StageReporter,
     StatementSearchPolicy (..),
-    shouldActivateRankedFallback,
  )
 import Occam.Reducer.DDMin (statementDdminWithCert)
 import Occam.Reducer.Groups (proposeGroupDeletionsWithAnalysis)
@@ -229,8 +228,7 @@ reduceIterationWithEvidence env initialSQL priorEvidence priorFullFixedPoint = d
             let useEarlyUnrestricted =
                     unrestrictedClosure
                         && maybe False (graphHasGlobalBarrier . analyzedGraph) searchAnalysis
-            effectiveStatementPolicy <-
-                resolveEffectiveStatementPolicy env initialSQL sliced searchAnalysis priorEvidence
+                effectiveStatementPolicy = reductionStatementSearch config
             searchInput <-
                 if useEarlyUnrestricted
                     then runUnrestrictedSearch env effectiveStatementPolicy sliced
@@ -364,47 +362,6 @@ runGroupProposalsAfterSlice env analysis observed sliceCert initialSQL afterSlic
             extraTxBlocks
             afterSlice
     pure (afterGroups, if afterGroups == afterSlice then Just groupAnalysis else Nothing)
-
-resolveEffectiveStatementPolicy ::
-    IterationEnv ->
-    ByteString ->
-    ByteString ->
-    Maybe SQLAnalysis ->
-    Maybe ReductionEvidence ->
-    IO StatementSearchPolicy
-resolveEffectiveStatementPolicy env initialSQL sliced searchAnalysis priorEvidence =
-    case reductionStatementSearch config of
-        StatementRankedFallback -> do
-            remainingStmts <-
-                maybe
-                    (length . snd <$> iterParse env sliced)
-                    (pure . length . analyzedStatements)
-                    searchAnalysis
-            let alreadyConfirmed = sameEvidenceBytes sliced priorEvidence
-                activated =
-                    not alreadyConfirmed
-                        && shouldActivateRankedFallback
-                            (reductionSlicing config)
-                            (BS.length initialSQL)
-                            (BS.length sliced)
-                            remainingStmts
-                hasGlobalBarrier = maybe False (graphHasGlobalBarrier . analyzedGraph) searchAnalysis
-            logInfo'
-                (iterLogger env)
-                "reducer"
-                (if activated then "Ranked statement fallback activated" else "Ranked statement fallback skipped")
-                [ ("activated", toJSON activated)
-                , ("already_confirmed", toJSON alreadyConfirmed)
-                , ("slicing_enabled", toJSON (reductionSlicing config))
-                , ("global_barrier", toJSON hasGlobalBarrier)
-                , ("bytes_before", toJSON (BS.length initialSQL))
-                , ("bytes_after", toJSON (BS.length sliced))
-                , ("statements_after", toJSON remainingStmts)
-                ]
-            pure (if activated then StatementRanked else StatementByteWeighted)
-        other -> pure other
-    where
-        config = iterConfig env
 
 runPrimaryStatementSearch ::
     IterationEnv ->

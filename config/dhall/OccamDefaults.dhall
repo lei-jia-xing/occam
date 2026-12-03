@@ -77,8 +77,7 @@ let strategyText =
 let statementOrderText =
       \(o : T.StatementOrder) ->
         merge
-          { ranked-fallback = "ranked-fallback"
-          , ranked = "ranked"
+          { ranked = "ranked"
           , byte-weighted = "byte-weighted"
           , complement-first = "complement-first"
           , subset-first = "subset-first"

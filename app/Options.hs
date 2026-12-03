@@ -53,7 +53,6 @@ import Occam.Reducer (
     ColumnMode (..),
     StatementSearchPolicy (..),
     statementRanked,
-    statementRankedFallback,
  )
 import System.Environment (lookupEnv)
 
@@ -151,14 +150,13 @@ parseLogFormat s = case map toLower s of
 -- | Parse a CLI @--statement-order@ search policy string.
 parseStatementOrder :: String -> Either String StatementSearchPolicy
 parseStatementOrder s = case map toLower s of
-    "ranked-fallback" -> Right statementRankedFallback
     "ranked" -> Right statementRanked
     "subset-first" -> Right StatementSubsetFirst
     "complement-first" -> Right StatementComplementFirst
     "byte-weighted" -> Right StatementByteWeighted
     "bisect" -> Right StatementBisect
     _ ->
-        Left "Expected ranked-fallback, ranked, byte-weighted, complement-first, subset-first, or bisect"
+        Left "Expected ranked, byte-weighted, complement-first, subset-first, or bisect"
 
 -- | Parse a CLI @--column-mode@ string (@off@ or @atomic@).
 parseColumnMode :: String -> Either String ColumnMode

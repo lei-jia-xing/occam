@@ -139,8 +139,6 @@ runFixture pairs wallLimit callLimit censoredStatuses (control, treatment) Fixtu
             end <- getMonotonicTimeNSec
             physicalCalls <- newIORef (1 :: Int)
             accepted <- newIORef []
-            fallbackActivations <- newIORef (0 :: Int)
-            fallbackSkips <- newIORef (0 :: Int)
             groupNoncontigAccepts <- newIORef (0 :: Int)
             groupContigAccepts <- newIORef (0 :: Int)
             earlyRejectCheckedRef <- newIORef (0 :: Int)
@@ -158,10 +156,6 @@ runFixture pairs wallLimit callLimit censoredStatuses (control, treatment) Fixtu
                     Logger
                         defaultLogConfig
                         ( \_ _ msg fields -> do
-                            when (msg == "Ranked statement fallback activated") $
-                                modifyIORef' fallbackActivations (+ 1)
-                            when (msg == "Ranked statement fallback skipped") $
-                                modifyIORef' fallbackSkips (+ 1)
                             when (msg == "Dependency group deletion accepted") $
                                 case lookup "noncontiguous" fields of
                                     Just (Bool True) -> modifyIORef' groupNoncontigAccepts (+ 1)
@@ -228,8 +222,6 @@ runFixture pairs wallLimit callLimit censoredStatuses (control, treatment) Fixtu
             referenceAccepted <- matches expectedObserver sql
             executions <- readIORef physicalCalls
             curve <- reverse <$> readIORef accepted
-            activations <- readIORef fallbackActivations
-            skips <- readIORef fallbackSkips
             noncontigAccepts <- readIORef groupNoncontigAccepts
             contigAccepts <- readIORef groupContigAccepts
             erChecked <- readIORef earlyRejectCheckedRef
@@ -244,8 +236,6 @@ runFixture pairs wallLimit callLimit censoredStatuses (control, treatment) Fixtu
                         , "reduced_statements" .= statements
                         , "reference_accepted" .= referenceAccepted
                         , "physical_oracle_executions" .= executions
-                        , "ranked_fallback_activations" .= activations
-                        , "ranked_fallback_skips" .= skips
                         , "group_noncontiguous_accepts" .= noncontigAccepts
                         , "group_contiguous_accepts" .= contigAccepts
                         , "early_reject_checked" .= erChecked

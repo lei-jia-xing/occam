@@ -8,8 +8,6 @@ module ResultBaseline.Fixtures (
     statementFixtures,
     statementFixture,
     closureRankedCohort,
-    fallbackQualificationCohort,
-    fallbackNoLocCohort,
     groupProposalCohort,
     earlyRejectCohort,
 )
@@ -253,35 +251,6 @@ statementFixture skewed fenced size =
             (ResultStatement (2 * size + 2) (2 * size + 1))
             fenced
 
-shortNoiseFixture :: Bool -> Int -> Fixture
-shortNoiseFixture fenced size =
-    let inputRow i =
-            "INSERT INTO ledger(entry_value, note) VALUES ("
-                ++ show i
-                ++ ", 'required-payload-record-padding-0000'); CREATE TABLE n_"
-                ++ show i
-                ++ "(a);"
-        query
-            | fenced = "SELECT sum(entry_value) AS answer FROM ledger WHERE sqlite_log(0, '') IS NULL;"
-            | otherwise = "SELECT entry_value AS answer FROM ledger ORDER BY entry_value;"
-        reference
-            | fenced = "SELECT " ++ show (sum [1 .. size]) ++ " AS answer;"
-            | otherwise =
-                "WITH ledger(entry_value) AS (VALUES "
-                    ++ intercalate ", " ["(" ++ show i ++ ")" | i <- [1 .. size]]
-                    ++ ") "
-                    ++ query
-     in Fixture
-            ((if fenced then "short-noise-fenced-" else "short-noise-precise-") ++ show size)
-            SQLite
-            ( BSC.pack
-                (unlines ("CREATE TABLE ledger(entry_value INT, note TEXT);" : map inputRow [1 .. size] ++ [query]))
-            )
-            (BSC.pack reference)
-            "SELECT 0 AS answer;"
-            (ResultStatement (2 * size + 2) (2 * size + 1))
-            fenced
-
 txNoopBlocksFixture :: Bool -> Int -> Fixture
 txNoopBlocksFixture fenced size =
     let block _ =
@@ -301,30 +270,6 @@ txNoopBlocksFixture fenced size =
         total = 4 * size + 3
      in Fixture
             ((if fenced then "tx-noop-blocks-fenced-" else "tx-noop-blocks-precise-") ++ show size)
-            SQLite
-            (BSC.pack (unlines stmts))
-            "SELECT 42 AS answer;"
-            "SELECT 0 AS answer;"
-            (ResultStatement total (total - 1))
-            fenced
-
-txNoopUpdatesFixture :: Bool -> Int -> Fixture
-txNoopUpdatesFixture fenced size =
-    let pair _ =
-            [ "UPDATE t SET x = x + 1;"
-            , "UPDATE t SET x = x - 1;"
-            ]
-        query =
-            if fenced
-                then "SELECT sum(x) AS answer FROM t WHERE sqlite_log(0, '') IS NULL;"
-                else "SELECT x AS answer FROM t;"
-        stmts =
-            ["CREATE TABLE t(x INT);", "INSERT INTO t VALUES (42);"]
-                ++ concatMap pair [1 .. size]
-                ++ [query]
-        total = 2 * size + 3
-     in Fixture
-            ((if fenced then "tx-noop-updates-fenced-" else "tx-noop-updates-precise-") ++ show size)
             SQLite
             (BSC.pack (unlines stmts))
             "SELECT 42 AS answer;"
@@ -496,39 +441,6 @@ closureRankedCohort =
         ++ [statementFixture False False 128, statementFixture True False 32, statementFixture True True 32]
         ++ fixtures
 
-fallbackQualificationCohort :: [Fixture]
-fallbackQualificationCohort =
-    statementFixtures
-        ++ [ statementFixture False False 128
-           , statementFixture False True 128
-           , statementFixture True True 32
-           , shortNoiseFixture True 32
-           , txNoopUpdatesFixture False 16
-           , txNoopUpdatesFixture True 16
-           , txNoopBlocksFixture False 16
-           , txNoopBlocksFixture False 32
-           , txNoopBlocksFixture True 16
-           , txSavepointMixFixture False 12
-           , txSavepointMixFixture True 12
-           , subsetOnlyReturningFixture
-           ]
-        ++ fixtures
-
-fallbackNoLocCohort :: [Fixture]
-fallbackNoLocCohort =
-    [ statementFixture False False 32
-    , statementFixture False True 32
-    , statementFixture False True 128
-    , statementFixture True True 32
-    , shortNoiseFixture True 32
-    , txNoopUpdatesFixture False 16
-    , txNoopUpdatesFixture True 16
-    , txNoopBlocksFixture False 16
-    , txNoopBlocksFixture True 16
-    , txSavepointMixFixture True 12
-    , subsetOnlyReturningFixture
-    ]
-        ++ fixtures
 groupProposalCohort :: [Fixture]
 groupProposalCohort =
     [ statementFixture False False 32

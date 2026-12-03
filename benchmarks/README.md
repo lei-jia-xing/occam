@@ -104,19 +104,19 @@ fixed to the canonical estimated-byte, bounded-preference-4, monotonic-resume
 policy; retired partition/serial/cursor/stable-tie ablation modes regressed calls
 by 25–97%, while quota 2/8 differed from quota 4 by at most 2%.
 
-To compare the default with `ranked-fallback`, `byte-weighted`, and `bisect`, run
+To compare the default with `byte-weighted` and `bisect`, run
 `"$bin" --external-search-eval 32 /tmp/search-calls-32.json +RTS -N1 -RTS`.
 Use `16`, `64`, or `unlimited` to repeat at other budgets. In a one-worker
 comparison with caching enabled, always selecting `ranked` gave the same
-uncapped final sizes as `ranked-fallback` on 21 black-box workloads and 34
-SQLite/DuckDB fixtures, with 1341 versus 1347 and 1073 versus 1074 calls,
-respectively. The native endpoints were identical at caps 32 and 64. The
-black-box cohort had one larger checkpoint at each cap with `ranked`. The
+uncapped final sizes as the former `ranked-fallback` switch on 21 black-box
+workloads and 34 SQLite/DuckDB fixtures, with 1341 versus 1347 and 1073 versus
+1074 calls, respectively. The native endpoints were identical at caps 32 and 64.
+The black-box cohort had one larger checkpoint at each cap with `ranked`. The
 largest relative increase was 66 to 77 bytes at cap 64, where another case
 improved from 531 to 404 bytes. `bisect` used 717 calls on the native cohort
 and left three larger endpoints, including a script with 35 instead of 3
-statements. Both `ranked-fallback` and `bisect` remain selectable with
-`--statement-order`.
+statements. `byte-weighted` and `bisect` remain selectable with
+`--statement-order` (`ranked-fallback` was removed).
 
 Separate ablations with `ranked` held fixed support semantic groups and prefix
 search in the default pipeline. Disabling groups increased native calls from

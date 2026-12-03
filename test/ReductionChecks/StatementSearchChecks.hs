@@ -1,6 +1,5 @@
 module ReductionChecks.StatementSearchChecks (checks) where
 
-import Control.Monad (when)
 import Data.Aeson (Value (Number))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
@@ -51,7 +50,6 @@ import Occam.Reducer (
     reduceSQLWithEvidence,
     reduceSQLWithResultSlicing,
     reduceSQLWithResultTrace,
-    shouldActivateRankedFallback,
     statementDdminWithOrder,
     statementRanked,
  )
@@ -549,52 +547,6 @@ checks =
                         assertBool
                             ("expected complement before tiny subset, got: " ++ BSC.unpack firstProbe)
                             (BS.length firstProbe > BS.length "CREATE TABLE a(x INT);")
-    , testCase "Ranked fallback activates only when slicing stalls with substantial work" $ do
-        assertBool
-            "activates on strict stall with >= 8 statements"
-            (shouldActivateRankedFallback True 1000 1000 8)
-        assertBool
-            "activates on exactly 10% shrink with >= 8 statements"
-            (shouldActivateRankedFallback True 1000 900 12)
-        assertBool
-            "skips when slicing removed > 10%"
-            (not (shouldActivateRankedFallback True 1000 899 12))
-        assertBool
-            "skips when remaining statements < threshold"
-            (not (shouldActivateRankedFallback True 1000 1000 7))
-        assertBool
-            "skips when slicing is disabled"
-            (not (shouldActivateRankedFallback False 1000 1000 20))
-        let original =
-                BSC.concat
-                    [ "CREATE TABLE t(x INT);"
-                    , "INSERT INTO t VALUES (1);"
-                    , "INSERT INTO t VALUES (2);"
-                    , "INSERT INTO t VALUES (3);"
-                    , "INSERT INTO t VALUES (4);"
-                    , "INSERT INTO t VALUES (5);"
-                    , "INSERT INTO t VALUES (6);"
-                    , "SELECT sum(x) FROM t;"
-                    ]
-            fallbackPolicy = StatementRankedFallback
-            config =
-                (defaultReductionConfigFor SQLite)
-                    { reductionStatementSearch = fallbackPolicy
-                    }
-        activations <- newIORef (0 :: Int)
-        let captureLogger =
-                Logger
-                    defaultLogConfig
-                    ( \_ _ msg _ ->
-                        when (msg == "Ranked statement fallback activated") $
-                            modifyIORef' activations (+ 1)
-                    )
-                    (pure ())
-        pool <- predicatePool (== original)
-        reduced <- reduceSQLWithConfig config captureLogger pool original
-        assertEqual "irreducible script stays intact" original reduced
-        actCount <- readIORef activations
-        assertBool "ranked fallback activated after stalled slicing" (actCount >= 1)
     , testCase "Dependency group proposals extract noncontiguous scattered tables and tx wrappers" $ do
         let sql =
                 BSC.unlines

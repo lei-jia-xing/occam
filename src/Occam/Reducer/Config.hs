@@ -4,10 +4,8 @@ module Occam.Reducer.Config (
     columnModeName,
     syntaxPolicyName,
     StatementLane (..),
-    shouldActivateRankedFallback,
     StatementSearchPolicy (..),
     statementRanked,
-    statementRankedFallback,
     statementSearchPolicyName,
     LiteralDeferralMode (..),
     DistributedBatchConfig (..),
@@ -70,7 +68,6 @@ reductionSearchPolicy config =
             StatementComplementFirst -> "+complement-first"
             StatementByteWeighted -> "+complement-first-byte-weighted"
             StatementRanked -> "+ranked-pref-4-resume-mono"
-            StatementRankedFallback -> "+fallback-ranked-pref-4-resume-mono-m8-s10"
             StatementBisect -> "+bisect"
 
 groupProposalsPolicy :: Bool -> T.Text
@@ -112,39 +109,22 @@ data StatementLane
     | LaneSubset
     deriving (Eq, Ord, Show, Enum, Bounded)
 
-{- | Decide whether post-slicing fallback should switch from byte-weighted ddmin
-to ranked search after removing at most 10% of the bytes with >= 8 statements left.
--}
-shouldActivateRankedFallback :: Bool -> Int -> Int -> Int -> Bool
-shouldActivateRankedFallback slicingEnabled initialBytes slicedBytes remainingStmts =
-    slicingEnabled
-        && remainingStmts >= 8
-        && initialBytes > 0
-        && removedBytes * 100 <= initialBytes * 10
-    where
-        removedBytes = max 0 (initialBytes - slicedBytes)
-
 data StatementSearchPolicy
     = StatementSubsetFirst
     | StatementComplementFirst
     | StatementByteWeighted
     | StatementRanked
-    | StatementRankedFallback
     | StatementBisect
     deriving (Eq, Show)
 
 statementRanked :: StatementSearchPolicy
 statementRanked = StatementRanked
 
-statementRankedFallback :: StatementSearchPolicy
-statementRankedFallback = StatementRankedFallback
-
 statementSearchPolicyName :: StatementSearchPolicy -> T.Text
 statementSearchPolicyName StatementSubsetFirst = "subset-first"
 statementSearchPolicyName StatementComplementFirst = "complement-first"
 statementSearchPolicyName StatementByteWeighted = "byte-weighted"
 statementSearchPolicyName StatementRanked = "ranked"
-statementSearchPolicyName StatementRankedFallback = "ranked-fallback"
 statementSearchPolicyName StatementBisect = "bisect"
 
 -- | Which literal replacement variants run in the regular sweep before stalling.

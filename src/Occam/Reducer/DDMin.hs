@@ -105,18 +105,15 @@ searchDDMinWithCert ::
     [Statement] ->
     IO [Statement]
 searchDDMinWithCert tracker cert policy feedback buildCandidate pool baseSQL allStatements initial =
-    case effectivePolicy of
+    case policy of
         StatementBisect -> bisectComplements env initialLen initial
         _ -> ddminLoop env 2 emptyLaneState initialLen initial
     where
-        effectivePolicy = case policy of
-            StatementRankedFallback -> StatementByteWeighted
-            other -> other
         env =
             DDMinEnv
                 { ddTracker = tracker
                 , ddCert = cert
-                , ddPolicy = effectivePolicy
+                , ddPolicy = policy
                 , ddFeedback = feedback
                 , ddBuildCandidate = buildCandidate
                 , ddPool = pool
