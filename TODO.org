@@ -168,8 +168,9 @@ Goal: advance `occam` itself (`src/Occam/*`, `eval-lib/oracle/*`, `app/*`, `proo
 *** Follow-up directions supported by the measurements
 - Scoped result observations are promising for a native runner with explicit independent checks and a complete vector on rejection. Measure payload cost and local solver time against the strongest scalar baseline for those checks.
 - [ ] Deferred. Measure whether stronger native rejection evidence can produce narrow certificates substantially more often than the missing-definition checker. Occam currently obtains evidence for families of rejections through the SQLite and DuckDB result oracles. An external oracle verdict applies to the candidate it evaluated. Library callers can supply independently justified certificates.
-- The existing explicit incumbent API can reuse an accepted checkpoint already available from a caller.
-- Revisit atomic CTE repair if representative workloads contain the target shape and independent edits demonstrably stall. Count eligibility on original inputs and on accepted intermediate snapshots before expanding the frontend rule.
+- [X] Measure reuse of an already accepted checkpoint in the same edit domain with ~searchExactFromIncumbent~. A tied-cost control dropped from 8,257 to 129 probes with the optimal seed. A suboptimal seed improved the checkpoint under interruption and used the same number of probes to prove optimality. See [[file:benchmarks/README.md][follow-up measurements]].
+- [X] Count atomic pass-through CTE repair eligibility on original inputs and accepted intermediate snapshots. Find zero eligible statements across 80 originals and 180 accepted checkpoint events from 15 validated native corpus pairs. The synthetic projection control shrinks from 122 to 94 bytes on SQLite and DuckDB. See [[file:benchmarks/README.md][follow-up measurements]].
+- [ ] Revisit atomic CTE repair when a representative workload exhibits the target shape and independent edits stall.
 
 ** TODO [#A] Backend-independent exact search performance
 - [X] Search adjacent byte-identical statement extents by retained count. Prove byte preservation in [[file:proofs/Proofs/ExactSearch.lean][ExactSearch.lean]]. The 18-copy external-oracle control reduced 262,143 candidate masks to 18 with the same optimum and 21 physical executions.

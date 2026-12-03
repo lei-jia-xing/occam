@@ -191,6 +191,39 @@ and agreement with the reference result are required in every recorded arm,
 while completed runs also require a confirmed statement audit. Endpoint
 quality and timing comparisons should report capped runs separately.
 
+### Follow-up measurements
+
+The atomic CTE census looked for one nonrecursive CTE with a plain `SELECT *`
+from a single relation, referenced directly by the outer `SELECT`. Among 80
+original scripts and 427 statement units, a broader token screen found one
+occurrence inside a recursive `WITH`. The AST check found zero eligible
+statements. Historical scripts were inspected by the frontend.
+
+The nine regular corpus scripts were reduced with intra-statement edits and
+one worker under the SQLite and DuckDB result contracts. Fifteen pairs passed
+preflight and their last checkpoint passed both final validations. The census
+found zero matches across 180 accepted checkpoint events and all final
+checkpoints. One SQLite run stopped on an inconclusive timed-out candidate.
+The checkpoint again passed both final validations on a retry with a
+ten-second per-candidate timeout.
+
+The two native controls gave the same results on both engines. The existing
+CTE body promotion took the plain projection from 116 to 88 bytes, matching
+the atomic trial. The control with an outer projection and filter reached 122
+bytes with the existing pipeline and 94 bytes after the atomic trial. Removing
+`WITH` alone was rejected. Replacing the reference alone preserved the result
+and the byte count. The production decision to revisit the rule depends on
+finding such a gain in a representative workload.
+
+For `searchExactFromIncumbent`, a deterministic Boolean control with 128
+unit-weight edits placed the sole accepted pair last among candidates of its
+cost. Reusing that already accepted mask reduced exact search from 8,257 to
+129 probes. An accepted three-edit seed still required 8,257 probes to prove
+the minimum. At a 32-execution cap, the cold and seeded runs returned accepted
+costs of 128 and 3. With eight powers-of-two weights and a known optimal seed,
+the counts were 129 and 128. These counts cover search calls under the same
+predicate and original edit domain, with both seeds already accepted.
+
 ### Result semantics and dependency slicing baseline
 
 Build in the pinned development environment and run the benchmark directly to
