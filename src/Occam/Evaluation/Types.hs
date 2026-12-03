@@ -138,17 +138,23 @@ data EvaluationProgress
 -- | Minimality guarantee achieved by the completed reduction run.
 data MinimalityClaim
     = StatementDeletionOneMinimal
+    | OriginalStatementDeletionOptimal
+    | ReachableRewriteOptimal
     | MinimalityNotEstablished
     deriving (Eq, Ord, Show)
 
 -- | Render a 'MinimalityClaim' as its kebab-case serialization token.
 minimalityClaimName :: MinimalityClaim -> Text
 minimalityClaimName StatementDeletionOneMinimal = "statement-deletion-1-minimal"
+minimalityClaimName OriginalStatementDeletionOptimal = "original-statement-deletion-optimal"
+minimalityClaimName ReachableRewriteOptimal = "reachable-rewrite-optimal"
 minimalityClaimName MinimalityNotEstablished = "not-established"
 
 -- | Parse a kebab-case 'MinimalityClaim' token.
 parseMinimalityClaimName :: Text -> Maybe MinimalityClaim
 parseMinimalityClaimName "statement-deletion-1-minimal" = Just StatementDeletionOneMinimal
+parseMinimalityClaimName "original-statement-deletion-optimal" = Just OriginalStatementDeletionOptimal
+parseMinimalityClaimName "reachable-rewrite-optimal" = Just ReachableRewriteOptimal
 parseMinimalityClaimName "not-established" = Just MinimalityNotEstablished
 parseMinimalityClaimName _ = Nothing
 

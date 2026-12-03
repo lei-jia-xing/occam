@@ -326,6 +326,30 @@ checks =
         assertBool
             "session setting is a barrier for later statements"
             (has (StatementId 10) afterSessionChange)
+    , testCase "runtime tuning uses keyed session dependencies" $ do
+        let sql =
+                BSC.unlines
+                    [ "PRAGMA automatic_index = OFF;"
+                    , "CREATE TABLE t(a INTEGER);"
+                    , "PRAGMA reverse_unordered_selects = ON;"
+                    , "SELECT a FROM t;"
+                    , "PRAGMA automatic_index = ON;"
+                    , "SELECT a FROM t;"
+                    ]
+        graph <- analyze SQLite sql
+        let deps n = dependenciesFor (StatementId n) graph
+            depends a b = has (StatementId a) (deps b)
+        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        assertEqual
+            "scope records the setting key"
+            [SessionConfigKeyScope "automatic_index"]
+            (map barrierScope (factBarriers (factsFor (StatementId 1) graph)))
+        assertBool "a bare CREATE TABLE is independent" (not (depends 1 2))
+        assertBool "settings for different keys stay independent" (not (depends 1 3))
+        assertBool "execution depends on both active keys" (depends 1 4 && depends 3 4)
+        assertBool
+            "the later execution uses the updated key"
+            (not (depends 1 6) && depends 3 6 && depends 5 6)
     , testCase "unknown statement syntax becomes a conservative global barrier" $ do
         let sql = BSC.unlines ["CREATE TABLE t (id INT);", "CREATE EXTENSION hstore;", "SELECT * FROM t;"]
         graph <- analyze PostgreSQL sql

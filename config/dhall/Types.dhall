@@ -5,7 +5,7 @@ let Dialect =
 let DbmsId =
       < postgres | mysql | mariadb | sqlite | duckdb | clickhouse >
 
-let Strategy = < full | ddmin-only | audit-only >
+let Strategy = < full | ddmin-only | audit-only | exact >
 
 let StatementOrder =
       < ranked | byte-weighted | complement-first | subset-first | bisect >

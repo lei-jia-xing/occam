@@ -8,6 +8,7 @@ module Occam.Oracle.DuckDB (
     generateDuckDBContractTimeout,
     generateDuckDBContractWithResultStatement,
     generateDuckDBContractWithTrace,
+    generateDuckDBContractWithFootprintTrace,
     executeDuckDBCandidate,
     executeDuckDBCandidateTimeout,
     executeDuckDBCandidateDetailedTimeout,
@@ -17,6 +18,7 @@ module Occam.Oracle.DuckDB (
     duckdbContractObservationWithTrace,
     prepareDuckDBContractObserver,
     prepareDuckDBContractObserverWithReplay,
+    prepareDuckDBContractObserverWithEvidence,
     isDuckDBAvailable,
     defaultDuckDBCandidateTimeoutMicros,
 ) where
@@ -33,6 +35,8 @@ import Data.Aeson (
 import Data.Bifunctor (second)
 import Data.ByteString (ByteString)
 import Data.Text (Text)
+import GHC.Clock (getMonotonicTimeNSec)
+import Occam.Certificate (NativeFailure)
 import Occam.Core (Oracle, ResultStatement (..), ResultTrace (..), traceResultStatement)
 import Occam.Oracle (OracleObservation (..), observationOutcome)
 import Occam.Oracle.DuckDB.Execution (
@@ -40,6 +44,7 @@ import Occam.Oracle.DuckDB.Execution (
     ObserveResult,
     executeDuckDBResult,
     executeDuckDBResultWith,
+    executeDuckDBResultWithFootprints,
  )
 import Occam.Oracle.DuckDB.FFI (
     DuckDBError (..),
@@ -117,8 +122,45 @@ generateDuckDBContractWithResultStatement micros sql =
 -- | Generate a DuckDB contract together with its full execution 'ResultTrace'.
 generateDuckDBContractWithTrace ::
     Int -> ByteString -> IO (Either Text (DuckDBContract, ResultTrace))
-generateDuckDBContractWithTrace micros sql = do
-    res <- executeDuckDBResult micros sql
+generateDuckDBContractWithTrace = generateDuckDBContractWith executeDuckDBResult
+
+generateDuckDBContractWithFootprintTrace ::
+    Int -> ByteString -> IO (Either Text (DuckDBContract, ResultTrace))
+generateDuckDBContractWithFootprintTrace micros sql = do
+    started <- getMonotonicTimeNSec
+    baseline <- generateDuckDBContractWithTrace micros sql
+    case baseline of
+        Left _ -> pure baseline
+        Right (expected, trace) -> do
+            now <- getMonotonicTimeNSec
+            let remaining = micros - fromIntegral ((now - started) `div` 1000)
+            if remaining <= 0
+                then pure baseline
+                else do
+                    -- EXPLAIN can bind functions. Observe plans on a separate
+                    -- connection and keep the uninstrumented run as the contract.
+                    diagnostic <- generateDuckDBContractWith executeDuckDBResultWithFootprints remaining sql
+                    pure $ case diagnostic of
+                        Right (result, observed)
+                            | result == expected
+                            , traceStatementCount observed == traceStatementCount trace
+                            , traceResultIndices observed == traceResultIndices trace ->
+                                Right
+                                    ( expected
+                                    , trace
+                                        { traceEndByteOffsets = traceEndByteOffsets observed
+                                        , traceRelationFootprints = traceRelationFootprints observed
+                                        }
+                                    )
+                        _ -> baseline
+
+generateDuckDBContractWith ::
+    (Int -> ByteString -> IO (ExecutionResult ResultSet)) ->
+    Int ->
+    ByteString ->
+    IO (Either Text (DuckDBContract, ResultTrace))
+generateDuckDBContractWith execute micros sql = do
+    res <- execute micros sql
     pure $ case res of
         Left DuckDBTimeout -> Left "timeout"
         Left (DuckDBExecutionError err) -> Left err
@@ -172,7 +214,17 @@ prepareDuckDBContractObserverWithReplay ::
     ByteString ->
     (ByteString -> IO ()) ->
     IO (ByteString -> IO (OracleObservation, Maybe ResultTrace))
-prepareDuckDBContractObserverWithReplay micros contract baseline reportFailure = do
+prepareDuckDBContractObserverWithReplay micros contract baseline reportFailure =
+    prepareDuckDBContractObserverWithEvidence micros contract baseline (\bytes _ -> reportFailure bytes)
+
+-- | Replay observer retaining deterministic failure ordinals and symbols.
+prepareDuckDBContractObserverWithEvidence ::
+    Int ->
+    DuckDBContract ->
+    ByteString ->
+    (ByteString -> NativeFailure -> IO ()) ->
+    IO (ByteString -> IO (OracleObservation, Maybe ResultTrace))
+prepareDuckDBContractObserverWithEvidence micros contract baseline reportFailure = do
     run <- prepareDuckDBReplayRunner micros baseline reportFailure
     pure (preparedObserver contract run)
 

@@ -45,6 +45,7 @@ import Occam.Reducer.Config (
     ReductionStage (..),
     StageReporter,
     StatementSearchPolicy,
+    evidenceBytes,
  )
 import Occam.Reducer.DDMin (statementDdminWithCert)
 import Occam.Reducer.Groups (proposeGroupDeletionsWithAnalysis)
@@ -58,6 +59,7 @@ import Occam.Reducer.Support (
     dirtyStatementIds,
     logEarlyRejectStats,
     parseStatements,
+    refineRuntimeAnalysis,
     reuseLatestSQL,
     reuseLatestSQLWithSeed,
     timedReductionStage,
@@ -197,10 +199,12 @@ runSlicingAndGroupsPhase ::
 runSlicingAndGroupsPhase env initialSQL priorEvidence
     | reductionSlicing config =
         timedReductionStage (iterReporter env) (iterLogger env) StageSlicing initialSQL do
-            analysis <- iterAnalyze env initialSQL
+            staticAnalysis <- iterAnalyze env initialSQL
             observed <- iterObserveResult env initialSQL
             let observedStmt = fmap evidenceResultStatement observed
                 observedTrace = observed >>= evidenceResultTrace
+                analysis =
+                    maybe staticAnalysis (\trace -> refineRuntimeAnalysis initialSQL trace staticAnalysis) observedTrace
             sliceCert <-
                 buildCertifierTracked
                     (reductionEarlyReject config)
@@ -232,15 +236,18 @@ runSlicingAndGroupsPhase env initialSQL priorEvidence
     | reductionGroupProposals config
     , reductionClosure config
     , not (sameEvidenceBytes initialSQL priorEvidence) = do
-        analysis <- iterAnalyze env initialSQL
+        staticAnalysis <- iterAnalyze env initialSQL
         observed <- iterObserveResult env initialSQL
+        let observedTrace = observed >>= evidenceResultTrace
+            analysis =
+                maybe staticAnalysis (\trace -> refineRuntimeAnalysis initialSQL trace staticAnalysis) observedTrace
         groupCert <-
             buildCertifierTracked
                 (reductionEarlyReject config)
                 (iterTracker env)
                 initialSQL
                 (analyzedUnits analysis)
-                (observed >>= evidenceResultTrace)
+                observedTrace
         afterGroups <-
             proposeGroupDeletionsWithAnalysis
                 (iterTracker env)
@@ -315,10 +322,11 @@ runPrimaryStatementSearch ::
 runPrimaryStatementSearch env policy sliced searchInput searchAnalysis
     | reductionClosure config =
         fst <$> timedReductionStage (iterReporter env) (iterLogger env) StageClosureSearch searchInput do
-            analysis <- case searchAnalysis of
+            staticAnalysis <- case searchAnalysis of
                 Just cached | searchInput == sliced -> pure cached
                 _ -> iterAnalyze env searchInput
             mTrace <- lookupIterTraceForCert env searchInput
+            let analysis = maybe staticAnalysis (\trace -> refineRuntimeAnalysis searchInput trace staticAnalysis) mTrace
             cert <-
                 buildCertifierTracked
                     (reductionEarlyReject config)

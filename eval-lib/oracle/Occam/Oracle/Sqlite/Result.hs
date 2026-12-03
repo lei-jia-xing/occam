@@ -8,7 +8,7 @@ module Occam.Oracle.Sqlite.Result (
     encodeSqliteExpected,
     executeSqliteRun,
     executeSqliteRunWithin,
-    runCandidateOnConn,
+    executeSqliteFootprintRunWithin,
     sqlDataToValue,
 ) where
 
@@ -39,6 +39,7 @@ import Data.ByteString.Lazy qualified as BL
 import Data.ByteString.Unsafe qualified as BSU
 import Data.IORef (readIORef, writeIORef)
 import Data.Int (Int64)
+import Data.IntMap.Strict (IntMap)
 import Data.IntSet qualified as IntSet
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -75,10 +76,11 @@ import Foreign (
 import Foreign.C.String (CString)
 import Foreign.C.Types (CInt)
 import GHC.Float (castDoubleToWord64)
-import Occam.Core (ResultTrace (..))
+import Occam.Core (RelationFootprint, ResultTrace (..))
 import Occam.Oracle.Result (ResultSet (..))
 import Occam.Oracle.Sqlite.FFI (
     SqliteConn (..),
+    SqliteFootprints,
     c_checkSql,
     c_hasNondetKeyword,
     c_occamSqliteNextResult,
@@ -88,8 +90,10 @@ import Occam.Oracle.Sqlite.FFI (
     dirtyDml,
     dirtyNondet,
     dirtyTemp,
+    readSqliteFootprints,
     withPooledSqliteConn,
     withSqliteDeadline,
+    withSqliteFootprints,
  )
 import System.Timeout (timeout)
 
@@ -108,6 +112,7 @@ data SqliteRun = SqliteRun
     , srStatementCount :: !Int
     , srAuthorizerDeterministic :: !Bool
     , srEndOffsets :: !(Maybe [Int])
+    , srFootprints :: !(IntMap RelationFootprint)
     }
 
 -- | Convert a native @direct-sqlite@ 'SQLData' value to the contract's canonical JSON representation.
@@ -156,6 +161,7 @@ buildSqliteTrace sql expected SqliteRun {..} = do
             , tracePrefixMatchIndices = IntSet.fromDistinctAscList (prefixMatches 0 False srResults)
             , traceDeterministic = deterministic
             , traceEndByteOffsets = srEndOffsets
+            , traceRelationFootprints = srFootprints
             }
     where
         listHead [] = Nothing
@@ -173,23 +179,29 @@ buildSqliteTrace sql expected SqliteRun {..} = do
 
 -- | Execute SQL on a pooled/reusable 'SqliteConn' under a microsecond timeout.
 runCandidateOnConn ::
+    Bool ->
     Int ->
     ByteString ->
     SqliteConn ->
     IO (Bool, Bool, Either SqliteError (Maybe SqliteRun))
-runCandidateOnConn micros sql conn = do
+runCandidateOnConn collectFootprints micros sql conn = do
     poke (scDirtyPtr conn) 0
     tainted <- readIORef (scDmlTainted conn)
     let db = scDb conn
         maxOffsets = max 64 (BS.count 59 sql + 16)
+        trace action = if collectFootprints then withSqliteFootprints conn action else action nullPtr
     res <-
         try $
             timeout micros $
                 interruptibly db $
-                    evalContT do
+                    trace $ \collector -> evalContT do
                         start <- ContT $ BS.useAsCString sql
                         offsetsPtr <- ContT $ allocaArray maxOffsets
-                        liftIO $ runStatements db offsetsPtr maxOffsets start (start `plusPtr` BS.length sql) start 0 []
+                        liftIO do
+                            rows <-
+                                runStatements db collector offsetsPtr maxOffsets start (start `plusPtr` BS.length sql) start 0 []
+                            footprints <- readSqliteFootprints collector
+                            pure (rows, footprints)
     dirty <- peek (scDirtyPtr conn)
     when ((dirty .&. dirtyDml) /= 0) $
         writeIORef (scDmlTainted conn) True
@@ -201,8 +213,8 @@ runCandidateOnConn micros sql conn = do
             e@(SqliteExecutionError _) -> (poolable, counterPolluted, Left e)
             e -> (False, False, Left e)
         Right Nothing -> (False, False, Left SqliteTimeout)
-        Right (Just (_, [], _)) -> (poolable, counterPolluted, Right Nothing)
-        Right (Just (totalStmts, revResults@((lastIdx, lastRs) : _), offsets)) ->
+        Right (Just ((_, [], _), _)) -> (poolable, counterPolluted, Right Nothing)
+        Right (Just ((totalStmts, revResults@((lastIdx, lastRs) : _), offsets), footprints)) ->
             ( poolable
             , counterPolluted
             , Right . Just $
@@ -213,6 +225,7 @@ runCandidateOnConn micros sql conn = do
                     , srStatementCount = totalStmts
                     , srAuthorizerDeterministic = authorizerDet
                     , srEndOffsets = offsets
+                    , srFootprints = footprints
                     }
             )
 
@@ -226,7 +239,15 @@ executeSqliteRun micros sql =
 -- | Execute SQL inside an existing deadline callback, optionally forcing a fresh connection.
 executeSqliteRunWithin ::
     Bool -> IO Int -> ByteString -> IO (Either SqliteError (Maybe SqliteRun))
-executeSqliteRunWithin fresh remaining sql = do
+executeSqliteRunWithin = executeSqliteRunConfigured False
+
+-- | Native preflight with read/write observation on a fresh connection.
+executeSqliteFootprintRunWithin :: IO Int -> ByteString -> IO (Either SqliteError (Maybe SqliteRun))
+executeSqliteFootprintRunWithin = executeSqliteRunConfigured True True
+
+executeSqliteRunConfigured ::
+    Bool -> Bool -> IO Int -> ByteString -> IO (Either SqliteError (Maybe SqliteRun))
+executeSqliteRunConfigured collectFootprints fresh remaining sql = do
     checkStatus <- BSU.unsafeUseAsCStringLen sql $ \(ptr, len) ->
         c_checkSql (castPtr ptr) (fromIntegral len)
     case checkStatus of
@@ -239,7 +260,7 @@ executeSqliteRunWithin fresh remaining sql = do
         _ -> do
             (retryFresh, outcome) <- withPooledSqliteConn $ \conn -> do
                 micros <- remaining
-                (poolable, counterPolluted, outcome) <- runCandidateOnConn micros sql conn
+                (poolable, counterPolluted, outcome) <- runCandidateOnConn collectFootprints micros sql conn
                 pure (poolable, (counterPolluted, outcome))
             if retryFresh
                 then runFresh
@@ -247,7 +268,7 @@ executeSqliteRunWithin fresh remaining sql = do
     where
         runFresh = bracket createSqliteConn destroySqliteConn $ \conn -> do
             micros <- remaining
-            (_, _, outcome) <- runCandidateOnConn micros sql conn
+            (_, _, outcome) <- runCandidateOnConn collectFootprints micros sql conn
             pure outcome
 
 -- SQLite supplies the unconsumed tail, including for trigger bodies and
@@ -255,6 +276,7 @@ executeSqliteRunWithin fresh remaining sql = do
 -- returning each result-bearing statement to Haskell.
 runStatements ::
     Direct.Database ->
+    Ptr SqliteFootprints ->
     Ptr CInt ->
     Int ->
     CString ->
@@ -263,7 +285,7 @@ runStatements ::
     Int ->
     [(Int, ResultSet)] ->
     IO (Int, [(Int, ResultSet)], Maybe [Int])
-runStatements db offsetsPtr maxOffsets base end start0 ordinal0 revResults0 =
+runStatements db collector offsetsPtr maxOffsets base end start0 ordinal0 revResults0 =
     evalContT do
         outTail <- ContT alloca
         outStmt <- ContT alloca
@@ -271,6 +293,7 @@ runStatements db offsetsPtr maxOffsets base end start0 ordinal0 revResults0 =
         liftIO $
             stepSqliteStatements
                 db
+                collector
                 offsetsPtr
                 maxOffsets
                 base
@@ -284,6 +307,7 @@ runStatements db offsetsPtr maxOffsets base end start0 ordinal0 revResults0 =
 
 stepSqliteStatements ::
     Direct.Database ->
+    Ptr SqliteFootprints ->
     Ptr CInt ->
     Int ->
     CString ->
@@ -295,7 +319,7 @@ stepSqliteStatements ::
     Int ->
     [(Int, ResultSet)] ->
     IO (Int, [(Int, ResultSet)], Maybe [Int])
-stepSqliteStatements db@(Direct.Database handle) offsetsPtr maxOffsets base end outTail outStmt outOrdinal = go
+stepSqliteStatements db@(Direct.Database handle) collector offsetsPtr maxOffsets base end outTail outStmt outOrdinal = go
     where
         finish !total revResults = do
             offsets <-
@@ -312,6 +336,7 @@ stepSqliteStatements db@(Direct.Database handle) offsetsPtr maxOffsets base end 
                 rc <-
                     c_occamSqliteNextResult
                         handle
+                        collector
                         base
                         start
                         end

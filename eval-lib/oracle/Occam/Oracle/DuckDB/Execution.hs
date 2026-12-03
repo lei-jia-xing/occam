@@ -6,6 +6,7 @@ module Occam.Oracle.DuckDB.Execution (
     ObserveResult,
     StatementFailure,
     executeDuckDBResult,
+    executeDuckDBResultWithFootprints,
     executeDuckDBResultWith,
     executeDuckDBResultWithReplay,
     executeWithAPI,
@@ -24,23 +25,37 @@ import Control.Concurrent (
  )
 import Control.Exception qualified as Exception
 import Control.Exception.Safe (SomeException, bracket, displayException, try)
-import Control.Monad (when)
+import Control.Monad (forM, forM_, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Cont (ContT (..), evalContT)
+import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (.:), (.:?))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
 import Data.Maybe (fromMaybe, isNothing)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Foreign.C.String (CString, peekCString, withCString)
 import Foreign.C.Types (CInt (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytes, callocBytes, free)
 import Foreign.Marshal.Utils (fillBytes)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
-import Occam.Core (ResultTrace (..))
+import Occam.Core (
+    Ident (..),
+    Name (..),
+    NameRef (..),
+    RelationFootprint (..),
+    ResultTrace (..),
+    Span (..),
+    Statement (..),
+ )
 import Occam.Oracle.DuckDB.FFI (
     DuckDBAPI (..),
     DuckDBError (..),
@@ -59,6 +74,13 @@ import Occam.Oracle.DuckDB.FFI (
  )
 import Occam.Oracle.DuckDB.Result (observeRows)
 import Occam.Oracle.Result (ResultSet (..))
+import Occam.Parser (
+    ParsedSQL (..),
+    SQLDialect (DuckDB),
+    StatementUnit (..),
+    parseSQL,
+    spanOnlyOptions,
+ )
 import System.Timeout (timeout)
 
 -- | Callback computing a typed result observation directly from a native @duckdb_result@.
@@ -78,6 +100,19 @@ ignoreStatementFailure _ _ _ _ = pure ()
 executeDuckDBResult ::
     Int -> ByteString -> IO (Either DuckDBError (Maybe (ResultSet, ResultTrace)))
 executeDuckDBResult = executeDuckDBResultWith observeRows
+
+-- | Gather physical-plan relation accesses on the preflight connection.
+executeDuckDBResultWithFootprints :: Int -> ByteString -> IO (ExecutionResult ResultSet)
+executeDuckDBResultWithFootprints micros sql
+    | BS.elem 0 sql = pure (Left (DuckDBExecutionError "SQL contains a NUL byte"))
+    | otherwise = do
+        loaded <- getDuckDBAPI
+        case loaded of
+            Left err -> pure (Left err)
+            Right api -> do
+                units <- parseSQL (spanOnlyOptions DuckDB) sql
+                let statements = either (const []) (map unitStatement . parsedUnits) units
+                executeWithPlanCapture statements api observeRows Nothing ignoreStatementFailure micros sql
 
 -- | Execute SQL on a fresh in-memory DuckDB instance using a custom result observer.
 executeDuckDBResultWith :: ObserveResult a -> Int -> ByteString -> IO (ExecutionResult a)
@@ -109,7 +144,18 @@ executeWithAPI ::
     Int ->
     ByteString ->
     IO (ExecutionResult a)
-executeWithAPI api observe existing onFailure micros sql = do
+executeWithAPI = executeWithPlanCapture []
+
+executeWithPlanCapture ::
+    [Statement] ->
+    DuckDBAPI ->
+    ObserveResult a ->
+    Maybe (Bool, DuckdbDatabase) ->
+    StatementFailure ->
+    Int ->
+    ByteString ->
+    IO (ExecutionResult a)
+executeWithPlanCapture statements api observe existing onFailure micros sql = do
     res <- try $ case existing of
         Just (configureDb, db) -> runOnDb configureDb db
         Nothing -> bracket (openFreshDatabase api) (closeDatabase api) (runOnDb True)
@@ -129,7 +175,7 @@ executeWithAPI api observe existing onFailure micros sql = do
                 mRes <- executeInterruptibly micros (apiInterrupt api con) do
                     let needsConfigure = configureDb && isNothing (apiConfigOpen api)
                     when needsConfigure (configureDuckDBConnection api con)
-                    runDuckDBStatements api observe onFailure con sql
+                    runDuckDBStatements statements api observe onFailure con sql
                 pure (fromMaybe (Left DuckDBTimeout) mRes)
 
 withExtractedStatements ::
@@ -152,20 +198,45 @@ withExtractedStatements api con bytes use = evalContT do
             pure (num, extracted)
 
 runDuckDBStatements ::
+    [Statement] ->
     DuckDBAPI ->
     ObserveResult a ->
     StatementFailure ->
     DuckdbConnection ->
     ByteString ->
     IO (ExecutionResult a)
-runDuckDBStatements api observe onFailure con sql =
+runDuckDBStatements statements api observe onFailure con sql =
     withExtractedStatements api con sql $ \n ext cErr ->
         if cErr /= nullPtr
             then Left . DuckDBExecutionError . T.pack <$> peekCString cErr
-            else case n of
-                0 -> pure (Right Nothing)
-                1 -> executeSingleExtracted api observe onFailure con ext
-                _ -> executeManyExtracted api observe onFailure con ext n
+            else do
+                let execute collect = case n of
+                        0 -> pure (Right Nothing)
+                        1 -> collect 0 >> executeSingleExtracted api observe onFailure con ext
+                        _ -> executeManyExtracted api observe onFailure collect con ext n
+                planCapture <-
+                    if n > 0 && not (null statements) && fromIntegral n == length statements
+                        then and <$> forM statements (verifyStatementBoundary api con 1 . stmtRaw)
+                        else pure False
+                if not planCapture
+                    then execute (const (pure ()))
+                    else do
+                        footprints <- newIORef IntMap.empty
+                        let byOrdinal = IntMap.fromDistinctAscList (zip [0 ..] statements)
+                            collect ordinal = forM_ (IntMap.lookup (fromIntegral ordinal) byOrdinal) $ \stmt -> do
+                                observed <- observePlan api con (stmtRaw stmt)
+                                forM_ observed $ \footprint ->
+                                    modifyIORef' footprints (IntMap.insert (fromIntegral ordinal) footprint)
+                        outcome <- execute collect
+                        accesses <- readIORef footprints
+                        let attach (rows, trace) =
+                                ( rows
+                                , trace
+                                    { traceRelationFootprints = accesses
+                                    , traceEndByteOffsets = Just (map (spanEndByte . stmtSpan) statements)
+                                    }
+                                )
+                        pure (fmap (fmap attach) outcome)
 
 -- NOTE: In-memory connections can otherwise read or modify external files.
 configureDuckDBConnection :: DuckDBAPI -> DuckdbConnection -> IO ()
@@ -231,11 +302,12 @@ executeManyExtracted ::
     DuckDBAPI ->
     ObserveResult a ->
     StatementFailure ->
+    (IdxT -> IO ()) ->
     DuckdbConnection ->
     DuckdbExtractedStatements ->
     IdxT ->
     IO (ExecutionResult a)
-executeManyExtracted api observe onFailure con ext n = evalContT do
+executeManyExtracted api observe onFailure collect con ext n = evalContT do
     prepPtr <- ContT alloca
     size <- liftIO $ fromIntegral <$> resultSize
     let withBuffer = bracket (callocBytes size) (\ptr -> apiDestroyResult api ptr >> free ptr)
@@ -248,6 +320,7 @@ executeManyExtracted api observe onFailure con ext n = evalContT do
         loop _ _ i _ retained firstResult lastResult resultIndices
             | i >= n = observeRetainedResult api observe retained n firstResult lastResult resultIndices
         loop clear prepPtr i current retained firstResult lastResult resultIndices = do
+            collect i
             executed <- prepareAndExecuteStatement api con ext i prepPtr current
             case executed of
                 Left err@(DuckDBExecutionError message) -> do
@@ -275,6 +348,75 @@ verifyStatementBoundary api con expectedCount prefix =
     withExtractedStatements api con prefix $ \count _ errPtr ->
         pure (count == expectedCount && errPtr == nullPtr)
 
+data PlanNode = PlanNode !Text !(Maybe Text) ![PlanNode]
+
+instance FromJSON PlanNode where
+    parseJSON = withObject "DuckDB physical operator" $ \node -> do
+        name <- node .: "name"
+        children <- node .: "children"
+        detail <- node .: "extra_info"
+        table <- withObject "DuckDB operator detail" (.:? "Table") detail
+        pure (PlanNode name table children)
+
+observePlan :: DuckDBAPI -> DuckdbConnection -> ByteString -> IO (Maybe RelationFootprint)
+observePlan api con bytes
+    | keyword `notElem` ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE"] = pure Nothing
+    | otherwise = BSC.useAsCString ("EXPLAIN (FORMAT JSON) " <> bytes) $ \command ->
+        withDuckDBResult api (apiQuery api con command) $ \status ptr ->
+            if status /= 0
+                then pure Nothing
+                else do
+                    result <- observeRows api ptr
+                    pure $ do
+                        rows <- either (const Nothing) (Just . resultRows) result
+                        json <- lookup "physical_plan" [(key, val) | [String key, String val] <- rows]
+                        plan <- either (const Nothing) Just (eitherDecodeStrict' (TE.encodeUtf8 json))
+                        pure (planFootprint plan)
+    where
+        keyword = BSC.map upper (BSC.takeWhile isLetter (BSC.dropWhile (`elem` (" \t\r\n" :: String)) bytes))
+        isLetter char = isAsciiUpper char || isAsciiLower char
+        upper char | isAsciiLower char = toEnum (fromEnum char - 32)
+        upper char = char
+
+planFootprint :: [PlanNode] -> RelationFootprint
+planFootprint plan = RelationFootprint relationsRead writes opaque
+    where
+        (nodes, tables) = unzip (concatMap flattenPlan plan)
+        flattenPlan (PlanNode name table children) = (T.strip name, table) : concatMap flattenPlan children
+        relationsRead = Set.fromList [ref | Just table <- tables, Just ref <- [planTable table]]
+        -- UPDATE and DELETE name their target through the physical table scan.
+        -- An INSERT target is absent from DuckDB's physical plan.
+        singleTarget = Set.size relationsRead == 1 && any (`elem` ["UPDATE", "DELETE"]) nodes
+        writes = if singleTarget then relationsRead else Set.empty
+        opaque = any unmodeled (zip nodes tables) || (any (`elem` ["UPDATE", "DELETE"]) nodes && not singleTarget)
+        unmodeled (name, table)
+            | name `elem` ["SEQ_SCAN", "TABLE_SCAN", "INDEX_SCAN"] = isNothing (table >>= planTable)
+            | otherwise =
+                name
+                    `notElem` [ "PROJECTION"
+                              , "FILTER"
+                              , "HASH_JOIN"
+                              , "CROSS_PRODUCT"
+                              , "NESTED_LOOP_JOIN"
+                              , "UNGROUPED_AGGREGATE"
+                              , "HASH_GROUP_BY"
+                              , "ORDER_BY"
+                              , "TOP_N"
+                              , "LIMIT"
+                              , "STREAMING_LIMIT"
+                              , "UNION"
+                              , "DUMMY_SCAN"
+                              , "EMPTY_RESULT"
+                              , "UPDATE"
+                              , "DELETE"
+                              ]
+        planTable table = case T.splitOn "." table of
+            [catalog, schema, relation]
+                | all plainName [catalog, schema, relation] ->
+                    Just (NameRef (Name (map (Ident . T.toLower) [catalog, schema, relation])) (catalog == "temp"))
+            _ -> Nothing
+        plainName name = not (T.null name) && T.all (\c -> isAsciiLower c || isAsciiUpper c || isDigit c || c == '_') name
+
 observeRetainedResult ::
     DuckDBAPI ->
     ObserveResult a ->
@@ -296,6 +438,7 @@ observeRetainedResult api observe retained n firstResult (Just index) resultIndi
                 , tracePrefixMatchIndices = IntSet.empty
                 , traceDeterministic = False
                 , traceEndByteOffsets = Nothing
+                , traceRelationFootprints = IntMap.empty
                 }
     pure (fmap (\rows -> Just (rows, trace)) result)
 

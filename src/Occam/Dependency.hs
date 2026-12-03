@@ -112,6 +112,7 @@ extractFacts unit =
             , factSession = []
             , factPreTx = []
             , factPostTx = []
+            , factReadsSessionConfig = True
             , factBarriers =
                 [ ScopedBarrier
                     GlobalScope
@@ -177,7 +178,7 @@ step (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActionCount)
                 , evalSession = scanSession state6
                 }
         (deps, state7, newBarrierEdges, hasBarrier, barrierActions) =
-            finalizeStatement sid eval3 sessionTouched priorState state6
+            finalizeStatement sid eval3 sessionTouched (factReadsSessionConfig facts) priorState state6
         state8 = finishStatement sid state7
         !fastDeps = IntSet.fromDistinctAscList (map unStatementId (Set.toAscList deps))
         edges' = IntMap.insert (unStatementId sid) fastDeps edges
@@ -239,10 +240,11 @@ finalizeStatement ::
     StatementId ->
     Eval ->
     Bool ->
+    Bool ->
     ScanState ->
     ScanState ->
     (Set StatementId, ScanState, Int, Bool, Int)
-finalizeStatement sid eval sessionTouched priorState resolutionState =
+finalizeStatement sid eval sessionTouched readsSessionConfig priorState resolutionState =
     let declared = evalBarriers eval
         resolutionSession = scanSession resolutionState
         resolutionCatalog = scanCatalog resolutionState
@@ -262,6 +264,11 @@ finalizeStatement sid eval sessionTouched priorState resolutionState =
         touchDeps
             | hasAnyBarrier = lastBarrierDeps priorState touchedKeys
             | otherwise = Set.empty
+        configDeps
+            | readsSessionConfig = Map.foldlWithKey' addConfigDep Set.empty lastBarriersMap
+            | otherwise = Set.empty
+        addConfigDep acc (SessionConfigBarrierKey _) setter = Set.insert setter acc
+        addConfigDep acc _ _ = acc
         hasGlobalFence = hasAnyBarrier && Map.member GlobalBarrierKey lastBarriersMap
         declaredDeps
             | null declared = Set.empty
@@ -273,7 +280,7 @@ finalizeStatement sid eval sessionTouched priorState resolutionState =
                     | key <- barrierKeys
                     ]
         barrierDeps =
-            Set.unions [baseDeps, touchDeps, declaredDeps]
+            Set.unions [baseDeps, touchDeps, configDeps, declaredDeps]
         objectDeps = evalDeps eval
         allDeps = Set.delete sid (Set.union objectDeps barrierDeps)
         barrierEdges =

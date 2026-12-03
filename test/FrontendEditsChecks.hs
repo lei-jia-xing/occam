@@ -1,5 +1,6 @@
 module FrontendEditsChecks (tests) where
 
+import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
@@ -37,6 +38,19 @@ tests =
         , testCase "chunked list edits carry comments and preserve Unicode and CRLF" testChunkedCommentsCrlf
         , testCase "clause edits use full clause boundaries" testClauseBoundaries
         , testCase "clause and scalar subquery edits cover parentheses" testParenthesesAndSubquery
+        , testCase "query lifting copies the inner source and preserves surrounding syntax"
+            $ forM_
+                [ ("WITH c AS (SELECT 1 AS a) SELECT * FROM c;", "promote-cte-body", "SELECT 1 AS a;")
+                , ("SELECT * FROM (SELECT 1 AS a) AS t;", "unwrap-derived-query", "SELECT 1 AS a;")
+                , ("SELECT 10 * (SELECT 1 + 2);", "simplify-scalar-subquery", "SELECT 10 * (1 + 2);")
+                ]
+            $ \(sql, label, expected) -> do
+                (_, edits) <- firstUnitEdits SQLite False sql
+                edit <- requireEdit label edits
+                candidate <- applyEdit sql edit
+                assertEqual "only the wrapper is removed" expected candidate
+                assertBool "strict shrink" (BS.length candidate < BS.length sql)
+                assertReparses SQLite sql label candidate
         , testCase
             "expression edits cover partial AST spans without malformed candidates"
             testExpressionCandidates

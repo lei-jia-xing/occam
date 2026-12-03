@@ -1,6 +1,6 @@
 module ReductionChecks.CertificateChecks (checks) where
 
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, when, (<=<))
 import Data.Aeson (Value (..))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
@@ -15,8 +15,11 @@ import Occam.Certificate (
     checkEarlyRejection,
     checkEarlyRejectionBytes,
     checkEarlyRejectionIds,
+    checkFailingPrefix,
     newEarlyRejectTracker,
+    newFailingPrefixCacheFor,
     prepareDeletionCertificateCheck,
+    recordFailingPrefix,
  )
 import Occam.Core (
     EarlyRejectReason (..),
@@ -61,7 +64,22 @@ import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
 checks :: [TestTree]
 checks =
-    [ testCase "SQLite releases statements after a timeout during execution" $ do
+    [ testCase
+        "Native failing prefixes normalize horizontal spacing while preserving executable boundaries"
+        $ forM_ [SQLite, DuckDB]
+        $ \dialect -> do
+            cache <- newFailingPrefixCacheFor dialect
+            recordFailingPrefix cache "CREATE TABLE t (v TEXT);\nINSERT INTO absent VALUES ('two  spaces');"
+            let variant = "CREATE \tTABLE t (v TEXT);\nINSERT INTO  absent VALUES ('two  spaces');\nSELECT 42;"
+            assertBool "later statement bytes are irrelevant" =<< checkFailingPrefix cache variant
+            forM_
+                [ "CREATE TABLE t (v TEXT);\nINSERT INTO absent VALUES ('two spaces');"
+                , "CREATE TABLE t (v TEXT);\nINSERT INTO absent VALUES ('two  spaces')"
+                , "CREATE TABLE t (v TEXT);\nINSERT INTO\nabsent VALUES ('two  spaces');"
+                , "CREATE TABLE absent (v TEXT);\nINSERT INTO absent VALUES ('two  spaces');"
+                ]
+                (assertEqual "changed prefix has no certificate" False <=< checkFailingPrefix cache)
+    , testCase "SQLite releases statements after a timeout during execution" $ do
         let query =
                 "WITH RECURSIVE r(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM r WHERE x < 1000000000) SELECT sum(x) FROM r;"
         forM_ [query, "CREATE TABLE t AS " <> query] $ \sql -> do

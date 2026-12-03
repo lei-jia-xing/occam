@@ -7,13 +7,24 @@ import Data.Aeson (Value (..))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IntMap.Strict qualified as IntMap
 import Data.Maybe (isJust)
+import Data.Set qualified as Set
 import Data.Text qualified as T
-import Occam.Core (OracleOutcome (..), ResultStatement (..), ResultTrace (..))
+import Occam.Core (
+    Ident (..),
+    Name (..),
+    NameRef (..),
+    OracleOutcome (..),
+    RelationFootprint (..),
+    ResultStatement (..),
+    ResultTrace (..),
+ )
 import Occam.Oracle (OracleObservation (..))
 import Occam.Oracle.Sqlite (
     executeSqliteCandidate,
     generateSqliteContract,
+    generateSqliteContractWithFootprintTrace,
     generateSqliteContractWithResultStatement,
     generateSqliteContractWithTrace,
     prepareSqliteContractObserver,
@@ -41,6 +52,24 @@ tests =
             let sql = "CREATE TABLE t (a INT, b TEXT);\nINSERT INTO t VALUES (1, 'hello');\nSELECT * FROM t;"
             res <- executeSqliteCandidate sql
             assertEqual "rowset matches" (Right [[Number 1, String "hello"]]) res
+        , testCase "SQLite preflight records native statement read and write footprints" $ do
+            let sql = "CREATE TABLE t(x INT); INSERT INTO t VALUES (1); SELECT x FROM t;"
+                table = NameRef (Name [Ident "main", Ident "t"]) False
+            (_, trace) <-
+                generateSqliteContractWithFootprintTrace 2000000 sql >>= either (assertFailure . T.unpack) pure
+            let footprints = traceRelationFootprints trace
+            assertEqual
+                "INSERT writes the observed table"
+                (Just (Set.singleton table))
+                (footprintWrites <$> IntMap.lookup 1 footprints)
+            assertEqual
+                "SELECT reads the observed table"
+                (Just (Set.singleton table))
+                (footprintReads <$> IntMap.lookup 2 footprints)
+            assertEqual
+                "DDL carries an opaque catalog effect"
+                (Just True)
+                (footprintOpaque <$> IntMap.lookup 0 footprints)
         , testCase "sqliteContractOracle accepts matching and rejects invalid SQL" $ do
             let sql = "CREATE TABLE t (a INT, b TEXT);\nINSERT INTO t VALUES (1, 'hello');\nSELECT * FROM t;"
             contractRes <- generateSqliteContract sql

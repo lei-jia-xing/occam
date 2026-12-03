@@ -21,6 +21,7 @@ import Data.Text qualified as T
 import Foreign.Concurrent qualified as Foreign
 import Foreign.ForeignPtr (ForeignPtr, finalizeForeignPtr, withForeignPtr)
 import GHC.Clock (getMonotonicTimeNSec)
+import Occam.Certificate (NativeFailure (..))
 import Occam.Core (ResultTrace (..))
 import Occam.Oracle.DuckDB.Execution (
     ExecutionResult,
@@ -44,7 +45,7 @@ database for statically read-only query suffixes over the checkpoint's tables.
 prepareDuckDBReplayRunner ::
     Int ->
     ByteString ->
-    (ByteString -> IO ()) ->
+    (ByteString -> NativeFailure -> IO ()) ->
     IO (ObserveResult Bool -> ByteString -> IO (ExecutionResult Bool))
 prepareDuckDBReplayRunner micros baseline reportFailure = do
     -- An eligible setup prefix needs a terminator for each of its statements.
@@ -109,7 +110,7 @@ loadReplayCheckpoint saved prefix remaining = do
 executeOnReplayCheckpoint ::
     ForeignPtr () ->
     ObserveResult a ->
-    (ByteString -> IO ()) ->
+    (ByteString -> NativeFailure -> IO ()) ->
     ByteString ->
     ByteString ->
     Int ->
@@ -157,7 +158,7 @@ buildReplayCheckpoint prefix micros = do
                     _ -> finalizeForeignPtr handle >> pure Nothing
             pure (fromRight Nothing (opened :: Either SomeException (Maybe (ForeignPtr ()))))
 
-captureFailure :: (ByteString -> IO ()) -> ByteString -> StatementFailure
+captureFailure :: (ByteString -> NativeFailure -> IO ()) -> ByteString -> StatementFailure
 captureFailure record candidate count index verify message
     | not (any (`T.isPrefixOf` message) deterministicErrorPrefixes) = pure ()
     | otherwise = do
@@ -170,8 +171,20 @@ captureFailure record candidate count index verify message
                 , Just end <- replayUnitEnd failed -> do
                     let bytes = BS.take end candidate
                     valid <- verify bytes
-                    when valid (record bytes)
+                    when valid (record bytes (NativeFailure index (missingDuckDBSymbol message)))
             _ -> pure ()
     where
         deterministicErrorPrefixes =
             ["Catalog Error:", "Binder Error:", "Conversion Error:", "Out of Range Error:"]
+
+missingDuckDBSymbol :: T.Text -> Maybe T.Text
+missingDuckDBSymbol message
+    | Just body <- T.stripPrefix "Catalog Error: Table with name " message
+    , (name, ending) <- T.breakOn " does not exist" body
+    , not (T.null name || T.null ending) =
+        Just name
+    | Just body <- T.stripPrefix "Binder Error: Referenced column \"" message
+    , (name, ending) <- T.breakOn "\" not found" body
+    , not (T.null name || T.null ending) =
+        Just name
+    | otherwise = Nothing

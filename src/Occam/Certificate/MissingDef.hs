@@ -171,6 +171,7 @@ isOpaqueDdlBarrier :: ScopedBarrier -> Bool
 isOpaqueDdlBarrier sb =
     case barrierScope sb of
         UserVariableScope _ -> False
+        SessionConfigKeyScope _ -> False
         GlobalScope -> True
         _ -> case barrierReason sb of
             SyntaxErrorBarrier -> True
@@ -189,6 +190,7 @@ isOpaqueTxBarrier :: ScopedBarrier -> Bool
 isOpaqueTxBarrier sb =
     case barrierScope sb of
         UserVariableScope _ -> False
+        SessionConfigKeyScope _ -> False
         _ -> case barrierReason sb of
             SyntaxErrorBarrier -> True
             UnknownStatementBarrier -> True

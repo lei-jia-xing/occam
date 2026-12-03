@@ -12,7 +12,7 @@ import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import GHC.Clock (getMonotonicTimeNSec)
-import Occam.Certificate (FailingPrefixCache, newFailingPrefixCache)
+import Occam.Certificate (FailingPrefixCache, newFailingPrefixCacheFor)
 import Occam.Core (ResultTrace, SessionInit)
 import Occam.Evaluation (
     EvaluationConfig (..),
@@ -74,6 +74,10 @@ import Occam.Reducer (
     reuseLatestSQLWithSeed,
     statementAuditWithParser,
     statementDdminWithParser,
+ )
+import Occam.Reducer.Exact (
+    reduceExactRewriteDomain,
+    reduceExactStatementDomain,
  )
 import Occam.UI (
     FinishSummary (..),
@@ -147,7 +151,9 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
     oracleCmd <- if valResultOracle then pure Nothing else Just <$> requireOracleCommand valOracleCmd
     (writeToStdout, targetMinimalPath, statsPath) <-
         resolveOutputTargets valInputFile valOut valInPlace valStatsFile
-    let spanOnly = valStrategy /= StrategyFull
+    let spanOnly =
+            valStrategy /= StrategyFull
+                && (valStrategy /= StrategyExact || valIntraStatement || isJust oracleCmd)
     (initialSQL, initialStmts, initialBytes, initialParsed) <-
         loadInitialInput logger valDialect True spanOnly valInputFile
 
@@ -180,7 +186,13 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
         ]
 
     prepared <-
-        prepareSessionOracle opts oracleCmd timeoutMicros reductionConfig configuredBudget initialSQL
+        prepareSessionOracle
+            opts
+            oracleCmd
+            timeoutMicros
+            reductionConfig
+            configuredBudget
+            initialSQL
 
     logInfo'
         logger
@@ -333,11 +345,19 @@ prepareSessionOracle ::
     BS.ByteString ->
     IO PreparedOracle
 prepareSessionOracle ValidatedOptions {..} oracleCmd timeoutMicros reductionConfig configuredBudget initialSQL = do
-    let needTraces = valStrategy == StrategyFull && (valSlicing || reductionEarlyReject reductionConfig)
+    let needTraces = case valStrategy of
+            StrategyFull -> valSlicing || reductionEarlyReject reductionConfig
+            StrategyExact ->
+                isNothing oracleCmd
+                    && not valIntraStatement
+                    && reductionEarlyReject reductionConfig
+            _ -> False
     (rememberTrace, lookupTrace) <- newResultTraceTracker needTraces
     failPrefixCache <-
-        if isNothing oracleCmd && valStrategy == StrategyFull && reductionEarlyReject reductionConfig
-            then Just <$> newFailingPrefixCache
+        if isNothing oracleCmd
+            && valStrategy `elem` [StrategyFull, StrategyExact]
+            && reductionEarlyReject reductionConfig
+            then Just <$> newFailingPrefixCacheFor valDialect
             else pure Nothing
     let totalBudgetMicros = round . (* 1000000) <$> valBudgetSecs :: Maybe Integer
     (initialStart, initialEnd, preflightDetails, observer, validate, preflightMicros) <-
@@ -354,11 +374,8 @@ prepareSessionOracle ValidatedOptions {..} oracleCmd timeoutMicros reductionConf
                 let config = shellOracleConfig command timeoutMicros valResetCmd
                 context <- resolveOracleContext config
                 prepared <- prepareOracleWithContext config context initialSQL
-                pure $ case prepared of
-                    Left err -> Left err
-                    Right details ->
-                        let observe started = observeExternalOracleDetailedWithContext started config context
-                         in Right (details, observe, observe)
+                let observe started = observeExternalOracleDetailedWithContext started config context
+                pure ((,observe,observe) <$> prepared)
     let budgetConfig =
             configuredBudget
                 { preflightMicros = preflightMicros
@@ -390,6 +407,9 @@ resolveMetricsPolicy logger (Just _) StrategyFull reductionConfig jobs =
     case metricPolicyForReduction reductionConfig jobs of
         Left err -> logError logger "cli" err >> exitCliError
         Right pol -> pure (Just pol)
+resolveMetricsPolicy _ (Just _) StrategyExact config jobs =
+    pure
+        (Just (MetricPolicy (strategyName StrategyExact) (columnModeName (reductionColumnMode config)) jobs))
 resolveMetricsPolicy _ (Just _) strategy _ jobs =
     pure (Just (MetricPolicy (strategyName strategy) (columnModeName ColumnOff) jobs))
 
@@ -417,6 +437,22 @@ buildReductionAction valStrategy initialParsed failPrefixCache lookupTrace reduc
                     reducerLogger
                     pool
                     initialSQL
+            pure (ReductionActionResult sql evidence)
+        StrategyExact -> do
+            let dialect = reductionDialect reductionConfig
+            ReductionResult sql evidence <-
+                if reductionIntraStatement reductionConfig
+                    then reduceExactRewriteDomain failPrefixCache reporter reductionConfig reducerLogger pool initialSQL
+                    else
+                        reduceExactStatementDomain
+                            initialParsed
+                            failPrefixCache
+                            lookupTrace
+                            reporter
+                            dialect
+                            reducerLogger
+                            pool
+                            initialSQL
             pure (ReductionActionResult sql evidence)
         StrategyDdminOnly -> do
             parse <-

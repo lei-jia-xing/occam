@@ -7,6 +7,7 @@ import Control.Monad (foldM)
 import Data.Aeson (toJSON)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.HashSet qualified as HashSet
 import Data.IORef (IORef, newIORef, readIORef)
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
@@ -62,6 +63,7 @@ reduceSyntaxWithDialect ::
     ByteString ->
     IO ByteString
 reduceSyntaxWithDialect config tracker lookupTrace dirtyScope logger options pool shouldRun initialSQL = do
+    rejectedBatches <- newIORef HashSet.empty
     let mode = reductionColumnMode config
         context =
             SyntaxContext
@@ -71,10 +73,10 @@ reduceSyntaxWithDialect config tracker lookupTrace dirtyScope logger options poo
                 , syntaxShouldRun = shouldRun
                 , syntaxMode = mode
                 , syntaxDistributedLiteralBatches = reductionDistributedLiteralBatches config
-                , syntaxDistributedBatchConfig = reductionDistributedBatchConfig config
                 , syntaxDeferLiteralVariants = reductionDeferLiteralVariants config
                 , syntaxDeferRecursivePredicates = reductionDeferRecursivePredicates config
                 , syntaxAstBatching = reductionAstBatching config
+                , syntaxRejectedBatches = rejectedBatches
                 , syntaxKeepChunks = False
                 , syntaxOptions = options
                 , syntaxEarlyReject = reductionEarlyReject config

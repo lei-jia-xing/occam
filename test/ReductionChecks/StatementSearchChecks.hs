@@ -39,13 +39,13 @@ import Occam.Proposals (
  )
 import Occam.Reducer (
     ReductionConfig (..),
-    ReductionEvidence (evidenceAuditMinimal),
     ReductionResult (..),
     ReductionStage (..),
     StageEvent (..),
     StatementSearchPolicy (..),
     closureDdmin,
     defaultReductionConfigFor,
+    evidenceAuditMinimal,
     reduceSQLWithConfig,
     reduceSQLWithEvidence,
     reduceSQLWithResultSlicing,

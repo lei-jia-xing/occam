@@ -15,6 +15,7 @@ import Occam.Evaluation (
     EvaluationConfig (..),
     EvaluationMetrics (..),
     EvaluationStatus (..),
+    MinimalityClaim (..),
  )
 import Occam.Parser (SQLDialect (..), dialectName)
 import OracleChecks qualified
@@ -165,6 +166,89 @@ tests =
                     assertBool "No SQL reduction occurred" (BS.length reduced < BS.length initialSQL)
                 )
                 [[], ["--strategy", "ddmin-only"]]
+        , testCase "exact strategy finds the minimum byte subset for a non-monotone predicate" $
+            withCLIInput "SELECT 'anchor';\nSELECT 'left';\nSELECT 'right';\n" $ \input outFile ->
+                withCLIInput "" $ \statsFile _ -> do
+                    let predicate = "awk '/anchor/ { a=1 } /left/ { l=1 } /right/ { r=1 } END { exit !(a && l==r) }'"
+                        args =
+                            [ input
+                            , "-d"
+                            , "sqlite"
+                            , "-c"
+                            , predicate
+                            , "--strategy"
+                            , "exact"
+                            , "--out"
+                            , outFile
+                            , "--stats"
+                            , statsFile
+                            , "--quiet"
+                            ]
+                        checkClaim expected = do
+                            stats <- eitherDecodeStrict' <$> BS.readFile statsFile
+                            case stats of
+                                Left err -> assertFailure err
+                                Right session -> assertEqual "minimality claim" expected (cliMetrics session).minimalityClaim
+                    (limited, _, limitedErr) <- runOccamCLI (args ++ ["--max-oracle-executions", "2"])
+                    assertEqual limitedErr (ExitFailure 124) limited
+                    seed <- BS.readFile input
+                    assertEqual "execution limit preserves the accepted seed" seed =<< BS.readFile outFile
+                    checkClaim MinimalityNotEstablished
+                    (complete, _, completeErr) <- runOccamCLI args
+                    assertEqual completeErr ExitSuccess complete
+                    assertEqual "joint deletion reaches the minimum" "SELECT 'anchor';\n" =<< BS.readFile outFile
+                    checkClaim OriginalStatementDeletionOptimal
+        , testCase "exact rewrite search crosses rejected intermediate snapshots" $
+            withCLIInput "SELECT 12345, 67890;" $ \input outFile ->
+                withCLIInput "" $ \statsFile _ -> do
+                    let predicate = "sql=$(cat); [ \"$sql\" = 'SELECT 12345, 67890;' ] || [ \"$sql\" = 'SELECT 0, 1;' ]"
+                    (code, _, err) <-
+                        runOccamCLI
+                            [ input
+                            , "-d"
+                            , "sqlite"
+                            , "-c"
+                            , predicate
+                            , "--strategy"
+                            , "exact"
+                            , "--intra-statement"
+                            , "--out"
+                            , outFile
+                            , "--stats"
+                            , statsFile
+                            , "--quiet"
+                            ]
+                    assertEqual err ExitSuccess code
+                    assertEqual "both exact-span edits reach the accepted minimum" "SELECT 0, 1;"
+                        =<< BS.readFile outFile
+                    stats <- eitherDecodeStrict' <$> BS.readFile statsFile
+                    case stats of
+                        Left problem -> assertFailure problem
+                        Right session -> assertEqual "rewrite proof" ReachableRewriteOptimal (cliMetrics session).minimalityClaim
+        , testCase "native exact reduction keeps required schema and data"
+            $ withCLIInput
+                "CREATE TABLE t(v INT);\nINSERT INTO t VALUES (2);\nCREATE TABLE spare(x INT);\nSELECT sum(v) AS total FROM t;\n"
+            $ \input outFile -> do
+                (code, _, err) <-
+                    runOccamCLI
+                        [input, "-d", "sqlite", "--result-oracle", "--strategy", "exact", "--out", outFile, "--quiet"]
+                assertEqual err ExitSuccess code
+                assertEqual
+                    "SQLite result preserved"
+                    "CREATE TABLE t(v INT);\nINSERT INTO t VALUES (2);\nSELECT sum(v) AS total FROM t;\n"
+                    =<< BS.readFile outFile
+        , testCase "native exact search can delete a table sharing a catalog relation's base name"
+            $ withCLIInput
+                "CREATE TABLE tables(x INT);\nCREATE TABLE wanted(x INT);\nSELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'wanted') AS found;\n"
+            $ \input outFile -> do
+                (code, _, err) <-
+                    runOccamCLI
+                        [input, "-d", "duckdb", "--result-oracle", "--strategy", "exact", "--out", outFile, "--quiet"]
+                assertEqual err ExitSuccess code
+                assertEqual
+                    "the catalog relation does not require an unrelated script definition"
+                    "CREATE TABLE wanted(x INT);\nSELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'wanted') AS found;\n"
+                    =<< BS.readFile outFile
         , testCase "selected strategies own their preflight and execution budget" $
             withCLIInput "SELECT 1; SELECT 2;" $ \input outRoot ->
                 withCLIInput "" $ \calls _ -> do
@@ -447,6 +531,7 @@ tests =
             assertBool "completion includes full" ("full" `isInfixOf` sOut)
             assertBool "completion includes ddmin-only" ("ddmin-only" `isInfixOf` sOut)
             assertBool "completion includes audit-only" ("audit-only" `isInfixOf` sOut)
+            assertBool "completion includes exact" ("exact" `isInfixOf` sOut)
 
             (mCode, mOut, _) <-
                 runOccamCLI

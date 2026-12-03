@@ -1,8 +1,6 @@
 -- | SQL test case reduction pipeline combining slicing, ddmin, and intra-statement rewrites.
 module Occam.Reducer (
     ReductionConfig (..),
-    DistributedBatchConfig (..),
-    defaultDistributedBatchConfig,
     LiteralDeferralMode (..),
     StatementLane (..),
     statementRanked,
@@ -39,6 +37,8 @@ module Occam.Reducer (
     reduceSQLWithResultTraceFull,
     ReductionResult (..),
     ReductionEvidence (..),
+    evidenceAuditMinimal,
+    evidenceBytes,
     ReductionStage (..),
     reductionStageName,
     StageEvent (..),
@@ -72,7 +72,6 @@ import Occam.Reducer.Audit (
 import Occam.Reducer.Closure (closureDdmin)
 import Occam.Reducer.Config (
     ColumnMode (..),
-    DistributedBatchConfig (..),
     LiteralDeferralMode (..),
     ReductionConfig (..),
     ReductionEvidence (..),
@@ -83,8 +82,9 @@ import Occam.Reducer.Config (
     StatementLane (..),
     StatementSearchPolicy (..),
     columnModeName,
-    defaultDistributedBatchConfig,
     defaultReductionConfigFor,
+    evidenceAuditMinimal,
+    evidenceBytes,
     nullStageReporter,
     reductionSearchPolicy,
     reductionStageName,

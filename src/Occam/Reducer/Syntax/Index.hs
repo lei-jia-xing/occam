@@ -30,6 +30,8 @@ module Occam.Reducer.Syntax.Index (
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable qualified as Foldable
+import Data.HashSet (HashSet)
+import Data.IORef (IORef)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
@@ -55,7 +57,7 @@ import Occam.Parser (
     StatementUnit (..),
  )
 import Occam.Pool (OraclePool)
-import Occam.Reducer.Config (ColumnMode (..), DistributedBatchConfig, LiteralDeferralMode (..))
+import Occam.Reducer.Config (ColumnMode (..), LiteralDeferralMode (..))
 
 data SyntaxStats = SyntaxStats
     { syntaxAttempts :: !Int
@@ -75,10 +77,10 @@ data SyntaxContext = SyntaxContext
     , syntaxShouldRun :: ParserEdit -> Bool
     , syntaxMode :: !ColumnMode
     , syntaxDistributedLiteralBatches :: !Bool
-    , syntaxDistributedBatchConfig :: !DistributedBatchConfig
     , syntaxDeferLiteralVariants :: !LiteralDeferralMode
     , syntaxDeferRecursivePredicates :: !Bool
     , syntaxAstBatching :: !Bool
+    , syntaxRejectedBatches :: !(IORef (HashSet ByteString))
     , syntaxKeepChunks :: !Bool
     , syntaxOptions :: !ParseOptions
     , syntaxEarlyReject :: !Bool

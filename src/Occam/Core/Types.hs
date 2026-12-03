@@ -5,14 +5,18 @@ module Occam.Core.Types (
     Statement (..),
     ResultStatement (..),
     ResultTrace (..),
+    RelationFootprint (..),
     traceResultStatement,
     EarlyRejectReason (..),
 ) where
 
 import Data.ByteString (ByteString)
 import Data.Hashable (Hashable)
+import Data.IntMap.Strict (IntMap)
 import Data.IntSet (IntSet)
+import Data.Set (Set)
 import GHC.Generics (Generic)
+import Occam.Core.Schema (NameRef)
 
 -- | Zero-based statement identifier assigned after splitting a SQL seed.
 newtype StatementId = StatementId {unStatementId :: Int}
@@ -41,6 +45,14 @@ data ResultStatement = ResultStatement
     }
     deriving (Eq, Show)
 
+-- | Native relation accesses observed during a single statement execution.
+data RelationFootprint = RelationFootprint
+    { footprintReads :: !(Set NameRef)
+    , footprintWrites :: !(Set NameRef)
+    , footprintOpaque :: !Bool
+    }
+    deriving (Eq, Show)
+
 {- | Per-statement engine boundary and result-set evidence recorded during one
 deterministic execution of an accepted SQL script against a native oracle.
 -}
@@ -52,6 +64,7 @@ data ResultTrace = ResultTrace
     , tracePrefixMatchIndices :: !IntSet
     , traceDeterministic :: !Bool
     , traceEndByteOffsets :: !(Maybe [Int])
+    , traceRelationFootprints :: !(IntMap RelationFootprint)
     }
     deriving (Eq, Show)
 

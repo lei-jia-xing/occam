@@ -31,6 +31,7 @@ import Occam.Frontend.Edits.Core (
     askSource,
     askTokens,
     listEdits,
+    plainSelect,
     sliceAbs,
  )
 import Occam.Frontend.Edits.Tokens (
@@ -293,9 +294,17 @@ visitExpr visitQuery expr@(L sp node) = do
                 addExprEdit AggressiveExpr start end "0" "simplify-exists"
             visitQuery q
         AST.ExprSubquery q -> do
-            forM_ (scalarLiteralSpan (locValue q)) \litSp ->
-                forM_ (exprSpan ctx ti expr) \(start, end) ->
-                    forM_ (sliceAbs src (absTuple ctx litSp)) \repl ->
+            let replacement = case scalarLiteralSpan (locValue q) of
+                    Just litSp -> sliceAbs src (absTuple ctx litSp)
+                    Nothing -> do
+                        core <- plainSelect (locValue q)
+                        guard (isNothing (AST.selectFrom core))
+                        [L _ item] <- Just (AST.selectItems core)
+                        bytes <- sliceExpr ctx ti (AST.selectItemExpr item)
+                        pure ("(" <> bytes <> ")")
+            forM_ (exprSpan ctx ti expr) \(start, end) ->
+                forM_ replacement \repl ->
+                    when (BS.length repl < end - start) $
                         addExprEdit UnwrapExpr start end repl "simplify-scalar-subquery"
             visitQuery q
         AST.ExprInList _ lhs items -> do

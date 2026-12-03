@@ -237,7 +237,7 @@ pipelineBehaviorTests =
             let synFacts = [factSemantics f | Just f <- map unitFacts (parsedUnits synParsed)]
             assertEqual
                 "syntaxOnly skips semantic extraction"
-                (replicate 3 (SemanticFacts [] [] [] [] []))
+                (replicate 3 (SemanticFacts [] [] [] [] [] False))
                 synFacts
 
             -- When columnIR is enabled, syntaxOnly is ignored and semantics are populated.

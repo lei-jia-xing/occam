@@ -59,7 +59,7 @@ External Predicate (--oracle / --reset)  OR  In-Process Result Oracle (SQLite / 
    - Committed checkpoints strictly shrink in bytes.
    - **Column co-reduction (`--column-mode off|atomic`, requires `--intra-statement`)**: `atomic` includes per-occurrence column deletions (`CREATE TABLE` definitions, `INSERT` column items, `VALUES` items) and attempts one joint bundle per column across exact, unambiguous, fence-free table scopes (skipping with a recorded cause rather than partially applying).
 
-All stages provide **local minimality guarantees**, not a global minimum.
+`--strategy exact` fixes the original statement extents and assigns each one a cost equal to its byte length. A priority queue explores disjoint regions in ascending lower-bound cost. Conclusive rejection excludes the exact mask or, when the native oracle supplies a certificate, every completion matching its signed decisions. The first accepted improvement or exhaustion proves a global byte minimum in this deletion domain. After the two final validations, the evaluation records `original-statement-deletion-optimal`. The regular audit establishes statement-deletion 1-minimality on reparsed output.
 
 ---
 

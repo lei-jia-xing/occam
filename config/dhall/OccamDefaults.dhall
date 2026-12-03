@@ -67,6 +67,7 @@ let strategyText =
           { full = "full"
           , ddmin-only = "ddmin-only"
           , audit-only = "audit-only"
+          , exact = "exact"
           }
           s
 

@@ -297,7 +297,7 @@ strategyParser =
         ( long "strategy"
             <> metavar "STRATEGY"
             <> help "Default: full. See --list-strategies."
-            <> completeWith ["full", "ddmin-only", "audit-only"]
+            <> completeWith ["full", "ddmin-only", "audit-only", "exact"]
         )
         <|> pure (rawStrategy defaultRawOptions)
 

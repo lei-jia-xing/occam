@@ -89,7 +89,7 @@ statementFactsJson extras idx unit =
         ]
     where
         Span startByte endByte = stmtSpan (unitStatement unit)
-        semantics = maybe (SemanticFacts [] [] [] [] []) factSemantics (unitFacts unit)
+        semantics = maybe (SemanticFacts [] [] [] [] [] False) factSemantics (unitFacts unit)
         ops = factOps semantics
         cascadeExtras = Map.findWithDefault [] (stmtId (unitStatement unit)) extras
         readsJson = map readFactJson (concatMap opReads ops)
@@ -292,6 +292,7 @@ barrierScopeName (RelationScope r) = "relation:" <> nameText (nameRefName r)
 barrierScopeName (SchemaScope n) = "schema:" <> nameText n
 barrierScopeName (ObjectScope o) = "object:" <> objectRefName o
 barrierScopeName SessionStateScope = "session"
+barrierScopeName (SessionConfigKeyScope key) = "session_config:" <> key
 barrierScopeName TransactionStateScope = "transaction"
 barrierScopeName (UserVariableScope ident) = "user_var:" <> identText ident
 
@@ -308,6 +309,8 @@ objectRefName (ObjectConstraint (ConstraintRef t n)) = "constraint:" <> nameText
 
 sessionEffectName :: SessionEffect -> T.Text
 sessionEffectName SetVariable {} = "SetVariable"
+sessionEffectName SetSessionConfigKey {} = "SetSessionConfigKey"
+sessionEffectName ResetSessionConfigKey {} = "ResetSessionConfigKey"
 sessionEffectName (SetSearchPath _ _) = "SetSearchPath"
 sessionEffectName (SetNamespace _ _) = "SetNamespace"
 sessionEffectName (SetSessionUser _ _) = "SetSessionUser"

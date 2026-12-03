@@ -450,6 +450,8 @@ mergeNested = Foldable.foldl' step
     where
         step acc nested =
             acc
+                { Core.factReadsSessionConfig = Core.factReadsSessionConfig acc || Core.factReadsSessionConfig nested
+                }
                 & appendFactOps (Core.factOps nested)
                 & appendFactSession (Core.factSession nested)
                 & appendFactPreTx (Core.factPreTx nested)

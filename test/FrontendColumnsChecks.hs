@@ -322,11 +322,42 @@ assembleColumnsTests =
             (_, targets) <- parseAndAssemble SQLite sql
             assertEqual "a span" (Just "column-span-incomplete") . targetBlocked =<< findTarget targets "a"
             assertEqual "b span" (Just "column-span-incomplete") . targetBlocked =<< findTarget targets "b"
-        , testCase "returning and select source block as insert-shape" do
+        , testCase "returning blocks as insert-shape" do
             let sql = "CREATE TABLE t(a INT, b INT);\nINSERT INTO t(a, b) VALUES (1, 2) RETURNING a;"
             (_, targets) <- parseAndAssemble SQLite sql
             assertEqual "a shape" (Just "column-insert-shape") . targetBlocked =<< findTarget targets "a"
             assertEqual "b shape" (Just "column-insert-shape") . targetBlocked =<< findTarget targets "b"
+        , testCase "explicit INSERT SELECT locks the target list and every branch to the table ordinal" do
+            let sql =
+                    "CREATE TABLE t(a INT, b INT);\nINSERT INTO t(b, a) SELECT 2, 1 UNION ALL SELECT 4, 3;\nSELECT a FROM t;"
+            (_, targets) <- parseAndAssemble SQLite sql
+            target <- findTarget targets "b"
+            assertEqual "bundle is available" Nothing (targetBlocked target)
+            assertEqual
+                "both branch positions are removed"
+                [CreateDefSite, InsertListSite, ProjectionItemSite, ProjectionItemSite]
+                (map siteKind (targetSites target))
+            assertEqual
+                "reordered explicit list uses its own ordinal"
+                "CREATE TABLE t(a INT);\nINSERT INTO t(a) SELECT 1 UNION ALL SELECT 3;\nSELECT a FROM t;"
+                (applySites sql target)
+        , testCase "set operations and explicit output aliases retain matching arity" do
+            forM_
+                [
+                    ( "SELECT 1, 2 INTERSECT SELECT 1, 3 EXCEPT SELECT 0, 4;"
+                    , "SELECT 1 INTERSECT SELECT 1 EXCEPT SELECT 0;"
+                    )
+                ,
+                    ( "WITH c(a, b) AS (SELECT 1, 2 UNION SELECT 3, 4) SELECT a FROM c;"
+                    , "WITH c(a) AS (SELECT 1 UNION SELECT 3) SELECT a FROM c;"
+                    )
+                , ("CREATE VIEW v(a, b) AS SELECT 1, 2;", "CREATE VIEW v(a) AS SELECT 1;")
+                ]
+                $ \(sql, expected) -> do
+                    (_, targets) <- parseAndAssemble SQLite sql
+                    case find ((== 1) . targetOrdinal) targets of
+                        Nothing -> assertFailure "missing projection bundle"
+                        Just target -> assertEqual "one ordinal removed in every participating list" expected (applySites sql target)
         , testCase "transaction on unrelated table does not block clean table" do
             let sql =
                     "BEGIN;\nCREATE TABLE other(x INT);\nINSERT INTO other VALUES (1);\nCOMMIT;\n\

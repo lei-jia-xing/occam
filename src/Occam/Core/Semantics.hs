@@ -170,6 +170,8 @@ data SessionValue
 -- | Session-state mutation extracted from @SET@, @USE@, @PRAGMA@, or authorization statements.
 data SessionEffect
     = SetVariable !SessionScope !Name !SessionValue
+    | SetSessionConfigKey !Text !SessionValue
+    | ResetSessionConfigKey !Text
     | SetSearchPath !SessionScope !SearchPathValue
     | SetNamespace !SessionScope ![Ident]
     | -- | @SET SESSION AUTHORIZATION@: changes session_user and current_user.
@@ -248,6 +250,7 @@ data BarrierScope
     | SchemaScope !Name
     | ObjectScope !ObjectRef
     | SessionStateScope
+    | SessionConfigKeyScope !Text
     | TransactionStateScope
     | UserVariableScope !Ident
     deriving (Eq, Ord, Show)
@@ -267,5 +270,6 @@ data SemanticFacts = SemanticFacts
     , factPreTx :: ![TxEffect]
     , factPostTx :: ![TxEffect]
     , factBarriers :: ![ScopedBarrier]
+    , factReadsSessionConfig :: !Bool
     }
     deriving (Eq, Show, Generic)

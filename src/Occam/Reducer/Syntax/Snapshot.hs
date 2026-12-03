@@ -136,23 +136,17 @@ independentEditBatches category edits =
     where
         rawGroups = case category of
             EditClause ->
-                partitionMax 16 (selectIndependentEdits [e | e <- edits, clauseEditRank e == safeClauseRank])
+                [selectIndependentEdits [e | e <- edits, clauseEditRank e == safeClauseRank]]
             EditExpression ->
-                partitionMax
-                    16
-                    (selectIndependentEdits [e | e <- edits, expressionEditRank e == unwrappedExpressionRank])
+                [selectIndependentEdits [e | e <- edits, expressionEditRank e == unwrappedExpressionRank]]
             EditLiteral ->
-                concatMap (partitionMax 16 . selectIndependentEdits) (groupByReplacement edits)
+                map selectIndependentEdits (groupByReplacement edits)
             _ ->
-                partitionMax 16 (selectIndependentEdits edits)
+                [selectIndependentEdits edits]
         groupByReplacement [] = []
         groupByReplacement (first : rest) =
             let (same, others) = partition ((== parserEditReplacement first) . parserEditReplacement) rest
              in (first : same) : groupByReplacement others
-        partitionMax _ [] = []
-        partitionMax cap xs =
-            let (chunk, rest) = splitAt cap xs
-             in chunk : partitionMax cap rest
 
 -- | Apply sorted disjoint parser edits to source bytes, enforcing strict byte shrink.
 applyParserEdits :: ByteString -> [ParserEdit] -> Maybe ByteString

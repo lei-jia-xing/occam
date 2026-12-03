@@ -121,7 +121,7 @@ data Action
     | ActionNormal !RawOptions
 
 -- | Top-level reduction workflow strategy selected by @--strategy@.
-data ReductionStrategy = StrategyFull | StrategyDdminOnly | StrategyAuditOnly
+data ReductionStrategy = StrategyFull | StrategyDdminOnly | StrategyAuditOnly | StrategyExact
     deriving (Eq, Show)
 
 -- | Render a 'ReductionStrategy' as its CLI\/stats keyword.
@@ -129,6 +129,7 @@ strategyName :: ReductionStrategy -> T.Text
 strategyName StrategyFull = "full"
 strategyName StrategyDdminOnly = "ddmin-only"
 strategyName StrategyAuditOnly = "audit-only"
+strategyName StrategyExact = "exact"
 
 -- | Parse a CLI @--log-level@ flag string.
 parseLogLevel :: String -> Either String LogLevel
@@ -165,13 +166,14 @@ parseColumnMode s = case map toLower s of
     "atomic" -> Right ColumnAtomic
     _ -> Left "Expected off or atomic"
 
--- | Parse a CLI @--strategy@ string (@full@, @ddmin-only@, or @audit-only@).
+-- | Parse a CLI @--strategy@ string.
 parseStrategy :: String -> Either String ReductionStrategy
 parseStrategy s = case map toLower s of
     "full" -> Right StrategyFull
     "ddmin-only" -> Right StrategyDdminOnly
     "audit-only" -> Right StrategyAuditOnly
-    _ -> Left "Expected full, ddmin-only, or audit-only"
+    "exact" -> Right StrategyExact
+    _ -> Left "Expected full, ddmin-only, audit-only, or exact"
 
 -- | Unvalidated CLI option record before applying JSON config defaults and conflict checks.
 data RawOptions = RawOptions
@@ -468,7 +470,6 @@ validateCliOptions opts@RawOptions {..} = do
             Left "--result-oracle cannot be combined with --oracle or --reset"
         when (dialect /= SQLite && dialect /= DuckDB) $
             Left "--result-oracle requires --dialect sqlite or duckdb"
-
     -- 2. Strategy conflicts
     validateStrategyConflicts opts
 
@@ -488,7 +489,7 @@ validateCliOptions opts@RawOptions {..} = do
     let strategy = getSpecified rawStrategy
         effSlicing = enabledForFull strategy rawSlicing
         effClosure = enabledForFull strategy rawClosure
-        effIntra = enabledForFull strategy rawIntraStatement
+        effIntra = strategy `elem` [StrategyFull, StrategyExact] && intra
         effUnrestricted = enabledForFull strategy rawUnrestricted
 
     pure
@@ -549,17 +550,20 @@ validateStrategyConflicts RawOptions {..} = case rawStrategy of
                 , "--unrestricted conflicts with --strategy ddmin-only (unrestricted fallback is disabled in ddmin-only mode)"
                 )
             ]
-    Explicit StrategyAuditOnly -> do
+    Explicit strategy | strategy == StrategyAuditOnly || strategy == StrategyExact -> do
+        let conflict flag = flag ++ " conflicts with --strategy " ++ T.unpack (strategyName strategy)
         mapM_
-            (\(flag, spec) -> when (enabled spec) $ Left (flag ++ " conflicts with --strategy audit-only"))
+            (\(flag, spec) -> when (enabled spec) $ Left (conflict flag))
             [ ("--slicing", rawSlicing)
             , ("--closure", rawClosure)
-            , ("--intra-statement", rawIntraStatement)
-            , ("--ast-batching", rawAstBatching)
             , ("--unrestricted", rawUnrestricted)
             ]
+        when (strategy == StrategyAuditOnly) $
+            mapM_
+                (\(flag, spec) -> when (enabled spec) $ Left (conflict flag))
+                [("--intra-statement", rawIntraStatement), ("--ast-batching", rawAstBatching)]
         when (isExplicit rawStatementOrder) $
-            Left "--statement-order conflicts with --strategy audit-only"
+            Left (conflict "--statement-order")
     _ -> pure ()
     where
         enabled spec = isExplicit spec && getSpecified spec

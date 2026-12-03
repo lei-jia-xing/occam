@@ -15,8 +15,11 @@ import Data.Bits ((.&.), (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Unsafe qualified as BSU
+import Data.Foldable (asum)
 import Data.IORef (readIORef, writeIORef)
+import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
+import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word8)
@@ -32,6 +35,7 @@ import Foreign (
     poke,
  )
 import Foreign.C.Types (CInt)
+import Occam.Certificate (NativeFailure (..))
 import Occam.Core (ResultTrace (..))
 import Occam.Oracle (OracleObservation (..))
 import Occam.Oracle.Result (ResultSet (..))
@@ -71,6 +75,7 @@ data SqliteMatchCall = SqliteMatchCall
     , smcFlags :: ![Word8]
     , smcUsedCkptDml :: !Bool
     , smcFailEnd :: !Int
+    , smcMissingSymbol :: !(Maybe Text)
     }
 
 -- | Populate C-level checkpoint snapshots for deterministic multi-statement SQLite replay.
@@ -109,7 +114,7 @@ prepareSqliteResultObserver ::
     Bool ->
     Int ->
     ResultSet ->
-    (ByteString -> IO ()) ->
+    (ByteString -> NativeFailure -> IO ()) ->
     ByteString ->
     IO (OracleObservation, Maybe ResultTrace)
 prepareSqliteResultObserver fresh needTrace micros expected onFailingPrefix
@@ -144,7 +149,7 @@ matchCandidateOnConn ::
     ByteString ->
     Bool ->
     Bool ->
-    (ByteString -> IO ()) ->
+    (ByteString -> NativeFailure -> IO ()) ->
     SqliteConn ->
     IO (Bool, Bool, (OracleObservation, Maybe ResultTrace))
 matchCandidateOnConn remaining expectedBytes sql allowCkpt needTrace onFailingPrefix conn = do
@@ -216,6 +221,12 @@ invokeSqliteRunAndMatch remaining expectedBytes sql useCheckpoint needTrace conn
             lastRes <- fromIntegral <$> peek lastResPtr
             usedCkptDml <- (/= 0) <$> peek usedCkptDmlPtr
             failEnd <- fromIntegral <$> peek failEndPtr
+            symbol <-
+                if status == 2 && failEnd > 0
+                    then do
+                        Direct.Utf8 bytes <- Direct.errmsg db
+                        pure $ either (const Nothing) missingSqliteSymbol (TE.decodeUtf8' bytes)
+                    else pure Nothing
             (offsets, flags) <-
                 if status == 0 && needTrace && stmtCount <= maxOffsets
                     then do
@@ -223,7 +234,7 @@ invokeSqliteRunAndMatch remaining expectedBytes sql useCheckpoint needTrace conn
                         rawFlags <- peekArray stmtCount flagsPtr
                         pure (Just (map fromIntegral rawOffsets), rawFlags)
                     else pure (Nothing, [])
-            pure (SqliteMatchCall status stmtCount firstRes lastRes offsets flags usedCkptDml failEnd)
+            pure (SqliteMatchCall status stmtCount firstRes lastRes offsets flags usedCkptDml failEnd symbol)
     where
         db@(Direct.Database dbPtr) = scDb conn
         maxOffsets = if needTrace then max 64 (BS.count 59 sql + 16) else 0
@@ -236,7 +247,7 @@ handleSqliteMatchCall ::
     ByteString ->
     Bool ->
     Bool ->
-    (ByteString -> IO ()) ->
+    (ByteString -> NativeFailure -> IO ()) ->
     SqliteConn ->
     CInt ->
     Bool ->
@@ -267,7 +278,7 @@ handleSqliteMatchCall remaining expectedBytes sql allowCkpt needTrace onFailingP
             pure (keepConn, counterPolluted, (OracleFinished ExitSuccess, trace))
         1 -> pure (poolable, counterPolluted, (OracleFinished (ExitFailure 1), Nothing))
         2 -> do
-            recordSqliteFailingPrefix sql dirty counterPolluted (smcFailEnd call) onFailingPrefix
+            recordSqliteFailingPrefix sql dirty counterPolluted call onFailingPrefix
             pure (poolable, counterPolluted, (OracleFinished (ExitFailure 1), Nothing))
         3 -> pure (False, False, (OracleTimedOut, Nothing))
         _ -> pure (False, False, (OracleIOFailed "SQLite execution infrastructure error", Nothing))
@@ -279,8 +290,9 @@ rebuildSqliteCheckpoints remaining expectedBytes sql stmtCount conn = do
         then buildSqliteCheckpoints remaining expectedBytes sql stmtCount conn
         else pure False
 
-recordSqliteFailingPrefix :: ByteString -> CInt -> Bool -> Int -> (ByteString -> IO ()) -> IO ()
-recordSqliteFailingPrefix sql dirty counterPolluted failEnd onFailingPrefix =
+recordSqliteFailingPrefix ::
+    ByteString -> CInt -> Bool -> SqliteMatchCall -> (ByteString -> NativeFailure -> IO ()) -> IO ()
+recordSqliteFailingPrefix sql dirty counterPolluted call onFailingPrefix =
     when
         ( not counterPolluted
             && failEnd > 0
@@ -291,7 +303,18 @@ recordSqliteFailingPrefix sql dirty counterPolluted failEnd onFailingPrefix =
             let prefix = BS.take failEnd sql
             isDetPrefix <- BSU.unsafeUseAsCStringLen prefix $ \(ptr, len) ->
                 (== 0) <$> c_hasNondetKeyword (castPtr ptr) (fromIntegral len)
-            when isDetPrefix (onFailingPrefix prefix)
+            when
+                isDetPrefix
+                (onFailingPrefix prefix (NativeFailure (smcStmtCount call) (smcMissingSymbol call)))
+    where
+        failEnd = smcFailEnd call
+
+missingSqliteSymbol :: Text -> Maybe Text
+missingSqliteSymbol message =
+    asum
+        [ T.stripPrefix prefix message
+        | prefix <- ["no such table: ", "no such column: ", "no such function: ", "no such savepoint: "]
+        ]
 
 buildSqliteMatchTrace :: SqliteMatchCall -> Bool -> ResultTrace
 buildSqliteMatchTrace call deterministic =
@@ -303,6 +326,7 @@ buildSqliteMatchTrace call deterministic =
         , tracePrefixMatchIndices = IntSet.fromDistinctAscList prefMatchList
         , traceDeterministic = deterministic
         , traceEndByteOffsets = smcOffsets call
+        , traceRelationFootprints = IntMap.empty
         }
     where
         (resIdxList, prefMatchList) = decodeResultFlags (smcFlags call)

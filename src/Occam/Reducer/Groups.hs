@@ -4,7 +4,7 @@ module Occam.Reducer.Groups (
 ) where
 
 import Control.Applicative (empty)
-import Control.Monad (guard, unless, void, when)
+import Control.Monad (guard, unless)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Maybe (runMaybeT)
 import Data.Aeson (toJSON)
@@ -86,11 +86,11 @@ proposeGroupDeletionsWithAnalysis tracker cert logger pool analysis observedResu
                     (analyzedGraph analysis)
                     observedResult
                     extraTxBlocks
-        probeProposalTier env False "weak-group" (planWeakGroups plan)
-        probeProposalTier env False "weak-tx-block" (planWeakTxBlocks plan)
-        probeProposalTier env True "strong-tx-block" (planStrongTxBlocks plan)
-        probeProposalTier env False "tx-wrapper" (planTxWrappers plan)
-        probeProposalTier env True "indirect-relation" (planIndirectRelations plan)
+        probeProposalTier env "weak-group" (planWeakGroups plan)
+        probeProposalTier env "weak-tx-block" (planWeakTxBlocks plan)
+        probeProposalTier env "strong-tx-block" (planStrongTxBlocks plan)
+        probeProposalTier env "tx-wrapper" (planTxWrappers plan)
+        probeProposalTier env "indirect-relation" (planIndirectRelations plan)
         readIORef currentSQLRef
     where
         statements = analyzedStatements analysis
@@ -184,59 +184,21 @@ splitGroupsByBytes gs =
             | acc + proposalBytes x >= target && not (null accGroups) = (reverse accGroups, x : xs)
             | otherwise = go (acc + proposalBytes x) (x : accGroups) xs
 
-maxProposalMisses :: Int
-maxProposalMisses = 6
-
-probeProposalTier ::
-    GroupProposalEnv -> Bool -> T.Text -> [DeletionProposalGroup] -> IO ()
-probeProposalTier env stopOnBothHalvesFail tierKind rawGroups = do
-    currentInts <- readIORef (gpCurrentInts env)
-    let active =
-            filter
-                (not . IntSet.null . IntSet.intersection currentInts . proposalStatements)
-                rawGroups
-    case active of
-        [] -> pure ()
-        [single] -> void (tryDeleteProposalGroup env tierKind (proposalLabel single) (proposalStatements single))
-        _ -> do
-            let allRemoved = IntSet.unions (map proposalStatements active)
-            acceptedAll <- tryDeleteProposalGroup env (tierKind <> "-union") "union" allRemoved
-            unless acceptedAll $ do
-                missesRef <- newIORef (1 :: Int)
-                bisectProposalGroups env missesRef stopOnBothHalvesFail tierKind active
-
-bisectProposalGroups ::
-    GroupProposalEnv -> IORef Int -> Bool -> T.Text -> [DeletionProposalGroup] -> IO ()
-bisectProposalGroups env missesRef stopOnBothHalvesFail tierKind gs = do
-    misses <- readIORef missesRef
-    when (misses < maxProposalMisses) $ case gs of
-        [] -> pure ()
-        [g] -> do
-            ok <- tryDeleteProposalGroup env tierKind (proposalLabel g) (proposalStatements g)
-            recordProposalAttempt missesRef ok
-        _ -> bisectSplit gs
+-- | Probe the whole tier and each subtree whose union could not be removed.
+probeProposalTier :: GroupProposalEnv -> T.Text -> [DeletionProposalGroup] -> IO ()
+probeProposalTier env tierKind = probe (tierKind <> "-union") "union"
     where
-        bisectSplit groups = do
-            let (leftGs, rightGs) = splitGroupsByBytes groups
-                leftSet = IntSet.unions (map proposalStatements leftGs)
-                rightSet = IntSet.unions (map proposalStatements rightGs)
-            okLeft <- tryDeleteProposalGroup env (tierKind <> "-bisect") "left-half" leftSet
-            recordProposalAttempt missesRef okLeft
-            if okLeft
-                then recurse rightGs
-                else tryRightHalf leftGs rightGs rightSet
-        tryRightHalf leftGs rightGs rightSet = do
-            misses <- readIORef missesRef
-            when (misses < maxProposalMisses) $ do
-                okRight <- tryDeleteProposalGroup env (tierKind <> "-bisect") "right-half" rightSet
-                recordProposalAttempt missesRef okRight
-                if okRight
-                    then recurse leftGs
-                    else unless stopOnBothHalvesFail $ do
-                        when (length leftGs > 1) (recurse leftGs)
-                        when (length rightGs > 1) (recurse rightGs)
-        recurse = bisectProposalGroups env missesRef stopOnBothHalvesFail tierKind
-
-recordProposalAttempt :: IORef Int -> Bool -> IO ()
-recordProposalAttempt missesRef True = writeIORef missesRef 0
-recordProposalAttempt missesRef False = modifyIORef' missesRef (+ 1)
+        probe kind label groups = do
+            current <- readIORef (gpCurrentInts env)
+            let active = filter (not . IntSet.disjoint current . proposalStatements) groups
+            case active of
+                [] -> pure ()
+                [single] -> do
+                    _ <- tryDeleteProposalGroup env tierKind (proposalLabel single) (proposalStatements single)
+                    pure ()
+                _ -> do
+                    accepted <- tryDeleteProposalGroup env kind label (IntSet.unions (map proposalStatements active))
+                    unless accepted $ do
+                        let (left, right) = splitGroupsByBytes active
+                        probe (tierKind <> "-bisect") "left-half" left
+                        probe (tierKind <> "-bisect") "right-half" right

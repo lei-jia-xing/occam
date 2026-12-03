@@ -118,13 +118,17 @@ Run `occam --help` for the full flag list, or use `--list-dialects`, `--list-str
 | `--stats FILE` | Write structured JSON reduction and evaluation metrics |
 | `--timeout` / `--budget` / `--max-oracle-executions` | Per-probe timeout (`10s` default), total wall-time budget, uncached attempt cap |
 | `-j, --jobs N` | Max concurrent oracle/reset executions (`1` default; caller must isolate DB state) |
-| `--strategy STRATEGY` | `full` (default), `ddmin-only`, or `audit-only` |
+| `--strategy STRATEGY` | `full` (default), `ddmin-only`, `audit-only`, or `exact` |
 | `--statement-order ORDER` | `ranked` (default). `bisect` trades some joint-deletion coverage for fewer probes on many inputs. |
 | `--config FILE` | Load JSON option presets (e.g. from `config/generated/profiles/*.json`); explicit CLI flags override |
 | `--intra-statement` / `--column-mode MODE` | Opt-in exact-span intra-statement reduction and atomic column co-reduction (`off`\|`atomic`) |
 | `--completion bash\|zsh\|fish` | Emit shell completion script |
 
 **Exit codes**: `0` completed & validated · `1` initial predicate failed or runtime error · `2` CLI usage/validation error · `124` time or execution budget exhausted (last accepted checkpoint preserved).
+
+Use `--strategy exact` with a deterministic predicate to minimize retained bytes over every subset of the original statement extents. Occam preserves the initial preamble and the order and bytes of retained extents. Exact search supports external predicates and the native result oracle. The worst case requires up to `2^n - 1` probes for `n` original statements. After exact search and final validation complete, `--stats` reports `original-statement-deletion-optimal`. The `full` strategy supports intra-statement rewrites and establishes statement 1-minimality through its audit.
+
+Add `--intra-statement` to exact search to minimize over SQL reachable by statement deletions and strictly shrinking frontend rewrites, including enabled atomic column bundles. With `--ast-batching`, the search also considers compatible simultaneous edits of the same category. It explores rewrites of rejected intermediate snapshots. This domain can be substantially larger than the original statement subsets. On completion and final validation, `--stats` reports `reachable-rewrite-optimal`.
 
 ---
 

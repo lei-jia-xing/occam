@@ -7,18 +7,20 @@ module Occam.Frontend.Columns.Analysis (
     InsertList (..),
     InsertShape (..),
     InsertColumns (..),
+    ProjectionColumns (..),
     ColumnUnit (..),
     emptyColumnUnit,
     collectReads,
     analyzeColumnUnitWith,
 ) where
 
+import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum, isAsciiUpper, toLower)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -39,6 +41,7 @@ import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
 import Occam.Frontend.Columns.Edits (
+    TokenTable,
     buildTokenTable,
     columnDefSpans,
     commaDeleteSpans,
@@ -106,14 +109,24 @@ data InsertList = InsertList
     }
     deriving (Eq, Show)
 
+type ProjectionRow = Vector (Maybe (Int, Int))
+
+-- | Equal-width output lists, optionally with a declaration of their names.
+data ProjectionColumns = ProjectionColumns
+    { projectionName :: !Core.Name
+    , projectionAliases :: !(Maybe (Vector (Core.Ident, Maybe (Int, Int))))
+    , projectionRows :: ![ProjectionRow]
+    }
+    deriving (Eq, Show)
+
 -- | One @INSERT@ statement's column geometry.
 data InsertColumns = InsertColumns
     { insertTarget :: !(Maybe Core.NameRef)
     -- ^ Semantically resolved target relation, when available.
     , insertExplicit :: !(Maybe InsertList)
     -- ^ Explicit target list and source spans, if written.
-    , insertRows :: ![Vector (Maybe (Int, Int))]
-    -- ^ Per-row optional deletion spans by value position.
+    , insertRows :: ![ProjectionRow]
+    -- ^ Deletion spans by output position, in VALUES rows or SELECT branches.
     , insertRowWidth :: !(Maybe Int)
     -- ^ Width when every recovered row has the same arity.
     , insertShape :: !InsertShape
@@ -131,12 +144,14 @@ data ColumnUnit = ColumnUnit
     -- ^ Resolved relations whose columns are projected by a star.
     , cuUnknownSource :: !Bool
     -- ^ Star projection contains a source that could not be resolved.
+    , cuProjections :: ![ProjectionColumns]
+    -- ^ Local arity-locked projection lists, in source order.
     }
     deriving (Eq, Show)
 
 -- | Empty 'ColumnUnit'.
 emptyColumnUnit :: ColumnUnit
-emptyColumnUnit = ColumnUnit [] [] [] False
+emptyColumnUnit = ColumnUnit [] [] [] False []
 
 -- | Every read of a base table in one unit's semantic ops.
 collectReads :: Core.SemanticFacts -> [Core.ReadFact]
@@ -177,6 +192,11 @@ analyzeFacts mPreParsed source unit facts =
         , cuInserts = inserts
         , cuStars = stars
         , cuUnknownSource = unknownSource
+        , cuProjections =
+            maybe
+                []
+                (\pp -> localProjections (ppRules pp) (buildTokenTable (ppTokens pp)) (ppAst pp))
+                mPreParsed
         }
     where
         sem = factSemantics facts
@@ -435,7 +455,8 @@ recoverInserts sem edits raw parsed =
                     | isTainted = (ShapeExotic, [])
                     | otherwise = case AST.insertSource insert of
                         AST.InsertDefaultValues -> (ShapeNeutral, [])
-                        AST.InsertQuery _ -> (ShapeSelectSource, [])
+                        AST.InsertQuery (L _ query) ->
+                            (ShapeSelectSource, fromMaybe [] (queryProjectionRows sh table query))
                         AST.InsertFormat _ _ -> (ShapeExotic, [])
                         AST.InsertValues astRows ->
                             (ShapePlainValues, map V.fromList (recoverRows sh table astRows))
@@ -480,6 +501,66 @@ recoverInserts sem edits raw parsed =
                 , insertRowWidth = Nothing
                 , insertShape = ShapeExotic
                 }
+
+queryProjectionRows :: Int -> TokenTable -> AST.Query -> Maybe [ProjectionRow]
+queryProjectionRows shift table = bodyRows . locValue . AST.queryBody
+    where
+        bodyRows = \case
+            AST.QueryBodySet _ _ left right -> (++) <$> bodyRows (locValue left) <*> bodyRows (locValue right)
+            AST.QueryBodyParen inner -> queryProjectionRows shift table (locValue inner)
+            AST.QueryBodySelect core -> selectRow core
+            AST.QueryBodyFrom core -> selectRow core
+            _ -> Nothing
+
+        selectRow core = do
+            let items = AST.selectItems core
+            guard (isNothing (AST.selectInto core) && not (null items) && all explicitItem items)
+            let spans = [(spanStart sp, spanEnd sp) | L sp _ <- items]
+            pure [V.fromList (map (fmap (shiftPair shift)) (commaDeleteSpans table spans))]
+
+        explicitItem = explicitExpr . locValue . AST.selectItemExpr . locValue
+        explicitExpr = \case
+            AST.ExprStar -> False
+            AST.ExprQualifiedStar _ -> False
+            AST.ExprFieldStar _ -> False
+            AST.ExprWildcardModifier {} -> False
+            AST.ExprParen inner -> explicitExpr (locValue inner)
+            AST.ExprCall (L _ call) ->
+                all ((`notElem` ["columns", "unnest"]) . T.toLower . unquoteNamePart . locValue) $
+                    AST.nameParts (locValue (AST.functionName call))
+            _ -> True
+
+localProjections :: IdentifierRules -> TokenTable -> AST.Statement -> [ProjectionColumns]
+localProjections rules tokens stmt = case stmt of
+    AST.StatementQuery (L _ query) -> positional query ++ ctes query
+    AST.StatementInsert (L _ ins) | AST.InsertQuery (L _ query) <- AST.insertSource ins -> ctes query
+    AST.StatementCreate (L _ create)
+        | AST.CreateViewObject view <- locValue (AST.createObject create)
+        , AST.ViewBodyQuery (L _ query) <- AST.createViewBody view ->
+            let name = Core.Name <$> namePartsWith rules IdentRelation (locValue (AST.createViewName view))
+             in maybe [] (\relation -> named relation (AST.createViewColumns view) query) name ++ ctes query
+    _ -> []
+    where
+        positional query = case queryProjectionRows 0 tokens query of
+            Just rows@(_ : _ : _) -> [ProjectionColumns (Core.Name []) Nothing rows]
+            _ -> []
+
+        named relation columns query = maybe [] pure do
+            spans <- insertListItemSpans 0 tokens columns
+            guard (length spans >= 2)
+            rows <- queryProjectionRows 0 tokens query
+            let names = map (canonicalIdentWith rules IdentColumn . locValue) columns
+                aliases = V.fromList (zip names (commaDeleteSpans tokens spans))
+            pure (ProjectionColumns relation (Just aliases) rows)
+
+        ctes q =
+            [ projection
+            | L _ withClause <- maybe [] pure (AST.queryWith q)
+            , L _ cte <- AST.withCtes withClause
+            , let relation = Core.Name [canonicalIdentWith rules IdentRelation (locValue (AST.cteName cte))]
+            , AST.CteQuery (L _ inner) <- [locValue (AST.cteBody cte)]
+            , projection <- named relation (AST.cteColumns cte) inner ++ ctes inner
+            ]
 
 commonWidth :: [Vector a] -> Maybe Int
 commonWidth [] = Nothing

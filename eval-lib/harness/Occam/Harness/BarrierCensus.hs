@@ -159,6 +159,7 @@ scopeName = \case
     SchemaScope _ -> "schema"
     ObjectScope _ -> "object"
     SessionStateScope -> "session"
+    SessionConfigKeyScope _ -> "session_config"
     TransactionStateScope -> "transaction"
     UserVariableScope _ -> "user_variable"
 

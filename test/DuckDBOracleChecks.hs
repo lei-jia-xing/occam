@@ -4,8 +4,18 @@ import Data.Aeson (Value (..), eitherDecodeStrict', encode)
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as BSL
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IntMap.Strict qualified as IntMap
+import Data.Set qualified as Set
 import Data.Text qualified as T
-import Occam.Core (OracleOutcome (..), ResultStatement (..))
+import Occam.Core (
+    Ident (..),
+    Name (..),
+    NameRef (..),
+    OracleOutcome (..),
+    RelationFootprint (..),
+    ResultStatement (..),
+    ResultTrace (..),
+ )
 import Occam.Oracle (OracleObservation (..))
 import Occam.Oracle.DuckDB (
     DuckDBContract (..),
@@ -13,6 +23,7 @@ import Occam.Oracle.DuckDB (
     duckdbContractOracleTimeout,
     executeDuckDBCandidateTimeout,
     generateDuckDBContractTimeout,
+    generateDuckDBContractWithFootprintTrace,
     generateDuckDBContractWithResultStatement,
     generateDuckDBContractWithTrace,
     isDuckDBAvailable,
@@ -42,6 +53,21 @@ tests =
                     \SELECT id, name, active FROM items;"
             res <- executeDuckDBCandidateTimeout testDuckDBTimeoutMicros sql
             assertEqual "rowset matches" (Right [[Number 42, String "widget", Bool True]]) res
+        , testCase "DuckDB preflight observes scanned and updated relations" $ do
+            let sql = "CREATE TABLE t(x INT); INSERT INTO t VALUES (1); UPDATE t SET x=2; SELECT x FROM t;"
+                table = NameRef (Name [Ident "memory", Ident "main", Ident "t"]) False
+            (_, trace) <-
+                generateDuckDBContractWithFootprintTrace testDuckDBTimeoutMicros sql
+                    >>= either (assertFailure . T.unpack) pure
+            let footprints = traceRelationFootprints trace
+            assertEqual
+                "UPDATE writes the single scanned target"
+                (Just (Set.singleton table))
+                (footprintWrites <$> IntMap.lookup 2 footprints)
+            assertEqual
+                "SELECT reads the scanned table"
+                (Just (Set.singleton table))
+                (footprintReads <$> IntMap.lookup 3 footprints)
         , testCase "duckdbContractOracle accepts matching and rejects invalid SQL" $ do
             available <- isDuckDBAvailable
             assertBool "DuckDB library must be detected and available" available

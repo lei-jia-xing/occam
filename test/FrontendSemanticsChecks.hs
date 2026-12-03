@@ -408,8 +408,12 @@ mysqlAndMariaDbTests =
             facts <- parseSingleFacts MySQL "SET optimizer_switch=\"semijoin=off\";"
             assertEqual
                 "unquoted session text"
-                [SetVariable ScopeSession (Name [Ident "optimizer_switch"]) (SessionText "semijoin=off")]
+                [SetSessionConfigKey "optimizer_switch" (SessionText "semijoin=off")]
                 (factSession facts)
+            assertEqual
+                "only the named optimizer setting is scoped"
+                [SessionConfigKeyScope "optimizer_switch"]
+                (map barrierScope (factBarriers facts))
         , testCase "implicit commits fire on permanent DDL and not on CREATE TEMPORARY TABLE" do
             fPerm <- parseSingleFacts MySQL "CREATE TABLE t (a INT);"
             assertEqual "pre commit" [TxCommit False] (factPreTx fPerm)

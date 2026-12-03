@@ -99,6 +99,7 @@ barrierKeysForScope session catalog scope =
     case scope of
         GlobalScope -> [GlobalBarrierKey]
         SessionStateScope -> [SessionBarrierKey]
+        SessionConfigKeyScope key -> [SessionConfigBarrierKey key]
         TransactionStateScope -> [TransactionBarrierKey]
         RelationScope relation ->
             map RelationBarrierKey (resolveRelationKeys session catalog relation)

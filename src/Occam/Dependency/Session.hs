@@ -44,6 +44,8 @@ applySessionEffects _ effects eval =
         applyEffect current (SetSqliteForeignKeys _)
             | evalTransactionActive current =
                 addDeps (boundaryDeps current) current
+        applyEffect current effect@(SetSessionConfigKey key _) = applyKey current effect key
+        applyEffect current effect@(ResetSessionConfigKey key) = applyKey current effect key
         applyEffect current effect =
             let session' = applySessionEffect effect (evalSession current)
                 deps = case effect of
@@ -61,6 +63,11 @@ applySessionEffects _ effects eval =
                     , evalSessionTouched = True
                     }
         boundaryDeps = maybe Set.empty Set.singleton . evalTransactionBoundary
+        applyKey current effect key =
+            current
+                { evalSession = applySessionEffect effect (evalSession current)
+                , evalTouches = Set.insert (SessionConfigBarrierKey key) (evalTouches current)
+                }
         searchPathDeps current session =
             Set.unions [namespaceDeps (evalCatalog current) parts | Name parts <- effectiveSearchPath session]
 
@@ -70,6 +77,8 @@ applySessionEffect effect session =
     case effect of
         SetVariable scope name value ->
             setVariable scope (nameText name) value session
+        SetSessionConfigKey key value -> setVariable ScopeSession key value session
+        ResetSessionConfigKey key -> session {sessVariables = Map.delete key (sessVariables session)}
         SetSearchPath scope path ->
             setSearchPath scope path session
         SetNamespace scope prefix ->

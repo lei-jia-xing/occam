@@ -227,6 +227,97 @@ int occam_sqlite_authorizer(
     }
 }
 
+typedef struct occam_sqlite_access {
+    struct occam_sqlite_access *next;
+    const char *table;
+    int ordinal;
+    int kind; /* 0: effect needs a fence, 1: read, 2: write */
+    char names[]; /* database followed by table */
+} occam_sqlite_access;
+
+typedef struct {
+    int *dirty;
+    int ordinal;
+    int incomplete;
+    occam_sqlite_access *head;
+} occam_sqlite_footprints;
+
+occam_sqlite_footprints *occam_sqlite_footprints_create(int *dirty) {
+    occam_sqlite_footprints *trace = calloc(1, sizeof(*trace));
+    if (trace) {
+        trace->dirty = dirty;
+    }
+    return trace;
+}
+
+void occam_sqlite_footprints_destroy(occam_sqlite_footprints *trace) {
+    if (trace) {
+        while (trace->head) {
+            occam_sqlite_access *event = trace->head;
+            trace->head = event->next;
+            free(event);
+        }
+        free(trace);
+    }
+}
+
+int occam_sqlite_footprint_authorizer(
+    void *context, int op, const char *table, const char *column, const char *database, const char *source
+) {
+    occam_sqlite_footprints *trace = context;
+    int result = occam_sqlite_authorizer(trace->dirty, op, table, column, database, source);
+    if (trace->incomplete || op == 21 /* SQLITE_SELECT */ || op == 33 /* SQLITE_RECURSIVE */) {
+        return result;
+    }
+    int kind = 0;
+    if (database && table && !ascii_eq_ci(table, "sqlite_schema") && !ascii_eq_ci(table, "sqlite_master")) {
+        if (op == 20 /* SQLITE_READ */) {
+            kind = 1;
+        } else if (op == 9 || op == 18 || op == 23) { /* DELETE / INSERT / UPDATE */
+            kind = 2;
+        }
+    }
+    if (!kind) {
+        database = "";
+        table = "";
+    }
+    size_t db_size = strlen(database) + 1;
+    size_t table_size = strlen(table) + 1;
+    if (db_size > SIZE_MAX - sizeof(occam_sqlite_access) ||
+        table_size > SIZE_MAX - sizeof(occam_sqlite_access) - db_size) {
+        trace->incomplete = 1;
+        return result;
+    }
+    occam_sqlite_access *event = malloc(sizeof(*event) + db_size + table_size);
+    if (!event) {
+        trace->incomplete = 1;
+        return result;
+    }
+    memcpy(event->names, database, db_size);
+    memcpy(event->names + db_size, table, table_size);
+    event->table = event->names + db_size;
+    event->ordinal = trace->ordinal;
+    event->kind = kind;
+    event->next = trace->head;
+    trace->head = event;
+    return result;
+}
+
+const occam_sqlite_access *occam_sqlite_footprint_next(
+    const occam_sqlite_footprints *trace, const occam_sqlite_access *previous,
+    int *ordinal, int *kind, const char **database, const char **table
+) {
+    const occam_sqlite_access *event = trace && !trace->incomplete ?
+        (previous ? previous->next : trace->head) : NULL;
+    if (event) {
+        *ordinal = event->ordinal;
+        *kind = event->kind;
+        *database = event->names;
+        *table = event->table;
+    }
+    return event;
+}
+
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
 typedef struct sqlite3_backup sqlite3_backup;
@@ -300,6 +391,7 @@ int occam_sqlite_reset(sqlite3 *db, sqlite3 *tmpl, int *dirty_ptr) {
  */
 int occam_sqlite_next_result(
     sqlite3 *db,
+    occam_sqlite_footprints *footprints,
     const char *base,
     const char *start,
     const char *end,
@@ -312,6 +404,9 @@ int occam_sqlite_next_result(
 ) {
     int sql_limit = sqlite3_limit(db, 1 /* SQLITE_LIMIT_SQL_LENGTH */, -1);
     while (start < end) {
+        if (footprints) {
+            footprints->ordinal = ordinal;
+        }
         sqlite3_stmt *stmt = NULL;
         const char *tail = start;
         ptrdiff_t rem = end - start;
@@ -655,6 +750,19 @@ static int backup_db_main(sqlite3 *dest, sqlite3 *src, occam_sqlite_deadline *de
  *   3 = timeout (progress handler deadline) or interrupt
  *   4 = infrastructure error (OOM / NULL column name / backup failure)
  */
+static int sqlite_error_has_reusable_prefix(int rc) {
+    switch (rc & 0xff) {
+        case 1:  /* SQLITE_ERROR (SQL compilation/evaluation) */
+        case 19: /* SQLITE_CONSTRAINT */
+        case 20: /* SQLITE_MISMATCH */
+        case 23: /* SQLITE_AUTH */
+        case 25: /* SQLITE_RANGE */
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 int occam_sqlite_run_and_match(
     sqlite3 *db,
     int *dirty_ptr,
@@ -744,7 +852,7 @@ int occam_sqlite_run_and_match(
             if (rc == 9 /* SQLITE_INTERRUPT */) {
                 status = 3;
             } else {
-                if (tail > start && tail <= end && tail[-1] == ';') {
+                if (sqlite_error_has_reusable_prefix(rc) && tail > start && tail <= end && tail[-1] == ';') {
                     *out_fail_end_offset = (int)(tail - base);
                 }
                 status = 2;
@@ -769,7 +877,7 @@ int occam_sqlite_run_and_match(
                 if (rc == 9 /* SQLITE_INTERRUPT */) {
                     status = 3;
                 } else {
-                    if (tail > base && tail <= end && tail[-1] == ';') {
+                    if (sqlite_error_has_reusable_prefix(rc) && tail > base && tail <= end && tail[-1] == ';') {
                         *out_fail_end_offset = (int)(tail - base);
                     }
                     status = 2;
@@ -792,7 +900,7 @@ int occam_sqlite_run_and_match(
                 if (step_rc == 9 /* SQLITE_INTERRUPT */) {
                     status = 3;
                 } else {
-                    if (tail > base && tail <= end && tail[-1] == ';') {
+                    if (sqlite_error_has_reusable_prefix(step_rc) && tail > base && tail <= end && tail[-1] == ';') {
                         *out_fail_end_offset = (int)(tail - base);
                     }
                     status = 2;

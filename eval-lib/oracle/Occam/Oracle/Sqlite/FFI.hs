@@ -5,6 +5,7 @@
 module Occam.Oracle.Sqlite.FFI (
     SqliteCache,
     SqliteConn (..),
+    SqliteFootprints,
     c_checkSql,
     c_hasNondetKeyword,
     c_occamSqliteBuildCkpts,
@@ -19,19 +20,27 @@ module Occam.Oracle.Sqlite.FFI (
     dirtyPragma,
     dirtyTemp,
     resetSqliteConn,
+    readSqliteFootprints,
     splitStatements,
     withPooledSqliteConn,
+    withSqliteFootprints,
     withSqliteDeadline,
 ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Control.Exception (mask, onException, uninterruptibleMask_)
+import Control.Exception (bracket, bracket_, mask, onException, uninterruptibleMask_)
 import Control.Monad (unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
-import Data.Char (isSpace)
+import Data.Char (isAsciiUpper, isSpace, toLower)
 import Data.IORef (IORef, newIORef)
 import Data.Int (Int64)
+import Data.IntMap.Strict (IntMap)
+import Data.IntMap.Strict qualified as IntMap
+import Data.Maybe (fromMaybe)
+import Data.Set qualified as Set
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Word (Word8)
 import Database.SQLite3 (close, exec, open)
 import Database.SQLite3.Bindings (CDatabase, CStatement)
@@ -39,20 +48,26 @@ import Database.SQLite3.Direct qualified as Direct
 import Foreign (
     FunPtr,
     Ptr,
+    alloca,
     castPtr,
     free,
     malloc,
     nullFunPtr,
     nullPtr,
+    peek,
     poke,
  )
 import Foreign.C.String (CString)
 import Foreign.C.Types (CInt (..), CSize (..))
 import GHC.Clock (getMonotonicTimeNSec)
+import Occam.Core (Ident (..), Name (..), NameRef (..), RelationFootprint (..))
 import System.IO.Unsafe (unsafePerformIO)
 
 -- | Phantom tag representing an opaque C @occam_sqlite_cache@ handle.
 data SqliteCache
+
+data SqliteFootprints
+data SqliteAccess
 
 -- | Reusable in-memory SQLite connection paired with its template DB, C authorizer dirty flag, and checkpoint cache.
 data SqliteConn = SqliteConn
@@ -85,6 +100,25 @@ foreign import ccall unsafe "sqlite3_complete"
 
 foreign import ccall "&occam_sqlite_authorizer"
     sharedAuthorizer :: FunPtr Authorizer
+
+foreign import ccall "&occam_sqlite_footprint_authorizer"
+    footprintAuthorizer :: FunPtr Authorizer
+
+foreign import ccall unsafe "occam_sqlite_footprints_create"
+    createFootprints :: Ptr CInt -> IO (Ptr SqliteFootprints)
+
+foreign import ccall unsafe "occam_sqlite_footprints_destroy"
+    destroyFootprints :: Ptr SqliteFootprints -> IO ()
+
+foreign import ccall unsafe "occam_sqlite_footprint_next"
+    nextAccess ::
+        Ptr SqliteFootprints ->
+        Ptr SqliteAccess ->
+        Ptr CInt ->
+        Ptr CInt ->
+        Ptr CString ->
+        Ptr CString ->
+        IO (Ptr SqliteAccess)
 
 foreign import ccall unsafe "sqlite3_set_authorizer"
     setAuthorizer :: Ptr CDatabase -> FunPtr Authorizer -> Ptr () -> IO CInt
@@ -139,6 +173,7 @@ foreign import ccall safe "occam_sqlite_build_ckpts"
 foreign import ccall safe "occam_sqlite_next_result"
     c_occamSqliteNextResult ::
         Ptr CDatabase ->
+        Ptr SqliteFootprints ->
         CString ->
         CString ->
         CString ->
@@ -149,6 +184,56 @@ foreign import ccall safe "occam_sqlite_next_result"
         Ptr (Ptr CStatement) ->
         Ptr CInt ->
         IO CInt
+
+-- | Install the tracing authorizer only during a preflight execution.
+withSqliteFootprints :: SqliteConn -> (Ptr SqliteFootprints -> IO a) -> IO a
+withSqliteFootprints conn action =
+    bracket (createFootprints (scDirtyPtr conn)) destroyFootprints $ \trace ->
+        if trace == nullPtr
+            then action nullPtr
+            else
+                bracket_
+                    (install footprintAuthorizer (castPtr trace))
+                    (install sharedAuthorizer (castPtr (scDirtyPtr conn)))
+                    (action trace)
+    where
+        Direct.Database db = scDb conn
+        install auth context = do
+            status <- setAuthorizer db auth context
+            unless (status == 0) (ioError (userError "Could not install SQLite authorizer"))
+
+readSqliteFootprints :: Ptr SqliteFootprints -> IO (IntMap RelationFootprint)
+readSqliteFootprints trace
+    | trace == nullPtr = pure IntMap.empty
+    | otherwise = alloca $ \ord -> alloca $ \kind -> alloca $ \database -> alloca $ \table ->
+        let visit previous !footprints = do
+                event <- nextAccess trace previous ord kind database table
+                if event == nullPtr
+                    then pure footprints
+                    else do
+                        index <- fromIntegral <$> peek ord
+                        access <- peek kind
+                        relation <-
+                            if access == 0
+                                then pure Nothing
+                                else do
+                                    db <- decodeName =<< peek database
+                                    name <- decodeName =<< peek table
+                                    pure $ do
+                                        schema <- db
+                                        rel <- name
+                                        let temporary = schema == Ident "temp"
+                                        pure (NameRef (Name [schema, rel]) temporary)
+                        let update prior = case (access, relation) of
+                                (1, Just ref) -> prior {footprintReads = Set.insert ref (footprintReads prior)}
+                                (2, Just ref) -> prior {footprintWrites = Set.insert ref (footprintWrites prior)}
+                                _ -> prior {footprintOpaque = True}
+                        visit event (IntMap.alter (Just . update . fromMaybe emptyFootprint) index footprints)
+         in visit nullPtr IntMap.empty
+    where
+        emptyFootprint = RelationFootprint Set.empty Set.empty False
+        decodeName ptr = either (const Nothing) (Just . Ident . T.map lowerAscii) . TE.decodeUtf8' <$> BSC.packCString ptr
+        lowerAscii c = if isAsciiUpper c then toLower c else c
 
 foreign import ccall unsafe "occam_sqlite_check_sql"
     c_checkSql :: Ptr Word8 -> CSize -> IO CInt

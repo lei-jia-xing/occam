@@ -92,6 +92,7 @@ import Occam.Pool (
     poolCancelled,
     withCandidateCountCleanup,
  )
+import Occam.Reducer.Config (ExactDomain (..), ReductionEvidence (..))
 
 -- | Execute an evaluated reduction workflow.
 runEvaluatedReduction ::
@@ -262,6 +263,13 @@ runEvaluationRequestWithKey candidateKey timeoutMicros observe validate request 
             case auditResult of
                 Just result -> result == finalSQL
                 Nothing -> False
+        exactClaim = case reductionOutcome of
+            Right
+                (Just ReductionActionResult {evidence = Just (ExactReductionEvidence bytes _ domain)})
+                    | bytes == finalSQL -> Just $ case domain of
+                        OriginalStatementDomain -> OriginalStatementDeletionOptimal
+                        RewriteDomain -> ReachableRewriteOptimal
+            _ -> Nothing
     attempts <- poolAttempts pool
     let validationCallLimit = maybe 2 (min 2 . max 0 . subtract attempts) remainingCalls
     validationPassed <- runValidationPhase env state finalSQL skipValidation validationCallLimit
@@ -297,6 +305,10 @@ runEvaluationRequestWithKey candidateKey timeoutMicros observe validate request 
             finalEvaluationStatus status validationPassed validationRejected validationObservations
         finalFailure =
             finalEvaluationFailure failure validationRejected validationPassed validationObservations
+        claim
+            | validationPassed, Just exact <- exactClaim = exact
+            | validationPassed && auditCompleted && auditResultIsFinal = StatementDeletionOneMinimal
+            | otherwise = MinimalityNotEstablished
         metrics =
             EvaluationMetrics
                 { runStatus = finalStatus
@@ -336,10 +348,7 @@ runEvaluationRequestWithKey candidateKey timeoutMicros observe validate request 
                 , auditChecks = auditChecks
                 , auditCompleted = auditCompleted
                 , auditSkipped = auditSkipped
-                , minimalityClaim =
-                    if validationPassed && auditCompleted && auditResultIsFinal
-                        then StatementDeletionOneMinimal
-                        else MinimalityNotEstablished
+                , minimalityClaim = claim
                 , curve = if collectCurve then curve else []
                 , stages = stages
                 , costAttribution = costAttribution

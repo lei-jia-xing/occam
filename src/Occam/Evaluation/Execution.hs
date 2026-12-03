@@ -54,6 +54,8 @@ import Occam.Reducer (
     ReductionStage (..),
     StageEvent (..),
     StageReporter,
+    evidenceAuditMinimal,
+    evidenceBytes,
     reductionStageName,
     statementAuditWithLogger,
  )
@@ -188,8 +190,13 @@ runAuditPhase ::
 runAuditPhase env state pool reporter evidence = do
     auditInput <- evalAccepted <$> readIORef state
     case evidence of
-        Just ReductionEvidence {..}
-            | evidenceAuditMinimal && evidenceBytes == auditInput ->
+        Just (ExactReductionEvidence bytes confirmed _)
+            | BS.length bytes <= BS.length auditInput ->
+                if confirmed
+                    then skipAuditPhase env state bytes
+                    else modifyEvalState state (\s -> s {evalAuditSkipped = True, evalAuditResult = Just bytes})
+        Just proof
+            | evidenceAuditMinimal proof && evidenceBytes proof == auditInput ->
                 skipAuditPhase env state auditInput
         _ -> executeAuditPhase env state pool reporter auditInput
 

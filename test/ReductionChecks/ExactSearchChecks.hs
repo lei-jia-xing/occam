@@ -72,7 +72,7 @@ checks =
                 assertEqual "same weight as exhaustive optimum" expected (cost (exactKept result))
                 assertEqual "no repeated probes" (length observed) (Set.size (Set.fromList observed))
     , testCase "Exact search can cross a single-deletion fixed point" $ do
-        let weights = IntMap.fromList [(1, 5), (2, 4), (3, 1)]
+        let weights = IntMap.fromList [(1, 1), (2, 2), (3, 5)]
             domain = IntMap.keysSet weights
             anchor = IntSet.singleton 3
             oracle kept = pure (if kept == domain || kept == anchor then OracleAccepted else OracleRejected)
@@ -88,6 +88,9 @@ checks =
         assertBool
             "certificate reduces the proof search"
             (exactSolverNodes certified < exactSolverNodes exactVerdicts)
+        assertBool
+            "certificate also saves oracle probes"
+            (exactProbes certified < exactProbes exactVerdicts)
     , testCase "Exact search preserves a smaller incumbent and can reintroduce an original edit" $ do
         let weights = IntMap.fromList [(1, 9), (2, 4), (3, 1)]
             incumbent = IntSet.singleton 1

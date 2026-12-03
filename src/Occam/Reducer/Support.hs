@@ -24,6 +24,7 @@ module Occam.Reducer.Support (
     timeTaggedStatementBuild,
     SQLAnalysis (..),
     analyzeSQL,
+    refineRuntimeAnalysis,
     changedStatementIds,
     dirtyStatementIds,
 ) where
@@ -39,6 +40,8 @@ import Data.ByteString qualified as BS
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
+import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
@@ -51,9 +54,22 @@ import Occam.Certificate (
     readEarlyRejectStats,
     recordEarlyRejectBuildNanos,
  )
-import Occam.Core.Semantics (SessionInit)
-import Occam.Core.Types (EarlyRejectReason (..), ResultTrace, Statement (..), StatementId (..))
-import Occam.Dependency (DependencyGraph (..), analyzeStatements)
+import Occam.Core.Semantics (
+    BarrierReason (..),
+    BarrierScope (..),
+    ScopedBarrier (..),
+    SemanticFacts (..),
+    SessionInit,
+ )
+import Occam.Core.Types (
+    EarlyRejectReason (..),
+    RelationFootprint (..),
+    ResultTrace (..),
+    Span (..),
+    Statement (..),
+    StatementId (..),
+ )
+import Occam.Dependency (DependencyGraph (..), analyzeStatements, buildGraph)
 import Occam.Logger (Logger, logDebug', logInfo')
 import Occam.Metrics (
     FamilyTag (..),
@@ -325,3 +341,41 @@ analyzeSQL parse logger dialect sql = do
             , analyzedGraph = graph
             , analyzedSession = initialSession
             }
+
+{- | Refine proposal edges when engine boundaries align and the observed
+statement has no non-relation effects. Certificates keep the original facts.
+-}
+refineRuntimeAnalysis :: ByteString -> ResultTrace -> SQLAnalysis -> SQLAnalysis
+refineRuntimeAnalysis sql trace analysis
+    | traceStatementCount trace == length statements
+    , not (IntMap.null (traceRelationFootprints trace))
+    , Just ends <- traceEndByteOffsets trace
+    , length ends == length statements
+    , and (zipWith3 agrees statements ends nextStarts)
+    , let changed = zipWith adjust [0 ..] statements
+    , any fst changed =
+        analysis {analyzedGraph = buildGraph (analyzedSession analysis) (map snd changed)}
+    | otherwise = analysis
+    where
+        statements = analyzedStatements analysis
+        nextStarts = map (spanStartByte . stmtSpan) (drop 1 statements) ++ [BS.length sql]
+        agrees stmt end next = spanEndByte (stmtSpan stmt) <= end && end <= next
+
+        adjust ordinal stmt =
+            let sid = stmtId stmt
+                facts = graphFacts (analyzedGraph analysis) Map.! sid
+                original = factBarriers facts
+                refined = case IntMap.lookup ordinal (traceRelationFootprints trace) of
+                    Just footprint
+                        | not (footprintOpaque footprint)
+                        , let relations = Set.union (footprintReads footprint) (footprintWrites footprint)
+                        , not (Set.null relations) ->
+                            concatMap (narrow relations) original
+                    _ -> original
+             in (refined /= original, (sid, facts {factBarriers = refined}))
+
+        narrow relations barrier
+            | barrierScope barrier == GlobalScope
+            , barrierReason barrier `elem` [UnmodeledRelationSourceBarrier, UnknownStatementBarrier] =
+                [barrier {barrierScope = RelationScope ref} | ref <- Set.toAscList relations]
+            | otherwise = [barrier]

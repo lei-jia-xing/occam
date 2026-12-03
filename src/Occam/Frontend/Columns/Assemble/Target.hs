@@ -1,6 +1,7 @@
 -- | Validation and construction of atomic column deletion bundles.
 module Occam.Frontend.Columns.Assemble.Target (
     createSites,
+    projectionTargets,
     blockedTarget,
     columnTarget,
 ) where
@@ -25,6 +26,7 @@ import Occam.Frontend.Columns.Analysis (
     InsertColumns (..),
     InsertList (..),
     InsertShape (..),
+    ProjectionColumns (..),
  )
 import Occam.Frontend.Columns.Assemble.Scope (activeGenerationName, tableInSchema)
 import Occam.Frontend.Columns.Assemble.Types (
@@ -115,26 +117,53 @@ insertContribution ins col ordinal createArity stmtId = case insertShape ins of
     ShapeExotic -> Left blockShape
     ShapeNeutral -> Right []
     ShapeSelectSource -> case insertExplicit ins of
-        Just list | Map.member col (insertListColumns list) -> Left blockShape
+        Just list -> explicitSites ProjectionItemSite list
         Nothing -> Left blockShape
-        _ -> Right []
     ShapePlainValues
         | null (insertRows ins) -> Left blockSpan
         | otherwise -> case insertExplicit ins of
-            Just list -> case Map.lookup col (insertListColumns list) of
-                Nothing -> Right []
-                Just Nothing -> Left blockAmbiguous
-                Just (Just (pos, Just (s, e)))
-                    | insertRowWidth ins == Just (insertListWidth list) ->
-                        (ColumnSite stmtId s e InsertListSite :) <$> traverse (rowSiteAt pos) (insertRows ins)
-                Just (Just _) -> Left blockSpan
+            Just list -> explicitSites ValuesItemSite list
             Nothing
                 | insertRowWidth ins /= Just createArity -> Left blockSpan
-                | otherwise -> traverse (rowSiteAt ordinal) (insertRows ins)
+                | otherwise -> traverse (rowSiteAt ValuesItemSite ordinal) (insertRows ins)
     where
-        rowSiteAt idx row = case row V.!? idx of
-            Just (Just (s, e)) -> Right (ColumnSite stmtId s e ValuesItemSite)
+        explicitSites kind list = case Map.lookup col (insertListColumns list) of
+            Nothing -> Right []
+            Just Nothing -> Left blockAmbiguous
+            Just (Just (pos, Just (s, e)))
+                | insertRowWidth ins == Just (insertListWidth list) ->
+                    (ColumnSite stmtId s e InsertListSite :) <$> traverse (rowSiteAt kind pos) (insertRows ins)
+            Just (Just _) -> Left blockSpan
+
+        rowSiteAt kind idx row = case row V.!? idx of
+            Just (Just (s, e)) -> Right (ColumnSite stmtId s e kind)
             _ -> Left blockSpan
+
+-- | Delete the same projection position from every branch and any output list.
+projectionTargets :: [UnitView] -> ByteString -> UnitView -> [ColumnTarget]
+projectionTargets views source view = concatMap targets (cuProjections (uvColumn view))
+    where
+        targets ProjectionColumns {..}
+            | first : rest <- projectionRows
+            , let width = V.length first
+            , width >= 2
+            , all ((== width) . V.length) rest
+            , all ((== width) . V.length) projectionAliases =
+                catMaybes [atPosition ordinal | ordinal <- [0 .. width - 1]]
+            | otherwise = []
+            where
+                atPosition ordinal = do
+                    items <- traverse (V.! ordinal) projectionRows
+                    (name, aliasSites) <- case projectionAliases of
+                        Nothing -> Just (Core.Ident "", [])
+                        Just aliases -> do
+                            let (ident, spanAt) = aliases V.! ordinal
+                            geometry <- spanAt
+                            pure (ident, [site OutputAliasSite geometry])
+                    sites <- validateSites views source (aliasSites ++ map (site ProjectionItemSite) items)
+                    pure (ColumnTarget projectionName name ordinal sites Nothing)
+
+        site kind (start, end) = ColumnSite (uvIndex view + 1) start end kind
 
 -- | Construct a column target blocked by a specific safety reason.
 blockedTarget :: Core.Name -> Core.Ident -> Int -> [ColumnSite] -> Text -> ColumnTarget

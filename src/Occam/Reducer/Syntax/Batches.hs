@@ -9,14 +9,14 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable as Foldable (foldl', for_)
 import Data.HashSet qualified as HashSet
-import Data.IORef (IORef, modifyIORef')
-import Data.IntSet qualified as IntSet
+import Data.IORef (IORef, modifyIORef', readIORef)
 import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Ord (Down (..))
+import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Occam.Certificate (checkEarlyRejectionBytesTracked)
-import Occam.Core.Types (Statement (..), StatementId (..))
 import Occam.Metrics (FamilyTag (..), recordCandidateBuildTiming)
 import Occam.Parser (
     ColumnTarget,
@@ -25,7 +25,7 @@ import Occam.Parser (
     StatementFacts (..),
     StatementUnit (..),
  )
-import Occam.Reducer.Config (DistributedBatchConfig (..), LiteralDeferralMode (..))
+import Occam.Reducer.Config (LiteralDeferralMode (..))
 import Occam.Reducer.Support (earlyExit, recordEarlyRejectSkip)
 import Occam.Reducer.Syntax.Execute (
     logAcceptedSyntaxEdit,
@@ -60,10 +60,16 @@ runCategoryBatches ::
 runCategoryBatches context stats currentSQL currentUnits phases bundles category
     | syntaxAstBatching context
     , category `elem` [EditClause, EditConstraint, EditType, EditExpression, EditLiteral] =
-        exhaustIndependentAstBatches context stats currentSQL currentUnits phases bundles category
+        run "independent-ast-batch" \units index ->
+            independentEditBatches category $
+                if category == EditLiteral
+                    then allNonRecursiveLiterals context units
+                    else phaseCandidates category index
     | category == EditLiteral && syntaxDistributedLiteralBatches context =
-        exhaustDistributedLiteralBatches context stats currentSQL currentUnits phases bundles
+        run "distributed-literal-batch" (\units _ -> distributedLiteralGroups context units)
     | otherwise = pure (currentSQL, currentUnits, phases, bundles)
+    where
+        run label groups = exhaustEditBatches context stats category label groups currentSQL currentUnits phases bundles
 
 unitNonRecursiveLiterals :: SyntaxContext -> StatementUnit -> [ParserEdit]
 unitNonRecursiveLiterals context unit =
@@ -98,58 +104,30 @@ unitEligibleLiterals context unit =
     , literalSavings edit > 0
     ]
 
-distributedLiteralGroups ::
-    SyntaxContext ->
-    Int ->
-    Map.Map (ByteString, Bool) IntSet.IntSet ->
-    Maybe (ByteString, Bool) ->
-    [StatementUnit] ->
-    [((ByteString, Bool), [[(Int, ParserEdit)]])]
-distributedLiteralGroups context maxBatch rejectedByRepl preferredRepl units =
-    sortOn groupOrder nonEmptyGroups
+-- | Select the largest saving per statement for each shared replacement.
+distributedLiteralGroups :: SyntaxContext -> [StatementUnit] -> [[ParserEdit]]
+distributedLiteralGroups context units =
+    [ sortOn parserEditStart edits
+    | (_, edits@(_ : _ : _)) <- sortOn groupOrder (Map.toList byRepl)
+    ]
     where
         byRepl = Foldable.foldl' addUnit Map.empty units
         addUnit groups unit =
-            let sid = unStatementId (stmtId (unitStatement unit))
-                bestPerRepl =
+            let bestPerRepl =
                     Map.fromListWith
                         (\new old -> if literalSavings new > literalSavings old then new else old)
                         [((parserEditReplacement e, parserEditStringLiteral e), e) | e <- unitEligibleLiterals context unit]
-                addEntry acc key edit
-                    | IntSet.member sid (Map.findWithDefault IntSet.empty key rejectedByRepl) = acc
-                    | otherwise = Map.insertWith (++) key [(sid, edit)] acc
+                addEntry acc key edit = Map.insertWith (++) key [edit] acc
              in Map.foldlWithKey' addEntry groups bestPerRepl
 
-        chunkEdits xs@(_ : _ : _) =
-            let (chunk, rest) = splitAt (max 2 maxBatch) xs
-             in chunk : chunkEdits rest
-        chunkEdits _ = []
-
-        chunkSavings = sum . map (literalSavings . snd)
-
-        nonEmptyGroups =
-            [ (key, sortOn (Down . chunkSavings) chunks)
-            | (key, revPairs) <- Map.toList byRepl
-            , let ordered = sortOn (Down . literalSavings . snd) (reverse revPairs)
-                  chunks = chunkEdits ordered
-            , not (null chunks)
-            ]
-
-        groupOrder (key@(repl, isStr), firstChunk : _) =
-            ( if preferredRepl == Just key then (0 :: Int) else 1
-            , deferLowYield && any (parserEditLowYield . snd) firstChunk
-            , Down (chunkSavings firstChunk)
+        groupOrder ((repl, isStr), edits) =
+            ( deferLowYield && any parserEditLowYield edits
+            , Down (sum (map literalSavings edits))
             , BS.length repl
             , isStr
             , repl
             )
-        groupOrder ((repl, isStr), []) = (2, False, Down 0, BS.length repl, isStr, repl)
         deferLowYield = syntaxDeferLiteralVariants context /= DeferLiteralsOff
-
-data BatchProbeOutcome
-    = BatchSkipped !(HashSet.HashSet ByteString)
-    | BatchRejected !(HashSet.HashSet ByteString)
-    | BatchAccepted !ByteString
 
 -- | Build, early-reject check, and test a single syntax batch candidate.
 probeSyntaxBatch ::
@@ -157,23 +135,26 @@ probeSyntaxBatch ::
     IORef SyntaxStats ->
     Int ->
     ByteString ->
-    HashSet.HashSet ByteString ->
     ParserEditCategory ->
+    Text ->
     [ParserEdit] ->
-    SyntaxCandidate ->
-    IO BatchProbeOutcome
-probeSyntaxBatch context stats unitCount sql seenRejected category batch candidate = evalContT do
+    IO (Maybe ByteString)
+probeSyntaxBatch context stats unitCount sql category label batch = evalContT do
+    let candidate = BatchCandidate category label batch
+    let rejected = syntaxRejectedBatches context
+    seenRejected <- liftIO (readIORef rejected)
     candidateBytes <- case applyParserEdits sql batch of
         Just b
             | BS.length b < BS.length sql && not (HashSet.member b seenRejected) -> pure b
-        _ -> earlyExit (BatchSkipped seenRejected)
+        _ -> earlyExit Nothing
     liftIO $ recordCandidateBuildTiming (syntaxStore context) (TagSyntax category label) 0
     earlyBytes <-
         liftIO $
             checkEarlyRejectionBytesTracked (syntaxTracker context) (syntaxCert context) True candidateBytes
     for_ earlyBytes \reason -> do
         liftIO $ recordEarlyRejectSkip (syntaxStore context) reason
-        earlyExit (BatchSkipped (HashSet.insert candidateBytes seenRejected))
+        liftIO $ modifyIORef' rejected (HashSet.insert candidateBytes)
+        earlyExit Nothing
     liftIO do
         (tested, elapsed, accepted) <-
             testSyntaxWindow context unitCount [(0, candidate, candidateBytes)]
@@ -181,93 +162,34 @@ probeSyntaxBatch context stats unitCount sql seenRejected category batch candida
         case accepted of
             Just (_, _, bytes) -> do
                 logAcceptedSyntaxEdit context candidate sql bytes
-                pure (BatchAccepted bytes)
-            Nothing -> pure (BatchRejected (HashSet.insert candidateBytes seenRejected))
-    where
-        label = case candidate of
-            BatchCandidate _ lbl _ -> lbl
-            _ -> "syntax-batch"
+                pure (Just bytes)
+            Nothing -> modifyIORef' rejected (HashSet.insert candidateBytes) >> pure Nothing
 
-{- | Try atomic cross-statement literal batches (at most one literal per statement
-per batch, sharing the same replacement) before the single-edit literal sweep.
-Refreshes accepted batches by reparsing only the touched statements through the
-Rust parser with a full parse fallback.
--}
-exhaustDistributedLiteralBatches ::
+-- | Subdivide failed batches until their remaining edits can be tested individually.
+exhaustEditBatches ::
     SyntaxContext ->
     IORef SyntaxStats ->
-    ByteString ->
-    [StatementUnit] ->
-    SyntaxIndex ->
-    [ColumnTarget] ->
-    IO (ByteString, [StatementUnit], SyntaxIndex, [ColumnTarget])
-exhaustDistributedLiteralBatches context stats initSQL initUnits initPhases initBundles
-    | null (drop (minStmts - 1) (filter (not . null . unitEligibleLiterals context) initUnits)) =
-        pure (initSQL, initUnits, initPhases, initBundles)
-    | otherwise = go initSQL initUnits initPhases initBundles HashSet.empty Map.empty Nothing
-    where
-        cfg = syntaxDistributedBatchConfig context
-        minStmts = max 2 (distributedMinStatements cfg)
-        maxBatch = max 2 (distributedMaxBatchSize cfg)
-        maxMisses = max 1 (distributedMaxMisses cfg)
-
-        go sql units phases bundles seenRejected rejectedByRepl preferredRepl =
-            let groups = distributedLiteralGroups context maxBatch rejectedByRepl preferredRepl units
-                firstPerGroup = [(k, b) | (k, b : _) <- groups]
-                nextChunks = [(k, b) | (k, _ : b : _) <- take 1 groups]
-                queue = take 2 firstPerGroup ++ nextChunks
-             in search sql units phases bundles seenRejected rejectedByRepl maxMisses queue
-
-        search sql units phases bundles _ _ misses _ | misses <= 0 = pure (sql, units, phases, bundles)
-        search sql units phases bundles _ _ _ [] = pure (sql, units, phases, bundles)
-        search sql units phases bundles seenRejected rejectedByRepl misses ((key, chunk) : rest) = do
-            let batch = map snd chunk
-                candidate = BatchCandidate EditLiteral "distributed-literal-batch" batch
-            probeSyntaxBatch context stats (length units) sql seenRejected EditLiteral batch candidate >>= \case
-                BatchSkipped seen' ->
-                    search sql units phases bundles seen' rejectedByRepl misses rest
-                BatchRejected seen' ->
-                    let sids = IntSet.fromList (map fst chunk)
-                        rejectedByRepl' = Map.insertWith IntSet.union key sids rejectedByRepl
-                     in search sql units phases bundles seen' rejectedByRepl' (misses - 1) rest
-                BatchAccepted bytes -> do
-                    (nextUnits, nextPhases, nextBundles) <-
-                        updateSyntaxBatchSnapshot context EditLiteral units phases bundles batch bytes
-                    let rejectedByRepl' = Map.filterWithKey (\k _ -> k == key) rejectedByRepl
-                    go bytes nextUnits nextPhases nextBundles seenRejected rejectedByRepl' (Just key)
-
--- | Try independent AST edit batches with DDMin-style recursive subdivision on rejection.
-exhaustIndependentAstBatches ::
-    SyntaxContext ->
-    IORef SyntaxStats ->
-    ByteString ->
-    [StatementUnit] ->
-    SyntaxIndex ->
-    [ColumnTarget] ->
     ParserEditCategory ->
+    Text ->
+    ([StatementUnit] -> SyntaxIndex -> [[ParserEdit]]) ->
+    ByteString ->
+    [StatementUnit] ->
+    SyntaxIndex ->
+    [ColumnTarget] ->
     IO (ByteString, [StatementUnit], SyntaxIndex, [ColumnTarget])
-exhaustIndependentAstBatches context stats initSQL initUnits initPhases initBundles category =
-    go initSQL initUnits initPhases initBundles HashSet.empty
+exhaustEditBatches context stats category label batches = go
     where
-        go sql units phases bundles seenRejected =
-            let categoryEdits
-                    | category == EditLiteral = allNonRecursiveLiterals context units
-                    | otherwise = phaseCandidates category phases
-                batches = independentEditBatches category categoryEdits
-             in search sql units phases bundles seenRejected (8 :: Int) batches
-
-        search sql units phases bundles _ misses _ | misses <= 0 = pure (sql, units, phases, bundles)
-        search sql units phases bundles _ _ [] = pure (sql, units, phases, bundles)
-        search sql units phases bundles seenRejected misses (batch : rest) = do
-            let candidate = BatchCandidate category "independent-ast-batch" batch
-            probeSyntaxBatch context stats (length units) sql seenRejected category batch candidate >>= \case
-                BatchSkipped seen' ->
-                    search sql units phases bundles seen' misses rest
-                BatchRejected seen' ->
-                    let (left, right) = splitAt (length batch `div` 2) batch
-                        subdivisions = [sub | sub <- [left, right], length sub >= 2]
-                     in search sql units phases bundles seen' (misses - 1) (subdivisions ++ rest)
-                BatchAccepted bytes -> do
-                    (nextUnits, nextPhases, nextBundles) <-
-                        updateSyntaxBatchSnapshot context category units phases bundles batch bytes
-                    go bytes nextUnits nextPhases nextBundles seenRejected
+        go sql units phases bundles = search (Seq.fromList (batches units phases))
+            where
+                search pending = case Seq.viewl pending of
+                    Seq.EmptyL -> pure (sql, units, phases, bundles)
+                    batch Seq.:< rest ->
+                        probeSyntaxBatch context stats (length units) sql category label batch >>= \case
+                            Nothing ->
+                                let (left, right) = splitAt (length batch `div` 2) batch
+                                    subdivisions = [sub | sub@(_ : _ : _) <- [left, right]]
+                                 in search (Foldable.foldl' (Seq.|>) rest subdivisions)
+                            Just bytes -> do
+                                (nextUnits, nextPhases, nextBundles) <-
+                                    updateSyntaxBatchSnapshot context category units phases bundles batch bytes
+                                go bytes nextUnits nextPhases nextBundles

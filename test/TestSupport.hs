@@ -26,7 +26,7 @@ import System.Exit (ExitCode (..))
 import System.IO (hClose, openTempFile)
 
 emptySemanticFacts :: SemanticFacts
-emptySemanticFacts = SemanticFacts [] [] [] [] []
+emptySemanticFacts = SemanticFacts [] [] [] [] [] False
 
 -- | Create a path that does not exist yet and clean it up afterwards.
 withSentinelPath :: (FilePath -> IO a) -> IO a

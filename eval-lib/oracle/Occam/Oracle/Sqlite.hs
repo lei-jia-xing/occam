@@ -8,6 +8,7 @@ module Occam.Oracle.Sqlite (
     generateSqliteContractTimeout,
     generateSqliteContractWithResultStatement,
     generateSqliteContractWithTrace,
+    generateSqliteContractWithFootprintTrace,
     executeSqliteCandidate,
     executeSqliteCandidateTimeout,
     executeSqliteCandidateDetailedTimeout,
@@ -17,6 +18,7 @@ module Occam.Oracle.Sqlite (
     sqliteContractObservationTimeout,
     prepareSqliteContractObserver,
     prepareSqliteContractObserverWithTrace,
+    prepareSqliteContractObserverWithEvidence,
     prepareFreshSqliteContractObserver,
     splitStatements,
     sqlDataToValue,
@@ -36,6 +38,7 @@ import Data.Bifunctor (second)
 import Data.ByteString (ByteString)
 import Data.Foldable (for_)
 import Data.Text (Text)
+import Occam.Certificate (NativeFailure)
 import Occam.Core (Oracle, ResultStatement (..), ResultTrace (..), traceResultStatement)
 import Occam.Oracle (OracleObservation (..), observationOutcome)
 import Occam.Oracle.Result (ResultSet (..))
@@ -53,6 +56,7 @@ import Occam.Oracle.Sqlite.Result (
     SqliteRun (..),
     buildSqliteTrace,
     encodeSqliteExpected,
+    executeSqliteFootprintRunWithin,
     executeSqliteRun,
     executeSqliteRunWithin,
     sqlDataToValue,
@@ -120,9 +124,20 @@ generateSqliteContractWithResultStatement micros sql =
 -- | Generate a SQLite contract together with a full execution 'ResultTrace' and checkpoints.
 generateSqliteContractWithTrace ::
     Int -> ByteString -> IO (Either Text (SqliteContract, ResultTrace))
-generateSqliteContractWithTrace micros sql =
+generateSqliteContractWithTrace = generateContractWithRun (executeSqliteRunWithin False)
+
+generateSqliteContractWithFootprintTrace ::
+    Int -> ByteString -> IO (Either Text (SqliteContract, ResultTrace))
+generateSqliteContractWithFootprintTrace = generateContractWithRun executeSqliteFootprintRunWithin
+
+generateContractWithRun ::
+    (IO Int -> ByteString -> IO (Either SqliteError (Maybe SqliteRun))) ->
+    Int ->
+    ByteString ->
+    IO (Either Text (SqliteContract, ResultTrace))
+generateContractWithRun runWithin micros sql =
     withSqliteDeadline micros (Left "timeout") $ \remaining -> do
-        res <- executeSqliteRunWithin False remaining sql
+        res <- runWithin remaining sql
         case res of
             Left SqliteTimeout -> pure (Left "timeout")
             Left (SqliteExecutionError err) -> pure (Left err)
@@ -163,19 +178,30 @@ prepareSqliteContractObserverWithTrace ::
     SqliteContract ->
     (ByteString -> IO ()) ->
     (ByteString -> IO (OracleObservation, Maybe ResultTrace))
-prepareSqliteContractObserverWithTrace = prepareSqliteObserver False
+prepareSqliteContractObserverWithTrace needTrace micros contract record =
+    prepareSqliteContractObserverWithEvidence needTrace micros contract (\bytes _ -> record bytes)
+
+-- | Include deterministic failure ordinals and missing-symbol diagnostics.
+prepareSqliteContractObserverWithEvidence ::
+    Bool ->
+    Int ->
+    SqliteContract ->
+    (ByteString -> NativeFailure -> IO ()) ->
+    ByteString ->
+    IO (OracleObservation, Maybe ResultTrace)
+prepareSqliteContractObserverWithEvidence = prepareSqliteObserver False
 
 -- | Prepare a stateless observer creating a fresh database per invocation (used for validation).
 prepareFreshSqliteContractObserver :: Int -> SqliteContract -> ByteString -> IO OracleObservation
 prepareFreshSqliteContractObserver micros contract =
-    fmap fst . prepareSqliteObserver True False micros contract (const (pure ()))
+    fmap fst . prepareSqliteObserver True False micros contract (\_ _ -> pure ())
 
 prepareSqliteObserver ::
     Bool ->
     Bool ->
     Int ->
     SqliteContract ->
-    (ByteString -> IO ()) ->
+    (ByteString -> NativeFailure -> IO ()) ->
     ByteString ->
     IO (OracleObservation, Maybe ResultTrace)
 prepareSqliteObserver fresh needTrace micros contract =

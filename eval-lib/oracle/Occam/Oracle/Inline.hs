@@ -13,19 +13,21 @@ import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import GHC.Clock (getMonotonicTimeNSec)
-import Occam.Certificate (FailingPrefixCache, recordFailingPrefix)
+import Occam.Certificate (FailingPrefixCache, recordNativeFailingPrefix)
 import Occam.Core (ResultTrace)
 import Occam.Evaluation (EvaluationObserver)
 import Occam.Oracle (OracleObservation (OracleFinished), OracleObservationDetails (..))
 import Occam.Oracle.DuckDB (
+    generateDuckDBContractWithFootprintTrace,
     generateDuckDBContractWithTrace,
     prepareDuckDBContractObserver,
-    prepareDuckDBContractObserverWithReplay,
+    prepareDuckDBContractObserverWithEvidence,
  )
 import Occam.Oracle.Sqlite (
+    generateSqliteContractWithFootprintTrace,
     generateSqliteContractWithTrace,
     prepareFreshSqliteContractObserver,
-    prepareSqliteContractObserverWithTrace,
+    prepareSqliteContractObserverWithEvidence,
  )
 import Occam.Parser (SQLDialect (..))
 import System.Exit (ExitCode (ExitSuccess))
@@ -83,21 +85,23 @@ prepareResultOracleWithValidation ::
     IO (Either Text (OracleObservationDetails, EvaluationObserver, EvaluationObserver))
 prepareResultOracleWithValidation needTrace mFailCache rememberTrace dialect micros sql = do
     start <- getMonotonicTimeNSec
-    let onFail = maybe (const (pure ())) recordFailingPrefix mFailCache
+    let onFail = maybe (\_ _ -> pure ()) recordNativeFailingPrefix mFailCache
     prepared <- case dialect of
         SQLite -> do
-            result <- generateSqliteContractWithTrace micros sql
+            let generate = if needTrace then generateSqliteContractWithFootprintTrace else generateSqliteContractWithTrace
+            result <- generate micros sql
             pure $
                 result <&> \(contract, trace) ->
-                    ( prepareSqliteContractObserverWithTrace needTrace micros contract onFail
+                    ( prepareSqliteContractObserverWithEvidence needTrace micros contract onFail
                     , fmap (,Nothing) . prepareFreshSqliteContractObserver micros contract
                     , trace
                     )
         DuckDB -> do
-            result <- generateDuckDBContractWithTrace micros sql
+            let generate = if needTrace then generateDuckDBContractWithFootprintTrace else generateDuckDBContractWithTrace
+            result <- generate micros sql
             traverse
                 ( \(contract, trace) -> do
-                    observe <- prepareDuckDBContractObserverWithReplay micros contract sql onFail
+                    observe <- prepareDuckDBContractObserverWithEvidence micros contract sql onFail
                     pure (observe, prepareDuckDBContractObserver micros contract, trace)
                 )
                 result

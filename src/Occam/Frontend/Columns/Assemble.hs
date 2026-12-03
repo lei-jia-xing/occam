@@ -41,6 +41,7 @@ import Occam.Frontend.Columns.Assemble.Target (
     blockedTarget,
     columnTarget,
     createSites,
+    projectionTargets,
  )
 import Occam.Frontend.Columns.Assemble.Types (
     Assembly (..),
@@ -61,6 +62,7 @@ import Occam.Frontend.Columns.Assemble.Types (
 assembleColumnsWith :: ByteString -> [(StatementUnit, Maybe PreParsedUnit)] -> [ColumnTarget]
 assembleColumnsWith source unitsWithAst =
     concatMap planTargets (planTables (asmViews assembly))
+        ++ concatMap (projectionTargets views source) views
     where
         views =
             [ UnitView

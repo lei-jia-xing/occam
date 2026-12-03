@@ -54,6 +54,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Data.Text (Text)
 import GHC.Generics (Generic)
 import Occam.Core.Schema (
     Constraint (..),
@@ -129,6 +130,7 @@ data ObjectKey
 data BarrierKey
     = GlobalBarrierKey
     | SessionBarrierKey
+    | SessionConfigBarrierKey !Text
     | TransactionBarrierKey
     | RelationBarrierKey !RelationKey
     | SchemaBarrierKey !Name

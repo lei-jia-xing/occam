@@ -14,11 +14,6 @@ module ResultBaseline (
     runEarlyRejectBaseline,
     runWorkerBaseline,
     runDistributedLiteralBatchBaseline,
-    runDistributedMisses1Vs2Baseline,
-    runDistributedMisses2Vs3Baseline,
-    runDistributedMin16Vs32Baseline,
-    runDistributedCap8Vs16Baseline,
-    runDistributedCap16Vs32Baseline,
     runDeferLiteralVariants01Baseline,
     runDeferRecursiveBaseline,
 ) where
@@ -44,10 +39,5 @@ import ResultBaseline.Statement (
 import ResultBaseline.Syntax (
     runDeferLiteralVariants01Baseline,
     runDeferRecursiveBaseline,
-    runDistributedCap16Vs32Baseline,
-    runDistributedCap8Vs16Baseline,
     runDistributedLiteralBatchBaseline,
-    runDistributedMin16Vs32Baseline,
-    runDistributedMisses1Vs2Baseline,
-    runDistributedMisses2Vs3Baseline,
  )

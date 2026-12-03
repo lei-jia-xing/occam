@@ -39,6 +39,7 @@ import Occam.Frontend.Edits.Core (
     listEdits,
     markEditsTopProjection,
     markLastEditRecursiveIf,
+    plainSelect,
     sliceAbs,
  )
 import Occam.Frontend.Edits.Expr (exprSpan, visitExpr, visitWindowSpec)
@@ -86,6 +87,8 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     let ByteSpan unitStart unitEnd = ctxUnitSpan ctx
         qAbs = absTuple ctx qSp
         mQueryScope = querySourceScope unitStart unitEnd ti qAbs
+    forM_ (singleCteQuery q) (liftInnerQuery ctx qAbs "promote-cte-body")
+    forM_ (plainDerivedQuery q) (liftInnerQuery ctx qAbs "unwrap-derived-query")
     forM_ (AST.queryWith q) withClauseEdits
     let orderBy = AST.queryOrderBy q
     unless (null orderBy) do
@@ -133,6 +136,35 @@ visitQuery visitStmt isTopProj (L qSp q) = do
         forM_ items (visitExpr (visitQuery visitStmt False) . AST.settingValue . locValue)
         let (s, e) = absTuple ctx setSp
          in addClauseEdit SafeClause s e "" "remove-settings"
+
+singleCteQuery :: AST.Query -> Maybe (Located AST.Query)
+singleCteQuery q
+    | Just (L _ AST.WithClause {withRecursive = False, withCtes = [L _ cte]}) <- AST.queryWith q
+    , AST.CteQuery inner <- locValue (AST.cteBody cte) =
+        Just inner
+    | otherwise = Nothing
+
+plainDerivedQuery :: AST.Query -> Maybe (Located AST.Query)
+plainDerivedQuery q
+    | Just core <- plainSelect q
+    , [L _ AST.SelectItem {selectItemExpr = L _ AST.ExprStar, selectItemAlias = Nothing}] <-
+        AST.selectItems core
+    , Just (AST.FromClause [L _ table]) <- AST.selectFrom core
+    , AST.TableSourceSubquery inner <- locValue (AST.tableRefSource table)
+    , not (AST.tableRefOnly table || AST.tableRefIncludeDescendants table || AST.tableRefFinal table)
+    , isNothing (AST.tableRefSample table)
+    , null (AST.tableRefJoins table)
+    , all (null . AST.aliasColumns . locValue) (AST.tableRefAlias table) =
+        Just inner
+    | otherwise = Nothing
+
+liftInnerQuery :: AnalysisContext -> (Int, Int) -> Text -> Located AST.Query -> EditM ()
+liftInnerQuery ctx (start, end) label inner = do
+    let absolute@(innerStart, innerEnd) = absTuple ctx (locSpan inner)
+    when (start <= innerStart && innerEnd <= end) $
+        forM_ (sliceAbs (ctxSource ctx) absolute) \bytes ->
+            when (BS.length bytes < end - start) $
+                addExprEdit UnwrapExpr start end bytes label
 
 -- | Emit @remove-cte@, @remove-with@, and register recursive CTE predicates for a WITH clause.
 withClauseEdits :: Located AST.WithClause -> EditM ()

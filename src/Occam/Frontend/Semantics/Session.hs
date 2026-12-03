@@ -62,6 +62,7 @@ import Occam.Parser.Dialect (
     SemanticsProfile (..),
  )
 import Occam.Parser.Grammar (GrammarProfile (..), Support (..), TransactionGrammar (..))
+import Occam.Parser.Types (SQLDialect (..))
 
 -- | Declarative transaction support check driven by 'SemanticsProfile' and 'TransactionGrammar'.
 supportsTransactionStmt :: DialectProfile -> AST.TransactionStmt -> Bool
@@ -120,6 +121,22 @@ unknownSessionBarrier :: Maybe Text -> Core.ScopedBarrier
 unknownSessionBarrier =
     Core.ScopedBarrier Core.GlobalScope Core.UnknownSessionEffectBarrier
 
+sessionConfigBarrier :: Text -> Core.ScopedBarrier
+sessionConfigBarrier key = Core.ScopedBarrier (Core.SessionConfigKeyScope key) Core.UnknownSessionEffectBarrier (Just key)
+
+-- Keep name resolution, constraints, transaction semantics, and unknown or
+-- server-wide settings on their existing conservative paths.
+scopedRuntimeSetting :: AnalysisContext -> Text -> Bool
+scopedRuntimeSetting ctx key = key `elem` keys (dialectId (ctxProfile ctx))
+    where
+        keys = \case
+            PostgreSQL -> ["enable_hashjoin", "enable_mergejoin", "enable_nestloop", "enable_indexscan", "enable_seqscan"]
+            MySQL -> ["optimizer_switch", "optimizer_prune_level", "optimizer_search_depth"]
+            MariaDB -> ["optimizer_switch", "optimizer_prune_level", "optimizer_search_depth"]
+            SQLite -> ["automatic_index", "reverse_unordered_selects", "cache_size"]
+            DuckDB -> ["disabled_optimizers", "threads"]
+            ClickHouse -> ["max_threads", "max_block_size", "optimize_read_in_order"]
+
 unsupportedTransactionBarrier :: Maybe Text -> Core.ScopedBarrier
 unsupportedTransactionBarrier =
     Core.ScopedBarrier Core.GlobalScope Core.UnsupportedTransactionBarrier
@@ -137,6 +154,17 @@ pragmaFacts ctx stmt baseFacts =
                 pragmaForeignKeyFacts ctx name mValue baseFacts
             | name `elem` ["recursive_triggers", "defer_foreign_keys"] && isNothing mValue ->
                 pragmaInertResult baseFacts
+            | dialectId (ctxProfile ctx) == SQLite
+            , [_] <- AST.nameParts (locValue (AST.pragmaName stmt))
+            , scopedRuntimeSetting ctx name -> case mValue of
+                Nothing -> pragmaInertResult baseFacts
+                Just value
+                    | Just setting <- pragmaSessionValue value ->
+                        pragmaSessionResult
+                            [Core.SetSessionConfigKey name setting]
+                            True
+                            (appendFactBarriers [sessionConfigBarrier name] baseFacts)
+                _ -> pragmaBarrierResult (Just name) baseFacts
             | name `elem` ["journal_mode", "synchronous", "temp_store", "cache_size", "page_size"] ->
                 pragmaStorageFacts ctx name mValue baseFacts
             | otherwise ->
@@ -231,6 +259,11 @@ resetTargetFacts ctx target baseFacts = case target of
             Just name
                 | any (T.isPrefixOf "@" . Core.identText) (Core.nameParts name) ->
                     unmodeledSpelling
+                | [Core.Ident key] <- Core.nameParts name
+                , scopedRuntimeSetting ctx key ->
+                    appendFactSession
+                        [Core.ResetSessionConfigKey key]
+                        (appendFactBarriers [sessionConfigBarrier key] baseFacts)
                 | otherwise ->
                     appendFactSession [resetNameEffect name] baseFacts
     where
@@ -504,6 +537,14 @@ setNamedVariableEffects ctx setScope values name =
                 name
                 "autocommit"
                 Core.SetAutocommit
+        key
+            | [Core.Ident spelling] <- Core.nameParts name
+            , not (T.isPrefixOf "@" spelling)
+            , contextScope setScope == Core.ScopeSession
+            , scopedRuntimeSetting ctx key
+            , [value] <- values
+            , pureSettingValue value ->
+                ([Core.SetSessionConfigKey key (exprValue ctx value)], [sessionConfigBarrier key])
         _ ->
             sessionEffects
                 [ Core.SetVariable
@@ -511,6 +552,15 @@ setNamedVariableEffects ctx setScope values name =
                     name
                     (maybe Core.SessionDefault (exprValue ctx) (listToMaybe values))
                 ]
+
+pureSettingValue :: AST.Expr -> Bool
+pureSettingValue = \case
+    AST.ExprLiteral _ -> True
+    AST.ExprBoolean _ -> True
+    AST.ExprDefault -> True
+    AST.ExprBareKeyword _ -> True
+    AST.ExprColumn (L _ (AST.Name [_])) -> True
+    _ -> False
 
 lastVariableName :: Core.Name -> Text
 lastVariableName name =

@@ -8,8 +8,6 @@ module Occam.Reducer.Config (
     statementRanked,
     statementSearchPolicyName,
     LiteralDeferralMode (..),
-    DistributedBatchConfig (..),
-    defaultDistributedBatchConfig,
     ReductionConfig (..),
     defaultReductionConfigFor,
     reductionSearchPolicy,
@@ -24,6 +22,9 @@ module Occam.Reducer.Config (
     StageReporter,
     nullStageReporter,
     ReductionEvidence (..),
+    evidenceBytes,
+    evidenceAuditMinimal,
+    ExactDomain (..),
     ReductionResult (..),
 ) where
 
@@ -121,22 +122,6 @@ data LiteralDeferralMode
     | DeferLiteralsZeroOne
     deriving (Eq, Show)
 
--- | Thresholds and rejection limit for cross-statement literal batching.
-data DistributedBatchConfig = DistributedBatchConfig
-    { distributedMinStatements :: !Int
-    , distributedMaxBatchSize :: !Int
-    , distributedMaxMisses :: !Int
-    }
-    deriving (Eq, Show)
-
-defaultDistributedBatchConfig :: DistributedBatchConfig
-defaultDistributedBatchConfig =
-    DistributedBatchConfig
-        { distributedMinStatements = 32
-        , distributedMaxBatchSize = 16
-        , distributedMaxMisses = 3
-        }
-
 -- | Reduction pipeline configuration options.
 data ReductionConfig = ReductionConfig
     { reductionSlicing :: !Bool
@@ -146,7 +131,6 @@ data ReductionConfig = ReductionConfig
     , reductionStatementSearch :: !StatementSearchPolicy
     , reductionIntraStatement :: !Bool
     , reductionDistributedLiteralBatches :: !Bool
-    , reductionDistributedBatchConfig :: !DistributedBatchConfig
     , reductionDeferLiteralVariants :: !LiteralDeferralMode
     , reductionDeferRecursivePredicates :: !Bool
     , reductionAstBatching :: !Bool
@@ -167,7 +151,6 @@ defaultReductionConfigFor dialect =
         , reductionStatementSearch = statementRanked
         , reductionIntraStatement = False
         , reductionDistributedLiteralBatches = True
-        , reductionDistributedBatchConfig = defaultDistributedBatchConfig
         , reductionDeferLiteralVariants = DeferLiteralsZeroOne
         , reductionDeferRecursivePredicates = True
         , reductionAstBatching = False
@@ -184,6 +167,7 @@ data ReductionStage
     | StageUnrestrictedFallback
     | StageStatementAudit
     | StageIntraStatementRewrites
+    | StageExactSearch
     deriving (Eq, Ord, Show, Enum, Bounded)
 
 reductionStageName :: ReductionStage -> T.Text
@@ -193,6 +177,7 @@ reductionStageName StageGraphFreeSearch = "graph-free-search"
 reductionStageName StageUnrestrictedFallback = "unrestricted-fallback"
 reductionStageName StageStatementAudit = "statement-audit"
 reductionStageName StageIntraStatementRewrites = "intra-statement-rewrites"
+reductionStageName StageExactSearch = "exact-search"
 
 -- | Legacy log-stage labels, kept stable for user-visible logs.
 stageLogName :: ReductionStage -> T.Text
@@ -202,6 +187,7 @@ stageLogName StageGraphFreeSearch = "graph-free-statement-search"
 stageLogName StageUnrestrictedFallback = "unrestricted-fallback"
 stageLogName StageStatementAudit = "statement-audit"
 stageLogName StageIntraStatementRewrites = "intra-statement-rewrites"
+stageLogName StageExactSearch = "exact-search"
 
 -- | Boundary event: enter names the stage; finish carries seconds and bytes.
 data StageEvent
@@ -214,12 +200,23 @@ type StageReporter = StageEvent -> IO ()
 nullStageReporter :: StageReporter
 nullStageReporter _ = pure ()
 
--- | Evidence indicating the reduced SQL has satisfied statement-level audit minimality.
-data ReductionEvidence = ReductionEvidence
-    { evidenceBytes :: !ByteString
-    , evidenceAuditMinimal :: !Bool
-    }
+-- | Edit domain certified by an exact search.
+data ExactDomain = OriginalStatementDomain | RewriteDomain
     deriving (Eq, Show)
+
+-- | Audit evidence or an optimality proof in the selected exact edit domain.
+data ReductionEvidence
+    = ReductionEvidence !ByteString !Bool
+    | ExactReductionEvidence !ByteString !Bool !ExactDomain
+    deriving (Eq, Show)
+
+evidenceBytes :: ReductionEvidence -> ByteString
+evidenceBytes (ReductionEvidence bytes _) = bytes
+evidenceBytes (ExactReductionEvidence bytes _ _) = bytes
+
+evidenceAuditMinimal :: ReductionEvidence -> Bool
+evidenceAuditMinimal (ReductionEvidence _ confirmed) = confirmed
+evidenceAuditMinimal (ExactReductionEvidence _ confirmed _) = confirmed
 
 data ReductionResult = ReductionResult
     { reductionSQL :: !ByteString

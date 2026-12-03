@@ -94,12 +94,7 @@ import ResultBaseline (
     runColumnModeBaseline,
     runDeferLiteralVariants01Baseline,
     runDeferRecursiveBaseline,
-    runDistributedCap16Vs32Baseline,
-    runDistributedCap8Vs16Baseline,
     runDistributedLiteralBatchBaseline,
-    runDistributedMin16Vs32Baseline,
-    runDistributedMisses1Vs2Baseline,
-    runDistributedMisses2Vs3Baseline,
     runEarlyRejectBaseline,
     runGroupProposalsBaseline,
     runGroupProposalsNoLocBaseline,
@@ -447,11 +442,6 @@ searchModes =
     , ("--early-reject-baseline", runEarlyRejectBaseline)
     , ("--worker-baseline", runWorkerBaseline)
     , ("--distributed-literal-batch-baseline", runDistributedLiteralBatchBaseline)
-    , ("--distributed-misses-1-vs-2-baseline", runDistributedMisses1Vs2Baseline)
-    , ("--distributed-misses-2-vs-3-baseline", runDistributedMisses2Vs3Baseline)
-    , ("--distributed-min16-vs-32-baseline", runDistributedMin16Vs32Baseline)
-    , ("--distributed-cap8-vs-16-baseline", runDistributedCap8Vs16Baseline)
-    , ("--distributed-cap16-vs-32-baseline", runDistributedCap16Vs32Baseline)
     ,
         ( "--defer-literal-variants-01-baseline"
         , runDeferLiteralsWithCorpus runDeferLiteralVariants01Baseline

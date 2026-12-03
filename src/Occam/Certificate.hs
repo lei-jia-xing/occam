@@ -4,8 +4,11 @@ module Occam.Certificate (
     EarlyRejectStats (..),
     EarlyRejectTracker,
     FailingPrefixCache,
+    NativeFailure (..),
     newFailingPrefixCache,
+    newFailingPrefixCacheFor,
     recordFailingPrefix,
+    recordNativeFailingPrefix,
     checkFailingPrefix,
     emptyEarlyRejectCertifier,
     emptyEarlyRejectStats,
@@ -39,9 +42,12 @@ import GHC.Clock (getMonotonicTimeNSec)
 import Occam.Certificate.MissingDef (buildMissingDefReqs)
 import Occam.Certificate.PrefixCache (
     FailingPrefixCache,
+    NativeFailure (..),
     checkFailingPrefix,
     newFailingPrefixCache,
+    newFailingPrefixCacheFor,
     recordFailingPrefix,
+    recordNativeFailingPrefix,
  )
 import Occam.Certificate.Signed (RejectionCertificate (..))
 import Occam.Core.Types (

@@ -96,7 +96,7 @@ import Occam.Parser.Grammar (
 
 -- | Empty 'Core.SemanticFacts' with no catalog ops, session effects, tx effects, or barriers.
 emptySemanticFacts :: Core.SemanticFacts
-emptySemanticFacts = Core.SemanticFacts [] [] [] [] []
+emptySemanticFacts = Core.SemanticFacts [] [] [] [] [] False
 
 {- | Extract 'Core.SemanticFacts' for a single parsed statement under @ctx@.
 
@@ -187,6 +187,7 @@ analyzeStatement ctx stmt =
                 , Core.factPreTx = txCommitEffs
                 , Core.factPostTx = txCommitEffs
                 , Core.factBarriers = fnBarriers ++ selectIntoOutsideBarriers
+                , Core.factReadsSessionConfig = readsSessionConfig stmt || vsHasFunction visitor
                 }
         (factsWithBody, inertPragma) = dispatchStatement ctx visitor stmt baseFacts
         hasUnmodeledSession =
@@ -224,6 +225,24 @@ analyzeStatement ctx stmt =
      in appendFactBarriers
             (sessionBarriers ++ userVarBarriers)
             factsWithBody {Core.factOps = dedupedOps}
+
+{- | Runtime tuning can affect statement execution, including the shape chosen
+by a planner. Bare definitions without executed queries don't consume it.
+-}
+readsSessionConfig :: AST.Statement -> Bool
+readsSessionConfig = \case
+    AST.StatementSet _ -> False
+    AST.StatementReset _ -> False
+    AST.StatementUse _ -> False
+    AST.StatementTransaction _ -> False
+    AST.StatementDrop _ -> False
+    AST.StatementPragma (L _ pragma) -> isNothing (AST.pragmaValue pragma)
+    AST.StatementCreate (L _ create) -> case locValue (AST.createObject create) of
+        AST.CreateTableObject table -> isJust (AST.createTableAs table)
+        AST.CreateSchemaObject _ -> False
+        AST.CreateDatabaseObject _ -> False
+        _ -> True
+    _ -> True
 
 shouldEmitVisitorTypeOps :: AST.Statement -> Bool
 shouldEmitVisitorTypeOps = \case

@@ -72,6 +72,8 @@ runAction ActionListStrategies = do
         "  full          Full multi-stage reduction: slice -> closure -> intra -> audit -> fallback (default)"
     putStrLn "  ddmin-only    Fast statement ddmin and audit only"
     putStrLn "  audit-only    Statement deletion audit only"
+    putStrLn
+        "  exact         Minimize retained bytes, including reachable rewrites with --intra-statement"
     exitSuccess
 runAction ActionPrintDefaults = do
     let opts = defaultRawOptions

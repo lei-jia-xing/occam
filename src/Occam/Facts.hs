@@ -113,11 +113,13 @@ data ParserEdit = ParserEdit
     }
     deriving (Eq, Show)
 
--- | Role of a span within a column bundle (@CREATE@ definition, @INSERT@ column list, or @VALUES@ item).
+-- | Role of a span within a coordinated column or projection deletion.
 data ColumnSiteKind
     = CreateDefSite
     | InsertListSite
     | ValuesItemSite
+    | ProjectionItemSite
+    | OutputAliasSite
     deriving (Eq, Ord, Show, Generic)
 
 -- | Source span corresponding to one coordinated site of a column deletion bundle.

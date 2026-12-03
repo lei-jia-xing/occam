@@ -8,6 +8,7 @@ module Occam.Frontend.Edits.Core (
     askSource,
     absTuple,
     sliceAbs,
+    plainSelect,
 
     -- * Edit emission
     addEditBytes,
@@ -43,6 +44,7 @@ import Occam.Facts (
     ParserEdit (..),
     ParserEditCategory (..),
  )
+import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.Context (AnalysisContext (..), toAbsoluteSpan)
 import Occam.Frontend.Edits.Tokens (
     TokenIndex,
@@ -104,6 +106,41 @@ absTuple ctx sp =
 -- | Checked slice of 'ctxSource' at an absolute @(start, end)@ range.
 sliceAbs :: ByteString -> (Int, Int) -> Maybe ByteString
 sliceAbs src (s, e) = sliceSpan (ByteSpan s e) src
+
+{- | A SELECT without query or row modifiers. Its FROM and projection still
+need to be checked by the rewrite that wants to remove the wrapper.
+-}
+plainSelect :: AST.Query -> Maybe AST.SelectCore
+plainSelect
+    AST.Query
+        { queryWith = Nothing
+        , queryBody =
+            L
+                _
+                ( AST.QueryBodySelect
+                        core@AST.SelectCore
+                            { selectQuantifier = quantifier
+                            , selectInto = Nothing
+                            , selectWhere = Nothing
+                            , selectPrewhere = Nothing
+                            , selectGroupBy = []
+                            , selectGroupByTotals = False
+                            , selectHaving = Nothing
+                            , selectWindows = []
+                            , selectQualify = Nothing
+                            }
+                    )
+        , queryOrderBy = []
+        , queryLimit = Nothing
+        , queryLimitBy = Nothing
+        , queryOffset = Nothing
+        , queryFetch = Nothing
+        , queryFor = Nothing
+        , querySettings = Nothing
+        , queryFormat = Nothing
+        }
+        | quantifier `elem` [AST.SelectDefault, AST.SelectAll] = Just core
+plainSelect _ = Nothing
 
 -- ---------------------------------------------------------------------------
 -- Edit emission
