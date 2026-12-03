@@ -36,6 +36,7 @@ import Occam.Oracle (OracleObservationDetails (..), observationOutcome)
 import Occam.Oracle.DuckDB (
     defaultDuckDBCandidateTimeoutMicros,
     duckdbContractOracle,
+    duckdbContractOracleTimeout,
     generateDuckDBContractWithFootprintTrace,
     generateDuckDBContractWithTrace,
     isDuckDBAvailable,
@@ -325,7 +326,8 @@ checks =
             assertEqual "SQLite guaranteed non-result set" (IntSet.fromList [1, 3, 5, 7]) guaranteed
             hasDuck <- isDuckDBAvailable
             when hasDuck $ do
-                let duckSql =
+                let traceTimeout = 2000000
+                    duckSql =
                         BSC.unlines
                             [ "CREATE TABLE t(x INT);"
                             , "CREATE TABLE ctas AS SELECT 1 AS x;"
@@ -344,8 +346,11 @@ checks =
                             , "EXPLAIN SELECT 1;"
                             , "SELECT 42 AS answer;"
                             ]
-                duckRes <- generateDuckDBContractWithFootprintTrace defaultDuckDBCandidateTimeoutMicros duckSql
+                duckRes <- generateDuckDBContractWithFootprintTrace traceTimeout duckSql
                 (duckContract, duckTrace) <- either (assertFailure . show) pure duckRes
+                assertBool
+                    "DuckDB diagnostics provide statement boundaries"
+                    (isJust (traceEndByteOffsets duckTrace))
                 duckParsed <- parseSQL (defaultParseOptions DuckDB) duckSql >>= either (assertFailure . show) pure
                 let duckCert = buildEarlyRejectCertifier duckSql (parsedUnits duckParsed) (Just duckTrace)
                     duckGuaranteed = certGuaranteedNonResult duckCert
@@ -361,7 +366,7 @@ checks =
                 -- Verify every allowlisted statement individually rejects on native DuckDB.
                 forM_ (IntSet.toList duckGuaranteed) $ \sid -> do
                     let cand = cutRemovedStatementInts duckSql duckStmts (IntSet.singleton sid)
-                    outcome <- duckdbContractOracle duckContract cand
+                    outcome <- duckdbContractOracleTimeout traceTimeout duckContract cand
                     assertEqual
                         ("allowlisted DuckDB statement " ++ show sid ++ " must reject natively")
                         OracleRejected

@@ -140,6 +140,64 @@ checks =
             "inconclusive probe preserves the accepted input"
             (ExactOracleInconclusive, domain, 0)
             (exactStatus unknown, exactKept unknown, exactFallbackRejections unknown)
+    , testCase "Exact statement search probes each retained-count combination for identical extents" $ do
+        let copies = 6
+            annotatedCopies = 7
+            sql =
+                "-- preamble\n"
+                    <> BS.concat (replicate copies "SELECT 1;\n")
+                    <> BS.concat (replicate annotatedCopies "SELECT 1; -- annotated\n")
+            oracle bytes = pure (if bytes == sql then OracleAccepted else OracleRejected)
+        (_, units) <- parseStatementsFast Nothing SQLite sql
+        pool <- outcomePool oracle
+        (candidate, result) <-
+            searchExactAcceptedStatements Nothing pool sql (map unitStatement units) (const Nothing)
+        closeOraclePool pool
+        assertEqual
+            "irreducible source is still optimal"
+            (sql, ExactOptimal)
+            (candidate, exactStatus result)
+        assertEqual
+            "only the distinct smaller outputs were probed"
+            (fromIntegral ((copies + 1) * (annotatedCopies + 1) - 1))
+            (exactProbes result)
+    , testCase "A certificate that requires a later copy also keeps earlier identical extents" $ do
+        let extent = "SELECT 1;\n"
+            sql = extent <> extent <> extent <> extent
+            wanted = extent <> extent <> extent
+            oracle bytes = pure (if BS.length bytes >= BS.length wanted then OracleAccepted else OracleRejected)
+        (_, units) <- parseStatementsFast Nothing SQLite sql
+        let statements = map unitStatement units
+            domain = statementIdsInt statements
+            explain kept =
+                Just . RejectionCertificate IntSet.empty . IntSet.fromList . take 2 . IntSet.toDescList $
+                    domain `IntSet.difference` kept
+        pool <- outcomePool oracle
+        (candidate, result) <- searchExactAcceptedStatements Nothing pool sql statements explain
+        closeOraclePool pool
+        assertEqual
+            "the byte minimum needs three copies"
+            (wanted, ExactOptimal, 2)
+            (candidate, exactStatus result, exactProbes result)
+    , testCase "A deferred branch waits for its full cost when a pin forces extra copies" $ do
+        let extent = "SELECT 1;\n"
+            alternative = "SELECT 9999 AS answer;\n"
+            sql = BS.concat (replicate 4 extent) <> alternative
+            oracle bytes =
+                pure $
+                    if alternative `BS.isInfixOf` bytes || BS.length bytes >= 3 * BS.length extent
+                        then OracleAccepted
+                        else OracleRejected
+            explain _ = Just (RejectionCertificate IntSet.empty (IntSet.fromList [3, 4, 5]))
+        (_, units) <- parseStatementsFast Nothing SQLite sql
+        pool <- outcomePool oracle
+        (candidate, result) <-
+            searchExactAcceptedStatements Nothing pool sql (map unitStatement units) explain
+        closeOraclePool pool
+        assertEqual
+            "the alternative is cheaper than three copies even though its pin is heavier"
+            (alternative, ExactOptimal, 2)
+            (candidate, exactStatus result, exactProbes result)
     , testCase "Exact native SQLite search uses a sound missing-definition certificate" $ do
         let sql =
                 "-- preamble\nCREATE TABLE t(v INT);\nINSERT INTO t VALUES (1);\n"

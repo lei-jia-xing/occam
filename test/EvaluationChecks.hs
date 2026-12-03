@@ -27,6 +27,7 @@ import Occam.Evaluation (
     runEvaluatedReduction,
     runEvaluationRequest,
     runEvaluationRequestWithNativeValidation,
+    runEvaluationRequestWithObserver,
     sqlDialectName,
  )
 import Occam.Facts (ParserEditCategory (..))
@@ -73,7 +74,7 @@ tests =
         [ testCase "execution caps reserve two uncached final checks" $ do
             let initial = "SELECT 1;\nSELECT 2;\n"
                 candidate = "SELECT 2;\n"
-                oracleCfg = (predicateOracle 500000 "exit 0") {oracleResetCommand = Just "sleep 0.01"}
+                oracleCfg = (predicateOracle 5000000 "exit 0") {oracleResetCommand = Just "sleep 0.01"}
                 config = evaluationConfig False Nothing (Just 3)
                 action _ _ pool = do
                     _ <- poolOracle pool candidate
@@ -306,26 +307,29 @@ tests =
         , testCase "timeouts keep the last accepted checkpoint and make no 1-minimal claim" $ do
             let initial = "SELECT 1;\nSELECT 2;\n"
                 candidate = "SELECT 2;\n"
-                oracleCfg = predicateOracle 500000 "exit 0"
-                config = evaluationConfig True (Just 2200000) Nothing
-                action _ _ pool = do
-                    _ <- poolOracle pool candidate
-                    threadDelay 2500000
-                    pure (ReductionActionResult candidate Nothing)
+                observe started _ = started >> pure (observationDetails (OracleFinished ExitSuccess))
             result <- withCheckpoint $ \checkpoint ->
-                runEvaluatedReduction
-                    Nothing
-                    config
-                    SQLite
-                    oracleCfg
-                    Nothing
-                    nullLogger
-                    initial
-                    checkpoint
-                    action
+                runEvaluationRequestWithObserver 500000 observe $
+                    EvaluationRequest
+                        { onProgress = const (pure ())
+                        , metricsPolicy = Nothing
+                        , config = evaluationConfig True (Just 2200000) Nothing
+                        , dialect = SQLite
+                        , oracleConfig = ()
+                        , preflightObservation = Nothing
+                        , logger = nullLogger
+                        , initialSQL = initial
+                        , checkpoint = checkpoint
+                        , collectCurve = False
+                        , action = \_ _ pool -> do
+                            assertEqual "accept the checkpoint before stalling" OracleAccepted =<< poolOracle pool candidate
+                            threadDelay 5000000
+                            pure (ReductionActionResult candidate Nothing)
+                        }
             let metrics = result.metrics
             assertEqual "checkpoint remains the last accepted SQL" candidate result.sql
             assertEqual "timeout is not reported as completion" EvaluationTimeout metrics.runStatus
+            assertEqual "two final validations ran" 2 metrics.validationObservations
             assertBool "final candidate still receives repeated validation" metrics.validationPassed
             assertEqual "audit did not finish" False metrics.auditCompleted
             assertEqual

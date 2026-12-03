@@ -129,6 +129,26 @@ four for bisection. On the same 15 corpus pairs, both implementations returned
 the same final sizes and used 119 calls with `ranked`, including at a 32-call
 cap per run.
 
+For exact statement deletion, grouping adjacent byte-identical extents reduced
+the search from 262,143 masks to 18 candidates on an irreducible 18-copy script.
+The external line-count predicate executed 21 times in both runs, including
+preflight and final validation. Median elapsed time across three paired runs
+fell from 1.739 to 0.140 seconds. A 64-copy script completed in 64 search probes
+with a five-second wall-time budget. The original search reached the budget.
+The same 15 eligible native corpus pairs retained byte-identical optima and
+used 902 physical calls in each implementation.
+
+On a Boolean-oracle control with 2,048 two-byte edits and a three-byte optimum,
+both exact frontiers made 2,050 probes. Across three paired runs, expanding
+branches on demand reduced median solver time from 1.97 seconds to 4.45 ms,
+GHC allocations from 1,696 MB to 6.8 MB, and peak RTS memory in use from 852 MiB
+to 6 MiB. With a 97-statement external text predicate across the six dialects,
+both implementations found the same 36-byte optimum in 101 executions per
+dialect. At a cap of 12 executions both reported [22, 2148] bytes and preserved
+the same checkpoint. The 15 eligible native corpus pairs produced byte-identical
+optima. Physical calls rose from 902 to 903, with one additional call on SQLite's
+transaction fixture.
+
 Separate ablations with `ranked` held fixed support semantic groups and prefix
 search in the default pipeline. Disabling groups increased native calls from
 1073 to 1215 and gave five larger checkpoints at cap 32. Disabling prefix

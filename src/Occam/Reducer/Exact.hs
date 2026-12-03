@@ -28,13 +28,15 @@ import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
-import Data.List (find, groupBy, sortOn, tails)
+import Data.List (find, groupBy, sortBy, sortOn, tails)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Vector (Vector)
+import Data.Vector qualified as Vector
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Numeric.Natural (Natural)
@@ -76,6 +78,7 @@ import Occam.Reducer.Config (
 import Occam.Reducer.Statement (cutRemovedStatementInts, statementDeletionExtents, statementIdsInt)
 import Occam.Reducer.Support (
     columnParseOptions,
+    lastMay,
     parseStatements,
     parseStatementsFast,
     parseUnitsOrThrow,
@@ -130,7 +133,16 @@ searchExactFromIncumbent ::
     (IntSet -> Maybe RejectionCertificate) ->
     IO ExactSearchResult
 searchExactFromIncumbent limit weights incumbent oracle explain =
-    searchExactWithEvidence limit weights incumbent [] Nothing (const (pure ())) oracle (pure . explain)
+    searchExactWithEvidence
+        limit
+        weights
+        incumbent
+        []
+        Nothing
+        IntMap.empty
+        (const (pure ()))
+        oracle
+        (pure . explain)
 
 searchExactWithEvidence ::
     Maybe Natural ->
@@ -138,28 +150,37 @@ searchExactWithEvidence ::
     IntSet ->
     [RejectionCertificate] ->
     Maybe [Region] ->
+    IntMap (Int, Int) ->
     (Natural -> IO ()) ->
     (IntSet -> IO OracleOutcome) ->
     (IntSet -> IO (Maybe RejectionCertificate)) ->
     IO ExactSearchResult
-searchExactWithEvidence limit weights incumbent initialExclusions projected reportBound oracle explain
+searchExactWithEvidence limit weights incumbent initialExclusions projected repeated reportBound oracle explain
     | incumbent `IntSet.isSubsetOf` domain = do
         reportBound (maybe incumbentCost (min incumbentCost . fst) (Map.lookupMin initialFrontier))
         search initialExclusions initialFrontier initial
     | otherwise = ioError (userError "Exact search incumbent lies outside the edit domain")
     where
         domain = IntMap.keysSet weights
+        order = orderEdits weights repeated
         incumbentCost = sum (IntMap.restrictKeys weights incumbent)
         initial = ExactSearchResult incumbent ExactOptimal 0 0 0 [] 0
-        initialFrontier = foldl' add Map.empty (fromMaybe [Region IntSet.empty domain False] projected)
-        add frontier region = insertRegion (sum (IntMap.restrictKeys weights (regionKeep region))) region frontier
+        initialFrontier = case projected of
+            Nothing ->
+                let allRanks = IntSet.fromDistinctAscList [0 .. IntMap.size weights - 1]
+                 in insertRegion 0 (Region IntSet.empty allRanks False) Map.empty
+            Just regions -> foldl' add Map.empty regions
+        add frontier region =
+            let cost = sum (IntMap.restrictKeys weights (regionKeep region))
+                ranked = region {regionUndecided = rankEdits order (regionUndecided region)}
+             in insertRegion cost ranked frontier
 
         search exclusions frontier stats = do
             start <- getMonotonicTimeNSec
             (!candidate, !nodes) <-
                 evaluate $
                     runState
-                        (runExceptT (cheapestImprovement limit weights exclusions incumbentCost frontier))
+                        (runExceptT (cheapestImprovement limit order exclusions incumbentCost frontier))
                         (exactSolverNodes stats)
             end <- getMonotonicTimeNSec
             let counted = stats {exactSolverNodes = nodes, exactSolverNanos = exactSolverNanos stats + (end - start)}
@@ -249,8 +270,20 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
             CallerCertificates provider -> ([], Nothing, pure . provider)
             NativeCertificates failures preflight projection requirements ->
                 (maybe [] pure preflight, projection, explainRejection coverage failures requirements)
+        -- Projection supplies its own representatives and can force specific
+        -- ordinals. The intact frontier can use the leftmost copies of each extent.
+        repeated = if isNothing projected then repeatedExtentRuns sql weighted else IntMap.empty
     result <-
-        searchExactWithEvidence limit weights domain initialExclusions projected reportBytes probe explain
+        searchExactWithEvidence
+            limit
+            weights
+            domain
+            initialExclusions
+            projected
+            repeated
+            reportBytes
+            probe
+            explain
     measured <- readIORef coverage
     pure ((render (exactKept result), result), measured)
     where
@@ -514,62 +547,132 @@ resultProjectionRegions trace effects = do
 
 type SearchBudget = ExceptT () (State Natural)
 
+-- A run can keep any number of copies. Keeping the first copies renders
+-- exactly the same bytes as any other choice of that many copies in the run.
+repeatedExtentRuns :: ByteString -> [(Statement, Int)] -> IntMap (Int, Int)
+repeatedExtentRuns sql weighted
+    | map (unStatementId . stmtId . fst) weighted == [1 .. length weighted] =
+        IntMap.fromDistinctAscList (concatMap bounds (groupBy ((==) `on` snd) extents))
+    | otherwise = IntMap.empty
+    where
+        extents =
+            [ (unStatementId (stmtId stmt), BS.take width (BS.drop (spanStartByte (stmtSpan stmt)) sql))
+            | (stmt, width) <- weighted
+            ]
+        bounds ((first, _) : rest)
+            | Just (end, _) <- lastMay rest = [(sid, (first, end)) | sid <- [first .. end]]
+        bounds _ = []
+
 data Region = Region
     { regionKeep :: !IntSet
     , regionUndecided :: !IntSet
     , regionRejected :: !Bool
     }
 
-type Frontier = Map Natural [Region]
+data EditOrder = EditOrder
+    { editsByRank :: !(Vector (Int, Natural))
+    , rankById :: IntMap Int
+    -- ^ The unrestricted exact-verdict path needs only rank-to-ID lookups.
+    , runsByRank :: !(IntMap (Int, Int))
+    }
+
+orderEdits :: IntMap Natural -> IntMap (Int, Int) -> EditOrder
+orderEdits weights repeated = EditOrder edits ranks runs
+    where
+        -- Stable ties keep every byte-identical run consecutive in rank order.
+        edits = Vector.fromList (sortBy (compare `on` snd) (IntMap.toAscList weights))
+        ranks = IntMap.fromList [(sid, rank) | (rank, (sid, _)) <- zip [0 ..] (Vector.toList edits)]
+        rankOf sid = ranks IntMap.! sid
+        runs =
+            IntMap.fromList
+                [(rankOf sid, (rankOf first, rankOf end)) | (sid, (first, end)) <- IntMap.toList repeated]
+
+rankEdits :: EditOrder -> IntSet -> IntSet
+rankEdits order = IntSet.map (rankById order IntMap.!)
+
+data FrontierEntry
+    = ReadyRegion !Region
+    | PendingSplit !Natural !IntSet !IntSet !Int !IntSet
+
+type Frontier = Map Natural [FrontierEntry]
 
 insertRegion :: Natural -> Region -> Frontier -> Frontier
-insertRegion cost region = Map.insertWith (++) cost [region]
+insertRegion cost region = Map.insertWith (++) cost [ReadyRegion region]
 
 {- | Each queued region fixes decisions for disjoint parts of the edit domain.
 Its lower bound is attained by keeping only its forced units. When that mask
 matches a rejection certificate, every remaining completion must keep at
 least one of the certificate's deleted pins. Split by the first such pin kept.
-The frontier survives across oracle calls. Exact rejections only need to split
-the region that generated the rejected mask.
+
+Visit split pins in weight order. A pending split stores the rest of those
+branches under the parent cost plus the cheapest remaining pin weight. A
+repeated extent can force extra copies, in which case its materialized region
+rejoins the queue at the actual cost before it can be probed.
 -}
 cheapestImprovement ::
     Maybe Natural ->
-    IntMap Natural ->
+    EditOrder ->
     [RejectionCertificate] ->
     Natural ->
     Frontier ->
     SearchBudget (Maybe (Natural, Region, Frontier))
-cheapestImprovement limit weights exclusions incumbentCost = visit
+cheapestImprovement limit order exclusions incumbentCost = visit
     where
+        unit rank = editsByRank order Vector.! rank
+
         visit frontier = case Map.minViewWithKey frontier of
-            Just ((cost, region : sameCost), higherCosts) -> do
-                nodes <- lift get
-                when (maybe False (nodes >=) limit) (throwE ())
-                lift (put $! nodes + 1)
+            Just ((cost, entry : sameCost), higherCosts) ->
                 let rest = if null sameCost then higherCosts else Map.insert cost sameCost higherCosts
-                    kept = regionKeep region
-                    undecided = regionUndecided region
-                    pins
-                        | regionRejected region = Just undecided
-                        | otherwise = do
-                            cert <- find (`matchesCertificate` kept) exclusions
-                            pure (IntSet.intersection (certificateDelete cert) undecided)
-                case pins of
-                    Nothing | cost < incumbentCost -> pure (Just (cost, region, rest))
-                    Nothing -> pure Nothing
-                    Just choices -> visit (splitRegion cost kept undecided choices rest)
+                 in case entry of
+                        ReadyRegion region -> inspect cost region rest
+                        PendingSplit base kept undecided rank pins ->
+                            let (added, region, siblings, laterPins) = splitChoice kept undecided rank pins
+                                remaining = deferSplit base kept siblings laterPins rest
+                                actual = base + added
+                             in if actual == cost
+                                    then inspect actual region remaining
+                                    else visit (if actual < incumbentCost then insertRegion actual region remaining else remaining)
             _ -> pure Nothing
 
-        splitRegion cost kept = go
+        inspect cost region rest = do
+            nodes <- lift get
+            when (maybe False (nodes >=) limit) (throwE ())
+            lift (put $! nodes + 1)
+            let kept = regionKeep region
+                undecided = regionUndecided region
+                pins
+                    | regionRejected region = Just undecided
+                    | otherwise = do
+                        cert <- find (`matchesCertificate` kept) exclusions
+                        pure (IntSet.intersection (rankEdits order (certificateDelete cert)) undecided)
+            case pins of
+                Nothing | cost < incumbentCost -> pure (Just (cost, region, rest))
+                Nothing -> pure Nothing
+                Just choices -> visit (deferSplit cost kept undecided choices rest)
+
+        deferSplit base kept undecided choices frontier
+            | Just (rank, laterPins) <- IntSet.minView choices
+            , let bound = base + snd (unit rank)
+            , bound < incumbentCost =
+                Map.insertWith (++) bound [PendingSplit base kept undecided rank laterPins] frontier
+            | otherwise = frontier
+
+        splitChoice kept undecided rank pins = case IntMap.lookup rank (runsByRank order) of
+            Nothing ->
+                let remaining = IntSet.delete rank undecided
+                 in (weight, Region (IntSet.insert sid kept) remaining False, remaining, pins)
+            Just (first, end) ->
+                -- Keeping this pin forces earlier copies. Its sibling regions
+                -- delete this copy and all later copies in this run.
+                let (smaller, greater) = IntSet.split rank undecided
+                    (before, hasFirst, earlierCopies) = IntSet.splitMember first smaller
+                    copies = if hasFirst then IntSet.insert first earlierCopies else earlierCopies
+                    forced = IntSet.insert rank copies
+                    nextKept = IntSet.foldl' (\acc copy -> IntSet.insert (fst (unit copy)) acc) kept forced
+                    remaining = IntSet.union before greater
+                    siblings = IntSet.union smaller (snd (IntSet.split end greater))
+                    laterPins = snd (IntSet.split end pins)
+                    added = fromIntegral (IntSet.size forced) * weight
+                 in (added, Region nextKept remaining False, siblings, laterPins)
             where
-                go !undecided pins !frontier = case IntSet.minView pins of
-                    Nothing -> frontier
-                    Just (sid, rest) ->
-                        let nextCost = cost + (weights IntMap.! sid)
-                            remaining = IntSet.delete sid undecided
-                            next = Region (IntSet.insert sid kept) remaining False
-                            frontier' =
-                                if nextCost < incumbentCost
-                                    then insertRegion nextCost next frontier
-                                    else frontier
-                         in go remaining rest frontier'
+                (sid, weight) = unit rank

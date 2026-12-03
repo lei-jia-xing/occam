@@ -102,6 +102,61 @@ theorem deletion_byte_cost {Byte : Type} (preamble : List Byte) (extents : List 
       | nil => rfl
       | cons keep tail => cases keep <;> simp [retainedBytes, maskCost, ih]
 
+private theorem retained_append (before after : List (List Byte)) (left right : List Bool)
+    (aligned : before.length = left.length) :
+    retainedBytes (before ++ after) (left ++ right) =
+      retainedBytes before left ++ retainedBytes after right := by
+  induction before generalizing left with
+  | nil => cases left <;> simp_all [retainedBytes]
+  | cons extent rest ih =>
+      cases left with
+      | nil => simp at aligned
+      | cons keep mask => cases keep <;> simp_all [retainedBytes, List.append_assoc]
+
+private theorem retained_identical (extent : List Byte) (mask : List Bool) :
+    retainedBytes (List.replicate mask.length extent) mask =
+      (List.replicate (mask.count true) extent).flatten := by
+  induction mask with
+  | nil => rfl
+  | cons keep rest ih => cases keep <;> simp [retainedBytes, List.replicate_succ, ih]
+
+def leftmostCopies (mask : List Bool) : List Bool :=
+  List.replicate (mask.count true) true ++ List.replicate (mask.length - mask.count true) false
+
+@[simp] theorem leftmostCopies_length (mask : List Bool) : (leftmostCopies mask).length = mask.length := by
+  simpa [leftmostCopies] using Nat.add_sub_of_le (List.count_le_length (a := true) (l := mask))
+
+@[simp] theorem leftmostCopies_count (mask : List Bool) : (leftmostCopies mask).count true = mask.count true := by
+  have countFalse (n : Nat) : (List.replicate n false).count true = 0 := by
+    induction n with
+    | zero => rfl
+    | succ n ih => simpa [List.replicate_succ] using ih
+  simp [leftmostCopies, countFalse]
+
+/-- Within a run, keeping a pin raises the minimum retained count, and
+deleting it lowers the maximum. -/
+theorem leftmostCopies_keeps (mask : List Bool) (ordinal : Nat) :
+    (leftmostCopies mask)[ordinal]? = some true ↔ ordinal < mask.count true := by
+  by_cases within : ordinal < mask.count true
+  · simp [leftmostCopies, List.getElem?_append, within]
+  · simp [leftmostCopies, List.getElem?_append, List.getElem?_replicate, within]
+
+/-- In context, choosing the first kept-count copies of a byte-identical run
+does not change the oracle input or the objective, including any trivia. -/
+theorem leftmostCopies_preserve_bytes (before after : List (List Byte)) (extent : List Byte)
+    (left run right : List Bool) (aligned : before.length = left.length) :
+    retainedBytes (before ++ List.replicate run.length extent ++ after) (left ++ leftmostCopies run ++ right) =
+      retainedBytes (before ++ List.replicate run.length extent ++ after) (left ++ run ++ right) := by
+  simp only [List.append_assoc]
+  rw [retained_append _ _ _ _ aligned, retained_append _ _ _ _ aligned]
+  have length' : (List.replicate run.length extent).length = (leftmostCopies run).length := by simp
+  rw [retained_append _ _ _ _ length', retained_append _ _ _ _ (List.length_replicate ..)]
+  have same : retainedBytes (List.replicate run.length extent) (leftmostCopies run) =
+      retainedBytes (List.replicate run.length extent) run := calc
+    _ = retainedBytes (List.replicate (leftmostCopies run).length extent) (leftmostCopies run) := by simp
+    _ = _ := by simp only [retained_identical, leftmostCopies_count]
+  rw [same]
+
 private theorem covers_cons_pin (pin : Option Bool) (regions : List Region)
     (bit : Bool) (mask : List Bool) :
     covers (regions.map (pin :: ·)) (bit :: mask) ↔
@@ -353,6 +408,47 @@ theorem frontier_bound_lower (oracle : List Bool → Bool) (weights : List Nat) 
   · obtain ⟨region, mem, matched⟩ := covered mask len accepted smaller
     exact Nat.le_trans (frontier_bound_le_region weights _ mem) (region_bound weights matched)
   · exact Nat.le_trans (frontier_bound_le_upper weights _ frontier) (Nat.le_of_not_gt smaller)
+
+/-- Every branch of a deferred split keeps its selected pin. Additional forced
+edits can raise the branch cost, but the cheapest remaining pin bounds them all. -/
+theorem deferred_pin_bound (parent next pin forced : Nat) (ordered : next ≤ pin)
+    (keepsPin : pin ≤ forced) : parent + next ≤ parent + forced := by
+  omega
+
+/-- One queue entry can stand for several regions under a common lower bound. -/
+def groupedFrontierBound (upper : Nat) (groups : List (Nat × List Region)) : Nat :=
+  groups.foldr (fun group bound => min group.1 bound) upper
+
+private theorem grouped_bound_le_upper (upper : Nat) (groups : List (Nat × List Region)) :
+    groupedFrontierBound upper groups ≤ upper := by
+  induction groups with
+  | nil => exact Nat.le_refl _
+  | cons head rest ih => exact Nat.le_trans (Nat.min_le_right _ _) ih
+
+private theorem grouped_bound_le_group (upper : Nat) (groups : List (Nat × List Region))
+    {group : Nat × List Region} (mem : group ∈ groups) :
+    groupedFrontierBound upper groups ≤ group.1 := by
+  induction groups with
+  | nil => simp at mem
+  | cons head rest ih =>
+      rcases List.mem_cons.mp mem with rfl | mem
+      · exact Nat.min_le_left _ _
+      · exact Nat.le_trans (Nat.min_le_right _ _) (ih mem)
+
+/-- Keeping a lower bound with each deferred family preserves the certificate
+at interruption. An accepted candidate at this bound is globally optimal. -/
+theorem grouped_frontier_bound_lower (oracle : List Bool → Bool) (weights : List Nat)
+    (incumbent : List Bool) (groups : List (Nat × List Region))
+    (covered : coversBetter oracle weights incumbent (groups.flatMap Prod.snd))
+    (admissible : ∀ group ∈ groups, ∀ region ∈ group.2, group.1 ≤ regionCost weights region)
+    {mask : List Bool} (len : mask.length = weights.length) (accepted : oracle mask = true) :
+    groupedFrontierBound (maskCost weights incumbent) groups ≤ maskCost weights mask := by
+  by_cases smaller : maskCost weights mask < maskCost weights incumbent
+  · obtain ⟨region, mem, matched⟩ := covered mask len accepted smaller
+    obtain ⟨group, groupMem, inGroup⟩ := List.mem_flatMap.mp mem
+    exact Nat.le_trans (grouped_bound_le_group _ _ groupMem)
+      (Nat.le_trans (admissible group groupMem region inGroup) (region_bound weights matched))
+  · exact Nat.le_trans (grouped_bound_le_upper _ _) (Nat.le_of_not_gt smaller)
 
 /-- A feasible seed establishes existence of a global minimum on the finite
 edit domain, even when oracle verdicts have no monotonicity. -/
