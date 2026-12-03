@@ -16,6 +16,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (traverse_)
+import Data.Foldable qualified as Foldable
 import Data.Maybe (catMaybes, isJust, isNothing)
 import Data.Vector qualified as V
 import Occam.Facts (ClauseTier (..), EditTier (..), ExprTier (..), ParserEditCategory (..))
@@ -27,6 +28,7 @@ import Occam.Frontend.Edits.Core (
     absTuple,
     addClauseEdit,
     addEditBytesWithFlags,
+    addEscapeEdit,
     addExprEdit,
     addLowYieldExprEdit,
     addTypeEdits,
@@ -34,7 +36,9 @@ import Occam.Frontend.Edits.Core (
     askSource,
     askTokens,
     listEdits,
+    recordQualifier,
     sliceAbs,
+    whenEscaping,
  )
 import Occam.Frontend.Edits.Tokens (
     TokenIndex (..),
@@ -469,6 +473,11 @@ visitExpr visitQuery expr@(L sp node) = do
                 AST.WindowRefName _ -> pure ()
         AST.ExprCast style inner ty -> do
             visitTypeArguments ty
+            whenEscaping $
+                when (style == AST.CastDotColon) $
+                    forM_ (sliceExpr ctx ti inner) \repl ->
+                        let (start, end) = absTuple ctx sp
+                         in addEscapeEdit start end repl EditExpression "remove-dot-colon-cast"
             when (style /= AST.CastDotColon) $
                 forM_ (exprSpan ctx ti expr) \(start, end) -> do
                     addTypeEdits (absTuple ctx (locSpan ty))
@@ -536,9 +545,20 @@ visitExpr visitQuery expr@(L sp node) = do
             , Just rawSlice <- sliceAbs src (absTuple ctx partSp)
             , BS.isPrefixOf "\"" rawSlice ->
                 addScalarEdit sp False
+        AST.ExprColumn (L _ (AST.Name (first : second : rest))) -> whenEscaping do
+            when (null rest) (recordQualifier (locSpan first))
+            let (start, _) = absTuple ctx sp
+                (columnStart, _) = absTuple ctx (locSpan (Foldable.foldl' (\_ part -> part) second rest))
+            addEscapeEdit start columnStart "" EditExpression "strip-column-qualifier"
         AST.ExprColumn _ -> pure ()
         AST.ExprStar -> pure ()
-        AST.ExprQualifiedStar _ -> pure ()
+        AST.ExprQualifiedStar (L _ (AST.Name parts)) -> whenEscaping do
+            case parts of
+                [part] -> recordQualifier (locSpan part)
+                _ -> pure ()
+            let (start, end) = absTuple ctx sp
+            when (sliceAbs src (end - 1, end) == Just "*") $
+                addEscapeEdit start (end - 1) "" EditExpression "strip-star-qualifier"
         AST.ExprParam AST.ParamUser _ -> pure ()
         AST.ExprParam AST.ParamSystem _ -> pure ()
         AST.ExprDefault -> pure ()

@@ -3,6 +3,12 @@ module Occam.Frontend.Edits.Core (
     EditEnv (..),
     EditM,
     runEditM,
+    runEscapeEditM,
+    whenEscaping,
+    addEscapeEdit,
+    addAliasEscapeEdit,
+    recordQualifier,
+    askQualifiers,
     askCtx,
     askTokens,
     askSource,
@@ -29,7 +35,7 @@ module Occam.Frontend.Edits.Core (
     addTypeEdits,
 ) where
 
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.State.Strict (State, execState, get, gets, modify', put)
 import Data.Bits (shiftL)
 import Data.ByteString (ByteString)
@@ -63,6 +69,8 @@ data EditEnv = EditEnv
     -- ^ Reversed accumulator of emitted edits.
     , editRecursivePreds :: ![(Int, Int)]
     -- ^ Absolute @(start, end)@ spans of predicates inside recursive CTE members.
+    , editEscaping :: !Bool
+    , editQualifiers :: ![ByteSpan]
     }
 
 -- | Strict state monad collecting intra-statement 'ParserEdit' candidates.
@@ -70,7 +78,14 @@ type EditM = State EditEnv
 
 -- | Execute an 'EditM' traversal for a single statement unit.
 runEditM :: AnalysisContext -> EditM () -> [ParserEdit]
-runEditM ctx action =
+runEditM = runEdits False
+
+-- | Collect only post-fixpoint edits during a separate, on-demand traversal.
+runEscapeEditM :: AnalysisContext -> EditM () -> [ParserEdit]
+runEscapeEditM = runEdits True
+
+runEdits :: Bool -> AnalysisContext -> EditM () -> [ParserEdit]
+runEdits escaping ctx action =
     reverse (editAcc (execState action initialEnv))
     where
         !tokIdx = buildTokenIndex (ctxAstSpanShift ctx) (ctxUnitTokens ctx)
@@ -80,7 +95,18 @@ runEditM ctx action =
                 , editTokens = tokIdx
                 , editAcc = []
                 , editRecursivePreds = []
+                , editEscaping = escaping
+                , editQualifiers = []
                 }
+
+whenEscaping :: EditM () -> EditM ()
+whenEscaping action = gets editEscaping >>= flip when action
+
+recordQualifier :: ByteSpan -> EditM ()
+recordQualifier sp = whenEscaping $ modify' \env -> env {editQualifiers = sp : editQualifiers env}
+
+askQualifiers :: EditM [ByteSpan]
+askQualifiers = gets editQualifiers
 
 {-# INLINE askCtx #-}
 askCtx :: EditM AnalysisContext
@@ -154,6 +180,24 @@ addEditBytesWithFlags ::
     Bool ->
     EditM ()
 addEditBytesWithFlags start end replacement category tier label isString lowYield = do
+    escaping <- gets editEscaping
+    unless escaping $ emitEdit start end replacement category tier label isString lowYield
+
+addEscapeEdit :: Int -> Int -> ByteString -> ParserEditCategory -> Text -> EditM ()
+addEscapeEdit start end replacement category label =
+    when (BS.length replacement < end - start) $
+        whenEscaping $
+            emitEdit start end replacement category TierDefault label False True
+
+-- | A coordinated alias rename may preserve width because its AST shape is fixed.
+addAliasEscapeEdit :: Int -> Int -> ByteString -> EditM ()
+addAliasEscapeEdit start end replacement =
+    whenEscaping $
+        emitEdit start end replacement EditExpression TierDefault "canonicalize-table-alias" False True
+
+emitEdit ::
+    Int -> Int -> ByteString -> ParserEditCategory -> EditTier -> Text -> Bool -> Bool -> EditM ()
+emitEdit start end replacement category tier label isString lowYield = do
     env <- get
     let ctx = editCtx env
         src = ctxSource ctx

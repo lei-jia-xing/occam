@@ -509,6 +509,71 @@ checks =
         pool <- predicatePool (\sql -> sql == original || sql == expected)
         assertEqual "the decimal boundary survives a gap in the samples" expected
             =<< syntaxOnly SQLite pool original
+    , testCase "Canonical escape uses an equal-byte alias rename to resume byte reduction" $ do
+        let original = "SELECT z.x FROM t AS z ORDER BY z.x;"
+            renamed = "SELECT a.x FROM t AS a ORDER BY a.x;"
+            shortOriginal = "SELECT z.x FROM t AS z;"
+            expected = "SELECT a.x FROM t AS a;"
+        observed <- newIORef []
+        pool <- outcomePool $ \candidate -> do
+            modifyIORef' observed (candidate :)
+            pure (if candidate `elem` [original, renamed, expected] then OracleAccepted else OracleRejected)
+        assertEqual "the resumed sweep removes ORDER BY" expected =<< syntaxOnly SQLite pool original
+        seen <- reverse <$> readIORef observed
+        case map (`elemIndex` seen) [shortOriginal, renamed, expected] of
+            [Just ordinary, Just escape, Just shrink] ->
+                assertBool
+                    "ordinary reduction stalls before the alias escape"
+                    (ordinary < escape && escape < shrink)
+            _ -> assertFailure "expected the blocked rewrite, the atomic rename, and the unlocked rewrite"
+        plateauPool <- predicatePool (\sql -> sql == original || sql == renamed)
+        assertEqual "an escape without byte savings leaves the accepted checkpoint" original
+            =<< syntaxOnly SQLite plateauPool original
+    , testCase "Canonical escape checks alias occurrences and name collisions" $ do
+        let original = "SELECT z.x AS a FROM t AS z ORDER BY z.x;"
+            renamed = "SELECT b.x AS a FROM t AS b ORDER BY b.x;"
+            expected = "SELECT b.x AS a FROM t AS b;"
+            hardCase = "SELECT z.x AS z FROM t AS z;"
+            partialRename = "SELECT a.x AS z FROM t AS a;"
+        pool <- predicatePool (`elem` [original, renamed, expected])
+        assertEqual "the projection name occupies a, so the alias becomes b" expected
+            =<< syntaxOnly SQLite pool original
+        observed <- newIORef []
+        collisionPool <- outcomePool $ \candidate -> do
+            modifyIORef' observed (candidate :)
+            pure (if candidate == hardCase then OracleAccepted else OracleRejected)
+        _ <- syntaxOnly SQLite collisionPool hardCase
+        assertBool "an unrelated occurrence of the original name disables the rename"
+            . notElem partialRename
+            =<< readIORef observed
+    , testCase "Canonical escape limits probes at one byte fixed point" $ do
+        let columns = ["t.c" <> BSC.pack (show n) | n <- [1 .. 10 :: Int]]
+            query items = "SELECT " <> BSC.intercalate "," items <> " FROM t;"
+            original = query columns
+            candidates =
+                [ query (before ++ BS.drop 2 item : after)
+                | i <- [0 .. length columns - 1]
+                , (before, item : after) <- [splitAt i columns]
+                ]
+        observed <- newIORef []
+        pool <- outcomePool $ \candidate -> do
+            modifyIORef' observed (candidate :)
+            pure (if candidate == original then OracleAccepted else OracleRejected)
+        _ <- syntaxOnly SQLite pool original
+        assertEqual "the exhausted plateau stops after eight eligible probes" (take 8 candidates)
+            . reverse
+            . filter (`elem` candidates)
+            =<< readIORef observed
+    , testCase "Canonical escape simplifies qualifiers, left joins, and query parentheses" $ do
+        let cases =
+                [ (SQLite, "SELECT t.x FROM t;", "SELECT x FROM t;")
+                , (SQLite, "SELECT * FROM l LEFT OUTER JOIN r ON l.id=r.id;", "SELECT * FROM l JOIN r ON l.id=r.id;")
+                , (DuckDB, "SELECT * FROM ((SELECT 42)) t;", "SELECT * FROM (SELECT 42) t;")
+                , (ClickHouse, "SELECT CAST(42, 'Int64').:Int64;", "SELECT CAST(42, 'Int64');")
+                ]
+        forM_ cases \(dialect, original, expected) -> do
+            pool <- predicatePool (`elem` [original, expected])
+            assertEqual (BSC.unpack original) expected =<< syntaxOnly dialect pool original
     , testCase "literal scalar subqueries collapse using their exact source span" $ do
         pool <- predicatePool (BSC.isInfixOf "42")
         let prefix = TE.encodeUtf8 "-- café\n"

@@ -207,6 +207,56 @@ theorem stepChain_length_le {O : Oracle Program} {k : Nat} {P P' : Program}
   omega
 
 /-!
+## Canonicalization escapes
+
+The ordinary reducer keeps its byte measure. A temporary escape step can
+preserve that measure when either its AST is smaller or its shape is unchanged
+and its alphabetic rank falls. The caller may discard the entire equal-byte
+chain if ordinary reduction never produces a smaller checkpoint.
+-/
+
+structure EscapeProgram where
+  program : Program
+  astNodes : Nat
+  alphaRank : Nat
+
+def EscapeProgram.measure (p : EscapeProgram) : Nat × (Nat × Nat) :=
+  (p.program.bytes, (p.astNodes, p.alphaRank))
+
+def EscapeLess (next current : EscapeProgram) : Prop :=
+  Prod.Lex Nat.lt (Prod.Lex Nat.lt Nat.lt) next.measure current.measure
+
+def EscapeStep (oracle : Oracle EscapeProgram) (next current : EscapeProgram) : Prop :=
+  oracle current = true ∧ oracle next = true ∧ EscapeLess next current
+
+theorem escapeLess_bytes {next current : EscapeProgram}
+    (h : next.program.bytes < current.program.bytes) : EscapeLess next current :=
+  Prod.Lex.left _ _ h
+
+theorem escapeLess_nodes {next current : EscapeProgram}
+    (hBytes : next.program.bytes = current.program.bytes)
+    (hNodes : next.astNodes < current.astNodes) : EscapeLess next current := by
+  unfold EscapeLess EscapeProgram.measure
+  rw [hBytes]
+  exact Prod.Lex.right _ (Prod.Lex.left _ _ hNodes)
+
+theorem escapeLess_alpha {next current : EscapeProgram}
+    (hBytes : next.program.bytes = current.program.bytes)
+    (hNodes : next.astNodes = current.astNodes)
+    (hAlpha : next.alphaRank < current.alphaRank) : EscapeLess next current := by
+  unfold EscapeLess EscapeProgram.measure
+  rw [hBytes, hNodes]
+  exact Prod.Lex.right _ (Prod.Lex.right _ hAlpha)
+
+theorem escapeStep_wellFounded (oracle : Oracle EscapeProgram) :
+    WellFounded (EscapeStep oracle) := by
+  apply Subrelation.wf (r := EscapeLess)
+  · intro next current h
+    exact h.2.2
+  · exact InvImage.wf EscapeProgram.measure
+      (Prod.lex Nat.lt_wfRel (Prod.lex Nat.lt_wfRel Nat.lt_wfRel)).wf
+
+/-!
 ## Theorem 4: Fixed Point Convergence
 
 Every program candidate `P` has an accessible fixed point `P_fix` reachable
