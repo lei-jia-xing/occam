@@ -190,11 +190,11 @@ parseModifiedUnit context category oldUnit edits = runMaybeT do
     let Span start_k end_k = stmtSpan (unitStatement oldUnit)
         oldRaw = stmtRaw (unitStatement oldUnit)
         localEdits = [shiftParserEdit (negate start_k) edit | edit <- edits]
-        -- After EditList has completed in the current sweep, any accepted edit
-        -- forces a full cycle restart (runSyntaxFixedPoint), so chunk edits are
-        -- never consumed for the rest of this cycle.
+        -- Ordinary sweeps reparse before revisiting EditList. Scoped sweeps
+        -- reuse this snapshot and need newly generated chunk edits.
         singleOptions
-            | category `elem` [EditConstraint, EditType, EditExpression, EditLiteral] =
+            | not (syntaxKeepChunks context)
+            , category `elem` [EditConstraint, EditType, EditExpression, EditLiteral] =
                 (syntaxOptions context) {parseChunkEdits = False}
             | otherwise = syntaxOptions context
     newRaw <- hoistMaybe (applyParserEdits oldRaw localEdits)

@@ -6,6 +6,7 @@ module Occam.Slicer (
     backwardSliceManyFast,
     closeFromBoundary,
     successorIndex,
+    forwardSliceMany,
 ) where
 
 import Data.IntMap.Strict (IntMap)
@@ -57,7 +58,7 @@ backwardSliceManyFast roots DependencyGraph {..}
                         else goLegacy (visited `Set.union` newNodes) (Set.foldl' (flip (:)) rest newNodes)
             legacyVisited = goLegacy legacyRoots (Set.toList legacyRoots)
          in IntSet.fromList (map unStatementId (Set.toList legacyVisited))
-    | otherwise = visitPredecessors graphFastEdges roots roots
+    | otherwise = visitReachable graphFastEdges roots roots
 
 -- | Reverse an adjacency map so each node points to the statements that depend on it.
 successorIndex :: IntMap IntSet -> IntMap IntSet
@@ -68,23 +69,27 @@ successorIndex = IntMap.foldlWithKey' addEdges IntMap.empty
                 (\acc predecessor -> IntMap.insertWith IntSet.union predecessor (IntSet.singleton dependent) acc)
                 index
 
+-- | Roots and the transitive set of statements that depend on them.
+forwardSliceMany :: IntSet -> DependencyGraph -> IntSet
+forwardSliceMany roots graph = visitReachable (successorIndex (graphFastEdges graph)) roots roots
+
 -- | Close a subset of an already closed set by scanning its deleted vertices.
 closeFromBoundary :: IntMap IntSet -> IntMap IntSet -> IntSet -> IntSet -> IntSet
 closeFromBoundary predecessors successors kept deleted =
-    visitPredecessors predecessors (IntSet.union kept boundary) boundary
+    visitReachable predecessors (IntSet.union kept boundary) boundary
     where
         boundary = IntSet.filter touchesKept deleted
         touchesKept sid =
             not (IntSet.disjoint kept (IntMap.findWithDefault IntSet.empty sid successors))
 
--- Vertices already in the retained set need no visit when starting from the
--- boundary, since all their missing direct predecessors are boundary roots.
-visitPredecessors :: IntMap IntSet -> IntSet -> IntSet -> IntSet
-visitPredecessors predecessors initialVisited roots = go initialVisited (IntSet.toList roots)
+-- Vertices already in the visited set need no further visit. For deletion
+-- closure, all missing direct predecessors of the retained set are roots.
+visitReachable :: IntMap IntSet -> IntSet -> IntSet -> IntSet
+visitReachable edges initialVisited roots = go initialVisited (IntSet.toList roots)
     where
         go !visited [] = visited
         go visited (curr : rest) =
-            let deps = IntMap.findWithDefault IntSet.empty curr predecessors
+            let deps = IntMap.findWithDefault IntSet.empty curr edges
                 newNodes = deps `IntSet.difference` visited
              in if IntSet.null newNodes
                     then go visited rest

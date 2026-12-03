@@ -24,6 +24,8 @@ module Occam.Reducer.Support (
     timeTaggedStatementBuild,
     SQLAnalysis (..),
     analyzeSQL,
+    changedStatementIds,
+    dirtyStatementIds,
 ) where
 
 import Control.Applicative (empty)
@@ -50,7 +52,7 @@ import Occam.Certificate (
     recordEarlyRejectBuildNanos,
  )
 import Occam.Core.Semantics (SessionInit)
-import Occam.Core.Types (EarlyRejectReason (..), ResultTrace, Statement)
+import Occam.Core.Types (EarlyRejectReason (..), ResultTrace, Statement (..), StatementId (..))
 import Occam.Dependency (DependencyGraph (..), analyzeStatements)
 import Occam.Logger (Logger, logDebug', logInfo')
 import Occam.Metrics (
@@ -77,6 +79,7 @@ import Occam.Reducer.Config (
     StageReporter,
     stageLogName,
  )
+import Occam.Slicer (forwardSliceMany)
 
 seconds :: Word64 -> Double
 seconds ns = fromIntegral ns / 1000000000
@@ -261,6 +264,33 @@ data SQLAnalysis = SQLAnalysis
     , analyzedGraph :: !DependencyGraph
     , analyzedSession :: !SessionInit
     }
+
+{- | Identify changed units by source bytes when both snapshots use the same
+statement numbering. Changed statement boundaries can fall back to a full sweep.
+-}
+changedStatementIds :: [StatementUnit] -> [StatementUnit] -> IntSet.IntSet
+changedStatementIds before after
+    | map stmtId old == map stmtId new =
+        IntSet.fromList
+            [ unStatementId (stmtId next)
+            | (previous, next) <- zip old new
+            , stmtRaw previous /= stmtRaw next
+            ]
+    | otherwise = IntSet.empty
+    where
+        old = map unitStatement before
+        new = map unitStatement after
+
+{- | Compute the next priority scope from an exact snapshot's dependencies.
+An empty scope requests the usual full order.
+-}
+dirtyStatementIds :: [StatementUnit] -> SQLAnalysis -> IntSet.IntSet
+dirtyStatementIds previous analysis
+    | IntSet.size dirty < length units = dirty
+    | otherwise = IntSet.empty
+    where
+        units = analyzedUnits analysis
+        dirty = forwardSliceMany (changedStatementIds previous units) (analyzedGraph analysis)
 
 analyzeSQL :: StatementParser -> Logger -> SQLDialect -> ByteString -> IO SQLAnalysis
 analyzeSQL parse logger dialect sql = do

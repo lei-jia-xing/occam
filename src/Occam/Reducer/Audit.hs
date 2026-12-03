@@ -5,6 +5,7 @@ module Occam.Reducer.Audit (
     statementAuditWithLogger,
     statementAuditWithParser,
     statementAuditWithCert,
+    statementAuditWithPriority,
 ) where
 
 import Control.Monad (when)
@@ -81,6 +82,7 @@ data AuditEnv = AuditEnv
     , auditPool :: !OraclePool
     , auditFirstOffset :: !Int
     , auditExtents :: ![StatementExtent]
+    , auditPriority :: !IntSet.IntSet
     }
 
 -- | Statement ID and byte length through the next statement start or EOF.
@@ -97,7 +99,22 @@ statementAuditWithCert ::
     OraclePool ->
     ByteString ->
     IO (ByteString, AuditStats)
-statementAuditWithCert earlyReject tracker mTrace logger parse pool initialSQL = do
+statementAuditWithCert = statementAuditWithPriority IntSet.empty
+
+{- | Exhaust priority deletions first, then confirm the remaining statements
+on the same SQL. Any acceptance invalidates earlier rejection evidence.
+-}
+statementAuditWithPriority ::
+    IntSet.IntSet ->
+    Bool ->
+    EarlyRejectTracker ->
+    Maybe ResultTrace ->
+    Logger ->
+    StatementParser ->
+    OraclePool ->
+    ByteString ->
+    IO (ByteString, AuditStats)
+statementAuditWithPriority priority earlyReject tracker mTrace logger parse pool initialSQL = do
     initialOK <- oracleAccepts (poolOracle pool) initialSQL
     outcome <-
         if initialOK
@@ -119,7 +136,7 @@ statementAuditWithCert earlyReject tracker mTrace logger parse pool initialSQL =
                 !initialCount = length statements
             cert <- buildCertifierTracked earlyReject tracker initialSQL units mTrace
             checkDeletion <- prepareDeletionCertificateCheck tracker cert initialKept
-            let env = AuditEnv tracker cert checkDeletion pool firstOffset extents
+            let env = AuditEnv tracker cert checkDeletion pool firstOffset extents priority
             auditLoop env initialSQL initialKept initialCount 0 0 0
 
 -- The audit preserves the extent lengths of retained statements. Each pass
@@ -129,18 +146,37 @@ auditLoop ::
 auditLoop env sql kept !keptCount passCount attemptCount removalCount
     | keptCount <= 0 || IntSet.null kept =
         pure (sql, AuditStats passCount attemptCount removalCount True)
+    | IntSet.null dirty || dirty == kept = confirm kept passCount attemptCount
     | otherwise = do
-        (nextSQL, nextKept, nextKeptCount, attempts, removals) <- runAuditPass env sql kept keptCount
-        let nextPassCount = passCount + 1
-            totalAttempts = attemptCount + attempts
-        if removals > 0
-            then
-                auditLoop env nextSQL nextKept nextKeptCount nextPassCount totalAttempts (removalCount + removals)
-            else pure (nextSQL, AuditStats nextPassCount totalAttempts removalCount True)
+        (nextSQL, nextKept, nextKeptCount, attempts, removals) <- runAuditPass env dirty sql kept keptCount
+        if removals == 0
+            then confirm (kept `IntSet.difference` dirty) (passCount + 1) (attemptCount + attempts)
+            else
+                auditLoop
+                    env
+                    nextSQL
+                    nextKept
+                    nextKeptCount
+                    (passCount + 1)
+                    (attemptCount + attempts)
+                    (removalCount + removals)
+    where
+        dirty = kept `IntSet.intersection` auditPriority env
+        confirm wanted passes attemptsSoFar = do
+            (nextSQL, nextKept, nextCount, attempts, removals) <- runAuditPass env wanted sql kept keptCount
+            let totalAttempts = attemptsSoFar + attempts
+            if removals > 0
+                then auditLoop env nextSQL nextKept nextCount (passes + 1) totalAttempts (removalCount + removals)
+                else pure (nextSQL, AuditStats (passes + 1) totalAttempts removalCount True)
 
 runAuditPass ::
-    AuditEnv -> ByteString -> IntSet.IntSet -> Int -> IO (ByteString, IntSet.IntSet, Int, Int, Int)
-runAuditPass env sql kept keptCount =
+    AuditEnv ->
+    IntSet.IntSet ->
+    ByteString ->
+    IntSet.IntSet ->
+    Int ->
+    IO (ByteString, IntSet.IntSet, Int, Int, Int)
+runAuditPass env wanted sql kept keptCount =
     go sql kept keptCount (auditFirstOffset env) (auditExtents env) 0 0
     where
         retire (!tested, _) (sid, offset, rest) bytes (outcome, _) =
@@ -149,7 +185,7 @@ runAuditPass env sql kept keptCount =
             (tested, accepted) <-
                 testOrderedGenerated
                     (auditPool env)
-                    (nextAuditCandidate env currentSQL currentKept (currentCount - 1))
+                    (nextAuditCandidate env wanted currentSQL currentKept (currentCount - 1))
                     retire
                     (0, Nothing)
                     (Nothing, offset, extents)
@@ -168,6 +204,7 @@ runAuditPass env sql kept keptCount =
 
 nextAuditCandidate ::
     AuditEnv ->
+    IntSet.IntSet ->
     ByteString ->
     IntSet.IntSet ->
     Int ->
@@ -176,15 +213,17 @@ nextAuditCandidate ::
         ( Maybe
             ((FamilyTag, ByteString, (Int, Int, [StatementExtent])), (PrevDeletion, Int, [StatementExtent]))
         )
-nextAuditCandidate _ _ _ _ (_, _, []) = pure Nothing
-nextAuditCandidate env sql currentKept count (previous, !offset, StatementExtent sid len : rest)
+nextAuditCandidate _ _ _ _ _ (_, _, []) = pure Nothing
+nextAuditCandidate env wanted sql currentKept count (previous, !offset, StatementExtent sid len : rest)
     | IntSet.notMember sid currentKept =
-        nextAuditCandidate env sql currentKept count (previous, offset, rest)
+        nextAuditCandidate env wanted sql currentKept count (previous, offset, rest)
+    | IntSet.notMember sid wanted =
+        nextAuditCandidate env wanted sql currentKept count (previous, offset + len, rest)
     | otherwise = do
         (nextLast, candidate) <- evaluateAuditCandidate env sql currentKept sid offset len previous
         let next = (nextLast, offset + len, rest)
         case candidate of
-            Nothing -> nextAuditCandidate env sql currentKept count next
+            Nothing -> nextAuditCandidate env wanted sql currentKept count next
             Just bytes -> do
                 reportCandidateCount (auditPool env) bytes count
                 pure (Just ((TagStatement, bytes, (sid, offset, rest)), next))

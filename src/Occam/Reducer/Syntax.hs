@@ -3,10 +3,13 @@ module Occam.Reducer.Syntax (
     reduceSyntaxWithDialect,
 ) where
 
+import Control.Monad (foldM)
 import Data.Aeson (toJSON)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IntSet (IntSet)
+import Data.IntSet qualified as IntSet
 import Occam.Certificate (EarlyRejectTracker, emptyEarlyRejectCertifier)
 import Occam.Core.Types (ResultTrace)
 import Occam.Logger (Logger, logDebug', logInfo')
@@ -15,7 +18,7 @@ import Occam.Parser (
     ParseOptions,
     ParserEdit,
     ParserEditCategory (..),
-    StatementUnit,
+    StatementUnit (unitStatement),
  )
 import Occam.Pool (OraclePool, poolMetricsStore)
 import Occam.Reducer.Config (
@@ -29,7 +32,8 @@ import Occam.Reducer.Config (
     syntaxPolicyName,
     valuesChunkPolicy,
  )
-import Occam.Reducer.Support (buildCertifierTracked, seconds)
+import Occam.Reducer.Statement (statementIdsInt)
+import Occam.Reducer.Support (buildCertifierTracked, changedStatementIds, seconds)
 import Occam.Reducer.Syntax.Batches (runCategoryBatches)
 import Occam.Reducer.Syntax.Execute (
     exhaustSyntaxCategory,
@@ -57,13 +61,14 @@ reduceSyntaxWithDialect ::
     ReductionConfig ->
     EarlyRejectTracker ->
     (ByteString -> IO (Maybe ResultTrace)) ->
+    ([StatementUnit] -> ByteString -> IO IntSet) ->
     Logger ->
     ParseOptions ->
     OraclePool ->
     (ParserEdit -> Bool) ->
     ByteString ->
     IO ByteString
-reduceSyntaxWithDialect config tracker lookupTrace logger options pool shouldRun initialSQL = do
+reduceSyntaxWithDialect config tracker lookupTrace dirtyScope logger options pool shouldRun initialSQL = do
     let mode = reductionColumnMode config
         context =
             SyntaxContext
@@ -79,11 +84,13 @@ reduceSyntaxWithDialect config tracker lookupTrace logger options pool shouldRun
                 , syntaxDeferRecursivePredicates = reductionDeferRecursivePredicates config
                 , syntaxAstBatching = reductionAstBatching config
                 , syntaxAdaptiveValues = reductionAdaptiveValues config
+                , syntaxKeepChunks = False
                 , syntaxOptions = options
                 , syntaxEarlyReject = reductionEarlyReject config
                 , syntaxTracker = tracker
                 , syntaxCert = emptyEarlyRejectCertifier
                 , syntaxLookupTrace = lookupTrace
+                , syntaxDirtyScope = dirtyScope
                 }
     logDebug'
         logger
@@ -104,36 +111,94 @@ reduceSyntaxWithDialect config tracker lookupTrace logger options pool shouldRun
         , ("category_order", toJSON (syntaxCategoryOrderName mode))
         ]
     stats <- newIORef (SyntaxStats 0 0 0)
-    result <- runSyntaxFixedPoint context stats initialSQL
+    result <- runSyntaxFixedPoint context stats Nothing initialSQL
     logSyntaxStats logger =<< readIORef stats
     pure result
 
--- | Reparse after each accepted edit and resweep until a full cycle makes no progress.
-runSyntaxFixedPoint :: SyntaxContext -> IORef SyntaxStats -> ByteString -> IO ByteString
-runSyntaxFixedPoint context stats currentSQL = do
-    (startUnits, phases, bundles) <- parseSyntaxSnapshot context currentSQL
+{- | After a productive cycle, converge the changed units and their dependents
+before confirming on the whole script. The dependency graph only orders probes.
+-}
+runSyntaxFixedPoint ::
+    SyntaxContext -> IORef SyntaxStats -> Maybe [StatementUnit] -> ByteString -> IO ByteString
+runSyntaxFixedPoint context stats previous currentSQL = do
+    (units, index, bundles) <- parseSyntaxSnapshot context currentSQL
+    local <- refreshSyntaxCert context currentSQL units
+    dirty <- case previous of
+        Just old
+            | let changedCount = IntSet.size (changedStatementIds old units)
+            , changedCount > 0 && changedCount < length units ->
+                syntaxDirtyScope context old currentSQL
+        _ -> pure IntSet.empty
+    if IntSet.null dirty
+        then confirm local currentSQL units index bundles Nothing
+        else do
+            settled <- convergeDirty local stats dirty currentSQL units index bundles
+            if settled == currentSQL
+                then do
+                    let clean = statementIdsInt (map unitStatement units) `IntSet.difference` dirty
+                    confirm local currentSQL units index bundles (Just clean)
+                else do
+                    (freshUnits, freshIndex, freshBundles) <- parseSyntaxSnapshot context settled
+                    fresh <- refreshSyntaxCert context settled freshUnits
+                    confirm fresh settled freshUnits freshIndex freshBundles Nothing
+    where
+        confirm local sql units index bundles clean =
+            sweepSyntaxCategories
+                local
+                stats
+                units
+                clean
+                sql
+                units
+                index
+                bundles
+                (syntaxCategoryOrder (syntaxMode local))
+                False
+
+refreshSyntaxCert :: SyntaxContext -> ByteString -> [StatementUnit] -> IO SyntaxContext
+refreshSyntaxCert context currentSQL units = do
     mTrace <- syntaxLookupTrace context currentSQL
     cert <-
         buildCertifierTracked
             (syntaxEarlyReject context)
             (syntaxTracker context)
             currentSQL
-            startUnits
+            units
             mTrace
-    let context' = context {syntaxCert = cert}
-    sweepSyntaxCategories
-        context'
-        stats
-        currentSQL
-        startUnits
-        phases
-        bundles
-        (syntaxCategoryOrder (syntaxMode context'))
-        False
+    pure context {syntaxCert = cert}
+
+{- | Reuse the incremental snapshot for the local cycles. Column bundles and
+other cross-unit batches run during confirmation.
+-}
+convergeDirty ::
+    SyntaxContext ->
+    IORef SyntaxStats ->
+    IntSet ->
+    ByteString ->
+    [StatementUnit] ->
+    SyntaxIndex ->
+    [ColumnTarget] ->
+    IO ByteString
+convergeDirty context stats dirty = go (context {syntaxKeepChunks = True})
+    where
+        categories = filter (/= EditColumn) (syntaxCategoryOrder (syntaxMode context))
+        go local sql units index bundles = do
+            (next, nextUnits, nextIndex, nextBundles) <-
+                foldM (sweep local) (sql, units, index, bundles) categories
+            if BS.length next < BS.length sql && length units == length nextUnits
+                -- Fresh script-wide certificates require the confirmation parse.
+                then go (local {syntaxCert = emptyEarlyRejectCertifier}) next nextUnits nextIndex nextBundles
+                else pure next
+        sweep local (sql, units, index, bundles) category = do
+            (next, nextUnits, nextIndex, nextBundles, _) <-
+                exhaustSyntaxCategory local stats sql units index bundles (Just dirty) category
+            pure (next, nextUnits, nextIndex, nextBundles)
 
 sweepSyntaxCategories ::
     SyntaxContext ->
     IORef SyntaxStats ->
+    [StatementUnit] ->
+    Maybe IntSet ->
     ByteString ->
     [StatementUnit] ->
     SyntaxIndex ->
@@ -141,23 +206,32 @@ sweepSyntaxCategories ::
     [ParserEditCategory] ->
     Bool ->
     IO ByteString
-sweepSyntaxCategories context stats currentSQL units phases bundles [] shrunk
-    | shrunk = runSyntaxFixedPoint context stats currentSQL
+sweepSyntaxCategories context stats origin _ currentSQL units phases bundles [] shrunk
+    | shrunk = runSyntaxFixedPoint context stats (Just origin) currentSQL
     | otherwise = runDeferredSyntaxPasses context stats currentSQL units phases bundles
-sweepSyntaxCategories context stats currentSQL currentUnits phases bundles (category : rest) shrunk = do
+sweepSyntaxCategories context stats origin clean currentSQL currentUnits phases bundles (category : rest) shrunk = do
     (batchSQL, batchUnits, batchPhases, batchBundles) <-
         runCategoryBatches context stats currentSQL currentUnits phases bundles category
+    let batchShrunk = BS.length batchSQL < BS.length currentSQL
+        -- List chunk selection depends on the surrounding edit stream. Bundles
+        -- may span both scopes. Confirm both categories on the whole script.
+        selection
+            | shrunk || batchShrunk || category == EditColumn = Nothing
+            | category == EditList && syntaxAdaptiveValues context = Nothing
+            | otherwise = clean
     (nextSQL, nextUnits, nextPhases, nextBundles, categoryShrunk) <-
-        exhaustSyntaxCategory context stats batchSQL batchUnits batchPhases batchBundles category
+        exhaustSyntaxCategory context stats batchSQL batchUnits batchPhases batchBundles selection category
     sweepSyntaxCategories
         context
         stats
+        origin
+        clean
         nextSQL
         nextUnits
         nextPhases
         nextBundles
         rest
-        (shrunk || categoryShrunk || BS.length batchSQL < BS.length currentSQL)
+        (shrunk || categoryShrunk || batchShrunk)
 
 runDeferredSyntaxPasses ::
     SyntaxContext ->
@@ -190,12 +264,12 @@ runDeferredSyntaxPasses context stats = go deferredSpecs
                     Nothing -> pure sql
                     Just (_, candidate, bytes) -> do
                         logAcceptedSyntaxEdit context candidate sql bytes
-                        runSyntaxFixedPoint context stats bytes
+                        runSyntaxFixedPoint context stats (Just units) bytes
         go ((mCategory, stream) : more) sql units phases bundles = do
             (nextSQL, nextUnits, nextPhases, nextBundles, accepted) <-
                 exhaustSyntaxStream context stats sql units phases bundles mCategory stream
             if accepted
-                then runSyntaxFixedPoint context stats nextSQL
+                then runSyntaxFixedPoint context stats (Just units) nextSQL
                 else go more nextSQL nextUnits nextPhases nextBundles
 
 logSyntaxStats :: Logger -> SyntaxStats -> IO ()

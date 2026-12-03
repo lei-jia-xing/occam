@@ -11,6 +11,8 @@ import Control.Monad (guard, when)
 import Data.Aeson (toJSON)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.IntSet (IntSet)
+import Data.IntSet qualified as IntSet
 import Occam.Certificate (
     EarlyRejectCertifier,
     EarlyRejectTracker,
@@ -36,7 +38,7 @@ import Occam.Pool (OraclePool, poolMetricsStore, poolOracle)
 import Occam.Proposals (projectTransactionBlocks)
 import Occam.Reducer.Audit (
     AuditStats (..),
-    statementAuditWithCert,
+    statementAuditWithPriority,
  )
 import Occam.Reducer.Closure (closureSearchWithAnalysis)
 import Occam.Reducer.Config (
@@ -58,6 +60,7 @@ import Occam.Reducer.Support (
     analyzeSQL,
     buildCertifierTracked,
     columnParseOptions,
+    dirtyStatementIds,
     logEarlyRejectStats,
     parseStatements,
     reuseLatestSQL,
@@ -478,10 +481,10 @@ runInterleaveStages env priorEvidence base
         pure (base, priorEvidence)
     | otherwise = case (reductionUnrestricted config, reductionIntraStatement config) of
         (True, True) -> do
-            (out, minimal) <- runInterleaveFixedPoint env 1 base
+            (out, minimal) <- runInterleaveFixedPoint env 1 IntSet.empty base
             pure (out, Just (ReductionEvidence out minimal))
         (True, False) -> do
-            (result, stats) <- runIterAuditStage env base
+            (result, stats) <- runIterAuditStage env IntSet.empty base
             pure (result, Just (ReductionEvidence result (auditMinimalityConfirmed stats)))
         (False, True) -> do
             out <- runIterSyntaxStage env base
@@ -490,9 +493,9 @@ runInterleaveStages env priorEvidence base
     where
         config = iterConfig env
 
-runInterleaveFixedPoint :: IterationEnv -> Int -> ByteString -> IO (ByteString, Bool)
-runInterleaveFixedPoint env iter current = do
-    (afterAudit, auditStats) <- runIterAuditStage env current
+runInterleaveFixedPoint :: IterationEnv -> Int -> IntSet -> ByteString -> IO (ByteString, Bool)
+runInterleaveFixedPoint env iter dirty current = do
+    (afterAudit, auditStats) <- runIterAuditStage env dirty current
     afterSyntax <- runIterSyntaxStage env afterAudit
     if BS.length afterSyntax < BS.length current
         then do
@@ -504,7 +507,13 @@ runInterleaveFixedPoint env iter current = do
                 , ("bytes_before", toJSON (BS.length current))
                 , ("bytes_after", toJSON (BS.length afterSyntax))
                 ]
-            runInterleaveFixedPoint env (iter + 1) afterSyntax
+            nextDirty <-
+                if afterSyntax == afterAudit
+                    then pure IntSet.empty
+                    else do
+                        (_, units) <- iterParse env afterAudit
+                        dirtyScopeFor env units afterSyntax
+            runInterleaveFixedPoint env (iter + 1) nextDirty afterSyntax
         else do
             logInfo'
                 (iterLogger env)
@@ -515,11 +524,12 @@ runInterleaveFixedPoint env iter current = do
                 ]
             pure (afterSyntax, auditMinimalityConfirmed auditStats)
 
-runIterAuditStage :: IterationEnv -> ByteString -> IO (ByteString, AuditStats)
-runIterAuditStage env current =
+runIterAuditStage :: IterationEnv -> IntSet -> ByteString -> IO (ByteString, AuditStats)
+runIterAuditStage env dirty current =
     timedReductionStage (iterReporter env) (iterLogger env) StageStatementAudit current do
         mTrace <- lookupIterTraceForCert env current
-        statementAuditWithCert
+        statementAuditWithPriority
+            dirty
             (reductionEarlyReject (iterConfig env))
             (iterTracker env)
             mTrace
@@ -527,6 +537,10 @@ runIterAuditStage env current =
             (iterParse env)
             (iterPool env)
             current
+
+dirtyScopeFor :: IterationEnv -> [StatementUnit] -> ByteString -> IO IntSet
+dirtyScopeFor env units@(_ : _ : _) sql = dirtyStatementIds units <$> iterAnalyze env sql
+dirtyScopeFor _ _ _ = pure IntSet.empty
 
 runIterSyntaxStage :: IterationEnv -> ByteString -> IO ByteString
 runIterSyntaxStage env current =
@@ -536,6 +550,7 @@ runIterSyntaxStage env current =
                 config
                 (iterTracker env)
                 (lookupIterTraceForCert env)
+                (dirtyScopeFor env)
                 (iterLogger env)
                 (columnParseOptions (reductionColumnMode config) (reductionDialect config))
                 (iterPool env)

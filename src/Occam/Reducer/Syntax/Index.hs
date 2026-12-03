@@ -16,6 +16,7 @@ module Occam.Reducer.Syntax.Index (
     indexUnitEdits,
     buildSyntaxIndex,
     replaceIndexedUnit,
+    selectSyntaxUnits,
     bucketCandidatesFrom,
     phaseCandidatesFrom,
     phaseCandidates,
@@ -30,6 +31,8 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable qualified as Foldable
 import Data.IntMap.Strict qualified as IntMap
+import Data.IntSet (IntSet)
+import Data.IntSet qualified as IntSet
 import Data.List (sortOn)
 import Data.Sequence (Seq)
 import Data.Sequence qualified as Seq
@@ -78,11 +81,13 @@ data SyntaxContext = SyntaxContext
     , syntaxDeferRecursivePredicates :: !Bool
     , syntaxAstBatching :: !Bool
     , syntaxAdaptiveValues :: !Bool
+    , syntaxKeepChunks :: !Bool
     , syntaxOptions :: !ParseOptions
     , syntaxEarlyReject :: !Bool
     , syntaxTracker :: !EarlyRejectTracker
     , syntaxCert :: !EarlyRejectCertifier
     , syntaxLookupTrace :: ByteString -> IO (Maybe ResultTrace)
+    , syntaxDirtyScope :: [StatementUnit] -> ByteString -> IO IntSet
     }
 
 data SyntaxCandidate
@@ -253,6 +258,25 @@ replaceIndexedUnit unitOrdinal delta edits = update unitOrdinal 0
                 joinSyntaxIndex left (update (position - leftCount) (prefix + indexDelta left) right)
             where
                 leftCount = indexUnitCount left
+
+{- | A read-only view selecting 1-based statement IDs. Empty branches retain
+their byte deltas so edits in later statements still receive the right shift.
+-}
+selectSyntaxUnits :: IntSet -> SyntaxIndex -> SyntaxIndex
+selectSyntaxUnits selectedIds index = select 1 (fst (IntSet.split (indexUnitCount index + 1) selectedIds)) index
+    where
+        select _ _ EmptySyntaxIndex = EmptySyntaxIndex
+        select begin wanted unit@(IndexedUnit delta _)
+            | IntSet.member begin wanted = unit
+            | otherwise = IndexedUnit delta IntMap.empty
+        select begin wanted branch@(IndexedUnits count delta _ left right)
+            | IntSet.null wanted = IndexedUnits count delta IntMap.empty EmptySyntaxIndex EmptySyntaxIndex
+            | IntSet.size wanted == count = branch
+            | otherwise = joinSyntaxIndex (select begin before left) (select mid after right)
+            where
+                mid = begin + indexUnitCount left
+                (before, present, later) = IntSet.splitMember mid wanted
+                after = if present then IntSet.insert mid later else later
 
 bucketCandidatesFrom :: [EditBucket] -> SyntaxIndex -> Int -> [ParserEdit]
 bucketCandidatesFrom buckets index = visitBuckets buckets

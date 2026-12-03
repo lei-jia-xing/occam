@@ -117,6 +117,71 @@ checks =
                     "trailing clause shifts and the later literal retain candidate order"
                     (limitIdx < orderIdx && orderIdx < literalIdx)
             _ -> assertFailure "the oracle did not observe the ordered trailing-clause states"
+    , testCase "Dirty syntax prioritizes transitive dependents and confirms unrelated statements" $ do
+        let unrelated = TE.encodeUtf8 "-- café\r\nSELECT 7 WHERE 1;\r\n"
+            cleanShort = TE.encodeUtf8 "-- café\r\nSELECT 7;\r\n"
+            schemaOriginal = "CREATE TABLE t(a INTEGER);\r\n"
+            schemaShort = "CREATE TABLE t(a INT);\r\n"
+            view = "CREATE VIEW v AS SELECT a FROM t;\r\n"
+            dependent = "SELECT a FROM v WHERE a > 0;\r\n"
+            depShort = "SELECT a FROM v;\r\n"
+            later = "SELECT a AS later FROM v WHERE a < 9;\r\n"
+            laterShort = "SELECT a AS later FROM v;\r\n"
+            joinSQL clean schema query finalQuery =
+                clean <> schema <> view <> query <> "SELECT 5;\r\n" <> finalQuery
+            original = joinSQL unrelated schemaOriginal dependent later
+            afterType = joinSQL unrelated schemaShort dependent later
+            cleanFirst = joinSQL cleanShort schemaShort dependent later
+            dependentFirst = joinSQL unrelated schemaShort depShort later
+            prematureClean = joinSQL cleanShort schemaShort depShort later
+            bothDependents = joinSQL unrelated schemaShort depShort laterShort
+            expected = joinSQL cleanShort schemaShort depShort laterShort
+        observed <- newIORef []
+        pool <- outcomePool $ \sql -> do
+            modifyIORef' observed (sql :)
+            pure
+                ( if sql `elem` [original, afterType, cleanFirst, dependentFirst, bothDependents, expected]
+                    then OracleAccepted
+                    else OracleRejected
+                )
+        assertEqual "confirmed on both scopes and preserved CRLF" expected
+            =<< syntaxOnly SQLite pool original
+        seen <- reverse <$> readIORef observed
+        assertBool "the reachable SELECT was tried on the refreshed snapshot" (dependentFirst `elem` seen)
+        assertBool "the next dirty edit shifted across an unselected statement" (bothDependents `elem` seen)
+        assertBool
+            "the earlier clean rewrite waited for both dirty edits"
+            (all (`notElem` seen) [cleanFirst, prematureClean])
+    , testCase "Dirty audit confirms clean deletions and revisits dirty ones after acceptance" $ do
+        let clean = "SELECT 7;\r\n"
+            schemaOriginal = "CREATE TABLE t(a INTEGER);\r\n"
+            schemaShort = "CREATE TABLE t(a INT);\r\n"
+            dependent = "SELECT a FROM t;\r\n"
+            original = clean <> schemaOriginal <> dependent
+            afterType = clean <> schemaShort <> dependent
+            dirtyDeletion = clean <> schemaShort
+            cleanDeletion = schemaShort <> dependent
+            expected = schemaShort
+            config =
+                (defaultReductionConfigFor SQLite)
+                    { reductionSlicing = False
+                    , reductionClosure = False
+                    , reductionIntraStatement = True
+                    }
+        observed <- newIORef []
+        pool <- outcomePool $ \sql -> do
+            modifyIORef' observed (sql :)
+            pure
+                (if sql `elem` [original, afterType, cleanDeletion, expected] then OracleAccepted else OracleRejected)
+        assertEqual "clean deletion unlocked the previously blocked dependent deletion" expected
+            =<< reduceSQLWithConfig config nullLogger pool original
+        seen <- reverse <$> readIORef observed
+        case map (`elemIndex` seen) [dirtyDeletion, cleanDeletion, expected] of
+            [Just dirty, Just cleanConfirmed, Just final] ->
+                assertBool
+                    "priority deletion precedes clean confirmation and is retried afterward"
+                    (dirty < cleanConfirmed && cleanConfirmed < final)
+            _ -> assertFailure "the oracle did not see both partitions and the final deletion"
     , testCase "applyParserEdits and selectIndependentEdits enforce disjoint non-gluing boundaries" $ do
         let sql = "CREATE TABLE t (a VARCHAR(20) NOT NULL, b BIGINT DEFAULT 1);"
             -- a: VARCHAR(20) [18..29) -> "INT", NOT NULL [29..38) -> ""

@@ -17,6 +17,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
 import Data.IORef (IORef, modifyIORef')
+import Data.IntSet (IntSet)
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -54,6 +55,7 @@ import Occam.Reducer.Syntax.Index (
     SyntaxStats (..),
     phaseCandidates,
     phaseCandidatesFrom,
+    selectSyntaxUnits,
  )
 import Occam.Reducer.Syntax.Snapshot (
     applyParserEdits,
@@ -71,9 +73,10 @@ exhaustSyntaxCategory ::
     [StatementUnit] ->
     SyntaxIndex ->
     [ColumnTarget] ->
+    Maybe IntSet ->
     ParserEditCategory ->
     IO (ByteString, [StatementUnit], SyntaxIndex, [ColumnTarget], Bool)
-exhaustSyntaxCategory context stats sql units phases bundles category =
+exhaustSyntaxCategory context stats sql units phases bundles selection category =
     exhaustSyntaxStream
         context
         stats
@@ -82,7 +85,9 @@ exhaustSyntaxCategory context stats sql units phases bundles category =
         phases
         bundles
         (Just category)
-        (\buckets targets -> initialSyntaxStream context buckets targets category)
+        (\buckets targets -> initialSyntaxStream context (selected buckets) targets category)
+    where
+        selected = maybe id selectSyntaxUnits selection
 
 -- | Repeatedly sweep a dynamically regenerated 'SyntaxCandidate' stream until a fixpoint is reached.
 exhaustSyntaxStream ::
