@@ -1,6 +1,7 @@
 -- | Exact edit selection with independently observable local predicates.
 module Occam.Reducer.Scoped (
     ScopedTable (..),
+    scopedCoveringMasks,
     ScopedSolution (..),
     ScopedSolveError (..),
     solveScopedForest,
@@ -10,6 +11,9 @@ module Occam.Reducer.Scoped (
     ScopedSearchResult (..),
     searchScopedBlocksFromAccepted,
     searchScopedBlocksFromAcceptedWithBudget,
+    ScopedObservation (..),
+    ScopedForestSearchError (..),
+    searchScopedForestFromAcceptedWithBudget,
 ) where
 
 import Control.Monad (foldM, foldM_, unless)
@@ -17,10 +21,12 @@ import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
+import Data.List (find, subsequences)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Data.Traversable (mapAccumL)
 import Data.Tree (Forest, Tree (Node))
 import Numeric.Natural (Natural)
 
@@ -32,6 +38,64 @@ data ScopedTable = ScopedTable
     , tableAccepted :: !(Set IntSet)
     }
     deriving (Eq, Show)
+
+{- | Deterministically cover every assignment of each requested scope. Every
+returned mask is on the union of the scopes. The first is the all-kept mask so
+its verdicts can come from preflight. The caller must be able to probe any mask
+and receive all local verdicts even on rejection.
+
+For each subsequent probe, fix one edit at a time by conditional expectation.
+The live rows track assignments still compatible with the partial probe. For
+an edit mentioned by a live row, choosing its required bit doubles the row's
+conditional probability and choosing the other bit eliminates it. The chosen
+bit is the one with greater total weight among the affected rows. If the
+largest scope has w edits, a complete probe covers at least a 1/2^w fraction
+of the remaining rows.
+-}
+scopedCoveringMasks :: [IntSet] -> [IntSet]
+scopedCoveringMasks [] = []
+scopedCoveringMasks requested = IntSet.unions scopes : cover rows
+    where
+        scopes = Set.toAscList (Set.fromList requested)
+        width = foldl' max 0 (map IntSet.size scopes)
+        rows =
+            IntMap.fromDistinctAscList $
+                zip
+                    [0 ..]
+                    [ (scope, IntSet.fromDistinctAscList kept)
+                    | scope <- scopes
+                    , let edits = IntSet.toAscList scope
+                    , kept <- subsequences edits
+                    , kept /= edits
+                    ]
+
+        cover uncovered
+            | IntMap.null uncovered = []
+            | otherwise =
+                let incidence =
+                        IntMap.fromListWith
+                            (++)
+                            [ (edit, [(row, IntSet.member edit mask)])
+                            | (row, (scope, mask)) <- IntMap.toAscList uncovered
+                            , edit <- IntSet.toAscList scope
+                            ]
+                    weights = IntMap.map (\(scope, _) -> (2 :: Natural) ^ (width - IntSet.size scope)) uncovered
+                    (kept, covered) = IntMap.foldlWithKey' choose (IntSet.empty, weights) incidence
+                 in kept : cover (IntMap.difference uncovered covered)
+
+        choose (kept, live) edit incidents =
+            let addWeight (!zero, !one) (row, bit) = case IntMap.lookup row live of
+                    Nothing -> (zero, one)
+                    Just weight
+                        | bit -> (zero, one + weight)
+                        | otherwise -> (zero + weight, one)
+                (dropWeight, keepWeight) = foldl' addWeight (0, 0) incidents
+                retain = keepWeight > dropWeight
+                update rows' (row, bit)
+                    | bit == retain = IntMap.adjust (* 2) row rows'
+                    | otherwise = IntMap.delete row rows'
+                kept' = if retain then IntSet.insert edit kept else kept
+             in (kept', foldl' update live incidents)
 
 data ScopedSolution = ScopedSolution
     { scopedKept :: !IntSet
@@ -66,9 +130,9 @@ data ScopedSearchStatus
     | ScopedSearchInconclusive
     deriving (Eq, Show)
 
-{- | An incumbent combines accepted admissible masks from every block. Its
-cost is an upper bound. A lower bound can be known before an incumbent is
-available. An infeasible result has neither bound.
+{- | An incumbent is a confirmed admissible solution and its cost is an upper
+bound. A lower bound can be known before an incumbent is available. An
+infeasible result has neither bound.
 -}
 data ScopedSearchResult = ScopedSearchResult
     { scopedSearchStatus :: !ScopedSearchStatus
@@ -77,6 +141,107 @@ data ScopedSearchResult = ScopedSearchResult
     , scopedSearchProbes :: !Natural
     }
     deriving (Eq, Show)
+
+{- | A rejected probe carries the verdicts of the reported scopes, indexed in
+forest preorder from zero. It must include at least one false verdict.
+-}
+data ScopedObservation
+    = ScopedAccepted
+    | ScopedRejected !(IntMap Bool)
+    | ScopedInconclusive
+    deriving (Eq, Show)
+
+data ScopedForestSearchError
+    = InvalidScopedForest !ScopedSolveError
+    | UnknownScopedVerdict !Int
+    | MissingScopedRejection
+    | ConflictingScopedVerdict !Int !IntSet
+    deriving (Eq, Show)
+
+data ScopedRows = ScopedRows
+    { rowScopeIndex :: !Int
+    , admissibleTable :: !ScopedTable
+    , confirmedRows :: !(Set IntSet)
+    , rejectedRows :: !(Set IntSet)
+    }
+
+{- | Minimize retained weight over a join forest with partially observed
+predicates. The input tables enumerate known admissible rows. The oracle's
+local verdicts are fixed functions of the projected mask, and the whole mask
+is accepted exactly when all local verdicts are true. The all-kept mask must
+have passed that oracle before the search, even if it is inadmissible. The
+caller is responsible for preflight and final validation.
+
+The optimistic solve allows unobserved rows and gives the lower bound. The
+pessimistic solve uses only confirmed rows and gives a feasible incumbent
+when one exists. Each probe tests an optimistic minimum. A rejection rules
+out at least one new row. A budget stop or an inconclusive probe returns the
+bounds from the last conclusive state.
+-}
+searchScopedForestFromAcceptedWithBudget ::
+    (Monad m) =>
+    Maybe Natural ->
+    IntMap Natural ->
+    Forest ScopedTable ->
+    (IntSet -> m ScopedObservation) ->
+    m (Either ScopedForestSearchError ScopedSearchResult)
+searchScopedForestFromAcceptedWithBudget limit weights forest observe =
+    case validateScopedForest weights forest of
+        Left err -> pure (Left (InvalidScopedForest err))
+        Right () -> search 0 initial (solveConfirmed initial)
+    where
+        (scopeCount, initial) = mapAccumL (mapAccumL initialize) 0 forest
+        initialize index table@ScopedTable {..} =
+            let confirmed = Set.intersection (Set.singleton tableScope) tableAccepted
+             in (index + 1, ScopedRows index table confirmed Set.empty)
+
+        solveWith allowed = solveValidatedForest weights . map (fmap allowed)
+        solveConfirmed = solveWith $ \ScopedRows {..} -> admissibleTable {tableAccepted = confirmedRows}
+        solvePossible = solveWith $ \ScopedRows {..} ->
+            admissibleTable {tableAccepted = tableAccepted admissibleTable `Set.difference` rejectedRows}
+
+        search !probes evidence incumbent = case solvePossible evidence of
+            Nothing -> pure (Right (ScopedSearchResult ScopedSearchInfeasible Nothing Nothing probes))
+            Just candidate
+                | Just accepted <- incumbent
+                , scopedCost accepted == scopedCost candidate ->
+                    pure (optimal probes accepted)
+                | maybe False (probes >=) limit -> pure (interrupted ScopedSearchBudgetReached probes)
+                | otherwise -> do
+                    observation <- observe (scopedKept candidate)
+                    let attempted = probes + 1
+                    case observation of
+                        ScopedAccepted -> pure (optimal attempted candidate)
+                        ScopedInconclusive -> pure (interrupted ScopedSearchInconclusive attempted)
+                        ScopedRejected verdicts -> case learn (scopedKept candidate) verdicts evidence of
+                            Left err -> pure (Left err)
+                            Right learned ->
+                                let nextIncumbent = if or verdicts then solveConfirmed learned else incumbent
+                                 in search attempted learned nextIncumbent
+                where
+                    interrupted status attempts =
+                        Right (ScopedSearchResult status incumbent (Just (scopedCost candidate)) attempts)
+
+        optimal probes solution =
+            Right (ScopedSearchResult ScopedSearchOptimal (Just solution) (Just (scopedCost solution)) probes)
+
+        learn kept verdicts evidence
+            | Just index <- find (\i -> i < 0 || i >= scopeCount) (IntMap.keys verdicts) =
+                Left (UnknownScopedVerdict index)
+            | and verdicts = Left MissingScopedRejection
+            | otherwise = traverse (traverse record) evidence
+            where
+                record local@ScopedRows {..} =
+                    let row = IntSet.intersection kept (tableScope admissibleTable)
+                        conflict = Left (ConflictingScopedVerdict rowScopeIndex row)
+                     in case IntMap.lookup rowScopeIndex verdicts of
+                            Nothing -> Right local
+                            Just True
+                                | Set.member row rejectedRows -> conflict
+                                | otherwise -> Right local {confirmedRows = Set.insert row confirmedRows}
+                            Just False
+                                | Set.member row confirmedRows -> conflict
+                                | otherwise -> Right local {rejectedRows = Set.insert row rejectedRows}
 
 data BlockCursor
     = SolvedBlock !Choice
@@ -230,11 +395,13 @@ answer without storing whole subtree masks in the tables.
 solveScopedForest ::
     IntMap Natural -> Forest ScopedTable -> Either ScopedSolveError (Maybe ScopedSolution)
 solveScopedForest weights forest = do
-    foldM_ (validateTree IntSet.empty) IntSet.empty forest
-    pure (foldM addRoot (ScopedSolution IntSet.empty 0) plans)
+    validateScopedForest weights forest
+    pure (solveValidatedForest weights forest)
+
+validateScopedForest :: IntMap Natural -> Forest ScopedTable -> Either ScopedSolveError ()
+validateScopedForest weights = foldM_ (validateTree IntSet.empty) IntSet.empty
     where
         domain = IntMap.keysSet weights
-        plans = map (solveTree weights IntSet.empty) forest
 
         validateTree parent seen (Node ScopedTable {..} children) = do
             let unknown = tableScope `IntSet.difference` domain
@@ -248,6 +415,9 @@ solveScopedForest weights forest = do
         validateMask scope mask =
             unless (mask `IntSet.isSubsetOf` scope) (Left (MaskOutsideScope (mask `IntSet.difference` scope)))
 
+solveValidatedForest :: IntMap Natural -> Forest ScopedTable -> Maybe ScopedSolution
+solveValidatedForest weights = foldM addRoot (ScopedSolution IntSet.empty 0) . map (solveTree weights IntSet.empty)
+    where
         addRoot solution plan = do
             Choice cost mask <- choiceFor IntSet.empty plan
             kept <- restoreMask (scopedKept solution) plan mask

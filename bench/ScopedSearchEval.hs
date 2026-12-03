@@ -1,4 +1,4 @@
--- | Compare scalar and complete scoped observations from an external process.
+-- | Compare scalar, partial, and complete scoped observations from an external process.
 module ScopedSearchEval (runScopedSearchEval, runScopedProbe) where
 
 import Control.Exception (evaluate)
@@ -12,7 +12,7 @@ import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
-import Data.List (find, sortOn, subsequences, transpose, uncons)
+import Data.List (find, findIndex, sortOn, subsequences, transpose, uncons)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Tree (Forest, Tree (Node), flatten)
@@ -20,16 +20,20 @@ import GHC.Clock (getMonotonicTimeNSec)
 import Numeric.Natural (Natural)
 import Occam.Reducer.Scoped (
     ScopedBlock (..),
+    ScopedObservation (..),
     ScopedSearchResult (..),
     ScopedSearchStatus (..),
     ScopedSolution (..),
     ScopedTable (..),
+    scopedCoveringMasks,
     searchScopedBlocksFromAcceptedWithBudget,
+    searchScopedForestFromAcceptedWithBudget,
     solveScopedForest,
  )
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..), die, exitWith)
 import System.Process (readProcessWithExitCode)
+import Text.Read (readMaybe)
 
 data Scope = Scope
     { scopeEdits :: !IntSet
@@ -104,6 +108,7 @@ runScopedProbe fixtureName protocol bits = do
         verdicts = [scopeOracle local (project local kept) | local <- allScopes fixture]
     case protocol of
         "vector" -> putStrLn (encodeBits verdicts)
+        "witness" -> mapM_ print (findIndex not verdicts)
         "scalar" -> pure ()
         _ -> die "Unknown observation protocol"
     exitWith (if and verdicts then ExitSuccess else ExitFailure 1)
@@ -121,8 +126,13 @@ runScopedSearchEval output = do
                     && IntSet.size (IntSet.fromList (IntMap.elems localColors)) == IntSet.size ids
                 )
                 $ die "Invalid scoped coloring"
-        vector <- observeRun exe fixture "vector" recoverVector
+        vector <- observeRun exe fixture "vector" (recoverVector coloringMasks)
+        covering <- observeRun exe fixture "vector" (recoverVector coveringMasks)
         scalar <- traverse (observeRun exe fixture "scalar") (scalarSearch fixture)
+        forestWitness <- observeRun exe fixture "witness" (searchForest Nothing)
+        forestVector <- observeRun exe fixture "vector" (searchForest Nothing)
+        forestWitnessBudgeted <- observeRun exe fixture "witness" (searchForest (Just 1))
+        forestVectorBudgeted <- observeRun exe fixture "vector" (searchForest (Just 1))
         (blockVector, budgeted) <-
             if disjointScopes locals
                 then do
@@ -138,6 +148,11 @@ runScopedSearchEval output = do
         forM_ blockVector $ \(kept, _) ->
             unless (cost fixture kept == cost fixture (fst vector)) $
                 die "Synchronized block search and complete tables disagree"
+        unless (cost fixture (fst covering) == cost fixture (fst vector)) $
+            die "Covering-array recovery and coloring recovery disagree"
+        forM_ [forestWitness, forestVector] $ \(kept, _) ->
+            unless (cost fixture kept == cost fixture (fst vector)) $
+                die "On-demand forest search and complete tables disagree"
         pure $
             object
                 [ "fixture" .= name fixture
@@ -145,13 +160,18 @@ runScopedSearchEval output = do
                 , "scope_count" .= length locals
                 , "scalar" .= fmap snd scalar
                 , "vector" .= snd vector
+                , "covering_vector" .= snd covering
                 , "block_vector" .= fmap snd blockVector
                 , "block_vector_budget_1" .= fmap snd budgeted
+                , "forest_witness" .= snd forestWitness
+                , "forest_vector" .= snd forestVector
+                , "forest_witness_budget_1" .= snd forestWitnessBudgeted
+                , "forest_vector_budget_1" .= snd forestVectorBudgeted
                 ]
     LBS.writeFile output (encode reports)
 
-type Observe = IntSet -> IO (Bool, [Bool])
-type Search = Fixture -> Observe -> [Bool] -> IO (IntSet, Double, [Pair])
+type Observe = IntSet -> IO (Bool, IntMap Bool)
+type Search = Fixture -> Observe -> IntMap Bool -> IO (IntSet, Double, [Pair])
 
 observeRun :: FilePath -> Fixture -> String -> Search -> IO (IntSet, Value)
 observeRun exe fixture protocol search = do
@@ -176,14 +196,21 @@ observeRun exe fixture protocol search = do
                 ExitFailure 1 | null err -> pure False
                 _ -> die ("Scoped oracle failed: " ++ err)
             verdicts <- case protocol of
-                "scalar" | null out -> pure []
+                "scalar" | null out -> pure IntMap.empty
+                "witness"
+                    | accepted && null out -> pure IntMap.empty
+                    | not accepted
+                    , [line] <- lines out
+                    , Just index <- readMaybe line
+                    , index >= 0 && index < scopeCount ->
+                        pure (IntMap.singleton index False)
                 "vector"
                     | [line] <- lines out
                     , length line == scopeCount
                     , all (`elem` ("01" :: String)) line
                     , let results = map (== '1') line
                     , and results == accepted ->
-                        pure results
+                        pure (IntMap.fromDistinctAscList (zip [0 ..] results))
                 _ -> die "Incomplete or inconsistent scoped observation"
             modifyIORef' metrics $ \(calls, bytes, rejected, elapsed) ->
                 (calls + 1, bytes + length out, rejected + fromEnum (not accepted), elapsed + seconds start end)
@@ -210,21 +237,35 @@ observeRun exe fixture protocol search = do
                 ++ searchEvidence
         )
 
-recoverVector :: Search
-recoverVector fixture observe initial = do
-    let colorIds = IntSet.fromList (IntMap.elems (colors fixture))
+coloringMasks :: Fixture -> [IntSet]
+coloringMasks fixture = map toMask (subsets colorIds)
+    where
+        colorIds = IntSet.fromList (IntMap.elems (colors fixture))
         toMask enabled = IntMap.keysSet (IntMap.filter (`IntSet.member` enabled) (colors fixture))
-        probes = map toMask (subsets colorIds)
+
+coveringMasks :: Fixture -> [IntSet]
+coveringMasks fixture = map (IntSet.union outside) (scopedCoveringMasks localScopes)
+    where
+        localScopes = map scopeEdits (allScopes fixture)
+        outside = IntMap.keysSet (weights fixture) `IntSet.difference` IntSet.unions localScopes
+
+recoverVector :: (Fixture -> [IntSet]) -> Search
+recoverVector plan fixture observe initial = do
+    planStart <- getMonotonicTimeNSec
+    let probes = plan fixture
         domain = IntMap.keysSet (weights fixture)
+    _ <- evaluate (sum (map IntSet.size probes))
+    planEnd <- getMonotonicTimeNSec
     observations <- forM probes $ \kept ->
         if kept == domain then pure initial else snd <$> observe kept
     let attach local = StateT $ \columns -> do
             (verdicts, rest) <- uncons columns
             pure ((local, verdicts), rest)
-    case runStateT (traverse (traverse attach) (scopes fixture)) (transpose observations) of
+    case runStateT (traverse (traverse attach) (scopes fixture)) (transpose (map IntMap.elems observations)) of
         Just (observed, []) -> do
             tables <- traverse (traverse (recoverTable probes)) observed
-            solve fixture tables
+            (kept, solveSeconds, evidence) <- solve fixture tables
+            pure (kept, solveSeconds, ("plan_seconds" .= seconds planStart planEnd) : evidence)
         _ -> die "Scoped observations do not match the declared forest"
 
 recoverTable :: [IntSet] -> (Scope, [Bool]) -> IO ScopedTable
@@ -234,7 +275,7 @@ recoverTable probes (local, verdicts) = do
                 Set.union
                 [(project local kept, Set.singleton verdict) | (kept, verdict) <- zip probes verdicts]
     unless (toInteger (Map.size rows) == 2 ^ IntSet.size (scopeEdits local)) $
-        die "Color probes did not cover every local assignment"
+        die "Scoped probes did not cover every local assignment"
     unless (all ((== 1) . Set.size) rows) $
         die "A scoped check changed verdict with its local assignment fixed"
     pure (ScopedTable (scopeEdits local) (Map.keysSet (Map.filterWithKey accepted rows)))
@@ -254,20 +295,49 @@ searchDisjoint fixture observe _ = do
     pure (IntSet.unions (map fst results), sum (map snd results), [])
 
 searchBlockVector :: Maybe Natural -> Search
-searchBlockVector budget fixture observe _ = do
+searchBlockVector budget fixture observe _ =
+    measureScopedSearch budget fixture observe $ \tracked ->
+        searchScopedBlocksFromAcceptedWithBudget
+            budget
+            (weights fixture)
+            blocks
+            (fmap (Just . IntMap.elems . snd) . tracked)
+    where
+        blocks = [ScopedBlock (scopeEdits local) (scopeAdmissible local) | local <- allScopes fixture]
+
+searchForest :: Maybe Natural -> Search
+searchForest budget fixture observe _ =
+    measureScopedSearch budget fixture observe $ \tracked ->
+        searchScopedForestFromAcceptedWithBudget budget (weights fixture) tables (fmap verdict . tracked)
+    where
+        tables = map (fmap admissibleTable) (scopes fixture)
+        admissibleTable local =
+            ScopedTable
+                (scopeEdits local)
+                (Set.fromList (filter (scopeAdmissible local) (subsets (scopeEdits local))))
+        verdict (True, _) = ScopedAccepted
+        verdict (False, reported) = ScopedRejected reported
+
+measureScopedSearch ::
+    (Show e) =>
+    Maybe Natural ->
+    Fixture ->
+    Observe ->
+    (Observe -> IO (Either e ScopedSearchResult)) ->
+    IO (IntSet, Double, [Pair])
+measureScopedSearch budget fixture observe run = do
     start <- getMonotonicTimeNSec
     observationTime <- newIORef 0
-    let observeVector mask = do
+    let tracked mask = do
             before <- getMonotonicTimeNSec
-            (_, verdicts) <- observe mask
+            verdicts <- observe mask
             after <- getMonotonicTimeNSec
             modifyIORef' observationTime (+ (after - before))
-            pure (Just verdicts)
-        blocks = [ScopedBlock (scopeEdits local) (scopeAdmissible local) | local <- allScopes fixture]
-    result <- searchScopedBlocksFromAcceptedWithBudget budget (weights fixture) blocks observeVector
+            pure verdicts
+    result <- run tracked
     evidence <- either (die . show) evaluate result
     solution <-
-        maybe (die "Synchronized search has no incumbent") evaluate (scopedSearchIncumbent evidence)
+        maybe (die "Budgeted scoped search has no incumbent") evaluate (scopedSearchIncumbent evidence)
     end <- getMonotonicTimeNSec
     observed <- readIORef observationTime
     let optimum = expectedCost fixture
@@ -276,9 +346,9 @@ searchBlockVector budget fixture observe _ = do
         status = scopedSearchStatus evidence
         budgetReached = status == ScopedSearchBudgetReached && budget == Just probes
     unless (maybe False (<= optimum) lower && optimum <= scopedCost solution) $
-        die "Synchronized search bounds do not contain the known optimum"
+        die "Scoped search bounds do not contain the known optimum"
     unless (status == ScopedSearchOptimal || budgetReached) $
-        die ("Unexpected synchronized search status: " ++ show status)
+        die ("Unexpected scoped search status: " ++ show status)
     pure
         ( scopedKept solution
         , seconds start (end - observed)

@@ -6,20 +6,25 @@ import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
 import Data.List (findIndex, sortOn, subsequences)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (listToMaybe)
 import Data.Set qualified as Set
 import Data.Tree (Forest, Tree (Node), flatten)
 import Numeric.Natural (Natural)
 import Occam.Reducer.Scoped (
     ScopedBlock (..),
+    ScopedForestSearchError (..),
+    ScopedObservation (..),
     ScopedSearchError (..),
     ScopedSearchResult (..),
     ScopedSearchStatus (..),
     ScopedSolution (..),
     ScopedSolveError (..),
     ScopedTable (..),
+    scopedCoveringMasks,
     searchScopedBlocksFromAccepted,
     searchScopedBlocksFromAcceptedWithBudget,
+    searchScopedForestFromAcceptedWithBudget,
     solveScopedForest,
  )
 import Test.Tasty (TestTree)
@@ -218,7 +223,176 @@ checks =
             "optimality established at the cap takes precedence"
             (Right (ScopedSearchResult ScopedSearchOptimal (Just (ScopedSolution IntSet.empty 0)) (Just 0) 1))
             exact
+    , testCase "Overlapping search matches exhaustive optima and tight bounds at every cap" $ do
+        let weights = IntMap.fromList [(2, 2), (5, 0), (9, 3), (12, 4), (17, 8)]
+            allRows ids = table ids (subsequences ids)
+            first = allRows [2, 5]
+            second = allRows [5, 9]
+            path = [Node first [Node second [leaf (allRows [9, 12])]]]
+            star = [Node first [leaf second, leaf (allRows [5, 12])]]
+        forM_ [path, star] $ \forest ->
+            forM_ [False, True] $ \complete -> compareForestSearch weights forest complete
+    , testCase "Overlapping search combines local acceptances and keeps bounds on an inconclusive probe" $ do
+        let weights = IntMap.fromList [(1, 5), (2, 2), (3, 3), (4, 1)]
+            forest =
+                [ Node
+                    (table [1, 2] [[2], [1, 2]])
+                    [leaf (table [2, 3, 4] [[2], [2, 3], [2, 4], [2, 3, 4]])]
+                ]
+            observe kept
+                | kept == IntSet.singleton 2 = pure (ScopedRejected (IntMap.fromList [(0, True), (1, False)]))
+                | otherwise = pure ScopedInconclusive
+            expected =
+                ScopedSearchResult
+                    ScopedSearchBudgetReached
+                    (Just (ScopedSolution (IntSet.fromList [2, 3, 4]) 6))
+                    (Just 3)
+                    1
+        searchScopedForestFromAcceptedWithBudget (Just 1) weights forest observe
+            >>= assertEqual "confirmed rows join to give a better incumbent" (Right expected)
+        searchScopedForestFromAcceptedWithBudget Nothing weights forest observe
+            >>= assertEqual
+                "the next attempted probe leaves the interval unchanged"
+                (Right expected {scopedSearchStatus = ScopedSearchInconclusive, scopedSearchProbes = 2})
+    , testCase "Overlapping search validates its forest and sparse rejection reports" $ do
+        let weights = IntMap.singleton 1 4
+            search = searchScopedForestFromAcceptedWithBudget Nothing weights
+            invalid = [Node (table [1] [[]]) [Node (table [] [[]]) [leaf (table [1] [[]])]]]
+            forest = [Node (table [] [[]]) [leaf (table [1] [[], [1]])]]
+        search invalid (const (assertFailure "invalid join forest should be rejected before probing"))
+            >>= assertEqual
+                "running intersection"
+                (Left (InvalidScopedForest (DisconnectedScopedEdits (IntSet.singleton 1))))
+        search forest (const (pure (ScopedRejected (IntMap.singleton 2 False))))
+            >>= assertEqual "out-of-range scope ID" (Left (UnknownScopedVerdict 2))
+        search forest (const (pure (ScopedRejected IntMap.empty)))
+            >>= assertEqual "a nonempty set of witnesses is required" (Left MissingScopedRejection)
+        search forest (const (pure (ScopedRejected (IntMap.singleton 1 True))))
+            >>= assertEqual "at least one witness must reject" (Left MissingScopedRejection)
+        search forest (const (pure (ScopedRejected (IntMap.singleton 0 False))))
+            >>= assertEqual
+                "the preflight already accepted the empty-scope row"
+                (Left (ConflictingScopedVerdict 0 IntSet.empty))
+    , testCase "Overlapping search handles inadmissible preflight and empty forests" $ do
+        let weights = IntMap.singleton 1 4
+            forest = [leaf (table [1] [[]])]
+            search budget = searchScopedForestFromAcceptedWithBudget (Just budget) weights
+            unexpected = const (assertFailure "the oracle should not be invoked")
+        search 0 forest unexpected
+            >>= assertEqual
+                "initial lower bound without a feasible incumbent"
+                (Right (ScopedSearchResult ScopedSearchBudgetReached Nothing (Just 0) 0))
+        search 1 forest (const (pure (ScopedRejected (IntMap.singleton 0 False))))
+            >>= assertEqual
+                "all admissible candidates are excluded"
+                (Right (ScopedSearchResult ScopedSearchInfeasible Nothing Nothing 1))
+        search 0 [] unexpected
+            >>= assertEqual
+                "empty forest is vacuously accepted"
+                (Right (ScopedSearchResult ScopedSearchOptimal (Just (ScopedSolution IntSet.empty 0)) (Just 0) 0))
+    , testCase "Scoped covering masks recover every local row for mixed-width scopes" $ do
+        let scopes = map IntSet.fromList [[], [2, 5, 9], [5, 12], [23], [5, 12], [9, 23]]
+            probes = scopedCoveringMasks scopes
+        assertEqual "reuse the all-kept preflight" (Just (IntSet.unions scopes)) (listToMaybe probes)
+        assertEqual
+            "duplicate scopes do not affect scheduling"
+            probes
+            (scopedCoveringMasks (Set.toList (Set.fromList scopes)))
+        assertEqual "no scopes need no probes" [] (scopedCoveringMasks [])
+        checkCoverage scopes probes
+    , testCase "Scoped covering masks avoid enumerating colors on dense pairs" $ do
+        let edits = [0 .. 63]
+            scopes = [IntSet.fromDistinctAscList [i, j] | i <- edits, j <- edits, i < j]
+            probes = scopedCoveringMasks scopes
+        assertBool "far fewer probes than assignments to 64 colors" (length probes < length edits)
+        checkCoverage scopes probes
     ]
+
+checkCoverage :: [IntSet.IntSet] -> [IntSet.IntSet] -> IO ()
+checkCoverage scopes probes = do
+    assertEqual "no repeated probes" (length probes) (Set.size (Set.fromList probes))
+    forM_ scopes $ \scope ->
+        assertEqual
+            "all projected rows occur"
+            (Set.fromList (map IntSet.fromDistinctAscList (subsequences (IntSet.toAscList scope))))
+            (Set.fromList (map (IntSet.intersection scope) probes))
+
+compareForestSearch :: IntMap Natural -> Forest ScopedTable -> Bool -> IO ()
+compareForestSearch weights forest complete = forM_ (traverse possibleTables locals) $ \truth -> do
+    let verdicts kept = zipWith (Set.member . project kept) locals truth
+        rejectionCount = sum (zipWith (\local rows -> Set.size (tableAccepted local) - Set.size rows) locals truth)
+        lookUp kept localChoices unknown =
+            and
+                [Map.findWithDefault unknown (index, project kept local) localChoices | (index, local) <- indexed]
+        bestCost allows = listToMaybe (sortOn id [cost kept | kept <- masks, allows kept])
+        expectedBound localChoices unknown = bestCost (\kept -> lookUp kept localChoices unknown)
+        run budget = do
+            probes <- newIORef []
+            let observe kept = do
+                    let vector = IntMap.fromDistinctAscList (zip [0 ..] (verdicts kept))
+                        witnesses = IntMap.filter not vector
+                        observation
+                            | IntMap.null witnesses = ScopedAccepted
+                            | complete = ScopedRejected vector
+                            | otherwise =
+                                ScopedRejected (maybe IntMap.empty (uncurry IntMap.singleton) (IntMap.lookupMin witnesses))
+                    modifyIORef' probes ((kept, observation) :)
+                    pure observation
+            result <- searchScopedForestFromAcceptedWithBudget budget weights forest observe
+            attempts <- reverse <$> readIORef probes
+            pure (result, attempts)
+    optimum <-
+        maybe (assertFailure "the accepted all-kept mask is missing") pure (bestCost (and . verdicts))
+    (full, attempts) <- run Nothing
+    let total = length attempts
+    assertBool "one fresh rejecting row per rejecting call" (total <= rejectionCount + 1)
+    assertEqual
+        "no global assignment is probed twice"
+        total
+        (Set.size (Set.fromList (map fst attempts)))
+    case full of
+        Right (ScopedSearchResult ScopedSearchOptimal (Just solution) (Just lower) _) -> do
+            assertEqual "unlimited optimum" (optimum, optimum) (lower, scopedCost solution)
+            assertBool "unlimited solution is feasible" (and (verdicts (scopedKept solution)))
+        _ -> assertFailure (show full)
+    forM_ [0 .. total] $ \budget -> do
+        (result, observed) <- run (Just (fromIntegral budget))
+        let record prior (kept, observation) =
+                case observation of
+                    ScopedAccepted -> recordVector prior kept (IntMap.fromDistinctAscList [(i, True) | (i, _) <- indexed])
+                    ScopedRejected reported -> recordVector prior kept reported
+                    ScopedInconclusive -> prior
+            recordVector prior kept reported =
+                Map.union
+                    ( Map.fromList
+                        [ ((i, project kept local), answer) | (i, local) <- indexed, Just answer <- [IntMap.lookup i reported]
+                        ]
+                    )
+                    prior
+            known = foldl' record (record Map.empty (IntMap.keysSet weights, ScopedAccepted)) observed
+        assertEqual "deterministic cap and probe order" (take budget attempts) observed
+        case result of
+            Right (ScopedSearchResult status (Just solution) lower probes) -> do
+                assertEqual
+                    "budget or proven optimum"
+                    (if budget == total then ScopedSearchOptimal else ScopedSearchBudgetReached)
+                    status
+                assertEqual "probe count" (fromIntegral budget) probes
+                assertEqual "tight optimistic bound" (expectedBound known True) lower
+                assertEqual "tight pessimistic bound" (expectedBound known False) (Just (scopedCost solution))
+                assertBool "returned incumbent is feasible" (and (verdicts (scopedKept solution)))
+                assertEqual "returned incumbent cost" (cost (scopedKept solution)) (scopedCost solution)
+            _ -> assertFailure (show result)
+    where
+        locals = concatMap flatten forest
+        indexed = zip [0 ..] locals
+        masks = map IntSet.fromDistinctAscList (subsequences (IntMap.keys weights))
+        cost = sum . IntMap.restrictKeys weights
+        project kept local = IntSet.intersection kept (tableScope local)
+        possibleTables ScopedTable {..} =
+            [ Set.insert tableScope (Set.fromList rows)
+            | rows <- subsequences (Set.toList (Set.delete tableScope tableAccepted))
+            ]
 
 compareWithExhaustion :: IntMap Natural -> Forest ScopedTable -> IO ()
 compareWithExhaustion weights forest = do
