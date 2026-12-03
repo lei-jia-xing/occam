@@ -78,6 +78,5 @@ data EarlyRejectReason
     = EarlyRejectExactPrefix
     | EarlyRejectNoResultStatement
     | EarlyRejectFailingPrefix
-    | EarlyRejectMissingDefinition
     | EarlyRejectColumnArityMismatch
     deriving (Eq, Ord, Show)

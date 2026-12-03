@@ -40,7 +40,6 @@ import GHC.Clock (getMonotonicTimeNSec)
 import Numeric.Natural (Natural)
 import Occam.Certificate (
     buildEarlyRejectCertifier,
-    missingDefinitionCertificate,
     noResultCertificate,
  )
 import Occam.Certificate.MissingDef (nativeMissingRelationRequirements)
@@ -225,11 +224,9 @@ data StatementCertificates
         !(Maybe RejectionCertificate)
         !(Maybe [Region])
         !(IntMap (Text, IntSet))
-        (IntSet -> Maybe RejectionCertificate)
 
 data CertificateCoverage = CertificateCoverage
     { dynamicCoverage :: !Int
-    , staticCoverage :: !Int
     , missingSymbolCoverage :: !Int
     , missingRelationCoverage :: !Int
     }
@@ -247,11 +244,11 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
         ioError (userError "Exact search requires unique statement IDs and positive source extents")
     let weights = fmap fromIntegral extents
         domain = IntMap.keysSet weights
-    coverage <- newIORef (CertificateCoverage 0 0 0 0)
+    coverage <- newIORef (CertificateCoverage 0 0 0)
     let (initialExclusions, projected, explain) = case certificates of
             CallerCertificates provider -> ([], Nothing, pure . provider)
-            NativeCertificates failures preflight projection requirements baseline ->
-                (maybe [] pure preflight, projection, explainRejection coverage failures requirements baseline)
+            NativeCertificates failures preflight projection requirements ->
+                (maybe [] pure preflight, projection, explainRejection coverage failures requirements)
     result <-
         searchExactWithEvidence limit weights domain initialExclusions projected reportBytes probe explain
     measured <- readIORef coverage
@@ -268,7 +265,7 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
             reportCandidateCount pool candidate (IntSet.size kept)
             poolOracle pool candidate
 
-        explainRejection coverage failures requirements explain kept = do
+        explainRejection coverage failures requirements kept = do
             matching <- maybe (pure Nothing) (\cache -> matchingFailingPrefix cache (render kept)) failures
             let prefix = do
                     (end, native) <- matching
@@ -288,16 +285,13 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
                     (table, possible) <- IntMap.lookup sid requirements
                     guard (T.toLower name == table && possible `IntSet.isSubsetOf` certificateDelete certificate)
                     pure (RejectionCertificate (IntSet.singleton sid) possible)
-                static = explain kept
             modifyIORef' coverage $ \previous ->
                 CertificateCoverage
                     (dynamicCoverage previous + fromEnum (isJust prefix))
-                    (staticCoverage previous + fromEnum (isJust static))
                     (missingSymbolCoverage previous + fromEnum (isJust prefix && isJust symbol))
                     (missingRelationCoverage previous + fromEnum (isJust relation))
             -- A catalog certificate keeps a failing first statement and rules
             -- out every earlier statement that could make its table available.
-            -- The broad static missing-definition model is a baseline only.
             pure (relation <|> prefix)
 
         -- Fix the source decisions through the last extent touched by the failing
@@ -348,7 +342,7 @@ reduceExactStatementDomain seed failures lookupTrace reporter dialect logger poo
                 sql
                 statements
                 (reporter . StatementDeletionLowerBound)
-                (NativeCertificates failures preflight projection requirements (missingDefinitionCertificate cert))
+                (NativeCertificates failures preflight projection requirements)
         logInfo'
             logger
             "reducer"
@@ -361,7 +355,6 @@ reduceExactStatementDomain seed failures lookupTrace reporter dialect logger poo
             , ("result_projection_regions", toJSON (length <$> projection))
             , ("fallback_rejections", toJSON (exactFallbackRejections result))
             , ("dynamic_certificate_coverage", toJSON (dynamicCoverage coverage))
-            , ("static_certificate_coverage", toJSON (staticCoverage coverage))
             , ("native_missing_symbol_coverage", toJSON (missingSymbolCoverage coverage))
             , ("missing_relation_certificate_coverage", toJSON (missingRelationCoverage coverage))
             ]

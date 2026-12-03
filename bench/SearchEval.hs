@@ -24,7 +24,7 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import GHC.Clock (getMonotonicTimeNSec)
 import Numeric.Natural (Natural)
-import Occam.Certificate (buildEarlyRejectCertifier, missingDefinitionCertificate)
+import Occam.Certificate (missingDefinitionCertificate)
 import Occam.Core (
     OracleOutcome (..),
     Statement (..),
@@ -47,7 +47,7 @@ import Occam.Oracle (
  )
 import Occam.Oracle.Sqlite (
     generateSqliteContract,
-    generateSqliteContractWithTrace,
+    generateSqliteContractTimeout,
     sqliteContractOracle,
  )
 import Occam.Parser (
@@ -538,8 +538,8 @@ nativeCertificateWorkload = do
             "CREATE TABLE t(v INT);\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n"
                 <> "SELECT sum(v) AS total FROM t;\nCREATE TABLE unused(v INT);\n"
     parsed <- parseSQL (defaultParseOptions SQLite) sql >>= either (die . show) pure
-    (contract, trace) <- generateSqliteContractWithTrace 2000000 sql >>= either (die . T.unpack) pure
-    let explain = missingDefinitionCertificate (buildEarlyRejectCertifier sql (parsedUnits parsed) (Just trace))
+    contract <- generateSqliteContractTimeout 2000000 sql >>= either (die . T.unpack) pure
+    let explain = missingDefinitionCertificate (parsedUnits parsed)
         wl = blackBox "sqlite-missing-definition" "native-ext" SQLite sql (sqliteContractOracle contract)
     pure (withVerdictControl wl {wlExactArms = [("exact-certified", ExactSearch explain)]})
 

@@ -65,6 +65,8 @@ For simple native table definitions, literal inserts, and constant or single-tab
 
 The [Lean frontier model](../proofs/Proofs/ExactSearch.lean) proves coverage and termination of the general statement-deletion search, given deterministic oracle verdicts and sound rejection certificates. The sum of the retained extent lengths plus the fixed preamble is exactly the rendered byte count. At interruption, the smaller of the incumbent cost and the lowest bound on the complete frontier is a certified lower bound.
 
+Static relation dependencies guide deletion proposals. Early rejection requires evidence from the result contract or a native failure. A catalog reference can resolve after a script-defined relation with the same base name is deleted, so a static missing-definition guess is insufficient to skip an oracle call.
+
 ---
 
 ## 2. Ordered Scheduler & Caching (`src/Occam/Pool.hs`, `src/Occam/Cache.hs`)

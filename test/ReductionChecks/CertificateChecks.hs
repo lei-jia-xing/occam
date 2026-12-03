@@ -5,7 +5,6 @@ import Data.Aeson (Value (..))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.IORef (modifyIORef', newIORef, readIORef)
-import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
 import Data.List (subsequences)
 import Data.Maybe (isJust, isNothing)
@@ -488,7 +487,7 @@ checks =
             assertBool
                 ("expected >= 30 DuckDB certified subsets validated, got " ++ show duckChecked)
                 (duckChecked >= 30)
-    , testCase "Indexed audit checks agree with full certificates after single deletions" $ do
+    , testCase "Prepared audit checks agree with full certificates after single deletions" $ do
         let sql =
                 BSC.unlines
                     [ "CREATE TABLE t(x INT);"
@@ -504,16 +503,11 @@ checks =
         let cert = buildEarlyRejectCertifier sql (parsedUnits parsed) (Just trace)
             ids = [1 .. 6]
         check <- prepareDeletionCertificateCheck tracker cert (IntSet.fromList ids)
-        assertEqual
-            "two possible definitions of t"
-            (Just [IntSet.fromList [1, 2]])
-            (IntMap.lookup 4 (certMissingDefReqs cert))
-        assertBool "single definition of u is indexed" (IntMap.member 3 (certUniqueDefiners cert))
         forM_ (map IntSet.fromList (subsequences ids)) $ \current ->
             when (isNothing (checkEarlyRejectionIds cert current)) $
                 forM_ (IntSet.toList current) $ \removed -> do
                     let kept = IntSet.delete removed current
-                    indexed <- check removed kept
+                    indexed <- check kept
                     assertEqual
                         ("after removing " <> show removed <> " from " <> show current)
                         (checkEarlyRejectionIds cert kept)

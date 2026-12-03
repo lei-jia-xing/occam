@@ -126,7 +126,11 @@ Run `occam --help` for the full flag list, or use `--list-dialects`, `--list-str
 
 **Exit codes**: `0` completed & validated · `1` initial predicate failed or runtime error · `2` CLI usage/validation error · `124` time or execution budget exhausted (last accepted checkpoint preserved).
 
-Use `--strategy exact` with a deterministic predicate to minimize retained bytes over every subset of the original statement extents. Occam preserves the initial preamble and the order and bytes of retained extents. Exact search supports external predicates and the native result oracle. The worst case requires up to `2^n - 1` probes for `n` original statements. After exact search and final validation complete, `--stats` reports `original-statement-deletion-optimal`. The `full` strategy supports intra-statement rewrites and establishes statement 1-minimality through its audit.
+### Choosing a reduction strategy
+
+For interactive debugging, the default `full` strategy prioritizes getting to a shorter reproducer. Use `--budget` or `--max-oracle-executions` to cap the wait and retain the most recent accepted result. When the audit completes, `full` establishes statement-deletion 1-minimality. `--intra-statement` also runs syntax rewrites.
+
+Use `--strategy exact` for offline minimization or when you need a proof. With a deterministic predicate, it minimizes retained bytes over every subset of the original statement extents. Occam preserves the initial preamble and the order and bytes of retained extents. Exact search supports external predicates and the native result oracle. The worst case requires up to `2^n - 1` probes for `n` original statements. After exact search and final validation complete, `--stats` reports `original-statement-deletion-optimal`.
 
 For exact statement deletion, `evaluation_metrics.evaluation_statement_deletion_bounds` in `--stats` reports `lower_bytes` and `upper_bytes` once the search has a bound, including after a budget interruption. The interval contains the global minimum under the recorded oracle decisions. A gap of `upper_bytes - lower_bytes` bounds the additional savings still possible. The existing validation status reports whether the chosen output passed both final checks.
 

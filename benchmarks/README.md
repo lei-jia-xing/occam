@@ -109,6 +109,19 @@ and left three larger endpoints, including a script with 35 instead of 3
 statements. `byte-weighted` and `bisect` remain selectable with
 `--statement-order` (`ranked-fallback` was removed).
 
+For an interactive default, compare elapsed time to a useful accepted result
+and accepted byte counts at matched budgets. Final size and oracle calls serve
+as separate end-of-run metrics. On the 15 eligible engine and script pairs in
+`benchmarks/corpus`, removing the static missing-definition filter kept the
+same output sizes. Physical calls for `ranked` rose from 50 to 79 on SQLite
+and from 26 to 40 on DuckDB. All pairs completed at a 32-call per-run cap.
+With the filter removed, `bisect` used 69 and 38 calls on the same respective
+pairs and produced the same sizes. Exact statement deletion produced byte-for-byte
+identical results to `ranked` on all 15 pairs and established optimality in
+858 SQLite calls and 44 DuckDB calls. In a separate DuckDB catalog-name collision
+control, `ranked` shortened the output from 150 to 122 bytes in five calls
+under both implementations. The oracle accepted removal of the same-name table.
+
 Separate ablations with `ranked` held fixed support semantic groups and prefix
 search in the default pipeline. Disabling groups increased native calls from
 1073 to 1215 and gave five larger checkpoints at cap 32. Disabling prefix

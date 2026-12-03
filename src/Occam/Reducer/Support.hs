@@ -209,8 +209,6 @@ recordEarlyRejectSkip store EarlyRejectNoResultStatement =
     recordGeneratedSkipped store "early-reject-no-result"
 recordEarlyRejectSkip store EarlyRejectFailingPrefix =
     recordGeneratedSkipped store "early-reject-failing-prefix"
-recordEarlyRejectSkip store EarlyRejectMissingDefinition =
-    recordGeneratedSkipped store "early-reject-missing-definition"
 recordEarlyRejectSkip store EarlyRejectColumnArityMismatch =
     recordGeneratedSkipped store "early-reject-column-arity"
 
@@ -233,7 +231,6 @@ buildCertifierTracked True tracker baseSQL units mTrace = do
         !_ =
             IntSet.size (certExactPrefixByteLens cert)
                 + IntSet.size (certGuaranteedNonResult cert)
-                + IntMap.size (certMissingDefReqs cert)
     t1 <- getMonotonicTimeNSec
     recordEarlyRejectBuildNanos tracker (t1 - t0)
     pure cert
@@ -251,7 +248,6 @@ logEarlyRejectStats logger stage tracker = do
             , ("exact_prefix_rejects", toJSON (earlyRejectExactPrefix stats))
             , ("no_result_rejects", toJSON (earlyRejectNoResult stats))
             , ("failing_prefix_rejects", toJSON (earlyRejectFailingPrefix stats))
-            , ("missing_definition_rejects", toJSON (earlyRejectMissingDef stats))
             , ("column_arity_rejects", toJSON (earlyRejectColumnArity stats))
             , ("check_nanos", toJSON (earlyRejectCheckNanos stats))
             , ("check_micros", toJSON (fromIntegral (earlyRejectCheckNanos stats) / (1000.0 :: Double)))

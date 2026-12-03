@@ -8,9 +8,9 @@ import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.List (find, sortOn, subsequences)
 import Data.Set qualified as Set
-import Occam.Certificate (buildEarlyRejectCertifier, missingDefinitionCertificate)
+import Occam.Certificate (missingDefinitionCertificate)
 import Occam.Core (OracleOutcome (..))
-import Occam.Oracle.Sqlite (generateSqliteContractWithTrace, sqliteContractOracle)
+import Occam.Oracle.Sqlite (generateSqliteContractTimeout, sqliteContractOracle)
 import Occam.Parser (
     ParsedSQL (..),
     SQLDialect (SQLite),
@@ -145,14 +145,13 @@ checks =
                 "-- preamble\nCREATE TABLE t(v INT);\nINSERT INTO t VALUES (1);\n"
                     <> "INSERT INTO t VALUES (2);\nSELECT sum(v) AS total FROM t;\nCREATE TABLE unused(v INT);\n"
         parsed <- parseSQL (defaultParseOptions SQLite) sql >>= either (assertFailure . show) pure
-        (contract, trace) <-
-            generateSqliteContractWithTrace 2000000 sql >>= either (assertFailure . show) pure
+        contract <- generateSqliteContractTimeout 2000000 sql >>= either (assertFailure . show) pure
         let units = parsedUnits parsed
             statements = map unitStatement units
             domain = statementIdsInt statements
             render = cutRemovedStatementInts sql statements
             oracle = sqliteContractOracle contract
-            explain = missingDefinitionCertificate (buildEarlyRejectCertifier sql units (Just trace))
+            explain = missingDefinitionCertificate units
         outcomes <- forM (subsets domain) $ \kept -> do
             outcome <- oracle (render kept)
             pure (kept, outcome)

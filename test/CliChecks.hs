@@ -270,18 +270,19 @@ tests =
                     "SQLite result preserved"
                     "CREATE TABLE t(v INT);\nINSERT INTO t VALUES (2);\nSELECT sum(v) AS total FROM t;\n"
                     =<< BS.readFile outFile
-        , testCase "native exact search can delete a table sharing a catalog relation's base name"
-            $ withCLIInput
-                "CREATE TABLE tables(x INT);\nCREATE TABLE wanted(x INT);\nSELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'wanted') AS found;\n"
-            $ \input outFile -> do
-                (code, _, err) <-
-                    runOccamCLI
-                        [input, "-d", "duckdb", "--result-oracle", "--strategy", "exact", "--out", outFile, "--quiet"]
-                assertEqual err ExitSuccess code
-                assertEqual
-                    "the catalog relation does not require an unrelated script definition"
-                    "CREATE TABLE wanted(x INT);\nSELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'wanted') AS found;\n"
-                    =<< BS.readFile outFile
+        , testCase "native reduction can delete a table sharing a catalog relation's base name" $
+            forM_ ["full", "exact"] $ \strategy ->
+                withCLIInput
+                    "CREATE TABLE tables(x INT);\nCREATE TABLE wanted(x INT);\nSELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'wanted') AS found;\n"
+                    $ \input outFile -> do
+                        (code, _, err) <-
+                            runOccamCLI
+                                [input, "-d", "duckdb", "--result-oracle", "--strategy", strategy, "--out", outFile, "--quiet"]
+                        assertEqual err ExitSuccess code
+                        assertEqual
+                            "the catalog relation can resolve without the same-name table"
+                            "CREATE TABLE wanted(x INT);\nSELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'wanted') AS found;\n"
+                            =<< BS.readFile outFile
         , testCase "native exact search generalizes a missing-table failure across unrelated definitions" $ do
             let spare i = BSC.pack ("CREATE TABLE spare_" ++ show (i :: Int) ++ "(v INT);\n")
                 creator = "CREATE TABLE" <> BS.replicate 256 32 <> "wanted(v INT);\n"

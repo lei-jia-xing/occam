@@ -78,7 +78,7 @@ statementAuditWithParser logger parse pool initialSQL = do
 data AuditEnv = AuditEnv
     { auditTracker :: !EarlyRejectTracker
     , auditCert :: !EarlyRejectCertifier
-    , auditCheckDeletion :: !(Int -> IntSet.IntSet -> IO (Maybe EarlyRejectReason))
+    , auditCheckDeletion :: !(IntSet.IntSet -> IO (Maybe EarlyRejectReason))
     , auditPool :: !OraclePool
     , auditFirstOffset :: !Int
     , auditExtents :: ![StatementExtent]
@@ -240,7 +240,7 @@ evaluateAuditCandidate ::
 evaluateAuditCandidate env sql currentKept sid offset len previous = evalContT do
     let store = poolMetricsStore (auditPool env)
         keptAfter = IntSet.delete sid currentKept
-    earlyId <- liftIO $ auditCheckDeletion env sid keptAfter
+    earlyId <- liftIO $ auditCheckDeletion env keptAfter
     for_ earlyId \reason -> do
         liftIO $ recordEarlyRejectSkip store reason
         earlyExit (previous, Nothing)

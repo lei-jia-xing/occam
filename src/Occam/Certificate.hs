@@ -35,7 +35,6 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable qualified as Foldable
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
-import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
@@ -72,8 +71,6 @@ data EarlyRejectCertifier = EarlyRejectCertifier
     , certExactPrefixLengths :: !IntSet
     , certNonResultReady :: !Bool
     , certGuaranteedNonResult :: !IntSet
-    , certMissingDefReqs :: !(IntMap [IntSet])
-    , certUniqueDefiners :: !(IntMap IntSet)
     , certProtectedResultIndex :: !(Maybe (Int, Int))
     {- ^ @(expectedUnitCount, lastResultIndex)@ when every trailing unit
     strictly after @lastResultIndex@ satisfies 'unitCannotProduceResult'.
@@ -91,8 +88,6 @@ emptyEarlyRejectCertifier =
         , certExactPrefixLengths = IntSet.empty
         , certNonResultReady = False
         , certGuaranteedNonResult = IntSet.empty
-        , certMissingDefReqs = IntMap.empty
-        , certUniqueDefiners = IntMap.empty
         , certProtectedResultIndex = Nothing
         }
 
@@ -102,7 +97,6 @@ data EarlyRejectStats = EarlyRejectStats
     , earlyRejectExactPrefix :: !Int
     , earlyRejectNoResult :: !Int
     , earlyRejectFailingPrefix :: !Int
-    , earlyRejectMissingDef :: !Int
     , earlyRejectColumnArity :: !Int
     , earlyRejectCheckNanos :: !Word64
     }
@@ -110,7 +104,7 @@ data EarlyRejectStats = EarlyRejectStats
 
 -- | Zeroed 'EarlyRejectStats' counter record.
 emptyEarlyRejectStats :: EarlyRejectStats
-emptyEarlyRejectStats = EarlyRejectStats 0 0 0 0 0 0 0
+emptyEarlyRejectStats = EarlyRejectStats 0 0 0 0 0 0
 
 -- | Thread-safe accumulator of early-rejection statistics paired with an optional failing-prefix cache.
 data EarlyRejectTracker = EarlyRejectTracker
@@ -141,7 +135,7 @@ recordEarlyRejectBuildNanos tracker nanos =
 {- | Build early-rejection certificates from an accepted script, its parsed
 statement units, and native engine trace evidence.
 
-Four static certificate classes are derived (with 'EarlyRejectFailingPrefix'
+Three static certificate classes are derived (with 'EarlyRejectFailingPrefix'
 tracked dynamically per native run):
 
 1. 'EarlyRejectExactPrefix': When the native run was deterministic and recorded
@@ -157,14 +151,7 @@ tracked dynamically per native run):
    @unitCannotProduceResult@ allowlist bit and produced no result in the native
    trace cannot produce a result set and is certified rejected.
 
-3. 'EarlyRejectMissingDefinition': When engine and parser statement counts agree
-   with zero parse errors, any retained statement that executes a direct read or
-   write against a script-defined relation (excluding views/triggers/drops) or
-   a transaction/savepoint terminator whose prior definers/openers (together
-   with any preceding opaque barrier statements) are all absent is guaranteed to
-   fail with a SQL error and is certified rejected.
-
-4. 'EarlyRejectColumnArityMismatch': For intra-statement reduction on a clean
+3. 'EarlyRejectColumnArityMismatch': For intra-statement reduction on a clean
    script whose final result statement is followed exclusively by
    @unitCannotProduceResult@ statements, any edit marked
    'parserEditTopProjection' on that result statement strictly reduces output
@@ -182,8 +169,6 @@ buildEarlyRejectCertifier baseSQL units (Just trace) =
         , certExactPrefixLengths = prefixLengths
         , certNonResultReady = nonResultReady
         , certGuaranteedNonResult = guaranteedNonResult
-        , certMissingDefReqs = missingDefReqs
-        , certUniqueDefiners = uniqueDefiners
         , certProtectedResultIndex = protectedResultIndex
         }
     where
@@ -196,13 +181,6 @@ buildEarlyRejectCertifier baseSQL units (Just trace) =
         nextStarts =
             map (Just . spanStartByte . stmtSpan . unitStatement) (drop 1 units)
                 ++ repeat Nothing
-
-        uniqueDefiners = IntMap.foldlWithKey' addUniqueDefiners IntMap.empty missingDefReqs
-        addUniqueDefiners acc sid = Foldable.foldl' (addUniqueDefiner sid) acc
-        addUniqueDefiner sid m req
-            | Just defSid <- uniqueDefiner sid req =
-                IntMap.insertWith IntSet.union defSid (IntSet.singleton sid) m
-            | otherwise = m
 
         (prefixByteLens, prefixLengths) = case traceEndByteOffsets trace of
             Just endOffsets
@@ -250,10 +228,6 @@ buildEarlyRejectCertifier baseSQL units (Just trace) =
                     , IntSet.notMember idx (traceResultIndices trace)
                     ]
 
-        missingDefReqs
-            | nonResultReady && all (isJust . unitFacts) units = buildMissingDefReqs units
-            | otherwise = IntMap.empty
-
         protectedResultIndex
             | nonResultReady
             , let lastIdx = traceLastResultIndex trace
@@ -265,7 +239,6 @@ buildEarlyRejectCertifier baseSQL units (Just trace) =
         enabled =
             not (IntSet.null prefixByteLens)
                 || nonResultReady
-                || not (IntMap.null missingDefReqs)
                 || isJust protectedResultIndex
 
 isAsciiWhitespace :: Word8 -> Bool
@@ -296,15 +269,6 @@ isInertPadding = scan . BS.dropWhile isAsciiWhitespace
                 isInertPadding afterEnd
             | otherwise = False
 
-uniqueDefiner :: Int -> IntSet -> Maybe Int
-uniqueDefiner sid req
-    | not (IntSet.null req)
-    , let !definer = IntSet.findMin req
-    , definer /= sid
-    , IntSet.findMax req == definer =
-        Just definer
-    | otherwise = Nothing
-
 -- | Fast certificate check over retained statement IDs before rendering SQL bytes.
 checkEarlyRejectionIds :: EarlyRejectCertifier -> IntSet -> Maybe EarlyRejectReason
 checkEarlyRejectionIds cert kept =
@@ -312,7 +276,6 @@ checkEarlyRejectionIds cert kept =
         cert
         kept
         (kept `IntSet.isSubsetOf` certGuaranteedNonResult cert)
-        (hasMissingDefinition cert kept)
 
 {- | Exclude all masks that retain only statements incapable of producing a result.
 Engine boundaries must align with the original statement extents. Statements that
@@ -342,8 +305,8 @@ noResultCertificate sql statements trace cert = do
                    )
 
 checkEarlyRejectionIdsWith ::
-    EarlyRejectCertifier -> IntSet -> Bool -> Bool -> Maybe EarlyRejectReason
-checkEarlyRejectionIdsWith cert kept noResult missingDefinition
+    EarlyRejectCertifier -> IntSet -> Bool -> Maybe EarlyRejectReason
+checkEarlyRejectionIdsWith cert kept noResult
     | not (certEnabled cert) = Nothing
     | certContiguousIds cert
     , not (IntSet.null (certExactPrefixLengths cert))
@@ -355,40 +318,21 @@ checkEarlyRejectionIdsWith cert kept noResult missingDefinition
         Just EarlyRejectExactPrefix
     | certNonResultReady cert && noResult =
         Just EarlyRejectNoResultStatement
-    | missingDefinition =
-        Just EarlyRejectMissingDefinition
     | otherwise = Nothing
 
-hasMissingDefinition :: EarlyRejectCertifier -> IntSet -> Bool
-hasMissingDefinition cert kept
-    | IntMap.null requirements = False
-    | otherwise = anyMissingUniqueDef || IntSet.foldr checkSid False kept
-    where
-        requirements = certMissingDefReqs cert
-        anyMissingUniqueDef =
-            IntMap.foldrWithKey
-                ( \defSid dependents rest ->
-                    (IntSet.notMember defSid kept && not (IntSet.disjoint kept dependents)) || rest
-                )
-                False
-                (certUniqueDefiners cert)
-        checkSid sid rest =
-            case IntMap.lookup sid requirements of
-                Nothing -> rest
-                Just reqs -> any (IntSet.disjoint kept) reqs || rest
-
-{- | Extract the signed form of a missing-definition proof. The certifier and
-retained IDs must refer to the same accepted native result snapshot.
+{- | Static missing-definition baseline for controlled fixtures whose names
+cannot resolve through the engine catalog. Production search needs a native
+failure witness because deleting a definition can expose another binding.
 -}
-missingDefinitionCertificate :: EarlyRejectCertifier -> IntSet -> Maybe RejectionCertificate
-missingDefinitionCertificate cert kept
-    | not (certEnabled cert) = Nothing
-    | otherwise = IntSet.foldr checkSid Nothing kept
+missingDefinitionCertificate :: [StatementUnit] -> IntSet -> Maybe RejectionCertificate
+missingDefinitionCertificate units = explain (buildMissingDefReqs units)
     where
-        checkSid sid rest =
-            case IntMap.lookup sid (certMissingDefReqs cert) >>= Foldable.find (IntSet.disjoint kept) of
-                Nothing -> rest
-                Just definers -> Just (RejectionCertificate (IntSet.singleton sid) definers)
+        explain requirements kept = IntSet.foldr checkSid Nothing kept
+            where
+                checkSid sid rest =
+                    case IntMap.lookup sid requirements >>= Foldable.find (IntSet.disjoint kept) of
+                        Nothing -> rest
+                        Just definers -> Just (RejectionCertificate (IntSet.singleton sid) definers)
 
 -- | Byte-exact prefix certificate check against engine-verified prefix slices.
 checkEarlyRejectionBytes :: EarlyRejectCertifier -> ByteString -> Maybe EarlyRejectReason
@@ -432,58 +376,25 @@ checkEarlyRejectionIdsTracked tracker cert kept =
     trackIdCheck tracker cert (checkEarlyRejectionIds cert kept)
 
 {- | Prepare the ID check for an audit that starts from the supplied set and
-only commits single deletions that pass the check. The arguments to the
-returned check are the removed ID and the retained set after the removal.
+only commits single deletions that pass the check.
 -}
 prepareDeletionCertificateCheck ::
     EarlyRejectTracker ->
     EarlyRejectCertifier ->
     IntSet ->
-    IO (Int -> IntSet -> IO (Maybe EarlyRejectReason))
+    IO (IntSet -> IO (Maybe EarlyRejectReason))
 prepareDeletionCertificateCheck tracker cert initialKept
-    | not (certEnabled cert) = pure (\_ _ -> pure Nothing)
+    | not (certEnabled cert) = pure (const (pure Nothing))
     | otherwise = do
         t0 <- getMonotonicTimeNSec
-        let !check = preparedCheck
+        let !possibleResults = initialKept `IntSet.difference` certGuaranteedNonResult cert
         t1 <- getMonotonicTimeNSec
         recordEarlyRejectBuildNanos tracker (t1 - t0)
-        pure check
-    where
-        preparedCheck
-            | hasMissingDefinition cert initialKept = \_ -> checkEarlyRejectionIdsTracked tracker cert
-            | otherwise =
-                let !possibleResults = initialKept `IntSet.difference` certGuaranteedNonResult cert
-                    !alternatives = IntMap.foldlWithKey' addAlternatives IntMap.empty (certMissingDefReqs cert)
-                 in \removed kept ->
-                        trackIdCheck tracker cert $
-                            checkEarlyRejectionIdsWith
-                                cert
-                                kept
-                                (IntSet.disjoint kept possibleResults)
-                                (missingUniqueDef removed kept || missingAlternatives alternatives kept)
-
-        -- A satisfied singleton requirement can only become invalid when its
-        -- sole definer is removed and at least one dependent survives.
-        missingUniqueDef removed kept =
-            case IntMap.lookup removed (certUniqueDefiners cert) of
-                Nothing -> False
-                Just dependents -> not (IntSet.disjoint kept dependents)
-
-        addAlternatives byWitness sid = Foldable.foldl' addRequirement byWitness
-            where
-                addRequirement index req
-                    | IntSet.null req || isJust (uniqueDefiner sid req) = index
-                    | otherwise = IntMap.insertWith (++) (IntSet.findMax req) [(sid, req)] index
-
-        -- A retained witness satisfies every requirement in its group.
-        -- When it is absent, check the full set of alternative definers.
-        missingAlternatives alternatives kept =
-            IntMap.foldr
-                (\reqs rest -> any missingRequirement reqs || rest)
-                False
-                (IntMap.withoutKeys alternatives kept)
-            where
-                missingRequirement (sid, req) = IntSet.member sid kept && IntSet.disjoint kept req
+        pure $ \kept ->
+            trackIdCheck
+                tracker
+                cert
+                (checkEarlyRejectionIdsWith cert kept (IntSet.disjoint kept possibleResults))
 
 trackIdCheck ::
     EarlyRejectTracker ->
@@ -548,8 +459,6 @@ recordCheck ref countChecked reason !dt =
                 earlyRejectNoResult stats + if reason == Just EarlyRejectNoResultStatement then 1 else 0
             , earlyRejectFailingPrefix =
                 earlyRejectFailingPrefix stats + if reason == Just EarlyRejectFailingPrefix then 1 else 0
-            , earlyRejectMissingDef =
-                earlyRejectMissingDef stats + if reason == Just EarlyRejectMissingDefinition then 1 else 0
             , earlyRejectColumnArity =
                 earlyRejectColumnArity stats + if reason == Just EarlyRejectColumnArityMismatch then 1 else 0
             , earlyRejectCheckNanos = earlyRejectCheckNanos stats + dt
