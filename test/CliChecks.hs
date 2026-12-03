@@ -16,6 +16,7 @@ import Occam.Evaluation (
     EvaluationMetrics (..),
     EvaluationStatus (..),
     MinimalityClaim (..),
+    StatementDeletionBounds (..),
  )
 import Occam.Parser (SQLDialect (..), dialectName)
 import OracleChecks qualified
@@ -184,7 +185,7 @@ tests =
                 )
                 [[], ["--strategy", "ddmin-only"]]
         , testCase "exact strategy finds the minimum byte subset for a non-monotone predicate" $
-            withCLIInput "SELECT 'anchor';\nSELECT 'left';\nSELECT 'right';\n" $ \input outFile ->
+            withCLIInput "-- preamble\nSELECT 'anchor';\nSELECT 'left';\nSELECT 'right';\n" $ \input outFile ->
                 withCLIInput "" $ \statsFile _ -> do
                     let predicate = "awk '/anchor/ { a=1 } /left/ { l=1 } /right/ { r=1 } END { exit !(a && l==r) }'"
                         args =
@@ -201,20 +202,30 @@ tests =
                             , statsFile
                             , "--quiet"
                             ]
-                        checkClaim expected = do
+                        checkStats expectedClaim expectedBounds = do
                             stats <- eitherDecodeStrict' <$> BS.readFile statsFile
                             case stats of
                                 Left err -> assertFailure err
-                                Right session -> assertEqual "minimality claim" expected (cliMetrics session).minimalityClaim
+                                Right session -> do
+                                    assertEqual "minimality claim" expectedClaim (cliMetrics session).minimalityClaim
+                                    assertEqual
+                                        "statement deletion byte bounds"
+                                        (Just expectedBounds)
+                                        (cliMetrics session).statementDeletionBounds
                     (limited, _, limitedErr) <- runOccamCLI (args ++ ["--max-oracle-executions", "2"])
                     assertEqual limitedErr (ExitFailure 124) limited
                     seed <- BS.readFile input
                     assertEqual "execution limit preserves the accepted seed" seed =<< BS.readFile outFile
-                    checkClaim MinimalityNotEstablished
+                    checkStats
+                        MinimalityNotEstablished
+                        (StatementDeletionBounds (BS.length "-- preamble\nSELECT 'left';\n") (BS.length seed))
                     (complete, _, completeErr) <- runOccamCLI args
                     assertEqual completeErr ExitSuccess complete
-                    assertEqual "joint deletion reaches the minimum" "SELECT 'anchor';\n" =<< BS.readFile outFile
-                    checkClaim OriginalStatementDeletionOptimal
+                    let optimum = "-- preamble\nSELECT 'anchor';\n"
+                    assertEqual "joint deletion reaches the minimum" optimum =<< BS.readFile outFile
+                    checkStats
+                        OriginalStatementDeletionOptimal
+                        (StatementDeletionBounds (BS.length optimum) (BS.length optimum))
         , testCase "exact rewrite search crosses rejected intermediate snapshots" $
             withCLIInput "SELECT 12345, 67890;" $ \input outFile ->
                 withCLIInput "" $ \statsFile _ -> do
@@ -241,7 +252,12 @@ tests =
                     stats <- eitherDecodeStrict' <$> BS.readFile statsFile
                     case stats of
                         Left problem -> assertFailure problem
-                        Right session -> assertEqual "rewrite proof" ReachableRewriteOptimal (cliMetrics session).minimalityClaim
+                        Right session -> do
+                            assertEqual "rewrite proof" ReachableRewriteOptimal (cliMetrics session).minimalityClaim
+                            assertEqual
+                                "statement deletion bounds do not describe rewrites"
+                                Nothing
+                                (cliMetrics session).statementDeletionBounds
         , testCase "native exact reduction keeps required schema and data"
             $ withCLIInput
                 "CREATE TABLE t(v INT);\nINSERT INTO t VALUES (2);\nCREATE TABLE spare(x INT);\nSELECT sum(v) AS total FROM t;\n"

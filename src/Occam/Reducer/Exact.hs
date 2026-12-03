@@ -71,6 +71,7 @@ import Occam.Reducer.Config (
     ReductionEvidence (..),
     ReductionResult (..),
     ReductionStage (..),
+    StageEvent (StatementDeletionLowerBound),
     StageReporter,
  )
 import Occam.Reducer.Statement (cutRemovedStatementInts, statementDeletionExtents, statementIdsInt)
@@ -130,7 +131,7 @@ searchExactFromIncumbent ::
     (IntSet -> Maybe RejectionCertificate) ->
     IO ExactSearchResult
 searchExactFromIncumbent limit weights incumbent oracle explain =
-    searchExactWithEvidence limit weights incumbent [] Nothing oracle (pure . explain)
+    searchExactWithEvidence limit weights incumbent [] Nothing (const (pure ())) oracle (pure . explain)
 
 searchExactWithEvidence ::
     Maybe Natural ->
@@ -138,11 +139,14 @@ searchExactWithEvidence ::
     IntSet ->
     [RejectionCertificate] ->
     Maybe [Region] ->
+    (Natural -> IO ()) ->
     (IntSet -> IO OracleOutcome) ->
     (IntSet -> IO (Maybe RejectionCertificate)) ->
     IO ExactSearchResult
-searchExactWithEvidence limit weights incumbent initialExclusions projected oracle explain
-    | incumbent `IntSet.isSubsetOf` domain = search initialExclusions initialFrontier initial
+searchExactWithEvidence limit weights incumbent initialExclusions projected reportBound oracle explain
+    | incumbent `IntSet.isSubsetOf` domain = do
+        reportBound (maybe incumbentCost (min incumbentCost . fst) (Map.lookupMin initialFrontier))
+        search initialExclusions initialFrontier initial
     | otherwise = ioError (userError "Exact search incumbent lies outside the edit domain")
     where
         domain = IntMap.keysSet weights
@@ -162,8 +166,13 @@ searchExactWithEvidence limit weights incumbent initialExclusions projected orac
             let counted = stats {exactSolverNodes = nodes, exactSolverNanos = exactSolverNanos stats + (end - start)}
             case candidate of
                 Left () -> pure (finish ExactNodeBudgetReached incumbent counted)
-                Right Nothing -> pure (finish ExactOptimal incumbent counted)
+                Right Nothing -> do
+                    reportBound incumbentCost
+                    pure (finish ExactOptimal incumbent counted)
                 Right (Just (cost, region, remaining)) -> do
+                    -- The next probe still belongs to the frontier until the
+                    -- oracle settles. Report its cost before budget checks or IO.
+                    reportBound cost
                     let kept = regionKeep region
                     outcome <- oracle kept
                     let tested = counted {exactProbes = exactProbes counted + 1}
@@ -205,7 +214,9 @@ searchExactAcceptedStatements ::
     (IntSet -> Maybe RejectionCertificate) ->
     IO (ByteString, ExactSearchResult)
 searchExactAcceptedStatements limit pool sql statements =
-    fmap fst . searchExactStatementsWithEvidence limit pool sql statements . CallerCertificates
+    fmap fst
+        . searchExactStatementsWithEvidence limit pool sql statements (const (pure ()))
+        . CallerCertificates
 
 data StatementCertificates
     = CallerCertificates (IntSet -> Maybe RejectionCertificate)
@@ -228,9 +239,10 @@ searchExactStatementsWithEvidence ::
     OraclePool ->
     ByteString ->
     [Statement] ->
+    (Int -> IO ()) ->
     StatementCertificates ->
     IO ((ByteString, ExactSearchResult), CertificateCoverage)
-searchExactStatementsWithEvidence limit pool sql statements certificates = do
+searchExactStatementsWithEvidence limit pool sql statements reportBound certificates = do
     when (IntMap.size extents /= length statements || any invalid weighted) $
         ioError (userError "Exact search requires unique statement IDs and positive source extents")
     let weights = fmap fromIntegral extents
@@ -240,13 +252,16 @@ searchExactStatementsWithEvidence limit pool sql statements certificates = do
             CallerCertificates provider -> ([], Nothing, pure . provider)
             NativeCertificates failures preflight projection requirements baseline ->
                 (maybe [] pure preflight, projection, explainRejection coverage failures requirements baseline)
-    result <- searchExactWithEvidence limit weights domain initialExclusions projected probe explain
+    result <-
+        searchExactWithEvidence limit weights domain initialExclusions projected reportBytes probe explain
     measured <- readIORef coverage
     pure ((render (exactKept result), result), measured)
     where
         weighted = statementDeletionExtents sql statements
         extents = IntMap.fromList [(unStatementId (stmtId stmt), bytes) | (stmt, bytes) <- weighted]
         invalid (stmt, bytes) = bytes <= 0 || spanStartByte (stmtSpan stmt) < 0
+        preambleBytes = maybe (BS.length sql) (spanStartByte . stmtSpan) (listToMaybe statements)
+        reportBytes bound = reportBound (preambleBytes + fromIntegral bound)
         render = cutRemovedStatementInts sql statements
         probe kept = do
             let candidate = render kept
@@ -289,7 +304,7 @@ searchExactStatementsWithEvidence limit pool sql statements certificates = do
         -- prefix. Later decisions can only change bytes after this prefix.
         prefixCertificate kept end = pin endAfterPreamble IntSet.empty IntSet.empty weighted
             where
-                endAfterPreamble = end - maybe (BS.length sql) (spanStartByte . stmtSpan) (listToMaybe statements)
+                endAfterPreamble = end - preambleBytes
                 pin remaining keptPins deletedPins rest
                     | remaining <= 0 = Just (RejectionCertificate keptPins deletedPins)
                     | otherwise = case rest of
@@ -332,6 +347,7 @@ reduceExactStatementDomain seed failures lookupTrace reporter dialect logger poo
                 pool
                 sql
                 statements
+                (reporter . StatementDeletionLowerBound)
                 (NativeCertificates failures preflight projection requirements (missingDefinitionCertificate cert))
         logInfo'
             logger

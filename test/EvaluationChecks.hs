@@ -21,6 +21,7 @@ import Occam.Evaluation (
     EvaluationStatus (..),
     MinimalityClaim (..),
     ReductionActionResult (..),
+    StatementDeletionBounds (..),
     metricPolicyForReduction,
     parseSQLDialect,
     runEvaluatedReduction,
@@ -53,6 +54,7 @@ import Occam.Pool (observationDetails, poolLiveWorkers, poolOracle, testOrdered,
 import Occam.Reducer (
     ReductionConfig (..),
     ReductionEvidence (..),
+    StageEvent (..),
     defaultReductionConfigFor,
     reduceSQL,
     reduceSQLWithConfig,
@@ -123,9 +125,10 @@ tests =
                         , initialSQL = initial
                         , checkpoint = ""
                         , collectCurve = False
-                        , action = \_ _ pool -> do
+                        , action = \reporter _ pool -> do
                             outcome <- poolOracle pool candidate
                             assertEqual "reduction accepts its candidate" OracleAccepted outcome
+                            reporter (StatementDeletionLowerBound (BS.length candidate))
                             pure (ReductionActionResult candidate (Just (ReductionEvidence candidate True)))
                         }
             let metrics = result.metrics
@@ -141,6 +144,10 @@ tests =
                 "rejected validation suppresses minimality"
                 MinimalityNotEstablished
                 metrics.minimalityClaim
+            assertEqual
+                "rejected validation suppresses the byte interval"
+                Nothing
+                metrics.statementDeletionBounds
         , testCase "coarse-to-fine search checkpoints a structural edit within finite budget" $ do
             let initial = "INSERT INTO t VALUES (123456);\nSELECT x FROM t WHERE x = 42;\n"
                 candidate = "INSERT INTO t VALUES (123456);\nSELECT x FROM t;\n"
@@ -625,8 +632,9 @@ tests =
                 oracleCfg = predicateOracle 5000000 "exit 0"
                 config = evaluationConfig True (Just 4000000) Nothing
                 reducerConfig = defaultReductionConfigFor SQLite
-                action _ _ pool = do
+                action reporter _ pool = do
                     _ <- poolOracle pool candidate
+                    reporter (StatementDeletionLowerBound 1)
                     threadDelay 30000000
                     pure (ReductionActionResult candidate Nothing)
             policy <- case metricPolicyForReduction reducerConfig 1 of
@@ -646,6 +654,10 @@ tests =
             let metrics = result.metrics
             assertEqual "timeout is not reported as completion" EvaluationTimeout metrics.runStatus
             assertEqual "one reduction call ran before the stall" 1 metrics.oracleAttempts
+            assertEqual
+                "the bound survives wall-budget cancellation"
+                (Just (StatementDeletionBounds 1 (BS.length candidate)))
+                metrics.statementDeletionBounds
             case metrics.costAttribution of
                 Nothing -> assertFailure "cost section missing after drained timeout"
                 Just snapshot -> case Map.lookup TagUnknown (snapshotFamilies snapshot) of

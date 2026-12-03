@@ -13,6 +13,7 @@ module Occam.Evaluation (
     MinimalityClaim (..),
     ReductionActionResult (..),
     Stats (..),
+    StatementDeletionBounds (..),
     evaluationStatusName,
     metricPolicyForReduction,
     minimalityClaimName,
@@ -28,8 +29,9 @@ module Occam.Evaluation (
 
 import Control.Exception (SomeException)
 import Control.Exception.Safe (displayException, fromException, toException)
-import Control.Monad (unless, when)
+import Control.Monad (guard, unless, when)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.IORef (newIORef, readIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -63,6 +65,7 @@ import Occam.Evaluation.Types (
     MinimalityClaim (..),
     ReductionAction,
     ReductionActionResult (..),
+    StatementDeletionBounds (..),
     Stats (..),
     evaluationStatusName,
     metricPolicyForReduction,
@@ -309,6 +312,11 @@ runEvaluationRequestWithKey candidateKey timeoutMicros observe validate request 
             | validationPassed, Just exact <- exactClaim = exact
             | validationPassed && auditCompleted && auditResultIsFinal = StatementDeletionOneMinimal
             | otherwise = MinimalityNotEstablished
+        bounds = do
+            lower <- evalStatementDeletionLowerBound st
+            let upper = BS.length finalSQL
+            guard (not validationRejected && lower <= upper)
+            pure (StatementDeletionBounds lower upper)
         metrics =
             EvaluationMetrics
                 { runStatus = finalStatus
@@ -349,6 +357,7 @@ runEvaluationRequestWithKey candidateKey timeoutMicros observe validate request 
                 , auditCompleted = auditCompleted
                 , auditSkipped = auditSkipped
                 , minimalityClaim = claim
+                , statementDeletionBounds = bounds
                 , curve = if collectCurve then curve else []
                 , stages = stages
                 , costAttribution = costAttribution

@@ -65,6 +65,7 @@ import System.Timeout (timeout)
 data EvalState = EvalState
     { evalAccepted :: !ByteString
     , evalAcceptedStatements :: !(Maybe Int)
+    , evalStatementDeletionLowerBound :: !(Maybe Int)
     , evalDatabase :: !Int
     , evalCompleted :: !Int
     , evalAcceptedCount :: !Int
@@ -102,6 +103,7 @@ initialEvalState initialSQL seedCounts =
     EvalState
         { evalAccepted = initialSQL
         , evalAcceptedStatements = Map.lookup initialSQL seedCounts
+        , evalStatementDeletionLowerBound = Nothing
         , evalDatabase = 0
         , evalCompleted = 0
         , evalAcceptedCount = 0
@@ -416,7 +418,7 @@ retireCandidate onProgress reductionStart checkpoint state collectCurve callInde
     modifyEvalState state \s ->
         s {evalCounts = Map.delete candidate (evalCounts s), evalCurve = extendCurve (evalCurve s)}
 
--- | Route reducer stage events to UI progress and per-stage summaries.
+-- | Route reducer progress to the UI and retain the latest certified bound.
 evalStageReporter :: (EvaluationProgress -> IO ()) -> IORef EvalState -> StageReporter
 evalStageReporter onProgress state = \case
     StageStarted stage -> onProgress (ProgressStage (reductionStageName stage))
@@ -424,6 +426,10 @@ evalStageReporter onProgress state = \case
         modifyEvalState
             state
             (\s -> s {evalStages = stageSummary stage elapsed before after : evalStages s})
+    StatementDeletionLowerBound bytes ->
+        modifyEvalState
+            state
+            (\s -> s {evalStatementDeletionLowerBound = max (Just bytes) (evalStatementDeletionLowerBound s)})
 
 stageSummary :: ReductionStage -> Double -> Int -> Int -> Value
 stageSummary stage elapsed before after =

@@ -404,6 +404,7 @@ tests =
                                         if st == EvaluationCompleted
                                             then StatementDeletionOneMinimal
                                             else MinimalityNotEstablished
+                                    , statementDeletionBounds = Nothing
                                     , curve =
                                         [ EvaluationPoint 0.5 1 200 (Just 10) False True
                                         , EvaluationPoint 1.0 2 redB (Just 2) False True

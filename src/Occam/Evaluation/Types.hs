@@ -12,6 +12,7 @@ module Occam.Evaluation.Types (
     ReductionAction,
     ReductionActionResult (..),
     Stats (..),
+    StatementDeletionBounds (..),
     Ticks,
     evaluationStatusName,
     metricPolicyForReduction,
@@ -196,6 +197,20 @@ instance ToJSON EvaluationPoint where
 instance FromJSON EvaluationPoint where
     parseJSON = genericParseJSON pointJsonOptions . normalizeJsonFieldNames
 
+-- | Bounds on the minimum bytes over the original statement deletion domain.
+data StatementDeletionBounds = StatementDeletionBounds
+    { lowerBytes :: !Int
+    , upperBytes :: !Int
+    }
+    deriving (Eq, Show, Generic)
+
+instance ToJSON StatementDeletionBounds where
+    toJSON = genericToJSON snakeCaseOptions
+    toEncoding = genericToEncoding snakeCaseOptions
+
+instance FromJSON StatementDeletionBounds where
+    parseJSON = genericParseJSON snakeCaseOptions . normalizeJsonFieldNames
+
 -- | Aggregate resource, cache, timing, and minimality telemetry for one evaluation run.
 data EvaluationMetrics = EvaluationMetrics
     { runStatus :: !EvaluationStatus
@@ -234,6 +249,7 @@ data EvaluationMetrics = EvaluationMetrics
     , auditCompleted :: !Bool
     , auditSkipped :: !Bool
     , minimalityClaim :: !MinimalityClaim
+    , statementDeletionBounds :: !(Maybe StatementDeletionBounds)
     , curve :: ![EvaluationPoint]
     , stages :: ![Value]
     , costAttribution :: !(Maybe MetricsSnapshot)

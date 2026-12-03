@@ -189,10 +189,11 @@ stageLogName StageStatementAudit = "statement-audit"
 stageLogName StageIntraStatementRewrites = "intra-statement-rewrites"
 stageLogName StageExactSearch = "exact-search"
 
--- | Boundary event: enter names the stage; finish carries seconds and bytes.
+-- | Stage boundaries and progress evidence from the exact statement search.
 data StageEvent
     = StageStarted !ReductionStage
     | StageFinished !ReductionStage !Double !Int !Int
+    | StatementDeletionLowerBound !Int
     deriving (Eq, Show)
 
 type StageReporter = StageEvent -> IO ()

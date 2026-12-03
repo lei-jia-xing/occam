@@ -128,6 +128,8 @@ Run `occam --help` for the full flag list, or use `--list-dialects`, `--list-str
 
 Use `--strategy exact` with a deterministic predicate to minimize retained bytes over every subset of the original statement extents. Occam preserves the initial preamble and the order and bytes of retained extents. Exact search supports external predicates and the native result oracle. The worst case requires up to `2^n - 1` probes for `n` original statements. After exact search and final validation complete, `--stats` reports `original-statement-deletion-optimal`. The `full` strategy supports intra-statement rewrites and establishes statement 1-minimality through its audit.
 
+For exact statement deletion, `evaluation_metrics.evaluation_statement_deletion_bounds` in `--stats` reports `lower_bytes` and `upper_bytes` once the search has a bound, including after a budget interruption. The interval contains the global minimum under the recorded oracle decisions. A gap of `upper_bytes - lower_bytes` bounds the additional savings still possible. The existing validation status reports whether the chosen output passed both final checks.
+
 Add `--intra-statement` to exact search to minimize over SQL reachable by statement deletions and strictly shrinking frontend rewrites, including enabled atomic column bundles. With `--ast-batching`, the search also considers compatible simultaneous edits of the same category. It explores rewrites of rejected intermediate snapshots. This domain can be substantially larger than the original statement subsets. On completion and final validation, `--stats` reports `reachable-rewrite-optimal`.
 
 ---

@@ -256,6 +256,7 @@ sampleEvaluationMetrics =
         , auditCompleted = True
         , auditSkipped = False
         , minimalityClaim = MinimalityNotEstablished
+        , statementDeletionBounds = Nothing
         , curve =
             [ EvaluationPoint 1.0 1 1000 Nothing False True
             , EvaluationPoint 2.0 2 500 Nothing False True

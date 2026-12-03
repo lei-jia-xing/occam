@@ -121,7 +121,7 @@ checks =
                 pool <- predicatePool accepts
                 stages <- newIORef []
                 let report (StageStarted stage) = modifyIORef' stages (stage :)
-                    report StageFinished {} = pure ()
+                    report _ = pure ()
                 ReductionResult reduced evidence <- reduceSQLWithEvidence report config nullLogger pool sql
                 started <- readIORef stages
                 assertEqual "reduced bytes" expected reduced
@@ -137,7 +137,7 @@ checks =
         pool <- predicatePool (BSC.isInfixOf "SELECT frobnicate(1)")
         stages <- newIORef []
         let report (StageStarted stage) = modifyIORef' stages (stage :)
-            report StageFinished {} = pure ()
+            report _ = pure ()
         _ <- reduceSQLWithEvidence report config nullLogger pool sql
         started <- reverse <$> readIORef stages
         assertEqual
@@ -277,7 +277,7 @@ checks =
         pool <- predicatePool (BSC.isInfixOf "DROP TABLE t;")
         stages <- newIORef []
         let report (StageStarted stage) = modifyIORef' stages (stage :)
-            report StageFinished {} = pure ()
+            report _ = pure ()
         _ <- reduceSQLWithEvidence report config nullLogger pool sql
         started <- reverse <$> readIORef stages
         assertEqual
