@@ -546,10 +546,12 @@ theorem observed_no_result_need_not_survive_deletion :
 We formalize the abstract soundness properties of:
 1. `EarlyRejectFailingPrefix`: deterministic fail-stop prefix errors propagate
    to every extension `prefix ++ suffix`.
-2. `EarlyRejectColumnArityMismatch`: reducing the column arity of the final
+2. A missing-relation diagnosis extends over earlier statements that preserve
+   absence of that relation.
+3. `EarlyRejectColumnArityMismatch`: reducing the column arity of the final
    result-producing statement (when all trailing statements produce `none`)
    strictly violates the contract result equality.
-3. `find?_skip_known_rejections` composes any sound certificate with ordered
+4. `find?_skip_known_rejections` composes any sound certificate with ordered
    search and 1-minimality audit without altering the first accepted candidate.
 -/
 
@@ -567,6 +569,28 @@ def nativeContractAccepts {Result : Type} [DecidableEq Result]
     (expected : Result) : NativeExecOutcome Result → Bool
   | .error => false
   | .ok obs => decide (lastStatementResult obs = some expected)
+
+/-- If a required relation starts absent and every retained predecessor
+    preserves its absence, the reader prevents every suffix from accepting. -/
+theorem native_missing_relation_rejects {Stmt State Result : Type} [DecidableEq Result]
+    (expected : Result) (step : State → Stmt → State) (hasRelation : State → Prop)
+    (execute : List Stmt → NativeExecOutcome Result) (initial : State)
+    (preceding : List Stmt) (reader : Stmt) (suffix : List Stmt)
+    (initiallyMissing : ¬ hasRelation initial)
+    (preservesAbsence : ∀ stmt ∈ preceding, ∀ state,
+      ¬ hasRelation state → ¬ hasRelation (step state stmt))
+    (requiresRelation : ¬ hasRelation (preceding.foldl step initial) →
+      execute (preceding ++ reader :: suffix) = .error) :
+    nativeContractAccepts expected (execute (preceding ++ reader :: suffix)) = false := by
+  have missing : ¬ hasRelation (preceding.foldl step initial) := by
+    clear requiresRelation
+    induction preceding generalizing initial with
+    | nil => exact initiallyMissing
+    | cons stmt rest ih =>
+        exact ih (step initial stmt)
+          (preservesAbsence stmt (by simp) initial initiallyMissing)
+          (fun next mem => preservesAbsence next (by simp [mem]))
+  simp [requiresRelation missing, nativeContractAccepts]
 
 /-- Soundness of `EarlyRejectFailingPrefix`: under a deterministic fail-stop
     engine where any error on a complete statement prefix `p` aborts before

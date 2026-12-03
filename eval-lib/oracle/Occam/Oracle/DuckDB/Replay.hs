@@ -21,7 +21,7 @@ import Data.Text qualified as T
 import Foreign.Concurrent qualified as Foreign
 import Foreign.ForeignPtr (ForeignPtr, finalizeForeignPtr, withForeignPtr)
 import GHC.Clock (getMonotonicTimeNSec)
-import Occam.Certificate (NativeFailure (..))
+import Occam.Certificate (MissingSymbol (..), NativeFailure (..))
 import Occam.Core (ResultTrace (..))
 import Occam.Oracle.DuckDB.Execution (
     ExecutionResult,
@@ -177,14 +177,14 @@ captureFailure record candidate count index verify message
         deterministicErrorPrefixes =
             ["Catalog Error:", "Binder Error:", "Conversion Error:", "Out of Range Error:"]
 
-missingDuckDBSymbol :: T.Text -> Maybe T.Text
+missingDuckDBSymbol :: T.Text -> Maybe MissingSymbol
 missingDuckDBSymbol message
     | Just body <- T.stripPrefix "Catalog Error: Table with name " message
     , (name, ending) <- T.breakOn " does not exist" body
     , not (T.null name || T.null ending) =
-        Just name
+        Just (MissingRelation name)
     | Just body <- T.stripPrefix "Binder Error: Referenced column \"" message
     , (name, ending) <- T.breakOn "\" not found" body
     , not (T.null name || T.null ending) =
-        Just name
+        Just (OtherMissingSymbol name)
     | otherwise = Nothing

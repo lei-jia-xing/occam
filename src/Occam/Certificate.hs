@@ -5,6 +5,7 @@ module Occam.Certificate (
     EarlyRejectTracker,
     FailingPrefixCache,
     NativeFailure (..),
+    MissingSymbol (..),
     newFailingPrefixCache,
     newFailingPrefixCacheFor,
     recordFailingPrefix,
@@ -16,6 +17,7 @@ module Occam.Certificate (
     checkEarlyRejection,
     checkEarlyRejectionIds,
     missingDefinitionCertificate,
+    noResultCertificate,
     checkEarlyRejectionBytes,
     checkEarlyRejectionSyntaxEdit,
     newEarlyRejectTracker,
@@ -28,6 +30,7 @@ module Occam.Certificate (
     checkEarlyRejectionSyntaxEditTracked,
 ) where
 
+import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable qualified as Foldable
@@ -42,6 +45,7 @@ import GHC.Clock (getMonotonicTimeNSec)
 import Occam.Certificate.MissingDef (buildMissingDefReqs)
 import Occam.Certificate.PrefixCache (
     FailingPrefixCache,
+    MissingSymbol (..),
     NativeFailure (..),
     checkFailingPrefix,
     newFailingPrefixCache,
@@ -309,6 +313,33 @@ checkEarlyRejectionIds cert kept =
         kept
         (kept `IntSet.isSubsetOf` certGuaranteedNonResult cert)
         (hasMissingDefinition cert kept)
+
+{- | Exclude all masks that retain only statements incapable of producing a result.
+Engine boundaries must align with the original statement extents. Statements that
+can change how a statement returns rows, including PRAGMAs, stay outside the
+allowlist and must also be absent for this certificate to apply.
+-}
+noResultCertificate ::
+    ByteString -> [Statement] -> ResultTrace -> EarlyRejectCertifier -> Maybe RejectionCertificate
+noResultCertificate sql statements trace cert = do
+    guard (certNonResultReady cert)
+    ends <- traceEndByteOffsets trace
+    guard (length ends == length statements)
+    guard (and (zipWith3 aligned statements ends nextStarts))
+    let domain = IntSet.fromList (map (unStatementId . stmtId) statements)
+        deleted = domain `IntSet.difference` certGuaranteedNonResult cert
+    guard (not (IntSet.null deleted))
+    pure (RejectionCertificate IntSet.empty deleted)
+    where
+        nextStarts = map (spanStartByte . stmtSpan) (drop 1 statements) ++ [BS.length sql]
+        aligned stmt end next =
+            end > spanStartByte (stmtSpan stmt)
+                && end >= spanEndByte (stmtSpan stmt)
+                && end <= next
+                && ( next == BS.length sql
+                        || BS.index sql (end - 1) == 59
+                        || ";" `BS.isPrefixOf` BS.dropWhile isAsciiWhitespace (BS.take (next - end) (BS.drop end sql))
+                   )
 
 checkEarlyRejectionIdsWith ::
     EarlyRejectCertifier -> IntSet -> Bool -> Bool -> Maybe EarlyRejectReason

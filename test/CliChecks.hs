@@ -77,6 +77,23 @@ tryListBin name = do
 runOccamCLI :: [String] -> IO (ExitCode, String, String)
 runOccamCLI cliArgs = runOccamCLIWithStdin cliArgs ""
 
+runNativeExact :: String -> FilePath -> FilePath -> IO (ExitCode, String, String)
+runNativeExact dialect input output =
+    runOccamCLI
+        [ input
+        , "-d"
+        , dialect
+        , "--result-oracle"
+        , "--strategy"
+        , "exact"
+        , "--out"
+        , output
+        , "--log-level"
+        , "info"
+        , "--log-format"
+        , "json"
+        ]
+
 runOccamCLIWithStdin :: [String] -> String -> IO (ExitCode, String, String)
 runOccamCLIWithStdin cliArgs stdinData = do
     bin <- getOccamBinary
@@ -249,6 +266,72 @@ tests =
                     "the catalog relation does not require an unrelated script definition"
                     "CREATE TABLE wanted(x INT);\nSELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'wanted') AS found;\n"
                     =<< BS.readFile outFile
+        , testCase "native exact search generalizes a missing-table failure across unrelated definitions" $ do
+            let spare i = BSC.pack ("CREATE TABLE spare_" ++ show (i :: Int) ++ "(v INT);\n")
+                creator = "CREATE TABLE" <> BS.replicate 256 32 <> "wanted(v INT);\n"
+                query = "SELECT count(*) AS answer FROM wanted;\n"
+            forM_ ["sqlite", "duckdb"] $ \dialect ->
+                withCLIInput (BS.concat (map spare [1 .. 6]) <> creator <> query <> "DROP TABLE spare_1;\n") $ \input outFile -> do
+                    (code, stdout, stderr) <- runNativeExact dialect input outFile
+                    assertEqual stderr ExitSuccess code
+                    assertEqual "only the required table and query survive" (creator <> query) =<< BS.readFile outFile
+                    assertBool
+                        "one width-two certificate excludes every mask missing the creator"
+                        ( "\"missing_relation_certificate_coverage\":1" `isInfixOf` (stdout ++ stderr)
+                            && "\"certificate_widths\":[2]" `isInfixOf` (stdout ++ stderr)
+                        )
+        , testCase "missing-table certificates leave alternate catalog changes eligible" $ do
+            let creator = "CREATE TABLE" <> BS.replicate 256 32 <> "wanted(v INT);\n"
+                renamePath = "CREATE TABLE source(v INT);\nALTER TABLE source RENAME TO wanted;\n"
+                query = "SELECT count(*) AS answer FROM wanted;\n"
+            forM_ ["sqlite", "duckdb"] $ \dialect ->
+                withCLIInput (creator <> "DROP TABLE wanted;\n" <> renamePath <> query) $ \input outFile -> do
+                    (code, stdout, stderr) <- runNativeExact dialect input outFile
+                    assertEqual stderr ExitSuccess code
+                    assertEqual "renaming is a cheaper way to create the table" (renamePath <> query)
+                        =<< BS.readFile outFile
+                    assertBool
+                        "the missing-table witness was used"
+                        ("\"missing_relation_certificate_coverage\":1" `isInfixOf` (stdout ++ stderr))
+        , testCase "native exact search compares the result of each independent table" $ do
+            let creator = "CREATE TABLE first_table(v INT);\n"
+                insert = "INSERT INTO first_table VALUES (7);\n"
+                query = "SELECT sum(v) AS answer FROM first_table;\n"
+                sql =
+                    creator
+                        <> "INSERT INTO first_table VALUES (4);\nINSERT INTO first_table VALUES (3);\n"
+                        <> insert
+                        <> query
+                        <> "INSERT INTO first_table VALUES (99);\n"
+                        <> "CREATE TABLE"
+                        <> BS.replicate 256 32
+                        <> "second_table(v INT);\n"
+                        <> "INSERT INTO second_table VALUES (7);\n"
+                        <> "SELECT sum(v) AS answer FROM second_table;\n"
+            forM_ ["sqlite", "duckdb"] $ \dialect ->
+                withCLIInput sql $ \input outFile -> do
+                    (code, stdout, stderr) <- runNativeExact dialect input outFile
+                    assertEqual stderr ExitSuccess code
+                    assertEqual
+                        "the earlier matching query needs just one preceding insert"
+                        (creator <> insert <> query)
+                        =<< BS.readFile outFile
+                    assertBool
+                        "both table queries have local and catalog regions"
+                        ("\"result_projection_regions\":4" `isInfixOf` (stdout ++ stderr))
+        , testCase "native result projection searches the catalog fallback with unrelated writes" $ do
+            let unrelated = "CREATE TABLE loose(v INT);\n"
+                creator = "CREATE TABLE" <> BS.replicate 256 32 <> "pg_tables(v INT);\n"
+                query = "SELECT count(*) AS answer FROM pg_tables;\n"
+                sql = unrelated <> creator <> "INSERT INTO pg_tables VALUES (1);\n" <> query
+            withCLIInput sql $ \input outFile -> do
+                (code, stdout, stderr) <- runNativeExact "duckdb" input outFile
+                assertEqual stderr ExitSuccess code
+                assertEqual "the visible catalog relation counts the unrelated table" (unrelated <> query)
+                    =<< BS.readFile outFile
+                assertBool
+                    "the catalog fallback remained in the projected domain"
+                    ("\"result_projection_regions\":2" `isInfixOf` (stdout ++ stderr))
         , testCase "selected strategies own their preflight and execution budget" $
             withCLIInput "SELECT 1; SELECT 2;" $ \input outRoot ->
                 withCLIInput "" $ \calls _ -> do

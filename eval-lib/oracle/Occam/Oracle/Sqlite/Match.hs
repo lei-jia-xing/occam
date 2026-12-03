@@ -35,7 +35,7 @@ import Foreign (
     poke,
  )
 import Foreign.C.Types (CInt)
-import Occam.Certificate (NativeFailure (..))
+import Occam.Certificate (MissingSymbol (..), NativeFailure (..))
 import Occam.Core (ResultTrace (..))
 import Occam.Oracle (OracleObservation (..))
 import Occam.Oracle.Result (ResultSet (..))
@@ -75,7 +75,7 @@ data SqliteMatchCall = SqliteMatchCall
     , smcFlags :: ![Word8]
     , smcUsedCkptDml :: !Bool
     , smcFailEnd :: !Int
-    , smcMissingSymbol :: !(Maybe Text)
+    , smcMissingSymbol :: !(Maybe MissingSymbol)
     }
 
 -- | Populate C-level checkpoint snapshots for deterministic multi-statement SQLite replay.
@@ -309,12 +309,14 @@ recordSqliteFailingPrefix sql dirty counterPolluted call onFailingPrefix =
     where
         failEnd = smcFailEnd call
 
-missingSqliteSymbol :: Text -> Maybe Text
+missingSqliteSymbol :: Text -> Maybe MissingSymbol
 missingSqliteSymbol message =
     asum
-        [ T.stripPrefix prefix message
-        | prefix <- ["no such table: ", "no such column: ", "no such function: ", "no such savepoint: "]
-        ]
+        ( (MissingRelation <$> T.stripPrefix "no such table: " message)
+            : [ OtherMissingSymbol <$> T.stripPrefix prefix message
+              | prefix <- ["no such column: ", "no such function: ", "no such savepoint: "]
+              ]
+        )
 
 buildSqliteMatchTrace :: SqliteMatchCall -> Bool -> ResultTrace
 buildSqliteMatchTrace call deterministic =

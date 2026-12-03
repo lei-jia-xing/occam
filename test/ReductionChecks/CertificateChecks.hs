@@ -18,6 +18,7 @@ import Occam.Certificate (
     checkFailingPrefix,
     newEarlyRejectTracker,
     newFailingPrefixCacheFor,
+    noResultCertificate,
     prepareDeletionCertificateCheck,
     recordFailingPrefix,
  )
@@ -36,10 +37,15 @@ import Occam.Oracle (OracleObservationDetails (..), observationOutcome)
 import Occam.Oracle.DuckDB (
     defaultDuckDBCandidateTimeoutMicros,
     duckdbContractOracle,
+    generateDuckDBContractWithFootprintTrace,
     generateDuckDBContractWithTrace,
     isDuckDBAvailable,
  )
-import Occam.Oracle.Inline (newResultTraceTracker, prepareResultOracleWithTrace)
+import Occam.Oracle.Inline (
+    newResultTraceTracker,
+    prepareResultOracleWithTrace,
+    prepareResultOracleWithTraceAndFailures,
+ )
 import Occam.Oracle.Sqlite (
     SqliteError (..),
     executeSqliteCandidateDetailedTimeout,
@@ -58,6 +64,7 @@ import Occam.Reducer (
     reduceSQLWithResultSlicing,
     reduceSQLWithResultTrace,
  )
+import Occam.Reducer.Exact (RejectionCertificate (..), matchesCertificate)
 import ReductionChecks.Support (outcomePool, predicatePool)
 import Test.Tasty (TestTree)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
@@ -65,20 +72,62 @@ import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 checks :: [TestTree]
 checks =
     [ testCase
-        "Native failing prefixes normalize horizontal spacing while preserving executable boundaries"
+        "Native failing prefixes preserve original bytes and executable boundaries"
         $ forM_ [SQLite, DuckDB]
         $ \dialect -> do
             cache <- newFailingPrefixCacheFor dialect
-            recordFailingPrefix cache "CREATE TABLE t (v TEXT);\nINSERT INTO absent VALUES ('two  spaces');"
-            let variant = "CREATE \tTABLE t (v TEXT);\nINSERT INTO  absent VALUES ('two  spaces');\nSELECT 42;"
-            assertBool "later statement bytes are irrelevant" =<< checkFailingPrefix cache variant
+            let prefix = "CREATE TABLE t (v TEXT);\nINSERT INTO absent VALUES ('two  spaces');"
+            recordFailingPrefix cache prefix
+            assertBool "later statement bytes are irrelevant"
+                =<< checkFailingPrefix cache (prefix <> "\nSELECT 42;")
             forM_
                 [ "CREATE TABLE t (v TEXT);\nINSERT INTO absent VALUES ('two spaces');"
                 , "CREATE TABLE t (v TEXT);\nINSERT INTO absent VALUES ('two  spaces')"
                 , "CREATE TABLE t (v TEXT);\nINSERT INTO\nabsent VALUES ('two  spaces');"
                 , "CREATE TABLE absent (v TEXT);\nINSERT INTO absent VALUES ('two  spaces');"
+                , "CREATE \tTABLE t (v TEXT);\nINSERT INTO  absent VALUES ('two  spaces');"
                 ]
                 (assertEqual "changed prefix has no certificate" False <=< checkFailingPrefix cache)
+    , testCase "SQLite result queries can observe horizontal spacing in stored schema" $ do
+        cache <- newFailingPrefixCacheFor SQLite
+        let query =
+                "SELECT CASE WHEN instr(sql, '  x') > 0 THEN 1 ELSE abs(-9223372036854775808) END AS answer FROM sqlite_schema WHERE name = 't';"
+            good = "CREATE TABLE t(  x);\n" <> query
+            bad = "CREATE TABLE t( x);\n" <> query
+        (_, observer) <-
+            prepareResultOracleWithTraceAndFailures False (Just cache) (\_ _ -> pure ()) SQLite 500000 good
+                >>= either (assertFailure . show) pure
+        let observe sql = observationOutcome . detailedObservation <$> observer (pure ()) sql
+        assertEqual "the one-space schema raises an error" OracleRejected =<< observe bad
+        assertBool "the failed bytes are certified" =<< checkFailingPrefix cache bad
+        assertEqual "the two-space schema has no failing prefix" False =<< checkFailingPrefix cache good
+        assertEqual "the oracle accepts the two-space schema" OracleAccepted =<< observe good
+    , testCase "A no-result certificate allows SQLite count_changes to remain in the search" $ do
+        let sql =
+                BSC.unlines
+                    [ "CREATE TABLE t(x INT);"
+                    , "PRAGMA count_changes = ON;"
+                    , "PRAGMA count_changes = OFF;"
+                    , "INSERT INTO t VALUES (1);"
+                    , "SELECT 1 AS \"rows inserted\";"
+                    ]
+        (contract, trace) <-
+            generateSqliteContractWithTrace 500000 sql >>= either (assertFailure . show) pure
+        parsed <- parseSQL (defaultParseOptions SQLite) sql >>= either (assertFailure . show) pure
+        let units = parsedUnits parsed
+            stmts = map unitStatement units
+            cert = buildEarlyRejectCertifier sql units (Just trace)
+            expected = RejectionCertificate IntSet.empty (IntSet.fromList [2, 3, 5])
+            observe = sqliteContractOracle contract . cutRemovedStatementInts sql stmts
+        assertEqual
+            "both settings can affect result availability"
+            (Just expected)
+            (noResultCertificate sql stmts trace cert)
+        assertEqual "the pragma exposes an alternative result" OracleAccepted
+            =<< observe (IntSet.fromList [1, 2, 4])
+        forM_ (map IntSet.fromList (subsequences [1 .. 5])) $ \kept ->
+            when (matchesCertificate expected kept) $
+                assertEqual "every matching completion has no result" OracleRejected =<< observe kept
     , testCase "SQLite releases statements after a timeout during execution" $ do
         let query =
                 "WITH RECURSIVE r(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM r WHERE x < 1000000000) SELECT sum(x) FROM r;"
@@ -292,7 +341,7 @@ checks =
                             , "EXPLAIN SELECT 1;"
                             , "SELECT 42 AS answer;"
                             ]
-                duckRes <- generateDuckDBContractWithTrace defaultDuckDBCandidateTimeoutMicros duckSql
+                duckRes <- generateDuckDBContractWithFootprintTrace defaultDuckDBCandidateTimeoutMicros duckSql
                 (duckContract, duckTrace) <- either (assertFailure . show) pure duckRes
                 duckParsed <- parseSQL (defaultParseOptions DuckDB) duckSql >>= either (assertFailure . show) pure
                 let duckCert = buildEarlyRejectCertifier duckSql (parsedUnits duckParsed) (Just duckTrace)
@@ -302,6 +351,10 @@ checks =
                     "DuckDB guaranteed non-result set"
                     (IntSet.fromList [1, 3, 5, 7, 9, 10, 11, 12, 13, 14])
                     duckGuaranteed
+                assertEqual
+                    "DuckDB can exclude the full region that omits its potential result producers"
+                    (Just (RejectionCertificate IntSet.empty (IntSet.fromList [2, 4, 6, 8, 15, 16])))
+                    (noResultCertificate duckSql duckStmts duckTrace duckCert)
                 -- Verify every allowlisted statement individually rejects on native DuckDB.
                 forM_ (IntSet.toList duckGuaranteed) $ \sid -> do
                     let cand = cutRemovedStatementInts duckSql duckStmts (IntSet.singleton sid)

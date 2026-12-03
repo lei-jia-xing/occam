@@ -1,6 +1,7 @@
 -- | Static missing-definition and transaction-opener requirements for early rejection.
 module Occam.Certificate.MissingDef (
     buildMissingDefReqs,
+    nativeMissingRelationRequirements,
 ) where
 
 import Data.Foldable qualified as Foldable
@@ -35,6 +36,31 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (Statement (..), StatementId (..))
 import Occam.Facts (StatementFacts (..), StatementUnit (..))
+import Occam.Frontend.OracleProof (CatalogEffect (..))
+
+{- | For each recognized table use, collect all earlier statements that could
+make its table available. The caller still needs native evidence that the
+table is absent when this statement runs first in a fresh catalog.
+-}
+nativeMissingRelationRequirements ::
+    [(Int, CatalogEffect)] -> IntMap (Text, IntSet)
+nativeMissingRelationRequirements = finish . Foldable.foldl' step (Map.empty, IntSet.empty, IntMap.empty)
+    where
+        finish (_, _, requirements) = requirements
+        step (!creators, !opaque, !requirements) (sid, effect) =
+            case effect of
+                CreatesTable table -> (Map.insertWith IntSet.union table (IntSet.singleton sid) creators, opaque, requirements)
+                InsertsIntoTable table -> record table
+                ReadsTable table -> record table
+                UnknownCatalogEffect -> (creators, IntSet.insert sid opaque, requirements)
+                ReadsConstant -> (creators, opaque, requirements)
+            where
+                record table =
+                    let possible = IntSet.union opaque (Map.findWithDefault IntSet.empty table creators)
+                        updated
+                            | IntSet.null possible = requirements
+                            | otherwise = IntMap.insert sid (table, possible) requirements
+                     in (creators, opaque, updated)
 
 data MissingDefAcc = MissingDefAcc
     { mdaRelDefs :: !(Map Text IntSet)

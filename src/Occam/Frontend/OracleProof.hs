@@ -1,6 +1,8 @@
 -- | Oracle cache keys and DuckDB replay classification over the frontend tokens.
 module Occam.Frontend.OracleProof (
     DuckDBReplayUnit (..),
+    CatalogEffect (..),
+    catalogEffects,
     oracleCacheKey,
     duckdbReplayUnits,
 ) where
@@ -22,6 +24,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Vector (Vector)
 import Data.Vector qualified as V
 import Data.Word (Word8)
+import Occam.Core.Types (Span (..), Statement (..), StatementId (..))
 import Occam.Frontend.Lexer (
     Keyword (..),
     LexResult (..),
@@ -35,7 +38,12 @@ import Occam.Frontend.Lexer (
     lexSQL,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), unsafeSliceSpan)
-import Occam.Parser.Dialect (DialectProfile (..), LexicalProfile (..), duckdbProfile)
+import Occam.Parser.Dialect (
+    DialectProfile (..),
+    LexicalProfile (..),
+    dialectProfile,
+    duckdbProfile,
+ )
 import Occam.Parser.Types (SQLDialect (..))
 
 -- | Statement unit classified for DuckDB prefix checkpoint replay.
@@ -209,6 +217,51 @@ classifyStatement stmt
     | Just tbl <- matchAggregateSelect stmt = ("query", Just tbl)
     | Just () <- matchScalarSelect stmt = ("query", Nothing)
     | otherwise = ("other", Nothing)
+
+data CatalogEffect
+    = CreatesTable !Text
+    | InsertsIntoTable !Text
+    | ReadsTable !Text
+    | ReadsConstant
+    | UnknownCatalogEffect
+
+{- | Classify original statement extents whose trailing bytes contain only
+ordinary separators. The caller checks native statement boundary alignment.
+-}
+catalogEffects :: SQLDialect -> ByteString -> [Statement] -> [(Int, CatalogEffect)]
+catalogEffects dialect sql statements = zipWith classify statements nextStarts
+    where
+        profile = dialectProfile dialect
+        nextStarts = map (spanStartByte . stmtSpan) (drop 1 statements) ++ [BS.length sql]
+        classify stmt nextStart = (unStatementId (stmtId stmt), effect)
+            where
+                end = spanEndByte (stmtSpan stmt)
+                effect
+                    | BS.all isSeparator (BS.take (nextStart - end) (BS.drop end sql)) =
+                        classifyCatalogEffect profile (stmtRaw stmt)
+                    | otherwise = UnknownCatalogEffect
+        isSeparator byte = byte == 59 || byte == 32 || byte == 9 || byte == 10 || byte == 13
+
+{- | Effects of simple statements in a fresh native catalog. Reuse the
+literal-only replay grammar. Special SQLite names and unrecognized statements
+remain opaque so a rejection certificate cannot vary their presence.
+-}
+classifyCatalogEffect :: DialectProfile -> ByteString -> CatalogEffect
+classifyCatalogEffect profile sql
+    | dialectId profile `elem` [SQLite, DuckDB]
+    , not (BS.elem 0 sql)
+    , Just tokens <- lexNonWhitespace profile sql = case classifyStatement tokens of
+        ("create", Just table) | Just name <- userTable table -> CreatesTable name
+        ("insert", Just table) | Just name <- userTable table -> InsertsIntoTable name
+        ("query", Just table) | Just name <- userTable table -> ReadsTable name
+        ("query", Nothing) -> ReadsConstant
+        _ -> UnknownCatalogEffect
+    | otherwise = UnknownCatalogEffect
+    where
+        userTable table = do
+            let name = asciiLowerText table
+            guard (dialectId profile /= SQLite || not ("sqlite_" `T.isPrefixOf` name))
+            pure name
 
 -- Token-stream matcher using StateT Int Maybe
 type Match = StateT Int Maybe

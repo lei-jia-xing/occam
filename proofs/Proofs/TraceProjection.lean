@@ -139,6 +139,50 @@ theorem preserves_verdict [DecidableEq Value]
       oracle (observations (record state program)) :=
   congrArg oracle (preserves_observations state program flags checked)
 
+/-- A local table update can fail, and its input and output are both scoped
+    to the table it names. Queries leave this table state unchanged. -/
+def runTableWrites (state : Key → Value) :
+    List (Key × (Value → Option Value)) → Option (Key → Value)
+  | [] => some state
+  | (table, write) :: rest =>
+    match write (state table) with
+    | none => none
+    | some value => runTableWrites (fun key => if key = table then value else state key) rest
+
+def runWritesAt (table : Key) (value : Value) :
+    List (Key × (Value → Option Value)) → Option Value
+  | [] => some value
+  | (key, write) :: rest =>
+    if key = table then do
+      let next ← write value
+      runWritesAt table next rest
+    else runWritesAt table value rest
+
+/-- In a successful prefix, removing every other table's writes preserves
+    the entire state observed by a query of this locally defined table. -/
+theorem successful_local_projection (table : Key) (state final : Key → Value)
+    (writes : List (Key × (Value → Option Value)))
+    (success : runTableWrites state writes = some final) :
+    runWritesAt table (state table) writes = some (final table) := by
+  induction writes generalizing state with
+  | nil =>
+      simp only [runTableWrites, Option.some.injEq] at success
+      cases success
+      rfl
+  | cons entry rest ih =>
+      obtain ⟨key, write⟩ := entry
+      cases written : write (state key) with
+      | none => simp [runTableWrites, written] at success
+      | some value =>
+          let nextState k := if k = key then value else state k
+          have restOk : runTableWrites nextState rest = some final := by
+            simpa [runTableWrites, written, nextState] using success
+          have projected := ih nextState restOk
+          by_cases sameTable : key = table
+          · subst key
+            simpa [runWritesAt, written, nextState] using projected
+          · simpa [runWritesAt, sameTable, nextState, Ne.symm sameTable] using projected
+
 private def write (value : Nat) : Action Unit Nat Nat :=
   ⟨[], fun _ => ⟨[((), value)], []⟩⟩
 

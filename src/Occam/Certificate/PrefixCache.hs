@@ -1,111 +1,91 @@
--- | Byte and statement-unit tries for deterministic SQL failing-prefix certificates.
+-- | Byte-exact trie for deterministic SQL failing-prefix certificates.
 module Occam.Certificate.PrefixCache (
     FailingPrefixCache,
     NativeFailure (..),
+    MissingSymbol (..),
     newFailingPrefixCache,
     newFailingPrefixCacheFor,
     recordFailingPrefix,
     recordNativeFailingPrefix,
     checkFailingPrefix,
-    matchingFailingPrefixLength,
-    matchingNativeFailure,
+    matchingFailingPrefix,
 ) where
 
-import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.ByteString.Builder qualified as Builder
-import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
-import Data.Map.Strict (Map)
-import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (isJust)
 import Data.Text (Text)
-import Data.Vector qualified as V
-import Data.Word (Word8)
-import Occam.Frontend.Lexer (LexResult (..), isWhitespaceToken, lexSQL)
-import Occam.Frontend.Span (ByteSpan (..), Located (..), unsafeSliceSpan)
-import Occam.Frontend.Splitter (SplitUnit (..), splitTokens)
-import Occam.Parser.Dialect (DialectProfile, duckdbProfile, sqliteProfile)
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Parser.Types (SQLDialect)
 
 data ByteTrie
     = TrieEmpty
     | TrieEdge !ByteString !ByteTrie
-    | TrieBranch !Bool !(IntMap ByteTrie)
+    | TrieBranch !(IntMap ByteTrie)
+    | TrieTerminal !(Maybe NativeFailure)
+
+data MissingSymbol
+    = MissingRelation !Text
+    | OtherMissingSymbol !Text
     deriving (Eq, Show)
 
 -- | Engine evidence for a deterministic SQL error. Ordinals are zero-based.
 data NativeFailure = NativeFailure
     { nativeFailureOrdinal :: !Int
-    , nativeFailureMissingSymbol :: !(Maybe Text)
+    , nativeFailureMissingSymbol :: !(Maybe MissingSymbol)
     }
     deriving (Eq, Show)
 
-matchTrie :: ByteTrie -> ByteString -> Maybe Int
+matchTrie :: ByteTrie -> ByteString -> Maybe (Int, Maybe NativeFailure)
 matchTrie = match 0
     where
         match _ TrieEmpty _ = Nothing
         match !consumed (TrieEdge edge child) candidate = do
             rest <- BS.stripPrefix edge candidate
             match (consumed + BS.length edge) child rest
-        match consumed (TrieBranch isTerminal children) candidate
-            | isTerminal = Just consumed
-            | otherwise = do
-                (byte, rest) <- BS.uncons candidate
-                child <- IntMap.lookup (fromIntegral byte) children
-                match (consumed + 1) child rest
+        match consumed (TrieTerminal evidence) _ = Just (consumed, evidence)
+        match consumed (TrieBranch children) candidate = do
+            (byte, rest) <- BS.uncons candidate
+            child <- IntMap.lookup (fromIntegral byte) children
+            match (consumed + 1) child rest
 
-insertTrie :: ByteString -> ByteTrie -> (ByteTrie, Bool)
-insertTrie bs TrieEmpty
-    | BS.null bs = (TrieBranch True IntMap.empty, True)
-    | otherwise = (TrieEdge bs (TrieBranch True IntMap.empty), True)
-insertTrie bs (TrieEdge edge child)
-    | BS.null bs = (TrieBranch True IntMap.empty, True)
-    | commonLen == BS.length edge =
-        let (child', ins) = insertTrie (BS.drop commonLen bs) child
-         in (TrieEdge edge child', ins)
-    | commonLen == 0 =
-        let !b1 = fromIntegral (BS.head bs)
-            !b2 = fromIntegral (BS.head edge)
-            !c1 = makeEdge (BS.tail bs) (TrieBranch True IntMap.empty)
-            !c2 = makeEdge (BS.tail edge) child
-         in (TrieBranch False (IntMap.fromList [(b1, c1), (b2, c2)]), True)
-    | otherwise = splitEdgeAt commonLen bs edge child
+insertTrie :: ByteString -> Maybe NativeFailure -> ByteTrie -> ByteTrie
+insertTrie bs evidence trie
+    | BS.null bs = TrieTerminal evidence
+    | otherwise = case trie of
+        TrieEmpty -> TrieEdge bs (TrieTerminal evidence)
+        terminal@TrieTerminal {} -> terminal
+        TrieEdge edge child -> insertEdge bs evidence edge child
+        TrieBranch children ->
+            TrieBranch (IntMap.alter (Just . insertChild) (fromIntegral (BS.head bs)) children)
+    where
+        insertChild Nothing = makeEdge (BS.tail bs) (TrieTerminal evidence)
+        insertChild (Just child) = insertTrie (BS.tail bs) evidence child
+
+insertEdge :: ByteString -> Maybe NativeFailure -> ByteString -> ByteTrie -> ByteTrie
+insertEdge bs evidence edge child
+    | commonLen == BS.length edge = TrieEdge edge (insertTrie (BS.drop commonLen bs) evidence child)
+    | commonLen == 0 = branch
+    | BS.null newRest = TrieEdge common (TrieTerminal evidence)
+    | otherwise = TrieEdge common branch
     where
         !commonLen = commonPrefixLength bs edge
-insertTrie bs (TrieBranch isTerm children)
-    | isTerm = (TrieBranch True children, False)
-    | BS.null bs = (TrieBranch True IntMap.empty, True)
-    | otherwise =
-        let !b = fromIntegral (BS.head bs)
-            !rest = BS.tail bs
-            (updatedChild, inserted) = case IntMap.lookup b children of
-                Nothing -> (makeEdge rest (TrieBranch True IntMap.empty), True)
-                Just existing -> insertTrie rest existing
-         in (TrieBranch isTerm (IntMap.insert b updatedChild children), inserted)
-
-splitEdgeAt :: Int -> ByteString -> ByteString -> ByteTrie -> (ByteTrie, Bool)
-splitEdgeAt commonLen bs edge child
-    | BS.null bsRest = (TrieEdge common (TrieBranch True IntMap.empty), True)
-    | otherwise =
-        let !b1 = fromIntegral (BS.head bsRest)
-            !c1 = makeEdge (BS.tail bsRest) (TrieBranch True IntMap.empty)
-            !branch = TrieBranch False (IntMap.fromList [(b1, c1), (b2, c2)])
-         in (TrieEdge common branch, True)
-    where
-        !common = BS.take commonLen edge
-        !edgeRest = BS.drop commonLen edge
-        !bsRest = BS.drop commonLen bs
-        !b2 = fromIntegral (BS.head edgeRest)
-        !c2 = makeEdge (BS.tail edgeRest) child
+        common = BS.take commonLen edge
+        newRest = BS.drop commonLen bs
+        oldRest = BS.drop commonLen edge
+        branch =
+            TrieBranch $
+                IntMap.fromList
+                    [ (fromIntegral (BS.head newRest), makeEdge (BS.tail newRest) (TrieTerminal evidence))
+                    , (fromIntegral (BS.head oldRest), makeEdge (BS.tail oldRest) child)
+                    ]
 
 makeEdge :: ByteString -> ByteTrie -> ByteTrie
-makeEdge rest c
-    | BS.null rest = c
-    | otherwise = TrieEdge rest c
+makeEdge rest child
+    | BS.null rest = child
+    | otherwise = TrieEdge rest child
 
 commonPrefixLength :: ByteString -> ByteString -> Int
 commonPrefixLength s1 s2 = go 0
@@ -115,26 +95,16 @@ commonPrefixLength s1 s2 = go 0
             | i < maxL && BS.index s1 i == BS.index s2 i = go (i + 1)
             | otherwise = i
 
-data UnitTrie = UnitTerminal | UnitBranch !(Map ByteString UnitTrie)
-
-data PrefixTries = PrefixTries !ByteTrie !UnitTrie !(Map ByteString NativeFailure)
-
 -- | Thread-safe memo of engine-certified semicolon-terminated failing prefixes.
-data FailingPrefixCache = FailingPrefixCache !(Maybe DialectProfile) !(IORef PrefixTries)
+newtype FailingPrefixCache = FailingPrefixCache (IORef ByteTrie)
 
 -- | Allocate an empty byte-exact cache.
 newFailingPrefixCache :: IO FailingPrefixCache
-newFailingPrefixCache = newCache Nothing
+newFailingPrefixCache = FailingPrefixCache <$> newIORef TrieEmpty
 
--- | Enable whitespace normalization for the native result-oracle dialects.
+-- | Allocate a cache for a native dialect. SQL can observe its original spelling.
 newFailingPrefixCacheFor :: SQLDialect -> IO FailingPrefixCache
-newFailingPrefixCacheFor = \case
-    SQLite -> newCache (Just sqliteProfile)
-    DuckDB -> newCache (Just duckdbProfile)
-    _ -> newFailingPrefixCache
-
-newCache :: Maybe DialectProfile -> IO FailingPrefixCache
-newCache profile = FailingPrefixCache profile <$> newIORef (PrefixTries TrieEmpty (UnitBranch Map.empty) Map.empty)
+newFailingPrefixCacheFor _ = newFailingPrefixCache
 
 -- | Record an engine-certified prefix. Shorter failures subsume their descendants.
 recordFailingPrefix :: FailingPrefixCache -> ByteString -> IO ()
@@ -144,98 +114,20 @@ recordNativeFailingPrefix :: FailingPrefixCache -> ByteString -> NativeFailure -
 recordNativeFailingPrefix cache prefix evidence = recordPrefix cache prefix (Just evidence)
 
 recordPrefix :: FailingPrefixCache -> ByteString -> Maybe NativeFailure -> IO ()
-recordPrefix (FailingPrefixCache profile ref) prefix metadata
+recordPrefix (FailingPrefixCache ref) prefix evidence
     | BS.null prefix = pure ()
-    | otherwise = do
-        let complete = do
-                dialect <- profile
-                let units = normalizedUnits dialect prefix
-                (_, end) <- lastUnit units
-                guard (end == BS.length prefix)
-                pure (map fst units)
-        atomicModifyIORef' ref $ \state@(PrefixTries raw units evidence) ->
-            if isJust (matchTrie raw prefix)
-                then (state, ())
-                else
-                    let !owned = BS.copy prefix
-                        (!raw', _) = insertTrie owned raw
-                        !units' = maybe units (`insertUnits` units) complete
-                        !evidence' = maybe evidence (\failure -> Map.insert owned failure evidence) metadata
-                     in (PrefixTries raw' units' evidence', ())
-    where
-        lastUnit [] = Nothing
-        lastUnit (first : rest) = Just (foldl (\_ lastSeen -> lastSeen) first rest)
+    | otherwise =
+        atomicModifyIORef' ref $ \trie ->
+            if isJust (matchTrie trie prefix)
+                then (trie, ())
+                else (insertTrie (BS.copy prefix) evidence trie, ())
 
--- | Check for a byte-exact or normalized statement-unit match.
+-- | Check whether the candidate starts with a recorded failing prefix.
 checkFailingPrefix :: FailingPrefixCache -> ByteString -> IO Bool
-checkFailingPrefix cache candidate = isJust <$> matchingFailingPrefixLength cache candidate
+checkFailingPrefix cache candidate = isJust <$> matchingFailingPrefix cache candidate
 
--- | A matching prefix length measured in the candidate's original bytes.
-matchingFailingPrefixLength :: FailingPrefixCache -> ByteString -> IO (Maybe Int)
-matchingFailingPrefixLength (FailingPrefixCache profile ref) candidate = do
-    PrefixTries raw units _ <- readIORef ref
-    pure $ case matchTrie raw candidate of
-        hit@Just {} -> hit
-        Nothing -> do
-            dialect <- profile
-            matchUnits units (normalizedUnits dialect candidate)
-
--- | Report native diagnostics only where the engine's actual prefix bytes match.
-matchingNativeFailure :: FailingPrefixCache -> ByteString -> IO (Maybe NativeFailure)
-matchingNativeFailure (FailingPrefixCache _ ref) candidate = do
-    PrefixTries raw _ evidence <- readIORef ref
-    pure $ do
-        end <- matchTrie raw candidate
-        Map.lookup (BS.take end candidate) evidence
-
-insertUnits :: [ByteString] -> UnitTrie -> UnitTrie
-insertUnits _ UnitTerminal = UnitTerminal
-insertUnits [] _ = UnitTerminal
-insertUnits (key : rest) (UnitBranch children) =
-    UnitBranch (Map.alter (Just . insertUnits rest . fromMaybe (UnitBranch Map.empty)) key children)
-
-matchUnits :: UnitTrie -> [(ByteString, Int)] -> Maybe Int
-matchUnits (UnitBranch children) remaining
-    | not (Map.null children)
-    , (key, end) : rest <- remaining = case Map.lookup key children of
-        Just UnitTerminal -> Just end
-        Just child -> matchUnits child rest
-        Nothing -> Nothing
-matchUnits _ _ = Nothing
-
--- Collapse only horizontal whitespace runs outside tokens. Preserve whether
--- there is a gap, every line break, and the exact bytes of literals and comments.
-normalizedUnits :: DialectProfile -> ByteString -> [(ByteString, Int)]
-normalizedUnits profile sql
-    | BS.elem 0 sql = []
-    | otherwise = case splitTokens profile sql lexed of
-        Left _ -> []
-        Right units -> go 0 (lexTokens lexed) units
-    where
-        lexed = lexSQL profile sql
-        slice start end = unsafeSliceSpan (ByteSpan start end) sql
-        go _ _ [] = []
-        go start tokens (unit : rest)
-            | Just (ByteSpan _ end) <- splitUnitDelimiterSpan unit
-            , let (here, later) = V.span ((<= end) . spanEnd . locSpan) tokens
-                  (cursor, builder) = V.foldl' append (start, mempty) here
-                  key = BL.toStrict (Builder.toLazyByteString (builder <> Builder.byteString (slice cursor end))) =
-                (key, end) : go end later rest
-            | otherwise = []
-
-        append (!cursor, builder) (L (ByteSpan start end) token) =
-            let bytes = slice start end
-                emit = if isWhitespaceToken token then collapseHorizontal bytes else Builder.byteString bytes
-             in (end, builder <> Builder.byteString (slice cursor start) <> emit)
-
-collapseHorizontal :: ByteString -> Builder.Builder
-collapseHorizontal bytes = case BS.uncons rest of
-    Nothing -> Builder.byteString exact
-    Just (_, trailing) ->
-        Builder.byteString exact
-            <> Builder.word8 32
-            <> collapseHorizontal (BS.dropWhile horizontal trailing)
-    where
-        (exact, rest) = BS.break horizontal bytes
-        horizontal :: Word8 -> Bool
-        horizontal byte = byte == 32 || byte == 9
+-- | Report the matching byte length and the native evidence from the same prefix.
+matchingFailingPrefix :: FailingPrefixCache -> ByteString -> IO (Maybe (Int, Maybe NativeFailure))
+matchingFailingPrefix (FailingPrefixCache ref) candidate = do
+    trie <- readIORef ref
+    pure (matchTrie trie candidate)

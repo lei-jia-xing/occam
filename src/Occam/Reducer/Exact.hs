@@ -12,8 +12,9 @@ module Occam.Reducer.Exact (
     reduceExactRewriteDomain,
 ) where
 
+import Control.Applicative ((<|>))
 import Control.Exception (evaluate)
-import Control.Monad (when)
+import Control.Monad (foldM, guard, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT, runExceptT, throwE)
 import Control.Monad.Trans.State.Strict (State, get, put, runState)
@@ -30,23 +31,31 @@ import Data.IntSet qualified as IntSet
 import Data.List (find, groupBy, sortOn, tails)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
+import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Numeric.Natural (Natural)
-import Occam.Certificate (buildEarlyRejectCertifier, missingDefinitionCertificate)
+import Occam.Certificate (
+    buildEarlyRejectCertifier,
+    missingDefinitionCertificate,
+    noResultCertificate,
+ )
+import Occam.Certificate.MissingDef (nativeMissingRelationRequirements)
 import Occam.Certificate.PrefixCache (
     FailingPrefixCache,
+    MissingSymbol (..),
     NativeFailure (..),
     checkFailingPrefix,
-    matchingFailingPrefixLength,
-    matchingNativeFailure,
+    matchingFailingPrefix,
  )
 import Occam.Certificate.Signed (RejectionCertificate (..), matchesCertificate)
 import Occam.Core.Oracle (OracleOutcome (..))
 import Occam.Core.Semantics (SessionInit)
-import Occam.Core.Types (ResultTrace, Span (spanStartByte), Statement (..), StatementId (..))
+import Occam.Core.Types (ResultTrace (..), Span (spanStartByte), Statement (..), StatementId (..))
+import Occam.Frontend.OracleProof (CatalogEffect (..), catalogEffects)
 import Occam.Logger (Logger, logInfo')
 import Occam.Parser (
     ColumnTarget (..),
@@ -121,23 +130,26 @@ searchExactFromIncumbent ::
     (IntSet -> Maybe RejectionCertificate) ->
     IO ExactSearchResult
 searchExactFromIncumbent limit weights incumbent oracle explain =
-    searchExactWithEvidence limit weights incumbent oracle (pure . explain)
+    searchExactWithEvidence limit weights incumbent [] Nothing oracle (pure . explain)
 
 searchExactWithEvidence ::
     Maybe Natural ->
     IntMap Natural ->
     IntSet ->
+    [RejectionCertificate] ->
+    Maybe [Region] ->
     (IntSet -> IO OracleOutcome) ->
     (IntSet -> IO (Maybe RejectionCertificate)) ->
     IO ExactSearchResult
-searchExactWithEvidence limit weights incumbent oracle explain
-    | incumbent `IntSet.isSubsetOf` domain = search [] initialFrontier initial
+searchExactWithEvidence limit weights incumbent initialExclusions projected oracle explain
+    | incumbent `IntSet.isSubsetOf` domain = search initialExclusions initialFrontier initial
     | otherwise = ioError (userError "Exact search incumbent lies outside the edit domain")
     where
         domain = IntMap.keysSet weights
         incumbentCost = sum (IntMap.restrictKeys weights incumbent)
         initial = ExactSearchResult incumbent ExactOptimal 0 0 0 [] 0
-        initialFrontier = insertRegion 0 (Region IntSet.empty IntSet.empty Nothing) Map.empty
+        initialFrontier = foldl' add Map.empty (fromMaybe [Region IntSet.empty domain False] projected)
+        add frontier region = insertRegion (sum (IntMap.restrictKeys weights (regionKeep region))) region frontier
 
         search exclusions frontier stats = do
             start <- getMonotonicTimeNSec
@@ -166,8 +178,7 @@ searchExactWithEvidence limit weights incumbent oracle explain
                                         learned = tested {exactCertificateWidths = width : exactCertificateWidths tested}
                                     search (certificate : exclusions) (insertRegion cost region remaining) learned
                                 _ -> do
-                                    let exact = RejectionCertificate kept (domain `IntSet.difference` kept)
-                                        unchecked = region {regionExactRejection = Just exact}
+                                    let unchecked = region {regionRejected = True}
                                         learned = tested {exactFallbackRejections = exactFallbackRejections tested + 1}
                                     search exclusions (insertRegion cost unchecked remaining) learned
 
@@ -198,12 +209,18 @@ searchExactAcceptedStatements limit pool sql statements =
 
 data StatementCertificates
     = CallerCertificates (IntSet -> Maybe RejectionCertificate)
-    | NativeCertificates !(Maybe FailingPrefixCache) (IntSet -> Maybe RejectionCertificate)
+    | NativeCertificates
+        !(Maybe FailingPrefixCache)
+        !(Maybe RejectionCertificate)
+        !(Maybe [Region])
+        !(IntMap (Text, IntSet))
+        (IntSet -> Maybe RejectionCertificate)
 
 data CertificateCoverage = CertificateCoverage
     { dynamicCoverage :: !Int
     , staticCoverage :: !Int
     , missingSymbolCoverage :: !Int
+    , missingRelationCoverage :: !Int
     }
 
 searchExactStatementsWithEvidence ::
@@ -217,11 +234,13 @@ searchExactStatementsWithEvidence limit pool sql statements certificates = do
     when (IntMap.size extents /= length statements || any invalid weighted) $
         ioError (userError "Exact search requires unique statement IDs and positive source extents")
     let weights = fmap fromIntegral extents
-    coverage <- newIORef (CertificateCoverage 0 0 0)
-    let explain = case certificates of
-            CallerCertificates provider -> pure . provider
-            NativeCertificates failures baseline -> explainRejection coverage failures baseline
-    result <- searchExactWithEvidence limit weights (IntMap.keysSet weights) probe explain
+        domain = IntMap.keysSet weights
+    coverage <- newIORef (CertificateCoverage 0 0 0 0)
+    let (initialExclusions, projected, explain) = case certificates of
+            CallerCertificates provider -> ([], Nothing, pure . provider)
+            NativeCertificates failures preflight projection requirements baseline ->
+                (maybe [] pure preflight, projection, explainRejection coverage failures requirements baseline)
+    result <- searchExactWithEvidence limit weights domain initialExclusions projected probe explain
     measured <- readIORef coverage
     pure ((render (exactKept result), result), measured)
     where
@@ -234,33 +253,37 @@ searchExactStatementsWithEvidence limit pool sql statements certificates = do
             reportCandidateCount pool candidate (IntSet.size kept)
             poolOracle pool candidate
 
-        explainRejection coverage failures explain kept = do
-            (dynamic, symbol) <- case failures of
-                Nothing -> pure (Nothing, Nothing)
-                Just cache -> do
-                    let candidate = render kept
-                    matching <- matchingFailingPrefixLength cache candidate
-                    native <- matchingNativeFailure cache candidate
-                    pure
-                        ( do
-                            certificate <- matching >>= prefixCertificate kept
-                            if all
-                                (\failure -> nativeFailureOrdinal failure + 1 == IntSet.size (certificateKeep certificate))
-                                native
-                                then Just certificate
-                                else Nothing
-                        , native >>= nativeFailureMissingSymbol
+        explainRejection coverage failures requirements explain kept = do
+            matching <- maybe (pure Nothing) (\cache -> matchingFailingPrefix cache (render kept)) failures
+            let prefix = do
+                    (end, native) <- matching
+                    certificate <- prefixCertificate kept end
+                    guard
+                        ( all
+                            (\failure -> nativeFailureOrdinal failure + 1 == IntSet.size (certificateKeep certificate))
+                            native
                         )
-            let static = explain kept
+                    pure certificate
+                symbol = matching >>= snd >>= nativeFailureMissingSymbol
+                relation = do
+                    certificate <- prefix
+                    MissingRelation name <- symbol
+                    guard (IntSet.size (certificateKeep certificate) == 1)
+                    let sid = IntSet.findMin (certificateKeep certificate)
+                    (table, possible) <- IntMap.lookup sid requirements
+                    guard (T.toLower name == table && possible `IntSet.isSubsetOf` certificateDelete certificate)
+                    pure (RejectionCertificate (IntSet.singleton sid) possible)
+                static = explain kept
             modifyIORef' coverage $ \previous ->
                 CertificateCoverage
-                    (dynamicCoverage previous + fromEnum (isJust dynamic))
+                    (dynamicCoverage previous + fromEnum (isJust prefix))
                     (staticCoverage previous + fromEnum (isJust static))
-                    (missingSymbolCoverage previous + fromEnum (isJust dynamic && isJust symbol))
-            -- The static model is a coverage baseline. A reference can resolve
-            -- to an engine catalog object after a script-defined name is deleted.
-            -- Only the observed failing prefix can rule out these completions.
-            pure dynamic
+                    (missingSymbolCoverage previous + fromEnum (isJust prefix && isJust symbol))
+                    (missingRelationCoverage previous + fromEnum (isJust relation))
+            -- A catalog certificate keeps a failing first statement and rules
+            -- out every earlier statement that could make its table available.
+            -- The broad static missing-definition model is a baseline only.
+            pure (relation <|> prefix)
 
         -- Fix the source decisions through the last extent touched by the failing
         -- prefix. Later decisions can only change bytes after this prefix.
@@ -298,13 +321,18 @@ reduceExactStatementDomain seed failures lookupTrace reporter dialect logger poo
         (_, units) <- parseOriginal sql
         let statements = map unitStatement units
             cert = buildEarlyRejectCertifier sql units trace
+            preflight = trace >>= \native -> noResultCertificate sql statements native cert
+            -- A preflight certificate also establishes aligned native boundaries.
+            effects = maybe [] (const (catalogEffects dialect sql statements)) preflight
+            requirements = nativeMissingRelationRequirements effects
+            projection = preflight >> trace >>= (`resultProjectionRegions` effects)
         ((out, result), coverage) <-
             searchExactStatementsWithEvidence
                 Nothing
                 pool
                 sql
                 statements
-                (NativeCertificates failures (missingDefinitionCertificate cert))
+                (NativeCertificates failures preflight projection requirements (missingDefinitionCertificate cert))
         logInfo'
             logger
             "reducer"
@@ -313,10 +341,13 @@ reduceExactStatementDomain seed failures lookupTrace reporter dialect logger poo
             , ("probes", toJSON (exactProbes result))
             , ("solver_nodes", toJSON (exactSolverNodes result))
             , ("certificate_widths", toJSON (exactCertificateWidths result))
+            , ("no_result_certificate_width", toJSON (IntSet.size . certificateDelete <$> preflight))
+            , ("result_projection_regions", toJSON (length <$> projection))
             , ("fallback_rejections", toJSON (exactFallbackRejections result))
             , ("dynamic_certificate_coverage", toJSON (dynamicCoverage coverage))
             , ("static_certificate_coverage", toJSON (staticCoverage coverage))
             , ("native_missing_symbol_coverage", toJSON (missingSymbolCoverage coverage))
+            , ("missing_relation_certificate_coverage", toJSON (missingRelationCoverage coverage))
             ]
         reparsed <- if out == sql then pure units else snd <$> parseFast out
         let auditEvidence = exactStatementAuditEvidence sql statements out (map unitStatement reparsed) result
@@ -437,12 +468,47 @@ originalDeletionBoundaries base original sql reparsed kept =
             , IntSet.member (unStatementId (stmtId stmt)) kept
             ]
 
+{- | Keep only the last result query and writes that can affect it.
+If the script's CREATE is retained, this simple table has no dependencies on
+other tables. If it is deleted, a catalog object of the same name might become
+visible, so leave the whole prefix undecided in that region. The native oracle
+can rule out the latter region with a missing-relation certificate.
+-}
+resultProjectionRegions :: ResultTrace -> [(Int, CatalogEffect)] -> Maybe [Region]
+resultProjectionRegions trace effects = do
+    (_, _, regions) <- foldM add (Map.empty, IntSet.empty, []) (zip [0 ..] effects)
+    guard (not (null regions))
+    pure (reverse regions)
+    where
+        add (tables, preceding, regions) (ordinal, (sid, effect)) = case effect of
+            CreatesTable table -> do
+                guard (not observed && Map.notMember table tables)
+                pure (Map.insert table (sid, IntSet.empty) tables, nextPrefix, regions)
+            InsertsIntoTable table -> do
+                guard (not observed)
+                (creator, inserts) <- Map.lookup table tables
+                pure
+                    (Map.insert table (creator, IntSet.insert sid inserts) tables, nextPrefix, regions)
+            ReadsTable table -> do
+                guard observed
+                (creator, inserts) <- Map.lookup table tables
+                let local = Region (IntSet.fromList [creator, sid]) inserts False
+                    catalog = Region (IntSet.singleton sid) (IntSet.delete creator preceding) False
+                pure (tables, nextPrefix, catalog : local : regions)
+            ReadsConstant -> do
+                guard observed
+                pure (tables, nextPrefix, Region (IntSet.singleton sid) IntSet.empty False : regions)
+            UnknownCatalogEffect -> Nothing
+            where
+                observed = IntSet.member ordinal (traceResultIndices trace)
+                nextPrefix = IntSet.insert sid preceding
+
 type SearchBudget = ExceptT () (State Natural)
 
 data Region = Region
     { regionKeep :: !IntSet
-    , regionDelete :: !IntSet
-    , regionExactRejection :: !(Maybe RejectionCertificate)
+    , regionUndecided :: !IntSet
+    , regionRejected :: !Bool
     }
 
 type Frontier = Map Natural [Region]
@@ -473,27 +539,28 @@ cheapestImprovement limit weights exclusions incumbentCost = visit
                 lift (put $! nodes + 1)
                 let rest = if null sameCost then higherCosts else Map.insert cost sameCost higherCosts
                     kept = regionKeep region
-                    deleted = regionDelete region
-                    violated = case regionExactRejection region of
-                        Just exact -> Just exact
-                        Nothing -> find (`matchesCertificate` kept) exclusions
-                case violated of
+                    undecided = regionUndecided region
+                    pins
+                        | regionRejected region = Just undecided
+                        | otherwise = do
+                            cert <- find (`matchesCertificate` kept) exclusions
+                            pure (IntSet.intersection (certificateDelete cert) undecided)
+                case pins of
                     Nothing | cost < incumbentCost -> pure (Just (cost, region, rest))
                     Nothing -> pure Nothing
-                    Just certificate ->
-                        visit
-                            (splitRegion cost kept deleted (certificateDelete certificate `IntSet.difference` deleted) rest)
+                    Just choices -> visit (splitRegion cost kept undecided choices rest)
             _ -> pure Nothing
 
         splitRegion cost kept = go
             where
-                go !deleted pins !frontier = case IntSet.minView pins of
+                go !undecided pins !frontier = case IntSet.minView pins of
                     Nothing -> frontier
                     Just (sid, rest) ->
                         let nextCost = cost + (weights IntMap.! sid)
-                            next = Region (IntSet.insert sid kept) deleted Nothing
+                            remaining = IntSet.delete sid undecided
+                            next = Region (IntSet.insert sid kept) remaining False
                             frontier' =
                                 if nextCost < incumbentCost
                                     then insertRegion nextCost next frontier
                                     else frontier
-                         in go (IntSet.insert sid deleted) rest frontier'
+                         in go remaining rest frontier'
