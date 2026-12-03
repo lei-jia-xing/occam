@@ -92,10 +92,8 @@ checks =
                 distCfg = baseCfg {reductionDistributedLiteralBatches = True}
             (outOff, callsOff) <- runSqlite baseCfg
             (outDist, callsDist) <- runSqlite distCfg
-            (outLitBatch, callsLitBatch) <- runSqlite distCfg {reductionLiteralBatches = True}
             (outAstBatch, callsAstBatch) <- runSqlite distCfg {reductionAstBatching = True}
             assertEqual "distributed batching matches single-edit SQLite output" outOff outDist
-            assertEqual "--literal-batches matches single-edit SQLite output" outOff outLitBatch
             assertEqual "--ast-batching matches single-edit SQLite output" outOff outAstBatch
             assertBool
                 ( "distributed batching cuts SQLite syntax calls sharply ("
@@ -105,14 +103,6 @@ checks =
                     ++ ")"
                 )
                 (callsDist * 4 < callsOff)
-            assertBool
-                ( "--literal-batches keeps cross-statement speedup ("
-                    ++ show callsLitBatch
-                    ++ " vs "
-                    ++ show callsOff
-                    ++ ")"
-                )
-                (callsLitBatch * 4 < callsOff)
             assertBool
                 ( "--ast-batching keeps cross-statement speedup ("
                     ++ show callsAstBatch

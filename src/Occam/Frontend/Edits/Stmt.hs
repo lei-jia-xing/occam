@@ -22,7 +22,6 @@ import Occam.Frontend.Edits.Core (
     clauseEditComplete,
     clauseEditRange,
     listEdits,
-    whenEscaping,
  )
 import Occam.Frontend.Edits.DDL (visitAlterStmt, visitCreateStmt)
 import Occam.Frontend.Edits.Expr (addScalarEdit, exprSpan, visitExpr)
@@ -30,7 +29,6 @@ import Occam.Frontend.Edits.Query (
     isTopLevelSelectableQuery,
     joinEnd,
     orderByExprsSpan,
-    renameQueryAlias,
     selectItemSpan,
     tableFactorSpan,
     visitQuery,
@@ -50,9 +48,8 @@ import Occam.Frontend.Span (ByteSpan (..), Located (..))
 -- | Traverse a top-level statement, emitting all non-column edits.
 visitStatement :: AST.Statement -> EditM ()
 visitStatement = \case
-    AST.StatementQuery q@(L _ query) -> do
+    AST.StatementQuery q@(L _ query) ->
         visitQuery visitNestedStmt (isTopLevelSelectableQuery query) q
-        whenEscaping (renameQueryAlias query)
     stmt -> visitStatementAt False stmt
 
 visitNestedStmt :: Located AST.Statement -> EditM ()

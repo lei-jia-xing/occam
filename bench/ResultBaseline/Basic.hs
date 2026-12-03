@@ -2,21 +2,15 @@
 module ResultBaseline.Basic (
     runResultBaseline,
     runSearchBaseline,
-    runLiteralBatchBaseline,
-    runValuesScheduleBaseline,
-    runCombinedSyntaxBaseline,
     runAstBatchingBaseline,
     runColumnModeBaseline,
     runWorkerBaseline,
 ) where
 
-import Data.ByteString (ByteString)
-import Occam.Core (ResultStatement (..))
 import Occam.Parser (SQLDialect (..))
 import Occam.Reducer (ColumnMode (..), ReductionConfig (..))
 import ResultBaseline.Fixtures (Fixture (..), columnModeCohort, fixtures, searchFixtures)
 import ResultBaseline.Runner (Arm (..), runComparison, searchCensoredStatuses, serialArm)
-import ResultBaseline.Syntax (runSyntaxPolicyBaseline)
 
 runResultBaseline :: Int -> FilePath -> IO ()
 runResultBaseline pairs out =
@@ -41,55 +35,6 @@ runSearchBaseline pairs wallLimit callLimit out =
         , serialArm "intra-statement" (\config -> config {reductionIntraStatement = True}) True
         )
         (searchFixtures ++ fixtures)
-
-runLiteralBatchBaseline :: Int -> Maybe Int -> Maybe Int -> FilePath -> IO ()
-runLiteralBatchBaseline =
-    runSyntaxPolicyBaseline
-        []
-        "literal-singles"
-        "literal-batches"
-        (\config -> config {reductionLiteralBatches = True})
-
-runValuesScheduleBaseline :: Int -> Maybe Int -> Maybe Int -> FilePath -> IO ()
-runValuesScheduleBaseline =
-    runSyntaxPolicyBaseline
-        []
-        "values-coarse-to-fine"
-        "values-defer-fine"
-        (\config -> config {reductionAdaptiveValues = True})
-
-runCombinedSyntaxBaseline ::
-    (ByteString, ByteString, ByteString) -> Int -> Maybe Int -> Maybe Int -> FilePath -> IO ()
-runCombinedSyntaxBaseline (scale, deep, views) =
-    runSyntaxPolicyBaseline
-        [ Fixture
-            "scale-064"
-            SQLite
-            scale
-            "SELECT 64 AS \"count(*)\", 2080 AS \"sum(id)\";"
-            "SELECT 0 AS answer;"
-            (ResultStatement 6 5)
-            True
-        , Fixture
-            "deep-expressions"
-            SQLite
-            deep
-            "SELECT 1 AS metric_id, 1056.7 AS calibrated_signal UNION ALL SELECT 2, -1 UNION ALL SELECT 3, 85027.5;"
-            "SELECT 0 AS answer;"
-            (ResultStatement 3 2)
-            True
-        , Fixture
-            "views-and-aggregates"
-            SQLite
-            views
-            "SELECT 'Software' AS product_cat, 2 AS distinct_orders, 750 AS total_revenue;"
-            "SELECT 0 AS answer;"
-            (ResultStatement 4 3)
-            True
-        ]
-        "syntax-current"
-        "syntax-batches-and-deferred-values"
-        (\config -> config {reductionLiteralBatches = True, reductionAdaptiveValues = True})
 
 runAstBatchingBaseline :: Int -> Maybe Int -> Maybe Int -> FilePath -> IO ()
 runAstBatchingBaseline pairs wallLimit callLimit out =
@@ -131,8 +76,6 @@ optimizedSyntax :: ReductionConfig -> ReductionConfig
 optimizedSyntax config =
     config
         { reductionIntraStatement = True
-        , reductionAdaptiveValues = True
-        , reductionLiteralBatches = True
         }
 
 runWorkerBaseline :: Int -> Maybe Int -> Maybe Int -> FilePath -> IO ()

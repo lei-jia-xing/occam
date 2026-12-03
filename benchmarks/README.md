@@ -63,22 +63,13 @@ bin=$(cabal list-bin bench:occam-bench --offline)
 ```
 
 For `--search-baseline`, the control enables statement reduction and the
-treatment adds intra-statement rewrites. Use `--literal-batch-baseline` with
-the same arguments to compare single edits against batching with
-intra-statement rewrites enabled in both arms. Both use the shared evaluation entry point, a fresh result oracle
+treatment adds intra-statement rewrites. All search baseline modes use the shared evaluation entry point, a fresh result oracle
 and one worker. The cohort includes removable and required VALUES rows,
 independent and interacting literals, and both precise and globally fenced
 graphs. The JSON records AB/BA order, warmups, phase metrics, physical calls
-including preflight and validation, and the improving checkpoint curve. A local
-four-pair run with distributed batching held on reduced calls from 4344 to 3532
-(-18.7%) at unlimited budget, 1152 to 1024 (-11.1%) at cap 64, and 1448 to 1280
-(-11.6%) at cap 128, with byte-identical endpoints.
+including preflight and validation, and the improving checkpoint curve.
 
-Use `--values-schedule-baseline` to compare the coarse-to-fine VALUES
-schedule with deferred fine chunks. Use `--combined-syntax-baseline`
-to compare both experimental policies together with the current schedule.
-That mode adds scale-064, deep expressions, and views/aggregates with
-explicit reference results. Use `--ast-batching-baseline` to isolate independent
+Use `--ast-batching-baseline` to isolate independent
 AST edit batching with intra-statement reduction enabled in both arms. A local
 four-pair AB/BA run reduced unlimited physical calls from 4344 to 3556 (-18.1%)
 with byte-identical endpoints; capped runs at 64 and 128 calls improved 11.5%

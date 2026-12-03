@@ -56,7 +56,7 @@ External Predicate (--oracle / --reset)  OR  In-Process Result Oracle (SQLite / 
    - The ordinary category order is **Clause → List → Constraint → Type → Expression → Literal**. Rejections advance the cursor. An accepted shrink reparses the affected statement and resumes at the accepted ordinal.
    - After a productive cycle, the scheduler revisits edited statements and their transitive dependents first. It checks the rest of the script before confirming a fixed point. Edits spanning both scopes use the full snapshot. In the interleaved statement audit, an accepted deletion also restarts confirmation on the new bytes.
    - Within **List**, comma-separated lists offer coarse-to-fine contiguous chunk deletions (halves, quarters, ...) leaving at least one survivor before single-item deletions. Only the syntax pass materializes chunks.
-   - Committed checkpoints strictly shrink in bytes. After ordinary reduction stalls, the bounded canonicalization pass can use an equal-width alias rename as a temporary step toward a shorter checkpoint.
+   - Committed checkpoints strictly shrink in bytes.
    - **Column co-reduction (`--column-mode off|atomic`, requires `--intra-statement`)**: `atomic` includes per-occurrence column deletions (`CREATE TABLE` definitions, `INSERT` column items, `VALUES` items) and attempts one joint bundle per column across exact, unambiguous, fence-free table scopes (skipping with a recorded cause rather than partially applying).
 
 All stages provide **local minimality guarantees**, not a global minimum.

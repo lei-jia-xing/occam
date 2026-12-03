@@ -1,9 +1,6 @@
 module ResultBaseline (
     runResultBaseline,
     runSearchBaseline,
-    runLiteralBatchBaseline,
-    runValuesScheduleBaseline,
-    runCombinedSyntaxBaseline,
     runAstBatchingBaseline,
     runColumnModeBaseline,
     runStatementYieldBaseline,
@@ -29,11 +26,8 @@ module ResultBaseline (
 import ResultBaseline.Basic (
     runAstBatchingBaseline,
     runColumnModeBaseline,
-    runCombinedSyntaxBaseline,
-    runLiteralBatchBaseline,
     runResultBaseline,
     runSearchBaseline,
-    runValuesScheduleBaseline,
     runWorkerBaseline,
  )
 import ResultBaseline.Statement (

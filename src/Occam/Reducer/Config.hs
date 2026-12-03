@@ -13,12 +13,10 @@ module Occam.Reducer.Config (
     ReductionConfig (..),
     defaultReductionConfigFor,
     reductionSearchPolicy,
-    literalBatchPolicy,
     distributedLiteralBatchPolicy,
     deferLiteralVariantsPolicy,
     deferRecursivePredicatesPolicy,
     astBatchPolicy,
-    valuesChunkPolicy,
     ReductionStage (..),
     reductionStageName,
     stageLogName,
@@ -57,12 +55,10 @@ reductionSearchPolicy config =
             | not (reductionIntraStatement config) = syntaxPolicyName ColumnOff
             | otherwise =
                 syntaxPolicyName (reductionColumnMode config)
-                    <> literalBatchPolicy (reductionLiteralBatches config)
                     <> distributedLiteralBatchPolicy (reductionDistributedLiteralBatches config)
                     <> deferLiteralVariantsPolicy (reductionDeferLiteralVariants config)
                     <> deferRecursivePredicatesPolicy (reductionDeferRecursivePredicates config)
                     <> astBatchPolicy (reductionAstBatching config)
-                    <> valuesChunkPolicy (reductionAdaptiveValues config)
         statement = case reductionStatementSearch config of
             StatementSubsetFirst -> ""
             StatementComplementFirst -> "+complement-first"
@@ -77,10 +73,6 @@ groupProposalsPolicy True = "+group-proposals"
 earlyRejectPolicy :: Bool -> T.Text
 earlyRejectPolicy False = ""
 earlyRejectPolicy True = "+early-reject"
-
-literalBatchPolicy :: Bool -> T.Text
-literalBatchPolicy False = ""
-literalBatchPolicy True = "+literal-batches"
 
 distributedLiteralBatchPolicy :: Bool -> T.Text
 distributedLiteralBatchPolicy False = ""
@@ -97,10 +89,6 @@ deferRecursivePredicatesPolicy True = "+defer-recursive-predicates"
 astBatchPolicy :: Bool -> T.Text
 astBatchPolicy False = ""
 astBatchPolicy True = "+ast-batches"
-
-valuesChunkPolicy :: Bool -> T.Text
-valuesChunkPolicy False = ""
-valuesChunkPolicy True = "+defer-fine-values-chunks"
 
 -- | Candidate family lane inside ranked statement scheduling.
 data StatementLane
@@ -157,13 +145,11 @@ data ReductionConfig = ReductionConfig
     , reductionClosure :: !Bool
     , reductionStatementSearch :: !StatementSearchPolicy
     , reductionIntraStatement :: !Bool
-    , reductionLiteralBatches :: !Bool
     , reductionDistributedLiteralBatches :: !Bool
     , reductionDistributedBatchConfig :: !DistributedBatchConfig
     , reductionDeferLiteralVariants :: !LiteralDeferralMode
     , reductionDeferRecursivePredicates :: !Bool
     , reductionAstBatching :: !Bool
-    , reductionAdaptiveValues :: !Bool
     , reductionUnrestricted :: !Bool
     , reductionDialect :: !SQLDialect
     , reductionColumnMode :: !ColumnMode
@@ -180,13 +166,11 @@ defaultReductionConfigFor dialect =
         , reductionClosure = True
         , reductionStatementSearch = statementRanked
         , reductionIntraStatement = False
-        , reductionLiteralBatches = False
         , reductionDistributedLiteralBatches = True
         , reductionDistributedBatchConfig = defaultDistributedBatchConfig
         , reductionDeferLiteralVariants = DeferLiteralsZeroOne
         , reductionDeferRecursivePredicates = True
         , reductionAstBatching = False
-        , reductionAdaptiveValues = False
         , reductionUnrestricted = True
         , reductionDialect = dialect
         , reductionColumnMode = ColumnOff

@@ -92,7 +92,6 @@ import Paths_occam qualified
 import ResultBaseline (
     runAstBatchingBaseline,
     runColumnModeBaseline,
-    runCombinedSyntaxBaseline,
     runDeferLiteralVariants01Baseline,
     runDeferRecursiveBaseline,
     runDistributedCap16Vs32Baseline,
@@ -104,7 +103,6 @@ import ResultBaseline (
     runEarlyRejectBaseline,
     runGroupProposalsBaseline,
     runGroupProposalsNoLocBaseline,
-    runLiteralBatchBaseline,
     runResultBaseline,
     runSearchBaseline,
     runStatementBoundedPrefClosureBaseline,
@@ -113,7 +111,6 @@ import ResultBaseline (
     runStatementRankedGraphFreeBaseline,
     runStatementWeightBaseline,
     runStatementYieldBaseline,
-    runValuesScheduleBaseline,
     runWorkerBaseline,
  )
 import ScopedSearchEval (runScopedProbe, runScopedSearchEval)
@@ -437,9 +434,6 @@ main = do
 searchModes :: [(String, Int -> Maybe Int -> Maybe Int -> FilePath -> IO ())]
 searchModes =
     [ ("--search-baseline", runSearchBaseline)
-    , ("--literal-batch-baseline", runLiteralBatchBaseline)
-    , ("--values-schedule-baseline", runValuesScheduleBaseline)
-    , ("--combined-syntax-baseline", runCombinedWithCorpus)
     , ("--ast-batching-baseline", runAstBatchingBaseline)
     , ("--column-mode-baseline", runColumnModeBaseline)
     , ("--statement-yield-baseline", runStatementYieldBaseline)
@@ -485,12 +479,6 @@ runDeferLiteralsWithCorpus runner pairs wallLimit callLimit out = do
     upsert <- locateCorpusFile "05_upsert_conflict.sql" >>= BS.readFile
     views <- locateCorpusFile "06_views_and_aggregates.sql" >>= BS.readFile
     runner (txChurn, deep, diamond, upsert, views, genScale 64) pairs wallLimit callLimit out
-
-runCombinedWithCorpus :: Int -> Maybe Int -> Maybe Int -> FilePath -> IO ()
-runCombinedWithCorpus pairs wallLimit callLimit out = do
-    deep <- locateCorpusFile "03_deep_expressions_polymorphic.sql" >>= BS.readFile
-    views <- locateCorpusFile "06_views_and_aggregates.sql" >>= BS.readFile
-    runCombinedSyntaxBaseline (genScale 64, deep, views) pairs wallLimit callLimit out
 
 parseSearchLimits :: String -> Maybe (Maybe Int, Maybe Int)
 parseSearchLimits "unlimited" = Just (Nothing, Nothing)

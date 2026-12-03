@@ -1,6 +1,5 @@
 -- | Syntax, distributed literal-batch, and deferred-literal baseline runners.
 module ResultBaseline.Syntax (
-    runSyntaxPolicyBaseline,
     runDistributedLiteralBatchBaseline,
     runDistributedMisses1Vs2Baseline,
     runDistributedMisses2Vs3Baseline,
@@ -20,42 +19,17 @@ import Occam.Reducer (
     ReductionConfig (..),
     defaultDistributedBatchConfig,
  )
-import ResultBaseline.Fixtures (Fixture (..), fixtures, searchFixtures)
 import ResultBaseline.Runner (runComparison, searchCensoredStatuses, serialArm)
 import ResultBaseline.SyntaxFixtures
-
-runSyntaxPolicyBaseline ::
-    [Fixture] ->
-    String ->
-    String ->
-    (ReductionConfig -> ReductionConfig) ->
-    Int ->
-    Maybe Int ->
-    Maybe Int ->
-    FilePath ->
-    IO ()
-runSyntaxPolicyBaseline extraFixtures control treatment policy pairs wallLimit callLimit out =
-    runComparison
-        pairs
-        out
-        wallLimit
-        callLimit
-        (searchCensoredStatuses wallLimit callLimit)
-        (serialArm control intra True, serialArm treatment (policy . intra) True)
-        (searchFixtures ++ fixtures ++ extraFixtures)
-    where
-        intra config = config {reductionIntraStatement = True}
 
 plainSyntax :: ReductionConfig -> ReductionConfig
 plainSyntax config =
     config
         { reductionIntraStatement = True
-        , reductionLiteralBatches = False
         , reductionDistributedLiteralBatches = False
         , reductionDeferLiteralVariants = DeferLiteralsOff
         , reductionDeferRecursivePredicates = False
         , reductionAstBatching = False
-        , reductionAdaptiveValues = False
         }
 
 runDistributedLiteralBatchBaseline :: Int -> Maybe Int -> Maybe Int -> FilePath -> IO ()

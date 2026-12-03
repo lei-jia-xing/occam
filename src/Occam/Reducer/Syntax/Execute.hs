@@ -6,7 +6,6 @@ module Occam.Reducer.Syntax.Execute (
     recordSyntaxTest,
     testSyntaxCandidates,
     logAcceptedSyntaxEdit,
-    valuesChunkEdits,
 ) where
 
 import Control.Applicative (empty)
@@ -53,7 +52,6 @@ import Occam.Reducer.Syntax.Index (
     SyntaxContext (..),
     SyntaxIndex,
     SyntaxStats (..),
-    phaseCandidates,
     phaseCandidatesFrom,
     selectSyntaxUnits,
  )
@@ -187,22 +185,7 @@ initialSyntaxStream context phases bundles category ordinal
     | category == EditColumn && syntaxMode context == ColumnAtomic =
         map BundleCandidate (drop ordinal bundles)
             ++ map SingleCandidate (phaseCandidatesFrom category phases (max 0 (ordinal - length bundles)))
-    | category == EditList && syntaxAdaptiveValues context =
-        map SingleCandidate (drop ordinal (valuesChunkEdits False (phaseCandidates category phases)))
     | otherwise = map SingleCandidate (phaseCandidatesFrom category phases ordinal)
-
--- | Filter @VALUES@ chunk edits for the initial coarse pass (@deferred=False@) or deferred fine pass (@deferred=True@).
-valuesChunkEdits :: Bool -> [ParserEdit] -> [ParserEdit]
-valuesChunkEdits _ [] = []
-valuesChunkEdits deferred edits@(edit : rest)
-    | isChunk edit =
-        let (chunks, remaining) = span isChunk edits
-            (coarse, fine) = splitAt 2 chunks
-         in (if deferred then fine else coarse) ++ valuesChunkEdits deferred remaining
-    | deferred = valuesChunkEdits deferred rest
-    | otherwise = edit : valuesChunkEdits deferred rest
-    where
-        isChunk candidate = parserEditLabel candidate == "remove-values_row-chunk"
 
 -- | Build and execute eligible syntax candidates as the ordered pool asks for them.
 testSyntaxCandidates ::

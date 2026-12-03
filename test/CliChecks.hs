@@ -381,9 +381,7 @@ tests =
                         "default statement_order"
                         (Just (String "ranked"))
                         (Map.lookup "statement_order" defaults)
-                    assertEqual "default literal_batches" (Just (Bool False)) (Map.lookup "literal_batches" defaults)
                     assertEqual "default ast_batching" (Just (Bool False)) (Map.lookup "ast_batching" defaults)
-                    assertEqual "default adaptive_values" (Just (Bool False)) (Map.lookup "adaptive_values" defaults)
                     assertEqual "default log level" (Just (String "warn")) (Map.lookup "log_level" defaults)
                     assertEqual "json log level" (Just (String "info")) (Map.lookup "log_level_json" defaults)
         , testCase "--completion generates valid shell scripts and supports dynamic completion" $ do
@@ -639,20 +637,6 @@ tests =
                 "wrong error for audit-only + statement-order"
                 ("--statement-order conflicts with --strategy audit-only" `isInfixOf` err8)
 
-            (code9, _, err9) <-
-                runOccamCLI ["input.sql", "-d", "sqlite", "--literal-batches", "-c", "exit 0"]
-            assertEqual "literal-batches without intra-statement must exit 2" (ExitFailure 2) code9
-            assertBool
-                "wrong error for literal-batches without intra-statement"
-                ("--literal-batches requires --intra-statement" `isInfixOf` err9)
-
-            (code10, _, err10) <-
-                runOccamCLI ["input.sql", "-d", "sqlite", "--adaptive-values", "-c", "exit 0"]
-            assertEqual "adaptive-values without intra-statement must exit 2" (ExitFailure 2) code10
-            assertBool
-                "wrong error for adaptive-values without intra-statement"
-                ("--adaptive-values requires --intra-statement" `isInfixOf` err10)
-
             (code11, _, err11) <-
                 runOccamCLI ["input.sql", "-d", "sqlite", "--ast-batching", "-c", "exit 0"]
             assertEqual "ast-batching without intra-statement must exit 2" (ExitFailure 2) code11
@@ -691,8 +675,7 @@ tests =
                         , "--statement-order"
                         , "bisect"
                         , "--intra-statement"
-                        , "--literal-batches"
-                        , "--adaptive-values"
+                        , "--ast-batching"
                         , "--out"
                         , outFile
                         , "--stats"
@@ -701,7 +684,7 @@ tests =
                         ]
                 assertEqual ("CLI policy run failed: " ++ err) ExitSuccess code
                 reduced <- BS.readFile outFile
-                assertEqual "literal-batches coupled shrink works through CLI" "SELECT 0, 0, 9999, 9999;" reduced
+                assertEqual "ast-batching coupled shrink works through CLI" "SELECT 0, 0, 9999, 9999;" reduced
                 statsBytes <- BS.readFile statsFile
                 case eitherDecodeStrict' statsBytes :: Either String Value of
                     Left e -> assertFailure ("stats.json did not decode: " ++ e)
@@ -709,31 +692,10 @@ tests =
                         assertBool
                             "stats missing statement_order"
                             ("\"statement_order\":\"bisect\"" `BSC.isInfixOf` statsBytes)
-                        assertBool "stats missing literal_batches" ("\"literal_batches\":true" `BSC.isInfixOf` statsBytes)
-                        assertBool "stats missing adaptive_values" ("\"adaptive_values\":true" `BSC.isInfixOf` statsBytes)
+                        assertBool "stats missing ast_batching" ("\"ast_batching\":true" `BSC.isInfixOf` statsBytes)
                         let _ = val
                         pure ()
                 removeFile statsFile
-        , testCase "native result-oracle rewrites defer fine VALUES chunks by default" $
-            withCLIInput "SELECT 1 AS n;" $ \input outFile -> do
-                let args =
-                        [ input
-                        , "-d"
-                        , "sqlite"
-                        , "--result-oracle"
-                        , "--intra-statement"
-                        , "--quiet"
-                        , "--out"
-                        , outFile
-                        , "--stats"
-                        , "-"
-                        ]
-                (defCode, defStats, defErr) <- runOccamCLI args
-                (offCode, offStats, offErr) <- runOccamCLI (args ++ ["--no-adaptive-values"])
-                assertEqual defErr ExitSuccess defCode
-                assertEqual offErr ExitSuccess offCode
-                assertBool "native default defers fine chunks" ("\"adaptive_values\":true" `isInfixOf` defStats)
-                assertBool "explicit opt-out is respected" ("\"adaptive_values\":false" `isInfixOf` offStats)
         , testCase "CLI requires explicit --dialect with exit code 2 before starting any oracle" $
             withCLIInput "SELECT 1;" $ \input _ ->
                 withCLIInput "" $ \calls _ -> do

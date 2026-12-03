@@ -7,7 +7,7 @@ import Control.Monad (foldM)
 import Data.Aeson (toJSON)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, newIORef, readIORef)
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Occam.Certificate (EarlyRejectTracker, emptyEarlyRejectCertifier)
@@ -28,9 +28,7 @@ import Occam.Reducer.Config (
     deferLiteralVariantsPolicy,
     deferRecursivePredicatesPolicy,
     distributedLiteralBatchPolicy,
-    literalBatchPolicy,
     syntaxPolicyName,
-    valuesChunkPolicy,
  )
 import Occam.Reducer.Statement (statementIdsInt)
 import Occam.Reducer.Support (buildCertifierTracked, changedStatementIds, seconds)
@@ -38,10 +36,6 @@ import Occam.Reducer.Syntax.Batches (runCategoryBatches)
 import Occam.Reducer.Syntax.Execute (
     exhaustSyntaxCategory,
     exhaustSyntaxStream,
-    logAcceptedSyntaxEdit,
-    recordSyntaxTest,
-    testSyntaxCandidates,
-    valuesChunkEdits,
  )
 import Occam.Reducer.Syntax.Index (
     EditBucket (..),
@@ -50,7 +44,6 @@ import Occam.Reducer.Syntax.Index (
     SyntaxIndex,
     SyntaxStats (..),
     bucketCandidatesFrom,
-    phaseCandidates,
     syntaxCategoryOrder,
     syntaxCategoryOrderName,
  )
@@ -77,13 +70,11 @@ reduceSyntaxWithDialect config tracker lookupTrace dirtyScope logger options poo
                 , syntaxPool = pool
                 , syntaxShouldRun = shouldRun
                 , syntaxMode = mode
-                , syntaxLiteralBatches = reductionLiteralBatches config
                 , syntaxDistributedLiteralBatches = reductionDistributedLiteralBatches config
                 , syntaxDistributedBatchConfig = reductionDistributedBatchConfig config
                 , syntaxDeferLiteralVariants = reductionDeferLiteralVariants config
                 , syntaxDeferRecursivePredicates = reductionDeferRecursivePredicates config
                 , syntaxAstBatching = reductionAstBatching config
-                , syntaxAdaptiveValues = reductionAdaptiveValues config
                 , syntaxKeepChunks = False
                 , syntaxOptions = options
                 , syntaxEarlyReject = reductionEarlyReject config
@@ -100,12 +91,10 @@ reduceSyntaxWithDialect config tracker lookupTrace dirtyScope logger options poo
             ( "search_policy"
             , toJSON
                 ( syntaxPolicyName mode
-                    <> literalBatchPolicy (reductionLiteralBatches config)
                     <> distributedLiteralBatchPolicy (reductionDistributedLiteralBatches config)
                     <> deferLiteralVariantsPolicy (reductionDeferLiteralVariants config)
                     <> deferRecursivePredicatesPolicy (reductionDeferRecursivePredicates config)
                     <> astBatchPolicy (reductionAstBatching config)
-                    <> valuesChunkPolicy (reductionAdaptiveValues config)
                 )
             )
         , ("category_order", toJSON (syntaxCategoryOrderName mode))
@@ -213,11 +202,9 @@ sweepSyntaxCategories context stats origin clean currentSQL currentUnits phases 
     (batchSQL, batchUnits, batchPhases, batchBundles) <-
         runCategoryBatches context stats currentSQL currentUnits phases bundles category
     let batchShrunk = BS.length batchSQL < BS.length currentSQL
-        -- List chunk selection depends on the surrounding edit stream. Bundles
-        -- may span both scopes. Confirm both categories on the whole script.
+        -- Bundles may span both scopes. Confirm EditColumn on the whole script.
         selection
             | shrunk || batchShrunk || category == EditColumn = Nothing
-            | category == EditList && syntaxAdaptiveValues context = Nothing
             | otherwise = clean
     (nextSQL, nextUnits, nextPhases, nextBundles, categoryShrunk) <-
         exhaustSyntaxCategory context stats batchSQL batchUnits batchPhases batchBundles selection category
@@ -243,28 +230,15 @@ runDeferredSyntaxPasses ::
     IO ByteString
 runDeferredSyntaxPasses context stats = go deferredSpecs
     where
-        deferredValuesStream buckets _ ordinal =
-            map SingleCandidate (drop ordinal (valuesChunkEdits True (phaseCandidates EditList buckets)))
         deferredLiteralsStream buckets _ ordinal =
             map SingleCandidate (bucketCandidatesFrom [DeferredLiterals] buckets ordinal)
         deferredRecursiveStream buckets _ ordinal =
             map SingleCandidate (bucketCandidatesFrom [DeferredRecursivePredicates] buckets ordinal)
         deferredSpecs =
-            [(Just EditList, deferredValuesStream) | syntaxAdaptiveValues context]
-                ++ [ (Just EditLiteral, deferredLiteralsStream) | syntaxDeferLiteralVariants context /= DeferLiteralsOff
-                   ]
+            [ (Just EditLiteral, deferredLiteralsStream) | syntaxDeferLiteralVariants context /= DeferLiteralsOff
+            ]
                 ++ [(Nothing, deferredRecursiveStream) | syntaxDeferRecursivePredicates context]
-        -- Revisit the cheap edits before trying any more integer shrinks.
-        go [] sql units phases _ = case bucketCandidatesFrom [IntegerShrinks] phases 0 of
-            [] -> pure sql
-            edits -> do
-                (tested, elapsed, accepted) <- testSyntaxCandidates context units sql 0 (map SingleCandidate edits)
-                modifyIORef' stats (recordSyntaxTest tested elapsed accepted)
-                case accepted of
-                    Nothing -> pure sql
-                    Just (_, candidate, bytes) -> do
-                        logAcceptedSyntaxEdit context candidate sql bytes
-                        runSyntaxFixedPoint context stats (Just units) bytes
+        go [] sql _ _ _ = pure sql
         go ((mCategory, stream) : more) sql units phases bundles = do
             (nextSQL, nextUnits, nextPhases, nextBundles, accepted) <-
                 exhaustSyntaxStream context stats sql units phases bundles mCategory stream

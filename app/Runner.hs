@@ -496,9 +496,7 @@ buildReductionConfigFromOptions ValidatedOptions {..} =
         valClosure
         valStatementOrder
         valIntraStatement
-        valLiteralBatches
         valAstBatching
-        valAdaptiveValues
         valColumnMode
         valUnrestricted
         valDialect
@@ -509,21 +507,17 @@ buildReductionConfig ::
     StatementSearchPolicy ->
     Bool ->
     Bool ->
-    Bool ->
-    Bool ->
     ColumnMode ->
     Bool ->
     SQLDialect ->
     ReductionConfig
-buildReductionConfig slicing closure statementOrder intra literalBatches astBatching adaptiveValues columnMode unrestricted dialect =
+buildReductionConfig slicing closure statementOrder intra astBatching columnMode unrestricted dialect =
     (defaultReductionConfigFor dialect)
         { reductionSlicing = slicing
         , reductionClosure = closure
         , reductionStatementSearch = statementOrder
         , reductionIntraStatement = intra
-        , reductionLiteralBatches = literalBatches
         , reductionAstBatching = astBatching
-        , reductionAdaptiveValues = adaptiveValues
         , reductionColumnMode = columnMode
         , reductionUnrestricted = unrestricted
         }

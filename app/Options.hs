@@ -196,9 +196,7 @@ data RawOptions = RawOptions
     , rawClosure :: !(Specified Bool)
     , rawIntraStatement :: !(Specified Bool)
     , rawStatementOrder :: !(Specified StatementSearchPolicy)
-    , rawLiteralBatches :: !(Specified Bool)
     , rawAstBatching :: !(Specified Bool)
-    , rawAdaptiveValues :: !(Specified Bool)
     , rawColumnMode :: !(Specified ColumnMode)
     , rawUnrestricted :: !(Specified Bool)
     , rawCache :: !(Specified Bool)
@@ -234,9 +232,7 @@ defaultRawOptions =
         , rawClosure = Default True
         , rawIntraStatement = Default False
         , rawStatementOrder = Default statementRanked
-        , rawLiteralBatches = Default False
         , rawAstBatching = Default False
-        , rawAdaptiveValues = Default False
         , rawColumnMode = Default ColumnOff
         , rawUnrestricted = Default True
         , rawCache = Default True
@@ -254,9 +250,7 @@ data ConfigPatch = ConfigPatch
     , cfgClosure :: !(Maybe Bool)
     , cfgIntraStatement :: !(Maybe Bool)
     , cfgStatementOrder :: !(Maybe StatementSearchPolicy)
-    , cfgLiteralBatches :: !(Maybe Bool)
     , cfgAstBatching :: !(Maybe Bool)
-    , cfgAdaptiveValues :: !(Maybe Bool)
     , cfgColumnMode :: !(Maybe ColumnMode)
     , cfgUnrestricted :: !(Maybe Bool)
     , cfgCache :: !(Maybe Bool)
@@ -288,9 +282,7 @@ knownConfigKeys =
         , "closure"
         , "intra_statement"
         , "statement_order"
-        , "literal_batches"
         , "ast_batching"
-        , "adaptive_values"
         , "column_mode"
         , "unrestricted"
         , "cache"
@@ -335,9 +327,7 @@ instance FromJSON ConfigPatch where
             <*> obj .:? "closure"
             <*> obj .:? "intra_statement"
             <*> optEnum parseStatementOrder "statement_order" obj "statement_order"
-            <*> obj .:? "literal_batches"
             <*> obj .:? "ast_batching"
-            <*> obj .:? "adaptive_values"
             <*> optEnum parseColumnMode "column_mode" obj "column_mode"
             <*> obj .:? "unrestricted"
             <*> obj .:? "cache"
@@ -390,9 +380,7 @@ applyConfigPatch patch cliOpts = do
                     , rawClosure = pickSpec (cfgClosure p) (rawClosure opts)
                     , rawIntraStatement = pickSpec (cfgIntraStatement p) (rawIntraStatement opts)
                     , rawStatementOrder = pickSpec (cfgStatementOrder p) (rawStatementOrder opts)
-                    , rawLiteralBatches = pickSpec (cfgLiteralBatches p) (rawLiteralBatches opts)
                     , rawAstBatching = pickSpec (cfgAstBatching p) (rawAstBatching opts)
-                    , rawAdaptiveValues = pickSpec (cfgAdaptiveValues p) (rawAdaptiveValues opts)
                     , rawColumnMode = pickSpec (cfgColumnMode p) (rawColumnMode opts)
                     , rawUnrestricted = pickSpec (cfgUnrestricted p) (rawUnrestricted opts)
                     , rawCache = pickSpec (cfgCache p) (rawCache opts)
@@ -440,9 +428,7 @@ data ValidatedOptions = ValidatedOptions
     , valClosure :: !Bool
     , valIntraStatement :: !Bool
     , valStatementOrder :: !StatementSearchPolicy
-    , valLiteralBatches :: !Bool
     , valAstBatching :: !Bool
-    , valAdaptiveValues :: !Bool
     , valColumnMode :: !ColumnMode
     , valUnrestricted :: !Bool
     , valCache :: !Bool
@@ -489,20 +475,11 @@ validateCliOptions opts@RawOptions {..} = do
     -- 3. Intra-statement refinement prerequisites
     let colMode = getSpecified rawColumnMode
         intra = getSpecified rawIntraStatement
-        litBatches = getSpecified rawLiteralBatches
         astBatches = getSpecified rawAstBatching
-        adaptValues = case rawAdaptiveValues of
-            Default _ -> resultOracle
-            Explicit enabled -> enabled
     when (colMode /= ColumnOff && not intra) $
         Left
             "--column-mode atomic requires --intra-statement to be enabled (add '--intra-statement')"
-    mapM_
-        (uncurry (requireIntraFlag intra))
-        [ ("--literal-batches", rawLiteralBatches)
-        , ("--ast-batching", rawAstBatching)
-        , ("--adaptive-values", rawAdaptiveValues)
-        ]
+    requireIntraFlag intra "--ast-batching" rawAstBatching
 
     -- 4. Numeric bounds
     validateNumericBounds timeoutSecs jobs rawBudgetSecs rawMaxOracleExecutions
@@ -536,9 +513,7 @@ validateCliOptions opts@RawOptions {..} = do
             , valClosure = effClosure
             , valIntraStatement = effIntra
             , valStatementOrder = getSpecified rawStatementOrder
-            , valLiteralBatches = effIntra && litBatches
             , valAstBatching = effIntra && astBatches
-            , valAdaptiveValues = effIntra && adaptValues
             , valColumnMode = colMode
             , valUnrestricted = effUnrestricted
             , valCache = getSpecified rawCache
@@ -566,16 +541,8 @@ validateStrategyConflicts RawOptions {..} = case rawStrategy of
                 , "--intra-statement conflicts with --strategy ddmin-only (intra-statement rewrites are disabled in ddmin-only mode)"
                 )
             ,
-                ( enabled rawLiteralBatches
-                , "--literal-batches conflicts with --strategy ddmin-only (intra-statement rewrites are disabled in ddmin-only mode)"
-                )
-            ,
                 ( enabled rawAstBatching
                 , "--ast-batching conflicts with --strategy ddmin-only (intra-statement rewrites are disabled in ddmin-only mode)"
-                )
-            ,
-                ( enabled rawAdaptiveValues
-                , "--adaptive-values conflicts with --strategy ddmin-only (intra-statement rewrites are disabled in ddmin-only mode)"
                 )
             ,
                 ( enabled rawUnrestricted
@@ -588,9 +555,7 @@ validateStrategyConflicts RawOptions {..} = case rawStrategy of
             [ ("--slicing", rawSlicing)
             , ("--closure", rawClosure)
             , ("--intra-statement", rawIntraStatement)
-            , ("--literal-batches", rawLiteralBatches)
             , ("--ast-batching", rawAstBatching)
-            , ("--adaptive-values", rawAdaptiveValues)
             , ("--unrestricted", rawUnrestricted)
             ]
         when (isExplicit rawStatementOrder) $

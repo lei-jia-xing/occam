@@ -1,28 +1,25 @@
--- | Literal, distributed-literal, and independent-AST edit batching strategies.
+-- | Distributed-literal and independent-AST edit batching strategies.
 module Occam.Reducer.Syntax.Batches (
     runCategoryBatches,
 ) where
 
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Cont (evalContT)
-import Data.Aeson (toJSON)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable as Foldable (foldl', for_)
 import Data.HashSet qualified as HashSet
 import Data.IORef (IORef, modifyIORef')
 import Data.IntSet qualified as IntSet
-import Data.List (partition, sortOn)
+import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Ord (Down (..))
 import Data.Set qualified as Set
 import Occam.Certificate (checkEarlyRejectionBytesTracked)
-import Occam.Core.Types (Span (..), Statement (..), StatementId (..))
-import Occam.Logger (logInfo')
+import Occam.Core.Types (Statement (..), StatementId (..))
 import Occam.Metrics (FamilyTag (..), recordCandidateBuildTiming)
 import Occam.Parser (
     ColumnTarget,
-    EditTier (TierIntegerShrink),
     ParserEdit (..),
     ParserEditCategory (..),
     StatementFacts (..),
@@ -33,7 +30,6 @@ import Occam.Reducer.Support (earlyExit, recordEarlyRejectSkip)
 import Occam.Reducer.Syntax.Execute (
     logAcceptedSyntaxEdit,
     recordSyntaxTest,
-    testSyntaxCandidates,
     testSyntaxWindow,
  )
 import Occam.Reducer.Syntax.Index (
@@ -49,10 +45,9 @@ import Occam.Reducer.Syntax.Snapshot (
     applyParserEdits,
     independentEditBatches,
     updateSyntaxBatchSnapshot,
-    updateSyntaxSnapshot,
  )
 
--- | Execute batch rewrite sweeps (independent AST batches or speculative literal batches) for one edit category.
+-- | Execute batch rewrite sweeps (independent AST batches or distributed literal batches) for one edit category.
 runCategoryBatches ::
     SyntaxContext ->
     IORef SyntaxStats ->
@@ -66,14 +61,8 @@ runCategoryBatches context stats currentSQL currentUnits phases bundles category
     | syntaxAstBatching context
     , category `elem` [EditClause, EditConstraint, EditType, EditExpression, EditLiteral] =
         exhaustIndependentAstBatches context stats currentSQL currentUnits phases bundles category
-    | category == EditLiteral = do
-        (distSQL, distUnits, distPhases, distBundles) <-
-            if syntaxDistributedLiteralBatches context
-                then exhaustDistributedLiteralBatches context stats currentSQL currentUnits phases bundles
-                else pure (currentSQL, currentUnits, phases, bundles)
-        if syntaxLiteralBatches context
-            then exhaustLiteralBatches context stats distSQL distUnits distPhases distBundles
-            else pure (distSQL, distUnits, distPhases, distBundles)
+    | category == EditLiteral && syntaxDistributedLiteralBatches context =
+        exhaustDistributedLiteralBatches context stats currentSQL currentUnits phases bundles
     | otherwise = pure (currentSQL, currentUnits, phases, bundles)
 
 unitNonRecursiveLiterals :: SyntaxContext -> StatementUnit -> [ParserEdit]
@@ -82,104 +71,12 @@ unitNonRecursiveLiterals context unit =
     | facts <- maybe [] pure (unitFacts unit)
     , edit <- factEdits facts
     , parserEditCategory edit == EditLiteral
-    , parserEditTier edit /= TierIntegerShrink
     , not (syntaxDeferRecursivePredicates context && parserEditRecursivePredicate edit)
     , syntaxShouldRun context edit
     ]
 
 allNonRecursiveLiterals :: SyntaxContext -> [StatementUnit] -> [ParserEdit]
 allNonRecursiveLiterals context = concatMap (unitNonRecursiveLiterals context)
-
-{- | Try literal batches before the regular single-edit sweep. A rejection of
-a batch leaves its smaller partitions and the single-edit sweep eligible.
--}
-exhaustLiteralBatches ::
-    SyntaxContext ->
-    IORef SyntaxStats ->
-    ByteString ->
-    [StatementUnit] ->
-    SyntaxIndex ->
-    [ColumnTarget] ->
-    IO (ByteString, [StatementUnit], SyntaxIndex, [ColumnTarget])
-exhaustLiteralBatches context stats sql units phases bundles = search 0 (8 :: Int) candidates
-    where
-        literals = allNonRecursiveLiterals context units
-        candidates =
-            [ SingleCandidate (combineLiteralEdits sql first rest)
-            | unit <- units
-            , group <-
-                sortOn (Down . sum . map literalSavings) (literalGroups (stmtSpan (unitStatement unit)) literals)
-            , first : rest@(_ : _) <- batchPartitions group
-            ]
-        search _ misses _ | misses <= 0 = pure (sql, units, phases, bundles)
-        search _ _ [] = pure (sql, units, phases, bundles)
-        search ordinal misses remaining = do
-            let (eligible, deferred) = splitAt misses remaining
-            (tested, elapsed, accepted) <- testSyntaxCandidates context units sql ordinal eligible
-            modifyIORef' stats (recordSyntaxTest tested elapsed accepted)
-            case accepted of
-                Just (_, SingleCandidate edit, bytes) -> do
-                    logInfo'
-                        (syntaxLogger context)
-                        "reducer"
-                        "Accepted literal batch"
-                        [ ("bytes_before", toJSON (BS.length sql))
-                        , ("bytes_after", toJSON (BS.length bytes))
-                        ]
-                    (nextUnits, nextPhases, nextBundles) <-
-                        updateSyntaxSnapshot context EditLiteral units phases bundles edit bytes
-                    exhaustLiteralBatches context stats bytes nextUnits nextPhases nextBundles
-                _ -> search (ordinal + length eligible) (misses - tested) deferred
-
-{- | Group equal replacements while retaining order within each group. This
-keeps edits to result-bearing literals from blocking batches of noise values.
--}
-literalGroups :: Span -> [ParserEdit] -> [[ParserEdit]]
-literalGroups (Span start end) = groupReplacements . filter eligible
-    where
-        eligible edit =
-            parserEditStart edit >= start
-                && parserEditEnd edit <= end
-                && literalSavings edit > 0
-        groupReplacements [] = []
-        groupReplacements (first : rest) =
-            let (matching, others) = partition ((== parserEditReplacement first) . parserEditReplacement) rest
-             in group (first : matching) ++ groupReplacements others
-        group [] = []
-        group (first : rest) = collect (15 :: Int) [first] rest
-        collect capacity edits (next : rest)
-            | any (overlaps next) edits = collect capacity edits rest
-            | capacity > 0 = collect (capacity - 1) (next : edits) rest
-        collect _ edits rest = reverse edits : group rest
-        overlaps a b = parserEditStart a < parserEditEnd b && parserEditStart b < parserEditEnd a
-
-batchPartitions :: [ParserEdit] -> [[ParserEdit]]
-batchPartitions edits@(_ : _ : _) =
-    let (left, right) = splitAt (length edits `div` 2) edits
-     in edits : (batchPartitions left ++ batchPartitions right)
-batchPartitions _ = []
-
-{- | Represent the disjoint replacements as one statement-local patch so the
-existing incremental snapshot path can refresh it after oracle acceptance.
--}
-combineLiteralEdits :: ByteString -> ParserEdit -> [ParserEdit] -> ParserEdit
-combineLiteralEdits sql first rest =
-    first
-        { parserEditStart = start
-        , parserEditEnd = end
-        , parserEditLabel = "simplify-literal-batch"
-        , parserEditReplacement = BS.concat (reverse parts)
-        }
-    where
-        ordered = sortOn parserEditStart (first : rest)
-        start = case ordered of
-            (s : _) -> parserEditStart s
-            [] -> parserEditStart first
-        (end, parts) = Foldable.foldl' append (start, []) ordered
-        append (previous, acc) edit =
-            ( parserEditEnd edit
-            , parserEditReplacement edit : BS.take (parserEditStart edit - previous) (BS.drop previous sql) : acc
-            )
 
 primaryUnitLiterals :: SyntaxContext -> StatementUnit -> [ParserEdit]
 primaryUnitLiterals context unit

@@ -86,11 +86,11 @@ proposeGroupDeletionsWithAnalysis tracker cert logger pool analysis observedResu
                     (analyzedGraph analysis)
                     observedResult
                     extraTxBlocks
-        probeProposalTier env 8 False "weak-group" (planWeakGroups plan)
-        probeProposalTier env 6 False "weak-tx-block" (planWeakTxBlocks plan)
-        probeProposalTier env 3 True "strong-tx-block" (planStrongTxBlocks plan)
-        probeProposalTier env 8 False "tx-wrapper" (planTxWrappers plan)
-        probeProposalTier env 4 True "indirect-relation" (planIndirectRelations plan)
+        probeProposalTier env False "weak-group" (planWeakGroups plan)
+        probeProposalTier env False "weak-tx-block" (planWeakTxBlocks plan)
+        probeProposalTier env True "strong-tx-block" (planStrongTxBlocks plan)
+        probeProposalTier env False "tx-wrapper" (planTxWrappers plan)
+        probeProposalTier env True "indirect-relation" (planIndirectRelations plan)
         readIORef currentSQLRef
     where
         statements = analyzedStatements analysis
@@ -184,9 +184,12 @@ splitGroupsByBytes gs =
             | acc + proposalBytes x >= target && not (null accGroups) = (reverse accGroups, x : xs)
             | otherwise = go (acc + proposalBytes x) (x : accGroups) xs
 
+maxProposalMisses :: Int
+maxProposalMisses = 6
+
 probeProposalTier ::
-    GroupProposalEnv -> Int -> Bool -> T.Text -> [DeletionProposalGroup] -> IO ()
-probeProposalTier env maxMisses stopOnBothHalvesFail tierKind rawGroups = do
+    GroupProposalEnv -> Bool -> T.Text -> [DeletionProposalGroup] -> IO ()
+probeProposalTier env stopOnBothHalvesFail tierKind rawGroups = do
     currentInts <- readIORef (gpCurrentInts env)
     let active =
             filter
@@ -200,13 +203,13 @@ probeProposalTier env maxMisses stopOnBothHalvesFail tierKind rawGroups = do
             acceptedAll <- tryDeleteProposalGroup env (tierKind <> "-union") "union" allRemoved
             unless acceptedAll $ do
                 missesRef <- newIORef (1 :: Int)
-                bisectProposalGroups env missesRef maxMisses stopOnBothHalvesFail tierKind active
+                bisectProposalGroups env missesRef stopOnBothHalvesFail tierKind active
 
 bisectProposalGroups ::
-    GroupProposalEnv -> IORef Int -> Int -> Bool -> T.Text -> [DeletionProposalGroup] -> IO ()
-bisectProposalGroups env missesRef maxMisses stopOnBothHalvesFail tierKind gs = do
+    GroupProposalEnv -> IORef Int -> Bool -> T.Text -> [DeletionProposalGroup] -> IO ()
+bisectProposalGroups env missesRef stopOnBothHalvesFail tierKind gs = do
     misses <- readIORef missesRef
-    when (misses < maxMisses) $ case gs of
+    when (misses < maxProposalMisses) $ case gs of
         [] -> pure ()
         [g] -> do
             ok <- tryDeleteProposalGroup env tierKind (proposalLabel g) (proposalStatements g)
@@ -224,7 +227,7 @@ bisectProposalGroups env missesRef maxMisses stopOnBothHalvesFail tierKind gs = 
                 else tryRightHalf leftGs rightGs rightSet
         tryRightHalf leftGs rightGs rightSet = do
             misses <- readIORef missesRef
-            when (misses < maxMisses) $ do
+            when (misses < maxProposalMisses) $ do
                 okRight <- tryDeleteProposalGroup env (tierKind <> "-bisect") "right-half" rightSet
                 recordProposalAttempt missesRef okRight
                 if okRight
@@ -232,7 +235,7 @@ bisectProposalGroups env missesRef maxMisses stopOnBothHalvesFail tierKind gs = 
                     else unless stopOnBothHalvesFail $ do
                         when (length leftGs > 1) (recurse leftGs)
                         when (length rightGs > 1) (recurse rightGs)
-        recurse = bisectProposalGroups env missesRef maxMisses stopOnBothHalvesFail tierKind
+        recurse = bisectProposalGroups env missesRef stopOnBothHalvesFail tierKind
 
 recordProposalAttempt :: IORef Int -> Bool -> IO ()
 recordProposalAttempt missesRef True = writeIORef missesRef 0

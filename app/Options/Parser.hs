@@ -231,20 +231,10 @@ rawOptionsParser =
             (getSpecified (rawIntraStatement defaultRawOptions))
         <*> statementOrderParser
         <*> toggleSpecified
-            "literal-batches"
-            "no-literal-batches"
-            "literal edit batching (requires --intra-statement)"
-            (getSpecified (rawLiteralBatches defaultRawOptions))
-        <*> toggleSpecified
             "ast-batching"
             "no-ast-batching"
             "independent AST edit batching (requires --intra-statement)"
             (getSpecified (rawAstBatching defaultRawOptions))
-        <*> toggleSpecified
-            "adaptive-values"
-            "no-adaptive-values"
-            "deferred fine VALUES chunks (requires --intra-statement, on by default with --result-oracle)"
-            (getSpecified (rawAdaptiveValues defaultRawOptions))
         <*> columnModeParser
         <*> toggleSpecified
             "unrestricted"

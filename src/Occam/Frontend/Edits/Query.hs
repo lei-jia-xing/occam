@@ -1,7 +1,6 @@
 -- | Query, CTE, SELECT, FROM/JOIN, and query-tail edit generation.
 module Occam.Frontend.Edits.Query (
     visitQuery,
-    renameQueryAlias,
     selectItemSpan,
     tableFactorSpan,
     tableRefSpan,
@@ -16,36 +15,23 @@ module Occam.Frontend.Edits.Query (
 import Control.Monad (foldM, forM_, unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.Foldable (find, traverse_)
-import Data.Foldable qualified as Foldable
-import Data.List (sort, uncons)
+import Data.Foldable (traverse_)
 import Data.Maybe (isJust, isNothing, maybeToList)
 import Data.Text (Text)
-import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
 import Data.Vector qualified as V
 import Occam.Facts (ClauseTier (..), ExprTier (..), ParserEditCategory (..))
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
-import Occam.Frontend.Context (
-    AnalysisContext (..),
-    IdentifierClass (..),
-    canonicalIdentText,
-    toAbsoluteSpan,
-    unquoteNamePart,
- )
+import Occam.Frontend.Context (AnalysisContext (..), IdentifierClass (..), canonicalIdentText)
 import Occam.Frontend.Edits.Core (
     EditM,
     absTuple,
-    addAliasEscapeEdit,
     addClauseEdit,
     addEditBytes,
-    addEscapeEdit,
     addExprEdit,
     addRecursivePredicateSpans,
     askCtx,
-    askQualifiers,
     askSource,
     askTokens,
     clauseEditComplete,
@@ -54,7 +40,6 @@ import Occam.Frontend.Edits.Core (
     markEditsTopProjection,
     markLastEditRecursiveIf,
     sliceAbs,
-    whenEscaping,
  )
 import Occam.Frontend.Edits.Expr (exprSpan, visitExpr, visitWindowSpec)
 import Occam.Frontend.Edits.Tokens (
@@ -71,14 +56,8 @@ import Occam.Frontend.Edits.Tokens (
     topLevelKeyword,
     valuesRowSpans,
  )
-import Occam.Frontend.Lexer (
-    QuoteKind (QuoteUnicodeDouble),
-    Token (..),
-    TriviaKind (TriviaConditionalComment),
-    WordToken (..),
-    asciiEqCI,
- )
-import Occam.Frontend.Span (ByteSpan (..), Located (..), unsafeSliceSpan)
+import Occam.Frontend.Lexer (Token (..), asciiEqCI)
+import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Parser.Types (SQLDialect (..))
 
 -- | True when a top-level @StatementQuery@ qualifies for @parserEditTopProjection@ marking.
@@ -154,63 +133,6 @@ visitQuery visitStmt isTopProj (L qSp q) = do
         forM_ items (visitExpr (visitQuery visitStmt False) . AST.settingValue . locValue)
         let (s, e) = absTuple ctx setSp
          in addClauseEdit SafeClause s e "" "remove-settings"
-
-{- | Rename an unquoted alias of a single named FROM source. All occurrences
-must be the declaration or AST-identified qualifiers, and the new name must
-be fresh throughout the statement. A one-byte rename preserves AST shape
-and decreases the alphabetic rank of every replaced name.
--}
-renameQueryAlias :: AST.Query -> EditM ()
-renameQueryAlias q
-    | Nothing <- AST.queryWith q
-    , AST.QueryBodySelect core <- locValue (AST.queryBody q)
-    , Just (AST.FromClause [L _ ref]) <- AST.selectFrom core
-    , AST.TableSourceName _ <- locValue (AST.tableRefSource ref)
-    , null (AST.tableRefJoins ref)
-    , Just (L _ alias) <- AST.tableRefAlias ref
-    , L nameSpan (AST.NamePart raw False) <- AST.aliasName alias
-    , not (BS.null raw)
-    , BS.all (\c -> c >= 97 && c <= 122) raw = do
-        ctx <- askCtx
-        ti <- askTokens
-        qualifiers <- askQualifiers
-        let source = ctxSource ctx
-            tokens = tiTokens ti
-            wordsInStatement = V.toList (V.mapMaybe tokenName tokens)
-            oldName = TE.decodeUtf8 raw
-            references =
-                [ sp
-                | originalSpan <- qualifiers
-                , let sp = toAbsoluteSpan ctx originalSpan
-                , unsafeSliceSpan sp source == raw
-                ]
-            sites = sort (toAbsoluteSpan ctx nameSpan : references)
-            occurrences = [sp | (sp, name) <- wordsInStatement, name == oldName]
-            fresh letter =
-                let bytes = BS.singleton letter
-                 in (1, bytes) < (BS.length raw, raw)
-                        && all ((/= TE.decodeUtf8 bytes) . snd) wordsInStatement
-        when
-            ( not (null references)
-                && V.length (V.filter (isWordCI "SELECT") tokens) == 1
-                && not (V.any opaqueNameUse tokens)
-                && sites == occurrences
-            )
-            $ forM_ (find fresh [97 .. 122]) \letter ->
-                forM_ (uncons sites) \(first, rest) -> do
-                    let ByteSpan start end = Foldable.foldl' (<>) first rest
-                        replaceRefs _ [] = []
-                        replaceRefs pos (ByteSpan from to : more) =
-                            unsafeSliceSpan (ByteSpan pos from) source : BS.singleton letter : replaceRefs to more
-                    addAliasEscapeEdit start end (BS.concat (replaceRefs start sites))
-    | otherwise = pure ()
-    where
-        tokenName (L sp (TokWord word)) =
-            Just (sp, T.toCaseFold (unquoteNamePart (AST.NamePart (wordRaw word) (isJust (wordQuote word)))))
-        tokenName _ = Nothing
-        opaqueNameUse (L _ (TokWord word)) = wordQuote word == Just QuoteUnicodeDouble
-        opaqueNameUse (L _ (TokTrivia TriviaConditionalComment)) = True
-        opaqueNameUse _ = False
 
 -- | Emit @remove-cte@, @remove-with@, and register recursive CTE predicates for a WITH clause.
 withClauseEdits :: Located AST.WithClause -> EditM ()
@@ -335,13 +257,7 @@ visitQueryBody visitStmt isTopProj (L bodySp body) = case body of
     AST.QueryBodySet _ _ left right -> do
         visitQueryBody visitStmt False left
         visitQueryBody visitStmt False right
-    AST.QueryBodyParen inner -> do
-        whenEscaping do
-            ctx <- askCtx
-            let (start, end) = absTuple ctx bodySp
-            forM_ (sliceAbs (ctxSource ctx) (absTuple ctx (locSpan inner))) \replacement ->
-                addEscapeEdit start end replacement EditExpression "remove-query-parentheses"
-        visitQuery visitStmt False inner
+    AST.QueryBodyParen inner -> visitQuery visitStmt False inner
     AST.QueryBodyValues rows -> mapM_ (mapM_ (visitExpr (visitQuery visitStmt False))) rows
     AST.QueryBodyTable _ _ -> pure ()
 
@@ -625,8 +541,7 @@ visitTableRef visitQ (L _ tr) = do
         visitExpr visitQ (AST.tableSampleAmount sample)
         traverse_ (visitExpr visitQ) (AST.tableSampleRepeatable sample)
         traverse_ (visitExpr visitQ) (AST.tableSampleOffset sample)
-    forM_ (AST.tableRefJoins tr) \(L joinSp jc) -> do
-        whenEscaping $ simplifyLeftJoin joinSp jc
+    forM_ (AST.tableRefJoins tr) \(L _ jc) -> do
         case AST.joinTarget jc of
             AST.JoinTargetTable targetRef -> visitTableRef visitQ targetRef
             AST.JoinTargetArray arrItems ->
@@ -663,24 +578,6 @@ visitTableRef visitQ (L _ tr) = do
             AST.TableSourceSpecialFunc _ exprs -> mapM_ (visitExpr visitQ) exprs
             AST.TableSourceParens (AST.FromClause items) -> mapM_ (visitTableRef visitQ) items
             AST.TableSourceLateral inner -> visitTableSource inner
-
-simplifyLeftJoin :: ByteSpan -> AST.JoinClause -> EditM ()
-simplifyLeftJoin sp join
-    | AST.JoinLeft <- AST.joinKind join
-    , AST.JoinTargetTable target <- AST.joinTarget join = do
-        ctx <- askCtx
-        ti <- askTokens
-        let (start, _) = absTuple ctx sp
-            (targetStart, _) = absTuple ctx (locSpan target)
-        forM_ (findKeywordBetween ti "LEFT" start targetStart) \(_, leftTok) ->
-            forM_ (findKeywordBetween ti "JOIN" (spanEnd (locSpan leftTok)) targetStart) \(_, joinTok) ->
-                addEscapeEdit
-                    (spanStart (locSpan leftTok))
-                    (spanStart (locSpan joinTok))
-                    ""
-                    EditClause
-                    "simplify-left-join"
-    | otherwise = pure ()
 
 -- ---------------------------------------------------------------------------
 -- Recursive CTE predicate collection

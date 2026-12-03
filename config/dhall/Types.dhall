@@ -27,9 +27,7 @@ let OccamDefaults =
       , slicing : Bool
       , closure : Bool
       , intra_statement : Bool
-      , literal_batches : Bool
       , ast_batching : Bool
-      , adaptive_values : Bool
       , unrestricted : Bool
       , cache : Bool
       , log_level : LogLevel
@@ -45,9 +43,7 @@ let OccamConfig =
       , closure : Optional Bool
       , intra_statement : Optional Bool
       , statement_order : Optional StatementOrder
-      , literal_batches : Optional Bool
       , ast_batching : Optional Bool
-      , adaptive_values : Optional Bool
       , column_mode : Optional ColumnMode
       , unrestricted : Optional Bool
       , cache : Optional Bool

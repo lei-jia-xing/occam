@@ -11,9 +11,7 @@ let defaults
       , slicing = True
       , closure = True
       , intra_statement = False
-      , literal_batches = False
       , ast_batching = False
-      , adaptive_values = False
       , unrestricted = True
       , cache = True
       , log_level = T.LogLevel.warn
@@ -30,9 +28,7 @@ let emptyConfig
       , closure = None Bool
       , intra_statement = None Bool
       , statement_order = None T.StatementOrder
-      , literal_batches = None Bool
       , ast_batching = None Bool
-      , adaptive_values = None Bool
       , column_mode = None T.ColumnMode
       , unrestricted = None Bool
       , cache = None Bool
@@ -129,15 +125,7 @@ let renderFlags
             "--statement-order"
             statementOrderText
             cfg.statement_order
-        # optBoolFlag
-            "--literal-batches"
-            "--no-literal-batches"
-            cfg.literal_batches
         # optBoolFlag "--ast-batching" "--no-ast-batching" cfg.ast_batching
-        # optBoolFlag
-            "--adaptive-values"
-            "--no-adaptive-values"
-            cfg.adaptive_values
         # optEnumFlag T.ColumnMode "--column-mode" columnModeText cfg.column_mode
         # optBoolFlag "--unrestricted" "--no-unrestricted" cfg.unrestricted
         # optBoolFlag "--cache" "--no-cache" cfg.cache

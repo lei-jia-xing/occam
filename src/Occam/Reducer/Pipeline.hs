@@ -7,7 +7,7 @@ module Occam.Reducer.Pipeline (
 ) where
 
 import Control.Exception.Safe (finally)
-import Control.Monad (guard, when)
+import Control.Monad (when)
 import Data.Aeson (toJSON)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -28,12 +28,8 @@ import Occam.Core.Types (
     traceResultStatement,
  )
 import Occam.Dependency (DependencyGraph (..))
-import Occam.Frontend.Edits (escapeEdits)
-import Occam.Frontend.Parser (ParsedScript (..), parseScript)
-import Occam.Frontend.Span (ByteSpan (..), unsafeSliceSpan)
 import Occam.Logger (Logger, logInfo', logWarn)
-import Occam.Parser (ParserEdit (..), StatementUnit)
-import Occam.Parser.Dialect (dialectProfile)
+import Occam.Parser (StatementUnit)
 import Occam.Pool (OraclePool, poolMetricsStore, poolOracle)
 import Occam.Proposals (projectTransactionBlocks)
 import Occam.Reducer.Audit (
@@ -48,7 +44,7 @@ import Occam.Reducer.Config (
     ReductionResult (..),
     ReductionStage (..),
     StageReporter,
-    StatementSearchPolicy (..),
+    StatementSearchPolicy,
  )
 import Occam.Reducer.DDMin (statementDdminWithCert)
 import Occam.Reducer.Groups (proposeGroupDeletionsWithAnalysis)
@@ -67,7 +63,6 @@ import Occam.Reducer.Support (
     timedReductionStage,
  )
 import Occam.Reducer.Syntax (reduceSyntaxWithDialect)
-import Occam.Reducer.Syntax.Snapshot (replaceSpan)
 
 -- | Execution evidence obtained from the initial result-oracle run (count-only or full trace).
 data ObservedResultEvidence
@@ -138,16 +133,11 @@ reduceSQLWithObservedResultSeeded initialParsed mFailCache observeResult reporte
                 [ ("iteration", toJSON iteration)
                 , ("current_bytes", toJSON (BS.length currentSQL))
                 ]
-            ordinary@(nextSQL, _, _) <-
+            (nextSQL, evidence, fullFixedPoint) <-
                 reduceIterationWithEvidence env currentSQL priorEvidence priorFullFixedPoint
-            progress <-
-                if BS.length nextSQL < BS.length currentSQL
-                    then pure (Just ordinary)
-                    else runCanonicalEscapes env currentSQL
-            case progress of
-                Just (shorter, evidence, fullFixedPoint) ->
-                    loop env (iteration + 1) shorter evidence fullFixedPoint
-                Nothing -> do
+            if BS.length nextSQL < BS.length currentSQL
+                then loop env (iteration + 1) nextSQL evidence fullFixedPoint
+                else do
                     logInfo'
                         logger
                         "reducer"
@@ -157,56 +147,8 @@ reduceSQLWithObservedResultSeeded initialParsed mFailCache observeResult reporte
                         ]
                     -- The loop keeps the pre-iteration bytes on no shrink, so
                     -- evidence only survives when it attests those exact bytes.
-                    let (_, evidence, _) = ordinary
-                        confirmed = if sameEvidenceBytes currentSQL evidence then evidence else Nothing
+                    let confirmed = if sameEvidenceBytes currentSQL evidence then evidence else Nothing
                     pure (ReductionResult currentSQL confirmed)
-
-{- | Use a bounded chain of canonicalization probes to leave a byte fixed point.
-An equal-byte step only serves as a bridge to ordinary reduction. Until that
-search produces a shorter script, the original accepted checkpoint is kept.
--}
-runCanonicalEscapes ::
-    IterationEnv -> ByteString -> IO (Maybe (ByteString, Maybe ReductionEvidence, Bool))
-runCanonicalEscapes env initial
-    | reductionIntraStatement config = explore (8 :: Int) initial Nothing
-    | otherwise = pure Nothing
-    where
-        config = iterConfig env
-        dialect = reductionDialect config
-        profile = dialectProfile dialect
-        explore remaining current incumbent = probe remaining current incumbent (escapeEdits dialect current)
-
-        probe 0 _ incumbent _ = pure incumbent
-        probe _ _ incumbent [] = pure incumbent
-        probe remaining current incumbent ((unit, edit) : rest) = case materialize current unit edit of
-            Nothing -> probe remaining current incumbent rest
-            Just candidate -> do
-                accepted <- oracleAccepts (poolOracle (iterPool env)) candidate
-                if accepted
-                    then do
-                        logInfo'
-                            (iterLogger env)
-                            "reducer"
-                            "Accepted canonicalization probe"
-                            [("rewrite_kind", toJSON (parserEditLabel edit)), ("bytes_after", toJSON (BS.length candidate))]
-                        if BS.length candidate < BS.length current
-                            then explore (remaining - 1) candidate (Just (candidate, Nothing, False))
-                            else do
-                                next@(shorter, _, _) <- reduceIterationWithEvidence env candidate Nothing False
-                                if BS.length shorter < BS.length current
-                                    then explore (remaining - 1) shorter (Just next)
-                                    else explore (remaining - 1) candidate incumbent
-                    else probe (remaining - 1) current incumbent rest
-
-        materialize current unit@(ByteSpan unitStart unitEnd) edit = do
-            let start = parserEditStart edit
-                end = parserEditEnd edit
-                replacement = parserEditReplacement edit
-                original = unsafeSliceSpan (ByteSpan start end) current
-            guard ((BS.length replacement, replacement) < (end - start, original))
-            let changed = replaceSpan (start - unitStart) (end - unitStart) replacement (unsafeSliceSpan unit current)
-            Right (ParsedScript [_]) <- pure (parseScript profile changed)
-            pure (replaceSpan unitStart unitEnd changed current)
 
 reduceIterationWithEvidence ::
     IterationEnv ->
