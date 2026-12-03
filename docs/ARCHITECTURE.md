@@ -67,6 +67,8 @@ General exact search represents each run of `r` consecutive byte-identical exten
 
 The queue stores unexpanded branches of a split together. It orders split choices by extent weight and adds the lightest remaining choice to the parent cost to bound the whole group. When a group reaches the head of the queue, the search expands one branch and queues the rest under their new bound. If a branch requires additional identical copies, it returns to the queue at its full cost before any oracle probe.
 
+For consecutive source-order IDs, exact search indexes the original statement starts once per input. Candidate rendering reads the retained IDs and takes one slice per contiguous run of extents. The preamble and all retained extent bytes stay in source order.
+
 The [Lean frontier model](../proofs/Proofs/ExactSearch.lean) proves coverage and termination of the general statement-deletion search, given deterministic oracle verdicts and sound rejection certificates. It also verifies the lower bound for grouped branches and byte preservation when choosing leftmost copies. The sum of the retained extent lengths plus the fixed preamble is exactly the rendered byte count. At interruption, the smaller of the incumbent cost and the lowest bound on the complete frontier is a certified lower bound.
 
 Static relation dependencies guide deletion proposals. Early rejection requires evidence from the result contract or a native failure. A catalog reference can resolve after a script-defined relation with the same base name is deleted, so a static missing-definition guess is insufficient to skip an oracle call.

@@ -6,8 +6,9 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
-import Data.List (find, sortOn, subsequences)
+import Data.List (find, sort, sortOn, subsequences)
 import Data.Set qualified as Set
+import Data.Text.Encoding (encodeUtf8)
 import Occam.Certificate (missingDefinitionCertificate)
 import Occam.Core (OracleOutcome (..))
 import Occam.Oracle.Sqlite (generateSqliteContractTimeout, sqliteContractOracle)
@@ -140,6 +141,25 @@ checks =
             "inconclusive probe preserves the accepted input"
             (ExactOracleInconclusive, domain, 0)
             (exactStatus unknown, exactKept unknown, exactFallbackRejections unknown)
+    , testCase "Indexed exact rendering matches source surgery on every proper subset" $ do
+        let sql = encodeUtf8 "-- 前言\r\nSELECT 'α'; SELECT 22; -- second\r\nSELECT 333;\nSELECT 'ω'; -- end"
+        (_, units) <- parseStatementsFast Nothing SQLite sql
+        let statements = map unitStatement units
+            domain = statementIdsInt statements
+            expected = [cutRemovedStatementInts sql statements kept | kept <- subsets domain, kept /= domain]
+        assertEqual "all four statements parsed" 4 (length statements)
+        observed <- newIORef []
+        pool <- outcomePool $ \bytes -> do
+            modifyIORef' observed (bytes :)
+            pure OracleRejected
+        (candidate, result) <- searchExactAcceptedStatements Nothing pool sql statements (const Nothing)
+        closeOraclePool pool
+        assertEqual
+            "exhaustion preserves every original byte"
+            (sql, ExactOptimal)
+            (candidate, exactStatus result)
+        assertEqual "each retained subset preserves its source bytes" (sort expected) . sort
+            =<< readIORef observed
     , testCase "Exact statement search probes each retained-count combination for identical extents" $ do
         let copies = 6
             annotatedCopies = 7

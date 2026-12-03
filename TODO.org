@@ -174,6 +174,7 @@ Goal: advance `occam` itself (`src/Occam/*`, `eval-lib/oracle/*`, `app/*`, `proo
 ** TODO [#A] Backend-independent exact search performance
 - [X] Search adjacent byte-identical statement extents by retained count. Prove byte preservation in [[file:proofs/Proofs/ExactSearch.lean][ExactSearch.lean]]. The 18-copy external-oracle control reduced 262,143 candidate masks to 18 with the same optimum and 21 physical executions.
 - [X] Expand the cost-ordered deletion frontier on demand using the existing accept/reject oracle interface. Verify the grouped lower bound in [[file:proofs/Proofs/ExactSearch.lean][ExactSearch.lean]] and compare the solver with exhaustive search. Measure optimizer time and heap use on independent weighted edits. Compare external-oracle optima, physical calls, and interruption bounds across all six supported dialects. See [[file:benchmarks/README.md][the benchmark results]].
+- [X] Index original statement byte offsets for exact candidate rendering. Enumerate only the retained IDs and coalesce consecutive kept extents into source slices. Compare the bytes for every subset of a small script and measure search time with sparse candidates from large inputs. See [[file:benchmarks/README.md][the benchmark results]].
 
 ** DONE [#B] Incremental Compilation, Code Readability & Modern Haskell Refactoring
 *** Phase 1: Cabal Sublibraries & Build-Profile Hygiene (Incremental Compilation)

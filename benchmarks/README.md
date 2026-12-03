@@ -149,6 +149,14 @@ the same checkpoint. The 15 eligible native corpus pairs produced byte-identical
 optima. Physical calls rose from 902 to 903, with one additional call on SQLite's
 transaction fixture.
 
+With an in-process Boolean predicate and 16,385 distinct statements, indexing
+source offsets reduced median exact search time from 3.22 seconds to 74.7 ms
+across three paired runs. Both implementations probed 16,386 candidates and
+found the same optimum. With 4,097 statements, the corresponding times were
+160 ms and 21 ms. Search timings start after parsing. The external-oracle
+controls across six dialects and all 15 eligible native corpus pairs produced
+the same outputs, physical call counts, and reported bounds in both versions.
+
 Separate ablations with `ranked` held fixed support semantic groups and prefix
 search in the default pipeline. Disabling groups increased native calls from
 1073 to 1215 and gave five larger checkpoints at cap 32. Disabling prefix

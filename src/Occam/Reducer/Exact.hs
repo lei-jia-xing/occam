@@ -37,6 +37,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Vector (Vector)
 import Data.Vector qualified as Vector
+import Data.Vector.Unboxed qualified as Unboxed
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Numeric.Natural (Natural)
@@ -272,7 +273,8 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
                 (maybe [] pure preflight, projection, explainRejection coverage failures requirements)
         -- Projection supplies its own representatives and can force specific
         -- ordinals. The intact frontier can use the leftmost copies of each extent.
-        repeated = if isNothing projected then repeatedExtentRuns sql weighted else IntMap.empty
+        repeated =
+            if contiguousIds && isNothing projected then repeatedExtentRuns sql weighted else IntMap.empty
     result <-
         searchExactWithEvidence
             limit
@@ -290,9 +292,12 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
         weighted = statementDeletionExtents sql statements
         extents = IntMap.fromList [(unStatementId (stmtId stmt), bytes) | (stmt, bytes) <- weighted]
         invalid (stmt, bytes) = bytes <= 0 || spanStartByte (stmtSpan stmt) < 0
+        contiguousIds = map (unStatementId . stmtId) statements == [1 .. length statements]
         preambleBytes = maybe (BS.length sql) (spanStartByte . stmtSpan) (listToMaybe statements)
         reportBytes bound = reportBound (preambleBytes + fromIntegral bound)
-        render = cutRemovedStatementInts sql statements
+        render
+            | contiguousIds = indexedStatementRenderer sql statements
+            | otherwise = cutRemovedStatementInts sql statements
         probe kept = do
             let candidate = render kept
             reportCandidateCount pool candidate (IntSet.size kept)
@@ -547,13 +552,32 @@ resultProjectionRegions trace effects = do
 
 type SearchBudget = ExceptT () (State Natural)
 
+-- The exact domain uses consecutive source-order IDs here. Visit only kept
+-- IDs and take one original slice per consecutive run, including the preamble.
+indexedStatementRenderer :: ByteString -> [Statement] -> IntSet -> ByteString
+indexedStatementRenderer sql statements = render
+    where
+        render kept = case IntSet.toAscList kept of
+            [] -> preamble
+            first : rest
+                | first == 1 -> BS.concat (chunks 0 first rest)
+                | BS.null preamble -> BS.concat (chunks (offset (first - 1)) first rest)
+                | otherwise -> BS.concat (preamble : chunks (offset (first - 1)) first rest)
+        offsets = Unboxed.fromList (map (spanStartByte . stmtSpan) statements ++ [BS.length sql])
+        offset index = offsets Unboxed.! index
+        preamble = BS.take (offset 0) sql
+        slice start end = BS.take (offset end - start) (BS.drop start sql)
+        chunks !start !end = \case
+            [] -> [slice start end]
+            next : rest
+                | next == end + 1 -> chunks start next rest
+                | otherwise -> slice start end : chunks (offset (next - 1)) next rest
+
 -- A run can keep any number of copies. Keeping the first copies renders
 -- exactly the same bytes as any other choice of that many copies in the run.
 repeatedExtentRuns :: ByteString -> [(Statement, Int)] -> IntMap (Int, Int)
-repeatedExtentRuns sql weighted
-    | map (unStatementId . stmtId . fst) weighted == [1 .. length weighted] =
-        IntMap.fromDistinctAscList (concatMap bounds (groupBy ((==) `on` snd) extents))
-    | otherwise = IntMap.empty
+repeatedExtentRuns sql weighted =
+    IntMap.fromDistinctAscList (concatMap bounds (groupBy ((==) `on` snd) extents))
     where
         extents =
             [ (unStatementId (stmtId stmt), BS.take width (BS.drop (spanStartByte (stmtSpan stmt)) sql))
