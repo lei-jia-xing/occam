@@ -77,6 +77,9 @@ deriving instance Data NullsOrder
 deriving instance Data Query
 deriving instance Data WithClause
 deriving instance Data Cte
+deriving instance Data CteSearch
+deriving instance Data CteSearchOrder
+deriving instance Data CteCycle
 deriving instance Data CteBody
 deriving instance Data MaterializedHint
 deriving instance Data QueryBody
@@ -90,6 +93,7 @@ deriving instance Data SelectItem
 deriving instance Data GroupByItem
 deriving instance Data FromClause
 deriving instance Data TableRef
+deriving instance Data SqliteIndexHint
 deriving instance Data TableSample
 deriving instance Data TableSource
 deriving instance Data JoinClause
@@ -107,11 +111,15 @@ deriving instance Data SettingItem
 deriving instance Data Statement
 deriving instance Data NotifyStmt
 deriving instance Data InsertStmt
+deriving instance Data InsertColumnOrder
+deriving instance Data InsertOverride
+deriving instance Data ReturningAlias
 deriving instance Data InsertOrAction
 deriving instance Data InsertSource
 deriving instance Data OnConflictClause
 deriving instance Data OnConflictAction
 deriving instance Data Assignment
+deriving instance Data AssignmentTarget
 deriving instance Data UpdateStmt
 deriving instance Data DeleteStmt
 deriving instance Data DeleteTarget

@@ -140,7 +140,8 @@ isInsertTainted ins =
         || not (null (AST.insertPartitions ins))
         || not (null (AST.insertSettings ins))
         || maybe False (isTaintedOrAction . locValue) (AST.insertOrAction ins)
-        || isJust (AST.insertOnConflict ins)
+        || not (null (AST.insertOnConflict ins))
+        || (locValue <$> AST.insertColumnOrder ins) == Just AST.InsertByName
         || isJust (AST.insertOnDuplicate ins)
         || not (null (AST.insertReturning ins))
         || case AST.insertSource ins of

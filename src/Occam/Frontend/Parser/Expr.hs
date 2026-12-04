@@ -60,6 +60,7 @@ import Occam.Parser.Grammar (
     OverFuncRestriction (..),
     StarModifierStyle (..),
     Support (..),
+    isSupported,
  )
 
 -- ---------------------------------------------------------------------------
@@ -134,25 +135,30 @@ data InfixDesc = InfixDesc
 peekInfix :: P (Maybe InfixDesc)
 peekInfix = runMaybeT (wordInfix <|> tokInfix)
     where
-        plain op prec = InfixDesc (InfixBinary op) prec (op == OpPow)
+        plain op prec = InfixDesc (InfixBinary op) prec False
         predDesc kind = InfixDesc kind precCompare False
 
         wordInfix = do
             (_, raw) <- MaybeT currentWord
-            case find (\(w, _) -> asciiEqCI w raw) wordTable of
-                Just (_, desc) -> pure desc
+            grammar <- lift (asksGrammar gramExpr)
+            desc <- case find (\(w, _) -> asciiEqCI w raw) (wordTable grammar) of
+                Just (_, found) -> pure found
                 Nothing -> do
                     guard (asciiEqCI "NOT" raw)
                     (_, nextRaw) <- MaybeT (wordAt 1)
-                    (_, kind) <- MaybeT . pure $ find (\(w, _) -> asciiEqCI w nextRaw) notWordTable
+                    (_, kind) <- MaybeT . pure $ find (\(w, _) -> asciiEqCI w nextRaw) (notWordTable grammar)
                     pure (predDesc kind)
+            case infixDescKind desc of
+                InfixLike negated LikeSimilar -> guard =<< lift (wordIsAt (if negated then 2 else 1) "TO")
+                _ -> pure ()
+            pure desc
 
         tokInfix = do
             L _ tok <- MaybeT peekTok
             exprGram <- lift (asksGrammar gramExpr)
             MaybeT (pure (tokenInfix exprGram tok))
 
-        wordTable =
+        wordTable grammar =
             [ ("OR", plain OpOr precOr)
             , ("AND", plain OpAnd precAnd)
             , ("XOR", plain OpXor precXor)
@@ -165,8 +171,13 @@ peekInfix = runMaybeT (wordInfix <|> tokInfix)
             , ("REGEXP", predDesc (InfixLike False LikeRegexp))
             , ("RLIKE", predDesc (InfixLike False LikeRegexp))
             ]
+                ++ [ (word, plain op precMul)
+                   | isSupported (exprWordArithmetic grammar)
+                   , (word, op) <- [("DIV", OpIntDiv), ("MOD", OpMod)]
+                   ]
+                ++ [("SIMILAR", predDesc (InfixLike False LikeSimilar)) | isSupported (exprSimilarTo grammar)]
 
-        notWordTable =
+        notWordTable grammar =
             [ ("BETWEEN", InfixBetween True)
             , ("IN", InfixIn True)
             , ("LIKE", InfixLike True LikeLike)
@@ -175,6 +186,7 @@ peekInfix = runMaybeT (wordInfix <|> tokInfix)
             , ("REGEXP", InfixLike True LikeRegexp)
             , ("RLIKE", InfixLike True LikeRegexp)
             ]
+                ++ [("SIMILAR", InfixLike True LikeSimilar) | isSupported (exprSimilarTo grammar)]
 
 tokenInfix :: ExprGrammar -> Token -> Maybe InfixDesc
 tokenInfix exprGram = \case
@@ -189,7 +201,7 @@ tokenInfix exprGram = \case
     TokOperator raw -> operatorInfix exprGram raw
     _ -> Nothing
     where
-        plain op prec = Just (InfixDesc (InfixBinary op) prec (op == OpPow))
+        plain op prec = Just (InfixDesc (InfixBinary op) prec False)
 
 operatorInfix :: ExprGrammar -> ByteString -> Maybe InfixDesc
 operatorInfix exprGram = \case
@@ -216,6 +228,7 @@ operatorInfix exprGram = \case
     "#>" -> binary OpJsonPathGet precConcat
     "#>>" -> binary OpJsonPathGetText precConcat
     "%" -> binary OpMod precMul
+    "//" -> binary OpIntDiv precMul
     "^"
         | exprCaretIsBitXor exprGram -> binary OpBitXor precPow
         | otherwise -> binary OpPow precPow
@@ -227,7 +240,7 @@ operatorInfix exprGram = \case
     "#" -> binary OpBitXor (bitwise precBitAnd)
     raw -> binary (OpCustom raw) precOther
     where
-        binary op prec = Just (InfixDesc (InfixBinary op) prec (op == OpPow))
+        binary op prec = Just (InfixDesc (InfixBinary op) prec (op == OpPow && exprPowerRightAssociative exprGram))
         bitwise prec
             | exprBitwiseGenericPrec exprGram = precOther
             | otherwise = prec
@@ -263,20 +276,32 @@ parseInfix desc lhs = case infixDescKind desc of
     InfixIs -> do
         _ <- expectWordCI "IS"
         negated <- isJust <$> matchWordCI "NOT"
-        evalContT do
-            onWord "DISTINCT" do
-                _ <- expectWordCI "FROM"
-                rhs <- parseExprPrec (precCompare + 1)
-                pure (L (mergeSpan (locSpan lhs) (locSpan rhs)) (ExprIsDistinct negated lhs rhs))
-            onWordTok "NULL" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsNull negated lhs))
-            onWordTok "TRUE" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsTrue negated lhs))
-            onWordTok "FALSE" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsFalse negated lhs))
-            onWordTok "UNKNOWN" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsUnknown negated lhs))
-            exitIfJust tryParseIsNormalized \(mForm, tok) -> do
-                _ <- requireSupport (builtinNormalize . gramBuiltins) (locSpan tok) "IS NORMALIZED"
-                pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsNormalized negated mForm lhs))
-            lift (unexpectedHere "expected NULL, TRUE, FALSE, UNKNOWN, DISTINCT FROM, or NORMALIZED after IS")
+        sqlite <- allowSupport (exprSqlitePredicates . gramExpr)
+        if sqlite then parseSqliteIs negated else parseStandardIs negated
         where
+            parseSqliteIs negated = do
+                spelledDistinct <- isJust <$> whenWord "DISTINCT" (expectWordCI "FROM")
+                rhs <- parseExprPrec (precCompare + 1)
+                let expr = case locValue rhs of
+                        ExprNull | not spelledDistinct -> ExprIsNull negated lhs
+                        ExprBoolean True | not spelledDistinct -> ExprIsTrue negated lhs
+                        ExprBoolean False | not spelledDistinct -> ExprIsFalse negated lhs
+                        _ -> ExprIsDistinct (negated == spelledDistinct) lhs rhs
+                pure (L (mergeSpan (locSpan lhs) (locSpan rhs)) expr)
+
+            parseStandardIs negated = evalContT do
+                onWord "DISTINCT" do
+                    _ <- expectWordCI "FROM"
+                    rhs <- parseExprPrec (precCompare + 1)
+                    pure (L (mergeSpan (locSpan lhs) (locSpan rhs)) (ExprIsDistinct negated lhs rhs))
+                onWordTok "NULL" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsNull negated lhs))
+                onWordTok "TRUE" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsTrue negated lhs))
+                onWordTok "FALSE" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsFalse negated lhs))
+                onWordTok "UNKNOWN" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsUnknown negated lhs))
+                exitIfJust tryParseIsNormalized \(mForm, tok) -> do
+                    _ <- requireSupport (builtinNormalize . gramBuiltins) (locSpan tok) "IS NORMALIZED"
+                    pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsNormalized negated mForm lhs))
+                lift (unexpectedHere "expected NULL, TRUE, FALSE, UNKNOWN, DISTINCT FROM, or NORMALIZED after IS")
             tryParseIsNormalized = evalContT do
                 onWordTok "NORMALIZED" \tok -> pure (Just (Nothing, tok))
                 isFormThenNorm <- lift (wordIsAt 1 "NORMALIZED")
@@ -311,6 +336,7 @@ parseInfix desc lhs = case infixDescKind desc of
     InfixLike negated likeOp -> do
         when negated (void (expectWordCI "NOT"))
         _ <- expectWordCI (likeOpWord likeOp)
+        when (likeOp == LikeSimilar) (void (expectWordCI "TO"))
         rhs <- parseExprPrec (precCompare + 1)
         escapeExpr <- whenWord "ESCAPE" (parseExprPrec (precCompare + 1))
         let endLoc = maybe (locSpan rhs) locSpan escapeExpr
@@ -323,6 +349,7 @@ likeOpWord = \case
     LikeILike -> "ILIKE"
     LikeGlob -> "GLOB"
     LikeRegexp -> "REGEXP"
+    LikeSimilar -> "SIMILAR"
 
 isComparisonOp :: BinaryOp -> Bool
 isComparisonOp = (`elem` [OpEq, OpNotEq, OpLt, OpLtEq, OpGt, OpGtEq])
@@ -384,6 +411,16 @@ tryPostfix minPrec lhs = runMaybeT do
                     _ <- advanceTok
                     collation <- parseName
                     pure (L (mergeSpan (locSpan lhs) (locSpan collation)) (ExprCollate lhs collation))
+            | Just uw <- unquotedWord wt
+            , precCompare >= minPrec
+            , let word = asciiUpperBS (wordRaw uw)
+            , word `elem` ["ISNULL", "NOTNULL", "NOT"] -> do
+                guard =<< lift (allowSupport (exprSqlitePredicates . gramExpr))
+                when (word == "NOT") (guard =<< lift (wordIsAt 1 "NULL"))
+                lift do
+                    _ <- advanceTok
+                    when (word == "NOT") (void advanceTok)
+                    locatedSpanning (locSpan lhs) (ExprIsNull (word /= "ISNULL") lhs)
         _ -> MaybeT (pure Nothing)
 
 parsePrefix :: Int -> P (Located Expr)
@@ -662,14 +699,12 @@ parseOptionalWildcardModifier baseExpr = do
         StarModifierDuckExclude -> do
             excluded <- fromMaybe [] <$> whenWord "EXCLUDE" parseExcludeCols
             replaced <- fromMaybe [] <$> whenWord "REPLACE" parseReplaceItems
-            finishWildcardMod excluded replaced
-        StarModifierClickHouseExcept -> do
-            (excluded, replaced) <- parseClickHouseWildcardMods Nothing Nothing
-            finishWildcardMod (fromMaybe [] excluded) (fromMaybe [] replaced)
+            finishWildcardMod baseExpr excluded replaced
+        StarModifierClickHouseExcept -> parseClickHouseWildcardMods baseExpr
     where
-        finishWildcardMod [] [] = pure baseExpr
-        finishWildcardMod excluded replaced =
-            locatedSpanning (locSpan baseExpr) (ExprWildcardModifier baseExpr excluded replaced)
+        finishWildcardMod base [] [] = pure base
+        finishWildcardMod base excluded replaced =
+            locatedSpanning (locSpan base) (ExprWildcardModifier base excluded replaced)
 
         parseExcludeCols =
             peekToken >>= \case
@@ -694,26 +729,41 @@ parseOptionalWildcardModifier baseExpr = do
             col <- parseNamePart
             pure (expr, col)
 
-        parseClickHouseWildcardMods mExcl mRepl =
-            currentHeadWord >>= \case
-                Just w
-                    | isNothing mExcl && asciiEqCI "EXCEPT" w -> do
-                        isExceptMod <- isClickHouseExceptStart
-                        if isExceptMod
-                            then do
-                                _ <- advanceTok
-                                cols <- parseClickHouseExceptCols
-                                parseClickHouseWildcardMods (Just cols) mRepl
-                            else pure (mExcl, mRepl)
-                    | isNothing mRepl && asciiEqCI "REPLACE" w -> do
-                        hasLParen <- (== Just TokLParen) . fmap locValue <$> peekTokAt 1
-                        if hasLParen
-                            then do
-                                _ <- advanceTok
-                                repls <- parseReplaceItems
-                                parseClickHouseWildcardMods mExcl (Just repls)
-                            else pure (mExcl, mRepl)
-                _ -> pure (mExcl, mRepl)
+        parseClickHouseWildcardMods base = evalContT do
+            isExcept <- lift ((&&) <$> wordIsCurrent "EXCEPT" <*> isClickHouseExceptStart)
+            when isExcept do
+                excluded <- lift (expectWordCI "EXCEPT" *> parseClickHouseExceptCols)
+                modified <- lift (finishWildcardMod base excluded [])
+                lift (parseClickHouseWildcardMods modified) >>= earlyExit
+            nextParen <- lift ((== Just TokLParen) . fmap locValue <$> peekTokAt 1)
+            when nextParen $ onWord "REPLACE" do
+                replacements <- parseReplaceItems
+                modified <- finishWildcardMod base [] replacements
+                parseClickHouseWildcardMods modified
+            onWord "APPLY" do
+                (func, prefix) <-
+                    if nextParen
+                        then inParens ((,) <$> parseApplyFunction <*> whenTok TokComma parseApplyPrefix)
+                        else (,Nothing) <$> parseApplyFunction
+                modified <- locatedSpanning (locSpan base) (ExprWildcardApply base func prefix)
+                parseClickHouseWildcardMods modified
+            pure base
+
+        parseApplyFunction = do
+            parsed@(L sp expr) <- parseExpr
+            case expr of
+                ExprColumn name ->
+                    pure
+                        (L sp (ExprCall (L sp (FunctionCall name [] False [] [] Nothing Nothing [] Nothing Nothing Nothing))))
+                ExprCall _ -> pure parsed
+                ExprLambda _ _ -> pure parsed
+                _ -> throwParse ParseUnexpectedToken sp "expected a function or lambda in APPLY"
+
+        parseApplyPrefix = withLocated do
+            mt <- peekTok
+            case mt of
+                Just (L _ (TokLiteral LitString raw)) -> advanceTok $> Literal LitString raw
+                _ -> unexpectedHere "expected a string prefix in APPLY"
 
         isClickHouseExceptStart = do
             m1 <- peekTokAt 1

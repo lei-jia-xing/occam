@@ -62,6 +62,7 @@ import Occam.Frontend.Semantics.DML (
  )
 import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps, replaceFactBarriers)
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
+import Occam.Frontend.Semantics.Pure (dedupPreserve)
 import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
@@ -179,6 +180,10 @@ analyzeStatement ctx stmt =
                 (Just "SELECT INTO outside a standalone query")
             | selectIntoOutsideQuery
             ]
+        indexHintBarriers =
+            [ Core.ScopedBarrier (Core.RelationScope target) Core.UnknownIndexBarrier (Just "INDEXED BY")
+            | target <- dedupPreserve (reverse (vsIndexHints visitor))
+            ]
         txCommitEffs = [Core.TxCommit False | implicitCommit ctx stmt]
         baseFacts =
             Core.SemanticFacts
@@ -186,7 +191,7 @@ analyzeStatement ctx stmt =
                 , Core.factSession = []
                 , Core.factPreTx = txCommitEffs
                 , Core.factPostTx = txCommitEffs
-                , Core.factBarriers = fnBarriers ++ selectIntoOutsideBarriers
+                , Core.factBarriers = fnBarriers ++ selectIntoOutsideBarriers ++ indexHintBarriers
                 , Core.factReadsSessionConfig = readsSessionConfig stmt || vsHasFunction visitor
                 }
         (factsWithBody, inertPragma) = dispatchStatement ctx visitor stmt baseFacts

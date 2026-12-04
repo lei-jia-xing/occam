@@ -135,7 +135,7 @@ plainSelect
         , queryLimitBy = Nothing
         , queryOffset = Nothing
         , queryFetch = Nothing
-        , queryFor = Nothing
+        , queryFor = []
         , querySettings = Nothing
         , queryFormat = Nothing
         }

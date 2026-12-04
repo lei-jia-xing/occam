@@ -87,7 +87,7 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             collectOptionalWith depth acc (AST.insertWith ins)
                 & collectSettings depth (AST.insertSettings ins)
                 & collectInsertSource depth ins
-                & maybe id (collectOnConflict depth . locValue) (AST.insertOnConflict ins)
+                & collectOnConflicts depth (AST.insertOnConflict ins)
                 & maybe id (collectAssignments depth) (AST.insertOnDuplicate ins)
                 & collectReturning depth (AST.insertReturning ins)
 
@@ -145,6 +145,9 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
 
         collectSetItem depth acc (L _ it) =
             collectLocatedExprs depth (AST.setItemValue it) acc
+
+        collectOnConflicts depth clauses acc =
+            Foldable.foldl' (\state (L _ clause) -> collectOnConflict depth clause state) acc clauses
 
         collectOnConflict depth occ acc =
             collectIndexKeyExprs depth (AST.onConflictKeys occ) acc
@@ -424,6 +427,8 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
                     (\(e, _) a -> collectLocatedExpr depth e a)
                     (collectLocatedExpr depth base acc)
                     repls
+            AST.ExprWildcardApply base fn _ ->
+                collectLocatedExpr depth fn (collectLocatedExpr depth base acc)
             AST.ExprListComprehension body _ listExpr mCond ->
                 collectLocatedExpr
                     depth

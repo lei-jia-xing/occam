@@ -68,6 +68,9 @@ sqliteGrammar =
         , gramQuery =
             (gramQuery defaultBaseGrammar)
                 { qryLimitComma = Native
+                , qryTailStyle = TailSQLite
+                , qrySetOperationStyle = SetOperationsSQLite
+                , qryIndexedBy = Native
                 , qryJoinNaturalCross = Native
                 , qryJoinCrossAllowsConstraint = Native
                 }
@@ -77,6 +80,8 @@ sqliteGrammar =
                 , dmlWithReplace = Native
                 , dmlInsertOrAction = Native
                 , dmlOnConflict = Native
+                , dmlMultipleOnConflict = Native
+                , dmlTupleAssignment = Native
                 , dmlReturning = Native
                 , dmlUpdateReturning = Native
                 , dmlUpdateFrom = Native
@@ -86,6 +91,7 @@ sqliteGrammar =
         , gramExpr =
             (gramExpr defaultBaseGrammar)
                 { exprEmptyInList = Native
+                , exprSqlitePredicates = Native
                 , exprAggregateFilter = Native
                 , exprNullsOrder = Native
                 , exprBitwiseGenericPrec = True

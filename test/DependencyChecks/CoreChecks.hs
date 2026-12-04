@@ -68,7 +68,22 @@ import TestSupport (emptySemanticFacts)
 
 checks :: [TestTree]
 checks =
-    [ testCase "schema collisions and quoted PostgreSQL identities stay distinct" $ do
+    [ testCase "SQLite INDEXED BY retains index creation in the query's dependency closure" $ do
+        let sql =
+                BSC.unlines
+                    [ "CREATE TABLE t(a INT);"
+                    , "CREATE INDEX i ON t(a);"
+                    , "CREATE TABLE unrelated(a INT);"
+                    , "SELECT a FROM t INDEXED BY i;"
+                    ]
+        graph <- analyzeWith (defaultParseOptions SQLite) sql
+        assertBool
+            "required index is a dependency"
+            (has (StatementId 2) (dependenciesFor (StatementId 4) graph))
+        assertBool
+            "unrelated table does not become a dependency"
+            (not (has (StatementId 3) (dependenciesFor (StatementId 4) graph)))
+    , testCase "schema collisions and quoted PostgreSQL identities stay distinct" $ do
         let sql =
                 BSC.unlines
                     [ "CREATE TABLE sales.\"Order.Item\" (id INT);"

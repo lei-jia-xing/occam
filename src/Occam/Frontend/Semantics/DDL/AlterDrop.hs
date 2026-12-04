@@ -457,7 +457,8 @@ alterChange ctx visitor table actionSpan action =
                     dedupPreserve
                         [ col
                         | L _ asgn <- assigns
-                        , Just name <- [nameFromAST ctx IdentColumn (locValue (AST.assignTarget asgn))]
+                        , targetName <- AST.assignmentTargetNames asgn
+                        , Just name <- [nameFromAST ctx IdentColumn (locValue targetName)]
                         , Just col <- [listToMaybe (reverse (Core.nameParts name))]
                         ]
                 readFacts = visitorReads visitor [] Core.ReadData

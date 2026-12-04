@@ -91,8 +91,16 @@ parseCreateTable = do
             else whenWordTok "PARTITION" \tok -> do
                 _ <- requireSupport (tblPartitionOf . gramTable) (locSpan tok) "PARTITION OF"
                 parsePartitionOf (locSpan tok)
+    sqlite <- allowSupport (tblOptSqliteStrict . tblOptions . gramTable)
+    let emptyTail = CreateTableTail [] Nothing [] Nothing Nothing Nothing Nothing
     tailInfo <-
-        execStateT parseCreateTableTail (CreateTableTail [] Nothing [] Nothing Nothing Nothing Nothing)
+        if sqlite
+            then do
+                options <- whenTokenStartsTableOption
+                case options of
+                    Just opts -> pure emptyTail {cttOptions = reverse opts}
+                    Nothing -> execStateT parseCreateTableTail emptyTail
+            else execStateT parseCreateTableTail emptyTail
     when (hasParens && isJust (cttAs tailInfo)) $
         void (requireSupport (tblCtasColumnList . gramTable) (locSpan name) "CTAS column list")
     let hasBody =
@@ -117,6 +125,12 @@ parseCreateTable = do
             , createTableAs = cttAs tailInfo
             , createTableWithData = cttWithData tailInfo
             }
+    where
+        whenTokenStartsTableOption = do
+            startsOption <- maybe False (wordIn ["STRICT", "WITHOUT"]) <$> currentHeadWord
+            if startsOption
+                then Just <$> parseCommaSeparated parseTableOption
+                else pure Nothing
 
 parsePartitionOf :: ByteSpan -> P (Located TablePartition)
 parsePartitionOf startSp = do
@@ -200,18 +214,17 @@ parseCreateTableTail =
                         engTok <- expectWordCI "ENGINE"
                         unexpectedUnsupported engTok "ENGINE clause is not supported"
                 parseCreateTableTail
-        Nothing -> pure ()
-        Just _ ->
-            lift peekTok >>= \case
-                Just (L _ TokComma) -> do
-                    option <- lift (advanceTok *> parseTableOption)
-                    modify' (\s -> s {cttOptions = option : cttOptions s})
-                    parseCreateTableTail
-                Just (L _ (TokWord _)) -> do
-                    option <- lift parseTableOption
-                    modify' (\s -> s {cttOptions = option : cttOptions s})
-                    parseCreateTableTail
-                _ -> lift (unexpectedHere "expected table options, AS query, or end of statement")
+        Just _ -> collectOption
+        Nothing -> do
+            comma <- lift ((== Just TokComma) <$> peekToken)
+            mysqlOptions <-
+                lift ((== EngineTableOption) <$> asksGrammar (tblOptEngineMode . tblOptions . gramTable))
+            when (comma && mysqlOptions) (lift advanceTok *> collectOption)
+    where
+        collectOption = do
+            option <- lift parseTableOption
+            modify' (\s -> s {cttOptions = option : cttOptions s})
+            parseCreateTableTail
 
 parseTableElement :: P (Located TableElement)
 parseTableElement = do

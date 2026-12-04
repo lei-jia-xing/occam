@@ -14,7 +14,7 @@ module Occam.Frontend.Semantics.DML (
 import Control.Applicative ((<|>))
 import Data.Foldable qualified as Foldable
 import Data.List (unsnoc)
-import Data.Maybe (isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text.Encoding qualified as TE
 import Occam.Core.Schema qualified as Core
@@ -46,6 +46,7 @@ import Occam.Frontend.Semantics.Query (
     addUnmodeledBarriers,
     findSource,
     fromSources,
+    queryOutputColumns,
     sourceFromName,
     tableFactorSource,
     tableWithJoinsSources,
@@ -87,26 +88,32 @@ insertConflict ins
         AST.InsertOrAbort -> Core.ConflictError
         AST.InsertOrFail -> Core.ConflictError
     | isJust (AST.insertOnDuplicate ins) = Core.ConflictUpdate
-    | Just (L _ occ) <- AST.insertOnConflict ins = case AST.onConflictAction occ of
-        AST.OnConflictDoNothing -> Core.ConflictIgnore
-        AST.OnConflictDoUpdate _ _ -> Core.ConflictUpdate
+    | any isConflictUpdate (AST.insertOnConflict ins) = Core.ConflictUpdate
+    | not (null (AST.insertOnConflict ins)) = Core.ConflictIgnore
     | otherwise = Core.ConflictError
+    where
+        isConflictUpdate (L _ clause) = case AST.onConflictAction clause of
+            AST.OnConflictDoUpdate _ _ -> True
+            AST.OnConflictDoNothing -> False
 
 insertColumns :: AnalysisContext -> AST.InsertStmt -> [Core.Ident]
 insertColumns ctx ins =
     let explicit = map (canonicalIdent ctx IdentColumn . locValue) (AST.insertColumns ins)
-        extra = case (AST.insertOnDuplicate ins, AST.insertOnConflict ins) of
-            (Just assigns, _) -> assignTargetCols assigns
-            (_, Just (L _ occ)) -> case AST.onConflictAction occ of
-                AST.OnConflictDoUpdate assigns _ -> assignTargetCols assigns
-                AST.OnConflictDoNothing -> []
+        namedSource = case (locValue <$> AST.insertColumnOrder ins, AST.insertSource ins) of
+            (Just AST.InsertByName, AST.InsertQuery (L _ query)) -> fromMaybe [] (queryOutputColumns ctx query)
             _ -> []
-     in dedupPreserve (explicit ++ extra)
+        onDuplicate = maybe [] assignTargetCols (AST.insertOnDuplicate ins)
+        onConflict = concatMap conflictTargetCols (AST.insertOnConflict ins)
+     in dedupPreserve (explicit ++ namedSource ++ onDuplicate ++ onConflict)
     where
+        conflictTargetCols (L _ clause) = case AST.onConflictAction clause of
+            AST.OnConflictDoUpdate assigns _ -> assignTargetCols assigns
+            AST.OnConflictDoNothing -> []
         assignTargetCols assigns =
             [ col
             | L _ asgn <- assigns
-            , Just name <- [nameFromAST ctx IdentColumn (locValue (AST.assignTarget asgn))]
+            , target <- AST.assignmentTargetNames asgn
+            , Just name <- [nameFromAST ctx IdentColumn (locValue target)]
             , Just col <- [listToMaybe (reverse (Core.nameParts name))]
             ]
 
@@ -185,10 +192,9 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
             Nothing -> appendFactBarriers [unknownDmlBarrier ctx tblSpan] baseFacts
             Just target ->
                 let reads0 = visitorReads visitor excluded Core.ReadData
-                    reads1 = case (AST.insertOnConflict ins, AST.insertOnDuplicate ins) of
-                        (Just (L _ occ), _) -> mergeTargetReads reads0 target (conflictReadColumns ctx occ)
-                        (_, Just assigns) -> mergeTargetReads reads0 target (duplicateReadColumns ctx ins assigns)
-                        _ -> reads0
+                    conflictReads = concatMap (conflictReadColumns ctx . locValue) (AST.insertOnConflict ins)
+                    duplicateReads = maybe [] (duplicateReadColumns ctx ins) (AST.insertOnDuplicate ins)
+                    reads1 = mergeTargetReads reads0 target (dedupPreserve (conflictReads ++ duplicateReads))
                     dw =
                         Core.DataWrite
                             { Core.dataWriteTarget = target
@@ -233,8 +239,8 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                     [(src, Just (tsSpan p))]
             _ -> [(src, Nothing) | L _ tr <- targetItems, src <- tableWithJoinsSources ctx tr]
         assignments =
-            mapMaybe
-                (assignmentColumnTarget . locValue . AST.assignTarget . locValue)
+            concatMap
+                (mapMaybe (assignmentColumnTarget . locValue) . AST.assignmentTargetNames . locValue)
                 (AST.updateAssignments upd)
         attributed =
             [ (src, mDesig, cols, unqualCols)
@@ -395,7 +401,8 @@ mergeColumns ctx m = dedupPreserve (concatMap clauseCols (AST.mergeClauses m))
             AST.MergeUpdate assigns ->
                 [ col
                 | L _ asgn <- assigns
-                , Just name <- [nameFromAST ctx IdentColumn (locValue (AST.assignTarget asgn))]
+                , targetName <- AST.assignmentTargetNames asgn
+                , Just name <- [nameFromAST ctx IdentColumn (locValue targetName)]
                 , Just col <- [listToMaybe (reverse (Core.nameParts name))]
                 ]
             AST.MergeInsert cols _ ->

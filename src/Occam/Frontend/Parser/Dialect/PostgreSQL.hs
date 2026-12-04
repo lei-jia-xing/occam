@@ -132,6 +132,8 @@ postgresqlGrammar =
                 , qryGroupingSetsCubeRollup = Native
                 , qrySelectIntoMode = SelectIntoTable
                 , qryFetch = Native
+                , qryTailStyle = TailPostgreSQL
+                , qryCteSearchCycle = Native
                 , qryRowLocking =
                     RowLockingGrammar
                         { lockSupported = Native
@@ -150,6 +152,10 @@ postgresqlGrammar =
         , gramDml =
             (gramDml defaultBaseGrammar)
                 { dmlOnConflict = Native
+                , dmlInsertRequireInto = True
+                , dmlInsertOverriding = Native
+                , dmlReturningAliases = Native
+                , dmlTupleAssignment = Native
                 , dmlOnConflictOnConstraint = Native
                 , dmlReturning = Native
                 , dmlUpdateReturning = Native
@@ -164,6 +170,8 @@ postgresqlGrammar =
         , gramExpr =
             (gramExpr defaultBaseGrammar)
                 { exprColonCast = Native
+                , exprPowerRightAssociative = False
+                , exprSimilarTo = Native
                 , exprCompositeWildcard = Native
                 , exprPositionIn = Native
                 , exprPositionInAllowCompare = True

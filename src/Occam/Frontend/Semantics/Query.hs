@@ -158,6 +158,7 @@ data VisitorState = VisitorState
     , vsSequences :: !(Maybe SequenceState)
     , vsUserVars :: ![Core.Ident]
     , vsTypeNames :: ![Core.Name]
+    , vsIndexHints :: ![Core.NameRef]
     }
 
 type VisitM = State VisitorState
@@ -193,6 +194,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsSequences = mSeq
         , vsUserVars = []
         , vsTypeNames = []
+        , vsIndexHints = []
         }
 
 -- | Run the scoped AST visitor over a top-level statement.
@@ -391,7 +393,7 @@ visitInsert ins = do
                 traverse_ visitLocatedExpr mWhere
     forM_ (AST.insertOnDuplicate ins) $
         traverse_ (visitLocatedExpr . AST.assignValue . locValue)
-    traverse_ (visitLocatedExpr . AST.selectItemExpr . locValue) (AST.insertReturning ins)
+    visitReturning (Just tblName) (AST.insertReturningAliases ins) (AST.insertReturning ins)
     when (isJust (AST.insertWith ins)) popCteScope
 
 visitUpdate :: AST.UpdateStmt -> VisitM ()
@@ -406,7 +408,12 @@ visitUpdate upd = do
     forM_ (AST.updateLimit upd) \(L _ lim) -> do
         visitLocatedExpr (AST.limitFirst lim)
         traverse_ visitLocatedExpr (AST.limitSecond lim)
-    traverse_ (visitLocatedExpr . AST.selectItemExpr . locValue) (AST.updateReturning upd)
+    let target = do
+            L _ table <- listToMaybe (AST.fromItems (AST.updateTargets upd))
+            case locValue (AST.tableRefSource table) of
+                AST.TableSourceName name -> Just (locValue name)
+                _ -> Nothing
+    visitReturning target (AST.updateReturningAliases upd) (AST.updateReturning upd)
     when (isJust (AST.updateWith upd)) popCteScope
 
 visitDelete :: AST.DeleteStmt -> VisitM ()
@@ -429,6 +436,7 @@ visitDelete del = do
         else forM_ (AST.deleteTargets del) \(L _ dt) -> do
             let L sp name = AST.deleteTargetName dt
             recordRelationWith (relationRef ctx name) sp 0 Nothing False
+    recordIndexHint (locValue (AST.deleteTable del)) (AST.deleteIndexHint del)
     traverse_ visitFromClause (AST.deleteFromTables del)
     traverse_ visitFromClause (AST.deleteUsing del)
     traverse_ visitLocatedExpr (AST.deleteWhere del)
@@ -436,7 +444,10 @@ visitDelete del = do
     forM_ (AST.deleteLimit del) \(L _ lim) -> do
         visitLocatedExpr (AST.limitFirst lim)
         traverse_ visitLocatedExpr (AST.limitSecond lim)
-    traverse_ (visitLocatedExpr . AST.selectItemExpr . locValue) (AST.deleteReturning del)
+    visitReturning
+        (Just (locValue (AST.deleteTable del)))
+        (AST.deleteReturningAliases del)
+        (AST.deleteReturning del)
     when (isJust (AST.deleteWith del)) popCteScope
 
 visitMerge :: AST.MergeStmt -> VisitM ()
@@ -465,8 +476,34 @@ visitMerge m = do
             AST.MergeInsertDefaultValues -> pure ()
             AST.MergeDelete -> pure ()
             AST.MergeDoNothing -> pure ()
-    traverse_ (visitLocatedExpr . AST.selectItemExpr . locValue) (AST.mergeReturning m)
+    visitReturning
+        (Just (locValue (AST.mergeTarget m)))
+        (AST.mergeReturningAliases m)
+        (AST.mergeReturning m)
     when (isJust (AST.mergeWith m)) popCteScope
+
+visitReturning ::
+    Maybe AST.Name -> [Located AST.ReturningAlias] -> [Located AST.SelectItem] -> VisitM ()
+visitReturning target aliases items
+    | null aliases = visitItems
+    | otherwise = do
+        ctx <- gets vsContext
+        parent <- currentAliasScope
+        existing <- gets vsAliases
+        let scope = Seq.length existing
+            entry = AliasScope (Just parent) [] Nothing Nothing 0
+            targetParts = nameParts ctx IdentRelation =<< target
+        modify'
+            (\s -> s {vsAliases = existing Seq.|> entry, vsAliasScopeStack = scope : vsAliasScopeStack s})
+        forM_ aliases \(L _ alias) -> do
+            let name = case alias of
+                    AST.ReturningOld n -> n
+                    AST.ReturningNew n -> n
+            recordAlias (AST.Alias name []) (map Core.identText <$> targetParts)
+        visitItems
+        modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
+    where
+        visitItems = traverse_ (visitLocatedExpr . AST.selectItemExpr . locValue) items
 
 visitCreate :: AST.CreateStmt -> VisitM ()
 visitCreate cr = case locValue (AST.createObject cr) of
@@ -766,6 +803,7 @@ visitSelectCore sc = do
                         modify' (\s -> s {vsUnmodeledTableSource = True})
                     AST.ExprWildcardModifier (L _ inner) _ _ ->
                         recordWholeRow inner
+                    AST.ExprWildcardApply (L _ inner) _ _ -> recordWholeRow inner
                     _ -> pure ()
              in recordWholeRow (locValue (AST.selectItemExpr si))
     case AST.selectQuantifier sc of
@@ -810,6 +848,9 @@ visitTableRef ref = do
             (AST.tableRefOnly ref)
             (AST.tableRefAlias ref)
             (AST.tableRefSource ref)
+    case locValue (AST.tableRefSource ref) of
+        AST.TableSourceName (L _ name) -> recordIndexHint name (AST.tableRefIndexHint ref)
+        _ -> pure ()
     forM_ (AST.tableRefSample ref) \(L _ smp) -> do
         visitLocatedExpr (AST.tableSampleAmount smp)
         traverse_ visitLocatedExpr (AST.tableSampleRepeatable smp)
@@ -821,6 +862,14 @@ visitTableRef ref = do
         case AST.joinConstraint j of
             Just (AST.JoinOn e) -> visitLocatedExpr e
             _ -> pure ()
+
+recordIndexHint :: AST.Name -> Maybe (Located AST.SqliteIndexHint) -> VisitM ()
+recordIndexHint table hint = forM_ hint \case
+    L _ (AST.IndexedBy _) -> do
+        ctx <- gets vsContext
+        forM_ (relationRef ctx table) \ref ->
+            modify' (\s -> s {vsIndexHints = ref : vsIndexHints s})
+    L _ AST.NotIndexed -> pure ()
 
 visitTableSource ::
     Bool -> Int -> Bool -> Maybe (Located AST.Alias) -> Located AST.TableSource -> VisitM ()
@@ -1005,6 +1054,7 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprInterval e _ -> visitLocatedExpr e
         AST.ExprWildcardModifier base _ repls ->
             visitLocatedExpr base >> traverse_ (visitLocatedExpr . fst) repls
+        AST.ExprWildcardApply base fn _ -> visitLocatedExpr base >> visitLocatedExpr fn
         AST.ExprListComprehension body _ listExpr mCond ->
             visitLocatedExpr body >> visitLocatedExpr listExpr >> traverse_ visitLocatedExpr mCond
         _ -> pure ()
@@ -1162,6 +1212,8 @@ queryBodyOutputColumns :: AnalysisContext -> AST.QueryBody -> Maybe [Core.Ident]
 queryBodyOutputColumns ctx = \case
     AST.QueryBodySelect sc -> selectOutputColumns ctx sc
     AST.QueryBodyParen (L _ q) -> queryOutputColumns ctx q
+    AST.QueryBodySet AST.SetUnionByName _ (L _ left) (L _ right) ->
+        dedupPreserve <$> ((++) <$> queryBodyOutputColumns ctx left <*> queryBodyOutputColumns ctx right)
     AST.QueryBodySet _ _ (L _ left) (L _ right) -> do
         cols <- queryBodyOutputColumns ctx left
         case queryBodyOutputColumns ctx right of
@@ -1187,6 +1239,7 @@ selectItemNonStarExpr si = case locValue (AST.selectItemExpr si) of
     AST.ExprQualifiedStar _ -> Nothing
     AST.ExprFieldStar _ -> Nothing
     AST.ExprWildcardModifier {} -> Nothing
+    AST.ExprWildcardApply {} -> Nothing
     e -> Just e
 
 -- | Classify a standalone query's 'Core.ReadMode' ('ReadRowCount', 'ReadRowExistence', or 'ReadData').
@@ -1196,7 +1249,7 @@ classifyQueryReadMode ctx query st
         || not (null (AST.queryOrderBy query))
         || isJust (AST.queryLimitBy query)
         || isJust (AST.queryFetch query)
-        || isJust (AST.queryFor query)
+        || not (null (AST.queryFor query))
         || isJust (AST.querySettings query)
         || isJust (AST.queryFormat query)
         || vsUnmodeledTableSource st
@@ -1263,7 +1316,7 @@ classifyQueryReadMode ctx query st
                         , isNothing (AST.queryLimit subq)
                         , isNothing (AST.queryOffset subq)
                         , isNothing (AST.queryFetch subq)
-                        , isNothing (AST.queryFor subq)
+                        , null (AST.queryFor subq)
                         , isNothing (AST.querySettings subq)
                         , isNothing (AST.queryFormat subq)
                         , AST.QueryBodySelect inner <- locValue (AST.queryBody subq) ->

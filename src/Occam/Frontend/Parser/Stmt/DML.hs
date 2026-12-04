@@ -13,6 +13,7 @@ module Occam.Frontend.Parser.Stmt.DML (
     parseUpdateFrom,
     parseDeleteFrom,
     parseMergeFrom,
+    parseAssignmentList,
     parseUse,
 ) where
 
@@ -59,16 +60,39 @@ parseInsertFrom isReplace start mWith = do
                         onWord "REPLACE" (pure InsertOrReplace)
                         lift (unexpectedHere "expected ABORT, FAIL, IGNORE, REPLACE, or ROLLBACK after INSERT OR")
                     locatedSpanning (locSpan orTok) action
-    _ <- matchWordCI "INTO"
+    requiresInto <- asksGrammar (dmlInsertRequireInto . gramDml)
+    if requiresInto then void (expectWordCI "INTO") else void (matchWordCI "INTO")
     table <- parseName
     partitions <-
         fromMaybe [] <$> whenWordTok "PARTITION" \pTok -> do
             _ <- requireSupport (dmlInsertPartition . gramDml) (locSpan pTok) "INSERT ... PARTITION"
             parseParenList parseNamePart
-    alias <- parseOptionalAlias False
+    columnOrderEnabled <- allowSupport (dmlInsertColumnOrder . gramDml)
+    overrideEnabled <- allowSupport (dmlInsertOverriding . gramDml)
+    nextWord <- fmap asciiUpperBS <$> currentHeadWord
+    let startsOption = case nextWord of
+            Just "BY" -> columnOrderEnabled
+            Just "OVERRIDING" -> overrideEnabled
+            _ -> False
+    alias <- if startsOption then pure Nothing else parseOptionalAlias False
+    columnOrder <-
+        if columnOrderEnabled
+            then whenWordTok "BY" \tok -> do
+                order <- evalContT do
+                    onWord "NAME" (pure InsertByName)
+                    lift (expectWordCI "POSITION" $> InsertByPosition)
+                locatedSpanning (locSpan tok) order
+            else pure Nothing
     opening <- peekToken
     parenQuery <- if opening == Just TokLParen then queryStartsAt 1 else pure False
     columns <- if parenQuery then pure [] else parseOptionalColumnNames
+    overriding <- whenWordTok "OVERRIDING" \tok -> do
+        _ <- requireSupport (dmlInsertOverriding . gramDml) (locSpan tok) "INSERT ... OVERRIDING"
+        value <- evalContT do
+            onWord "SYSTEM" (pure InsertOverrideSystem)
+            lift (expectWordCI "USER" $> InsertOverrideUser)
+        _ <- expectWordCI "VALUE"
+        locatedSpanning (locSpan tok) value
     settings <-
         fromMaybe [] <$> whenWordTok "SETTINGS" \sTok -> do
             _ <- requireSupport (qrySettings . gramQuery) (locSpan sTok) "INSERT ... SETTINGS"
@@ -99,18 +123,19 @@ parseInsertFrom isReplace start mWith = do
                 parseAlias True
         _ -> pure Nothing
     (onConflictClause, onDuplicateClause) <-
-        fromMaybe (Nothing, Nothing) <$> whenWordTok "ON" \tok -> evalContT do
+        fromMaybe ([], Nothing) <$> whenWordTok "ON" \tok -> evalContT do
             onWord "CONFLICT" do
                 _ <- requireSupport (dmlOnConflict . gramDml) (locSpan tok) "ON CONFLICT"
                 clause <- parseOnConflictClause (locSpan tok)
-                pure (Just clause, Nothing)
+                clauses <- parseConflictTail clause
+                pure (clause : clauses, Nothing)
             lift do
                 _ <- expectWordCI "DUPLICATE"
                 _ <- requireSupport (dmlOnDuplicateKey . gramDml) (locSpan tok) "ON DUPLICATE KEY UPDATE"
                 expectWordsCI ["KEY", "UPDATE"]
                 assignments <- parseAssignmentList
-                pure (Nothing, Just assignments)
-    returning <- parseOptionalReturning
+                pure ([], Just assignments)
+    (returningAliases, returning) <- parseOptionalReturning
     locatedSpanning
         start
         InsertStmt
@@ -120,11 +145,14 @@ parseInsertFrom isReplace start mWith = do
             , insertPartitions = partitions
             , insertAlias = alias
             , insertColumns = columns
+            , insertColumnOrder = columnOrder
+            , insertOverride = overriding
             , insertSettings = settings
             , insertSource = source
             , insertValuesAlias = valuesAlias
             , insertOnConflict = onConflictClause
             , insertOnDuplicate = onDuplicateClause
+            , insertReturningAliases = returningAliases
             , insertReturning = returning
             , insertReplace = isReplace
             }
@@ -156,25 +184,57 @@ parseOnConflictClause start = do
             OnConflictDoUpdate <$> parseAssignmentList <*> whenWord "WHERE" parseExpr
     locatedSpanning start (OnConflictClause constraint keys whereExpr action)
 
-parseOptionalReturning :: P [Located SelectItem]
+parseConflictTail :: Located OnConflictClause -> P [Located OnConflictClause]
+parseConflictTail previous =
+    fromMaybe [] <$> whenWordTok "ON" \tok -> do
+        _ <- requireSupport (dmlMultipleOnConflict . gramDml) (locSpan tok) "multiple ON CONFLICT clauses"
+        when (null (onConflictKeys (locValue previous))) $
+            throwParse ParseUnexpectedToken (locSpan tok) "only the final ON CONFLICT may omit its target"
+        _ <- expectWordCI "CONFLICT"
+        clause <- parseOnConflictClause (locSpan tok)
+        (clause :) <$> parseConflictTail clause
+
+parseOptionalReturning :: P ([Located ReturningAlias], [Located SelectItem])
 parseOptionalReturning = parseOptionalReturningFor False
 
-parseOptionalReturningFor :: Bool -> P [Located SelectItem]
+parseOptionalReturningFor :: Bool -> P ([Located ReturningAlias], [Located SelectItem])
 parseOptionalReturningFor isUpdate =
-    fromMaybe [] <$> whenWordTok "RETURNING" \tok -> do
+    fromMaybe ([], []) <$> whenWordTok "RETURNING" \tok -> do
         _ <-
             requireSupport
                 ((if isUpdate then dmlUpdateReturning else dmlReturning) . gramDml)
                 (locSpan tok)
                 (if isUpdate then "UPDATE ... RETURNING" else "RETURNING")
-        parseCommaSeparated parseSelectItem
+        aliases <-
+            fromMaybe [] <$> whenWordTok "WITH" \withTok -> do
+                _ <- requireSupport (dmlReturningAliases . gramDml) (locSpan withTok) "RETURNING WITH"
+                entries <- parseParenList parseReturningAlias
+                when (length (filter isOld entries) > 1 || length (filter (not . isOld) entries) > 1) $
+                    throwParse ParseUnexpectedToken (locSpan withTok) "duplicate OLD or NEW in RETURNING WITH"
+                pure entries
+        (aliases,) <$> parseCommaSeparated parseSelectItem
+    where
+        parseReturningAlias = withLocated do
+            constructor <- evalContT do
+                onWord "OLD" (pure ReturningOld)
+                lift (expectWordCI "NEW" $> ReturningNew)
+            constructor <$> (expectWordCI "AS" *> parseNamePart)
+        isOld (L _ (ReturningOld _)) = True
+        isOld _ = False
 
 parseAssignmentList :: P [Located Assignment]
 parseAssignmentList = parseCommaSeparated parseAssignment
 
 parseAssignment :: P (Located Assignment)
 parseAssignment = withLocated do
-    target <- parseName
+    target <- withLocated do
+        row <- (== Just TokLParen) <$> peekToken
+        if row
+            then do
+                sp <- currentSpan
+                _ <- requireSupport (dmlTupleAssignment . gramDml) sp "row assignment"
+                AssignRow <$> parseParenList (withLocated (Name . pure <$> parseNamePart))
+            else AssignColumn <$> parseName
     _ <- expectTok TokEq
     Assignment target <$> parseExpr
 
@@ -202,7 +262,7 @@ parseUpdateFrom start mWith = do
     limitClause <- whenWordTok "LIMIT" \tok -> do
         _ <- requireSupport (dmlUpdateOrderLimit . gramDml) (locSpan tok) "UPDATE ... LIMIT"
         parseLimitClause
-    returning <- parseOptionalReturningFor True
+    (returningAliases, returning) <- parseOptionalReturningFor True
     locatedSpanning
         start
         UpdateStmt
@@ -214,6 +274,7 @@ parseUpdateFrom start mWith = do
             , updateWhere = whereExpr
             , updateOrderBy = orderBy
             , updateLimit = limitClause
+            , updateReturningAliases = returningAliases
             , updateReturning = returning
             }
     where
@@ -225,8 +286,18 @@ parseUpdateFrom start mWith = do
                     "UPDATE ... ONLY"
                     "UPDATE table * descendant marker"
             alias <- parseOptionalAlias False
+            indexHint <- parseSqliteIndexHint
             pure
-                (TableRef isOnly (L (locSpan name) (TableSourceName name)) includeDescendants alias False Nothing [])
+                ( TableRef
+                    isOnly
+                    (L (locSpan name) (TableSourceName name))
+                    includeDescendants
+                    alias
+                    False
+                    Nothing
+                    indexHint
+                    []
+                )
 
 -- | Parse single-table DELETE or either MySQL/MariaDB multi-table form.
 parseDeleteFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located DeleteStmt)
@@ -269,6 +340,7 @@ parseDeleteFrom start mWith = do
                 fromClause <- expectWordCI "FROM" *> parseFromClause
                 pure
                     (False, False, deleteTargetName (locValue first), Nothing, first : rest, Just fromClause, Nothing)
+    indexHint <- parseSqliteIndexHint
     whereExpr <- whenWord "WHERE" parseExpr
     let isMysqlMultiTable = multiTableDelete && (isJust usingClause || isJust fromTables)
     orderBy <-
@@ -288,7 +360,7 @@ parseDeleteFrom start mWith = do
                 "multi-table DELETE does not support LIMIT in MySQL/MariaDB"
         _ <- requireSupport (dmlDeleteOrderLimit . gramDml) (locSpan tok) "DELETE ... LIMIT"
         parseLimitClause
-    returning <- parseOptionalReturning
+    (returningAliases, returning) <- parseOptionalReturning
     when (isMysqlMultiTable && not (null returning)) $
         throwParse ParseUnsupported start "multi-table DELETE does not support RETURNING in MariaDB/MySQL"
     locatedSpanning
@@ -300,11 +372,13 @@ parseDeleteFrom start mWith = do
             , deleteTargets = targets
             , deleteTable = table
             , deleteAlias = alias
+            , deleteIndexHint = indexHint
             , deleteFromTables = fromTables
             , deleteUsing = usingClause
             , deleteWhere = whereExpr
             , deleteOrderBy = orderBy
             , deleteLimit = limitClause
+            , deleteReturningAliases = returningAliases
             , deleteReturning = returning
             }
     where
@@ -327,7 +401,7 @@ parseMergeFrom start mWith = do
     _ <- expectWordCI "ON"
     onExpr <- parseExpr
     clauses <- parseMergeClauses
-    returning <- parseOptionalReturning
+    (returningAliases, returning) <- parseOptionalReturning
     locatedSpanning
         start
         MergeStmt
@@ -338,6 +412,7 @@ parseMergeFrom start mWith = do
             , mergeSource = source
             , mergeOn = onExpr
             , mergeClauses = clauses
+            , mergeReturningAliases = returningAliases
             , mergeReturning = returning
             }
 

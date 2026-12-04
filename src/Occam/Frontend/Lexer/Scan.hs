@@ -426,20 +426,21 @@ scanAll profile kwTable bs = do
             , hasByteAt (i + 1) 120 || hasByteAt (i + 1) 88
             , Just b2 <- byteAt (i + 2)
             , isAsciiHexDigit b2 =
-                scanWhile isAsciiHexDigit (i + 2)
-            | at i == 48
+                scanDigits isAsciiHexDigit (i + 2)
+            | not (lexSqliteNumberLiterals lp)
+            , at i == 48
             , hasByteAt (i + 1) 98 || hasByteAt (i + 1) 66
             , Just b2 <- byteAt (i + 2)
             , isAsciiBinDigit b2 =
                 scanWhile isAsciiBinDigit (i + 2)
             | otherwise =
-                let !intEnd = scanWhile isAsciiDigit (i + 1)
+                let !intEnd = scanDigits isAsciiDigit i
                  in if hasByteAt intEnd 46 && not (hasByteAt (intEnd + 1) 46)
-                        then scanNumberExponent (scanWhile isAsciiDigit (intEnd + 1))
+                        then scanNumberExponent (scanDigits isAsciiDigit (intEnd + 1))
                         else scanNumberExponent intEnd
 
         scanNumberFraction !digitStart =
-            scanNumberExponent (scanWhile isAsciiDigit digitStart)
+            scanNumberExponent (scanDigits isAsciiDigit digitStart)
 
         scanNumberExponent !idx
             | hasByteAt idx 101 || hasByteAt idx 69 =
@@ -448,9 +449,19 @@ scanAll profile kwTable bs = do
                             then idx + 2
                             else idx + 1
                  in case byteAt afterExp of
-                        Just b | isAsciiDigit b -> scanWhile isAsciiDigit afterExp
+                        Just b | isAsciiDigit b -> scanDigits isAsciiDigit afterExp
                         _ -> idx
             | otherwise = idx
+
+        scanDigits digit !start
+            | not (lexSqliteNumberLiterals lp) = scanWhile digit start
+            | Just b <- byteAt start, digit b = more (start + 1)
+            | otherwise = start
+            where
+                more !idx = case byteAt idx of
+                    Just b | digit b -> more (idx + 1)
+                    Just 95 | Just next <- byteAt (idx + 1), digit next -> more (idx + 2)
+                    _ -> idx
 
         scanWordCont !idx
             | idx >= len = idx
@@ -463,7 +474,9 @@ scanAll profile kwTable bs = do
                     then (== TokDot) <$> previousToken
                     else pure False
             let !endPos = if fieldIndex then scanWhile isAsciiDigit (i + 1) else scanNumber i
-            emitSpan i endPos (TokLiteral LitNumber (slice i endPos))
+            if fieldIndex
+                then emitSpan i endPos (TokLiteral LitNumber (slice i endPos))
+                else emitNumber i endPos
 
         scanLeadingDotNumber !i = do
             prev <- previousToken
@@ -471,7 +484,14 @@ scanAll profile kwTable bs = do
                 then emitSpan i (i + 1) TokDot
                 else
                     let !endPos = scanNumberFraction (i + 1)
-                     in emitSpan i endPos (TokLiteral LitNumber (slice i endPos))
+                     in emitNumber i endPos
+
+        emitNumber !start !endPos
+            | lexSqliteNumberLiterals lp
+            , let wordEnd = scanWordCont endPos
+            , wordEnd > endPos =
+                emitSpan start wordEnd (TokUnknown (slice start wordEnd))
+            | otherwise = emitSpan start endPos (TokLiteral LitNumber (slice start endPos))
 
         scanAsciiIdentifier !i =
             let !endPos = scanWordCont (i + 1)
@@ -503,7 +523,9 @@ scanAll profile kwTable bs = do
             44 -> emitSpan i (i + 1) TokComma
             59 -> emitSpan i (i + 1) TokSemicolon
             43 -> emitSpan i (i + 1) TokPlus
-            47 -> emitSpan i (i + 1) TokSlash
+            47
+                | lexSlashSlashDivision lp && hasByteAt (i + 1) 47 -> emitOp i 2
+                | otherwise -> emitSpan i (i + 1) TokSlash
             46
                 | lexDotColon lp && hasByteAt (i + 1) 58 -> emitSpan i (i + 2) TokDotColon
                 | hasByteAt (i + 1) 46 -> emitOp i 2

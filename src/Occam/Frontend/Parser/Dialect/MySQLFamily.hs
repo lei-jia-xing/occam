@@ -120,6 +120,7 @@ mysqlFamilyGrammar =
         , gramExpr =
             (gramExpr defaultBaseGrammar)
                 { exprColonEqAssign = Native
+                , exprWordArithmetic = Native
                 , exprCharsetStringIntroducer = Native
                 , exprPositionIn = Native
                 , exprOverRestrictedFuncs = OverFuncRestricted mysqlFamilyWindowAggFuncs

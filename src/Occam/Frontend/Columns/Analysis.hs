@@ -506,6 +506,7 @@ queryProjectionRows :: Int -> TokenTable -> AST.Query -> Maybe [ProjectionRow]
 queryProjectionRows shift table = bodyRows . locValue . AST.queryBody
     where
         bodyRows = \case
+            AST.QueryBodySet AST.SetUnionByName _ _ _ -> Nothing
             AST.QueryBodySet _ _ left right -> (++) <$> bodyRows (locValue left) <*> bodyRows (locValue right)
             AST.QueryBodyParen inner -> queryProjectionRows shift table (locValue inner)
             AST.QueryBodySelect core -> selectRow core
@@ -524,6 +525,7 @@ queryProjectionRows shift table = bodyRows . locValue . AST.queryBody
             AST.ExprQualifiedStar _ -> False
             AST.ExprFieldStar _ -> False
             AST.ExprWildcardModifier {} -> False
+            AST.ExprWildcardApply {} -> False
             AST.ExprParen inner -> explicitExpr (locValue inner)
             AST.ExprCall (L _ call) ->
                 all ((`notElem` ["columns", "unnest"]) . T.toLower . unquoteNamePart . locValue) $
@@ -559,7 +561,12 @@ localProjections rules tokens stmt = case stmt of
             , L _ cte <- AST.withCtes withClause
             , let relation = Core.Name [canonicalIdentWith rules IdentRelation (locValue (AST.cteName cte))]
             , AST.CteQuery (L _ inner) <- [locValue (AST.cteBody cte)]
-            , projection <- named relation (AST.cteColumns cte) inner ++ ctes inner
+            , projection <-
+                [ result
+                | isNothing (AST.cteSearch cte) && isNothing (AST.cteCycle cte)
+                , result <- named relation (AST.cteColumns cte) inner
+                ]
+                    ++ ctes inner
             ]
 
 commonWidth :: [Vector a] -> Maybe Int
@@ -812,6 +819,8 @@ collectStmtStars dialect rules = walkStmt Set.empty
                         combineStar [([], True), walkExpr ctes inner]
                     AST.ExprWildcardModifier (L _ base) _ repls ->
                         combineStar (walkStar base : [walkExpr ctes (locValue e) | (e, _) <- repls])
+                    AST.ExprWildcardApply (L _ base) (L _ fn) _ ->
+                        combineStar [walkStar base, walkExpr ctes fn]
                     other -> walkExpr ctes other
 
         qualifiedStar entries qName = case namePartsWith rules IdentRelation qName of
@@ -959,6 +968,8 @@ collectStmtStars dialect rules = walkStmt Set.empty
             AST.ExprInterval (L _ e) _ -> walkExpr ctes e
             AST.ExprWildcardModifier (L _ base) _ repls ->
                 combineStar (walkExpr ctes base : [walkExpr ctes (locValue e) | (e, _) <- repls])
+            AST.ExprWildcardApply (L _ base) (L _ fn) _ ->
+                combineStar [walkExpr ctes base, walkExpr ctes fn]
             AST.ExprListComprehension (L _ body) _ (L _ listExpr) mCond ->
                 combineStar
                     [ walkExpr ctes body

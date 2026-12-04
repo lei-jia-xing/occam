@@ -218,6 +218,7 @@ foldExprChildren step expr st = case expr of
     AST.ExprParen (L _ e) -> step e st
     AST.ExprCollate (L _ e) _ -> step e st
     AST.ExprInterval (L _ e) _ -> step e st
+    AST.ExprWildcardApply (L _ base) (L _ fn) _ -> step fn (step base st)
     AST.ExprWildcardModifier (L _ base) _ repls ->
         Foldable.foldl' (\a (L _ e, _) -> step e a) (step base st) repls
     AST.ExprListComprehension (L _ body) _ (L _ listExpr) mCond ->

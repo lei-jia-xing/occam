@@ -483,6 +483,9 @@ visitExpr visitQuery expr@(L sp node) = do
         AST.ExprWildcardModifier base _ repls -> do
             visitExpr visitQuery base
             forM_ repls (visitExpr visitQuery . fst)
+        AST.ExprWildcardApply base fn _ -> do
+            visitExpr visitQuery base
+            visitExpr visitQuery fn
         AST.ExprListComprehension body _ listExpr mCond -> do
             visitExpr visitQuery body
             visitExpr visitQuery listExpr

@@ -285,6 +285,8 @@ visitExprSeq ctx sp expr st0 =
             AST.ExprParen (L s e) -> visitExprSeq ctx s e st1
             AST.ExprCollate (L s e) _ -> visitExprSeq ctx s e st1
             AST.ExprInterval (L s e) _ -> visitExprSeq ctx s e st1
+            AST.ExprWildcardApply (L s1 base) (L s2 fn) _ ->
+                visitExprSeq ctx s2 fn (visitExprSeq ctx s1 base st1)
             AST.ExprWildcardModifier (L s base) _ repls ->
                 Foldable.foldl'
                     (\acc (L sr er, _) -> visitExprSeq ctx sr er acc)

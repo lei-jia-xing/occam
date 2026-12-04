@@ -95,6 +95,37 @@ tests =
         , builtinFunctionSemanticsTests
         , phase4And5ScopedBarrierTests
         , round2AuditSemanticsTests
+        , grammarRegressionSemantics
+        ]
+
+grammarRegressionSemantics :: TestTree
+grammarRegressionSemantics =
+    testGroup
+        "dependencies of reviewed grammar forms"
+        [ testCase "SQLite visits every conflict arm and identifies its possible update" $ do
+            facts <-
+                parseSingleFacts
+                    SQLite
+                    "INSERT INTO t(c) VALUES(1) ON CONFLICT(a) DO NOTHING ON CONFLICT(b) DO UPDATE SET d=e;"
+            case writeFacts facts of
+                [dw] -> do
+                    assertEqual "conflict action" (InsertWrite ConflictUpdate) (dataWriteKind dw)
+                    assertEqual "write columns" [Ident "c", Ident "d"] (dataWriteColumns dw)
+                    assertEqual
+                        "conflict reads"
+                        [Ident "a", Ident "b", Ident "e"]
+                        (concatMap readColumns (dataWriteReads dw))
+                other -> assertFailure ("expected one write, got " <> show other)
+        , testCase "PostgreSQL row assignments keep every target column" $ do
+            facts <- parseSingleFacts PostgreSQL "UPDATE t SET (a,b) = (SELECT c,d FROM u);"
+            case writeFacts facts of
+                [dw] -> assertEqual "assigned columns" [Ident "a", Ident "b"] (dataWriteUnqualifiedColumns dw)
+                other -> assertFailure ("expected one write, got " <> show other)
+        , testCase "DuckDB BY NAME binds the query's output names" $ do
+            facts <- parseSingleFacts DuckDB "INSERT INTO t BY NAME SELECT 1 AS b, 2 AS a;"
+            case writeFacts facts of
+                [dw] -> assertEqual "named insert columns" [Ident "b", Ident "a"] (dataWriteColumns dw)
+                other -> assertFailure ("expected one write, got " <> show other)
         ]
 
 round2AuditSemanticsTests :: TestTree

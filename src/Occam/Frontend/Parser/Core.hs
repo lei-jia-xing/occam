@@ -706,6 +706,8 @@ tokenStartsBareAliasP mt = case mt of
             qry <- asksGrammar gramQuery
             util <- asksGrammar gramUtility
             case upper of
+                "INDEXED" | isSupported (qryIndexedBy qry) -> not <$> wordIsAt 1 "BY"
+                "POSITIONAL" | isSupported (qryJoinPositional qry) -> not <$> wordIsAt 1 "JOIN"
                 "ASOF" -> pure (not (isSupported (qryJoinAsof qry)))
                 "FULL" | not (isSupported (qryJoinFull qry)) -> pure True
                 "FORMAT" -> pure (not (isSupported (qryFormat qry)))

@@ -86,6 +86,7 @@ clickhouseGrammar =
                 , qryLimitBy = Native
                 , qryQualify = Native
                 , qryLimitComma = Native
+                , qryTailStyle = TailClickHouse
                 , qryTrailingComma = TrailingCommaUnaliasedOnly
                 , qryFromFinal = Native
                 , qryFromSampleClickHouse = Native
@@ -103,6 +104,7 @@ clickhouseGrammar =
         , gramExpr =
             (gramExpr defaultBaseGrammar)
                 { exprColonCast = Native
+                , exprWordArithmetic = Native
                 , exprDotColonCast = Native
                 , exprTupleFieldIndex = Native
                 , exprLambdaArrow = Native

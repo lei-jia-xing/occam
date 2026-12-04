@@ -44,7 +44,8 @@ dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ testCase "MySQL index prefix is a structured IndexKeyPart, not a function call" $ do
+        [ expressionAndSetRegressions
+        , testCase "MySQL index prefix is a structured IndexKeyPart, not a function call" $ do
             table <-
                 expectCreateTable
                     =<< parseSingle
@@ -501,6 +502,61 @@ reviewedRegressions =
         tableElements (L _ (StatementCreate (L _ CreateStmt {createObject = L _ (CreateTableObject table)}))) =
             map locValue (createTableElements table)
         tableElements _ = []
+
+expressionAndSetRegressions :: TestTree
+expressionAndSetRegressions =
+    testGroup
+        "operator grouping and literal spans"
+        [ testCase "SQLite compound selects group from the left" $ do
+            let sql = "SELECT 1 UNION SELECT 2 INTERSECT SELECT 2;"
+            stmt <- parseSingle sqliteProfile sql
+            case locValue stmt of
+                StatementQuery (L _ query) -> case locValue (queryBody query) of
+                    QueryBodySet SetIntersect SetDefault (L leftSp (QueryBodySet SetUnion SetDefault _ _)) (L rightSp _) -> do
+                        assertSlice sql leftSp "SELECT 1 UNION SELECT 2"
+                        assertSlice sql rightSp "SELECT 2"
+                    other -> assertFailure ("expected INTERSECT with a left UNION, got " <> show other)
+                other -> assertFailure ("expected SELECT, got " <> show other)
+        , testCase "SQLite postfix null tests consume the full expression" $
+            forM_ [("ISNULL", False), ("NOTNULL", True), ("NOT NULL", True)] \(op, negated) -> do
+                let expr = "NULL " <> op
+                    sql = "SELECT " <> expr <> ";"
+                core <- parseSelect sqliteProfile sql
+                case selectItems core of
+                    [L _ (SelectItem (L sp (ExprIsNull neg (L _ ExprNull))) Nothing _)] -> do
+                        assertEqual "null test negation" negated neg
+                        assertSlice sql sp expr
+                    other -> assertFailure ("expected a null test without a projection alias, got " <> show other)
+        , testCase "SQLite digit separators stay inside the numeric literal" $
+            forM_ ["1_000", "0xA_B", "1e1_0", ".5_0"] \raw -> do
+                let sql = "SELECT " <> raw <> " + 2;"
+                expr <- singleSelectExpr sqliteProfile sql
+                case locValue expr of
+                    ExprBinary OpAdd number rhs -> do
+                        assertNumberLiteral raw number
+                        assertSlice sql (locSpan number) raw
+                        assertNumberLiteral "2" rhs
+                    other -> assertFailure ("expected addition, got " <> show other)
+        , testCase "PostgreSQL and DuckDB exponentiation groups from the left" $
+            forM_ [postgresqlProfile, duckdbProfile] \profile -> do
+                let sql = "SELECT 2 ^ 3 ^ 2;"
+                expr <- singleSelectExpr profile sql
+                case locValue expr of
+                    ExprBinary OpPow (L sp (ExprBinary OpPow a b)) c -> do
+                        assertSlice sql sp "2 ^ 3"
+                        assertNumberLiteral "2" a
+                        assertNumberLiteral "3" b
+                        assertNumberLiteral "2" c
+                    other -> assertFailure ("expected left-associative exponentiation, got " <> show other)
+        , testCase "DuckDB integer division shares multiplication precedence" $ do
+            expr <- singleSelectExpr duckdbProfile "SELECT 20 // 3 * 2;"
+            case locValue expr of
+                ExprBinary OpMul (L _ (ExprBinary OpIntDiv a b)) c -> do
+                    assertNumberLiteral "20" a
+                    assertNumberLiteral "3" b
+                    assertNumberLiteral "2" c
+                other -> assertFailure ("expected multiplication of integer division, got " <> show other)
+        ]
 
 -- ---------------------------------------------------------------------------
 -- Grammar-gap regressions (AST structure, spans, and dialect gating)

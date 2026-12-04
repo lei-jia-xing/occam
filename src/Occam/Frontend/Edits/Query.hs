@@ -77,6 +77,7 @@ isTopLevelSelectableQuery q = case locValue (AST.queryBody q) of
             AST.ExprQualifiedStar _ -> True
             AST.ExprFieldStar _ -> True
             AST.ExprWildcardModifier {} -> True
+            AST.ExprWildcardApply {} -> True
             _ -> False
 
 -- | Traverse an 'AST.Query', flagging direct 'AST.SelectCore' projections when @isTopProj@ is 'True'.
@@ -140,6 +141,8 @@ visitQuery visitStmt isTopProj (L qSp q) = do
 singleCteQuery :: AST.Query -> Maybe (Located AST.Query)
 singleCteQuery q
     | Just (L _ AST.WithClause {withRecursive = False, withCtes = [L _ cte]}) <- AST.queryWith q
+    , isNothing (AST.cteSearch cte)
+    , isNothing (AST.cteCycle cte)
     , AST.CteQuery inner <- locValue (AST.cteBody cte) =
         Just inner
     | otherwise = Nothing
@@ -497,6 +500,7 @@ selectItemSpan ctx ti (L itemSp item) = case AST.selectItemAlias item of
         L _ (AST.ExprQualifiedStar _) -> Just (absTuple ctx itemSp)
         L _ (AST.ExprFieldStar base) -> exprSpan ctx ti base >> Just (absTuple ctx itemSp)
         L _ (AST.ExprWildcardModifier {}) -> Just (absTuple ctx itemSp)
+        L _ (AST.ExprWildcardApply {}) -> Just (absTuple ctx itemSp)
         e -> exprSpan ctx ti e
     Just alias -> do
         (s, _) <- exprSpan ctx ti (AST.selectItemExpr item)

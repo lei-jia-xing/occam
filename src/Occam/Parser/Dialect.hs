@@ -72,6 +72,8 @@ data LexicalProfile = LexicalProfile
     , lexNestedBlockComments :: !Bool
     , lexHashComments :: !Bool
     , lexSlashSlashComments :: !Bool
+    , lexSlashSlashDivision :: !Bool
+    , lexSqliteNumberLiterals :: !Bool
     , lexDashDashRequiresSpace :: !Bool
     , lexConditionalComments :: !Bool
     , lexEscapeStrings :: !Bool
@@ -208,6 +210,8 @@ postgresqlProfile =
                 , lexNestedBlockComments = True
                 , lexHashComments = False
                 , lexSlashSlashComments = False
+                , lexSlashSlashDivision = False
+                , lexSqliteNumberLiterals = False
                 , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
                 , lexEscapeStrings = True
@@ -284,6 +288,8 @@ mysqlSharedLexical =
         , lexNestedBlockComments = False
         , lexHashComments = True
         , lexSlashSlashComments = False
+        , lexSlashSlashDivision = False
+        , lexSqliteNumberLiterals = False
         , lexDashDashRequiresSpace = True
         , lexConditionalComments = True
         , lexEscapeStrings = False
@@ -403,6 +409,8 @@ sqliteProfile =
                 , lexNestedBlockComments = False
                 , lexHashComments = False
                 , lexSlashSlashComments = False
+                , lexSlashSlashDivision = False
+                , lexSqliteNumberLiterals = True
                 , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
                 , lexEscapeStrings = False
@@ -481,6 +489,8 @@ duckdbProfile =
                 , lexNestedBlockComments = True
                 , lexHashComments = False
                 , lexSlashSlashComments = False
+                , lexSlashSlashDivision = True
+                , lexSqliteNumberLiterals = False
                 , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
                 , lexEscapeStrings = True
@@ -560,6 +570,8 @@ clickhouseProfile =
                 , lexNestedBlockComments = True
                 , lexHashComments = False
                 , lexSlashSlashComments = True
+                , lexSlashSlashDivision = False
+                , lexSqliteNumberLiterals = False
                 , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
                 , lexEscapeStrings = False

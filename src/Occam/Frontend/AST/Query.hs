@@ -4,6 +4,9 @@ module Occam.Frontend.AST.Query (
     WithClause (..),
     Cte (..),
     CteBody (..),
+    CteSearch (..),
+    CteSearchOrder (..),
+    CteCycle (..),
     MaterializedHint (..),
     QueryBody (..),
     SetOperator (..),
@@ -16,6 +19,7 @@ module Occam.Frontend.AST.Query (
     GroupByItem (..),
     FromClause (..),
     TableRef (..),
+    SqliteIndexHint (..),
     TableSample (..),
     TableSource (..),
     JoinClause (..),
@@ -50,7 +54,7 @@ data Query = Query
     , queryLimitBy :: !(Maybe (Located LimitByClause))
     , queryOffset :: !(Maybe (Located Expr))
     , queryFetch :: !(Maybe (Located FetchClause))
-    , queryFor :: !(Maybe (Located ForClause))
+    , queryFor :: ![Located ForClause]
     , querySettings :: !(Maybe (Located [Located SettingItem]))
     , queryFormat :: !(Maybe (Located NamePart))
     }
@@ -77,6 +81,8 @@ data Cte = Cte
     , cteColumns :: ![Located NamePart]
     , cteMaterialized :: !(Maybe MaterializedHint)
     , cteBody :: !(Located CteBody)
+    , cteSearch :: !(Maybe (Located CteSearch))
+    , cteCycle :: !(Maybe (Located CteCycle))
     }
     deriving (Eq, Show)
 
@@ -84,6 +90,22 @@ data Cte = Cte
 data CteBody
     = CteQuery !(Located Query)
     | CteStatement !(Located Statement)
+    deriving (Eq, Show)
+
+-- | PostgreSQL recursive traversal order and its generated output column.
+data CteSearch = CteSearch !CteSearchOrder ![Located NamePart] !(Located NamePart)
+    deriving (Eq, Show)
+
+data CteSearchOrder = CteSearchBreadthFirst | CteSearchDepthFirst
+    deriving (Eq, Show)
+
+-- | PostgreSQL recursive cycle detection and its two generated output columns.
+data CteCycle = CteCycle
+    { cteCycleKeys :: ![Located NamePart]
+    , cteCycleMark :: !(Located NamePart)
+    , cteCycleValues :: !(Maybe (Located Expr, Located Expr))
+    , cteCyclePath :: !(Located NamePart)
+    }
     deriving (Eq, Show)
 
 -- | Optional request to materialize or avoid materializing a CTE.
@@ -109,6 +131,7 @@ data QueryBody
 -- | Set-combination operator joining two query bodies.
 data SetOperator
     = SetUnion
+    | SetUnionByName
     | SetIntersect
     | SetExcept
     deriving (Eq, Ord, Show)
@@ -192,8 +215,13 @@ data TableRef = TableRef
     , tableRefAlias :: !(Maybe (Located Alias))
     , tableRefFinal :: !Bool
     , tableRefSample :: !(Maybe (Located TableSample))
+    , tableRefIndexHint :: !(Maybe (Located SqliteIndexHint))
     , tableRefJoins :: ![Located JoinClause]
     }
+    deriving (Eq, Show)
+
+-- | SQLite plan requirement for a named table.
+data SqliteIndexHint = IndexedBy !(Located NamePart) | NotIndexed
     deriving (Eq, Show)
 
 {- | A TABLESAMPLE clause.  'tableSamplePercent' records a trailing @%@ on
@@ -238,6 +266,7 @@ data JoinKind
     | JoinRight
     | JoinFull
     | JoinCross
+    | JoinPositional
     | JoinAsof !Bool
     | JoinArray !Bool
     deriving (Eq, Ord, Show)

@@ -8,7 +8,7 @@ module SyntaxAlignmentChecks (tests) where
 import ExtraEngineOracles (ExtraOracles)
 import PgQueryOracle (isPgQueryAvailable)
 import SyntaxAlignmentChecks.Corpus (realFuzzCorpusAlignment, regressionCorpusAlignment)
-import SyntaxAlignmentChecks.Differential (differentialFuzzTests)
+import SyntaxAlignmentChecks.Differential (differentialFuzzTests, grammarRegressionTests)
 import Test.Tasty (TestTree, testGroup)
 
 tests :: ExtraOracles -> IO TestTree
@@ -19,5 +19,6 @@ tests extraOracles = do
             "Multi-engine syntax alignment"
             [ realFuzzCorpusAlignment pgAvail extraOracles
             , regressionCorpusAlignment pgAvail extraOracles
+            , grammarRegressionTests pgAvail extraOracles
             , differentialFuzzTests pgAvail extraOracles
             ]

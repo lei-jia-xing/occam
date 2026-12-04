@@ -423,8 +423,8 @@ testUpdateAndDeleteEdits = do
 
 testSetOperationEdits :: IO ()
 testSetOperationEdits = do
-    let checkSetOps sql expected = do
-            (_, edits) <- firstUnitEdits PostgreSQL False sql
+    let checkSetOps dialect sql expected = do
+            (_, edits) <- firstUnitEdits dialect False sql
             applied <-
                 traverse
                     (applyEdit sql)
@@ -433,17 +433,27 @@ testSetOperationEdits = do
                     , parserEditLabel e `elem` ["simplify-set_operation_left", "simplify-set_operation_right"]
                     ]
             assertEqual (BSC.unpack sql) expected applied
-    checkSetOps "SELECT 1 UNION ALL SELECT 2;" ["SELECT 1;", "SELECT 2;"]
-    checkSetOps "(SELECT 1) UNION ALL (SELECT 2);" ["(SELECT 1);", "(SELECT 2);"]
+    checkSetOps PostgreSQL "SELECT 1 UNION ALL SELECT 2;" ["SELECT 1;", "SELECT 2;"]
+    checkSetOps PostgreSQL "(SELECT 1) UNION ALL (SELECT 2);" ["(SELECT 1);", "(SELECT 2);"]
     checkSetOps
+        PostgreSQL
         "SELECT 1 UNION ALL SELECT 2 ORDER BY 1 LIMIT 1;"
         ["SELECT 1 ORDER BY 1 LIMIT 1;", "SELECT 2 ORDER BY 1 LIMIT 1;"]
     checkSetOps
+        PostgreSQL
         "SELECT 999 AS noise UNION ALL (SELECT 888 AS noise) UNION ALL SELECT 42 AS target;"
         [ "SELECT 999 AS noise UNION ALL (SELECT 888 AS noise);"
         , "SELECT 42 AS target;"
         , "SELECT 999 AS noise UNION ALL SELECT 42 AS target;"
         , "(SELECT 888 AS noise) UNION ALL SELECT 42 AS target;"
+        ]
+    checkSetOps
+        SQLite
+        "SELECT 1 UNION SELECT 2 INTERSECT SELECT 2;"
+        [ "SELECT 1 UNION SELECT 2;"
+        , "SELECT 2;"
+        , "SELECT 1 INTERSECT SELECT 2;"
+        , "SELECT 2 INTERSECT SELECT 2;"
         ]
 
 testDistinctGroupOrderEdits :: IO ()

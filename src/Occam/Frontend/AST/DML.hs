@@ -2,10 +2,15 @@
 module Occam.Frontend.AST.DML (
     InsertStmt (..),
     InsertOrAction (..),
+    InsertColumnOrder (..),
+    InsertOverride (..),
+    ReturningAlias (..),
     InsertSource (..),
     OnConflictClause (..),
     OnConflictAction (..),
     Assignment (..),
+    AssignmentTarget (..),
+    assignmentTargetNames,
     UpdateStmt (..),
     DeleteStmt (..),
     DeleteTarget (..),
@@ -16,7 +21,7 @@ module Occam.Frontend.AST.DML (
 
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
-import Occam.Frontend.Span (Located)
+import Occam.Frontend.Span (Located (..))
 
 -- | INSERT/REPLACE with optional conflict, row alias, and RETURNING clauses.
 data InsertStmt = InsertStmt
@@ -26,14 +31,29 @@ data InsertStmt = InsertStmt
     , insertPartitions :: ![Located NamePart]
     , insertAlias :: !(Maybe (Located Alias))
     , insertColumns :: ![Located NamePart]
+    , insertColumnOrder :: !(Maybe (Located InsertColumnOrder))
+    , insertOverride :: !(Maybe (Located InsertOverride))
     , insertSettings :: ![Located SettingItem]
     , insertSource :: !InsertSource
     , insertValuesAlias :: !(Maybe (Located Alias))
-    , insertOnConflict :: !(Maybe (Located OnConflictClause))
+    , insertOnConflict :: ![Located OnConflictClause]
     , insertOnDuplicate :: !(Maybe [Located Assignment])
+    , insertReturningAliases :: ![Located ReturningAlias]
     , insertReturning :: ![Located SelectItem]
     , insertReplace :: !Bool
     }
+    deriving (Eq, Show)
+
+-- | DuckDB column binding policy when explicitly requested.
+data InsertColumnOrder = InsertByName | InsertByPosition
+    deriving (Eq, Show)
+
+-- | PostgreSQL identity override policy.
+data InsertOverride = InsertOverrideSystem | InsertOverrideUser
+    deriving (Eq, Show)
+
+-- | Explicit PostgreSQL aliases for the pre- and post-modification rows.
+data ReturningAlias = ReturningOld !(Located NamePart) | ReturningNew !(Located NamePart)
     deriving (Eq, Show)
 
 -- | SQLite @INSERT OR <action>@ conflict resolution modifier.
@@ -71,10 +91,19 @@ data OnConflictAction
     deriving (Eq, Show)
 
 data Assignment = Assignment
-    { assignTarget :: !(Located Name)
+    { assignTarget :: !(Located AssignmentTarget)
     , assignValue :: !(Located Expr)
     }
     deriving (Eq, Show)
+
+-- | One target column or a parenthesized list assigned as a row.
+data AssignmentTarget = AssignColumn !(Located Name) | AssignRow ![Located Name]
+    deriving (Eq, Show)
+
+assignmentTargetNames :: Assignment -> [Located Name]
+assignmentTargetNames assignment = case assignTarget assignment of
+    L _ (AssignColumn name) -> [name]
+    L _ (AssignRow names) -> names
 
 -- | UPDATE target, assignments, FROM, WHERE, ORDER BY, LIMIT, and RETURNING.
 data UpdateStmt = UpdateStmt
@@ -86,6 +115,7 @@ data UpdateStmt = UpdateStmt
     , updateWhere :: !(Maybe (Located Expr))
     , updateOrderBy :: ![Located OrderItem]
     , updateLimit :: !(Maybe (Located LimitClause))
+    , updateReturningAliases :: ![Located ReturningAlias]
     , updateReturning :: ![Located SelectItem]
     }
     deriving (Eq, Show)
@@ -98,11 +128,13 @@ data DeleteStmt = DeleteStmt
     , deleteTargets :: ![Located DeleteTarget]
     , deleteTable :: !(Located Name)
     , deleteAlias :: !(Maybe (Located Alias))
+    , deleteIndexHint :: !(Maybe (Located SqliteIndexHint))
     , deleteFromTables :: !(Maybe FromClause)
     , deleteUsing :: !(Maybe FromClause)
     , deleteWhere :: !(Maybe (Located Expr))
     , deleteOrderBy :: ![Located OrderItem]
     , deleteLimit :: !(Maybe (Located LimitClause))
+    , deleteReturningAliases :: ![Located ReturningAlias]
     , deleteReturning :: ![Located SelectItem]
     }
     deriving (Eq, Show)
@@ -123,6 +155,7 @@ data MergeStmt = MergeStmt
     , mergeSource :: !(Located TableRef)
     , mergeOn :: !(Located Expr)
     , mergeClauses :: ![Located MergeClause]
+    , mergeReturningAliases :: ![Located ReturningAlias]
     , mergeReturning :: ![Located SelectItem]
     }
     deriving (Eq, Show)

@@ -136,6 +136,7 @@ data Expr
     | ExprIsNormalized !Bool !(Maybe NormalizationForm) !(Located Expr)
     | ExprSpecialFunc !SpecialFuncCall
     | ExprWildcardModifier !(Located Expr) ![Located NamePart] ![(Located Expr, Located NamePart)]
+    | ExprWildcardApply !(Located Expr) !(Located Expr) !(Maybe (Located Literal))
     | ExprListComprehension !(Located Expr) !(Located NamePart) !(Located Expr) !(Maybe (Located Expr))
     | ExprInterval !(Located Expr) !(Maybe (Located ByteString))
     deriving (Eq, Show)
@@ -163,6 +164,7 @@ data BinaryOp
     | OpSub
     | OpMul
     | OpDiv
+    | OpIntDiv
     | OpMod
     | OpPow
     | OpConcat
@@ -191,6 +193,7 @@ data LikeOp
     | LikeILike
     | LikeGlob
     | LikeRegexp
+    | LikeSimilar
     deriving (Eq, Ord, Show)
 
 -- | ANY/ALL/SOME quantifier for a comparison against a query or array.

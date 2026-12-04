@@ -32,6 +32,8 @@ module Occam.Parser.Grammar (
     ValuesRowStyle (..),
     TableValuedFuncPolicy (..),
     QueryGrammar (..),
+    QueryTailStyle (..),
+    SetOperationStyle (..),
     DmlGrammar (..),
     NamedArgStyle (..),
     OverFuncRestriction (..),
@@ -400,6 +402,14 @@ data SelectIntoMode
     | SelectIntoVariables
     deriving (Eq, Ord, Show, Read, Enum, Bounded)
 
+-- | Dialect rules for the order of pagination and locking clauses.
+data QueryTailStyle = TailMySQL | TailSQLite | TailPostgreSQL | TailDuckDB | TailClickHouse
+    deriving (Eq, Ord, Show)
+
+-- | Dialect rules for grouping set operations and matching result columns.
+data SetOperationStyle = SetOperationsStandard | SetOperationsSQLite | SetOperationsDuckDB
+    deriving (Eq, Ord, Show)
+
 {- | Declarative @SELECT@ / @VALUES@ / @JOIN@ / @FROM@ grammar rules.
 Upstream doc: https://www.postgresql.org/docs/18/sql-select.html
 Upstream source: REL_18_0 gram.y#L12823,#L13011; mysql-8.4.11 sql_yacc.yy#L9672; mariadb-11.4.13 sql_yacc.yy#L8657; version-3.53.3 parse.y#L609; v1.5.5 parser.cpp#L221; v26.8.7.19-lts ParserSelectQuery.cpp#L249,#L536,#L653
@@ -421,6 +431,11 @@ data QueryGrammar = QueryGrammar
     , qrySelectIntoInSubquery :: !Support
     , qryLimitComma :: !Support
     , qryFetch :: !Support
+    , qryTailStyle :: !QueryTailStyle
+    , qrySetOperationStyle :: !SetOperationStyle
+    , qryCteSearchCycle :: !Support
+    , qryIndexedBy :: !Support
+    , qryJoinPositional :: !Support
     , qryRowLocking :: !RowLockingGrammar
     , qryTrailingComma :: !SelectTrailingCommaRule
     , qryValuesStyle :: !ValuesRowStyle
@@ -455,6 +470,12 @@ data DmlGrammar = DmlGrammar
     , dmlInsertValuesRowAlias :: !Support
     , dmlInsertRowStyle :: !ValuesRowStyle
     , dmlOnConflict :: !Support
+    , dmlMultipleOnConflict :: !Support
+    , dmlInsertRequireInto :: !Bool
+    , dmlInsertOverriding :: !Support
+    , dmlInsertColumnOrder :: !Support
+    , dmlReturningAliases :: !Support
+    , dmlTupleAssignment :: !Support
     , dmlOnConflictOnConstraint :: !Support
     , dmlOnDuplicateKey :: !Support
     , dmlReturning :: !Support
@@ -531,6 +552,10 @@ data ExprGrammar = ExprGrammar
     , exprNullsOrder :: !Support
     , exprNamedArgStyle :: !NamedArgStyle
     , exprCaretIsBitXor :: !Bool
+    , exprPowerRightAssociative :: !Bool
+    , exprWordArithmetic :: !Support
+    , exprSqlitePredicates :: !Support
+    , exprSimilarTo :: !Support
     , exprBitwiseGenericPrec :: !Bool
     , exprNotForbidsHigherPrec :: !Bool
     , exprStarModifiers :: !StarModifierStyle
@@ -977,6 +1002,11 @@ defaultBaseGrammar =
                 , qrySelectIntoInSubquery = Native
                 , qryLimitComma = Unsupported
                 , qryFetch = Unsupported
+                , qryTailStyle = TailMySQL
+                , qrySetOperationStyle = SetOperationsStandard
+                , qryCteSearchCycle = Unsupported
+                , qryIndexedBy = Unsupported
+                , qryJoinPositional = Unsupported
                 , qryRowLocking =
                     RowLockingGrammar
                         { lockSupported = Unsupported
@@ -1013,6 +1043,12 @@ defaultBaseGrammar =
                 , dmlInsertValuesRowAlias = Unsupported
                 , dmlInsertRowStyle = ValuesParenRow
                 , dmlOnConflict = Unsupported
+                , dmlMultipleOnConflict = Unsupported
+                , dmlInsertRequireInto = False
+                , dmlInsertOverriding = Unsupported
+                , dmlInsertColumnOrder = Unsupported
+                , dmlReturningAliases = Unsupported
+                , dmlTupleAssignment = Unsupported
                 , dmlOnConflictOnConstraint = Unsupported
                 , dmlOnDuplicateKey = Unsupported
                 , dmlReturning = Unsupported
@@ -1055,6 +1091,10 @@ defaultBaseGrammar =
                 , exprNullsOrder = Unsupported
                 , exprNamedArgStyle = NamedArgNone
                 , exprCaretIsBitXor = False
+                , exprPowerRightAssociative = True
+                , exprWordArithmetic = Unsupported
+                , exprSqlitePredicates = Unsupported
+                , exprSimilarTo = Unsupported
                 , exprBitwiseGenericPrec = False
                 , exprNotForbidsHigherPrec = False
                 , exprStarModifiers = StarModifierNone

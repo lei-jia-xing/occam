@@ -1,11 +1,12 @@
 -- | Differential syntax properties and targeted SQL grammar generators.
-module SyntaxAlignmentChecks.Differential (differentialFuzzTests) where
+module SyntaxAlignmentChecks.Differential (differentialFuzzTests, grammarRegressionTests) where
 
 import Control.Exception (bracket)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Either (isLeft, isRight)
+import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Database.SQLite3 qualified as Sqlite
 import ExtraEngineOracles (
@@ -31,11 +32,11 @@ import SyntaxAlignmentChecks.Engine (
     sqlitePrepareSyntaxCheck,
     sqliteSyntaxCheckWithSchema,
  )
-import System.IO.Unsafe (unsafePerformIO)
-import Test.QuickCheck (Gen, Property, counterexample, elements, forAll, oneof)
+import Test.QuickCheck (Gen, Property, counterexample, elements, forAll, ioProperty, oneof)
 import Test.Tasty (TestTree, localOption, testGroup)
-import Test.Tasty.HUnit (assertBool, testCase)
+import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
 import Test.Tasty.QuickCheck (QuickCheckTests (..), testProperty)
+import Text.Read (readMaybe)
 
 -- ---------------------------------------------------------------------------
 -- 3. QuickCheck differential syntax fuzzing (PG, DuckDB, SQLite)
@@ -210,103 +211,151 @@ differentialFuzzTests pgAvail extraOracles =
                ]
         )
 
+grammarRegressionTests :: Bool -> ExtraOracles -> TestTree
+grammarRegressionTests pgAvailable oracles =
+    testGroup "reviewed grammar regressions" $
+        [ checkEngine "SQLite" sqliteProfile sqliteProbe sqliteAccepted sqliteRejected
+        , checkEngine "DuckDB" duckdbProfile duckdbExtractOne duckAccepted misplacedOrder
+        , testCase "SQLite digit separators align with SQLite 3.46 and newer" sqliteNumericSeparators
+        ]
+            ++ [checkEngine "PostgreSQL" postgresqlProfile pgQueryParseCheck pgAccepted pgRejected | pgAvailable]
+            ++ [ checkEngine "MySQL" mysqlProfile (mysqlSyntaxCheckIsolated server) wordArithmetic misplacedOrder
+               | Just server <- [oracleMySQL oracles]
+               ]
+            ++ [ checkEngine "MariaDB" mariadbProfile (mysqlSyntaxCheckIsolated server) wordArithmetic misplacedOrder
+               | Just server <- [oracleMariaDB oracles]
+               ]
+            ++ [ checkEngine
+                    "ClickHouse"
+                    clickhouseProfile
+                    clickhouseSyntaxCheck
+                    (wordArithmetic ++ clickHouseAccepted)
+                    (misplacedOrder ++ ["SELECT * FROM t WHERE b=2 PREWHERE a=1", "SELECT * APPLY(3) FROM t"])
+               | oracleClickHouse oracles
+               ]
+    where
+        checkEngine label profile oracle accepted rejected =
+            testGroup
+                label
+                [ testCase (BSC.unpack sql) $ do
+                    native <- oracle sql
+                    assertEqual ("engine result: " <> show native) expected (isRight native)
+                    let occam = parseScript profile sql
+                    assertEqual ("Occam result: " <> show occam) expected (isRight occam)
+                | (expected, queries) <- [(True, accepted), (False, rejected)]
+                , sql <- queries
+                ]
+        sqliteProbe sql = bracket (Sqlite.open ":memory:") Sqlite.close \db -> do
+            Sqlite.exec db "CREATE TABLE t(a INTEGER PRIMARY KEY,b INT UNIQUE); CREATE INDEX i ON t(b);"
+            sqlitePrepareSyntaxCheck db sql
+        sqliteNumericSeparators = bracket (Sqlite.open ":memory:") Sqlite.close \db -> do
+            let query = "SELECT 1_000 + 2, 0xA_B, 1e1_0"
+                occam = parseScript sqliteProfile query
+            assertBool ("Occam result: " <> show occam) (isRight occam)
+            version <- bracket (Sqlite.prepare db "SELECT sqlite_version()") Sqlite.finalize \stmt -> do
+                assertEqual "SQLite version query returns one row" Sqlite.Row =<< Sqlite.step stmt
+                Sqlite.columnText stmt 0
+            native <- sqlitePrepareSyntaxCheck db query
+            case traverse (readMaybe . T.unpack) (T.splitOn "." version) of
+                Just parts -> assertEqual ("engine result: " <> show native) (parts >= [3, 46, 0 :: Int]) (isRight native)
+                Nothing -> assertBool ("unexpected SQLite version: " <> T.unpack version) False
+        misplacedOrder = ["SELECT 1 LIMIT 1 ORDER BY 1"]
+        wordArithmetic = ["SELECT 7 DIV 2", "SELECT 7 MOD 2"]
+        sqliteAccepted =
+            [ "SELECT 1 IS 1, 1 IS NOT 2, NULL ISNULL, NULL NOTNULL, 1 NOT NULL"
+            , "SELECT 1 UNION SELECT 2 INTERSECT SELECT 2"
+            , "INSERT INTO t VALUES(1,2) ON CONFLICT(a) DO NOTHING ON CONFLICT(b) DO UPDATE SET b=1"
+            , "INSERT INTO t VALUES(1,2) ON CONFLICT(a) DO NOTHING ON CONFLICT DO NOTHING"
+            , "SELECT * FROM t INDEXED BY i"
+            , "SELECT * FROM t NOT INDEXED"
+            , "UPDATE t INDEXED BY i SET (a,b) = (2,3)"
+            , "DELETE FROM t NOT INDEXED"
+            , "CREATE TABLE opts(a INTEGER PRIMARY KEY) STRICT, WITHOUT ROWID"
+            , "CREATE TABLE opts(a INTEGER PRIMARY KEY) WITHOUT ROWID, STRICT"
+            ]
+        sqliteRejected =
+            misplacedOrder
+                ++ [ "SELECT 1__000"
+                   , "SELECT 0x_1"
+                   , "SELECT 1 OFFSET 0"
+                   , "SELECT 1 LIMIT ALL"
+                   , "SELECT 1 INTERSECT ALL SELECT 1"
+                   , "INSERT INTO t VALUES(1,2) ON CONFLICT DO NOTHING ON CONFLICT(b) DO NOTHING"
+                   , "CREATE TABLE opts(a INTEGER PRIMARY KEY) STRICT WITHOUT ROWID"
+                   ]
+        pgAccepted =
+            [ "SELECT 'abc' NOT SIMILAR TO 'd%' ESCAPE '!'"
+            , "SELECT SUBSTRING('abc' SIMILAR 'a%' ESCAPE '!')"
+            , "WITH RECURSIVE x(a) AS (SELECT 1 UNION ALL SELECT a+1 FROM x WHERE a<3) SEARCH DEPTH FIRST BY a SET ord SELECT * FROM x"
+            , "WITH RECURSIVE x(a) AS (SELECT 1 UNION ALL SELECT a+1 FROM x WHERE a<3) CYCLE a SET flag TO 'Y' DEFAULT 'N' USING path SELECT * FROM x"
+            , "INSERT INTO t (a) OVERRIDING SYSTEM VALUE VALUES (1) RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a"
+            , "UPDATE t SET (a,b) = (SELECT 2,3) RETURNING WITH (NEW AS n) n.a"
+            , "SELECT * FROM t JOIN u ON t.a=u.a FOR UPDATE OF t FOR SHARE OF u"
+            , "SELECT * FROM t FOR UPDATE LIMIT 1"
+            , "SELECT 1 OFFSET 0 FETCH FIRST ROW ONLY"
+            ]
+        pgRejected =
+            misplacedOrder
+                ++ [ "INSERT t VALUES (1)"
+                   , "SELECT 1 FETCH FIRST 2 ONLY"
+                   , "SELECT 1 FETCH 2 ROWS ONLY"
+                   , "SELECT 1 LIMIT 3 FETCH FIRST ROW ONLY"
+                   , "SELECT * FROM t FOR UPDATE NOWAIT SKIP LOCKED"
+                   ]
+        duckAccepted =
+            [ "SELECT 20 // 3 * 2"
+            , "SELECT 1 AS a UNION BY NAME SELECT 2 AS b"
+            , "SELECT 1 AS a UNION ALL BY NAME SELECT 2 AS b"
+            , "INSERT INTO t BY NAME SELECT 1 AS a"
+            , "INSERT INTO t BY POSITION (a,b) VALUES (1,2)"
+            , "SELECT * FROM (VALUES(1)) x(a) POSITIONAL JOIN (VALUES(2)) y(b)"
+            , "UPDATE t SET (a,b) = (2,3)"
+            ]
+        clickHouseAccepted =
+            [ "SELECT * APPLY(sum) FROM t"
+            , "SELECT t.* APPLY(sum,'prefix') EXCEPT(a) APPLY(x -> x+1) FROM t"
+            , "SELECT * FROM t PREWHERE a=1 WHERE b=2"
+            ]
+
 propPgDiff :: Gen ByteString -> Property
-propPgDiff gen = forAll gen \sql ->
-    let occamOk = case parseScript postgresqlProfile sql of
-            Right _ -> True
-            Left _ -> False
-        pgRes = unsafePerformIO (pgQueryParseCheck sql)
-        pgOk = case pgRes of
-            Right () -> True
-            Left _ -> False
-     in counterexample
-            ( "PostgreSQL differential mismatch:\n  SQL: "
-                <> BSC.unpack sql
-                <> "\n  Occam: "
-                <> show (parseScript postgresqlProfile sql)
-                <> "\n  libpg_query: "
-                <> show pgRes
-            )
-            (occamOk == pgOk)
+propPgDiff = syntaxProperty "libpg_query" postgresqlProfile pgQueryParseCheck
 
 propDuckDiff :: Gen ByteString -> Property
-propDuckDiff gen = forAll gen \sql ->
-    let occamOk = case parseScript duckdbProfile sql of
-            Right _ -> True
-            Left _ -> False
-        duckRes = unsafePerformIO (duckdbExtractOne sql)
-        duckOk = case duckRes of
-            Right _ -> True
-            Left _ -> False
-     in counterexample
-            ( "DuckDB differential mismatch:\n  SQL: "
-                <> BSC.unpack sql
-                <> "\n  Occam: "
-                <> show (parseScript duckdbProfile sql)
-                <> "\n  DuckDB: "
-                <> show duckRes
-            )
-            (occamOk == duckOk)
+propDuckDiff = syntaxProperty "DuckDB" duckdbProfile duckdbExtractOne
 
 propSqliteDiff :: Gen ByteString -> Property
-propSqliteDiff gen = forAll gen \sql ->
-    let occamOk = case parseScript sqliteProfile sql of
-            Right _ -> True
-            Left _ -> False
-        sqliteRes = unsafePerformIO (sqliteSyntaxCheckWithSchema sql)
-        sqliteOk = case sqliteRes of
-            Right () -> True
-            Left _ -> False
-     in counterexample
-            ( "SQLite differential mismatch:\n  SQL: "
-                <> BSC.unpack sql
-                <> "\n  Occam: "
-                <> show (parseScript sqliteProfile sql)
-                <> "\n  SQLite: "
-                <> show sqliteRes
-            )
-            (occamOk == sqliteOk)
+propSqliteDiff = syntaxProperty "SQLite" sqliteProfile sqliteSyntaxCheckWithSchema
 
 propMysqlFamilyDiff :: String -> DialectProfile -> MysqlServer -> Gen ByteString -> Property
-propMysqlFamilyDiff label profile srv gen = forAll gen \sql ->
-    let occamOk = case parseScript profile sql of
-            Right _ -> True
-            Left _ -> False
-        srvRes = unsafePerformIO (mysqlSyntaxCheckIsolated srv sql)
-        srvOk = case srvRes of
-            Right () -> True
-            Left _ -> False
-     in counterexample
+propMysqlFamilyDiff label profile server =
+    syntaxProperty label profile (mysqlSyntaxCheckIsolated server)
+
+propClickHouseDiff :: Gen ByteString -> Property
+propClickHouseDiff = syntaxProperty "ClickHouse" clickhouseProfile clickhouseSyntaxCheck
+
+syntaxProperty ::
+    (Show err, Show result) =>
+    String ->
+    DialectProfile ->
+    (ByteString -> IO (Either err result)) ->
+    Gen ByteString ->
+    Property
+syntaxProperty label profile oracle gen = forAll gen \sql -> ioProperty do
+    let parsed = parseScript profile sql
+    native <- oracle sql
+    pure $
+        counterexample
             ( label
                 <> " differential mismatch:\n  SQL: "
                 <> BSC.unpack sql
                 <> "\n  Occam: "
-                <> show (parseScript profile sql)
+                <> show parsed
                 <> "\n  "
                 <> label
                 <> ": "
-                <> show srvRes
+                <> show native
             )
-            (occamOk == srvOk)
-
-propClickHouseDiff :: Gen ByteString -> Property
-propClickHouseDiff gen = forAll gen \sql ->
-    let occamOk = case parseScript clickhouseProfile sql of
-            Right _ -> True
-            Left _ -> False
-        chRes = unsafePerformIO (clickhouseSyntaxCheck sql)
-        chOk = case chRes of
-            Right () -> True
-            Left _ -> False
-     in counterexample
-            ( "ClickHouse differential mismatch:\n  SQL: "
-                <> BSC.unpack sql
-                <> "\n  Occam: "
-                <> show (parseScript clickhouseProfile sql)
-                <> "\n  ClickHouse: "
-                <> show chRes
-            )
-            (occamOk == chOk)
+            (isRight parsed == isRight native)
 
 -- ---------------------------------------------------------------------------
 -- Targeted SQL grammar surface generators

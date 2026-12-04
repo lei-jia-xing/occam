@@ -24,7 +24,6 @@ import Data.Functor (void, ($>))
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Occam.Frontend.AST.DDL
-import Occam.Frontend.AST.DML (Assignment (..))
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
@@ -42,6 +41,7 @@ import Occam.Frontend.Parser.DDL.CreateTable (
  )
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query (parseQuery)
+import Occam.Frontend.Parser.Stmt.DML (parseAssignmentList)
 import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan, spanStart)
 import Occam.Parser.Grammar (
     AlterGrammar (..),
@@ -583,7 +583,7 @@ parseAlterAction = withLocated $ evalContT do
             lift (unexpectedHere "expected LOGGED or UNLOGGED after ALTER TABLE ... SET")
     onWordTok "UPDATE" \tok -> do
         _ <- requireSupport (alterTableUpdateDelete . gramAlter) (locSpan tok) "ALTER TABLE ... UPDATE"
-        assignments <- parseAlterAssignmentList
+        assignments <- parseAssignmentList
         partitions <-
             fromMaybe [] <$> whenWord "IN" (expectWordCI "PARTITION" *> parseCommaSeparated parseExpr)
         _ <- expectWordCI "WHERE"
@@ -617,15 +617,6 @@ parseAlterAction = withLocated $ evalContT do
         pgRls tok act = do
             _ <- requireSupport (alterTableRls . gramAlter) (locSpan tok) "ROW LEVEL SECURITY"
             expectWordsCI ["ROW", "LEVEL", "SECURITY"] $> AlterRowLevelSecurity act
-
-parseAlterAssignmentList :: P [Located Assignment]
-parseAlterAssignmentList = parseCommaSeparated parseAlterAssignment
-
-parseAlterAssignment :: P (Located Assignment)
-parseAlterAssignment = withLocated do
-    target <- parseName
-    _ <- expectTok TokEq
-    Assignment target <$> parseExpr
 
 parseAlterAdd :: P AlterAction
 parseAlterAdd = evalContT do

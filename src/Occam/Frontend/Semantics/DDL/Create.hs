@@ -696,7 +696,7 @@ conditionQuery cond =
         , AST.queryLimitBy = Nothing
         , AST.queryOffset = Nothing
         , AST.queryFetch = Nothing
-        , AST.queryFor = Nothing
+        , AST.queryFor = []
         , AST.querySettings = Nothing
         , AST.queryFormat = Nothing
         }
