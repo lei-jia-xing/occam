@@ -105,6 +105,8 @@ clickhouseGrammar =
             (gramExpr defaultBaseGrammar)
                 { exprColonCast = Native
                 , exprWordArithmetic = Native
+                , exprCaret = Unsupported
+                , exprPatternKeywords = Set.fromList ["ILIKE", "NOT ILIKE", "REGEXP"]
                 , exprDotColonCast = Native
                 , exprTupleFieldIndex = Native
                 , exprLambdaArrow = Native

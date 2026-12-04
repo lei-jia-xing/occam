@@ -92,6 +92,8 @@ sqliteGrammar =
             (gramExpr defaultBaseGrammar)
                 { exprEmptyInList = Native
                 , exprSqlitePredicates = Native
+                , exprCaret = Unsupported
+                , exprPatternKeywords = Set.fromList ["GLOB", "NOT GLOB", "REGEXP", "NOT REGEXP"]
                 , exprAggregateFilter = Native
                 , exprNullsOrder = Native
                 , exprBitwiseGenericPrec = True

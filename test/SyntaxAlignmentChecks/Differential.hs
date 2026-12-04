@@ -2,6 +2,7 @@
 module SyntaxAlignmentChecks.Differential (differentialFuzzTests, grammarRegressionTests) where
 
 import Control.Exception (bracket)
+import Control.Monad (forM_, guard)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
@@ -18,7 +19,7 @@ import ExtraEngineOracles (
 import Occam.Frontend.Parser (parseScript)
 import Occam.Parser (SQLDialect (..))
 import Occam.Parser.Dialect (
-    DialectProfile,
+    DialectProfile (dialectId),
     clickhouseProfile,
     duckdbProfile,
     mariadbProfile,
@@ -213,37 +214,51 @@ differentialFuzzTests pgAvail extraOracles =
 
 grammarRegressionTests :: Bool -> ExtraOracles -> TestTree
 grammarRegressionTests pgAvailable oracles =
-    testGroup "reviewed grammar regressions" $
-        [ checkEngine "SQLite" sqliteProfile sqliteProbe sqliteAccepted sqliteRejected
-        , checkEngine "DuckDB" duckdbProfile duckdbExtractOne duckAccepted misplacedOrder
+    testGroup
+        "reviewed grammar regressions"
+        [ checkEngine "SQLite" sqliteProfile (Just sqliteProbe) sqliteAccepted sqliteRejected
+        , checkEngine "DuckDB" duckdbProfile (Just duckdbExtractOne) duckAccepted duckRejected
+        , checkEngine
+            "PostgreSQL"
+            postgresqlProfile
+            (pgQueryParseCheck <$ guard pgAvailable)
+            pgAccepted
+            pgRejected
+        , checkEngine "MySQL" mysqlProfile (mysqlSyntaxCheckIsolated <$> oracleMySQL oracles) [] []
+        , checkEngine "MariaDB" mariadbProfile (mysqlSyntaxCheckIsolated <$> oracleMariaDB oracles) [] []
+        , checkEngine
+            "ClickHouse"
+            clickhouseProfile
+            (clickhouseSyntaxCheck <$ guard (oracleClickHouse oracles))
+            clickHouseAccepted
+            clickHouseRejected
         , testCase "SQLite digit separators align with SQLite 3.46 and newer" sqliteNumericSeparators
         ]
-            ++ [checkEngine "PostgreSQL" postgresqlProfile pgQueryParseCheck pgAccepted pgRejected | pgAvailable]
-            ++ [ checkEngine "MySQL" mysqlProfile (mysqlSyntaxCheckIsolated server) wordArithmetic misplacedOrder
-               | Just server <- [oracleMySQL oracles]
-               ]
-            ++ [ checkEngine "MariaDB" mariadbProfile (mysqlSyntaxCheckIsolated server) wordArithmetic misplacedOrder
-               | Just server <- [oracleMariaDB oracles]
-               ]
-            ++ [ checkEngine
-                    "ClickHouse"
-                    clickhouseProfile
-                    clickhouseSyntaxCheck
-                    (wordArithmetic ++ clickHouseAccepted)
-                    (misplacedOrder ++ ["SELECT * FROM t WHERE b=2 PREWHERE a=1", "SELECT * APPLY(3) FROM t"])
-               | oracleClickHouse oracles
-               ]
     where
+        checkEngine ::
+            (Show err, Show result) =>
+            String ->
+            DialectProfile ->
+            Maybe (ByteString -> IO (Either err result)) ->
+            [ByteString] ->
+            [ByteString] ->
+            TestTree
         checkEngine label profile oracle accepted rejected =
             testGroup
                 label
                 [ testCase (BSC.unpack sql) $ do
-                    native <- oracle sql
-                    assertEqual ("engine result: " <> show native) expected (isRight native)
                     let occam = parseScript profile sql
+                    forM_ oracle \probe -> do
+                        native <- probe sql
+                        assertEqual
+                            ("engine result: " <> show native <> "\nOccam result: " <> show occam)
+                            expected
+                            (isRight native)
                     assertEqual ("Occam result: " <> show occam) expected (isRight occam)
-                | (expected, queries) <- [(True, accepted), (False, rejected)]
-                , sql <- queries
+                | (expected, sql) <-
+                    map (True,) accepted
+                        ++ map (False,) (rejected ++ invalidQueryTails)
+                        ++ [(dialectId profile `elem` targets, input) | (targets, input) <- dialectExamples]
                 ]
         sqliteProbe sql = bracket (Sqlite.open ":memory:") Sqlite.close \db -> do
             Sqlite.exec db "CREATE TABLE t(a INTEGER PRIMARY KEY,b INT UNIQUE); CREATE INDEX i ON t(b);"
@@ -259,8 +274,39 @@ grammarRegressionTests pgAvailable oracles =
             case traverse (readMaybe . T.unpack) (T.splitOn "." version) of
                 Just parts -> assertEqual ("engine result: " <> show native) (parts >= [3, 46, 0 :: Int]) (isRight native)
                 Nothing -> assertBool ("unexpected SQLite version: " <> T.unpack version) False
-        misplacedOrder = ["SELECT 1 LIMIT 1 ORDER BY 1"]
-        wordArithmetic = ["SELECT 7 DIV 2", "SELECT 7 MOD 2"]
+        invalidQueryTails =
+            [ "SELECT 1 LIMIT 1 ORDER BY 1"
+            , "SELECT 1 ORDER BY 1 ORDER BY 1"
+            , "SELECT 1 LIMIT 1 LIMIT 2"
+            ]
+        dialectExamples =
+            [ ([MySQL, MariaDB, ClickHouse], "SELECT 7 DIV 2")
+            , ([MySQL, MariaDB, ClickHouse], "SELECT 7 MOD 2")
+            , ([MySQL, MariaDB], "SELECT 1 XOR 2")
+            , ([PostgreSQL, DuckDB, MySQL, MariaDB], "SELECT 1 ^ 2")
+            , ([SQLite], "SELECT 1 IS 1")
+            , ([SQLite, DuckDB], "SELECT 'a' GLOB 'a'")
+            , ([SQLite], "SELECT 'a' NOT GLOB 'a'")
+            , ([PostgreSQL, DuckDB, ClickHouse], "SELECT 'a' NOT ILIKE 'A'")
+            , ([SQLite, MySQL, MariaDB, ClickHouse], "SELECT 'a' REGEXP 'a'")
+            , ([SQLite, MySQL, MariaDB], "SELECT 'a' NOT REGEXP 'a'")
+            , ([MySQL, MariaDB], "SELECT 'a' RLIKE 'a'")
+            , ([MySQL, MariaDB], "SELECT 'a' NOT RLIKE 'a'")
+            , ([DuckDB], "SELECT 1 AS a UNION ALL BY NAME SELECT 2 AS b")
+            , ([DuckDB], "SELECT * FROM (SELECT 1 AS a) x POSITIONAL JOIN (SELECT 2 AS b) y")
+            , ([ClickHouse], "SELECT * APPLY(sum) FROM (SELECT 1 AS a) s")
+            ]
+        parenthesizedRowCounts =
+            [ "SELECT 1 FETCH FIRST (1 + 2) ROWS ONLY"
+            , "SELECT 1 OFFSET (1 + 2) ROWS"
+            , "SELECT 1 OFFSET 1 + 2"
+            ]
+        malformedRowCounts =
+            [ "SELECT 1 FETCH FIRST 1 + 2 ROWS ONLY"
+            , "SELECT 1 FETCH FIRST 1::INT ROWS ONLY"
+            , "SELECT 1 FETCH FIRST -(1) ROWS ONLY"
+            , "SELECT 1 OFFSET 1 + 2 ROWS"
+            ]
         sqliteAccepted =
             [ "SELECT 1 IS 1, 1 IS NOT 2, NULL ISNULL, NULL NOTNULL, 1 NOT NULL"
             , "SELECT 1 UNION SELECT 2 INTERSECT SELECT 2"
@@ -274,15 +320,17 @@ grammarRegressionTests pgAvailable oracles =
             , "CREATE TABLE opts(a INTEGER PRIMARY KEY) WITHOUT ROWID, STRICT"
             ]
         sqliteRejected =
-            misplacedOrder
-                ++ [ "SELECT 1__000"
-                   , "SELECT 0x_1"
-                   , "SELECT 1 OFFSET 0"
-                   , "SELECT 1 LIMIT ALL"
-                   , "SELECT 1 INTERSECT ALL SELECT 1"
-                   , "INSERT INTO t VALUES(1,2) ON CONFLICT DO NOTHING ON CONFLICT(b) DO NOTHING"
-                   , "CREATE TABLE opts(a INTEGER PRIMARY KEY) STRICT WITHOUT ROWID"
-                   ]
+            [ "SELECT 1__000"
+            , "SELECT 0x_1"
+            , "SELECT 1 OFFSET 0"
+            , "SELECT 1 LIMIT ALL"
+            , "SELECT 1 INTERSECT ALL SELECT 1"
+            , "SELECT * FROM t INDEXED BY"
+            , "SELECT * FROM t NOT INDEXED INDEXED BY i"
+            , "INSERT INTO t VALUES(1,2) ON CONFLICT DO NOTHING ON CONFLICT(b) DO NOTHING"
+            , "CREATE TABLE opts(a INTEGER PRIMARY KEY) STRICT WITHOUT ROWID"
+            , "CREATE TABLE opts(a INTEGER PRIMARY KEY) STRICT,"
+            ]
         pgAccepted =
             [ "SELECT 'abc' NOT SIMILAR TO 'd%' ESCAPE '!'"
             , "SELECT SUBSTRING('abc' SIMILAR 'a%' ESCAPE '!')"
@@ -293,28 +341,50 @@ grammarRegressionTests pgAvailable oracles =
             , "SELECT * FROM t JOIN u ON t.a=u.a FOR UPDATE OF t FOR SHARE OF u"
             , "SELECT * FROM t FOR UPDATE LIMIT 1"
             , "SELECT 1 OFFSET 0 FETCH FIRST ROW ONLY"
+            , "SELECT 1 FETCH FIRST ROW ROWS ONLY"
+            , "SELECT 1 FETCH FIRST +2 ROWS ONLY"
+            , "SELECT 1 FETCH FIRST (ARRAY[1,2])[1] ROWS ONLY"
             ]
+                ++ parenthesizedRowCounts
         pgRejected =
-            misplacedOrder
-                ++ [ "INSERT t VALUES (1)"
-                   , "SELECT 1 FETCH FIRST 2 ONLY"
-                   , "SELECT 1 FETCH 2 ROWS ONLY"
-                   , "SELECT 1 LIMIT 3 FETCH FIRST ROW ONLY"
-                   , "SELECT * FROM t FOR UPDATE NOWAIT SKIP LOCKED"
-                   ]
+            [ "INSERT t VALUES (1)"
+            , "INSERT INTO t OVERRIDING SYSTEM VALUES (1)"
+            , "INSERT INTO t VALUES (1) RETURNING WITH (NEW n) n.a"
+            , "WITH RECURSIVE x(a) AS (SELECT 1) SEARCH DEPTH FIRST a SET ord SELECT * FROM x"
+            , "WITH RECURSIVE x(a) AS (SELECT 1) CYCLE a SET flag path SELECT * FROM x"
+            , "SELECT 'a' SIMILAR 'a'"
+            , "SELECT 1 FETCH FIRST 2 ONLY"
+            , "SELECT 1 FETCH 2 ROWS ONLY"
+            , "SELECT 1 LIMIT 3 FETCH FIRST ROW ONLY"
+            , "SELECT * FROM t FOR UPDATE NOWAIT SKIP LOCKED"
+            ]
+                ++ malformedRowCounts
         duckAccepted =
             [ "SELECT 20 // 3 * 2"
             , "SELECT 1 AS a UNION BY NAME SELECT 2 AS b"
-            , "SELECT 1 AS a UNION ALL BY NAME SELECT 2 AS b"
             , "INSERT INTO t BY NAME SELECT 1 AS a"
             , "INSERT INTO t BY POSITION (a,b) VALUES (1,2)"
             , "SELECT * FROM (VALUES(1)) x(a) POSITIONAL JOIN (VALUES(2)) y(b)"
             , "UPDATE t SET (a,b) = (2,3)"
             ]
+                ++ parenthesizedRowCounts
+        duckRejected =
+            [ "SELECT 1 AS a UNION BY NAME ALL SELECT 2 AS b"
+            , "SELECT 1 AS a EXCEPT BY NAME SELECT 2 AS b"
+            , "SELECT * FROM (SELECT 1 AS a) x POSITIONAL JOIN (SELECT 2 AS b) y ON true"
+            ]
+                ++ malformedRowCounts
         clickHouseAccepted =
             [ "SELECT * APPLY(sum) FROM t"
             , "SELECT t.* APPLY(sum,'prefix') EXCEPT(a) APPLY(x -> x+1) FROM t"
             , "SELECT * FROM t PREWHERE a=1 WHERE b=2"
+            ]
+        clickHouseRejected =
+            [ "SELECT * FROM t WHERE b=2 PREWHERE a=1"
+            , "SELECT * APPLY(3) FROM t"
+            , "SELECT * APPLY() FROM t"
+            , "SELECT * APPLY(sum, 3) FROM t"
+            , "SELECT (20 // 3)"
             ]
 
 propPgDiff :: Gen ByteString -> Property

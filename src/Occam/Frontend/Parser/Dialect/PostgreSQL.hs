@@ -172,6 +172,7 @@ postgresqlGrammar =
                 { exprColonCast = Native
                 , exprPowerRightAssociative = False
                 , exprSimilarTo = Native
+                , exprPatternKeywords = Set.fromList ["ILIKE", "NOT ILIKE"]
                 , exprCompositeWildcard = Native
                 , exprPositionIn = Native
                 , exprPositionInAllowCompare = True

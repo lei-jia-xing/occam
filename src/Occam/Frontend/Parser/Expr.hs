@@ -161,32 +161,32 @@ peekInfix = runMaybeT (wordInfix <|> tokInfix)
         wordTable grammar =
             [ ("OR", plain OpOr precOr)
             , ("AND", plain OpAnd precAnd)
-            , ("XOR", plain OpXor precXor)
             , ("IS", predDesc InfixIs)
             , ("BETWEEN", predDesc (InfixBetween False))
             , ("IN", predDesc (InfixIn False))
-            , ("LIKE", predDesc (InfixLike False LikeLike))
-            , ("ILIKE", predDesc (InfixLike False LikeILike))
-            , ("GLOB", predDesc (InfixLike False LikeGlob))
-            , ("REGEXP", predDesc (InfixLike False LikeRegexp))
-            , ("RLIKE", predDesc (InfixLike False LikeRegexp))
             ]
+                ++ [("XOR", plain OpXor precXor) | isSupported (exprLogicalXor grammar)]
                 ++ [ (word, plain op precMul)
                    | isSupported (exprWordArithmetic grammar)
                    , (word, op) <- [("DIV", OpIntDiv), ("MOD", OpMod)]
                    ]
-                ++ [("SIMILAR", predDesc (InfixLike False LikeSimilar)) | isSupported (exprSimilarTo grammar)]
+                ++ [(word, predDesc (InfixLike False op)) | (word, op) <- patternWords grammar False]
 
         notWordTable grammar =
             [ ("BETWEEN", InfixBetween True)
             , ("IN", InfixIn True)
-            , ("LIKE", InfixLike True LikeLike)
-            , ("ILIKE", InfixLike True LikeILike)
-            , ("GLOB", InfixLike True LikeGlob)
-            , ("REGEXP", InfixLike True LikeRegexp)
-            , ("RLIKE", InfixLike True LikeRegexp)
             ]
-                ++ [("SIMILAR", InfixLike True LikeSimilar) | isSupported (exprSimilarTo grammar)]
+                ++ [(word, InfixLike True op) | (word, op) <- patternWords grammar True]
+
+        patternWords grammar negated =
+            [("LIKE", LikeLike)]
+                ++ [("SIMILAR", LikeSimilar) | isSupported (exprSimilarTo grammar)]
+                ++ [ (word, op)
+                   | (word, op) <-
+                        [("ILIKE", LikeILike), ("GLOB", LikeGlob), ("REGEXP", LikeRegexp), ("RLIKE", LikeRegexp)]
+                   , let keyword = if negated then "NOT " <> word else word
+                   , Set.member keyword (exprPatternKeywords grammar)
+                   ]
 
 tokenInfix :: ExprGrammar -> Token -> Maybe InfixDesc
 tokenInfix exprGram = \case
@@ -230,6 +230,7 @@ operatorInfix exprGram = \case
     "%" -> binary OpMod precMul
     "//" -> binary OpIntDiv precMul
     "^"
+        | not (isSupported (exprCaret exprGram)) -> Nothing
         | exprCaretIsBitXor exprGram -> binary OpBitXor precPow
         | otherwise -> binary OpPow precPow
     "**" -> binary OpPow precPow
@@ -335,21 +336,13 @@ parseInfix desc lhs = case infixDescKind desc of
         locatedSpanning (locSpan lhs) predicate
     InfixLike negated likeOp -> do
         when negated (void (expectWordCI "NOT"))
-        _ <- expectWordCI (likeOpWord likeOp)
+        _ <- advanceTok
         when (likeOp == LikeSimilar) (void (expectWordCI "TO"))
         rhs <- parseExprPrec (precCompare + 1)
         escapeExpr <- whenWord "ESCAPE" (parseExprPrec (precCompare + 1))
         let endLoc = maybe (locSpan rhs) locSpan escapeExpr
         pure
             (L (ByteSpan (spanStart (locSpan lhs)) (spanEnd endLoc)) (ExprLike negated likeOp lhs rhs escapeExpr))
-
-likeOpWord :: LikeOp -> ByteString
-likeOpWord = \case
-    LikeLike -> "LIKE"
-    LikeILike -> "ILIKE"
-    LikeGlob -> "GLOB"
-    LikeRegexp -> "REGEXP"
-    LikeSimilar -> "SIMILAR"
 
 isComparisonOp :: BinaryOp -> Bool
 isComparisonOp = (`elem` [OpEq, OpNotEq, OpLt, OpLtEq, OpGt, OpGtEq])

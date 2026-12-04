@@ -105,6 +105,7 @@ duckdbGrammar =
                 , exprNamedArgStyle = NamedArgColonEqOrArrow
                 , exprBitwiseGenericPrec = True
                 , exprPowerRightAssociative = False
+                , exprPatternKeywords = Set.fromList ["GLOB", "ILIKE", "NOT ILIKE"]
                 , exprStarModifiers = StarModifierDuckExclude
                 , exprListComprehension = Native
                 , exprIntervalStyle = IntervalAnyUnit

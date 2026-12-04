@@ -121,6 +121,8 @@ mysqlFamilyGrammar =
             (gramExpr defaultBaseGrammar)
                 { exprColonEqAssign = Native
                 , exprWordArithmetic = Native
+                , exprLogicalXor = Native
+                , exprPatternKeywords = Set.fromList ["REGEXP", "NOT REGEXP", "RLIKE", "NOT RLIKE"]
                 , exprCharsetStringIntroducer = Native
                 , exprPositionIn = Native
                 , exprOverRestrictedFuncs = OverFuncRestricted mysqlFamilyWindowAggFuncs

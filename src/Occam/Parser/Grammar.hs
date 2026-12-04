@@ -551,9 +551,12 @@ data ExprGrammar = ExprGrammar
     , exprOverRestrictedFuncs :: !OverFuncRestriction
     , exprNullsOrder :: !Support
     , exprNamedArgStyle :: !NamedArgStyle
+    , exprCaret :: !Support
     , exprCaretIsBitXor :: !Bool
     , exprPowerRightAssociative :: !Bool
     , exprWordArithmetic :: !Support
+    , exprLogicalXor :: !Support
+    , exprPatternKeywords :: !(Set ByteString)
     , exprSqlitePredicates :: !Support
     , exprSimilarTo :: !Support
     , exprBitwiseGenericPrec :: !Bool
@@ -1090,9 +1093,12 @@ defaultBaseGrammar =
                 , exprOverRestrictedFuncs = OverFuncUnrestricted
                 , exprNullsOrder = Unsupported
                 , exprNamedArgStyle = NamedArgNone
+                , exprCaret = Native
                 , exprCaretIsBitXor = False
                 , exprPowerRightAssociative = True
                 , exprWordArithmetic = Unsupported
+                , exprLogicalXor = Unsupported
+                , exprPatternKeywords = Set.empty
                 , exprSqlitePredicates = Unsupported
                 , exprSimilarTo = Unsupported
                 , exprBitwiseGenericPrec = False

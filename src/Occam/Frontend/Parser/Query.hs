@@ -21,7 +21,7 @@ module Occam.Frontend.Parser.Query (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (unless, void, when)
+import Control.Monad (unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Control.Monad.Trans.State.Strict (gets)
@@ -241,7 +241,8 @@ parseOffsetAfterLimit style = \case
 parseOffset :: QueryTailStyle -> P (Maybe (Located Expr))
 parseOffset style = whenWord "OFFSET" do
     expr <- parseExpr
-    when (style `elem` [TailPostgreSQL, TailDuckDB]) (void (matchAnyWordCI ["ROW", "ROWS"]))
+    when (style `elem` [TailPostgreSQL, TailDuckDB]) $
+        traverse_ (const (requireRowCountAtom expr)) =<< matchAnyWordCI ["ROW", "ROWS"]
     pure expr
 
 -- | Parse LIMIT forms; comma form is gated to dialects that support offset,count.
@@ -266,13 +267,53 @@ parseFetchClause tok = do
     firstOrNext <- matchAnyWordCI ["FIRST", "NEXT"]
     when (isNothing firstOrNext) (unexpectedHere "expected FIRST or NEXT after FETCH")
     rowKeyword <- maybe False (wordIn ["ROW", "ROWS"]) <$> currentHeadWord
-    count <- if rowKeyword then pure Nothing else Just <$> parseExpr
+    endKeyword <- (||) <$> wordIsAt 1 "ONLY" <*> wordIsAt 1 "WITH"
+    count <-
+        if rowKeyword && endKeyword
+            then pure Nothing
+            else do
+                expr <- parseExpr
+                requireRowCountAtom expr
+                pure (Just expr)
     rows <- matchAnyWordCI ["ROW", "ROWS"]
     when (isNothing rows) (unexpectedHere "expected ROW or ROWS in FETCH")
     ties <- evalContT do
         onWord "ONLY" (pure False)
         lift (expectWordsCI ["WITH", "TIES"] $> True)
     locatedSpanning (locSpan tok) (FetchClause count ties)
+
+-- PostgreSQL's select_fetch_first_value accepts c_expr and signed numeric
+-- literals. DuckDB also requires parentheses around compound expressions here.
+requireRowCountAtom :: Located Expr -> P ()
+requireRowCountAtom (L sp expr) =
+    unless (isAtom expr) $
+        throwParse ParseUnexpectedToken sp "expected an expression atom or signed number before ROW/ROWS"
+    where
+        isAtom = \case
+            ExprLiteral {} -> True
+            ExprNull -> True
+            ExprBoolean {} -> True
+            ExprColumn {} -> True
+            ExprQualifiedStar {} -> True
+            ExprParam {} -> True
+            ExprUnary op (L _ (ExprLiteral (Literal LitNumber _))) -> op `elem` [UnaryNegate, UnaryPositive]
+            ExprCast style _ _ -> style `elem` [CastFunction, CastTryFunction, CastTreat]
+            ExprTypedString {} -> True
+            ExprUnicodeEscape {} -> True
+            ExprSubscript {} -> True
+            ExprField {} -> True
+            ExprFieldStar {} -> True
+            ExprCall {} -> True
+            ExprSpecialFunc {} -> True
+            ExprCase {} -> True
+            ExprExists {} -> True
+            ExprArray {} -> True
+            ExprStruct {} -> True
+            ExprTuple {} -> True
+            ExprSubquery {} -> True
+            ExprParen {} -> True
+            ExprInterval {} -> True
+            _ -> False
 
 -- | Parse a @FOR UPDATE/SHARE/...@ locking clause.
 parseForClause :: P (Located ForClause)
