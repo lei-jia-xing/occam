@@ -9,9 +9,9 @@ import Completion (parseShellType, supportedShells)
 import Control.Applicative ((<|>))
 import Data.Text qualified as T
 import Occam qualified
-import Occam.Evaluation (parseSQLDialect)
+
 import Occam.Parser (dialectName)
-import Occam.Reducer (ColumnMode, StatementSearchPolicy)
+import Occam.Reducer (ColumnMode, ConfigError (..), StatementSearchPolicy, configErrorMessage)
 import Options (
     Action (..),
     RawOptions (..),
@@ -23,6 +23,7 @@ import Options (
     parseColumnMode,
     parseLogFormat,
     parseLogLevel,
+    parseSQLDialectConfig,
     parseStatementOrder,
     parseStrategy,
  )
@@ -54,7 +55,15 @@ import Options.Applicative (
     (<**>),
  )
 
--- | Top-level parser choosing between info subcommands (@--list-*@) and normal reduction options.
+{- | Top-level parser choosing between info subcommands (@--list-*@) and normal reduction options.
+| Adapt a 'ConfigError'-returning parser to optparse-applicative's 'String'-based reader.
+-}
+configReader :: (String -> Either ConfigError a) -> String -> Either String a
+configReader f s =
+    case f s of
+        Left err -> Left (T.unpack (configErrorMessage err))
+        Right a -> Right a
+
 actionParser :: Parser Action
 actionParser =
     (ActionNormal <$> rawOptionsParser)
@@ -155,7 +164,7 @@ rawOptionsParser =
             )
             (rawTimeoutSecs defaultRawOptions)
         <*> optionSpecified
-            (eitherReader parseLogLevel)
+            (eitherReader (configReader parseLogLevel))
             ( long "log-level"
                 <> metavar "LEVEL"
                 <> help "debug, info, warn (default), or error"
@@ -163,7 +172,7 @@ rawOptionsParser =
             )
             (rawLogLevel defaultRawOptions)
         <*> optionSpecified
-            (eitherReader parseLogFormat)
+            (eitherReader (configReader parseLogFormat))
             ( long "log-format"
                 <> metavar "FORMAT"
                 <> help "text (default) or json"
@@ -181,7 +190,7 @@ rawOptionsParser =
             "Show errors only"
             (getSpecified (rawQuiet defaultRawOptions))
         <*> optionSpecified
-            (eitherReader parseColorMode)
+            (eitherReader (configReader parseColorMode))
             ( long "color"
                 <> metavar "WHEN"
                 <> help "auto (default), always, or never. Honors NO_COLOR."
@@ -244,7 +253,7 @@ rawOptionsParser =
         <*> toggleSpecified "cache" "no-cache" "candidate caching" (getSpecified (rawCache defaultRawOptions))
         <*> optional
             ( option
-                (eitherReader parseSQLDialect)
+                (eitherReader (configReader parseSQLDialectConfig))
                 ( long "dialect"
                     <> short 'd'
                     <> metavar "DIALECT"
@@ -280,7 +289,7 @@ toggleSpecified enableName disableName description def =
 statementOrderParser :: Parser (Specified StatementSearchPolicy)
 statementOrderParser =
     option
-        (Explicit <$> eitherReader parseStatementOrder)
+        (Explicit <$> eitherReader (configReader parseStatementOrder))
         ( long "statement-order"
             <> metavar "ORDER"
             <> help
@@ -293,7 +302,7 @@ statementOrderParser =
 strategyParser :: Parser (Specified ReductionStrategy)
 strategyParser =
     option
-        (Explicit <$> eitherReader parseStrategy)
+        (Explicit <$> eitherReader (configReader parseStrategy))
         ( long "strategy"
             <> metavar "STRATEGY"
             <> help "Default: full. See --list-strategies."
@@ -304,7 +313,7 @@ strategyParser =
 columnModeParser :: Parser (Specified ColumnMode)
 columnModeParser =
     option
-        (Explicit <$> eitherReader parseColumnMode)
+        (Explicit <$> eitherReader (configReader parseColumnMode))
         ( long "column-mode"
             <> metavar "MODE"
             <> help "off (default). Atomic bundles need --intra-statement."

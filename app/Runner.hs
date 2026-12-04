@@ -60,6 +60,7 @@ import Occam.Pool (OraclePool, poolMetricsStore)
 import Occam.Reducer (
     AuditStats (..),
     ColumnMode (..),
+    ConfigError (..),
     ReductionConfig (..),
     ReductionEvidence (..),
     ReductionResult (..),
@@ -68,12 +69,14 @@ import Occam.Reducer (
     StageReporter,
     StatementSearchPolicy,
     columnModeName,
+    configErrorMessage,
     defaultReductionConfigFor,
     parseStatementsFast,
     reduceSQLWithResultTraceFull,
     reuseLatestSQLWithSeed,
     statementAuditWithParser,
     statementDdminWithParser,
+    validateReductionConfig,
  )
 import Occam.Reducer.Exact (
     reduceExactRewriteDomain,
@@ -170,8 +173,12 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
                 }
 
     let timeoutMicros = round (valTimeoutSecs * 1000000)
-        reductionConfig = buildReductionConfigFromOptions opts
         configuredBudget = buildBudgetConfig valCache valJobs valBudgetSecs valMaxOracleExecutions initialStmts
+    reductionConfig <-
+        either
+            (\err -> logError logger "cli" (configErrorMessage err) >> exitCliError)
+            pure
+            (buildReductionConfigFromOptions opts)
 
     logInfo'
         logger
@@ -405,7 +412,7 @@ resolveMetricsPolicy ::
 resolveMetricsPolicy _ Nothing _ _ _ = pure Nothing
 resolveMetricsPolicy logger (Just _) StrategyFull reductionConfig jobs =
     case metricPolicyForReduction reductionConfig jobs of
-        Left err -> logError logger "cli" err >> exitCliError
+        Left err -> logError logger "cli" (configErrorMessage err) >> exitCliError
         Right pol -> pure (Just pol)
 resolveMetricsPolicy _ (Just _) StrategyExact config jobs =
     pure
@@ -525,7 +532,7 @@ loadInitialInput logger dialect reuseInitialParse spanOnly inputFile = do
                         , Just (sql, (parsedInitialSession p, parsedUnits p))
                         )
 
-buildReductionConfigFromOptions :: ValidatedOptions -> ReductionConfig
+buildReductionConfigFromOptions :: ValidatedOptions -> Either ConfigError ReductionConfig
 buildReductionConfigFromOptions ValidatedOptions {..} =
     buildReductionConfig
         valSlicing
@@ -546,17 +553,20 @@ buildReductionConfig ::
     ColumnMode ->
     Bool ->
     SQLDialect ->
-    ReductionConfig
-buildReductionConfig slicing closure statementOrder intra astBatching columnMode unrestricted dialect =
-    (defaultReductionConfigFor dialect)
-        { reductionSlicing = slicing
-        , reductionClosure = closure
-        , reductionStatementSearch = statementOrder
-        , reductionIntraStatement = intra
-        , reductionAstBatching = astBatching
-        , reductionColumnMode = columnMode
-        , reductionUnrestricted = unrestricted
-        }
+    Either ConfigError ReductionConfig
+buildReductionConfig slicing closure statementOrder intra astBatching columnMode unrestricted dialect = do
+    let config =
+            (defaultReductionConfigFor dialect)
+                { reductionSlicing = slicing
+                , reductionClosure = closure
+                , reductionStatementSearch = statementOrder
+                , reductionIntraStatement = intra
+                , reductionAstBatching = astBatching
+                , reductionColumnMode = columnMode
+                , reductionUnrestricted = unrestricted
+                }
+    validateReductionConfig config
+    pure config
 
 buildBudgetConfig ::
     Bool -> Int -> Maybe Double -> Maybe Int -> Int -> EvaluationConfig

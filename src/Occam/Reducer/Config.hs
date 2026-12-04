@@ -9,7 +9,10 @@ module Occam.Reducer.Config (
     statementSearchPolicyName,
     LiteralDeferralMode (..),
     ReductionConfig (..),
+    ConfigError (..),
+    configErrorMessage,
     defaultReductionConfigFor,
+    validateReductionConfig,
     reductionSearchPolicy,
     distributedLiteralBatchPolicy,
     deferLiteralVariantsPolicy,
@@ -28,7 +31,9 @@ module Occam.Reducer.Config (
     ReductionResult (..),
 ) where
 
+import Control.Exception (Exception)
 import Data.ByteString (ByteString)
+import Data.String (IsString (..))
 import Data.Text qualified as T
 import Occam.Parser.Types (SQLDialect)
 
@@ -122,6 +127,35 @@ data LiteralDeferralMode
     | DeferLiteralsZeroOne
     deriving (Eq, Show)
 
+-- | Typed configuration error for reducer and CLI option validation.
+data ConfigError
+    = ConfigMissingDialect
+    | ConfigMutuallyExclusive !T.Text
+    | ConfigStrategyConflict !T.Text
+    | ConfigRequiresIntra !T.Text
+    | ConfigColumnModeRequiresIntra
+    | ConfigNumericBounds !T.Text
+    | ConfigParseError !T.Text
+    | ConfigOther !T.Text
+    deriving (Eq, Show)
+
+instance IsString ConfigError where
+    fromString = ConfigOther . T.pack
+
+instance Exception ConfigError
+
+-- | Human-readable message for a 'ConfigError'.
+configErrorMessage :: ConfigError -> T.Text
+configErrorMessage = \case
+    ConfigMissingDialect -> "Missing required --dialect (see --list-dialects)"
+    ConfigMutuallyExclusive msg -> msg
+    ConfigStrategyConflict msg -> msg
+    ConfigRequiresIntra msg -> msg
+    ConfigColumnModeRequiresIntra -> "column-mode requires --intra-statement"
+    ConfigNumericBounds msg -> msg
+    ConfigParseError msg -> msg
+    ConfigOther msg -> msg
+
 -- | Reduction pipeline configuration options.
 data ReductionConfig = ReductionConfig
     { reductionSlicing :: !Bool
@@ -158,6 +192,13 @@ defaultReductionConfigFor dialect =
         , reductionDialect = dialect
         , reductionColumnMode = ColumnOff
         }
+
+-- | Centralized validation for cross-field 'ReductionConfig' invariants.
+validateReductionConfig :: ReductionConfig -> Either ConfigError ()
+validateReductionConfig config
+    | reductionColumnMode config /= ColumnOff && not (reductionIntraStatement config) =
+        Left ConfigColumnModeRequiresIntra
+    | otherwise = Right ()
 
 -- | Typed reduction stage, emitted at exact boundaries for progress and summaries.
 data ReductionStage

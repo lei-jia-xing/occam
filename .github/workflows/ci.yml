@@ -105,4 +105,21 @@ jobs:
       - name: Run benchmarks
         run: make bench bench-product
 
+  syntax-check:
+    name: Six-engine syntax & semantic alignment
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - run: nix develop .#syntax --command make syntax-check
+
+  stan-check:
+    name: Curated static analysis (Stan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - run: nix develop --command make build-check
+      - run: nix develop --command make stan
+
 # proof-check (cd proofs && lake build) stays nightly/manual: elan + Lean dependency setup is too heavy to cache cheaply here.

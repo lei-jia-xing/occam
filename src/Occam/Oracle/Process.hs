@@ -92,6 +92,8 @@ import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
 import Data.Maybe (fromMaybe, isJust)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcessGroup)
 import System.Posix.Types (ProcessID)
+
+import Occam.Core.Oracle (InvariantViolation (..))
 import System.Process (
     CmdSpec (..),
     CreateProcess (..),
@@ -255,7 +257,7 @@ runProcessGroupWithStart onStarted timeoutMicros command input
             mask \restore ->
                 withCreateProcess (process nullOut nullErr) \mbIn _ _ ph ->
                     maybe
-                        (ioError (userError "Missing oracle process pipes"))
+                        (throwIO (InvariantViolation "Missing oracle process pipes"))
                         (\hIn -> runOwnedProcess restore onStarted timeoutMicros input hIn ph)
                         mbIn
     where

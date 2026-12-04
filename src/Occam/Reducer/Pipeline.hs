@@ -6,20 +6,22 @@ module Occam.Reducer.Pipeline (
     reduceSQLWithObservedResultSeeded,
 ) where
 
+import Control.Exception (throwIO)
 import Control.Exception.Safe (finally)
-import Control.Monad (when)
+
 import Data.Aeson (toJSON)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
+import Data.Text qualified as T
 import Occam.Certificate (
     EarlyRejectCertifier,
     EarlyRejectTracker,
     FailingPrefixCache,
     newEarlyRejectTrackerWithFailures,
  )
-import Occam.Core.Oracle (oracleAccepts)
+import Occam.Core.Oracle (InvariantViolation (..), oracleAccepts)
 import Occam.Core.Semantics (SessionInit)
 import Occam.Core.Types (
     ResultStatement,
@@ -38,14 +40,15 @@ import Occam.Reducer.Audit (
  )
 import Occam.Reducer.Closure (closureSearchWithAnalysis)
 import Occam.Reducer.Config (
-    ColumnMode (..),
     ReductionConfig (..),
     ReductionEvidence (..),
     ReductionResult (..),
     ReductionStage (..),
     StageReporter,
     StatementSearchPolicy,
+    configErrorMessage,
     evidenceBytes,
+    validateReductionConfig,
  )
 import Occam.Reducer.DDMin (statementDdminWithCert)
 import Occam.Reducer.Groups (proposeGroupDeletionsWithAnalysis)
@@ -107,8 +110,9 @@ reduceSQLWithObservedResultSeeded ::
     ByteString ->
     IO ReductionResult
 reduceSQLWithObservedResultSeeded initialParsed mFailCache observeResult reporter config logger pool initialSQL = do
-    when (reductionColumnMode config /= ColumnOff && not (reductionIntraStatement config)) $
-        ioError (userError "reductionColumnMode requires reductionIntraStatement")
+    case validateReductionConfig config of
+        Left err -> throwIO (InvariantViolation (T.unpack (configErrorMessage err)))
+        Right () -> pure ()
     initialOK <- oracleAccepts (poolOracle pool) initialSQL
     if not initialOK
         then do

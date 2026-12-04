@@ -42,7 +42,7 @@ import Occam.Cache (
     cacheInstallInflightKey,
     cacheLookupKey,
  )
-import Occam.Core.Oracle (OracleInconclusiveError (..), OracleOutcome (..))
+import Occam.Core.Oracle (InvariantViolation (..), OracleInconclusiveError (..), OracleOutcome (..))
 import Occam.Metrics (
     FamilyTag (..),
     recordCanceled,
@@ -178,7 +178,7 @@ launchTask pool active ordinal tag candidate markDecisive = do
             case Seq.lookup (owner - (ordinal - Seq.length active)) active of
                 Just (_, _, _, ownerOrdinal, TaskPending _ result _ _ _ _)
                     | ownerOrdinal == owner -> pure (TaskJoined result)
-                _ -> ioError (userError "OraclePool join owner is not an active worker")
+                _ -> throwIO (InvariantViolation "OraclePool join owner is not an active worker")
         LookupMiss -> launchFreshTask pool ordinal tag key candidate markDecisive
 
 launchFreshTask ::

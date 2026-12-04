@@ -63,7 +63,12 @@ import Occam.Cache (
     cacheInsertDoneKey,
     cacheLookupKey,
  )
-import Occam.Core.Oracle (Oracle, OracleInconclusiveError (..), OracleOutcome (..))
+import Occam.Core.Oracle (
+    InvariantViolation (..),
+    Oracle,
+    OracleInconclusiveError (..),
+    OracleOutcome (..),
+ )
 import Occam.Metrics (
     FamilyTag (..),
     recordCanceled,
@@ -114,7 +119,7 @@ poolOracle pool candidate = do
     outcomes <- testOrdered pool [candidate]
     case outcomes of
         [(outcome, _)] -> pure outcome
-        _ -> ioError (userError "OraclePool window-1 retired no outcome")
+        _ -> throwIO (InvariantViolation "OraclePool window-1 retired no outcome")
 
 {- | Test candidates sequentially or speculatively up to concurrency limit.
 Returns outcomes up to the first acceptance, or all outcomes if all reject.
@@ -197,7 +202,7 @@ runSerialCandidate pool cancelAck stateRef tag candidate = do
     look <- cacheLookupKey (poolCacheData pool) (poolCacheModeData pool) key
     case look of
         LookupHit observation -> pure (observation, True)
-        LookupJoin _ -> ioError (userError "OraclePool serial path encountered in-flight join")
+        LookupJoin _ -> throwIO (InvariantViolation "OraclePool serial path encountered in-flight join")
         LookupMiss -> do
             profile <- executeSerialMiss pool cancelAck stateRef tag key candidate
             pure (detailedObservation profile, False)

@@ -9,7 +9,7 @@ import Data.ByteString.Lazy qualified as BSL
 import Data.Text qualified as T
 import Occam.Logger (LogFormat (..))
 import Occam.Parser (SQLDialect (..), dialectName)
-import Occam.Reducer (columnModeName, statementSearchPolicyName)
+import Occam.Reducer (columnModeName, configErrorMessage, statementSearchPolicyName)
 import Options (
     Action (..),
     RawOptions (..),
@@ -105,10 +105,10 @@ runAction (ActionNormal rawOpts) = do
             case eBytes of
                 Left ioErr -> dieOpt ("failed to read --config " ++ cfgPath ++ ": " ++ show ioErr)
                 Right bytes -> case parseConfigPatch bytes >>= (`applyConfigPatch` rawOpts) of
-                    Left err -> dieOpt err
+                    Left err -> dieOpt (T.unpack (configErrorMessage err))
                     Right patched -> pure patched
     case validateCliOptions resolvedOpts of
-        Left err -> dieOpt err
+        Left err -> dieOpt (T.unpack (configErrorMessage err))
         Right validatedOpts -> runOccam validatedOpts
     where
         dieOpt msg = do

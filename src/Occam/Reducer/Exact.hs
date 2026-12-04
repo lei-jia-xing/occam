@@ -13,7 +13,7 @@ module Occam.Reducer.Exact (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (evaluate)
+import Control.Exception (evaluate, throw, throwIO)
 import Control.Monad (foldM, guard, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT, runExceptT, throwE)
@@ -58,7 +58,7 @@ import Occam.Certificate.PrefixCache (
     matchingFailingPrefix,
  )
 import Occam.Certificate.Signed (RejectionCertificate (..), matchesCertificate)
-import Occam.Core.Oracle (OracleOutcome (..))
+import Occam.Core.Oracle (InvariantViolation (..), OracleOutcome (..))
 import Occam.Core.Semantics (SessionInit)
 import Occam.Core.Types (ResultTrace (..), Span (spanStartByte), Statement (..), StatementId (..))
 import Occam.Frontend.OracleProof (CatalogEffect (..), catalogEffects)
@@ -164,10 +164,12 @@ searchExactWithEvidence limit weights incumbent initialExclusions projected equi
     | incumbent `IntSet.isSubsetOf` domain = do
         reportBound (maybe incumbentCost (min incumbentCost . fst) (Map.lookupMin initialFrontier))
         search initialExclusions initialFrontier initial
-    | otherwise = ioError (userError "Exact search incumbent lies outside the edit domain")
+    | otherwise = throwIO (InvariantViolation "Exact search incumbent lies outside the edit domain")
     where
         domain = IntMap.keysSet weights
-        order = orderEdits weights equivalence
+        order = case orderEdits weights equivalence of
+            Left err -> throw (InvariantViolation (T.unpack err))
+            Right value -> value
         incumbentCost = sum (IntMap.restrictKeys weights incumbent)
         initial = ExactSearchResult incumbent ExactOptimal 0 0 0 [] 0
         initialFrontier = case projected of
@@ -270,7 +272,8 @@ searchExactStatementsWithEvidence ::
     IO ((ByteString, ExactSearchResult), CertificateCoverage)
 searchExactStatementsWithEvidence limit pool sql statements reportBound certificates = do
     when (IntMap.size extents /= length statements || any invalid weighted) $
-        ioError (userError "Exact search requires unique statement IDs and positive source extents")
+        throwIO
+            (InvariantViolation "Exact search requires unique statement IDs and positive source extents")
     let weights = fmap fromIntegral extents
         domain = IntMap.keysSet weights
     coverage <- newIORef (CertificateCoverage 0 0 0 0 0)
@@ -519,7 +522,7 @@ reduceExactRewriteDomain failures reporter config logger pool sql = do
                     poolOracle pool candidate >>= \case
                         OracleAccepted -> pure candidate
                         OracleRejected -> pure best
-                        OracleInconclusive -> ioError (userError "Exact rewrite search received an inconclusive verdict")
+                        OracleInconclusive -> throwIO (InvariantViolation "Exact rewrite search received an inconclusive verdict")
 
 exactBatches :: ByteString -> [ParserEdit] -> [ByteString]
 exactBatches sql edits =
@@ -673,24 +676,41 @@ data EditOrder = EditOrder
     , suffixChoices :: Maybe (Vector IntSet)
     }
 
-orderEdits :: IntMap Natural -> ExtentEquivalence -> EditOrder
-orderEdits weights equivalence = EditOrder edits ranks runs suffixes
-    where
-        -- Stable ties keep every byte-identical run consecutive in rank order.
-        edits = Vector.fromList (sortBy (compare `on` snd) (IntMap.toAscList weights))
+orderEdits :: IntMap Natural -> ExtentEquivalence -> Either T.Text EditOrder
+orderEdits weights equivalence =
+    let edits = Vector.fromList (sortBy (compare `on` snd) (IntMap.toAscList weights))
         ranks = IntMap.fromList [(sid, rank) | (rank, (sid, _)) <- zip [0 ..] (Vector.toList edits)]
         rankOf sid = ranks IntMap.! sid
-        runs = case equivalence of
-            AdjacentExtents repeated ->
-                IntMap.fromList
-                    [(rankOf sid, (rankOf first, rankOf end)) | (sid, (first, end)) <- IntMap.toList repeated]
-            CanonicalSubsequences _ -> IntMap.empty
-        suffixes = case equivalence of
-            AdjacentExtents _ -> Nothing
-            CanonicalSubsequences successors ->
-                let lastId = Unboxed.length successors
-                    (_, choices) = foldl' (addChoice successors) (IntSet.empty, [IntSet.empty]) [lastId, lastId - 1 .. 1]
-                 in Just (Vector.fromList choices)
+        repeatedValid =
+            case equivalence of
+                AdjacentExtents repeated ->
+                    all (`IntMap.member` ranks) (IntMap.keys repeated)
+                        && all (\(first, end) -> IntMap.member first ranks && IntMap.member end ranks) (IntMap.elems repeated)
+                CanonicalSubsequences _ -> True
+        successorsValid =
+            case equivalence of
+                AdjacentExtents _ -> True
+                CanonicalSubsequences successors ->
+                    let lastId = Unboxed.length successors
+                     in lastId == IntMap.size weights
+                            && all (`IntMap.member` ranks) [1 .. lastId]
+                            && all
+                                (\sid -> let next = successors Unboxed.! (sid - 1) in next == 0 || IntMap.member next ranks)
+                                [1 .. lastId]
+        valid = repeatedValid && successorsValid
+        runs =
+            case equivalence of
+                AdjacentExtents repeated ->
+                    IntMap.fromList
+                        [(rankOf sid, (rankOf first, rankOf end)) | (sid, (first, end)) <- IntMap.toList repeated]
+                CanonicalSubsequences _ -> IntMap.empty
+        suffixes =
+            case equivalence of
+                AdjacentExtents _ -> Nothing
+                CanonicalSubsequences successors ->
+                    let lastId = Unboxed.length successors
+                        (_, choices) = foldl' (addChoice successors) (IntSet.empty, [IntSet.empty]) [lastId, lastId - 1 .. 1]
+                     in Just (Vector.fromList choices)
         -- Store the first occurrence of each extent after each source ordinal.
         -- Consecutive suffixes share all unaffected branches of the IntSet.
         addChoice successors (!heads, rest) sid =
@@ -698,6 +718,9 @@ orderEdits weights equivalence = EditOrder edits ranks runs suffixes
                 others = if next == 0 then heads else IntSet.delete (rankOf next) heads
                 !updated = IntSet.insert (rankOf sid) others
              in (updated, updated : rest)
+     in if valid
+            then Right (EditOrder edits ranks runs suffixes)
+            else Left "EditOrder invariant violated: extent IDs and equivalence metadata are inconsistent"
 
 rankEdits :: EditOrder -> IntSet -> IntSet
 rankEdits order = IntSet.map (rankById order IntMap.!)

@@ -3,6 +3,7 @@ module Occam.Core.Oracle (
     OracleOutcome (..),
     Oracle,
     OracleInconclusiveError (..),
+    InvariantViolation (..),
     oracleAccepts,
 ) where
 
@@ -23,6 +24,11 @@ data OracleInconclusiveError = OracleInconclusiveError
     deriving (Show)
 
 instance Exception OracleInconclusiveError
+
+data InvariantViolation = InvariantViolation String
+    deriving (Show)
+
+instance Exception InvariantViolation
 
 -- | Check if the oracle accepts a candidate, throwing on inconclusive.
 oracleAccepts :: Oracle -> ByteString -> IO Bool

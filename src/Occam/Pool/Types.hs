@@ -53,6 +53,7 @@ import Data.ByteString (ByteString)
 import Data.IORef (IORef, newIORef, readIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Text qualified as T
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Occam.Cache (
@@ -77,6 +78,7 @@ import Occam.Oracle (
     OracleObservationDetails (..),
     OracleReapFailed (..),
  )
+import Occam.Reducer.Config (ConfigError (..))
 import System.Exit (ExitCode (..))
 
 -- | Exception thrown when the pool reaches @--max-oracle-executions@.
@@ -155,7 +157,8 @@ newOraclePool = newOraclePoolWithCacheKey pure
 -- | Allocate an 'OraclePool' with a custom candidate cache-key projection (e.g. statement-count normalization).
 newOraclePoolWithCacheKey :: (ByteString -> IO ByteString) -> PoolConfig -> IO OraclePool
 newOraclePoolWithCacheKey candidateKey PoolConfig {..}
-    | poolJobs <= 0 = ioError (userError ("OraclePool jobs must be positive, got " ++ show poolJobs))
+    | poolJobs <= 0 =
+        throwIO (ConfigNumericBounds (T.pack ("OraclePool jobs must be positive, got " ++ show poolJobs)))
     | otherwise = do
         gate <- newMVar ()
         slots <- newQSem poolJobs

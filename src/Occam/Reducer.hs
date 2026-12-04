@@ -7,9 +7,12 @@ module Occam.Reducer (
     StatementSearchPolicy (..),
     statementSearchPolicyName,
     ColumnMode (..),
+    ConfigError (..),
+    configErrorMessage,
     columnModeName,
     reductionSearchPolicy,
     defaultReductionConfigFor,
+    validateReductionConfig,
     isValidClosure,
     isValidClosureFast,
     closeSet,
@@ -72,6 +75,7 @@ import Occam.Reducer.Audit (
 import Occam.Reducer.Closure (closureDdmin)
 import Occam.Reducer.Config (
     ColumnMode (..),
+    ConfigError (..),
     LiteralDeferralMode (..),
     ReductionConfig (..),
     ReductionEvidence (..),
@@ -82,6 +86,7 @@ import Occam.Reducer.Config (
     StatementLane (..),
     StatementSearchPolicy (..),
     columnModeName,
+    configErrorMessage,
     defaultReductionConfigFor,
     evidenceAuditMinimal,
     evidenceBytes,
@@ -90,6 +95,7 @@ import Occam.Reducer.Config (
     reductionStageName,
     statementRanked,
     statementSearchPolicyName,
+    validateReductionConfig,
  )
 import Occam.Reducer.DDMin (
     statementDdmin,

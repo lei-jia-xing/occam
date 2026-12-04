@@ -141,7 +141,7 @@ parseUnitsOrThrow ::
 parseUnitsOrThrow store options sql = do
     parsed <- parseSQLTimed store (kindOfOptions options) options sql
     case parsed of
-        Left parserError -> ioError (userError ("SQL parser transport failure: " ++ show parserError))
+        Left parserError -> ioError (userError ("SQL parser failure: " ++ show parserError))
         Right result -> pure (parsedInitialSession result, parsedUnits result, parsedColumns result)
 
 type StatementParser = ByteString -> IO (SessionInit, [StatementUnit])

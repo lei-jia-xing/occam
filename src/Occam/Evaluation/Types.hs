@@ -53,12 +53,13 @@ import Occam.Oracle (
 import Occam.Parser (SQLDialect (..), dialectName, lookupDialectByName)
 import Occam.Pool (OraclePool)
 import Occam.Reducer (
-    ColumnMode (..),
+    ConfigError (..),
     ReductionConfig (..),
     ReductionEvidence,
     StageReporter,
     columnModeName,
     reductionSearchPolicy,
+    validateReductionConfig,
  )
 
 evaluationJsonOptions :: Options
@@ -340,14 +341,12 @@ seconds :: Ticks -> Ticks -> Double
 seconds start end = fromIntegral (end - start) / 1000000000
 
 -- | Build a MetricPolicy for the given reduction configuration.
-metricPolicyForReduction :: ReductionConfig -> Int -> Either Text MetricPolicy
-metricPolicyForReduction config jobs
-    | not (reductionIntraStatement config) && reductionColumnMode config /= ColumnOff =
-        Left "column-mode requires --intra-statement"
-    | otherwise =
-        Right
-            MetricPolicy
-                { metricSearchPolicy = reductionSearchPolicy config
-                , metricColumnMode = columnModeName (reductionColumnMode config)
-                , metricJobs = jobs
-                }
+metricPolicyForReduction :: ReductionConfig -> Int -> Either ConfigError MetricPolicy
+metricPolicyForReduction config jobs = do
+    validateReductionConfig config
+    Right
+        MetricPolicy
+            { metricSearchPolicy = reductionSearchPolicy config
+            , metricColumnMode = columnModeName (reductionColumnMode config)
+            , metricJobs = jobs
+            }

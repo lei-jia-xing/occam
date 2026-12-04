@@ -27,7 +27,7 @@ module Occam.Evaluation (
     sqlDialectName,
 ) where
 
-import Control.Exception (SomeException)
+import Control.Exception (SomeException, throwIO)
 import Control.Exception.Safe (displayException, fromException, toException)
 import Control.Monad (guard, unless, when)
 import Data.ByteString (ByteString)
@@ -95,7 +95,7 @@ import Occam.Pool (
     poolCancelled,
     withCandidateCountCleanup,
  )
-import Occam.Reducer.Config (ExactDomain (..), ReductionEvidence (..))
+import Occam.Reducer.Config (ConfigError (..), ExactDomain (..), ReductionEvidence (..))
 
 -- | Execute an evaluated reduction workflow.
 runEvaluatedReduction ::
@@ -190,7 +190,8 @@ runEvaluationRequestWithKey candidateKey timeoutMicros observe validate request 
         action = request.action
         collectCurve = request.collectCurve
     when (config.jobs <= 0) $
-        ioError (userError ("Evaluation jobs must be positive, got " ++ show config.jobs))
+        throwIO
+            (ConfigNumericBounds (T.pack ("Evaluation jobs must be positive, got " ++ show config.jobs)))
     startedAt <- ticks
     let preflightMicros = max 0 (toInteger config.preflightMicros)
         totalStart = startedAt - preflightMicros * 1000

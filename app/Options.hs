@@ -19,6 +19,7 @@ module Options (
     parseConfigPatch,
     parseLogFormat,
     parseLogLevel,
+    parseSQLDialectConfig,
     parseStatementOrder,
     parseStrategy,
     resolveColor,
@@ -51,7 +52,9 @@ import Occam.Logger (LogFormat (..), LogLevel (..))
 import Occam.Parser (SQLDialect (..))
 import Occam.Reducer (
     ColumnMode (..),
+    ConfigError (..),
     StatementSearchPolicy (..),
+    configErrorMessage,
     statementRanked,
  )
 import System.Environment (lookupEnv)
@@ -81,12 +84,12 @@ data ColorMode = ColorAuto | ColorAlways | ColorNever
     deriving (Eq, Show)
 
 -- | Parse a CLI @--color@ flag string (@auto@, @always@, or @never@).
-parseColorMode :: String -> Either String ColorMode
+parseColorMode :: String -> Either ConfigError ColorMode
 parseColorMode s = case map toLower s of
     "auto" -> Right ColorAuto
     "always" -> Right ColorAlways
     "never" -> Right ColorNever
-    _ -> Left "Expected 'auto', 'always', or 'never'"
+    _ -> Left (ConfigParseError "Expected 'auto', 'always', or 'never'")
 
 -- | Resolve whether ANSI color escapes should be emitted given 'ColorMode', TTY status, and @NO_COLOR@.
 resolveColor :: ColorMode -> Bool -> IO Bool
@@ -132,24 +135,24 @@ strategyName StrategyAuditOnly = "audit-only"
 strategyName StrategyExact = "exact"
 
 -- | Parse a CLI @--log-level@ flag string.
-parseLogLevel :: String -> Either String LogLevel
+parseLogLevel :: String -> Either ConfigError LogLevel
 parseLogLevel s = case map toLower s of
     "debug" -> Right LevelDebug
     "info" -> Right LevelInfo
     "warn" -> Right LevelWarn
     "warning" -> Right LevelWarn
     "error" -> Right LevelError
-    _ -> Left "Expected debug, info, warn, or error"
+    _ -> Left (ConfigParseError "Expected debug, info, warn, or error")
 
 -- | Parse a CLI @--log-format@ flag string.
-parseLogFormat :: String -> Either String LogFormat
+parseLogFormat :: String -> Either ConfigError LogFormat
 parseLogFormat s = case map toLower s of
     "text" -> Right FormatText
     "json" -> Right FormatJSON
-    _ -> Left "Expected text or json"
+    _ -> Left (ConfigParseError "Expected text or json")
 
 -- | Parse a CLI @--statement-order@ search policy string.
-parseStatementOrder :: String -> Either String StatementSearchPolicy
+parseStatementOrder :: String -> Either ConfigError StatementSearchPolicy
 parseStatementOrder s = case map toLower s of
     "ranked" -> Right statementRanked
     "subset-first" -> Right StatementSubsetFirst
@@ -157,23 +160,23 @@ parseStatementOrder s = case map toLower s of
     "byte-weighted" -> Right StatementByteWeighted
     "bisect" -> Right StatementBisect
     _ ->
-        Left "Expected ranked, byte-weighted, complement-first, subset-first, or bisect"
+        Left (ConfigParseError "Expected ranked, byte-weighted, complement-first, subset-first, or bisect")
 
 -- | Parse a CLI @--column-mode@ string (@off@ or @atomic@).
-parseColumnMode :: String -> Either String ColumnMode
+parseColumnMode :: String -> Either ConfigError ColumnMode
 parseColumnMode s = case map toLower s of
     "off" -> Right ColumnOff
     "atomic" -> Right ColumnAtomic
-    _ -> Left "Expected off or atomic"
+    _ -> Left (ConfigParseError "Expected off or atomic")
 
 -- | Parse a CLI @--strategy@ string.
-parseStrategy :: String -> Either String ReductionStrategy
+parseStrategy :: String -> Either ConfigError ReductionStrategy
 parseStrategy s = case map toLower s of
     "full" -> Right StrategyFull
     "ddmin-only" -> Right StrategyDdminOnly
     "audit-only" -> Right StrategyAuditOnly
     "exact" -> Right StrategyExact
-    _ -> Left "Expected full, ddmin-only, audit-only, or exact"
+    _ -> Left (ConfigParseError "Expected full, ddmin-only, audit-only, or exact")
 
 -- | Unvalidated CLI option record before applying JSON config defaults and conflict checks.
 data RawOptions = RawOptions
@@ -306,12 +309,22 @@ knownConfigKeys =
         , "color"
         ]
 
-parseEnumField :: (String -> Either String a) -> String -> Value -> Parser a
+parseSQLDialectConfig :: String -> Either ConfigError SQLDialect
+parseSQLDialectConfig s =
+    case parseSQLDialect s of
+        Left err -> Left (ConfigOther (T.pack err))
+        Right dialect -> Right dialect
+
+parseEnumField :: (String -> Either ConfigError a) -> String -> Value -> Parser a
 parseEnumField reader label =
-    withText label $ either fail pure . reader . T.unpack
+    withText label $ either (fail . T.unpack . configErrorMessage) pure . reader . T.unpack
 
 optEnum ::
-    (String -> Either String a) -> String -> KeyMap.KeyMap Value -> AesonKey.Key -> Parser (Maybe a)
+    (String -> Either ConfigError a) ->
+    String ->
+    KeyMap.KeyMap Value ->
+    AesonKey.Key ->
+    Parser (Maybe a)
 optEnum reader label obj key = do
     mVal <- obj .:? key
     traverse (parseEnumField reader label) mVal
@@ -323,7 +336,7 @@ instance FromJSON ConfigPatch where
              in when (Set.notMember txt knownConfigKeys) $
                     fail ("Unknown --config key: " ++ T.unpack txt)
         ConfigPatch
-            <$> optEnum parseSQLDialect "dialect" obj "dialect"
+            <$> optEnum parseSQLDialectConfig "dialect" obj "dialect"
             <*> optEnum parseStrategy "strategy" obj "strategy"
             <*> obj .:? "slicing"
             <*> obj .:? "closure"
@@ -351,11 +364,14 @@ instance FromJSON ConfigPatch where
             <*> optEnum parseColorMode "color" obj "color"
 
 -- | Decode a JSON config file into a partial 'ConfigPatch'.
-parseConfigPatch :: ByteString -> Either String ConfigPatch
-parseConfigPatch = eitherDecodeStrict'
+parseConfigPatch :: ByteString -> Either ConfigError ConfigPatch
+parseConfigPatch bytes =
+    case eitherDecodeStrict' bytes of
+        Left err -> Left (ConfigParseError (T.pack err))
+        Right patch -> Right patch
 
 -- | Merge JSON config defaults behind explicit CLI flags after validating the standalone config patch.
-applyConfigPatch :: ConfigPatch -> RawOptions -> Either String RawOptions
+applyConfigPatch :: ConfigPatch -> RawOptions -> Either ConfigError RawOptions
 applyConfigPatch patch cliOpts = do
     -- Validate internal consistency of options originating solely from the config file.
     let cfgAlone = mergeWith True patch defaultRawOptions
@@ -446,9 +462,9 @@ data ValidatedOptions = ValidatedOptions
 -- ----------------------------------------------------------------------------
 
 -- | Validate merged CLI and config-file options into a total 'ValidatedOptions' record.
-validateCliOptions :: RawOptions -> Either String ValidatedOptions
+validateCliOptions :: RawOptions -> Either ConfigError ValidatedOptions
 validateCliOptions opts@RawOptions {..} = do
-    dialect <- maybe (Left "Missing required --dialect (see --list-dialects)") Right rawDialect
+    dialect <- maybe (Left ConfigMissingDialect) Right rawDialect
     let verbose = getSpecified rawVerbose
         quiet = getSpecified rawQuiet
         inPlace = getSpecified rawInPlace
@@ -460,16 +476,16 @@ validateCliOptions opts@RawOptions {..} = do
 
     -- 1. Mutually exclusive flags
     when (verbose && quiet) $
-        Left "Cannot specify both --verbose and --quiet"
+        Left (ConfigMutuallyExclusive "Cannot specify both --verbose and --quiet")
     when (inPlace && isJust rawOut) $
-        Left "Cannot specify both --in-place and --out"
+        Left (ConfigMutuallyExclusive "Cannot specify both --in-place and --out")
     when (inPlace && rawInputFile == "-") $
-        Left "Cannot modify stdin in place (--in-place with '-' input)"
+        Left (ConfigMutuallyExclusive "Cannot modify stdin in place (--in-place with '-' input)")
     when resultOracle $ do
         when (isJust rawOracleCmd || isJust rawResetCmd) $
-            Left "--result-oracle cannot be combined with --oracle or --reset"
+            Left (ConfigMutuallyExclusive "--result-oracle cannot be combined with --oracle or --reset")
         when (dialect /= SQLite && dialect /= DuckDB) $
-            Left "--result-oracle requires --dialect sqlite or duckdb"
+            Left (ConfigNumericBounds "--result-oracle requires --dialect sqlite or duckdb")
     -- 2. Strategy conflicts
     validateStrategyConflicts opts
 
@@ -479,7 +495,7 @@ validateCliOptions opts@RawOptions {..} = do
         astBatches = getSpecified rawAstBatching
     when (colMode /= ColumnOff && not intra) $
         Left
-            "--column-mode atomic requires --intra-statement to be enabled (add '--intra-statement')"
+            ConfigColumnModeRequiresIntra
     requireIntraFlag intra "--ast-batching" rawAstBatching
 
     -- 4. Numeric bounds
@@ -527,11 +543,11 @@ validateCliOptions opts@RawOptions {..} = do
             , valDumpFactsFkOn = rawDumpFactsFkOn
             }
 
-validateStrategyConflicts :: RawOptions -> Either String ()
+validateStrategyConflicts :: RawOptions -> Either ConfigError ()
 validateStrategyConflicts RawOptions {..} = case rawStrategy of
     Explicit StrategyDdminOnly ->
         mapM_
-            (\(cond, msg) -> when cond (Left msg))
+            (\(cond, msg) -> when cond (Left (ConfigStrategyConflict (T.pack msg))))
             [
                 ( enabled rawSlicing
                 , "--slicing conflicts with --strategy ddmin-only (slicing is disabled in ddmin-only mode)"
@@ -554,7 +570,9 @@ validateStrategyConflicts RawOptions {..} = case rawStrategy of
                 )
             ]
     Explicit strategy | strategy == StrategyAuditOnly || strategy == StrategyExact -> do
-        let conflict flag = flag ++ " conflicts with --strategy " ++ T.unpack (strategyName strategy)
+        let conflict flag =
+                ConfigStrategyConflict
+                    (T.pack (flag ++ " conflicts with --strategy " ++ T.unpack (strategyName strategy)))
         mapM_
             (\(flag, spec) -> when (enabled spec) $ Left (conflict flag))
             [ ("--slicing", rawSlicing)
@@ -571,24 +589,29 @@ validateStrategyConflicts RawOptions {..} = case rawStrategy of
     where
         enabled spec = isExplicit spec && getSpecified spec
 
-requireIntraFlag :: Bool -> String -> Specified Bool -> Either String ()
+requireIntraFlag :: Bool -> String -> Specified Bool -> Either ConfigError ()
 requireIntraFlag intra flag spec =
     when (isExplicit spec && getSpecified spec && not intra) $
-        Left (flag ++ " requires --intra-statement to be enabled (add '--intra-statement')")
+        Left
+            ( ConfigRequiresIntra
+                (T.pack (flag ++ " requires --intra-statement to be enabled (add '--intra-statement')"))
+            )
 
-validateNumericBounds :: Double -> Int -> Maybe Double -> Maybe Int -> Either String ()
+validateNumericBounds :: Double -> Int -> Maybe Double -> Maybe Int -> Either ConfigError ()
 validateNumericBounds timeoutSecs jobs budgetSecs maxOracleExecutions = do
     let maxSeconds = fromIntegral (maxBound :: Int) / 1000000 :: Double
         invalidDuration d = d <= 0 || d > maxSeconds || isNaN d || isInfinite d
     when (invalidDuration timeoutSecs) $
-        Left "--timeout must be a positive finite number of seconds"
+        Left (ConfigNumericBounds "--timeout must be a positive finite number of seconds")
     when (jobs <= 0) $
-        Left "--jobs must be positive"
+        Left (ConfigNumericBounds "--jobs must be positive")
     case budgetSecs of
-        Just b | invalidDuration b -> Left "--budget must be a positive finite number of seconds"
+        Just b
+            | invalidDuration b ->
+                Left (ConfigNumericBounds "--budget must be a positive finite number of seconds")
         _ -> pure ()
     case maxOracleExecutions of
-        Just m | m <= 0 -> Left "--max-oracle-executions must be positive"
+        Just m | m <= 0 -> Left (ConfigNumericBounds "--max-oracle-executions must be positive")
         _ -> pure ()
 
 enabledForFull :: ReductionStrategy -> Specified Bool -> Bool
