@@ -8,8 +8,9 @@ import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Char (isSpace)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, subsequences)
 import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Occam.Evaluation (
     EvaluationConfig (..),
@@ -226,6 +227,40 @@ tests =
                     checkStats
                         OriginalStatementDeletionOptimal
                         (StatementDeletionBounds (BS.length optimum) (BS.length optimum))
+        , testCase "exact statement deletion probes each interleaved extent subsequence once" $ do
+            let copy = "SELECT 1;\n"
+                separator = "SELECT 2 AS deliberately_long_separator;\n\n"
+                sql = BS.intercalate separator (replicate 4 copy)
+                extents = [copy, "SELECT 22;\n", copy, "SELECT 333;\n", "SELECT 22;\n", copy]
+                mixed = BS.concat extents
+                distinctSubsets = Set.size (Set.fromList (map BS.concat (subsequences extents))) - 1
+                cases =
+                    [ (sql, "test \"$(grep -c '^SELECT 1;$')\" -eq 4", BS.concat (replicate 4 copy), 5)
+                    , (mixed, "test \"$(wc -l)\" -eq 6", mixed, distinctSubsets)
+                    ]
+            forM_ cases $ \(source, predicate, expected, probes) ->
+                withCLIInput source $ \input outFile -> do
+                    (code, stdout, stderr) <-
+                        runOccamCLI
+                            [ input
+                            , "-d"
+                            , "sqlite"
+                            , "--oracle"
+                            , predicate
+                            , "--strategy"
+                            , "exact"
+                            , "--out"
+                            , outFile
+                            , "--log-level"
+                            , "info"
+                            , "--log-format"
+                            , "json"
+                            ]
+                    assertEqual stderr ExitSuccess code
+                    assertEqual "the exact output matches exhaustive search" expected =<< BS.readFile outFile
+                    assertBool
+                        ("expected " ++ show probes ++ " distinct probes, got " ++ stdout ++ stderr)
+                        (("\"probes\":" ++ show probes ++ ",") `isInfixOf` (stdout ++ stderr))
         , testCase "exact rewrite search crosses rejected intermediate snapshots" $
             withCLIInput "SELECT 12345, 67890;" $ \input outFile ->
                 withCLIInput "" $ \statsFile _ -> do

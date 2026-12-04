@@ -102,6 +102,77 @@ theorem deletion_byte_cost {Byte : Type} (preamble : List Byte) (extents : List 
       | nil => rfl
       | cons keep tail => cases keep <;> simp [retainedBytes, maskCost, ih]
 
+def selectedExtents {α : Type} : List α → List Bool → List α
+  | extent :: rest, true :: mask => extent :: selectedExtents rest mask
+  | _ :: rest, false :: mask => selectedExtents rest mask
+  | _, _ => []
+
+private theorem selected_sublist (source : List α) (mask : List Bool) :
+    (selectedExtents source mask).Sublist source := by
+  induction source generalizing mask with
+  | nil => simp [selectedExtents]
+  | cons extent source ih =>
+      cases mask with
+      | nil => simp [selectedExtents]
+      | cons keep rest =>
+          cases keep with
+          | false => exact (ih rest).cons extent
+          | true => exact (ih rest).cons_cons extent
+
+/-- Select the earliest occurrence of the next desired extent after each
+selection. The chosen mask depends only on the sequence of retained extents. -/
+def earliestExtentMask [DecidableEq α] : List α → List α → List Bool
+  | [], _ => []
+  | _ :: source, [] => false :: earliestExtentMask source []
+  | extent :: source, desired :: rest =>
+      if extent = desired then true :: earliestExtentMask source rest
+      else false :: earliestExtentMask source (desired :: rest)
+
+@[simp] theorem earliestExtentMask_length [DecidableEq α] (source target : List α) :
+    (earliestExtentMask source target).length = source.length := by
+  induction source generalizing target with
+  | nil => rfl
+  | cons extent source ih =>
+      cases target with
+      | nil => simp [earliestExtentMask, ih]
+      | cons desired rest =>
+          by_cases same : extent = desired <;> simp [earliestExtentMask, same, ih]
+
+private theorem earliest_recovers [DecidableEq α] (source target : List α)
+    (possible : target.Sublist source) :
+    selectedExtents source (earliestExtentMask source target) = target := by
+  induction source generalizing target with
+  | nil => cases List.sublist_nil.mp possible; rfl
+  | cons head source ih =>
+      cases target with
+      | nil => simp [earliestExtentMask, selectedExtents, ih [] (List.nil_sublist _)]
+      | cons desired rest =>
+          by_cases same : head = desired
+          · subst desired
+            simp [earliestExtentMask, selectedExtents, ih rest (List.Sublist.of_cons_cons possible)]
+          · have next : (desired :: rest).Sublist source := by
+              rcases List.sublist_cons_iff.mp possible with skipped | ⟨_, eq, _⟩
+              · exact skipped
+              · exact (same (List.cons.inj eq).1.symm).elim
+            simp [earliestExtentMask, selectedExtents, same, ih _ next]
+
+private theorem retained_flatten (extents : List (List Byte)) (mask : List Bool) :
+    retainedBytes extents mask = (selectedExtents extents mask).flatten := by
+  induction extents generalizing mask with
+  | nil => rfl
+  | cons extent extents ih =>
+      cases mask with
+      | nil => rfl
+      | cons keep rest => cases keep <;> simp [retainedBytes, selectedExtents, ih]
+
+/-- Earlier copies may be used even across deleted separators. This keeps the
+rendered bytes, and thus the byte cost and deterministic oracle verdict. -/
+theorem earliestExtentMask_preserves_bytes [DecidableEq Byte] (extents : List (List Byte))
+    (mask : List Bool) :
+    retainedBytes extents (earliestExtentMask extents (selectedExtents extents mask)) =
+      retainedBytes extents mask := by
+  simp only [retained_flatten, earliest_recovers _ _ (selected_sublist extents mask)]
+
 private theorem retained_append (before after : List (List Byte)) (left right : List Bool)
     (aligned : before.length = left.length) :
     retainedBytes (before ++ after) (left ++ right) =

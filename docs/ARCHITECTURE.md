@@ -65,6 +65,8 @@ For simple native table definitions, literal inserts, and constant or single-tab
 
 General exact search represents each run of `r` consecutive byte-identical extents by `r + 1` retained counts. For each count it keeps the first copies, which render the same SQL as any choice of that count. A certificate that pins a copy splits the possible counts at that copy's position. Extent equality includes comments, spacing, and separators.
 
+With whole-candidate verdicts, exact search can represent interleaved repetitions by the sequence of retained extents. Each branch appends a distinct extent at its first available source position. An earlier position leaves at least as many choices for later extents. The queue orders these branches by retained byte cost.
+
 The queue stores unexpanded branches of a split together. It orders split choices by extent weight and adds the lightest remaining choice to the parent cost to bound the whole group. When a group reaches the head of the queue, the search expands one branch and queues the rest under their new bound. If a branch requires additional identical copies, it returns to the queue at its full cost before any oracle probe.
 
 For consecutive source-order IDs, exact search indexes the original statement starts once per input. Candidate rendering reads the retained IDs and takes one slice per contiguous run of extents. The preamble and all retained extent bytes stay in source order.

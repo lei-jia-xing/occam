@@ -22,6 +22,7 @@ import Data.Aeson (toJSON)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Function (on)
+import Data.HashMap.Strict qualified as HashMap
 import Data.HashSet qualified as HashSet
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.IntMap.Strict (IntMap)
@@ -31,7 +32,7 @@ import Data.IntSet qualified as IntSet
 import Data.List (find, groupBy, sortBy, sortOn, tails)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -140,7 +141,7 @@ searchExactFromIncumbent limit weights incumbent oracle explain =
         incumbent
         []
         Nothing
-        IntMap.empty
+        (AdjacentExtents IntMap.empty)
         (const (pure ()))
         oracle
         (pure . explain)
@@ -151,19 +152,19 @@ searchExactWithEvidence ::
     IntSet ->
     [RejectionCertificate] ->
     Maybe [Region] ->
-    IntMap (Int, Int) ->
+    ExtentEquivalence ->
     (Natural -> IO ()) ->
     (IntSet -> IO OracleOutcome) ->
     (IntSet -> IO (Maybe RejectionCertificate)) ->
     IO ExactSearchResult
-searchExactWithEvidence limit weights incumbent initialExclusions projected repeated reportBound oracle explain
+searchExactWithEvidence limit weights incumbent initialExclusions projected equivalence reportBound oracle explain
     | incumbent `IntSet.isSubsetOf` domain = do
         reportBound (maybe incumbentCost (min incumbentCost . fst) (Map.lookupMin initialFrontier))
         search initialExclusions initialFrontier initial
     | otherwise = ioError (userError "Exact search incumbent lies outside the edit domain")
     where
         domain = IntMap.keysSet weights
-        order = orderEdits weights repeated
+        order = orderEdits weights equivalence
         incumbentCost = sum (IntMap.restrictKeys weights incumbent)
         initial = ExactSearchResult incumbent ExactOptimal 0 0 0 [] 0
         initialFrontier = case projected of
@@ -267,14 +268,19 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
     let weights = fmap fromIntegral extents
         domain = IntMap.keysSet weights
     coverage <- newIORef (CertificateCoverage 0 0 0)
-    let (initialExclusions, projected, explain) = case certificates of
-            CallerCertificates provider -> ([], Nothing, pure . provider)
+    let (initialExclusions, projected, explain, byteVerdictsOnly) = case certificates of
+            CallerCertificates provider -> ([], Nothing, pure . provider, False)
+            NativeCertificates Nothing Nothing Nothing _ -> ([], Nothing, const (pure Nothing), True)
             NativeCertificates failures preflight projection requirements ->
-                (maybe [] pure preflight, projection, explainRejection coverage failures requirements)
-        -- Projection supplies its own representatives and can force specific
-        -- ordinals. The intact frontier can use the leftmost copies of each extent.
-        repeated =
-            if contiguousIds && isNothing projected then repeatedExtentRuns sql weighted else IntMap.empty
+                (maybe [] pure preflight, projection, explainRejection coverage failures requirements, False)
+        equivalence
+            -- Projection can force specific ordinals. Partial rejection pins
+            -- need the ordinary region partition.
+            | not contiguousIds || isJust projected = AdjacentExtents IntMap.empty
+            | byteVerdictsOnly
+            , Just successors <- separatedExtentCopies extentBytes =
+                CanonicalSubsequences successors
+            | otherwise = AdjacentExtents (repeatedExtentRuns extentBytes)
     result <-
         searchExactWithEvidence
             limit
@@ -282,7 +288,7 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
             domain
             initialExclusions
             projected
-            repeated
+            equivalence
             reportBytes
             probe
             explain
@@ -290,6 +296,10 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
     pure ((render (exactKept result), result), measured)
     where
         weighted = statementDeletionExtents sql statements
+        extentBytes =
+            [ (unStatementId (stmtId stmt), BS.take width (BS.drop (spanStartByte (stmtSpan stmt)) sql))
+            | (stmt, width) <- weighted
+            ]
         extents = IntMap.fromList [(unStatementId (stmtId stmt), bytes) | (stmt, bytes) <- weighted]
         invalid (stmt, bytes) = bytes <= 0 || spanStartByte (stmtSpan stmt) < 0
         contiguousIds = map (unStatementId . stmtId) statements == [1 .. length statements]
@@ -573,19 +583,31 @@ indexedStatementRenderer sql statements = render
                 | next == end + 1 -> chunks start next rest
                 | otherwise -> slice start end : chunks (offset (next - 1)) next rest
 
+data ExtentEquivalence
+    = AdjacentExtents !(IntMap (Int, Int))
+    | CanonicalSubsequences !(Unboxed.Vector Int)
+
 -- A run can keep any number of copies. Keeping the first copies renders
 -- exactly the same bytes as any other choice of that many copies in the run.
-repeatedExtentRuns :: ByteString -> [(Statement, Int)] -> IntMap (Int, Int)
-repeatedExtentRuns sql weighted =
-    IntMap.fromDistinctAscList (concatMap bounds (groupBy ((==) `on` snd) extents))
+repeatedExtentRuns :: [(Int, ByteString)] -> IntMap (Int, Int)
+repeatedExtentRuns = IntMap.fromDistinctAscList . concatMap bounds . groupBy ((==) `on` snd)
     where
-        extents =
-            [ (unStatementId (stmtId stmt), BS.take width (BS.drop (spanStartByte (stmtSpan stmt)) sql))
-            | (stmt, width) <- weighted
-            ]
         bounds ((first, _) : rest)
             | Just (end, _) <- lastMay rest = [(sid, (first, end)) | sid <- [first .. end]]
         bounds _ = []
+
+-- Each entry gives the next source ID with the same bytes, or zero. Use
+-- subsequences when equal bytes can occur on both sides of a different extent.
+separatedExtentCopies :: [(Int, ByteString)] -> Maybe (Unboxed.Vector Int)
+separatedExtentCopies extents
+    | separated = Just (Unboxed.fromList successors)
+    | otherwise = Nothing
+    where
+        (_, separated, successors) = foldl' add (HashMap.empty, False, []) (reverse extents)
+        add (!positions, !seen, later) (sid, bytes) =
+            let (previous, updated) = HashMap.alterF (,Just sid) bytes positions
+                !next = fromMaybe 0 previous
+             in (updated, seen || next > sid + 1, next : later)
 
 data Region = Region
     { regionKeep :: !IntSet
@@ -598,18 +620,34 @@ data EditOrder = EditOrder
     , rankById :: IntMap Int
     -- ^ The unrestricted exact-verdict path needs only rank-to-ID lookups.
     , runsByRank :: !(IntMap (Int, Int))
+    , suffixChoices :: Maybe (Vector IntSet)
     }
 
-orderEdits :: IntMap Natural -> IntMap (Int, Int) -> EditOrder
-orderEdits weights repeated = EditOrder edits ranks runs
+orderEdits :: IntMap Natural -> ExtentEquivalence -> EditOrder
+orderEdits weights equivalence = EditOrder edits ranks runs suffixes
     where
         -- Stable ties keep every byte-identical run consecutive in rank order.
         edits = Vector.fromList (sortBy (compare `on` snd) (IntMap.toAscList weights))
         ranks = IntMap.fromList [(sid, rank) | (rank, (sid, _)) <- zip [0 ..] (Vector.toList edits)]
         rankOf sid = ranks IntMap.! sid
-        runs =
-            IntMap.fromList
-                [(rankOf sid, (rankOf first, rankOf end)) | (sid, (first, end)) <- IntMap.toList repeated]
+        runs = case equivalence of
+            AdjacentExtents repeated ->
+                IntMap.fromList
+                    [(rankOf sid, (rankOf first, rankOf end)) | (sid, (first, end)) <- IntMap.toList repeated]
+            CanonicalSubsequences _ -> IntMap.empty
+        suffixes = case equivalence of
+            AdjacentExtents _ -> Nothing
+            CanonicalSubsequences successors ->
+                let lastId = Unboxed.length successors
+                    (_, choices) = foldl' (addChoice successors) (IntSet.empty, [IntSet.empty]) [lastId, lastId - 1 .. 1]
+                 in Just (Vector.fromList choices)
+        -- Store the first occurrence of each extent after each source ordinal.
+        -- Consecutive suffixes share all unaffected branches of the IntSet.
+        addChoice successors (!heads, rest) sid =
+            let next = successors Unboxed.! (sid - 1)
+                others = if next == 0 then heads else IntSet.delete (rankOf next) heads
+                !updated = IntSet.insert (rankOf sid) others
+             in (updated, updated : rest)
 
 rankEdits :: EditOrder -> IntSet -> IntSet
 rankEdits order = IntSet.map (rankById order IntMap.!)
@@ -632,6 +670,9 @@ Visit split pins in weight order. A pending split stores the rest of those
 branches under the parent cost plus the cheapest remaining pin weight. A
 repeated extent can force extra copies, in which case its materialized region
 rejoins the queue at the actual cost before it can be probed.
+
+In canonical subsequence search the kept IDs form an output prefix. Each split
+pin extends that prefix by a different extent at its earliest position.
 -}
 cheapestImprovement ::
     Maybe Natural ->
@@ -665,7 +706,9 @@ cheapestImprovement limit order exclusions incumbentCost = visit
             let kept = regionKeep region
                 undecided = regionUndecided region
                 pins
-                    | regionRejected region = Just undecided
+                    | regionRejected region = Just $ case suffixChoices order of
+                        Just suffixes | IntSet.null kept -> suffixes Vector.! 0
+                        _ -> undecided
                     | otherwise = do
                         cert <- find (`matchesCertificate` kept) exclusions
                         pure (IntSet.intersection (rankEdits order (certificateDelete cert)) undecided)
@@ -681,7 +724,14 @@ cheapestImprovement limit order exclusions incumbentCost = visit
                 Map.insertWith (++) bound [PendingSplit base kept undecided rank laterPins] frontier
             | otherwise = frontier
 
-        splitChoice kept undecided rank pins = case IntMap.lookup rank (runsByRank order) of
+        splitChoice kept undecided rank pins
+            | Just suffixes <- suffixChoices order =
+                (weight, Region (IntSet.insert sid kept) (suffixes Vector.! sid) False, undecided, pins)
+            | otherwise = splitOrdinary kept undecided rank pins
+            where
+                (sid, weight) = unit rank
+
+        splitOrdinary kept undecided rank pins = case IntMap.lookup rank (runsByRank order) of
             Nothing ->
                 let remaining = IntSet.delete rank undecided
                  in (weight, Region (IntSet.insert sid kept) remaining False, remaining, pins)

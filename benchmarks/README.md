@@ -157,6 +157,18 @@ found the same optimum. With 4,097 statements, the corresponding times were
 controls across six dialects and all 15 eligible native corpus pairs produced
 the same outputs, physical call counts, and reported bounds in both versions.
 
+On an external text predicate with 18 identical extents interleaved with
+heavier separators, canonical subsequences reduced search probes from 262,144
+to 19 and elapsed time from 1.98 to 0.18 seconds. Caching kept physical calls
+at 22 in each run, including preflight and final validation. With caching
+disabled on a six-copy control, physical calls fell from 67 to 10. The
+64-copy control completed in 65 probes within a five-second budget that the
+previous search reached. The six-dialect comparison preserved the optimum
+and interruption interval, and the 15 eligible native corpus pairs had
+identical outputs and physical calls. On a separate all-distinct
+16,001-statement control with five physical calls, median elapsed time across
+three paired runs rose from 93 to 102 ms.
+
 Separate ablations with `ranked` held fixed support semantic groups and prefix
 search in the default pipeline. Disabling groups increased native calls from
 1073 to 1215 and gave five larger checkpoints at cap 32. Disabling prefix
