@@ -28,6 +28,8 @@ data ByteTrie
 
 data MissingSymbol
     = MissingRelation !Text
+    | MissingSavepoint !Text
+    | InactiveTransaction
     | OtherMissingSymbol !Text
     deriving (Eq, Show)
 

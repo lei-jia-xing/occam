@@ -310,13 +310,17 @@ recordSqliteFailingPrefix sql dirty counterPolluted call onFailingPrefix =
         failEnd = smcFailEnd call
 
 missingSqliteSymbol :: Text -> Maybe MissingSymbol
-missingSqliteSymbol message =
-    asum
-        ( (MissingRelation <$> T.stripPrefix "no such table: " message)
-            : [ OtherMissingSymbol <$> T.stripPrefix prefix message
-              | prefix <- ["no such column: ", "no such function: ", "no such savepoint: "]
-              ]
-        )
+missingSqliteSymbol message
+    | message
+        `elem` ["cannot commit - no transaction is active", "cannot rollback - no transaction is active"] =
+        Just InactiveTransaction
+    | otherwise =
+        asum
+            [ MissingRelation <$> T.stripPrefix "no such table: " message
+            , MissingSavepoint <$> T.stripPrefix "no such savepoint: " message
+            , OtherMissingSymbol <$> T.stripPrefix "no such column: " message
+            , OtherMissingSymbol <$> T.stripPrefix "no such function: " message
+            ]
 
 buildSqliteMatchTrace :: SqliteMatchCall -> Bool -> ResultTrace
 buildSqliteMatchTrace call deterministic =

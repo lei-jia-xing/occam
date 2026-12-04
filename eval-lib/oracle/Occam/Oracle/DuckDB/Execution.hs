@@ -36,7 +36,7 @@ import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -56,6 +56,7 @@ import Occam.Core (
     Span (..),
     Statement (..),
  )
+import Occam.Frontend.OracleProof (CatalogEffect (ReadsConstant), catalogEffects)
 import Occam.Oracle.DuckDB.FFI (
     DuckDBAPI (..),
     DuckDBError (..),
@@ -102,8 +103,9 @@ executeDuckDBResult ::
 executeDuckDBResult = executeDuckDBResultWith observeRows
 
 -- | Gather physical-plan relation accesses on the preflight connection.
-executeDuckDBResultWithFootprints :: Int -> ByteString -> IO (ExecutionResult ResultSet)
-executeDuckDBResultWithFootprints micros sql
+executeDuckDBResultWithFootprints ::
+    ObserveResult Bool -> Int -> ByteString -> IO (ExecutionResult ResultSet)
+executeDuckDBResultWithFootprints matchesExpected micros sql
     | BS.elem 0 sql = pure (Left (DuckDBExecutionError "SQL contains a NUL byte"))
     | otherwise = do
         loaded <- getDuckDBAPI
@@ -112,7 +114,15 @@ executeDuckDBResultWithFootprints micros sql
             Right api -> do
                 units <- parseSQL (spanOnlyOptions DuckDB) sql
                 let statements = either (const []) (map unitStatement . parsedUnits) units
-                executeWithPlanCapture statements api observeRows Nothing ignoreStatementFailure micros sql
+                executeWithPlanCapture
+                    statements
+                    (Just matchesExpected)
+                    api
+                    observeRows
+                    Nothing
+                    ignoreStatementFailure
+                    micros
+                    sql
 
 -- | Execute SQL on a fresh in-memory DuckDB instance using a custom result observer.
 executeDuckDBResultWith :: ObserveResult a -> Int -> ByteString -> IO (ExecutionResult a)
@@ -144,10 +154,11 @@ executeWithAPI ::
     Int ->
     ByteString ->
     IO (ExecutionResult a)
-executeWithAPI = executeWithPlanCapture []
+executeWithAPI = executeWithPlanCapture [] Nothing
 
 executeWithPlanCapture ::
     [Statement] ->
+    Maybe (ObserveResult Bool) ->
     DuckDBAPI ->
     ObserveResult a ->
     Maybe (Bool, DuckdbDatabase) ->
@@ -155,7 +166,7 @@ executeWithPlanCapture ::
     Int ->
     ByteString ->
     IO (ExecutionResult a)
-executeWithPlanCapture statements api observe existing onFailure micros sql = do
+executeWithPlanCapture statements matchesExpected api observe existing onFailure micros sql = do
     res <- try $ case existing of
         Just (configureDb, db) -> runOnDb configureDb db
         Nothing -> bracket (openFreshDatabase api) (closeDatabase api) (runOnDb True)
@@ -175,7 +186,7 @@ executeWithPlanCapture statements api observe existing onFailure micros sql = do
                 mRes <- executeInterruptibly micros (apiInterrupt api con) do
                     let needsConfigure = configureDb && isNothing (apiConfigOpen api)
                     when needsConfigure (configureDuckDBConnection api con)
-                    runDuckDBStatements statements api observe onFailure con sql
+                    runDuckDBStatements statements matchesExpected api observe onFailure con sql
                 pure (fromMaybe (Left DuckDBTimeout) mRes)
 
 withExtractedStatements ::
@@ -199,43 +210,66 @@ withExtractedStatements api con bytes use = evalContT do
 
 runDuckDBStatements ::
     [Statement] ->
+    Maybe (ObserveResult Bool) ->
     DuckDBAPI ->
     ObserveResult a ->
     StatementFailure ->
     DuckdbConnection ->
     ByteString ->
     IO (ExecutionResult a)
-runDuckDBStatements statements api observe onFailure con sql =
+runDuckDBStatements statements matchesExpected api observe onFailure con sql =
     withExtractedStatements api con sql $ \n ext cErr ->
         if cErr /= nullPtr
             then Left . DuckDBExecutionError . T.pack <$> peekCString cErr
             else do
-                let execute collect = case n of
+                let execute collect observePrior = case n of
                         0 -> pure (Right Nothing)
                         1 -> collect 0 >> executeSingleExtracted api observe onFailure con ext
-                        _ -> executeManyExtracted api observe onFailure collect con ext n
+                        _ -> executeManyExtracted api observe onFailure collect observePrior con ext n
                 planCapture <-
                     if n > 0 && not (null statements) && fromIntegral n == length statements
                         then and <$> forM statements (verifyStatementBoundary api con 1 . stmtRaw)
                         else pure False
                 if not planCapture
-                    then execute (const (pure ()))
+                    then execute (const (pure ())) (\_ _ -> pure ())
                     else do
                         footprints <- newIORef IntMap.empty
+                        prefixVerdicts <- newIORef IntMap.empty
                         let byOrdinal = IntMap.fromDistinctAscList (zip [0 ..] statements)
+                            constantProbe =
+                                matchesExpected >>= \match ->
+                                    if all constant (catalogEffects DuckDB sql statements) then Just match else Nothing
+                            constant (_, ReadsConstant) = True
+                            constant _ = False
                             collect ordinal = forM_ (IntMap.lookup (fromIntegral ordinal) byOrdinal) $ \stmt -> do
                                 observed <- observePlan api con (stmtRaw stmt)
                                 forM_ observed $ \footprint ->
                                     modifyIORef' footprints (IntMap.insert (fromIntegral ordinal) footprint)
-                        outcome <- execute collect
+                            observePrior ordinal ptr = forM_ constantProbe $ \match -> do
+                                verdict <- match api ptr
+                                forM_ verdict $ \same ->
+                                    modifyIORef' prefixVerdicts (IntMap.insert (fromIntegral ordinal) same)
+                        outcome <- execute collect observePrior
                         accesses <- readIORef footprints
+                        earlier <- readIORef prefixVerdicts
                         let attach (rows, trace) =
-                                ( rows
-                                , trace
-                                    { traceRelationFootprints = accesses
-                                    , traceEndByteOffsets = Just (map (spanEndByte . stmtSpan) statements)
-                                    }
-                                )
+                                let
+                                    -- The caller verifies the final result against the baseline.
+                                    verdicts = IntMap.insert (traceLastResultIndex trace) True earlier
+                                    complete =
+                                        isJust constantProbe
+                                            && IntMap.size verdicts == traceStatementCount trace
+                                            && IntMap.keysSet verdicts == traceResultIndices trace
+                                 in
+                                    ( rows
+                                    , trace
+                                        { traceRelationFootprints = accesses
+                                        , traceEndByteOffsets = Just (map (spanEndByte . stmtSpan) statements)
+                                        , traceDeterministic = complete
+                                        , tracePrefixMatchIndices =
+                                            if complete then IntMap.keysSet (IntMap.filter id verdicts) else IntSet.empty
+                                        }
+                                    )
                         pure (fmap (fmap attach) outcome)
 
 -- NOTE: In-memory connections can otherwise read or modify external files.
@@ -303,11 +337,12 @@ executeManyExtracted ::
     ObserveResult a ->
     StatementFailure ->
     (IdxT -> IO ()) ->
+    (IdxT -> Ptr DuckDBResult -> IO ()) ->
     DuckdbConnection ->
     DuckdbExtractedStatements ->
     IdxT ->
     IO (ExecutionResult a)
-executeManyExtracted api observe onFailure collect con ext n = evalContT do
+executeManyExtracted api observe onFailure collect observePrior con ext n = evalContT do
     prepPtr <- ContT alloca
     size <- liftIO $ fromIntegral <$> resultSize
     let withBuffer = bracket (callocBytes size) (\ptr -> apiDestroyResult api ptr >> free ptr)
@@ -329,6 +364,7 @@ executeManyExtracted api observe onFailure collect con ext n = evalContT do
                 Left err -> pure (Left err)
                 Right 3 -> do
                     -- DUCKDB_RESULT_TYPE_QUERY_RESULT
+                    forM_ lastResult (`observePrior` retained)
                     clear retained
                     loop
                         clear

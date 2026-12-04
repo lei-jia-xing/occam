@@ -236,6 +236,28 @@ costs of 128 and 3. With eight powers-of-two weights and a known optimal seed,
 the counts were 129 and 128. These counts cover search calls under the same
 predicate and original edit domain, with both seeds already accepted.
 
+### Native preflight and transaction certificates
+
+Compare `--strategy exact --result-oracle` with one worker, caching enabled,
+and statement deletion only. The counts include preflight and both fresh
+final validations.
+
+| Fixture | Engine | Previous calls | Current calls | Optimal bytes |
+| :--- | :--- | ---: | ---: | ---: |
+| 64 mismatching literal queries and one matching query | SQLite | 68 | 4 | 277 |
+| Same literal queries | DuckDB | 68 | 4 | 277 |
+| Byte-aligned rejected prefix with trailing comment | SQLite | 5 | 4 | 84 |
+| Savepoint control with eight unrelated tables | SQLite | 36 | 16 | 96 |
+| `02_transaction_savepoint_churn.sql` | SQLite | 663 | 630 | 1000 |
+
+The nine eligible SQLite corpus runs used 859 calls before and 826 after the
+change. The six eligible DuckDB runs used 44 calls in each build. All 15
+pairs returned byte-identical optima and passed both validations. Per-run
+caps of 8 and 32 calls also returned identical corpus checkpoints. Every
+reported interval contained the corresponding uncapped optimum. The literal
+control reached the certified 277-byte optimum under the 8-call cap on both
+engines. The previous interval at that cap was [20, 1611] bytes.
+
 ### Result semantics and dependency slicing baseline
 
 Build in the pinned development environment and run the benchmark directly to

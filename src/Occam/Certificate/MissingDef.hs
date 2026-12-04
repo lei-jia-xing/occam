@@ -2,6 +2,7 @@
 module Occam.Certificate.MissingDef (
     buildMissingDefReqs,
     nativeMissingRelationRequirements,
+    nativeSqliteTransactionRequirements,
 ) where
 
 import Data.Foldable qualified as Foldable
@@ -14,6 +15,7 @@ import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Occam.Certificate.PrefixCache (MissingSymbol (..))
 import Occam.Core.Schema (
     DataWrite (..),
     Ident (..),
@@ -40,10 +42,11 @@ import Occam.Frontend.OracleProof (CatalogEffect (..))
 
 {- | For each recognized table use, collect all earlier statements that could
 make its table available. The caller still needs native evidence that the
-table is absent when this statement runs first in a fresh catalog.
+table is absent when this statement runs in a fresh catalog with none of
+those predecessors. The other recognized statements preserve its binding.
 -}
 nativeMissingRelationRequirements ::
-    [(Int, CatalogEffect)] -> IntMap (Text, IntSet)
+    [(Int, CatalogEffect)] -> IntMap (MissingSymbol, IntSet)
 nativeMissingRelationRequirements = finish . Foldable.foldl' step (Map.empty, IntSet.empty, IntMap.empty)
     where
         finish (_, _, requirements) = requirements
@@ -59,8 +62,40 @@ nativeMissingRelationRequirements = finish . Foldable.foldl' step (Map.empty, In
                     let possible = IntSet.union opaque (Map.findWithDefault IntSet.empty table creators)
                         updated
                             | IntSet.null possible = requirements
-                            | otherwise = IntMap.insert sid (table, possible) requirements
+                            | otherwise = IntMap.insert sid (MissingRelation table, possible) requirements
                      in (creators, opaque, updated)
+
+{- | SQLite starts outside a transaction, with no savepoints. Only BEGIN and
+SAVEPOINT can leave a user transaction open. Other recognized transaction
+commands and ordinary non-result DDL/DML cannot create an opener. Pin all
+other predecessors deleted and require the corresponding native diagnostic.
+-}
+nativeSqliteTransactionRequirements :: [StatementUnit] -> IntMap (MissingSymbol, IntSet)
+nativeSqliteTransactionRequirements = finish . Foldable.foldl' step ((IntSet.empty, Map.empty), IntSet.empty, IntMap.empty)
+    where
+        finish (_, _, requirements) = requirements
+        step (!openers, !opaque, !requirements) unit
+            | unitCannotProduceResult unit
+            , Just facts <- unitFacts unit =
+                let (transactions, savepoints) = openers
+                    sem = factSemantics facts
+                    effects = factPreTx sem ++ factPostTx sem
+                    update acc effect = case transactionDiagnostic effect of
+                        Just diagnostic
+                            | Just possible <- txRequirement effect transactions savepoints opaque ->
+                                IntMap.insert sid (diagnostic, possible) acc
+                        _ -> acc
+                 in (foldl' (recordTxOpener sid) openers effects, opaque, foldl' update requirements effects)
+            | otherwise = (openers, IntSet.insert sid opaque, requirements)
+            where
+                sid = unStatementId (stmtId (unitStatement unit))
+
+        transactionDiagnostic = \case
+            TxCommit _ -> Just InactiveTransaction
+            TxRollbackAll -> Just InactiveTransaction
+            TxRollbackTo name -> Just (MissingSavepoint (T.toLower (identText name)))
+            TxReleaseSavepoint name -> Just (MissingSavepoint (T.toLower (identText name)))
+            _ -> Nothing
 
 data MissingDefAcc = MissingDefAcc
     { mdaRelDefs :: !(Map Text IntSet)

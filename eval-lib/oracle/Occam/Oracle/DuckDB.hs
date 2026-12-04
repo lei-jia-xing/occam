@@ -139,7 +139,8 @@ generateDuckDBContractWithFootprintTrace micros sql = do
                 else do
                     -- EXPLAIN can bind functions. Observe plans on a separate
                     -- connection and keep the uninstrumented run as the contract.
-                    diagnostic <- generateDuckDBContractWith executeDuckDBResultWithFootprints remaining sql
+                    let execute = executeDuckDBResultWithFootprints (observeExpectedResult expected)
+                    diagnostic <- generateDuckDBContractWith execute remaining sql
                     pure $ case diagnostic of
                         Right (result, observed)
                             | result == expected
@@ -150,6 +151,8 @@ generateDuckDBContractWithFootprintTrace micros sql = do
                                     , trace
                                         { traceEndByteOffsets = traceEndByteOffsets observed
                                         , traceRelationFootprints = traceRelationFootprints observed
+                                        , traceDeterministic = traceDeterministic observed
+                                        , tracePrefixMatchIndices = tracePrefixMatchIndices observed
                                         }
                                     )
                         _ -> baseline
@@ -235,13 +238,8 @@ preparedObserver ::
     IO (OracleObservation, Maybe ResultTrace)
 preparedObserver contract run = observe
     where
-        expected = ResultSet columns types (contractExpectedRows contract)
-        columns = contractExpectedColumns contract
+        readMatch = observeExpectedResult contract
         types = contractExpectedTypes contract
-        encoded = encodeExpectedRows expected
-        readMatch = case encoded of
-            Just bytes -> matchResult (map fromIntegral types) columns bytes
-            Nothing -> \api ptr -> fmap (== expected) <$> observeRows api ptr
         observe candidate = do
             res <- run readMatch candidate
             pure $ case res of
@@ -253,3 +251,12 @@ preparedObserver contract run = observe
                 Left (DuckDBInfrastructureError err) -> (OracleIOFailed err, Nothing)
                 Right (Just (True, trace)) -> (OracleFinished ExitSuccess, Just trace)
                 Right _ -> (OracleFinished (ExitFailure 1), Nothing)
+
+observeExpectedResult :: DuckDBContract -> ObserveResult Bool
+observeExpectedResult contract = case encodeExpectedRows expected of
+    Just bytes -> matchResult (map fromIntegral types) columns bytes
+    Nothing -> \api ptr -> fmap (== expected) <$> observeRows api ptr
+    where
+        expected = ResultSet columns types (contractExpectedRows contract)
+        columns = contractExpectedColumns contract
+        types = contractExpectedTypes contract

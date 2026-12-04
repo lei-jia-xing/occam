@@ -34,7 +34,6 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
-import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Vector (Vector)
 import Data.Vector qualified as Vector
@@ -43,10 +42,14 @@ import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Numeric.Natural (Natural)
 import Occam.Certificate (
+    EarlyRejectCertifier (certExactPrefixLengths),
     buildEarlyRejectCertifier,
     noResultCertificate,
  )
-import Occam.Certificate.MissingDef (nativeMissingRelationRequirements)
+import Occam.Certificate.MissingDef (
+    nativeMissingRelationRequirements,
+    nativeSqliteTransactionRequirements,
+ )
 import Occam.Certificate.PrefixCache (
     FailingPrefixCache,
     MissingSymbol (..),
@@ -63,7 +66,7 @@ import Occam.Logger (Logger, logInfo')
 import Occam.Parser (
     ColumnTarget (..),
     ParserEdit (..),
-    SQLDialect,
+    SQLDialect (SQLite),
     StatementFacts (..),
     StatementUnit (..),
  )
@@ -244,14 +247,17 @@ data StatementCertificates
     = CallerCertificates (IntSet -> Maybe RejectionCertificate)
     | NativeCertificates
         !(Maybe FailingPrefixCache)
+        !IntSet
         !(Maybe RejectionCertificate)
         !(Maybe [Region])
-        !(IntMap (Text, IntSet))
+        !(IntMap (MissingSymbol, IntSet))
 
 data CertificateCoverage = CertificateCoverage
-    { dynamicCoverage :: !Int
+    { preflightPrefixCoverage :: !Int
+    , dynamicCoverage :: !Int
     , missingSymbolCoverage :: !Int
     , missingRelationCoverage :: !Int
+    , transactionCoverage :: !Int
     }
 
 searchExactStatementsWithEvidence ::
@@ -267,12 +273,19 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
         ioError (userError "Exact search requires unique statement IDs and positive source extents")
     let weights = fmap fromIntegral extents
         domain = IntMap.keysSet weights
-    coverage <- newIORef (CertificateCoverage 0 0 0)
-    let (initialExclusions, projected, explain, byteVerdictsOnly) = case certificates of
-            CallerCertificates provider -> ([], Nothing, pure . provider, False)
-            NativeCertificates Nothing Nothing Nothing _ -> ([], Nothing, const (pure Nothing), True)
-            NativeCertificates failures preflight projection requirements ->
-                (maybe [] pure preflight, projection, explainRejection coverage failures requirements, False)
+    coverage <- newIORef (CertificateCoverage 0 0 0 0 0)
+    let (initialExclusions, projected, rejectedPrefixes, explain, byteVerdictsOnly) = case certificates of
+            CallerCertificates provider -> ([], Nothing, IntSet.empty, pure . provider, False)
+            NativeCertificates Nothing prefixes Nothing Nothing _
+                | IntSet.null prefixes ->
+                    ([], Nothing, IntSet.empty, const (pure Nothing), True)
+            NativeCertificates failures prefixes preflight projection requirements ->
+                ( maybe [] pure preflight
+                , projection
+                , prefixes
+                , explainRejection coverage prefixes failures requirements
+                , False
+                )
         equivalence
             -- Projection can force specific ordinals. Partial rejection pins
             -- need the ordinary region partition.
@@ -290,7 +303,7 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
             projected
             equivalence
             reportBytes
-            probe
+            (probe coverage rejectedPrefixes)
             explain
     measured <- readIORef coverage
     pure ((render (exactKept result), result), measured)
@@ -308,12 +321,27 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
         render
             | contiguousIds = indexedStatementRenderer sql statements
             | otherwise = cutRemovedStatementInts sql statements
-        probe kept = do
-            let candidate = render kept
-            reportCandidateCount pool candidate (IntSet.size kept)
-            poolOracle pool candidate
+        isRejectedPrefix rejectedPrefixes kept =
+            not (IntSet.null rejectedPrefixes)
+                && not (IntSet.null kept)
+                && IntSet.member count rejectedPrefixes
+                && IntSet.findMin kept == 1
+                && IntSet.findMax kept == count
+            where
+                count = IntSet.size kept
+        probe coverage rejectedPrefixes kept
+            | isRejectedPrefix rejectedPrefixes kept = do
+                modifyIORef' coverage $ \previous ->
+                    previous {preflightPrefixCoverage = preflightPrefixCoverage previous + 1}
+                pure OracleRejected
+            | otherwise = do
+                let candidate = render kept
+                reportCandidateCount pool candidate (IntSet.size kept)
+                poolOracle pool candidate
 
-        explainRejection coverage failures requirements kept = do
+        explainRejection _ rejectedPrefixes _ _ kept
+            | isRejectedPrefix rejectedPrefixes kept = pure Nothing
+        explainRejection coverage _ failures requirements kept = do
             matching <- maybe (pure Nothing) (\cache -> matchingFailingPrefix cache (render kept)) failures
             let prefix = do
                     (end, native) <- matching
@@ -325,22 +353,32 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
                         )
                     pure certificate
                 symbol = matching >>= snd >>= nativeFailureMissingSymbol
-                relation = do
+                generalized = do
                     certificate <- prefix
-                    MissingRelation name <- symbol
-                    guard (IntSet.size (certificateKeep certificate) == 1)
-                    let sid = IntSet.findMin (certificateKeep certificate)
-                    (table, possible) <- IntMap.lookup sid requirements
-                    guard (T.toLower name == table && possible `IntSet.isSubsetOf` certificateDelete certificate)
-                    pure (RejectionCertificate (IntSet.singleton sid) possible)
+                    diagnostic <- symbol
+                    (sid, _) <- IntSet.maxView (certificateKeep certificate)
+                    (expected, possible) <- IntMap.lookup sid requirements
+                    guard
+                        (normalize diagnostic == expected && possible `IntSet.isSubsetOf` certificateDelete certificate)
+                    pure (diagnostic, RejectionCertificate (IntSet.singleton sid) possible)
+                relation = case generalized of
+                    Just (MissingRelation _, _) -> True
+                    _ -> False
             modifyIORef' coverage $ \previous ->
-                CertificateCoverage
-                    (dynamicCoverage previous + fromEnum (isJust prefix))
-                    (missingSymbolCoverage previous + fromEnum (isJust prefix && isJust symbol))
-                    (missingRelationCoverage previous + fromEnum (isJust relation))
-            -- A catalog certificate keeps a failing first statement and rules
-            -- out every earlier statement that could make its table available.
-            pure (relation <|> prefix)
+                previous
+                    { dynamicCoverage = dynamicCoverage previous + fromEnum (isJust prefix)
+                    , missingSymbolCoverage = missingSymbolCoverage previous + fromEnum (isJust prefix && isJust symbol)
+                    , missingRelationCoverage = missingRelationCoverage previous + fromEnum relation
+                    , transactionCoverage = transactionCoverage previous + fromEnum (isJust generalized && not relation)
+                    }
+            -- Keep the failing statement and delete every predecessor that could
+            -- supply the missing prerequisite. The other predecessors can vary.
+            pure ((snd <$> generalized) <|> prefix)
+
+        normalize = \case
+            MissingRelation name -> MissingRelation (T.toLower name)
+            MissingSavepoint name -> MissingSavepoint (T.toLower name)
+            diagnostic -> diagnostic
 
         -- Fix the source decisions through the last extent touched by the failing
         -- prefix. Later decisions can only change bytes after this prefix.
@@ -381,7 +419,11 @@ reduceExactStatementDomain seed failures lookupTrace reporter dialect logger poo
             preflight = trace >>= \native -> noResultCertificate sql statements native cert
             -- A preflight certificate also establishes aligned native boundaries.
             effects = maybe [] (const (catalogEffects dialect sql statements)) preflight
-            requirements = nativeMissingRelationRequirements effects
+            relations = nativeMissingRelationRequirements effects
+            transactions
+                | dialect == SQLite, isJust preflight = nativeSqliteTransactionRequirements units
+                | otherwise = IntMap.empty
+            requirements = IntMap.union relations transactions
             projection = preflight >> trace >>= (`resultProjectionRegions` effects)
         ((out, result), coverage) <-
             searchExactStatementsWithEvidence
@@ -390,7 +432,7 @@ reduceExactStatementDomain seed failures lookupTrace reporter dialect logger poo
                 sql
                 statements
                 (reporter . StatementDeletionLowerBound)
-                (NativeCertificates failures preflight projection requirements)
+                (NativeCertificates failures (certExactPrefixLengths cert) preflight projection requirements)
         logInfo'
             logger
             "reducer"
@@ -402,9 +444,11 @@ reduceExactStatementDomain seed failures lookupTrace reporter dialect logger poo
             , ("no_result_certificate_width", toJSON (IntSet.size . certificateDelete <$> preflight))
             , ("result_projection_regions", toJSON (length <$> projection))
             , ("fallback_rejections", toJSON (exactFallbackRejections result))
+            , ("preflight_prefix_certificate_coverage", toJSON (preflightPrefixCoverage coverage))
             , ("dynamic_certificate_coverage", toJSON (dynamicCoverage coverage))
             , ("native_missing_symbol_coverage", toJSON (missingSymbolCoverage coverage))
             , ("missing_relation_certificate_coverage", toJSON (missingRelationCoverage coverage))
+            , ("transaction_certificate_coverage", toJSON (transactionCoverage coverage))
             ]
         reparsed <- if out == sql then pure units else snd <$> parseFast out
         let auditEvidence = exactStatementAuditEvidence sql statements out (map unitStatement reparsed) result
@@ -554,7 +598,13 @@ resultProjectionRegions trace effects = do
                 pure (tables, nextPrefix, catalog : local : regions)
             ReadsConstant -> do
                 guard observed
-                pure (tables, nextPrefix, Region (IntSet.singleton sid) IntSet.empty False : regions)
+                -- In this fragment no predecessor changes a literal query's
+                -- rows or metadata. A mismatch in the native preflight rules
+                -- out every subset whose last result comes from this query.
+                let nextRegions
+                        | traceDeterministic trace && IntSet.notMember ordinal (tracePrefixMatchIndices trace) = regions
+                        | otherwise = Region (IntSet.singleton sid) IntSet.empty False : regions
+                pure (tables, nextPrefix, nextRegions)
             UnknownCatalogEffect -> Nothing
             where
                 observed = IntSet.member ordinal (traceResultIndices trace)

@@ -3,7 +3,7 @@
 module CliChecks (tests) where
 
 import Control.Exception (SomeException, bracket, finally, try)
-import Control.Monad (forM_, when)
+import Control.Monad (filterM, forM_, when)
 import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (.:))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
@@ -12,6 +12,7 @@ import Data.List (isInfixOf, subsequences)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
+import Occam.Core (OracleOutcome (OracleAccepted))
 import Occam.Evaluation (
     EvaluationConfig (..),
     EvaluationMetrics (..),
@@ -19,6 +20,7 @@ import Occam.Evaluation (
     MinimalityClaim (..),
     StatementDeletionBounds (..),
  )
+import Occam.Oracle.Sqlite (generateSqliteContractTimeout, sqliteContractOracleTimeout)
 import Occam.Parser (SQLDialect (..), dialectName)
 import OracleChecks qualified
 import System.Directory (
@@ -313,6 +315,61 @@ tests =
                     runOccamCLI [input, "-d", "sqlite", "--result-oracle", "--out", outFile, "--quiet"]
                 assertEqual stderr ExitSuccess code
                 assertEqual "the earliest matching prefix survives" first =<< BS.readFile outFile
+        , testCase "SQLite exact search reuses a byte-aligned preflight rejection" $ do
+            let prefix = "SELECT 2 + 2 AS answer; -- rejected prefix\n"
+                target = "SELECT" <> BS.replicate 64 32 <> "42 AS answer;\n"
+            withCLIInput (prefix <> target) $ \input outFile -> do
+                (code, stdout, stderr) <- runNativeExact "sqlite" input outFile
+                assertEqual stderr ExitSuccess code
+                assertEqual "the later query matches" target =<< BS.readFile outFile
+                assertBool
+                    "the preflight rejects the complete padded prefix"
+                    ("\"preflight_prefix_certificate_coverage\":1" `isInfixOf` (stdout ++ stderr))
+        , testCase "native exact search discards mismatching literal result regions" $ do
+            let match = "SELECT          42 AS answer;\n"
+                sql =
+                    "SELECT 0 AS answer;\nSELECT '42' AS answer;\nSELECT 42 AS other;\n"
+                        <> match
+                        <> "SELECT                            42 AS answer;\n"
+            forM_ ["sqlite", "duckdb"] $ \dialect ->
+                withCLIInput sql $ \input outFile -> do
+                    (code, stdout, stderr) <- runNativeExact dialect input outFile
+                    assertEqual stderr ExitSuccess code
+                    assertEqual "the shortest matching literal query survives" match =<< BS.readFile outFile
+                    assertBool
+                        "only the two matching regions remain, with one oracle probe"
+                        ( "\"result_projection_regions\":2" `isInfixOf` (stdout ++ stderr)
+                            && "\"probes\":1," `isInfixOf` (stdout ++ stderr)
+                        )
+        , testCase "SQLite savepoint certificates preserve alternate same-name openers" $ do
+            let create = "CREATE TABLE t(v INT);\n"
+                insert = "INSERT INTO t VALUES (1);\n"
+                longOpener = "SAVEPOINT" <> BS.replicate 64 32 <> "\"MiXeD\";\n"
+                shortOpener = "SAVEPOINT mixed;\n"
+                update = "UPDATE t SET v = 2;\n"
+                rollback = "ROLLBACK TO \"MIXED\";\n"
+                release = "RELEASE mixed;\n"
+                query = "SELECT v, total_changes() AS changed FROM t;\n"
+                extents = [create, insert, longOpener, shortOpener, update, rollback, release, query]
+                sql = BS.concat extents
+                expected = BS.concat [create, insert, shortOpener, update, rollback, query]
+                micros = 2000000
+            contract <- generateSqliteContractTimeout micros sql >>= either (assertFailure . show) pure
+            accepted <-
+                filterM
+                    (fmap (== OracleAccepted) . sqliteContractOracleTimeout micros contract)
+                    (map BS.concat (subsequences extents))
+            assertEqual "weighted exhaustive optimum" (BS.length expected) (minimum (map BS.length accepted))
+            withCLIInput sql $ \input outFile -> do
+                (code, stdout, stderr) <- runNativeExact "sqlite" input outFile
+                assertEqual stderr ExitSuccess code
+                assertEqual "search retains the shorter opener and preserves both result columns" expected
+                    =<< BS.readFile outFile
+                assertBool
+                    "a native savepoint rejection excluded alternate masks"
+                    ( "\"transaction_certificate_coverage\":" `isInfixOf` (stdout ++ stderr)
+                        && not ("\"transaction_certificate_coverage\":0," `isInfixOf` (stdout ++ stderr))
+                    )
         , testCase "native reduction can delete a table sharing a catalog relation's base name" $
             forM_ ["full", "exact"] $ \strategy ->
                 withCLIInput
