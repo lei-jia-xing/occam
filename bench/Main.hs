@@ -100,6 +100,7 @@ import ResultBaseline (
     runGroupProposalsNoLocBaseline,
     runResultBaseline,
     runSearchBaseline,
+    runStatementBisectBaseline,
     runStatementBoundedPrefClosureBaseline,
     runStatementOrderBaseline,
     runStatementRankedBaseline,
@@ -433,6 +434,7 @@ searchModes =
     , ("--column-mode-baseline", runColumnModeBaseline)
     , ("--statement-yield-baseline", runStatementYieldBaseline)
     , ("--statement-order-baseline", runStatementOrderBaseline)
+    , ("--statement-bisect-baseline", runStatementBisectBaseline)
     , ("--statement-weight-baseline", runStatementWeightBaseline)
     , ("--statement-ranked-baseline", runStatementRankedBaseline)
     , ("--statement-ranked-graph-free-baseline", runStatementRankedGraphFreeBaseline)

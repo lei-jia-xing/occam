@@ -175,7 +175,7 @@ runExternalSearchEval mBudget outPath = do
 
 buildArms :: SearchWorkload -> [(String, SearchArm)]
 buildArms wl =
-    [ ("full-baseline", Pipeline defaults)
+    [ ("full-baseline", Pipeline (defaults {reductionStatementSearch = StatementRanked}))
     , ("byte-weighted", Pipeline (defaults {reductionStatementSearch = StatementByteWeighted}))
     , ("bisect", Pipeline bisect)
     , ("bisect-nogrp", Pipeline (bisect {reductionGroupProposals = False}))

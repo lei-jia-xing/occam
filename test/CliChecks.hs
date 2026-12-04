@@ -663,7 +663,7 @@ tests =
                     assertEqual "default strategy" (Just (String "full")) (Map.lookup "strategy" defaults)
                     assertEqual
                         "default statement_order"
-                        (Just (String "ranked"))
+                        (Just (String "bisect"))
                         (Map.lookup "statement_order" defaults)
                     assertEqual "default ast_batching" (Just (Bool False)) (Map.lookup "ast_batching" defaults)
                     assertEqual "default log level" (Just (String "warn")) (Map.lookup "log_level" defaults)
@@ -957,8 +957,6 @@ tests =
                         , "sql=$(cat); [ \"$sql\" = 'SELECT 1234, 1234, 9999, 9999;' ] || [ \"$sql\" = 'SELECT 0, 0, 9999, 9999;' ]"
                         , "--dialect"
                         , "sqlite"
-                        , "--statement-order"
-                        , "bisect"
                         , "--intra-statement"
                         , "--ast-batching"
                         , "--out"
@@ -981,6 +979,28 @@ tests =
                         let _ = val
                         pure ()
                 removeFile statsFile
+        , testCase "CLI preserves ranked as an override and as the ddmin-only default" $
+            withCLIInput "SELECT 42;" $ \input outFile ->
+                withCLIInput "" $ \statsFile _ ->
+                    forM_ [["--statement-order", "ranked"], ["--strategy", "ddmin-only"]] $ \flags -> do
+                        (code, _, err) <-
+                            runOccamCLI
+                                ( [ input
+                                  , "--dialect"
+                                  , "sqlite"
+                                  , "--oracle"
+                                  , "grep -q '^SELECT 42;'"
+                                  , "--out"
+                                  , outFile
+                                  , "--stats"
+                                  , statsFile
+                                  , "--quiet"
+                                  ]
+                                    ++ flags
+                                )
+                        assertEqual err ExitSuccess code
+                        stats <- BS.readFile statsFile
+                        assertBool "stats record ranked search" ("\"statement_order\":\"ranked\"" `BS.isInfixOf` stats)
         , testCase "CLI requires explicit --dialect with exit code 2 before starting any oracle" $
             withCLIInput "SELECT 1;" $ \input _ ->
                 withCLIInput "" $ \calls _ -> do

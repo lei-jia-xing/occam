@@ -85,7 +85,7 @@
     "log_level": "warn",
     "log_level_json": "info",
     "slicing": true,
-    "statement_order": "ranked",
+    "statement_order": "bisect",
     "strategy": "full",
     "timeout": 10,
     "unrestricted": true
@@ -189,10 +189,13 @@
       "cli_flags": [
         "--strategy",
         "full",
-        "--no-intra-statement"
+        "--no-intra-statement",
+        "--statement-order",
+        "bisect"
       ],
       "config": {
         "intra_statement": false,
+        "statement_order": "bisect",
         "strategy": "full"
       },
       "key": "ours-s",
@@ -203,12 +206,15 @@
         "--strategy",
         "full",
         "--intra-statement",
+        "--statement-order",
+        "bisect",
         "--column-mode",
         "off"
       ],
       "config": {
         "column_mode": "off",
         "intra_statement": true,
+        "statement_order": "bisect",
         "strategy": "full"
       },
       "key": "ours-si",
@@ -219,12 +225,15 @@
         "--strategy",
         "full",
         "--intra-statement",
+        "--statement-order",
+        "bisect",
         "--column-mode",
         "atomic"
       ],
       "config": {
         "column_mode": "atomic",
         "intra_statement": true,
+        "statement_order": "bisect",
         "strategy": "full"
       },
       "key": "ours-full",
@@ -235,11 +244,14 @@
         "--strategy",
         "full",
         "--no-slicing",
-        "--no-closure"
+        "--no-closure",
+        "--statement-order",
+        "bisect"
       ],
       "config": {
         "closure": false,
         "slicing": false,
+        "statement_order": "bisect",
         "strategy": "full"
       },
       "key": "ours-nodep",

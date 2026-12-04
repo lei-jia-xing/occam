@@ -66,7 +66,6 @@ checks =
                     { reductionSlicing = False
                     , reductionGroupProposals = False
                     , reductionClosure = False
-                    , reductionStatementSearch = StatementBisect
                     }
             accepts candidate = all (`BSC.isInfixOf` candidate) ["SELECT 1;", "SELECT 4;"]
         searchPool <- predicatePool accepts
@@ -110,8 +109,8 @@ checks =
             postgres
         assertEqual "SQLite folds quoted identifiers for closure" sql sqlite
     , testCase "An edgeless closure replays unrestricted search only after a shrink" $ do
-        let sql = "SELECT 1;\nSELECT 2;\nSELECT 3;\n"
-            smaller = "SELECT 1;\nSELECT 3;\n"
+        let sql = "SELECT 1;\nSELECT 2;\nSELECT 3;\nSELECT 4;\n"
+            smaller = "SELECT 3;\nSELECT 4;\n"
             config =
                 (defaultReductionConfigFor SQLite)
                     { reductionSlicing = False

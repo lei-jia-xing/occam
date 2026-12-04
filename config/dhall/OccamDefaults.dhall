@@ -6,7 +6,7 @@ let defaults
     = { timeout = 10.0
       , jobs = 1
       , strategy = T.Strategy.full
-      , statement_order = T.StatementOrder.ranked
+      , statement_order = T.StatementOrder.bisect
       , column_mode = T.ColumnMode.off
       , slicing = True
       , closure = True

@@ -10,7 +10,7 @@
   "log_level": "warn",
   "log_level_json": "info",
   "slicing": true,
-  "statement_order": "ranked",
+  "statement_order": "bisect",
   "strategy": "full",
   "timeout": 10,
   "unrestricted": true

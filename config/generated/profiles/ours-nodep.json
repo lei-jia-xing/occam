@@ -1,5 +1,6 @@
 {
   "closure": false,
   "slicing": false,
+  "statement_order": "bisect",
   "strategy": "full"
 }

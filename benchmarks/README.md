@@ -95,7 +95,7 @@ fixed to the canonical estimated-byte, bounded-preference-4, monotonic-resume
 policy; retired partition/serial/cursor/stable-tie ablation modes regressed calls
 by 25–97%, while quota 2/8 differed from quota 4 by at most 2%.
 
-To compare the default with `byte-weighted` and `bisect`, run
+To compare the fixed `ranked` reference with `byte-weighted` and `bisect`, run
 `"$bin" --external-search-eval 32 /tmp/search-calls-32.json +RTS -N1 -RTS`.
 Use `16`, `64`, or `unlimited` to repeat at other budgets. In a one-worker
 comparison with caching enabled, always selecting `ranked` gave the same
@@ -106,8 +106,25 @@ The black-box cohort had one larger checkpoint at each cap with `ranked`. The
 largest relative increase was 66 to 77 bytes at cap 64, where another case
 improved from 531 to 404 bytes. `bisect` used 717 calls on the native cohort
 and left three larger endpoints, including a script with 35 instead of 3
-statements. `byte-weighted` and `bisect` remain selectable with
-`--statement-order` (`ranked-fallback` was removed).
+statements in that earlier comparison.
+
+The current `full` default uses `bisect` with semantic groups. To isolate the
+search schedule with groups enabled in both arms, run
+`"$bin" --statement-bisect-baseline 2 unlimited /tmp/statement-bisect.json +RTS -N1 -RTS`.
+Two repetitions on 26 SQLite and DuckDB fixtures used 1,538 physical calls
+with `ranked` and 970 with `bisect`. The two arms produced byte-identical
+outputs and completed all audits. At 32 calls per run the same fixtures
+used 810 and 726 calls, completed 36 and 42 audits out of 52 runs per arm,
+and returned byte-identical checkpoints. Counts include preflight and final
+validation.
+
+In `--external-search-eval`, the 14 Boolean workloads used 1,086 calls with
+`ranked` and 733 with `bisect` with identical final byte counts. On the 15
+eligible SQLite and DuckDB corpus pairs, the statement-only CLI used 119 and
+107 calls with byte-identical outputs. With intra-statement reduction, the
+two policies used 1,639 and 1,616 calls and reached byte-identical checkpoints.
+One SQLite case stopped on an inconclusive timeout in both arms, and both
+checkpoints passed final validation.
 
 For an interactive default, compare elapsed time to a useful accepted result
 and accepted byte counts at matched budgets. Final size and oracle calls serve
@@ -181,8 +198,8 @@ from 1073 to 2818 with the same final sizes.
 
 A separate `ranked` ablation disabled lane preference and singleton resumption
 together. It increased uncapped black-box calls from 1341 to 2746 for the same
-final sizes. At cap 32 it also produced three larger native checkpoints. The
-default `ranked` policy continues to use both scheduling rules.
+final sizes. At cap 32 it also produced three larger native checkpoints.
+`--statement-order ranked` uses both scheduling rules.
 
 `--group-proposals-baseline` and `--group-proposals-noloc-baseline` exercise
 noncontiguous dependency and transaction proposals. A local projection-on/off

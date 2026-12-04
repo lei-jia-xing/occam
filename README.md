@@ -119,7 +119,7 @@ Run `occam --help` for the full flag list, or use `--list-dialects`, `--list-str
 | `--timeout` / `--budget` / `--max-oracle-executions` | Per-probe timeout (`10s` default), total wall-time budget, uncached attempt cap |
 | `-j, --jobs N` | Max concurrent oracle/reset executions (`1` default; caller must isolate DB state) |
 | `--strategy STRATEGY` | `full` (default), `ddmin-only`, `audit-only`, or `exact` |
-| `--statement-order ORDER` | `ranked` (default). `bisect` trades some joint-deletion coverage for fewer probes on many inputs. |
+| `--statement-order ORDER` | `bisect` for `full` by default. Choose `ranked` to try both deletion complements and subset candidates. |
 | `--config FILE` | Load JSON option presets (e.g. from `config/generated/profiles/*.json`); explicit CLI flags override |
 | `--intra-statement` / `--column-mode MODE` | Opt-in exact-span intra-statement reduction and atomic column co-reduction (`off`\|`atomic`) |
 | `--completion bash\|zsh\|fish` | Emit shell completion script |
@@ -128,7 +128,7 @@ Run `occam --help` for the full flag list, or use `--list-dialects`, `--list-str
 
 ### Choosing a reduction strategy
 
-For interactive debugging, the default `full` strategy prioritizes getting to a shorter reproducer. Use `--budget` or `--max-oracle-executions` to cap the wait and retain the most recent accepted result. When the audit completes, `full` establishes statement-deletion 1-minimality. `--intra-statement` also runs syntax rewrites.
+For interactive debugging, the default `full` strategy tries semantic group deletions and then balanced two-way statement deletion. When the singleton audit completes, `full` establishes statement-deletion 1-minimality. Use `--budget` or `--max-oracle-executions` to cap the wait and retain the most recent accepted result. `--intra-statement` also runs syntax rewrites. `ddmin-only` defaults to `ranked`.
 
 Use `--strategy exact` for offline minimization or when you need a proof. With a deterministic predicate, it minimizes retained bytes over every subset of the original statement extents. Occam preserves the initial preamble and the order and bytes of retained extents. Exact search supports external predicates and the native result oracle. The worst case requires up to `2^n - 1` probes for `n` original statements. After exact search and final validation complete, `--stats` reports `original-statement-deletion-optimal`.
 

@@ -233,7 +233,7 @@ defaultRawOptions =
         , rawSlicing = Default True
         , rawClosure = Default True
         , rawIntraStatement = Default False
-        , rawStatementOrder = Default statementRanked
+        , rawStatementOrder = Default StatementBisect
         , rawAstBatching = Default False
         , rawColumnMode = Default ColumnOff
         , rawUnrestricted = Default True
@@ -491,6 +491,9 @@ validateCliOptions opts@RawOptions {..} = do
         effClosure = enabledForFull strategy rawClosure
         effIntra = strategy `elem` [StrategyFull, StrategyExact] && intra
         effUnrestricted = enabledForFull strategy rawUnrestricted
+        effStatementOrder = case rawStatementOrder of
+            Default _ | strategy /= StrategyFull -> statementRanked
+            order -> getSpecified order
 
     pure
         ValidatedOptions
@@ -513,7 +516,7 @@ validateCliOptions opts@RawOptions {..} = do
             , valSlicing = effSlicing
             , valClosure = effClosure
             , valIntraStatement = effIntra
-            , valStatementOrder = getSpecified rawStatementOrder
+            , valStatementOrder = effStatementOrder
             , valAstBatching = effIntra && astBatches
             , valColumnMode = colMode
             , valUnrestricted = effUnrestricted

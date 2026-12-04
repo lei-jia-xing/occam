@@ -11,34 +11,35 @@ let ddminOnlyConfig
     : T.OccamConfig
     = O.emptyConfig // { strategy = Some T.Strategy.ddmin-only }
 
-let oursSConfig
-    : T.OccamConfig
-    = O.emptyConfig
-        // { strategy = Some T.Strategy.full, intra_statement = Some False }
-
-let oursSIConfig
+-- Include the effective statement order in the flags used to resume batch jobs.
+let fullConfig
     : T.OccamConfig
     = O.emptyConfig
         // { strategy = Some T.Strategy.full
-           , intra_statement = Some True
+           , statement_order = Some O.defaults.statement_order
+           }
+
+let oursSConfig
+    : T.OccamConfig
+    = fullConfig // { intra_statement = Some False }
+
+let oursSIConfig
+    : T.OccamConfig
+    = fullConfig
+        // { intra_statement = Some True
            , column_mode = Some T.ColumnMode.off
            }
 
 let oursFullConfig
     : T.OccamConfig
-    = O.emptyConfig
-        // { strategy = Some T.Strategy.full
-           , intra_statement = Some True
+    = fullConfig
+        // { intra_statement = Some True
            , column_mode = Some T.ColumnMode.atomic
            }
 
 let oursNoDepConfig
     : T.OccamConfig
-    = O.emptyConfig
-        // { strategy = Some T.Strategy.full
-           , slicing = Some False
-           , closure = Some False
-           }
+    = fullConfig // { slicing = Some False, closure = Some False }
 
 let profiles
     : List T.AblationProfile

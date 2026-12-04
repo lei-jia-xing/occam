@@ -2,6 +2,7 @@
 module ResultBaseline.Statement (
     runStatementYieldBaseline,
     runStatementOrderBaseline,
+    runStatementBisectBaseline,
     runStatementWeightBaseline,
     runStatementRankedBaseline,
     runStatementRankedGraphFreeBaseline,
@@ -53,6 +54,23 @@ runStatementOrderBaseline pairs wallLimit callLimit out =
             True
         )
         (statementFixtures ++ searchFixtures ++ fixtures)
+
+runStatementBisectBaseline :: Int -> Maybe Int -> Maybe Int -> FilePath -> IO ()
+runStatementBisectBaseline pairs wallLimit callLimit out =
+    runComparison
+        pairs
+        out
+        wallLimit
+        callLimit
+        (searchCensoredStatuses wallLimit callLimit)
+        (arm "ranked" StatementRanked, arm "bisect" StatementBisect)
+        (groupProposalCohort ++ searchFixtures)
+    where
+        arm name policy =
+            serialArm
+                name
+                (\config -> config {reductionStatementSearch = policy, reductionGroupProposals = True})
+                True
 
 runStatementWeightBaseline :: Int -> Maybe Int -> Maybe Int -> FilePath -> IO ()
 runStatementWeightBaseline pairs wallLimit callLimit out =
