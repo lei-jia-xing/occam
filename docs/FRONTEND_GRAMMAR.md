@@ -180,9 +180,11 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
 - Utility: PRAGMA, ATTACH/DETACH, VACUUM (including `INTO`), ANALYZE,
   transactions/savepoints, EXPLAIN.
 - `PRAGMA table_info` and `table_xinfo` emit schema reads for one ordinary
-  table or view name, including explicit `temp` qualification. Internal
-  `sqlite_` names and other explicit schema qualifiers use conservative
-  barriers. See the [SQLite PRAGMA documentation](https://www.sqlite.org/pragma.html#pragma_table_info).
+  table or view name, including explicit `main` and `temp` qualifiers.
+  Unqualified definitions and explicit `main` names share a catalog entry.
+  Internal `sqlite_` names and explicit attached-schema metadata queries
+  use conservative barriers. See the [SQLite PRAGMA documentation](https://www.sqlite.org/pragma.html#pragma_table_info)
+  and [object name resolution](https://www.sqlite.org/lang_naming.html).
 
 ### DuckDB
 

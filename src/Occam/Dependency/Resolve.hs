@@ -1,6 +1,7 @@
 -- | Name resolution: namespace prefixes, search paths, and fallback keys.
 module Occam.Dependency.Resolve (
     qualifyDefinitionName,
+    qualifyRelationDefinitionName,
     qualifyObjectName,
     qualifyReferenceName,
     qualifyRenameName,
@@ -72,6 +73,19 @@ qualifyObjectName session name = qualifyDefinitionName session name False
 qualifyReferenceName :: SessionState -> Name -> Name
 qualifyReferenceName = qualifyObjectName
 
+{- | Qualify a relation definition. SQLite places ordinary permanent tables
+and views in @main@ even when the statement has no database qualifier.
+Upstream doc: https://www.sqlite.org/lang_naming.html
+-}
+qualifyRelationDefinitionName :: SessionState -> Name -> Bool -> Name
+qualifyRelationDefinitionName session name temporary =
+    case qualifyDefinitionName session name temporary of
+        Name [part]
+            | not temporary
+            , Just schema <- sessDefaultRelationSchema session ->
+                Name [schema, part]
+        qualified -> qualified
+
 -- | Qualify the target name of a @RENAME@ operation, preserving the old schema when unqualified.
 qualifyRenameName :: Name -> Name -> Name
 qualifyRenameName (Name oldParts) newName@(Name newParts)
@@ -84,8 +98,7 @@ qualifyRenameName (Name oldParts) newName@(Name newParts)
 relationFallbackKey :: SessionState -> NameRef -> RelationKey
 relationFallbackKey session (NameRef name temporary)
     | length (nameParts name) > 1 = RelationKey temporary name
-    | temporary = RelationKey True (qualifyDefinitionName session name True)
-    | otherwise = RelationKey False (qualifyReferenceName session name)
+    | otherwise = RelationKey temporary (qualifyRelationDefinitionName session name temporary)
 
 -- | Fallback 'SequenceKey' derived solely from session rules when no matching sequence exists.
 sequenceFallbackKey :: SessionState -> NameRef -> SequenceKey
@@ -127,9 +140,9 @@ resolveNamespacedKeys allowTemp entriesOf wildcardOf fallbackKeyOf session catal
     | allowTemp && Map.member qualifiedTempKey entries = [qualifiedTempKey]
     | not (null prefixKeys) = prefixKeys
     | null (effectiveSearchPath session) =
-        if Map.member directKey entries
-            then [directKey]
-            else case wildcardMatches of
+        case firstExisting [directKey, permFallbackKey] of
+            Just key -> [key]
+            Nothing -> case wildcardMatches of
                 [] -> [permFallbackKey]
                 matches -> matches
     | otherwise =

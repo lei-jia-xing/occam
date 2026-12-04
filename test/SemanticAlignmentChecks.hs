@@ -194,6 +194,7 @@ sqliteSemanticTests =
                     [ (tableSetup, "PRAGMA table_info = 'ORDERS';", [1, 2, 5], ["id", "note"])
                     , (tempSetup, "PRAGMA table_xinfo(Orders);", [2, 5], ["id", "doubled"])
                     , (tempSetup, "PRAGMA temp.table_xinfo(\"ORDERS\");", [2, 5], ["id", "doubled"])
+                    , (tempSetup, "PRAGMA MAIN.table_info(orders);", [1, 5], ["main_column"])
                     , (viewSetup, "PRAGMA table_info(report);", [1, 2, 3, 5], ["id", "note"])
                     ]
             forM_ cases \(setup, pragma, retained, columns) -> do
@@ -211,8 +212,7 @@ sqliteSemanticTests =
                 assertEqual "slice preserves live metadata rows" fullRows =<< execSqliteOrFail sliceSql
         , testCase "table metadata pragmas conservatively handle other target forms" $ do
             forM_
-                [ "PRAGMA main.table_info(t);"
-                , "PRAGMA attached.table_xinfo('t');"
+                [ "PRAGMA attached.table_xinfo('t');"
                 , "PRAGMA table_info(sqlite_schema);"
                 , "PRAGMA table_info;"
                 , "PRAGMA table_info(123);"
@@ -221,6 +221,48 @@ sqliteSemanticTests =
                     (parsed, _, _, _) <- parseAndSlice SQLite sql 1
                     facts <- singleUnitFacts parsed 1
                     assertEqual (BSC.unpack sql) [GlobalScope] (map barrierScope (factBarriers facts))
+        , testCase "explicit SQLite main and unqualified references share one catalog relation" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE orders (id INT);"
+                        , "INSERT INTO main.orders VALUES (7);"
+                        , "CREATE TABLE IF NOT EXISTS main.orders (different_column INT);"
+                        , "ALTER TABLE main.orders RENAME TO current_orders;"
+                        , "CREATE TABLE noise (z INT);"
+                        , "SELECT id FROM current_orders;"
+                        ]
+            fullRows <- execSqliteOrFail sql
+            assertEqual "live SQLite keeps the original table through both spellings" [[Number 7]] fullRows
+            (_, _, deps, sliceSql) <- parseAndSlice SQLite sql 6
+            assertBool
+                "slice retains the definition, write, and rename"
+                (IntSet.fromList [1, 2, 4] `IntSet.isSubsetOf` deps)
+            assertBool "slice excludes the unrelated definition" (IntSet.notMember 5 deps)
+            assertEqual "slice preserves the original row" fullRows =<< execSqliteOrFail sliceSql
+        , testCase "SQLite resolves main before an attached table and keeps the attached fallback" $ do
+            let setup = "ATTACH ':memory:' AS aux;\n"
+                body =
+                    BSC.unlines
+                        [ "CREATE TABLE aux.orders (id INT);"
+                        , "INSERT INTO aux.orders VALUES (20);"
+                        , "CREATE TABLE main.orders (id INT);"
+                        , "INSERT INTO main.orders VALUES (10);"
+                        , "SELECT id FROM orders;"
+                        ]
+            fullRows <- execSqliteOrFail (setup <> body)
+            assertEqual "main precedes the attached table" [[Number 10]] fullRows
+            -- Provision the attachment separately to isolate catalog lookup from the ATTACH fence.
+            (_, _, deps, sliceSql) <- parseAndSlice SQLite body 5
+            assertBool "slice keeps the main write" (IntSet.member 4 deps)
+            assertBool "slice excludes the attached write" (IntSet.notMember 2 deps)
+            assertEqual "slice matches the live main read" fullRows =<< execSqliteOrFail (setup <> sliceSql)
+            let withoutMain = body <> "DROP TABLE main.orders;\nSELECT id FROM orders;\n"
+            fallbackRows <- execSqliteOrFail (setup <> withoutMain)
+            assertEqual "attached table is visible after dropping main" [[Number 20]] fallbackRows
+            (_, _, fallbackDeps, fallbackSlice) <- parseAndSlice SQLite withoutMain 7
+            assertBool "fallback retains the attached write" (IntSet.member 2 fallbackDeps)
+            assertEqual "slice matches the live attached read" fallbackRows
+                =<< execSqliteOrFail (setup <> fallbackSlice)
         , testCase "PRAGMA foreign_keys = ON inside transaction is a no-op" $ do
             let sql =
                     BSC.unlines

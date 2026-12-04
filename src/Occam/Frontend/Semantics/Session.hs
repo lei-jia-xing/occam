@@ -27,6 +27,7 @@ import Occam.Frontend.Context (
     literalIdentifierPart,
     nameFromAST,
     nameParts,
+    relationFromParts,
     splitIdentifierList,
     unitSource,
     unquoteLiteral,
@@ -179,14 +180,14 @@ pragmaFacts ctx stmt baseFacts =
 -- Upstream doc: https://www.sqlite.org/pragma.html#pragma_table_info
 -- Upstream source: https://github.com/sqlite/sqlite/blob/version-3.53.3/src/pragma.c#L1144-L1168
 -- The argument is one relation name. The schema, if present, prefixes PRAGMA.
--- The catalog resolver has a dedicated TEMP key. Other explicit schema names
--- stay on the conservative path until ordinary and qualified lookups agree.
 sqliteTablePragmaTarget :: AnalysisContext -> AST.PragmaStmt -> Maybe Core.NameRef
 sqliteTablePragmaTarget ctx stmt = do
-    temporary <- case AST.nameParts (locValue (AST.pragmaName stmt)) of
-        [_] -> Just False
-        [L _ schema, _]
-            | T.toLower (unquoteNamePart schema) == "temp" -> Just True
+    qualifier <- case AST.nameParts (locValue (AST.pragmaName stmt)) of
+        [_] -> Just []
+        [L _ part, _]
+            | let schema = T.toLower (unquoteNamePart part)
+            , schema `elem` ["main", "temp"] ->
+                Just [Core.Ident schema]
         _ -> Nothing
     ident <-
         AST.pragmaValue stmt >>= \case
@@ -199,7 +200,7 @@ sqliteTablePragmaTarget ctx stmt = do
     let Core.Ident name = ident
     if T.null name || T.any (== '\0') name || "sqlite_" `T.isPrefixOf` T.toLower name
         then Nothing
-        else Just (Core.NameRef (Core.Name [ident]) temporary)
+        else Just (relationFromParts SQLite (qualifier ++ [ident]))
     where
         foldName = foldIdentText (ctxIdentRules ctx) IdentRelation
 

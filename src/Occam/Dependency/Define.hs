@@ -90,6 +90,7 @@ import Occam.Dependency.Query (
 import Occam.Dependency.Resolve (
     qualifyDefinitionName,
     qualifyObjectName,
+    qualifyRelationDefinitionName,
     resolveDomainKeys,
     resolveIndexKeys,
     resolveRelationKeys,
@@ -198,7 +199,7 @@ definedTableKey :: SessionState -> TableDef -> RelationKey
 definedTableKey session definition =
     RelationKey
         (tableTemporary definition)
-        (qualifyDefinitionName session (tableName definition) (tableTemporary definition))
+        (qualifyRelationDefinitionName session (tableName definition) (tableTemporary definition))
 
 -- | Dependencies incurred by resolving one relation reference at the supplied read mode.
 relationReferenceDeps :: SessionState -> Catalog -> ReadMode -> NameRef -> Set StatementId
@@ -302,7 +303,7 @@ processDefineView sid definition =
             key =
                 RelationKey
                     (viewTemporary definition)
-                    (qualifyDefinitionName session (viewName definition) (viewTemporary definition))
+                    (qualifyRelationDefinitionName session (viewName definition) (viewTemporary definition))
             resolveSource s = resolveViewSourceKeys s (viewTemporary definition)
             existing = lookupRelation catalog key
             evalReads = Foldable.foldl' (processReadWith resolveSource) eval (viewSources definition)

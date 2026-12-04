@@ -125,6 +125,7 @@ import Occam.Dependency.State.Catalog
 data SessionState = SessionState
     { sessNamespacePrefix :: ![Ident]
     , sessSearchPath :: ![SearchPathEntry]
+    , sessDefaultRelationSchema :: !(Maybe Ident)
     , sessCurrentUser :: !(Maybe Ident)
     , sessAuthenticatedUser :: !(Maybe Ident)
     -- ^ User that originally authenticated the connection.
@@ -157,6 +158,7 @@ sessionFromInit SessionInit {..} =
     SessionState
         { sessNamespacePrefix = sessionNamespacePrefix
         , sessSearchPath = sessionSearchPath
+        , sessDefaultRelationSchema = sessionDefaultRelationSchema
         , sessCurrentUser = sessionCurrentUser
         , sessAuthenticatedUser = sessionCurrentUser
         , sessSessionUser = sessionCurrentUser

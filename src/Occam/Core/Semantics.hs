@@ -72,6 +72,8 @@ data SearchPathValue
 data SessionInit = SessionInit
     { sessionNamespacePrefix :: ![Ident]
     , sessionSearchPath :: ![SearchPathEntry]
+    , sessionDefaultRelationSchema :: !(Maybe Ident)
+    -- ^ Schema for otherwise unqualified permanent relations.
     , sessionCurrentUser :: !(Maybe Ident)
     , sessionAutocommit :: !Bool
     , sessionForeignKeyChecks :: !Bool

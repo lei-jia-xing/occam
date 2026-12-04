@@ -55,6 +55,7 @@ import Occam.Parser.Types (
     ParsedSQL (..),
     ParserError (..),
     ParserErrorKind (..),
+    SQLDialect (SQLite),
     ServerConfig (..),
  )
 import Occam.Parser.Validate (validateColumns)
@@ -134,6 +135,11 @@ sessionInit options =
             map (sessionConfigIdent rules) (serverNamespacePrefix server)
         , Core.sessionSearchPath =
             map (sessionSearchPathEntry rules) (serverSearchPath server)
+        , Core.sessionDefaultRelationSchema =
+            -- Upstream doc: https://www.sqlite.org/lang_naming.html
+            case dialect of
+                SQLite -> Just (sessionConfigIdent rules "main")
+                _ -> Nothing
         , Core.sessionCurrentUser =
             fmap (sessionConfigIdent rules) (serverCurrentUser server)
         , Core.sessionAutocommit = serverAutocommit server

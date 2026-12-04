@@ -414,7 +414,7 @@ checks =
             (StatementId 9)
             (StatementId 11)
             (StatementId 12)
-    , testCase "--dump-facts cascade expansion follows modeled enforcement" $ do
+    , testCase "--dump-facts cascade expansion follows SQLite main aliases and enforcement" $ do
         let sql =
                 BSC.unlines
                     [ "CREATE TABLE dept (did INTEGER PRIMARY KEY, dname TEXT NOT NULL);"
@@ -423,10 +423,11 @@ checks =
                     , "INSERT INTO dept VALUES (1, 'eng'), (2, 'ops');"
                     , "INSERT INTO emp VALUES (10, 1, 'amy'), (20, 2, 'bob');"
                     , "INSERT INTO task VALUES (100, 10, 'build'), (200, 20, 'deploy');"
-                    , "UPDATE dept SET did = 7 WHERE did = 2;"
+                    , "CREATE TABLE IF NOT EXISTS main.emp (unrelated INT);"
+                    , "UPDATE main.dept SET did = 7 WHERE did = 2;"
                     , "SELECT * FROM emp;"
                     , "SELECT * FROM task;"
-                    , "DELETE FROM dept WHERE did = 1;"
+                    , "DELETE FROM main.dept WHERE did = 1;"
                     , "SELECT * FROM emp;"
                     , "SELECT * FROM task;"
                     ]
@@ -455,13 +456,13 @@ checks =
             (Map.null defaultExtras)
         assertEqual
             "only the parent UPDATE and DELETE expand"
-            [StatementId 7, StatementId 10]
+            [StatementId 8, StatementId 11]
             (Map.keys enforcedExtras)
         assertEqual
             "the parent update cascades to the direct child"
             ["emp"]
-            (targets (StatementId 7))
-        case Map.findWithDefault [] (StatementId 7) enforcedExtras of
+            (targets (StatementId 8))
+        case Map.findWithDefault [] (StatementId 8) enforcedExtras of
             [write] -> do
                 assertEqual
                     "the cascaded update keeps its kind"
@@ -475,12 +476,12 @@ checks =
         assertEqual
             "the parent delete cascades down the chain"
             ["emp", "task"]
-            (targets (StatementId 10))
+            (targets (StatementId 11))
         assertBool
             "cascaded deletes are limited to matching child rows"
             ( all
                 (\write -> dataWriteKind write == DeleteWrite DeleteFilteredRows)
-                (Map.findWithDefault [] (StatementId 10) enforcedExtras)
+                (Map.findWithDefault [] (StatementId 11) enforcedExtras)
             )
     , testCase "schema-qualified tables with the same base name cascade independently" $ do
         let sql =

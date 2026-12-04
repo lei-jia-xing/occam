@@ -40,7 +40,8 @@ import Occam.Core.Semantics (
     SessionScope (..),
  )
 import Occam.Core.Types (Statement (..), StatementId)
-import Occam.Dependency.State (initialScanState, transactionActive)
+import Occam.Dependency.Resolve (qualifyRelationDefinitionName, qualifyRenameName)
+import Occam.Dependency.State (initialScanState, sessionFromInit, transactionActive)
 import Occam.Dependency.Transaction (applyTxEffects, finishStatement)
 import Occam.Facts (StatementFacts (..), StatementUnit (..))
 
@@ -53,6 +54,17 @@ tableKeyOf (NameRef (Name parts) temporary) =
     TableKey temporary (map lowerPart parts)
     where
         lowerPart = T.toLower . identText
+
+-- Keep the cascade census on the same SQLite main key as the dependency graph.
+catalogTableKey :: SessionInit -> NameRef -> TableKey
+catalogTableKey initial ref
+    | Just _ <- sessionDefaultRelationSchema initial =
+        tableKeyOf
+            ref
+                { nameRefName =
+                    qualifyRelationDefinitionName (sessionFromInit initial) (nameRefName ref) (nameRefTemp ref)
+                }
+    | otherwise = tableKeyOf ref
 
 -- | Resolve a table reference against the accumulated catalog.
 resolveTableKey :: SessionInit -> Map TableKey TableInfo -> NameRef -> Maybe TableKey
@@ -76,7 +88,7 @@ resolveTableKey initial catalog ref
                 SearchPathName (Name prefix) -> [map (T.toLower . identText) prefix]
                 SearchPathCurrentUser -> maybe [] (\user -> [[T.toLower (identText user)]]) (sessionCurrentUser initial)
             ]
-        searchKeys = namespaceKeys ++ searchPathKeys ++ [direct]
+        searchKeys = namespaceKeys ++ searchPathKeys ++ [catalogTableKey initial ref]
         firstExisting = find (`Map.member` catalog) searchKeys
         uniqueSuffix = do
             (_, targetLast) <- unsnoc lowerParts
@@ -153,7 +165,10 @@ applyOp :: SessionInit -> Map TableKey TableInfo -> CatalogOp -> Map TableKey Ta
 applyOp initial catalog op = case op of
     DefineTableOp def ->
         let info = collectTable def
-         in Map.insert (tableKeyOf (infoRef info)) info catalog
+            key = catalogTableKey initial (infoRef info)
+         in if tableIfNotExists def && Map.member key catalog
+                then catalog
+                else Map.insert key info catalog
     AlterTableOp alter ->
         Foldable.foldl' (applyChange initial (alterTableTarget alter)) catalog (alterTableChanges alter)
     DropCatalogOp dropOp -> Foldable.foldl' (applyDrop initial) catalog (dropObjects dropOp)
@@ -162,7 +177,7 @@ applyOp initial catalog op = case op of
 
 ensureTable :: SessionInit -> NameRef -> Map TableKey TableInfo -> Map TableKey TableInfo
 ensureTable initial ref catalog =
-    let key = fromMaybe (tableKeyOf ref) (resolveTableKey initial catalog ref)
+    let key = fromMaybe (catalogTableKey initial ref) (resolveTableKey initial catalog ref)
      in if Map.member key catalog then catalog else Map.insert key (TableInfo ref [] []) catalog
 
 applyChange ::
@@ -178,7 +193,7 @@ applyChange initial target catalog = \case
         Map.adjust (removeNamedFK name) key catalog
     _ -> catalog
     where
-        key = fromMaybe (tableKeyOf target) (resolveTableKey initial catalog target)
+        key = fromMaybe (catalogTableKey initial target) (resolveTableKey initial catalog target)
         ensured = ensureTable initial target catalog
         appendColumn column extras info =
             info
@@ -220,16 +235,20 @@ applyRenameRelation ::
     SessionInit -> NameRef -> Name -> Map TableKey TableInfo -> Map TableKey TableInfo
 applyRenameRelation initial old new catalog =
     fromMaybe catalog do
-        oldKey <- resolveTableKey initial catalog old
+        oldKey@(TableKey wasTemp oldParts) <- resolveTableKey initial catalog old
         info <- Map.lookup oldKey catalog
-        let newRef = NameRef new (nameRefTemp old)
-        pure (Map.insert (tableKeyOf newRef) (info {infoRef = newRef}) (Map.delete oldKey catalog))
+        let newRef
+                | Just _ <- sessionDefaultRelationSchema initial =
+                    NameRef (qualifyRenameName (Name (map Ident oldParts)) new) wasTemp
+                | otherwise = NameRef new (nameRefTemp old)
+        pure
+            (Map.insert (catalogTableKey initial newRef) (info {infoRef = newRef}) (Map.delete oldKey catalog))
 
 renameColumn ::
     SessionInit -> NameRef -> Ident -> Ident -> Map TableKey TableInfo -> Map TableKey TableInfo
 renameColumn initial targetRef old new catalog = Map.mapWithKey fix catalog
     where
-        target = fromMaybe (tableKeyOf targetRef) (resolveTableKey initial catalog targetRef)
+        target = fromMaybe (catalogTableKey initial targetRef) (resolveTableKey initial catalog targetRef)
         oldLower = lowerIdent old
         fix key info
             | key == target =
@@ -260,7 +279,7 @@ expandWrite initial catalog write = case dataWriteKind write of
     where
         keyOfTarget =
             fromMaybe
-                (tableKeyOf (dataWriteTarget write))
+                (catalogTableKey initial (dataWriteTarget write))
                 (resolveTableKey initial catalog (dataWriteTarget write))
         writeColumns = map lowerIdent (dataWriteColumns write ++ dataWriteUnqualifiedColumns write)
 
