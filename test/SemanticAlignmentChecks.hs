@@ -3,6 +3,7 @@
 -- | Six-engine live semantic alignment & backward-slice equivalence checks.
 module SemanticAlignmentChecks (tests) where
 
+import Control.Monad (forM_)
 import Data.Aeson (Value (..))
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
@@ -15,10 +16,14 @@ import ExtraEngineOracles (
     mysqlClientExecIsolated,
  )
 import Occam.Core (
+    BarrierScope (..),
     BeginPolicy (..),
     CatalogOp (..),
     Ident (..),
+    ReadFact (readMode),
+    ReadMode (ReadSchema),
     RenameOp (..),
+    ScopedBarrier (barrierScope),
     SemanticFacts (..),
     SequenceWrite (..),
     Statement (stmtRaw),
@@ -166,6 +171,56 @@ sqliteSemanticTests =
             assertBool "excludes unrelated noise" (not (IntSet.member 5 deps))
             sliceRows <- execSqliteOrFail sliceSql
             assertEqual "slice matches live SQLite result" fullRows sliceRows
+        , testCase "table metadata pragmas preserve SQLite schema and TEMP lookup in slices" $ do
+            let tableSetup =
+                    [ "CREATE TABLE Orders (id INT);"
+                    , "ALTER TABLE Orders ADD COLUMN note TEXT;"
+                    , "INSERT INTO Orders VALUES (1, 'ok');"
+                    , "CREATE TABLE noise (z INT);"
+                    ]
+                tempSetup =
+                    [ "CREATE TABLE orders (main_column INT);"
+                    , "CREATE TEMP TABLE orders (id INT, doubled INT AS (id * 2));"
+                    , "INSERT INTO orders(id) VALUES (1);"
+                    , "CREATE TABLE noise (z INT);"
+                    ]
+                viewSetup =
+                    [ "CREATE TABLE orders (id INT);"
+                    , "ALTER TABLE orders ADD COLUMN note TEXT;"
+                    , "CREATE VIEW report AS SELECT * FROM orders;"
+                    , "CREATE TABLE noise (z INT);"
+                    ]
+                cases =
+                    [ (tableSetup, "PRAGMA table_info = 'ORDERS';", [1, 2, 5], ["id", "note"])
+                    , (tempSetup, "PRAGMA table_xinfo(Orders);", [2, 5], ["id", "doubled"])
+                    , (tempSetup, "PRAGMA temp.table_xinfo(\"ORDERS\");", [2, 5], ["id", "doubled"])
+                    , (viewSetup, "PRAGMA table_info(report);", [1, 2, 3, 5], ["id", "note"])
+                    ]
+            forM_ cases \(setup, pragma, retained, columns) -> do
+                let sql = BSC.unlines (setup ++ [pragma])
+                fullRows <- execSqliteOrFail sql
+                (parsed, graph, deps, sliceSql) <- parseAndSlice SQLite sql 5
+                facts <- singleUnitFacts parsed 5
+                assertEqual "pragma records a schema read" [ReadSchema] [readMode r | ReadOp r <- factOps facts]
+                assertBool "metadata read has no global barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual "slice keeps the schema selected by the pragma" (IntSet.fromList retained) deps
+                assertEqual
+                    "live SQLite exposes the expected column names"
+                    columns
+                    [n | _ : String n : _ <- fullRows]
+                assertEqual "slice preserves live metadata rows" fullRows =<< execSqliteOrFail sliceSql
+        , testCase "table metadata pragmas conservatively handle other target forms" $ do
+            forM_
+                [ "PRAGMA main.table_info(t);"
+                , "PRAGMA attached.table_xinfo('t');"
+                , "PRAGMA table_info(sqlite_schema);"
+                , "PRAGMA table_info;"
+                , "PRAGMA table_info(123);"
+                ]
+                \sql -> do
+                    (parsed, _, _, _) <- parseAndSlice SQLite sql 1
+                    facts <- singleUnitFacts parsed 1
+                    assertEqual (BSC.unpack sql) [GlobalScope] (map barrierScope (factBarriers facts))
         , testCase "PRAGMA foreign_keys = ON inside transaction is a no-op" $ do
             let sql =
                     BSC.unlines

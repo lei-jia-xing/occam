@@ -179,6 +179,10 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   COLUMN and RENAME TO.
 - Utility: PRAGMA, ATTACH/DETACH, VACUUM (including `INTO`), ANALYZE,
   transactions/savepoints, EXPLAIN.
+- `PRAGMA table_info` and `table_xinfo` emit schema reads for one ordinary
+  table or view name, including explicit `temp` qualification. Internal
+  `sqlite_` names and other explicit schema qualifiers use conservative
+  barriers. See the [SQLite PRAGMA documentation](https://www.sqlite.org/pragma.html#pragma_table_info).
 
 ### DuckDB
 

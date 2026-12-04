@@ -150,6 +150,10 @@ pragmaFacts ctx stmt baseFacts =
             | name == "foreign_key_checks"
                 && semPragmaForeignKeyPolicy (dialectSemantics (ctxProfile ctx)) == PragmaForeignKeySqlite ->
                 pragmaInertResult baseFacts
+            | ctxDialect ctx == SQLite
+            , name `elem` ["table_info", "table_xinfo"]
+            , Just target <- sqliteTablePragmaTarget ctx stmt ->
+                (appendFactOps [Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)] baseFacts, False)
             | name `elem` ["foreign_keys", "foreign_key_checks"] ->
                 pragmaForeignKeyFacts ctx name mValue baseFacts
             | name `elem` ["recursive_triggers", "defer_foreign_keys"] && isNothing mValue ->
@@ -171,6 +175,33 @@ pragmaFacts ctx stmt baseFacts =
                 pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) baseFacts
     where
         mValue = AST.pragmaValue stmt
+
+-- Upstream doc: https://www.sqlite.org/pragma.html#pragma_table_info
+-- Upstream source: https://github.com/sqlite/sqlite/blob/version-3.53.3/src/pragma.c#L1144-L1168
+-- The argument is one relation name. The schema, if present, prefixes PRAGMA.
+-- The catalog resolver has a dedicated TEMP key. Other explicit schema names
+-- stay on the conservative path until ordinary and qualified lookups agree.
+sqliteTablePragmaTarget :: AnalysisContext -> AST.PragmaStmt -> Maybe Core.NameRef
+sqliteTablePragmaTarget ctx stmt = do
+    temporary <- case AST.nameParts (locValue (AST.pragmaName stmt)) of
+        [_] -> Just False
+        [L _ schema, _]
+            | T.toLower (unquoteNamePart schema) == "temp" -> Just True
+        _ -> Nothing
+    ident <-
+        AST.pragmaValue stmt >>= \case
+            AST.PragmaBare (L _ raw) -> Just (foldName False (TE.decodeUtf8 raw))
+            AST.PragmaValueExpr (L _ (AST.ExprColumn (L _ (AST.Name [L _ part])))) ->
+                Just (canonicalIdent ctx IdentRelation part)
+            AST.PragmaValueExpr (L _ (AST.ExprLiteral lit@(AST.Literal LitString _))) ->
+                foldName True <$> decodeStringLiteral lit
+            _ -> Nothing
+    let Core.Ident name = ident
+    if T.null name || T.any (== '\0') name || "sqlite_" `T.isPrefixOf` T.toLower name
+        then Nothing
+        else Just (Core.NameRef (Core.Name [ident]) temporary)
+    where
+        foldName = foldIdentText (ctxIdentRules ctx) IdentRelation
 
 pragmaNameText :: AST.PragmaStmt -> Maybe Text
 pragmaNameText stmt =
