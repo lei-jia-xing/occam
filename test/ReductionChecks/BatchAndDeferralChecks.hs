@@ -43,7 +43,7 @@ import Occam.Reducer (
     reduceSQLWithConfig,
     reduceSQLWithResultTrace,
  )
-import ReductionChecks.Support (outcomePool)
+import ReductionChecks.Support (outcomePool, syntaxOnly)
 import Test.Tasty (TestTree)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
@@ -145,6 +145,30 @@ checks =
                         ++ ")"
                     )
                     (duckCallsOn * 4 < duckCallsOff)
+    , testCase "Distributed literals group interleaved writes and still try mixed targets after a stall" $ do
+        let definitions = "CREATE TABLE a(x INT);\nCREATE TABLE b(x INT);\n"
+            a1 = "INSERT INTO a VALUES (1111);\n"
+            b1 = "INSERT INTO b VALUES (2222);\n"
+            a2 = "INSERT INTO a VALUES (3333);\n"
+            b2 = "INSERT INTO b VALUES (4444);\n"
+            aZero = "INSERT INTO a VALUES (0);\n"
+            bZero = "INSERT INTO b VALUES (0);\n"
+            fixtures =
+                [
+                    ( "interleaved writes to one target shrink together"
+                    , definitions <> a1 <> b1 <> a2 <> b2
+                    , definitions <> aZero <> b1 <> aZero <> b2
+                    )
+                ,
+                    ( "mixed targets remain eligible after the single edits fail"
+                    , definitions <> a1 <> b1
+                    , definitions <> aZero <> bZero
+                    )
+                ]
+        forM_ fixtures $ \(label, sql, expected) -> do
+            pool <- outcomePool $ \candidate ->
+                pure (if candidate == sql || candidate == expected then OracleAccepted else OracleRejected)
+            assertEqual label expected =<< syntaxOnly SQLite pool sql
     , testCase
         "Distributed literal batching handles typed, nonzero, head-required, and multi-column scripts"
         $ do

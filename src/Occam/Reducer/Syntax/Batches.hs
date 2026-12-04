@@ -1,6 +1,7 @@
 -- | Distributed-literal and independent-AST edit batching strategies.
 module Occam.Reducer.Syntax.Batches (
     runCategoryBatches,
+    runDeferredLiteralBatches,
 ) where
 
 import Control.Monad.IO.Class (liftIO)
@@ -17,6 +18,8 @@ import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Certificate (checkEarlyRejectionBytesTracked)
+import Occam.Core.Schema (DataWrite (dataWriteTarget), NameRef)
+import Occam.Core.Semantics (CatalogOp (WriteDataOp), SemanticFacts (factOps))
 import Occam.Metrics (FamilyTag (..), recordCandidateBuildTiming)
 import Occam.Parser (
     ColumnTarget,
@@ -66,10 +69,36 @@ runCategoryBatches context stats currentSQL currentUnits phases bundles category
                     then allNonRecursiveLiterals context units
                     else phaseCandidates category index
     | category == EditLiteral && syntaxDistributedLiteralBatches context =
-        run "distributed-literal-batch" (\units _ -> distributedLiteralGroups context units)
+        run "distributed-literal-batch" (\units _ -> distributedLiteralGroups SameTarget context units)
     | otherwise = pure (currentSQL, currentUnits, phases, bundles)
     where
         run label groups = exhaustEditBatches context stats category label groups currentSQL currentUnits phases bundles
+
+-- | Try mixed-target literal edits after the ordinary syntax passes stall.
+runDeferredLiteralBatches ::
+    SyntaxContext ->
+    IORef SyntaxStats ->
+    ByteString ->
+    [StatementUnit] ->
+    SyntaxIndex ->
+    [ColumnTarget] ->
+    IO ByteString
+runDeferredLiteralBatches context stats sql units index bundles
+    | syntaxDistributedLiteralBatches context && not (syntaxAstBatching context) = do
+        let groups snapshot _ = distributedLiteralGroups MixedTargets context snapshot
+        (result, _, _, _) <-
+            exhaustEditBatches
+                context
+                stats
+                EditLiteral
+                "distributed-literal-batch"
+                groups
+                sql
+                units
+                index
+                bundles
+        pure result
+    | otherwise = pure sql
 
 unitNonRecursiveLiterals :: SyntaxContext -> StatementUnit -> [ParserEdit]
 unitNonRecursiveLiterals context unit =
@@ -104,20 +133,36 @@ unitEligibleLiterals context unit =
     , literalSavings edit > 0
     ]
 
+data LiteralBatchScope = SameTarget | MixedTargets
+
 -- | Select the largest saving per statement for each shared replacement.
-distributedLiteralGroups :: SyntaxContext -> [StatementUnit] -> [[ParserEdit]]
-distributedLiteralGroups context units =
+distributedLiteralGroups :: LiteralBatchScope -> SyntaxContext -> [StatementUnit] -> [[ParserEdit]]
+distributedLiteralGroups scope context units =
     [ sortOn parserEditStart edits
-    | (_, edits@(_ : _ : _)) <- sortOn groupOrder (Map.toList byRepl)
+    | (_, edits) <- sortOn groupOrder batches
     ]
     where
+        batches =
+            [ (replacement, edits)
+            | (replacement, entries) <- Map.toList byRepl
+            , edits@(_ : _ : _) <- splitTargets entries
+            ]
+        splitTargets entries = case scope of
+            SameTarget -> Map.elems (Map.fromListWith (++) [(target, [edit]) | (target, edit) <- entries])
+            MixedTargets -> case entries of
+                (target, _) : rest | any ((/= target) . fst) rest -> [map snd entries]
+                _ -> []
+
         byRepl = Foldable.foldl' addUnit Map.empty units
         addUnit groups unit =
-            let bestPerRepl =
+            let target = uniqueWriteTarget unit
+                bestPerRepl =
                     Map.fromListWith
                         (\new old -> if literalSavings new > literalSavings old then new else old)
-                        [((parserEditReplacement e, parserEditStringLiteral e), e) | e <- unitEligibleLiterals context unit]
-                addEntry acc key edit = Map.insertWith (++) key [edit] acc
+                        [ ((parserEditReplacement e, parserEditStringLiteral e), e)
+                        | e <- unitEligibleLiterals context unit
+                        ]
+                addEntry acc key edit = Map.insertWith (++) key [(target, edit)] acc
              in Map.foldlWithKey' addEntry groups bestPerRepl
 
         groupOrder ((repl, isStr), edits) =
@@ -128,6 +173,13 @@ distributedLiteralGroups context units =
             , repl
             )
         deferLowYield = syntaxDeferLiteralVariants context /= DeferLiteralsOff
+
+uniqueWriteTarget :: StatementUnit -> Maybe NameRef
+uniqueWriteTarget unit = do
+    facts <- factSemantics <$> unitFacts unit
+    case Set.toList (Set.fromList [dataWriteTarget write | WriteDataOp write <- factOps facts]) of
+        [target] -> Just target
+        _ -> Nothing
 
 -- | Build, early-reject check, and test a single syntax batch candidate.
 probeSyntaxBatch ::

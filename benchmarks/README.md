@@ -253,6 +253,41 @@ costs of 128 and 3. With eight powers-of-two weights and a known optimal seed,
 the counts were 129 and 128. These counts cover search calls under the same
 predicate and original edit domain, with both seeds already accepted.
 
+Whole-candidate verdicts can also carry across phases through the same
+`OraclePool`. In three eight-statement Boolean controls parsed under each of
+the six dialects, cold exact search consumed 6, 34, and 255 physical
+executions. With the pool from an already-requested `full` run, the exact
+phase consumed 4, 26, and 224. The earlier runs cost 6, 29, and 31. On the
+irreducible control, an initial exact search spent 25 executions before its
+node limit. A second exact search in that pool required 230 more to prove
+the same optimum. A fresh exact search required 255. These synthetic
+measurements exclude the original preflight and final validation and use
+byte-exact cached verdicts under one deterministic predicate.
+
+### Distributed literal batching by write target
+
+With intra-statement reduction enabled, compare the CLI against commit
+`a1a408b` on the nine corpus scripts under SQLite and DuckDB. Fifteen pairs
+passed preflight. Trying each whole distributed batch and its two halves
+gave the same counts and outputs as recursive subdivision at the 32- and
+64-call caps and without a call cap. It also matched the recursive policy
+on the 14 fixtures in `--distributed-literal-batch-baseline` at both caps.
+
+Grouping by write target and deferring mixed-target batches reduced total
+calls from 1,616 to 1,600 and distributed batch calls from 62 to 46. All 15
+pairs had byte-identical final checkpoints. One SQLite input reached a
+candidate timeout in each build and passed final validation at its last
+checkpoint. At 32 calls per run the corpus checkpoints were identical. At
+64 calls the two engines each produced a smaller checkpoint on
+`06_views_and_aggregates.sql`, with the other 13 checkpoints identical. On
+the 14 batch fixtures at cap 64, two paired runs used 1,526 calls per policy.
+The typed DuckDB insert fixture reached 1,311 bytes with deferred mixed
+batches and 1,549 bytes with the previous policy. The other sizes matched.
+
+A Boolean control requires replacing literals in writes to two different
+tables together. The mixed-target pass reaches the same 98-byte result as
+the earlier policy. Grouping solely within each target leaves 104 bytes.
+
 ### Native preflight and transaction certificates
 
 Compare `--strategy exact --result-oracle` with one worker, caching enabled,

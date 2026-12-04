@@ -16,7 +16,7 @@ import Occam.Core.Types (ResultTrace)
 import Occam.Logger (Logger, logDebug', logInfo')
 import Occam.Parser (
     ColumnTarget,
-    ParseOptions,
+    ParseOptions (parseSyntaxOnly),
     ParserEdit,
     ParserEditCategory (..),
     StatementUnit (unitStatement),
@@ -33,7 +33,7 @@ import Occam.Reducer.Config (
  )
 import Occam.Reducer.Statement (statementIdsInt)
 import Occam.Reducer.Support (buildCertifierTracked, changedStatementIds, seconds)
-import Occam.Reducer.Syntax.Batches (runCategoryBatches)
+import Occam.Reducer.Syntax.Batches (runCategoryBatches, runDeferredLiteralBatches)
 import Occam.Reducer.Syntax.Execute (
     exhaustSyntaxCategory,
     exhaustSyntaxStream,
@@ -65,6 +65,7 @@ reduceSyntaxWithDialect ::
 reduceSyntaxWithDialect config tracker lookupTrace dirtyScope logger options pool shouldRun initialSQL = do
     rejectedBatches <- newIORef HashSet.empty
     let mode = reductionColumnMode config
+        groupByWriteTarget = reductionDistributedLiteralBatches config && not (reductionAstBatching config)
         context =
             SyntaxContext
                 { syntaxLogger = logger
@@ -78,7 +79,7 @@ reduceSyntaxWithDialect config tracker lookupTrace dirtyScope logger options poo
                 , syntaxAstBatching = reductionAstBatching config
                 , syntaxRejectedBatches = rejectedBatches
                 , syntaxKeepChunks = False
-                , syntaxOptions = options
+                , syntaxOptions = options {parseSyntaxOnly = parseSyntaxOnly options && not groupByWriteTarget}
                 , syntaxEarlyReject = reductionEarlyReject config
                 , syntaxTracker = tracker
                 , syntaxCert = emptyEarlyRejectCertifier
@@ -240,7 +241,11 @@ runDeferredSyntaxPasses context stats = go deferredSpecs
             [ (Just EditLiteral, deferredLiteralsStream) | syntaxDeferLiteralVariants context /= DeferLiteralsOff
             ]
                 ++ [(Nothing, deferredRecursiveStream) | syntaxDeferRecursivePredicates context]
-        go [] sql _ _ _ = pure sql
+        go [] sql units phases bundles = do
+            next <- runDeferredLiteralBatches context stats sql units phases bundles
+            if next == sql
+                then pure sql
+                else runSyntaxFixedPoint context stats (Just units) next
         go ((mCategory, stream) : more) sql units phases bundles = do
             (nextSQL, nextUnits, nextPhases, nextBundles, accepted) <-
                 exhaustSyntaxStream context stats sql units phases bundles mCategory stream
