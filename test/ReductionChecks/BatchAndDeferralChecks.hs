@@ -169,6 +169,20 @@ checks =
             pool <- outcomePool $ \candidate ->
                 pure (if candidate == sql || candidate == expected then OracleAccepted else OracleRejected)
             assertEqual label expected =<< syntaxOnly SQLite pool sql
+    , testCase "Aggressive expressions run after ordinary literal edits stall" $ do
+        let sql = "SELECT 12345 + 7;"
+            literal = "SELECT 0 + 7;"
+            aggressive = "SELECT 1;"
+        seen <- newIORef []
+        pool <- outcomePool $ \candidate -> do
+            modifyIORef' seen (candidate :)
+            pure (if candidate `elem` [sql, literal, aggressive] then OracleAccepted else OracleRejected)
+        assertEqual "the deferred expression remains eligible" aggressive =<< syntaxOnly SQLite pool sql
+        candidates <- reverse <$> readIORef seen
+        assertEqual
+            "the literal advances the checkpoint before the aggressive replacement"
+            [literal]
+            (take 1 (filter (`elem` [literal, aggressive]) candidates))
     , testCase
         "Distributed literal batching handles typed, nonzero, head-required, and multi-column scripts"
         $ do

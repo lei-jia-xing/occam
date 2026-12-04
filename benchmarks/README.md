@@ -288,6 +288,25 @@ A Boolean control requires replacing literals in writes to two different
 tables together. The mixed-target pass reaches the same 98-byte result as
 the earlier policy. Grouping solely within each target leaves 104 bytes.
 
+### Aggressive expression deferral
+
+Compare against commit `20c611c` on the same 15 corpus pairs. Ordering
+expression edits by bytes saved within each statement and tier raised
+uncapped physical calls from 1,600 to 1,613 with byte-identical outputs.
+The largest capped regression was 691 to 731 bytes at 64 calls.
+
+The current schedule tries expression unwrapping during the ordinary sweep
+and reserves aggressive replacements for the first deferred pass. Uncapped
+calls fell from 1,600 to 1,506, including a drop from 337 to 243 expression
+calls. On the 14 completed runs, calls fell from 1,200 to 1,120. The SQLite
+CTE fixture stopped on an inconclusive probe in both arms and validated its
+checkpoint. All 15 uncapped checkpoints were byte-identical. At 32 and 64
+calls the new schedule produced two and five smaller corpus checkpoints,
+respectively, and matched the other checkpoints. Across two repetitions
+of the 14 distributed literal fixtures at cap 64, calls fell from 1,526 to
+1,506. The typed DuckDB insert checkpoint fell from 1,311 to 1,199 bytes and
+the other fixture sizes matched.
+
 ### Native preflight and transaction certificates
 
 Compare `--strategy exact --result-oracle` with one worker, caching enabled,

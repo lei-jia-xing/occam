@@ -237,9 +237,14 @@ runDeferredSyntaxPasses context stats = go deferredSpecs
             map SingleCandidate (bucketCandidatesFrom [DeferredLiterals] buckets ordinal)
         deferredRecursiveStream buckets _ ordinal =
             map SingleCandidate (bucketCandidatesFrom [DeferredRecursivePredicates] buckets ordinal)
+        aggressiveExpressionStream buckets _ ordinal =
+            map SingleCandidate (bucketCandidatesFrom [AggressiveExpressions] buckets ordinal)
         deferredSpecs =
-            [ (Just EditLiteral, deferredLiteralsStream) | syntaxDeferLiteralVariants context /= DeferLiteralsOff
-            ]
+            -- A successful ordinary edit can remove aggressive replacements
+            -- for the old expression before they require oracle calls.
+            [(Just EditExpression, aggressiveExpressionStream)]
+                ++ [ (Just EditLiteral, deferredLiteralsStream) | syntaxDeferLiteralVariants context /= DeferLiteralsOff
+                   ]
                 ++ [(Nothing, deferredRecursiveStream) | syntaxDeferRecursivePredicates context]
         go [] sql units phases bundles = do
             next <- runDeferredLiteralBatches context stats sql units phases bundles

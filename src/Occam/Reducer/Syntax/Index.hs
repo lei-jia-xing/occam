@@ -314,7 +314,7 @@ phaseCandidatesFrom category = bucketCandidatesFrom (phaseBuckets category)
         phaseBuckets EditColumn = [Columns]
         phaseBuckets EditConstraint = [Constraints]
         phaseBuckets EditType = [Types]
-        phaseBuckets EditExpression = [UnwrapExpressions, AggressiveExpressions]
+        phaseBuckets EditExpression = [UnwrapExpressions]
         phaseBuckets EditLiteral = [PrimaryLiterals]
 
 phaseCandidates :: ParserEditCategory -> SyntaxIndex -> [ParserEdit]
