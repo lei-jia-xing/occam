@@ -452,6 +452,7 @@ benchmark occam-bench
     ResultBaseline.Statement
     ResultBaseline.Syntax
     ResultBaseline.SyntaxFixtures
+    ResumeEval
     ScopedSearchEval
     SearchEval
 
@@ -459,6 +460,7 @@ benchmark occam-bench
   main-is: Main.hs
   build-depends:
     occam,
+    occam:occam-harness-lib,
     occam:occam-oracle,
     process,
     tasty-bench >=0.3 && <0.6,

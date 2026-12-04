@@ -7,6 +7,7 @@
 -}
 module SearchEval (
     runExternalSearchEval,
+    runBarrierProposalEval,
 ) where
 
 import Control.Monad (forM, unless)
@@ -15,10 +16,12 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as LBS
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.List (find, mapAccumL)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -27,18 +30,24 @@ import Numeric.Natural (Natural)
 import Occam.Certificate (missingDefinitionCertificate)
 import Occam.Core (
     OracleOutcome (..),
+    ScopedBarrier (..),
+    SemanticFacts (..),
     Statement (..),
+    StatementId (..),
  )
+import Occam.Dependency (DependencyGraph (..), analyzeStatements, buildGraph)
 import Occam.Evaluation (
     EvaluationConfig (..),
     EvaluationMetrics (..),
     EvaluationPoint (..),
+    EvaluationProgress (..),
     EvaluationRequest (..),
     EvaluationResult (..),
     ReductionActionResult (..),
     minimalityClaimName,
     runEvaluationRequestWithObserver,
  )
+import Occam.Harness.Corpus (CorpusCase (..), loadRealFuzzCorpus)
 import Occam.Logger (nullLogger)
 import Occam.Metrics (MetricPolicy (..))
 import Occam.Oracle (
@@ -59,11 +68,13 @@ import Occam.Parser (
     parseSQL,
  )
 import Occam.Pool (poolMetricsStore, poolOracle, reportCandidateCount)
+import Occam.Proposals (buildRelaxedGraph)
 import Occam.Reducer (
     ReductionConfig (..),
     ReductionResult (..),
     StatementSearchPolicy (..),
     cutRemovedStatementIds,
+    cutRemovedStatementInts,
     defaultReductionConfigFor,
     parseStatementsFast,
     reduceSQLWithEvidence,
@@ -76,6 +87,7 @@ import Occam.Reducer.Exact (
     exactStatementAuditEvidence,
     searchExactAcceptedStatements,
  )
+import Occam.Slicer (backwardSliceFast)
 import System.Exit (ExitCode (..), die)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -109,11 +121,14 @@ data RunMetrics = RunMetrics
     , rmFinalStmts :: !Int
     , rmPhysicalCalls :: !Int
     , rmSearchCalls :: !Int
+    , rmCallsByStage :: !(Map T.Text Int)
+    , rmCallsToFirstShrink :: !(Maybe Int)
     , rmBest16 :: !Int
     , rmBest32 :: !Int
     , rmBest64 :: !Int
     , rmBest128 :: !Int
     , rmAuditCompleted :: !Bool
+    , rmValidationPassed :: !Bool
     , rmOneMinimalVerified :: !Bool
     , rmMinimalityClaim :: !String
     , rmTotalSeconds :: !Double
@@ -135,11 +150,14 @@ instance ToJSON RunMetrics where
             , "final_statements" .= rmFinalStmts rm
             , "physical_calls" .= rmPhysicalCalls rm
             , "search_calls" .= rmSearchCalls rm
+            , "search_calls_by_stage" .= rmCallsByStage rm
+            , "calls_to_first_shrink" .= rmCallsToFirstShrink rm
             , "best_bytes_at_16" .= rmBest16 rm
             , "best_bytes_at_32" .= rmBest32 rm
             , "best_bytes_at_64" .= rmBest64 rm
             , "best_bytes_at_128" .= rmBest128 rm
             , "audit_completed" .= rmAuditCompleted rm
+            , "validation_passed" .= rmValidationPassed rm
             , "one_minimal_verified" .= rmOneMinimalVerified rm
             , "minimality_claim" .= rmMinimalityClaim rm
             , "total_seconds" .= rmTotalSeconds rm
@@ -172,6 +190,79 @@ runExternalSearchEval mBudget outPath = do
                     ]
         LBS.writeFile outPath (encode reportJson)
         putStrLn $ "\nSaved detailed report to " ++ outPath
+
+-- Compare slices at the same trailing anchor. The larger corpus supplies
+-- candidate coverage; deterministic predicates supply fresh verdicts.
+runBarrierProposalEval :: FilePath -> IO ()
+runBarrierProposalEval output = do
+    corpus <- loadRealFuzzCorpus "benchmarks/real_fuzz_corpus" >>= either die pure
+    workloads <- buildWorkloads
+    static <- forM corpus \item ->
+        barrierProposalReport item.corpusId item.corpusDialect item.corpusSql Nothing
+    validated <- forM workloads \wl ->
+        barrierProposalReport (T.pack wl.wlName) wl.wlDialect wl.wlInput (Just wl.wlOracle)
+    LBS.writeFile output (encode (object ["corpus" .= static, "oracle_workloads" .= validated]))
+
+barrierProposalReport ::
+    T.Text -> SQLDialect -> ByteString -> Maybe (ByteString -> IO OracleOutcome) -> IO Value
+barrierProposalReport name dialect sql oracle = do
+    parsed <- parseSQL (defaultParseOptions dialect) sql >>= either (die . show) pure
+    let units = parsedUnits parsed
+        statements = map unitStatement units
+        session = parsedInitialSession parsed
+        baseline = analyzeStatements session units
+        globalRelaxed = buildRelaxedGraph session statements baseline
+        factsById = Map.toAscList (graphFacts baseline)
+        render graph = case listToMaybe (reverse statements) of
+            Nothing -> sql
+            Just anchor -> cutRemovedStatementInts sql statements (backwardSliceFast (unStatementId (stmtId anchor)) graph)
+        conservativeBytes = render baseline
+        globalBytes = render globalRelaxed
+        dropBarrier sid ordinal (key, facts)
+            | key == sid =
+                let (before, rest) = splitAt ordinal (factBarriers facts)
+                 in (key, facts {factBarriers = before ++ drop 1 rest})
+            | otherwise = (key, facts)
+        variants =
+            [ (sid, barrier, render (buildGraph session (map (dropBarrier sid ordinal) factsById)))
+            | (sid, facts) <- factsById
+            , (ordinal, barrier) <- zip [0 ..] (factBarriers facts)
+            ]
+        smaller = filter ((< BS.length sql) . BS.length)
+        candidates =
+            Set.toAscList
+                (Set.fromList (smaller (conservativeBytes : globalBytes : [bytes | (_, _, bytes) <- variants])))
+    observed <- case oracle of
+        Nothing -> pure Map.empty
+        Just test -> do
+            initial <- test sql
+            unless
+                (initial == OracleAccepted)
+                (die ("Barrier experiment preflight failed for " ++ T.unpack name))
+            Map.fromList <$> forM candidates (\bytes -> (bytes,) . show <$> test bytes)
+    let summary bytes = object ["bytes" .= BS.length bytes, "verdict" .= Map.lookup bytes observed]
+    pure $
+        object
+            [ "name" .= name
+            , "dialect" .= dialectName dialect
+            , "initial_bytes" .= BS.length sql
+            , "statements" .= length statements
+            , "global_fence" .= graphHasGlobalBarrier baseline
+            , "conservative" .= summary conservativeBytes
+            , "without_global" .= summary globalBytes
+            , "unique_shrinking_candidates" .= length candidates
+            , "physical_proposal_calls" .= Map.size observed
+            , "individual_barriers"
+                .= [ object
+                        [ "statement" .= unStatementId sid
+                        , "scope" .= show (barrierScope barrier)
+                        , "reason" .= show (barrierReason barrier)
+                        , "candidate" .= summary bytes
+                        , "differs_from_baselines" .= (bytes /= conservativeBytes && bytes /= globalBytes)
+                        ]
+                   | (sid, barrier, bytes) <- variants
+                   ]
+            ]
 
 buildArms :: SearchWorkload -> [(String, SearchArm)]
 buildArms wl =
@@ -219,13 +310,20 @@ runWorkloadArm tmpDir mBudget wl (armName, arm) = do
 
     initial <- parseUnitsFor wl (wlInput wl)
     exactRun <- newIORef Nothing
+    searchStage <- newIORef "search"
+    stageCalls <- newIORef Map.empty
     let initCount = length initial
         policy = case arm of
             Pipeline cfg -> reductionSearchPolicy cfg
             _ -> T.pack armName
         req =
             EvaluationRequest
-                { onProgress = \_ -> pure ()
+                { onProgress = \case
+                    ProgressStage stage -> writeIORef searchStage stage
+                    ProgressCandidateTested _ False _ -> do
+                        stage <- readIORef searchStage
+                        modifyIORef' stageCalls (Map.insertWith (+) stage 1)
+                    _ -> pure ()
                 , metricsPolicy = Just (MetricPolicy policy "off" 1)
                 , config =
                     EvaluationConfig
@@ -276,6 +374,7 @@ runWorkloadArm tmpDir mBudget wl (armName, arm) = do
     final <- parseUnitsFor wl res.sql
     oneMinimal <- verifyOneMinimal oracle res.sql final
     exactResult <- readIORef exactRun
+    accounted <- readIORef stageCalls
     let m = res.metrics
         initBytes = BS.length (wlInput wl)
         -- With one worker each retired cache miss is one physical search execution.
@@ -293,6 +392,11 @@ runWorkloadArm tmpDir mBudget wl (armName, arm) = do
                 , p.accepted
                 , p.callIndex <= cap
                 ]
+        firstShrink = find (\p -> p.accepted && p.candidateBytes < initBytes) curve
+        unattributed = m.databaseObservations - sum accounted
+        callsByStage
+            | unattributed == 0 = accounted
+            | otherwise = Map.insert "unattributed" unattributed accounted
     pure
         RunMetrics
             { rmArm = armName
@@ -306,11 +410,14 @@ runWorkloadArm tmpDir mBudget wl (armName, arm) = do
             , rmFinalStmts = length final
             , rmPhysicalCalls = 1 + m.databaseObservations + m.validationDatabaseObservations
             , rmSearchCalls = m.databaseObservations
+            , rmCallsByStage = callsByStage
+            , rmCallsToFirstShrink = (.callIndex) <$> firstShrink
             , rmBest16 = bestAt 16
             , rmBest32 = bestAt 32
             , rmBest64 = bestAt 64
             , rmBest128 = bestAt 128
             , rmAuditCompleted = m.auditCompleted
+            , rmValidationPassed = m.validationPassed
             , rmOneMinimalVerified = oneMinimal
             , rmMinimalityClaim = T.unpack (minimalityClaimName m.minimalityClaim)
             , rmTotalSeconds = m.totalSeconds

@@ -109,8 +109,9 @@ import ResultBaseline (
     runStatementYieldBaseline,
     runWorkerBaseline,
  )
+import ResumeEval (runResumeEval)
 import ScopedSearchEval (runScopedProbe, runScopedSearchEval)
-import SearchEval (runExternalSearchEval)
+import SearchEval (runBarrierProposalEval, runExternalSearchEval)
 import System.Directory (doesFileExist)
 import System.Environment (getArgs)
 import System.Exit (ExitCode (..), die)
@@ -399,6 +400,10 @@ main :: IO ()
 main = do
     args <- getArgs
     case args of
+        ["--barrier-proposal-eval", out] -> runBarrierProposalEval out
+        "--barrier-proposal-eval" : _ -> die "Usage: occam-bench --barrier-proposal-eval OUTPUT.json"
+        ["--resume-eval", out] -> runResumeEval out
+        "--resume-eval" : _ -> die "Usage: occam-bench --resume-eval OUTPUT.json"
         ["--scoped-search-eval", out] -> runScopedSearchEval out
         "--scoped-search-eval" : _ -> die "Usage: occam-bench --scoped-search-eval OUTPUT.json"
         ["--scoped-probe", fixture, protocol, bits] -> runScopedProbe fixture protocol bits

@@ -126,6 +126,27 @@ two policies used 1,639 and 1,616 calls and reached byte-identical checkpoints.
 One SQLite case stopped on an inconclusive timeout in both arms, and both
 checkpoints passed final validation.
 
+The same one-worker report supplies `search_calls_by_stage`,
+`calls_to_first_shrink`, and `validation_passed`. The first-shrink index
+includes preflight. On all 21 workloads, ranked search and grouped bisection
+used 1,321 and 862 uncapped calls with identical final byte counts. Both
+validated all 21 outputs and had the same first-shrink index on all 17
+workloads with an accepted shrink. The median was four calls.
+
+| Reduction stage | Ranked | Grouped bisection |
+| :--- | ---: | ---: |
+| Slicing and semantic group proposals | 569 | 577 |
+| Closure search | 480 | 23 |
+| Unrestricted fallback | 209 | 23 |
+| Statement audit | 0 | 176 |
+
+Preflight and final validation account for the remaining 63 calls in each
+arm. The ranked arm reused singleton minimality evidence from its search
+and completed all audits without a separate audit stage. At the 32-call cap
+the arms used 569 and 489 calls in total. Bisection
+produced three smaller checkpoints, matched the other 18, and completed
+13 audits versus 10 with ranked search.
+
 For an interactive default, compare elapsed time to a useful accepted result
 and accepted byte counts at matched budgets. Final size and oracle calls serve
 as separate end-of-run metrics. On the 15 eligible engine and script pairs in
@@ -264,6 +285,26 @@ the same optimum. A fresh exact search required 255. These synthetic
 measurements exclude the original preflight and final validation and use
 byte-exact cached verdicts under one deterministic predicate.
 
+### Resuming exact search from disk
+
+Run `cabal run bench:occam-bench -- --resume-eval /tmp/resume.json`.
+The benchmark interrupts by oracle-call budget, writes a versioned snapshot
+of settled verdicts after the interruption, and loads it into a new pool
+after checking the declared oracle/reset identity and exact original bytes.
+It restarts exact search from the original deletion domain and performs a
+fresh preflight and two final validations for each run.
+
+| Workload | Interrupted search calls | Resumed search calls | Uninterrupted search calls | Interrupted byte bounds | Final bytes |
+| :--- | ---: | ---: | ---: | :--- | ---: |
+| Irreducible Boolean control | 25 | 230 | 255 | 29–95 | 95 |
+| SQLite aggregate | 8 | 20 | 28 | 51–134 | 106 |
+
+Both resumed runs reproduced the uninterrupted output byte-for-byte and
+proved the same final bounds. The two-session total repeats three oracle
+calls for preflight and validation. The JSON snapshots occupied 2,475 and
+1,267 bytes. This prototype covers orderly budget interruption and repeats
+the local optimizer work when replaying the search in a new pool.
+
 ### Distributed literal batching by write target
 
 With intra-statement reduction enabled, compare the CLI against commit
@@ -306,6 +347,22 @@ respectively, and matched the other checkpoints. Across two repetitions
 of the 14 distributed literal fixtures at cap 64, calls fell from 1,526 to
 1,506. The typed DuckDB insert checkpoint fell from 1,311 to 1,199 bytes and
 the other fixture sizes matched.
+
+### Ablating individual semantic barriers
+
+Run `cabal run bench:occam-bench -- --barrier-proposal-eval /tmp/barriers.json`.
+The benchmark holds the trailing slice anchor fixed and compares the
+conservative graph, the graph with all declared global barriers removed,
+and graphs with one declared barrier removed at a time. Across 71 scripts,
+383 statements, and 19 cases with global fences, five individual removals
+produced byte-distinct smaller slices in four scripts. Two removals were
+unknown session effects, and one each was unknown DDL, an unknown statement,
+and an unsupported expression. This portion measures static candidates.
+
+On the 21 deterministic oracle controls, the three policies generated 18
+unique shrinking case/candidate pairs in total. Every candidate produced
+by dropping an individual barrier also appeared under one of the two
+baselines. The runnable controls leave the novel corpus slices unvalidated.
 
 ### Native preflight and transaction certificates
 
