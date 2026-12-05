@@ -155,7 +155,7 @@ opDdl (AlterTableOp a) =
     ]
 opDdl (AttachPartitionOp l) = [ddlOpJson "attach-partition" (nameText (nameRefName (linkChild l)))]
 opDdl (DetachPartitionOp l) = [ddlOpJson "detach-partition" (nameText (nameRefName (linkChild l)))]
-opDdl (DropCatalogOp d) = map (dropObjectJson (dropMode d)) (dropObjects d)
+opDdl (DropCatalogOp d) = map (dropObjectJson (dropMode d) (dropImplicitDelete d)) (dropObjects d)
 opDdl (RenameOp r) = [renameJson r]
 opDdl (WriteSequenceOp s) = [ddlOpJson "sequence-write" (nameText (nameRefName (sequenceWriteTarget s)))]
 opDdl _ = []
@@ -206,13 +206,14 @@ alterChangeName (DropIndexChange _) = "drop-index"
 alterChangeName (AlterColumn {}) = "alter-column"
 alterChangeName (OtherChange detail) = "other:" <> detail
 
-dropObjectJson :: DropMode -> DropObject -> Value
-dropObjectJson mode obj =
-    object
+dropObjectJson :: DropMode -> Bool -> DropObject -> Value
+dropObjectJson mode implicitDelete obj =
+    object $
         [ "op" .= opName
         , "target" .= target
         , "mode" .= (if mode == DropCascade then ("cascade" :: T.Text) else "restrict")
         ]
+            ++ ["implicit_delete" .= True | implicitDelete]
     where
         (opName, target) = case obj of
             DropRelation r kind -> (relKindName kind, nameText (nameRefName r))

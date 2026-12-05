@@ -272,6 +272,98 @@ sqliteSemanticTests =
             assertBool "the unshadowed alias changes id" (IntSet.member 4 deps)
             assertEqual "original result" [[Number 8]] =<< execSqliteOrFail sql
             assertEqual "slice result" [[Number 8]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite DROP TABLE retains cascading deletes and only fires child triggers" $ do
+            let setup =
+                    [ "PRAGMA foreign_keys = ON;"
+                    , "CREATE TABLE p(k INTEGER PRIMARY KEY);"
+                    , "CREATE TABLE c(v REFERENCES p(k) ON DELETE CASCADE);"
+                    , "CREATE TABLE parent_log(v INT);"
+                    , "CREATE TABLE child_log(v INT);"
+                    , "CREATE TRIGGER pd AFTER DELETE ON p BEGIN INSERT INTO parent_log VALUES (OLD.k); END;"
+                    , "CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT INTO child_log VALUES (OLD.v); END;"
+                    , "INSERT INTO p VALUES(1);"
+                    , "INSERT INTO c VALUES(1), (NULL);"
+                    , "CREATE TABLE noise(v INT);"
+                    , "DROP TABLE p;"
+                    ]
+                cases =
+                    [ ("SELECT v FROM c ORDER BY v;", [[Null]], True)
+                    , ("SELECT v FROM child_log;", [[Number 1]], True)
+                    , ("SELECT v FROM parent_log;", [], False)
+                    ]
+            forM_ cases \(query, expected, keepsDrop) -> do
+                let sql = BSC.unlines (setup ++ [query])
+                (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 12
+                assertBool "known cascade needs no global barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual "only the child and its trigger observe DROP" keepsDrop (IntSet.member 11 deps)
+                assertBool "unrelated table excluded" (not (IntSet.member 10 deps))
+                assertEqual "original SQLite result" expected =<< execSqliteOrFail sql
+                assertEqual "slice preserves result" expected =<< execSqliteOrFail sliceSql
+        , testCase "SQLite DROP TABLE SET NULL uses the child's schema despite TEMP shadowing" $ do
+            let sql =
+                    BSC.unlines
+                        [ "PRAGMA foreign_keys = ON;"
+                        , "CREATE TABLE p(k INTEGER PRIMARY KEY);"
+                        , "CREATE TEMP TABLE p(k INTEGER PRIMARY KEY);"
+                        , "CREATE TABLE c(v REFERENCES p(k) ON DELETE SET NULL);"
+                        , "INSERT INTO main.p VALUES(1);"
+                        , "INSERT INTO c VALUES(1);"
+                        , "DROP TABLE main.p;"
+                        , "SELECT v FROM c;"
+                        ]
+            (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 8
+            assertBool "known SET NULL needs no global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool "DROP main.p retained despite TEMP.p shadow" (IntSet.member 7 deps)
+            assertEqual "original SQLite result" [[Null]] =<< execSqliteOrFail sql
+            assertEqual "slice preserves SET NULL" [[Null]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite DROP TABLE does not cascade with foreign_keys OFF" $ do
+            let sql =
+                    BSC.unlines
+                        [ "PRAGMA foreign_keys = OFF;"
+                        , "CREATE TABLE p(k INTEGER PRIMARY KEY);"
+                        , "CREATE TABLE c(v REFERENCES p(k) ON DELETE CASCADE);"
+                        , "INSERT INTO p VALUES(1);"
+                        , "INSERT INTO c VALUES(1);"
+                        , "DROP TABLE p;"
+                        , "SELECT v FROM c;"
+                        ]
+            (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 7
+            assertBool "disabled enforcement needs no global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool "DROP is not a child write" (not (IntSet.member 6 deps))
+            assertEqual "original SQLite result" [[Number 1]] =<< execSqliteOrFail sql
+            assertEqual "slice preserves the surviving child" [[Number 1]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite DROP TABLE keeps a row-dependent RESTRICT check fenced" $ do
+            let sql =
+                    BSC.unlines
+                        [ "PRAGMA foreign_keys = ON;"
+                        , "CREATE TABLE p(k INTEGER PRIMARY KEY);"
+                        , "CREATE TABLE c(v REFERENCES p(k) ON DELETE RESTRICT);"
+                        , "INSERT INTO p VALUES(1);"
+                        , "INSERT INTO c VALUES(1);"
+                        , "DROP TABLE p;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice SQLite sql 6
+            assertBool "cannot assume a successful DROP" (graphHasGlobalBarrier graph)
+            assertBool "DROP retains the relevant child write" (IntSet.member 5 deps)
+        , testCase "SQLite DROP TABLE keeps nested row-dependent checks fenced" $ do
+            let sql =
+                    BSC.unlines
+                        [ "PRAGMA foreign_keys = ON;"
+                        , "CREATE TABLE p(k INTEGER PRIMARY KEY);"
+                        , "CREATE TABLE c(k INTEGER PRIMARY KEY REFERENCES p(k) ON DELETE CASCADE);"
+                        , "CREATE TABLE g(v REFERENCES c(k) ON DELETE RESTRICT);"
+                        , "INSERT INTO p VALUES(1);"
+                        , "INSERT INTO c VALUES(1);"
+                        , "INSERT INTO g VALUES(1);"
+                        , "DROP TABLE p;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice SQLite sql 8
+            assertBool "cannot assume the nested cascade succeeds" (graphHasGlobalBarrier graph)
+            assertBool "DROP retains the grandchild write" (IntSet.member 7 deps)
+            result <- executeSqliteCandidate sql
+            case result of
+                Left _ -> pure ()
+                Right rows -> assertFailure ("expected native FK rejection, got " <> show rows)
         , testCase "table metadata pragmas preserve SQLite schema and TEMP lookup in slices" $ do
             let tableSetup =
                     [ "CREATE TABLE Orders (id INT);"

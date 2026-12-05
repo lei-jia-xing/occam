@@ -22,6 +22,7 @@ module Occam.Dependency.Query (
     relationWriteDeps,
     relationAllDeps,
     allForeignKeys,
+    foreignKeyParentKeys,
     constraintNameIdent,
     installConstraints,
     resolveUsingIndex,
@@ -55,7 +56,12 @@ import Occam.Core.Schema (
     WriteKind (..),
  )
 import Occam.Core.Types (StatementId)
-import Occam.Dependency.Resolve (resolveIndexKeys, resolveRelationKeys, resolveViewSourceKeys)
+import Occam.Dependency.Resolve (
+    qualifyRenameName,
+    resolveIndexKeys,
+    resolveRelationKeys,
+    resolveViewSourceKeys,
+ )
 import Occam.Dependency.State (
     Catalog (..),
     ConstraintIdentity (..),
@@ -66,7 +72,7 @@ import Occam.Dependency.State (
     IndexState (..),
     RelationKey (..),
     RelationState (..),
-    SessionState,
+    SessionState (sessDefaultRelationSchema),
     StatisticsState (..),
     TriggerState (..),
     TypeState (..),
@@ -514,6 +520,16 @@ allForeignKeys catalog =
     [ (key, state, foreignKey)
     | (key, (state, foreignKey)) <- Map.toList (catalogForeignKeys catalog)
     ]
+
+-- SQLite REFERENCES binds in the schema of the child, not through the
+-- ordinary TEMP-first table lookup.
+foreignKeyParentKeys :: SessionState -> Catalog -> RelationKey -> ForeignKey -> [RelationKey]
+foreignKeyParentKeys session catalog child foreignKey =
+    case foreignKeyParent foreignKey of
+        NameRef name@(Name [_]) False
+            | Just _ <- sessDefaultRelationSchema session ->
+                [RelationKey (relationKeyTemp child) (qualifyRenameName (relationKeyName child) name)]
+        ref -> resolveRelationKeys session catalog ref
 
 constraintNameIdent :: Constraint -> Maybe Ident
 constraintNameIdent constraint =

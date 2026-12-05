@@ -65,6 +65,7 @@ import Occam.Dependency.Barrier (relationTouchKeys, sequenceTouchKeys, triggerTo
 import Occam.Dependency.Query (
     allForeignKeys,
     childrenOf,
+    foreignKeyParentKeys,
     generatedRowidNames,
     partitionChildrenOf,
     referencedParentColumns,
@@ -548,7 +549,7 @@ applyChildChecks eval key kind _columns = case kind of
                 parentDeps =
                     Set.unions
                         [ relationReadDeps session catalog parentKey ReadData [] False
-                        | parentKey <- resolveRelationKeys session catalog (foreignKeyParent foreignKey)
+                        | parentKey <- foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey
                         ]
 
 applyParentActions :: StatementId -> RelationKey -> WriteKind -> [Ident] -> State Eval ()
@@ -557,8 +558,8 @@ applyParentActions sid key kind columns = do
     let catalog = evalCatalog initial
         session = evalSession initial
         fks = allForeignKeys catalog
-        parentMatches foreignKey =
-            key `elem` resolveRelationKeys session catalog (foreignKeyParent foreignKey)
+        parentMatches state foreignKey =
+            key `elem` foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey
         foreignKeyEventMatches (DeleteWrite _) _ _ = True
         foreignKeyEventMatches (UpdateWrite _) updatedParentColumns foreignKey =
             null updatedParentColumns
@@ -588,21 +589,23 @@ applyParentActions sid key kind columns = do
                     writeChild childKey (UpdateWrite UpdateFilteredRows) (foreignKeyChildColumns foreignKey)
                 (SetDefault, _) ->
                     writeChild childKey (UpdateWrite UpdateFilteredRows) (foreignKeyChildColumns foreignKey)
-                (Restrict, _) ->
-                    modify' (addDeps (relationReadDeps session catalog childKey ReadData [] False))
-                (NoAction, _) ->
-                    modify' (addDeps (relationReadDeps session catalog childKey ReadData [] False))
+                (Restrict, _) -> recordRowDependentCheck childKey
+                (NoAction, _) -> recordRowDependentCheck childKey
                 _ -> pure ()
+        recordRowDependentCheck childKey =
+            modify' $ \current ->
+                addDeps (relationReadDeps session catalog childKey ReadData [] False) $
+                    current {evalDropForeignKeyCheck = True <$ evalDropForeignKeyCheck current}
         parentAction action updatedParentColumns (_, state, foreignKey)
-            | not (parentMatches foreignKey) = pure ()
+            | not (parentMatches state foreignKey) = pure ()
             | not (foreignKeyEventMatches action updatedParentColumns foreignKey) = pure ()
             | otherwise = applyReferentialAction action (constraintStateTable state) foreignKey
         cascadeTruncate (_, state, foreignKey)
-            | parentMatches foreignKey =
+            | parentMatches state foreignKey =
                 writeChild (constraintStateTable state) (TruncateWrite TruncateCascade ContinueIdentity) []
             | otherwise = pure ()
         addForeignKeyDep (_, state, foreignKey)
-            | parentMatches foreignKey =
+            | parentMatches state foreignKey =
                 let childKey = constraintStateTable state
                     constraintDeps = Set.fromList (catMaybes [constraintDefinition state, constraintRestoredBy state])
                     childDeps = relationReadDeps session catalog childKey ReadSchema [] False

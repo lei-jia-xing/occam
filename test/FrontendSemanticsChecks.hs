@@ -1323,7 +1323,7 @@ phase4And5ScopedBarrierTests =
                 assertEqual "DROP STATISTICS barriers" [] (factBarriers fDropStat)
                 assertEqual
                     "DROP STATISTICS ops"
-                    [DropCatalogOp (DropOp [DropStatistics (Name [Ident "s0"])] DropRestrict)]
+                    [DropCatalogOp (DropOp [DropStatistics (Name [Ident "s0"])] DropRestrict False)]
                     (factOps fDropStat)
 
                 fDropFn <- parseSingleFacts PostgreSQL "DROP FUNCTION f(int);"
