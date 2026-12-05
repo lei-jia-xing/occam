@@ -881,11 +881,64 @@ sqliteAlterTableTests =
                 assertSlice sql (parseErrorSpan err) token
             Right parsed -> assertFailure ("unexpected ALTER: " <> show parsed)
 
+duckdbQuerySampleTests :: TestTree
+duckdbQuerySampleTests =
+    testGroup
+        "DuckDB query-level USING SAMPLE"
+        [ testCase "inline amount, method and seed stay on the SELECT" $ do
+            let sql = "SELECT a.i FROM a JOIN b USING (i) WHERE a.i > 0 USING SAMPLE 50 PERCENT (system, 42);"
+            core <- parseSelect duckdbProfile sql
+            tr <- expectSingleFromRef core
+            assertEqual "not a table sample" Nothing (tableRefSample tr)
+            assertBool "WHERE retained" (isJust (selectWhere core))
+            L sp sample <- expectJust "query sample" (selectSample core)
+            assertSlice sql sp "USING SAMPLE 50 PERCENT (system, 42)"
+            case sample of
+                QuerySampleInline (L sizeSp size) (Just (L methodSp SampleSystem, Just (L seedSp "42"))) -> do
+                    assertSlice sql sizeSp "50 PERCENT"
+                    case size of
+                        SampleSize (L amountSp "50") (Just (L unitSp SamplePercent)) -> do
+                            assertSlice sql amountSp "50"
+                            assertSlice sql unitSp "PERCENT"
+                        other -> assertFailure (show other)
+                    assertSlice sql methodSp "system"
+                    assertSlice sql seedSp "42"
+                other -> assertFailure (show other)
+        , testCase "parenthesized sizes and REPEATABLE are a separate production" $ do
+            core <-
+                parseSelect
+                    duckdbProfile
+                    "SELECT * FROM a CROSS JOIN b USING SAMPLE \"reservoir\"(5 ROWS) REPEATABLE (7);"
+            L _ sample <- expectJust "query sample" (selectSample core)
+            case sample of
+                QuerySampleParenthesized
+                    (Just (L _ SampleReservoir))
+                    (L _ (SampleSize (L _ "5") (Just (L _ SampleRows))))
+                    (Just (L _ "7")) -> pure ()
+                other -> assertFailure (show other)
+            noMethod <- parseSelect duckdbProfile "SELECT 1 USING SAMPLE (100%);"
+            case selectSample noMethod of
+                Just (L _ (QuerySampleParenthesized Nothing _ Nothing)) -> pure ()
+                other -> assertFailure (show other)
+        , testCase "invalid placement, numeric seed and unsupported dialect fail explicitly" $ do
+            reject duckdbProfile "SELECT a FROM t USING SAMPLE 50% WHERE a=1;" ParseUnexpectedToken "WHERE"
+            reject duckdbProfile "SELECT a FROM t USING SAMPLE 50% (system, 4.5);" ParseUnexpectedToken "4.5"
+            reject duckdbProfile "SELECT a FROM t USING SAMPLE (25+25) PERCENT;" ParseUnexpectedToken "+"
+            reject postgresqlProfile "SELECT a FROM t USING SAMPLE 50 PERCENT;" ParseUnsupported "USING"
+        ]
+    where
+        reject profile sql kind token = case parseScript profile sql of
+            Left err -> do
+                assertEqual "error kind" kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right parsed -> assertFailure ("unexpected USING SAMPLE: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ sqliteAlterTableTests
+        [ duckdbQuerySampleTests
+        , sqliteAlterTableTests
         , tableFunctionOrdinalityTests
         , postgresMergeActionTests
         , mysqlStraightJoinTests

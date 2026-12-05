@@ -124,6 +124,15 @@ tests =
                     "SELECT t.i FROM t WHERE t.i > 1;"
                     candidate
                 assertReparses MySQL sql "remove-join" candidate
+        , testCase "DuckDB cannot replace a sampled scalar SELECT with its constant" $ do
+            let sql = "SELECT (SELECT 1 USING SAMPLE 0 ROWS);"
+            (_, edits) <- firstUnitEdits DuckDB False sql
+            assertBool
+                "sample can make the scalar subquery yield NULL"
+                (not (any ((== "simplify-scalar-subquery") . parserEditLabel) edits))
+            (_, plain) <- firstUnitEdits DuckDB False "SELECT (SELECT 1);"
+            _ <- requireEdit "simplify-scalar-subquery" plain
+            pure ()
         , testCase "strict syntax edits leave executable-comment statements intact" $ do
             let sql = "SELECT 1 + 2 /*! + 3 */;"
             (_, edits) <- firstUnitEdits MySQL False sql

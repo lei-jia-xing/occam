@@ -88,6 +88,10 @@ deriving instance Data QueryBody
 deriving instance Data SetOperator
 deriving instance Data SetQuantifier
 deriving instance Data SelectCore
+deriving instance Data QuerySample
+deriving instance Data SampleSize
+deriving instance Data SampleUnit
+deriving instance Data SampleMethod
 deriving instance Data SelectInto
 deriving instance Data SelectIntoScope
 deriving instance Data SelectQuantifier

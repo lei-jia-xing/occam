@@ -129,6 +129,7 @@ plainSelect
                             , selectHaving = Nothing
                             , selectWindows = []
                             , selectQualify = Nothing
+                            , selectSample = Nothing
                             }
                     )
         , queryOrderBy = Nothing
