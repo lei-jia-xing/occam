@@ -59,6 +59,7 @@ mariadbGrammar =
         , gramDml =
             (gramDml mysqlFamilyGrammar)
                 { dmlReturning = Native
+                , dmlMultiTableUpdateOrderLimit = Native
                 }
         , gramExpr =
             (gramExpr mysqlFamilyGrammar)

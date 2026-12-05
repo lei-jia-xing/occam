@@ -274,6 +274,9 @@ parseUpdateFrom start mWith = do
             else do
                 tr <- withLocated singleUpdateTarget
                 pure (tableRefOnly (locValue tr), FromClause [tr])
+    let multiTargetSyntax = multiTableUpdate && hasMultipleUpdateTargets targets
+        tailSupport = if multiTargetSyntax then dmlMultiTableUpdateOrderLimit else dmlUpdateOrderLimit
+        tailName = if multiTargetSyntax then "multi-table UPDATE" else "UPDATE"
     _ <- expectWordCI "SET"
     assignments <- parseAssignmentList
     fromClause <- whenWordTok "FROM" \tok -> do
@@ -282,10 +285,10 @@ parseUpdateFrom start mWith = do
     whereExpr <- whenWord "WHERE" parseExpr
     orderBy <-
         fromMaybe [] <$> whenWordTok "ORDER" \tok -> do
-            _ <- requireSupport (dmlUpdateOrderLimit . gramDml) (locSpan tok) "UPDATE ... ORDER BY"
+            _ <- requireSupport (tailSupport . gramDml) (locSpan tok) (tailName <> " ... ORDER BY")
             expectWordCI "BY" *> parseCommaSeparated parseOrderItem
     limitClause <- whenWordTok "LIMIT" \tok -> do
-        _ <- requireSupport (dmlUpdateOrderLimit . gramDml) (locSpan tok) "UPDATE ... LIMIT"
+        _ <- requireSupport (tailSupport . gramDml) (locSpan tok) (tailName <> " ... LIMIT")
         parseLimitClause
     (returningAliases, returning) <- parseOptionalReturningFor True
     locatedSpanning
@@ -323,6 +326,19 @@ parseUpdateFrom start mWith = do
                     indexHint
                     []
                 )
+
+{- | Classify the target table references, not the SET assignments or
+tables mentioned in a subquery. Parentheses may enclose one target or a join.
+-}
+hasMultipleUpdateTargets :: FromClause -> Bool
+hasMultipleUpdateTargets (FromClause refs) = case refs of
+    [L _ ref] -> not (null (tableRefJoins ref)) || nested (locValue (tableRefSource ref))
+    _ : _ : _ -> True
+    [] -> False
+    where
+        nested (TableSourceParens inner) = hasMultipleUpdateTargets inner
+        nested (TableSourceLateral (L _ inner)) = nested inner
+        nested _ = False
 
 -- | Parse single-table DELETE or either MySQL/MariaDB multi-table form.
 parseDeleteFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located DeleteStmt)

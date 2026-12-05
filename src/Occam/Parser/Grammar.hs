@@ -500,6 +500,7 @@ data DmlGrammar = DmlGrammar
     , dmlDeleteStar :: !Support
     , dmlDeleteUsing :: !Support
     , dmlMultiTableUpdate :: !Support
+    , dmlMultiTableUpdateOrderLimit :: !Support
     , dmlMultiTableDelete :: !Support
     , dmlDeleteOrderLimit :: !Support
     , dmlUseNamespace :: !Support
@@ -1097,6 +1098,7 @@ defaultBaseGrammar =
                 , dmlDeleteStar = Unsupported
                 , dmlDeleteUsing = Unsupported
                 , dmlMultiTableUpdate = Unsupported
+                , dmlMultiTableUpdateOrderLimit = Unsupported
                 , dmlMultiTableDelete = Unsupported
                 , dmlDeleteOrderLimit = Unsupported
                 , dmlUseNamespace = Unsupported
