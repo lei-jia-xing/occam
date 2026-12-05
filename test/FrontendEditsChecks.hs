@@ -133,6 +133,26 @@ tests =
             (_, plain) <- firstUnitEdits DuckDB False "SELECT (SELECT 1);"
             _ <- requireEdit "simplify-scalar-subquery" plain
             pure ()
+        , testCase "DuckDB filtering joins are not dropped and the next edit starts after USING" $ do
+            let sql = "SELECT * FROM a SEMI JOIN b USING (id) LEFT JOIN c ON a.id=c.id WHERE a.id>0;"
+            (_, edits) <- firstUnitEdits DuckDB False sql
+            let joins = filter ((== "remove-join") . parserEditLabel) edits
+            assertEqual
+                "only the following LEFT JOIN has a removal"
+                ["LEFT JOIN c ON a.id=c.id"]
+                (map (BSC.dropWhile (== ' ') . sliceEdit sql) joins)
+            forM_ joins $ \edit -> applyEdit sql edit >>= assertReparses DuckDB sql "remove-join"
+        , testCase "DuckDB CROSS removal never includes a following or grouped filtering join" $ do
+            let chained = "SELECT a.i FROM a CROSS JOIN b SEMI JOIN c ON a.i=c.i;"
+            (_, edits) <- firstUnitEdits DuckDB False chained
+            removal <- requireEdit "remove-join" edits
+            assertEqual "left sibling can be removed alone" " CROSS JOIN b" (sliceEdit chained removal)
+            applyEdit chained removal >>= assertReparses DuckDB chained "remove-join"
+            let grouped = "SELECT a.i FROM a CROSS JOIN (b ANTI JOIN c ON b.i=c.i);"
+            (_, groupedEdits) <- firstUnitEdits DuckDB False grouped
+            assertBool
+                "do not remove the containing cross join"
+                (not (any ((== "remove-join") . parserEditLabel) groupedEdits))
         , testCase "DuckDB cannot unwrap a TABLESAMPLE on a derived table" $ do
             let plain = "SELECT * FROM (SELECT 1 AS a) q"
             (_, edits) <- firstUnitEdits DuckDB False (plain <> " TABLESAMPLE (0 ROWS);")

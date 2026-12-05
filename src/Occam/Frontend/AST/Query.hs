@@ -36,6 +36,9 @@ module Occam.Frontend.AST.Query (
     TableSource (..),
     JoinClause (..),
     JoinKind (..),
+    joinKeepsLeftOnly,
+    joinContainsFilteringJoin,
+    tableRefContainsFilteringJoin,
     JoinTarget (..),
     ArrayJoinItem (..),
     JoinConstraint (..),
@@ -345,6 +348,8 @@ data JoinClause = JoinClause
 data JoinKind
     = JoinInner
     | JoinStraight
+    | JoinSemi
+    | JoinAnti
     | JoinLeft
     | JoinRight
     | JoinFull
@@ -353,6 +358,30 @@ data JoinKind
     | JoinAsof !Bool
     | JoinArray !Bool
     deriving (Eq, Ord, Show)
+
+-- | Filtering joins expose the left side only; the right side is used for matching.
+joinKeepsLeftOnly :: JoinKind -> Bool
+joinKeepsLeftOnly JoinSemi = True
+joinKeepsLeftOnly JoinAnti = True
+joinKeepsLeftOnly _ = False
+
+-- | A filtering join in this join tree (including grouped joins, not subqueries).
+joinContainsFilteringJoin :: JoinClause -> Bool
+joinContainsFilteringJoin j =
+    joinKeepsLeftOnly (joinKind j)
+        || case joinTarget j of
+            JoinTargetTable (L _ rhs) -> tableRefContainsFilteringJoin rhs
+            JoinTargetArray _ -> False
+
+tableRefContainsFilteringJoin :: TableRef -> Bool
+tableRefContainsFilteringJoin ref =
+    any (joinContainsFilteringJoin . locValue) (tableRefJoins ref)
+        || sourceContainsFilter (locValue (tableRefSource ref))
+    where
+        sourceContainsFilter = \case
+            TableSourceParens (FromClause refs) -> any (tableRefContainsFilteringJoin . locValue) refs
+            TableSourceLateral (L _ inner) -> sourceContainsFilter inner
+            _ -> False
 
 -- | Table-reference join target or ClickHouse ARRAY JOIN item list.
 data JoinTarget

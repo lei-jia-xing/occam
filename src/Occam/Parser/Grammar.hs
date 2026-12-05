@@ -467,6 +467,7 @@ data QueryGrammar = QueryGrammar
     , qryTableFunctions :: !TableValuedFuncPolicy
     , qryTableFunctionOrdinality :: !Support
     , qryJoinFull :: !Support
+    , qryJoinSemiAnti :: !Support
     , qryJoinStraight :: !Support
     , qryJoinNaturalStraight :: !Support
     , qryJoinNaturalCross :: !Support
@@ -1078,6 +1079,7 @@ defaultBaseGrammar =
                 , qryTableFunctions = TVFAny
                 , qryTableFunctionOrdinality = Unsupported
                 , qryJoinFull = Native
+                , qryJoinSemiAnti = Unsupported
                 , qryJoinStraight = Unsupported
                 , qryJoinNaturalStraight = Unsupported
                 , qryJoinNaturalCross = Unsupported

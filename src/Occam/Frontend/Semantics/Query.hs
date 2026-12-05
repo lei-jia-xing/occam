@@ -839,6 +839,9 @@ visitFromClause (AST.FromClause refs) = traverse_ (visitTableRef . locValue) ref
 
 visitTableRef :: AST.TableRef -> VisitM ()
 visitTableRef ref = do
+    -- Filtering joins can read independent CTEs/views; their join keys are
+    -- dependencies of those inputs even when the joins are not syntactically adjacent.
+    duckdb <- gets ((== DuckDB) . ctxDialect . vsContext)
     nested <- gets vsNestedDmlDepth
     when (nested == 0) do
         factorIdx <- nextFactor
@@ -849,28 +852,58 @@ visitTableRef ref = do
             (AST.tableRefAlias ref)
             (AST.tableRefSource ref)
     case locValue (AST.tableRefSource ref) of
-        AST.TableSourceName (L _ name) -> recordIndexHint name (AST.tableRefIndexHint ref)
+        AST.TableSourceName (L nameSp name) -> do
+            recordIndexHint name (AST.tableRefIndexHint ref)
+            -- A positional alias list changes the names used in the match.
+            -- Until bound to catalog columns, those names must not narrow reads.
+            when (duckdb && maybe False (not . null . AST.aliasColumns . locValue) (AST.tableRefAlias ref)) $
+                modify' (\s -> s {vsWholeRows = WholeRowSource nameSp : vsWholeRows s})
+        AST.TableSourceParens _ | duckdb && isJust (AST.tableRefAlias ref) -> do
+            -- A group alias can name any of the group's output columns. Their
+            -- mapping back to particular tables is not represented.
+            let ByteSpan start end = locSpan (AST.tableRefSource ref)
+            modify' \s ->
+                let groupReads =
+                        [ WholeRowSource sp | u <- vsRelations s, let sp = relSpan u, spanStart sp >= start, spanEnd sp <= end
+                        ]
+                 in s {vsWholeRows = groupReads ++ vsWholeRows s}
         _ -> pure ()
     forM_ (AST.tableRefSample ref) \(L _ sample) -> case sample of
         AST.DuckDBTableSample _ -> modify' (\s -> s {vsDuckDBTableSample = True})
         _ -> traverse_ visitLocatedExpr (AST.tableSampleExpressions sample)
-    forM_ (AST.tableRefJoins ref) \(L _ j) -> do
-        let modelsStraightReads = nested == 0 && AST.joinKind j == AST.JoinStraight
-        case AST.joinTarget j of
-            AST.JoinTargetTable (L _ tr) -> visitTableRef tr
-            AST.JoinTargetArray items -> traverse_ (visitLocatedExpr . AST.arrayJoinExpr . locValue) items
-        case AST.joinConstraint j of
-            Just (AST.JoinOn e) -> visitLocatedExpr e
-            Just (AST.JoinUsing cols) | modelsStraightReads -> do
-                ctx <- gets vsContext
-                scope <- currentAliasScope
-                -- A USING key is read on both sides, even if neither is projected.
-                let keys = [([canonicalIdentText ctx IdentColumn p], scope) | L _ p <- cols]
-                modify' (\s -> s {vsColumns = keys ++ vsColumns s})
-            Nothing | AST.joinNatural j && modelsStraightReads -> do
-                scope <- currentAliasScope
-                modify' (\s -> s {vsWholeRows = WholeRowProjection [] scope : vsWholeRows s})
-            _ -> pure ()
+    forM_ (AST.tableRefJoins ref) \(L _ j) ->
+        if AST.joinKeepsLeftOnly (AST.joinKind j)
+            then do
+                parent <- currentAliasScope
+                aliases <- gets vsAliases
+                let scope = Seq.length aliases
+                    parentState = Seq.lookup parent aliases
+                    entry = AliasScope (Just parent) [] (length . asAliases <$> parentState) (asFactors <$> parentState) 0
+                modify'
+                    (\s -> s {vsAliases = aliases Seq.|> entry, vsAliasScopeStack = scope : vsAliasScopeStack s})
+                visitJoin duckdb nested [parent, scope] j
+                modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
+            else visitJoin duckdb nested [] j
+    where
+        visitJoin trackKeys nested filterScopes j = do
+            let modelsKeys = nested == 0 && (AST.joinKind j == AST.JoinStraight || trackKeys)
+            case AST.joinTarget j of
+                AST.JoinTargetTable (L _ tr) -> visitTableRef tr
+                AST.JoinTargetArray items -> traverse_ (visitLocatedExpr . AST.arrayJoinExpr . locValue) items
+            case AST.joinConstraint j of
+                Just (AST.JoinOn e) -> visitLocatedExpr e
+                Just (AST.JoinUsing cols) | modelsKeys -> do
+                    ctx <- gets vsContext
+                    scope <- currentAliasScope
+                    -- A USING key is read on both sides, even if neither is projected.
+                    let keys = [([canonicalIdentText ctx IdentColumn p], scope) | L _ p <- cols]
+                    modify' (\s -> s {vsColumns = keys ++ vsColumns s})
+                Nothing | AST.joinNatural j && modelsKeys -> do
+                    scope <- currentAliasScope
+                    -- Without catalog column binding the NATURAL match can use any column.
+                    let wholeRows = map (WholeRowProjection []) (if null filterScopes then [scope] else filterScopes)
+                    modify' (\s -> s {vsWholeRows = wholeRows ++ vsWholeRows s})
+                _ -> pure ()
 
 recordIndexHint :: AST.Name -> Maybe (Located AST.SqliteIndexHint) -> VisitM ()
 recordIndexHint table hint = forM_ hint \case
@@ -1467,10 +1500,18 @@ extractViewLineage ctx query mExplicitCols visitor excluded
     where
         isPlainFromItem (L _ tr) =
             isPlainTableRef tr
+                && not
+                    ( ctxDialect ctx == DuckDB
+                        && maybe False (not . null . AST.aliasColumns . locValue) (AST.tableRefAlias tr)
+                    )
                 && all isPlainJoin (AST.tableRefJoins tr)
-        isPlainJoin (L _ j) = case AST.joinTarget j of
-            AST.JoinTargetTable tr -> isPlainFromItem tr
-            AST.JoinTargetArray _ -> False
+        -- Filtering joins use a predicate-only right scope; keep their full
+        -- recorded dependencies rather than using value-only view lineage.
+        isPlainJoin (L _ j)
+            | AST.joinKeepsLeftOnly (AST.joinKind j) = False
+            | otherwise = case AST.joinTarget j of
+                AST.JoinTargetTable tr -> isPlainFromItem tr
+                AST.JoinTargetArray _ -> False
 
         itemLineage relations colScope outCol (L _ item) =
             Core.ViewColumnLineage outCol $ do
@@ -1511,9 +1552,8 @@ extractViewLineage ctx query mExplicitCols visitor excluded
 
         collectFromJoinParts (L _ tr) = concat <$> traverse (collectJoinParts . locValue) (AST.tableRefJoins tr)
         collectJoinParts j = do
-            -- The matching column set of NATURAL STRAIGHT_JOIN is implicit.
-            -- Do not narrow the view's dependencies to enumerated columns.
-            guard (not (AST.joinKind j == AST.JoinStraight && AST.joinNatural j))
+            -- Do not narrow implicit matching-column reads to view value lineage.
+            guard (not (AST.joinNatural j && (AST.joinKind j == AST.JoinStraight || ctxDialect ctx == DuckDB)))
             own <- case AST.joinConstraint j of
                 Just (AST.JoinOn (L _ e)) -> collectExprColParts ctx e
                 Just (AST.JoinUsing cols) -> Just [[locValue c] | c <- cols]

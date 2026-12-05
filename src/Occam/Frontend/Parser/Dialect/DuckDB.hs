@@ -80,6 +80,7 @@ duckdbGrammar =
                 , qryPrefixAliasReserved = Just duckdbPrefixAliasReserved
                 , qryTableFunctionOrdinality = Native
                 , qryLateral = Native
+                , qryJoinSemiAnti = Native
                 , qryJoinInnerNeedsCondition = True
                 , qryJoinOuterNeedsCondition = True
                 , qryJoinAsof = Native

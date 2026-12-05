@@ -712,6 +712,8 @@ tokenStartsBareAliasP mt = case mt of
                 "POSITIONAL" | isSupported (qryJoinPositional qry) -> not <$> wordIsAt 1 "JOIN"
                 "TABLESAMPLE" | qryTableSampleStyle qry `elem` [TableSamplePostgreSQL, TableSampleDuckDB] -> pure False
                 "ASOF" -> pure (not (isSupported (qryJoinAsof qry)))
+                "SEMI" | isSupported (qryJoinSemiAnti qry) -> pure False
+                "ANTI" | isSupported (qryJoinSemiAnti qry) -> pure False
                 "STRAIGHT_JOIN" -> pure (not (isSupported (qryJoinStraight qry)))
                 "FULL" | not (isSupported (qryJoinFull qry)) -> pure True
                 "FORMAT" -> pure (not (isSupported (qryFormat qry)))
