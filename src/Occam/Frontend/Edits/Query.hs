@@ -57,7 +57,7 @@ import Occam.Frontend.Edits.Tokens (
     topLevelKeyword,
     valuesRowSpans,
  )
-import Occam.Frontend.Lexer (Token (..), asciiEqCI)
+import Occam.Frontend.Lexer (Token (..))
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Parser.Types (SQLDialect (..))
 
@@ -333,7 +333,7 @@ visitSelectCore visitStmt isTopProj bodySp core = do
     forM_ (AST.selectHaving core) \hav ->
         forM_ (exprSpan ctx ti hav) \rng ->
             clauseEditRange StructuralClause "HAVING" rng bodyStart "remove-having"
-    groupByEdits bodyStart unitEnd (AST.selectGroupBy core)
+    groupByEdits bodyStart unitEnd (AST.selectGrouping core)
     -- Visit children in Rust sqlparser Visit order.
     case AST.selectQuantifier core of
         AST.SelectDistinctOn exprs -> mapM_ (visitExpr visitQ) exprs
@@ -399,23 +399,22 @@ distinctEdits bodyStart core = do
                         when (length exprs > 1) $
                             listEdits "remove-distinct_on_expression" exprs (pure . exprSpan ctx ti)
 
-groupByEdits :: Int -> Int -> [Located AST.GroupByItem] -> EditM ()
-groupByEdits _ _ [] = pure ()
-groupByEdits bodyStart unitEnd items = do
+groupByEdits :: Int -> Int -> Maybe (Located AST.GroupByClause) -> EditM ()
+groupByEdits _ _ Nothing = pure ()
+groupByEdits bodyStart unitEnd (Just (L groupSpan groupClause)) = do
     ctx <- askCtx
     ti <- askTokens
-    case items of
-        [L allSp (AST.GroupByExpr (L _ (AST.ExprColumn (L _ (AST.Name [L _ (AST.NamePart raw False)])))))]
-            | asciiEqCI "ALL" raw ->
-                forM_ (selectScope unitEnd ti bodyStart) \scope ->
-                    clauseEditComplete
-                        StructuralClause
-                        "GROUP"
-                        (absTuple ctx allSp)
-                        scope
-                        followingGroupByClauses
-                        "remove-group_by"
-        _ -> do
+    case groupClause of
+        AST.GroupByAllProjection ->
+            forM_ (selectScope unitEnd ti bodyStart) \scope ->
+                clauseEditComplete
+                    StructuralClause
+                    "GROUP"
+                    (absTuple ctx groupSpan)
+                    scope
+                    followingGroupByClauses
+                    "remove-group_by"
+        AST.GroupByExpressions _ items -> do
             when (length items > 1) $
                 listEdits "remove-group_by_expression" items (pure . groupByItemSpan ctx ti)
             forM_ ((,) <$> groupBySpan ctx ti items <*> selectScope unitEnd ti bodyStart) \(body, scope) ->

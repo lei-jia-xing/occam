@@ -422,6 +422,7 @@ data QueryGrammar = QueryGrammar
     , qryFromValues :: !Support
     , qryDistinctOn :: !Support
     , qryGroupByAll :: !Support
+    , qryGroupByQuantifier :: !Support
     , qryOrderByAll :: !Support
     , qryGroupingSetsCubeRollup :: !Support
     , qryPrewhere :: !Support
@@ -1012,6 +1013,7 @@ defaultBaseGrammar =
                 , qryFromValues = Unsupported
                 , qryDistinctOn = Unsupported
                 , qryGroupByAll = Unsupported
+                , qryGroupByQuantifier = Unsupported
                 , qryOrderByAll = Unsupported
                 , qryGroupingSetsCubeRollup = Unsupported
                 , qryPrewhere = Unsupported

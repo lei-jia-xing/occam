@@ -18,7 +18,10 @@ module Occam.Frontend.AST.Query (
     SelectIntoScope (..),
     SelectQuantifier (..),
     SelectItem (..),
+    GroupByClause (..),
+    GroupByQuantifier (..),
     GroupByItem (..),
+    selectGroupBy,
     FromClause (..),
     TableRef (..),
     SqliteIndexHint (..),
@@ -165,7 +168,7 @@ data SelectCore = SelectCore
     , selectFrom :: !(Maybe FromClause)
     , selectWhere :: !(Maybe (Located Expr))
     , selectPrewhere :: !(Maybe (Located (Located Expr)))
-    , selectGroupBy :: ![Located GroupByItem]
+    , selectGrouping :: !(Maybe (Located GroupByClause))
     , selectGroupByTotals :: !Bool
     , selectHaving :: !(Maybe (Located Expr))
     , selectWindows :: ![Located WindowDef]
@@ -201,6 +204,23 @@ data SelectItem = SelectItem
     , selectItemAsWritten :: !Bool
     }
     deriving (Eq, Show)
+
+{- | Keyword ALL by itself in DuckDB/ClickHouse groups by projection keys.
+PostgreSQL's optional ALL or DISTINCT instead quantifies an explicit list.
+-}
+data GroupByClause
+    = GroupByExpressions !(Maybe (Located GroupByQuantifier)) ![Located GroupByItem]
+    | GroupByAllProjection
+    deriving (Eq, Show)
+
+data GroupByQuantifier = GroupByKeepDuplicates | GroupByDropDuplicates
+    deriving (Eq, Ord, Show)
+
+-- | Explicit grouping expressions; projection-based grouping has no such list.
+selectGroupBy :: SelectCore -> [Located GroupByItem]
+selectGroupBy core = case selectGrouping core of
+    Just (L _ (GroupByExpressions _ items)) -> items
+    _ -> []
 
 {- | One element of a GROUP BY list.  Parentheses and the PostgreSQL-style
 grouping constructs are kept structural instead of being folded into 'Expr':

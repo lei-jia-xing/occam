@@ -442,6 +442,26 @@ parseValueRows = do
             _ <- expectWordCI "ROW"
             inParens (parseOptionalCommaList parseExpr)
 
+parseGroupByClause :: P GroupByClause
+parseGroupByClause = do
+    grammar <- asksGrammar gramQuery
+    if isSupported (qryGroupByQuantifier grammar)
+        then do
+            quantifier <- evalContT do
+                onWordTok "ALL" (\tok -> pure (Just (L (locSpan tok) GroupByKeepDuplicates)))
+                onWordTok "DISTINCT" (\tok -> pure (Just (L (locSpan tok) GroupByDropDuplicates)))
+                pure Nothing
+            when (isJust quantifier) do
+                word <- currentHeadWord
+                when (maybe False (\w -> isSelectClauseWord w || wordIn ["ALL", "DISTINCT"] w) word) $
+                    unexpectedHere "expected a grouping expression after the quantifier"
+            GroupByExpressions quantifier <$> parseCommaSeparated parseGroupByItem
+        else evalContT do
+            onWordTok "ALL" \tok -> do
+                _ <- requireSupport (qryGroupByAll . gramQuery) (locSpan tok) "standalone GROUP BY ALL"
+                pure GroupByAllProjection
+            lift (GroupByExpressions Nothing <$> parseCommaSeparated parseGroupByItem)
+
 parseGroupByItem :: P (Located GroupByItem)
 parseGroupByItem = do
     isGroupingSets <- (&&) <$> wordIsCurrent "GROUPING" <*> wordIsAt 1 "SETS"
@@ -505,11 +525,10 @@ parseSelectCoreTail quantifier items into fromClause = do
         requireSupport (qryPrewhere . gramQuery) (locSpan tok) "PREWHERE"
             *> (parseExpr >>= locatedSpanning (locSpan tok))
     whereExpr <- whenWord "WHERE" parseExpr
-    groupBy <-
-        fromMaybe [] <$> whenWord "GROUP" (expectWordCI "BY" *> parseCommaSeparated parseGroupByItem)
+    groupBy <- whenWord "GROUP" (expectWordCI "BY" *> withLocated parseGroupByClause)
     isWithTotals <- (&&) <$> wordIsCurrent "WITH" <*> wordIsAt 1 "TOTALS"
     withTotals <-
-        if not (null groupBy) && isWithTotals
+        if isJust groupBy && isWithTotals
             then do
                 tok <- expectWordCI "WITH"
                 _ <- expectWordCI "TOTALS"
@@ -529,7 +548,7 @@ parseSelectCoreTail quantifier items into fromClause = do
             , selectFrom = fromClause
             , selectWhere = whereExpr
             , selectPrewhere = prewhereExpr
-            , selectGroupBy = groupBy
+            , selectGrouping = groupBy
             , selectGroupByTotals = withTotals
             , selectHaving = havingExpr
             , selectWindows = windows

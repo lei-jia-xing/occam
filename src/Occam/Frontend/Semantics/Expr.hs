@@ -13,7 +13,6 @@ import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
 import Occam.Core.Schema qualified as Core
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
@@ -311,10 +310,7 @@ foldQueryExprs step q st0 =
                 a3 = maybe a2 (foldFrom a2) (AST.selectFrom sc)
                 a4 = maybe a3 (flip step a3 . locValue) (AST.selectWhere sc)
                 a5 = maybe a4 (flip step a4 . locValue . locValue) (AST.selectPrewhere sc)
-                a6 = case AST.selectGroupBy sc of
-                    [L _ (AST.GroupByExpr (L _ (AST.ExprColumn (L _ (AST.Name [L _ (AST.NamePart raw False)])))))]
-                        | T.toUpper (TE.decodeUtf8 raw) == "ALL" -> a5
-                    items -> Foldable.foldl' foldGroupBy a5 items
+                a6 = Foldable.foldl' foldGroupBy a5 (AST.selectGroupBy sc)
                 a7 = maybe a6 (flip step a6 . locValue) (AST.selectHaving sc)
                 a8 =
                     Foldable.foldl'
