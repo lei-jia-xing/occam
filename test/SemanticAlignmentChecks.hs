@@ -18,7 +18,7 @@ import ExtraEngineOracles (
     mysqlClientExecIsolated,
  )
 import Occam.Core (
-    BarrierReason (UnmodeledSequenceOwnershipBarrier),
+    BarrierReason (UnmodeledMergeEngineSourcesBarrier, UnmodeledSequenceOwnershipBarrier),
     BarrierScope (..),
     BeginPolicy (..),
     CatalogOp (..),
@@ -76,6 +76,7 @@ tests extraOracles =
         ( [ sqliteSemanticTests
           , duckdbSemanticTests
           , postgresSemanticTests
+          , clickhouseMergeModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
             ++ [mariadbSemanticTests srv | Just srv <- [oracleMariaDB extraOracles]]
@@ -1667,11 +1668,69 @@ mariadbSemanticTests srv =
 -- 6. ClickHouse 26.8 vs live clickhouse local semantic alignment
 -- ---------------------------------------------------------------------------
 
+-- The second match and its rows appear after the Merge table is declared.
+clickhouseMergeLiveSQL :: ByteString
+clickhouseMergeLiveSQL =
+    BSC.unlines
+        [ "CREATE DATABASE occam_merge;"
+        , "CREATE TABLE occam_merge.part_a(x Int32) ENGINE=Memory;"
+        , "INSERT INTO occam_merge.part_a VALUES (1);"
+        , "CREATE TABLE occam_merge.union_t(x Int32) ENGINE=Merge('occam_merge','^part_');"
+        , "CREATE TABLE occam_merge.part_b(x Int32) ENGINE=Memory;"
+        , "INSERT INTO occam_merge.part_b VALUES (2);"
+        , "INSERT INTO occam_merge.part_a VALUES (3);"
+        , "SELECT x FROM occam_merge.union_t ORDER BY x;"
+        ]
+
+clickhouseMergeModelTests :: TestTree
+clickhouseMergeModelTests =
+    testGroup
+        "ClickHouse Merge dependency model"
+        [ testCase "dynamic Merge inputs and writes survive both sides of declaration" $ do
+            (parsed, graph, deps, _) <- parseAndSlice ClickHouse clickhouseMergeLiveSQL 8
+            facts <- singleUnitFacts parsed 4
+            assertEqual
+                "one explicit fence for runtime input matching"
+                [(GlobalScope, UnmodeledMergeEngineSourcesBarrier)]
+                [(barrierScope b, barrierReason b) | b <- factBarriers facts]
+            assertEqual
+                "the table definition remains modeled"
+                1
+                (length [() | DefineTableOp _ <- factOps facts])
+            assertBool "all matching source definitions and writes stay" (all (`IntSet.member` deps) [1 .. 7])
+            assertEqual "no syntax fallback" 1 (graphBarrierActions graph)
+        , testCase "MergeTree and Memory engine identifiers do not fence" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE side(x Int32) ENGINE=Memory;"
+                        , "CREATE TABLE t(x Int32) ENGINE=MergeTree ORDER BY x;"
+                        , "INSERT INTO t VALUES (1);"
+                        , "SELECT x FROM t;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice ClickHouse sql 4
+            assertEqual "no engine fences" 0 (graphBarrierActions graph)
+            assertBool "the unrelated table can be dropped" (not (IntSet.member 1 deps))
+        , testCase "quoted Merge engine identifies the same storage engine" $ do
+            let sql = "CREATE TABLE t(x Int32) ENGINE = /* engine */ `Merge`('d','^part_');"
+            (parsed, _, _, _) <- parseAndSlice ClickHouse sql 1
+            facts <- singleUnitFacts parsed 1
+            assertEqual
+                "fence the actual engine name"
+                [UnmodeledMergeEngineSourcesBarrier]
+                (map barrierReason (factBarriers facts))
+        ]
+
 clickhouseSemanticTests :: TestTree
 clickhouseSemanticTests =
     testGroup
         "ClickHouse 26.8 vs clickhouse local live semantic alignment"
-        [ testCase "ALTER TABLE ... UPDATE tracks write/column reads without GlobalScope" $ do
+        [ testCase "Merge reads matching tables and rows created after its declaration" $ do
+            original <- execClickHouseOrFail clickhouseMergeLiveSQL
+            assertEqual "live Merge returns all matching source rows" "1\n2\n3" original
+            (_, _, _, sliceSql) <- parseAndSlice ClickHouse clickhouseMergeLiveSQL 8
+            assertEqual "the dependency slice retains the same values" original
+                =<< execClickHouseOrFail sliceSql
+        , testCase "ALTER TABLE ... UPDATE tracks write/column reads without GlobalScope" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE noise (z Int32) ENGINE = Memory;"

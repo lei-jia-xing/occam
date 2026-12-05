@@ -419,6 +419,15 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
                 (Just "unmodeled inherited or partitioned table effects")
             | unmodeledPart || unmodeledInherit
             ]
+        mergeEngineBarriers =
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnmodeledMergeEngineSourcesBarrier
+                (Just "ClickHouse Merge reads dynamically matched tables")
+            | ctxDialect ctx == ClickHouse
+            , Just engine <- [AST.createTableEngine ct]
+            , unquoteNamePart (locValue (AST.tableEngineName engine)) == "Merge"
+            ]
         withData = AST.createTableWithData ct /= Just False
         nested =
             if withData
@@ -456,7 +465,7 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             addUnmodeledBarriers
                 visitor
                 excluded
-                (Core.factBarriers baseFacts ++ parentBarriers ++ likeBarriers ++ ddlBarriers)
+                (Core.factBarriers baseFacts ++ parentBarriers ++ likeBarriers ++ mergeEngineBarriers ++ ddlBarriers)
      in mergeNested (appendFactOps (ddlOps ++ ctasTypeOps) (replaceFactBarriers barriers' baseFacts)) nested
     where
         extractInheritParents opts =
