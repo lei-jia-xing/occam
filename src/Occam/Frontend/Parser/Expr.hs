@@ -1265,7 +1265,7 @@ parseWindowSpec = do
             hasBetween <- isJust <$> matchWordCI "BETWEEN"
             startBound <- parseWindowBound
             endBound <- if hasBetween then Just <$> (expectWordCI "AND" *> parseWindowBound) else pure Nothing
-            pure (WindowFrame unit startBound endBound)
+            WindowFrame unit startBound endBound <$> parseWindowFrameExclusion
     pure
         WindowSpec
             { windowBaseName = baseName
@@ -1282,6 +1282,17 @@ parseWindowFrameUnit = evalContT do
         requireSupport (exprWindowFrameGroups . gramExpr) (locSpan tok) "GROUPS window frame"
             $> Just FrameGroups
     pure Nothing
+
+parseWindowFrameExclusion :: P (Maybe (Located WindowFrameExclusion))
+parseWindowFrameExclusion = whenWordTok "EXCLUDE" \tok -> do
+    _ <- requireSupport (exprWindowFrameExclude . gramExpr) (locSpan tok) "window frame EXCLUDE"
+    exclusion <- evalContT do
+        onWord "CURRENT" (expectWordCI "ROW" $> ExcludeCurrentRow)
+        onWord "GROUP" (pure ExcludeGroup)
+        onWord "TIES" (pure ExcludeTies)
+        onWord "NO" (expectWordCI "OTHERS" $> ExcludeNoOthers)
+        lift (unexpectedHere "expected CURRENT ROW, GROUP, TIES, or NO OTHERS after EXCLUDE")
+    locatedSpanning (locSpan tok) exclusion
 
 parseWindowBound :: P WindowBound
 parseWindowBound = evalContT do

@@ -193,7 +193,8 @@ windowFrameGroupsTests =
             case locValue e of
                 ExprCall (L _ fn)
                     | Just (WindowRefSpec spec) <- functionOver fn
-                    , Just (WindowFrame actual (BoundPreceding preceding) (Just BoundCurrentRow)) <- windowFrame spec -> do
+                    , Just (WindowFrame actual (BoundPreceding preceding) (Just BoundCurrentRow) Nothing) <-
+                        windowFrame spec -> do
                         assertEqual "frame unit" expected actual
                         assertNumberLiteral "1" preceding
                 other -> assertFailure ("expected the window frame and both bounds, got " <> show other)
@@ -204,11 +205,82 @@ windowFrameGroupsTests =
                     assertSlice sql (parseErrorSpan err) "GROUPS"
                 Right parsed -> assertFailure ("accepted unsupported GROUPS frame: " <> show parsed)
 
+windowFrameExclusionTests :: TestTree
+windowFrameExclusionTests =
+    testGroup
+        "window frame EXCLUDE AST and dialect gates"
+        ( [ testCase (show (dialectId profile) <> " preserves all four explicit exclusions") $ do
+                forM_ choices \(clause, expected) -> do
+                    let sql = inline (" EXCLUDE " <> clause)
+                    frame <- inlineFrame profile sql
+                    assertEqual "frame unit" FrameRows (windowFrameUnit frame)
+                    assertEqual "start bound" BoundUnboundedPreceding (windowFrameStart frame)
+                    assertEqual "end bound" (Just BoundCurrentRow) (windowFrameEnd frame)
+                    checkExclusion sql frame expected ("EXCLUDE " <> clause)
+                plain <- inlineFrame profile (inline "")
+                assertEqual "omission remains distinct from NO OTHERS" Nothing (windowFrameExclusion plain)
+          | profile <- [postgresqlProfile, sqliteProfile, duckdbProfile]
+          ]
+            ++ [ testCase (show (dialectId profile) <> " rejects frame EXCLUDE itself") $
+                    reject profile (inline " EXCLUDE NO OTHERS") ParseUnsupported "EXCLUDE"
+               | profile <- [mysqlProfile, mariadbProfile, clickhouseProfile]
+               ]
+            ++ [ testCase "named window preserves a single-bound exclusion and its span" $ do
+                    let sql = "SELECT sum(x) OVER w FROM t WINDOW w AS (ORDER BY x ROWS UNBOUNDED PRECEDING EXCLUDE TIES);"
+                    core <- parseSelect postgresqlProfile sql
+                    case selectWindows core of
+                        [L _ def] -> do
+                            frame <- expectJust "named frame" (windowFrame (windowDefSpec def))
+                            assertEqual "single-bound frame" Nothing (windowFrameEnd frame)
+                            checkExclusion sql frame ExcludeTies "EXCLUDE TIES"
+                        other -> assertFailure ("expected one window definition, got " <> show other)
+               , testCase "invalid EXCLUDE clause reports the first bad token" $ do
+                    reject postgresqlProfile (inline " EXCLUDE CURRENT bogus") ParseUnexpectedToken "bogus"
+                    reject sqliteProfile (inline " EXCLUDE NO bogus") ParseUnexpectedToken "bogus"
+                    reject duckdbProfile (inline " EXCLUDE bogus") ParseUnexpectedToken "bogus"
+               , testCase "EXCLUDE cannot appear without a frame" $
+                    reject
+                        sqliteProfile
+                        "SELECT sum(x) OVER (ORDER BY x EXCLUDE NO OTHERS) FROM t;"
+                        ParseUnexpectedToken
+                        "EXCLUDE"
+               ]
+        )
+    where
+        choices =
+            [ ("CURRENT ROW", ExcludeCurrentRow)
+            , ("GROUP", ExcludeGroup)
+            , ("TIES", ExcludeTies)
+            , ("NO OTHERS", ExcludeNoOthers)
+            ]
+        inline tailSql =
+            "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+                <> tailSql
+                <> ") FROM t;"
+        inlineFrame profile sql = do
+            e <- singleSelectExpr profile sql
+            case locValue e of
+                ExprCall (L _ fn)
+                    | Just (WindowRefSpec spec) <- functionOver fn ->
+                        expectJust "inline frame" (windowFrame spec)
+                other -> assertFailure ("expected an inline window, got " <> show other)
+        checkExclusion sql frame expected raw = do
+            L sp actual <- expectJust "explicit frame exclusion" (windowFrameExclusion frame)
+            assertEqual "AST exclusion rule" expected actual
+            assertSlice sql sp raw
+        reject profile sql kind raw =
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error kind" kind (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) raw
+                Right parsed -> assertFailure ("unexpectedly accepted frame: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ windowFrameGroupsTests
+        [ windowFrameExclusionTests
+        , windowFrameGroupsTests
         , cteMaterializationTests
         , mysqlSymbolicOperators
         , expressionAndSetRegressions
