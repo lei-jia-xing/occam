@@ -402,6 +402,7 @@ processDefineView sid definition =
             relation =
                 (newRelation kind)
                     { relDefinition = Just sid
+                    , relViewPopulation = viewPopulation definition
                     , relColumns = Set.fromList (viewColumns definition)
                     , relSources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
                     , relUnresolvedSources = unresolved

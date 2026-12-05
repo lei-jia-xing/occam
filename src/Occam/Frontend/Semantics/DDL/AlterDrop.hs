@@ -273,6 +273,7 @@ alterViewQueryFacts ctx visitor stmt query baseFacts =
                         { Core.viewName = name
                         , Core.viewTemporary = temp
                         , Core.viewMaterialized = False
+                        , Core.viewPopulation = Nothing
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
                         , Core.viewIfNotExists = False

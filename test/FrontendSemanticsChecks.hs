@@ -28,6 +28,7 @@ import Occam.Core (
     DropOp (..),
     Ident (..),
     IndexUniqueness (..),
+    MaterializedViewPopulation (..),
     Name (..),
     NameRef (..),
     ObjectRef (..),
@@ -263,6 +264,18 @@ viewAndLineageTests =
                 [v] -> do
                     assertBool "materialized" (viewMaterialized v)
                     assertEqual "source mode" [ReadData] (map readMode (viewSources v))
+                other -> assertFailure ("expected 1 matview def, got " <> show other)
+        , testCase "CREATE MATERIALIZED VIEW WITH NO DATA does not evaluate nextval" do
+            let statement = "CREATE MATERIALIZED VIEW mv AS SELECT pg_catalog.nextval('s') AS n FROM src"
+            withData <- parseSingleFacts PostgreSQL (statement <> " WITH DATA;")
+            noData <- parseSingleFacts PostgreSQL (statement <> " WITH NO DATA;")
+            assertEqual "WITH DATA evaluates nextval" 1 (length (seqWrites withData))
+            assertEqual "WITH NO DATA does not advance the sequence" [] (seqWrites noData)
+            assertEqual "WITH NO DATA still binds the sequence" [ReadSchema] (map readMode (readFacts noData))
+            case viewDefs noData of
+                [v] -> do
+                    assertEqual "unpopulated" (Just ViewUnpopulated) (viewPopulation v)
+                    assertEqual "source mode" [ReadSchema] (map readMode (viewSources v))
                 other -> assertFailure ("expected 1 matview def, got " <> show other)
         , testCase "CREATE OR REPLACE VIEW sets orReplace flag" do
             facts <-

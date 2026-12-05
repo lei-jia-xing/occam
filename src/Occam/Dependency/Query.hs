@@ -432,20 +432,24 @@ relationReadDeps session catalog key mode columns only =
                             `Set.union` statsDeps
                             `Set.union` relationTypeDomainDeps catalog relation
                     dataDeps = readModeDataDeps session catalog current relation currentMode currentCols
-                    sourceDeps = viewReadDeps seen' current relation currentCols
+                    sourceDeps = viewReadDeps seen' current relation currentMode currentCols
                     childDeps = childReadDeps seen' current currentMode currentCols
                  in base `Set.union` dataDeps `Set.union` sourceDeps `Set.union` childDeps
             | otherwise = Set.empty
-        -- View sources are evaluated with ReadData for column dependencies.
-        viewReadDeps seen' viewKey relation currentCols
+        -- PostgreSQL schema binding does not evaluate an ordinary view.
+        viewReadDeps seen' viewKey relation currentMode currentCols
             | relKind relation /= ViewRelation = Set.empty
             | otherwise =
                 Set.unions
-                    [ go seen' sourceKey ReadData neededCols
+                    [ go seen' sourceKey sourceMode neededCols
                     | (sourceKey, neededCols) <-
                         Map.toList (viewSourceRequirements session catalog (relationKeyTemp viewKey) relation currentCols)
                     , Map.member sourceKey (catalogRelations catalog)
                     ]
+            where
+                sourceMode
+                    | currentMode == ReadSchema && viewSourcesBound session (relKind relation) = ReadSchema
+                    | otherwise = ReadData
         -- Child relations contribute rows to parent reads unless ONLY is set.
         childReadDeps seen' current currentMode currentCols
             | only = Set.empty

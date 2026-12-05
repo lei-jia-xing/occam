@@ -61,6 +61,7 @@ import Occam.Core.Schema (
     DeleteScope,
     ForeignKey,
     Ident,
+    MaterializedViewPopulation,
     Name (..),
     NameRef,
     OnCommitAction,
@@ -142,6 +143,7 @@ data BarrierKey
 data RelationState = RelationState
     { relKind :: !RelationKind
     , relDefinition :: !(Maybe StatementId)
+    , relViewPopulation :: !(Maybe MaterializedViewPopulation)
     , relColumns :: !(Set Ident)
     , relOpaqueLike :: !Bool
     -- ^ LIKE copied metadata not represented by the catalog model.
@@ -291,6 +293,7 @@ newRelation kind =
     RelationState
         { relKind = kind
         , relDefinition = Nothing
+        , relViewPopulation = Nothing
         , relColumns = Set.empty
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty

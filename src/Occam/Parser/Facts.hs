@@ -289,6 +289,7 @@ barrierReasonName reason = case reason of
     UnsupportedTriggerBodyBarrier -> "UnsupportedTriggerBodyBarrier"
     UnsupportedTransactionBarrier -> "UnsupportedTransactionBarrier"
     UnresolvedViewSourceBarrier -> "UnresolvedViewSourceBarrier"
+    MaterializedViewPopulationBarrier -> "MaterializedViewPopulationBarrier"
     WriteThroughViewBarrier -> "WriteThroughViewBarrier"
     OpaqueTriggerBodyBarrier -> "OpaqueTriggerBodyBarrier"
     UnmodeledRelationSourceBarrier -> "UnmodeledRelationSourceBarrier"
