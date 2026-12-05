@@ -710,7 +710,7 @@ tokenStartsBareAliasP mt = case mt of
             case upper of
                 "INDEXED" | isSupported (qryIndexedBy qry) -> not <$> wordIsAt 1 "BY"
                 "POSITIONAL" | isSupported (qryJoinPositional qry) -> not <$> wordIsAt 1 "JOIN"
-                "TABLESAMPLE" | qryTableSampleStyle qry == TableSamplePostgreSQL -> pure False
+                "TABLESAMPLE" | qryTableSampleStyle qry `elem` [TableSamplePostgreSQL, TableSampleDuckDB] -> pure False
                 "ASOF" -> pure (not (isSupported (qryJoinAsof qry)))
                 "STRAIGHT_JOIN" -> pure (not (isSupported (qryJoinStraight qry)))
                 "FULL" | not (isSupported (qryJoinFull qry)) -> pure True

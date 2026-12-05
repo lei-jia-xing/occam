@@ -133,6 +133,15 @@ tests =
             (_, plain) <- firstUnitEdits DuckDB False "SELECT (SELECT 1);"
             _ <- requireEdit "simplify-scalar-subquery" plain
             pure ()
+        , testCase "DuckDB cannot unwrap a TABLESAMPLE on a derived table" $ do
+            let plain = "SELECT * FROM (SELECT 1 AS a) q"
+            (_, edits) <- firstUnitEdits DuckDB False (plain <> " TABLESAMPLE (0 ROWS);")
+            assertBool
+                "unwrap would reintroduce the discarded row"
+                (not (any ((== "unwrap-derived-query") . parserEditLabel) edits))
+            (_, plainEdits) <- firstUnitEdits DuckDB False (plain <> ";")
+            _ <- requireEdit "unwrap-derived-query" plainEdits
+            pure ()
         , testCase "DuckDB FILTER simplification stays inside the predicate" $ do
             let sql = "SELECT sum(i) FILTER(p > 0) OVER (ORDER BY i) FROM t;"
             (_, edits) <- firstUnitEdits DuckDB False sql

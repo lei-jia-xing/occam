@@ -1273,17 +1273,74 @@ dialectAstTests =
                         assertEqual "error kind" ParseUnexpectedToken (parseErrorKind err)
                         assertSlice sql (parseErrorSpan err) token
                     Right parsed -> assertFailure ("unexpected sampling syntax: " <> show parsed)
-        , testCase "DuckDB TABLESAMPLE retains its percent unit" $ do
-            let sql = "SELECT a FROM t TABLESAMPLE BERNOULLI (50%) REPEATABLE (42);"
-            tableRef <- expectSingleFromRef =<< parseSelect duckdbProfile sql
-            sample <- expectJust "expected a TABLESAMPLE clause" (tableRefSample tableRef)
-            case sample of
-                L sampleSpan (TableSample method amount True (Just seed) Nothing) -> do
-                    assertSlice sql sampleSpan "TABLESAMPLE BERNOULLI (50%) REPEATABLE (42)"
-                    assertSlice sql (locSpan method) "BERNOULLI"
-                    assertSlice sql (locSpan amount) "50"
-                    assertSlice sql (locSpan seed) "42"
+        , testCase "DuckDB TABLESAMPLE preserves the relation, spelling, and explicit units" $ do
+            forM_
+                [ ("50 PERCENT", "PERCENT", SamplePercent)
+                , ("2 ROWS", "ROWS", SampleRows)
+                , ("50%", "%", SamplePercent)
+                ]
+                \(size, spelling, unit) -> do
+                    let sql = "SELECT * FROM range(10) AS r TABLESAMPLE (" <> size <> ") REPEATABLE (42);"
+                    core <- parseSelect duckdbProfile sql
+                    assertEqual "not a query-level sample" Nothing (selectSample core)
+                    table <- expectSingleFromRef core
+                    assertBool "alias precedes TABLESAMPLE" (isJust (tableRefAlias table))
+                    case tableRefSample table of
+                        Just
+                            ( L
+                                    sp
+                                    ( DuckDBTableSample
+                                            ( QuerySampleParenthesized
+                                                    Nothing
+                                                    (L sizeSp (SampleSize _ (Just (L unitSp u))))
+                                                    (Just (L seedSp "42"))
+                                                )
+                                        )
+                                ) -> do
+                                assertSlice sql sp ("TABLESAMPLE (" <> size <> ") REPEATABLE (42)")
+                                assertSlice sql sizeSp size
+                                assertEqual "semantic unit" unit u
+                                assertSlice sql unitSp spelling
+                                assertSlice sql seedSp "42"
+                        other -> assertFailure (show other)
+        , testCase "DuckDB relation and query samples retain their own methods" $ do
+            let sql = "SELECT * FROM t TABLESAMPLE 2 (reservoir, 42) USING SAMPLE bernoulli(100%);"
+            core <- parseSelect duckdbProfile sql
+            table <- expectSingleFromRef core
+            case (tableRefSample table, selectSample core) of
+                ( Just
+                        ( L
+                                sp
+                                ( DuckDBTableSample
+                                        (QuerySampleInline (L _ (SampleSize (L _ "2") Nothing)) (Just (L _ SampleReservoir, Just (L _ "42"))))
+                                    )
+                            )
+                    , Just (L _ (QuerySampleParenthesized (Just (L _ SampleBernoulli)) _ Nothing))
+                    ) -> assertSlice sql sp "TABLESAMPLE 2 (reservoir, 42)"
                 other -> assertFailure (show other)
+        , testCase "DuckDB TABLESAMPLE rejects malformed sizes, seeds and placement at the offending token" $
+            forM_
+                [ ("t TABLESAMPLE (2+1 ROWS)", "+")
+                , ("t TABLESAMPLE (2 ROWS PERCENT)", "PERCENT")
+                , ("t TABLESAMPLE (col ROWS)", "col")
+                , ("t TABLESAMPLE (? ROWS)", "?")
+                , ("t TABLESAMPLE unknown_method(2)", "unknown_method")
+                , ("t TABLESAMPLE reservoir 2", "2")
+                , ("t TABLESAMPLE SYSTEM (2 ROWS)", "SYSTEM")
+                , ("t TABLESAMPLE 2 (bernoulli)", "bernoulli")
+                , ("t TABLESAMPLE 2 ROWS REPEATABLE(1)", "REPEATABLE")
+                , ("t TABLESAMPLE 2 ROWS (reservoir, 1.5)", "1.5")
+                , ("t TABLESAMPLE (2 ROWS) AS x", "AS")
+                , ("(t CROSS JOIN u) x TABLESAMPLE (2 ROWS)", "TABLESAMPLE")
+                , ("LATERAL range(4) TABLESAMPLE (2 ROWS)", "TABLESAMPLE")
+                ]
+                \(factor, token) -> do
+                    let sql = "SELECT * FROM " <> factor <> ";"
+                    case parseScript duckdbProfile sql of
+                        Left err -> do
+                            assertEqual "error kind" ParseUnexpectedToken (parseErrorKind err)
+                            assertSlice sql (parseErrorSpan err) token
+                        Right parsed -> assertFailure (show parsed)
         , testCase "GROUPING SETS keeps the empty set as GroupByParens []" $ do
             let sql = BSC.pack "SELECT a FROM t GROUP BY GROUPING SETS ((a), ());"
             core <- parseSelect postgresqlProfile sql

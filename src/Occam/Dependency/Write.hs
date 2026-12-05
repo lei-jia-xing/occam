@@ -75,6 +75,7 @@ import Occam.Dependency.Query (
     relationReadDeps,
     relationWriteDeps,
     storedViewSourceKeys,
+    viewSourceRequirements,
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
@@ -178,6 +179,23 @@ applyRelationReads session catalog readFact relationKeys eval =
         eval
         relationKeys
 
+-- Sampling observes physical order, including key updates no longer in the
+-- value-write frontier. Defer the fence for ordinary views until they are read.
+readsSampledView :: SessionState -> Catalog -> ReadMode -> [RelationKey] -> Bool
+readsSampledView _ _ ReadSchema _ = False
+readsSampledView session catalog _ keys = go Set.empty keys
+    where
+        go _ [] = False
+        go seen (key : rest)
+            | Set.notMember key seen
+            , Just rel <- lookupRelation catalog key
+            , relKind rel == ViewRelation =
+                relDuckDBTableSample rel
+                    || go
+                        (Set.insert key seen)
+                        (Map.keys (viewSourceRequirements session catalog (relationKeyTemp key) rel Nothing) ++ rest)
+            | otherwise = go seen rest
+
 -- | Apply sequence read dependencies after relation reads.
 applySequenceReads :: Catalog -> ReadMode -> [SequenceKey] -> Eval -> Eval
 applySequenceReads catalog mode sequenceKeys eval =
@@ -265,6 +283,10 @@ processReadWith resolveRelKeys eval readFact =
      in eval
             & applyRelationReads session catalog readFact relationKeys
             & applySequenceReads catalog (readMode readFact) sequenceKeys
+            & addReadBarriers
+                [ ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing
+                | readsSampledView session catalog (readMode readFact) relationKeys
+                ]
             & addReadBarriers (unresolvedReadBarriers session catalog readFact relationKeys)
             & addReadBarriers
                 [ populationBarrier key "scan of an unpopulated materialized view"

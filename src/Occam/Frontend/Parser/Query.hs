@@ -692,24 +692,32 @@ parseUsingSample = do
         else whenWordTok "USING" \tok -> do
             _ <- expectWordCI "SAMPLE"
             _ <- requireSupport (qryUsingSample . gramQuery) (locSpan tok) "USING SAMPLE"
-            sample <-
-                peekToken >>= \case
-                    Just (TokLiteral LitNumber _) -> do
-                        size <- withLocated parseSize
-                        options <- whenTok TokLParen do
-                            method <- parseMethod
-                            seed <- whenTok TokComma parseSeed
-                            _ <- expectTok TokRParen
-                            pure (method, seed)
-                        pure (QuerySampleInline size options)
-                    Just TokLParen -> parseParenthesized Nothing
-                    _ -> parseMethod >>= parseParenthesized . Just
-            locatedSpanning (locSpan tok) sample
+            parseDuckDBSampleSpec >>= locatedSpanning (locSpan tok)
+
+-- | DuckDB uses the same tablesample_entry production in both sample clauses.
+parseDuckDBSampleSpec :: P QuerySample
+parseDuckDBSampleSpec =
+    peekToken >>= \case
+        Just (TokLiteral LitNumber _) -> do
+            size <- withLocated parseSize
+            options <- whenTok TokLParen do
+                method <- parseMethod
+                checkMethod size method
+                seed <- whenTok TokComma parseSeed
+                _ <- expectTok TokRParen
+                pure (method, seed)
+            pure (QuerySampleInline size options)
+        Just TokLParen -> parseParenthesized Nothing
+        _ -> parseMethod >>= parseParenthesized . Just
     where
         parseParenthesized method = do
             size <- inParens (withLocated parseSize)
+            traverse_ (checkMethod size) method
             seed <- whenWord "REPEATABLE" (inParens parseSeed)
             pure (QuerySampleParenthesized method size seed)
+        checkMethod (L _ (SampleSize _ unit)) (L sp method) =
+            when (fmap locValue unit /= Just SamplePercent && method /= SampleReservoir) $
+                throwParse ParseUnexpectedToken sp "only RESERVOIR sampling accepts a row count"
         parseSize = do
             amount <-
                 parseNumber (\c -> isDigit c || c `elem` ("_.Ee+-" :: String)) "expected a decimal sample size"
@@ -977,7 +985,10 @@ parseTableRef = withLocated do
     ordinality <- parseTableOrdinality source
     sampleStyle <- asksGrammar (qryTableSampleStyle . gramQuery)
     let sampleParser = parseTableSample sampleStyle source
-    sample1 <- if sampleStyle == TableSamplePostgreSQL then pure Nothing else sampleParser
+    sample1 <-
+        if sampleStyle `elem` [TableSamplePostgreSQL, TableSampleDuckDB]
+            then pure Nothing
+            else sampleParser Nothing
     alias <- case prefix of
         Just _ -> pure prefix
         Nothing -> parseOptionalAlias True
@@ -986,12 +997,12 @@ parseTableRef = withLocated do
         _ -> pure Nothing
     sample2 <- case sample1 of
         Just _ -> pure Nothing
-        Nothing -> sampleParser
+        Nothing -> sampleParser alias
     finalFlag <-
         isJust
             <$> whenWordTok "FINAL" \tok ->
                 requireSupport (qryFromFinal . gramQuery) (locSpan tok) "FINAL modifier" $> ()
-    sample3 <- if sampleStyle == TableSampleClickHouse then sampleParser else pure Nothing
+    sample3 <- if sampleStyle == TableSampleClickHouse then sampleParser alias else pure Nothing
     joins <- manyWhile isJoinStart parseJoinClause
     pure
         ( TableRef
@@ -1061,8 +1072,9 @@ parseSqliteIndexHint = do
             pure Nothing
         else pure Nothing
 
-parseTableSample :: TableSampleStyle -> Located TableSource -> P (Maybe (Located TableSample))
-parseTableSample style source = case style of
+parseTableSample ::
+    TableSampleStyle -> Located TableSource -> Maybe (Located Alias) -> P (Maybe (Located TableSample))
+parseTableSample style source alias = case style of
     TableSamplePostgreSQL -> whenWordTok "TABLESAMPLE" \tok -> do
         case locValue source of
             TableSourceName _ -> pure ()
@@ -1077,37 +1089,25 @@ parseTableSample style source = case style of
         throwParse ParseUnsupported (locSpan tok) "TABLESAMPLE is not supported in this dialect"
     where
         parseDuckDBSample = whenWordTok "TABLESAMPLE" \tok -> do
-            mw <- currentWord
-            method <- case mw of
-                Just (mTok, w) -> advanceTok $> L (locSpan mTok) w
-                Nothing -> pure (L (locSpan tok) "SYSTEM")
-            (amount, percent) <- evalContT do
-                onTok TokLParen do
-                    result <- sampleAmount
-                    _ <- expectTok TokRParen
-                    pure result
-                lift sampleAmount
-            repeatable <- whenWord "REPEATABLE" (inParens parseExpr)
-            locatedSpanning
+            case locValue source of
+                TableSourceParens _ -> invalidSource tok
+                TableSourceLateral _ -> invalidSource tok
+                TableSourceValues _ | isNothing alias -> invalidSource tok
+                _ -> pure ()
+            sample <- parseDuckDBSampleSpec
+            locatedSpanning (locSpan tok) (DuckDBTableSample sample)
+        invalidSource tok =
+            throwParse
+                ParseUnexpectedToken
                 (locSpan tok)
-                (TableSample method amount percent repeatable Nothing)
+                "TABLESAMPLE is not allowed on this DuckDB table source"
 
         parseClickHouseSample = whenWordTok "SAMPLE" \tok -> do
             amount <- parseExpr
             offset <- whenWord "OFFSET" parseExpr
             locatedSpanning
                 (locSpan tok)
-                (TableSample (L (locSpan tok) "SAMPLE") amount False Nothing offset)
-
-{- | Parse a TABLESAMPLE amount.  The expression stops above modulo precedence
-so a trailing @%@ stays the sample unit instead of starting a binary modulo,
-and the suffix is reported separately instead of being dropped.
--}
-sampleAmount :: P (Located Expr, Bool)
-sampleAmount = do
-    amount <- parseExprPrec (precMul + 1)
-    percent <- isJust <$> matchTok (TokOperator "%")
-    pure (amount, percent)
+                (ClickHouseSample amount offset)
 
 parseJoinClause :: P (Located JoinClause)
 parseJoinClause = withLocated do

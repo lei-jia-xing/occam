@@ -196,7 +196,7 @@ data SelectCore = SelectCore
     }
     deriving (Eq, Show)
 
--- | DuckDB sampling of the SELECT input, separate from TABLESAMPLE on a table.
+-- | DuckDB sample specification shared by USING SAMPLE and TABLESAMPLE.
 data QuerySample
     = QuerySampleInline !(Located SampleSize) !(Maybe (Located SampleMethod, Maybe (Located ByteString)))
     | QuerySampleParenthesized
@@ -306,23 +306,18 @@ data TableRef = TableRef
 data SqliteIndexHint = IndexedBy !(Located NamePart) | NotIndexed
     deriving (Eq, Show)
 
-{- | The PostgreSQL form keeps its qualified method, arguments and repeatable seed.
-The DuckDB/ClickHouse form keeps the existing amount, unit, seed and offset.
--}
+-- | Sampling is attached to its table factor, not to the enclosing SELECT.
 data TableSample
     = PostgreSQLTableSample !(Located Name) ![Located Expr] !(Maybe (Located Expr))
-    | TableSample
-        !(Located ByteString)
-        !(Located Expr)
-        !Bool
-        !(Maybe (Located Expr))
-        !(Maybe (Located Expr))
+    | DuckDBTableSample !QuerySample
+    | ClickHouseSample !(Located Expr) !(Maybe (Located Expr))
     deriving (Eq, Show)
 
--- | Every sampling expression, in source order.
+-- | Every sampling expression, in source order. DuckDB sizes and seeds are constants.
 tableSampleExpressions :: TableSample -> [Located Expr]
 tableSampleExpressions (PostgreSQLTableSample _ args seed) = args ++ maybeToList seed
-tableSampleExpressions (TableSample _ amount _ seed offset) = amount : maybeToList seed ++ maybeToList offset
+tableSampleExpressions (DuckDBTableSample _) = []
+tableSampleExpressions (ClickHouseSample amount offset) = amount : maybeToList offset
 
 -- | Table name, subquery, VALUES, function call, parenthesized FROM, or LATERAL.
 data TableSource

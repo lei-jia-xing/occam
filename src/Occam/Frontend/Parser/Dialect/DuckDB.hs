@@ -18,7 +18,8 @@ duckdbGrammar =
     defaultBaseGrammar
         { gramTable =
             (gramTable defaultBaseGrammar)
-                { tblForeignKeyDeferrable = Native
+                { tblCtasWithData = Native
+                , tblForeignKeyDeferrable = Native
                 , tblForeignKeyTiming = Native
                 , tblForeignKeyForbiddenActions = Set.fromList ["CASCADE", "SET NULL", "SET DEFAULT"]
                 }

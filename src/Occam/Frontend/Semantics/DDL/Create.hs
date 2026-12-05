@@ -508,7 +508,7 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             tableCatalogEffects ctx createStmt ct sources likes partParent inheritParents
         barriers' =
             addUnmodeledBarriers
-                visitor
+                (visitor {vsDuckDBTableSample = withData && vsDuckDBTableSample visitor})
                 excluded
                 ( Core.factBarriers baseFacts
                     ++ parentBarriers
@@ -668,7 +668,7 @@ createViewFacts analyzeStmt ctx visitor createStmt cv deferredSequences baseFact
         (ops', defBarriers) = viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequences sources
         barriers' =
             addUnmodeledBarriers
-                visitor
+                (visitor {vsDuckDBTableSample = sourceMode == Core.ReadData && vsDuckDBTableSample visitor})
                 excluded
                 (Core.factBarriers baseFacts ++ nonMatCteBarriers ++ defBarriers)
         facts = appendFactOps ops' (replaceFactBarriers barriers' baseFacts)
@@ -700,6 +700,7 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                         , Core.viewMaterialized = AST.createViewMaterialized cv
                         , Core.viewPopulation = population
                         , Core.viewDeferredSequenceEffects = deferredSequences
+                        , Core.viewDuckDBTableSample = vsDuckDBTableSample visitor
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
                         , Core.viewIfNotExists = AST.createViewIfNotExists cv
