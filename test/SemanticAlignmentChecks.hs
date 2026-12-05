@@ -8,6 +8,7 @@ import Data.Aeson (Value (..))
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.IntSet qualified as IntSet
+import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import ExtraEngineOracles (
     ExtraOracles (..),
@@ -27,12 +28,13 @@ import Occam.Core (
     SemanticFacts (..),
     SequenceWrite (..),
     Statement (stmtRaw),
+    StatementId (..),
     UpdateScope (..),
     WriteKind (..),
     dataWriteKind,
     dataWriteUnqualifiedColumns,
  )
-import Occam.Dependency (DependencyGraph (..), analyzeStatements)
+import Occam.Dependency (DependencyGraph (..), analyzeStatements, cascadeWrites)
 import Occam.Facts (StatementFacts (..), StatementUnit (..))
 import Occam.Frontend.Pipeline (parseFrontend)
 import Occam.Oracle.DuckDB (executeDuckDBCandidate)
@@ -272,6 +274,110 @@ sqliteSemanticTests =
             assertBool "the unshadowed alias changes id" (IntSet.member 4 deps)
             assertEqual "original result" [[Number 8]] =<< execSqliteOrFail sql
             assertEqual "slice result" [[Number 8]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite UPSERT keeps the ON UPDATE cascade and its child trigger" $ do
+            let setup =
+                    [ "PRAGMA foreign_keys = ON;"
+                    , "CREATE TABLE p(k INTEGER PRIMARY KEY, payload INT);"
+                    , "CREATE TABLE c(v REFERENCES p(k) ON UPDATE CASCADE);"
+                    , "CREATE TABLE cascade_log(v INT);"
+                    , "CREATE TRIGGER cu AFTER UPDATE ON c BEGIN INSERT INTO cascade_log VALUES(NEW.v); END;"
+                    , "INSERT INTO p VALUES(1,0);"
+                    , "INSERT INTO c VALUES(1);"
+                    , "CREATE TABLE noise(v INT);"
+                    , "INSERT INTO p VALUES(1,0) ON CONFLICT(k) DO UPDATE SET k=2;"
+                    ]
+            forM_ ["SELECT v FROM c;", "SELECT v FROM cascade_log;"] \query -> do
+                let sql = BSC.unlines (setup ++ [query])
+                (parsed, graph, deps, sliceSql) <- parseAndSlice SQLite sql 10
+                let effects = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+                assertEqual
+                    "dump-facts cascade expansion also sees the filtered child update"
+                    [UpdateWrite UpdateFilteredRows]
+                    (map dataWriteKind (Map.findWithDefault [] (StatementId 9) effects))
+                assertBool "UPSERT stays in the slice" (IntSet.member 9 deps)
+                assertBool "unrelated table remains removable" (not (IntSet.member 8 deps))
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual "SQLite cascades the new key" [[Number 2]] =<< execSqliteOrFail sql
+                assertEqual "slice preserves the cascade" [[Number 2]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite UPSERT can INSERT or UPDATE but does not DELETE" $ do
+            let setup =
+                    [ "CREATE TABLE p(k INTEGER PRIMARY KEY, payload INT);"
+                    , "CREATE TABLE inserted(v INT);"
+                    , "CREATE TABLE updated(v INT);"
+                    , "CREATE TABLE deletions(v INT);"
+                    , "CREATE TRIGGER pi AFTER INSERT ON p BEGIN INSERT INTO inserted VALUES(NEW.k); END;"
+                    , "CREATE TRIGGER pu AFTER UPDATE ON p BEGIN INSERT INTO updated VALUES(NEW.payload); END;"
+                    , "CREATE TRIGGER pd AFTER DELETE ON p BEGIN INSERT INTO deletions VALUES(OLD.k); END;"
+                    , "INSERT INTO p VALUES(1,0);"
+                    , "INSERT INTO p(k,payload) VALUES(1,7),(2,9) ON CONFLICT(k) DO UPDATE SET payload=excluded.payload;"
+                    ]
+                cases =
+                    [ ("SELECT v FROM inserted ORDER BY v;", [[Number 1], [Number 2]], True)
+                    , ("SELECT v FROM updated;", [[Number 7]], True)
+                    , ("SELECT v FROM deletions;", [], False)
+                    ]
+            forM_ cases \(query, expected, keepUpsert) -> do
+                let sql = BSC.unlines (setup ++ [query])
+                (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 10
+                assertEqual
+                    "only INSERT and UPDATE triggers depend on UPSERT"
+                    keepUpsert
+                    (IntSet.member 9 deps)
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual "SQLite result" expected =<< execSqliteOrFail sql
+                assertEqual "slice preserves result" expected =<< execSqliteOrFail sliceSql
+        , testCase "SQLite UPSERT proposed key is not a foreign-key UPDATE" $ do
+            let sql =
+                    BSC.unlines
+                        [ "PRAGMA foreign_keys = ON;"
+                        , "CREATE TABLE p(k INTEGER PRIMARY KEY, payload INT);"
+                        , "CREATE TABLE c(v REFERENCES p(k) ON UPDATE CASCADE);"
+                        , "INSERT INTO p VALUES(1,0);"
+                        , "INSERT INTO c VALUES(1);"
+                        , "INSERT INTO p(k,payload) VALUES(1,7) ON CONFLICT(k) DO UPDATE SET payload=7;"
+                        , "SELECT v FROM c;"
+                        ]
+            (parsed, graph, deps, sliceSql) <- parseAndSlice SQLite sql 7
+            let effects = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+            assertBool "no potential child write" (Map.notMember (StatementId 6) effects)
+            assertBool "UPSERT does not change the child's key" (not (IntSet.member 6 deps))
+            assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+            assertEqual "SQLite child is unaffected" [[Number 1]] =<< execSqliteOrFail sql
+            assertEqual "slice preserves result" [[Number 1]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite DO NOTHING has no UPDATE effect" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE p(k INTEGER PRIMARY KEY, payload INT);"
+                        , "CREATE TABLE updated(v INT);"
+                        , "CREATE TRIGGER pu AFTER UPDATE ON p BEGIN INSERT INTO updated VALUES(NEW.payload); END;"
+                        , "INSERT INTO p VALUES(1,0);"
+                        , "INSERT INTO p VALUES(1,7) ON CONFLICT(k) DO NOTHING;"
+                        , "SELECT v FROM updated;"
+                        ]
+            (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 6
+            assertBool "DO NOTHING is not an UPDATE" (not (IntSet.member 5 deps))
+            assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+            assertEqual "SQLite does not fire the update trigger" [] =<< execSqliteOrFail sql
+            assertEqual "slice preserves result" [] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite UPSERT inside an inline trigger retains its possible UPDATE" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE p(k INTEGER PRIMARY KEY, payload INT);"
+                        , "CREATE TABLE input(k INT);"
+                        , "CREATE TABLE updated(v INT);"
+                        , "CREATE TRIGGER pu AFTER UPDATE ON p BEGIN INSERT INTO updated VALUES(NEW.payload); END;"
+                        , "CREATE TRIGGER replay AFTER INSERT ON input BEGIN"
+                        , "  INSERT INTO p VALUES(NEW.k,7) ON CONFLICT(k) DO UPDATE SET payload=excluded.payload;"
+                        , "END;"
+                        , "INSERT INTO p VALUES(1,0);"
+                        , "INSERT INTO input VALUES(1);"
+                        , "SELECT v FROM updated;"
+                        ]
+            (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 8
+            assertBool "effect from nested UPSERT keeps the outer INSERT" (IntSet.member 7 deps)
+            assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+            assertEqual "SQLite fires the nested update trigger" [[Number 7]] =<< execSqliteOrFail sql
+            assertEqual "slice preserves result" [[Number 7]] =<< execSqliteOrFail sliceSql
         , testCase "SQLite DROP TABLE retains cascading deletes and only fires child triggers" $ do
             let setup =
                     [ "PRAGMA foreign_keys = ON;"
