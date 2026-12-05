@@ -323,6 +323,7 @@ barrierIsGlobalSchemaMutation facts = any check (Core.factBarriers facts)
             Core.barrierScope b == Core.GlobalScope && case Core.barrierReason b of
                 Core.SyntaxErrorBarrier -> True
                 Core.ExecutableCommentBarrier -> True
+                Core.UnknownMySQLPipesModeBarrier -> True
                 Core.UnknownDDLBarrier -> True
                 Core.UnknownAlterBarrier -> True
                 Core.UnknownDropBarrier -> True

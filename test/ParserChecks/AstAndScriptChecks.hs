@@ -11,11 +11,13 @@ import Control.Monad (forM_)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.List (isPrefixOf, sort)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import FrontendAstInvariants (validateStatementInvariants)
 import Occam.Frontend.Parser
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Frontend.Splitter (countSQLStatements, splitSQL)
+import Occam.Parser (ServerConfig (..), defaultServerConfig)
 import Occam.Parser.Dialect (
     DialectProfile (..),
     clickhouseProfile,
@@ -40,11 +42,87 @@ import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 -- Dialect-specific AST shapes
 -- ---------------------------------------------------------------------------
 
+mysqlSymbolicOperators :: TestTree
+mysqlSymbolicOperators =
+    testGroup
+        "MySQL-family symbolic logical operators"
+        ( concatMap family [mysqlProfile, mariadbProfile]
+            ++ [ testCase "PostgreSQL keeps concat and overlap" $ do
+                    check postgresqlProfile "SELECT 1 || 2 + 3" OpConcat OpAdd "2 + 3"
+                    L _ expr <- singleSelectExpr postgresqlProfile "SELECT a && b"
+                    case expr of
+                        ExprBinary OpOverlap _ _ -> pure ()
+                        other -> assertFailure (show other)
+               , testCase "MariaDB Oracle mode implies concat" $
+                    check (configured "ORACLE" mariadbProfile) "SELECT 1 + 2 || 3" OpAdd OpConcat "2 || 3"
+               ]
+        )
+    where
+        configured modes = configureSqlMode defaultServerConfig {serverVariables = Map.singleton "sql_mode" modes}
+        check profile sql root right rhs = do
+            L sp expr <- singleSelectExpr profile sql
+            assertSlice sql sp (BS.drop 7 sql)
+            expectBinaryRight sql root right rhs expr
+        expectBinaryRight sql root right rhs = \case
+            ExprBinary op _ (L sp (ExprBinary nested _ _)) -> do
+                assertEqual "outer operator" root op
+                assertEqual "right operator" right nested
+                assertSlice sql sp rhs
+            other -> assertFailure ("unexpected expression: " <> show other)
+        family profile =
+            [ testCase (show (dialectId profile) <> " default || and && use logical precedence") $ do
+                check profile "SELECT 1 || 0 AND 0" OpOr OpAnd "0 AND 0"
+                check profile "SELECT 1 OR 0 && 0" OpOr OpAnd "0 && 0"
+                check profile "SELECT 1 XOR 1 && 0" OpXor OpAnd "1 && 0"
+            , testCase (show (dialectId profile) <> " configured concat binds above arithmetic/bitwise XOR") $ do
+                let concatProfile = configured "pIpEs_As_CoNcAt, STRICT_TRANS_TABLES" profile
+                check concatProfile "SELECT 1 + 2 || 3" OpAdd OpConcat "2 || 3"
+                check concatProfile "SELECT 5 ^ 2 || 3" OpBitXor OpConcat "2 || 3"
+                check concatProfile "SELECT 1 && 2 || 3" OpAnd OpConcat "2 || 3"
+                check (configured "ANSI" profile) "SELECT 1 + 2 || 3" OpAdd OpConcat "2 || 3"
+            , testCase (show (dialectId profile) <> " SET scopes and changes are ordered across units") $ do
+                let sql =
+                        "SET GLOBAL sql_mode='PIPES_AS_CONCAT'; SELECT 1 || 0 && 0;"
+                            <> "SET @@local.`sql_mode`='PIPES_AS_CONCAT'; SELECT 1 + 2 || 3;"
+                            <> "SET LOCAL sql_mode=''; SELECT 1 || 0 && 0;"
+                parseStatements profile sql >>= \case
+                    [_, before, _, concatEnabled, _, reset] -> do
+                        expectBinaryRight sql OpOr OpAnd "0 && 0" . locValue =<< expectSelectSingleItemExpr before
+                        expectBinaryRight sql OpAdd OpConcat "2 || 3" . locValue
+                            =<< expectSelectSingleItemExpr concatEnabled
+                        expectBinaryRight sql OpOr OpAnd "0 && 0" . locValue =<< expectSelectSingleItemExpr reset
+                    other -> assertFailure (show other)
+            , testCase (show (dialectId profile) <> " unknown mode does not guess a || expression AST") $ do
+                let sql = "SET sql_mode=@m; SELECT 1 || 0; SELECT '||'; SELECT 1 && 0; SET sql_mode=''; SELECT 1 || 0;"
+                parseStatements profile sql >>= \case
+                    [_, L sp StatementOpaqueMySQLPipes, quoted, andQuery, _, reset] -> do
+                        assertSlice sql sp "SELECT 1 || 0"
+                        _ <- expectSelect quoted
+                        expectOperator andQuery OpAnd
+                        expectOperator reset OpOr
+                    other -> assertFailure (show other)
+                badCfg <- parseSingle (configured "@@global.sql_mode" profile) "SELECT 1 || 0"
+                assertEqual "unknown configured state" StatementOpaqueMySQLPipes (locValue badCfg)
+            , testCase (show (dialectId profile) <> " opaque code can change the mode") $ do
+                let sql = "/*! SET sql_mode='PIPES_AS_CONCAT' */; SELECT 1 || 0;"
+                stmts <- parseStatements profile sql
+                assertEqual
+                    "both opaque units remain visible"
+                    [StatementOpaqueExecutableComment, StatementOpaqueMySQLPipes]
+                    (map locValue stmts)
+            ]
+        expectOperator stmt wanted = do
+            L _ expr <- expectSelectSingleItemExpr stmt
+            case expr of
+                ExprBinary actual _ _ -> assertEqual "binary operator" wanted actual
+                other -> assertFailure (show other)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ expressionAndSetRegressions
+        [ mysqlSymbolicOperators
+        , expressionAndSetRegressions
         , testCase "MySQL index prefix is a structured IndexKeyPart, not a function call" $ do
             table <-
                 expectCreateTable

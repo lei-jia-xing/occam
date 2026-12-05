@@ -56,10 +56,12 @@ import Occam.Parser.Grammar (
     GrammarProfile (..),
     IndexGrammar (..),
     IntervalStyle (..),
+    MySQLPipesMode (..),
     NamedArgStyle (..),
     OverFuncRestriction (..),
     StarModifierStyle (..),
     Support (..),
+    SymbolicOperatorStyle (..),
     isSupported,
  )
 
@@ -81,6 +83,7 @@ precOr
     , precAdd
     , precMul
     , precPow
+    , precMySQLConcat
     , precUnary
     , precCast ::
         Int
@@ -97,8 +100,9 @@ precConcat = 10
 precAdd = 11
 precMul = 12
 precPow = 13
-precUnary = 14
-precCast = 15
+precMySQLConcat = 14
+precUnary = 15
+precCast = 16
 
 -- | Parse a complete expression at the lowest precedence.
 parseExpr :: P (Located Expr)
@@ -219,8 +223,14 @@ operatorInfix exprGram = \case
     "~*" -> binary OpRegexIMatch precCompare
     "!~" -> binary OpRegexNotMatch precCompare
     "!~*" -> binary OpRegexNotIMatch precCompare
-    "||" -> binary OpConcat precConcat
-    "&&" -> binary OpOverlap precConcat
+    "||" -> case exprSymbolicOperators exprGram of
+        SharedSymbolicOperators -> binary OpConcat precConcat
+        MySQLSymbolicOperators PipesAsOr -> binary OpOr precOr
+        MySQLSymbolicOperators PipesAsConcat -> binary OpConcat precMySQLConcat
+        MySQLSymbolicOperators PipesModeUnknown -> Nothing -- Unit parser preserves it as opaque.
+    "&&" -> case exprSymbolicOperators exprGram of
+        SharedSymbolicOperators -> binary OpOverlap precConcat
+        MySQLSymbolicOperators _ -> binary OpAnd precAnd
     "@>" -> binary OpContains precConcat
     "<@" -> binary OpContainedBy precConcat
     "->" -> binary OpJsonGet precConcat

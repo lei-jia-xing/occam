@@ -290,6 +290,7 @@ barrierReasonName reason = case reason of
     UnsupportedTriggerBodyBarrier -> "UnsupportedTriggerBodyBarrier"
     UnsupportedTransactionBarrier -> "UnsupportedTransactionBarrier"
     ExecutableCommentBarrier -> "ExecutableCommentBarrier"
+    UnknownMySQLPipesModeBarrier -> "UnknownMySQLPipesModeBarrier"
     UnmodeledStorageEngineRollbackBarrier -> "UnmodeledStorageEngineRollbackBarrier"
     UnresolvedViewSourceBarrier -> "UnresolvedViewSourceBarrier"
     MaterializedViewPopulationBarrier -> "MaterializedViewPopulationBarrier"
