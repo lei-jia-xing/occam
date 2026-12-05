@@ -489,7 +489,10 @@ parseSelectCore = do
     parseSelectCoreTail quantifier items into fromClause
 
 parseProjection :: P (SelectQuantifier, [Located SelectItem])
-parseProjection = (,) <$> parseSelectQuantifier <*> parseSelectItems
+parseProjection = do
+    quantifier <- parseSelectQuantifier
+    items <- parseSelectItems quantifier
+    pure (quantifier, items)
 
 parseSelectCoreTail ::
     SelectQuantifier ->
@@ -582,15 +585,23 @@ parseSelectQuantifier = evalContT do
         pure SelectDistinct
     pure SelectDefault
 
-parseSelectItems :: P [Located SelectItem]
-parseSelectItems = do
+parseSelectItems :: SelectQuantifier -> P [Located SelectItem]
+parseSelectItems quantifier = do
+    allowEmpty <- allowSupport (qryEmptySelectList . gramQuery)
     mt <- peekTok
-    startsClause <- case mt of
-        Just (L _ tok)
-            | Just w <- headWordOf tok -> isSelectClauseWordP w
-        _ -> pure False
-    if isNothing mt || startsClause
-        then unexpectedHere "expected a projection expression"
+    atEnd <- maybe (pure True) isSelectListEnd mt
+    atOuterTail <-
+        if allowEmpty && not atEnd
+            then startsEmptySelectOuterTail
+            else pure False
+    if atEnd || atOuterTail
+        then
+            -- PostgreSQL's opt_target_list is used for SELECT and SELECT ALL,
+            -- but not after DISTINCT or DISTINCT ON. Never recover a bad item
+            -- or a comma by taking the empty-list branch.
+            if allowEmpty && (quantifier == SelectDefault || quantifier == SelectAll)
+                then pure []
+                else unexpectedHere "expected a projection expression"
         else do
             item <- parseSelectItem
             (item :) <$> go (isJust (selectItemAlias (locValue item)))
@@ -616,6 +627,17 @@ parseSelectItems = do
                             (item :) <$> go (isJust (selectItemAlias (locValue item)))
         isSelectListEnd (L _ TokRParen) = pure True
         isSelectListEnd (L _ tok) = maybe (pure False) isSelectClauseWordP (headWordOf tok)
+
+{- | These PostgreSQL tokens can terminate the query inside an enclosing
+CREATE ... AS or INSERT. The enclosing parser must consume and validate
+the clause; a standalone SELECT followed by these tokens is still invalid.
+-}
+startsEmptySelectOuterTail :: P Bool
+startsEmptySelectOuterTail = do
+    withData <- (&&) <$> wordIsCurrent "WITH" <*> ((||) <$> wordIsAt 1 "DATA" <*> wordIsAt 1 "NO")
+    onConflict <- (&&) <$> wordIsCurrent "ON" <*> wordIsAt 1 "CONFLICT"
+    returning <- wordIsCurrent "RETURNING"
+    pure (withData || onConflict || returning)
 
 isSelectClauseWordP :: ByteString -> P Bool
 isSelectClauseWordP w
