@@ -128,6 +128,12 @@ grammarRegressionSemantics =
                     assertBool "source reads precede both writes" (not (null (dataWriteReads del)))
                     assertEqual "no duplicate source reads" [] (dataWriteReads ins)
                 other -> assertFailure ("expected conflict delete and insert, got " <> show other)
+        , testCase "PostgreSQL inline primary key still implies NOT NULL" $ do
+            facts <- parseSingleFacts PostgreSQL "CREATE TABLE t(k TEXT PRIMARY KEY);"
+            assertEqual
+                "non-SQLite handling unchanged"
+                [True]
+                (concatMap (map columnNotNull . tableColumns) (tableDefs facts))
         , testCase "PostgreSQL row assignments keep every target column" $ do
             facts <- parseSingleFacts PostgreSQL "UPDATE t SET (a,b) = (SELECT c,d FROM u);"
             case writeFacts facts of

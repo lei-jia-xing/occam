@@ -20,6 +20,8 @@ import Occam.Core (
     BarrierScope (..),
     BeginPolicy (..),
     CatalogOp (..),
+    ColumnDef (columnNotNull),
+    Constraint (PrimaryKeyConstraint),
     DeleteScope (..),
     Ident (..),
     ReadFact (readMode),
@@ -31,6 +33,7 @@ import Occam.Core (
     SessionEffect (SetSqliteRecursiveTriggers),
     Statement (stmtRaw),
     StatementId (..),
+    TableDef (tableColumns, tableConstraints),
     UpdateScope (..),
     WriteKind (..),
     dataWriteKind,
@@ -97,6 +100,35 @@ singleUnitFacts parsed idx =
             Just sf -> pure (factSemantics sf)
             Nothing -> assertFailure ("unit #" <> show idx <> " had no SemanticFacts")
         [] -> assertFailure ("missing unit #" <> show idx)
+
+-- Check stored values or a native constraint rejection, not table_info's
+-- declaration bit (which does not count INTEGER PRIMARY KEY as NOT NULL).
+sqlitePrimaryKeyNullTest ::
+    Either T.Text [[Value]] -> (String, ByteString, [T.Text], [Bool]) -> TestTree
+sqlitePrimaryKeyNullTest expected (label, definition, keys, required) = testCase label $ do
+    let sql =
+            BSC.unlines
+                [ "CREATE TABLE t" <> definition <> ";"
+                , "INSERT INTO t(k) VALUES (NULL),(NULL);"
+                , "SELECT k FROM t ORDER BY k;"
+                ]
+    (parsed, _, _, _) <- parseAndSlice SQLite sql 3
+    facts <- singleUnitFacts parsed 1
+    case [t | DefineTableOp t <- factOps facts] of
+        [table] -> do
+            assertEqual "column nullability" required (map columnNotNull (tableColumns table))
+            assertEqual
+                "primary key constraint is preserved"
+                [map Ident keys]
+                [ks | PrimaryKeyConstraint _ ks <- tableConstraints table]
+        tables -> assertFailure ("expected one table fact, got " <> show tables)
+    case expected of
+        Right rows -> assertEqual "stored SQLite values" rows =<< execSqliteOrFail sql
+        Left errText -> do
+            result <- executeSqliteCandidate sql
+            case result of
+                Left err -> assertBool ("native error: " <> show err) (errText `T.isInfixOf` T.pack (show err))
+                Right rows -> assertFailure ("expected SQLite to reject NULL, got " <> show rows)
 
 execSqliteOrFail :: ByteString -> IO [[Value]]
 execSqliteOrFail sql = do
@@ -380,6 +412,51 @@ sqliteSemanticTests =
             assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
             assertEqual "SQLite fires the nested update trigger" [[Number 7]] =<< execSqliteOrFail sql
             assertEqual "slice preserves result" [[Number 7]] =<< execSqliteOrFail sliceSql
+        , testGroup
+            "SQLite primary key nullability"
+            [ testGroup "NULL is stored in the key" $
+                map
+                    (sqlitePrimaryKeyNullTest (Right [[Null], [Null]]))
+                    [ ("inline TEXT", "(k TEXT PRIMARY KEY)", ["k"], [False])
+                    , ("inline INT", "(k INT PRIMARY KEY)", ["k"], [False])
+                    , ("sized INTEGER with COLLATE", "(k INTEGER(8) COLLATE BINARY PRIMARY KEY)", ["k"], [False])
+                    , ("type modifier with COLLATE", "(k INTEGER UNSIGNED COLLATE BINARY PRIMARY KEY)", ["k"], [False])
+                    , ("inline DESC with COLLATE", "(k INTEGER COLLATE BINARY PRIMARY KEY DESC)", ["k"], [False])
+                    , ("sized INTEGER", "(k INTEGER(8) PRIMARY KEY)", ["k"], [False])
+                    ,
+                        ( "inline INTEGER DESC"
+                        , "(k INTEGER CONSTRAINT pk PRIMARY KEY DESC ON CONFLICT IGNORE)"
+                        , ["k"]
+                        , [False]
+                        )
+                    , ("table TEXT key", "(k TEXT, PRIMARY KEY(k))", ["k"], [False])
+                    , ("table composite key", "(k INTEGER, j TEXT, PRIMARY KEY(k,j))", ["k", "j"], [False, False])
+                    ]
+            , testGroup "NULL becomes a generated non-null rowid" $
+                map
+                    (sqlitePrimaryKeyNullTest (Right [[Number 1], [Number 2]]))
+                    [ ("inline INTEGER ASC", "(k INTEGER PRIMARY KEY ASC)", ["k"], [True])
+                    , ("COLLATE before PRIMARY KEY", "(k INTEGER COLLATE BINARY PRIMARY KEY)", ["k"], [True])
+                    , ("COLLATE after PRIMARY KEY", "(k INTEGER PRIMARY KEY COLLATE BINARY)", ["k"], [True])
+                    , ("repeated COLLATE", "(k INTEGER COLLATE BINARY COLLATE \"NOCASE\" PRIMARY KEY)", ["k"], [True])
+                    , ("quoted declared type", "(k \"integer\" PRIMARY KEY)", ["k"], [True])
+                    , ("table INTEGER DESC", "(k INTEGER, PRIMARY KEY(k DESC))", ["k"], [True])
+                    ]
+            , testGroup "NULL is rejected" $
+                map
+                    (sqlitePrimaryKeyNullTest (Left "NOT NULL constraint failed"))
+                    [ ("explicit NOT NULL", "(k TEXT NOT NULL PRIMARY KEY)", ["k"], [True])
+                    , ("STRICT inline TEXT", "(k TEXT PRIMARY KEY, j TEXT) STRICT", ["k"], [True, False])
+                    , ("STRICT INTEGER DESC", "(k INTEGER PRIMARY KEY DESC) STRICT", ["k"], [True])
+                    ,
+                        ( "WITHOUT ROWID composite"
+                        , "(k INTEGER, j TEXT, n INT, PRIMARY KEY(k,j)) WITHOUT ROWID"
+                        , ["k", "j"]
+                        , [True, True, False]
+                        )
+                    , ("STRICT and WITHOUT ROWID", "(k INTEGER PRIMARY KEY) STRICT, WITHOUT ROWID", ["k"], [True])
+                    ]
+            ]
         , testCase "SQLite REPLACE and INSERT OR REPLACE keep their implicit cascade" $ do
             forM_ ["REPLACE", "INSERT OR REPLACE"] \command -> do
                 let sql =

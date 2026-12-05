@@ -33,6 +33,7 @@ import Data.ByteString qualified as BS
 import Data.Foldable qualified as Foldable
 import Data.List (unsnoc)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -255,7 +256,12 @@ columnDefinition ctx col =
             AST.ColumnConstraintMaterialized _ -> (nn, True, True, refs, cons)
             AST.ColumnConstraintAlias _ -> (nn, True, True, refs, cons)
             AST.ColumnConstraintPrimaryKey _ ->
-                (True, hd, gen, refs, Core.PrimaryKeyConstraint mConstraintName [colName] : cons)
+                ( nn || ctxDialect ctx /= SQLite
+                , hd
+                , gen
+                , refs
+                , Core.PrimaryKeyConstraint mConstraintName [colName] : cons
+                )
             AST.ColumnConstraintKey ->
                 (True, hd, gen, refs, Core.PrimaryKeyConstraint mConstraintName [colName] : cons)
             AST.ColumnConstraintUnique ->
@@ -288,8 +294,12 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
     (name, temporary) <-
         definitionName ctx (AST.createTemp createStmt) (locValue (AST.createTableName ct))
     let (revCols, revCons) = Foldable.foldl' stepElem ([], []) (AST.createTableElements ct)
-        cols0 = reverse revCols
         cons = reverse revCons
+        cols0
+            | ctxDialect ctx == SQLite =
+                let required = sqlitePrimaryKeyNotNullColumns ctx ct cons
+                 in map (markNotNull required) (reverse revCols)
+            | otherwise = reverse revCols
         cols =
             if null cols0
                 then
@@ -315,6 +325,9 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             , Core.tableOrReplace = AST.createOrReplace createStmt
             }
     where
+        markNotNull required col
+            | Set.member (Core.columnName col) required = col {Core.columnNotNull = True}
+            | otherwise = col
         stepElem (colsAcc, consAcc) (L _ el) = case el of
             AST.TableElementColumn (L _ cdef) ->
                 let (c, ccons) = columnDefinition ctx cdef
@@ -323,10 +336,55 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
                 maybe (colsAcc, consAcc) (\c -> (colsAcc, c : consAcc)) (constraintFromTable ctx tc)
             _ -> (colsAcc, consAcc)
 
-parseOnCommit :: [Located AST.TableOption] -> Maybe Core.OnCommitAction
-parseOnCommit opts = go (concatMap optWords opts)
+{- | SQLite permits NULL in an ordinary rowid table's primary key,
+except when a single INTEGER key is an alias for the rowid.
+https://www.sqlite.org/lang_createtable.html#rowid
+-}
+sqlitePrimaryKeyNotNullColumns ::
+    AnalysisContext -> AST.CreateTable -> [Core.Constraint] -> Set.Set Core.Ident
+sqlitePrimaryKeyNotNullColumns ctx table constraints =
+    case [keys | Core.PrimaryKeyConstraint _ keys <- constraints] of
+        [keys]
+            | ["STRICT"] `elem` options || ["WITHOUT", "ROWID"] `elem` options ->
+                Set.fromList keys
+        [[key]]
+            | any (isRowidAlias key . locValue) (AST.createTableElements table) ->
+                Set.singleton key
+        _ -> Set.empty
     where
-        optWords (L _ opt) = map (T.toUpper . unquoteNamePart . locValue) (AST.tableOptionName opt)
+        options = map (tableOptionWords . locValue) (AST.createTableOptions table)
+        isRowidAlias key (AST.TableElementColumn (L _ col)) =
+            canonicalIdent ctx IdentColumn (locValue (AST.columnName col)) == key
+                && isIntegerType (locValue <$> AST.columnType col)
+                && not (any (inlinePrimaryKeyDesc . locValue) (AST.columnConstraints col))
+        isRowidAlias _ _ = False
+        isIntegerType (Just (AST.TypeName [L _ part] [] suffix 0)) =
+            asciiEqCI "INTEGER" (TE.encodeUtf8 (unquoteNamePart part))
+                && onlyCollations suffix
+        isIntegerType _ = False
+
+        -- The frontend keeps COLLATE before column constraints in the
+        -- type's suffix, but SQLite doesn't count it in the declared type.
+        -- Accept only COLLATE/name pairs, not actual type modifiers.
+        onlyCollations [] = True
+        onlyCollations (L _ (AST.NamePart word False) : _ : rest) =
+            asciiEqCI word "COLLATE" && onlyCollations rest
+        onlyCollations _ = False
+
+        -- Inline PRIMARY KEY DESC is the exception; PRIMARY KEY (k DESC)
+        -- as a table constraint still aliases the rowid.
+        inlinePrimaryKeyDesc = \case
+            AST.ColumnConstraintNamed _ inner -> inlinePrimaryKeyDesc inner
+            AST.ColumnConstraintOnConflict inner _ -> inlinePrimaryKeyDesc inner
+            AST.ColumnConstraintPrimaryKey (Just AST.SortDescending) -> True
+            _ -> False
+
+tableOptionWords :: AST.TableOption -> [Text]
+tableOptionWords = map (T.toUpper . unquoteNamePart . locValue) . AST.tableOptionName
+
+parseOnCommit :: [Located AST.TableOption] -> Maybe Core.OnCommitAction
+parseOnCommit opts = go (concatMap (tableOptionWords . locValue) opts)
+    where
         go ("ON" : "COMMIT" : "DELETE" : "ROWS" : _) = Just Core.OnCommitDeleteRows
         go ("ON" : "COMMIT" : "DROP" : _) = Just Core.OnCommitDrop
         go (_ : rest) = go rest
