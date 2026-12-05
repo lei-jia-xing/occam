@@ -179,6 +179,7 @@ postgresqlGrammar =
         , gramExpr =
             (gramExpr defaultBaseGrammar)
                 { exprColonCast = Native
+                , exprSymbolicOperators = PostgreSQLSymbolicOperators
                 , exprPowerRightAssociative = False
                 , exprSimilarTo = Native
                 , exprPatternKeywords = Set.fromList ["ILIKE", "NOT ILIKE"]

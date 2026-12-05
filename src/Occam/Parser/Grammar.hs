@@ -570,6 +570,7 @@ data IntervalStyle
 
 data SymbolicOperatorStyle
     = SharedSymbolicOperators
+    | PostgreSQLSymbolicOperators
     | MySQLSymbolicOperators !MySQLPipesMode
     deriving (Eq, Ord, Show)
 

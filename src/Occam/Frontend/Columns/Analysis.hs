@@ -68,6 +68,7 @@ import Occam.Frontend.Lexer (
     lexSQLStrict,
  )
 import Occam.Frontend.Parser (parseUnit)
+import Occam.Frontend.Semantics.Expr (queryHasNestedQualifiedStar)
 import Occam.Frontend.Span (ByteSpan (..), Located (..), sliceSpan)
 import Occam.Frontend.Splitter (SplitUnit (..), splitSQL)
 import Occam.Parser.Dialect (
@@ -79,7 +80,7 @@ import Occam.Parser.Dialect (
     postgresqlProfile,
     sqliteProfile,
  )
-import Occam.Parser.Types (SQLDialect (DuckDB), defaultServerConfig)
+import Occam.Parser.Types (SQLDialect (DuckDB, PostgreSQL), defaultServerConfig)
 
 -- | One @CREATE TABLE@ column list in definition order with optional deletion spans.
 newtype CreateColumns = CreateColumns
@@ -776,7 +777,10 @@ collectStmtStars dialect rules = walkStmt Set.empty
                 limAcc = maybe ([], False) (walkLimit ctes' . locValue) (AST.queryLimit q)
                 limByAcc = maybe ([], False) (walkLimitBy ctes' . locValue) (AST.queryLimitBy q)
                 offAcc = maybe ([], False) (walkExpr ctes' . locValue) (AST.queryOffset q)
-             in combineStar [withAcc, bodyAcc, orderAcc, limAcc, limByAcc, offAcc]
+                -- Composite values can appear in grouping, windows, or nested
+                -- scopes. Do not infer a deformable column list from them.
+                compositeAcc = ([], dialect == PostgreSQL && queryHasNestedQualifiedStar q)
+             in combineStar [withAcc, bodyAcc, orderAcc, limAcc, limByAcc, offAcc, compositeAcc]
 
         walkLimit ctes lim =
             combineStar
@@ -923,6 +927,7 @@ collectStmtStars dialect rules = walkStmt Set.empty
                     AST.FunctionArgStar -> ([], False)
 
         walkExpr ctes = \case
+            AST.ExprQualifiedStar _ | dialect == PostgreSQL -> ([], True)
             AST.ExprUnary _ (L _ e) -> walkExpr ctes e
             AST.ExprBinary _ (L _ l) (L _ r) -> combineStar [walkExpr ctes l, walkExpr ctes r]
             AST.ExprCast _ (L _ e) _ -> walkExpr ctes e

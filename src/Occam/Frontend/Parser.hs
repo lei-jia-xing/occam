@@ -96,10 +96,13 @@ parseSplitUnits profile =
 
 parseSplitStatements ::
     DialectProfile -> [SplitUnit] -> [(SplitUnit, Either ParseError (Maybe (Located Statement)))]
-parseSplitStatements profile = case symbolicOperators profile of
-    SharedSymbolicOperators -> map (\unit -> (unit, parseUnitStatement profile unit))
-    MySQLSymbolicOperators initial -> go initial
+parseSplitStatements profile =
+    case symbolicOperators profile of
+        MySQLSymbolicOperators initial -> go initial
+        SharedSymbolicOperators -> plain
+        PostgreSQLSymbolicOperators -> plain
     where
+        plain = map (\unit -> (unit, parseUnitStatement profile unit))
         go _ [] = []
         go !mode (unit : rest) =
             let parsed = parseUnitStatement (withPipesMode mode profile) unit

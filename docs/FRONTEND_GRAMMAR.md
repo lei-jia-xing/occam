@@ -173,6 +173,17 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   `DISTINCT ON`, FROM/joins (including LATERAL), `TABLESAMPLE`,
   GROUPING SETS/ROLLUP/CUBE, `FOR UPDATE/SHARE/NO KEY UPDATE/KEY SHARE`,
   `LIMIT/OFFSET/FETCH`, set operations.
+- Infix `jsonb ? text` is modeled as a binary existence operator, with
+  PostgreSQL's left-associative precedence for ordinary symbolic operators.
+  The AST identifies the spelling, not the operator overload PostgreSQL resolves.
+  A bare prefix `?` is not a PostgreSQL parameter; use `$n`. The existing
+  handling of `?|` and `?&` is unchanged. Other multi-character symbolic
+  operators containing `?` (including `@?`) stay intact and are unsupported.
+  Wildcard expansions `*` and `(expr).*` are not operands; a qualified
+  `t.*` can denote a composite value. Such an operand reads the entire
+  bound row, even alongside explicit column references; column reduction
+  does not try to decompose it. This does not change tokenization of other
+  PostgreSQL operators or add qualified `OPERATOR(...)` syntax.
 - DML: INSERT with `ON CONFLICT`, UPDATE ... FROM, DELETE ... USING, MERGE,
   RETURNING.
 - DDL: CREATE/DROP/ALTER TABLE, INDEX (name optional, `INCLUDE`, partial

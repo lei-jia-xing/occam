@@ -40,6 +40,7 @@ import Occam.Frontend.Lexer.Token (
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), unsafeSliceSpan, validateUtf8)
 import Occam.Parser.Dialect (DialectProfile (..), LexicalProfile (..))
+import Occam.Parser.Types (SQLDialect (PostgreSQL))
 
 -- | Strict lexer returning 'Left' on any lexical error (including invalid UTF-8).
 lexSQLStrict :: DialectProfile -> ByteString -> Either LexError (Vector SpannedToken)
@@ -71,6 +72,7 @@ scanAll profile kwTable bs = do
         !initCap = max 16 (min 16384 (len `div` 3))
     bufRef <- MV.new initCap >>= newSTRef
     sizeRef <- newSTRef (0 :: Int)
+    questionlessRunEnd <- newSTRef 0
 
     let pushTok !tok = do
             buf <- readSTRef bufRef
@@ -263,6 +265,7 @@ scanAll profile kwTable bs = do
                     (\e -> TokWord (WordToken (slice i e) (Just QuoteBracket) Nothing))
             -- Dollar-quoting $$tag$$ or $1 / $name parameters
             | b0 == 36 = scanDollar i
+            | pgQuestionOperators && isPgOperatorByte b0 = scanPgQuestionRun i
             -- User / system variables (@user / @@sys) or SQLite @param or operators
             | b0 == 64 = scanAt i
             -- Numbers (starting with digit or '.' followed by digit)
@@ -601,20 +604,44 @@ scanAll profile kwTable bs = do
                 | hasByteAt (i + 1) 62 || hasByteAt (i + 1) 45 -> emitOp i 2
                 | otherwise -> emitOp i 1
             63
-                -- ?|, ?& (PostgreSQL JSONB) or ?123 (SQLite param) or ?
-                | lexQuestionOperators lp && (hasByteAt (i + 1) 124 || hasByteAt (i + 1) 38) ->
-                    emitOp i 2
                 | lexNumberedQuestionParameters lp
                 , Just b1 <- byteAt (i + 1)
                 , isAsciiDigit b1 ->
                     let !endPos = scanWhile isAsciiDigit (i + 1)
                      in emitSpan i endPos (TokParam (slice i endPos))
+                | lexQuestionOperators lp && (hasByteAt (i + 1) 124 || hasByteAt (i + 1) 38) -> emitOp i 2
                 | otherwise -> emitSpan i (i + 1) TokQuestion
             37 -> emitOp i 1
             94 -> emitOp i 1
             _ ->
                 let !endPos = min len (i + utf8CharLen b0)
                  in emitSpan i endPos (TokUnknown (slice i endPos))
+
+        pgQuestionOperators = dialectId profile == PostgreSQL && lexQuestionOperators lp
+
+        isPgOperatorByte b = BS.elem b "+-*/<>=~!@#%^&|`?"
+
+        -- Only question-mark operators use this scan. Leave all other tokens
+        -- to the existing rules, and remember the examined suffix so a long
+        -- run without '?' is not rescanned at each legacy punctuation token.
+        scanPgQuestionRun !start = do
+            checkedEnd <- readSTRef questionlessRunEnd
+            if start < checkedEnd
+                then ordinary
+                else go (start + 1) (hasByteAt start 63)
+            where
+                ordinary
+                    | hasByteAt start 64 = scanAt start
+                    | otherwise = scanPunctuation start (at start)
+                go !end !containsQuestion
+                    | end < len
+                    , isPgOperatorByte (at end)
+                    , not (hasByteAt end 45 && hasByteAt (end + 1) 45)
+                    , not (hasByteAt end 47 && hasByteAt (end + 1) 42) =
+                        go (end + 1) (containsQuestion || hasByteAt end 63)
+                    -- '?' permits a trailing '+'/'-' in a PostgreSQL operator.
+                    | containsQuestion && end > start + 1 = emitOp start (end - start)
+                    | otherwise = writeSTRef questionlessRunEnd end *> ordinary
 
         blocksLeadingDot = \case
             TokWord WordToken {wordKeyword = Just kw} ->

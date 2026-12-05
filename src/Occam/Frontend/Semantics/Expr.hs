@@ -5,6 +5,7 @@ module Occam.Frontend.Semantics.Expr (
     conflictExprColumns,
     duplicateExprColumns,
     collectExprColParts,
+    queryHasNestedQualifiedStar,
 ) where
 
 import Control.Monad (foldM)
@@ -168,6 +169,16 @@ collectExprColParts ctx = fmap reverse . go []
                 | likeOp `elem` [AST.LikeLike, AST.LikeILike] ->
                     go acc e >>= (`go` pat)
             _ -> Nothing
+
+{- | Does a query use @t.*@ as part of a value expression, not merely as the
+root of a projection item? Such uses are not ordinary projection stars.
+-}
+queryHasNestedQualifiedStar :: AST.Query -> Bool
+queryHasNestedQualifiedStar query = foldQueryExprs visitRoot query False
+    where
+        visitRoot e found = found || foldExprChildren visitNested e False
+        visitNested AST.ExprQualifiedStar {} _ = True
+        visitNested e found = found || foldExprChildren visitNested e False
 
 foldExprChildren :: (AST.Expr -> s -> s) -> AST.Expr -> s -> s
 foldExprChildren step expr st = case expr of

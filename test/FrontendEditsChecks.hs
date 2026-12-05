@@ -143,6 +143,17 @@ tests =
                 ["LEFT JOIN c ON a.id=c.id"]
                 (map (BSC.dropWhile (== ' ') . sliceEdit sql) joins)
             forM_ joins $ \edit -> applyEdit sql edit >>= assertReparses DuckDB sql "remove-join"
+        , testCase "PostgreSQL JSONB existence operator edits keep complete operands" $ do
+            let sql = "SELECT id FROM t WHERE doc->'outer'?key::text AND enabled ORDER BY id;"
+            (_, edits) <- firstUnitEdits PostgreSQL False sql
+            removed <- requireEdit "remove-where" edits >>= applyEdit sql
+            assertEqual "WHERE edit stops before ORDER BY" "SELECT id FROM t ORDER BY id;" removed
+            let exprEdits = filter ((== "simplify-binary_expression") . parserEditLabel) edits
+            candidates <- traverse (applyEdit sql) exprEdits
+            assertBool
+                "AND can be reduced to the full existence predicate"
+                ("SELECT id FROM t WHERE doc->'outer'?key::text ORDER BY id;" `elem` candidates)
+            forM_ candidates (assertReparses PostgreSQL sql "simplify-binary_expression")
         , testCase "ClickHouse GROUP BY modifiers are removed only as a complete clause" $
             forM_
                 [ "a,b WITH ROLLUP WITH TOTALS"

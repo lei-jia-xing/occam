@@ -1175,6 +1175,103 @@ clickhouseOrderFillTests =
                 assertSlice sql (parseErrorSpan err) word
             Right parsed -> assertFailure ("unexpected FILL: " <> show parsed)
 
+postgresJsonbExistenceTests :: TestTree
+postgresJsonbExistenceTests =
+    testGroup
+        "PostgreSQL JSONB existence operator"
+        [ testCase "JSON extraction, casts, IS and AND bind around existence" $ do
+            let sql = "SELECT doc->'outer'?needle::text IS TRUE AND enabled FROM t;"
+            singleSelectExpr postgresqlProfile sql >>= \case
+                L
+                    _
+                    ( ExprBinary
+                            OpAnd
+                            ( L
+                                    _
+                                    ( ExprIsTrue
+                                            False
+                                            (L testSp (ExprBinary OpJsonbExists (L docSp (ExprBinary OpJsonGet _ _)) (L keySp ExprCast {})))
+                                        )
+                                )
+                            (L enabledSp _)
+                        ) -> do
+                        assertSlice sql docSp "doc->'outer'"
+                        assertSlice sql keySp "needle::text"
+                        assertSlice sql testSp "doc->'outer'?needle::text"
+                        assertSlice sql enabledSp "enabled"
+                other -> assertFailure (show other)
+            singleSelectExpr postgresqlProfile "SELECT flag = doc ? needle FROM t" >>= \case
+                L _ (ExprBinary OpEq _ (L _ (ExprBinary OpJsonbExists _ _))) -> pure ()
+                other -> assertFailure (show other)
+        , testCase "other symbolic operators use the same left-associative precedence" $ do
+            singleSelectExpr duckdbProfile "SELECT 2 ** 3;" >>= \case
+                L _ (ExprBinary OpPow _ _) -> pure ()
+                other -> assertFailure (show other)
+            forM_
+                [ ("||", OpConcat)
+                , ("->", OpJsonGet)
+                , ("#>>", OpJsonPathGetText)
+                , ("@>", OpContains)
+                , ("~", OpRegexMatch)
+                , ("&", OpBitAnd)
+                , ("**", OpCustom "**")
+                , ("?", OpJsonbExists)
+                , ("?|", OpCustom "?|")
+                ]
+                \(spelling, expected) -> do
+                    let sql = "SELECT doc ? needle " <> spelling <> " rhs FROM t;"
+                    singleSelectExpr postgresqlProfile sql >>= \case
+                        L _ (ExprBinary outer (L leftSp (ExprBinary OpJsonbExists _ _)) _) -> do
+                            assertEqual "operator outside first ? expression" expected outer
+                            assertSlice sql leftSp "doc ? needle"
+                        other -> assertFailure (show other)
+        , testCase "parameters and exact operator boundaries are dialect-specific" $ do
+            singleSelectExpr postgresqlProfile "SELECT $1::jsonb?$2;" >>= \case
+                L _ (ExprBinary OpJsonbExists (L _ ExprCast {}) (L _ (ExprParam ParamPositional "$2"))) -> pure ()
+                other -> assertFailure (show other)
+            forM_ ["?/* comment */'a'", "?-- comment\n'a'", "?123::text"] $ \rhs ->
+                singleSelectExpr postgresqlProfile ("SELECT doc" <> rhs <> " FROM t;") >>= \case
+                    L _ (ExprBinary OpJsonbExists _ _) -> pure ()
+                    other -> assertFailure (show other)
+            forM_ [sqliteProfile, mysqlProfile, mariadbProfile, duckdbProfile, clickhouseProfile] $ \profile -> do
+                assertEqual "bare placeholder" (ExprParam ParamPositional "?") . locValue
+                    =<< singleSelectExpr profile "SELECT ?;"
+                reject profile "SELECT doc ? needle FROM t;" ParseUnexpectedToken "?"
+            assertEqual "SQLite numbered placeholder" (ExprParam ParamPositional "?123") . locValue
+                =<< singleSelectExpr sqliteProfile "SELECT ?123;"
+            reject postgresqlProfile "SELECT ?;" ParseUnexpectedToken "?"
+            reject postgresqlProfile "SELECT ?123;" ParseUnexpectedToken "?"
+            reject postgresqlProfile "SELECT doc OPERATOR(pg_catalog.?) 'a' FROM t;" ParseUnexpectedToken "("
+        , testCase "longer question operators are not an occurrence of bare existence" $ do
+            forM_ ["?|", "?&"] $ \op ->
+                singleSelectExpr postgresqlProfile ("SELECT doc" <> op <> "ARRAY['a'] FROM t;") >>= \case
+                    L _ (ExprBinary (OpCustom raw) _ _) -> assertEqual "existing operator spelling" op raw
+                    other -> assertFailure (show other)
+            forM_ ["@?", "@?+", "?-", "?#", "??", "?||", "?&&", "+?", "->?", "#>>?", "?+/* keep */"] $ \op -> do
+                let raw = if op == "?+/* keep */" then "?+" else op
+                reject postgresqlProfile ("SELECT doc" <> op <> "'a' FROM t;") ParseUnsupported raw
+        , testCase "wildcard expansions are not operands; calls and composite references are" $ do
+            forM_
+                [ ("SELECT *?'x' FROM t;", "*?")
+                , ("SELECT t.*?'x' FROM t;", "*?")
+                , ("SELECT * ? 'x' FROM t;", "?")
+                , ("SELECT doc ? * FROM t;", "*")
+                , ("SELECT (t).* ? 'x' FROM t;", "?")
+                , ("SELECT doc ? (t).* FROM t;", "(t).*")
+                ]
+                \(sql, raw) -> reject postgresqlProfile sql ParseUnexpectedToken raw
+            forM_ ["SELECT count(*) ? 'x' FROM t;", "SELECT t.* ? 'x' FROM t;", "SELECT doc ? t.* FROM t;"] $ \sql ->
+                singleSelectExpr postgresqlProfile sql >>= \case
+                    L _ (ExprBinary OpJsonbExists _ _) -> pure ()
+                    other -> assertFailure (show other)
+        ]
+    where
+        reject profile sql kind raw = case parseScript profile sql of
+            Left err -> do
+                assertEqual "error kind" kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) raw
+            Right parsed -> assertFailure ("unexpected parse: " <> show parsed)
+
 clickhouseGroupModifiersTests :: TestTree
 clickhouseGroupModifiersTests =
     testGroup
@@ -1493,6 +1590,7 @@ dialectAstTests =
         "dialect-specific AST shapes"
         [ duckdbFilterTests
         , clickhouseLimitTiesTests
+        , postgresJsonbExistenceTests
         , clickhouseGroupModifiersTests
         , clickhouseOrderFillTests
         , fetchStyleTests
