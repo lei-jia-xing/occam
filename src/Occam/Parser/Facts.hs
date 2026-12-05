@@ -283,6 +283,7 @@ barrierReasonName reason = case reason of
     UnknownIndexBarrier -> "UnknownIndexBarrier"
     UnknownTriggerBarrier -> "UnknownTriggerBarrier"
     UnknownTruncateBarrier -> "UnknownTruncateBarrier"
+    UnmodeledSequenceOwnershipBarrier -> "UnmodeledSequenceOwnershipBarrier"
     UnknownSessionEffectBarrier -> "UnknownSessionEffectBarrier"
     UnsupportedExpressionBarrier -> "UnsupportedExpressionBarrier"
     UnsupportedConflictClauseBarrier -> "UnsupportedConflictClauseBarrier"
