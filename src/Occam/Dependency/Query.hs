@@ -481,7 +481,7 @@ writeKindDataDeps session catalog key relation kind columns = case kind of
     TruncateWrite {} -> Set.empty
     InsertWrite _ -> relCardinalityWrites relation
     DeleteWrite DeleteAllRows -> relCardinalityWrites relation
-    DeleteWrite DeleteFilteredRows ->
+    DeleteWrite _ ->
         relCardinalityWrites relation
             `Set.union` relationColumnWriteDeps session catalog key relation columns
     UpdateWrite UpdateAllRows

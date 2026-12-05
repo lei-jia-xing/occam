@@ -119,6 +119,15 @@ grammarRegressionSemantics =
                     assertEqual "possible filtered update" (UpdateWrite UpdateFilteredRows) (dataWriteKind update)
                     assertEqual "only conflict assignments trigger UPDATE OF" [Ident "d"] (dataWriteColumns update)
                 other -> assertFailure ("expected insert and possible update, got " <> show other)
+        , testCase "SQLite REPLACE keeps source reads before its possible conflict delete" $ do
+            facts <- parseSingleFacts SQLite "REPLACE INTO t(a) SELECT a FROM u;"
+            case writeFacts facts of
+                [del, ins] -> do
+                    assertEqual "possible delete is explicit" (DeleteWrite DeleteSqliteConflictRows) (dataWriteKind del)
+                    assertEqual "followed by insert" (InsertWrite ConflictReplace) (dataWriteKind ins)
+                    assertBool "source reads precede both writes" (not (null (dataWriteReads del)))
+                    assertEqual "no duplicate source reads" [] (dataWriteReads ins)
+                other -> assertFailure ("expected conflict delete and insert, got " <> show other)
         , testCase "PostgreSQL row assignments keep every target column" $ do
             facts <- parseSingleFacts PostgreSQL "UPDATE t SET (a,b) = (SELECT c,d FROM u);"
             case writeFacts facts of
@@ -608,6 +617,10 @@ sqlitePragmaAndVirtualTableTests =
             assertEqual "no barrier" [] (factBarriers fInert)
 
             fEff <- parseSingleFacts SQLite "PRAGMA recursive_triggers = 1;"
+            assertEqual
+                "known recursive_triggers value"
+                [SetSqliteRecursiveTriggers (Just True)]
+                (factSession fEff)
             assertBool
                 "recursive_triggers assignment fenced"
                 ( any

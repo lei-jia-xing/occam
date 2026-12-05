@@ -161,6 +161,15 @@ pragmaFacts ctx stmt baseFacts =
                 pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) baseFacts
             | name `elem` ["foreign_keys", "foreign_key_checks"] ->
                 pragmaForeignKeyFacts ctx name mValue baseFacts
+            | ctxDialect ctx == SQLite
+            , name == "recursive_triggers"
+            , Just value <- mValue
+            , Just _ <- sqlitePragmaQualifier stmt ->
+                -- Record what is known for REPLACE. Retain the existing fence
+                -- for other recursion-dependent behavior.
+                pragmaBarrierResult
+                    (Just (TE.decodeUtf8 (unitSource ctx)))
+                    (appendFactSession [Core.SetSqliteRecursiveTriggers (pragmaBool value)] baseFacts)
             | name `elem` ["recursive_triggers", "defer_foreign_keys"] && isNothing mValue ->
                 pragmaInertResult baseFacts
             | dialectId (ctxProfile ctx) == SQLite

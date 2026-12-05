@@ -131,7 +131,7 @@ applyWriteState sid (DeleteWrite DeleteAllRows) _ relation =
         , relCardinalityWrites = Set.singleton sid
         , relColumnWrites = Map.empty
         }
-applyWriteState sid (DeleteWrite DeleteFilteredRows) _ relation =
+applyWriteState sid (DeleteWrite _) _ relation =
     relation
         { relDataWrites = Set.insert sid (relDataWrites relation)
         , relCardinalityWrites = Set.singleton sid
@@ -331,13 +331,30 @@ processDataWrite sid write = do
         _ -> Foldable.traverse_ applyTarget targetKeys
 
 writeRelation :: StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
-writeRelation sid key kind columns only = do
+writeRelation sid key kind columns only
+    | kind == DeleteWrite DeleteSqliteConflictRows = do
+        eval <- get
+        let isView =
+                maybe False ((`elem` [ViewRelation, MaterializedViewRelation]) . relKind) $
+                    lookupRelation (evalCatalog eval) key
+        -- A view can dispatch an INSTEAD OF INSERT; it has no stored row
+        -- to delete. Writes in the trigger body are independent.
+        when (not isView) $
+            applyRelationWrite sid key kind columns only
+    | otherwise = applyRelationWrite sid key kind columns only
+
+applyRelationWrite :: StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
+applyRelationWrite sid key kind columns only = do
     eval <- get
     let session = evalSession eval
         catalog = evalCatalog eval
         relation = fromMaybe (newRelation TableRelation) (lookupRelation catalog key)
         tag = dmlTagFor kind columns
-        matching = matchingTriggers catalog key tag
+        matching
+            | kind == DeleteWrite DeleteSqliteConflictRows
+            , sessSqliteRecursiveTriggers session == Just False =
+                []
+            | otherwise = matchingTriggers catalog key tag
         insteadOf = [triggerKey | (triggerKey, trigger) <- matching, triggerStateTiming trigger == TriggerInsteadOf]
         isView = relKind relation `elem` [ViewRelation, MaterializedViewRelation]
         suppressOriginal = isView && not (null insteadOf)

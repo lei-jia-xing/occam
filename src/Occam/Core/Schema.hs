@@ -249,8 +249,12 @@ data ConstraintRef = ConstraintRef
 data UpdateScope = UpdateAllRows | UpdateFilteredRows
     deriving (Eq, Ord, Show)
 
--- | Scope of a @DELETE@ statement (full wipe vs conditional delete).
-data DeleteScope = DeleteAllRows | DeleteFilteredRows
+-- | Scope and origin of a deletion.
+data DeleteScope
+    = DeleteAllRows
+    | DeleteFilteredRows
+    | -- | Possible implicit delete before SQLite REPLACE inserts a row.
+      DeleteSqliteConflictRows
     deriving (Eq, Ord, Show)
 
 -- | Restrict vs cascade dependency behavior on @TRUNCATE@.
