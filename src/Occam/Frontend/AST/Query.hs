@@ -48,6 +48,8 @@ module Occam.Frontend.AST.Query (
     ArrayJoinItem (..),
     JoinConstraint (..),
     LimitClause (..),
+    LimitMode (..),
+    queryHasLimitWithTies,
     LimitByClause (..),
     FetchClause (..),
     ForClause (..),
@@ -459,9 +461,24 @@ data LimitClause = LimitClause
     { limitFirst :: !(Located Expr)
     , limitSecond :: !(Maybe (Located Expr))
     , limitCommaForm :: !Bool
-    , limitIsPercent :: !Bool
+    , limitMode :: !LimitMode
     }
     deriving (Eq, Show)
+
+{- | A LIMIT suffix is distinct from the FETCH grammar's endings.
+Keep the WITH span so an invalid tie modifier can be diagnosed at its token.
+-}
+data LimitMode
+    = LimitRows
+    | LimitPercent
+    | LimitWithTies !ByteSpan
+    deriving (Eq, Show)
+
+queryHasLimitWithTies :: Query -> Bool
+queryHasLimitWithTies query =
+    case limitMode . locValue <$> queryLimit query of
+        Just (LimitWithTies _) -> True
+        _ -> False
 
 -- | FETCH FIRST/NEXT clause.
 data FetchClause = FetchClause

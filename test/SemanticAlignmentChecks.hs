@@ -98,6 +98,7 @@ tests extraOracles =
           , mysqlShareModeEditTests
           , clickhouseMergeModelTests
           , clickhouseOrderFillModelTests
+          , clickhouseLimitTiesModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
             ++ [mariadbSemanticTests srv | Just srv <- [oracleMariaDB extraOracles]]
@@ -2646,6 +2647,51 @@ clickhouseMergeModelTests =
                 (map barrierReason (factBarriers facts))
         ]
 
+clickhouseLimitTiesViewSQL :: ByteString
+clickhouseLimitTiesViewSQL =
+    BSC.unlines
+        [ "CREATE TABLE src(p UInt64,k UInt64) ENGINE=Memory;"
+        , "INSERT INTO src VALUES (10,1),(20,1),(30,2);"
+        , "CREATE TABLE cfg(k UInt64,n UInt64) ENGINE=Memory;"
+        , "INSERT INTO cfg VALUES (1,0);"
+        , "CREATE VIEW v AS SELECT p,if(k=1,CAST((SELECT max(n) FROM cfg) AS UInt64),k) AS score FROM src ORDER BY score LIMIT 1 WITH TIES;"
+        , "ALTER TABLE cfg UPDATE n=3 WHERE k=1 SETTINGS mutations_sync=2;"
+        , "CREATE TABLE noise(z UInt64) ENGINE=Memory;"
+        , "SELECT p FROM v ORDER BY p;"
+        ]
+
+clickhouseLimitTiesModelTests :: TestTree
+clickhouseLimitTiesModelTests =
+    testGroup
+        "ClickHouse LIMIT WITH TIES dependencies"
+        [ testCase "a view's unprojected sort alias keeps its source update" $ do
+            (parsed, _, deps, _) <- parseAndSlice ClickHouse clickhouseLimitTiesViewSQL 8
+            assertBool "every unit parses" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "retain the update that changes peer selection" (IntSet.member 6 deps)
+            assertBool "exclude unrelated table" (not (IntSet.member 7 deps))
+            facts <- singleUnitFacts parsed 5
+            case [view | DefineViewOp view <- factOps facts] of
+                [view] -> do
+                    assertEqual "no plain view lineage" [] (viewColumnLineage view)
+                    assertBool
+                        "sort alias uses cfg"
+                        (any ((== "cfg") . nameText . nameRefName . readSource) (viewSources view))
+                other -> assertFailure (show other)
+        , testCase "a dynamic global tie count keeps its source update" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE cfg(n UInt64) ENGINE=Memory;"
+                        , "INSERT INTO cfg VALUES (1);"
+                        , "ALTER TABLE cfg UPDATE n=4 WHERE n=1 SETTINGS mutations_sync=2;"
+                        , "CREATE TABLE noise(z UInt64) ENGINE=Memory;"
+                        , "SELECT number%3 k FROM numbers(7) ORDER BY k LIMIT CAST((SELECT max(n) FROM cfg) AS UInt64) WITH TIES;"
+                        ]
+            (parsed, _, deps, _) <- parseAndSlice ClickHouse sql 5
+            assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "retain tied-limit count source update" (IntSet.member 3 deps)
+            assertBool "discard unrelated table" (not (IntSet.member 4 deps))
+        ]
+
 clickhouseOrderFillCases :: [(String, [ByteString], T.Text)]
 clickhouseOrderFillCases =
     [ ("ties and pagination", [fill <> " LIMIT 3 OFFSET 1;"], "0\t9\n1\t0\n2\t8")
@@ -2719,7 +2765,15 @@ clickhouseSemanticTests :: TestTree
 clickhouseSemanticTests =
     testGroup
         "ClickHouse 26.8 vs clickhouse local live semantic alignment"
-        [ testCase "ClickHouse ORDER BY WITH FILL live slices preserve synthesized rows" $
+        [ testCase "ClickHouse LIMIT WITH TIES retains peers and view sort updates natively" $ do
+            assertEqual "the boundary peer is also returned" "0\n0\n0"
+                =<< execClickHouseOrFail "SELECT number%3 k FROM numbers(8) ORDER BY k LIMIT 2 WITH TIES;"
+            assertEqual "OFFSET skips an earlier peer" "0\n0"
+                =<< execClickHouseOrFail "SELECT number%3 k FROM numbers(8) ORDER BY k LIMIT 1 OFFSET 1 WITH TIES;"
+            (_, _, _, sliceSql) <- parseAndSlice ClickHouse clickhouseLimitTiesViewSQL 8
+            assertEqual "native original" "30" =<< execClickHouseOrFail clickhouseLimitTiesViewSQL
+            assertEqual "native slice" "30" =<< execClickHouseOrFail sliceSql
+        , testCase "ClickHouse ORDER BY WITH FILL live slices preserve synthesized rows" $
             forM_ clickhouseOrderFillCases \(scenario, stmts, expected) -> do
                 let sql = BSC.unlines (clickhouseOrderFillSetup ++ stmts)
                     root = length clickhouseOrderFillSetup + length stmts
