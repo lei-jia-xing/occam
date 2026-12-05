@@ -1345,7 +1345,7 @@ selectIntoDefinition ctx sc
             Core.TableDef
                 { Core.tableName = name
                 , Core.tableTemporary = temporary
-                , Core.tableTransactional = transactional
+                , Core.tableRollbackPolicy = Core.tableRollbackFromTransactional transactional
                 , Core.tableColumns = colDefs
                 , Core.tableConstraints = []
                 , Core.tableSources = []

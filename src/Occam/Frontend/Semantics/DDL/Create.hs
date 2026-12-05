@@ -75,6 +75,7 @@ import Occam.Frontend.Semantics.Facts (
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
 import Occam.Frontend.Semantics.Pure (
     createViewPopulation,
+    decodeStringLiteral,
     dedupPreserve,
     indexColumnIdent,
     typeNameCoreRefs,
@@ -315,12 +316,17 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
                         (map (\c -> Core.ColumnDef c False False False [] []))
                         (AST.createTableAs ct >>= queryOutputColumns ctx . locValue)
                 else cols0
-        transactional = semTableTransactional (dialectSemantics (ctxProfile ctx)) temporary
+        rollbackPolicy
+            | temporary
+            , ctxDialect ctx `elem` [MySQL, MariaDB]
+            , explicitlyInnoDB ct =
+                Core.KeepDefinitionRollbackRows
+            | otherwise = tableRollbackPolicyFor ctx temporary
     pure
         Core.TableDef
             { Core.tableName = name
             , Core.tableTemporary = temporary
-            , Core.tableTransactional = transactional
+            , Core.tableRollbackPolicy = rollbackPolicy
             , Core.tableColumns = cols
             , Core.tableConstraints = cons
             , Core.tableSources = sources
@@ -385,6 +391,23 @@ sqlitePrimaryKeyNotNullColumns ctx table constraints =
             AST.ColumnConstraintOnConflict inner _ -> inlinePrimaryKeyDesc inner
             AST.ColumnConstraintPrimaryKey (Just AST.SortDescending) -> True
             _ -> False
+
+tableRollbackPolicyFor :: AnalysisContext -> Bool -> Core.TableRollbackPolicy
+tableRollbackPolicyFor ctx temporary =
+    Core.tableRollbackFromTransactional
+        (semTableTransactional (dialectSemantics (ctxProfile ctx)) temporary)
+
+-- | Do not infer a storage engine from TEMPORARY or from session defaults.
+explicitlyInnoDB :: AST.CreateTable -> Bool
+explicitlyInnoDB ct =
+    case [ AST.tableOptionValue opt | L _ opt <- AST.createTableOptions ct, tableOptionWords opt == ["ENGINE"]
+         ] of
+        [Just (L _ expr)] -> (T.toCaseFold <$> engineName expr) == Just "innodb"
+        _ -> False
+    where
+        engineName (AST.ExprColumn (L _ (AST.Name [L _ part]))) = Just (unquoteNamePart part)
+        engineName (AST.ExprLiteral literal) = decodeStringLiteral literal
+        engineName _ = Nothing
 
 tableOptionWords :: AST.TableOption -> [Text]
 tableOptionWords = map (T.toUpper . unquoteNamePart . locValue) . AST.tableOptionName
@@ -1049,7 +1072,7 @@ virtualTableDefinition ctx cvt name temporary =
     Core.TableDef
         { Core.tableName = name
         , Core.tableTemporary = temporary
-        , Core.tableTransactional = semTableTransactional (dialectSemantics (ctxProfile ctx)) temporary
+        , Core.tableRollbackPolicy = tableRollbackPolicyFor ctx temporary
         , Core.tableColumns = []
         , Core.tableConstraints = []
         , Core.tableSources = []

@@ -76,6 +76,7 @@ tests extraOracles =
         ( [ sqliteSemanticTests
           , duckdbSemanticTests
           , postgresSemanticTests
+          , mysqlFamilyTemporaryRollbackTests
           , clickhouseMergeModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
@@ -1453,6 +1454,96 @@ postgresSemanticTests =
 -- ---------------------------------------------------------------------------
 -- 4. MySQL 8.4 vs live mysqld semantic alignment
 -- ---------------------------------------------------------------------------
+
+mysqlFamilyTemporaryRollbackTests :: TestTree
+mysqlFamilyTemporaryRollbackTests =
+    testGroup
+        "MySQL-family temporary InnoDB rollback"
+        [ testGroup
+            (show dialect)
+            [ testCase "restore prior rows while preserving the temporary definition" $ do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TEMPORARY TABLE t(a int) ENGINE=innodb;"
+                            , "INSERT INTO t VALUES (4);"
+                            , "START TRANSACTION;"
+                            , "INSERT INTO t VALUES (9);"
+                            , "UPDATE t SET a=7;"
+                            , "ROLLBACK;"
+                            , "SELECT a FROM t;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice dialect sql 7
+                assertBool "definition, committed rows and rollback remain" (all (`IntSet.member` deps) [1, 2, 6])
+                assertBool "rolled-back inserts and updates are gone" (all (not . (`IntSet.member` deps)) [4, 5])
+                assertEqual "known semantics need no fence" 0 (graphBarrierActions graph)
+            , testCase "a temporary table created in the transaction survives empty" $ do
+                let sql =
+                        BSC.unlines
+                            [ "START TRANSACTION;"
+                            , "CREATE TEMPORARY TABLE t(a int) ENGINE=InnoDB;"
+                            , "INSERT INTO t VALUES (9);"
+                            , "ROLLBACK;"
+                            , "SELECT count(*) FROM t;"
+                            ]
+                (_, _, deps, _) <- parseAndSlice dialect sql 5
+                assertBool "preserve transaction boundaries and creation" (all (`IntSet.member` deps) [1, 2, 4])
+                assertBool "do not retain the undone insert" (not (IntSet.member 3 deps))
+            , testCase "keep rollback for temporary CTAS rows even without a later INSERT" $ do
+                let sql =
+                        BSC.unlines
+                            [ "START TRANSACTION;"
+                            , "CREATE TEMPORARY TABLE t ENGINE=InnoDB AS SELECT 1 AS a;"
+                            , "ROLLBACK;"
+                            , "SELECT count(*) FROM t;"
+                            ]
+                (_, _, deps, _) <- parseAndSlice dialect sql 4
+                assertBool "CTAS row undo needs the begin and rollback" (all (`IntSet.member` deps) [1 .. 3])
+            , testCase "savepoint restores prior writes without undoing the table definition" $ do
+                let sql =
+                        BSC.unlines
+                            [ "START TRANSACTION;"
+                            , "CREATE TEMPORARY TABLE t(a int) ENGINE=InnoDB;"
+                            , "INSERT INTO t VALUES(4);"
+                            , "SAVEPOINT s;"
+                            , "INSERT INTO t VALUES(9);"
+                            , "ROLLBACK TO SAVEPOINT s;"
+                            , "SELECT a FROM t;"
+                            ]
+                (_, _, deps, _) <- parseAndSlice dialect sql 7
+                assertBool
+                    "preserve the earlier insert, savepoint and rollback"
+                    (all (`IntSet.member` deps) [2, 3, 4, 6])
+                assertBool "undo only the insert after the savepoint" (not (IntSet.member 5 deps))
+            , testCase "a replacement temporary table does not regain the dropped table's rows" $ do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TEMPORARY TABLE t(a int) ENGINE=InnoDB;"
+                            , "INSERT INTO t VALUES(4);"
+                            , "START TRANSACTION;"
+                            , "DROP TEMPORARY TABLE t;"
+                            , "CREATE TEMPORARY TABLE t(a int) ENGINE=InnoDB;"
+                            , "INSERT INTO t VALUES(9);"
+                            , "ROLLBACK;"
+                            , "SELECT count(*) FROM t;"
+                            ]
+                (_, _, deps, _) <- parseAndSlice dialect sql 8
+                assertBool "the new definition and rollback stay" (all (`IntSet.member` deps) [5, 7])
+                assertBool "neither the old nor the new writes survive" (all (not . (`IntSet.member` deps)) [2, 6])
+            , testCase "temporary MEMORY keeps its rows on rollback" $ do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TEMPORARY TABLE t(a int) ENGINE=MEMORY;"
+                            , "START TRANSACTION;"
+                            , "INSERT INTO t VALUES(9);"
+                            , "ROLLBACK;"
+                            , "SELECT a FROM t;"
+                            ]
+                (_, _, deps, _) <- parseAndSlice dialect sql 5
+                assertBool "keep the nontransactional INSERT" (IntSet.member 3 deps)
+                assertBool "no rollback needed for this table" (not (IntSet.member 4 deps))
+            ]
+        | dialect <- [MySQL, MariaDB]
+        ]
 
 mysqlSemanticTests :: MysqlServer -> TestTree
 mysqlSemanticTests srv =

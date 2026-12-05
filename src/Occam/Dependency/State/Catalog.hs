@@ -68,6 +68,7 @@ import Occam.Core.Schema (
     ReadFact,
     RelationKind,
     SourceColumn (..),
+    TableRollbackPolicy (..),
     ViewColumnLineage (..),
     WriteKind (..),
  )
@@ -164,7 +165,7 @@ data RelationState = RelationState
     , relInheritParents :: !(Set NameRef)
     , relOnCommit :: !(Maybe OnCommitAction)
     , relOnCommitFrameId :: !(Maybe Int)
-    , relTransactional :: !Bool
+    , relRollbackPolicy :: !TableRollbackPolicy
     , relIndexes :: !(Set IndexKey)
     , relTriggers :: !(Set TriggerKey)
     , relConstraints :: !(Set ConstraintKey)
@@ -311,7 +312,7 @@ newRelation kind =
         , relInheritParents = Set.empty
         , relOnCommit = Nothing
         , relOnCommitFrameId = Nothing
-        , relTransactional = True
+        , relRollbackPolicy = RollbackDefinitionAndRows
         , relIndexes = Set.empty
         , relTriggers = Set.empty
         , relConstraints = Set.empty
