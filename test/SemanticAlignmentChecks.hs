@@ -30,7 +30,7 @@ import Occam.Core (
     Constraint (PrimaryKeyConstraint),
     DeleteScope (..),
     Ident (..),
-    ReadFact (readMode),
+    ReadFact (readColumns, readMode),
     ReadMode (ReadSchema),
     RenameOp (..),
     ScopedBarrier (barrierReason, barrierScope),
@@ -818,7 +818,50 @@ duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
         "DuckDB 1.5.5 live semantic alignment"
-        [ testCase "nextval is non-transactional across ROLLBACK without GlobalScope fence" $ do
+        [ testCase "ORDER BY ALL sorts projected values and does not read a physical all column" $ do
+            let prefix =
+                    [ "CREATE TABLE t(x int, y int, \"all\" int);"
+                    , "INSERT INTO t VALUES (2,1,3), (2,9,2), (1,6,1), (NULL,4,0);"
+                    ]
+                sql = BSC.unlines (prefix ++ ["SELECT x, y FROM t ORDER BY ALL DESC NULLS LAST;"])
+            (parsed, graph, _, sliceSql) <- parseAndSlice DuckDB sql 3
+            facts <- singleUnitFacts parsed 3
+            assertEqual
+                "no phantom read of all"
+                [[Ident "x", Ident "y"]]
+                [readColumns r | ReadOp r <- factOps facts]
+            assertEqual "no fallback or fence" 0 (graphBarrierActions graph)
+            full <- execDuckOrFail sql
+            assertEqual
+                "all output columns sort in projection order"
+                [[Number 2, Number 9], [Number 2, Number 1], [Number 1, Number 6], [Null, Number 4]]
+                full
+            assertEqual "slice preserves row order" full =<< execDuckOrFail sliceSql
+            forM_ ["\"all\"", "t.all"] $ \name -> do
+                let ordinarySql = BSC.unlines (prefix ++ ["SELECT x FROM t ORDER BY " <> name <> ";"])
+                (ordinaryParsed, _, _, _) <- parseAndSlice DuckDB ordinarySql 3
+                ordinary <- singleUnitFacts ordinaryParsed 3
+                assertEqual "actual sort column is retained" (Set.fromList [Ident "x", Ident "all"]) $
+                    Set.fromList [c | ReadOp r <- factOps ordinary, c <- readColumns r]
+                assertEqual
+                    "actual sort column is different from the projection"
+                    [[Null], [Number 1], [Number 2], [Number 2]]
+                    =<< execDuckOrFail ordinarySql
+        , testCase "ORDER BY ALL in a view retains a sort column that the outer query does not project" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(sort_key int, val int);"
+                        , "INSERT INTO t VALUES(1,10),(2,20);"
+                        , "UPDATE t SET sort_key=3 WHERE val=10;"
+                        , "CREATE VIEW v AS SELECT sort_key, val FROM t ORDER BY ALL LIMIT 1;"
+                        , "SELECT val FROM v;"
+                        ]
+            (_, _, deps, sliceSql) <- parseAndSlice DuckDB sql 5
+            assertBool "sort-key write determines the row LIMIT returns" (IntSet.member 3 deps)
+            full <- execDuckOrFail sql
+            assertEqual "live sort-key mutation changes the chosen row" [[Number 20]] full
+            assertEqual "slice preserves the chosen row" full =<< execDuckOrFail sliceSql
+        , testCase "nextval is non-transactional across ROLLBACK without GlobalScope fence" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE noise (z INT);"

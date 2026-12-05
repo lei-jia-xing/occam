@@ -1,6 +1,8 @@
 -- | Query, SELECT, and FROM syntax nodes.
 module Occam.Frontend.AST.Query (
     Query (..),
+    QueryOrdering (..),
+    queryOrderItems,
     WithClause (..),
     Cte (..),
     CteBody (..),
@@ -39,7 +41,7 @@ module Occam.Frontend.AST.Query (
 import Data.ByteString (ByteString)
 import Occam.Frontend.AST.Expr
 import {-# SOURCE #-} Occam.Frontend.AST.Statement (Statement)
-import Occam.Frontend.Span (Located)
+import Occam.Frontend.Span (Located (..))
 
 -- ---------------------------------------------------------------------------
 -- Queries
@@ -49,7 +51,7 @@ import Occam.Frontend.Span (Located)
 data Query = Query
     { queryWith :: !(Maybe (Located WithClause))
     , queryBody :: !(Located QueryBody)
-    , queryOrderBy :: ![Located OrderItem]
+    , queryOrderBy :: !(Maybe (Located QueryOrdering))
     , queryLimit :: !(Maybe (Located LimitClause))
     , queryLimitBy :: !(Maybe (Located LimitByClause))
     , queryOffset :: !(Maybe (Located Expr))
@@ -59,6 +61,18 @@ data Query = Query
     , queryFormat :: !(Maybe (Located NamePart))
     }
     deriving (Eq, Show)
+
+-- | An explicit sort list or sorting by the entire query output.
+data QueryOrdering
+    = OrderByExpressions ![Located OrderItem]
+    | OrderByAll !(Maybe SortDirection) !(Maybe NullsOrder)
+    deriving (Eq, Show)
+
+-- | Explicit expressions only. ORDER BY ALL reuses the projected values.
+queryOrderItems :: Query -> [Located OrderItem]
+queryOrderItems query = case queryOrderBy query of
+    Just (L _ (OrderByExpressions items)) -> items
+    _ -> []
 
 -- | ClickHouse @LIMIT ... [OFFSET ...] BY exprs@ per-group row-limit clause.
 data LimitByClause = LimitByClause

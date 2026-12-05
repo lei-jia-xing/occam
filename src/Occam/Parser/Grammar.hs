@@ -420,6 +420,7 @@ data QueryGrammar = QueryGrammar
     , qryFromValues :: !Support
     , qryDistinctOn :: !Support
     , qryGroupByAll :: !Support
+    , qryOrderByAll :: !Support
     , qryGroupingSetsCubeRollup :: !Support
     , qryPrewhere :: !Support
     , qrySettings :: !Support
@@ -994,6 +995,7 @@ defaultBaseGrammar =
                 , qryFromValues = Unsupported
                 , qryDistinctOn = Unsupported
                 , qryGroupByAll = Unsupported
+                , qryOrderByAll = Unsupported
                 , qryGroupingSetsCubeRollup = Unsupported
                 , qryPrewhere = Unsupported
                 , qrySettings = Unsupported

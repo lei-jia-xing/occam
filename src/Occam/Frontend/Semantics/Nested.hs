@@ -194,7 +194,7 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
         collectQuery depth q acc =
             collectOptionalWith depth acc (AST.queryWith q)
                 & collectQueryBody depth (locValue (AST.queryBody q))
-                & collectOrderItems depth (AST.queryOrderBy q)
+                & collectOrderItems depth (AST.queryOrderItems q)
                 & maybe id (collectLimit depth . locValue) (AST.queryLimit q)
                 & maybe id (collectLimitBy depth . locValue) (AST.queryLimitBy q)
                 & maybe id (collectLocatedExpr depth) (AST.queryOffset q)

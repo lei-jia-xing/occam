@@ -712,7 +712,7 @@ visitQuery q = do
     when (nested == 0) (recordTableCommands (locSpan (AST.queryBody q)) (locValue (AST.queryBody q)))
     traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.queryWith q))
     visitQueryBody (locValue (AST.queryBody q))
-    traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.queryOrderBy q)
+    traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.queryOrderItems q)
     forM_ (AST.queryLimit q) \(L _ lim) -> do
         visitLocatedExpr (AST.limitFirst lim)
         traverse_ visitLocatedExpr (AST.limitSecond lim)
@@ -1246,7 +1246,7 @@ selectItemNonStarExpr si = case locValue (AST.selectItemExpr si) of
 classifyQueryReadMode :: AnalysisContext -> AST.Query -> VisitorState -> Core.ReadMode
 classifyQueryReadMode ctx query st
     | isJust (AST.queryWith query)
-        || not (null (AST.queryOrderBy query))
+        || isJust (AST.queryOrderBy query)
         || isJust (AST.queryLimitBy query)
         || isJust (AST.queryFetch query)
         || not (null (AST.queryFor query))
@@ -1312,7 +1312,7 @@ classifyQueryReadMode ctx query st
                     [L _ item]
                         | Just (AST.ExprExists (L _ subq)) <- selectItemNonStarExpr item
                         , isNothing (AST.queryWith subq)
-                        , null (AST.queryOrderBy subq)
+                        , isNothing (AST.queryOrderBy subq)
                         , isNothing (AST.queryLimit subq)
                         , isNothing (AST.queryOffset subq)
                         , isNothing (AST.queryFetch subq)
@@ -1429,9 +1429,13 @@ extractViewLineage ctx query mExplicitCols visitor excluded
                 Just (AST.FromClause refs) -> concat <$> traverse collectFromJoinParts refs
             p3 <- concat <$> traverse (collectGroupPart . locValue) (AST.selectGroupBy sc)
             p4 <- maybe (Just []) (collectExprColParts ctx . locValue) (AST.selectHaving sc)
-            p5 <-
-                concat
-                    <$> traverse (collectExprColParts ctx . locValue . AST.orderExpr . locValue) (AST.queryOrderBy query)
+            p5 <- case AST.queryOrderBy query of
+                Just (L _ AST.OrderByAll {}) ->
+                    concat
+                        <$> traverse (collectExprColParts ctx . locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
+                _ ->
+                    concat
+                        <$> traverse (collectExprColParts ctx . locValue . AST.orderExpr . locValue) (AST.queryOrderItems query)
             pure (p1 ++ p2 ++ p3 ++ p4 ++ p5)
 
         collectFromJoinParts (L _ tr) = concat <$> traverse (collectJoinParts . locValue) (AST.tableRefJoins tr)

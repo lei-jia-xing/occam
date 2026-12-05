@@ -68,6 +68,16 @@ tests =
             testUpdateAndDeleteEdits
         , testCase "set operations emit left and right simplification edits" testSetOperationEdits
         , testCase "DISTINCT, GROUP BY, and ORDER BY emit expected edits" testDistinctGroupOrderEdits
+        , testCase "DuckDB ORDER BY ALL removes the entire clause, not a sort expression" $ do
+            let sql = "SELECT x,y FROM t ORDER BY ALL DESC NULLS FIRST LIMIT 2;"
+            (_, edits) <- firstUnitEdits DuckDB False sql
+            edit <- requireEdit "remove-order_by" edits
+            let start = parserEditStart edit
+                removed = BS.take (parserEditEnd edit - start) (BS.drop start sql)
+            assertEqual "full clause span" "ORDER BY ALL DESC NULLS FIRST" removed
+            candidate <- applyEdit sql edit
+            assertBool "LIMIT stays" ("LIMIT 2" `BS.isInfixOf` candidate)
+            assertReparses DuckDB sql "remove-order_by" candidate
         , testCase "window specification emits empty, clause, and item edits" testWindowSpecEdits
         , testCase "CAST, ::, and TRY_CAST emit simplify-cast edits" testCastSimplificationEdits
         , testCase "window partition deletion skips nested ORDER BY" testWindowPartitionNestedOrderBy

@@ -91,7 +91,12 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     forM_ (singleCteQuery q) (liftInnerQuery ctx qAbs "promote-cte-body")
     forM_ (plainDerivedQuery q) (liftInnerQuery ctx qAbs "unwrap-derived-query")
     forM_ (AST.queryWith q) withClauseEdits
-    let orderBy = AST.queryOrderBy q
+    forM_ (AST.queryOrderBy q) \case
+        L orderSpan AST.OrderByAll {} ->
+            let (s, e) = absTuple ctx orderSpan
+             in addClauseEdit SafeClause s e "" "remove-order_by"
+        _ -> pure ()
+    let orderBy = AST.queryOrderItems q
     unless (null orderBy) do
         forM_ ((,) <$> orderByExprsSpan ctx ti orderBy <*> mQueryScope) \(body, scope) ->
             clauseEditComplete

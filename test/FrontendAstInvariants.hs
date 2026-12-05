@@ -75,6 +75,7 @@ deriving instance Data OrderItem
 deriving instance Data SortDirection
 deriving instance Data NullsOrder
 deriving instance Data Query
+deriving instance Data QueryOrdering
 deriving instance Data WithClause
 deriving instance Data Cte
 deriving instance Data CteSearch
