@@ -310,6 +310,7 @@ data JoinClause = JoinClause
 -- | Join family; parameterized ASOF/ARRAY forms retain their directional modifier.
 data JoinKind
     = JoinInner
+    | JoinStraight
     | JoinLeft
     | JoinRight
     | JoinFull

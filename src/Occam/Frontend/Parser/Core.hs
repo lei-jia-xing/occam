@@ -710,6 +710,7 @@ tokenStartsBareAliasP mt = case mt of
                 "INDEXED" | isSupported (qryIndexedBy qry) -> not <$> wordIsAt 1 "BY"
                 "POSITIONAL" | isSupported (qryJoinPositional qry) -> not <$> wordIsAt 1 "JOIN"
                 "ASOF" -> pure (not (isSupported (qryJoinAsof qry)))
+                "STRAIGHT_JOIN" -> pure (not (isSupported (qryJoinStraight qry)))
                 "FULL" | not (isSupported (qryJoinFull qry)) -> pure True
                 "FORMAT" -> pure (not (isSupported (qryFormat qry)))
                 "LOCK" | isSupported (lockInShareMode (qryRowLocking qry)) -> pure False

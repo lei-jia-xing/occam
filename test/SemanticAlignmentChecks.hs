@@ -91,6 +91,7 @@ tests extraOracles =
           , mysqlFamilyPipesModeTests
           , mysqlFamilyCascadeTriggerTests
           , mysqlFamilyInsertSourceTests
+          , mysqlStraightJoinDependencyTests
           , mysqlShareModeEditTests
           , clickhouseMergeModelTests
           ]
@@ -1971,6 +1972,33 @@ mysqlFamilyInsertSourceTests =
                 _ -> assertFailure "expected one VALUE unit"
         | dialect <- [MySQL, MariaDB]
         ]
+
+mysqlStraightJoinDependencyTests :: TestTree
+mysqlStraightJoinDependencyTests =
+    testGroup
+        "MySQL-family STRAIGHT_JOIN read dependencies"
+        [ check MySQL "ON a.k=b.k"
+        , check MySQL "USING (k)"
+        , check MariaDB ""
+        ]
+    where
+        check dialect constraint =
+            testCase (show dialect <> " " <> BSC.unpack constraint) $ do
+                let joinText = if BSC.null constraint then "NATURAL STRAIGHT_JOIN" else "STRAIGHT_JOIN"
+                    sql =
+                        BSC.unlines
+                            [ "CREATE TABLE a(k INT, x INT);"
+                            , "CREATE TABLE b(k INT, y INT);"
+                            , "INSERT INTO a VALUES (1,9);"
+                            , "INSERT INTO b VALUES (0,8);"
+                            , "UPDATE b SET k=1;"
+                            ]
+                    select = "SELECT a.x FROM a " <> joinText <> " b " <> constraint <> ";"
+                    view = "CREATE VIEW joined AS " <> select <> "\nSELECT x FROM joined;"
+                forM_ [(select, 6), (view, 7)] $ \(query, root) -> do
+                    (_, graph, deps, _) <- parseAndSlice dialect (sql <> query) root
+                    assertBool "no global parse barrier" (not (graphHasGlobalBarrier graph))
+                    assertBool "the RHS update controls result membership" (IntSet.member 5 deps)
 
 mysqlShareModeEditTests :: TestTree
 mysqlShareModeEditTests =

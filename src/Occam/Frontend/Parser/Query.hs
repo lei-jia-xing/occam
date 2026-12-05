@@ -21,7 +21,7 @@ module Occam.Frontend.Parser.Query (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (unless, when)
+import Control.Monad (unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Control.Monad.Trans.State.Strict (gets)
@@ -830,6 +830,7 @@ parseTableRef = withLocated do
                 Nothing -> False
                 Just w ->
                     wordIn ["JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "NATURAL", "ARRAY", "GLOBAL"] w
+                        || (isSupported (qryJoinStraight qryGram) && asciiEqCI "STRAIGHT_JOIN" w)
                         || (isSupported (qryJoinFull qryGram) && asciiEqCI "FULL" w)
                         || (isSupported (qryJoinPositional qryGram) && asciiEqCI "POSITIONAL" w)
                         || (isSupported (qryJoinAsof qryGram) && asciiEqCI "ASOF" w)
@@ -900,7 +901,7 @@ parseJoinClause = withLocated do
         (\(L sp _) -> requireSupport (qryJoinClickHouseModifiers . gramQuery) sp "join strictness")
         strictness
     ParsedJoinKind {pjkKind = kind, pjkExplicitInner = explicitInner, pjkAsofBeforeDir = asofBeforeDir} <-
-        parseJoinKind
+        parseJoinKind natural
     let isJoinArray (JoinArray _) = True
         isJoinArray _ = False
     traverse_
@@ -966,6 +967,7 @@ parseJoinClause = withLocated do
 
         needsCondition qryGram = \case
             JoinInner -> qryJoinInnerNeedsCondition qryGram
+            JoinStraight -> False
             JoinLeft -> qryJoinOuterNeedsCondition qryGram
             JoinRight -> qryJoinOuterNeedsCondition qryGram
             JoinFull -> qryJoinOuterNeedsCondition qryGram
@@ -980,9 +982,14 @@ data ParsedJoinKind = ParsedJoinKind
     , pjkAsofBeforeDir :: !Bool
     }
 
-parseJoinKind :: P ParsedJoinKind
-parseJoinKind = evalContT do
+parseJoinKind :: Bool -> P ParsedJoinKind
+parseJoinKind natural = evalContT do
     onWord "JOIN" (pure (ParsedJoinKind JoinInner False False))
+    onWordTok "STRAIGHT_JOIN" \tok -> do
+        _ <- requireSupport (qryJoinStraight . gramQuery) (locSpan tok) "STRAIGHT_JOIN"
+        when natural $
+            void (requireSupport (qryJoinNaturalStraight . gramQuery) (locSpan tok) "NATURAL STRAIGHT_JOIN")
+        pure (ParsedJoinKind JoinStraight False False)
     onWord "INNER" (expectWordCI "JOIN" $> ParsedJoinKind JoinInner True False)
     onWordTok "LEFT" \tok -> evalContT do
         onWord "ARRAY" do

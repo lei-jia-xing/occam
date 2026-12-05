@@ -854,11 +854,21 @@ visitTableRef ref = do
         traverse_ visitLocatedExpr (AST.tableSampleRepeatable smp)
         traverse_ visitLocatedExpr (AST.tableSampleOffset smp)
     forM_ (AST.tableRefJoins ref) \(L _ j) -> do
+        let modelsStraightReads = nested == 0 && AST.joinKind j == AST.JoinStraight
         case AST.joinTarget j of
             AST.JoinTargetTable (L _ tr) -> visitTableRef tr
             AST.JoinTargetArray items -> traverse_ (visitLocatedExpr . AST.arrayJoinExpr . locValue) items
         case AST.joinConstraint j of
             Just (AST.JoinOn e) -> visitLocatedExpr e
+            Just (AST.JoinUsing cols) | modelsStraightReads -> do
+                ctx <- gets vsContext
+                scope <- currentAliasScope
+                -- A USING key is read on both sides, even if neither is projected.
+                let keys = [([canonicalIdentText ctx IdentColumn p], scope) | L _ p <- cols]
+                modify' (\s -> s {vsColumns = keys ++ vsColumns s})
+            Nothing | AST.joinNatural j && modelsStraightReads -> do
+                scope <- currentAliasScope
+                modify' (\s -> s {vsWholeRows = WholeRowProjection [] scope : vsWholeRows s})
             _ -> pure ()
 
 recordIndexHint :: AST.Name -> Maybe (Located AST.SqliteIndexHint) -> VisitM ()
@@ -1399,7 +1409,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
             isPlainTableRef tr
                 && all isPlainJoin (AST.tableRefJoins tr)
         isPlainJoin (L _ j) = case AST.joinTarget j of
-            AST.JoinTargetTable (L _ tr) -> isPlainTableRef tr
+            AST.JoinTargetTable tr -> isPlainFromItem tr
             AST.JoinTargetArray _ -> False
 
         itemLineage relations colScope outCol (L _ item) =
@@ -1440,10 +1450,18 @@ extractViewLineage ctx query mExplicitCols visitor excluded
             pure (p1 ++ p2 ++ p3 ++ p4 ++ p5)
 
         collectFromJoinParts (L _ tr) = concat <$> traverse (collectJoinParts . locValue) (AST.tableRefJoins tr)
-        collectJoinParts j = case AST.joinConstraint j of
-            Just (AST.JoinOn (L _ e)) -> collectExprColParts ctx e
-            Just (AST.JoinUsing cols) -> Just [[locValue c] | c <- cols]
-            Nothing -> Just []
+        collectJoinParts j = do
+            -- The matching column set of NATURAL STRAIGHT_JOIN is implicit.
+            -- Do not narrow the view's dependencies to enumerated columns.
+            guard (not (AST.joinKind j == AST.JoinStraight && AST.joinNatural j))
+            own <- case AST.joinConstraint j of
+                Just (AST.JoinOn (L _ e)) -> collectExprColParts ctx e
+                Just (AST.JoinUsing cols) -> Just [[locValue c] | c <- cols]
+                Nothing -> Just []
+            inner <- case AST.joinTarget j of
+                AST.JoinTargetTable tr -> collectFromJoinParts tr
+                AST.JoinTargetArray _ -> Nothing
+            pure (own ++ inner)
 
         collectGroupPart = \case
             AST.GroupByExpr (L _ e) -> collectExprColParts ctx e
