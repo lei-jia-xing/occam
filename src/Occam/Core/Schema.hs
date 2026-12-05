@@ -26,6 +26,8 @@ module Occam.Core.Schema (
     SourceColumn (..),
     ViewColumnLineage (..),
     ViewDef (..),
+    MaterializedViewPopulation (..),
+    populationReadMode,
     IndexRef (..),
     IndexDef (..),
     TriggerRef (..),
@@ -229,11 +231,23 @@ data ViewColumnLineage = ViewColumnLineage
     }
     deriving (Eq, Show)
 
+-- | Whether a PostgreSQL materialized view can be scanned, regardless of row count.
+data MaterializedViewPopulation = ViewPopulated | ViewUnpopulated
+    deriving (Eq, Show)
+
+populationReadMode :: MaterializedViewPopulation -> ReadMode
+populationReadMode ViewPopulated = ReadData
+populationReadMode ViewUnpopulated = ReadSchema
+
 -- | Normalized view or materialized-view metadata including sources and output lineage.
 data ViewDef = ViewDef
     { viewName :: !Name
     , viewTemporary :: !Bool
     , viewMaterialized :: !Bool
+    , viewPopulation :: !(Maybe MaterializedViewPopulation)
+    -- ^ Present only for PostgreSQL materialized views.
+    , viewDeferredSequenceEffects :: !Bool
+    -- ^ A schema-only definition binds sequence calls whose evaluation is deferred.
     , viewColumns :: ![Ident]
     , viewSources :: ![ReadFact]
     , viewIfNotExists :: !Bool
@@ -508,7 +522,8 @@ data RenameOp
 -- | Materialized-view refresh operation targeting a view name.
 data RefreshOp = RefreshOp
     { refreshTarget :: !NameRef
-    , refreshSourceMode :: !ReadMode
+    , refreshPopulation :: !MaterializedViewPopulation
+    , refreshConcurrently :: !Bool
     }
     deriving (Eq, Show)
 

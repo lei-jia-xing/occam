@@ -15,6 +15,7 @@ module Occam.Frontend.Semantics.Pure (
     dedupPreserve,
     collectAstTypeNames,
     typeNameCoreRefs,
+    createViewPopulation,
 ) where
 
 import Control.Monad (guard)
@@ -28,6 +29,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Occam.Core.Schema qualified as Core
 import Occam.Core.Semantics qualified as Core
+import Occam.Frontend.AST.DDL qualified as AST
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
 import Occam.Frontend.Context (
@@ -51,6 +53,13 @@ import Occam.Parser.Grammar (
  )
 import Occam.Parser.Types (SQLDialect (..))
 import Text.Read (readMaybe)
+
+-- | PostgreSQL defaults to WITH DATA. Other dialects are not modeled here.
+createViewPopulation :: AnalysisContext -> AST.CreateView -> Maybe Core.MaterializedViewPopulation
+createViewPopulation ctx cv
+    | ctxDialect ctx == PostgreSQL && AST.createViewMaterialized cv =
+        Just (if AST.createViewWithData cv == Just False then Core.ViewUnpopulated else Core.ViewPopulated)
+    | otherwise = Nothing
 
 -- | Classification of a table-valued function in @FROM@.
 data TableFunctionKind

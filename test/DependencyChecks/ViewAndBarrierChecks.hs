@@ -151,7 +151,8 @@ checks =
                     , "SELECT a FROM mv;"
                     ]
         let populatedDeps = backwardSlice (StatementId 6) graph
-            emptyDeps = backwardSlice (StatementId 8) graph
+            noDataRefreshDeps = backwardSlice (StatementId 7) graph
+            unscannableDeps = backwardSlice (StatementId 8) graph
         assertBool
             "populated refresh retains the refresh-time source write"
             (has (StatementId 3) populatedDeps && has (StatementId 4) populatedDeps)
@@ -159,11 +160,11 @@ checks =
             "materialized rows do not follow later source writes"
             (not (has (StatementId 5) populatedDeps))
         assertBool
-            "NO DATA refresh retains creation and its schema transition"
-            (all (\sid -> has (StatementId sid) emptyDeps) [1, 2, 7])
+            "the scan retains the transition that made the view unscannable"
+            (all (\sid -> has (StatementId sid) unscannableDeps) [1, 2, 7])
         assertBool
-            "NO DATA refresh discards previous refresh data dependencies"
-            (all (\sid -> not (has (StatementId sid) emptyDeps)) [3, 4, 5])
+            "the NO DATA refresh itself does not read earlier refresh data"
+            (all (\sid -> not (has (StatementId sid) noDataRefreshDeps)) [3, 4, 5])
     , testCase "ambiguous destructive targets preserve possible state across later writes" $ do
         graph <-
             analyzeParsed PostgreSQL $

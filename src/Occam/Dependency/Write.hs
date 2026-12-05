@@ -31,6 +31,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Occam.Core.Schema (
     ConflictAction (..),
     DataWrite (..),
@@ -38,6 +39,7 @@ import Occam.Core.Schema (
     DmlEvent (..),
     ForeignKey (..),
     Ident,
+    MaterializedViewPopulation (..),
     NameRef (..),
     ReadFact (..),
     ReadMode (..),
@@ -50,6 +52,7 @@ import Occam.Core.Schema (
     UpdateScope (..),
     WriteKind (..),
     nameText,
+    populationReadMode,
  )
 import Occam.Core.Semantics (
     BarrierReason (..),
@@ -176,13 +179,13 @@ applyRelationReads session catalog readFact relationKeys eval =
         relationKeys
 
 -- | Apply sequence read dependencies after relation reads.
-applySequenceReads :: Catalog -> [SequenceKey] -> Eval -> Eval
-applySequenceReads catalog sequenceKeys eval =
+applySequenceReads :: Catalog -> ReadMode -> [SequenceKey] -> Eval -> Eval
+applySequenceReads catalog mode sequenceKeys eval =
     Foldable.foldl'
         ( \current key ->
             addTouches
                 (sequenceTouchKeys key)
-                (addDeps (sequenceReadDeps catalog key) current)
+                (addDeps (sequenceDeps catalog key (mode /= ReadSchema)) current)
         )
         eval
         sequenceKeys
@@ -205,6 +208,33 @@ unresolvedReadBarriers session catalog readFact relationKeys =
             , Map.member sourceKey (catalogRelations catalog)
             ]
     ]
+
+{- | Scans of ordinary views also scan their live sources. A materialized
+view is a snapshot: a scan never reaches through it to its definition.
+-}
+unpopulatedReadSources :: Catalog -> ReadMode -> [RelationKey] -> Set RelationKey
+unpopulatedReadSources _ ReadSchema _ = Set.empty
+unpopulatedReadSources catalog _ keys = go Set.empty keys
+    where
+        go _ [] = Set.empty
+        go seen (key : rest)
+            | Set.member key seen = go seen rest
+            | otherwise =
+                let seen' = Set.insert key seen
+                 in case lookupRelation catalog key of
+                        Just relation
+                            | relViewPopulation relation == Just ViewUnpopulated ->
+                                Set.insert key (go seen' rest)
+                            | relKind relation == ViewRelation ->
+                                go seen' (Set.toList (relSources relation) ++ rest)
+                        _ -> go seen' rest
+
+populationBarrier :: RelationKey -> Text -> ScopedBarrier
+populationBarrier key detail =
+    ScopedBarrier
+        (RelationScope (NameRef (relationKeyName key) (relationKeyTemp key)))
+        MaterializedViewPopulationBarrier
+        (Just detail)
 
 -- | Append inherited barriers in their existing extraction order.
 addReadBarriers :: [ScopedBarrier] -> Eval -> Eval
@@ -234,13 +264,21 @@ processReadWith resolveRelKeys eval readFact =
                 (resolveSequenceKeys session catalog (readSource readFact))
      in eval
             & applyRelationReads session catalog readFact relationKeys
-            & applySequenceReads catalog sequenceKeys
+            & applySequenceReads catalog (readMode readFact) sequenceKeys
             & addReadBarriers (unresolvedReadBarriers session catalog readFact relationKeys)
+            & addReadBarriers
+                [ populationBarrier key "scan of an unpopulated materialized view"
+                | sessViewsBoundToRelations session
+                , key <- Set.toList (unpopulatedReadSources catalog (readMode readFact) relationKeys)
+                ]
             & finishRead session relationKeys sequenceKeys readFact
 
 -- | Dependency edges incurred when reading or incrementing a sequence.
 sequenceReadDeps :: Catalog -> SequenceKey -> Set StatementId
-sequenceReadDeps catalog key =
+sequenceReadDeps catalog key = sequenceDeps catalog key True
+
+sequenceDeps :: Catalog -> SequenceKey -> Bool -> Set StatementId
+sequenceDeps catalog key withData =
     case Map.lookup key (catalogSequences catalog) of
         Nothing -> Set.empty
         Just state ->
@@ -250,7 +288,7 @@ sequenceReadDeps catalog key =
                     , sequenceRestoredBy state
                     ]
                 )
-                `Set.union` sequenceWrites state
+                `Set.union` (if withData then sequenceWrites state else Set.empty)
 
 -- Trigger matching
 
@@ -655,28 +693,60 @@ applyParentActions sid key kind columns = do
 
 -- Refresh
 processRefresh :: StatementId -> RefreshOp -> State Eval ()
-processRefresh sid refresh = do
-    initial <- get
-    let session = evalSession initial
-        catalog = evalCatalog initial
-        keys =
-            filter
-                (`Map.member` catalogRelations catalog)
-                (resolveRelationKeys session catalog (refreshTarget refresh))
-    case keys of
-        _ : _ : _ -> modify' ambiguousMutation
-        [] -> pure ()
-        [key] -> do
-            current <- get
-            let currentCatalog = evalCatalog current
-                relation = fromMaybe (newRelation TableRelation) (lookupRelation currentCatalog key)
-                mode = refreshSourceMode refresh
-                deps = relationReadDeps session currentCatalog key ReadSchema [] False
-                sourceReads = [readFact {readMode = mode} | readFact <- relSourceReads relation]
+processRefresh sid refresh =
+    modify' $ \eval ->
+        let session = evalSession eval
+            catalog = evalCatalog eval
+            keys =
+                [ (key, relation)
+                | key <- resolveRelationKeys session catalog (refreshTarget refresh)
+                , Just relation <- [lookupRelation catalog key]
+                ]
+         in case keys of
+                _ : _ : _ -> ambiguousMutation eval
+                [] -> eval
+                [(key, relation)] -> refreshRelation session catalog key relation eval
+    where
+        population = refreshPopulation refresh
+        mode = populationReadMode population
+        concurrently = refreshConcurrently refresh
+
+        refreshRelation session catalog key relation eval
+            | relKind relation /= MaterializedViewRelation =
+                addBarrier
+                    ( ScopedBarrier
+                        (RelationScope (refreshTarget refresh))
+                        UnknownViewBarrier
+                        (Just "refresh target is not a materialized view")
+                    )
+                    withTarget
+            | concurrently
+                && (population == ViewUnpopulated || relViewPopulation relation == Just ViewUnpopulated) =
+                addBarrier
+                    (populationBarrier key "CONCURRENTLY requires a populated materialized view and WITH DATA")
+                    withTarget
+            | otherwise =
+                if Set.null unpopulated
+                    then fenceDeferredSequences (withSources {evalCatalog = insertRelation key refreshed catalog})
+                    else withSources
+            where
+                targetDeps =
+                    relationReadDeps session catalog key ReadSchema [] False
+                        `Set.union` (if concurrently then relDataWrites relation else Set.empty)
+                withTarget = addTouches (relationTouchKeys key) (addDeps targetDeps eval)
                 bound = viewSourcesBound session (relKind relation)
                 resolveSource
                     | bound = \s c -> storedViewSourceKeys s c (relationKeyTemp key) relation
                     | otherwise = resolveRelationKeys
+                sourceReads = [readFact {readMode = mode} | readFact <- relSourceReads relation]
+                unpopulated =
+                    unpopulatedReadSources
+                        catalog
+                        mode
+                        [ sourceKey
+                        | readFact <- sourceReads
+                        , sourceKey <- resolveSource session catalog (readSource readFact)
+                        ]
                 unresolved =
                     [ ScopedBarrier
                         (RelationScope reference)
@@ -685,14 +755,19 @@ processRefresh sid refresh = do
                     | bound && mode == ReadData
                     , reference <- Set.toList (relUnresolvedSources relation)
                     ]
-                relation1 =
+                withSources =
+                    addReadBarriers unresolved (Foldable.foldl' (processReadWith resolveSource) withTarget sourceReads)
+                -- Stored sequence expressions are not replayed as exact catalog
+                -- effects yet. Only a data refresh can evaluate them.
+                fenceDeferredSequences
+                    | mode == ReadData && relDeferredSequenceEffects relation =
+                        addBarrier
+                            (ScopedBarrier GlobalScope UnknownStatementBarrier (Just "unmodeled refresh-time sequence effects"))
+                    | otherwise = id
+                refreshed =
                     relation
-                        { relDataWrites = Set.singleton sid
+                        { relViewPopulation = population <$ relViewPopulation relation
+                        , relDataWrites = Set.singleton sid
                         , relCardinalityWrites = Set.singleton sid
                         , relColumnWrites = Map.empty
                         }
-            modify' $ \eval ->
-                addReadBarriers unresolved (Foldable.foldl' (processReadWith resolveSource) eval sourceReads)
-            modify' $ \evalReads ->
-                let evalWithDeps = addTouches (relationTouchKeys key) (addDeps deps evalReads)
-                 in evalWithDeps {evalCatalog = insertRelation key relation1 currentCatalog}

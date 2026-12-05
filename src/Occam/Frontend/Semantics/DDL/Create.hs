@@ -73,7 +73,12 @@ import Occam.Frontend.Semantics.Facts (
     replaceFactBarriers,
  )
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
-import Occam.Frontend.Semantics.Pure (dedupPreserve, indexColumnIdent, typeNameCoreRefs)
+import Occam.Frontend.Semantics.Pure (
+    createViewPopulation,
+    dedupPreserve,
+    indexColumnIdent,
+    typeNameCoreRefs,
+ )
 import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
@@ -578,12 +583,17 @@ createViewFacts ::
     VisitorState ->
     AST.CreateStmt ->
     AST.CreateView ->
+    Bool ->
     Core.SemanticFacts ->
     Core.SemanticFacts
-createViewFacts analyzeStmt ctx visitor createStmt cv baseFacts =
+createViewFacts analyzeStmt ctx visitor createStmt cv deferredSequences baseFacts =
     let excluded = [locSpan (AST.createViewName cv)]
         materialized = AST.createViewMaterialized cv
-        sourceMode = if materialized then Core.ReadData else Core.ReadSchema
+        population = createViewPopulation ctx cv
+        sourceMode
+            | Just state <- population = Core.populationReadMode state
+            | materialized = Core.ReadData
+            | otherwise = Core.ReadSchema
         nested = case AST.createViewBody cv of
             AST.ViewBodyQuery q -> analyzeNested analyzeStmt ctx False (AST.StatementQuery q)
             AST.ViewBodyOpaque _ -> []
@@ -595,14 +605,14 @@ createViewFacts analyzeStmt ctx visitor createStmt cv baseFacts =
             | not materialized && not (null nested)
             ]
         sources = visitorReads visitor excluded sourceMode
-        (ops', defBarriers) = viewCatalogEffects ctx visitor excluded createStmt cv sources
+        (ops', defBarriers) = viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequences sources
         barriers' =
             addUnmodeledBarriers
                 visitor
                 excluded
                 (Core.factBarriers baseFacts ++ nonMatCteBarriers ++ defBarriers)
         facts = appendFactOps ops' (replaceFactBarriers barriers' baseFacts)
-     in if materialized then mergeNested facts nested else facts
+     in if sourceMode == Core.ReadData then mergeNested facts nested else facts
 
 viewCatalogEffects ::
     AnalysisContext ->
@@ -610,9 +620,11 @@ viewCatalogEffects ::
     [ByteSpan] ->
     AST.CreateStmt ->
     AST.CreateView ->
+    Maybe Core.MaterializedViewPopulation ->
+    Bool ->
     [Core.ReadFact] ->
     ([Core.CatalogOp], [Core.ScopedBarrier])
-viewCatalogEffects ctx visitor excluded createStmt cv sources =
+viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequences sources =
     case definitionName ctx (AST.createTemp createStmt) (locValue (AST.createViewName cv)) of
         Just (name, temporary) ->
             let explicitCols =
@@ -626,6 +638,8 @@ viewCatalogEffects ctx visitor excluded createStmt cv sources =
                         { Core.viewName = name
                         , Core.viewTemporary = temporary
                         , Core.viewMaterialized = AST.createViewMaterialized cv
+                        , Core.viewPopulation = population
+                        , Core.viewDeferredSequenceEffects = deferredSequences
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
                         , Core.viewIfNotExists = AST.createViewIfNotExists cv

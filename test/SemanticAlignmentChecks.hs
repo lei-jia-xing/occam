@@ -968,6 +968,144 @@ postgresSemanticTests =
             assertBool "refresh still needs the original source schema" (Set.member (StatementId 3) refreshDeps)
             assertBool "refresh does not read from the decoy schema or either table's data" $
                 IntSet.null (IntSet.intersection deps (IntSet.fromList [4, 7, 8, 9]))
+        , testCase "PostgreSQL WITH NO DATA binds transitive view schema without scanning" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(x int);"
+                        , "INSERT INTO t VALUES(7);"
+                        , "CREATE VIEW v AS SELECT x FROM t;"
+                        , "CREATE MATERIALIZED VIEW mv AS SELECT x FROM v WITH NO DATA;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+            assertBool "source schemas are kept" (all (`IntSet.member` deps) [1, 3])
+            assertBool "earlier rows are unused" (not (IntSet.member 2 deps))
+            assertEqual "schema binding does not fence" 0 (graphBarrierStatements graph)
+        , testCase "PostgreSQL WITH NO DATA keeps the bound sequence, not its last value" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SEQUENCE s;"
+                        , "SELECT pg_catalog.nextval('s');"
+                        , "CREATE MATERIALIZED VIEW mv AS SELECT pg_catalog.nextval('s') AS x WITH NO DATA;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 3
+            assertEqual "binding the sequence does not fence" 0 (graphBarrierStatements graph)
+            assertBool
+                "keep the sequence definition but not the earlier nextval"
+                (IntSet.member 1 deps && not (IntSet.member 2 deps))
+        , testCase "PostgreSQL only a data refresh fences deferred sequence calls" $
+            forM_ [("WITH DATA", True), ("WITH NO DATA", False)] $ \(clause, evaluatesSequence) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE SEQUENCE s;"
+                            , "CREATE MATERIALIZED VIEW mv AS SELECT pg_catalog.nextval('s') AS x WITH NO DATA;"
+                            , "REFRESH MATERIALIZED VIEW mv " <> clause <> ";"
+                            , "SELECT pg_catalog.nextval('s');"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+                assertEqual "only data refresh needs a fence" evaluatesSequence (graphHasGlobalBarrier graph)
+                assertEqual
+                    "nextval keeps only the refresh that advances the sequence"
+                    evaluatesSequence
+                    (IntSet.member 3 deps)
+        , testCase "PostgreSQL unpopulated views fence scans, including live views and cardinality reads" $
+            forM_ ["SELECT x FROM mv;", "SELECT count(*) FROM live;", "SELECT EXISTS (SELECT 1 FROM live);"] $ \query -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(x int);"
+                            , "INSERT INTO t VALUES(7);"
+                            , "CREATE MATERIALIZED VIEW mv AS SELECT x FROM t WITH NO DATA;"
+                            , "CREATE VIEW live AS SELECT x FROM mv;"
+                            , query
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+                assertEqual "only the failing scan is fenced" 1 (graphBarrierStatements graph)
+                assertBool
+                    "scan keeps the definition, not its unused rows"
+                    (IntSet.member 3 deps && not (IntSet.member 2 deps))
+                assertBool "not a global fence" (not (graphHasGlobalBarrier graph))
+        , testCase "PostgreSQL REFRESH WITH DATA repopulates even when the result has zero rows" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(x int);"
+                        , "CREATE MATERIALIZED VIEW mv AS SELECT x FROM t;"
+                        , "CREATE VIEW live AS SELECT x FROM mv;"
+                        , "REFRESH MATERIALIZED VIEW mv WITH NO DATA;"
+                        , "REFRESH MATERIALIZED VIEW mv WITH DATA;"
+                        , "SELECT count(*) FROM live;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 6
+            assertEqual "a populated empty view is scannable" 0 (graphBarrierStatements graph)
+            assertBool "count retains the populated refresh" (IntSet.member 5 deps)
+            assertBool "replacement does not need the prior unpopulated state" (not (IntSet.member 4 deps))
+        , testCase "PostgreSQL REFRESH WITH NO DATA makes the view unscannable until rollback or refresh" $ do
+            let statements =
+                    [ "CREATE TABLE t(x int);"
+                    , "INSERT INTO t VALUES(7);"
+                    , "CREATE MATERIALIZED VIEW mv AS SELECT x FROM t;"
+                    , "BEGIN;"
+                    , "REFRESH MATERIALIZED VIEW mv WITH NO DATA;"
+                    ]
+            (_, failed, failedDeps, _) <-
+                parseAndSlice PostgreSQL (BSC.unlines (statements ++ ["SELECT x FROM mv;"])) 6
+            assertEqual "scan after the NO DATA refresh fences" 1 (graphBarrierStatements failed)
+            assertBool "failed scan needs the population change" (IntSet.member 5 failedDeps)
+            (_, restored, deps, _) <-
+                parseAndSlice PostgreSQL (BSC.unlines (statements ++ ["ROLLBACK;", "SELECT x FROM mv;"])) 7
+            assertEqual "the rollback restores the populated view" 0 (graphBarrierStatements restored)
+            assertBool
+                "the scan depends on rollback and the original rows"
+                (all (`IntSet.member` deps) [2, 3, 6])
+        , testCase "PostgreSQL CONCURRENTLY cannot turn an unpopulated view into a populated one" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x WITH NO DATA;"
+                        , "CREATE UNIQUE INDEX mv_unique ON mv(x);"
+                        , "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;"
+                        , "SELECT x FROM mv;"
+                        ]
+            (_, graph, _, _) <- parseAndSlice PostgreSQL sql 4
+            assertEqual
+                "both the invalid refresh and the still-unpopulated scan fence"
+                2
+                (graphBarrierStatements graph)
+        , testCase "PostgreSQL CONCURRENTLY retains the refresh that first populated the view" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x WITH NO DATA;"
+                        , "CREATE UNIQUE INDEX mv_unique ON mv(x);"
+                        , "REFRESH MATERIALIZED VIEW mv;"
+                        , "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+            assertEqual
+                "a concurrent refresh of a populated view does not fence"
+                0
+                (graphBarrierStatements graph)
+            assertBool "cannot drop the initial nonconcurrent refresh" (IntSet.member 3 deps)
+        , testCase "PostgreSQL refresh against an unpopulated source does not populate the target" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE MATERIALIZED VIEW src AS SELECT 1 AS x WITH NO DATA;"
+                        , "CREATE MATERIALIZED VIEW mv AS SELECT x FROM src WITH NO DATA;"
+                        , "REFRESH MATERIALIZED VIEW mv;"
+                        , "SELECT x FROM mv;"
+                        ]
+            (_, graph, _, _) <- parseAndSlice PostgreSQL sql 4
+            assertEqual
+                "the refresh and scan both fail, but the schema-only create does not"
+                2
+                (graphBarrierStatements graph)
+        , testCase "PostgreSQL reads of populated snapshots do not traverse an unpopulated source" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE MATERIALIZED VIEW src AS SELECT 1 AS x;"
+                        , "CREATE MATERIALIZED VIEW mv AS SELECT x FROM src;"
+                        , "REFRESH MATERIALIZED VIEW src WITH NO DATA;"
+                        , "SELECT x FROM mv;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+            assertEqual "both materialized views were scannable when read" 0 (graphBarrierStatements graph)
+            assertBool "no dependency through the saved snapshot" (not (IntSet.member 3 deps))
         , testCase "PostgreSQL view projection stays bound after search_path changes" $ do
             let sql =
                     BSC.unlines

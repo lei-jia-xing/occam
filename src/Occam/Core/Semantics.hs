@@ -229,6 +229,7 @@ data BarrierReason
     | UnsupportedTriggerBodyBarrier
     | UnsupportedTransactionBarrier
     | UnresolvedViewSourceBarrier
+    | MaterializedViewPopulationBarrier
     | WriteThroughViewBarrier
     | OpaqueTriggerBodyBarrier
     | UnmodeledRelationSourceBarrier

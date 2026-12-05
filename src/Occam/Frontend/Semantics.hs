@@ -62,7 +62,7 @@ import Occam.Frontend.Semantics.DML (
  )
 import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps, replaceFactBarriers)
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
-import Occam.Frontend.Semantics.Pure (dedupPreserve)
+import Occam.Frontend.Semantics.Pure (createViewPopulation, dedupPreserve)
 import Occam.Frontend.Semantics.Query (
     RelationUse (..),
     VisitorState (..),
@@ -117,7 +117,13 @@ analyzeStatement ctx stmt =
         isPlainExplain = case stmt of
             AST.StatementExplain _ -> True
             _ -> False
+        schemaOnlyMatView = case stmt of
+            AST.StatementCreate (L _ create)
+                | AST.CreateViewObject cv <- locValue (AST.createObject create) ->
+                    createViewPopulation ctx cv == Just Core.ViewUnpopulated
+            _ -> False
         needSharedSeqs = case stmt of
+            AST.StatementCreate _ -> schemaOnlyMatView
             AST.StatementQuery _ -> True
             AST.StatementPivot _ -> True
             AST.StatementInsert _ -> True
@@ -142,14 +148,20 @@ analyzeStatement ctx stmt =
             Just s -> s
             Nothing -> sequenceEffectsForStatement ctx stmt
         seqTransactional = semSequenceTransactional (dialectSemantics (ctxProfile ctx))
-        seqOps =
-            [ Core.WriteSequenceOp (Core.SequenceWrite s seqTransactional)
-            | s <- seqWrites seqState
-            ]
-                ++ [ Core.ReadOp (Core.ReadFact s Core.ReadData [] False)
-                   | s <- seqReads seqState
-                   ]
+        seqOps
+            | schemaOnlyMatView =
+                [ Core.ReadOp (Core.ReadFact s Core.ReadSchema [] False)
+                | s <- dedupPreserve (seqReads seqState ++ seqWrites seqState)
+                ]
+            | otherwise =
+                [ Core.WriteSequenceOp (Core.SequenceWrite s seqTransactional)
+                | s <- seqWrites seqState
+                ]
+                    ++ [ Core.ReadOp (Core.ReadFact s Core.ReadData [] False)
+                       | s <- seqReads seqState
+                       ]
         allowsDeferredCall = case stmt of
+            AST.StatementCreate _ -> schemaOnlyMatView
             AST.StatementQuery _ -> True
             AST.StatementPivot _ -> True
             AST.StatementInsert _ -> True
@@ -196,7 +208,8 @@ analyzeStatement ctx stmt =
                 , Core.factBarriers = fnBarriers ++ selectIntoOutsideBarriers ++ indexHintBarriers
                 , Core.factReadsSessionConfig = readsSessionConfig stmt || vsHasFunction visitor
                 }
-        (factsWithBody, inertPragma) = dispatchStatement ctx visitor stmt baseFacts
+        deferredSequences = schemaOnlyMatView && not (null (seqReads seqState) && null (seqWrites seqState))
+        (factsWithBody, inertPragma) = dispatchStatement ctx visitor deferredSequences stmt baseFacts
         hasUnmodeledSession =
             not inertPragma
                 && any
@@ -294,10 +307,11 @@ dedupSequenceWrites = reverse . fst . Foldable.foldl' step ([], Set.empty)
 dispatchStatement ::
     AnalysisContext ->
     VisitorState ->
+    Bool ->
     AST.Statement ->
     Core.SemanticFacts ->
     (Core.SemanticFacts, Bool)
-dispatchStatement ctx visitor stmt baseFacts = case stmt of
+dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
     AST.StatementQuery (L _ query) ->
         (queryFacts ctx visitor query baseFacts, False)
     AST.StatementPivot (L _ piv) ->
@@ -315,7 +329,7 @@ dispatchStatement ctx visitor stmt baseFacts = case stmt of
     AST.StatementCopy (L _ cp) ->
         (copyFacts analyzeStatement ctx visitor cp baseFacts, False)
     AST.StatementCreate (L _ cr) ->
-        (createFacts ctx visitor cr baseFacts, False)
+        (createFacts ctx visitor deferredSequences cr baseFacts, False)
     AST.StatementDrop (L _ dr) ->
         (dropFacts ctx dr baseFacts, False)
     AST.StatementAlter (L _ alt) ->
@@ -391,10 +405,11 @@ dispatchStatement ctx visitor stmt baseFacts = case stmt of
     AST.StatementRefreshMaterializedView (L _ rmv) ->
         case relationRef ctx (locValue (AST.refreshName rmv)) of
             Just target ->
-                let mode = if AST.refreshWithData rmv then Core.ReadData else Core.ReadSchema
+                let population = if AST.refreshWithData rmv then Core.ViewPopulated else Core.ViewUnpopulated
+                    refresh = Core.RefreshOp target population (AST.refreshConcurrently rmv)
                  in ( baseFacts
                         { Core.factOps =
-                            Core.factOps baseFacts ++ [Core.RefreshCatalogOp (Core.RefreshOp target mode)]
+                            Core.factOps baseFacts ++ [Core.RefreshCatalogOp refresh]
                         }
                     , False
                     )
@@ -737,10 +752,15 @@ pivotFacts analyzeStmt ctx visitor piv baseFacts =
      in mergeNested facts1 nested
 
 createFacts ::
-    AnalysisContext -> VisitorState -> AST.CreateStmt -> Core.SemanticFacts -> Core.SemanticFacts
-createFacts ctx visitor cr baseFacts = case locValue (AST.createObject cr) of
+    AnalysisContext ->
+    VisitorState ->
+    Bool ->
+    AST.CreateStmt ->
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+createFacts ctx visitor deferredSequences cr baseFacts = case locValue (AST.createObject cr) of
     AST.CreateTableObject ct -> createTableFacts analyzeStatement ctx visitor cr ct baseFacts
-    AST.CreateViewObject cv -> createViewFacts analyzeStatement ctx visitor cr cv baseFacts
+    AST.CreateViewObject cv -> createViewFacts analyzeStatement ctx visitor cr cv deferredSequences baseFacts
     AST.CreateIndexObject ci -> createIndexFacts ctx visitor cr ci baseFacts
     AST.CreateTriggerObject tr -> createTriggerFacts analyzeStatement ctx cr tr baseFacts
     AST.CreateSequenceObject cs -> createSequenceFacts ctx cr cs baseFacts
