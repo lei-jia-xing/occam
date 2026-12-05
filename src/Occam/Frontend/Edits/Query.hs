@@ -88,7 +88,8 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     let ByteSpan unitStart unitEnd = ctxUnitSpan ctx
         qAbs = absTuple ctx qSp
         mQueryScope = querySourceScope unitStart unitEnd ti qAbs
-    forM_ (singleCteQuery q) (liftInnerQuery ctx qAbs "promote-cte-body")
+    unless (AST.queryHasOrderFill q) $
+        forM_ (singleCteQuery q) (liftInnerQuery ctx qAbs "promote-cte-body")
     forM_ (plainDerivedQuery q) (liftInnerQuery ctx qAbs "unwrap-derived-query")
     forM_ (AST.queryWith q) withClauseEdits
     forM_ (AST.queryOrderBy q) \case
@@ -97,7 +98,7 @@ visitQuery visitStmt isTopProj (L qSp q) = do
              in addClauseEdit SafeClause s e "" "remove-order_by"
         _ -> pure ()
     let orderBy = AST.queryOrderItems q
-    unless (null orderBy) do
+    unless (null orderBy || AST.queryHasOrderFill q) do
         forM_ ((,) <$> orderByExprsSpan ctx ti orderBy <*> mQueryScope) \(body, scope) ->
             clauseEditComplete
                 SafeClause
@@ -133,7 +134,7 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     -- Visit children in Rust sqlparser Visit order.
     forM_ (AST.queryWith q) (visitWithClause visitStmt)
     visitQueryBody visitStmt isTopProj (AST.queryBody q)
-    forM_ orderBy (visitExpr (visitQuery visitStmt False) . AST.orderExpr . locValue)
+    forM_ (AST.queryOrderExpressions q) (visitExpr (visitQuery visitStmt False))
     forM_ (AST.queryLimit q) \(L _ lc) -> do
         visitExpr (visitQuery visitStmt False) (AST.limitFirst lc)
         traverse_ (visitExpr (visitQuery visitStmt False)) (AST.limitSecond lc)

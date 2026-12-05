@@ -143,6 +143,31 @@ tests =
                 ["LEFT JOIN c ON a.id=c.id"]
                 (map (BSC.dropWhile (== ' ') . sliceEdit sql) joins)
             forM_ joins $ \edit -> applyEdit sql edit >>= assertReparses DuckDB sql "remove-join"
+        , testCase "ClickHouse ORDER BY WITH FILL is not treated as removable sorting" $ do
+            let sql = "SELECT n,p FROM t ORDER BY n WITH FILL FROM 0 TO 4, p LIMIT 3;"
+            (_, edits) <- firstUnitEdits ClickHouse False sql
+            assertBool
+                "never remove FILL as a sort clause or list item"
+                ( not
+                    (any (\edit -> elem (parserEditLabel edit) ["remove-order_by", "remove-order_by_expression"]) edits)
+                )
+            limit <- requireEdit "remove-limit" edits
+            candidate <- applyEdit sql limit
+            assertEqual
+                "LIMIT remains an independent edit"
+                "SELECT n,p FROM t ORDER BY n WITH FILL FROM 0 TO 4, p;"
+                candidate
+            assertReparses ClickHouse sql "remove-limit" candidate
+        , testCase "ClickHouse row synthesis blocks shortcuts that erase the query wrapper" $ do
+            forM_
+                [ ("WITH f AS (SELECT 1 AS n) SELECT n FROM f ORDER BY n WITH FILL FROM 0 TO 3;", "promote-cte-body")
+                , ("SELECT (SELECT 1 ORDER BY 1 WITH FILL FROM 0 TO 3);", "simplify-scalar-subquery")
+                ]
+                \(sql, label) -> do
+                    (_, edits) <- firstUnitEdits ClickHouse False sql
+                    assertBool
+                        "row synthesis is not equivalent to its input"
+                        (not (any ((== label) . parserEditLabel) edits))
         , testCase "JOIN contract: CROSS removal never extends across a filtering join" $ do
             let chained = Join.chainQuery "CROSS JOIN"
             (_, edits) <- firstUnitEdits DuckDB False chained

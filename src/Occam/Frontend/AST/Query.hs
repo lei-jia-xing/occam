@@ -2,7 +2,12 @@
 module Occam.Frontend.AST.Query (
     Query (..),
     QueryOrdering (..),
+    QueryOrderItem (..),
+    OrderFill (..),
     queryOrderItems,
+    queryOrderExpressions,
+    orderingHasFill,
+    queryHasOrderFill,
     WithClause (..),
     Cte (..),
     CteBody (..),
@@ -53,7 +58,7 @@ module Occam.Frontend.AST.Query (
 ) where
 
 import Data.ByteString (ByteString)
-import Data.Maybe (maybeToList)
+import Data.Maybe (catMaybes, isJust, maybeToList)
 import Occam.Frontend.AST.Expr
 import {-# SOURCE #-} Occam.Frontend.AST.Statement (Statement)
 import Occam.Frontend.Span (ByteSpan, Located (..))
@@ -79,15 +84,50 @@ data Query = Query
 
 -- | An explicit sort list or sorting by the entire query output.
 data QueryOrdering
-    = OrderByExpressions ![Located OrderItem]
+    = OrderByExpressions ![Located QueryOrderItem]
     | OrderByAll !(Maybe SortDirection) !(Maybe NullsOrder)
     deriving (Eq, Show)
 
--- | Explicit expressions only. ORDER BY ALL reuses the projected values.
+-- | A query-level sort key. Window and aggregate ORDER BY use plain 'OrderItem'.
+data QueryOrderItem = QueryOrderItem
+    { queryOrderKey :: !(Located OrderItem)
+    , queryOrderFill :: !(Maybe (Located OrderFill))
+    }
+    deriving (Eq, Show)
+
+-- | ClickHouse row synthesis attached to one sort key, in grammar order.
+data OrderFill = OrderFill
+    { orderFillFrom :: !(Maybe (Located Expr))
+    , orderFillTo :: !(Maybe (Located Expr))
+    , orderFillStep :: !(Maybe (Located Expr))
+    }
+    deriving (Eq, Show)
+
+orderingItems :: QueryOrdering -> [Located QueryOrderItem]
+orderingItems (OrderByExpressions items) = items
+orderingItems (OrderByAll _ _) = []
+
+orderingHasFill :: QueryOrdering -> Bool
+orderingHasFill = any (isJust . queryOrderFill . locValue) . orderingItems
+
+queryHasOrderFill :: Query -> Bool
+queryHasOrderFill = maybe False (orderingHasFill . locValue) . queryOrderBy
+
+-- | Sort keys alone, without the row-synthesis expressions.
 queryOrderItems :: Query -> [Located OrderItem]
-queryOrderItems query = case queryOrderBy query of
-    Just (L _ (OrderByExpressions items)) -> items
-    _ -> []
+queryOrderItems = map (queryOrderKey . locValue) . queryOrderingItems
+
+-- | All sort-key and row-synthesis expressions, in source order.
+queryOrderExpressions :: Query -> [Located Expr]
+queryOrderExpressions = concatMap (orderExpressions . locValue) . queryOrderingItems
+    where
+        orderExpressions item =
+            orderExpr (locValue (queryOrderKey item))
+                : maybe [] (fillExpressions . locValue) (queryOrderFill item)
+        fillExpressions (OrderFill from to step) = catMaybes [from, to, step]
+
+queryOrderingItems :: Query -> [Located QueryOrderItem]
+queryOrderingItems = maybe [] (orderingItems . locValue) . queryOrderBy
 
 -- | ClickHouse @LIMIT ... [OFFSET ...] BY exprs@ per-group row-limit clause.
 data LimitByClause = LimitByClause

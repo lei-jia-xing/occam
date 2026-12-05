@@ -443,6 +443,7 @@ data QueryGrammar = QueryGrammar
     , qryGroupByAll :: !Support
     , qryGroupByQuantifier :: !Support
     , qryOrderByAll :: !Support
+    , qryOrderByWithFill :: !Support
     , qryGroupingSetsCubeRollup :: !Support
     , qryPrewhere :: !Support
     , qrySettings :: !Support
@@ -1046,6 +1047,7 @@ defaultBaseGrammar =
                 , qryGroupByAll = Unsupported
                 , qryGroupByQuantifier = Unsupported
                 , qryOrderByAll = Unsupported
+                , qryOrderByWithFill = Unsupported
                 , qryGroupingSetsCubeRollup = Unsupported
                 , qryPrewhere = Unsupported
                 , qrySettings = Unsupported

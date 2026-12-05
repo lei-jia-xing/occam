@@ -148,7 +148,8 @@ functionArgSpan ctx ti (L argSp arg) = case arg of
 scalarLiteralSpan :: AST.Query -> Maybe ByteSpan
 scalarLiteralSpan q = case locValue (AST.queryBody q) of
     AST.QueryBodySelect core
-        | isNothing (AST.selectFrom core)
+        | not (AST.queryHasOrderFill q)
+        , isNothing (AST.selectFrom core)
         , Nothing <- AST.selectWhere core
         , Nothing <- AST.selectSample core
         , [L _ item] <- AST.selectItems core
