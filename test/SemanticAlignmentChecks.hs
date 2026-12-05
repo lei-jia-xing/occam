@@ -3,7 +3,7 @@
 -- | Six-engine live semantic alignment & backward-slice equivalence checks.
 module SemanticAlignmentChecks (tests) where
 
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Data.Aeson (Value (..))
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
@@ -96,6 +96,7 @@ tests extraOracles =
           , mysqlFamilyInsertSourceTests
           , mysqlStraightJoinDependencyTests
           , mysqlShareModeEditTests
+          , limitedDeleteDependencyTests
           , mysqlFamilyRollupModelTests
           , clickhouseMergeModelTests
           , clickhouseOrderFillModelTests
@@ -2425,6 +2426,34 @@ mysqlShareModeEditTests =
                                 ("LOCK IN SHARE MODE" `BSC.isInfixOf` edited)
                         other -> assertFailure ("expected a clause edit: " <> show other)
             _ -> assertFailure "expected one parsed legacy lock query"
+
+limitedDeleteDependencyTests :: TestTree
+limitedDeleteDependencyTests =
+    testGroup
+        "limited DELETE write scope"
+        [ testCase (show dialect <> " keeps earlier updates to surviving rows") $ do
+            let prefix =
+                    BSC.unlines
+                        [ "CREATE TABLE t(id INT PRIMARY KEY,v INT);"
+                        , "INSERT INTO t VALUES (1,0),(2,0);"
+                        , "UPDATE t SET v=8 WHERE id=2;"
+                        ]
+                query = "SELECT v FROM t WHERE id=2;"
+            forM_
+                [("DELETE FROM t ORDER BY id LIMIT 1;", DeleteFilteredRows), ("DELETE FROM t;", DeleteAllRows)]
+                $ \(delete, scope) -> do
+                    let sql = prefix <> delete <> "\n" <> query
+                    (parsed, graph, deps, _) <- parseAndSlice dialect sql 5
+                    assertBool "the statements parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "no global barrier masks the result" (not (graphHasGlobalBarrier graph))
+                    semantics <- singleUnitFacts parsed 4
+                    assertEqual "delete scope in write facts" [DeleteWrite scope] $
+                        [dataWriteKind w | WriteDataOp w <- factOps semantics]
+                    assertBool "the slice keeps DELETE" (IntSet.member 4 deps)
+                    when (scope == DeleteFilteredRows) $
+                        assertBool "limited DELETE keeps the surviving row's UPDATE" (IntSet.member 3 deps)
+        | dialect <- [MySQL, MariaDB, SQLite]
+        ]
 
 mysqlFamilyRollupViewSQL :: ByteString -> ByteString
 mysqlFamilyRollupViewSQL group =

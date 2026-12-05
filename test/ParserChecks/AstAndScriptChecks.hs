@@ -547,6 +547,112 @@ mysqlUpdateTailTests =
             assertEqual "one ORDER item" 1 (length (updateOrderBy u))
             assertBool "LIMIT preserved" (isJust (updateLimit u))
 
+mysqlFamilyDmlLimitTests :: TestTree
+mysqlFamilyDmlLimitTests =
+    testGroup
+        "MySQL-family DML LIMIT counts"
+        [ testCase "UPDATE and DELETE reject both offset spellings at the delimiter" $
+            forM_ [mysqlProfile, mariadbProfile] $ \profile ->
+                forM_ ["UPDATE t SET v=1", "DELETE FROM t"] $ \prefix ->
+                    forM_ [("1 /* comment */, 2", ","), ("? oFfSeT 1", "oFfSeT")] $ \(tailSql, token) ->
+                        reject profile (prefix <> " LIMIT " <> tailSql <> ";") ParseUnexpectedToken token
+        , testCase "one unsigned count or positional parameter keeps its AST and span" $
+            forM_ [mysqlProfile, mariadbProfile] $ \profile ->
+                forM_ ["UPDATE t SET v=1", "DELETE FROM t"] $ \prefix ->
+                    forM_ ["0", "18446744073709551615", "?"] $ \operand -> do
+                        let sql = prefix <> " WHERE id>0 ORDER BY id DESC LIMIT " <> operand <> ";"
+                        checkCount profile sql operand >>= \actual ->
+                            assertEqual
+                                "count expression"
+                                (if operand == "?" then ExprParam ParamPositional "?" else ExprLiteral (Literal LitNumber operand))
+                                actual
+        , testCase "a count is not a general SQL expression" $
+            forM_ [mysqlProfile, mariadbProfile] $ \profile ->
+                forM_
+                    [ ("-1", "-")
+                    , ("+1", "+")
+                    , ("0x10", "0x10")
+                    , ("1.5", "1.5")
+                    , ("1e2", "1e2")
+                    , ("18446744073709551616", "18446744073709551616")
+                    , ("(1)", "(")
+                    , ("CAST(1 AS UNSIGNED)", "(")
+                    , ("1 + 2", "+")
+                    , ("?1", "1")
+                    , ("@n", "@n")
+                    , ("NULL", "NULL")
+                    ]
+                    $ \(operand, token) ->
+                        reject profile ("DELETE FROM t LIMIT " <> operand <> ";") ParseUnexpectedToken token
+        , testCase "routine variable spellings retain names, with row fields only in MariaDB" $ do
+            forM_
+                [ (mysqlProfile, "offset", 1)
+                , (mysqlProfile, "returning", 1)
+                , (mysqlProfile, "cast", 1)
+                , (mysqlProfile, "`desc`", 1)
+                , (mariadbProfile, "`returning`", 1)
+                , (mariadbProfile, "cast", 1)
+                , (mariadbProfile, "bounds.n", 2)
+                ]
+                $ \(profile, operand, nParts) -> do
+                    let sql = "UPDATE t SET v=1 LIMIT " <> operand <> ";"
+                    checkCount profile sql operand >>= \case
+                        ExprColumn (L _ (Name parts)) -> assertEqual "name parts" nParts (length parts)
+                        other -> assertFailure (show other)
+            reject mysqlProfile "DELETE FROM t LIMIT bounds.n;" ParseUnexpectedToken "."
+        , testCase "bare clause keywords are not mistaken for a count" $ do
+            forM_ [mysqlProfile, mariadbProfile] $ \profile ->
+                forM_ ["SELECT", "ASC", "DESC"] $ \token ->
+                    reject profile ("DELETE FROM t LIMIT " <> token <> ";") ParseUnexpectedToken token
+            reject mariadbProfile "DELETE FROM t LIMIT RETURNING id;" ParseUnexpectedToken "RETURNING"
+            reject mariadbProfile "DELETE FROM t LIMIT OFFSET;" ParseUnexpectedToken "OFFSET"
+        , testCase "MariaDB keeps joined UPDATE and single DELETE RETURNING, not multi-table DELETE LIMIT" $ do
+            let sql = "DELETE FROM t ORDER BY id LIMIT ? RETURNING id;"
+            parseSingle mariadbProfile sql >>= \case
+                L _ (StatementDelete (L _ d)) -> assertEqual "RETURNING survives the count" 1 (length (deleteReturning d))
+                other -> assertFailure (show other)
+            _ <- checkCount mariadbProfile sql "?"
+            _ <- checkCount mariadbProfile "UPDATE t JOIN u USING (id) SET t.v=1 LIMIT ?;" "?"
+            reject mariadbProfile "UPDATE t JOIN u USING (id) SET t.v=1 LIMIT 1,2;" ParseUnexpectedToken ","
+            reject mysqlProfile "UPDATE t JOIN u USING (id) SET t.v=1 LIMIT 1,2;" ParseUnsupported "LIMIT"
+            forM_ [mysqlProfile, mariadbProfile] $ \profile ->
+                forM_ ["DELETE t FROM t JOIN u USING (id)", "DELETE FROM t USING t JOIN u USING (id)"] $
+                    \prefix -> reject profile (prefix <> " LIMIT 1;") ParseUnsupported "LIMIT"
+        , testCase "SELECT pagination and SQLite DML comma limits keep their separate ASTs" $ do
+            forM_ [mysqlProfile, mariadbProfile, sqliteProfile, clickhouseProfile] $ \profile ->
+                forM_ [("1, 2", True), ("2 OFFSET 1", False)] $ \(clause, comma) -> do
+                    let sql = "SELECT id FROM t LIMIT " <> clause <> ";"
+                    parseSingle profile sql >>= \case
+                        L _ (StatementQuery (L _ q)) -> do
+                            L _ lim <- expectJust "query LIMIT" (queryLimit q)
+                            assertEqual "query comma form" comma (limitCommaForm lim)
+                            assertEqual "query OFFSET keyword" (not comma) (isJust (queryOffset q))
+                        other -> assertFailure (show other)
+            let sqlite = "DELETE FROM t LIMIT 1, 2;"
+            L sp lim <- dmlLimit sqliteProfile sqlite
+            assertEqual "SQLite DML comma form" True (limitCommaForm lim)
+            assertSlice sqlite sp "1, 2"
+        ]
+    where
+        dmlLimit profile sql =
+            parseSingle profile sql >>= \case
+                L _ (StatementUpdate (L _ st)) -> expectJust "UPDATE LIMIT" (updateLimit st)
+                L _ (StatementDelete (L _ st)) -> expectJust "DELETE LIMIT" (deleteLimit st)
+                other -> assertFailure (show other)
+        checkCount profile sql operand = do
+            L sp lim <- dmlLimit profile sql
+            assertEqual "rows only" LimitRows (limitMode lim)
+            assertEqual "no comma" False (limitCommaForm lim)
+            assertEqual "only one operand" Nothing (limitSecond lim)
+            assertSlice sql sp operand
+            assertSlice sql (locSpan (limitFirst lim)) operand
+            pure (locValue (limitFirst lim))
+        reject profile sql kind token = case parseScript profile sql of
+            Left err -> do
+                assertEqual "error kind" kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right parsed -> assertFailure ("unexpectedly accepted LIMIT: " <> show parsed)
+
 shareModeLockTests :: TestTree
 shareModeLockTests =
     testGroup
@@ -1756,6 +1862,7 @@ dialectAstTests =
         , mysqlSelectModifierTests
         , shareModeLockTests
         , mysqlUpdateTailTests
+        , mysqlFamilyDmlLimitTests
         , mysqlInsertSourceTests
         , insertDefaultValuesTests
         , groupByQuantifierTests
