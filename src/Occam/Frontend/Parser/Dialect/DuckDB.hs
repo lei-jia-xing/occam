@@ -7,6 +7,7 @@ module Occam.Frontend.Parser.Dialect.DuckDB (
     duckdbGrammar,
 ) where
 
+import Data.ByteString.Char8 qualified as BSC
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Occam.Parser.Grammar
@@ -75,6 +76,7 @@ duckdbGrammar =
                 , qryTrailingComma = TrailingCommaAlways
                 , qryTableSampleStyle = TableSampleDuckDB
                 , qryUsingSample = Native
+                , qryPrefixAliasReserved = Just duckdbPrefixAliasReserved
                 , qryTableFunctionOrdinality = Native
                 , qryLateral = Native
                 , qryJoinInnerNeedsCondition = True
@@ -187,3 +189,20 @@ duckdbGrammar =
                         ]
                 }
         }
+
+-- DuckDB 1.5.5: the names rejected before a prefix colon in both projection
+-- and table positions. Verified against duckdb_keywords() and both productions.
+-- Quoted names bypass this restriction; regular aliases keep their own grammar.
+duckdbPrefixAliasReserved :: Set.Set BSC.ByteString
+duckdbPrefixAliasReserved =
+    Set.fromList $
+        BSC.words
+            "ALL ANALYSE ANALYZE AND ANTI ANY ARRAY AS ASC ASOF ASYMMETRIC AT AUTHORIZATION BINARY \
+            \BOTH BY CASE CAST CHECK COLLATE COLLATION COLUMN CONCURRENTLY CONSTRAINT CREATE CROSS \
+            \DEFAULT DEFERRABLE DESC DESCRIBE DISTINCT DO ELSE END EXCEPT FALSE FETCH FOR FOREIGN \
+            \FREEZE FROM FULL GLOB GROUP HAVING ILIKE IN INITIALLY INNER INTERSECT INTO IS ISNULL JOIN \
+            \LAMBDA LATERAL LEADING LEFT LIKE LIMIT NATURAL NOT NOTNULL NULL OFFSET ON ONLY OR ORDER \
+            \OUTER OVERLAPS PIVOT PIVOT_LONGER PIVOT_WIDER PLACING POSITIONAL PRIMARY QUALIFY \
+            \REFERENCES RETURNING RIGHT SELECT SEMI SHOW SIMILAR SOME SUMMARIZE SYMMETRIC TABLE \
+            \TABLESAMPLE THEN TO TRAILING TRUE UNION UNIQUE UNPACK UNPIVOT USING VARIADIC VERBOSE \
+            \WHEN WHERE WINDOW WITH"

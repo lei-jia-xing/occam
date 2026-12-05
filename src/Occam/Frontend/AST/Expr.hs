@@ -64,6 +64,7 @@ newtype Name = Name
 data Alias = Alias
     { aliasName :: !(Located NamePart)
     , aliasColumns :: ![Located NamePart]
+    , aliasPrefixColon :: !(Maybe ByteSpan)
     }
     deriving (Eq, Ord, Show)
 

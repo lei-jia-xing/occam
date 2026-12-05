@@ -872,7 +872,42 @@ duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
         "DuckDB 1.5.5 live semantic alignment"
-        [ testCase "USING SAMPLE keeps FROM and predicate dependencies in a sampled view" $ do
+        [ testCase "DuckDB prefix aliases resolve view outputs and qualified reads" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE base(i INT, v INT);"
+                        , "INSERT INTO base VALUES (1,2);"
+                        , "UPDATE base SET v=7 WHERE i=1;"
+                        , "CREATE TABLE noise(z INT);"
+                        , "CREATE VIEW view2 AS SELECT projected: t.v FROM t: base;"
+                        , "SELECT projected FROM view2;"
+                        ]
+            (parsed, _, deps, _) <- parseAndSlice DuckDB sql 6
+            assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "read through both aliases" (IntSet.member 3 deps)
+            assertBool "unrelated table is excluded" (not (IntSet.member 4 deps))
+        , testCase "DuckDB bare relation alias reads a row, not a same-named phantom column" $ do
+            let prefix = "CREATE TABLE base(i INT,v INT); INSERT INTO base VALUES (1,2); UPDATE base SET v=7; "
+            forM_
+                [ (prefix <> "SELECT p: t FROM t: base;", 4)
+                , (prefix <> "SELECT p: main.base FROM base;", 4)
+                , (prefix <> "SELECT base.i, q.p FROM base, q: (SELECT p: base);", 4)
+                , (prefix <> "CREATE VIEW vr AS SELECT p: t FROM t: base; SELECT p FROM vr;", 5)
+                ]
+                $ \(sql, root) -> do
+                    (parsed, _, deps, _) <- parseAndSlice DuckDB sql root
+                    assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "the projected row includes the updated field" (IntSet.member 3 deps)
+        , testCase "DuckDB prefix aliases don't close expanding or duplicate catalog outputs" $
+            forM_ ["p: COLUMNS(*) + 1", "p: unnest(s)", "p: 1, p: 2"] $ \projection -> do
+                let sql = "CREATE TABLE out AS SELECT " <> projection <> " FROM (SELECT 1 a, 2 b) s;"
+                (parsed, _, _, _) <- parseAndSlice DuckDB sql 1
+                assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                facts <- singleUnitFacts parsed 1
+                case [tableColumns t | DefineTableOp t <- factOps facts] of
+                    [[]] -> pure ()
+                    other -> assertFailure ("expected unknown output schema, got " <> show other)
+        , testCase "USING SAMPLE keeps FROM and predicate dependencies in a sampled view" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE t(i INTEGER, ok BOOL);"

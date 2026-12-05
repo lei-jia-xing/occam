@@ -827,9 +827,33 @@ isSelectClauseWord =
         , "INTO"
         ]
 
--- | Parse one projection item with an optional @AS@ or bare alias.
+-- | Commit only on an identifier followed by a single colon.
+parsePrefixAlias :: P (Maybe (Located Alias))
+parsePrefixAlias = do
+    profile <- asksGrammar (qryPrefixAliasReserved . gramQuery)
+    first <- peekToken
+    next <- peekTokAt 1
+    case (profile, first, locValue <$> next) of
+        (Just denied, Just (TokWord wt), Just TokColon) ->
+            Just <$> withLocated do
+                name <- parseNamePart
+                when
+                    (wordRaw wt == "\"\"" || (isNothing (wordQuote wt) && Set.member (asciiUpperBS (wordRaw wt)) denied))
+                    $ throwParse ParseUnexpectedToken (locSpan name) "invalid DuckDB prefix alias name"
+                colon <- expectTok TokColon
+                pure (Alias name [] (Just (locSpan colon)))
+        _ -> pure Nothing
+
+-- | Parse one projection item with a prefix, AS, or bare alias.
 parseSelectItem :: P (Located SelectItem)
 parseSelectItem = withLocated do
+    prefix <- parsePrefixAlias
+    case prefix of
+        Just alias -> SelectItem <$> parseExpr <*> pure (Just alias) <*> pure False
+        Nothing -> parsePostfixSelectItem
+
+parsePostfixSelectItem :: P SelectItem
+parsePostfixSelectItem = do
     expr <- parseExpr
     clickhouseFormat <- (&&) <$> allowSupport (qryFormat . gramQuery) <*> wordIsCurrent "FORMAT"
     if clickhouseFormat
@@ -856,6 +880,15 @@ parseFromClause = FromClause <$> parseCommaSeparated parseTableRef
 -- | Parse one table source with ONLY/descendant markers, sample, alias, FINAL, and joins.
 parseTableRef :: P (Located TableRef)
 parseTableRef = withLocated do
+    prefixProfile <- asksGrammar (qryPrefixAliasReserved . gramQuery)
+    first <- peekTok
+    second <- peekTokAt 1
+    case (prefixProfile, first, locValue <$> second) of
+        (Just _, Just (L sp (TokLiteral kind _)), Just TokColon)
+            | kind `elem` [LitString, LitEscapeString, LitDollarString] ->
+                throwParse ParseUnsupported sp "DuckDB string-literal FROM aliases are not modeled"
+        _ -> pure ()
+    prefix <- parsePrefixAlias
     allowOnly <- allowSupport (qryFromOnly . gramQuery)
     mOnlyName <-
         if allowOnly
@@ -863,7 +896,35 @@ parseTableRef = withLocated do
             else pure Nothing
     (onlyFlag, source) <- case mOnlyName of
         Just name -> pure (True, L (locSpan name) (TableSourceName name))
-        Nothing -> (False,) <$> parseTableSource
+        Nothing ->
+            (False,) <$> case prefix of
+                Nothing -> parseTableSource
+                Just _ -> do
+                    lateral <- wordIsCurrent "LATERAL"
+                    when lateral (unexpectedHere "LATERAL cannot follow a DuckDB prefix alias")
+                    onlyPrefix <- wordIsCurrent "ONLY"
+                    when onlyPrefix do
+                        sp <- currentSpan
+                        throwParse ParseUnsupported sp "DuckDB prefix alias with ONLY is not modeled"
+                    source <- parseTableSourceBase False
+                    case locValue source of
+                        TableSourceParens group
+                            | containsJoin group ->
+                                throwParse
+                                    ParseUnsupported
+                                    (locSpan source)
+                                    "binding a prefix alias across joined relations is not modeled"
+                            | otherwise ->
+                                throwParse
+                                    ParseUnexpectedToken
+                                    (locSpan source)
+                                    "expected a subquery or joined table in parentheses"
+                        TableSourceName (L _ (Name (L sp (NamePart raw False) : _))) -> do
+                            denied <- asksGrammar (qryPrefixAliasReserved . gramQuery)
+                            when (maybe False (Set.member (asciiUpperBS raw)) denied) $
+                                throwParse ParseUnexpectedToken sp "invalid unquoted relation name after prefix alias"
+                            pure source
+                        _ -> pure source
     includeDescendants <- case (onlyFlag, locValue source) of
         (False, TableSourceName _) ->
             matchTok TokStar >>= \case
@@ -877,7 +938,9 @@ parseTableRef = withLocated do
     sampleStyle <- asksGrammar (qryTableSampleStyle . gramQuery)
     let sampleParser = parseTableSample sampleStyle source
     sample1 <- if sampleStyle == TableSamplePostgreSQL then pure Nothing else sampleParser
-    alias <- parseOptionalAlias True
+    alias <- case prefix of
+        Just _ -> pure prefix
+        Nothing -> parseOptionalAlias True
     indexHint <- case locValue source of
         TableSourceName _ -> parseSqliteIndexHint
         _ -> pure Nothing
@@ -903,6 +966,12 @@ parseTableRef = withLocated do
             joins
         )
     where
+        containsJoin (FromClause [L _ tr])
+            | not (null (tableRefJoins tr)) = True
+            | Nothing <- tableRefAlias tr
+            , TableSourceParens inner <- locValue (tableRefSource tr) =
+                containsJoin inner
+        containsJoin _ = False
         isJoinStart = do
             qryGram <- asksGrammar gramQuery
             mw <- currentHeadWord
@@ -1160,11 +1229,11 @@ parseTableSource :: P (Located TableSource)
 parseTableSource = evalContT do
     onWordTok "LATERAL" \tok -> do
         _ <- requireSupport (qryLateral . gramQuery) (locSpan tok) "LATERAL table source"
-        parseTableSourceBase >>= locatedSpanning (locSpan tok) . TableSourceLateral
-    lift parseTableSourceBase
+        parseTableSourceBase True >>= locatedSpanning (locSpan tok) . TableSourceLateral
+    lift (parseTableSourceBase True)
 
-parseTableSourceBase :: P (Located TableSource)
-parseTableSourceBase =
+parseTableSourceBase :: Bool -> P (Located TableSource)
+parseTableSourceBase allowBareValues =
     peekTok >>= \case
         Just (L _ TokLParen) -> withLocated $ inParens do
             isQuery <- queryStartsAt 0
@@ -1176,10 +1245,18 @@ parseTableSourceBase =
     where
         parseWordTableSource tokSp wt
             | Just uw <- unquotedWord wt
-            , asciiEqCI "VALUES" (wordRaw uw) = do
-                _ <- requireSupport (qryFromValues . gramQuery) tokSp "FROM VALUES"
-                rows <- parseValuesRows
-                locatedSpanning tokSp (TableSourceValues rows)
+            , asciiEqCI "VALUES" (wordRaw uw) =
+                if allowBareValues
+                    then do
+                        _ <- requireSupport (qryFromValues . gramQuery) tokSp "FROM VALUES"
+                        rows <- parseValuesRows
+                        locatedSpanning tokSp (TableSourceValues rows)
+                    else do
+                        name <- parseName
+                        parens <- (== Just TokLParen) <$> peekToken
+                        when (length (nameParts (locValue name)) == 1 && parens) $
+                            unexpectedHere "VALUES after a DuckDB prefix alias requires a parenthesized subquery"
+                        parseRelationOrTvf name
             | otherwise = do
                 allowOnly <- allowSupport (qryFromOnly . gramQuery)
                 when (allowOnly && maybe False (asciiEqCI "ONLY" . wordRaw) (unquotedWord wt)) $
