@@ -61,6 +61,7 @@ import Occam.Dependency.Query (
     statsStateDeps,
     typeStateAllDeps,
     typeStateDeps,
+    viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
     relationFallbackKey,
@@ -608,9 +609,11 @@ dependentViewKeys session catalog currentKey =
     , viewKey /= currentKey
     , relKind relation `elem` [ViewRelation, MaterializedViewRelation]
     , currentKey `Set.member` relSources relation
-        || any
-            (elem currentKey . resolveRelationKeys session catalog)
-            (Set.toList (relUnresolvedSources relation))
+        || ( not (viewSourcesBound session (relKind relation))
+                && any
+                    (elem currentKey . resolveRelationKeys session catalog)
+                    (Set.toList (relUnresolvedSources relation))
+           )
     ]
 
 dependentForeignKeys :: SessionState -> Catalog -> RelationKey -> [ConstraintKey]

@@ -8,7 +8,7 @@ module Occam.Dependency.Resolve (
     relationFallbackKey,
     sequenceFallbackKey,
     resolveRelationKeys,
-    resolvePostgresForeignKeyParent,
+    resolvePostgresRelationAtDefinition,
     resolvePermanentRelationKeys,
     resolveViewSourceKeys,
     resolveSequenceKeys,
@@ -211,11 +211,11 @@ resolveRelationWildcard catalog name =
 resolveRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationKey]
 resolveRelationKeys = resolveNamespacedKeys True catalogRelations resolveRelationWildcard relationFallbackKey
 
-{- | PostgreSQL FK creation binds an existing relation in the active path;
+{- | PostgreSQL stored definitions bind an existing relation in the active path;
 suffix matches in unrelated schemas are not evidence of a binding.
 -}
-resolvePostgresForeignKeyParent :: SessionState -> Catalog -> NameRef -> [RelationKey]
-resolvePostgresForeignKeyParent session catalog ref@(NameRef name temporary) =
+resolvePostgresRelationAtDefinition :: SessionState -> Catalog -> NameRef -> [RelationKey]
+resolvePostgresRelationAtDefinition session catalog ref@(NameRef name temporary) =
     case name of
         Name [_]
             | not temporary ->

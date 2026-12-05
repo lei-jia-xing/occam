@@ -18,6 +18,8 @@ module Occam.Dependency.Query (
     childrenOf,
     partitionChildrenOf,
     viewSourceRequirements,
+    viewSourcesBound,
+    storedViewSourceKeys,
     relationReadDeps,
     relationWriteDeps,
     relationAllDeps,
@@ -61,7 +63,7 @@ import Occam.Core.Types (StatementId)
 import Occam.Dependency.Resolve (
     qualifyRenameName,
     resolveIndexKeys,
-    resolvePostgresForeignKeyParent,
+    resolvePostgresRelationAtDefinition,
     resolveRelationKeys,
     resolveViewSourceKeys,
  )
@@ -75,7 +77,7 @@ import Occam.Dependency.State (
     IndexState (..),
     RelationKey (..),
     RelationState (..),
-    SessionState (sessDefaultRelationSchema),
+    SessionState (sessDefaultRelationSchema, sessViewsBoundToRelations),
     StatisticsState (..),
     TriggerState (..),
     TypeState (..),
@@ -316,6 +318,19 @@ childrenWith session catalog key parents
                 (Set.toList (parents relation))
         ]
 
+-- | Bind ordinary PostgreSQL views; materialized-view refresh has separate rules.
+viewSourcesBound :: SessionState -> RelationKind -> Bool
+viewSourcesBound session kind = kind == ViewRelation && sessViewsBoundToRelations session
+
+{- | Stored references of bound views are canonical relation keys, not names
+to look up again under the querying statement's search path.
+-}
+storedViewSourceKeys ::
+    SessionState -> Catalog -> Bool -> RelationState -> NameRef -> [RelationKey]
+storedViewSourceKeys session catalog viewIsTemp relation ref@(NameRef name temporary)
+    | viewSourcesBound session (relKind relation) = [RelationKey temporary name]
+    | otherwise = resolveViewSourceKeys session viewIsTemp catalog ref
+
 viewSourceRequirements ::
     SessionState ->
     Catalog ->
@@ -340,12 +355,14 @@ combineViewReq (Just a) (Just b) = Just (a `Set.union` b)
 combineViewReq _ _ = Nothing
 
 resolvedViewUnresolvedSources :: SessionState -> Catalog -> Bool -> RelationState -> [RelationKey]
-resolvedViewUnresolvedSources session catalog viewIsTemp relation =
-    [ sourceKey
-    | reference <- Set.toList (relUnresolvedSources relation)
-    , sourceKey <- resolveViewSourceKeys session viewIsTemp catalog reference
-    , Map.member sourceKey (catalogRelations catalog)
-    ]
+resolvedViewUnresolvedSources session catalog viewIsTemp relation
+    | viewSourcesBound session (relKind relation) = []
+    | otherwise =
+        [ sourceKey
+        | reference <- Set.toList (relUnresolvedSources relation)
+        , sourceKey <- resolveViewSourceKeys session viewIsTemp catalog reference
+        , Map.member sourceKey (catalogRelations catalog)
+        ]
 
 conservativeViewReqs ::
     SessionState -> Catalog -> Bool -> RelationState -> Map.Map RelationKey (Maybe (Set Ident))
@@ -360,7 +377,7 @@ conservativeViewReqs session catalog viewIsTemp relation =
                 combineViewReq
                 [ (sourceKey, colsOf readFact)
                 | readFact <- relSourceReads relation
-                , sourceKey <- resolveViewSourceKeys session viewIsTemp catalog (readSource readFact)
+                , sourceKey <- storedViewSourceKeys session catalog viewIsTemp relation (readSource readFact)
                 ]
         allSourceKeys =
             relSources relation
@@ -387,7 +404,7 @@ buildLineageReqs session catalog viewIsTemp relation collectedSCs =
                 ]
         initMap = baseMap `Map.union` unresolvedBase
         addSourceCol m sc =
-            let keys = resolveViewSourceKeys session viewIsTemp catalog (sourceColumnRelation sc)
+            let keys = storedViewSourceKeys session catalog viewIsTemp relation (sourceColumnRelation sc)
                 col = sourceColumnName sc
              in Foldable.foldl' (\acc k -> Map.insertWith combineViewReq k (Just (Set.singleton col)) acc) m keys
 
@@ -501,7 +518,8 @@ viewWriteSourceDeps session catalog relation
             ]
         unresolvedDeps =
             [ relationReadDeps session catalog sourceKey ReadData [] False
-            | reference <- Set.toList (relUnresolvedSources relation)
+            | not (viewSourcesBound session (relKind relation))
+            , reference <- Set.toList (relUnresolvedSources relation)
             , sourceKey <- resolveRelationKeys session catalog reference
             , Map.member sourceKey (catalogRelations catalog)
             ]
@@ -525,7 +543,7 @@ foreignKeyParentKeys session catalog child foreignKey =
     case foreignKeyParentBinding foreignKey of
         BoundParent (NameRef name temporary) -> [RelationKey temporary name]
         UnresolvedBoundParent -> []
-        BindParentAtDefinition -> resolvePostgresForeignKeyParent session catalog (foreignKeyParent foreignKey)
+        BindParentAtDefinition -> resolvePostgresRelationAtDefinition session catalog (foreignKeyParent foreignKey)
         ParentByName -> case foreignKeyParent foreignKey of
             NameRef name@(Name [_]) False
                 | Just _ <- sessDefaultRelationSchema session ->
