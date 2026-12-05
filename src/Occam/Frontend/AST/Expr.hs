@@ -179,6 +179,7 @@ data BinaryOp
     | OpJsonGetText
     | OpJsonPathGet
     | OpJsonPathGetText
+    | OpJsonbExists
     | OpContains
     | OpContainedBy
     | OpOverlap

@@ -35,6 +35,7 @@ module Occam.Frontend.Semantics.Query (
 import Control.Monad (forM_, guard, unless, when)
 import Control.Monad.Trans.State.Strict (State, execState, gets, modify')
 import Data.Foldable as Foldable (find, foldl', traverse_)
+import Data.List (isSuffixOf)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Sequence (Seq)
 import Data.Sequence qualified as Seq
@@ -118,10 +119,11 @@ data RelationUse = RelationUse
     }
     deriving (Eq, Show)
 
--- | Wildcard or standalone @TABLE@ whole-row reference.
+-- | A whole-row read from a source, projection, or PostgreSQL composite value.
 data WholeRowUse
     = WholeRowSource !ByteSpan
     | WholeRowProjection ![Text] !Int
+    | WholeRowComposite ![Text] !Int
     deriving (Eq, Show)
 
 -- | One physical table factor named by a DML statement.
@@ -795,13 +797,9 @@ visitSelectCore sc = do
             let recordWholeRow = \case
                     AST.ExprStar ->
                         modify' (\s -> s {vsWholeRows = WholeRowProjection [] scopeIdx : vsWholeRows s})
-                    AST.ExprQualifiedStar (L _ name) ->
-                        case nameParts ctx IdentRelation name of
-                            Just parts ->
-                                modify'
-                                    (\s -> s {vsWholeRows = WholeRowProjection (map Core.identText parts) scopeIdx : vsWholeRows s})
-                            Nothing ->
-                                modify' (\s -> s {vsUnmodeledTableSource = True})
+                    AST.ExprQualifiedStar (L _ name)
+                        | ctxDialect ctx /= PostgreSQL ->
+                            recordQualifiedWholeRow WholeRowProjection ctx scopeIdx name
                     AST.ExprFieldStar _ ->
                         modify' (\s -> s {vsUnmodeledTableSource = True})
                     AST.ExprWildcardModifier (L _ inner) _ _ ->
@@ -825,6 +823,12 @@ visitSelectCore sc = do
     traverse_ visitLocatedExpr (AST.selectHaving sc)
     forM_ (AST.selectWindows sc) \(L _ wd) -> visitWindowSpec (AST.windowDefSpec wd)
     traverse_ (visitLocatedExpr . locValue) (AST.selectQualify sc)
+
+recordQualifiedWholeRow ::
+    ([Text] -> Int -> WholeRowUse) -> AnalysisContext -> Int -> AST.Name -> VisitM ()
+recordQualifiedWholeRow use ctx scope name = case nameParts ctx IdentRelation name of
+    Just parts -> modify' (\s -> s {vsWholeRows = use (map Core.identText parts) scope : vsWholeRows s})
+    Nothing -> modify' (\s -> s {vsUnmodeledTableSource = True})
 
 visitGroupByItem :: AST.GroupByItem -> VisitM ()
 visitGroupByItem = \case
@@ -1065,6 +1069,9 @@ visitLocatedExpr (L sp expr) = do
                             canonicalIdentText ctx (if idx + 1 < n then IdentRelation else IdentColumn) p
                         folded = zipWith foldPart [0 ..] parts
                     modify' (\s -> s {vsColumns = (folded, scopeIdx) : vsColumns s})
+            AST.ExprQualifiedStar (L _ name)
+                | ctxDialect ctx == PostgreSQL ->
+                    recordQualifiedWholeRow WholeRowComposite ctx scopeIdx name
             _ -> pure ()
     case expr of
         AST.ExprUnary _ e -> visitLocatedExpr e
@@ -1175,6 +1182,25 @@ relationWholeRow relation usage wholeRows aliases = any matches wholeRows
                 if null qualifier
                     then relScope usage == scope
                     else relationQualifierMatches relation usage qualifier scope aliases
+            WholeRowComposite qualifier scope ->
+                relationQualifierMatches relation usage qualifier scope aliases
+                    || case qualifier of
+                        -- An alias on a parenthesized join can stand for any
+                        -- input column in that scope. Do not guess its lineage.
+                        [q] -> case resolveAlias q scope aliases of
+                            Just (aliasScope, Nothing) -> relScope usage == aliasScope
+                            -- RETURNING aliases name a target in a parent scope.
+                            Just (_, Just target) ->
+                                target == map Core.identText (Core.nameParts (Core.nameRefName relation))
+                                    && relationVisible (relScope usage) (relFactor usage) scope aliases
+                            Nothing -> False
+                        _ ->
+                            -- Search-path binding can resolve FROM t to
+                            -- public.t, also when the reference spells public.t.*.
+                            let parts = map Core.identText (Core.nameParts (Core.nameRefName relation))
+                             in isNothing (relAlias usage)
+                                    && relationVisible (relScope usage) (relFactor usage) scope aliases
+                                    && (qualifier `isSuffixOf` parts || parts `isSuffixOf` qualifier)
 
 -- | Unshadowed column references attributed to @relation@ at @usage@.
 relationColumns ::
@@ -1246,6 +1272,22 @@ duckdbStructRows st
             ]
         lastPart = listToMaybe . reverse
 
+visitorWholeRows :: VisitorState -> [WholeRowUse]
+visitorWholeRows st = recorded ++ duckdbStructRows st ++ unresolved
+    where
+        recorded = vsWholeRows st
+        relations = visitorRelations st []
+        aliases = vsAliases st
+        unresolved =
+            [ WholeRowSource (relSpan usage)
+            | whole@(WholeRowComposite _ scope) <- recorded
+            , not (any (\(ref, u) -> relationWholeRow ref u [whole] aliases) relations)
+            , -- An unresolved composite could still read any visible source;
+            -- its input must not be narrowed to other projected columns.
+            (_, usage) <- relations
+            , relationVisible (relScope usage) (relFactor usage) scope aliases
+            ]
+
 -- | Convert visited physical relations into 'Core.ReadFact's.
 visitorReads :: VisitorState -> [ByteSpan] -> Core.ReadMode -> [Core.ReadFact]
 visitorReads st excluded mode =
@@ -1257,7 +1299,7 @@ visitorReads st excluded mode =
     | (ref, usage) <- visitorRelations st excluded
     ]
     where
-        wholeRows = vsWholeRows st ++ duckdbStructRows st
+        wholeRows = visitorWholeRows st
 
 -- | Deduplicated user type\/domain names collected from casts and special built-in types.
 visitorTypeNames :: VisitorState -> [Core.Name]
@@ -1269,7 +1311,7 @@ updateVisitorReads ::
 updateVisitorReads st excluded targetSpans isAll mode =
     mapMaybe build (visitorRelations st excluded)
     where
-        wholeRows = vsWholeRows st ++ duckdbStructRows st
+        wholeRows = visitorWholeRows st
         build (ref, usage) =
             let isWholeRow = relationWholeRow ref usage wholeRows (vsAliases st)
                 cols = relationColumns ref usage (vsColumns st) wholeRows (vsAliases st)

@@ -257,6 +257,17 @@ assembleColumnsTests =
             rhs <- findTarget targets "b_value"
             assertEqual "left column is returned" (Just "column-star-projection") (targetBlocked lhs)
             assertEqual "right non-key column is not returned" Nothing (targetBlocked rhs)
+        , testCase "PostgreSQL JSONB existence operator blocks edits to composite columns" $
+            forM_
+                [ "SELECT q.n, q.* ? 'x' FROM t AS q;"
+                , "SELECT q.n FROM t AS q GROUP BY q.n, q.* ? 'x';"
+                ]
+                \query -> do
+                    let sql = "CREATE TABLE t(n int,m int); INSERT INTO t VALUES (1,1); " <> query
+                    (_, targets) <- parseAndAssemble PostgreSQL sql
+                    assertEqual "m must remain available to the composite operand" (Just "column-unknown-source")
+                        . targetBlocked
+                        =<< findTarget targets "m"
         , testCase "mixed star and explicit read still blocks as star" do
             let sql =
                     "CREATE TABLE t(a INT, b INT);\nINSERT INTO t(a, b) VALUES (1, 2);\nSELECT t1.*, t2.a FROM t AS t1 JOIN t AS t2 ON t1.a = t2.a;"

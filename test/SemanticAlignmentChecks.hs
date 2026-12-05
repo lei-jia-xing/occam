@@ -1354,7 +1354,52 @@ postgresSemanticTests :: TestTree
 postgresSemanticTests =
     testGroup
         "PostgreSQL 18 semantic alignment"
-        [ testCase "TABLESAMPLE arguments and repeatable seed retain their reads" $ do
+        [ testCase "PostgreSQL JSONB existence operator reads both operands" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE documents(j jsonb);"
+                        , "INSERT INTO documents VALUES ('{\"old\":true}');"
+                        , "CREATE TABLE needles(lookup text);"
+                        , "INSERT INTO needles VALUES ('old');"
+                        , "UPDATE documents SET j = '{\"wanted\":true}'::jsonb;"
+                        , "UPDATE needles SET lookup = 'wanted';"
+                        , "CREATE TABLE noise(z integer);"
+                        , "SELECT d.j ? k.lookup AS matched FROM documents d CROSS JOIN needles k;"
+                        ]
+            (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
+            assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool "retain both operand updates" (all (`IntSet.member` deps) [5, 6])
+            assertBool "leave out unrelated table" (not (IntSet.member 7 deps))
+            facts <- singleUnitFacts parsed 8
+            assertEqual
+                "column reads, not placeholder reads"
+                (Map.fromList [("documents", [Ident "j"]), ("needles", [Ident "lookup"])])
+                (Map.fromList [(nameText (nameRefName (readSource r)), readColumns r) | ReadOp r <- factOps facts])
+        , testCase "PostgreSQL JSONB existence operator preserves composite operand reads" $
+            forM_
+                [ "SELECT t.n, t.* ? 'x' AS matched FROM t JOIN helper h ON t.n=h.k;"
+                , "SELECT t.n, public.t.* ? 'x' AS matched FROM t JOIN helper h ON t.n=h.k;"
+                , "SELECT q.n, q.* ? 'x' AS matched FROM t AS q JOIN helper h ON q.n=h.k;"
+                , "SELECT q.n, (SELECT q.* ? 'x' FROM helper h WHERE q.n=h.k) AS matched FROM t AS q;"
+                ]
+                \query -> do
+                    let sql =
+                            "CREATE TABLE t(n int,m int); INSERT INTO t VALUES (1,1); "
+                                <> "UPDATE t SET m=2; CREATE TABLE helper(k int, spare int); "
+                                <> query
+                    (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+                    facts <- singleUnitFacts parsed 5
+                    assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                    assertEqual
+                        "scope the whole row to the matching relation, alongside explicit column reads"
+                        (Map.fromList [("t", (ReadData, [])), ("helper", (ReadData, [Ident "k"]))])
+                        ( Map.fromList
+                            [(nameText (nameRefName (readSource r)), (readMode r, readColumns r)) | ReadOp r <- factOps facts]
+                        )
+                    assertBool "the overload could read any column" (IntSet.member 3 deps)
+        , testCase "TABLESAMPLE arguments and repeatable seed retain their reads" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE rows_to_sample(a INT);"

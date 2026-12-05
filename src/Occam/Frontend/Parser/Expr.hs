@@ -175,8 +175,15 @@ peekInfix = runMaybeT (wordInfix <|> tokInfix)
             pure desc
 
         tokInfix = do
-            L _ tok <- MaybeT peekTok
+            L sp tok <- MaybeT peekTok
             exprGram <- lift (asksGrammar gramExpr)
+            case tok of
+                TokOperator raw
+                    | usesPostgreSQLOperators exprGram
+                    , unmodeledQuestionOperator raw ->
+                        lift
+                            (throwParse ParseUnsupported sp ("unmodeled PostgreSQL question-mark operator: " <> decodeBS raw))
+                _ -> pure ()
             MaybeT (pure (tokenInfix exprGram tok))
 
         wordTable grammar =
@@ -221,8 +228,9 @@ tokenInfix exprGram = \case
     TokMinus -> plain OpSub precAdd
     TokStar -> plain OpMul precMul
     TokSlash -> plain OpDiv precMul
-    TokArrow -> plain OpJsonGet precConcat
-    TokDoubleArrow -> plain OpJsonGetText precConcat
+    TokArrow -> plain OpJsonGet (ordinaryOperatorPrecedence exprGram precConcat)
+    TokDoubleArrow -> plain OpJsonGetText (ordinaryOperatorPrecedence exprGram precConcat)
+    TokQuestion | usesPostgreSQLOperators exprGram -> plain OpJsonbExists precOther
     TokColonEq -> Just (InfixDesc (InfixBinary (OpCustom ":=")) 0 True)
     TokOperator raw -> operatorInfix exprGram raw
     _ -> Nothing
@@ -237,35 +245,39 @@ operatorInfix exprGram = \case
     ">=" -> binary OpGtEq relationalPrecedence
     "<>" -> binary OpNotEq precCompare
     "!=" -> binary OpNotEq precCompare
-    "~~" -> binary (OpCustom "~~") precCompare
-    "!~~" -> binary (OpCustom "!~~") precCompare
-    "~~*" -> binary (OpCustom "~~*") precCompare
-    "!~~*" -> binary (OpCustom "!~~*") precCompare
-    "~" -> binary OpRegexMatch precCompare
-    "~*" -> binary OpRegexIMatch precCompare
-    "!~" -> binary OpRegexNotMatch precCompare
-    "!~*" -> binary OpRegexNotIMatch precCompare
+    "~~" -> ordinary (OpCustom "~~") precCompare
+    "!~~" -> ordinary (OpCustom "!~~") precCompare
+    "~~*" -> ordinary (OpCustom "~~*") precCompare
+    "!~~*" -> ordinary (OpCustom "!~~*") precCompare
+    "~" -> ordinary OpRegexMatch precCompare
+    "~*" -> ordinary OpRegexIMatch precCompare
+    "!~" -> ordinary OpRegexNotMatch precCompare
+    "!~*" -> ordinary OpRegexNotIMatch precCompare
     "||" -> case exprSymbolicOperators exprGram of
         SharedSymbolicOperators -> binary OpConcat precConcat
+        PostgreSQLSymbolicOperators -> binary OpConcat precOther
         MySQLSymbolicOperators PipesAsOr -> binary OpOr precOr
         MySQLSymbolicOperators PipesAsConcat -> binary OpConcat precMySQLConcat
         MySQLSymbolicOperators PipesModeUnknown -> Nothing -- Unit parser preserves it as opaque.
     "&&" -> case exprSymbolicOperators exprGram of
         SharedSymbolicOperators -> binary OpOverlap precConcat
+        PostgreSQLSymbolicOperators -> binary OpOverlap precOther
         MySQLSymbolicOperators _ -> binary OpAnd precAnd
-    "@>" -> binary OpContains precConcat
-    "<@" -> binary OpContainedBy precConcat
-    "->" -> binary OpJsonGet precConcat
-    "->>" -> binary OpJsonGetText precConcat
-    "#>" -> binary OpJsonPathGet precConcat
-    "#>>" -> binary OpJsonPathGetText precConcat
+    "@>" -> ordinary OpContains precConcat
+    "<@" -> ordinary OpContainedBy precConcat
+    "->" -> ordinary OpJsonGet precConcat
+    "->>" -> ordinary OpJsonGetText precConcat
+    "#>" -> ordinary OpJsonPathGet precConcat
+    "#>>" -> ordinary OpJsonPathGetText precConcat
     "%" -> binary OpMod precMul
     "//" -> binary OpIntDiv precMul
     "^"
         | not (isSupported (exprCaret exprGram)) -> Nothing
         | exprCaretIsBitXor exprGram -> binary OpBitXor precPow
         | otherwise -> binary OpPow precPow
-    "**" -> binary OpPow precPow
+    "**"
+        | usesPostgreSQLOperators exprGram -> binary (OpCustom "**") precOther
+        | otherwise -> binary OpPow precPow
     "<<" -> binary OpShiftLeft (bitwise precShift)
     ">>" -> binary OpShiftRight (bitwise precShift)
     "|" -> binary OpBitOr (bitwise precBitOr)
@@ -274,6 +286,7 @@ operatorInfix exprGram = \case
     raw -> binary (OpCustom raw) precOther
     where
         binary op prec = Just (InfixDesc (InfixBinary op) prec (op == OpPow && exprPowerRightAssociative exprGram))
+        ordinary op otherPrec = binary op (ordinaryOperatorPrecedence exprGram otherPrec)
         -- SQLite groups MATCH/LIKE/equality together, below relational operators.
         relationalPrecedence
             | isSupported (exprSqlitePredicates exprGram) = precSqliteRelational
@@ -282,10 +295,26 @@ operatorInfix exprGram = \case
             | exprBitwiseGenericPrec exprGram = precOther
             | otherwise = prec
 
+-- PostgreSQL's "any other operator" band is left-associative. In that
+-- dialect JSON extraction, containment, concatenation and regex operators
+-- must not bind more or less tightly than the bare JSONB existence operator.
+ordinaryOperatorPrecedence :: ExprGrammar -> Int -> Int
+ordinaryOperatorPrecedence grammar otherPrec
+    | usesPostgreSQLOperators grammar = precOther
+    | otherwise = otherPrec
+
+unmodeledQuestionOperator :: ByteString -> Bool
+unmodeledQuestionOperator raw = BS.elem 63 raw && raw `notElem` ["?|", "?&"]
+
+usesPostgreSQLOperators :: ExprGrammar -> Bool
+usesPostgreSQLOperators = (== PostgreSQLSymbolicOperators) . exprSymbolicOperators
+
 parseInfix :: InfixDesc -> Located Expr -> P (Located Expr)
 parseInfix desc lhs = case infixDescKind desc of
     InfixBinary op -> do
-        _ <- advanceTok
+        tok <- advanceTok
+        when (op == OpJsonbExists && isExpansionOperand lhs) $
+            throwParse ParseUnexpectedToken (locSpan tok) "wildcard expansion cannot be an operand of '?'"
         when (op == OpCustom ":=") do
             _ <- requireSupport (exprColonEqAssign . gramExpr) (locSpan lhs) "':=' assignment"
             case locValue lhs of
@@ -309,6 +338,8 @@ parseInfix desc lhs = case infixDescKind desc of
                             then infixDescPrecedence desc
                             else infixDescPrecedence desc + 1
                 rhs <- parseExprPrec nextPrec
+                when (op == OpJsonbExists && isExpansionOperand rhs) $
+                    throwParse ParseUnexpectedToken (locSpan rhs) "wildcard expansion cannot be an operand of '?'"
                 pure (L (mergeSpan (locSpan lhs) (locSpan rhs)) (ExprBinary op lhs rhs))
     InfixIs -> do
         _ <- expectWordCI "IS"
@@ -379,6 +410,15 @@ parseInfix desc lhs = case infixDescKind desc of
         let endLoc = maybe (locSpan rhs) locSpan escapeExpr
         pure
             (L (ByteSpan (spanStart (locSpan lhs)) (spanEnd endLoc)) (ExprLike negated likeOp lhs rhs escapeExpr))
+
+-- A bare '*' or expression.* cannot be a binary operand. A qualified
+-- relation reference t.* can be a composite value, and count(*) is a call.
+isExpansionOperand :: Located Expr -> Bool
+isExpansionOperand (L _ expr) = case expr of
+    ExprStar -> True
+    ExprFieldStar _ -> True
+    ExprParen inner -> isExpansionOperand inner
+    _ -> False
 
 isComparisonOp :: BinaryOp -> Bool
 isComparisonOp = (`elem` [OpEq, OpNotEq, OpLt, OpLtEq, OpGt, OpGtEq])
@@ -469,7 +509,14 @@ parsePrefix minPrec = do
                             Nothing -> L sp (ExprLiteral (Literal kind raw))
                     _ -> pure (L sp (ExprLiteral (Literal kind raw)))
             TokParam raw -> patternExpr sp (ExprParam ParamPositional raw)
-            TokQuestion -> patternExpr sp (ExprParam ParamPositional "?")
+            TokQuestion -> do
+                postgres <- asksGrammar (usesPostgreSQLOperators . gramExpr)
+                when postgres $
+                    throwParse
+                        ParseUnexpectedToken
+                        sp
+                        "bare '?' is only modeled as an infix PostgreSQL operator; use $n for a parameter"
+                patternExpr sp (ExprParam ParamPositional "?")
             TokUserVar raw -> patternExpr sp (ExprParam ParamUser raw)
             TokSysVar raw -> patternExpr sp (ExprParam ParamSystem raw)
             TokStar -> advanceTok *> parseOptionalWildcardModifier (L sp ExprStar)
