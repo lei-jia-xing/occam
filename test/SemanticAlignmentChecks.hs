@@ -17,6 +17,7 @@ import ExtraEngineOracles (
     clickhouseLocalQuery,
     mysqlClientExecIsolated,
  )
+import JoinContractFixtures qualified as Join
 import Occam.Core (
     BarrierReason (
         DuckDBSampleOrderBarrier,
@@ -968,29 +969,27 @@ duckdbSemanticTests =
             assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
             assertBool "predicate-only write retained" (IntSet.member 3 deps)
             assertBool "unrelated relation is excluded" (not (IntSet.member 4 deps))
-        , testCase "DuckDB filtering joins match RHS keys without projecting RHS rows" $ do
-            let setup =
-                    [ "CREATE TABLE a(id INT, x INT);"
-                    , "INSERT INTO a VALUES (1,10),(1,11),(2,20),(NULL,9);"
-                    , "CREATE TABLE b(id INT, x INT);"
-                    , "INSERT INTO b VALUES (0,30),(0,31),(NULL,32);"
-                    , "UPDATE b SET id=1 WHERE x IN (30,31);"
-                    , "UPDATE b SET x=99 WHERE x=32;"
-                    ]
+        , testCase "JOIN contract: USING reads the right key, not the right output row" $
+            forM_ ["SEMI", "ANTI"] \kind -> do
+                let setup = Join.filteringWithUnrelatedWrite
+                    sql = Join.script setup (Join.filteringQuery kind)
+                    root = length setup + 1
+                (parsed, _, deps, _) <- parseAndSlice DuckDB sql root
+                facts <- singleUnitFacts parsed root
+                let rhs = [readColumns r | ReadOp r <- factOps facts, nameText (nameRefName (readSource r)) == "b"]
+                assertEqual "right contributes match key, not whole-row output" [[Ident "id"]] rhs
+                assertBool "retain right key-changing update" (IntSet.member 5 deps)
+                assertBool "non-key RHS update is irrelevant" (not (IntSet.member 6 deps))
+        , testCase "JOIN contract: native left-only rows, duplicate matches and NULLs survive slicing" $
             forM_
                 [ ("SEMI", [[Number 1, Number 10], [Number 1, Number 11]])
                 , ("ANTI", [[Null, Number 9], [Number 2, Number 20]])
                 ]
                 \(kind, rows) -> do
-                    let sql = BSC.unlines (setup ++ ["SELECT * FROM a " <> kind <> " JOIN b USING (\"id\") ORDER BY x;"])
-                    (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 7
-                    facts <- singleUnitFacts parsed 7
-                    let rhs = [readColumns r | ReadOp r <- factOps facts, nameText (nameRefName (readSource r)) == "b"]
-                    assertEqual "right contributes match key, not whole-row output" [[Ident "id"]] rhs
-                    assertBool "retain right key-changing update" (IntSet.member 5 deps)
-                    assertBool "non-key RHS update is irrelevant" (not (IntSet.member 6 deps))
-                    assertEqual "native left-only rows, duplicates and NULLs" rows =<< execDuckOrFail sql
-                    assertEqual "slice keeps results" rows =<< execDuckOrFail sliceSql
+                    let sql = Join.script Join.filteringWithUnrelatedWrite (Join.filteringQuery kind)
+                    (_, _, _, sliceSql) <- parseAndSlice DuckDB sql (length Join.filteringWithUnrelatedWrite + 1)
+                    assertEqual "native original" rows =<< execDuckOrFail sql
+                    assertEqual "native slice" rows =<< execDuckOrFail sliceSql
         , testCase "DuckDB filter join supports correlated ON and view consumers" $ do
             let sql =
                     BSC.unlines
@@ -1070,41 +1069,32 @@ duckdbSemanticTests =
                     assertBool "retain unprojected CTE/view join key" (IntSet.member 7 deps)
                     assertEqual "native result" [[Number 10]] =<< execDuckOrFail sql
                     assertEqual "slice retains match" [[Number 10]] =<< execDuckOrFail sliceSql
-        , testCase "DuckDB filtering joins keep matches through grouped relation aliases" $ do
-            let sql =
-                    BSC.unlines
-                        [ "CREATE TABLE a(id INT);"
-                        , "INSERT INTO a VALUES (1),(2);"
-                        , "CREATE TABLE b(k INT, inner_key INT);"
-                        , "INSERT INTO b VALUES (3,7);"
-                        , "CREATE TABLE c(inner_key INT);"
-                        , "INSERT INTO c VALUES (7);"
-                        , "UPDATE b SET k=2 WHERE inner_key=7;"
-                        , "SELECT a.id FROM a SEMI JOIN (b INNER JOIN c ON b.inner_key=c.inner_key) g ON a.id=g.k;"
-                        ]
-            (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 8
-            _ <- singleUnitFacts parsed 8
-            assertBool "group output match-changing update" (IntSet.member 7 deps)
-            assertEqual "native result" [[Number 2]] =<< execDuckOrFail sql
-            assertEqual "slice preserves group key match" [[Number 2]] =<< execDuckOrFail sliceSql
-        , testCase "DuckDB conditionless joins expose their combined left row before SEMI" $ do
-            let setup =
-                    [ "CREATE TABLE a(id INT, k INT);"
-                    , "INSERT INTO a VALUES (1,8);"
-                    , "CREATE TABLE b(id INT, payload INT);"
-                    , "INSERT INTO b VALUES (1,10);"
-                    , "CREATE TABLE c(z INT);"
-                    , "INSERT INTO c VALUES (0);"
-                    , "UPDATE c SET z=8;"
-                    ]
-            forM_ ["CROSS JOIN", "NATURAL JOIN", "POSITIONAL JOIN"] \joinPrefix -> do
-                let query = "SELECT b.payload FROM a " <> joinPrefix <> " b SEMI JOIN c ON a.k=c.z;"
-                    sql = BSC.unlines (setup ++ [query])
-                (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 8
-                _ <- singleUnitFacts parsed 8
-                assertBool "retain right matching write" (IntSet.member 7 deps)
-                assertEqual "native result" [[Number 10]] =<< execDuckOrFail sql
-                assertEqual "slice preserves cardinality" [[Number 10]] =<< execDuckOrFail sliceSql
+        , testCase "JOIN contract: grouped input alias uses conservative column reads" $ do
+            let root = length Join.groupedSetup + 1
+            (parsed, _, deps, _) <- parseAndSlice DuckDB (Join.script Join.groupedSetup Join.groupedQuery) root
+            facts <- singleUnitFacts parsed root
+            let rhs = [readColumns r | ReadOp r <- factOps facts, nameText (nameRefName (readSource r)) == "b"]
+            assertEqual "group alias cannot narrow reads to a particular column" [[]] rhs
+            assertBool "retain group output match-changing update" (IntSet.member 7 deps)
+        , testCase "JOIN contract: grouped input matches survive native slicing" $ do
+            let sql = Join.script Join.groupedSetup Join.groupedQuery
+            (_, _, _, sliceSql) <- parseAndSlice DuckDB sql (length Join.groupedSetup + 1)
+            assertEqual "native original" [[Number 2]] =<< execDuckOrFail sql
+            assertEqual "native slice" [[Number 2]] =<< execDuckOrFail sliceSql
+        , testCase "JOIN contract: native conditionless joins expose their combined left row" $
+            forM_
+                [ ("CROSS JOIN", [Number 1, Number 8, Number 1, Number 10])
+                , ("NATURAL JOIN", [Number 1, Number 8, Number 10])
+                , ("POSITIONAL JOIN", [Number 1, Number 8, Number 1, Number 10])
+                ]
+                \(joinPrefix, row) -> do
+                    let sql = Join.script Join.chainSetup (Join.chainQuery joinPrefix)
+                        root = length Join.chainSetup + 1
+                    (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql root
+                    _ <- singleUnitFacts parsed root
+                    assertBool "retain right matching write" (IntSet.member 7 deps)
+                    assertEqual "native combined left row" [row] =<< execDuckOrFail sql
+                    assertEqual "native slice" [row] =<< execDuckOrFail sliceSql
         , testCase "DuckDB TABLESAMPLE keeps physical-order writes through tables, CTEs, and views" $ do
             let sample = " TABLESAMPLE reservoir(2 ROWS) REPEATABLE(42)"
                 setup =

@@ -9,6 +9,7 @@ import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
+import JoinContractFixtures qualified as Join
 import Occam.Core (Span (spanEndByte, spanStartByte), Statement (stmtSpan))
 import Occam.Facts (
     ParserEdit (..),
@@ -142,8 +143,8 @@ tests =
                 ["LEFT JOIN c ON a.id=c.id"]
                 (map (BSC.dropWhile (== ' ') . sliceEdit sql) joins)
             forM_ joins $ \edit -> applyEdit sql edit >>= assertReparses DuckDB sql "remove-join"
-        , testCase "DuckDB CROSS removal never includes a following or grouped filtering join" $ do
-            let chained = "SELECT a.i FROM a CROSS JOIN b SEMI JOIN c ON a.i=c.i;"
+        , testCase "JOIN contract: CROSS removal never extends across a filtering join" $ do
+            let chained = Join.chainQuery "CROSS JOIN"
             (_, edits) <- firstUnitEdits DuckDB False chained
             removal <- requireEdit "remove-join" edits
             assertEqual "left sibling can be removed alone" " CROSS JOIN b" (sliceEdit chained removal)
@@ -153,6 +154,9 @@ tests =
             assertBool
                 "do not remove the containing cross join"
                 (not (any ((== "remove-join") . parserEditLabel) groupedEdits))
+        , testCase "JOIN contract: group alias stays attached to the filtering input" $ do
+            (_, edits) <- firstUnitEdits DuckDB False Join.groupedQuery
+            assertBool "no removal at this query block" (not (any ((== "remove-join") . parserEditLabel) edits))
         , testCase "DuckDB cannot unwrap a TABLESAMPLE on a derived table" $ do
             let plain = "SELECT * FROM (SELECT 1 AS a) q"
             (_, edits) <- firstUnitEdits DuckDB False (plain <> " TABLESAMPLE (0 ROWS);")

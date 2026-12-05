@@ -6,6 +6,7 @@ import Data.ByteString.Char8 qualified as BSC
 import Data.List (find)
 import Data.Text (Text)
 import Data.Text qualified as T
+import JoinContractFixtures qualified as Join
 import Occam.Core (Ident (..))
 import Occam.Facts (
     ColumnSite (..),
@@ -248,9 +249,9 @@ assembleColumnsTests =
             tgtB <- findTarget targets "b"
             assertEqual "a star" (Just "column-star-projection") (targetBlocked tgtA)
             assertEqual "b star" (Just "column-star-projection") (targetBlocked tgtB)
-        , testCase "DuckDB filtering join star exposes only the left input" do
+        , testCase "JOIN contract: wildcard exposes only the left input" do
             let sql =
-                    "CREATE TABLE a(id INT, a_value INT); CREATE TABLE b(id INT, b_value INT); INSERT INTO a VALUES (1,2); INSERT INTO b VALUES (1,3); SELECT * FROM a SEMI JOIN b USING (id);"
+                    Join.script Join.filteringSetup (Join.filteringQuery "SEMI")
             (_, targets) <- parseAndAssemble DuckDB sql
             lhs <- findTarget targets "a_value"
             rhs <- findTarget targets "b_value"

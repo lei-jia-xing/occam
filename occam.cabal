@@ -397,6 +397,7 @@ test-suite occam-test
     FrontendSemanticsChecks
     Fuzz
     FuzzerDriverChecks
+    JoinContractFixtures
     MutationalFuzz
     OracleAndResetChecks
     OracleChecks
