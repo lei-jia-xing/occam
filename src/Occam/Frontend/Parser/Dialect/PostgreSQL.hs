@@ -148,6 +148,8 @@ postgresqlGrammar =
                 , qryLateral = Native
                 , qryJoinInnerNeedsCondition = True
                 , qryJoinOuterNeedsCondition = True
+                , qryCteMaterialized = Native
+                , qryCteNotMaterialized = Native
                 }
         , gramDml =
             (gramDml defaultBaseGrammar)

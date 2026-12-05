@@ -24,6 +24,11 @@ span-annotated AST; it does not execute SQL or model catalog state.
   expression, and preserves a unit containing `||` as opaque if its mode is
   unknown (for example, after a dynamic SET or executable comment). This
   does not change lexing or model other mode-dependent grammar.
+- CTE `AS MATERIALIZED` and `AS NOT MATERIALIZED` are explicit dialect
+  features. PostgreSQL, SQLite and DuckDB allow both. ClickHouse allows only
+  `AS MATERIALIZED` in its grammar; whether the engine materializes the
+  CTE depends on `enable_materialized_cte`. MySQL and MariaDB allow neither hint. Plain
+  `AS (…)` is unchanged.
 - `parseScript` returns the first error and omits client delimiter directives.
   `parseScriptUnits` returns each split unit with its own parse result and span,
   including recognized delimiter directives. Invalid UTF-8 fails the whole

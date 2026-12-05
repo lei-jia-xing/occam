@@ -110,8 +110,14 @@ parseCte = withLocated do
 
 parseMaterializedHint :: P (Maybe MaterializedHint)
 parseMaterializedHint = evalContT do
-    onWord "MATERIALIZED" (pure (Just Materialized))
-    onWord "NOT" (expectWordCI "MATERIALIZED" $> Just NotMaterialized)
+    onWordTok "MATERIALIZED" \tok ->
+        requireSupport (qryCteMaterialized . gramQuery) (locSpan tok) "CTE AS MATERIALIZED"
+            $> Just Materialized
+    onWordTok "NOT" \notTok -> do
+        materializedTok <- expectWordCI "MATERIALIZED"
+        let span' = mergeSpan (locSpan notTok) (locSpan materializedTok)
+        requireSupport (qryCteNotMaterialized . gramQuery) span' "CTE AS NOT MATERIALIZED"
+            $> Just NotMaterialized
     pure Nothing
 
 -- | Parse a complete query, including an optional WITH clause.

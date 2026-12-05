@@ -117,11 +117,58 @@ mysqlSymbolicOperators =
                 ExprBinary actual _ _ -> assertEqual "binary operator" wanted actual
                 other -> assertFailure (show other)
 
+cteMaterializationTests :: TestTree
+cteMaterializationTests =
+    testGroup
+        "CTE materialization hint dialect gates"
+        ( [ testCase (show (dialectId profile) <> " plain CTE") $
+                accepted profile "" Nothing
+          | profile <-
+                [postgresqlProfile, sqliteProfile, duckdbProfile, clickhouseProfile, mysqlProfile, mariadbProfile]
+          ]
+            ++ [ testCase (show (dialectId profile) <> " " <> BSC.unpack hint) $
+                    accepted profile hint (Just node)
+               | profile <- [postgresqlProfile, sqliteProfile, duckdbProfile, clickhouseProfile]
+               , (hint, node) <- [("MATERIALIZED", Materialized), ("NOT MATERIALIZED", NotMaterialized)]
+               , dialectId profile /= dialectId clickhouseProfile || node == Materialized
+               ]
+            ++ [ testCase (show (dialectId profile) <> " rejects " <> BSC.unpack hint) $
+                    reject profile hint ParseUnsupported hint
+               | (profile, hint) <-
+                    (clickhouseProfile, "NOT MATERIALIZED")
+                        : [ (profile, hint)
+                          | profile <- [mysqlProfile, mariadbProfile]
+                          , hint <- ["MATERIALIZED", "NOT MATERIALIZED"]
+                          ]
+               ]
+            ++ [ testCase "NOT commits to the hint and locates the missing keyword" $
+                    reject postgresqlProfile "NOT nope" ParseUnexpectedToken "nope"
+               ]
+        )
+    where
+        statement hint = "WITH c AS " <> hint <> " (SELECT 1 AS x) SELECT x FROM c;"
+        accepted profile hint expected = do
+            stmt <- parseSingle profile (statement hint)
+            case locValue stmt of
+                StatementQuery (L _ q) -> case queryWith q of
+                    Just (L _ (WithClause False [L _ cte])) ->
+                        assertEqual "CTE hint AST" expected (cteMaterialized cte)
+                    other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        reject profile hint kind rejected = do
+            let sql = statement hint
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error kind" kind (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) rejected
+                Right parsed -> assertFailure ("expected a committed hint error, got " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ mysqlSymbolicOperators
+        [ cteMaterializationTests
+        , mysqlSymbolicOperators
         , expressionAndSetRegressions
         , testCase "MySQL index prefix is a structured IndexKeyPart, not a function call" $ do
             table <-
