@@ -39,7 +39,7 @@ import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.SpecialFuncs (tryParseSpecialTableFunc)
-import Occam.Frontend.Span (ByteSpan, Located (..), mergeSpan)
+import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan)
 import Occam.Parser.Grammar (
     GrammarProfile (..),
     QueryGrammar (..),
@@ -133,7 +133,7 @@ parseQuery = do
 parseQueryRest :: ByteSpan -> Maybe (Located WithClause) -> P (Located Query)
 parseQueryRest start mWith = do
     body <- parseQueryBody
-    tailInfo <- parseQueryTail
+    tailInfo <- parseQueryTail (locValue body)
     bodyWithInto <- case queryTailInto tailInfo of
         Nothing -> pure body
         Just into -> case locValue body of
@@ -169,9 +169,13 @@ data QueryTailInfo = QueryTailInfo
     , queryTailInto :: !(Maybe (Located SelectInto))
     }
 
-parseQueryTail :: P QueryTailInfo
-parseQueryTail = do
+parseQueryTail :: QueryBody -> P QueryTailInfo
+parseQueryTail body = do
     style <- asksGrammar (qryTailStyle . gramQuery)
+    when (style == TailSQLite && queryBodyEndsInValues body) $ do
+        mw <- currentHeadWord
+        when (maybe False (wordIn ["ORDER", "LIMIT"]) mw) $
+            unexpectedHere "SQLite VALUES cannot be followed by ORDER BY or LIMIT"
     order <- whenWordTok "ORDER" \tok -> do
         _ <- expectWordCI "BY"
         hasOrderByAll <- allowSupport (qryOrderByAll . gramQuery)
@@ -415,6 +419,14 @@ parseQueryBody = do
                     matchAnyWordCI operators >>= \case
                         Nothing -> pure lhs
                         Just (_, word) -> do
+                            when (style == SetOperationsSQLite) $
+                                case lhs of
+                                    L (ByteSpan s _) (QueryBodyParen _) ->
+                                        throwParse
+                                            ParseUnexpectedToken
+                                            (ByteSpan s (s + 1))
+                                            "SQLite compound operands cannot be parenthesized"
+                                    _ -> pure ()
                             let op = case asciiUpperBS word of
                                     "UNION" -> SetUnion
                                     "INTERSECT" -> SetIntersect
@@ -424,6 +436,10 @@ parseQueryBody = do
                                 if style == SetOperationsDuckDB && op == SetUnion
                                     then isJust <$> whenWord "BY" (expectWordCI "NAME")
                                     else pure False
+                            when (style == SetOperationsSQLite) $ do
+                                startsParen <- (== Just TokLParen) <$> peekToken
+                                when startsParen $
+                                    unexpectedHere "SQLite compound operands cannot be parenthesized"
                             rhs <- operand
                             let operation = if byName then SetUnionByName else op
                             loop (L (mergeSpan (locSpan lhs) (locSpan rhs)) (QueryBodySet operation quantifier lhs rhs))

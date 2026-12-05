@@ -67,6 +67,19 @@ tests =
             "UPDATE and DELETE emit assignment, clause, join, and returning edits"
             testUpdateAndDeleteEdits
         , testCase "set operations emit left and right simplification edits" testSetOperationEdits
+        , testCase "SQLite set simplification preserves a legal terminal operand" $ do
+            let sql = "SELECT 1 UNION VALUES(2) UNION SELECT 3 ORDER BY 1 LIMIT 1;"
+            (_, edits) <- firstUnitEdits SQLite False sql
+            let setEdits =
+                    filter
+                        ((`elem` ["simplify-set_operation_left", "simplify-set_operation_right"]) . parserEditLabel)
+                        edits
+            candidates <- traverse (applyEdit sql) setEdits
+            assertBool "still simplify to the final SELECT" ("SELECT 3 ORDER BY 1 LIMIT 1;" `elem` candidates)
+            assertBool
+                "still simplify within the left branch"
+                ("VALUES(2) UNION SELECT 3 ORDER BY 1 LIMIT 1;" `elem` candidates)
+            forM_ candidates (assertReparses SQLite sql "simplify-set_operation")
         , testCase "DISTINCT, GROUP BY, and ORDER BY emit expected edits" testDistinctGroupOrderEdits
         , testCase "MySQL DISTINCTROW edit preserves the join modifier, comments, and projection" $ do
             let sql = "SELECT STRAIGHT_JOIN DISTINCTROW/*keep*/ a, b FROM t;"
