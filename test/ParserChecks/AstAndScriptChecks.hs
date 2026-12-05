@@ -1175,6 +1175,96 @@ clickhouseOrderFillTests =
                 assertSlice sql (parseErrorSpan err) word
             Right parsed -> assertFailure ("unexpected FILL: " <> show parsed)
 
+mysqlFamilyRollupTests :: TestTree
+mysqlFamilyRollupTests =
+    testGroup
+        "MySQL-family GROUP BY rollup"
+        [ testCase "MySQL parses both complete forms with the same grouping keys" $
+            forM_
+                [ ("ROLLUP(COALESCE(a,0), b)", "ROLLUP", GroupByPrefixRollup)
+                , ("COALESCE(a,0), b WITH ROLLUP", "WITH ROLLUP", GroupByWithRollup)
+                ]
+                \(group, keyword, expected) -> do
+                    let sql =
+                            "SELECT COALESCE(a,0) AS k, COUNT(*) AS n FROM t GROUP BY "
+                                <> group
+                                <> " HAVING n > 1 ORDER BY GROUPING(b),k LIMIT 3;"
+                    core <- parseSingle mysqlProfile sql >>= expectSelect
+                    L grSp clause <- expectJust "GROUP BY" (selectGrouping core)
+                    L modeSp mode <- expectJust "ROLLUP expansion" (groupByExpansion clause)
+                    assertSlice sql grSp group
+                    assertSlice sql modeSp keyword
+                    assertEqual "explicit spelling" expected mode
+                    assertEqual "not ClickHouse totals" Nothing (groupByTotals clause)
+                    case selectGroupBy core of
+                        [L first (GroupByExpr _), L second (GroupByExpr _)] -> do
+                            assertSlice sql first "COALESCE(a,0)"
+                            assertSlice sql second "b"
+                        other -> assertFailure (show other)
+        , testCase "MariaDB preserves key directions with and without rollup" $
+            forM_ [("", Nothing), (" WITH ROLLUP", Just GroupByWithRollup)] $ \(suffix, mode) -> do
+                let sql = "SELECT COUNT(*) FROM t GROUP BY (a+1) DESC, b ASC" <> suffix <> " LIMIT 2;"
+                core <- parseSingle mariadbProfile sql >>= expectSelect
+                L _ clause <- expectJust "GROUP BY" (selectGrouping core)
+                assertEqual "grouping expansion" mode (locValue <$> groupByExpansion clause)
+                case selectGroupBy core of
+                    [ L firstSpan (GroupByDirected (L exprSpan _) (L descSpan SortDescending))
+                        , L secondSpan (GroupByDirected _ (L ascSpan SortAscending))
+                        ] -> do
+                            assertSlice sql firstSpan "(a+1) DESC"
+                            assertSlice sql exprSpan "(a+1)"
+                            assertSlice sql descSpan "DESC"
+                            assertSlice sql secondSpan "b ASC"
+                            assertSlice sql ascSpan "ASC"
+                    other -> assertFailure (show other)
+        , testCase "MariaDB only rejects ORDER BY when bound to the rollup SELECT" $ do
+            let core = "SELECT a, COUNT(*) AS n FROM t GROUP BY a WITH ROLLUP"
+            reject mariadbProfile (core <> " ORDER BY a;") ParseUnsupported "ORDER"
+            reject mariadbProfile ("(" <> core <> ") ORDER BY a;") ParseUnsupported "ORDER"
+            forM_
+                [ "(" <> core <> " LIMIT 2) ORDER BY a;"
+                , "SELECT a,n FROM (" <> core <> ") AS q ORDER BY a;"
+                , core <> " UNION ALL SELECT 9,2 ORDER BY a;"
+                ]
+                \sql -> do
+                    L _ stmt <- parseSingle mariadbProfile sql
+                    case stmt of
+                        StatementQuery (L _ query) -> assertBool "outer order survives" (isJust (queryOrderBy query))
+                        other -> assertFailure (show other)
+        , testCase "mixed, empty, and foreign grouping alternatives fail at the offending token" $ do
+            reject mysqlProfile "SELECT COUNT(*) FROM t GROUP BY ROLLUP();" ParseUnexpectedToken ")"
+            reject mysqlProfile "SELECT COUNT(*) FROM t GROUP BY ROLLUP(a), b;" ParseUnexpectedToken ","
+            reject
+                mysqlProfile
+                "SELECT COUNT(*) FROM t GROUP BY ROLLUP(a) WITH ROLLUP;"
+                ParseUnexpectedToken
+                "WITH"
+            reject
+                mysqlProfile
+                "SELECT COUNT(*) FROM t GROUP BY a DESC WITH ROLLUP;"
+                ParseUnexpectedToken
+                "DESC"
+            reject mariadbProfile "SELECT COUNT(*) FROM t GROUP BY ROLLUP(a);" ParseUnsupported "ROLLUP"
+            forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                reject profile "SELECT COUNT(*) FROM t GROUP BY a WITH CUBE;" ParseUnsupported "WITH"
+                reject profile "SELECT COUNT(*) FROM t GROUP BY a WITH ROLLUP WITH TOTALS;" ParseUnsupported "WITH"
+            forM_ [duckdbProfile, postgresqlProfile, sqliteProfile] $ \profile ->
+                reject profile "SELECT COUNT(*) FROM t GROUP BY a WITH ROLLUP;" ParseUnsupported "WITH"
+        ]
+    where
+        reject profile sql kind token = case parseScript profile sql of
+            Left err -> do
+                assertEqual "error kind" kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+                whenSecondWith sql err
+            Right parsed -> assertFailure ("unexpected grouping: " <> show parsed)
+        whenSecondWith sql err =
+            case BS.breakSubstring "WITH TOTALS" sql of
+                (before, after)
+                    | not (BS.null after) ->
+                        assertEqual "the disallowed second modifier" (BS.length before) (spanStart (parseErrorSpan err))
+                _ -> pure ()
+
 nullTreatmentStyleTests :: TestTree
 nullTreatmentStyleTests =
     testGroup
@@ -1651,6 +1741,7 @@ dialectAstTests =
         , clickhouseLimitTiesTests
         , postgresJsonbExistenceTests
         , nullTreatmentStyleTests
+        , mysqlFamilyRollupTests
         , clickhouseGroupModifiersTests
         , clickhouseOrderFillTests
         , fetchStyleTests

@@ -22,6 +22,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 ## 2. Modeled Dependency Semantics
 
 - **DuckDB ORDER BY ALL**: this orders by the projected values (using the optional direction and null placement), not by a source column named `all`. Quoted or qualified `all` remains an ordinary column reference. View dependencies retain the projection inputs needed for sorting, including a key not requested by an outer query.
+- **MySQL/MariaDB rollup**: Grouping keys and aggregate inputs remain data dependencies even when a consumer selects only the aggregate output of a rollup view. The analyzer does not infer the output row count or nullability of subtotal keys.
+  Each native rollup slice case requires its corresponding server. To run both, enter `nix develop .#syntax`, verify that `$OCCAM_MYSQLD_BIN` and `$OCCAM_MARIADBD_BIN` are executable, then run:
+  `cabal test occam-test --test-option=-p --test-option='/rollup view retains both/'`.
+  The parser, edit, and dependency regressions do not require those servers.
 - **ClickHouse grouping modifiers**: `GROUP BY ... WITH ROLLUP`, `WITH CUBE`, and `WITH TOTALS` retain grouping and aggregate inputs. A view keeps its full recorded source reads even if an outer query does not project the grouping keys. The analyzer does not infer an output row count, nonemptiness, or the values of subtotal keys (which ClickHouse can fill with type defaults or NULL, depending on settings).
 - **ClickHouse Merge engine**: a table declared with `ENGINE = Merge(...)` keeps an explicit global dependency barrier while the set of live source tables is unmodeled. This preserves source definitions and writes both before and after the Merge table is declared; the analyzer does not guess its database or table matches. Ordinary engines such as `MergeTree` and `Memory` do not get this barrier.
 - **Whole-row & `TABLE` queries**: `TABLE t`, `(TABLE t)`, nested/CTE/set-operation `TABLE` bodies, `CREATE TABLE copied AS TABLE t`, and `SELECT *` / `t.*` retain whole-row dependencies even alongside explicit predicates or ordering, without over-expanding unrelated qualified sources.

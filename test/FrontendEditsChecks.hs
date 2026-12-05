@@ -154,6 +154,35 @@ tests =
                 "AND can be reduced to the full existence predicate"
                 ("SELECT id FROM t WHERE doc->'outer'?key::text ORDER BY id;" `elem` candidates)
             forM_ candidates (assertReparses PostgreSQL sql "simplify-binary_expression")
+        , testCase "MySQL-family GROUP BY rollup edits remove complete expansions" $
+            forM_
+                [ (MySQL, "ROLLUP(a,b)", " ORDER BY c")
+                , (MySQL, "a,b WITH ROLLUP", " ORDER BY c")
+                , (MariaDB, "a DESC,b ASC WITH ROLLUP", "")
+                ]
+                \(dialect, group, ordering) -> do
+                    let prefix = "SELECT COUNT(*) AS c FROM t"
+                        tailSql = " HAVING c>1" <> ordering <> " LIMIT 3;"
+                        sql = prefix <> " GROUP BY " <> group <> tailSql
+                    (_, edits) <- firstUnitEdits dialect False sql
+                    assertBool
+                        "no partial removal"
+                        (not (any ((== "remove-group_by_expression") . parserEditLabel) edits))
+                    candidate <- requireEdit "remove-group_by" edits >>= applyEdit sql
+                    assertEqual "entire rollup clause removed; tail untouched" (prefix <> tailSql) candidate
+                    assertReparses dialect sql "remove-group_by" candidate
+        , testCase "MariaDB directed GROUP BY key edits include each direction" $ do
+            let sql = "SELECT COUNT(*) FROM t GROUP BY (a+1) DESC,b ASC LIMIT 2;"
+            (_, edits) <- firstUnitEdits MariaDB False sql
+            let itemEdits = filter ((== "remove-group_by_expression") . parserEditLabel) edits
+            candidates <- traverse (applyEdit sql) itemEdits
+            assertEqual
+                "the surviving key keeps its direction"
+                [ "SELECT COUNT(*) FROM t GROUP BY b ASC LIMIT 2;"
+                , "SELECT COUNT(*) FROM t GROUP BY (a+1) DESC LIMIT 2;"
+                ]
+                candidates
+            forM_ candidates (assertReparses MariaDB sql "remove-group_by_expression")
         , testCase "ClickHouse GROUP BY modifiers are removed only as a complete clause" $
             forM_
                 [ "a,b WITH ROLLUP WITH TOTALS"

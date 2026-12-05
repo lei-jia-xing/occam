@@ -96,6 +96,7 @@ tests extraOracles =
           , mysqlFamilyInsertSourceTests
           , mysqlStraightJoinDependencyTests
           , mysqlShareModeEditTests
+          , mysqlFamilyRollupModelTests
           , clickhouseMergeModelTests
           , clickhouseOrderFillModelTests
           , clickhouseLimitTiesModelTests
@@ -2425,11 +2426,58 @@ mysqlShareModeEditTests =
                         other -> assertFailure ("expected a clause edit: " <> show other)
             _ -> assertFailure "expected one parsed legacy lock query"
 
+mysqlFamilyRollupViewSQL :: ByteString -> ByteString
+mysqlFamilyRollupViewSQL group =
+    BSC.unlines
+        [ "CREATE TABLE src(k INT,v INT);"
+        , "INSERT INTO src VALUES (1,2),(2,3),(2,5);"
+        , "CREATE VIEW totals AS SELECT k+1 AS bucket,SUM(v) AS n FROM src GROUP BY " <> group <> ";"
+        , "UPDATE src SET k=2 WHERE k=1;"
+        , "UPDATE src SET v=6 WHERE v=5;"
+        , "CREATE TABLE noise(z INT);"
+        , "SELECT n FROM totals ORDER BY n;"
+        ]
+
+mysqlFamilyRollupModelTests :: TestTree
+mysqlFamilyRollupModelTests =
+    testGroup
+        "MySQL-family GROUP BY rollup dependencies"
+        [ testCase (show dialect <> " " <> BSC.unpack group) $ do
+            (parsed, graph, deps, _) <- parseAndSlice dialect (mysqlFamilyRollupViewSQL group) 7
+            assertBool "every unit parses" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "the grouping shape needs no global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool "keep key and aggregate-input updates" (all (`IntSet.member` deps) [4, 5])
+            assertBool "drop unrelated DDL" (not (IntSet.member 6 deps))
+            viewFacts <- singleUnitFacts parsed 3
+            case [view | DefineViewOp view <- factOps viewFacts] of
+                [view] -> do
+                    assertEqual "view does not narrow to projection-only lineage" [] (viewColumnLineage view)
+                    assertBool
+                        "retains both base columns, including when the grouping key names a projection alias"
+                        ( Set.fromList [Ident "k", Ident "v"]
+                            `Set.isSubsetOf` Set.fromList (concatMap readColumns (viewSources view))
+                        )
+                other -> assertFailure (show other)
+        | (dialect, group) <-
+            [(MySQL, "1 WITH ROLLUP"), (MySQL, "ROLLUP(1)"), (MariaDB, "bucket DESC WITH ROLLUP")]
+        ]
+
+mysqlFamilyRollupLiveTest :: SQLDialect -> MysqlServer -> TestTree
+mysqlFamilyRollupLiveTest dialect srv =
+    testCase "rollup view retains both the grouping and aggregation mutations in a native slice" $ do
+        let group = if dialect == MySQL then "ROLLUP(1)" else "bucket DESC WITH ROLLUP"
+            sql = mysqlFamilyRollupViewSQL group
+            execute = execMysqlOrFail (show dialect) srv []
+        (_, _, _, sliceSql) <- parseAndSlice dialect sql 7
+        assertEqual "original detail and grand total" "11\n11" =<< execute sql
+        assertEqual "sliced detail and grand total" "11\n11" =<< execute sliceSql
+
 mysqlSemanticTests :: MysqlServer -> TestTree
 mysqlSemanticTests srv =
     testGroup
         "MySQL 8.4 vs mysqld live semantic alignment"
-        [ mysqlFamilyNativeCascadeTriggerTests MySQL srv
+        [ mysqlFamilyRollupLiveTest MySQL srv
+        , mysqlFamilyNativeCascadeTriggerTests MySQL srv
         , testCase "DROP TEMPORARY TABLE does not implicitly commit whereas DROP TABLE commits" $ do
             let sqlNoCommit =
                     BSC.unlines
@@ -2557,7 +2605,8 @@ mariadbSemanticTests :: MysqlServer -> TestTree
 mariadbSemanticTests srv =
     testGroup
         "MariaDB 11.4 vs mariadbd live semantic alignment"
-        [ mysqlFamilyNativeCascadeTriggerTests MariaDB srv
+        [ mysqlFamilyRollupLiveTest MariaDB srv
+        , mysqlFamilyNativeCascadeTriggerTests MariaDB srv
         , testCase "DROP TEMPORARY TABLE/SEQUENCE do not commit; CREATE TEMPORARY SEQUENCE commits" $ do
             let sqlDropTemp =
                     BSC.unlines

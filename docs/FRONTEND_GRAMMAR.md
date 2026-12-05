@@ -205,6 +205,11 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   `IGNORE NULLS` is reported as unsupported at `IGNORE`, since MySQL 8.4
   recognizes but does not implement it. This does not change DuckDB's
   argument form or ClickHouse's suffix form.
+- MySQL 8.4 accepts both `GROUP BY keys WITH ROLLUP` and the distinct
+  whole-clause form `GROUP BY ROLLUP(keys)`, with a non-empty key list.
+  The forms cannot be combined or extended by a trailing key after the
+  prefix call. Query-level `ORDER BY` (including grouping indicators) and
+  `LIMIT` remain available. This does not enable `CUBE` or `WITH TOTALS`.
 - DML: INSERT/REPLACE with `ON DUPLICATE KEY UPDATE` (including
   `INSERT ... VALUES ROW(...)`), multi-table UPDATE/DELETE (`ORDER BY` /
   `LIMIT` / `RETURNING` rejected on multi-table `DELETE`), `RETURNING` is
@@ -234,6 +239,11 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
 - Queries: WITH/CTE (`MATERIALIZED`/`NOT MATERIALIZED`), SELECT, `VALUES`,
   joins (including RIGHT/FULL), LIMIT `offset,count`, window functions,
   aggregate `ORDER BY` and `FILTER`, `IN ()`.
+- The MariaDB 11.4 profile accepts `GROUP BY keys WITH ROLLUP`, not
+  MySQL's prefix `ROLLUP(keys)`. Individual grouping keys may use `ASC`
+  or `DESC`; the same SELECT cannot use query-level `ORDER BY` with
+  `WITH ROLLUP`. Bare parentheses do not create a separate sort scope.
+  An outer derived query or compound result may order the rows.
 - DML: INSERT/REPLACE, UPSERT (`ON CONFLICT`), UPDATE ... FROM, DELETE,
   RETURNING.
 - DDL: CREATE/DROP TABLE (`STRICT`, `WITHOUT ROWID`), INDEX (partial),

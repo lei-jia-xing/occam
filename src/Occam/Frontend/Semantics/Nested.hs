@@ -262,6 +262,7 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
 
         collectGroupBy depth acc (L _ item) = case item of
             AST.GroupByExpr (L _ e) -> collectExpr depth e acc
+            AST.GroupByDirected (L _ e) _ -> collectExpr depth e acc
             AST.GroupByParens xs -> Foldable.foldl' (collectGroupBy depth) acc xs
             AST.GroupByGroupingSets xs -> Foldable.foldl' (collectGroupBy depth) acc xs
             AST.GroupByRollup xs -> Foldable.foldl' (collectGroupBy depth) acc xs
