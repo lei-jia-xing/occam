@@ -85,7 +85,14 @@ parseInsertFrom isReplace start mWith = do
             else pure Nothing
     opening <- peekToken
     parenQuery <- if opening == Just TokLParen then queryStartsAt 1 else pure False
-    columns <- if parenQuery then pure [] else parseOptionalColumnNames
+    emptyLists <- allowSupport (dmlInsertEmptyLists . gramDml)
+    columns <-
+        if parenQuery
+            then pure []
+            else
+                if emptyLists
+                    then parseOptParenList parseNamePart
+                    else parseOptionalColumnNames
     overriding <- whenWordTok "OVERRIDING" \tok -> do
         _ <- requireSupport (dmlInsertOverriding . gramDml) (locSpan tok) "INSERT ... OVERRIDING"
         value <- evalContT do
@@ -98,7 +105,9 @@ parseInsertFrom isReplace start mWith = do
             _ <- requireSupport (qrySettings . gramQuery) (locSpan sTok) "INSERT ... SETTINGS"
             parseCommaSeparated parseSettingItem
     source <- evalContT do
-        onWord "DEFAULT" (expectWordCI "VALUES" $> InsertDefaultValues)
+        onWordTok "DEFAULT" \tok ->
+            requireSupport (dmlInsertDefaultValues . gramDml) (locSpan tok) "INSERT DEFAULT VALUES"
+                *> (expectWordCI "VALUES" $> InsertDefaultValues)
         onWord "VALUES" (InsertValues <$> parseInsertValueRows)
         onWordTok "FORMAT" \fmtTok -> do
             _ <- requireSupport (dmlInsertFormat . gramDml) (locSpan fmtTok) "INSERT ... FORMAT"
@@ -157,17 +166,23 @@ parseInsertFrom isReplace start mWith = do
             , insertReplace = isReplace
             }
 
--- | MySQL allows @VALUES ROW(...)@ rows; other dialects use @VALUES (...)@.
+{- | MySQL allows @VALUES ROW(...)@; MySQL-family parenthesized rows may also
+be empty to request defaults without using the DEFAULT VALUES clause.
+-}
 parseInsertValueRows :: P [[Located Expr]]
 parseInsertValueRows = do
     rowStyle <- asksGrammar (dmlInsertRowStyle . gramDml)
+    emptyLists <- allowSupport (dmlInsertEmptyLists . gramDml)
     parseCommaSeparated do
         isRow <- case rowStyle of
             ValuesMySQLRowKeyword -> wordIsCurrent "ROW"
             ValuesParenRow -> pure False
         if isRow
             then expectWordCI "ROW" *> inParens (parseOptionalCommaList parseExpr)
-            else parseParenList parseExpr
+            else
+                if emptyLists
+                    then parseOptionalParenList parseExpr
+                    else parseParenList parseExpr
 
 parseOnConflictClause :: ByteSpan -> P (Located OnConflictClause)
 parseOnConflictClause start = do

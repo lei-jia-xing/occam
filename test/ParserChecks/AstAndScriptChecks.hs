@@ -395,11 +395,57 @@ groupByQuantifierTests =
                 Left err -> assertEqual "error kind" kind (parseErrorKind err)
                 Right parsed -> assertFailure ("unexpected implicit grouping: " <> show parsed)
 
+insertDefaultValuesTests :: TestTree
+insertDefaultValuesTests =
+    testGroup
+        "INSERT DEFAULT VALUES and empty rows by dialect"
+        ( [ testCase (show (dialectId profile) <> " keeps DEFAULT VALUES as a distinct source") $ do
+                stmt <- insert profile "INSERT INTO t DEFAULT VALUES;"
+                assertEqual "default source" InsertDefaultValues (insertSource stmt)
+                reject profile "INSERT INTO t DEFAULT bogus;" ParseUnexpectedToken "bogus"
+                reject profile "INSERT INTO t VALUES ();" ParseUnexpectedToken ")"
+          | profile <- [postgresqlProfile, sqliteProfile, duckdbProfile]
+          ]
+            ++ [ testCase (show (dialectId profile) <> " rejects DEFAULT VALUES at DEFAULT") $
+                    reject profile "INSERT INTO t DEFAULT VALUES;" ParseUnsupported "DEFAULT"
+               | profile <- [mysqlProfile, mariadbProfile, clickhouseProfile]
+               ]
+            ++ [ testCase (show (dialectId profile) <> " retains one empty VALUES row per pair of parentheses") $ do
+                    forM_ ["INSERT INTO t () VALUES ();", "INSERT INTO t VALUES ();", "REPLACE INTO t () VALUES ();"] \sql -> do
+                        stmt <- insert profile sql
+                        assertEqual "empty target list" [] (insertColumns stmt)
+                        assertEqual "one row with no explicit values" (InsertValues [[]]) (insertSource stmt)
+                    stmt <- insert profile "INSERT INTO t () VALUES (), ();"
+                    assertEqual "two distinct empty rows" (InsertValues [[], []]) (insertSource stmt)
+                    ordinary <- insert profile "INSERT INTO t(v) VALUES (DEFAULT);"
+                    case insertSource ordinary of
+                        InsertValues [[L _ ExprDefault]] -> pure ()
+                        other -> assertFailure ("DEFAULT expression changed: " <> show other)
+               | profile <- [mysqlProfile, mariadbProfile]
+               ]
+            ++ [ testCase "MySQL ROW() remains a separate accepted VALUES spelling" $ do
+                    stmt <- insert mysqlProfile "INSERT INTO t VALUES ROW();"
+                    assertEqual "empty ROW values" (InsertValues [[]]) (insertSource stmt)
+               ]
+        )
+    where
+        insert profile sql =
+            parseSingle profile sql >>= \case
+                L _ (StatementInsert (L _ ins)) -> pure ins
+                other -> assertFailure ("expected insert AST: " <> show other)
+        reject profile sql kind raw =
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error kind" kind (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) raw
+                Right parsed -> assertFailure ("unexpectedly accepted insert: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ groupByQuantifierTests
+        [ insertDefaultValuesTests
+        , groupByQuantifierTests
         , zeroColumnSelectTests
         , windowFrameExclusionTests
         , windowFrameGroupsTests

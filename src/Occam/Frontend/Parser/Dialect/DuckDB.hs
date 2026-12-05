@@ -93,6 +93,7 @@ duckdbGrammar =
                 , dmlUpdateFrom = Native
                 , dmlDeleteUsing = Native
                 , dmlUseNamespace = Native
+                , dmlInsertDefaultValues = Native
                 }
         , gramExpr =
             (gramExpr defaultBaseGrammar)

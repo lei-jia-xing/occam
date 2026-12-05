@@ -473,6 +473,8 @@ data DmlGrammar = DmlGrammar
     { dmlReplace :: !Support
     , dmlWithReplace :: !Support
     , dmlInsertOrAction :: !Support
+    , dmlInsertDefaultValues :: !Support
+    , dmlInsertEmptyLists :: !Support
     , dmlInsertPartition :: !Support
     , dmlInsertValuesRowAlias :: !Support
     , dmlInsertRowStyle :: !ValuesRowStyle
@@ -1066,6 +1068,8 @@ defaultBaseGrammar =
                 { dmlReplace = Unsupported
                 , dmlWithReplace = Unsupported
                 , dmlInsertOrAction = Unsupported
+                , dmlInsertDefaultValues = Unsupported
+                , dmlInsertEmptyLists = Unsupported
                 , dmlInsertPartition = Unsupported
                 , dmlInsertValuesRowAlias = Unsupported
                 , dmlInsertRowStyle = ValuesParenRow
