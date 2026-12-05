@@ -15,6 +15,10 @@ module Occam.Frontend.AST.Query (
     SetOperator (..),
     SetQuantifier (..),
     SelectCore (..),
+    QuerySample (..),
+    SampleSize (..),
+    SampleUnit (..),
+    SampleMethod (..),
     SelectInto (..),
     SelectIntoScope (..),
     SelectQuantifier (..),
@@ -188,7 +192,27 @@ data SelectCore = SelectCore
     , selectHaving :: !(Maybe (Located Expr))
     , selectWindows :: ![Located WindowDef]
     , selectQualify :: !(Maybe (Located (Located Expr)))
+    , selectSample :: !(Maybe (Located QuerySample))
     }
+    deriving (Eq, Show)
+
+-- | DuckDB sampling of the SELECT input, separate from TABLESAMPLE on a table.
+data QuerySample
+    = QuerySampleInline !(Located SampleSize) !(Maybe (Located SampleMethod, Maybe (Located ByteString)))
+    | QuerySampleParenthesized
+        !(Maybe (Located SampleMethod))
+        !(Located SampleSize)
+        !(Maybe (Located ByteString))
+    deriving (Eq, Show)
+
+-- | Numeric size and the unit, if explicitly written.
+data SampleSize = SampleSize !(Located ByteString) !(Maybe (Located SampleUnit))
+    deriving (Eq, Show)
+
+data SampleUnit = SamplePercent | SampleRows
+    deriving (Eq, Show)
+
+data SampleMethod = SampleSystem | SampleBernoulli | SampleReservoir
     deriving (Eq, Show)
 
 -- | SELECT INTO destination: a relation with scope metadata or user variables.

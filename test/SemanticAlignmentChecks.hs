@@ -872,7 +872,21 @@ duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
         "DuckDB 1.5.5 live semantic alignment"
-        [ windowFrameExclusionNativeTest DuckDB execDuckOrFail
+        [ testCase "USING SAMPLE keeps FROM and predicate dependencies in a sampled view" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(i INTEGER, ok BOOL);"
+                        , "INSERT INTO t VALUES (1,false),(2,false);"
+                        , "UPDATE t SET ok=true WHERE i=2;"
+                        , "CREATE TABLE noise(z INT);"
+                        , "CREATE VIEW sampled AS SELECT i FROM t WHERE ok USING SAMPLE 100% (bernoulli,42);"
+                        , "SELECT i FROM sampled ORDER BY i;"
+                        ]
+            (parsed, _, deps, _) <- parseAndSlice DuckDB sql 6
+            assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "predicate-only write retained" (IntSet.member 3 deps)
+            assertBool "unrelated relation is excluded" (not (IntSet.member 4 deps))
+        , windowFrameExclusionNativeTest DuckDB execDuckOrFail
         , testCase "GROUP BY ALL inside a view preserves unprojected grouping-key updates" $ do
             let sql =
                     BSC.unlines

@@ -1285,6 +1285,7 @@ classifyQueryReadMode ctx query st
                 && isNothing (AST.selectWhere sc)
                 && isNothing (AST.selectHaving sc)
                 && isNothing (AST.selectQualify sc)
+                && isNothing (AST.selectSample sc)
                 && AST.selectQuantifier sc == AST.SelectDefault
                 && isNothing (AST.selectPrewhere sc)
                 && null (AST.selectWindows sc)
@@ -1390,6 +1391,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
     , Just (AST.FromClause fromRefs) <- AST.selectFrom sc
     , not (null fromRefs)
     , all isPlainFromItem fromRefs
+    , isNothing (AST.selectSample sc)
     , not (null (AST.selectItems sc))
     , all (isJust . selectItemNonStarExpr . locValue) (AST.selectItems sc) =
         let outputNames = case mExplicitCols of

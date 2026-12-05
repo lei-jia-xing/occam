@@ -901,6 +901,7 @@ conditionSelect cond =
         , AST.selectHaving = Nothing
         , AST.selectWindows = []
         , AST.selectQualify = Nothing
+        , AST.selectSample = Nothing
         }
     where
         emptySpan = ByteSpan 0 0

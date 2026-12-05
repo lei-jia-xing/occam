@@ -27,14 +27,18 @@ import Control.Monad.Trans.Cont (evalContT)
 import Control.Monad.Trans.State.Strict (gets)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BSC
+import Data.Char (isDigit)
 import Data.Either (partitionEithers)
 import Data.Foldable (traverse_)
 import Data.Functor (($>))
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
+import Data.Text qualified as T
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import Occam.Frontend.AST.Statement
+import Occam.Frontend.Context (unquoteNamePart)
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr
@@ -618,6 +622,7 @@ parseSelectCoreTail quantifier modifiers items into fromClause = do
     qualifyExpr <- whenWordTok "QUALIFY" \tok ->
         requireSupport (qryQualify . gramQuery) (locSpan tok) "QUALIFY"
             *> (parseExpr >>= locatedSpanning (locSpan tok))
+    sample <- parseUsingSample
     pure
         SelectCore
             { selectQuantifier = quantifier
@@ -632,7 +637,62 @@ parseSelectCoreTail quantifier modifiers items into fromClause = do
             , selectHaving = havingExpr
             , selectWindows = windows
             , selectQualify = qualifyExpr
+            , selectSample = sample
             }
+
+-- | A DuckDB SELECT suffix, distinct from a relation's TABLESAMPLE clause.
+startsUsingSample :: P Bool
+startsUsingSample = (&&) <$> wordIsCurrent "USING" <*> wordIsAt 1 "SAMPLE"
+
+parseUsingSample :: P (Maybe (Located QuerySample))
+parseUsingSample = do
+    starts <- startsUsingSample
+    if not starts
+        then pure Nothing
+        else whenWordTok "USING" \tok -> do
+            _ <- expectWordCI "SAMPLE"
+            _ <- requireSupport (qryUsingSample . gramQuery) (locSpan tok) "USING SAMPLE"
+            sample <-
+                peekToken >>= \case
+                    Just (TokLiteral LitNumber _) -> do
+                        size <- withLocated parseSize
+                        options <- whenTok TokLParen do
+                            method <- parseMethod
+                            seed <- whenTok TokComma parseSeed
+                            _ <- expectTok TokRParen
+                            pure (method, seed)
+                        pure (QuerySampleInline size options)
+                    Just TokLParen -> parseParenthesized Nothing
+                    _ -> parseMethod >>= parseParenthesized . Just
+            locatedSpanning (locSpan tok) sample
+    where
+        parseParenthesized method = do
+            size <- inParens (withLocated parseSize)
+            seed <- whenWord "REPEATABLE" (inParens parseSeed)
+            pure (QuerySampleParenthesized method size seed)
+        parseSize = do
+            amount <-
+                parseNumber (\c -> isDigit c || c `elem` ("_.Ee+-" :: String)) "expected a decimal sample size"
+            unit <- evalContT do
+                onWordTok "PERCENT" (pure . Just . (\t -> L (locSpan t) SamplePercent))
+                onWordTok "ROWS" (pure . Just . (\t -> L (locSpan t) SampleRows))
+                exitIfJust (matchTok (TokOperator "%")) (pure . Just . (\t -> L (locSpan t) SamplePercent))
+                pure Nothing
+            pure (SampleSize amount unit)
+        parseMethod = do
+            L sp part <- parseNamePart
+            let at = pure . L sp
+            case T.toUpper (unquoteNamePart part) of
+                "SYSTEM" -> at SampleSystem
+                "BERNOULLI" -> at SampleBernoulli
+                "RESERVOIR" -> at SampleReservoir
+                _ -> throwParse ParseUnexpectedToken sp "expected SYSTEM, BERNOULLI, or RESERVOIR"
+        parseSeed = parseNumber (\c -> isDigit c || c == '_') "expected an unsigned integer sample seed"
+        parseNumber charOk msg =
+            peekTok >>= \case
+                Just (L sp (TokLiteral LitNumber raw))
+                    | BSC.all charOk raw -> advanceTok $> L sp raw
+                _ -> unexpectedHere msg
 
 -- | Parse a PostgreSQL table destination or a MySQL/MariaDB variable list.
 parseSelectInto :: SpannedToken -> P (Located SelectInto)
@@ -1011,10 +1071,12 @@ parseJoinClause = withLocated do
                     unexpectedHere "JOIN requires ON or USING"
             pure mConstraint
 
-        rejectJoinConstraint forbidden message =
-            peekTok >>= traverse_ \(L sp tok) ->
-                when (maybe False (wordIn forbidden) (headWordOf tok)) $
-                    throwParse ParseUnsupported sp message
+        rejectJoinConstraint forbidden message = do
+            sample <- startsUsingSample
+            unless sample $
+                peekTok >>= traverse_ \(L sp tok) ->
+                    when (maybe False (wordIn forbidden) (headWordOf tok)) $
+                        throwParse ParseUnsupported sp message
 
         needsCondition qryGram = \case
             JoinInner -> qryJoinInnerNeedsCondition qryGram
@@ -1089,7 +1151,9 @@ parseArrayJoinItem = withLocated do
 parseJoinConstraint :: P (Maybe JoinConstraint)
 parseJoinConstraint = evalContT do
     onWord "ON" (Just . JoinOn <$> parseExpr)
-    onWord "USING" (Just . JoinUsing <$> parseParenList parseNamePart)
+    sample <- lift startsUsingSample
+    unless sample $
+        onWord "USING" (Just . JoinUsing <$> parseParenList parseNamePart)
     pure Nothing
 
 parseTableSource :: P (Located TableSource)

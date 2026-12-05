@@ -74,6 +74,7 @@ duckdbGrammar =
                 , qryJoinPositional = Native
                 , qryTrailingComma = TrailingCommaAlways
                 , qryTableSampleStyle = TableSampleDuckDB
+                , qryUsingSample = Native
                 , qryTableFunctionOrdinality = Native
                 , qryLateral = Native
                 , qryJoinInnerNeedsCondition = True

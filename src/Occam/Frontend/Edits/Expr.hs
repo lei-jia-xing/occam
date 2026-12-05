@@ -150,6 +150,7 @@ scalarLiteralSpan q = case locValue (AST.queryBody q) of
     AST.QueryBodySelect core
         | isNothing (AST.selectFrom core)
         , Nothing <- AST.selectWhere core
+        , Nothing <- AST.selectSample core
         , [L _ item] <- AST.selectItems core
         , Nothing <- AST.selectItemAlias item
         , not (AST.selectItemAsWritten item) ->
