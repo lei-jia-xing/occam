@@ -67,6 +67,13 @@ tests =
         , testCase
             "UPDATE and DELETE emit assignment, clause, join, and returning edits"
             testUpdateAndDeleteEdits
+        , testCase "MariaDB DELETE removes a count-only LIMIT without consuming RETURNING" $ do
+            let sql = "DELETE FROM t ORDER BY id LIMIT ? RETURNING id;"
+            (_, edits) <- firstUnitEdits MariaDB False sql
+            edit <- requireEdit "remove-limit" edits
+            candidate <- applyEdit sql edit
+            assertEqual "only the count clause is removed" "DELETE FROM t ORDER BY id RETURNING id;" candidate
+            assertReparses MariaDB sql "remove-limit" candidate
         , testCase "set operations emit left and right simplification edits" testSetOperationEdits
         , testCase "SQLite set simplification preserves a legal terminal operand" $ do
             let sql = "SELECT 1 UNION VALUES(2) UNION SELECT 3 ORDER BY 1 LIMIT 1;"

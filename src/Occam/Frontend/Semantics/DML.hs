@@ -388,7 +388,10 @@ deleteFacts analyzeStmt ctx visitor stmtSpan del baseFacts =
                     baseFacts
             _ ->
                 let readFacts = visitorReads visitor excluded Core.ReadData
-                    delScope = if isNothing (AST.deleteWhere del) then Core.DeleteAllRows else Core.DeleteFilteredRows
+                    -- A row limit can leave earlier column writes observable.
+                    delScope
+                        | isNothing (AST.deleteWhere del) && isNothing (AST.deleteLimit del) = Core.DeleteAllRows
+                        | otherwise = Core.DeleteFilteredRows
                     writes =
                         [ Core.WriteDataOp
                             Core.DataWrite

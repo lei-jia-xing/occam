@@ -20,8 +20,10 @@ module Occam.Frontend.Parser.Stmt.DML (
 import Control.Monad (when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
+import Data.ByteString.Char8 qualified as BSC
+import Data.Char (isDigit)
 import Data.Functor (void, ($>))
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing, maybeToList)
 import Occam.Frontend.AST.DML
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
@@ -32,6 +34,7 @@ import Occam.Frontend.Parser.Query
 import Occam.Frontend.Span (ByteSpan, Located (..), spanIsEmpty)
 import Occam.Parser.Grammar (
     DmlGrammar (..),
+    DmlLimitStyle (..),
     GrammarProfile (..),
     QueryGrammar (..),
     ValuesRowStyle (..),
@@ -289,7 +292,7 @@ parseUpdateFrom start mWith = do
             expectWordCI "BY" *> parseCommaSeparated parseOrderItem
     limitClause <- whenWordTok "LIMIT" \tok -> do
         _ <- requireSupport (tailSupport . gramDml) (locSpan tok) (tailName <> " ... LIMIT")
-        parseLimitClause
+        parseDmlLimit
     (returningAliases, returning) <- parseOptionalReturningFor True
     locatedSpanning
         start
@@ -401,7 +404,7 @@ parseDeleteFrom start mWith = do
                 (locSpan tok)
                 "multi-table DELETE does not support LIMIT in MySQL/MariaDB"
         _ <- requireSupport (dmlDeleteOrderLimit . gramDml) (locSpan tok) "DELETE ... LIMIT"
-        parseLimitClause
+        parseDmlLimit
     (returningAliases, returning) <- parseOptionalReturning
     when (isMysqlMultiTable && not (null returning)) $
         throwParse ParseUnsupported start "multi-table DELETE does not support RETURNING in MariaDB/MySQL"
@@ -428,6 +431,75 @@ parseDeleteFrom start mWith = do
         parseDeleteTargetSuffix name = do
             star <- whenTok TokDot (expectTok TokStar)
             locatedSpanning (locSpan name) (DeleteTarget name (isJust star))
+
+{- | A MySQL-family UPDATE/DELETE takes one limit_option, not the SELECT
+list of limit options. A name is parsed as a stored-routine variable spelling;
+validation of its existence and type is not part of this frontend.
+-}
+parseDmlLimit :: P (Located LimitClause)
+parseDmlLimit =
+    asksGrammar (dmlLimitStyle . gramDml) >>= \case
+        DmlLimitExpression -> parseLimitClause
+        DmlLimitMySQLCount -> parseCount False
+        DmlLimitMariaDBCount -> parseCount True
+    where
+        parseCount allowsRowField = withLocated do
+            count <-
+                peekTok >>= \case
+                    Just (L sp (TokLiteral LitNumber raw))
+                        | unsignedCount raw ->
+                            advanceTok $> L sp (ExprLiteral (Literal LitNumber raw))
+                    Just (L sp TokQuestion) ->
+                        advanceTok $> L sp (ExprParam ParamPositional "?")
+                    Just (L _ (TokWord word))
+                        | not (isCountBoundary allowsRowField word) -> do
+                            name <- withLocated do
+                                first <- parseNamePart
+                                field <- if allowsRowField then whenTok TokDot parseNamePart else pure Nothing
+                                pure (Name (first : maybeToList field))
+                            pure (L (locSpan name) (ExprColumn name))
+                    _ -> unexpectedHere expected
+            comma <- (== Just TokComma) <$> peekToken
+            offset <- wordIsCurrent "OFFSET"
+            when (comma || offset) $
+                unexpectedHere "UPDATE/DELETE LIMIT takes a row count without an offset"
+            pure (LimitClause count Nothing False LimitRows)
+        expected =
+            "expected an unsigned integer, parameter marker, or stored-routine variable in UPDATE/DELETE LIMIT"
+        -- The common lexer also puts keywords in TokWord. Do not swallow
+        -- a clause boundary or a non-name expression keyword as the count.
+        -- OFFSET and RETURNING are nonreserved identifiers in MySQL.
+        isCountBoundary maria token =
+            maybe False blocks (wordRaw <$> unquotedWord token)
+            where
+                blocks name =
+                    wordIn
+                        [ "ALL"
+                        , "ASC"
+                        , "CASE"
+                        , "DEFAULT"
+                        , "DESC"
+                        , "EXISTS"
+                        , "FALSE"
+                        , "FROM"
+                        , "INTERVAL"
+                        , "LIMIT"
+                        , "NOT"
+                        , "NULL"
+                        , "ORDER"
+                        , "SELECT"
+                        , "SET"
+                        , "TRUE"
+                        , "USING"
+                        , "WHERE"
+                        , "WITH"
+                        ]
+                        name
+                        || (maria && wordIn ["OFFSET", "RETURNING"] name)
+        unsignedCount raw =
+            let digits = BSC.dropWhile (== '0') raw
+             in BSC.all isDigit raw
+                    && (BSC.length digits < 20 || (BSC.length digits == 20 && digits <= "18446744073709551615"))
 
 -- | Parse a feature-gated @MERGE INTO@ statement with its WHEN clauses.
 parseMergeFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located MergeStmt)

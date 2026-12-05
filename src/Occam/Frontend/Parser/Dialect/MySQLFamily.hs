@@ -119,6 +119,7 @@ mysqlFamilyGrammar =
                 , dmlMultiTableUpdate = Native
                 , dmlMultiTableDelete = Native
                 , dmlDeleteOrderLimit = Native
+                , dmlLimitStyle = DmlLimitMySQLCount
                 , dmlUseNamespace = Native
                 , dmlInsertEmptyLists = Native
                 , dmlInsertSet = Native

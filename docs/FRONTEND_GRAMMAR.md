@@ -214,6 +214,11 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   `INSERT ... VALUES ROW(...)`), multi-table UPDATE/DELETE (`ORDER BY` /
   `LIMIT` / `RETURNING` rejected on multi-table `DELETE`), `RETURNING` is
   rejected.
+- MySQL-family UPDATE/DELETE take a count-only `LIMIT` where the clause is
+  allowed. The count can be an unsigned integer, prepared-statement `?`, or
+  a stored-routine variable (also a local row-variable field in MariaDB).
+  Unlike SELECT pagination, neither `LIMIT offset,count` nor
+  `LIMIT count OFFSET offset` is a DML clause.
 - DDL: CREATE/DROP/ALTER TABLE (`DROP TEMPORARY TABLE`), INDEX (including FULLTEXT, prefix lengths, and
   double-parenthesized functional key parts `((expr))`), VIEW (`ALGORITHM`),
   DATABASE, TRIGGER, FUNCTION/PROCEDURE, table options (`ENGINE`, `DEFAULT
@@ -225,7 +230,7 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
 ### MariaDB
 
 - Same statement families as MySQL, with MariaDB extensions: `TABLE t`
-  queries, `RETURNING` after INSERT/REPLACE/UPDATE/DELETE (single-table),
+  queries, `RETURNING` after INSERT/REPLACE and single-table DELETE,
   `GROUP_CONCAT(... SEPARATOR ... [LIMIT ...])`, `PASSWORD()`,
   `CREATE [OR REPLACE] SEQUENCE`/`INDEX`/`DATABASE`/`SCHEMA`, `DROP TEMPORARY TABLE/SEQUENCE`,
   `PREPARE ... FROM` expressions, `USING HASH` index methods, expression index keys `(f(col))`,
@@ -233,17 +238,19 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   (ORDER BY ...)` requires an `OVER (...)` window specification.
 - `ON DUPLICATE KEY UPDATE`, `FULLTEXT`, and index prefix lengths apply as in
   MySQL.
+- Joined UPDATE may use count-only `LIMIT`. A single-table DELETE places
+  `LIMIT` before `RETURNING`.
+- The MariaDB 11.4 profile accepts `GROUP BY keys WITH ROLLUP`, not
+  MySQL's prefix `ROLLUP(keys)`. Individual grouping keys may use `ASC`
+  or `DESC`; the same SELECT cannot use query-level `ORDER BY` with
+  `WITH ROLLUP`. Bare parentheses do not create a separate sort scope.
+  An outer derived query or compound result may order the rows.
 
 ### SQLite
 
 - Queries: WITH/CTE (`MATERIALIZED`/`NOT MATERIALIZED`), SELECT, `VALUES`,
   joins (including RIGHT/FULL), LIMIT `offset,count`, window functions,
   aggregate `ORDER BY` and `FILTER`, `IN ()`.
-- The MariaDB 11.4 profile accepts `GROUP BY keys WITH ROLLUP`, not
-  MySQL's prefix `ROLLUP(keys)`. Individual grouping keys may use `ASC`
-  or `DESC`; the same SELECT cannot use query-level `ORDER BY` with
-  `WITH ROLLUP`. Bare parentheses do not create a separate sort scope.
-  An outer derived query or compound result may order the rows.
 - DML: INSERT/REPLACE, UPSERT (`ON CONFLICT`), UPDATE ... FROM, DELETE,
   RETURNING.
 - DDL: CREATE/DROP TABLE (`STRICT`, `WITHOUT ROWID`), INDEX (partial),
