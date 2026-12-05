@@ -155,6 +155,7 @@ data SessionState = SessionState
     , sessTempInNamespace :: !Bool
     , sessPermViewIgnoresTemp :: !Bool
     , sessViewsBoundToRelations :: !Bool
+    , sessForeignKeyActionsFireTriggers :: !Bool
     }
     deriving (Eq, Show)
 
@@ -181,6 +182,7 @@ sessionFromInit SessionInit {..} =
         , sessTempInNamespace = sessionTempInNamespace
         , sessPermViewIgnoresTemp = sessionPermViewIgnoresTemp
         , sessViewsBoundToRelations = sessionViewsBoundToRelations
+        , sessForeignKeyActionsFireTriggers = sessionForeignKeyActionsFireTriggers
         }
 
 -- | Current namespace prefix, preferring a transaction-local override.

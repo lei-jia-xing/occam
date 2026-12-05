@@ -81,6 +81,7 @@ data SessionInit = SessionInit
     , sessionTempInNamespace :: !Bool
     , sessionPermViewIgnoresTemp :: !Bool
     , sessionViewsBoundToRelations :: !Bool
+    , sessionForeignKeyActionsFireTriggers :: !Bool
     }
     deriving (Eq, Show)
 

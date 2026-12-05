@@ -133,6 +133,7 @@ data PragmaForeignKeyPolicy
 -- | Session and catalog semantic rules for a dialect.
 data SemanticsProfile = SemanticsProfile
     { semDefaultForeignKeyChecks :: !Bool
+    , semForeignKeyActionsFireTriggers :: !Bool
     , semTableTransactional :: !(Bool -> Bool)
     , semSequenceTransactional :: !Bool
     , semImplicitDdlCommit :: !Bool
@@ -259,6 +260,7 @@ postgresqlProfile =
         , dialectSemantics =
             SemanticsProfile
                 { semDefaultForeignKeyChecks = True
+                , semForeignKeyActionsFireTriggers = True
                 , semTableTransactional = const True
                 , semSequenceTransactional = False
                 , semImplicitDdlCommit = False
@@ -317,6 +319,7 @@ mysqlSharedSemantics :: SemanticsProfile
 mysqlSharedSemantics =
     SemanticsProfile
         { semDefaultForeignKeyChecks = True
+        , semForeignKeyActionsFireTriggers = False
         , semTableTransactional = not
         , semSequenceTransactional = False
         , semImplicitDdlCommit = True
@@ -458,6 +461,7 @@ sqliteProfile =
         , dialectSemantics =
             SemanticsProfile
                 { semDefaultForeignKeyChecks = False
+                , semForeignKeyActionsFireTriggers = True
                 , semTableTransactional = const True
                 , semSequenceTransactional = False
                 , semImplicitDdlCommit = False
@@ -540,6 +544,7 @@ duckdbProfile =
         , dialectSemantics =
             SemanticsProfile
                 { semDefaultForeignKeyChecks = True
+                , semForeignKeyActionsFireTriggers = True
                 , semTableTransactional = const True
                 , semSequenceTransactional = False
                 , semImplicitDdlCommit = False
@@ -620,6 +625,7 @@ clickhouseProfile =
         , dialectSemantics =
             SemanticsProfile
                 { semDefaultForeignKeyChecks = True
+                , semForeignKeyActionsFireTriggers = True
                 , semTableTransactional = const False
                 , semSequenceTransactional = False
                 , semImplicitDdlCommit = False

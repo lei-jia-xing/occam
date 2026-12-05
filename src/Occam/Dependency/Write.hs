@@ -372,7 +372,14 @@ processDataWrite sid write = do
         _ -> Foldable.traverse_ applyTarget targetKeys
 
 writeRelation :: StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
-writeRelation sid key kind columns only
+writeRelation = writeRelationFrom SqlWrite
+
+-- | Referential actions write rows transitively, but need not fire SQL triggers.
+data WriteOrigin = SqlWrite | ForeignKeyAction deriving (Eq)
+
+writeRelationFrom ::
+    WriteOrigin -> StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
+writeRelationFrom origin sid key kind columns only
     | kind == DeleteWrite DeleteSqliteConflictRows = do
         eval <- get
         let isView =
@@ -381,17 +388,21 @@ writeRelation sid key kind columns only
         -- A view can dispatch an INSTEAD OF INSERT; it has no stored row
         -- to delete. Writes in the trigger body are independent.
         when (not isView) $
-            applyRelationWrite sid key kind columns only
-    | otherwise = applyRelationWrite sid key kind columns only
+            applyRelationWrite origin sid key kind columns only
+    | otherwise = applyRelationWrite origin sid key kind columns only
 
-applyRelationWrite :: StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
-applyRelationWrite sid key kind columns only = do
+applyRelationWrite ::
+    WriteOrigin -> StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
+applyRelationWrite origin sid key kind columns only = do
     eval <- get
     let session = evalSession eval
         catalog = evalCatalog eval
         relation = fromMaybe (newRelation TableRelation) (lookupRelation catalog key)
         tag = dmlTagFor kind columns
         matching
+            | origin == ForeignKeyAction
+            , not (sessForeignKeyActionsFireTriggers session) =
+                []
             | kind == DeleteWrite DeleteSqliteConflictRows
             , sessSqliteRecursiveTriggers session == Just False =
                 []
@@ -432,7 +443,7 @@ applyRelationWrite sid key kind columns only = do
         then pure ()
         else
             Foldable.traverse_
-                (writePartitionChild sid kind columns)
+                (writePartitionChild origin sid kind columns)
                 ( case kind of
                     InsertWrite _ -> partitionChildrenOf session catalog key
                     _ -> childrenOf session catalog key
@@ -440,13 +451,14 @@ applyRelationWrite sid key kind columns only = do
     when (isView && null insteadOf) $
         modify' (`addViewWriteBarriers` key)
 
-writePartitionChild :: StatementId -> WriteKind -> [Ident] -> RelationKey -> State Eval ()
-writePartitionChild sid kind columns childKey = do
+writePartitionChild ::
+    WriteOrigin -> StatementId -> WriteKind -> [Ident] -> RelationKey -> State Eval ()
+writePartitionChild origin sid kind columns childKey = do
     current <- get
     let signature = writeSignature kind columns
     if Set.member (childKey, signature) (evalVisitedWrites current)
         then pure ()
-        else writeRelation sid childKey kind columns False
+        else writeRelationFrom origin sid childKey kind columns False
 
 addViewWriteBarriers :: Eval -> RelationKey -> Eval
 addViewWriteBarriers eval key =
@@ -646,7 +658,7 @@ applyParentActions sid key kind columns = do
                             let target = NameRef (relationKeyName childKey) (relationKeyTemp childKey)
                                 effect = DataWrite target childKind childColumns [] [] False
                              in modify' (\eval -> eval {evalCapturedCascades = Just (effect : captured)})
-                    writeRelation sid childKey childKind childColumns False
+                    writeRelationFrom ForeignKeyAction sid childKey childKind childColumns False
         applyReferentialAction action childKey foreignKey =
             case (referentialAction action foreignKey, action) of
                 (Cascade, DeleteWrite _) ->
