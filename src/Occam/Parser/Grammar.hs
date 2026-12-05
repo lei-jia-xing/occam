@@ -436,6 +436,8 @@ data QueryGrammar = QueryGrammar
     , qryFetch :: !Support
     , qryTailStyle :: !QueryTailStyle
     , qrySetOperationStyle :: !SetOperationStyle
+    , qryCteMaterialized :: !Support
+    , qryCteNotMaterialized :: !Support
     , qryCteSearchCycle :: !Support
     , qryIndexedBy :: !Support
     , qryJoinPositional :: !Support
@@ -1021,6 +1023,8 @@ defaultBaseGrammar =
                 , qryFetch = Unsupported
                 , qryTailStyle = TailMySQL
                 , qrySetOperationStyle = SetOperationsStandard
+                , qryCteMaterialized = Unsupported
+                , qryCteNotMaterialized = Unsupported
                 , qryCteSearchCycle = Unsupported
                 , qryIndexedBy = Unsupported
                 , qryJoinPositional = Unsupported

@@ -79,6 +79,8 @@ duckdbGrammar =
                 , qryJoinOuterNeedsCondition = True
                 , qryJoinAsof = Native
                 , qryJoinAsofRight = Native
+                , qryCteMaterialized = Native
+                , qryCteNotMaterialized = Native
                 }
         , gramDml =
             (gramDml defaultBaseGrammar)

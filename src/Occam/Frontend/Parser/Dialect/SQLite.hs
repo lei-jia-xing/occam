@@ -73,6 +73,8 @@ sqliteGrammar =
                 , qryIndexedBy = Native
                 , qryJoinNaturalCross = Native
                 , qryJoinCrossAllowsConstraint = Native
+                , qryCteMaterialized = Native
+                , qryCteNotMaterialized = Native
                 }
         , gramDml =
             (gramDml defaultBaseGrammar)
