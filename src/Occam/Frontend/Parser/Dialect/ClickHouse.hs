@@ -96,6 +96,7 @@ clickhouseGrammar =
                 , qryJoinAsof = Native
                 , qryJoinClickHouseModifiers = Native
                 , qryCteMaterialized = Native
+                , qryGroupByAll = Native
                 }
         , gramDml =
             (gramDml defaultBaseGrammar)

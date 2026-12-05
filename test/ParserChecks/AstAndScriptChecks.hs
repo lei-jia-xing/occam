@@ -346,11 +346,61 @@ zeroColumnSelectTests =
                     assertSlice sql (parseErrorSpan err) raw
                 Right parsed -> assertFailure ("unexpectedly accepted projection: " <> show parsed)
 
+groupByQuantifierTests :: TestTree
+groupByQuantifierTests =
+    testGroup
+        "GROUP BY quantifiers and projection grouping"
+        [ testCase "PostgreSQL keeps the quantifier span and both duplicate grouping sets" $ do
+            forM_ [("ALL", GroupByKeepDuplicates), ("DISTINCT", GroupByDropDuplicates)] \(raw, expected) -> do
+                let sql = "SELECT x FROM t GROUP BY " <> raw <> " GROUPING SETS ((x),(x));"
+                core <- parseSelect postgresqlProfile sql
+                case selectGrouping core of
+                    Just (L _ (GroupByExpressions (Just (L sp q)) [L _ (GroupByGroupingSets sets)])) -> do
+                        assertEqual "grouping-sets quantifier" expected q
+                        assertSlice sql sp raw
+                        assertEqual "parser does not deduplicate grouping sets" 2 (length sets)
+                    other -> assertFailure ("unexpected grouping clause: " <> show other)
+            plain <- parseSelect postgresqlProfile "SELECT x FROM t GROUP BY x;"
+            case selectGrouping plain of
+                Just (L _ (GroupByExpressions Nothing [_])) -> pure ()
+                other -> assertFailure ("expected no written quantifier: " <> show other)
+        , testCase "a PostgreSQL quantifier requires an explicit grouping item" $ do
+            invalid "SELECT x FROM t GROUP BY ALL;" ParseUnexpectedEnd
+            let sql = "SELECT x FROM t GROUP BY DISTINCT ORDER BY x;"
+            case parseScript postgresqlProfile sql of
+                Left err -> do
+                    assertEqual "no implicit grouping or fallback" ParseUnexpectedToken (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) "ORDER"
+                Right parsed -> assertFailure ("unexpectedly accepted GROUP BY DISTINCT: " <> show parsed)
+        , testCase "DuckDB and ClickHouse keep shorthand separate from an ALL column" $ do
+            forM_ [duckdbProfile, clickhouseProfile] \profile -> do
+                let sql = "SELECT x FROM t GROUP BY ALL;"
+                core <- parseSelect profile sql
+                case selectGrouping core of
+                    Just (L sp GroupByAllProjection) -> assertSlice sql sp "ALL"
+                    other -> assertFailure ("expected projection grouping: " <> show other)
+                assertEqual "no phantom ALL column" [] (selectGroupBy core)
+                forM_ ["\"all\"", "t.\"all\""] \spelling -> do
+                    quoted <- parseSelect profile ("SELECT x FROM t GROUP BY " <> spelling <> ";")
+                    case selectGrouping quoted of
+                        Just (L _ (GroupByExpressions Nothing [L _ (GroupByExpr (L _ ExprColumn {}))])) -> pure ()
+                        other -> assertFailure ("expected the explicit column: " <> show other)
+                case parseScript profile "SELECT x FROM t GROUP BY ALL x;" of
+                    Left _ -> pure ()
+                    Right result -> assertFailure ("projection shorthand swallowed an item: " <> show result)
+        ]
+    where
+        invalid sql kind =
+            case parseScript postgresqlProfile sql of
+                Left err -> assertEqual "error kind" kind (parseErrorKind err)
+                Right parsed -> assertFailure ("unexpected implicit grouping: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ zeroColumnSelectTests
+        [ groupByQuantifierTests
+        , zeroColumnSelectTests
         , windowFrameExclusionTests
         , windowFrameGroupsTests
         , cteMaterializationTests

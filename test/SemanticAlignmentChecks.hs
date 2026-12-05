@@ -851,6 +851,20 @@ duckdbSemanticTests =
     testGroup
         "DuckDB 1.5.5 live semantic alignment"
         [ windowFrameExclusionNativeTest DuckDB execDuckOrFail
+        , testCase "GROUP BY ALL inside a view preserves unprojected grouping-key updates" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(id INT, x INT, y INT);"
+                        , "INSERT INTO t VALUES (1, 1, 1), (2, 1, 1);"
+                        , "UPDATE t SET y=2 WHERE id=2;"
+                        , "CREATE VIEW v AS SELECT x, y FROM t GROUP BY ALL;"
+                        , "SELECT x FROM v ORDER BY x;"
+                        ]
+            (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 5
+            assertBool "the grouped view parses" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "a nonselected grouping key can change row count" (IntSet.member 3 deps)
+            assertEqual "two groups, same projected value" [[Number 1], [Number 1]] =<< execDuckOrFail sql
+            assertEqual "slice preserves both groups" [[Number 1], [Number 1]] =<< execDuckOrFail sliceSql
         , testCase "ORDER BY ALL sorts projected values and does not read a physical all column" $ do
             let prefix =
                     [ "CREATE TABLE t(x int, y int, \"all\" int);"

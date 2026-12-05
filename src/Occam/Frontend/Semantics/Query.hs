@@ -818,10 +818,7 @@ visitSelectCore sc = do
     traverse_ visitFromClause (AST.selectFrom sc)
     traverse_ (visitLocatedExpr . locValue) (AST.selectPrewhere sc)
     traverse_ visitLocatedExpr (AST.selectWhere sc)
-    case AST.selectGroupBy sc of
-        [L _ (AST.GroupByExpr (L _ (AST.ExprColumn (L _ (AST.Name [L _ (AST.NamePart raw False)])))))]
-            | T.toUpper (TE.decodeUtf8 raw) == "ALL" -> pure ()
-        items -> traverse_ (visitGroupByItem . locValue) items
+    traverse_ (visitGroupByItem . locValue) (AST.selectGroupBy sc)
     traverse_ visitLocatedExpr (AST.selectHaving sc)
     forM_ (AST.selectWindows sc) \(L _ wd) -> visitWindowSpec (AST.windowDefSpec wd)
     traverse_ (visitLocatedExpr . locValue) (AST.selectQualify sc)
@@ -1279,7 +1276,7 @@ classifyQueryReadMode ctx query st
                 && AST.selectQuantifier sc == AST.SelectDefault
                 && isNothing (AST.selectPrewhere sc)
                 && null (AST.selectWindows sc)
-                && null (AST.selectGroupBy sc)
+                && isNothing (AST.selectGrouping sc)
                 && not (AST.selectGroupByTotals sc)
 
         isUnconditionalRowCountSelect sc =
@@ -1427,12 +1424,15 @@ extractViewLineage ctx query mExplicitCols visitor excluded
             p2 <- case AST.selectFrom sc of
                 Nothing -> Just []
                 Just (AST.FromClause refs) -> concat <$> traverse collectFromJoinParts refs
-            p3 <- concat <$> traverse (collectGroupPart . locValue) (AST.selectGroupBy sc)
-            p4 <- maybe (Just []) (collectExprColParts ctx . locValue) (AST.selectHaving sc)
-            p5 <- case AST.queryOrderBy query of
-                Just (L _ AST.OrderByAll {}) ->
+            let projectionParts =
                     concat
                         <$> traverse (collectExprColParts ctx . locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
+            p3 <- case AST.selectGrouping sc of
+                Just (L _ AST.GroupByAllProjection) -> projectionParts
+                _ -> concat <$> traverse (collectGroupPart . locValue) (AST.selectGroupBy sc)
+            p4 <- maybe (Just []) (collectExprColParts ctx . locValue) (AST.selectHaving sc)
+            p5 <- case AST.queryOrderBy query of
+                Just (L _ AST.OrderByAll {}) -> projectionParts
                 _ ->
                     concat
                         <$> traverse (collectExprColParts ctx . locValue . AST.orderExpr . locValue) (AST.queryOrderItems query)

@@ -123,7 +123,7 @@ plainSelect
                             , selectInto = Nothing
                             , selectWhere = Nothing
                             , selectPrewhere = Nothing
-                            , selectGroupBy = []
+                            , selectGrouping = Nothing
                             , selectGroupByTotals = False
                             , selectHaving = Nothing
                             , selectWindows = []

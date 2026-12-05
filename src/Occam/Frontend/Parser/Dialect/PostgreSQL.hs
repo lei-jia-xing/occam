@@ -130,6 +130,7 @@ postgresqlGrammar =
                 { qryStandaloneTable = Native
                 , qryDistinctOn = Native
                 , qryGroupingSetsCubeRollup = Native
+                , qryGroupByQuantifier = Native
                 , qrySelectIntoMode = SelectIntoTable
                 , qryFetch = Native
                 , qryTailStyle = TailPostgreSQL

@@ -93,6 +93,8 @@ deriving instance Data SelectIntoScope
 deriving instance Data SelectQuantifier
 deriving instance Data SelectItem
 deriving instance Data GroupByItem
+deriving instance Data GroupByClause
+deriving instance Data GroupByQuantifier
 deriving instance Data FromClause
 deriving instance Data TableRef
 deriving instance Data SqliteIndexHint
