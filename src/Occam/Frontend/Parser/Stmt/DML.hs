@@ -463,22 +463,38 @@ parseMergeClauses = (:) <$> parseMergeClause <*> manyWhile (wordIsCurrent "WHEN"
 parseMergeClause :: P (Located MergeClause)
 parseMergeClause = withLocated do
     _ <- expectWordCI "WHEN"
+    restrictActions <- asksGrammar (dmlMergeRestrictActions . gramDml)
     matched <- isNothing <$> matchWordCI "NOT"
     _ <- expectWordCI "MATCHED"
-    bySource <- fmap (fromMaybe False) $ whenWord "BY" $ evalContT do
-        onWord "SOURCE" (pure True)
-        lift (expectWordCI "TARGET" $> False)
+    bySource <- fmap (fromMaybe False) $ whenWordTok "BY" \tok -> do
+        when (restrictActions && matched) $
+            throwParse ParseUnexpectedToken (locSpan tok) "BY SOURCE/TARGET requires WHEN NOT MATCHED"
+        evalContT do
+            onWord "SOURCE" (pure True)
+            lift (expectWordCI "TARGET" $> False)
     condition <- whenWord "AND" parseExpr
     _ <- expectWordCI "THEN"
+    -- MATCHED and NOT MATCHED BY SOURCE have a target row; NOT MATCHED
+    -- (with optional BY TARGET) has no target row. DO NOTHING fits either.
+    let hasTarget = matched || bySource
+        checkAction allowed tok message =
+            when (restrictActions && not allowed) $
+                throwParse ParseUnexpectedToken (locSpan tok) message
     action <- evalContT do
-        onWord "UPDATE" (expectWordCI "SET" *> (MergeUpdate <$> parseAssignmentList))
-        onWord "INSERT" $ evalContT do
-            onWord "DEFAULT" (expectWordCI "VALUES" $> MergeInsertDefaultValues)
-            lift do
-                columns <- parseOptionalColumnNames
-                _ <- expectWordCI "VALUES"
-                MergeInsert columns <$> parseParenList parseExpr
-        onWord "DELETE" (pure MergeDelete)
+        onWordTok "UPDATE" \tok -> do
+            checkAction hasTarget tok "UPDATE requires MATCHED or NOT MATCHED BY SOURCE"
+            expectWordCI "SET" *> (MergeUpdate <$> parseAssignmentList)
+        onWordTok "INSERT" \tok -> do
+            checkAction (not hasTarget) tok "INSERT requires NOT MATCHED BY TARGET"
+            evalContT do
+                onWord "DEFAULT" (expectWordCI "VALUES" $> MergeInsertDefaultValues)
+                lift do
+                    columns <- parseOptionalColumnNames
+                    _ <- expectWordCI "VALUES"
+                    MergeInsert columns <$> parseParenList parseExpr
+        onWordTok "DELETE" \tok -> do
+            checkAction hasTarget tok "DELETE requires MATCHED or NOT MATCHED BY SOURCE"
+            pure MergeDelete
         lift (expectWordsCI ["DO", "NOTHING"] $> MergeDoNothing)
     pure (MergeClause matched bySource condition action)
 

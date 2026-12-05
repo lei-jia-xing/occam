@@ -166,6 +166,7 @@ postgresqlGrammar =
                 , dmlReturning = Native
                 , dmlUpdateReturning = Native
                 , dmlMerge = Native
+                , dmlMergeRestrictActions = True
                 , dmlUpdateOnly = Native
                 , dmlUpdateStar = Native
                 , dmlUpdateFrom = Native

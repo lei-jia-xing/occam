@@ -732,11 +732,64 @@ mysqlStraightJoinTests =
                     assertSlice sql (parseErrorSpan err) raw
                 Right parsed -> assertFailure ("unexpected join: " <> show parsed)
 
+postgresMergeActionTests :: TestTree
+postgresMergeActionTests =
+    testGroup
+        "PostgreSQL MERGE selector/action matrix"
+        [ testCase "MATCHED and BY SOURCE allow UPDATE/DELETE/DO NOTHING" $
+            forM_ [("MATCHED", True, False), ("NOT MATCHED BY SOURCE", False, True)] \(selector, matched, bySource) -> do
+                forM_ [("UPDATE SET v = 9", "UPDATE"), ("DELETE", "DELETE"), ("DO NOTHING", "NOTHING")] \(body, tag) ->
+                    accept selector matched bySource body tag
+                forM_ ["INSERT DEFAULT VALUES", "INSERT (id) VALUES (s.id)", "INSERT invalid payload"] \body ->
+                    reject selector body "INSERT"
+        , testCase "bare NOT MATCHED and BY TARGET allow INSERT/DO NOTHING" $
+            forM_ ["NOT MATCHED", "NOT MATCHED BY TARGET"] \selector -> do
+                accept selector False False "INSERT (id) VALUES (s.id)" "INSERT"
+                accept selector False False "INSERT DEFAULT VALUES" "DEFAULT"
+                accept selector False False "DO NOTHING" "NOTHING"
+                reject selector "UPDATE SET v = 9" "UPDATE"
+                reject selector "DELETE" "DELETE"
+        , testCase "BY SOURCE/TARGET are not suffixes of MATCHED" $ do
+            reject "MATCHED BY SOURCE" "DO NOTHING" "BY"
+            reject "MATCHED BY TARGET" "DO NOTHING" "BY"
+        ]
+    where
+        prefix = "MERGE INTO t USING s ON t.id=s.id "
+        accept selector matched bySource body tag = do
+            let clause = "WHEN " <> selector <> " AND true THEN " <> body
+                sql = prefix <> clause <> " RETURNING *;"
+            parseSingle postgresqlProfile sql >>= \case
+                L _ (StatementMerge (L _ merge)) -> case mergeClauses merge of
+                    [L sp parsed] -> do
+                        assertSlice sql sp clause
+                        assertEqual "matched" matched (mergeClauseMatched parsed)
+                        assertEqual "by source" bySource (mergeClauseBySource parsed)
+                        assertEqual "action" tag (actionTag (mergeClauseAction parsed))
+                        assertBool "predicate retained" (isJust (mergeClauseCondition parsed))
+                        assertEqual "RETURNING retained" 1 (length (mergeReturning merge))
+                    other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        reject selector body token = do
+            let sql = prefix <> "WHEN " <> selector <> " THEN " <> body <> ";"
+            case parseScript postgresqlProfile sql of
+                Left err -> do
+                    assertEqual "invalid selector/action" ParseUnexpectedToken (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) token
+                Right parsed -> assertFailure ("unexpected MERGE: " <> show parsed)
+        actionTag :: MergeAction -> String
+        actionTag = \case
+            MergeUpdate _ -> "UPDATE"
+            MergeDelete -> "DELETE"
+            MergeInsert _ _ -> "INSERT"
+            MergeInsertDefaultValues -> "DEFAULT"
+            MergeDoNothing -> "NOTHING"
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ mysqlStraightJoinTests
+        [ postgresMergeActionTests
+        , mysqlStraightJoinTests
         , mysqlSelectModifierTests
         , shareModeLockTests
         , mysqlUpdateTailTests
