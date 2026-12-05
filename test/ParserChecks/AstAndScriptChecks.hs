@@ -992,11 +992,60 @@ duckdbPrefixAliasTests =
             assertSlice sql colon ":"
             assertEqual "no column aliases" [] (aliasColumns a)
 
+duckdbLimitPercentTests :: TestTree
+duckdbLimitPercentTests =
+    testGroup
+        "DuckDB percentage LIMIT"
+        [ testCase "symbol and keyword forms keep their separate operand and clause spans"
+            $ forM_
+                [ ("SELECT 1 LIMIT 20%;", "20", "20%", False)
+                , ("SELECT 1 LIMIT 20.5 PERCENT OFFSET 1;", "20.5", "20.5 PERCENT", True)
+                , ("SELECT 1 OFFSET 1 LIMIT (2 + 18)%;", "(2 + 18)", "(2 + 18)%", True)
+                ]
+            $ \(sql, operand, clause, hasOffset) -> do
+                (q, L sp lim) <- queryLimitOf duckdbProfile sql
+                assertBool "percentage" (limitIsPercent lim)
+                assertEqual "OFFSET stays separate" hasOffset (isJust (queryOffset q))
+                assertSlice sql sp clause
+                assertSlice sql (locSpan (limitFirst lim)) operand
+        , testCase "interior modulo is not a percentage suffix" $
+            forM_ [("SELECT 1 LIMIT 42 % 10;", False), ("SELECT 1 LIMIT 42 % 10 %;", True)] $
+                \(sql, isPercent) -> do
+                    (_, L _ lim) <- queryLimitOf duckdbProfile sql
+                    assertEqual "suffix status" isPercent (limitIsPercent lim)
+                    case locValue (limitFirst lim) of
+                        ExprBinary OpMod _ _ -> pure ()
+                        other -> assertFailure ("expected modulo, got " <> show other)
+        , testCase "reject invalid percentage forms and don't route other dialects through DuckDB"
+            $ forM_
+                [ (duckdbProfile, "SELECT 1 LIMIT (20) PERCENT;", "PERCENT")
+                , (duckdbProfile, "SELECT 1 LIMIT 0x14 PERCENT;", "0x14")
+                , (duckdbProfile, "SELECT 1 LIMIT 0b10100%;", "0b10100")
+                , (duckdbProfile, "SELECT 1 LIMIT 2 + 18%;", "")
+                , (duckdbProfile, "SELECT 1 LIMIT ALL%;", "%")
+                , (duckdbProfile, "SELECT 1 LIMIT (20%);", ")")
+                , (postgresqlProfile, "SELECT 1 LIMIT 20 PERCENT;", "PERCENT")
+                , (postgresqlProfile, "SELECT 1 LIMIT 20%;", "")
+                ]
+            $ \(profile, sql, token) -> case parseScript profile sql of
+                Left err
+                    | BS.null token ->
+                        let end = BS.length sql - 1 in assertEqual "unexpected end" (ByteSpan end end) (parseErrorSpan err)
+                    | otherwise -> assertSlice sql (parseErrorSpan err) token
+                Right parsed -> assertFailure ("unexpected percentage LIMIT: " <> show parsed)
+        ]
+    where
+        queryLimitOf profile sql =
+            parseSingle profile sql >>= \case
+                L _ (StatementQuery (L _ q)) -> (q,) <$> expectJust "query LIMIT" (queryLimit q)
+                other -> assertFailure (show other)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ duckdbPrefixAliasTests
+        [ duckdbLimitPercentTests
+        , duckdbPrefixAliasTests
         , duckdbQuerySampleTests
         , sqliteAlterTableTests
         , tableFunctionOrdinalityTests

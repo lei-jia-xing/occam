@@ -133,6 +133,25 @@ tests =
             (_, plain) <- firstUnitEdits DuckDB False "SELECT (SELECT 1);"
             _ <- requireEdit "simplify-scalar-subquery" plain
             pure ()
+        , testCase "DuckDB percentage LIMIT edits remove the unit and leave OFFSET in either order"
+            $ forM_
+                [ ("SELECT 1 LIMIT 20% OFFSET 1;", "SELECT 1 OFFSET 1;", "SELECT 1 LIMIT 20%;")
+                , ("SELECT 1 OFFSET 1 LIMIT 20 PERCENT;", "SELECT 1 OFFSET 1;", "SELECT 1 LIMIT 20 PERCENT;")
+                , ("SELECT x FROM t LIMIT 100%OFFSET 0;", "SELECT x FROM t OFFSET 0;", "SELECT x FROM t LIMIT 100%;")
+                ,
+                    ( "SELECT x FROM t LIMIT 100%/* gap */OFFSET 0;"
+                    , "SELECT x FROM t/* gap */OFFSET 0;"
+                    , "SELECT x FROM t LIMIT 100%/* gap */;"
+                    )
+                , ("SELECT x FROM t OFFSET 0LIMIT 100%;", "SELECT x FROM t OFFSET 0;", "SELECT x FROM t LIMIT 100%;")
+                ]
+            $ \(sql, withoutLimit, withoutOffset) -> do
+                (_, edits) <- firstUnitEdits DuckDB False sql
+                forM_ [("remove-limit", withoutLimit), ("remove-offset", withoutOffset)] $ \(label, expected) -> do
+                    edit <- requireEdit label edits
+                    candidate <- applyEdit sql edit
+                    assertEqual "independent clause removal" expected candidate
+                    assertReparses DuckDB sql label candidate
         , testCase "DuckDB list edits consume the entire prefix alias" $ do
             let sql = "SELECT a: 1, b: 2 FROM x: t, y: q;"
             (_, edits) <- firstUnitEdits DuckDB False sql

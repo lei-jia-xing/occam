@@ -13,6 +13,7 @@ module Occam.Frontend.Parser.Expr (
     precMul,
     parseExpr,
     parseExprPrec,
+    parseExprUntil,
     parseTypeName,
     parseWindowSpec,
     parseWindowRef,
@@ -115,15 +116,28 @@ parseExprPrec :: Int -> P (Located Expr)
 parseExprPrec minPrec = parsePrefix minPrec >>= infixLoop minPrec
 
 infixLoop :: Int -> Located Expr -> P (Located Expr)
-infixLoop minPrec lhs =
+infixLoop = infixLoopUntil (pure False)
+
+-- | Leave a caller-owned suffix at the outer expression level only.
+parseExprUntil :: P Bool -> P (Located Expr)
+parseExprUntil endsHere = parsePrefix 0 >>= infixLoopUntil endsHere 0
+
+infixLoopUntil :: P Bool -> Int -> Located Expr -> P (Located Expr)
+infixLoopUntil endsHere minPrec lhs =
     tryPostfix minPrec lhs >>= \case
-        Just next -> infixLoop minPrec next
-        Nothing ->
-            peekInfix >>= \case
-                Just desc
-                    | infixDescPrecedence desc >= minPrec ->
-                        parseInfix desc lhs >>= infixLoop minPrec
-                _ -> pure lhs
+        Just next -> continue next
+        Nothing -> do
+            atEnd <- endsHere
+            if atEnd
+                then pure lhs
+                else
+                    peekInfix >>= \case
+                        Just desc
+                            | infixDescPrecedence desc >= minPrec ->
+                                parseInfix desc lhs >>= continue
+                        _ -> pure lhs
+    where
+        continue = infixLoopUntil endsHere minPrec
 
 data InfixKind
     = InfixBinary !BinaryOp

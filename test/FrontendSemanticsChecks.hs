@@ -1054,6 +1054,12 @@ phase4And5ScopedBarrierTests =
                 [ReadFact (plainRef [Ident "t"]) ReadData [Ident "x", Ident "xs", Ident "flag"] False]
                 (readFacts fComp)
 
+            fLimitPercent <- parseSingleFacts DuckDB "SELECT 1 FROM t LIMIT 5 PERCENT;"
+            assertEqual
+                "percentage LIMIT can truncate a nonempty input to zero"
+                [ReadData]
+                (map readMode (readFacts fLimitPercent))
+
             fLimBy <- parseSingleFacts ClickHouse "SELECT count(*) FROM t LIMIT 1 BY a;"
             assertEqual "LIMIT BY emits no barriers" [] (factBarriers fLimBy)
             assertEqual
