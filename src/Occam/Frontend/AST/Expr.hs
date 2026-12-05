@@ -23,6 +23,7 @@ module Occam.Frontend.AST.Expr (
     WindowSpec (..),
     WindowFrame (..),
     WindowFrameUnit (..),
+    WindowFrameExclusion (..),
     WindowBound (..),
     OrderItem (..),
     SortDirection (..),
@@ -323,6 +324,7 @@ data WindowFrame = WindowFrame
     { windowFrameUnit :: !WindowFrameUnit
     , windowFrameStart :: !WindowBound
     , windowFrameEnd :: !(Maybe WindowBound)
+    , windowFrameExclusion :: !(Maybe (Located WindowFrameExclusion))
     }
     deriving (Eq, Show)
 
@@ -331,6 +333,14 @@ data WindowFrameUnit
     = FrameRows
     | FrameRange
     | FrameGroups
+    deriving (Eq, Ord, Show)
+
+-- | Explicit exclusion rule. Omission is distinct from EXCLUDE NO OTHERS.
+data WindowFrameExclusion
+    = ExcludeCurrentRow
+    | ExcludeGroup
+    | ExcludeTies
+    | ExcludeNoOthers
     deriving (Eq, Ord, Show)
 
 -- | Window-frame boundary relative to the current row.

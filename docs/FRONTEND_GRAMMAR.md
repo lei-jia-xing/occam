@@ -32,6 +32,10 @@ span-annotated AST; it does not execute SQL or model catalog state.
 - The `GROUPS` window frame is supported by PostgreSQL, SQLite, DuckDB, and
   the ClickHouse 26.8+ profile. MySQL and MariaDB reject it at the frame
   keyword in both inline and named windows. `ROWS` and `RANGE` are unchanged.
+- PostgreSQL, SQLite and DuckDB accept window frame `EXCLUDE CURRENT ROW`,
+  `GROUP`, `TIES`, and `NO OTHERS`. The AST retains the explicit rule and
+  its source span, including explicit `NO OTHERS` versus omission.
+  MySQL, MariaDB and ClickHouse reject the clause at `EXCLUDE`.
 - `parseScript` returns the first error and omits client delimiter directives.
   `parseScriptUnits` returns each split unit with its own parse result and span,
   including recognized delimiter directives. Invalid UTF-8 fails the whole

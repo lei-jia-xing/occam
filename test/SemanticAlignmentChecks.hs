@@ -190,11 +190,37 @@ execClickHouseOrFail sql = do
 -- 1. SQLite 3 in-process live semantic alignment
 -- ---------------------------------------------------------------------------
 
+windowFrameExclusionNativeTest :: SQLDialect -> (ByteString -> IO [[Value]]) -> TestTree
+windowFrameExclusionNativeTest dialect execute =
+    testCase "window frame exclusions preserve distinct peer counts after slicing" $
+        forM_ rules \(rule, expected) -> do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(id INT, x INT);"
+                        , "INSERT INTO t VALUES (1,1), (2,2), (3,3);"
+                        , "UPDATE t SET x=1 WHERE id=2;"
+                        , "SELECT count(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+                            <> " EXCLUDE "
+                            <> rule
+                            <> ") FROM t ORDER BY id;"
+                        ]
+            (parsed, _, deps, sliceSql) <- parseAndSlice dialect sql 4
+            assertBool "the source and frame parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            if rule `elem` ["GROUP", "TIES"]
+                then assertBool "the peer-group mutation affects the exclusion" (IntSet.member 3 deps)
+                else pure ()
+            assertEqual "native result" (rows expected) =<< execute sql
+            assertEqual "slice result" (rows expected) =<< execute sliceSql
+    where
+        rules = [("CURRENT ROW", [2, 2, 2]), ("GROUP", [1, 1, 2]), ("TIES", [2, 2, 3]), ("NO OTHERS", [3, 3, 3])]
+        rows = map (pure . Number)
+
 sqliteSemanticTests :: TestTree
 sqliteSemanticTests =
     testGroup
         "SQLite 3 live semantic alignment"
-        [ testCase "permanent CREATE VIEW ignores TEMP TABLE shadow and slice executes identically" $ do
+        [ windowFrameExclusionNativeTest SQLite execSqliteOrFail
+        , testCase "permanent CREATE VIEW ignores TEMP TABLE shadow and slice executes identically" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE s (a INT);"
@@ -824,7 +850,8 @@ duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
         "DuckDB 1.5.5 live semantic alignment"
-        [ testCase "ORDER BY ALL sorts projected values and does not read a physical all column" $ do
+        [ windowFrameExclusionNativeTest DuckDB execDuckOrFail
+        , testCase "ORDER BY ALL sorts projected values and does not read a physical all column" $ do
             let prefix =
                     [ "CREATE TABLE t(x int, y int, \"all\" int);"
                     , "INSERT INTO t VALUES (2,1,3), (2,9,2), (1,6,1), (NULL,4,0);"

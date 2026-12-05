@@ -99,6 +99,7 @@ sqliteGrammar =
                 , exprAggregateFilter = Native
                 , exprNullsOrder = Native
                 , exprWindowFrameGroups = Native
+                , exprWindowFrameExclude = Native
                 , exprBitwiseGenericPrec = True
                 , exprSignedIntTypeSuffix = True
                 }

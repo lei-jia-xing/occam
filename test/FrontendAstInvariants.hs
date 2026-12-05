@@ -67,6 +67,7 @@ deriving instance Data WindowRef
 deriving instance Data WindowSpec
 deriving instance Data WindowFrame
 deriving instance Data WindowFrameUnit
+deriving instance Data WindowFrameExclusion
 deriving instance Data WindowBound
 deriving instance Data TypeName
 deriving instance Data TypeArg
