@@ -498,11 +498,55 @@ mysqlInsertSourceTests =
                     assertSlice sql (parseErrorSpan err) raw
                 Right parsed -> assertFailure ("unexpectedly accepted INSERT: " <> show parsed)
 
+mysqlUpdateTailTests :: TestTree
+mysqlUpdateTailTests =
+    testGroup
+        "MySQL-family UPDATE tail syntax"
+        [ testCase "MySQL rejects ORDER and LIMIT on actual multi-table targets" $
+            forM_ cases \(sql, token) ->
+                case parseScript mysqlProfile sql of
+                    Left err -> do
+                        assertEqual "error kind" ParseUnsupported (parseErrorKind err)
+                        assertSlice sql (parseErrorSpan err) token
+                    Right parsed -> assertFailure ("unexpected multi-table tail: " <> show parsed)
+        , testCase "MySQL single-table UPDATE keeps ORDER and LIMIT, even with a RHS subquery" $
+            forM_
+                [ "UPDATE t AS x SET x.v=9 ORDER BY x.id DESC LIMIT 1;"
+                , "UPDATE (t) SET v=9 ORDER BY id DESC LIMIT 1;"
+                , "UPDATE t SET v=(SELECT MIN(id) FROM u) ORDER BY id DESC LIMIT 1;"
+                ]
+                (expectTail mysqlProfile)
+        , testCase "MySQL multi-table UPDATE still accepts targets with no ORDER or LIMIT" $ do
+            u <- update mysqlProfile "UPDATE t JOIN u ON t.id=u.id SET t.v=9;"
+            assertEqual "ORDER absent" [] (updateOrderBy u)
+            assertEqual "LIMIT absent" Nothing (updateLimit u)
+        , testCase "MariaDB current profile still accepts a joined UPDATE with ORDER and LIMIT" $
+            expectTail mariadbProfile "UPDATE t JOIN u ON t.id=u.id SET t.v=9 ORDER BY t.id LIMIT 1;"
+        ]
+    where
+        cases =
+            [ ("UPDATE t JOIN u ON t.id=u.id SET t.v=9 ORDER BY t.id;", "ORDER")
+            , ("UPDATE t JOIN u ON t.id=u.id SET t.v=9 LIMIT 1;", "LIMIT")
+            , ("UPDATE t,u SET t.v=9 WHERE t.id=u.id LIMIT 1;", "LIMIT")
+            , ("UPDATE (t JOIN u ON t.id=u.id) SET t.v=9 ORDER BY t.id;", "ORDER")
+            , ("UPDATE (t,u) SET t.v=9 WHERE t.id=u.id LIMIT 1;", "LIMIT")
+            , ("UPDATE t JOIN (SELECT 1 AS id) AS u ON t.id=u.id SET t.v=9 ORDER BY t.id;", "ORDER")
+            ]
+        update profile sql =
+            parseSingle profile sql >>= \case
+                L _ (StatementUpdate (L _ st)) -> pure st
+                other -> assertFailure ("expected UPDATE AST: " <> show other)
+        expectTail profile sql = do
+            u <- update profile sql
+            assertEqual "one ORDER item" 1 (length (updateOrderBy u))
+            assertBool "LIMIT preserved" (isJust (updateLimit u))
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ mysqlInsertSourceTests
+        [ mysqlUpdateTailTests
+        , mysqlInsertSourceTests
         , insertDefaultValuesTests
         , groupByQuantifierTests
         , zeroColumnSelectTests

@@ -52,6 +52,10 @@ span-annotated AST; it does not execute SQL or model catalog state.
   singular `VALUE`. The AST preserves SET assignment order and the written
   VALUE/VALUES keyword. SET is not rewritten to a positional row; its
   expressions are visited, but positional column edits do not apply.
+- MySQL permits `ORDER BY` and `LIMIT` on single-table UPDATE only. Joined
+  or comma-separated targets are multi-table syntax even when SET writes to
+  just one table, including if the targets are parenthesized. The current
+  MariaDB profile continues to allow these clauses on multi-table UPDATE.
 - `parseScript` returns the first error and omits client delimiter directives.
   `parseScriptUnits` returns each split unit with its own parse result and span,
   including recognized delimiter directives. Invalid UTF-8 fails the whole
