@@ -19,6 +19,7 @@ import ExtraEngineOracles (
  )
 import Occam.Core (
     BarrierReason (
+        DuckDBSampleOrderBarrier,
         ExecutableCommentBarrier,
         UnknownMySQLPipesModeBarrier,
         UnmodeledMergeEngineSourcesBarrier,
@@ -33,7 +34,7 @@ import Occam.Core (
     DeleteScope (..),
     Ident (..),
     ReadFact (readColumns, readMode, readSource),
-    ReadMode (ReadSchema),
+    ReadMode (ReadData, ReadSchema),
     RenameOp (..),
     ScopedBarrier (barrierReason, barrierScope),
     SemanticFacts (..),
@@ -967,6 +968,72 @@ duckdbSemanticTests =
             assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
             assertBool "predicate-only write retained" (IntSet.member 3 deps)
             assertBool "unrelated relation is excluded" (not (IntSet.member 4 deps))
+        , testCase "DuckDB TABLESAMPLE keeps physical-order writes through tables, CTEs, and views" $ do
+            let sample = " TABLESAMPLE reservoir(2 ROWS) REPEATABLE(42)"
+                setup =
+                    [ "CREATE TABLE t(i INT, j INT PRIMARY KEY);"
+                    , "INSERT INTO t SELECT range, range FROM range(10);"
+                    , "CREATE VIEW v AS SELECT i FROM t;"
+                    , "CREATE VIEW sampled AS SELECT i FROM v" <> sample <> ";"
+                    ]
+                moved = "UPDATE t SET j=j+100 WHERE i BETWEEN 4 AND 5;"
+                overwritten = "UPDATE t SET j=i+200;"
+                noise = "CREATE TABLE noise(z INT);"
+            forM_
+                [ "SELECT i FROM t" <> sample
+                , "SELECT i FROM v" <> sample
+                , "SELECT i FROM (SELECT i FROM t) q" <> sample
+                , "WITH c AS (SELECT i FROM t) SELECT i FROM c" <> sample
+                , "SELECT i FROM sampled"
+                ]
+                \query -> do
+                    let result = query <> " ORDER BY i;"
+                        sql = BSC.unlines (setup ++ [moved, overwritten, noise, result])
+                    (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 8
+                    assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "retain unprojected primary-key update" (IntSet.member 5 deps)
+                    assertBool "sample-order fence conservatively retains earlier input" (IntSet.member 7 deps)
+                    assertEqual "before row movement" [[Number 4], [Number 5]]
+                        =<< execDuckOrFail (BSC.unlines (setup ++ [overwritten, result]))
+                    rows <- execDuckOrFail sql
+                    assertEqual "after row movement" [[Number 6], [Number 7]] rows
+                    assertEqual "sampled slice" rows =<< execDuckOrFail sliceSql
+        , testCase "DuckDB TABLESAMPLE size units survive native execution and read classification" $ do
+            forM_ [("100 PERCENT", [[Number 1]]), ("0 ROWS", [])] \(size, expected) -> do
+                let sql =
+                        "CREATE TABLE t(i INT); INSERT INTO t VALUES (1); SELECT 1 FROM t TABLESAMPLE ("
+                            <> size
+                            <> ") LIMIT 1;"
+                (parsed, _, _, sliceSql) <- parseAndSlice DuckDB sql 3
+                facts <- singleUnitFacts parsed 3
+                assertBool
+                    "named evaluation fence"
+                    (DuckDBSampleOrderBarrier `elem` map barrierReason (factBarriers facts))
+                assertEqual
+                    "not a plain row-existence read"
+                    [ReadData]
+                    [readMode r | ReadOp r <- factOps facts]
+                assertEqual "native full result" expected =<< execDuckOrFail sql
+                assertEqual "native slice" expected =<< execDuckOrFail sliceSql
+        , testCase "DuckDB defers view TABLESAMPLE and evaluates CTAS only WITH DATA" $
+            forM_ [("WITH NO DATA", False), ("WITH DATA", True)] \(population, evaluates) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(i INT);"
+                            , "INSERT INTO t VALUES (1);"
+                            , "CREATE VIEW v AS SELECT i FROM t TABLESAMPLE (2 ROWS);"
+                            , "CREATE TABLE copy AS SELECT i FROM v TABLESAMPLE (2 ROWS) " <> population <> ";"
+                            , "SELECT count(*) FROM copy;"
+                            ]
+                (parsed, _, _, sliceSql) <- parseAndSlice DuckDB sql 5
+                let hasOrderFence = elem DuckDBSampleOrderBarrier . map barrierReason . factBarriers
+                viewFacts <- singleUnitFacts parsed 3
+                copyFacts <- singleUnitFacts parsed 4
+                assertBool "ordinary view defers sampling" (not (hasOrderFence viewFacts))
+                assertEqual "CTAS fences only when populated" evaluates (hasOrderFence copyFacts)
+                let rows = [[Number (if evaluates then 1 else 0)]]
+                assertEqual "native CTAS" rows =<< execDuckOrFail sql
+                assertEqual "native CTAS slice" rows =<< execDuckOrFail sliceSql
         , windowFrameExclusionNativeTest DuckDB execDuckOrFail
         , testCase "GROUP BY ALL inside a view preserves unprojected grouping-key updates" $ do
             let sql =

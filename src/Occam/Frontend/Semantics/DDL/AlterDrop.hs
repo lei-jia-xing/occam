@@ -275,6 +275,7 @@ alterViewQueryFacts ctx visitor stmt query baseFacts =
                         , Core.viewMaterialized = False
                         , Core.viewPopulation = Nothing
                         , Core.viewDeferredSequenceEffects = False
+                        , Core.viewDuckDBTableSample = vsDuckDBTableSample visitor
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
                         , Core.viewIfNotExists = False
@@ -285,7 +286,7 @@ alterViewQueryFacts ctx visitor stmt query baseFacts =
                 facts =
                     baseFacts
                         { Core.factBarriers =
-                            addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts)
+                            addUnmodeledBarriers (visitor {vsDuckDBTableSample = False}) excluded (Core.factBarriers baseFacts)
                         }
              in appendFactOps [Core.DefineViewOp viewDef] facts
         Nothing ->

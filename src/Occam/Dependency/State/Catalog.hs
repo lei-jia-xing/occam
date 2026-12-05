@@ -146,6 +146,7 @@ data RelationState = RelationState
     , relDefinition :: !(Maybe StatementId)
     , relViewPopulation :: !(Maybe MaterializedViewPopulation)
     , relDeferredSequenceEffects :: !Bool
+    , relDuckDBTableSample :: !Bool
     , relColumns :: !(Set Ident)
     , relOpaqueLike :: !Bool
     -- ^ LIKE copied metadata not represented by the catalog model.
@@ -299,6 +300,7 @@ newRelation kind =
         , relDefinition = Nothing
         , relViewPopulation = Nothing
         , relDeferredSequenceEffects = False
+        , relDuckDBTableSample = False
         , relColumns = Set.empty
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty

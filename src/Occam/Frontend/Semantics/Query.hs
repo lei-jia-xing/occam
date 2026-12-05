@@ -144,6 +144,7 @@ data VisitorState = VisitorState
     , vsRelations :: ![RelationUse]
     , vsUnmodeledRelationSpans :: ![ByteSpan]
     , vsUnmodeledTableSource :: !Bool
+    , vsDuckDBTableSample :: !Bool
     , vsHasFunction :: !Bool
     , vsIgnoredFunctionRoots :: ![ByteSpan]
     , vsIgnoredRelationSpans :: ![ByteSpan]
@@ -180,6 +181,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsRelations = []
         , vsUnmodeledRelationSpans = []
         , vsUnmodeledTableSource = False
+        , vsDuckDBTableSample = False
         , vsHasFunction = False
         , vsIgnoredFunctionRoots = ignoredFnRoots
         , vsIgnoredRelationSpans = []
@@ -849,7 +851,9 @@ visitTableRef ref = do
     case locValue (AST.tableRefSource ref) of
         AST.TableSourceName (L _ name) -> recordIndexHint name (AST.tableRefIndexHint ref)
         _ -> pure ()
-    forM_ (AST.tableRefSample ref) (traverse_ visitLocatedExpr . AST.tableSampleExpressions . locValue)
+    forM_ (AST.tableRefSample ref) \(L _ sample) -> case sample of
+        AST.DuckDBTableSample _ -> modify' (\s -> s {vsDuckDBTableSample = True})
+        _ -> traverse_ visitLocatedExpr (AST.tableSampleExpressions sample)
     forM_ (AST.tableRefJoins ref) \(L _ j) -> do
         let modelsStraightReads = nested == 0 && AST.joinKind j == AST.JoinStraight
         case AST.joinTarget j of
@@ -1169,10 +1173,12 @@ hasUnmodeledRelation st excluded =
 
 -- | Append 'Core.UnmodeledRelationSourceBarrier' when 'hasUnmodeledRelation' holds.
 addUnmodeledBarriers :: VisitorState -> [ByteSpan] -> [Core.ScopedBarrier] -> [Core.ScopedBarrier]
-addUnmodeledBarriers st excluded barriers
-    | hasUnmodeledRelation st excluded =
-        barriers ++ [Core.ScopedBarrier Core.GlobalScope Core.UnmodeledRelationSourceBarrier Nothing]
-    | otherwise = barriers
+addUnmodeledBarriers st excluded barriers =
+    barriers
+        ++ [ Core.ScopedBarrier Core.GlobalScope Core.UnmodeledRelationSourceBarrier Nothing
+           | hasUnmodeledRelation st excluded
+           ]
+        ++ [Core.ScopedBarrier Core.GlobalScope Core.DuckDBSampleOrderBarrier Nothing | vsDuckDBTableSample st]
 
 {- | DuckDB can project a whole-row struct using a relation name or alias.
 Keep the potential whole-row read as well as any same-named column read.

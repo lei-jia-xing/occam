@@ -296,6 +296,7 @@ barrierReasonName reason = case reason of
     MaterializedViewPopulationBarrier -> "MaterializedViewPopulationBarrier"
     WriteThroughViewBarrier -> "WriteThroughViewBarrier"
     OpaqueTriggerBodyBarrier -> "OpaqueTriggerBodyBarrier"
+    DuckDBSampleOrderBarrier -> "DuckDBSampleOrderBarrier"
     UnmodeledRelationSourceBarrier -> "UnmodeledRelationSourceBarrier"
     UnmodeledMergeEngineSourcesBarrier -> "UnmodeledMergeEngineSourcesBarrier"
 

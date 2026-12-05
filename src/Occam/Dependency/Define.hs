@@ -404,6 +404,7 @@ processDefineView sid definition =
                     { relDefinition = Just sid
                     , relViewPopulation = viewPopulation definition
                     , relDeferredSequenceEffects = viewDeferredSequenceEffects definition
+                    , relDuckDBTableSample = viewDuckDBTableSample definition
                     , relColumns = Set.fromList (viewColumns definition)
                     , relSources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
                     , relUnresolvedSources = unresolved

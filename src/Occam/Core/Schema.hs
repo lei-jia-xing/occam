@@ -262,6 +262,8 @@ data ViewDef = ViewDef
     -- ^ Present only for PostgreSQL materialized views.
     , viewDeferredSequenceEffects :: !Bool
     -- ^ A schema-only definition binds sequence calls whose evaluation is deferred.
+    , viewDuckDBTableSample :: !Bool
+    -- ^ Evaluating this DuckDB view can sample physical input order.
     , viewColumns :: ![Ident]
     , viewSources :: ![ReadFact]
     , viewIfNotExists :: !Bool
