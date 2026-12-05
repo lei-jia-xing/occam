@@ -130,7 +130,7 @@ plainSelect
                             , selectQualify = Nothing
                             }
                     )
-        , queryOrderBy = []
+        , queryOrderBy = Nothing
         , queryLimit = Nothing
         , queryLimitBy = Nothing
         , queryOffset = Nothing

@@ -88,6 +88,29 @@ dialectAstTests =
             case value of
                 Just (PragmaBare (L _ raw)) -> assertEqual "bare pragma value" "ON" raw
                 other -> assertFailure ("expected a bare PRAGMA value, got " <> show other)
+        , testCase "DuckDB ORDER BY ALL has a distinct AST and complete clause span" $ do
+            let sql = "SELECT x, y FROM t ORDER BY ALL DESC NULLS FIRST LIMIT 1;"
+            stmt <- parseSingle duckdbProfile sql
+            case locValue stmt of
+                StatementQuery (L _ query) -> case queryOrderBy query of
+                    Just (L sp (OrderByAll (Just SortDescending) (Just NullsFirst))) ->
+                        assertSlice sql sp "ORDER BY ALL DESC NULLS FIRST"
+                    other -> assertFailure ("expected a structured ORDER BY ALL, got " ++ show other)
+                other -> assertFailure ("expected a query, got " ++ show other)
+            forM_
+                [ "SELECT x FROM t ORDER BY ALL, x"
+                , "SELECT x FROM t ORDER BY x, ALL"
+                , "SELECT x FROM t ORDER BY ALL + 1"
+                ]
+                $ \invalid -> case parseScript duckdbProfile invalid of
+                    Left _ -> pure ()
+                    Right _ -> assertFailure ("accepted invalid ORDER BY: " ++ BSC.unpack invalid)
+            quoted <- parseSingle duckdbProfile "SELECT x FROM t ORDER BY \"all\";"
+            case locValue quoted of
+                StatementQuery (L _ query) -> case queryOrderBy query of
+                    Just (L _ (OrderByExpressions [L _ item])) -> assertColumn "\"all\"" (orderExpr item)
+                    other -> assertFailure ("expected an ordinary quoted sort column, got " ++ show other)
+                other -> assertFailure ("expected a query, got " ++ show other)
         , testCase "DuckDB E'...' literal keeps its escape-literal lexical kind" $ do
             expr <- singleSelectExpr duckdbProfile (BSC.pack "SELECT E'a\\n';")
             case locValue expr of

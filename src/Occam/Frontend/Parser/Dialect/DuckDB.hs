@@ -64,6 +64,7 @@ duckdbGrammar =
                 , qryFromValues = Native
                 , qryDistinctOn = Native
                 , qryGroupByAll = Native
+                , qryOrderByAll = Native
                 , qryGroupingSetsCubeRollup = Native
                 , qryQualify = Native
                 , qrySelectIntoMode = SelectIntoTable

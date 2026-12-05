@@ -150,7 +150,7 @@ parseQueryRest start mWith = do
             }
 
 data QueryTailInfo = QueryTailInfo
-    { queryTailOrder :: ![Located OrderItem]
+    { queryTailOrder :: !(Maybe (Located QueryOrdering))
     , queryTailLimit :: !(Maybe (Located LimitClause))
     , queryTailLimitBy :: !(Maybe (Located LimitByClause))
     , queryTailOffset :: !(Maybe (Located Expr))
@@ -164,7 +164,17 @@ data QueryTailInfo = QueryTailInfo
 parseQueryTail :: P QueryTailInfo
 parseQueryTail = do
     style <- asksGrammar (qryTailStyle . gramQuery)
-    order <- fromMaybe [] <$> whenWord "ORDER" (expectWordCI "BY" *> parseCommaSeparated parseOrderItem)
+    order <- whenWordTok "ORDER" \tok -> do
+        _ <- expectWordCI "BY"
+        hasOrderByAll <- allowSupport (qryOrderByAll . gramQuery)
+        allColumns <- (hasOrderByAll &&) <$> wordIsCurrent "ALL"
+        ordering <-
+            if allColumns
+                then do
+                    _ <- expectWordCI "ALL"
+                    OrderByAll <$> parseSortDirection <*> parseNullsOrder
+                else OrderByExpressions <$> parseCommaSeparated (parseQueryOrderItem hasOrderByAll)
+        locatedSpanning (locSpan tok) ordering
     earlyLocks <- if style == TailPostgreSQL then parseLocks style else pure []
     (limitClause, limitBy, offset, fetch) <- parsePagination style
     intoBeforeLocks <- if style == TailMySQL then parseInto else pure Nothing
@@ -178,6 +188,12 @@ parseQueryTail = do
         pure (settings, fmt)
     pure (QueryTailInfo order limitClause limitBy offset fetch locks settings format into)
     where
+        parseQueryOrderItem allowsAll = do
+            when allowsAll $ do
+                startsAll <- wordIsCurrent "ALL"
+                when startsAll (unexpectedHere "ORDER BY ALL cannot be combined with other sort items")
+            parseOrderItem
+
         parseLocks TailPostgreSQL = manyWhile (wordIsCurrent "FOR") parseForClause
         parseLocks _ = do
             startsFor <- wordIsCurrent "FOR"

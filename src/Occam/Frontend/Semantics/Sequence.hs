@@ -368,7 +368,7 @@ visitQuerySeq ctx q st0 =
             Foldable.foldl'
                 (\acc (L _ oi) -> let L s e = AST.orderExpr oi in visitExprSeq ctx s e acc)
                 st2
-                (AST.queryOrderBy q)
+                (AST.queryOrderItems q)
         st4 = maybe st3 (\(L _ lim) -> visitLimitSeq lim st3) (AST.queryLimit q)
         st4b = maybe st4 (\(L _ lb) -> visitLimitBySeq lb st4) (AST.queryLimitBy q)
         st5 = maybe st4b (\(L s e) -> visitExprSeq ctx s e st4b) (AST.queryOffset q)

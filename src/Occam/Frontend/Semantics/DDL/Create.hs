@@ -874,7 +874,7 @@ conditionQuery cond =
     AST.Query
         { AST.queryWith = Nothing
         , AST.queryBody = L emptySpan (AST.QueryBodySelect (conditionSelect cond))
-        , AST.queryOrderBy = []
+        , AST.queryOrderBy = Nothing
         , AST.queryLimit = Nothing
         , AST.queryLimitBy = Nothing
         , AST.queryOffset = Nothing

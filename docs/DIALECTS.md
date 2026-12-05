@@ -21,6 +21,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 
 ## 2. Modeled Dependency Semantics
 
+- **DuckDB ORDER BY ALL**: this orders by the projected values (using the optional direction and null placement), not by a source column named `all`. Quoted or qualified `all` remains an ordinary column reference. View dependencies retain the projection inputs needed for sorting, including a key not requested by an outer query.
 - **ClickHouse Merge engine**: a table declared with `ENGINE = Merge(...)` keeps an explicit global dependency barrier while the set of live source tables is unmodeled. This preserves source definitions and writes both before and after the Merge table is declared; the analyzer does not guess its database or table matches. Ordinary engines such as `MergeTree` and `Memory` do not get this barrier.
 - **Whole-row & `TABLE` queries**: `TABLE t`, `(TABLE t)`, nested/CTE/set-operation `TABLE` bodies, `CREATE TABLE copied AS TABLE t`, and `SELECT *` / `t.*` retain whole-row dependencies even alongside explicit predicates or ordering, without over-expanding unrelated qualified sources.
 - **SQLite generated columns**: reads follow generated-expression inputs transitively, so updates to a source column stay in a slice even when only a generated column is selected. Column add, drop, and rename maintain the lineage. This is read dependency tracking, not a model of every constraint or trigger effect of a generated value.
