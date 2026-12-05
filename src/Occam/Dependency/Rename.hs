@@ -41,6 +41,7 @@ import Occam.Dependency.Query (
     relationAllDeps,
     relationConstraintDeps,
     schemaPrefixDeps,
+    viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
     qualifyRenameName,
@@ -344,28 +345,32 @@ updateViewSources session resolutionCatalog oldKey newKey catalog =
     catalog {catalogRelations = Map.map updateRelation (catalogRelations catalog)}
     where
         newReference = NameRef (relationKeyName newKey) (relationKeyTemp newKey)
-        resolvesToOldKey ref = oldKey `elem` resolveRelationKeys session resolutionCatalog ref
+        resolvesToOldKey relation ref
+            | viewSourcesBound session (relKind relation) =
+                ref == NameRef (relationKeyName oldKey) (relationKeyTemp oldKey)
+            | otherwise = oldKey `elem` resolveRelationKeys session resolutionCatalog ref
         updateSources srcs
             | Set.member oldKey srcs = Set.insert newKey (Set.delete oldKey srcs)
             | otherwise = srcs
         updateRelation relation =
             relation
                 { relSources = updateSources (relSources relation)
-                , relUnresolvedSources = Set.map updateUnresolved (relUnresolvedSources relation)
-                , relSourceReads = map updateRead (relSourceReads relation)
-                , relColumnLineage = map updateLineage (relColumnLineage relation)
-                , relConditionColumns = map updateSourceCol (relConditionColumns relation)
+                , relUnresolvedSources = Set.map (updateUnresolved relation) (relUnresolvedSources relation)
+                , relSourceReads = map (updateRead relation) (relSourceReads relation)
+                , relColumnLineage = map (updateLineage relation) (relColumnLineage relation)
+                , relConditionColumns = map (updateSourceCol relation) (relConditionColumns relation)
                 }
-        updateSourceCol sc
-            | resolvesToOldKey (sourceColumnRelation sc) = sc {sourceColumnRelation = newReference}
+        updateSourceCol relation sc
+            | resolvesToOldKey relation (sourceColumnRelation sc) = sc {sourceColumnRelation = newReference}
             | otherwise = sc
-        updateLineage lineage =
-            lineage {lineageSources = fmap (map updateSourceCol) (lineageSources lineage)}
-        updateUnresolved reference
+        updateLineage relation lineage =
+            lineage {lineageSources = fmap (map (updateSourceCol relation)) (lineageSources lineage)}
+        updateUnresolved relation reference
+            | viewSourcesBound session (relKind relation) = reference
             | resolveRelationKeys session resolutionCatalog reference == [oldKey] = newReference
             | otherwise = reference
-        updateRead readFact
-            | resolvesToOldKey (readSource readFact) = readFact {readSource = newReference}
+        updateRead relation readFact
+            | resolvesToOldKey relation (readSource readFact) = readFact {readSource = newReference}
             | otherwise = readFact
 
 updateForeignKeyParents ::
@@ -439,7 +444,10 @@ renameSourceReadColumns session catalog key rename relation =
         , relConditionColumns = map renameSourceCol (relConditionColumns relation)
         }
     where
-        resolvesToKey ref = key `elem` resolveRelationKeys session catalog ref
+        resolvesToKey ref
+            | viewSourcesBound session (relKind relation) =
+                ref == NameRef (relationKeyName key) (relationKeyTemp key)
+            | otherwise = key `elem` resolveRelationKeys session catalog ref
         renameSourceCol sc
             | resolvesToKey (sourceColumnRelation sc) =
                 sc {sourceColumnName = rename (sourceColumnName sc)}

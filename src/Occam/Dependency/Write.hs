@@ -71,6 +71,7 @@ import Occam.Dependency.Query (
     referencedParentColumns,
     relationReadDeps,
     relationWriteDeps,
+    viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
     relationFallbackKey,
@@ -196,11 +197,12 @@ unresolvedReadBarriers session catalog readFact relationKeys =
     , Just relation <- [Map.lookup key (catalogRelations catalog)]
     , relKind relation == ViewRelation
     , reference <- Set.toList (relUnresolvedSources relation)
-    , null
-        [ sourceKey
-        | sourceKey <- resolveViewSourceKeys session (relationKeyTemp key) catalog reference
-        , Map.member sourceKey (catalogRelations catalog)
-        ]
+    , viewSourcesBound session (relKind relation)
+        || null
+            [ sourceKey
+            | sourceKey <- resolveViewSourceKeys session (relationKeyTemp key) catalog reference
+            , Map.member sourceKey (catalogRelations catalog)
+            ]
     ]
 
 -- | Append inherited barriers in their existing extraction order.

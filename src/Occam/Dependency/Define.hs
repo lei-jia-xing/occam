@@ -28,7 +28,7 @@ import Data.Foldable (for_)
 import Data.Foldable qualified as Foldable
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, isJust, listToMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -42,7 +42,7 @@ import Occam.Core.Schema (
     IndexRef (..),
     IndexSchemaPlacement (..),
     Name (..),
-    NameRef,
+    NameRef (..),
     OnCommitAction (..),
     ReadFact (..),
     ReadMode (..),
@@ -50,12 +50,14 @@ import Occam.Core.Schema (
     SchemaDef (..),
     SequenceDef (..),
     SequenceWrite (..),
+    SourceColumn (..),
     StatisticsDef (..),
     TableDef (..),
     TableLike (..),
     TableLikePolicy (..),
     TypeDef (..),
     TypeRefOp (..),
+    ViewColumnLineage (..),
     ViewDef (..),
     nameText,
     tableLikeReads,
@@ -90,6 +92,7 @@ import Occam.Dependency.Query (
     statsStateDeps,
     typeStateAllDeps,
     typeStateDeps,
+    viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
     qualifyDefinitionName,
@@ -97,6 +100,7 @@ import Occam.Dependency.Resolve (
     qualifyRelationDefinitionName,
     resolveDomainKeys,
     resolveIndexKeys,
+    resolvePostgresRelationAtDefinition,
     resolveRelationKeys,
     resolveSequenceKeys,
     resolveTriggerKeys,
@@ -355,7 +359,34 @@ processDefineView sid definition =
                 RelationKey
                     (viewTemporary definition)
                     (qualifyRelationDefinitionName session (viewName definition) (viewTemporary definition))
-            resolveSource s = resolveViewSourceKeys s (viewTemporary definition)
+            bindSources = viewSourcesBound session kind
+            resolveSource
+                | bindSources = resolvePostgresRelationAtDefinition
+                | otherwise = \s -> resolveViewSourceKeys s (viewTemporary definition)
+            refs =
+                Map.fromList
+                    [ (reference, NameRef name temporary)
+                    | readFact <- viewSources definition
+                    , let reference = readSource readFact
+                    , [RelationKey temporary name] <- [resolveSource session catalog reference]
+                    ]
+            bindRead readFact =
+                (\ref -> readFact {readSource = ref}) <$> Map.lookup (readSource readFact) refs
+            bindColumn column =
+                (\ref -> column {sourceColumnRelation = ref}) <$> Map.lookup (sourceColumnRelation column) refs
+            bindLineage lineage =
+                lineage {lineageSources = lineageSources lineage >>= traverse bindColumn}
+            boundConditions = traverse bindColumn (viewConditionColumns definition)
+            sourceReads
+                | bindSources = mapMaybe bindRead (viewSources definition)
+                | otherwise = viewSources definition
+            columnLineage
+                | not bindSources = viewColumnLineage definition
+                | isJust boundConditions = map bindLineage (viewColumnLineage definition)
+                | otherwise = [] -- Use the complete read facts if a condition could not be attributed.
+            conditionColumns
+                | bindSources = fromMaybe [] boundConditions
+                | otherwise = viewConditionColumns definition
             existing = lookupRelation catalog key
             evalReads = Foldable.foldl' (processReadWith resolveSource) eval (viewSources definition)
             existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing
@@ -374,9 +405,9 @@ processDefineView sid definition =
                     , relColumns = Set.fromList (viewColumns definition)
                     , relSources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
                     , relUnresolvedSources = unresolved
-                    , relSourceReads = viewSources definition
-                    , relColumnLineage = viewColumnLineage definition
-                    , relConditionColumns = viewConditionColumns definition
+                    , relSourceReads = sourceReads
+                    , relColumnLineage = columnLineage
+                    , relConditionColumns = conditionColumns
                     }
          in if viewIfNotExists definition && isJust existing
                 then eval2

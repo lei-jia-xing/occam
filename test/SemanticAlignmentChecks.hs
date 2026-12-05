@@ -902,7 +902,93 @@ postgresSemanticTests :: TestTree
 postgresSemanticTests =
     testGroup
         "PostgreSQL 18 semantic alignment"
-        [ testCase "PostgreSQL foreign-key cascade follows the parent bound before search_path changes" $ do
+        [ testCase "PostgreSQL view projection stays bound after search_path changes" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA a;"
+                        , "CREATE SCHEMA b;"
+                        , "CREATE TABLE a.t(x int);"
+                        , "CREATE TABLE b.t(x int);"
+                        , "INSERT INTO a.t VALUES(1);"
+                        , "INSERT INTO b.t VALUES(9);"
+                        , "SET search_path=a,b;"
+                        , "CREATE VIEW a.v AS SELECT x FROM t;"
+                        , "UPDATE a.t SET x=2;"
+                        , "SET search_path=b,a;"
+                        , "SELECT x FROM a.v;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 11
+            assertBool "bound view does not need a global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool "the bound source update stays" (IntSet.member 9 deps)
+            assertBool "the same-named decoy insert stays out" (not (IntSet.member 6 deps))
+        , testCase "PostgreSQL view condition columns also stay bound to the declaration source" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA a;"
+                        , "CREATE SCHEMA b;"
+                        , "CREATE TABLE a.t(x int, visible int, spare int);"
+                        , "CREATE TABLE b.t(x int, visible int, spare int);"
+                        , "INSERT INTO a.t VALUES(1,0,0);"
+                        , "INSERT INTO b.t VALUES(9,1,0);"
+                        , "SET search_path=a,b;"
+                        , "CREATE VIEW a.v AS SELECT x FROM t WHERE visible=1;"
+                        , "SET search_path=b,a;"
+                        , "UPDATE a.t SET x=2;"
+                        , "UPDATE a.t SET visible=1;"
+                        , "UPDATE a.t SET spare=10;"
+                        , "SELECT x FROM a.v;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 13
+            assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool
+                "both projection and condition updates stay"
+                (IntSet.fromList [10, 11] `IntSet.isSubsetOf` deps)
+            assertBool
+                "neither irrelevant data write stays"
+                (IntSet.null (IntSet.intersection deps (IntSet.fromList [6, 12])))
+        , testCase "PostgreSQL nested view follows bound table and column renames" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA a;"
+                        , "CREATE SCHEMA b;"
+                        , "CREATE TABLE a.t(x int);"
+                        , "CREATE TABLE b.t(x int);"
+                        , "INSERT INTO a.t VALUES(1);"
+                        , "INSERT INTO b.t VALUES(9);"
+                        , "SET search_path=a,b;"
+                        , "CREATE VIEW a.v AS SELECT x FROM t;"
+                        , "CREATE VIEW a.outer_v AS SELECT x FROM v;"
+                        , "SET search_path=b,a;"
+                        , "ALTER TABLE a.t RENAME TO renamed;"
+                        , "ALTER TABLE a.renamed RENAME COLUMN x TO renamed_x;"
+                        , "UPDATE a.renamed SET renamed_x=2;"
+                        , "SELECT x FROM a.outer_v;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 14
+            assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool "nested view retains the renamed source's update" (IntSet.member 13 deps)
+            assertBool "same-named decoy still stays out" (not (IntSet.member 6 deps))
+        , testCase "PostgreSQL wildcard view does not bind to a newly shadowing table" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA a;"
+                        , "CREATE SCHEMA b;"
+                        , "CREATE TABLE b.t(x int);"
+                        , "INSERT INTO b.t VALUES(1);"
+                        , "SET search_path=a,b;"
+                        , "CREATE VIEW b.v AS SELECT * FROM t;"
+                        , "CREATE TABLE a.t(x int);"
+                        , "INSERT INTO a.t VALUES(9);"
+                        , "UPDATE b.t SET x=2;"
+                        , "SELECT x FROM b.v;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 10
+            assertBool "wildcard dependency is known" (not (graphHasGlobalBarrier graph))
+            assertBool "the original source update stays" (IntSet.member 9 deps)
+            assertBool
+                "new shadowing table and data stay out"
+                (IntSet.null (IntSet.intersection deps (IntSet.fromList [7, 8])))
+        , testCase "PostgreSQL foreign-key cascade follows the parent bound before search_path changes" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE SCHEMA a;"
