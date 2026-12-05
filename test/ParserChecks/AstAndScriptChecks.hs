@@ -665,11 +665,79 @@ mysqlSelectModifierTests =
                     assertSlice sql (parseErrorSpan err) raw
                 Right parsed -> assertFailure ("unexpected SELECT modifiers: " <> show parsed)
 
+mysqlStraightJoinTests :: TestTree
+mysqlStraightJoinTests =
+    testGroup
+        "MySQL-family infix STRAIGHT_JOIN"
+        [ testCase "ON, USING and conditionless joins retain the kind, right table and span" $
+            forM_ [mysqlProfile, mariadbProfile] \profile ->
+                forM_ [("", Nothing), (" ON a.i=b.i", Just True), (" USING (i)", Just False)] \(suffix, expected) -> do
+                    let clause = "sTrAiGhT_jOiN b" <> suffix
+                        sql = "SELECT 1 FROM a " <> clause <> " WHERE 1;"
+                    j <- check profile sql clause
+                    assertEqual "not the SELECT prefix" False (joinNatural j)
+                    case (expected, joinConstraint j) of
+                        (Nothing, Nothing) -> pure ()
+                        (Just True, Just (JoinOn (L sp _))) -> assertSlice sql sp "a.i=b.i"
+                        (Just False, Just (JoinUsing [L sp _])) -> assertSlice sql sp "i"
+                        other -> assertFailure (show other)
+        , testCase "a parenthesized right side does not consume the outer ON" $ do
+            let clause = "STRAIGHT_JOIN (b JOIN c ON b.i=c.i) ON a.i=b.i"
+                sql = "SELECT a.i FROM a " <> clause <> ";"
+            j <- check mysqlProfile sql clause
+            case (joinTarget j, joinConstraint j) of
+                (JoinTargetTable (L _ rhs), Just (JoinOn (L sp _))) -> do
+                    assertSlice sql sp "a.i=b.i"
+                    case locValue (tableRefSource rhs) of
+                        TableSourceParens (FromClause [L _ tr]) ->
+                            assertEqual "right nested join" [JoinInner] (map (joinKind . locValue) (tableRefJoins tr))
+                        other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        , testCase "MariaDB accepts NATURAL STRAIGHT_JOIN; MySQL rejects at STRAIGHT_JOIN" $ do
+            let clause = "NATURAL STRAIGHT_JOIN b"
+                sql = "SELECT a.i FROM a " <> clause <> ";"
+            j <- check mariadbProfile sql clause
+            assertBool "natural" (joinNatural j)
+            assertEqual "implicit condition" Nothing (joinConstraint j)
+            reject mysqlProfile sql ParseUnsupported "STRAIGHT_JOIN"
+            reject
+                mariadbProfile
+                "SELECT a.i FROM a NATURAL STRAIGHT_JOIN b USING (i);"
+                ParseUnsupported
+                "USING"
+        , testCase "a straight spelling is not a generic alias or an INNER/LEFT option" $ do
+            reject mysqlProfile "SELECT a.i FROM a INNER STRAIGHT_JOIN b;" ParseUnexpectedToken "STRAIGHT_JOIN"
+            reject mysqlProfile "SELECT a.i FROM a LEFT STRAIGHT_JOIN b;" ParseUnexpectedToken "STRAIGHT_JOIN"
+            reject mysqlProfile "SELECT a.i FROM a STRAIGHT_JOIN 1;" ParseUnexpectedToken "1"
+            core <- parseSelect mysqlProfile "SELECT 1 FROM t `STRAIGHT_JOIN`;"
+            assertEqual "quoted alias" [] . tableRefJoins =<< expectSingleFromRef core
+            pg <- parseSelect postgresqlProfile "SELECT 1 FROM t STRAIGHT_JOIN;"
+            assertEqual "ordinary alias in PostgreSQL" [] . tableRefJoins =<< expectSingleFromRef pg
+        ]
+    where
+        check profile sql raw = do
+            core <- parseSelect profile sql
+            assertEqual "no SELECT prefix modifiers" [] (selectMySQLModifiers core)
+            tr <- expectSingleFromRef core
+            case tableRefJoins tr of
+                [L sp j] -> do
+                    assertEqual "join kind" JoinStraight (joinKind j)
+                    assertSlice sql sp raw
+                    pure j
+                other -> assertFailure (show other)
+        reject profile sql kind raw =
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error kind" kind (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) raw
+                Right parsed -> assertFailure ("unexpected join: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ mysqlSelectModifierTests
+        [ mysqlStraightJoinTests
+        , mysqlSelectModifierTests
         , shareModeLockTests
         , mysqlUpdateTailTests
         , mysqlInsertSourceTests

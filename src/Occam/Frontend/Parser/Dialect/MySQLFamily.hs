@@ -106,6 +106,7 @@ mysqlFamilyGrammar =
                         }
                 , qryTableFunctions = TVFOnly (Set.singleton "JSON_TABLE")
                 , qryJoinFull = Unsupported
+                , qryJoinStraight = Native
                 , qryJoinCrossAllowsConstraint = Native
                 , qryJoinOuterNeedsCondition = True
                 }

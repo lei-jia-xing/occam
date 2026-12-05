@@ -100,6 +100,17 @@ tests =
             (_, plain) <- firstUnitEdits MySQL False "SELECT * FROM (SELECT 1 AS a) q;"
             _ <- requireEdit "unwrap-derived-query" plain
             pure ()
+        , testCase "MySQL remove-join ends after the STRAIGHT_JOIN constraint" $
+            forM_ ["ON t.i=q.i", "USING (i)"] \condition -> do
+                let sql = "SELECT t.i FROM t STRAIGHT_JOIN (SELECT i FROM u) q " <> condition <> " WHERE t.i > 1;"
+                (_, edits) <- firstUnitEdits MySQL False sql
+                e <- requireEdit "remove-join" edits
+                candidate <- applyEdit sql e
+                assertEqual
+                    "drop only the joined relation and condition"
+                    "SELECT t.i FROM t WHERE t.i > 1;"
+                    candidate
+                assertReparses MySQL sql "remove-join" candidate
         , testCase "strict syntax edits leave executable-comment statements intact" $ do
             let sql = "SELECT 1 + 2 /*! + 3 */;"
             (_, edits) <- firstUnitEdits MySQL False sql
