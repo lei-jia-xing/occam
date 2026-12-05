@@ -379,7 +379,8 @@ visitInsert ins = do
     recordRelationWith (relationRef ctx tblName) tblSpan 0 Nothing False
     traverse_ (visitLocatedExpr . AST.settingValue . locValue) (AST.insertSettings ins)
     case AST.insertSource ins of
-        AST.InsertValues rows -> traverse_ (traverse_ visitLocatedExpr) rows
+        AST.InsertValues _ rows -> traverse_ (traverse_ visitLocatedExpr) rows
+        AST.InsertSet assigns -> traverse_ (visitLocatedExpr . AST.assignValue . locValue) assigns
         AST.InsertQuery (L _ q) -> visitQuery q
         AST.InsertDefaultValues -> pure ()
         AST.InsertFormat _ _ -> pure ()

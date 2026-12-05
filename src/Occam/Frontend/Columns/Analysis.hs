@@ -458,7 +458,8 @@ recoverInserts sem edits raw parsed =
                         AST.InsertQuery (L _ query) ->
                             (ShapeSelectSource, fromMaybe [] (queryProjectionRows sh table query))
                         AST.InsertFormat _ _ -> (ShapeExotic, [])
-                        AST.InsertValues astRows ->
+                        AST.InsertSet _ -> (ShapeExotic, [])
+                        AST.InsertValues _ astRows ->
                             (ShapePlainValues, map V.fromList (recoverRows sh table astRows))
 
         recoverRows spanShift tokTable astRows
@@ -682,7 +683,8 @@ collectStmtStars dialect rules = walkStmt Set.empty
                 settingsAcc = combineStar [walkExpr ctes' (locValue (AST.settingValue si)) | L _ si <- AST.insertSettings ins]
                 srcAcc = case AST.insertSource ins of
                     AST.InsertQuery (L _ q) -> walkQuery ctes' q
-                    AST.InsertValues rows -> combineStar (concatMap (map (walkExpr ctes' . locValue)) rows)
+                    AST.InsertValues _ rows -> combineStar (concatMap (map (walkExpr ctes' . locValue)) rows)
+                    AST.InsertSet assigns -> combineStar [walkExpr ctes' (locValue (AST.assignValue a)) | L _ a <- assigns]
                     AST.InsertDefaultValues -> ([], False)
                     AST.InsertFormat _ _ -> ([], False)
                 retAcc =

@@ -48,6 +48,10 @@ span-annotated AST; it does not execute SQL or model catalog state.
   SQLite, and DuckDB. MySQL/MariaDB use empty rows such as
   `INSERT INTO t () VALUES ()` instead. ClickHouse does not support the
   `DEFAULT VALUES` source form.
+- MySQL/MariaDB accept `INSERT` and `REPLACE` with `SET` assignments or
+  singular `VALUE`. The AST preserves SET assignment order and the written
+  VALUE/VALUES keyword. SET is not rewritten to a positional row; its
+  expressions are visited, but positional column edits do not apply.
 - `parseScript` returns the first error and omits client delimiter directives.
   `parseScriptUnits` returns each split unit with its own parse result and span,
   including recognized delimiter directives. Invalid UTF-8 fails the whole

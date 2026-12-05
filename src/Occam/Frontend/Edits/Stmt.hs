@@ -38,7 +38,6 @@ import Occam.Frontend.Edits.Query (
  )
 import Occam.Frontend.Edits.Tokens (
     TokenIndex,
-    findKeywordBetween,
     isSignificantToken,
     valuesRowSpans,
  )
@@ -69,20 +68,14 @@ visitStatementAt isNested stmt = do
             forM_ (AST.insertWith ins) (visitWithClause visitNestedStmt)
             forM_ (AST.insertSettings ins) (visitE . AST.settingValue . locValue)
             case AST.insertSource ins of
-                AST.InsertValues rows -> do
+                AST.InsertValues keyword rows -> do
                     when (length rows > 1) do
                         let (_, insEnd) = absTuple ctx insSp
-                            afterCols = case reverse (AST.insertColumns ins) of
-                                lastCol : _ -> snd (absTuple ctx (locSpan lastCol))
-                                [] ->
-                                    maybe
-                                        (snd (absTuple ctx (locSpan (AST.insertTable ins))))
-                                        (snd . absTuple ctx . locSpan)
-                                        (AST.insertAlias ins)
-                        forM_ (findKeywordBetween ti "VALUES" afterCols insEnd) \(_, valTok) ->
-                            forM_ (valuesRowSpans ti (spanEnd (locSpan valTok)) insEnd (length rows)) \spans ->
-                                listEdits "remove-values_row" (zip rows spans) (pure . Just . snd)
+                            (_, keywordEnd) = absTuple ctx (locSpan keyword)
+                        forM_ (valuesRowSpans ti keywordEnd insEnd (length rows)) \spans ->
+                            listEdits "remove-values_row" (zip rows spans) (pure . Just . snd)
                     mapM_ (mapM_ visitE) rows
+                AST.InsertSet assigns -> mapM_ (visitE . AST.assignValue . locValue) assigns
                 AST.InsertQuery q -> visitQ q
                 AST.InsertDefaultValues -> pure ()
                 AST.InsertFormat _ _ -> pure ()

@@ -32,7 +32,7 @@ import Occam.Core (
     Constraint (PrimaryKeyConstraint),
     DeleteScope (..),
     Ident (..),
-    ReadFact (readColumns, readMode),
+    ReadFact (readColumns, readMode, readSource),
     ReadMode (ReadSchema),
     RenameOp (..),
     ScopedBarrier (barrierReason, barrierScope),
@@ -46,7 +46,9 @@ import Occam.Core (
     TruncateIdentity (RestartIdentity),
     UpdateScope (..),
     WriteKind (..),
+    dataWriteColumns,
     dataWriteKind,
+    dataWriteReads,
     dataWriteTarget,
     dataWriteUnqualifiedColumns,
     nameRefName,
@@ -59,7 +61,7 @@ import Occam.Dependency (
     cascadeWrites,
     postgresCascadeWrites,
  )
-import Occam.Facts (StatementFacts (..), StatementUnit (..))
+import Occam.Facts (ParserEdit (..), StatementFacts (..), StatementUnit (..))
 import Occam.Frontend.Pipeline (parseFrontend)
 import Occam.Oracle.DuckDB (executeDuckDBCandidate)
 import Occam.Oracle.Sqlite (executeSqliteCandidate)
@@ -88,6 +90,7 @@ tests extraOracles =
           , mysqlFamilyExecutableCommentTests
           , mysqlFamilyPipesModeTests
           , mysqlFamilyCascadeTriggerTests
+          , mysqlFamilyInsertSourceTests
           , clickhouseMergeModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
@@ -1929,6 +1932,43 @@ mysqlFamilyNativeCascadeTriggerTests dialect srv =
                 assertEqual "native result" expected =<< execMysqlOrFail (show dialect) srv [] sql
                 assertEqual "native slice" expected =<< execMysqlOrFail (show dialect) srv [] sliceSql
         | (label, setup, childQuery, childResult, fires) <- mysqlFamilyCascadeTriggerFixtures
+        ]
+
+mysqlFamilyInsertSourceTests :: TestTree
+mysqlFamilyInsertSourceTests =
+    testGroup
+        "MySQL-family SET source dependencies and VALUE edits"
+        [ testCase (show dialect) $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a INT, b INT);"
+                        , "CREATE TABLE src(v INT);"
+                        , "INSERT INTO src VALUES(3);"
+                        , "UPDATE src SET v=8;"
+                        , "INSERT INTO t SET a=1,b=(SELECT v FROM src);"
+                        , "SELECT b FROM t;"
+                        ]
+            (parsed, graph, deps, _) <- parseAndSlice dialect sql 6
+            assertBool "the SET source is modeled, not a syntax fence" (not (graphHasGlobalBarrier graph))
+            assertBool "source update and target insert are retained" (all (`IntSet.member` deps) [4, 5])
+            facts <- singleUnitFacts parsed 5
+            case [dw | WriteDataOp dw <- factOps facts] of
+                [dw] -> do
+                    assertEqual "SET write columns" [Ident "a", Ident "b"] (dataWriteColumns dw)
+                    assertBool "SET subquery reads the external source" $
+                        any ((== "src") . nameText . nameRefName . readSource) (dataWriteReads dw)
+                other -> assertFailure (show other)
+            let input = "INSERT INTO t VALUE (1,2), (3,4);"
+                options = (defaultParseOptions dialect) {parseSyntaxEdits = True}
+            units <- either (assertFailure . show) (pure . parsedUnits) (parseFrontend options input)
+            case units of
+                [u] -> case unitFacts u of
+                    Just sf ->
+                        assertEqual "singular VALUE gets normal row edits" 2 $
+                            length (filter ((== "remove-values_row") . parserEditLabel) (factEdits sf))
+                    Nothing -> assertFailure "missing VALUE facts"
+                _ -> assertFailure "expected one VALUE unit"
+        | dialect <- [MySQL, MariaDB]
         ]
 
 mysqlSemanticTests :: MysqlServer -> TestTree
