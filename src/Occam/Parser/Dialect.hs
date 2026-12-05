@@ -76,6 +76,7 @@ data LexicalProfile = LexicalProfile
     , lexSqliteNumberLiterals :: !Bool
     , lexDashDashRequiresSpace :: !Bool
     , lexConditionalComments :: !Bool
+    , lexMariaDBExecutableComments :: !Bool
     , lexEscapeStrings :: !Bool
     , lexHexStringPrefix :: !Bool
     , lexBitStringPrefix :: !Bool
@@ -214,6 +215,7 @@ postgresqlProfile =
                 , lexSqliteNumberLiterals = False
                 , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
+                , lexMariaDBExecutableComments = False
                 , lexEscapeStrings = True
                 , lexHexStringPrefix = True
                 , lexBitStringPrefix = True
@@ -292,6 +294,7 @@ mysqlSharedLexical =
         , lexSqliteNumberLiterals = False
         , lexDashDashRequiresSpace = True
         , lexConditionalComments = True
+        , lexMariaDBExecutableComments = False
         , lexEscapeStrings = False
         , lexHexStringPrefix = True
         , lexBitStringPrefix = True
@@ -376,7 +379,7 @@ mariadbProfile =
         { dialectId = MariaDB
         , dialectCanonicalName = dialectName MariaDB
         , dialectCliAliases = []
-        , dialectLexical = mysqlSharedLexical
+        , dialectLexical = mysqlSharedLexical {lexMariaDBExecutableComments = True}
         , dialectIdentifiers =
             IdentifierProfile
                 { identUnquotedFolding = FoldLower
@@ -413,6 +416,7 @@ sqliteProfile =
                 , lexSqliteNumberLiterals = True
                 , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
+                , lexMariaDBExecutableComments = False
                 , lexEscapeStrings = False
                 , lexHexStringPrefix = True
                 , lexBitStringPrefix = False
@@ -493,6 +497,7 @@ duckdbProfile =
                 , lexSqliteNumberLiterals = False
                 , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
+                , lexMariaDBExecutableComments = False
                 , lexEscapeStrings = True
                 , lexHexStringPrefix = True
                 , lexBitStringPrefix = True
@@ -574,6 +579,7 @@ clickhouseProfile =
                 , lexSqliteNumberLiterals = False
                 , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
+                , lexMariaDBExecutableComments = False
                 , lexEscapeStrings = False
                 , lexHexStringPrefix = True
                 , lexBitStringPrefix = True

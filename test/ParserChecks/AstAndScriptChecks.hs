@@ -15,7 +15,7 @@ import Data.Maybe (isJust)
 import FrontendAstInvariants (validateStatementInvariants)
 import Occam.Frontend.Parser
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
-import Occam.Frontend.Splitter (splitSQL)
+import Occam.Frontend.Splitter (countSQLStatements, splitSQL)
 import Occam.Parser.Dialect (
     DialectProfile (..),
     clickhouseProfile,
@@ -88,6 +88,47 @@ dialectAstTests =
             case value of
                 Just (PragmaBare (L _ raw)) -> assertEqual "bare pragma value" "ON" raw
                 other -> assertFailure ("expected a bare PRAGMA value, got " <> show other)
+        , testCase "vendor executable comments produce opaque statements with exact spans" $ do
+            forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                let sql = "/* note */ /*! INSERT INTO t VALUES (7) */; SELECT 1 /*! + 1 */;"
+                statements <- parseStatements profile sql
+                case statements of
+                    [L first StatementOpaqueExecutableComment, L second StatementOpaqueExecutableComment] -> do
+                        assertSlice sql first "/*! INSERT INTO t VALUES (7) */"
+                        assertSlice sql second "SELECT 1 /*! + 1 */"
+                    other -> assertFailure ("expected two opaque statements, got " ++ show other)
+                standalone <- parseSingle profile "/*! SELECT 1 */"
+                assertEqual
+                    "end-of-file executable comment is a statement"
+                    StatementOpaqueExecutableComment
+                    (locValue standalone)
+                literal <- parseSingle profile "SELECT '/*! payload */';"
+                case locValue literal of
+                    StatementQuery _ -> pure ()
+                    other -> assertFailure ("marker inside a literal is not executable: " ++ show other)
+            maria <- parseSingle mariadbProfile "SELECT 1 /*M! + 1 */;"
+            assertEqual "MariaDB marker is recognized" StatementOpaqueExecutableComment (locValue maria)
+            forM_ [mysqlProfile, postgresqlProfile] $ \profile -> do
+                plain <- parseSingle profile "SELECT 1 /*M! + 1 */;"
+                case locValue plain of
+                    StatementQuery _ -> pure ()
+                    other -> assertFailure ("did not expect a MariaDB marker here: " ++ show other)
+        , testCase "executable comments retain custom delimiters and the surrounding routine boundary" $ do
+            let sql =
+                    "DELIMITER $$\n/*! */ CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END$$\n/*! SELECT 4 */$$\nDELIMITER ;\nSELECT 3;"
+            assertEqual
+                "count retains executable units but not client directives"
+                (Right 3)
+                (countSQLStatements mysqlProfile sql)
+            statements <- parseStatements mysqlProfile sql
+            case statements of
+                [ L first StatementOpaqueExecutableComment
+                    , L second StatementOpaqueExecutableComment
+                    , L _ (StatementQuery _)
+                    ] -> do
+                        assertSlice sql first "/*! */ CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END"
+                        assertSlice sql second "/*! SELECT 4 */"
+                other -> assertFailure ("unexpected statement boundaries: " ++ show other)
         , testCase "DuckDB ORDER BY ALL has a distinct AST and complete clause span" $ do
             let sql = "SELECT x, y FROM t ORDER BY ALL DESC NULLS FIRST LIMIT 1;"
             stmt <- parseSingle duckdbProfile sql

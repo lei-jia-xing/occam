@@ -37,7 +37,7 @@ import Occam.Frontend.Context (
 import Occam.Frontend.Edits (statementEdits)
 import Occam.Frontend.Lexer (LexError (..), SpannedToken)
 import Occam.Frontend.Parser (ParseError (..), parseUnit)
-import Occam.Frontend.Semantics (emptySemanticFacts, statementSemantics)
+import Occam.Frontend.Semantics (statementSemantics)
 import Occam.Frontend.Span (
     ByteSpan (..),
     Located (..),
@@ -98,7 +98,7 @@ parseFrontend options sql = do
         !pureTableEnabled =
             needsSemantics
                 && not hasLexError
-                && all (either (const False) (not . isRoutineDDL) . pendingResult) pending
+                && all (either (const False) (not . mayChangeRoutineDefinitions) . pendingResult) pending
     units <- buildUnits options sql hasLexError pureTableEnabled pending
     let rules = identifierRulesFor (parseDialect options) (parseServerConfig options)
         rawColumns =
@@ -261,10 +261,7 @@ buildUnits options sql hasLexError pureTableEnabled = go 0 1 []
                             (pendingTokens unit)
                             pureTableEnabled
                     stmt = unwrapExplainAnalyze rawStmt
-                    sem =
-                        if ctxSyntaxOnly ctx && not (ctxColumnIR ctx)
-                            then emptySemanticFacts
-                            else statementSemantics ctx stmt
+                    sem = statementSemantics ctx stmt
                     edits =
                         (if ctxSyntaxEdits ctx then statementEdits ctx stmt else [])
                             ++ (if ctxColumnIR ctx then columnEdits ctx stmt else [])
@@ -308,6 +305,11 @@ statementCannotProduceResult = \case
     AST.StatementUpdate (L _ upd) -> isNothing (AST.updateWith upd) && null (AST.updateReturning upd)
     AST.StatementDelete (L _ del) -> isNothing (AST.deleteWith del) && null (AST.deleteReturning del)
     _ -> False
+
+-- | Opaque executable comments may also change user routines.
+mayChangeRoutineDefinitions :: AST.Statement -> Bool
+mayChangeRoutineDefinitions AST.StatementOpaqueExecutableComment = True
+mayChangeRoutineDefinitions stmt = isRoutineDDL stmt
 
 {- | True when a statement defines or drops a user-defined routine (function,
 procedure, or macro), disabling script-wide pure-builtin assumptions.

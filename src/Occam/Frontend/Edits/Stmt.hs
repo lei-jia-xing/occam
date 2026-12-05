@@ -240,6 +240,7 @@ visitStatementAt isNested stmt = do
                 AST.DescribeTableFunction fn@(L fnSp _) ->
                     visitE (L fnSp (AST.ExprCall fn))
         AST.StatementDelimiter _ -> pure ()
+        AST.StatementOpaqueExecutableComment -> pure ()
         AST.StatementDrop _ -> pure ()
         AST.StatementReset _ -> pure ()
         AST.StatementLockTables _ -> pure ()

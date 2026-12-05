@@ -64,6 +64,7 @@ import Occam.Frontend.Span (Located)
 -- | Parsed top-level statement, including client delimiter directives.
 data Statement
     = StatementDelimiter !(Located ByteString)
+    | StatementOpaqueExecutableComment
     | StatementQuery !(Located Query)
     | StatementInsert !(Located InsertStmt)
     | StatementUpdate !(Located UpdateStmt)

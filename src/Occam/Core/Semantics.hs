@@ -229,6 +229,7 @@ data BarrierReason
     | UnsupportedConflictClauseBarrier
     | UnsupportedTriggerBodyBarrier
     | UnsupportedTransactionBarrier
+    | ExecutableCommentBarrier
     | UnmodeledStorageEngineRollbackBarrier
     | UnresolvedViewSourceBarrier
     | MaterializedViewPopulationBarrier

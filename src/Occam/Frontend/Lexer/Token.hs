@@ -17,6 +17,7 @@ module Occam.Frontend.Lexer.Token (
     LexError (..),
     LexResult (..),
     isTriviaToken,
+    isExecutableCommentToken,
     isWhitespaceToken,
     isCommentToken,
     isKeywordToken,
@@ -131,6 +132,13 @@ data LexResult = LexResult
 isTriviaToken :: Token -> Bool
 isTriviaToken (TokTrivia _) = True
 isTriviaToken _ = False
+
+{- | Executable comment payloads stay opaque to the lexer but are retained
+by the splitter even when there are no ordinary SQL tokens.
+-}
+isExecutableCommentToken :: Token -> Bool
+isExecutableCommentToken (TokTrivia TriviaConditionalComment) = True
+isExecutableCommentToken _ = False
 
 -- | True only for whitespace trivia.
 {-# INLINE isWhitespaceToken #-}
