@@ -69,7 +69,6 @@ duckdbGrammar =
                 , qryOrderByAll = Native
                 , qryGroupingSetsCubeRollup = Native
                 , qryQualify = Native
-                , qrySelectIntoMode = SelectIntoTable
                 , qryFetch = Native
                 , qryTailStyle = TailDuckDB
                 , qrySetOperationStyle = SetOperationsDuckDB

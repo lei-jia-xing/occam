@@ -874,7 +874,25 @@ duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
         "DuckDB 1.5.5 live semantic alignment"
-        [ testCase "DuckDB FILTER without WHERE retains predicate-only writes in aggregates and windows" $ do
+        [ testCase "DuckDB native SELECT INTO is rejected, not mistaken for a table definition" $ do
+            forM_
+                [ ("SELECT 1 INTO dst;", "SELECT INTO not supported")
+                , ("SELECT * FROM (SELECT 1 INTO dst) q;", "SELECT INTO not supported")
+                , ("SELECT * FROM range(1) INTO dst;", "at or near \"INTO\"")
+                , ("FROM range(1) SELECT 1 INTO dst;", "SELECT INTO not supported")
+                ]
+                \(sql, expected) ->
+                    executeDuckDBCandidate sql >>= \case
+                        Left err -> assertBool (show err) (expected `T.isInfixOf` err)
+                        Right rows -> assertFailure ("unexpected native SELECT INTO result: " <> show rows)
+            forM_
+                [ "SELECT 1 AS \"into\";"
+                , "SELECT 1 \"into\";"
+                , "SELECT 1 AS into;"
+                , "CREATE TABLE dst AS SELECT 1 AS into; SELECT \"into\" FROM dst;"
+                ]
+                \sql -> assertEqual "native alias or CTAS" [[Number 1]] =<< execDuckOrFail sql
+        , testCase "DuckDB FILTER without WHERE retains predicate-only writes in aggregates and windows" $ do
             let prefix =
                     BSC.unlines
                         [ "CREATE TABLE t(i INT, p BOOL);"
