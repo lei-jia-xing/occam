@@ -157,12 +157,17 @@ renameRelationColumns from to sid relation =
     relation
         { relColumns = Set.insert to (Set.delete from (relColumns relation))
         , relColumnWrites = renameColMap Set.union (relColumnWrites relation)
+        , relGeneratedInputs =
+            renameColMap Set.union (Map.map (Set.map renameIdent) (relGeneratedInputs relation))
         , relColumnTypes = renameColMap Set.union (relColumnTypes relation)
         , relColumnDomains = renameColMap Set.union (relColumnDomains relation)
         , relSchemaWrites = Set.insert sid (relSchemaWrites relation)
         , relColumnLineage = map renameLineage (relColumnLineage relation)
         }
     where
+        renameIdent name
+            | name == from = to
+            | otherwise = name
         renameColMap :: forall a. (a -> a -> a) -> Map.Map Ident a -> Map.Map Ident a
         renameColMap mergeFn m =
             maybe

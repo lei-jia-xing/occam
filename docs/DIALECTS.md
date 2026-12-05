@@ -22,6 +22,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 ## 2. Modeled Dependency Semantics
 
 - **Whole-row & `TABLE` queries**: `TABLE t`, `(TABLE t)`, nested/CTE/set-operation `TABLE` bodies, `CREATE TABLE copied AS TABLE t`, and `SELECT *` / `t.*` retain whole-row dependencies even alongside explicit predicates or ordering, without over-expanding unrelated qualified sources.
+- **SQLite generated columns**: reads follow generated-expression inputs transitively, so updates to a source column stay in a slice even when only a generated column is selected. Column add, drop, and rename maintain the lineage. This is read dependency tracking, not a model of every constraint or trigger effect of a generated value.
 - **Snapshots & materialized views**:
   - Direct standalone `SELECT a INTO copied FROM src` creates a snapshot on PostgreSQL (procedural variables, nested/set-operation `INTO`, and other dialects remain opaque).
   - `CREATE TABLE ... AS ... WITH NO DATA` binds source schema without consuming source rows.

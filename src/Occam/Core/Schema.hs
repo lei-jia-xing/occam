@@ -160,6 +160,8 @@ data ColumnDef = ColumnDef
     , columnNotNull :: !Bool
     , columnHasDefault :: !Bool
     , columnGenerated :: !Bool
+    , columnGeneratedInputs :: ![Ident]
+    -- ^ Known local column reads of the generating expression.
     , columnReferences :: ![ForeignKey]
     }
     deriving (Eq, Show)

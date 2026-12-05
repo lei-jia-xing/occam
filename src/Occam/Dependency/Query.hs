@@ -3,6 +3,7 @@ module Occam.Dependency.Query (
     relationDefinitionDeps,
     relationColumnWriteDeps,
     coupledWriteColumns,
+    generatedRowidNames,
     constraintColumnsOf,
     referencedParentColumns,
     relationIndexDeps,
@@ -39,7 +40,7 @@ import Occam.Core.Schema (
     Constraint (..),
     DeleteScope (..),
     ForeignKey (..),
-    Ident,
+    Ident (..),
     IndexRef (..),
     IndexRole (..),
     IndexSchemaPlacement (..),
@@ -100,7 +101,7 @@ relationColumnWriteDeps session catalog key relation columns
             | column <- Set.toList (coupledWriteColumns session catalog key columns)
             ]
 
--- | Expand written columns through associated composite keys and constraints.
+-- | Expand column dependencies through constraints and directed generated inputs.
 coupledWriteColumns :: SessionState -> Catalog -> RelationKey -> [Ident] -> Set Ident
 coupledWriteColumns _ _ _ [] = Set.empty
 coupledWriteColumns session catalog key columns = expand (Set.fromList columns)
@@ -112,6 +113,14 @@ coupledWriteColumns session catalog key columns = expand (Set.fromList columns)
             , Just state <- [Map.lookup constraintKey (catalogConstraints catalog)]
             ]
         candidates = map Set.fromList (localSets ++ coupledForeignKeyColumnSets session catalog key)
+        inputs = relGeneratedInputs relation
+        primaryColumns =
+            Set.fromList
+                [ col
+                | constraintKey <- Set.toList (relConstraints relation)
+                , Just state <- [Map.lookup constraintKey (catalogConstraints catalog)]
+                , PrimaryKeyConstraint _ [col] <- [constraintValue state]
+                ]
         expand current
             | expanded == current = current
             | otherwise = expand expanded
@@ -122,7 +131,24 @@ coupledWriteColumns session catalog key columns = expand (Set.fromList columns)
                         | candidate <- candidates
                         , not (Set.null (Set.intersection current candidate))
                         ]
-                expanded = Set.union current next
+                generatedSources
+                    | Map.null inputs = Set.empty
+                    | otherwise = foldMap (\col -> Map.findWithDefault Set.empty col inputs) current
+                rowidSources
+                    | Map.null inputs || Set.disjoint current primaryColumns = Set.empty
+                    | otherwise = generatedRowidNames relation
+                expanded = Set.unions [current, next, generatedSources, rowidSources]
+
+{- | Potential SQLite rowid spellings for tables with tracked generated inputs.
+An ordinary declared column shadows each corresponding spelling. A single
+declared primary key can alias the rowid, so retain such writes for reads
+depending on that key without attributing UPDATE OF to a different column.
+-}
+generatedRowidNames :: RelationState -> Set Ident
+generatedRowidNames relation
+    | Map.null (relGeneratedInputs relation) = Set.empty
+    | otherwise =
+        Set.fromList (map Ident ["rowid", "_rowid_", "oid"]) `Set.difference` relColumns relation
 
 coupledForeignKeyColumnSets :: SessionState -> Catalog -> RelationKey -> [[Ident]]
 coupledForeignKeyColumnSets session catalog key =

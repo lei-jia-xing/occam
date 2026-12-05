@@ -223,11 +223,24 @@ columnDefinition ctx col =
             , Core.columnNotNull = notNull
             , Core.columnHasDefault = hasDefault
             , Core.columnGenerated = generated
+            , Core.columnGeneratedInputs = generatedInputs
             , Core.columnReferences = reverse refs
             }
         , reverse cons
         )
     where
+        -- SQLite generated expressions may read other generated columns but
+        -- cannot contain subqueries or read another table.
+        -- https://www.sqlite.org/gencol.html#limitations
+        generatedInputs
+            | ctxDialect ctx == SQLite =
+                dedupPreserve (concatMap (inputColumns . locValue) (AST.columnConstraints col))
+            | otherwise = []
+        inputColumns = \case
+            AST.ColumnConstraintNamed _ inner -> inputColumns inner
+            AST.ColumnConstraintOnConflict inner _ -> inputColumns inner
+            AST.ColumnConstraintGenerated _ (L _ expr) -> exprColumns ctx expr
+            _ -> []
         step colName mConstraintName acc@(nn, hd, gen, refs, cons) (L _ cc) = case cc of
             AST.ColumnConstraintNamed (L _ namePart) inner ->
                 step colName (Just (canonicalIdent ctx IdentOther namePart)) acc (L (ByteSpan 0 0) inner)
@@ -282,7 +295,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
                 then
                     maybe
                         []
-                        (map (\c -> Core.ColumnDef c False False False []))
+                        (map (\c -> Core.ColumnDef c False False False [] []))
                         (AST.createTableAs ct >>= queryOutputColumns ctx . locValue)
                 else cols0
         transactional = semTableTransactional (dialectSemantics (ctxProfile ctx)) temporary
