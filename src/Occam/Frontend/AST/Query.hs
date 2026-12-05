@@ -11,6 +11,7 @@ module Occam.Frontend.AST.Query (
     CteCycle (..),
     MaterializedHint (..),
     QueryBody (..),
+    queryBodyEndsInValues,
     SetOperator (..),
     SetQuantifier (..),
     SelectCore (..),
@@ -156,6 +157,12 @@ data SetOperator
     | SetIntersect
     | SetExcept
     deriving (Eq, Ord, Show)
+
+-- | Whether the rightmost unparenthesized operand is a VALUES clause.
+queryBodyEndsInValues :: QueryBody -> Bool
+queryBodyEndsInValues (QueryBodyValues _) = True
+queryBodyEndsInValues (QueryBodySet _ _ _ right) = queryBodyEndsInValues (locValue right)
+queryBodyEndsInValues _ = False
 
 -- | Set-operation duplicate policy, preserving whether it was omitted.
 data SetQuantifier

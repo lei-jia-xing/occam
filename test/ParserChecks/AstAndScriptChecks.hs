@@ -1390,6 +1390,45 @@ expressionAndSetRegressions =
                         assertSlice sql rightSp "SELECT 2"
                     other -> assertFailure ("expected INTERSECT with a left UNION, got " <> show other)
                 other -> assertFailure ("expected SELECT, got " <> show other)
+        , testCase "SQLite rejects parenthesized compound operands and tails after VALUES" $ do
+            forM_
+                [ ("SELECT 1 UNION (SELECT 2);", "(")
+                , ("SELECT * FROM ((SELECT 1) UNION SELECT 2);", "(")
+                , ("VALUES(1) ORDER BY 1;", "ORDER")
+                , ("VALUES(1) LIMIT 1;", "LIMIT")
+                , ("SELECT 1 UNION VALUES(2) ORDER BY 1;", "ORDER")
+                , ("SELECT 1 UNION VALUES(2) LIMIT 1;", "LIMIT")
+                , ("WITH v AS (VALUES(1)) VALUES(2) LIMIT 1;", "LIMIT")
+                ]
+                $ \(sql, token) ->
+                    case parseScript sqliteProfile sql of
+                        Left err -> do
+                            assertEqual "error kind" ParseUnexpectedToken (parseErrorKind err)
+                            assertSlice sql (parseErrorSpan err) token
+                        Right parsed -> assertFailure ("unexpected SQLite query: " <> show parsed)
+        , testCase "SQLite preserves valid VALUES operands, derived tables, and left grouping" $ do
+            let sql = "VALUES(1) UNION SELECT 2 ORDER BY 1 LIMIT 1;"
+            parseSingle sqliteProfile sql >>= \case
+                L _ (StatementQuery (L _ q))
+                    | QueryBodySet SetUnion SetDefault (L _ (QueryBodyValues [_])) (L _ (QueryBodySelect _)) <-
+                        locValue (queryBody q) -> do
+                        assertEqual "compound ORDER BY" 1 (length (queryOrderItems q))
+                        assertBool "compound LIMIT" (isJust (queryLimit q))
+                other -> assertFailure (show other)
+            forM_
+                [ "SELECT 1 UNION VALUES(2);"
+                , "SELECT * FROM (VALUES(2),(1)) ORDER BY 1 LIMIT 1;"
+                , "SELECT 1 UNION SELECT * FROM (SELECT 2);"
+                , "SELECT * FROM ((SELECT 1));"
+                , "SELECT ((SELECT 1));"
+                ]
+                $ \query -> do
+                    _ <- parseSingle sqliteProfile query
+                    pure ()
+            forM_ [postgresqlProfile, duckdbProfile] $ \profile -> do
+                _ <- parseSingle profile "SELECT 1 UNION (SELECT 2);"
+                _ <- parseSingle profile "VALUES(1) ORDER BY 1 LIMIT 1;"
+                pure ()
         , testCase "SQLite postfix null tests consume the full expression" $
             forM_ [("ISNULL", False), ("NOTNULL", True), ("NOT NULL", True)] \(op, negated) -> do
                 let expr = "NULL " <> op

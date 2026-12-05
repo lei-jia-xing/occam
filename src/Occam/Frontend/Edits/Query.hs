@@ -127,7 +127,9 @@ visitQuery visitStmt isTopProj (L qSp q) = do
                         forM_ (valuesRowSpans ti (spanEnd (locSpan valTok)) bEnd (length rows)) \spans ->
                             listEdits "remove-values_row" (zip rows spans) (pure . Just . snd)
         _ -> pure ()
-    setOperationEdits ctx ti (AST.queryBody q)
+    let requiresSelectTail =
+            ctxDialect ctx == SQLite && (isJust (AST.queryOrderBy q) || isJust (AST.queryLimit q))
+    setOperationEdits ctx ti requiresSelectTail (AST.queryBody q)
     -- Visit children in Rust sqlparser Visit order.
     forM_ (AST.queryWith q) (visitWithClause visitStmt)
     visitQueryBody visitStmt isTopProj (AST.queryBody q)
@@ -285,16 +287,17 @@ setExprSourceSpan ctx ti (L bodySp body)
             where
                 tok = V.unsafeIndex toks idx
 
-setOperationEdits :: AnalysisContext -> TokenIndex -> Located AST.QueryBody -> EditM ()
-setOperationEdits ctx ti (L _ (AST.QueryBodySet _ _ left right)) = do
+setOperationEdits :: AnalysisContext -> TokenIndex -> Bool -> Located AST.QueryBody -> EditM ()
+setOperationEdits ctx ti requiresSelectTail (L _ (AST.QueryBodySet _ _ left right)) = do
+    let canKeep operand = not (requiresSelectTail && AST.queryBodyEndsInValues (locValue operand))
     forM_ ((,) <$> setExprSourceSpan ctx ti left <*> setExprSourceSpan ctx ti right) \((lStart, lEnd), (rStart, rEnd)) -> do
-        when (lEnd < rEnd) $
+        when (lEnd < rEnd && canKeep left) $
             addClauseEdit StructuralClause lEnd rEnd "" "simplify-set_operation_left"
-        when (lStart < rStart) $
+        when (lStart < rStart && canKeep right) $
             addClauseEdit StructuralClause lStart rStart "" "simplify-set_operation_right"
-    setOperationEdits ctx ti left
-    setOperationEdits ctx ti right
-setOperationEdits _ _ _ = pure ()
+    setOperationEdits ctx ti False left
+    setOperationEdits ctx ti requiresSelectTail right
+setOperationEdits _ _ _ _ = pure ()
 
 visitQueryBody :: (Located AST.Statement -> EditM ()) -> Bool -> Located AST.QueryBody -> EditM ()
 visitQueryBody visitStmt isTopProj (L bodySp body) = case body of
