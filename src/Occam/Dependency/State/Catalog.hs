@@ -155,6 +155,8 @@ data RelationState = RelationState
     , relColumnWrites :: !(Map Ident (Set StatementId))
     , relSchemaWrites :: !(Set StatementId)
     , relRestoredBy :: !(Maybe StatementId)
+    , relCreationRowsRestoredBy :: !(Maybe StatementId)
+    -- ^ Rollback that cleared rows written by a surviving CREATE TEMPORARY TABLE.
     , relSources :: !(Set RelationKey)
     , relUnresolvedSources :: !(Set NameRef)
     , -- The reads that defined a view or table source, retaining the columns
@@ -305,6 +307,7 @@ newRelation kind =
         , relColumnWrites = Map.empty
         , relSchemaWrites = Set.empty
         , relRestoredBy = Nothing
+        , relCreationRowsRestoredBy = Nothing
         , relSources = Set.empty
         , relUnresolvedSources = Set.empty
         , relSourceReads = []

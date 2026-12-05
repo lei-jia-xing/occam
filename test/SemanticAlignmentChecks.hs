@@ -1498,6 +1498,20 @@ mysqlFamilyTemporaryRollbackTests =
                             ]
                 (_, _, deps, _) <- parseAndSlice dialect sql 4
                 assertBool "CTAS row undo needs the begin and rollback" (all (`IntSet.member` deps) [1 .. 3])
+            , testCase "a later rollback cannot replace the rollback of the initial CTAS rows" $ do
+                let sql =
+                        BSC.unlines
+                            [ "START TRANSACTION;"
+                            , "CREATE TEMPORARY TABLE t ENGINE=InnoDB AS SELECT 1 AS a;"
+                            , "ROLLBACK;"
+                            , "START TRANSACTION;"
+                            , "INSERT INTO t VALUES(9);"
+                            , "ROLLBACK;"
+                            , "SELECT count(*) FROM t;"
+                            ]
+                (_, _, deps, _) <- parseAndSlice dialect sql 7
+                assertBool "both rollback boundaries stay" (all (`IntSet.member` deps) [1, 3, 4, 6])
+                assertBool "the second transaction's INSERT is gone" (not (IntSet.member 5 deps))
             , testCase "savepoint restores prior writes without undoing the table definition" $ do
                 let sql =
                         BSC.unlines

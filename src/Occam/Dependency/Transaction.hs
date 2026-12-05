@@ -43,6 +43,7 @@ module Occam.Dependency.Transaction (
     stripStatisticsRestored,
 ) where
 
+import Control.Applicative ((<|>))
 import Data.Foldable qualified as Foldable
 import Data.List (find)
 import Data.Map.Strict (Map)
@@ -445,8 +446,12 @@ restoreRelationMap sid = Map.mergeWithKey restoreBoth restoreDropped restoreCrea
         emptyNewTable new =
             -- CREATE TEMPORARY TABLE ... SELECT can write rows inside the
             -- transaction even without a separate INSERT catalog effect.
-            markRestored
-                new {relDataWrites = Set.empty, relCardinalityWrites = Set.empty, relColumnWrites = Map.empty}
+            new
+                { relDataWrites = Set.empty
+                , relCardinalityWrites = Set.empty
+                , relColumnWrites = Map.empty
+                , relCreationRowsRestoredBy = relCreationRowsRestoredBy new <|> Just sid
+                }
         restoreRows old new
             | relDataWrites old /= relDataWrites new
                 || relCardinalityWrites old /= relCardinalityWrites new
