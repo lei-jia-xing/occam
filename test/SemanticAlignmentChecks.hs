@@ -916,6 +916,25 @@ duckdbSemanticTests =
                     fullRows <- execDuckOrFail sql
                     assertEqual "native result" expected fullRows
                     assertEqual "native slice agrees" fullRows =<< execDuckOrFail sliceSql
+        , testCase "DuckDB FETCH ONLY preserves its count dependency in the native slice" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE cap(n INT);"
+                        , "INSERT INTO cap VALUES (1);"
+                        , "UPDATE cap SET n=2;"
+                        , "CREATE TABLE noise(z INT);"
+                        , "SELECT range FROM range(4) ORDER BY range OFFSET 1 ROW FETCH NEXT (SELECT n FROM cap) ROWS ONLY;"
+                        ]
+            (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 5
+            _ <- singleUnitFacts parsed 5
+            assertBool "retain FETCH count update" (IntSet.member 3 deps)
+            assertBool "drop unrelated table" (not (IntSet.member 4 deps))
+            let expected = [[Number 1], [Number 2]]
+            assertEqual "native original" expected =<< execDuckOrFail sql
+            assertEqual "native slice" expected =<< execDuckOrFail sliceSql
+            executeDuckDBCandidate "SELECT 1 ORDER BY 1 FETCH NEXT ROW WITH TIES;" >>= \case
+                Left err -> assertBool (show err) ("at or near \"WITH\"" `T.isInfixOf` err)
+                Right rows -> assertFailure ("unexpected native WITH TIES result: " <> show rows)
         , testCase "DuckDB percentage LIMIT preserves reads in its operand and the live slice" $ do
             let sql =
                     BSC.unlines

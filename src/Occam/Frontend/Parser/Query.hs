@@ -44,7 +44,9 @@ import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.SpecialFuncs (tryParseSpecialTableFunc)
 import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan)
+import Occam.Parser.Dialect (dialectCanonicalName)
 import Occam.Parser.Grammar (
+    FetchStyle (..),
     GrammarProfile (..),
     QueryGrammar (..),
     QueryTailStyle (..),
@@ -337,25 +339,33 @@ parseDuckDBLimit = withLocated do
                         )
 
 parseFetchClause :: SpannedToken -> P (Located FetchClause)
-parseFetchClause tok = do
-    _ <- requireSupport (qryFetch . gramQuery) (locSpan tok) "FETCH clause"
-    firstOrNext <- matchAnyWordCI ["FIRST", "NEXT"]
-    when (isNothing firstOrNext) (unexpectedHere "expected FIRST or NEXT after FETCH")
-    rowKeyword <- maybe False (wordIn ["ROW", "ROWS"]) <$> currentHeadWord
-    endKeyword <- (||) <$> wordIsAt 1 "ONLY" <*> wordIsAt 1 "WITH"
-    count <-
-        if rowKeyword && endKeyword
-            then pure Nothing
-            else do
-                expr <- parseExpr
-                requireRowCountAtom expr
-                pure (Just expr)
-    rows <- matchAnyWordCI ["ROW", "ROWS"]
-    when (isNothing rows) (unexpectedHere "expected ROW or ROWS in FETCH")
-    ties <- evalContT do
-        onWord "ONLY" (pure False)
-        lift (expectWordsCI ["WITH", "TIES"] $> True)
-    locatedSpanning (locSpan tok) (FetchClause count ties)
+parseFetchClause tok =
+    asksGrammar (qryFetchStyle . gramQuery) >>= \case
+        FetchNone -> do
+            dialect <- gets (dialectCanonicalName . psProfile)
+            throwParse ParseUnsupported (locSpan tok) ("FETCH clause is not supported by " <> dialect)
+        FetchOnly -> parseFetch (expectWordCI "ONLY" $> False)
+        FetchOnlyOrWithTies -> parseFetch parseOnlyOrWithTies
+    where
+        parseFetch ending = do
+            firstOrNext <- matchAnyWordCI ["FIRST", "NEXT"]
+            when (isNothing firstOrNext) (unexpectedHere "expected FIRST or NEXT after FETCH")
+            rowKeyword <- maybe False (wordIn ["ROW", "ROWS"]) <$> currentHeadWord
+            endKeyword <- (||) <$> wordIsAt 1 "ONLY" <*> wordIsAt 1 "WITH"
+            count <-
+                if rowKeyword && endKeyword
+                    then pure Nothing
+                    else do
+                        expr <- parseExpr
+                        requireRowCountAtom expr
+                        pure (Just expr)
+            rows <- matchAnyWordCI ["ROW", "ROWS"]
+            when (isNothing rows) (unexpectedHere "expected ROW or ROWS in FETCH")
+            ties <- ending
+            locatedSpanning (locSpan tok) (FetchClause count ties)
+        parseOnlyOrWithTies = evalContT do
+            onWord "ONLY" (pure False)
+            lift (expectWordsCI ["WITH", "TIES"] $> True)
 
 -- PostgreSQL's select_fetch_first_value accepts c_expr and signed numeric
 -- literals. DuckDB also requires parentheses around compound expressions here.
