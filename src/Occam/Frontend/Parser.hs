@@ -18,6 +18,7 @@ import Occam.Frontend.Lexer (
     LexError (..),
     SpannedToken,
     Token (..),
+    isExecutableCommentToken,
     isTriviaToken,
  )
 import Occam.Frontend.Parser.Core
@@ -44,6 +45,8 @@ parseUnitStatement profile unit
     | Just lexErr <- splitUnitLexError unit = Left (lexErrorToParseError lexErr)
     | Just delimiter <- splitUnitDelimiterDirective unit =
         Right (Just (L (splitUnitSpan unit) (StatementDelimiter delimiter)))
+    | V.any (isExecutableCommentToken . locValue) (splitUnitTokens unit) =
+        Right (Just (L (splitUnitSpan unit) StatementOpaqueExecutableComment))
     | V.null tokens = Right Nothing
     | otherwise = Just <$> runUnitParser profile tokens (spanEnd (splitUnitSpan unit))
     where

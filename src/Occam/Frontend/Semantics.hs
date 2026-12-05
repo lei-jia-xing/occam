@@ -107,6 +107,15 @@ Respects @ctxSyntaxOnly@ (when @not (ctxColumnIR ctx)@, returns
 'emptySemanticFacts') and unwraps @EXPLAIN ANALYZE@ recursively.
 -}
 statementSemantics :: AnalysisContext -> AST.Statement -> Core.SemanticFacts
+statementSemantics _ AST.StatementOpaqueExecutableComment =
+    emptySemanticFacts
+        { Core.factBarriers =
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.ExecutableCommentBarrier
+                (Just "unmodeled vendor executable comment")
+            ]
+        }
 statementSemantics ctx rawStmt
     | ctxSyntaxOnly ctx && not (ctxColumnIR ctx) = emptySemanticFacts
     | otherwise = analyzeStatement ctx (unwrapExplainAnalyze rawStmt)

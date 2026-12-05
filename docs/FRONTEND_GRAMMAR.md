@@ -13,6 +13,10 @@ span-annotated AST; it does not execute SQL or model catalog state.
   its declarative `GrammarProfile` (`Occam.Parser.Grammar`). There is no generic
   fallback grammar; a construct marked `Unsupported` (or outside the active
   dialect) fails with `ParseUnsupported` / `ParseUnexpectedToken`.
+- MySQL/MariaDB executable-comment tokens keep their source bytes and statement
+  boundaries. A statement containing one is explicitly opaque, with a global
+  dependency barrier and no partial-AST edits. The frontend does not evaluate
+  version guards. MariaDB-specific markers stay ordinary comments elsewhere.
 - `parseScript` returns the first error and omits client delimiter directives.
   `parseScriptUnits` returns each split unit with its own parse result and span,
   including recognized delimiter directives. Invalid UTF-8 fails the whole

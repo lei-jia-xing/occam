@@ -18,6 +18,7 @@ module Occam.Frontend.Splitter (
 import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Maybe (isNothing)
 import Data.Set qualified as Set
 import Data.Vector (Vector)
 import Data.Vector qualified as V
@@ -31,6 +32,7 @@ import Occam.Frontend.Lexer (
     WordToken (..),
     asciiEqCI,
     asciiUpperBS,
+    isExecutableCommentToken,
     isTriviaToken,
     lexSQL,
  )
@@ -144,7 +146,7 @@ data SplitState a = SplitState
     , ssHeaderKind :: !HeaderKind
     , ssStmtStartTok :: !Int
     -- ^ Negative when there is no current statement.
-    , ssLastNonTriviaTok :: !Int
+    , ssLastUnitTok :: !Int
     , ssPrevNonTrivia :: !(Maybe Token)
     , ssDelimiter :: !ByteString
     , ssLastTopLevelEndIdx :: !Int
@@ -194,7 +196,7 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
                 , ssBlockStack = []
                 , ssHeaderKind = HeaderNone
                 , ssStmtStartTok = -1
-                , ssLastNonTriviaTok = -1
+                , ssLastUnitTok = -1
                 , ssPrevNonTrivia = Nothing
                 , ssDelimiter = ";"
                 , ssLastTopLevelEndIdx = 0
@@ -224,8 +226,19 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
 
         go !i !st
             | i >= n = finalizeSplit sqlLen vec tokAt nextNonTriviaFrom mErr emitStatement st
+            -- Retain the payload in the unit span without feeding its contents
+            -- or marker into delimiter and compound-block recognition.
+            | isExecutableCommentToken tok =
+                go
+                    (i + 1)
+                    st
+                        { ssStmtStartTok = if ssStmtStartTok st < 0 then i else ssStmtStartTok st
+                        , ssLastUnitTok = i
+                        }
             | isTriviaToken tok = go (i + 1) st
             | ssStmtStartTok st < 0 = handleBetweenStatements i tok st
+            | isNothing (ssPrevNonTrivia st) =
+                handleInStatement True i tok (ssStmtStartTok st) st {ssHeaderKind = headerFor tok}
             | otherwise = handleInStatement False i tok (ssStmtStartTok st) st
             where
                 tok = locValue (tokAt i)
@@ -257,17 +270,18 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
                             , ssAcc = emitDirective (ssAcc st) unit
                             }
             | otherwise =
-                let !hdr = case tok of
-                        TokWord WordToken {wordQuote = Nothing, wordKeyword = Just KwCreate} -> HeaderCreate
-                        TokWord WordToken {wordQuote = Nothing, wordKeyword = Just KwAlter} -> HeaderAlter
-                        _ -> HeaderDisallowCompound
-                    !stStarted =
+                let !stStarted =
                         st
-                            { ssHeaderKind = hdr
+                            { ssHeaderKind = headerFor tok
                             , ssStmtStartTok = i
-                            , ssLastNonTriviaTok = i
+                            , ssLastUnitTok = i
                             }
                  in handleInStatement True i tok i stStarted
+
+        headerFor = \case
+            TokWord WordToken {wordQuote = Nothing, wordKeyword = Just KwCreate} -> HeaderCreate
+            TokWord WordToken {wordQuote = Nothing, wordKeyword = Just KwAlter} -> HeaderAlter
+            _ -> HeaderDisallowCompound
 
         handleInStatement !isFirst !i !tok !sIdx !st
             | ssDelimiter st == ";"
@@ -286,7 +300,7 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
 
         emitUnit !sIdx !delimSpan !clippedWord !nextIdx !st =
             let unit =
-                    let !eIdx = max sIdx (ssLastNonTriviaTok st)
+                    let !eIdx = max sIdx (ssLastUnitTok st)
                         !startByte = spanStart (locSpan (tokAt sIdx))
                         (!endByte, !tokens) = case clippedWord of
                             Nothing -> (spanEnd (locSpan (tokAt eIdx)), V.slice sIdx (eIdx - sIdx + 1) vec)
@@ -312,7 +326,7 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
                         , ssBlockStack = []
                         , ssHeaderKind = HeaderNone
                         , ssStmtStartTok = -1
-                        , ssLastNonTriviaTok = -1
+                        , ssLastUnitTok = -1
                         , ssPrevNonTrivia = Nothing
                         , ssLastTopLevelEndIdx = nextIdx
                         , ssAcc = emitStatement (ssAcc st) unit
@@ -365,7 +379,7 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
             go
                 nextIdx
                 st
-                    { ssLastNonTriviaTok = nextIdx - 1
+                    { ssLastUnitTok = nextIdx - 1
                     , ssPrevNonTrivia = Just lastTok
                     }
 
@@ -442,7 +456,9 @@ finalizeSplit ::
 finalizeSplit sqlLen vec tokAt nextNonTriviaFrom mErr emitStatement st = case mErr of
     Just err ->
         let !tailIdx = ssLastTopLevelEndIdx st
-            !mFirstSubstantive = nextNonTriviaFrom tailIdx
+            !mFirstSubstantive
+                | ssStmtStartTok st >= 0 = Just (ssStmtStartTok st)
+                | otherwise = nextNonTriviaFrom tailIdx
             !errStart = case mFirstSubstantive of
                 Just firstIdx -> spanStart (locSpan (tokAt firstIdx))
                 Nothing -> lexErrorOffset err
@@ -460,7 +476,7 @@ finalizeSplit sqlLen vec tokAt nextNonTriviaFrom mErr emitStatement st = case mE
          in emitStatement (ssAcc st) errUnit
     Nothing
         | let sIdx = ssStmtStartTok st
-              eIdx = ssLastNonTriviaTok st
+              eIdx = ssLastUnitTok st
         , sIdx >= 0
         , eIdx >= 0 ->
             let !startByte = spanStart (locSpan (tokAt sIdx))

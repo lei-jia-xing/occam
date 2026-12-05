@@ -322,6 +322,7 @@ barrierIsGlobalSchemaMutation facts = any check (Core.factBarriers facts)
         check b =
             Core.barrierScope b == Core.GlobalScope && case Core.barrierReason b of
                 Core.SyntaxErrorBarrier -> True
+                Core.ExecutableCommentBarrier -> True
                 Core.UnknownDDLBarrier -> True
                 Core.UnknownAlterBarrier -> True
                 Core.UnknownDropBarrier -> True

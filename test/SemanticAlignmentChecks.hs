@@ -19,6 +19,7 @@ import ExtraEngineOracles (
  )
 import Occam.Core (
     BarrierReason (
+        ExecutableCommentBarrier,
         UnmodeledMergeEngineSourcesBarrier,
         UnmodeledSequenceOwnershipBarrier,
         UnmodeledStorageEngineRollbackBarrier
@@ -82,6 +83,7 @@ tests extraOracles =
           , postgresSemanticTests
           , mysqlFamilyTemporaryRollbackTests
           , mysqlFamilyEngineRollbackTests
+          , mysqlFamilyExecutableCommentTests
           , clickhouseMergeModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
@@ -1691,6 +1693,38 @@ mysqlFamilyEngineRollbackTests =
                     "keep conversion and later transaction intact"
                     (graphHasGlobalBarrier graph && all (`IntSet.member` deps) [2 .. 5])
             ]
+        | dialect <- [MySQL, MariaDB]
+        ]
+
+mysqlFamilyExecutableCommentTests :: TestTree
+mysqlFamilyExecutableCommentTests =
+    testGroup
+        "MySQL-family executable comment boundaries"
+        [ testCase (show dialect) $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a int);"
+                        , "/*! INSERT INTO t VALUES (7) */;"
+                        , "SELECT a FROM t;"
+                        , "SELECT 1 /*! + 1 */;"
+                        , "SELECT 1 /* + 1 */;"
+                        ]
+            (parsed, graph, deps, sliceSql) <- parseAndSlice dialect sql 3
+            assertEqual "standalone comment retains its position" 5 (length (parsedUnits parsed))
+            assertBool "the consumer keeps the possible write and its table" (all (`IntSet.member` deps) [1, 2])
+            assertBool
+                "the slice keeps the exact executable bytes"
+                ("/*! INSERT INTO t VALUES (7) */;" `BSC.isInfixOf` sliceSql)
+            assertEqual "both executable-comment units fence" 2 (graphBarrierActions graph)
+            forM_ [2, 4] $ \idx -> do
+                facts <- singleUnitFacts parsed idx
+                assertEqual "no guessed catalog or expression effects" [] (factOps facts)
+                assertEqual
+                    "dedicated global barrier"
+                    [(GlobalScope, ExecutableCommentBarrier)]
+                    [(barrierScope b, barrierReason b) | b <- factBarriers facts]
+            plain <- singleUnitFacts parsed 5
+            assertEqual "ordinary comments stay trivia" [] (factBarriers plain)
         | dialect <- [MySQL, MariaDB]
         ]
 

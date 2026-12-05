@@ -68,6 +68,10 @@ tests =
             testUpdateAndDeleteEdits
         , testCase "set operations emit left and right simplification edits" testSetOperationEdits
         , testCase "DISTINCT, GROUP BY, and ORDER BY emit expected edits" testDistinctGroupOrderEdits
+        , testCase "strict syntax edits leave executable-comment statements intact" $ do
+            let sql = "SELECT 1 + 2 /*! + 3 */;"
+            (_, edits) <- firstUnitEdits MySQL False sql
+            assertEqual "do not derive candidates from a partial AST" [] edits
         , testCase "DuckDB ORDER BY ALL removes the entire clause, not a sort expression" $ do
             let sql = "SELECT x,y FROM t ORDER BY ALL DESC NULLS FIRST LIMIT 2;"
             (_, edits) <- firstUnitEdits DuckDB False sql

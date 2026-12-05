@@ -158,27 +158,34 @@ scanAll profile kwTable bs = do
             -- Hash line comments: # (MySQL / MariaDB)
             | b0 == 35 && lexHashComments lp =
                 emitSpan i (scanLineComment (i + 1)) (TokTrivia TriviaLineComment)
-            -- Conditional & block comments: /*! ... */ and /* ... */
+            -- Do not lex or execute the payload of vendor executable comments.
             | b0 == 47 && hasByteAt (i + 1) 42 =
-                if lexConditionalComments lp && hasByteAt (i + 2) 33
-                    then
-                        scanEmit
-                            i
-                            LexUnterminatedComment
-                            "unterminated conditional block comment"
-                            (scanSimpleBlockComment (i + 3))
-                            (const (TokTrivia TriviaConditionalComment))
-                    else
-                        let mEnd =
-                                if lexNestedBlockComments lp
-                                    then scanNestedBlockComment (1 :: Int) (i + 2)
-                                    else scanSimpleBlockComment (i + 2)
-                         in scanEmit
+                let executableStart
+                        | lexConditionalComments lp && hasByteAt (i + 2) 33 = Just (i + 3)
+                        | lexMariaDBExecutableComments lp
+                        , hasByteAt (i + 2) 77
+                        , hasByteAt (i + 3) 33 =
+                            Just (i + 4)
+                        | otherwise = Nothing
+                 in case executableStart of
+                        Just start ->
+                            scanEmit
                                 i
                                 LexUnterminatedComment
-                                "unterminated block comment"
-                                mEnd
-                                (const (TokTrivia TriviaBlockComment))
+                                "unterminated conditional block comment"
+                                (scanSimpleBlockComment start)
+                                (const (TokTrivia TriviaConditionalComment))
+                        Nothing ->
+                            let mEnd =
+                                    if lexNestedBlockComments lp
+                                        then scanNestedBlockComment (1 :: Int) (i + 2)
+                                        else scanSimpleBlockComment (i + 2)
+                             in scanEmit
+                                    i
+                                    LexUnterminatedComment
+                                    "unterminated block comment"
+                                    mEnd
+                                    (const (TokTrivia TriviaBlockComment))
             -- Prefix strings: E'...', X'...', B'...', N'...', U&'...', U&"..."
             | (b0 == 69 || b0 == 101) && lexEscapeStrings lp && hasByteAt (i + 1) 39 =
                 scanEmit
