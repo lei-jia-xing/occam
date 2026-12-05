@@ -316,12 +316,13 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
                         (map (\c -> Core.ColumnDef c False False False [] []))
                         (AST.createTableAs ct >>= queryOutputColumns ctx . locValue)
                 else cols0
-        rollbackPolicy
-            | temporary
-            , ctxDialect ctx `elem` [MySQL, MariaDB]
-            , explicitlyInnoDB ct =
-                Core.KeepDefinitionRollbackRows
-            | otherwise = tableRollbackPolicyFor ctx temporary
+        rollbackPolicy = case mysqlEngineRollback ctx ct of
+            Just NonTransactionalEngine
+                | temporary -> Core.KeepDefinitionAndRows
+                | otherwise -> Core.RollbackDefinitionKeepRows
+            Just TransactionalEngine
+                | temporary -> Core.KeepDefinitionRollbackRows
+            _ -> tableRollbackPolicyFor ctx temporary
     pure
         Core.TableDef
             { Core.tableName = name
@@ -397,14 +398,28 @@ tableRollbackPolicyFor ctx temporary =
     Core.tableRollbackFromTransactional
         (semTableTransactional (dialectSemantics (ctxProfile ctx)) temporary)
 
--- | Do not infer a storage engine from TEMPORARY or from session defaults.
-explicitlyInnoDB :: AST.CreateTable -> Bool
-explicitlyInnoDB ct =
-    case [ AST.tableOptionValue opt | L _ opt <- AST.createTableOptions ct, tableOptionWords opt == ["ENGINE"]
-         ] of
-        [Just (L _ expr)] -> (T.toCaseFold <$> engineName expr) == Just "innodb"
-        _ -> False
+data MySqlEngineRollback = TransactionalEngine | NonTransactionalEngine | UnknownEngine
+
+{- | Only classify explicit, known storage engine names. Omission leaves
+the dialect's existing default policy unchanged.
+-}
+mysqlEngineRollback :: AnalysisContext -> AST.CreateTable -> Maybe MySqlEngineRollback
+mysqlEngineRollback ctx ct
+    | ctxDialect ctx `notElem` [MySQL, MariaDB] = Nothing
+    | otherwise = case engineOptions of
+        [] -> Nothing
+        [Just (L _ expr)] -> Just $ case T.toCaseFold <$> engineName expr of
+            Just "innodb" -> TransactionalEngine
+            Just "myisam" -> NonTransactionalEngine
+            Just "memory" -> NonTransactionalEngine
+            _ -> UnknownEngine
+        _ -> Just UnknownEngine
     where
+        engineOptions =
+            [ AST.tableOptionValue opt
+            | L _ opt <- AST.createTableOptions ct
+            , tableOptionWords opt == ["ENGINE"]
+            ]
         engineName (AST.ExprColumn (L _ (AST.Name [L _ part]))) = Just (unquoteNamePart part)
         engineName (AST.ExprLiteral literal) = decodeStringLiteral literal
         engineName _ = Nothing
@@ -451,6 +466,13 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             , Just engine <- [AST.createTableEngine ct]
             , unquoteNamePart (locValue (AST.tableEngineName engine)) == "Merge"
             ]
+        unknownEngineBarriers =
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnmodeledStorageEngineRollbackBarrier
+                (Just "unmodeled row rollback behavior for explicit storage engine")
+            | Just UnknownEngine <- [mysqlEngineRollback ctx ct]
+            ]
         withData = AST.createTableWithData ct /= Just False
         nested =
             if withData
@@ -488,7 +510,13 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             addUnmodeledBarriers
                 visitor
                 excluded
-                (Core.factBarriers baseFacts ++ parentBarriers ++ likeBarriers ++ mergeEngineBarriers ++ ddlBarriers)
+                ( Core.factBarriers baseFacts
+                    ++ parentBarriers
+                    ++ likeBarriers
+                    ++ mergeEngineBarriers
+                    ++ unknownEngineBarriers
+                    ++ ddlBarriers
+                )
      in mergeNested (appendFactOps (ddlOps ++ ctasTypeOps) (replaceFactBarriers barriers' baseFacts)) nested
     where
         extractInheritParents opts =

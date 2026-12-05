@@ -187,6 +187,7 @@ data ColumnDef = ColumnDef
 -- | Which parts of a table a transaction snapshot can restore.
 data TableRollbackPolicy
     = RollbackDefinitionAndRows
+    | RollbackDefinitionKeepRows
     | KeepDefinitionRollbackRows
     | KeepDefinitionAndRows
     deriving (Eq, Show)

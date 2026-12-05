@@ -433,6 +433,9 @@ restoreRelationMap sid = Map.mergeWithKey restoreBoth restoreDropped restoreCrea
                     if relDefinition old == relDefinition new
                         then restoreRows old new
                         else emptyNewTable new
+            | relRollbackPolicy new == RollbackDefinitionKeepRows
+            , relDefinition new == relDefinition old =
+                Just (restoreDefinition old new)
             | nonTransactionalRelation old new = Just new
             | stripRelationRestored old /= stripRelationRestored new = Just (markRestored old)
             | otherwise = Just old
@@ -463,10 +466,24 @@ restoreRelationMap sid = Map.mergeWithKey restoreBoth restoreDropped restoreCrea
                         , relColumnWrites = relColumnWrites old
                         }
             | otherwise = new
+        restoreDefinition old new =
+            let restored =
+                    old
+                        { relDataWrites = relDataWrites new
+                        , relCardinalityWrites = relCardinalityWrites new
+                        , relColumnWrites = relColumnWrites new
+                        }
+             in if stripRelationRestored restored == stripRelationRestored new
+                    then new
+                    else markRestored restored
         markRestored state = state {relRestoredBy = Just sid}
 
 relationDefinitionTransactional :: RelationState -> Bool
-relationDefinitionTransactional = (== RollbackDefinitionAndRows) . relRollbackPolicy
+relationDefinitionTransactional relation = case relRollbackPolicy relation of
+    RollbackDefinitionAndRows -> True
+    RollbackDefinitionKeepRows -> True
+    KeepDefinitionRollbackRows -> False
+    KeepDefinitionAndRows -> False
 
 -- | True when either version's definition survives rollback.
 nonTransactionalRelation :: RelationState -> RelationState -> Bool
