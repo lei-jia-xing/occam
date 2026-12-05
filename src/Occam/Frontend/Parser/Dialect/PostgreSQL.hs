@@ -182,6 +182,7 @@ postgresqlGrammar =
                 , exprAggregateFilter = Native
                 , exprForbidCommonSubexprModifiers = True
                 , exprNullsOrder = Native
+                , exprWindowFrameGroups = Native
                 , exprNamedArgStyle = NamedArgColonEqOrArrow
                 , exprBitwiseGenericPrec = True
                 , exprIntervalStyle = IntervalLiteral

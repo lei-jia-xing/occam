@@ -98,6 +98,7 @@ sqliteGrammar =
                 , exprPatternKeywords = Set.fromList ["GLOB", "NOT GLOB", "REGEXP", "NOT REGEXP"]
                 , exprAggregateFilter = Native
                 , exprNullsOrder = Native
+                , exprWindowFrameGroups = Native
                 , exprBitwiseGenericPrec = True
                 , exprSignedIntTypeSuffix = True
                 }

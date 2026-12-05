@@ -117,6 +117,7 @@ clickhouseGrammar =
                 , exprPositionInAllowCompare = True
                 , exprAggregateFilter = Native
                 , exprNullsOrder = Native
+                , exprWindowFrameGroups = Native
                 , exprStarModifiers = StarModifierClickHouseExcept
                 , exprIntervalStyle = IntervalAnyUnit
                 }

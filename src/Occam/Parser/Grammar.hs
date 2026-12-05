@@ -564,6 +564,7 @@ data ExprGrammar = ExprGrammar
     , exprForbidCommonSubexprModifiers :: !Bool
     , exprOverRestrictedFuncs :: !OverFuncRestriction
     , exprNullsOrder :: !Support
+    , exprWindowFrameGroups :: !Support
     , exprNamedArgStyle :: !NamedArgStyle
     , exprCaret :: !Support
     , exprCaretIsBitXor :: !Bool
@@ -1110,6 +1111,7 @@ defaultBaseGrammar =
                 , exprForbidCommonSubexprModifiers = False
                 , exprOverRestrictedFuncs = OverFuncUnrestricted
                 , exprNullsOrder = Unsupported
+                , exprWindowFrameGroups = Unsupported
                 , exprNamedArgStyle = NamedArgNone
                 , exprCaret = Native
                 , exprCaretIsBitXor = False
