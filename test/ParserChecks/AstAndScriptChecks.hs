@@ -1094,6 +1094,70 @@ duckdbPrefixAliasTests =
             assertSlice sql colon ":"
             assertEqual "no column aliases" [] (aliasColumns a)
 
+fetchStyleTests :: TestTree
+fetchStyleTests =
+    testGroup
+        "FETCH clause profiles"
+        [ testCase "DuckDB FETCH ONLY keeps omitted and explicit counts with OFFSET on either side" $
+            forM_
+                [ ("FETCH FIRST ROW ONLY", "FETCH FIRST ROW ONLY", Nothing, False)
+                , ("FETCH NEXT 2 ROWS ONLY", "FETCH NEXT 2 ROWS ONLY", Just "2", False)
+                , ("OFFSET 1 ROW FETCH NEXT (1+1) ROWS ONLY", "FETCH NEXT (1+1) ROWS ONLY", Just "(1+1)", True)
+                , ("FETCH FIRST 2 ROWS ONLY OFFSET 1 ROWS", "FETCH FIRST 2 ROWS ONLY", Just "2", True)
+                ]
+                \(tailSql, spelling, count, hasOffset) -> do
+                    let sql = selectSql tailSql
+                    q <- queryFor duckdbProfile sql
+                    L sp fetch <- expectJust "FETCH node" (queryFetch q)
+                    assertSlice sql sp spelling
+                    assertEqual "no ties" False (fetchWithTies fetch)
+                    assertEqual "optional count" (isJust count) (isJust (fetchCount fetch))
+                    forM_ ((,) <$> count <*> fetchCount fetch) \(raw, expr) -> assertSlice sql (locSpan expr) raw
+                    assertEqual "offset presence" hasOffset (isJust (queryOffset q))
+        , testCase "DuckDB FETCH ONLY rejects WITH TIES and duplicate pagination at the offending token" $
+            forM_
+                [ ("FETCH FIRST 1 ROWS WITH TIES", "WITH")
+                , ("FETCH NEXT ROW WITH TIES", "WITH")
+                , ("LIMIT 1 FETCH FIRST ROW ONLY", "FETCH")
+                , ("FETCH NEXT ROW ONLY LIMIT 1", "LIMIT")
+                ]
+                \(tailSql, token) -> reject duckdbProfile (selectSql tailSql) ParseUnexpectedToken token
+        , testCase "DuckDB FETCH ONLY ends before the CTAS population clause" $ do
+            let sql = "CREATE TABLE dst AS SELECT 1 FETCH NEXT ROW ONLY WITH NO DATA;"
+            table <- expectCreateTable =<< parseSingle duckdbProfile sql
+            assertEqual "CTAS population" (Just False) (createTableWithData table)
+            L _ q <- expectJust "CTAS query" (createTableAs table)
+            L sp _ <- expectJust "FETCH clause" (queryFetch q)
+            assertSlice sql sp "FETCH NEXT ROW ONLY"
+            reject
+                duckdbProfile
+                "CREATE TABLE dst AS SELECT 1 FETCH NEXT ROW WITH NO DATA;"
+                ParseUnexpectedToken
+                "WITH"
+        , testCase "PostgreSQL FETCH retains WITH TIES, and other profiles remain unsupported" $ do
+            forM_ [("FETCH FIRST 1 ROWS ONLY", False), ("FETCH NEXT ROW WITH TIES", True)] \(tailSql, ties) -> do
+                let sql = selectSql tailSql
+                q <- queryFor postgresqlProfile sql
+                L sp fetch <- expectJust "PostgreSQL FETCH" (queryFetch q)
+                assertEqual "ties policy" ties (fetchWithTies fetch)
+                assertSlice sql sp tailSql
+            let sql = selectSql "FETCH FIRST 1 ROWS ONLY"
+            forM_ [mysqlProfile, mariadbProfile, sqliteProfile] \profile ->
+                reject profile sql ParseUnsupported "FETCH"
+            reject clickhouseProfile sql ParseUnexpectedToken "FETCH"
+        ]
+    where
+        selectSql tailSql = "SELECT 1 ORDER BY 1 " <> tailSql <> ";"
+        queryFor profile sql =
+            parseSingle profile sql >>= \case
+                L _ (StatementQuery (L _ q)) -> pure q
+                other -> assertFailure ("expected SELECT query: " <> show other)
+        reject profile sql kind token = case parseScript profile sql of
+            Left err -> do
+                assertEqual "error category" kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right parsed -> assertFailure ("unexpected FETCH syntax: " <> show parsed)
+
 duckdbLimitPercentTests :: TestTree
 duckdbLimitPercentTests =
     testGroup
@@ -1192,6 +1256,7 @@ dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
         [ duckdbFilterTests
+        , fetchStyleTests
         , duckdbLimitPercentTests
         , duckdbPrefixAliasTests
         , duckdbFilterJoinTests

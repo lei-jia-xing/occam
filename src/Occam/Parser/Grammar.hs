@@ -29,6 +29,7 @@ module Occam.Parser.Grammar (
     RowLockingGrammar (..),
     SelectTrailingCommaRule (..),
     SelectIntoMode (..),
+    FetchStyle (..),
     ValuesRowStyle (..),
     TableValuedFuncPolicy (..),
     QueryGrammar (..),
@@ -406,6 +407,13 @@ data SelectIntoMode
     | SelectIntoVariables
     deriving (Eq, Ord, Show, Read, Enum, Bounded)
 
+-- | Whether FETCH is present and which row-count terminators it allows.
+data FetchStyle
+    = FetchNone
+    | FetchOnly
+    | FetchOnlyOrWithTies
+    deriving (Eq, Ord, Show)
+
 -- | Dialect rules for the order of pagination and locking clauses.
 data QueryTailStyle = TailMySQL | TailSQLite | TailPostgreSQL | TailDuckDB | TailClickHouse
     deriving (Eq, Ord, Show)
@@ -445,7 +453,7 @@ data QueryGrammar = QueryGrammar
     , qrySelectIntoMode :: !SelectIntoMode
     , qrySelectIntoInSubquery :: !Support
     , qryLimitComma :: !Support
-    , qryFetch :: !Support
+    , qryFetchStyle :: !FetchStyle
     , qryTailStyle :: !QueryTailStyle
     , qrySetOperationStyle :: !SetOperationStyle
     , qryEmptySelectList :: !Support
@@ -1048,7 +1056,7 @@ defaultBaseGrammar =
                 , qrySelectIntoMode = SelectIntoNone
                 , qrySelectIntoInSubquery = Native
                 , qryLimitComma = Unsupported
-                , qryFetch = Unsupported
+                , qryFetchStyle = FetchNone
                 , qryTailStyle = TailMySQL
                 , qrySetOperationStyle = SetOperationsStandard
                 , qryEmptySelectList = Unsupported
