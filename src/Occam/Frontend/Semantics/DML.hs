@@ -54,7 +54,7 @@ import Occam.Frontend.Semantics.Query (
     visitorReads,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
-import Occam.Parser.Types (SQLDialect (SQLite))
+import Occam.Parser.Types (SQLDialect (PostgreSQL, SQLite))
 
 -- | Collect spans of MySQL @VALUES(col)@ proposed-row markers in @ON DUPLICATE KEY UPDATE@ assignments.
 valuesMarkerSpans :: [Located AST.Assignment] -> [ByteSpan]
@@ -457,7 +457,8 @@ truncateFacts ctx tr baseFacts
                 (Just (TE.decodeUtf8 (unitSource ctx)))
             ]
             baseFacts
-    | otherwise = Foldable.foldl' step baseFacts (AST.truncateTargets tr)
+    | otherwise =
+        Foldable.foldl' step (appendFactBarriers restartBarriers baseFacts) (AST.truncateTargets tr)
     where
         behavior =
             if AST.truncateBehavior tr == Just AST.DropCascade
@@ -467,6 +468,16 @@ truncateFacts ctx tr baseFacts
             if AST.truncateRestartIdentity tr == Just True
                 then Core.RestartIdentity
                 else Core.ContinueIdentity
+        -- The catalog does not know which sequences the targets (including
+        -- inherited and cascaded tables) own. Sequence consumers need an
+        -- ordering edge even when they never touch a truncated table.
+        restartBarriers =
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnmodeledSequenceOwnershipBarrier
+                (Just "TRUNCATE RESTART IDENTITY resets owned PostgreSQL sequences")
+            | ctxDialect ctx == PostgreSQL && identity == Core.RestartIdentity
+            ]
         step acc (L _ targetItem) =
             let L sp tblName = AST.truncateTargetName targetItem
              in case relationRef ctx tblName of

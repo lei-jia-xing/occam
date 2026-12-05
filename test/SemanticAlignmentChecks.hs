@@ -18,6 +18,7 @@ import ExtraEngineOracles (
     mysqlClientExecIsolated,
  )
 import Occam.Core (
+    BarrierReason (UnmodeledSequenceOwnershipBarrier),
     BarrierScope (..),
     BeginPolicy (..),
     CatalogOp (..),
@@ -28,13 +29,15 @@ import Occam.Core (
     ReadFact (readMode),
     ReadMode (ReadSchema),
     RenameOp (..),
-    ScopedBarrier (barrierScope),
+    ScopedBarrier (barrierReason, barrierScope),
     SemanticFacts (..),
     SequenceWrite (..),
     SessionEffect (SetSqliteRecursiveTriggers),
     Statement (stmtRaw),
     StatementId (..),
     TableDef (tableColumns, tableConstraints),
+    TruncateBehavior (TruncateCascade),
+    TruncateIdentity (RestartIdentity),
     UpdateScope (..),
     WriteKind (..),
     dataWriteKind,
@@ -902,7 +905,70 @@ postgresSemanticTests :: TestTree
 postgresSemanticTests =
     testGroup
         "PostgreSQL 18 semantic alignment"
-        [ testCase "PostgreSQL materialized view refresh reads the bound source after path changes" $ do
+        [ testCase "PostgreSQL RESTART IDENTITY retains identity creation, generation, and restart" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(id int GENERATED ALWAYS AS IDENTITY);"
+                        , "INSERT INTO t DEFAULT VALUES;"
+                        , "TRUNCATE t RESTART IDENTITY;"
+                        , "SELECT pg_catalog.nextval('t_id_seq');"
+                        ]
+            (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+            facts <- singleUnitFacts parsed 3
+            assertEqual
+                "one explicit reason for the unmodeled sequence ownership"
+                [(GlobalScope, UnmodeledSequenceOwnershipBarrier)]
+                [(barrierScope b, barrierReason b) | b <- factBarriers facts]
+            assertBool
+                "a sequence-only consumer keeps the restart"
+                (graphHasGlobalBarrier graph && all (`IntSet.member` deps) [1, 2, 3])
+        , testCase "PostgreSQL multi-target CASCADE retains writes and fences RESTART IDENTITY once" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE p(id int PRIMARY KEY);"
+                        , "CREATE TABLE c(id int GENERATED ALWAYS AS IDENTITY, p int REFERENCES p(id));"
+                        , "CREATE TABLE unrelated(id int);"
+                        , "TRUNCATE p, unrelated RESTART IDENTITY CASCADE;"
+                        , "SELECT pg_catalog.nextval('c_id_seq');"
+                        ]
+            (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+            facts <- singleUnitFacts parsed 4
+            assertEqual
+                "both row effects are still modeled"
+                [TruncateWrite TruncateCascade RestartIdentity, TruncateWrite TruncateCascade RestartIdentity]
+                [dataWriteKind w | WriteDataOp w <- factOps facts]
+            assertEqual "one fence for the command, not one per target" 1 (graphBarrierActions graph)
+            assertBool "retains parent, child, and truncate" (all (`IntSet.member` deps) [1, 2, 4])
+        , testCase "PostgreSQL rollback of RESTART IDENTITY survives sequence-only slicing" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(id int GENERATED ALWAYS AS IDENTITY);"
+                        , "INSERT INTO t DEFAULT VALUES;"
+                        , "BEGIN;"
+                        , "TRUNCATE t RESTART IDENTITY;"
+                        , "ROLLBACK;"
+                        , "SELECT pg_catalog.nextval('t_id_seq');"
+                        ]
+            (_, _, deps, _) <- parseAndSlice PostgreSQL sql 6
+            assertBool
+                "retain all transaction and sequence-affecting statements"
+                (all (`IntSet.member` deps) [1 .. 5])
+        , testCase "PostgreSQL explicit and default CONTINUE IDENTITY do not fence sequence consumers" $
+            forM_ ["", " CONTINUE IDENTITY"] $ \clause -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(id int);"
+                            , "CREATE SEQUENCE s;"
+                            , "SELECT pg_catalog.nextval('s');"
+                            , "TRUNCATE t" <> clause <> ";"
+                            , "SELECT pg_catalog.nextval('s');"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+                assertBool "leaves the prior sequence value dependency intact" (IntSet.member 3 deps)
+                assertBool
+                    "does not keep an unrelated truncate or add a global fence"
+                    (not (IntSet.member 4 deps || graphHasGlobalBarrier graph))
+        , testCase "PostgreSQL materialized view refresh reads the bound source after path changes" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE SCHEMA a;"

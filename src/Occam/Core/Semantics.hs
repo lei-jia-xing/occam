@@ -223,6 +223,7 @@ data BarrierReason
     | UnknownIndexBarrier
     | UnknownTriggerBarrier
     | UnknownTruncateBarrier
+    | UnmodeledSequenceOwnershipBarrier
     | UnknownSessionEffectBarrier
     | UnsupportedExpressionBarrier
     | UnsupportedConflictClauseBarrier
