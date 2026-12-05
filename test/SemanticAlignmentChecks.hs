@@ -9,6 +9,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import ExtraEngineOracles (
     ExtraOracles (..),
@@ -38,6 +39,7 @@ import Occam.Core (
     WriteKind (..),
     dataWriteKind,
     dataWriteUnqualifiedColumns,
+    tableLikeReads,
  )
 import Occam.Dependency (DependencyGraph (..), analyzeStatements, cascadeWrites)
 import Occam.Facts (StatementFacts (..), StatementUnit (..))
@@ -892,7 +894,66 @@ postgresSemanticTests :: TestTree
 postgresSemanticTests =
     testGroup
         "PostgreSQL 18 semantic alignment"
-        [ testCase "pg_catalog.nextval is non-transactional across ROLLBACK without GlobalScope" $ do
+        [ testCase "multiple LIKE clauses snapshot columns and keep schema-only inputs" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE a(x int);"
+                        , "CREATE TABLE b(y int);"
+                        , "INSERT INTO b VALUES (88);"
+                        , "CREATE TABLE c(LIKE a, z int, LIKE b);"
+                        , "ALTER TABLE b RENAME COLUMN y TO renamed;"
+                        , "INSERT INTO c(x,z,y) VALUES(1,0,2);"
+                        , "UPDATE c SET y=3;"
+                        , "SELECT x,y FROM c;"
+                        ]
+            (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
+            facts <- singleUnitFacts parsed 4
+            case [t | DefineTableOp t <- factOps facts] of
+                [table] -> assertEqual "both schema reads" [ReadSchema, ReadSchema] (map readMode (tableLikeReads table))
+                _ -> assertFailure "expected one table definition"
+            let createDeps = Map.findWithDefault Set.empty (StatementId 4) (graphEdges graph)
+            assertBool
+                "both source definitions are needed"
+                (Set.fromList [StatementId 1, StatementId 2] `Set.isSubsetOf` createDeps)
+            assertBool "source data is not copied" (not (IntSet.member 3 deps))
+            assertBool "source rename after LIKE is independent" (not (IntSet.member 5 deps))
+            assertBool "a copied column participates in unqualified UPDATE" (IntSet.member 7 deps)
+            assertBool "plain LIKE needs no global fence" (not (graphHasGlobalBarrier graph))
+        , testCase "LIKE retains copied column type dependencies after source drop" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TYPE mood AS ENUM ('old');"
+                        , "CREATE TABLE src(v mood);"
+                        , "CREATE TABLE dst(LIKE src);"
+                        , "DROP TABLE src;"
+                        , "ALTER TYPE mood ADD VALUE 'new';"
+                        , "INSERT INTO dst VALUES ('new');"
+                        , "SELECT v FROM dst;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 7
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "retains the copied type's later alteration" (IntSet.member 5 deps)
+            assertBool "source drop is not a dependency" (not (IntSet.member 4 deps))
+        , testCase "LIKE copied defaults fence writes, but a later exclusion cancels the copy" $ do
+            forM_
+                [ ("INCLUDING DEFAULTS", True)
+                , ("INCLUDING ALL EXCLUDING ALL", False)
+                , ("INCLUDING DEFAULTS EXCLUDING DEFAULTS", False)
+                , ("EXCLUDING DEFAULTS INCLUDING DEFAULTS", True)
+                ]
+                \(options, fenced) -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE src(k int DEFAULT 1);"
+                                , "CREATE TABLE dst(LIKE src " <> options <> ");"
+                                , "CREATE TABLE later_noise(v int);"
+                                , "INSERT INTO dst DEFAULT VALUES;"
+                                , "SELECT k FROM dst;"
+                                ]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+                    assertEqual "only copied unsupported options fence" fenced (graphHasGlobalBarrier graph)
+                    assertEqual "a fence is also present at the write, not just the DDL" fenced (IntSet.member 3 deps)
+        , testCase "pg_catalog.nextval is non-transactional across ROLLBACK without GlobalScope" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE noise (z INT);"

@@ -224,7 +224,7 @@ columnTarget asm source tbl (unitIdx, tblDef) createArity createDupNames scope (
                 , blockAmbiguous <$ guardMaybe createDupNames
                 , blockGeneration
                     <$ guardMaybe
-                        ( isJust (Core.tableLike tblDef)
+                        ( not (null (Core.tableLike tblDef))
                             || not (null (Core.tableSources tblDef))
                             || isJust (Core.tableOnCommit tblDef)
                             || Core.tableTemporary tblDef

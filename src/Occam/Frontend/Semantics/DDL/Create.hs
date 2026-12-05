@@ -286,7 +286,7 @@ tableDefinition ::
     AST.CreateStmt ->
     AST.CreateTable ->
     [Core.ReadFact] ->
-    Maybe Core.NameRef ->
+    [Core.TableLike] ->
     Maybe Core.NameRef ->
     [Core.NameRef] ->
     Maybe Core.TableDef
@@ -420,7 +420,19 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
         excluded = [locSpan (AST.createTableName ct)]
         sourceMode = if withData then Core.ReadData else Core.ReadSchema
         sources0 = visitorReads visitor excluded sourceMode
-        likeRef = listToMaybe $ mapMaybe extractLike (AST.createTableElements ct)
+        likeClauses =
+            [ (relationRef ctx likeName, likeOptions)
+            | L _ (AST.TableElementConstraint (L _ (AST.TableConstraintLike (L _ likeName) likeOptions))) <-
+                AST.createTableElements ct
+            ]
+        likes =
+            [ Core.TableLike ref (tableLikePolicy ctx options)
+            | (Just ref, options) <- likeClauses
+            ]
+        likeBarriers =
+            [ Core.ScopedBarrier Core.GlobalScope Core.UnknownDDLBarrier (Just "unmodeled LIKE source")
+            | any (isNothing . fst) likeClauses
+            ]
         parentSources =
             [ Core.ReadFact ref Core.ReadSchema [] False
             | ref <- maybeToList partParent ++ inheritParents
@@ -432,15 +444,14 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             , nm <- dedupPreserve (visitorTypeNames visitor)
             ]
         (ddlOps, ddlBarriers) =
-            tableCatalogEffects ctx createStmt ct sources likeRef partParent inheritParents
+            tableCatalogEffects ctx createStmt ct sources likes partParent inheritParents
         barriers' =
-            addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts ++ parentBarriers ++ ddlBarriers)
+            addUnmodeledBarriers
+                visitor
+                excluded
+                (Core.factBarriers baseFacts ++ parentBarriers ++ likeBarriers ++ ddlBarriers)
      in mergeNested (appendFactOps (ddlOps ++ ctasTypeOps) (replaceFactBarriers barriers' baseFacts)) nested
     where
-        extractLike (L _ (AST.TableElementConstraint (L _ (AST.TableConstraintLike (L _ likeName) _)))) =
-            relationRef ctx likeName
-        extractLike _ = Nothing
-
         extractInheritParents opts =
             foldr
                 step
@@ -459,17 +470,42 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
                     maybe (acc, True) (\ref -> (ref : acc, failed)) (relationRef ctx name)
                 step _ (acc, _) = (acc, True)
 
+-- PostgreSQL snapshots names and type references even for bare LIKE.
+-- Optional copied objects and executable expressions are not modeled here.
+tableLikePolicy :: AnalysisContext -> [Located AST.TableLikeOption] -> Core.TableLikePolicy
+tableLikePolicy ctx options
+    | ctxDialect ctx /= PostgreSQL = Core.LikeDependencyOnly
+    | Set.null (Foldable.foldl' apply Set.empty options) = Core.LikeColumnSnapshot
+    | otherwise = Core.LikeOpaqueSnapshot
+    where
+        apply enabled (L _ (AST.TableLikeOption include (L _ option)))
+            | option == "ALL" = if include then allOptions else Set.empty
+            | include = Set.insert option enabled
+            | otherwise = Set.delete option enabled
+        allOptions =
+            Set.fromList
+                [ "COMMENTS"
+                , "COMPRESSION"
+                , "CONSTRAINTS"
+                , "DEFAULTS"
+                , "GENERATED"
+                , "IDENTITY"
+                , "INDEXES"
+                , "STATISTICS"
+                , "STORAGE"
+                ]
+
 tableCatalogEffects ::
     AnalysisContext ->
     AST.CreateStmt ->
     AST.CreateTable ->
     [Core.ReadFact] ->
-    Maybe Core.NameRef ->
+    [Core.TableLike] ->
     Maybe Core.NameRef ->
     [Core.NameRef] ->
     ([Core.CatalogOp], [Core.ScopedBarrier])
-tableCatalogEffects ctx createStmt ct sources likeRef partParent inheritParents =
-    case tableDefinition ctx createStmt ct sources likeRef partParent inheritParents of
+tableCatalogEffects ctx createStmt ct sources likes partParent inheritParents =
+    case tableDefinition ctx createStmt ct sources likes partParent inheritParents of
         Just tbl ->
             ( map Core.ReadOp (tableForeignKeyReads tbl)
                 ++ [Core.DefineTableOp tbl]
@@ -992,7 +1028,7 @@ virtualTableDefinition ctx cvt name temporary =
         , Core.tableColumns = []
         , Core.tableConstraints = []
         , Core.tableSources = []
-        , Core.tableLike = Nothing
+        , Core.tableLike = []
         , Core.tablePartitionParent = Nothing
         , Core.tableInheritParents = []
         , Core.tableOnCommit = Nothing

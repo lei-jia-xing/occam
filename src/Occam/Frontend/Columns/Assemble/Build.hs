@@ -349,11 +349,13 @@ collectTableFences ::
     (Set Core.Name, Set Core.Name, Set Core.Name) ->
     (Set Core.Name, Set Core.Name, Set Core.Name)
 collectTableFences facts (dep0, rel0, sch0) =
-    let dep1 = Foldable.foldl' addTrig dep0 (Core.factOps facts)
+    let dep1 = Foldable.foldl' addDependent dep0 (Core.factOps facts)
      in Foldable.foldl' addBarrier (dep1, rel0, sch0) (Core.factBarriers facts)
     where
-        addTrig dep = \case
+        addDependent dep = \case
             Core.DefineTriggerOp tr -> Set.insert (Core.nameRefName (Core.triggerTable tr)) dep
+            Core.DefineTableOp tbl ->
+                Set.union dep (Set.fromList (map (Core.nameRefName . Core.likeSource) (Core.tableLike tbl)))
             _ -> dep
         addBarrier (dep, rel, sch) b = case Core.barrierScope b of
             Core.RelationScope nr -> (dep, Set.insert (Core.nameRefName nr) rel, sch)

@@ -452,7 +452,7 @@ checks =
                     [ColumnDef (Ident "id") False False False [] []]
                     []
                     []
-                    Nothing
+                    []
                     Nothing
                     []
                     Nothing
