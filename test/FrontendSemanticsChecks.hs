@@ -51,6 +51,7 @@ import Occam.Core (
     TxEffect (..),
     TypeDef (..),
     TypeRefOp (..),
+    UpdateScope (..),
     ViewColumnLineage (..),
     ViewDef (..),
     WriteKind (..),
@@ -108,14 +109,16 @@ grammarRegressionSemantics =
                     SQLite
                     "INSERT INTO t(c) VALUES(1) ON CONFLICT(a) DO NOTHING ON CONFLICT(b) DO UPDATE SET d=e;"
             case writeFacts facts of
-                [dw] -> do
+                [dw, update] -> do
                     assertEqual "conflict action" (InsertWrite ConflictUpdate) (dataWriteKind dw)
-                    assertEqual "write columns" [Ident "c", Ident "d"] (dataWriteColumns dw)
+                    assertEqual "insert columns" [Ident "c"] (dataWriteColumns dw)
                     assertEqual
                         "conflict reads"
                         [Ident "a", Ident "b", Ident "e"]
                         (concatMap readColumns (dataWriteReads dw))
-                other -> assertFailure ("expected one write, got " <> show other)
+                    assertEqual "possible filtered update" (UpdateWrite UpdateFilteredRows) (dataWriteKind update)
+                    assertEqual "only conflict assignments trigger UPDATE OF" [Ident "d"] (dataWriteColumns update)
+                other -> assertFailure ("expected insert and possible update, got " <> show other)
         , testCase "PostgreSQL row assignments keep every target column" $ do
             facts <- parseSingleFacts PostgreSQL "UPDATE t SET (a,b) = (SELECT c,d FROM u);"
             case writeFacts facts of

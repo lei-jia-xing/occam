@@ -54,6 +54,7 @@ import Occam.Frontend.Semantics.Query (
     visitorReads,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
+import Occam.Parser.Types (SQLDialect (SQLite))
 
 -- | Collect spans of MySQL @VALUES(col)@ proposed-row markers in @ON DUPLICATE KEY UPDATE@ assignments.
 valuesMarkerSpans :: [Located AST.Assignment] -> [ByteSpan]
@@ -88,13 +89,9 @@ insertConflict ins
         AST.InsertOrAbort -> Core.ConflictError
         AST.InsertOrFail -> Core.ConflictError
     | isJust (AST.insertOnDuplicate ins) = Core.ConflictUpdate
-    | any isConflictUpdate (AST.insertOnConflict ins) = Core.ConflictUpdate
+    | hasConflictUpdate ins = Core.ConflictUpdate
     | not (null (AST.insertOnConflict ins)) = Core.ConflictIgnore
     | otherwise = Core.ConflictError
-    where
-        isConflictUpdate (L _ clause) = case AST.onConflictAction clause of
-            AST.OnConflictDoUpdate _ _ -> True
-            AST.OnConflictDoNothing -> False
 
 insertColumns :: AnalysisContext -> AST.InsertStmt -> [Core.Ident]
 insertColumns ctx ins =
@@ -102,20 +99,34 @@ insertColumns ctx ins =
         namedSource = case (locValue <$> AST.insertColumnOrder ins, AST.insertSource ins) of
             (Just AST.InsertByName, AST.InsertQuery (L _ query)) -> fromMaybe [] (queryOutputColumns ctx query)
             _ -> []
-        onDuplicate = maybe [] assignTargetCols (AST.insertOnDuplicate ins)
-        onConflict = concatMap conflictTargetCols (AST.insertOnConflict ins)
+        onDuplicate = maybe [] (assignmentColumns ctx) (AST.insertOnDuplicate ins)
+        onConflict
+            | ctxDialect ctx == SQLite = [] -- Emitted as a separate possible write.
+            | otherwise = conflictUpdateColumns ctx ins
      in dedupPreserve (explicit ++ namedSource ++ onDuplicate ++ onConflict)
+
+conflictUpdateColumns :: AnalysisContext -> AST.InsertStmt -> [Core.Ident]
+conflictUpdateColumns ctx ins =
+    [ col
+    | L _ clause <- AST.insertOnConflict ins
+    , AST.OnConflictDoUpdate assigns _ <- [AST.onConflictAction clause]
+    , col <- assignmentColumns ctx assigns
+    ]
+
+assignmentColumns :: AnalysisContext -> [Located AST.Assignment] -> [Core.Ident]
+assignmentColumns ctx assigns =
+    [ col
+    | L _ asgn <- assigns
+    , target <- AST.assignmentTargetNames asgn
+    , Just name <- [nameFromAST ctx IdentColumn (locValue target)]
+    , Just col <- [listToMaybe (reverse (Core.nameParts name))]
+    ]
+
+hasConflictUpdate :: AST.InsertStmt -> Bool
+hasConflictUpdate = any (isUpdate . AST.onConflictAction . locValue) . AST.insertOnConflict
     where
-        conflictTargetCols (L _ clause) = case AST.onConflictAction clause of
-            AST.OnConflictDoUpdate assigns _ -> assignTargetCols assigns
-            AST.OnConflictDoNothing -> []
-        assignTargetCols assigns =
-            [ col
-            | L _ asgn <- assigns
-            , target <- AST.assignmentTargetNames asgn
-            , Just name <- [nameFromAST ctx IdentColumn (locValue target)]
-            , Just col <- [listToMaybe (reverse (Core.nameParts name))]
-            ]
+        isUpdate (AST.OnConflictDoUpdate _ _) = True
+        isUpdate AST.OnConflictDoNothing = False
 
 conflictReadColumns :: AnalysisContext -> AST.OnConflictClause -> [Core.Ident]
 conflictReadColumns ctx occ =
@@ -204,6 +215,19 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                             , Core.dataWriteReads = reads1
                             , Core.dataWriteOnly = False
                             }
+                    -- SQLite chooses INSERT or DO UPDATE for each proposed row.
+                    -- Record both possible effects under the same statement ID.
+                    -- INSERT input columns are not UPDATE OF trigger columns.
+                    updates =
+                        [ Core.WriteDataOp
+                            dw
+                                { Core.dataWriteKind = Core.UpdateWrite Core.UpdateFilteredRows
+                                , Core.dataWriteColumns = dedupPreserve (conflictUpdateColumns ctx ins)
+                                , Core.dataWriteReads = []
+                                }
+                        | ctxDialect ctx == SQLite
+                        , hasConflictUpdate ins
+                        ]
                     partitionBarriers =
                         [ Core.ScopedBarrier
                             Core.GlobalScope
@@ -213,7 +237,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         ]
                     facts1 =
                         appendFactOps
-                            [Core.WriteDataOp dw]
+                            (Core.WriteDataOp dw : updates)
                             (appendFactBarriers partitionBarriers (appendUnmodeledBarriers visitor excluded baseFacts))
                  in mergeNested facts1 nested
 
