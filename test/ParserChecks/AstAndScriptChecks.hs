@@ -1776,16 +1776,51 @@ reviewedRegressions =
                         assertEqual "initially" (Just ForeignKeyInitiallyDeferred) (foreignKeyInitially ref)
                     other -> assertFailure (show other)
                 other -> assertFailure (show other)
+        , testCase "DuckDB rejects SELECT INTO at the INTO token in each query position" $
+            forM_
+                [ ("SELECT 1 INTO dst;", ParseUnsupported)
+                , ("SELECT * FROM (SELECT 1 INTO dst) q;", ParseUnsupported)
+                , ("SELECT * FROM range(1) INTO dst;", ParseUnexpectedToken)
+                , ("SELECT 1 ORDER BY 1 LIMIT 1 INTO dst;", ParseUnexpectedToken)
+                , ("FROM range(1) SELECT 1 INTO dst;", ParseUnexpectedToken)
+                ]
+                \(sql, kind) ->
+                    case parseScript duckdbProfile sql of
+                        Left err -> do
+                            assertEqual "error classification" kind (parseErrorKind err)
+                            assertSlice sql (parseErrorSpan err) "INTO"
+                        Right parsed -> assertFailure ("unexpected DuckDB SELECT INTO: " <> show parsed)
+        , testCase "DuckDB keeps INTO aliases and CTAS distinct from SELECT INTO" $ do
+            forM_
+                [ ("SELECT 1 AS \"into\";", "\"into\"", True)
+                , ("SELECT 1 \"into\";", "\"into\"", True)
+                , ("SELECT 1 AS into;", "into", False)
+                ]
+                \(sql, spelling, quoted) -> do
+                    sc <- parseSelect duckdbProfile sql
+                    assertEqual "no INTO destination" Nothing (selectInto sc)
+                    case map (selectItemAlias . locValue) (selectItems sc) of
+                        [Just (L _ alias)] -> do
+                            let L sp name = aliasName alias
+                            assertSlice sql sp spelling
+                            assertEqual "alias quotation" quoted (namePartQuoted name)
+                        other -> assertFailure (show other)
+            table <- expectCreateTable =<< parseSingle duckdbProfile "CREATE TABLE dst AS SELECT 1 AS into;"
+            L _ q <- expectJust "CTAS query" (createTableAs table)
+            case queryBody q of
+                L _ (QueryBodySelect sc) -> assertEqual "CTAS has no SELECT INTO destination" Nothing (selectInto sc)
+                other -> assertFailure (show other)
         , testCase "feature gates use the active profile and distinguish SELECT INTO destinations" $ do
             pg <- parseSelect postgresqlProfile "SELECT a INTO TEMP TABLE new_table FROM old_table"
             case selectInto pg of
                 Just (L _ (SelectInto _ SelectIntoTemporary True)) -> pure ()
                 other -> assertFailure (show other)
-            forM_ ["SELECT a INTO @v FROM t", "SELECT a FROM t LIMIT 1 INTO @v"] $ \sql -> do
-                my <- parseSelect mysqlProfile sql
-                case selectInto my of
-                    Just (L _ (SelectIntoUserVars [L _ "@v"])) -> pure ()
-                    other -> assertFailure (show other)
+            forM_ [mysqlProfile, mariadbProfile] $ \profile ->
+                forM_ ["SELECT a INTO @v FROM t", "SELECT a FROM t LIMIT 1 INTO @v"] $ \sql -> do
+                    my <- parseSelect profile sql
+                    case selectInto my of
+                        Just (L _ (SelectIntoUserVars [L _ "@v"])) -> pure ()
+                        other -> assertFailure (show other)
             let custom =
                     postgresqlProfile
                         { dialectGrammar =
