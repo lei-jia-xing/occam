@@ -1491,6 +1491,33 @@ expressionAndSetRegressions =
                 _ <- parseSingle profile "SELECT 1 UNION (SELECT 2);"
                 _ <- parseSingle profile "VALUES(1) ORDER BY 1 LIMIT 1;"
                 pure ()
+        , testCase "SQLite MATCH keeps operands, negation, ESCAPE and byte spans" $ do
+            let sql = "SELECT x NOT MATCH 'te' || 'rm' ESCAPE '!';"
+            L sp expr <- singleSelectExpr sqliteProfile sql
+            assertSlice sql sp "x NOT MATCH 'te' || 'rm' ESCAPE '!'"
+            case expr of
+                ExprLike True LikeMatch lhs (L rhs (ExprBinary OpConcat _ _)) (Just esc) -> do
+                    assertSlice sql (locSpan lhs) "x"
+                    assertSlice sql rhs "'te' || 'rm'"
+                    assertSlice sql (locSpan esc) "'!'"
+                other -> assertFailure (show other)
+            forM_ [postgresqlProfile, duckdbProfile, mysqlProfile] \profile ->
+                case parseScript profile sql of
+                    Left _ -> pure ()
+                    Right parsed -> assertFailure ("unexpected infix MATCH: " <> show parsed)
+        , testCase "SQLite MATCH binds below relational comparison and above AND" $ do
+            L _ relation <- singleSelectExpr sqliteProfile "SELECT 1 MATCH 2 < 3 AND 4;"
+            case relation of
+                ExprBinary OpAnd (L _ (ExprLike False LikeMatch _ (L _ (ExprBinary OpLt _ _)) Nothing)) _ -> pure ()
+                other -> assertFailure (show other)
+            L _ equal <- singleSelectExpr sqliteProfile "SELECT 1 MATCH 2 = 3;"
+            case equal of
+                ExprBinary OpEq (L _ (ExprLike False LikeMatch _ _ Nothing)) _ -> pure ()
+                other -> assertFailure (show other)
+            L _ negated <- singleSelectExpr sqliteProfile "SELECT NOT 1 MATCH 2;"
+            case negated of
+                ExprUnary UnaryNot (L _ (ExprLike False LikeMatch _ _ Nothing)) -> pure ()
+                other -> assertFailure (show other)
         , testCase "SQLite postfix null tests consume the full expression" $
             forM_ [("ISNULL", False), ("NOTNULL", True), ("NOT NULL", True)] \(op, negated) -> do
                 let expr = "NULL " <> op

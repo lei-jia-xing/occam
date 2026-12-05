@@ -990,6 +990,10 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprColumn (L _ (AST.Name [L _ part]))
             | not ignoredFn && isNiladicBuiltinName ctx part ->
                 modify' (\s -> s {vsHasFunction = True})
+        AST.ExprLike _ AST.LikeMatch _ _ _
+            | not ignoredFn ->
+                -- SQLite lowers MATCH to the application-overridable match() function.
+                modify' (\s -> s {vsHasFunction = True})
         _ -> pure ()
     ignoredVar <- gets (elem sp . vsIgnoredUserVarSpans)
     unless ignoredVar $

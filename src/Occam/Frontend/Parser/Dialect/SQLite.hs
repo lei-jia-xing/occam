@@ -95,7 +95,8 @@ sqliteGrammar =
                 { exprEmptyInList = Native
                 , exprSqlitePredicates = Native
                 , exprCaret = Unsupported
-                , exprPatternKeywords = Set.fromList ["GLOB", "NOT GLOB", "REGEXP", "NOT REGEXP"]
+                , exprPatternKeywords =
+                    Set.fromList ["GLOB", "NOT GLOB", "REGEXP", "NOT REGEXP", "MATCH", "NOT MATCH"]
                 , exprAggregateFilter = Native
                 , exprNullsOrder = Native
                 , exprWindowFrameGroups = Native

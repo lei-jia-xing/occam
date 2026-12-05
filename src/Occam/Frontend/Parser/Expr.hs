@@ -75,6 +75,7 @@ precOr
     , precAnd
     , precNot
     , precCompare
+    , precSqliteRelational
     , precOther
     , precConcat
     , precBitOr
@@ -92,17 +93,18 @@ precXor = 2
 precAnd = 3
 precNot = 4
 precCompare = 5
-precOther = 6
-precBitOr = 7
-precBitAnd = 8
-precShift = 9
-precConcat = 10
-precAdd = 11
-precMul = 12
-precPow = 13
-precMySQLConcat = 14
-precUnary = 15
-precCast = 16
+precSqliteRelational = 6
+precOther = 7
+precBitOr = 8
+precBitAnd = 9
+precShift = 10
+precConcat = 11
+precAdd = 12
+precMul = 13
+precPow = 14
+precMySQLConcat = 15
+precUnary = 16
+precCast = 17
 
 -- | Parse a complete expression at the lowest precedence.
 parseExpr :: P (Located Expr)
@@ -187,7 +189,12 @@ peekInfix = runMaybeT (wordInfix <|> tokInfix)
                 ++ [("SIMILAR", LikeSimilar) | isSupported (exprSimilarTo grammar)]
                 ++ [ (word, op)
                    | (word, op) <-
-                        [("ILIKE", LikeILike), ("GLOB", LikeGlob), ("REGEXP", LikeRegexp), ("RLIKE", LikeRegexp)]
+                        [ ("ILIKE", LikeILike)
+                        , ("GLOB", LikeGlob)
+                        , ("REGEXP", LikeRegexp)
+                        , ("RLIKE", LikeRegexp)
+                        , ("MATCH", LikeMatch)
+                        ]
                    , let keyword = if negated then "NOT " <> word else word
                    , Set.member keyword (exprPatternKeywords grammar)
                    ]
@@ -209,10 +216,10 @@ tokenInfix exprGram = \case
 
 operatorInfix :: ExprGrammar -> ByteString -> Maybe InfixDesc
 operatorInfix exprGram = \case
-    "<" -> binary OpLt precCompare
-    "<=" -> binary OpLtEq precCompare
-    ">" -> binary OpGt precCompare
-    ">=" -> binary OpGtEq precCompare
+    "<" -> binary OpLt relationalPrecedence
+    "<=" -> binary OpLtEq relationalPrecedence
+    ">" -> binary OpGt relationalPrecedence
+    ">=" -> binary OpGtEq relationalPrecedence
     "<>" -> binary OpNotEq precCompare
     "!=" -> binary OpNotEq precCompare
     "~~" -> binary (OpCustom "~~") precCompare
@@ -252,6 +259,10 @@ operatorInfix exprGram = \case
     raw -> binary (OpCustom raw) precOther
     where
         binary op prec = Just (InfixDesc (InfixBinary op) prec (op == OpPow && exprPowerRightAssociative exprGram))
+        -- SQLite groups MATCH/LIKE/equality together, below relational operators.
+        relationalPrecedence
+            | isSupported (exprSqlitePredicates exprGram) = precSqliteRelational
+            | otherwise = precCompare
         bitwise prec
             | exprBitwiseGenericPrec exprGram = precOther
             | otherwise = prec
