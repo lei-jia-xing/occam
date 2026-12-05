@@ -68,6 +68,7 @@ import Occam.Core.Schema (
     ReadFact,
     RelationKind,
     SourceColumn (..),
+    TableRollbackPolicy (..),
     ViewColumnLineage (..),
     WriteKind (..),
  )
@@ -154,6 +155,8 @@ data RelationState = RelationState
     , relColumnWrites :: !(Map Ident (Set StatementId))
     , relSchemaWrites :: !(Set StatementId)
     , relRestoredBy :: !(Maybe StatementId)
+    , relCreationRowsRestoredBy :: !(Maybe StatementId)
+    -- ^ Rollback that cleared rows written by a surviving CREATE TEMPORARY TABLE.
     , relSources :: !(Set RelationKey)
     , relUnresolvedSources :: !(Set NameRef)
     , -- The reads that defined a view or table source, retaining the columns
@@ -164,7 +167,7 @@ data RelationState = RelationState
     , relInheritParents :: !(Set NameRef)
     , relOnCommit :: !(Maybe OnCommitAction)
     , relOnCommitFrameId :: !(Maybe Int)
-    , relTransactional :: !Bool
+    , relRollbackPolicy :: !TableRollbackPolicy
     , relIndexes :: !(Set IndexKey)
     , relTriggers :: !(Set TriggerKey)
     , relConstraints :: !(Set ConstraintKey)
@@ -304,6 +307,7 @@ newRelation kind =
         , relColumnWrites = Map.empty
         , relSchemaWrites = Set.empty
         , relRestoredBy = Nothing
+        , relCreationRowsRestoredBy = Nothing
         , relSources = Set.empty
         , relUnresolvedSources = Set.empty
         , relSourceReads = []
@@ -311,7 +315,7 @@ newRelation kind =
         , relInheritParents = Set.empty
         , relOnCommit = Nothing
         , relOnCommitFrameId = Nothing
-        , relTransactional = True
+        , relRollbackPolicy = RollbackDefinitionAndRows
         , relIndexes = Set.empty
         , relTriggers = Set.empty
         , relConstraints = Set.empty

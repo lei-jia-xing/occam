@@ -43,6 +43,7 @@ import Occam.Core (
     SemanticFacts (..),
     StatementId (..),
     TableDef (..),
+    TableRollbackPolicy (RollbackDefinitionAndRows),
     TriggerBody (..),
     TriggerDef (..),
     TriggerEvent (..),
@@ -448,7 +449,7 @@ checks =
                 TableDef
                     (objectName ["t"])
                     False
-                    True
+                    RollbackDefinitionAndRows
                     [ColumnDef (Ident "id") False False False [] []]
                     []
                     []

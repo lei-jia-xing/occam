@@ -43,6 +43,7 @@ module Occam.Dependency.Transaction (
     stripStatisticsRestored,
 ) where
 
+import Control.Applicative ((<|>))
 import Data.Foldable qualified as Foldable
 import Data.List (find)
 import Data.Map.Strict (Map)
@@ -50,7 +51,13 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
-import Occam.Core.Schema (DropMode (..), Ident, Name (..), OnCommitAction (..))
+import Occam.Core.Schema (
+    DropMode (..),
+    Ident,
+    Name (..),
+    OnCommitAction (..),
+    TableRollbackPolicy (..),
+ )
 import Occam.Core.Semantics (
     BeginPolicy (..),
     SessionValue (..),
@@ -80,7 +87,6 @@ import Occam.Dependency.State (
     TypeState (..),
     clearTransactionSession,
     lookupRelation,
-    newRelation,
     rebuildChildRelations,
     rebuildForeignKeys,
     rebuildRelationsByLast,
@@ -411,28 +417,61 @@ restoreMap policy sid snapshot current =
                     then policyMark policy sid old
                     else old
 
-relationRestorePolicy :: RestorePolicy RelationState
-relationRestorePolicy =
-    RestorePolicy
-        { policyMark = \sid state -> state {relRestoredBy = Just sid}
-        , policyStrip = stripRelationRestored
-        , policyKeepsBoth = nonTransactionalRelation
-        , policyKeepsSnapshot = \old -> nonTransactionalRelation old (newRelation (relKind old))
-        , policyKeepsCurrent = \new -> nonTransactionalRelation (newRelation (relKind new)) new
-        }
-
--- | Restore relation state while preserving changes to non-transactional relations.
+{- | Preserve nontransactional definitions without preserving transactional
+rows. A reused name is a different table if its definition ID changed.
+-}
 restoreRelationMap ::
     StatementId ->
     Map RelationKey RelationState ->
     Map RelationKey RelationState ->
     Map RelationKey RelationState
-restoreRelationMap = restoreMap relationRestorePolicy
+restoreRelationMap sid = Map.mergeWithKey restoreBoth restoreDropped restoreCreated
+    where
+        restoreBoth _ old new
+            | relRollbackPolicy new == KeepDefinitionRollbackRows =
+                Just $
+                    if relDefinition old == relDefinition new
+                        then restoreRows old new
+                        else emptyNewTable new
+            | nonTransactionalRelation old new = Just new
+            | stripRelationRestored old /= stripRelationRestored new = Just (markRestored old)
+            | otherwise = Just old
+        restoreDropped =
+            Map.map markRestored . Map.filter relationDefinitionTransactional
+        restoreCreated =
+            Map.map restoreNew . Map.filter (not . relationDefinitionTransactional)
+        restoreNew new
+            | relRollbackPolicy new == KeepDefinitionRollbackRows = emptyNewTable new
+            | otherwise = new
+        emptyNewTable new =
+            -- CREATE TEMPORARY TABLE ... SELECT can write rows inside the
+            -- transaction even without a separate INSERT catalog effect.
+            new
+                { relDataWrites = Set.empty
+                , relCardinalityWrites = Set.empty
+                , relColumnWrites = Map.empty
+                , relCreationRowsRestoredBy = relCreationRowsRestoredBy new <|> Just sid
+                }
+        restoreRows old new
+            | relDataWrites old /= relDataWrites new
+                || relCardinalityWrites old /= relCardinalityWrites new
+                || relColumnWrites old /= relColumnWrites new =
+                markRestored
+                    new
+                        { relDataWrites = relDataWrites old
+                        , relCardinalityWrites = relCardinalityWrites old
+                        , relColumnWrites = relColumnWrites old
+                        }
+            | otherwise = new
+        markRestored state = state {relRestoredBy = Just sid}
 
--- | True when either version of a relation is non-transactional.
+relationDefinitionTransactional :: RelationState -> Bool
+relationDefinitionTransactional = (== RollbackDefinitionAndRows) . relRollbackPolicy
+
+-- | True when either version's definition survives rollback.
 nonTransactionalRelation :: RelationState -> RelationState -> Bool
 nonTransactionalRelation left right =
-    not (relTransactional left) || not (relTransactional right)
+    not (relationDefinitionTransactional left && relationDefinitionTransactional right)
 
 -- | Clear the marker recording which statement restored a relation.
 stripRelationRestored :: RelationState -> RelationState
@@ -472,7 +511,7 @@ indexTransactionalIn :: Catalog -> IndexState -> Bool
 indexTransactionalIn catalog state =
     case indexStateTable state of
         Nothing -> True
-        Just key -> maybe True relTransactional (lookupRelation catalog key)
+        Just key -> maybe True relationDefinitionTransactional (lookupRelation catalog key)
 
 -- | Clear the marker recording which statement restored an index.
 stripIndexRestored :: IndexState -> IndexState
@@ -512,7 +551,7 @@ triggerTransactionalIn :: Catalog -> TriggerState -> Bool
 triggerTransactionalIn catalog state =
     case triggerStateTable state of
         Nothing -> True
-        Just key -> maybe True relTransactional (lookupRelation catalog key)
+        Just key -> maybe True relationDefinitionTransactional (lookupRelation catalog key)
 
 -- | Clear the marker recording which statement restored a trigger.
 stripTriggerRestored :: TriggerState -> TriggerState
@@ -600,7 +639,7 @@ nonTransactionalConstraint snapshot current left right =
 -- | Determine whether a constraint's owning relation is transactional.
 constraintTransactionalIn :: Catalog -> ConstraintState -> Bool
 constraintTransactionalIn catalog state =
-    maybe True relTransactional (lookupRelation catalog (constraintStateTable state))
+    maybe True relationDefinitionTransactional (lookupRelation catalog (constraintStateTable state))
 
 -- | Clear the marker recording which statement restored a constraint.
 stripConstraintRestored :: ConstraintState -> ConstraintState
@@ -702,7 +741,7 @@ nonTransactionalStatistics snapshot current left right =
 
 statisticsTransactionalIn :: Catalog -> StatisticsState -> Bool
 statisticsTransactionalIn catalog state =
-    maybe True relTransactional (lookupRelation catalog (statsStateTable state))
+    maybe True relationDefinitionTransactional (lookupRelation catalog (statsStateTable state))
 
 -- | Clear the marker recording which statement restored a statistics object.
 stripStatisticsRestored :: StatisticsState -> StatisticsState

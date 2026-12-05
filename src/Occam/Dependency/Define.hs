@@ -255,7 +255,7 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relOnCommitFrameId = case tableOnCommit definition of
             Just OnCommitDrop -> frameId
             _ -> Nothing
-        , relTransactional = tableTransactional definition
+        , relRollbackPolicy = tableRollbackPolicy definition
         }
 
 -- | Replace a table and install its normalized constraints in the catalog.

@@ -20,6 +20,8 @@ module Occam.Core.Schema (
     OnCommitAction (..),
     ColumnDef (..),
     TableDef (..),
+    TableRollbackPolicy (..),
+    tableRollbackFromTransactional,
     TableLike (..),
     TableLikePolicy (..),
     tableLikeReads,
@@ -182,11 +184,22 @@ data ColumnDef = ColumnDef
     }
     deriving (Eq, Show)
 
+-- | Which parts of a table a transaction snapshot can restore.
+data TableRollbackPolicy
+    = RollbackDefinitionAndRows
+    | KeepDefinitionRollbackRows
+    | KeepDefinitionAndRows
+    deriving (Eq, Show)
+
+tableRollbackFromTransactional :: Bool -> TableRollbackPolicy
+tableRollbackFromTransactional True = RollbackDefinitionAndRows
+tableRollbackFromTransactional False = KeepDefinitionAndRows
+
 -- | Normalized table creation metadata extracted from @CREATE TABLE@ or @SELECT ... INTO@.
 data TableDef = TableDef
     { tableName :: !Name
     , tableTemporary :: !Bool
-    , tableTransactional :: !Bool
+    , tableRollbackPolicy :: !TableRollbackPolicy
     , tableColumns :: ![ColumnDef]
     , tableConstraints :: ![Constraint]
     , tableSources :: ![ReadFact]

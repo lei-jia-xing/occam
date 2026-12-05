@@ -97,6 +97,7 @@ relationDefinitionDeps catalog key =
                 ( catMaybes
                     [ relDefinition relation
                     , relRestoredBy relation
+                    , relCreationRowsRestoredBy relation
                     ]
                 )
                 `Set.union` relSchemaWrites relation

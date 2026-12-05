@@ -20,6 +20,7 @@ import Occam.Core (
     SessionInit (..),
     StatementId (..),
     TableDef (..),
+    TableRollbackPolicy (RollbackDefinitionAndRows),
     WriteKind (..),
  )
 import Occam.Dependency (DependencyGraph (..), buildGraph)
@@ -62,7 +63,7 @@ factOp fact =
                 TableDef
                     { tableName = Name [Ident name]
                     , tableTemporary = False
-                    , tableTransactional = True
+                    , tableRollbackPolicy = RollbackDefinitionAndRows
                     , tableColumns = [ColumnDef (Ident "id") False False False [] []]
                     , tableConstraints = []
                     , tableSources = []
