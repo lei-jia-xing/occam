@@ -155,6 +155,10 @@ pragmaFacts ctx stmt baseFacts =
             , name `elem` ["table_info", "table_xinfo"]
             , Just target <- sqliteTablePragmaTarget ctx stmt ->
                 (appendFactOps [Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)] baseFacts, False)
+            | ctxDialect ctx == SQLite
+            , name == "foreign_keys"
+            , isNothing (sqlitePragmaQualifier stmt) ->
+                pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) baseFacts
             | name `elem` ["foreign_keys", "foreign_key_checks"] ->
                 pragmaForeignKeyFacts ctx name mValue baseFacts
             | name `elem` ["recursive_triggers", "defer_foreign_keys"] && isNothing mValue ->
@@ -170,7 +174,13 @@ pragmaFacts ctx stmt baseFacts =
                             True
                             (appendFactBarriers [sessionConfigBarrier name] baseFacts)
                 _ -> pragmaBarrierResult (Just name) baseFacts
-            | name `elem` ["journal_mode", "synchronous", "temp_store", "cache_size", "page_size"] ->
+            -- Changing temp_store destroys the connection's temporary objects.
+            -- https://www.sqlite.org/pragma.html#pragma_temp_store
+            | ctxDialect ctx == SQLite
+            , name == "temp_store"
+            , isNothing mValue ->
+                pragmaInertResult baseFacts
+            | name `elem` ["journal_mode", "synchronous", "cache_size", "page_size"] ->
                 pragmaStorageFacts ctx name mValue baseFacts
             | otherwise ->
                 pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) baseFacts
@@ -182,13 +192,7 @@ pragmaFacts ctx stmt baseFacts =
 -- The argument is one relation name. The schema, if present, prefixes PRAGMA.
 sqliteTablePragmaTarget :: AnalysisContext -> AST.PragmaStmt -> Maybe Core.NameRef
 sqliteTablePragmaTarget ctx stmt = do
-    qualifier <- case AST.nameParts (locValue (AST.pragmaName stmt)) of
-        [_] -> Just []
-        [L _ part, _]
-            | let schema = T.toLower (unquoteNamePart part)
-            , schema `elem` ["main", "temp"] ->
-                Just [Core.Ident schema]
-        _ -> Nothing
+    qualifier <- sqlitePragmaQualifier stmt
     ident <-
         AST.pragmaValue stmt >>= \case
             AST.PragmaBare (L _ raw) -> Just (foldName False (TE.decodeUtf8 raw))
@@ -203,6 +207,16 @@ sqliteTablePragmaTarget ctx stmt = do
         else Just (relationFromParts SQLite (qualifier ++ [ident]))
     where
         foldName = foldIdentText (ctxIdentRules ctx) IdentRelation
+
+-- Attached schema identities are not available to the frontend.
+sqlitePragmaQualifier :: AST.PragmaStmt -> Maybe [Core.Ident]
+sqlitePragmaQualifier stmt = case AST.nameParts (locValue (AST.pragmaName stmt)) of
+    [_] -> Just []
+    [L _ part, _]
+        | let schema = T.toLower (unquoteNamePart part)
+        , schema `elem` ["main", "temp"] ->
+            Just [Core.Ident schema]
+    _ -> Nothing
 
 pragmaNameText :: AST.PragmaStmt -> Maybe Text
 pragmaNameText stmt =

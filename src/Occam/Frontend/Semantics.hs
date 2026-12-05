@@ -64,6 +64,7 @@ import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps, replac
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
 import Occam.Frontend.Semantics.Pure (dedupPreserve)
 import Occam.Frontend.Semantics.Query (
+    RelationUse (..),
     VisitorState (..),
     addUnmodeledBarriers,
     classifyQueryReadMode,
@@ -94,6 +95,7 @@ import Occam.Parser.Grammar (
     UtilityGrammar (..),
     isSupported,
  )
+import Occam.Parser.Types (SQLDialect (SQLite))
 
 -- | Empty 'Core.SemanticFacts' with no catalog ops, session effects, tx effects, or barriers.
 emptySemanticFacts :: Core.SemanticFacts
@@ -227,9 +229,28 @@ analyzeStatement ctx stmt =
             , nm <- visitorTypeNames visitor
             ]
         dedupedOps = dedupSequenceWrites (Core.factOps factsWithBody) ++ visitorTypeOps
+        sqliteSequenceBarriers =
+            [ Core.ScopedBarrier Core.GlobalScope Core.UnknownRelationBarrier (Just "sqlite_sequence")
+            | ctxDialect ctx == SQLite
+            , any sqliteSequenceUse (vsRelations visitor) || any sqliteSequenceWrite dedupedOps
+            ]
      in appendFactBarriers
-            (sessionBarriers ++ userVarBarriers)
+            (sessionBarriers ++ userVarBarriers ++ sqliteSequenceBarriers)
             factsWithBody {Core.factOps = dedupedOps}
+
+-- SQLite maintains this relation implicitly for AUTOINCREMENT tables.
+-- https://www.sqlite.org/autoinc.html
+sqliteSequenceUse :: RelationUse -> Bool
+sqliteSequenceUse use = not (relIsCte use) && maybe False isSqliteSequence (relName use)
+
+sqliteSequenceWrite :: Core.CatalogOp -> Bool
+sqliteSequenceWrite (Core.WriteDataOp write) = isSqliteSequence (Core.dataWriteTarget write)
+sqliteSequenceWrite _ = False
+
+isSqliteSequence :: Core.NameRef -> Bool
+isSqliteSequence ref = case unsnoc (Core.nameParts (Core.nameRefName ref)) of
+    Just (_, Core.Ident name) -> name == "sqlite_sequence"
+    Nothing -> False
 
 {- | Runtime tuning can affect statement execution, including the shape chosen
 by a planner. Bare definitions without executed queries don't consume it.

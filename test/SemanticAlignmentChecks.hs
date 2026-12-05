@@ -171,6 +171,33 @@ sqliteSemanticTests =
             assertBool "excludes unrelated noise" (not (IntSet.member 5 deps))
             sliceRows <- execSqliteOrFail sliceSql
             assertEqual "slice matches live SQLite result" fullRows sliceRows
+        , testCase
+            "SQLite hidden state: dependency slices preserve temp_store, counters, and sequence results"
+            $ do
+                let tempStore =
+                        [ "PRAGMA temp_store = MEMORY;"
+                        , "CREATE TEMP TABLE t (a INT);"
+                        , "CREATE TABLE main.t (a INT);"
+                        , "INSERT INTO main.t VALUES (1);"
+                        , "INSERT INTO temp.t VALUES (2);"
+                        , "PRAGMA temp_store = FILE;"
+                        , "SELECT a FROM t;"
+                        ]
+                    setup = ["CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);", "INSERT INTO t VALUES (42);"]
+                    counters = setup ++ ["SELECT changes(), total_changes(), last_insert_rowid();"]
+                    sequenceRead = setup ++ ["DELETE FROM t;", "SELECT name, seq FROM main.sqlite_sequence;"]
+                    cases =
+                        [ (tempStore, 4, [[Number 1]])
+                        , (counters, 2, [[Number 1, Number 1, Number 42]])
+                        , (sequenceRead, 2, [[String "t", Number 42]])
+                        ]
+                forM_ cases \(statements, predecessor, expected) -> do
+                    let sql = BSC.unlines statements
+                    (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql (length statements)
+                    assertBool "hidden state is fenced" (graphHasGlobalBarrier graph)
+                    assertBool "the slice retains the relevant prior write" (IntSet.member predecessor deps)
+                    assertEqual "original SQLite result" expected =<< execSqliteOrFail sql
+                    assertEqual "slice preserves the SQLite result" expected =<< execSqliteOrFail sliceSql
         , testCase "table metadata pragmas preserve SQLite schema and TEMP lookup in slices" $ do
             let tableSetup =
                     [ "CREATE TABLE Orders (id INT);"
