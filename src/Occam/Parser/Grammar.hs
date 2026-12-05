@@ -423,6 +423,7 @@ data QueryGrammar = QueryGrammar
     , qryFromFirst :: !Support
     , qryFromValues :: !Support
     , qryDistinctOn :: !Support
+    , qryMySQLSelectModifiers :: !Support
     , qryGroupByAll :: !Support
     , qryGroupByQuantifier :: !Support
     , qryOrderByAll :: !Support
@@ -1019,6 +1020,7 @@ defaultBaseGrammar =
                 , qryFromFirst = Unsupported
                 , qryFromValues = Unsupported
                 , qryDistinctOn = Unsupported
+                , qryMySQLSelectModifiers = Unsupported
                 , qryGroupByAll = Unsupported
                 , qryGroupByQuantifier = Unsupported
                 , qryOrderByAll = Unsupported

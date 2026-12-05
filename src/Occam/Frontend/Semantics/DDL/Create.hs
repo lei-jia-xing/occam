@@ -890,6 +890,7 @@ conditionSelect :: AST.Expr -> AST.SelectCore
 conditionSelect cond =
     AST.SelectCore
         { AST.selectQuantifier = AST.SelectDefault
+        , AST.selectMySQLModifiers = []
         , AST.selectItems = []
         , AST.selectInto = Nothing
         , AST.selectFrom = Nothing

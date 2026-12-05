@@ -68,6 +68,38 @@ tests =
             testUpdateAndDeleteEdits
         , testCase "set operations emit left and right simplification edits" testSetOperationEdits
         , testCase "DISTINCT, GROUP BY, and ORDER BY emit expected edits" testDistinctGroupOrderEdits
+        , testCase "MySQL DISTINCTROW edit preserves the join modifier, comments, and projection" $ do
+            let sql = "SELECT STRAIGHT_JOIN DISTINCTROW/*keep*/ a, b FROM t;"
+            (_, edits) <- firstUnitEdits MySQL False sql
+            edit <- requireEdit "remove-distinct" edits
+            candidate <- applyEdit sql edit
+            assertEqual
+                "only DISTINCTROW is removed"
+                "SELECT STRAIGHT_JOIN /*keep*/ a, b FROM t;"
+                candidate
+            assertReparses MySQL sql "remove-distinct" candidate
+            let projections = filter ((== "remove-select_expression") . parserEditLabel) edits
+            assertEqual "both projection edits" 2 (length projections)
+            forM_ projections \dropItem -> do
+                projectionCandidate <- applyEdit sql dropItem
+                assertBool
+                    "options survive a projection edit"
+                    ("STRAIGHT_JOIN DISTINCTROW" `BS.isInfixOf` projectionCandidate)
+                assertReparses MySQL sql "remove-select_expression" projectionCandidate
+            let repeated = "SELECT DISTINCTROW STRAIGHT_JOIN DISTINCT a FROM t;"
+            (_, repeatedEdits) <- firstUnitEdits MySQL False repeated
+            assertBool
+                "do not remove just one spelling of the same policy"
+                (not (any ((== "remove-distinct") . parserEditLabel) repeatedEdits))
+        , testCase "MySQL derived-table unwrap does not erase STRAIGHT_JOIN" $ do
+            let sql = "SELECT STRAIGHT_JOIN * FROM (SELECT 1 AS a) q;"
+            (_, edits) <- firstUnitEdits MySQL False sql
+            assertBool
+                "query with a modifier is not a bare wrapper"
+                (not (any ((== "unwrap-derived-query") . parserEditLabel) edits))
+            (_, plain) <- firstUnitEdits MySQL False "SELECT * FROM (SELECT 1 AS a) q;"
+            _ <- requireEdit "unwrap-derived-query" plain
+            pure ()
         , testCase "strict syntax edits leave executable-comment statements intact" $ do
             let sql = "SELECT 1 + 2 /*! + 3 */;"
             (_, edits) <- firstUnitEdits MySQL False sql

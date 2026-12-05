@@ -120,6 +120,7 @@ plainSelect
                 ( AST.QueryBodySelect
                         core@AST.SelectCore
                             { selectQuantifier = quantifier
+                            , selectMySQLModifiers = modifiers
                             , selectInto = Nothing
                             , selectWhere = Nothing
                             , selectPrewhere = Nothing
@@ -139,7 +140,9 @@ plainSelect
         , querySettings = Nothing
         , queryFormat = Nothing
         }
-        | quantifier `elem` [AST.SelectDefault, AST.SelectAll] = Just core
+        | quantifier `elem` [AST.SelectDefault, AST.SelectAll]
+        , all ((/= AST.MySQLSelectStraightJoin) . locValue) modifiers =
+            Just core
 plainSelect _ = Nothing
 
 -- ---------------------------------------------------------------------------

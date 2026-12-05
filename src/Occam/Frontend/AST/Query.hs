@@ -17,6 +17,7 @@ module Occam.Frontend.AST.Query (
     SelectInto (..),
     SelectIntoScope (..),
     SelectQuantifier (..),
+    MySQLSelectModifier (..),
     SelectItem (..),
     GroupByClause (..),
     GroupByQuantifier (..),
@@ -164,6 +165,10 @@ data SetQuantifier
 -- | SELECT target list and clauses before set operations and query tail.
 data SelectCore = SelectCore
     { selectQuantifier :: !SelectQuantifier
+    , selectMySQLModifiers :: ![Located MySQLSelectModifier]
+    {- ^ Written MySQL-family modifiers, in source order. Duplicate policy
+    is normalized separately: DISTINCTROW and DISTINCT both mean DISTINCT.
+    -}
     , selectItems :: ![Located SelectItem]
     , selectInto :: !(Maybe (Located SelectInto))
     , selectFrom :: !(Maybe FromClause)
@@ -196,6 +201,14 @@ data SelectQuantifier
     | SelectDistinct
     | SelectDistinctOn ![Located Expr]
     | SelectDefault
+    deriving (Eq, Show)
+
+-- | SELECT prefix options (not set quantifiers or infix join operators).
+data MySQLSelectModifier
+    = MySQLSelectAll
+    | MySQLSelectDistinct
+    | MySQLSelectDistinctRow
+    | MySQLSelectStraightJoin
     deriving (Eq, Show)
 
 -- | One projection item, its optional alias, and whether @AS@ was written.
