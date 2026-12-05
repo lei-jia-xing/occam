@@ -356,14 +356,18 @@ groupByQuantifierTests =
                 let sql = "SELECT x FROM t GROUP BY " <> raw <> " GROUPING SETS ((x),(x));"
                 core <- parseSelect postgresqlProfile sql
                 case selectGrouping core of
-                    Just (L _ (GroupByExpressions (Just (L sp q)) [L _ (GroupByGroupingSets sets)])) -> do
-                        assertEqual "grouping-sets quantifier" expected q
-                        assertSlice sql sp raw
-                        assertEqual "parser does not deduplicate grouping sets" 2 (length sets)
+                    Just
+                        ( L
+                                _
+                                GroupByClause {groupByKeys = GroupByExpressions (Just (L sp q)) [L _ (GroupByGroupingSets sets)]}
+                            ) -> do
+                            assertEqual "grouping-sets quantifier" expected q
+                            assertSlice sql sp raw
+                            assertEqual "parser does not deduplicate grouping sets" 2 (length sets)
                     other -> assertFailure ("unexpected grouping clause: " <> show other)
             plain <- parseSelect postgresqlProfile "SELECT x FROM t GROUP BY x;"
             case selectGrouping plain of
-                Just (L _ (GroupByExpressions Nothing [_])) -> pure ()
+                Just (L _ GroupByClause {groupByKeys = GroupByExpressions Nothing [_]}) -> pure ()
                 other -> assertFailure ("expected no written quantifier: " <> show other)
         , testCase "a PostgreSQL quantifier requires an explicit grouping item" $ do
             invalid "SELECT x FROM t GROUP BY ALL;" ParseUnexpectedEnd
@@ -378,13 +382,14 @@ groupByQuantifierTests =
                 let sql = "SELECT x FROM t GROUP BY ALL;"
                 core <- parseSelect profile sql
                 case selectGrouping core of
-                    Just (L sp GroupByAllProjection) -> assertSlice sql sp "ALL"
+                    Just (L sp GroupByClause {groupByKeys = GroupByAllProjection}) -> assertSlice sql sp "ALL"
                     other -> assertFailure ("expected projection grouping: " <> show other)
                 assertEqual "no phantom ALL column" [] (selectGroupBy core)
                 forM_ ["\"all\"", "t.\"all\""] \spelling -> do
                     quoted <- parseSelect profile ("SELECT x FROM t GROUP BY " <> spelling <> ";")
                     case selectGrouping quoted of
-                        Just (L _ (GroupByExpressions Nothing [L _ (GroupByExpr (L _ ExprColumn {}))])) -> pure ()
+                        Just
+                            (L _ GroupByClause {groupByKeys = GroupByExpressions Nothing [L _ (GroupByExpr (L _ ExprColumn {}))]}) -> pure ()
                         other -> assertFailure ("expected the explicit column: " <> show other)
                 case parseScript profile "SELECT x FROM t GROUP BY ALL x;" of
                     Left _ -> pure ()
@@ -1170,6 +1175,82 @@ clickhouseOrderFillTests =
                 assertSlice sql (parseErrorSpan err) word
             Right parsed -> assertFailure ("unexpected FILL: " <> show parsed)
 
+clickhouseGroupModifiersTests :: TestTree
+clickhouseGroupModifiersTests =
+    testGroup
+        "ClickHouse GROUP BY modifiers"
+        [ testCase "expansion and TOTALS keep separate source spans in either order" $
+            forM_
+                [ ("a, b WITH ROLLUP WITH TOTALS", "WITH ROLLUP", GroupByWithRollup)
+                , ("a, b WITH TOTALS WITH CUBE", "WITH CUBE", GroupByWithCube)
+                ]
+                \(group, expansionSql, expansion) -> do
+                    let sql = "SELECT count() FROM t GROUP BY " <> group <> " HAVING count() > 1 ORDER BY 1 LIMIT 3;"
+                    core <- parseSingle clickhouseProfile sql >>= expectSelect
+                    L sp clause <- expectJust "GROUP BY clause" (selectGrouping core)
+                    assertSlice sql sp group
+                    assertEqual "two key expressions" 2 (length (selectGroupBy core))
+                    L expansionSpan mode <- expectJust "expansion" (groupByExpansion clause)
+                    assertEqual "grouping expansion" expansion mode
+                    assertSlice sql expansionSpan expansionSql
+                    totalsSpan <- expectJust "totals" (groupByTotals clause)
+                    assertSlice sql totalsSpan "WITH TOTALS"
+                    assertBool "HAVING remains separate" (isJust (selectHaving core))
+        , testCase "ALL, prefix grouping, and quoted keys remain distinct" $ do
+            let sql = "SELECT a, count() FROM t GROUP BY ALL WITH CUBE;"
+            core <- parseSingle clickhouseProfile sql >>= expectSelect
+            L sp clause <- expectJust "GROUP BY ALL clause" (selectGrouping core)
+            assertSlice sql sp "ALL WITH CUBE"
+            assertEqual "projection keys" GroupByAllProjection (groupByKeys clause)
+            assertEqual "expansion" (Just GroupByWithCube) (locValue <$> groupByExpansion clause)
+            prefix <-
+                parseSingle clickhouseProfile "SELECT a, count() FROM t GROUP BY ROLLUP(a) WITH TOTALS;"
+                    >>= expectSelect
+            case selectGrouping prefix of
+                Just
+                    ( L
+                            _
+                            GroupByClause
+                                { groupByKeys = GroupByExpressions Nothing [L _ (GroupByRollup [_])]
+                                , groupByExpansion = Nothing
+                                , groupByTotals = Just _
+                                }
+                        ) -> pure ()
+                other -> assertFailure (show other)
+            let quoted = "SELECT count() FROM t GROUP BY \"ALL\" WITH ROLLUP;"
+            quotedCore <- parseSingle clickhouseProfile quoted >>= expectSelect
+            case selectGroupBy quotedCore of
+                [L keySpan (GroupByExpr _)] -> assertSlice quoted keySpan "\"ALL\""
+                other -> assertFailure (show other)
+        , testCase "the first invalid modifier reports its own WITH" $
+            forM_
+                [ ("a WITH ROLLUP ", "WITH ROLLUP", ParseUnexpectedToken)
+                , ("a WITH TOTALS ", "WITH TOTALS", ParseUnexpectedToken)
+                , ("a WITH ROLLUP ", "WITH CUBE", ParseUnsupported)
+                , ("CUBE(a) ", "WITH ROLLUP", ParseUnsupported)
+                , ("GROUPING SETS ((a),()) ", "WITH CUBE", ParseUnsupported)
+                , ("GROUPING SETS ((a),()) ", "WITH TOTALS", ParseUnsupported)
+                , ("a HAVING count()>1 ", "WITH ROLLUP", ParseUnexpectedToken)
+                ]
+                \(keys, bad, kind) -> reject clickhouseProfile ("SELECT count() FROM t GROUP BY " <> keys) bad kind
+        , testCase "modifiers do not broaden other profiles or implicit aggregation" $ do
+            forM_ [postgresqlProfile, duckdbProfile, mysqlProfile, mariadbProfile, sqliteProfile] $ \profile ->
+                reject profile "SELECT count(*) FROM t GROUP BY a " "WITH CUBE" ParseUnsupported
+            reject clickhouseProfile "SELECT count() FROM t " "WITH TOTALS" ParseUnexpectedToken
+        ]
+    where
+        reject profile prefix suffix kind = do
+            let sql = prefix <> suffix <> ";"
+                start = BS.length prefix
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error kind" kind (parseErrorKind err)
+                    assertEqual
+                        "the offending WITH, not a previous one"
+                        (ByteSpan start (start + 4))
+                        (parseErrorSpan err)
+                Right parsed -> assertFailure ("unexpected grouping suffix: " <> show parsed)
+
 clickhouseLimitTiesTests :: TestTree
 clickhouseLimitTiesTests =
     testGroup
@@ -1412,6 +1493,7 @@ dialectAstTests =
         "dialect-specific AST shapes"
         [ duckdbFilterTests
         , clickhouseLimitTiesTests
+        , clickhouseGroupModifiersTests
         , clickhouseOrderFillTests
         , fetchStyleTests
         , duckdbLimitPercentTests

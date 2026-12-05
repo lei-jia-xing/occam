@@ -48,12 +48,14 @@ import Occam.Parser.Dialect (dialectCanonicalName)
 import Occam.Parser.Grammar (
     FetchStyle (..),
     GrammarProfile (..),
+    GroupByModifierStyle (..),
     QueryGrammar (..),
     QueryTailStyle (..),
     RowLockingGrammar (..),
     SelectIntoMode (..),
     SelectTrailingCommaRule (..),
     SetOperationStyle (..),
+    Support,
     TableSampleStyle (..),
     TableValuedFuncPolicy (..),
     ValuesRowStyle (..),
@@ -605,7 +607,12 @@ parseValueRows = do
 parseGroupByClause :: P GroupByClause
 parseGroupByClause = do
     grammar <- asksGrammar gramQuery
-    if isSupported (qryGroupByQuantifier grammar)
+    keys <- parseGroupByKeys (qryGroupByQuantifier grammar)
+    parseGroupByModifiers (qryGroupByModifierStyle grammar) (GroupByClause keys Nothing Nothing)
+
+parseGroupByKeys :: Support -> P GroupByKeys
+parseGroupByKeys quantifierSupport =
+    if isSupported quantifierSupport
         then do
             quantifier <- evalContT do
                 onWordTok "ALL" (\tok -> pure (Just (L (locSpan tok) GroupByKeepDuplicates)))
@@ -621,6 +628,68 @@ parseGroupByClause = do
                 _ <- requireSupport (qryGroupByAll . gramQuery) (locSpan tok) "standalone GROUP BY ALL"
                 pure GroupByAllProjection
             lift (GroupByExpressions Nothing <$> parseCommaSeparated parseGroupByItem)
+
+data GroupByModifier
+    = ExpandGroups !GroupByExpansion
+    | IncludeTotals
+
+parseGroupByModifiers :: GroupByModifierStyle -> GroupByClause -> P GroupByClause
+parseGroupByModifiers style = go
+    where
+        go clause =
+            peekGroupByModifier >>= \case
+                Nothing -> pure clause
+                Just modifier -> do
+                    withTok <- expectWordCI "WITH"
+                    let start = locSpan withTok
+                    when (style == GroupByNoModifiers) $
+                        throwParse
+                            ParseUnsupported
+                            start
+                            "GROUP BY WITH ROLLUP, CUBE, or TOTALS is not supported in this dialect"
+                    end <- locSpan <$> advanceTok
+                    let suffixSpan = mergeSpan start end
+                        keys = case groupByKeys clause of
+                            GroupByAllProjection -> []
+                            GroupByExpressions _ items -> items
+                    next <- case modifier of
+                        IncludeTotals -> do
+                            when (isJust (groupByTotals clause)) $
+                                throwParse ParseUnexpectedToken start "duplicate GROUP BY WITH TOTALS"
+                            when (any isGroupingSets keys) $
+                                throwParse ParseUnsupported start "WITH TOTALS cannot be combined with GROUPING SETS"
+                            pure clause {groupByTotals = Just suffixSpan}
+                        ExpandGroups expansion -> do
+                            when ((locValue <$> groupByExpansion clause) == Just expansion) $
+                                throwParse ParseUnexpectedToken start "duplicate GROUP BY expansion"
+                            when (isJust (groupByExpansion clause) || any isGroupingConstruct keys) $
+                                throwParse
+                                    ParseUnsupported
+                                    start
+                                    "WITH ROLLUP or CUBE cannot be combined with another grouping expansion"
+                            pure clause {groupByExpansion = Just (L suffixSpan expansion)}
+                    go next
+
+        isGroupingSets (L _ (GroupByGroupingSets _)) = True
+        isGroupingSets _ = False
+        isGroupingConstruct (L _ item) = case item of
+            GroupByGroupingSets _ -> True
+            GroupByRollup _ -> True
+            GroupByCube _ -> True
+            _ -> False
+
+-- Only these keyword pairs belong to grouping; leave other WITHs to their
+-- enclosing grammar (e.g. CREATE TABLE ... AS SELECT ... WITH NO DATA).
+peekGroupByModifier :: P (Maybe GroupByModifier)
+peekGroupByModifier = do
+    with <- wordIsCurrent "WITH"
+    next <- peekTokAt 1
+    pure $ case next >>= headWordOf . locValue of
+        Just word
+            | with && asciiEqCI word "ROLLUP" -> Just (ExpandGroups GroupByWithRollup)
+            | with && asciiEqCI word "CUBE" -> Just (ExpandGroups GroupByWithCube)
+            | with && asciiEqCI word "TOTALS" -> Just IncludeTotals
+        _ -> Nothing
 
 parseGroupByItem :: P (Located GroupByItem)
 parseGroupByItem = do
@@ -717,15 +786,6 @@ parseSelectCoreTail quantifier modifiers items into fromClause = do
             *> (parseExpr >>= locatedSpanning (locSpan tok))
     whereExpr <- whenWord "WHERE" parseExpr
     groupBy <- whenWord "GROUP" (expectWordCI "BY" *> withLocated parseGroupByClause)
-    isWithTotals <- (&&) <$> wordIsCurrent "WITH" <*> wordIsAt 1 "TOTALS"
-    withTotals <-
-        if isJust groupBy && isWithTotals
-            then do
-                tok <- expectWordCI "WITH"
-                _ <- expectWordCI "TOTALS"
-                _ <- requireSupport (qryWithTotals . gramQuery) (locSpan tok) "GROUP BY ... WITH TOTALS"
-                pure True
-            else pure False
     havingExpr <- whenWord "HAVING" parseExpr
     windows <- fromMaybe [] <$> whenWord "WINDOW" (parseCommaSeparated parseWindowDef)
     qualifyExpr <- whenWordTok "QUALIFY" \tok ->
@@ -742,7 +802,6 @@ parseSelectCoreTail quantifier modifiers items into fromClause = do
             , selectWhere = whereExpr
             , selectPrewhere = prewhereExpr
             , selectGrouping = groupBy
-            , selectGroupByTotals = withTotals
             , selectHaving = havingExpr
             , selectWindows = windows
             , selectQualify = qualifyExpr

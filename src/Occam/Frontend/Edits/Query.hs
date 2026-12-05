@@ -444,21 +444,16 @@ groupByEdits _ _ Nothing = pure ()
 groupByEdits bodyStart unitEnd (Just (L groupSpan groupClause)) = do
     ctx <- askCtx
     ti <- askTokens
-    case groupClause of
-        AST.GroupByAllProjection ->
+    let removeGroup body =
             forM_ (selectScope unitEnd ti bodyStart) \scope ->
-                clauseEditComplete
-                    StructuralClause
-                    "GROUP"
-                    (absTuple ctx groupSpan)
-                    scope
-                    followingGroupByClauses
-                    "remove-group_by"
+                clauseEditComplete StructuralClause "GROUP" body scope followingGroupByClauses "remove-group_by"
+    case AST.groupByKeys groupClause of
+        _ | AST.groupByHasModifiers groupClause -> removeGroup (absTuple ctx groupSpan)
+        AST.GroupByAllProjection -> removeGroup (absTuple ctx groupSpan)
         AST.GroupByExpressions _ items -> do
             when (length items > 1) $
                 listEdits "remove-group_by_expression" items (pure . groupByItemSpan ctx ti)
-            forM_ ((,) <$> groupBySpan ctx ti items <*> selectScope unitEnd ti bodyStart) \(body, scope) ->
-                clauseEditComplete StructuralClause "GROUP" body scope followingGroupByClauses "remove-group_by"
+            forM_ (groupBySpan ctx ti items) removeGroup
     where
         followingGroupByClauses :: [ByteString]
         followingGroupByClauses =

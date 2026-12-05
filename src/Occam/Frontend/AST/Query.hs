@@ -30,6 +30,9 @@ module Occam.Frontend.AST.Query (
     MySQLSelectModifier (..),
     SelectItem (..),
     GroupByClause (..),
+    GroupByKeys (..),
+    GroupByExpansion (..),
+    groupByHasModifiers,
     GroupByQuantifier (..),
     GroupByItem (..),
     selectGroupBy,
@@ -233,7 +236,6 @@ data SelectCore = SelectCore
     , selectWhere :: !(Maybe (Located Expr))
     , selectPrewhere :: !(Maybe (Located (Located Expr)))
     , selectGrouping :: !(Maybe (Located GroupByClause))
-    , selectGroupByTotals :: !Bool
     , selectHaving :: !(Maybe (Located Expr))
     , selectWindows :: ![Located WindowDef]
     , selectQualify :: !(Maybe (Located (Located Expr)))
@@ -297,13 +299,30 @@ data SelectItem = SelectItem
     }
     deriving (Eq, Show)
 
-{- | Keyword ALL by itself in DuckDB/ClickHouse groups by projection keys.
-PostgreSQL's optional ALL or DISTINCT instead quantifies an explicit list.
+{- | Explicit GROUP BY keys and any ClickHouse suffixes. Each suffix has its
+own span, even when TOTALS is written before the expansion.
 -}
-data GroupByClause
+data GroupByClause = GroupByClause
+    { groupByKeys :: !GroupByKeys
+    , groupByExpansion :: !(Maybe (Located GroupByExpansion))
+    , groupByTotals :: !(Maybe ByteSpan)
+    }
+    deriving (Eq, Show)
+
+{- | Keyword ALL by itself groups by projection keys; PostgreSQL's ALL or
+DISTINCT instead quantifies an explicit list.
+-}
+data GroupByKeys
     = GroupByExpressions !(Maybe (Located GroupByQuantifier)) ![Located GroupByItem]
     | GroupByAllProjection
     deriving (Eq, Show)
+
+-- | One grouping expansion for the entire key list, not a grouping item.
+data GroupByExpansion = GroupByWithRollup | GroupByWithCube
+    deriving (Eq, Ord, Show)
+
+groupByHasModifiers :: GroupByClause -> Bool
+groupByHasModifiers clause = isJust (groupByExpansion clause) || isJust (groupByTotals clause)
 
 data GroupByQuantifier = GroupByKeepDuplicates | GroupByDropDuplicates
     deriving (Eq, Ord, Show)
@@ -311,7 +330,7 @@ data GroupByQuantifier = GroupByKeepDuplicates | GroupByDropDuplicates
 -- | Explicit grouping expressions; projection-based grouping has no such list.
 selectGroupBy :: SelectCore -> [Located GroupByItem]
 selectGroupBy core = case selectGrouping core of
-    Just (L _ (GroupByExpressions _ items)) -> items
+    Just (L _ GroupByClause {groupByKeys = GroupByExpressions _ items}) -> items
     _ -> []
 
 {- | One element of a GROUP BY list.  Parentheses and the PostgreSQL-style

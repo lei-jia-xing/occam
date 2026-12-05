@@ -258,6 +258,15 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   `GROUPING SETS`/`ROLLUP`/`CUBE`, trailing SELECT-list commas, window
   functions, `FILTER (WHERE ...)`, lambda expressions, `.:` typed path casts,
   array subscripts (`LATERAL` subqueries are rejected).
+- An explicit `GROUP BY` key list (or `GROUP BY ALL`) accepts one
+  `WITH ROLLUP` or `WITH CUBE`; `WITH TOTALS` may appear on either side of
+  that modifier. Each suffix keeps its own source span and belongs to the
+  grouping clause, before `HAVING`. Duplicate modifiers and combinations
+  with another expansion are rejected. Prefix `ROLLUP(...)` and `CUBE(...)`
+  still accept `WITH TOTALS`; `GROUPING SETS` does not. This does not add
+  suffixes to implicit global aggregation (no written `GROUP BY`) or change
+  the existing grammar for mixed prefix constructs. Other dialect profiles
+  reject these suffixes explicitly; their accepted forms are unchanged.
 - DML: INSERT, UPDATE/DELETE via `ALTER TABLE ... UPDATE/DELETE` (lightweight
   mutations), no `RETURNING`.
 - DDL: CREATE/DROP/ALTER TABLE (including `ENGINE`, `SETTINGS`, projections,

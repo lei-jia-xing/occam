@@ -99,6 +99,7 @@ tests extraOracles =
           , clickhouseMergeModelTests
           , clickhouseOrderFillModelTests
           , clickhouseLimitTiesModelTests
+          , clickhouseGroupModifiersModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
             ++ [mariadbSemanticTests srv | Just srv <- [oracleMariaDB extraOracles]]
@@ -2761,11 +2762,61 @@ clickhouseOrderFillModelTests =
     where
         readsBounds = (== "bounds") . nameText . nameRefName . readSource
 
+clickhouseGroupedViewSQL :: ByteString -> ByteString
+clickhouseGroupedViewSQL key =
+    BSC.unlines
+        [ "CREATE TABLE src(p UInt64,k UInt64) ENGINE=Memory;"
+        , "INSERT INTO src VALUES (1,1),(2,2),(3,2);"
+        , "CREATE VIEW v AS SELECT k+1 AS g, count(*) AS n FROM src GROUP BY " <> key <> " WITH CUBE;"
+        , "ALTER TABLE src UPDATE k=2 WHERE p=1 SETTINGS mutations_sync=2;"
+        , "CREATE TABLE noise(z UInt64) ENGINE=Memory;"
+        , "SELECT n FROM v ORDER BY n;"
+        ]
+
+clickhouseGroupModifiersModelTests :: TestTree
+clickhouseGroupModifiersModelTests =
+    testGroup
+        "ClickHouse GROUP BY modifiers dependencies"
+        [ testCase "subtotal views retain unprojected ordinal/alias keys" $
+            forM_ ["1", "g"] \key -> do
+                (parsed, graph, deps, _) <- parseAndSlice ClickHouse (clickhouseGroupedViewSQL key) 6
+                assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                assertBool "grouping key update changes the number of groups" (IntSet.member 4 deps)
+                assertBool "leave out unrelated table" (not (IntSet.member 5 deps))
+                facts <- singleUnitFacts parsed 3
+                case [view | DefineViewOp view <- factOps facts] of
+                    [view] -> do
+                        assertEqual "plain value lineage is insufficient" [] (viewColumnLineage view)
+                        assertBool
+                            "view still reads the underlying key"
+                            (any (elem (Ident "k") . readColumns) (viewSources view))
+                    other -> assertFailure (show other)
+        , testCase "grouping expansion is not classified as simple count or existence" $
+            forM_
+                [ "SELECT count(*) FROM src GROUP BY ALL WITH ROLLUP;"
+                , "SELECT EXISTS (SELECT 1 FROM src GROUP BY k WITH CUBE);"
+                ]
+                \query -> do
+                    let sql = "CREATE TABLE src(k UInt64) ENGINE=Memory; " <> query
+                    (parsed, _, _, _) <- parseAndSlice ClickHouse sql 2
+                    facts <- singleUnitFacts parsed 2
+                    assertEqual
+                        "do not derive nonemptiness/cardinality from the read mode"
+                        [ReadData]
+                        [readMode r | ReadOp r <- factOps facts]
+        ]
+
 clickhouseSemanticTests :: TestTree
 clickhouseSemanticTests =
     testGroup
         "ClickHouse 26.8 vs clickhouse local live semantic alignment"
-        [ testCase "ClickHouse LIMIT WITH TIES retains peers and view sort updates natively" $ do
+        [ testCase "ClickHouse GROUP BY modifiers keep subtotal rows in native slices" $ do
+            let sql = clickhouseGroupedViewSQL "1"
+            (_, _, _, sliceSql) <- parseAndSlice ClickHouse sql 6
+            assertEqual "native original" "3\n3" =<< execClickHouseOrFail sql
+            assertEqual "native slice" "3\n3" =<< execClickHouseOrFail sliceSql
+        , testCase "ClickHouse LIMIT WITH TIES retains peers and view sort updates natively" $ do
             assertEqual "the boundary peer is also returned" "0\n0\n0"
                 =<< execClickHouseOrFail "SELECT number%3 k FROM numbers(8) ORDER BY k LIMIT 2 WITH TIES;"
             assertEqual "OFFSET skips an earlier peer" "0\n0"

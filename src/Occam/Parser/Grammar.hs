@@ -30,6 +30,7 @@ module Occam.Parser.Grammar (
     SelectTrailingCommaRule (..),
     SelectIntoMode (..),
     FetchStyle (..),
+    GroupByModifierStyle (..),
     ValuesRowStyle (..),
     TableValuedFuncPolicy (..),
     QueryGrammar (..),
@@ -414,6 +415,10 @@ data FetchStyle
     | FetchOnlyOrWithTies
     deriving (Eq, Ord, Show)
 
+-- | Dialect rules for GROUP BY's WITH modifiers.
+data GroupByModifierStyle = GroupByNoModifiers | GroupByClickHouseModifiers
+    deriving (Eq, Ord, Show)
+
 -- | Dialect rules for the order of pagination and locking clauses.
 data QueryTailStyle = TailMySQL | TailSQLite | TailPostgreSQL | TailDuckDB | TailClickHouse
     deriving (Eq, Ord, Show)
@@ -448,7 +453,7 @@ data QueryGrammar = QueryGrammar
     , qryPrewhere :: !Support
     , qrySettings :: !Support
     , qryFormat :: !Support
-    , qryWithTotals :: !Support
+    , qryGroupByModifierStyle :: !GroupByModifierStyle
     , qryLimitBy :: !Support
     , qryQualify :: !Support
     , qrySelectIntoMode :: !SelectIntoMode
@@ -1052,7 +1057,7 @@ defaultBaseGrammar =
                 , qryPrewhere = Unsupported
                 , qrySettings = Unsupported
                 , qryFormat = Unsupported
-                , qryWithTotals = Unsupported
+                , qryGroupByModifierStyle = GroupByNoModifiers
                 , qryLimitBy = Unsupported
                 , qryQualify = Unsupported
                 , qrySelectIntoMode = SelectIntoNone

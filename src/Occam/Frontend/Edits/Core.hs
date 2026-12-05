@@ -125,7 +125,6 @@ plainSelect
                             , selectWhere = Nothing
                             , selectPrewhere = Nothing
                             , selectGrouping = Nothing
-                            , selectGroupByTotals = False
                             , selectHaving = Nothing
                             , selectWindows = []
                             , selectQualify = Nothing

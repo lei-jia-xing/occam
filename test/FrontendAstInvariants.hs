@@ -101,6 +101,8 @@ deriving instance Data MySQLSelectModifier
 deriving instance Data SelectItem
 deriving instance Data GroupByItem
 deriving instance Data GroupByClause
+deriving instance Data GroupByKeys
+deriving instance Data GroupByExpansion
 deriving instance Data GroupByQuantifier
 deriving instance Data FromClause
 deriving instance Data TableRef
