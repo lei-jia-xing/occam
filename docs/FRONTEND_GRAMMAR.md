@@ -201,6 +201,10 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   with `ORDER BY` and string/hex/bit `SEPARATOR` literals (`LIMIT` in `GROUP_CONCAT`
   and `QUALIFY` are rejected, as MySQL 8.4 only enables `QUALIFY` with the experimental
   `hypergraph_optimizer`).
+- Window calls retain omitted or explicit `RESPECT NULLS`. An after-call
+  `IGNORE NULLS` is reported as unsupported at `IGNORE`, since MySQL 8.4
+  recognizes but does not implement it. This does not change DuckDB's
+  argument form or ClickHouse's suffix form.
 - DML: INSERT/REPLACE with `ON DUPLICATE KEY UPDATE` (including
   `INSERT ... VALUES ROW(...)`), multi-table UPDATE/DELETE (`ORDER BY` /
   `LIMIT` / `RETURNING` rejected on multi-table `DELETE`), `RETURNING` is

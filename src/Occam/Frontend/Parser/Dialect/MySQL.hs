@@ -56,7 +56,7 @@ mysqlGrammar =
                 , builtinJsonArrayAggAll = Native
                 , builtinJsonTableExistsBehaviors = JsonTableExistsMySQLDefaultNullError
                 , builtinCallAllFuncs = Just (Set.insert "JSON_ARRAYAGG" mysqlFamilyAllFuncs)
-                , builtinRespectIgnoreNulls = Native
+                , builtinNullTreatment = NullTreatmentSuffixRespectOnly
                 }
         }
     where

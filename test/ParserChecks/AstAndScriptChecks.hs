@@ -1175,6 +1175,65 @@ clickhouseOrderFillTests =
                 assertSlice sql (parseErrorSpan err) word
             Right parsed -> assertFailure ("unexpected FILL: " <> show parsed)
 
+nullTreatmentStyleTests :: TestTree
+nullTreatmentStyleTests =
+    testGroup
+        "window NULL treatment dialect policy"
+        [ testCase "MySQL preserves omitted and explicit RESPECT treatment" $ do
+            checkSuffix mysqlProfile "SELECT FIRST_VALUE(x) OVER () FROM t;" Nothing
+            checkSuffix
+                mysqlProfile
+                "SELECT FIRST_VALUE(x) RESPECT NULLS OVER w FROM t WINDOW w AS (ORDER BY x);"
+                (Just NullTreatmentRespect)
+        , testCase "MySQL rejects complete IGNORE NULLS at the exact keyword" $
+            forM_
+                [ ("SELECT FIRST_VALUE(1) IGNORE NULLS OVER ();", "IGNORE")
+                , ("SELECT LAST_VALUE(x) IgNoRe NULLS OVER () FROM t;", "IgNoRe")
+                , ("SELECT LAG(x) IGNORE NULLS OVER () FROM t;", "IGNORE")
+                , ("SELECT NTH_VALUE(x,1) IGNORE NULLS OVER () FROM t;", "IGNORE")
+                ]
+                \(sql, expected) -> reject mysqlProfile sql ParseUnsupported expected
+        , testCase "MySQL malformed and misplaced modifiers remain syntax errors" $ do
+            reject mysqlProfile "SELECT FIRST_VALUE(x) IGNORE OVER () FROM t;" ParseUnexpectedToken "OVER"
+            reject
+                mysqlProfile
+                "SELECT FIRST_VALUE(x IGNORE NULLS) OVER () FROM t;"
+                ParseUnexpectedToken
+                "IGNORE"
+        , testCase "suffix and argument policies remain distinct in other dialects" $ do
+            forM_ [("RESPECT", NullTreatmentRespect), ("IGNORE", NullTreatmentIgnore)] $ \(word, treatment) -> do
+                let suffix = "SELECT FIRST_VALUE(x) " <> word <> " NULLS OVER () FROM t;"
+                    argument = "SELECT FIRST_VALUE(x " <> word <> " NULLS) OVER () FROM t;"
+                checkSuffix clickhouseProfile suffix (Just treatment)
+                func <- call duckdbProfile argument
+                assertEqual "argument modifier is not a suffix" Nothing (functionNullTreatment func)
+                assertBool "window remains present" (isJust (functionOver func))
+                case functionArgs func of
+                    [L sp (FunctionArgNulls _ mode)] -> do
+                        assertEqual "argument mode" treatment mode
+                        assertSlice argument sp ("x " <> word <> " NULLS")
+                    other -> assertFailure (show other)
+                forM_ [duckdbProfile, mariadbProfile, postgresqlProfile, sqliteProfile] $ \profile ->
+                    reject profile suffix ParseUnsupported word
+        ]
+    where
+        call profile sql =
+            singleSelectExpr profile sql >>= \case
+                L _ (ExprCall (L _ fn)) -> pure fn
+                other -> assertFailure (show other)
+        checkSuffix profile sql expected = do
+            func <- call profile sql
+            assertEqual "suffix mode" expected (functionNullTreatment func)
+            assertBool "window remains present" (isJust (functionOver func))
+            case functionArgs func of
+                [L _ FunctionArgExpr {}] -> pure ()
+                other -> assertFailure (show other)
+        reject profile sql kind token = case parseScript profile sql of
+            Left err -> do
+                assertEqual "error kind" kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right parsed -> assertFailure ("unexpected null treatment: " <> show parsed)
+
 postgresJsonbExistenceTests :: TestTree
 postgresJsonbExistenceTests =
     testGroup
@@ -1591,6 +1650,7 @@ dialectAstTests =
         [ duckdbFilterTests
         , clickhouseLimitTiesTests
         , postgresJsonbExistenceTests
+        , nullTreatmentStyleTests
         , clickhouseGroupModifiersTests
         , clickhouseOrderFillTests
         , fetchStyleTests

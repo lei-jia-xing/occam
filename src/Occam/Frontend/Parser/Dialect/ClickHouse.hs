@@ -172,7 +172,7 @@ clickhouseGrammar =
                 , builtinSpecialCommaAllowDistinct = True
                 , builtinCallOrderByFuncs = Just Set.empty
                 , builtinCurriedCall = Native
-                , builtinRespectIgnoreNulls = Native
+                , builtinNullTreatment = NullTreatmentSuffixRespectOrIgnore
                 , builtinNiladicFuncs =
                     Set.fromList
                         [ "CURRENT_TIMESTAMP"
