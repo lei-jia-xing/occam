@@ -360,7 +360,7 @@ visitSelectCore visitStmt isTopProj bodySp core = do
         let goJoins _ [] = pure ()
             goJoins prevEnd (j : js) = case (prevEnd, joinEnd ctx ti j) of
                 (Just s, Just e) | s < e -> do
-                    unless (AST.joinContainsFilteringJoin (locValue j)) $
+                    unless (AST.joinContainsSpecialMatch (locValue j)) $
                         addEditBytes s e "" EditList "remove-join"
                     goJoins (Just e) js
                 _ -> pure ()

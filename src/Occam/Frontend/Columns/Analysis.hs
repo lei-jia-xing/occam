@@ -80,7 +80,7 @@ import Occam.Parser.Dialect (
     postgresqlProfile,
     sqliteProfile,
  )
-import Occam.Parser.Types (SQLDialect (DuckDB, PostgreSQL), defaultServerConfig)
+import Occam.Parser.Types (SQLDialect (ClickHouse, DuckDB, PostgreSQL), defaultServerConfig)
 
 -- | One @CREATE TABLE@ column list in definition order with optional deletion spans.
 newtype CreateColumns = CreateColumns
@@ -900,7 +900,7 @@ collectStmtStars dialect rules = walkStmt Set.empty
 
         collectJoin ctes jc = case AST.joinRightInput jc of
             AST.JoinOutputTable (L _ ref) ->
-                withConstraint (dialect == DuckDB) (collectTableRef ctes ref)
+                withConstraint (dialect `elem` [DuckDB, ClickHouse]) (collectTableRef ctes ref)
             AST.JoinMatchOnlyTable (L _ ref) ->
                 withConstraint True ([], snd (collectTableRef ctes ref))
             AST.JoinArrayExpressions items ->

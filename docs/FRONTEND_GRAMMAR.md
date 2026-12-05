@@ -290,6 +290,13 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   `GROUPING SETS`/`ROLLUP`/`CUBE`, trailing SELECT-list commas, window
   functions, `FILTER (WHERE ...)`, lambda expressions, `.:` typed path casts,
   array subscripts (`LATERAL` subqueries are rejected).
+- `ALL` and `ANY` may precede or follow the join direction; `ANY FULL` and
+  `FULL ANY` are not implemented by ClickHouse. `SEMI` and `ANTI` allow
+  `LEFT` and `RIGHT` in either order and default to `LEFT` without an
+  explicit direction. `OUTER`, if written, follows the direction and
+  strictness. Occam rejects two explicit strictnesses rather than silently
+  overwriting the first. Explicit `LOCAL`, `ONLY`, and `PASTE` forms are
+  not modeled here.
 - An explicit `GROUP BY` key list (or `GROUP BY ALL`) accepts one
   `WITH ROLLUP` or `WITH CUBE`; `WITH TOTALS` may appear on either side of
   that modifier. Each suffix keeps its own source span and belongs to the

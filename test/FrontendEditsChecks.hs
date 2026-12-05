@@ -150,6 +150,16 @@ tests =
                 ["LEFT JOIN c ON a.id=c.id"]
                 (map (BSC.dropWhile (== ' ') . sliceEdit sql) joins)
             forM_ joins $ \edit -> applyEdit sql edit >>= assertReparses DuckDB sql "remove-join"
+        , testCase "ClickHouse strict matching cannot be removed as an ordinary join" $
+            forM_ ["LEFT SEMI", "RIGHT ANTI", "ANY LEFT"] $ \op -> do
+                let sql = "SELECT a.p FROM a CROSS JOIN b " <> op <> " JOIN c USING(id);"
+                (_, edits) <- firstUnitEdits ClickHouse False sql
+                let removals = filter ((== "remove-join") . parserEditLabel) edits
+                assertEqual
+                    "only the independent CROSS is removable"
+                    [" CROSS JOIN b"]
+                    (map (sliceEdit sql) removals)
+                forM_ removals $ \edit -> applyEdit sql edit >>= assertReparses ClickHouse sql "remove-join"
         , testCase "PostgreSQL JSONB existence operator edits keep complete operands" $ do
             let sql = "SELECT id FROM t WHERE doc->'outer'?key::text AND enabled ORDER BY id;"
             (_, edits) <- firstUnitEdits PostgreSQL False sql

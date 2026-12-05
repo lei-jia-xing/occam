@@ -1225,16 +1225,20 @@ parseTableRefWithJoins allowJoins = withLocated do
         isJoinStart = do
             qryGram <- asksGrammar gramQuery
             mw <- currentHeadWord
-            pure $ case mw of
-                Nothing -> False
+            case mw of
+                Nothing -> pure False
+                Just w
+                    | isSupported (qryJoinClickHouseModifiers qryGram) && wordIn ["LOCAL", "ONLY"] w ->
+                        clickHouseJoinFollows
                 Just w ->
-                    wordIn ["JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "NATURAL", "ARRAY", "GLOBAL"] w
-                        || (isSupported (qryJoinStraight qryGram) && asciiEqCI "STRAIGHT_JOIN" w)
-                        || (isSupported (qryJoinFull qryGram) && asciiEqCI "FULL" w)
-                        || (isSupported (qryJoinPositional qryGram) && asciiEqCI "POSITIONAL" w)
-                        || (isSupported (qryJoinAsof qryGram) && asciiEqCI "ASOF" w)
-                        || (isSupported (qryJoinSemiAnti qryGram) && wordIn ["SEMI", "ANTI"] w)
-                        || (isSupported (qryJoinClickHouseModifiers qryGram) && wordIn ["ALL", "ANY", "SEMI", "ANTI"] w)
+                    pure $
+                        wordIn ["JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "NATURAL", "ARRAY", "GLOBAL"] w
+                            || (isSupported (qryJoinStraight qryGram) && asciiEqCI "STRAIGHT_JOIN" w)
+                            || (isSupported (qryJoinFull qryGram) && asciiEqCI "FULL" w)
+                            || (isSupported (qryJoinPositional qryGram) && asciiEqCI "POSITIONAL" w)
+                            || (isSupported (qryJoinAsof qryGram) && asciiEqCI "ASOF" w)
+                            || (isSupported (qryJoinSemiAnti qryGram) && wordIn ["SEMI", "ANTI"] w)
+                            || (isSupported (qryJoinClickHouseModifiers qryGram) && wordIn ["ALL", "ANY", "SEMI", "ANTI"] w)
 
 {- | Function suffix before its alias; unrelated WITH clauses stay with
 the surrounding statement (for instance CREATE TABLE AS ... WITH DATA).
@@ -1311,49 +1315,31 @@ parseTableSample style source alias = case style of
 
 parseJoinClause :: P (Located JoinClause)
 parseJoinClause = withLocated do
-    natural <- isJust <$> matchWordCI "NATURAL"
-    mGlobalSpan <-
-        whenWordTok "GLOBAL" \tok ->
-            requireSupport (qryJoinClickHouseModifiers . gramQuery) (locSpan tok) "GLOBAL JOIN" $> locSpan tok
-    let globalFlag = isJust mGlobalSpan
+    clickHouse <- allowSupport (qryJoinClickHouseModifiers . gramQuery)
     semiAnti <- allowSupport (qryJoinSemiAnti . gramQuery)
-    let strictnessWords = if semiAnti then ["ALL", "ANY"] else ["ALL", "ANY", "SEMI", "ANTI"]
-    strictness <- fmap (\(L sp _, w) -> L sp w) <$> matchAnyWordCI strictnessWords
-    traverse_
-        (\(L sp _) -> requireSupport (qryJoinClickHouseModifiers . gramQuery) sp "join strictness")
-        strictness
-    ParsedJoinKind {pjkKind = kind, pjkExplicitInner = explicitInner, pjkAsofBeforeDir = asofBeforeDir} <-
-        parseJoinKind natural
-    let isJoinArray (JoinArray _) = True
-        isJoinArray _ = False
-    traverse_
-        ( \gSp -> when (isJoinArray kind) (throwParse ParseUnsupported gSp "GLOBAL ARRAY JOIN is not supported")
-        )
-        mGlobalSpan
-    case strictness of
-        Nothing -> pure ()
-        Just (L strictSp strictRaw) -> do
-            when natural $
-                throwParse ParseUnsupported strictSp "NATURAL JOIN does not support join strictness"
-            when (kind == JoinCross || isJoinArray kind) $
-                throwParse ParseUnsupported strictSp "CROSS/ARRAY JOIN does not support join strictness"
-            when asofBeforeDir $
-                throwParse
-                    ParseUnsupported
-                    strictSp
-                    "ASOF must follow LEFT/RIGHT when combined with join strictness"
-            when (wordIn ["SEMI", "ANTI"] strictRaw && (explicitInner || kind == JoinFull)) $
-                throwParse ParseUnsupported strictSp "SEMI/ANTI JOIN only supports JOIN, LEFT, RIGHT, or ASOF"
+    (natural, globalFlag, strictness, kind) <-
+        if clickHouse
+            then parseClickHouseJoinOperator
+            else do
+                natural <- isJust <$> matchWordCI "NATURAL"
+                void $
+                    whenWordTok "GLOBAL" \tok ->
+                        requireSupport (qryJoinClickHouseModifiers . gramQuery) (locSpan tok) "GLOBAL JOIN"
+                let strictnessWords = if semiAnti then ["ALL", "ANY"] else ["ALL", "ANY", "SEMI", "ANTI"]
+                mStrict <- matchAnyWordCI strictnessWords
+                forM_ mStrict \(tok, _) ->
+                    void (requireSupport (qryJoinClickHouseModifiers . gramQuery) (locSpan tok) "join strictness")
+                (natural,False,Nothing,) <$> parseJoinKind natural
     when (natural && kind == JoinPositional) $
         unexpectedHere "POSITIONAL JOIN does not accept NATURAL"
     target <- case kind of
         JoinArray bool -> JoinTargetArray <$> parseArrayJoinItems bool
         _ ->
-            -- DuckDB reduces conditionless joins on the left. An explicit
-            -- parenthesized join is still a factor; a join requiring ON/USING
-            -- can still consume a right-hand join before its own constraint.
+            -- ClickHouse binds each right factor and constraint before the
+            -- next operator. DuckDB reduces conditionless joins similarly.
             JoinTargetTable
-                <$> parseTableRefWithJoins (not (semiAnti && (natural || kind `elem` [JoinCross, JoinPositional])))
+                <$> parseTableRefWithJoins
+                    (not (clickHouse || (semiAnti && (natural || kind `elem` [JoinCross, JoinPositional]))))
     constraint <- parseConstraint natural kind
     pure (JoinClause natural globalFlag strictness kind target constraint)
     where
@@ -1407,53 +1393,116 @@ parseJoinClause = withLocated do
             JoinPositional -> False
             JoinArray _ -> False
 
-data ParsedJoinKind = ParsedJoinKind
-    { pjkKind :: !JoinKind
-    , pjkExplicitInner :: !Bool
-    , pjkAsofBeforeDir :: !Bool
-    }
+-- ClickHouse allows one explicit strictness before or after the direction,
+-- followed by OUTER where applicable. Do not silently overwrite an earlier
+-- strictness even though some native builds accept both positions at once.
+parseClickHouseJoinOperator :: P (Bool, Bool, Maybe (Located JoinStrictness), JoinKind)
+parseClickHouseJoinOperator = do
+    void $ whenWordTok "LOCAL" \tok ->
+        throwParse ParseUnsupported (locSpan tok) "ClickHouse explicit LOCAL JOIN is not modeled"
+    global <- matchWordCI "GLOBAL"
+    natural <- matchWordCI "NATURAL"
+    before <- parseStrictness
+    direction <- parseDirection
+    array <- if direction `elem` [Nothing, Just JoinLeft] then matchWordCI "ARRAY" else pure Nothing
+    let isNatural = isJust natural
+        isGlobal = isJust global
+    case array of
+        Just tok -> do
+            forM_ global \g -> throwParse ParseUnsupported (locSpan g) "GLOBAL ARRAY JOIN is not supported"
+            forM_ natural \_ -> throwParse ParseUnexpectedToken (locSpan tok) "NATURAL ARRAY JOIN is not allowed"
+            forM_ before \s ->
+                throwParse ParseUnexpectedToken (locSpan s) "ARRAY JOIN does not support join strictness"
+            _ <- expectWordCI "JOIN"
+            pure (False, False, Nothing, JoinArray (direction == Just JoinLeft))
+        Nothing -> do
+            after <- if isJust direction then parseStrictness else pure Nothing
+            when (isJust before) $ forM_ after \s ->
+                throwParse ParseUnsupported (locSpan s) "specify ClickHouse JOIN strictness only once"
+            let strictness = before <|> after
+                kind = fromMaybe (implicitDirection (locValue <$> strictness)) direction
+            forM_ strictness \(L sp s) -> do
+                when isNatural $
+                    throwParse ParseUnexpectedToken sp "NATURAL JOIN does not support join strictness"
+                when (kind == JoinCross) $
+                    throwParse ParseUnexpectedToken sp "CROSS JOIN does not support join strictness"
+                when (s `elem` [JoinStrictSemi, JoinStrictAnti] && kind `notElem` [JoinLeft, JoinRight]) $
+                    throwParse ParseUnexpectedToken sp "ClickHouse SEMI/ANTI JOIN requires LEFT or RIGHT"
+                when (s == JoinStrictAny && kind == JoinFull) $
+                    throwParse ParseUnsupported sp "ClickHouse FULL ANY JOIN is not implemented"
+                when (s == JoinStrictAsof && kind `notElem` [JoinInner, JoinLeft]) $
+                    throwParse ParseUnsupported sp "ClickHouse ASOF JOIN supports only INNER or LEFT"
+            when (direction `elem` map Just [JoinLeft, JoinRight, JoinFull]) (void (matchWordCI "OUTER"))
+            _ <- expectWordCI "JOIN"
+            pure (isNatural, isGlobal, strictness, kind)
+    where
+        implicitDirection = \case
+            Just JoinStrictSemi -> JoinLeft
+            Just JoinStrictAnti -> JoinLeft
+            _ -> JoinInner
+        parseStrictness = evalContT do
+            forM_
+                [ ("ALL", JoinStrictAll)
+                , ("ANY", JoinStrictAny)
+                , ("SEMI", JoinStrictSemi)
+                , ("ANTI", JoinStrictAnti)
+                , ("ASOF", JoinStrictAsof)
+                ]
+                \(keyword, strictness) ->
+                    onWordTok keyword (\tok -> pure (Just (L (locSpan tok) strictness)))
+            onWordTok "ONLY" \tok -> throwParse ParseUnsupported (locSpan tok) "ClickHouse ONLY JOIN is not modeled"
+            pure Nothing
+        parseDirection = evalContT do
+            forM_
+                [ ("INNER", JoinInner)
+                , ("LEFT", JoinLeft)
+                , ("RIGHT", JoinRight)
+                , ("FULL", JoinFull)
+                , ("CROSS", JoinCross)
+                ]
+                \(keyword, kind) -> onWord keyword (pure (Just kind))
+            pure Nothing
 
-parseJoinKind :: Bool -> P ParsedJoinKind
+parseJoinKind :: Bool -> P JoinKind
 parseJoinKind natural = evalContT do
-    onWord "JOIN" (pure (ParsedJoinKind JoinInner False False))
+    onWord "JOIN" (pure JoinInner)
     onWordTok "STRAIGHT_JOIN" \tok -> do
         _ <- requireSupport (qryJoinStraight . gramQuery) (locSpan tok) "STRAIGHT_JOIN"
         when natural $
             void (requireSupport (qryJoinNaturalStraight . gramQuery) (locSpan tok) "NATURAL STRAIGHT_JOIN")
-        pure (ParsedJoinKind JoinStraight False False)
-    onWord "INNER" (expectWordCI "JOIN" $> ParsedJoinKind JoinInner True False)
+        pure JoinStraight
+    onWord "INNER" (expectWordCI "JOIN" $> JoinInner)
     forM_ [("SEMI", JoinSemi), ("ANTI", JoinAnti)] \(keyword, kind) ->
         onWordTok keyword \tok -> do
             _ <- requireSupport (qryJoinSemiAnti . gramQuery) (locSpan tok) "SEMI/ANTI JOIN"
-            expectWordCI "JOIN" $> ParsedJoinKind kind False False
+            expectWordCI "JOIN" $> kind
     onWordTok "LEFT" \tok -> evalContT do
         onWord "ARRAY" do
             _ <- requireSupport (qryJoinArray . gramQuery) (locSpan tok) "LEFT ARRAY JOIN"
-            expectWordCI "JOIN" $> ParsedJoinKind (JoinArray True) False False
+            expectWordCI "JOIN" $> JoinArray True
         onWord "ASOF" do
             _ <- requireSupport (qryJoinClickHouseModifiers . gramQuery) (locSpan tok) "LEFT ASOF JOIN"
-            expectWordCI "JOIN" $> ParsedJoinKind (JoinAsof False) False False
-        lift (matchWordCI "OUTER" *> expectWordCI "JOIN" $> ParsedJoinKind JoinLeft False False)
-    onWord "RIGHT" (matchWordCI "OUTER" *> expectWordCI "JOIN" $> ParsedJoinKind JoinRight False False)
+            expectWordCI "JOIN" $> JoinAsof False
+        lift (matchWordCI "OUTER" *> expectWordCI "JOIN" $> JoinLeft)
+    onWord "RIGHT" (matchWordCI "OUTER" *> expectWordCI "JOIN" $> JoinRight)
     onWordTok "FULL" \tok -> do
         _ <- requireSupport (qryJoinFull . gramQuery) (locSpan tok) "FULL JOIN"
-        matchWordCI "OUTER" *> expectWordCI "JOIN" $> ParsedJoinKind JoinFull False False
-    onWord "CROSS" (expectWordCI "JOIN" $> ParsedJoinKind JoinCross False False)
+        matchWordCI "OUTER" *> expectWordCI "JOIN" $> JoinFull
+    onWord "CROSS" (expectWordCI "JOIN" $> JoinCross)
     onWordTok "POSITIONAL" \tok -> do
         _ <- requireSupport (qryJoinPositional . gramQuery) (locSpan tok) "POSITIONAL JOIN"
-        expectWordCI "JOIN" $> ParsedJoinKind JoinPositional False False
+        expectWordCI "JOIN" $> JoinPositional
     onWordTok "ARRAY" \tok -> do
         _ <- requireSupport (qryJoinArray . gramQuery) (locSpan tok) "ARRAY JOIN"
-        expectWordCI "JOIN" $> ParsedJoinKind (JoinArray False) False False
+        expectWordCI "JOIN" $> JoinArray False
     onWordTok "ASOF" \tok -> do
         _ <- requireSupport (qryJoinAsof . gramQuery) (locSpan tok) "ASOF JOIN"
         mRight <- matchWordCI "RIGHT"
         traverse_
             (\rTok -> requireSupport (qryJoinAsofRight . gramQuery) (locSpan rTok) "ASOF RIGHT JOIN")
             mRight
-        mLeft <- if isJust mRight then pure Nothing else matchWordCI "LEFT"
-        expectWordCI "JOIN"
-            $> ParsedJoinKind (JoinAsof (isJust mRight)) False (isJust mRight || isJust mLeft)
+        when (isNothing mRight) (void (matchWordCI "LEFT"))
+        expectWordCI "JOIN" $> JoinAsof (isJust mRight)
     lift (expectWordCI "JOIN" >>= (`unexpectedUnsupported` "expected JOIN"))
 
 parseArrayJoinItems :: Bool -> P [Located ArrayJoinItem]

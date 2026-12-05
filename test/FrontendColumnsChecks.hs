@@ -257,6 +257,30 @@ assembleColumnsTests =
             rhs <- findTarget targets "b_value"
             assertEqual "left column is returned" (Just "column-star-projection") (targetBlocked lhs)
             assertEqual "right non-key column is not returned" Nothing (targetBlocked rhs)
+        , testCase "ClickHouse JOIN strictness wildcard retains both projected inputs" $ do
+            let sql =
+                    "CREATE TABLE a(id UInt8, a_value UInt8) ENGINE=Memory;"
+                        <> "CREATE TABLE b(id UInt8, b_value UInt8) ENGINE=Memory;"
+                        <> "INSERT INTO a VALUES (1,2); INSERT INTO b VALUES (1,3);"
+                        <> "SELECT * FROM a RIGHT SEMI JOIN b USING(id);"
+            (_, targets) <- parseAndAssemble ClickHouse sql
+            forM_ ["a_value", "b_value"] $ \col ->
+                assertEqual "projected column is exposed" (Just "column-star-projection")
+                    . targetBlocked
+                    =<< findTarget targets col
+        , testCase "ClickHouse JOIN strictness keeps explicit physical columns under an alias list" $ do
+            let sql =
+                    "CREATE TABLE a(id UInt8, p UInt8, unused UInt8) ENGINE=Memory;"
+                        <> "CREATE TABLE b(id UInt8, z UInt8) ENGINE=Memory;"
+                        <> "INSERT INTO a VALUES (1,2,3); INSERT INTO b VALUES (1,4);"
+                        <> "SELECT l.p FROM a AS l(id,p) ANY LEFT JOIN b ON l.id=b.id;"
+            (_, targets) <- parseAndAssemble ClickHouse sql
+            assertEqual "projected physical column cannot be deleted" (Just "column-read-elsewhere")
+                . targetBlocked
+                =<< findTarget targets "p"
+            assertEqual "unreferenced column is still eligible" Nothing
+                . targetBlocked
+                =<< findTarget targets "unused"
         , testCase "PostgreSQL JSONB existence operator blocks edits to composite columns" $
             forM_
                 [ "SELECT q.n, q.* ? 'x' FROM t AS q;"

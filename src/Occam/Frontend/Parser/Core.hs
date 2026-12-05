@@ -88,6 +88,7 @@ module Occam.Frontend.Parser.Core (
     parseAlias,
     tokenStartsBareAlias,
     tokenStartsBareAliasP,
+    clickHouseJoinFollows,
     parseCommaSeparated,
     parseOptionalCommaList,
     queryStartsAt,
@@ -714,6 +715,9 @@ tokenStartsBareAliasP mt = case mt of
                 "ASOF" -> pure (not (isSupported (qryJoinAsof qry)))
                 "SEMI" | isSupported (qryJoinSemiAnti qry) -> pure False
                 "ANTI" | isSupported (qryJoinSemiAnti qry) -> pure False
+                _
+                    | wordIn ["LOCAL", "ONLY"] upper && isSupported (qryJoinClickHouseModifiers qry) ->
+                        not <$> clickHouseJoinFollows
                 "STRAIGHT_JOIN" -> pure (not (isSupported (qryJoinStraight qry)))
                 "FULL" | not (isSupported (qryJoinFull qry)) -> pure True
                 "FORMAT" -> pure (not (isSupported (qryFormat qry)))
@@ -725,6 +729,31 @@ tokenStartsBareAliasP mt = case mt of
                 "UNPIVOT" -> pure (not (isSupported (utilPivotUnpivot util)))
                 _ -> pure (tokenStartsBareAlias mt)
     _ -> pure (tokenStartsBareAlias mt)
+
+-- | A join operator after a contextual ClickHouse word that can also be an alias.
+clickHouseJoinFollows :: P Bool
+clickHouseJoinFollows =
+    maybe
+        False
+        ( wordIn
+            [ "NATURAL"
+            , "JOIN"
+            , "INNER"
+            , "LEFT"
+            , "RIGHT"
+            , "FULL"
+            , "CROSS"
+            , "ARRAY"
+            , "ALL"
+            , "ANY"
+            , "ASOF"
+            , "SEMI"
+            , "ANTI"
+            , "ONLY"
+            ]
+            . snd
+        )
+        <$> wordAt 1
 
 -- | Parse one alias, optionally with a parenthesized column list.
 parseAlias :: Bool -> P (Located Alias)

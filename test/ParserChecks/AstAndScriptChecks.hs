@@ -993,6 +993,116 @@ sqliteAlterTableTests =
                 assertSlice sql (parseErrorSpan err) token
             Right parsed -> assertFailure ("unexpected ALTER: " <> show parsed)
 
+clickhouseJoinStrictnessTests :: TestTree
+clickhouseJoinStrictnessTests =
+    testGroup
+        "ClickHouse JOIN strictness"
+        [ testCase "explicit direction and either strictness position expose both bindings"
+            $ forM_
+                [ ("LEFT sEmI", JoinLeft, "sEmI", JoinStrictSemi)
+                , ("SEMI LEFT OUTER", JoinLeft, "SEMI", JoinStrictSemi)
+                , ("RIGHT SEMI", JoinRight, "SEMI", JoinStrictSemi)
+                , ("SEMI RIGHT", JoinRight, "SEMI", JoinStrictSemi)
+                , ("RIGHT ANTI", JoinRight, "ANTI", JoinStrictAnti)
+                , ("ANTI RIGHT", JoinRight, "ANTI", JoinStrictAnti)
+                , ("GLOBAL LEFT ANY OUTER", JoinLeft, "ANY", JoinStrictAny)
+                , ("GLOBAL ANY LEFT", JoinLeft, "ANY", JoinStrictAny)
+                , ("INNER ANY", JoinInner, "ANY", JoinStrictAny)
+                , ("ANY RIGHT", JoinRight, "ANY", JoinStrictAny)
+                , ("FULL ALL", JoinFull, "ALL", JoinStrictAll)
+                , ("ALL FULL OUTER", JoinFull, "ALL", JoinStrictAll)
+                , ("LEFT ASOF", JoinLeft, "ASOF", JoinStrictAsof)
+                , ("ASOF INNER", JoinInner, "ASOF", JoinStrictAsof)
+                ]
+            $ \(op, kind, raw, strictness) -> do
+                let suffix = op <> " JOIN b USING (`id`)"
+                    sql = "SELECT a.p,b.z FROM a " <> suffix <> ";"
+                L sp j <- onlyJoin sql
+                assertEqual "kind" kind (joinKind j)
+                assertEqual "GLOBAL property" ("GLOBAL " `BS.isPrefixOf` op) (joinGlobal j)
+                assertSlice sql sp suffix
+                checkStrictness sql j raw strictness
+                case (joinRightInput j, joinConstraint j) of
+                    (JoinOutputTable _, Just (JoinUsing [L keySp _])) -> assertSlice sql keySp "`id`"
+                    other -> assertFailure (show other)
+        , testCase "bare SEMI/ANTI preserve the left; bare ANY/ASOF are inner"
+            $ forM_
+                [ ("SEMI", JoinLeft, JoinStrictSemi)
+                , ("ANTI", JoinLeft, JoinStrictAnti)
+                , ("ANY", JoinInner, JoinStrictAny)
+                , ("ASOF", JoinInner, JoinStrictAsof)
+                ]
+            $ \(keyword, kind, strictness) -> do
+                let sql = "SELECT * FROM a " <> keyword <> " JOIN b ON a.id=b.id AND a.p>=b.z;"
+                L _ j <- onlyJoin sql
+                assertEqual "implicit direction" kind (joinKind j)
+                checkStrictness sql j keyword strictness
+        , testCase "invalid combinations and intentionally unmodeled overrides fail at their operator"
+            $ forM_
+                [ ("ANY FULL", ParseUnsupported, "ANY")
+                , ("FULL ANY", ParseUnsupported, "ANY")
+                , ("ASOF RIGHT", ParseUnsupported, "ASOF")
+                , ("FULL ASOF", ParseUnsupported, "ASOF")
+                , ("SEMI LEFT ANY", ParseUnsupported, "ANY")
+                , ("LEFT ONLY", ParseUnsupported, "ONLY")
+                , ("LOCAL LEFT SEMI", ParseUnsupported, "LOCAL")
+                , ("AS lhs LOCAL LEFT ANY", ParseUnsupported, "LOCAL")
+                , ("INNER SEMI", ParseUnexpectedToken, "SEMI")
+                , ("ANTI FULL", ParseUnexpectedToken, "ANTI")
+                , ("LEFT OUTER ANY", ParseUnexpectedToken, "ANY")
+                , ("RIGHT GLOBAL ANTI", ParseUnexpectedToken, "GLOBAL")
+                , ("NATURAL LEFT ANY", ParseUnexpectedToken, "ANY")
+                , ("CROSS ALL", ParseUnexpectedToken, "ALL")
+                ]
+            $ \(op, kind, raw) -> do
+                let sql = "SELECT * FROM a " <> op <> " JOIN b USING(id);"
+                case parseScript clickhouseProfile sql of
+                    Left err -> do
+                        assertEqual "error category" kind (parseErrorKind err)
+                        assertSlice sql (parseErrorSpan err) raw
+                    Right parsed -> assertFailure (show parsed)
+        , testCase "LOCAL remains usable as a table alias outside a join prefix"
+            $ forM_
+                [ "SELECT local.p FROM a local;"
+                , "SELECT local.p FROM a AS local LEFT SEMI JOIN b ON local.id=b.id;"
+                ]
+            $ \sql -> do
+                tr <- expectSingleFromRef =<< parseSelect clickhouseProfile sql
+                L _ alias <- expectJust "table alias" (tableRefAlias tr)
+                assertSlice sql (locSpan (aliasName alias)) "local"
+        , testCase "alias column-list tokens are separate from the matching operator" $ do
+            let sql = "SELECT l.p FROM a AS l(id,p) ANY LEFT JOIN b ON l.id=b.id;"
+            tr <- expectSingleFromRef =<< parseSelect clickhouseProfile sql
+            L _ alias <- expectJust "table alias" (tableRefAlias tr)
+            case (aliasColumns alias, tableRefJoins tr) of
+                ([L idSp _, L pSp _], [L _ j]) -> do
+                    assertSlice sql idSp "id"
+                    assertSlice sql pSp "p"
+                    checkStrictness sql j "ANY" JoinStrictAny
+                other -> assertFailure (show other)
+        , testCase "conditionless CROSS belongs to the left side of a following strict join" $ do
+            let sql = "SELECT `any`.p,c.z FROM a AS `any` CROSS JOIN b LEFT SEMI JOIN c ON `any`.id=c.id;"
+            tr <- expectSingleFromRef =<< parseSelect clickhouseProfile sql
+            case tableRefJoins tr of
+                [L a cross, L b semi] -> do
+                    assertEqual "first kind" JoinCross (joinKind cross)
+                    assertEqual "second kind" JoinLeft (joinKind semi)
+                    checkStrictness sql semi "SEMI" JoinStrictSemi
+                    assertSlice sql a "CROSS JOIN b"
+                    assertSlice sql b "LEFT SEMI JOIN c ON `any`.id=c.id"
+                other -> assertFailure (show other)
+        ]
+    where
+        onlyJoin sql = do
+            tr <- expectSingleFromRef =<< parseSelect clickhouseProfile sql
+            case tableRefJoins tr of
+                [j] -> pure j
+                other -> assertFailure (show other)
+        checkStrictness sql j raw strictness = do
+            L sp val <- expectJust "strictness AST" (joinStrictness j)
+            assertEqual "typed strictness" strictness val
+            assertSlice sql sp raw
+
 duckdbFilterJoinTests :: TestTree
 duckdbFilterJoinTests =
     testGroup
@@ -1854,6 +1964,7 @@ dialectAstTests =
         , duckdbLimitPercentTests
         , duckdbPrefixAliasTests
         , duckdbFilterJoinTests
+        , clickhouseJoinStrictnessTests
         , duckdbQuerySampleTests
         , sqliteAlterTableTests
         , tableFunctionOrdinalityTests
