@@ -228,6 +228,19 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         | ctxDialect ctx == SQLite
                         , hasConflictUpdate ins
                         ]
+                    -- REPLACE can delete conflicting rows before inserting. Keep
+                    -- source and conflict reads before either possible mutation.
+                    insertEffects
+                        | ctxDialect ctx == SQLite
+                        , Core.dataWriteKind dw == Core.InsertWrite Core.ConflictReplace =
+                            [ Core.WriteDataOp
+                                dw
+                                    { Core.dataWriteKind = Core.DeleteWrite Core.DeleteSqliteConflictRows
+                                    , Core.dataWriteColumns = []
+                                    }
+                            , Core.WriteDataOp dw {Core.dataWriteReads = []}
+                            ]
+                        | otherwise = [Core.WriteDataOp dw]
                     partitionBarriers =
                         [ Core.ScopedBarrier
                             Core.GlobalScope
@@ -237,7 +250,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         ]
                     facts1 =
                         appendFactOps
-                            (Core.WriteDataOp dw : updates)
+                            (insertEffects ++ updates)
                             (appendFactBarriers partitionBarriers (appendUnmodeledBarriers visitor excluded baseFacts))
                  in mergeNested facts1 nested
 

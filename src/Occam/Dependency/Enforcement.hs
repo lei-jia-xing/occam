@@ -209,9 +209,10 @@ applyChange initial target catalog = \case
         removeNamedFK name info =
             info {infoFKs = [fk | fk <- infoFKs info, foreignKeyName fk /= Just name]}
 
-resolveDropTableKey :: SessionInit -> Map TableKey TableInfo -> Bool -> NameRef -> Maybe TableKey
-resolveDropTableKey initial catalog implicitDelete ref
-    | implicitDelete
+resolveTableKeyWithTempShadow ::
+    SessionInit -> Map TableKey TableInfo -> Bool -> NameRef -> Maybe TableKey
+resolveTableKeyWithTempShadow initial catalog preferTemp ref
+    | preferTemp
     , Name [_] <- nameRefName ref
     , let temp = tableKeyOf ref {nameRefTemp = True}
     , Map.member temp catalog =
@@ -220,7 +221,10 @@ resolveDropTableKey initial catalog implicitDelete ref
 
 applyDrop :: SessionInit -> Bool -> Map TableKey TableInfo -> DropObject -> Map TableKey TableInfo
 applyDrop initial implicitDelete catalog (DropRelation ref _) =
-    maybe catalog (`Map.delete` catalog) (resolveDropTableKey initial catalog implicitDelete ref)
+    maybe
+        catalog
+        (`Map.delete` catalog)
+        (resolveTableKeyWithTempShadow initial catalog implicitDelete ref)
 applyDrop _ _ catalog (DropSchema schema) =
     Map.filterWithKey (\key _ -> notInSchema key) catalog
     where
@@ -283,7 +287,7 @@ expand initial catalog (DropCatalogOp dropOp)
         concat
             [ expandWrite initial catalog (DataWrite ref (DeleteWrite DeleteAllRows) [] [] [] True)
             | DropRelation name TableRelation <- dropObjects dropOp
-            , Just (TableKey temporary parts) <- [resolveDropTableKey initial catalog True name]
+            , Just (TableKey temporary parts) <- [resolveTableKeyWithTempShadow initial catalog True name]
             , let ref = NameRef (Name (map Ident parts)) temporary
             ]
 expand _ _ _ = []
@@ -298,7 +302,8 @@ expandWrite initial catalog write = case dataWriteKind write of
         keyOfTarget =
             fromMaybe
                 (catalogTableKey initial (dataWriteTarget write))
-                (resolveTableKey initial catalog (dataWriteTarget write))
+                (resolveTableKeyWithTempShadow initial catalog implicitConflict (dataWriteTarget write))
+        implicitConflict = dataWriteKind write == DeleteWrite DeleteSqliteConflictRows
         writeColumns = map lowerIdent (dataWriteColumns write ++ dataWriteUnqualifiedColumns write)
 
         bfs :: Set (TableKey, Bool, Set Text) -> [(TableKey, Bool, [Text])] -> [DataWrite]

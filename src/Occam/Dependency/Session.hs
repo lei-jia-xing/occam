@@ -103,6 +103,7 @@ applySessionEffect effect session =
                 ScopeSession -> session {sessForeignKeyChecks = value}
                 _ -> session
         SetSqliteForeignKeys value -> session {sessForeignKeyChecks = value}
+        SetSqliteRecursiveTriggers value -> session {sessSqliteRecursiveTriggers = value}
         ResetForeignKeyChecks scope ->
             case scope of
                 ScopeSession ->
@@ -125,6 +126,7 @@ applySessionEffect effect session =
                     session
                         { sessSearchPath = []
                         , sessVariables = Map.empty
+                        , sessSqliteRecursiveTriggers = Nothing
                         , sessForeignKeyChecks =
                             sessInitialForeignKeyChecks session
                         }

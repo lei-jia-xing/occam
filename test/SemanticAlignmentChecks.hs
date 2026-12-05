@@ -20,6 +20,7 @@ import Occam.Core (
     BarrierScope (..),
     BeginPolicy (..),
     CatalogOp (..),
+    DeleteScope (..),
     Ident (..),
     ReadFact (readMode),
     ReadMode (ReadSchema),
@@ -27,6 +28,7 @@ import Occam.Core (
     ScopedBarrier (barrierScope),
     SemanticFacts (..),
     SequenceWrite (..),
+    SessionEffect (SetSqliteRecursiveTriggers),
     Statement (stmtRaw),
     StatementId (..),
     UpdateScope (..),
@@ -378,6 +380,126 @@ sqliteSemanticTests =
             assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
             assertEqual "SQLite fires the nested update trigger" [[Number 7]] =<< execSqliteOrFail sql
             assertEqual "slice preserves result" [[Number 7]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite REPLACE and INSERT OR REPLACE keep their implicit cascade" $ do
+            forM_ ["REPLACE", "INSERT OR REPLACE"] \command -> do
+                let sql =
+                        BSC.unlines
+                            [ "PRAGMA foreign_keys = ON;"
+                            , "CREATE TABLE p(k INTEGER PRIMARY KEY);"
+                            , "CREATE TABLE c(v REFERENCES p(k) ON DELETE CASCADE);"
+                            , "INSERT INTO p VALUES(1);"
+                            , "INSERT INTO c VALUES(1),(NULL);"
+                            , "CREATE TABLE noise(v INT);"
+                            , command <> " INTO p VALUES(1);"
+                            , "SELECT v FROM c ORDER BY v;"
+                            ]
+                (parsed, graph, deps, sliceSql) <- parseAndSlice SQLite sql 8
+                let effects = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+                assertEqual "census shows filtered child delete" [DeleteWrite DeleteFilteredRows] $
+                    map dataWriteKind (Map.findWithDefault [] (StatementId 7) effects)
+                assertBool "REPLACE stays in the slice" (IntSet.member 7 deps)
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                assertBool "unrelated table remains removable" (not (IntSet.member 6 deps))
+                assertEqual "nullable child row survives" [[Null]] =<< execSqliteOrFail sql
+                assertEqual "slice preserves the cascade" [[Null]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite REPLACE foreign keys and recursive triggers are independent" $ do
+            forM_ [False, True] \recursive -> do
+                let setup =
+                        [ "PRAGMA foreign_keys = ON;"
+                        , "PRAGMA recursive_triggers = " <> (if recursive then "ON;" else "OFF;")
+                        , "CREATE TABLE p(k INTEGER PRIMARY KEY);"
+                        , "CREATE TABLE c(v REFERENCES p(k) ON DELETE CASCADE);"
+                        , "CREATE TABLE parent_log(v INT);"
+                        , "CREATE TABLE child_log(v INT);"
+                        , "CREATE TRIGGER pd AFTER DELETE ON p BEGIN INSERT INTO parent_log VALUES(OLD.k); END;"
+                        , "CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT INTO child_log VALUES(OLD.v); END;"
+                        , "INSERT INTO p VALUES(1);"
+                        , "INSERT INTO c VALUES(1);"
+                        , "REPLACE INTO p VALUES(1);"
+                        ]
+                    cases =
+                        [ ("SELECT v FROM parent_log;", recursive)
+                        , ("SELECT v FROM child_log;", True)
+                        ]
+                    -- Isolate modeled edges from the pre-existing recursion
+                    -- fence so that the fence cannot make the test pass.
+                    omitRecursiveFence unit =
+                        unit {unitFacts = clearFence <$> unitFacts unit}
+                    clearFence facts
+                        | SetSqliteRecursiveTriggers (Just recursive) `elem` factSession sem =
+                            facts {factSemantics = sem {factBarriers = []}}
+                        | otherwise = facts
+                        where
+                            sem = factSemantics facts
+                forM_ cases \(query, keepsReplace) -> do
+                    let sql = BSC.unlines (setup ++ [query])
+                    (parsed, graph, _, sliceSql) <- parseAndSlice SQLite sql 12
+                    let modeled = analyzeStatements (parsedInitialSession parsed) (map omitRecursiveFence (parsedUnits parsed))
+                        expected = if keepsReplace then [[Number 1]] else []
+                    assertBool "existing PRAGMA fence remains" (graphHasGlobalBarrier graph)
+                    assertBool "only the existing PRAGMA fence was removed" (not (graphHasGlobalBarrier modeled))
+                    assertEqual "the modeled graph keeps REPLACE only for an affected trigger" keepsReplace $
+                        IntSet.member 11 (backwardSliceFast 12 modeled)
+                    assertEqual "native trigger behavior" expected =<< execSqliteOrFail sql
+                    assertEqual "slice preserves trigger behavior" expected =<< execSqliteOrFail sliceSql
+        , testCase "SQLite REPLACE does not cascade with foreign_keys OFF" $ do
+            let sql =
+                    BSC.unlines
+                        [ "PRAGMA foreign_keys = OFF;"
+                        , "CREATE TABLE p(k INTEGER PRIMARY KEY);"
+                        , "CREATE TABLE c(v REFERENCES p(k) ON DELETE CASCADE);"
+                        , "INSERT INTO p VALUES(1);"
+                        , "INSERT INTO c VALUES(1);"
+                        , "INSERT OR REPLACE INTO p VALUES(1);"
+                        , "SELECT v FROM c;"
+                        ]
+            (parsed, graph, deps, sliceSql) <- parseAndSlice SQLite sql 7
+            assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool "REPLACE can be sliced away" (not (IntSet.member 6 deps))
+            assertBool "no child write in census" $
+                Map.notMember (StatementId 6) (cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed))
+            assertEqual "child remains" [[Number 1]] =<< execSqliteOrFail sql
+            assertEqual "slice preserves child" [[Number 1]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite REPLACE resolves a TEMP table before the main table" $ do
+            let setup =
+                    [ "PRAGMA foreign_keys = ON;"
+                    , "CREATE TABLE p(k INTEGER PRIMARY KEY);"
+                    , "CREATE TABLE c(v REFERENCES p(k) ON DELETE CASCADE);"
+                    , "CREATE TEMP TABLE p(k INTEGER PRIMARY KEY);"
+                    , "CREATE TEMP TABLE tc(v REFERENCES p(k) ON DELETE SET NULL);"
+                    , "INSERT INTO main.p VALUES(1);"
+                    , "INSERT INTO temp.p VALUES(1);"
+                    , "INSERT INTO c VALUES(1);"
+                    , "INSERT INTO tc VALUES(1);"
+                    , "REPLACE INTO p VALUES(1);"
+                    ]
+            forM_ [("SELECT v FROM c;", False), ("SELECT v FROM tc;", True)] \(query, targetTemp) -> do
+                let sql = BSC.unlines (setup ++ [query])
+                    expected = if targetTemp then [[Null]] else [[Number 1]]
+                (parsed, graph, deps, sliceSql) <- parseAndSlice SQLite sql 11
+                let effects = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+                assertEqual "census shows only the TEMP child's update" [UpdateWrite UpdateFilteredRows] $
+                    map dataWriteKind (Map.findWithDefault [] (StatementId 10) effects)
+                assertEqual "only TEMP child sees REPLACE" targetTemp (IntSet.member 10 deps)
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual "native child value" expected =<< execSqliteOrFail sql
+                assertEqual "slice matches native child value" expected =<< execSqliteOrFail sliceSql
+        , testCase "SQLite REPLACE through a view does not fire its INSTEAD OF DELETE" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE p(k INTEGER PRIMARY KEY);"
+                        , "CREATE TABLE log(v INT);"
+                        , "CREATE VIEW v AS SELECT k FROM p;"
+                        , "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO p VALUES(NEW.k); END;"
+                        , "CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN INSERT INTO log VALUES(OLD.k); END;"
+                        , "REPLACE INTO v VALUES(1);"
+                        , "SELECT v FROM log;"
+                        ]
+            (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 7
+            assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool "view has no stored row to delete" (not (IntSet.member 6 deps))
+            assertEqual "no INSTEAD OF DELETE" [] =<< execSqliteOrFail sql
+            assertEqual "slice preserves empty log" [] =<< execSqliteOrFail sliceSql
         , testCase "SQLite DROP TABLE retains cascading deletes and only fires child triggers" $ do
             let setup =
                     [ "PRAGMA foreign_keys = ON;"

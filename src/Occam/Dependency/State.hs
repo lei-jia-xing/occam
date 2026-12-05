@@ -134,6 +134,8 @@ data SessionState = SessionState
     , sessAutocommit :: !Bool
     , sessVariables :: !(Map Text SessionValue)
     , sessForeignKeyChecks :: !Bool
+    , sessSqliteRecursiveTriggers :: !(Maybe Bool)
+    -- ^ The engine default is not assumed.
     , sessInitialForeignKeyChecks :: !Bool
     -- ^ Configured value restored by RESET foreign_keys and RESET ALL.
     , sessTxNamespacePrefix :: !(Maybe [Ident])
@@ -165,6 +167,7 @@ sessionFromInit SessionInit {..} =
         , sessAutocommit = sessionAutocommit
         , sessVariables = Map.map SessionText sessionVariables
         , sessForeignKeyChecks = sessionForeignKeyChecks
+        , sessSqliteRecursiveTriggers = Nothing
         , sessInitialForeignKeyChecks = sessionForeignKeyChecks
         , sessTxNamespacePrefix = Nothing
         , sessTxSearchPath = Nothing

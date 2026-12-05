@@ -17,6 +17,7 @@ import Occam.Core.Schema (
     ConflictAction (..),
     ConstraintRef (..),
     DataWrite (..),
+    DeleteScope (DeleteSqliteConflictRows),
     DmlEvent (..),
     DomainDef (..),
     DropMode (..),
@@ -191,6 +192,7 @@ writeKindName (InsertWrite ConflictIgnore) = "insert-or-ignore"
 writeKindName (InsertWrite ConflictReplace) = "insert-or-replace"
 writeKindName (InsertWrite ConflictUpdate) = "insert-or-update"
 writeKindName (UpdateWrite _) = "update"
+writeKindName (DeleteWrite DeleteSqliteConflictRows) = "delete-on-replace-conflict"
 writeKindName (DeleteWrite _) = "delete"
 writeKindName MergeWrite = "merge"
 writeKindName (TruncateWrite _ _) = "truncate"
@@ -321,6 +323,7 @@ sessionEffectName (ResetCurrentUser _) = "ResetCurrentUser"
 sessionEffectName (SetAutocommit _ _) = "SetAutocommit"
 sessionEffectName (SetForeignKeyChecks _ _) = "SetForeignKeyChecks"
 sessionEffectName (SetSqliteForeignKeys _) = "SetSqliteForeignKeys"
+sessionEffectName (SetSqliteRecursiveTriggers _) = "SetSqliteRecursiveTriggers"
 sessionEffectName (ResetForeignKeyChecks _) = "ResetForeignKeyChecks"
 sessionEffectName (ResetVariable _ _) = "ResetVariable"
 sessionEffectName (ResetAll _) = "ResetAll"
@@ -364,7 +367,7 @@ dmlEventJson event = case event of
     DmlInsert t cols -> trigWrite "insert" t cols
     DmlUpdate t cols -> trigWrite "update" t cols
     DmlMerge t cols -> trigWrite "merge" t cols
-    DmlDelete t _ -> trigWrite "delete" t []
+    DmlDelete t scope -> trigWrite (writeKindName (DeleteWrite scope)) t []
     DmlTruncate t _ -> trigWrite "truncate" t []
     where
         trigWrite kind t cols =

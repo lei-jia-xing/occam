@@ -187,6 +187,8 @@ data SessionEffect
     | SetAutocommit !SessionScope !Bool
     | SetForeignKeyChecks !SessionScope !Bool
     | SetSqliteForeignKeys !Bool
+    | -- | Nothing means the assignment's effective value is not known.
+      SetSqliteRecursiveTriggers !(Maybe Bool)
     | -- | Restore foreign key checks to the session's initial setting.
       ResetForeignKeyChecks !SessionScope
     | ResetVariable !SessionScope !Name
