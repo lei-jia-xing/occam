@@ -113,6 +113,7 @@ deriving instance Data JoinTarget
 deriving instance Data ArrayJoinItem
 deriving instance Data JoinConstraint
 deriving instance Data LimitClause
+deriving instance Data LimitMode
 deriving instance Data LimitByClause
 deriving instance Data FetchClause
 deriving instance Data ForClause

@@ -1435,7 +1435,7 @@ queryHasPositiveLimit :: AST.Query -> Bool
 queryHasPositiveLimit query =
     isNothing (AST.queryOffset query)
         && case AST.queryLimit query of
-            Just (L _ (AST.LimitClause (L _ (AST.ExprLiteral (AST.Literal _ raw))) Nothing False False)) ->
+            Just (L _ (AST.LimitClause (L _ (AST.ExprLiteral (AST.Literal _ raw))) Nothing False AST.LimitRows)) ->
                 maybe False (> (0 :: Integer)) (readMaybe (T.unpack (TE.decodeUtf8 raw)))
             _ -> False
 
@@ -1484,9 +1484,11 @@ extractViewLineage ::
     [ByteSpan] ->
     ([Core.ViewColumnLineage], [Core.SourceColumn])
 extractViewLineage ctx query mExplicitCols visitor excluded
-    -- A synthesized value is not necessarily the value of its projection
-    -- expression on any input row. Retain the complete recorded reads.
-    | isJust (AST.queryWith query) || AST.queryHasOrderFill query = ([], [])
+    -- FILL can synthesize values, and tied limits select rows based on sort
+    -- keys (including aliases for expressions not read by a view consumer).
+    -- Do not replace the complete reads with plain output-column lineage.
+    | isJust (AST.queryWith query) || AST.queryHasOrderFill query || AST.queryHasLimitWithTies query =
+        ([], [])
     | AST.QueryBodySelect sc <- locValue (AST.queryBody query)
     , Just (AST.FromClause fromRefs) <- AST.selectFrom sc
     , not (null fromRefs)

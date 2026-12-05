@@ -88,27 +88,29 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     let ByteSpan unitStart unitEnd = ctxUnitSpan ctx
         qAbs = absTuple ctx qSp
         mQueryScope = querySourceScope unitStart unitEnd ti qAbs
-    unless (AST.queryHasOrderFill q) $
+    let keepOrdering = AST.queryHasOrderFill q || AST.queryHasLimitWithTies q
+    unless keepOrdering $
         forM_ (singleCteQuery q) (liftInnerQuery ctx qAbs "promote-cte-body")
     forM_ (plainDerivedQuery q) (liftInnerQuery ctx qAbs "unwrap-derived-query")
     forM_ (AST.queryWith q) withClauseEdits
-    forM_ (AST.queryOrderBy q) \case
-        L orderSpan AST.OrderByAll {} ->
-            let (s, e) = absTuple ctx orderSpan
-             in addClauseEdit SafeClause s e "" "remove-order_by"
-        _ -> pure ()
-    let orderBy = AST.queryOrderItems q
-    unless (null orderBy || AST.queryHasOrderFill q) do
-        forM_ ((,) <$> orderByExprsSpan ctx ti orderBy <*> mQueryScope) \(body, scope) ->
-            clauseEditComplete
-                SafeClause
-                "ORDER"
-                body
-                scope
-                ["LIMIT", "OFFSET", "FETCH", "FOR", "LOCK", "SETTINGS", "FORMAT"]
-                "remove-order_by"
-        when (length orderBy > 1) $
-            listEdits "remove-order_by_expression" orderBy (pure . exprSpan ctx ti . AST.orderExpr . locValue)
+    unless keepOrdering do
+        forM_ (AST.queryOrderBy q) \case
+            L orderSpan AST.OrderByAll {} ->
+                let (s, e) = absTuple ctx orderSpan
+                 in addClauseEdit SafeClause s e "" "remove-order_by"
+            _ -> pure ()
+        let orderBy = AST.queryOrderItems q
+        unless (null orderBy) do
+            forM_ ((,) <$> orderByExprsSpan ctx ti orderBy <*> mQueryScope) \(body, scope) ->
+                clauseEditComplete
+                    SafeClause
+                    "ORDER"
+                    body
+                    scope
+                    ["LIMIT", "OFFSET", "FETCH", "FOR", "LOCK", "SETTINGS", "FORMAT"]
+                    "remove-order_by"
+            when (length orderBy > 1) $
+                listEdits "remove-order_by_expression" orderBy (pure . exprSpan ctx ti . AST.orderExpr . locValue)
     limitAndOffsetEdits mQueryScope (AST.queryLimit q) (AST.queryOffset q)
     forM_ (AST.queryFetch q) \(L _ fetch) ->
         forM_ mQueryScope \scope ->
@@ -220,6 +222,17 @@ limitAndOffsetEdits (Just (scopeStart, scopeEnd)) mLimit mOffset = do
     src <- askSource
     ti <- askTokens
     case mLimit of
+        Just (L clauseSpan lim) | AST.LimitWithTies _ <- AST.limitMode lim ->
+            forM_ (exprSpan ctx ti (AST.limitFirst lim)) \(countStart, _) ->
+                forM_ (keywordBefore ti "LIMIT" scopeStart countStart) \kwTok ->
+                    -- The full clause span includes any keyword OFFSET and
+                    -- ends at TIES. Never leave a dangling suffix.
+                    addClauseEdit
+                        SafeClause
+                        (precedingSpace src (spanStart (locSpan kwTok)))
+                        (snd (absTuple ctx clauseSpan))
+                        ""
+                        "remove-limit"
         Just (L _ (AST.LimitClause firstExpr (Just secondExpr) True _)) ->
             forM_ ((,) <$> exprSpan ctx ti firstExpr <*> exprSpan ctx ti secondExpr) \((offStart, offEnd), (_, limEnd)) ->
                 forM_ (keywordBefore ti "LIMIT" scopeStart offStart) \kwTok ->
@@ -230,7 +243,7 @@ limitAndOffsetEdits (Just (scopeStart, scopeEnd)) mLimit mOffset = do
                         ""
                         "remove-limit"
         _ -> do
-            let isPercent = maybe False (AST.limitIsPercent . locValue) mLimit
+            let isPercent = maybe False ((== AST.LimitPercent) . AST.limitMode . locValue) mLimit
                 limitRange =
                     mLimit >>= \(L clauseSpan lim) -> do
                         (start, end) <- exprSpan ctx ti (AST.limitFirst lim)

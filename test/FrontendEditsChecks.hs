@@ -143,6 +143,34 @@ tests =
                 ["LEFT JOIN c ON a.id=c.id"]
                 (map (BSC.dropWhile (== ' ') . sliceEdit sql) joins)
             forM_ joins $ \edit -> applyEdit sql edit >>= assertReparses DuckDB sql "remove-join"
+        , testCase "ClickHouse LIMIT WITH TIES keeps ordering and removes only the complete global LIMIT" $
+            forM_
+                [ ("LIMIT 2 OFFSET 1 WITH TIES", "")
+                , ("LIMIT 1 BY k LIMIT 1,2 WITH TIES", " LIMIT 1 BY k")
+                ]
+                \(tailSql, retained) -> do
+                    let prefix = "SELECT k,p FROM t ORDER BY k,p"
+                        suffix = " SETTINGS max_threads=1;"
+                        sql = prefix <> " " <> tailSql <> suffix
+                    (_, edits) <- firstUnitEdits ClickHouse False sql
+                    assertBool
+                        "never remove peer-key ordering"
+                        ( not
+                            (any (\edit -> elem (parserEditLabel edit) ["remove-order_by", "remove-order_by_expression"]) edits)
+                        )
+                    removal <- requireEdit "remove-limit" edits
+                    candidate <- applyEdit sql removal
+                    assertEqual
+                        "no dangling suffix or OFFSET, unrelated clauses survive"
+                        (prefix <> retained <> suffix)
+                        candidate
+                    assertReparses ClickHouse sql "remove-limit" candidate
+        , testCase "ClickHouse LIMIT 0 WITH TIES is not a bare scalar SELECT" $ do
+            let sql = "SELECT (SELECT 1 ORDER BY 1 LIMIT 0 WITH TIES);"
+            (_, edits) <- firstUnitEdits ClickHouse False sql
+            assertBool
+                "the subquery may return no row"
+                (not (any ((== "simplify-scalar-subquery") . parserEditLabel) edits))
         , testCase "ClickHouse ORDER BY WITH FILL is not treated as removable sorting" $ do
             let sql = "SELECT n,p FROM t ORDER BY n WITH FILL FROM 0 TO 4, p LIMIT 3;"
             (_, edits) <- firstUnitEdits ClickHouse False sql

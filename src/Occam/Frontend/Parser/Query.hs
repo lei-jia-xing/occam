@@ -201,6 +201,9 @@ parseQueryTail body = do
             throwParse ParseUnsupported (locSpan tok) "ORDER BY WITH FILL INTERPOLATE is not modeled"
     earlyLocks <- if style == TailPostgreSQL then parseLocks style else pure []
     (limitClause, limitBy, offset, fetch) <- parsePagination style
+    forM_ limitClause \(L _ lim) -> case limitMode lim of
+        LimitWithTies sp -> checkWithTies body order sp
+        _ -> pure ()
     intoBeforeLocks <- if style == TailMySQL then parseInto else pure Nothing
     locks <- if null earlyLocks then parseLocks style else pure earlyLocks
     into <- if isJust intoBeforeLocks then pure intoBeforeLocks else parseInto
@@ -212,6 +215,25 @@ parseQueryTail body = do
         pure (settings, fmt)
     pure (QueryTailInfo order limitClause limitBy offset fetch locks settings format into)
     where
+        checkWithTies queryBody ordering sp = do
+            -- ClickHouse ordinary UNION tails bind to an individual SELECT,
+            -- not to the entire compound query as our outer tail does.
+            case queryBody of
+                QueryBodySet {} ->
+                    throwParse ParseUnsupported sp "LIMIT WITH TIES on an unparenthesized compound query is not modeled"
+                QueryBodyParen {} ->
+                    throwParse ParseUnexpectedToken sp "LIMIT WITH TIES belongs inside the parenthesized SELECT"
+                QueryBodySelect core -> rejectDistinctOn core
+                QueryBodyFrom core -> rejectDistinctOn core
+                _ -> pure ()
+            when (isNothing ordering) $
+                throwParse ParseUnexpectedToken sp "LIMIT WITH TIES requires ORDER BY in the same SELECT"
+            where
+                rejectDistinctOn core = case selectQuantifier core of
+                    SelectDistinctOn _ ->
+                        throwParse ParseUnexpectedToken sp "LIMIT WITH TIES cannot be combined with DISTINCT ON"
+                    _ -> pure ()
+
         parseQueryOrderItem allowsAll leading = withLocated do
             when allowsAll $ do
                 startsAll <- wordIsCurrent "ALL"
@@ -266,9 +288,8 @@ parsePagination style
         first <- whenWordTok "LIMIT" parseClickHouseLimit
         case first of
             Just (Left limitBy) -> do
-                limitClause <- whenWord "LIMIT" parseLimitClause
-                offset <- parseOffsetAfterLimit style limitClause
-                pure (limitClause, Just limitBy, offset, Nothing)
+                globalLimit <- whenWord "LIMIT" parseClickHouseGlobalLimit
+                pure (fst <$> globalLimit, Just limitBy, globalLimit >>= snd, Nothing)
             Just (Right (limitClause, offset)) -> pure (Just limitClause, Nothing, offset, Nothing)
             Nothing -> do
                 offset <- parseOffset style
@@ -292,8 +313,21 @@ parsePagination style
                 _ <- requireSupport (qryLimitBy . gramQuery) (locSpan tok) "LIMIT ... BY"
                 parseCommaSeparated parseExpr
             case by of
-                Nothing -> pure (Right (limitClause, offset))
+                Nothing -> Right <$> finishClickHouseLimit limitClause offset
                 Just exprs -> Left <$> locatedSpanning (locSpan tok) (LimitByClause limitClause offset exprs)
+
+        parseClickHouseGlobalLimit = do
+            limit <- parseLimitClause
+            offset <- parseOffsetAfterLimit style (Just limit)
+            finishClickHouseLimit limit offset
+
+        finishClickHouseLimit limit offset = do
+            ties <- whenWordTok "WITH" \tok -> expectWordCI "TIES" $> locSpan tok
+            finished <- case ties of
+                Nothing -> pure limit
+                Just sp ->
+                    locatedSpanning (locSpan limit) ((locValue limit) {limitMode = LimitWithTies sp})
+            pure (finished, offset)
 
 parseOffsetAfterLimit :: QueryTailStyle -> Maybe (Located LimitClause) -> P (Maybe (Located Expr))
 parseOffsetAfterLimit style = \case
@@ -321,7 +355,7 @@ parseLimitClause = withLocated do
             _ <- requireSupport (qryLimitComma . gramQuery) (locSpan commaTok) "LIMIT offset, count"
             Just <$> parseExpr
         Nothing -> pure Nothing
-    pure (LimitClause first mSecond (isJust mSecond) False)
+    pure (LimitClause first mSecond (isJust mSecond) LimitRows)
 
 parseDuckDBLimit :: P (Located LimitClause)
 parseDuckDBLimit = withLocated do
@@ -334,7 +368,7 @@ parseDuckDBLimit = withLocated do
             requireDecimal sp raw
             _ <- advanceTok
             _ <- expectWordCI "PERCENT"
-            pure (LimitClause (L sp (ExprLiteral (Literal LitNumber raw))) Nothing False True)
+            pure (LimitClause (L sp (ExprLiteral (Literal LitNumber raw))) Nothing False LimitPercent)
         _ -> do
             allRows <- wordIsCurrent "ALL"
             value <- parseExprUntil atPercentSuffix
@@ -343,7 +377,7 @@ parseDuckDBLimit = withLocated do
                 case value of
                     L sp (ExprLiteral (Literal LitNumber raw)) -> requireDecimal sp raw
                     _ -> pure ()
-            pure (LimitClause value Nothing False (isJust suffix))
+            pure (LimitClause value Nothing False (if isJust suffix then LimitPercent else LimitRows))
     where
         requireDecimal sp raw =
             when (any (`BS.isPrefixOf` raw) ["0x", "0X", "0b", "0B"]) $

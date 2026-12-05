@@ -1170,6 +1170,85 @@ clickhouseOrderFillTests =
                 assertSlice sql (parseErrorSpan err) word
             Right parsed -> assertFailure ("unexpected FILL: " <> show parsed)
 
+clickhouseLimitTiesTests :: TestTree
+clickhouseLimitTiesTests =
+    testGroup
+        "ClickHouse LIMIT WITH TIES"
+        [ testCase "global LIMIT keeps count, OFFSET, LIMIT BY and settings separate" $
+            forM_
+                [ ("LIMIT 2 WITH TIES", "2 WITH TIES", False, False, False, False)
+                , ("LIMIT 2 OFFSET 1 WITH TIES", "2 OFFSET 1 WITH TIES", True, False, False, False)
+                , ("LIMIT 1,2 WITH TIES", "1,2 WITH TIES", False, True, False, False)
+                ,
+                    ( "LIMIT 1 BY k LIMIT 2 OFFSET 1 WITH TIES SETTINGS max_threads=1"
+                    , "2 OFFSET 1 WITH TIES"
+                    , True
+                    , False
+                    , True
+                    , True
+                    )
+                ]
+                \(tailSql, spelling, offset, comma, by, settings) -> do
+                    let sql = "SELECT k FROM rows ORDER BY k " <> tailSql <> ";"
+                    q <- queryFor clickhouseProfile sql
+                    L sp lim <- expectJust "global LIMIT" (queryLimit q)
+                    assertSlice sql sp spelling
+                    case limitMode lim of
+                        LimitWithTies withSpan -> assertSlice sql withSpan "WITH"
+                        other -> assertFailure ("expected tied limit: " <> show other)
+                    assertEqual "OFFSET" offset (isJust (queryOffset q))
+                    assertEqual "comma OFFSET" comma (limitCommaForm lim)
+                    assertEqual "LIMIT BY" by (isJust (queryLimitBy q))
+                    assertEqual "SETTINGS" settings (isJust (querySettings q))
+                    forM_ (queryLimitBy q) \(L _ lby) ->
+                        assertEqual
+                            "per-group clause does not gain peers"
+                            LimitRows
+                            (limitMode (locValue (limitByLimit lby)))
+        , testCase "WITH FILL and WITH TIES have separate AST nodes" $ do
+            q <-
+                queryFor clickhouseProfile "SELECT k FROM rows ORDER BY k WITH FILL FROM 0 TO 5 LIMIT 2 WITH TIES;"
+            assertBool "fills gaps" (queryHasOrderFill q)
+            assertBool "global limit includes peers" (queryHasLimitWithTies q)
+        , testCase "parenthesized SELECT owns its ORDER BY and ties" $ do
+            q <-
+                queryFor
+                    clickhouseProfile
+                    "(SELECT DISTINCT k FROM rows ORDER BY k LIMIT 1 WITH TIES) UNION ALL SELECT k FROM more;"
+            assertEqual "no compound limit" Nothing (queryLimit q)
+            case locValue (queryBody q) of
+                QueryBodySet SetUnion SetAll (L _ (QueryBodyParen (L _ inner))) _ ->
+                    assertBool "ties belong to the grouped SELECT" (queryHasLimitWithTies inner)
+                other -> assertFailure (show other)
+        , testCase "invalid WITH TIES shapes fail at their distinguishing token" $ do
+            forM_
+                [ ("SELECT k FROM rows LIMIT 2 WITH TIES;", ParseUnexpectedToken, "WITH")
+                , ("SELECT * FROM (SELECT k FROM rows ORDER BY k) t LIMIT 1 WITH TIES;", ParseUnexpectedToken, "WITH")
+                , ("SELECT DISTINCT ON (k) k FROM rows ORDER BY k LIMIT 1 WITH TIES;", ParseUnexpectedToken, "WITH")
+                , ("SELECT k FROM rows ORDER BY k LIMIT 1 WITH TIES BY k;", ParseUnexpectedToken, "BY")
+                , ("SELECT k FROM rows ORDER BY k LIMIT 1 BY k WITH TIES;", ParseUnexpectedToken, "WITH")
+                , ("SELECT k FROM rows ORDER BY k LIMIT 1 WITH TIES OFFSET 1;", ParseUnexpectedToken, "OFFSET")
+                ,
+                    ( "SELECT k FROM a UNION ALL SELECT k FROM b ORDER BY k LIMIT 1 WITH TIES;"
+                    , ParseUnsupported
+                    , "WITH"
+                    )
+                ]
+                \(sql, kind, tok) -> reject clickhouseProfile sql kind tok
+            forM_ [postgresqlProfile, duckdbProfile, sqliteProfile, mysqlProfile, mariadbProfile] \profile ->
+                reject profile "SELECT k FROM rows ORDER BY k LIMIT 1 WITH TIES;" ParseUnexpectedToken "WITH"
+        ]
+    where
+        queryFor profile sql =
+            parseSingle profile sql >>= \case
+                L _ (StatementQuery (L _ q)) -> pure q
+                other -> assertFailure (show other)
+        reject profile sql kind tok = case parseScript profile sql of
+            Left err -> do
+                assertEqual "error kind" kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) tok
+            Right parsed -> assertFailure ("unexpected tied LIMIT: " <> show parsed)
+
 fetchStyleTests :: TestTree
 fetchStyleTests =
     testGroup
@@ -1246,7 +1325,7 @@ duckdbLimitPercentTests =
                 ]
             $ \(sql, operand, clause, hasOffset) -> do
                 (q, L sp lim) <- queryLimitOf duckdbProfile sql
-                assertBool "percentage" (limitIsPercent lim)
+                assertEqual "percentage" LimitPercent (limitMode lim)
                 assertEqual "OFFSET stays separate" hasOffset (isJust (queryOffset q))
                 assertSlice sql sp clause
                 assertSlice sql (locSpan (limitFirst lim)) operand
@@ -1254,7 +1333,7 @@ duckdbLimitPercentTests =
             forM_ [("SELECT 1 LIMIT 42 % 10;", False), ("SELECT 1 LIMIT 42 % 10 %;", True)] $
                 \(sql, isPercent) -> do
                     (_, L _ lim) <- queryLimitOf duckdbProfile sql
-                    assertEqual "suffix status" isPercent (limitIsPercent lim)
+                    assertEqual "suffix status" isPercent (limitMode lim == LimitPercent)
                     case locValue (limitFirst lim) of
                         ExprBinary OpMod _ _ -> pure ()
                         other -> assertFailure ("expected modulo, got " <> show other)
@@ -1332,6 +1411,7 @@ dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
         [ duckdbFilterTests
+        , clickhouseLimitTiesTests
         , clickhouseOrderFillTests
         , fetchStyleTests
         , duckdbLimitPercentTests
