@@ -321,7 +321,16 @@ visitSelectCore visitStmt isTopProj bodySp core = do
             markEditsTopProjection
                 (listEdits "remove-select_expression" (AST.selectItems core) (pure . selectItemSpan ctx ti))
         else listEdits "remove-select_expression" (AST.selectItems core) (pure . selectItemSpan ctx ti)
-    distinctEdits bodyStart core
+    case AST.selectMySQLModifiers core of
+        [] -> distinctEdits bodyStart core
+        modifiers ->
+            -- Never erase an interleaved STRAIGHT_JOIN or comment. Removing
+            -- one of several duplicate-policy keywords would be a no-op.
+            case filter ((/= AST.MySQLSelectStraightJoin) . locValue) modifiers of
+                [L sp _] ->
+                    let (s, e) = absTuple ctx sp
+                     in addClauseEdit SafeClause s e "" "remove-distinct"
+                _ -> pure ()
     listEdits "remove-from-relation" fromItems (pure . tableRefSpan ctx ti)
     forM_ fromItems \(L _ tr) -> do
         let goJoins _ [] = pure ()

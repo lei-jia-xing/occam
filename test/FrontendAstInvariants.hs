@@ -91,6 +91,7 @@ deriving instance Data SelectCore
 deriving instance Data SelectInto
 deriving instance Data SelectIntoScope
 deriving instance Data SelectQuantifier
+deriving instance Data MySQLSelectModifier
 deriving instance Data SelectItem
 deriving instance Data GroupByItem
 deriving instance Data GroupByClause

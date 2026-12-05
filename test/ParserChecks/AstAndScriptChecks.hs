@@ -604,11 +604,73 @@ shareModeLockTests =
                     assertSlice sql (parseErrorSpan err) raw
                 Right parsed -> assertFailure ("unexpected locking syntax: " <> show parsed)
 
+mysqlSelectModifierTests :: TestTree
+mysqlSelectModifierTests =
+    testGroup
+        "MySQL-family SELECT modifiers"
+        (map family [mysqlProfile, mariadbProfile] ++ [otherDialects])
+    where
+        family profile =
+            testGroup
+                (show (dialectId profile))
+                [ testCase "both orders and repeated keywords retain their spelling and spans" $ do
+                    check
+                        profile
+                        "SELECT DiStInCtRoW STRAIGHT_JOIN 1;"
+                        SelectDistinct
+                        [("DiStInCtRoW", MySQLSelectDistinctRow), ("STRAIGHT_JOIN", MySQLSelectStraightJoin)]
+                    check
+                        profile
+                        "SELECT STRAIGHT_JOIN DISTINCT DISTINCTROW STRAIGHT_JOIN 1;"
+                        SelectDistinct
+                        [ ("STRAIGHT_JOIN", MySQLSelectStraightJoin)
+                        , ("DISTINCT", MySQLSelectDistinct)
+                        , ("DISTINCTROW", MySQLSelectDistinctRow)
+                        , ("STRAIGHT_JOIN", MySQLSelectStraightJoin)
+                        ]
+                    check
+                        profile
+                        "SELECT STRAIGHT_JOIN ALL 1;"
+                        SelectAll
+                        [("STRAIGHT_JOIN", MySQLSelectStraightJoin), ("ALL", MySQLSelectAll)]
+                , testCase "quoted and qualified identifiers stay in the projection" $ do
+                    core <- parseSelect profile "SELECT `DISTINCTROW`, t.straight_join FROM t;"
+                    assertEqual "no options" [] (selectMySQLModifiers core)
+                    assertEqual "two identifiers" 2 (length (selectItems core))
+                , testCase "reject incompatible quantifiers and absent targets at the conflicting token" $ do
+                    reject profile "SELECT ALL STRAIGHT_JOIN DISTINCTROW 1;" "DISTINCTROW"
+                    reject profile "SELECT DISTINCTROW ALL 1;" "ALL"
+                    reject profile "SELECT STRAIGHT_JOIN FROM t;" "FROM"
+                    case parseScript profile "SELECT STRAIGHT_JOIN DISTINCTROW ON (a) b FROM t;" of
+                        Left err -> do
+                            assertEqual "not PostgreSQL DISTINCT ON" ParseUnsupported (parseErrorKind err)
+                            assertSlice "SELECT STRAIGHT_JOIN DISTINCTROW ON (a) b FROM t;" (parseErrorSpan err) "ON"
+                        Right parsed -> assertFailure ("unexpected DISTINCT ON: " <> show parsed)
+                ]
+        otherDialects =
+            testCase "keyword spellings remain valid ordinary projections elsewhere" $
+                forM_ [postgresqlProfile, sqliteProfile, duckdbProfile, clickhouseProfile] \profile -> do
+                    core <- parseSelect profile "SELECT distinctrow, straight_join FROM t;"
+                    assertEqual "no options" [] (selectMySQLModifiers core)
+                    assertEqual "two identifiers" 2 (length (selectItems core))
+        check profile sql policy written = do
+            core <- parseSelect profile sql
+            assertEqual "duplicate policy" policy (selectQuantifier core)
+            assertEqual "source order" (map snd written) (map locValue (selectMySQLModifiers core))
+            forM_ (zip written (selectMySQLModifiers core)) \((raw, _), L sp _) -> assertSlice sql sp raw
+        reject profile sql raw =
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error kind" ParseUnexpectedToken (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) raw
+                Right parsed -> assertFailure ("unexpected SELECT modifiers: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ shareModeLockTests
+        [ mysqlSelectModifierTests
+        , shareModeLockTests
         , mysqlUpdateTailTests
         , mysqlInsertSourceTests
         , insertDefaultValuesTests

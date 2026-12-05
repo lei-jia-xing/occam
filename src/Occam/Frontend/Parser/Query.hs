@@ -448,8 +448,9 @@ parseQueryPrimary = evalContT do
     onWordTok "FROM" \tok -> do
         _ <- requireSupport (qryFromFirst . gramQuery) (locSpan tok) "FROM-first query"
         fromClause <- parseFromClause
-        (quantifier, items) <- fromMaybe (SelectDefault, []) <$> whenWord "SELECT" parseProjection
-        core <- parseSelectCoreTail quantifier items Nothing (Just fromClause)
+        (quantifier, modifiers, items) <-
+            fromMaybe (SelectDefault, [], []) <$> whenWord "SELECT" parseProjection
+        core <- parseSelectCoreTail quantifier modifiers items Nothing (Just fromClause)
         locatedSpanning (locSpan tok) (QueryBodyFrom core)
     lift do
         peekToken >>= \case
@@ -532,24 +533,55 @@ groupByItemFromExpr expr =
 
 parseSelectCore :: P SelectCore
 parseSelectCore = do
-    (quantifier, items) <- parseProjection
+    (quantifier, modifiers, items) <- parseProjection
     into <- whenWordTok "INTO" parseSelectInto
     fromClause <- whenWord "FROM" parseFromClause
-    parseSelectCoreTail quantifier items into fromClause
+    parseSelectCoreTail quantifier modifiers items into fromClause
 
-parseProjection :: P (SelectQuantifier, [Located SelectItem])
+parseProjection :: P (SelectQuantifier, [Located MySQLSelectModifier], [Located SelectItem])
 parseProjection = do
-    quantifier <- parseSelectQuantifier
+    mysqlOptions <- allowSupport (qryMySQLSelectModifiers . gramQuery)
+    (quantifier, modifiers) <-
+        if mysqlOptions then parseMySQLSelectModifiers else (,[]) <$> parseSelectQuantifier
     items <- parseSelectItems quantifier
-    pure (quantifier, items)
+    pure (quantifier, modifiers, items)
+
+-- Both servers parse an option list, not the display order in the manuals.
+-- Same-policy repetitions are legal; only ALL versus DISTINCT conflicts.
+parseMySQLSelectModifiers :: P (SelectQuantifier, [Located MySQLSelectModifier])
+parseMySQLSelectModifiers = go SelectDefault []
+    where
+        go quantifier acc =
+            peekTok >>= \case
+                Just (L sp tok)
+                    | Just name <- headWordOf tok
+                    , Just (modifier, policy) <- option name -> do
+                        _ <- advanceTok
+                        let next = fromMaybe quantifier policy
+                        when (quantifier /= SelectDefault && quantifier /= next) $
+                            throwParse ParseUnexpectedToken sp "ALL and DISTINCT cannot be combined in SELECT"
+                        go next (L sp modifier : acc)
+                Just (L sp tok)
+                    | quantifier == SelectDistinct
+                    , Just name <- headWordOf tok
+                    , asciiEqCI "ON" name ->
+                        throwParse ParseUnsupported sp "DISTINCT ON is not supported in MySQL-family SELECT"
+                _ -> pure (quantifier, reverse acc)
+        option name
+            | asciiEqCI "ALL" name = Just (MySQLSelectAll, Just SelectAll)
+            | asciiEqCI "DISTINCT" name = Just (MySQLSelectDistinct, Just SelectDistinct)
+            | asciiEqCI "DISTINCTROW" name = Just (MySQLSelectDistinctRow, Just SelectDistinct)
+            | asciiEqCI "STRAIGHT_JOIN" name = Just (MySQLSelectStraightJoin, Nothing)
+            | otherwise = Nothing
 
 parseSelectCoreTail ::
     SelectQuantifier ->
+    [Located MySQLSelectModifier] ->
     [Located SelectItem] ->
     Maybe (Located SelectInto) ->
     Maybe FromClause ->
     P SelectCore
-parseSelectCoreTail quantifier items into fromClause = do
+parseSelectCoreTail quantifier modifiers items into fromClause = do
     prewhereExpr <- whenWordTok "PREWHERE" \tok ->
         requireSupport (qryPrewhere . gramQuery) (locSpan tok) "PREWHERE"
             *> (parseExpr >>= locatedSpanning (locSpan tok))
@@ -572,6 +604,7 @@ parseSelectCoreTail quantifier items into fromClause = do
     pure
         SelectCore
             { selectQuantifier = quantifier
+            , selectMySQLModifiers = modifiers
             , selectItems = items
             , selectInto = into
             , selectFrom = fromClause
