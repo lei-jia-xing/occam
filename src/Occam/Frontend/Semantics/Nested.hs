@@ -288,9 +288,7 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             AST.TableSourceLateral (L _ inner) -> collectTableSource depth acc inner
 
         collectSample depth smp acc =
-            collectLocatedExpr depth (AST.tableSampleAmount smp) acc
-                & maybe id (collectLocatedExpr depth) (AST.tableSampleRepeatable smp)
-                & maybe id (collectLocatedExpr depth) (AST.tableSampleOffset smp)
+            collectLocatedExprs depth (AST.tableSampleExpressions smp) acc
 
         collectJoin depth acc (L _ j) =
             collectJoinTarget depth acc (AST.joinTarget j)

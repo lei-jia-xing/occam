@@ -442,9 +442,7 @@ visitQuerySeq ctx q st0 =
             AST.TableSourceParens fc -> visitFromSeq acc fc
             AST.TableSourceLateral (L _ inner) -> visitTableSourceSeq acc inner
         visitSampleSeq acc smp =
-            let a1 = let L s e = AST.tableSampleAmount smp in visitExprSeq ctx s e acc
-                a2 = maybe a1 (\(L s e) -> visitExprSeq ctx s e a1) (AST.tableSampleRepeatable smp)
-             in maybe a2 (\(L s e) -> visitExprSeq ctx s e a2) (AST.tableSampleOffset smp)
+            Foldable.foldl' (\a (L s expr) -> visitExprSeq ctx s expr a) acc (AST.tableSampleExpressions smp)
         visitJoinSeq acc (L _ j) =
             let a1 = case AST.joinTarget j of
                     AST.JoinTargetTable (L _ tr) -> visitTableRefSeq acc tr

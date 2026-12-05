@@ -147,7 +147,7 @@ postgresqlGrammar =
                         }
                 , qryFromOnly = Native
                 , qryFromDescendantStar = Native
-                , qryFromTableSample = Native
+                , qryTableSampleStyle = TableSamplePostgreSQL
                 , qryLateral = Native
                 , qryJoinInnerNeedsCondition = True
                 , qryJoinOuterNeedsCondition = True

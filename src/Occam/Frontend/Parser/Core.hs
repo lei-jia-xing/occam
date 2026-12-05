@@ -143,6 +143,7 @@ import Occam.Parser.Grammar (
     QueryGrammar (..),
     RowLockingGrammar (lockInShareMode),
     Support (..),
+    TableSampleStyle (..),
     UtilityGrammar (..),
     isSupported,
  )
@@ -709,6 +710,7 @@ tokenStartsBareAliasP mt = case mt of
             case upper of
                 "INDEXED" | isSupported (qryIndexedBy qry) -> not <$> wordIsAt 1 "BY"
                 "POSITIONAL" | isSupported (qryJoinPositional qry) -> not <$> wordIsAt 1 "JOIN"
+                "TABLESAMPLE" | qryTableSampleStyle qry == TableSamplePostgreSQL -> pure False
                 "ASOF" -> pure (not (isSupported (qryJoinAsof qry)))
                 "STRAIGHT_JOIN" -> pure (not (isSupported (qryJoinStraight qry)))
                 "FULL" | not (isSupported (qryJoinFull qry)) -> pure True

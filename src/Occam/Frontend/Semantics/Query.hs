@@ -849,10 +849,7 @@ visitTableRef ref = do
     case locValue (AST.tableRefSource ref) of
         AST.TableSourceName (L _ name) -> recordIndexHint name (AST.tableRefIndexHint ref)
         _ -> pure ()
-    forM_ (AST.tableRefSample ref) \(L _ smp) -> do
-        visitLocatedExpr (AST.tableSampleAmount smp)
-        traverse_ visitLocatedExpr (AST.tableSampleRepeatable smp)
-        traverse_ visitLocatedExpr (AST.tableSampleOffset smp)
+    forM_ (AST.tableRefSample ref) (traverse_ visitLocatedExpr . AST.tableSampleExpressions . locValue)
     forM_ (AST.tableRefJoins ref) \(L _ j) -> do
         let modelsStraightReads = nested == 0 && AST.joinKind j == AST.JoinStraight
         case AST.joinTarget j of
