@@ -372,6 +372,8 @@ Upstream doc: https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-
 data RowLockingGrammar = RowLockingGrammar
     { lockSupported :: !Support
     , lockForShare :: !Support
+    , lockInShareMode :: !Support
+    , lockNumericWait :: !Support
     , lockForNoKeyUpdate :: !Support
     , lockForKeyShare :: !Support
     , lockOfTables :: !Support
@@ -1043,6 +1045,8 @@ defaultBaseGrammar =
                     RowLockingGrammar
                         { lockSupported = Unsupported
                         , lockForShare = Unsupported
+                        , lockInShareMode = Unsupported
+                        , lockNumericWait = Unsupported
                         , lockForNoKeyUpdate = Unsupported
                         , lockForKeyShare = Unsupported
                         , lockOfTables = Unsupported

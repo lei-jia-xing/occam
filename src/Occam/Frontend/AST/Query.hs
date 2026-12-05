@@ -37,6 +37,7 @@ module Occam.Frontend.AST.Query (
     FetchClause (..),
     ForClause (..),
     ForStrength (..),
+    LockWait (..),
     WindowDef (..),
     SettingItem (..),
 ) where
@@ -339,22 +340,26 @@ data FetchClause = FetchClause
     }
     deriving (Eq, Show)
 
--- | FOR UPDATE/SHARE locking clause.
+-- | FOR or LOCK IN SHARE MODE locking clause.
 data ForClause = ForClause
     { forStrength :: !ForStrength
     , forTables :: ![Located Name]
-    , forSkipLocked :: !Bool
-    , forNoWait :: !Bool
+    , forWait :: !(Maybe (Located LockWait))
     }
     deriving (Eq, Show)
 
--- | Row-locking strength requested by a query's @FOR@ clause.
+-- | Row-locking form, including the separately written legacy share form.
 data ForStrength
     = ForUpdate
     | ForShare
+    | LockInShareMode
     | ForNoKeyUpdate
     | ForKeyShare
     deriving (Eq, Ord, Show)
+
+-- | Mutually exclusive lock-wait suffixes; a numeric timeout keeps its spelling.
+data LockWait = LockNoWait | LockSkipLocked | LockWaitSeconds !(Located ByteString)
+    deriving (Eq, Show)
 
 -- | Named window and its inline window specification.
 data WindowDef = WindowDef

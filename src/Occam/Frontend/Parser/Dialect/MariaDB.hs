@@ -55,6 +55,7 @@ mariadbGrammar =
         , gramQuery =
             (gramQuery mysqlFamilyGrammar)
                 { qrySelectIntoInSubquery = Unsupported
+                , qryRowLocking = (qryRowLocking (gramQuery mysqlFamilyGrammar)) {lockNumericWait = Native}
                 }
         , gramDml =
             (gramDml mysqlFamilyGrammar)

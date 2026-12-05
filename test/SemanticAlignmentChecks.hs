@@ -91,6 +91,7 @@ tests extraOracles =
           , mysqlFamilyPipesModeTests
           , mysqlFamilyCascadeTriggerTests
           , mysqlFamilyInsertSourceTests
+          , mysqlShareModeEditTests
           , clickhouseMergeModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
@@ -1970,6 +1971,24 @@ mysqlFamilyInsertSourceTests =
                 _ -> assertFailure "expected one VALUE unit"
         | dialect <- [MySQL, MariaDB]
         ]
+
+mysqlShareModeEditTests :: TestTree
+mysqlShareModeEditTests =
+    testCase "MySQL ORDER BY and LIMIT edits stop before the legacy share lock" $ do
+        let sql = "SELECT a FROM t ORDER BY a LIMIT 1 LOCK IN SHARE MODE;"
+            options = (defaultParseOptions MySQL) {parseSyntaxEdits = True}
+        parsed <- either (assertFailure . show) pure (parseFrontend options sql)
+        case parsedUnits parsed of
+            [u] | Just sf <- unitFacts u ->
+                forM_ ["remove-order_by", "remove-limit"] \label ->
+                    case filter ((== label) . parserEditLabel) (factEdits sf) of
+                        [e] -> do
+                            let edited = BSC.take (parserEditStart e) sql <> parserEditReplacement e <> BSC.drop (parserEditEnd e) sql
+                            assertBool
+                                "editing a neighboring clause retains the lock"
+                                ("LOCK IN SHARE MODE" `BSC.isInfixOf` edited)
+                        other -> assertFailure ("expected a clause edit: " <> show other)
+            _ -> assertFailure "expected one parsed legacy lock query"
 
 mysqlSemanticTests :: MysqlServer -> TestTree
 mysqlSemanticTests srv =

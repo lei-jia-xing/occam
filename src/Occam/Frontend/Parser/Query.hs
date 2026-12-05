@@ -26,6 +26,7 @@ import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Control.Monad.Trans.State.Strict (gets)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.Either (partitionEithers)
 import Data.Foldable (traverse_)
 import Data.Functor (($>))
@@ -201,9 +202,12 @@ parseQueryTail = do
             parseOrderItem
 
         parseLocks TailPostgreSQL = manyWhile (wordIsCurrent "FOR") parseForClause
-        parseLocks _ = do
+        parseLocks tailStyle = do
             startsFor <- wordIsCurrent "FOR"
-            if startsFor then pure <$> parseForClause else pure []
+            startsLegacy <- (tailStyle == TailMySQL &&) <$> wordIsCurrent "LOCK"
+            if startsFor
+                then pure <$> parseForClause
+                else if startsLegacy then pure <$> parseShareModeClause else pure []
 
         parseInto = do
             enabled <- (== SelectIntoVariables) <$> asksGrammar (qrySelectIntoMode . gramQuery)
@@ -367,9 +371,34 @@ parseForClause = withLocated do
             <$> whenWordTok "OF" \ofTok ->
                 requireSupport (lockOfTables . qryRowLocking . gramQuery) (locSpan ofTok) "FOR UPDATE/SHARE OF"
                     *> parseCommaSeparated parseName
-    noWait <- isJust <$> matchWordCI "NOWAIT"
-    skipLocked <- if noWait then pure False else isJust <$> whenWord "SKIP" (expectWordCI "LOCKED")
-    pure (ForClause strength tables skipLocked noWait)
+    ForClause strength tables <$> parseLockWait
+
+parseShareModeClause :: P (Located ForClause)
+parseShareModeClause = withLocated do
+    tok <- expectWordCI "LOCK"
+    _ <- requireSupport (lockInShareMode . qryRowLocking . gramQuery) (locSpan tok) "LOCK IN SHARE MODE"
+    expectWordsCI ["IN", "SHARE", "MODE"]
+    -- MySQL's legacy form has no modifiers. MariaDB's grammar uses the
+    -- same wait suffixes here as for its FOR UPDATE clause.
+    allowsWait <- allowSupport (lockNumericWait . qryRowLocking . gramQuery)
+    ForClause LockInShareMode [] <$> if allowsWait then parseLockWait else pure Nothing
+
+parseLockWait :: P (Maybe (Located LockWait))
+parseLockWait = evalContT do
+    onWordTok "NOWAIT" \tok -> pure (Just (L (locSpan tok) LockNoWait))
+    onWordTok "SKIP" \tok -> do
+        _ <- expectWordCI "LOCKED"
+        Just <$> locatedSpanning (locSpan tok) LockSkipLocked
+    onWordTok "WAIT" \tok -> do
+        _ <- requireSupport (lockNumericWait . qryRowLocking . gramQuery) (locSpan tok) "WAIT seconds"
+        seconds <-
+            peekTok >>= \case
+                Just (L sp (TokLiteral LitNumber raw))
+                    | BS.all (\b -> b >= 48 && b <= 57) raw ->
+                        advanceTok $> L sp raw
+                _ -> unexpectedHere "expected an unsigned integer after WAIT"
+        Just <$> locatedSpanning (locSpan tok) (LockWaitSeconds seconds)
+    pure Nothing
 
 parseQueryBody :: P (Located QueryBody)
 parseQueryBody = do
