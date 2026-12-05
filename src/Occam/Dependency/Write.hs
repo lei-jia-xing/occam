@@ -71,6 +71,7 @@ import Occam.Dependency.Query (
     referencedParentColumns,
     relationReadDeps,
     relationWriteDeps,
+    storedViewSourceKeys,
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
@@ -672,13 +673,26 @@ processRefresh sid refresh = do
                 mode = refreshSourceMode refresh
                 deps = relationReadDeps session currentCatalog key ReadSchema [] False
                 sourceReads = [readFact {readMode = mode} | readFact <- relSourceReads relation]
+                bound = viewSourcesBound session (relKind relation)
+                resolveSource
+                    | bound = \s c -> storedViewSourceKeys s c (relationKeyTemp key) relation
+                    | otherwise = resolveRelationKeys
+                unresolved =
+                    [ ScopedBarrier
+                        (RelationScope reference)
+                        UnresolvedViewSourceBarrier
+                        (Just "unresolved materialized view refresh source")
+                    | bound && mode == ReadData
+                    , reference <- Set.toList (relUnresolvedSources relation)
+                    ]
                 relation1 =
                     relation
                         { relDataWrites = Set.singleton sid
                         , relCardinalityWrites = Set.singleton sid
                         , relColumnWrites = Map.empty
                         }
-            modify' $ \eval -> Foldable.foldl' processRead eval sourceReads
+            modify' $ \eval ->
+                addReadBarriers unresolved (Foldable.foldl' (processReadWith resolveSource) eval sourceReads)
             modify' $ \evalReads ->
                 let evalWithDeps = addTouches (relationTouchKeys key) (addDeps deps evalReads)
                  in evalWithDeps {evalCatalog = insertRelation key relation1 currentCatalog}

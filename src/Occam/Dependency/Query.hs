@@ -318,9 +318,10 @@ childrenWith session catalog key parents
                 (Set.toList (parents relation))
         ]
 
--- | Bind ordinary PostgreSQL views; materialized-view refresh has separate rules.
+-- | PostgreSQL stores the definition of both ordinary and materialized views.
 viewSourcesBound :: SessionState -> RelationKind -> Bool
-viewSourcesBound session kind = kind == ViewRelation && sessViewsBoundToRelations session
+viewSourcesBound session kind =
+    sessViewsBoundToRelations session && kind `elem` [ViewRelation, MaterializedViewRelation]
 
 {- | Stored references of bound views are canonical relation keys, not names
 to look up again under the querying statement's search path.
