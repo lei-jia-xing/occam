@@ -902,7 +902,73 @@ postgresSemanticTests :: TestTree
 postgresSemanticTests =
     testGroup
         "PostgreSQL 18 semantic alignment"
-        [ testCase "PostgreSQL view projection stays bound after search_path changes" $ do
+        [ testCase "PostgreSQL materialized view refresh reads the bound source after path changes" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA a;"
+                        , "CREATE SCHEMA b;"
+                        , "CREATE TABLE a.t(x int);"
+                        , "CREATE TABLE b.t(x int);"
+                        , "INSERT INTO a.t VALUES(1);"
+                        , "INSERT INTO b.t VALUES(9);"
+                        , "SET search_path=a,b;"
+                        , "CREATE MATERIALIZED VIEW a.mv AS SELECT x FROM t;"
+                        , "UPDATE a.t SET x=2;"
+                        , "SET search_path=b,a;"
+                        , "REFRESH MATERIALIZED VIEW a.mv;"
+                        , "SELECT x FROM a.mv;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 12
+            let refreshDeps = Map.findWithDefault Set.empty (StatementId 11) (graphEdges graph)
+            assertBool "refresh does not need a global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "refresh depends directly on the source update" (Set.member (StatementId 9) refreshDeps)
+            assertBool "the same-named table's insert stays out" (not (IntSet.member 6 deps))
+        , testCase "PostgreSQL materialized view refresh follows source table and column renames" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA a;"
+                        , "CREATE SCHEMA b;"
+                        , "CREATE TABLE a.t(x int);"
+                        , "CREATE TABLE b.t(x int);"
+                        , "INSERT INTO a.t VALUES(1);"
+                        , "INSERT INTO b.t VALUES(9);"
+                        , "SET search_path=a,b;"
+                        , "CREATE MATERIALIZED VIEW a.mv AS SELECT x FROM t WITH NO DATA;"
+                        , "SET search_path=b,a;"
+                        , "ALTER TABLE a.t RENAME TO renamed;"
+                        , "ALTER TABLE a.renamed RENAME COLUMN x TO renamed_x;"
+                        , "UPDATE a.renamed SET renamed_x=2;"
+                        , "REFRESH MATERIALIZED VIEW a.mv;"
+                        , "SELECT x FROM a.mv;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 14
+            let refreshDeps = Map.findWithDefault Set.empty (StatementId 13) (graphEdges graph)
+            assertBool "renamed source still needs no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool
+                "refresh depends on the renamed column's update"
+                (Set.member (StatementId 12) refreshDeps)
+            assertBool "the decoy stays out" (not (IntSet.member 6 deps))
+        , testCase "PostgreSQL materialized view refresh WITH NO DATA reads bound schema only" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA a;"
+                        , "CREATE SCHEMA b;"
+                        , "CREATE TABLE a.t(x int);"
+                        , "CREATE TABLE b.t(x int);"
+                        , "SET search_path=a,b;"
+                        , "CREATE MATERIALIZED VIEW a.mv AS SELECT x FROM t WITH NO DATA;"
+                        , "INSERT INTO a.t VALUES(1);"
+                        , "INSERT INTO b.t VALUES(9);"
+                        , "UPDATE a.t SET x=2;"
+                        , "SET search_path=b,a;"
+                        , "REFRESH MATERIALIZED VIEW a.mv WITH NO DATA;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 11
+            let refreshDeps = Map.findWithDefault Set.empty (StatementId 11) (graphEdges graph)
+            assertBool "refresh still needs the original source schema" (Set.member (StatementId 3) refreshDeps)
+            assertBool "refresh does not read from the decoy schema or either table's data" $
+                IntSet.null (IntSet.intersection deps (IntSet.fromList [4, 7, 8, 9]))
+        , testCase "PostgreSQL view projection stays bound after search_path changes" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE SCHEMA a;"
