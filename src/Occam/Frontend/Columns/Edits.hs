@@ -123,7 +123,7 @@ insertColumnEdits ctx tokens ins =
                 || (not (null (AST.insertColumns ins)) && length explicitDels /= length (AST.insertColumns ins))
         valuesEdits
             | tainted = []
-            | AST.InsertValues rows <- AST.insertSource ins =
+            | AST.InsertValues _ rows <- AST.insertSource ins =
                 concatMap rowEdits rows
             | otherwise = []
         rowEdits row = case valuesItemSpans shift tokens row of
@@ -146,6 +146,7 @@ isInsertTainted ins =
         || not (null (AST.insertReturning ins))
         || case AST.insertSource ins of
             AST.InsertFormat {} -> True
+            AST.InsertSet {} -> True
             _ -> False
     where
         isTaintedOrAction = \case

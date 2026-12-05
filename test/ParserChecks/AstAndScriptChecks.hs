@@ -414,21 +414,24 @@ insertDefaultValuesTests =
                     forM_ ["INSERT INTO t () VALUES ();", "INSERT INTO t VALUES ();", "REPLACE INTO t () VALUES ();"] \sql -> do
                         stmt <- insert profile sql
                         assertEqual "empty target list" [] (insertColumns stmt)
-                        assertEqual "one row with no explicit values" (InsertValues [[]]) (insertSource stmt)
+                        checkRows "one row with no explicit values" [[]] stmt
                     stmt <- insert profile "INSERT INTO t () VALUES (), ();"
-                    assertEqual "two distinct empty rows" (InsertValues [[], []]) (insertSource stmt)
+                    checkRows "two distinct empty rows" [[], []] stmt
                     ordinary <- insert profile "INSERT INTO t(v) VALUES (DEFAULT);"
                     case insertSource ordinary of
-                        InsertValues [[L _ ExprDefault]] -> pure ()
+                        InsertValues _ [[L _ ExprDefault]] -> pure ()
                         other -> assertFailure ("DEFAULT expression changed: " <> show other)
                | profile <- [mysqlProfile, mariadbProfile]
                ]
             ++ [ testCase "MySQL ROW() remains a separate accepted VALUES spelling" $ do
                     stmt <- insert mysqlProfile "INSERT INTO t VALUES ROW();"
-                    assertEqual "empty ROW values" (InsertValues [[]]) (insertSource stmt)
+                    checkRows "empty ROW values" [[]] stmt
                ]
         )
     where
+        checkRows label expected stmt = case insertSource stmt of
+            InsertValues (L _ InsertValuesPlural) actual -> assertEqual label expected actual
+            other -> assertFailure ("expected VALUES rows: " <> show other)
         insert profile sql =
             parseSingle profile sql >>= \case
                 L _ (StatementInsert (L _ ins)) -> pure ins
@@ -440,11 +443,67 @@ insertDefaultValuesTests =
                     assertSlice sql (parseErrorSpan err) raw
                 Right parsed -> assertFailure ("unexpectedly accepted insert: " <> show parsed)
 
+mysqlInsertSourceTests :: TestTree
+mysqlInsertSourceTests =
+    testGroup
+        "MySQL-family INSERT SET and singular VALUE"
+        ( [ testCase (show (dialectId profile) <> " preserves source order, targets and spelling") $ do
+                forM_ ["INSERT", "REPLACE"] \verb -> do
+                    let setSql = verb <> " INTO t SET a=1, b=a+2;"
+                    parseInsertSource profile setSql >>= \case
+                        InsertSet [L firstSp first, L secondSp second] -> do
+                            assertSlice setSql firstSp "a=1"
+                            assertSlice setSql secondSp "b=a+2"
+                            case (assignmentTargetNames first, assignmentTargetNames second, locValue (assignValue second)) of
+                                ([L _ (Name [L _ a])], [L _ (Name [L _ b])], ExprBinary OpAdd left _) -> do
+                                    assertEqual "first assignment" "a" (namePartRaw a)
+                                    assertEqual "second assignment" "b" (namePartRaw b)
+                                    assertColumn "a" left
+                                other -> assertFailure (show other)
+                        other -> assertFailure ("expected ordered SET assignments, got " <> show other)
+                    let valueSql = verb <> " INTO t(a,b) VALUE (1,DEFAULT),(2,3);"
+                    parseInsertSource profile valueSql >>= \case
+                        InsertValues (L sp InsertValueSingular) [_, _] -> assertSlice valueSql sp "VALUE"
+                        other -> assertFailure ("expected the written VALUE and two rows, got " <> show other)
+                reject profile "INSERT INTO t(a) SET a=1;" ParseUnexpectedToken "SET"
+                reject profile "INSERT INTO t() SET a=1;" ParseUnexpectedToken "SET"
+          | profile <- [mysqlProfile, mariadbProfile]
+          ]
+            ++ [ testCase (show (dialectId profile) <> " does not accept these MySQL-family sources") $ do
+                    reject profile "INSERT INTO t SET a=1;" ParseUnsupported "SET"
+                    reject profile "INSERT INTO t(a) VALUE (1);" ParseUnsupported "VALUE"
+               | profile <- [postgresqlProfile, sqliteProfile, duckdbProfile, clickhouseProfile]
+               ]
+            ++ [ testCase "MySQL singular VALUE does not introduce the ROW constructor form" $
+                    reject mysqlProfile "INSERT INTO t VALUE ROW(1,2);" ParseUnexpectedToken "ROW"
+               , testCase "MySQL SET can name its proposed row for ON DUPLICATE KEY UPDATE" $ do
+                    let sql = "INSERT INTO t SET a=1,b=6 AS incoming ON DUPLICATE KEY UPDATE b=incoming.b;"
+                    parseSingle mysqlProfile sql >>= \case
+                        L _ (StatementInsert (L _ ins))
+                            | Just (L _ (Alias (L _ alias) [])) <- insertValuesAlias ins
+                            , Just [_] <- insertOnDuplicate ins ->
+                                assertEqual "row alias" "incoming" (namePartRaw alias)
+                        other -> assertFailure ("expected SET row alias and duplicate action, got " <> show other)
+               ]
+        )
+    where
+        parseInsertSource profile sql =
+            parseSingle profile sql >>= \case
+                L _ (StatementInsert (L _ ins)) -> pure (insertSource ins)
+                other -> assertFailure (show other)
+        reject profile sql kind raw =
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error kind" kind (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) raw
+                Right parsed -> assertFailure ("unexpectedly accepted INSERT: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ insertDefaultValuesTests
+        [ mysqlInsertSourceTests
+        , insertDefaultValuesTests
         , groupByQuantifierTests
         , zeroColumnSelectTests
         , windowFrameExclusionTests

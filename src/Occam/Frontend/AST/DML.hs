@@ -6,6 +6,7 @@ module Occam.Frontend.AST.DML (
     InsertOverride (..),
     ReturningAlias (..),
     InsertSource (..),
+    InsertValuesKeyword (..),
     OnConflictClause (..),
     OnConflictAction (..),
     Assignment (..),
@@ -67,10 +68,15 @@ data InsertOrAction
 
 -- | INSERT input rows, query, explicit default-values, or ClickHouse FORMAT form.
 data InsertSource
-    = InsertValues ![[Located Expr]]
+    = InsertValues !(Located InsertValuesKeyword) ![[Located Expr]]
+    | InsertSet ![Located Assignment]
     | InsertQuery !(Located Query)
     | InsertDefaultValues
     | InsertFormat !(Located NamePart) !(Maybe OpaqueBody)
+    deriving (Eq, Show)
+
+-- | VALUE and VALUES share row semantics, but retain their written keyword.
+data InsertValuesKeyword = InsertValueSingular | InsertValuesPlural
     deriving (Eq, Show)
 
 -- | Conflict target and optional predicate paired with its resolution action.

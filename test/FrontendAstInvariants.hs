@@ -120,6 +120,7 @@ deriving instance Data InsertOverride
 deriving instance Data ReturningAlias
 deriving instance Data InsertOrAction
 deriving instance Data InsertSource
+deriving instance Data InsertValuesKeyword
 deriving instance Data OnConflictClause
 deriving instance Data OnConflictAction
 deriving instance Data Assignment

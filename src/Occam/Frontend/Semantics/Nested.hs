@@ -92,7 +92,8 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
                 & collectReturning depth (AST.insertReturning ins)
 
         collectInsertSource depth ins acc = case AST.insertSource ins of
-            AST.InsertValues rows -> collectValueRows depth rows acc
+            AST.InsertValues _ rows -> collectValueRows depth rows acc
+            AST.InsertSet assigns -> collectAssignments depth assigns acc
             AST.InsertQuery (L _ q) -> collectQuery depth q acc
             AST.InsertDefaultValues -> acc
             AST.InsertFormat _ _ -> acc

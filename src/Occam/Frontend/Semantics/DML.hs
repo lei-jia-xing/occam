@@ -95,7 +95,7 @@ insertConflict ins
 
 insertColumns :: AnalysisContext -> AST.InsertStmt -> [Core.Ident]
 insertColumns ctx ins =
-    let explicit = map (canonicalIdent ctx IdentColumn . locValue) (AST.insertColumns ins)
+    let explicit = insertInputColumns ctx ins
         namedSource = case (locValue <$> AST.insertColumnOrder ins, AST.insertSource ins) of
             (Just AST.InsertByName, AST.InsertQuery (L _ query)) -> fromMaybe [] (queryOutputColumns ctx query)
             _ -> []
@@ -104,6 +104,11 @@ insertColumns ctx ins =
             | ctxDialect ctx == SQLite = [] -- Emitted as a separate possible write.
             | otherwise = conflictUpdateColumns ctx ins
      in dedupPreserve (explicit ++ namedSource ++ onDuplicate ++ onConflict)
+
+insertInputColumns :: AnalysisContext -> AST.InsertStmt -> [Core.Ident]
+insertInputColumns ctx ins = case AST.insertSource ins of
+    AST.InsertSet assigns -> assignmentColumns ctx assigns
+    _ -> map (canonicalIdent ctx IdentColumn . locValue) (AST.insertColumns ins)
 
 conflictUpdateColumns :: AnalysisContext -> AST.InsertStmt -> [Core.Ident]
 conflictUpdateColumns ctx ins =
@@ -146,7 +151,7 @@ conflictReadColumns ctx occ =
 duplicateReadColumns ::
     AnalysisContext -> AST.InsertStmt -> [Located AST.Assignment] -> [Core.Ident]
 duplicateReadColumns ctx ins assigns =
-    let keyCols = map (canonicalIdent ctx IdentColumn . locValue) (AST.insertColumns ins)
+    let keyCols = insertInputColumns ctx ins
         rowAlias = unquoteNamePart . locValue . AST.aliasName . locValue <$> AST.insertValuesAlias ins
         exprCols =
             concatMap

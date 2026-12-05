@@ -69,10 +69,12 @@ parseInsertFrom isReplace start mWith = do
             parseParenList parseNamePart
     columnOrderEnabled <- allowSupport (dmlInsertColumnOrder . gramDml)
     overrideEnabled <- allowSupport (dmlInsertOverriding . gramDml)
+    singularValueEnabled <- allowSupport (dmlInsertSingularValue . gramDml)
     nextWord <- fmap asciiUpperBS <$> currentHeadWord
     let startsOption = case nextWord of
             Just "BY" -> columnOrderEnabled
             Just "OVERRIDING" -> overrideEnabled
+            Just "VALUE" -> singularValueEnabled
             _ -> False
     alias <- if startsOption then pure Nothing else parseOptionalAlias False
     columnOrder <-
@@ -108,7 +110,15 @@ parseInsertFrom isReplace start mWith = do
         onWordTok "DEFAULT" \tok ->
             requireSupport (dmlInsertDefaultValues . gramDml) (locSpan tok) "INSERT DEFAULT VALUES"
                 *> (expectWordCI "VALUES" $> InsertDefaultValues)
-        onWord "VALUES" (InsertValues <$> parseInsertValueRows)
+        onWordTok "VALUES" \tok -> InsertValues (L (locSpan tok) InsertValuesPlural) <$> parseInsertValueRows InsertValuesPlural
+        onWordTok "VALUE" \tok -> do
+            _ <- requireSupport (dmlInsertSingularValue . gramDml) (locSpan tok) "INSERT ... VALUE"
+            InsertValues (L (locSpan tok) InsertValueSingular) <$> parseInsertValueRows InsertValueSingular
+        onWordTok "SET" \tok -> do
+            _ <- requireSupport (dmlInsertSet . gramDml) (locSpan tok) "INSERT ... SET"
+            when (opening == Just TokLParen && not parenQuery) $
+                throwParse ParseUnexpectedToken (locSpan tok) "INSERT ... SET cannot follow a column list"
+            InsertSet <$> parseAssignmentList
         onWordTok "FORMAT" \fmtTok -> do
             _ <- requireSupport (dmlInsertFormat . gramDml) (locSpan fmtTok) "INSERT ... FORMAT"
             fmtName <- parseNamePart
@@ -122,14 +132,8 @@ parseInsertFrom isReplace start mWith = do
                 then InsertQuery <$> parseQuery
                 else unexpectedHere "expected VALUES, DEFAULT VALUES, FORMAT, or a query in INSERT"
     valuesAlias <- case source of
-        InsertValues _ ->
-            whenWordTok "AS" \asTok -> do
-                _ <-
-                    requireSupport
-                        (dmlInsertValuesRowAlias . gramDml)
-                        (locSpan asTok)
-                        "INSERT ... VALUES ... AS row_alias"
-                parseAlias True
+        InsertValues {} -> parseInsertRowAlias
+        InsertSet {} | not isReplace -> parseInsertRowAlias
         _ -> pure Nothing
     (onConflictClause, onDuplicateClause) <-
         fromMaybe ([], Nothing) <$> whenWordTok "ON" \tok -> evalContT do
@@ -166,16 +170,22 @@ parseInsertFrom isReplace start mWith = do
             , insertReplace = isReplace
             }
 
+parseInsertRowAlias :: P (Maybe (Located Alias))
+parseInsertRowAlias = whenWordTok "AS" \tok -> do
+    _ <- requireSupport (dmlInsertValuesRowAlias . gramDml) (locSpan tok) "INSERT ... AS row_alias"
+    parseAlias True
+
 {- | MySQL allows @VALUES ROW(...)@; MySQL-family parenthesized rows may also
 be empty to request defaults without using the DEFAULT VALUES clause.
 -}
-parseInsertValueRows :: P [[Located Expr]]
-parseInsertValueRows = do
+parseInsertValueRows :: InsertValuesKeyword -> P [[Located Expr]]
+parseInsertValueRows keyword = do
     rowStyle <- asksGrammar (dmlInsertRowStyle . gramDml)
     emptyLists <- allowSupport (dmlInsertEmptyLists . gramDml)
     parseCommaSeparated do
         isRow <- case rowStyle of
-            ValuesMySQLRowKeyword -> wordIsCurrent "ROW"
+            ValuesMySQLRowKeyword | keyword == InsertValuesPlural -> wordIsCurrent "ROW"
+            ValuesMySQLRowKeyword -> pure False
             ValuesParenRow -> pure False
         if isRow
             then expectWordCI "ROW" *> inParens (parseOptionalCommaList parseExpr)

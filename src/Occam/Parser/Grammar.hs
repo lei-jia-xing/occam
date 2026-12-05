@@ -475,6 +475,8 @@ data DmlGrammar = DmlGrammar
     , dmlInsertOrAction :: !Support
     , dmlInsertDefaultValues :: !Support
     , dmlInsertEmptyLists :: !Support
+    , dmlInsertSet :: !Support
+    , dmlInsertSingularValue :: !Support
     , dmlInsertPartition :: !Support
     , dmlInsertValuesRowAlias :: !Support
     , dmlInsertRowStyle :: !ValuesRowStyle
@@ -1070,6 +1072,8 @@ defaultBaseGrammar =
                 , dmlInsertOrAction = Unsupported
                 , dmlInsertDefaultValues = Unsupported
                 , dmlInsertEmptyLists = Unsupported
+                , dmlInsertSet = Unsupported
+                , dmlInsertSingularValue = Unsupported
                 , dmlInsertPartition = Unsupported
                 , dmlInsertValuesRowAlias = Unsupported
                 , dmlInsertRowStyle = ValuesParenRow

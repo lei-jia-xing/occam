@@ -117,6 +117,8 @@ mysqlFamilyGrammar =
                 , dmlDeleteOrderLimit = Native
                 , dmlUseNamespace = Native
                 , dmlInsertEmptyLists = Native
+                , dmlInsertSet = Native
+                , dmlInsertSingularValue = Native
                 }
         , gramExpr =
             (gramExpr defaultBaseGrammar)
