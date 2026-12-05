@@ -500,7 +500,7 @@ visitReturning target aliases items
             let name = case alias of
                     AST.ReturningOld n -> n
                     AST.ReturningNew n -> n
-            recordAlias (AST.Alias name []) (map Core.identText <$> targetParts)
+            recordAlias (AST.Alias name [] Nothing) (map Core.identText <$> targetParts)
         visitItems
         modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
     where
@@ -920,7 +920,8 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
             scopeIdx <- currentAliasScope
             aliases <- gets vsAliases
             let aliasLimit = maybe 0 (length . asAliases) (Seq.lookup scopeIdx aliases)
-                factorLimit = if lateral then factorIdx else 0
+                -- DuckDB permits correlation to preceding FROM items without LATERAL.
+                factorLimit = if lateral || ctxDialect ctx == DuckDB then factorIdx else 0
                 bodySpan = locSpan (AST.queryBody q)
             modify' (\s -> s {vsPendingDerivedLimits = Just (bodySpan, aliasLimit, factorLimit)})
             recordAliasOpt mAlias Nothing
@@ -1173,16 +1174,42 @@ addUnmodeledBarriers st excluded barriers
         barriers ++ [Core.ScopedBarrier Core.GlobalScope Core.UnmodeledRelationSourceBarrier Nothing]
     | otherwise = barriers
 
+{- | DuckDB can project a whole-row struct using a relation name or alias.
+Keep the potential whole-row read as well as any same-named column read.
+-}
+duckdbStructRows :: VisitorState -> [WholeRowUse]
+duckdbStructRows st
+    | ctxDialect (vsContext st) /= DuckDB = []
+    | otherwise = aliasRows ++ relationRows
+    where
+        aliasRows =
+            [ WholeRowProjection [name] scope
+            | ([name], scope) <- vsColumns st
+            , Just (_, Just _) <- [resolveAlias name scope (vsAliases st)]
+            ]
+        relationRows =
+            [ WholeRowSource (relSpan usage)
+            | (ref, usage) <- visitorRelations st []
+            , isNothing (relAlias usage)
+            , (parts, scope) <- vsColumns st
+            , let tableName = map Core.identText (Core.nameParts (Core.nameRefName ref))
+            , lastPart parts == lastPart tableName
+            , relationVisible (relScope usage) (relFactor usage) scope (vsAliases st)
+            ]
+        lastPart = listToMaybe . reverse
+
 -- | Convert visited physical relations into 'Core.ReadFact's.
 visitorReads :: VisitorState -> [ByteSpan] -> Core.ReadMode -> [Core.ReadFact]
 visitorReads st excluded mode =
     [ let cols =
             if mode `elem` [Core.ReadRowCount, Core.ReadRowExistence]
                 then []
-                else relationColumns ref usage (vsColumns st) (vsWholeRows st) (vsAliases st)
+                else relationColumns ref usage (vsColumns st) wholeRows (vsAliases st)
        in Core.ReadFact ref mode cols (relOnly usage)
     | (ref, usage) <- visitorRelations st excluded
     ]
+    where
+        wholeRows = vsWholeRows st ++ duckdbStructRows st
 
 -- | Deduplicated user type\/domain names collected from casts and special built-in types.
 visitorTypeNames :: VisitorState -> [Core.Name]
@@ -1194,9 +1221,10 @@ updateVisitorReads ::
 updateVisitorReads st excluded targetSpans isAll mode =
     mapMaybe build (visitorRelations st excluded)
     where
+        wholeRows = vsWholeRows st ++ duckdbStructRows st
         build (ref, usage) =
-            let isWholeRow = relationWholeRow ref usage (vsWholeRows st) (vsAliases st)
-                cols = relationColumns ref usage (vsColumns st) (vsWholeRows st) (vsAliases st)
+            let isWholeRow = relationWholeRow ref usage wholeRows (vsAliases st)
+                cols = relationColumns ref usage (vsColumns st) wholeRows (vsAliases st)
              in if isAll && relSpan usage `elem` targetSpans && null cols && not isWholeRow
                     then Nothing
                     else Just (Core.ReadFact ref mode cols (relOnly usage))
@@ -1207,14 +1235,36 @@ updateVisitorReads st excluded targetSpans isAll mode =
 
 -- | Closed-world output columns of a single @SELECT@ projection, or 'Nothing' on wildcards/expressions without alias.
 selectOutputColumns :: AnalysisContext -> AST.SelectCore -> Maybe [Core.Ident]
-selectOutputColumns ctx sc = traverse itemIdent (AST.selectItems sc)
+selectOutputColumns ctx sc = do
+    cols <- traverse itemIdent items
+    -- DuckDB may uniquify repeated names in a catalog definition.
+    guard (not (any hasPrefix items) || Set.size (Set.fromList cols) == length cols)
+    pure cols
     where
+        items = AST.selectItems sc
+        hasPrefix = maybe False (isJust . AST.aliasPrefixColon . locValue) . AST.selectItemAlias . locValue
         itemIdent (L _ si) = case AST.selectItemAlias si of
-            Just (L _ al) -> Just (canonicalIdent ctx IdentColumn (locValue (AST.aliasName al)))
+            Just (L _ al)
+                | isJust (AST.aliasPrefixColon al), not (knownScalar (locValue (AST.selectItemExpr si))) -> Nothing
+                | otherwise -> Just (canonicalIdent ctx IdentColumn (locValue (AST.aliasName al)))
             Nothing -> case locValue (AST.selectItemExpr si) of
                 AST.ExprColumn (L _ (AST.Name parts)) ->
                     canonicalIdent ctx IdentColumn . locValue <$> listToMaybe (reverse parts)
                 _ -> Nothing
+
+        -- COLUMNS, UNNEST, and expressions containing them can produce more
+        -- than one output, even though the prefix spells only one name.
+        knownScalar = \case
+            AST.ExprColumn _ -> True
+            AST.ExprLiteral _ -> True
+            AST.ExprNull -> True
+            AST.ExprBoolean _ -> True
+            AST.ExprParam _ _ -> True
+            AST.ExprUnary _ e -> knownScalar (locValue e)
+            AST.ExprBinary _ a b -> knownScalar (locValue a) && knownScalar (locValue b)
+            AST.ExprCast _ e _ -> knownScalar (locValue e)
+            AST.ExprParen e -> knownScalar (locValue e)
+            _ -> False
 
 -- | Closed-world output columns of a 'AST.QueryBody'.
 queryBodyOutputColumns :: AnalysisContext -> AST.QueryBody -> Maybe [Core.Ident]
@@ -1392,6 +1442,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
     , not (null fromRefs)
     , all isPlainFromItem fromRefs
     , isNothing (AST.selectSample sc)
+    , null (duckdbStructRows visitor)
     , not (null (AST.selectItems sc))
     , all (isJust . selectItemNonStarExpr . locValue) (AST.selectItems sc) =
         let outputNames = case mExplicitCols of

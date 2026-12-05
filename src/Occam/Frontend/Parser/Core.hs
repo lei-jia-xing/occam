@@ -729,7 +729,7 @@ parseAlias :: Bool -> P (Located Alias)
 parseAlias allowColumns = withLocated do
     namePart <- parseNamePart
     cols <- if allowColumns then parseOptionalColumnNames else pure []
-    pure (Alias namePart cols)
+    pure (Alias namePart cols Nothing)
 
 -- | Whether a token can start an implicit alias without stealing a clause keyword.
 tokenStartsBareAlias :: Maybe SpannedToken -> Bool

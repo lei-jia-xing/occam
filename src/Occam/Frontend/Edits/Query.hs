@@ -525,10 +525,12 @@ selectItemSpan ctx ti (L itemSp item) = case AST.selectItemAlias item of
         L _ (AST.ExprWildcardModifier {}) -> Just (absTuple ctx itemSp)
         L _ (AST.ExprWildcardApply {}) -> Just (absTuple ctx itemSp)
         e -> exprSpan ctx ti e
-    Just alias -> do
-        (s, _) <- exprSpan ctx ti (AST.selectItemExpr item)
-        let (_, aEnd) = absTuple ctx (locSpan alias)
-        pure (s, aEnd)
+    Just alias
+        | isJust (AST.aliasPrefixColon (locValue alias)) -> Just (absTuple ctx itemSp)
+        | otherwise -> do
+            (s, _) <- exprSpan ctx ti (AST.selectItemExpr item)
+            let (_, aEnd) = absTuple ctx (locSpan alias)
+            pure (s, aEnd)
 
 -- | Source span for a single table factor (without joins), matching Rust @table_factor_source_span@.
 tableFactorSpan :: AnalysisContext -> TokenIndex -> AST.TableRef -> Maybe (Int, Int)
@@ -541,8 +543,11 @@ tableFactorSpan ctx ti tr
         Nothing
     | otherwise = do
         (s, e0) <- sourceSpan (AST.tableRefSource tr)
-        let e = maybe e0 (snd . absTuple ctx . locSpan) (AST.tableRefAlias tr)
-        pure (s, e)
+        pure $ case AST.tableRefAlias tr of
+            Nothing -> (s, e0)
+            Just a
+                | isJust (AST.aliasPrefixColon (locValue a)) -> (fst (absTuple ctx (locSpan a)), e0)
+                | otherwise -> (s, snd (absTuple ctx (locSpan a)))
     where
         sourceSpan (L srcSp src) = case src of
             AST.TableSourceName _ -> Just (absTuple ctx srcSp)

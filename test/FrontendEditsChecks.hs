@@ -133,6 +133,17 @@ tests =
             (_, plain) <- firstUnitEdits DuckDB False "SELECT (SELECT 1);"
             _ <- requireEdit "simplify-scalar-subquery" plain
             pure ()
+        , testCase "DuckDB list edits consume the entire prefix alias" $ do
+            let sql = "SELECT a: 1, b: 2 FROM x: t, y: q;"
+            (_, edits) <- firstUnitEdits DuckDB False sql
+            forM_
+                [ ("remove-select_expression", ["SELECT b: 2 FROM x: t, y: q;", "SELECT a: 1 FROM x: t, y: q;"])
+                , ("remove-from-relation", ["SELECT a: 1, b: 2 FROM y: q;", "SELECT a: 1, b: 2 FROM x: t;"])
+                ]
+                $ \(label, expected) -> do
+                    candidates <- traverse (applyEdit sql) (filter ((== label) . parserEditLabel) edits)
+                    assertEqual "no stranded name or colon" expected candidates
+                    forM_ candidates (assertReparses DuckDB sql label)
         , testCase "strict syntax edits leave executable-comment statements intact" $ do
             let sql = "SELECT 1 + 2 /*! + 3 */;"
             (_, edits) <- firstUnitEdits MySQL False sql

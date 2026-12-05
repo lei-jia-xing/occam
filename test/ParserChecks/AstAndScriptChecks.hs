@@ -480,7 +480,7 @@ mysqlInsertSourceTests =
                     let sql = "INSERT INTO t SET a=1,b=6 AS incoming ON DUPLICATE KEY UPDATE b=incoming.b;"
                     parseSingle mysqlProfile sql >>= \case
                         L _ (StatementInsert (L _ ins))
-                            | Just (L _ (Alias (L _ alias) [])) <- insertValuesAlias ins
+                            | Just (L _ (Alias (L _ alias) [] Nothing)) <- insertValuesAlias ins
                             , Just [_] <- insertOnDuplicate ins ->
                                 assertEqual "row alias" "incoming" (namePartRaw alias)
                         other -> assertFailure ("expected SET row alias and duplicate action, got " <> show other)
@@ -587,7 +587,7 @@ shareModeLockTests =
             core <- parseSelect mysqlProfile "SELECT a FROM t AS `lock`;"
             ref <- expectSingleFromRef core
             case tableRefAlias ref of
-                Just (L _ (Alias (L _ part) [])) -> assertEqual "quoted table alias" "`lock`" (namePartRaw part)
+                Just (L _ (Alias (L _ part) [] Nothing)) -> assertEqual "quoted table alias" "`lock`" (namePartRaw part)
                 other -> assertFailure ("expected a table alias: " <> show other)
         ]
     where
@@ -933,11 +933,71 @@ duckdbQuerySampleTests =
                 assertSlice sql (parseErrorSpan err) token
             Right parsed -> assertFailure ("unexpected USING SAMPLE: " <> show parsed)
 
+duckdbPrefixAliasTests :: TestTree
+duckdbPrefixAliasTests =
+    testGroup
+        "DuckDB prefix aliases"
+        [ testCase "projection and relation bindings retain the colon" $ do
+            let sql = "SELECT \"select\": x.range, n: 42 FROM x: range(2) WITH ORDINALITY;"
+            core <- parseSelect duckdbProfile sql
+            assertEqual "two items" 2 (length (selectItems core))
+            forM_ (zip (selectItems core) ["\"select\"", "n"]) $ \(L _ item, name) -> do
+                assertBool "not postfix AS" (not (selectItemAsWritten item))
+                checkAlias sql name (selectItemAlias item)
+            tr <- expectSingleFromRef core
+            checkAlias sql "x" (tableRefAlias tr)
+            assertBool "function suffix stays with the table" (isJust (tableRefOrdinality tr))
+        , testCase "a colon commits to the prefix grammar without stealing casts" $ do
+            core <- parseSelect duckdbProfile "SELECT int: 1::BIGINT FROM x: (SELECT 1);"
+            tr <- expectSingleFromRef core
+            checkAlias "SELECT int: 1::BIGINT FROM x: (SELECT 1);" "x" (tableRefAlias tr)
+            _ <- parseSelect duckdbProfile "SELECT columns: 42;"
+            pure ()
+        , testCase "bare VALUES stays a name; row literals require a subquery" $ do
+            forM_ ["SELECT * FROM x: VALUES;", "SELECT * FROM x: (VALUES (1));"] $ \sql -> do
+                _ <- parseSelect duckdbProfile sql
+                pure ()
+            forM_
+                [ "SELECT * FROM x: (t CROSS JOIN q);"
+                , "SELECT * FROM 'x': t;"
+                , "SELECT * FROM x: ONLY t;"
+                ]
+                $ \sql ->
+                    case parseScript duckdbProfile sql of
+                        Left err -> assertEqual "legal but unmodeled" ParseUnsupported (parseErrorKind err)
+                        Right parsed -> assertFailure ("unexpected support: " <> show parsed)
+        , testCase "reject mixed aliases and dialect-incompatible forms"
+            $ forM_
+                [ (duckdbProfile, "SELECT a: 1 AS b;")
+                , (duckdbProfile, "SELECT * FROM x: VALUES (1);")
+                , (duckdbProfile, "SELECT * FROM x: SELECT;")
+                , (duckdbProfile, "SELECT \"\": 1;")
+                , (duckdbProfile, "SELECT * FROM x: t AS y;")
+                , (duckdbProfile, "SELECT * FROM x(y): range(2);")
+                , (duckdbProfile, "SELECT * FROM x: (t);")
+                , (duckdbProfile, "SELECT * FROM x: LATERAL range(2);")
+                , (duckdbProfile, "SELECT select: 1;")
+                , (postgresqlProfile, "SELECT a: 42;")
+                ]
+            $ \(profile, sql) ->
+                case parseScript profile sql of
+                    Left _ -> pure ()
+                    Right parsed -> assertFailure ("unexpected prefix alias: " <> show parsed)
+        ]
+    where
+        checkAlias sql name alias = do
+            L _ a <- expectJust "prefix alias" alias
+            assertEqual "alias spelling" name (namePartRaw (locValue (aliasName a)))
+            colon <- expectJust "colon span" (aliasPrefixColon a)
+            assertSlice sql colon ":"
+            assertEqual "no column aliases" [] (aliasColumns a)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ duckdbQuerySampleTests
+        [ duckdbPrefixAliasTests
+        , duckdbQuerySampleTests
         , sqliteAlterTableTests
         , tableFunctionOrdinalityTests
         , postgresMergeActionTests
@@ -1647,7 +1707,7 @@ grammarGapTests =
             case locValue stmt of
                 StatementInsert (L _ ins) -> do
                     case insertValuesAlias ins of
-                        Just (L _ (Alias (L _ np) cols)) -> do
+                        Just (L _ (Alias (L _ np) cols _)) -> do
                             assertEqual "row alias" "new" (namePartRaw np)
                             assertEqual "row alias cols" ["x", "y"] (map (namePartRaw . locValue) cols)
                         Nothing -> assertFailure "expected insertValuesAlias"
