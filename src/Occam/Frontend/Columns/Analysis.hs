@@ -894,19 +894,18 @@ collectStmtStars dialect rules = walkStmt Set.empty
                         ([BaseFrom (relationFromParts dialect parts) (aliasText ma)], ([], False))
                     | otherwise = ([], ([], True))
 
-        collectJoin ctes jc =
-            ( if filtersLeft then [] else targetEntries
-            , combineStar
-                [targetAcc, constraintAcc, ([], (filtersLeft || dialect == DuckDB) && AST.joinNatural jc)]
-            )
+        collectJoin ctes jc = case AST.joinRightInput jc of
+            AST.JoinOutputTable (L _ ref) ->
+                withConstraint (dialect == DuckDB) (collectTableRef ctes ref)
+            AST.JoinMatchOnlyTable (L _ ref) ->
+                withConstraint True ([], snd (collectTableRef ctes ref))
+            AST.JoinArrayExpressions items ->
+                withConstraint
+                    (dialect == DuckDB)
+                    ([], combineStar [walkExpr ctes (locValue (AST.arrayJoinExpr it)) | L _ it <- items])
             where
-                filtersLeft = AST.joinKeepsLeftOnly (AST.joinKind jc)
-                (targetEntries, targetAcc) = case AST.joinTarget jc of
-                    AST.JoinTargetTable (L _ ref) -> collectTableRef ctes ref
-                    AST.JoinTargetArray items ->
-                        ( []
-                        , combineStar [walkExpr ctes (locValue (AST.arrayJoinExpr it)) | L _ it <- items]
-                        )
+                withConstraint keepNatural (entries, targetAcc) =
+                    (entries, combineStar [targetAcc, constraintAcc, ([], keepNatural && AST.joinNatural jc)])
                 constraintAcc = case AST.joinConstraint jc of
                     Just (AST.JoinOn (L _ e)) -> walkExpr ctes e
                     _ -> ([], False)

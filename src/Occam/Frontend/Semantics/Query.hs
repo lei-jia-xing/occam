@@ -871,39 +871,48 @@ visitTableRef ref = do
     forM_ (AST.tableRefSample ref) \(L _ sample) -> case sample of
         AST.DuckDBTableSample _ -> modify' (\s -> s {vsDuckDBTableSample = True})
         _ -> traverse_ visitLocatedExpr (AST.tableSampleExpressions sample)
-    forM_ (AST.tableRefJoins ref) \(L _ j) ->
-        if AST.joinKeepsLeftOnly (AST.joinKind j)
-            then do
-                parent <- currentAliasScope
-                aliases <- gets vsAliases
-                let scope = Seq.length aliases
-                    parentState = Seq.lookup parent aliases
-                    entry = AliasScope (Just parent) [] (length . asAliases <$> parentState) (asFactors <$> parentState) 0
-                modify'
-                    (\s -> s {vsAliases = aliases Seq.|> entry, vsAliasScopeStack = scope : vsAliasScopeStack s})
-                visitJoin duckdb nested [parent, scope] j
-                modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
-            else visitJoin duckdb nested [] j
+    traverse_ (visitJoin duckdb nested . locValue) (AST.tableRefJoins ref)
+
+visitJoin :: Bool -> Int -> AST.JoinClause -> VisitM ()
+visitJoin duckdb nested j = do
+    scope <- currentAliasScope
+    case AST.joinRightInput j of
+        AST.JoinOutputTable (L _ rhs) ->
+            visitTableRef rhs >> visitConstraint [scope]
+        AST.JoinMatchOnlyTable (L _ rhs) ->
+            withJoinMatchScope scope \rightScope ->
+                visitTableRef rhs >> visitConstraint [scope, rightScope]
+        AST.JoinArrayExpressions items ->
+            traverse_ (visitLocatedExpr . AST.arrayJoinExpr . locValue) items >> visitConstraint [scope]
     where
-        visitJoin trackKeys nested filterScopes j = do
-            let modelsKeys = nested == 0 && (AST.joinKind j == AST.JoinStraight || trackKeys)
-            case AST.joinTarget j of
-                AST.JoinTargetTable (L _ tr) -> visitTableRef tr
-                AST.JoinTargetArray items -> traverse_ (visitLocatedExpr . AST.arrayJoinExpr . locValue) items
-            case AST.joinConstraint j of
-                Just (AST.JoinOn e) -> visitLocatedExpr e
-                Just (AST.JoinUsing cols) | modelsKeys -> do
-                    ctx <- gets vsContext
-                    scope <- currentAliasScope
-                    -- A USING key is read on both sides, even if neither is projected.
-                    let keys = [([canonicalIdentText ctx IdentColumn p], scope) | L _ p <- cols]
-                    modify' (\s -> s {vsColumns = keys ++ vsColumns s})
-                Nothing | AST.joinNatural j && modelsKeys -> do
-                    scope <- currentAliasScope
-                    -- Without catalog column binding the NATURAL match can use any column.
-                    let wholeRows = map (WholeRowProjection []) (if null filterScopes then [scope] else filterScopes)
-                    modify' (\s -> s {vsWholeRows = wholeRows ++ vsWholeRows s})
-                _ -> pure ()
+        modelsKeys = nested == 0 && (AST.joinKind j == AST.JoinStraight || duckdb)
+        visitConstraint inputScopes = case AST.joinConstraint j of
+            Just (AST.JoinOn e) -> visitLocatedExpr e
+            Just (AST.JoinUsing cols) | modelsKeys -> do
+                ctx <- gets vsContext
+                scope <- currentAliasScope
+                -- A USING key is read on both sides, even if neither is projected.
+                let keys = [([canonicalIdentText ctx IdentColumn p], scope) | L _ p <- cols]
+                modify' (\s -> s {vsColumns = keys ++ vsColumns s})
+            Nothing | AST.joinNatural j && modelsKeys -> do
+                -- Without catalog column binding the NATURAL match can use any column.
+                let wholeRows = map (WholeRowProjection []) inputScopes
+                modify' (\s -> s {vsWholeRows = wholeRows ++ vsWholeRows s})
+            _ -> pure ()
+
+{- | Bind the right input and predicate without leaking right-side aliases into
+the surrounding query. Capture only the left-side bindings already in scope.
+-}
+withJoinMatchScope :: Int -> (Int -> VisitM ()) -> VisitM ()
+withJoinMatchScope parent action = do
+    aliases <- gets vsAliases
+    let scope = Seq.length aliases
+        parentState = Seq.lookup parent aliases
+        entry = AliasScope (Just parent) [] (length . asAliases <$> parentState) (asFactors <$> parentState) 0
+    modify'
+        (\s -> s {vsAliases = aliases Seq.|> entry, vsAliasScopeStack = scope : vsAliasScopeStack s})
+    action scope
+    modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
 
 recordIndexHint :: AST.Name -> Maybe (Located AST.SqliteIndexHint) -> VisitM ()
 recordIndexHint table hint = forM_ hint \case
@@ -1507,11 +1516,10 @@ extractViewLineage ctx query mExplicitCols visitor excluded
                 && all isPlainJoin (AST.tableRefJoins tr)
         -- Filtering joins use a predicate-only right scope; keep their full
         -- recorded dependencies rather than using value-only view lineage.
-        isPlainJoin (L _ j)
-            | AST.joinKeepsLeftOnly (AST.joinKind j) = False
-            | otherwise = case AST.joinTarget j of
-                AST.JoinTargetTable tr -> isPlainFromItem tr
-                AST.JoinTargetArray _ -> False
+        isPlainJoin (L _ j) = case AST.joinRightInput j of
+            AST.JoinOutputTable tr -> isPlainFromItem tr
+            AST.JoinMatchOnlyTable _ -> False
+            AST.JoinArrayExpressions _ -> False
 
         itemLineage relations colScope outCol (L _ item) =
             Core.ViewColumnLineage outCol $ do
