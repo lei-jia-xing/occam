@@ -102,6 +102,7 @@ tests extraOracles =
           , clickhouseOrderFillModelTests
           , clickhouseLimitTiesModelTests
           , clickhouseGroupModifiersModelTests
+          , clickhouseJoinStrictnessModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
             ++ [mariadbSemanticTests srv | Just srv <- [oracleMariaDB extraOracles]]
@@ -2930,11 +2931,132 @@ clickhouseGroupModifiersModelTests =
                         [readMode r | ReadOp r <- factOps facts]
         ]
 
+clickhouseJoinStrictnessSetup :: [ByteString]
+clickhouseJoinStrictnessSetup =
+    [ "CREATE TABLE a (id UInt8, p UInt8) ENGINE=MergeTree ORDER BY tuple();"
+    , "CREATE TABLE b (id UInt8, z UInt8) ENGINE=MergeTree ORDER BY tuple();"
+    , "INSERT INTO a VALUES (1,11),(2,12),(4,14);"
+    , "INSERT INTO b VALUES (1,21),(1,21),(3,23),(5,25);"
+    ]
+
+clickhouseJoinStrictnessCases :: [(String, [ByteString], ByteString, ByteString, T.Text, T.Text)]
+clickhouseJoinStrictnessCases =
+    [
+        ( "LEFT SEMI reads an unprojected right key"
+        , []
+        , "ALTER TABLE b UPDATE id=2 WHERE z=23 SETTINGS mutations_sync=2;"
+        , "SELECT a.p FROM a LEFT SEMI JOIN b USING(id) ORDER BY a.p;"
+        , "11\n12"
+        , "11"
+        )
+    ,
+        ( "RIGHT ANTI view reads an unprojected left key"
+        , ["CREATE VIEW unmatched AS SELECT b.z AS z,a.p AS other FROM a RIGHT ANTI JOIN b USING(id);"]
+        , "ALTER TABLE a UPDATE id=3 WHERE p=12 SETTINGS mutations_sync=2;"
+        , "SELECT z FROM unmatched ORDER BY z;"
+        , "25"
+        , "23\n25"
+        )
+    ,
+        ( "a left-side comma input supplies the match key"
+        , ["CREATE TABLE bridge(d UInt8) ENGINE=Memory;", "INSERT INTO bridge VALUES (9);"]
+        , "ALTER TABLE a UPDATE id=3 WHERE p=12 SETTINGS mutations_sync=2;"
+        , "SELECT a.p FROM a, bridge LEFT SEMI JOIN b USING(id) ORDER BY a.p;"
+        , "11\n12"
+        , "11"
+        )
+    ,
+        ( "LEFT ANY retains a lookup-value update without changing its key"
+        , []
+        , "ALTER TABLE b UPDATE z=42 WHERE id=1 SETTINGS mutations_sync=2;"
+        , "SELECT b.z FROM a ANY LEFT JOIN b ON a.id=b.id WHERE a.id=1 ORDER BY b.z SETTINGS join_algorithm='hash', max_threads=1;"
+        , "42"
+        , "21"
+        )
+    ]
+
+clickhouseJoinStrictnessScript :: [ByteString] -> [ByteString] -> ByteString -> [ByteString]
+clickhouseJoinStrictnessScript pre mutations root =
+    clickhouseJoinStrictnessSetup
+        ++ pre
+        ++ mutations
+        ++ ["CREATE TABLE noise(z Int32) ENGINE=Memory;", root]
+
+clickhouseJoinStrictnessModelTests :: TestTree
+clickhouseJoinStrictnessModelTests =
+    testGroup
+        "ClickHouse JOIN strictness dependencies"
+        ( [ testCase scenario $ do
+                let stmts = clickhouseJoinStrictnessScript pre [mutation] root
+                    mutationIdx = length clickhouseJoinStrictnessSetup + length pre + 1
+                (parsed, graph, deps, _) <- parseAndSlice ClickHouse (BSC.unlines stmts) (length stmts)
+                assertBool "every unit parses" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertBool "no global fence masks the dependencies" (not (graphHasGlobalBarrier graph))
+                assertBool "keeps the match-changing update" (IntSet.member mutationIdx deps)
+                assertBool "drops unrelated DDL" (not (IntSet.member (mutationIdx + 1) deps))
+          | (scenario, pre, mutation, root, _, _) <- clickhouseJoinStrictnessCases
+          ]
+            ++ [ testCase "an explicit alias list does not hide ClickHouse physical reads" $ do
+                    let sql = "SELECT l.p FROM a AS l(id,p) ANY LEFT JOIN b ON l.id=b.id;"
+                    (parsed, _, _, _) <- parseAndSlice ClickHouse sql 1
+                    facts <- singleUnitFacts parsed 1
+                    assertEqual
+                        "physical reads stay named"
+                        (Map.fromList [("a", Set.fromList [Ident "id", Ident "p"]), ("b", Set.singleton (Ident "id"))])
+                        ( Map.fromList
+                            [(nameText (nameRefName (readSource r)), Set.fromList (readColumns r)) | ReadOp r <- factOps facts]
+                        )
+               , testCase "USING reads its key inputs but not following comma or outer siblings"
+                    $ forM_
+                        [ "SELECT noise.z,a.p,b.z FROM a LEFT SEMI JOIN b USING(id), noise;"
+                        , "SELECT noise.z,q.p,q.z FROM noise CROSS JOIN (SELECT a.p,b.z FROM a LEFT SEMI JOIN b USING(id)) q;"
+                        ]
+                    $ \sql -> do
+                        (parsed, _, _, _) <- parseAndSlice ClickHouse sql 1
+                        facts <- singleUnitFacts parsed 1
+                        assertEqual
+                            "scoped reads by table"
+                            ( Map.fromList
+                                [ ("a", Set.fromList [Ident "id", Ident "p"])
+                                , ("b", Set.fromList [Ident "id", Ident "z"])
+                                , ("noise", Set.singleton (Ident "z"))
+                                ]
+                            )
+                            ( Map.fromList
+                                [(nameText (nameRefName (readSource r)), Set.fromList (readColumns r)) | ReadOp r <- factOps facts]
+                            )
+               ]
+        )
+
 clickhouseSemanticTests :: TestTree
 clickhouseSemanticTests =
     testGroup
         "ClickHouse 26.8 vs clickhouse local live semantic alignment"
-        [ testCase "ClickHouse GROUP BY modifiers keep subtotal rows in native slices" $ do
+        [ testCase "ClickHouse JOIN strictness preserves native mutations through slicing" $
+            forM_ clickhouseJoinStrictnessCases \(scenario, pre, mutation, root, expected, withoutMutation) -> do
+                let stmts = clickhouseJoinStrictnessScript pre [mutation] root
+                    sql = BSC.unlines stmts
+                (_, _, _, sliceSql) <- parseAndSlice ClickHouse sql (length stmts)
+                assertEqual (scenario <> " original") expected =<< execClickHouseOrFail sql
+                assertEqual (scenario <> " slice") expected =<< execClickHouseOrFail sliceSql
+                assertEqual (scenario <> " without the mutation") withoutMutation
+                    =<< execClickHouseOrFail (BSC.unlines (clickhouseJoinStrictnessScript pre [] root))
+        , testCase "ClickHouse JOIN strictness preserves the requested side and exposes both values"
+            $ forM_
+                [ ("LEFT SEMI", "", "11\t21")
+                , ("RIGHT SEMI", "", "11\t21\n11\t21")
+                , ("LEFT ANTI", "", "12\t0\n14\t0")
+                , ("LEFT ANTI", " SETTINGS join_use_nulls=1", "12\t\\N\n14\t\\N")
+                ]
+            $ \(op, settings, expected) ->
+                assertEqual "native output rows" expected
+                    =<< execClickHouseOrFail
+                        ( BSC.unlines
+                            ( clickhouseJoinStrictnessSetup
+                                ++ ["SELECT a.p,b.z FROM a " <> op <> " JOIN b USING (id) ORDER BY a.p,b.z" <> settings <> ";"]
+                            )
+                        )
+        , testCase "ClickHouse GROUP BY modifiers keep subtotal rows in native slices" $ do
             let sql = clickhouseGroupedViewSQL "1"
             (_, _, _, sliceSql) <- parseAndSlice ClickHouse sql 6
             assertEqual "native original" "3\n3" =<< execClickHouseOrFail sql

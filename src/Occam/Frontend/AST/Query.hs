@@ -44,10 +44,12 @@ module Occam.Frontend.AST.Query (
     TableSource (..),
     JoinClause (..),
     JoinKind (..),
+    JoinStrictness (..),
     JoinTarget (..),
     JoinRightInput (..),
     joinRightInput,
-    joinContainsFilteringJoin,
+    joinUsesSpecialMatching,
+    joinContainsSpecialMatch,
     ArrayJoinItem (..),
     JoinConstraint (..),
     LimitClause (..),
@@ -402,7 +404,7 @@ data TableSource
 data JoinClause = JoinClause
     { joinNatural :: !Bool
     , joinGlobal :: !Bool
-    , joinStrictness :: !(Maybe (Located ByteString))
+    , joinStrictness :: !(Maybe (Located JoinStrictness))
     , joinKind :: !JoinKind
     , joinTarget :: !JoinTarget
     , joinConstraint :: !(Maybe JoinConstraint)
@@ -422,6 +424,17 @@ data JoinKind
     | JoinPositional
     | JoinAsof !Bool
     | JoinArray !Bool
+    deriving (Eq, Ord, Show)
+
+{- | Explicit ClickHouse matching policy, separate from the join direction.
+Unlike DuckDB's filtering joins, ClickHouse SEMI/ANTI expose both inputs.
+-}
+data JoinStrictness
+    = JoinStrictAll
+    | JoinStrictAny
+    | JoinStrictSemi
+    | JoinStrictAnti
+    | JoinStrictAsof
     deriving (Eq, Ord, Show)
 
 -- | Table-reference join target or ClickHouse ARRAY JOIN item list.
@@ -449,21 +462,27 @@ joinRightInput j = case (joinKind j, joinTarget j) of
     (_, JoinTargetTable rhs) -> JoinOutputTable rhs
     (_, JoinTargetArray exprs) -> JoinArrayExpressions exprs
 
--- | A filtering join in this join tree (including grouped joins, not subqueries).
-joinContainsFilteringJoin :: JoinClause -> Bool
-joinContainsFilteringJoin j = case joinRightInput j of
+-- | Matching beyond a normal product of the pairs satisfying ON/USING.
+joinUsesSpecialMatching :: JoinClause -> Bool
+joinUsesSpecialMatching j = case joinRightInput j of
     JoinMatchOnlyTable _ -> True
-    JoinOutputTable (L _ rhs) -> tableRefContainsFilteringJoin rhs
-    JoinArrayExpressions _ -> False
+    _ -> maybe False ((/= JoinStrictAll) . locValue) (joinStrictness j)
 
-tableRefContainsFilteringJoin :: TableRef -> Bool
-tableRefContainsFilteringJoin ref =
-    any (joinContainsFilteringJoin . locValue) (tableRefJoins ref)
-        || sourceContainsFilter (locValue (tableRefSource ref))
+-- | A special match in this join tree (including grouped joins, not subqueries).
+joinContainsSpecialMatch :: JoinClause -> Bool
+joinContainsSpecialMatch j =
+    joinUsesSpecialMatching j || case joinRightInput j of
+        JoinOutputTable (L _ rhs) -> tableRefContainsSpecialMatch rhs
+        _ -> False
+
+tableRefContainsSpecialMatch :: TableRef -> Bool
+tableRefContainsSpecialMatch ref =
+    any (joinContainsSpecialMatch . locValue) (tableRefJoins ref)
+        || sourceContainsSpecialMatch (locValue (tableRefSource ref))
     where
-        sourceContainsFilter = \case
-            TableSourceParens (FromClause refs) -> any (tableRefContainsFilteringJoin . locValue) refs
-            TableSourceLateral (L _ inner) -> sourceContainsFilter inner
+        sourceContainsSpecialMatch = \case
+            TableSourceParens (FromClause refs) -> any (tableRefContainsSpecialMatch . locValue) refs
+            TableSourceLateral (L _ inner) -> sourceContainsSpecialMatch inner
             _ -> False
 
 -- | ARRAY JOIN expression and optional output name.
