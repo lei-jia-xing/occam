@@ -588,7 +588,7 @@ applyParentActions sid key kind columns = do
                 || null relevant
                 || not (Set.disjoint (Set.fromList updatedParentColumns) (Set.fromList relevant))
             where
-                relevant = referencedParentColumns session catalog foreignKey
+                relevant = referencedParentColumns catalog key foreignKey
         foreignKeyEventMatches _ _ _ = False
         referentialAction (DeleteWrite _) = foreignKeyOnDelete
         referentialAction (UpdateWrite _) = foreignKeyOnUpdate
@@ -598,7 +598,14 @@ applyParentActions sid key kind columns = do
             let signature = writeSignature childKind childColumns
             if Set.member (childKey, signature) (evalVisitedWrites current)
                 then pure ()
-                else writeRelation sid childKey childKind childColumns False
+                else do
+                    case evalCapturedCascades current of
+                        Nothing -> pure ()
+                        Just captured ->
+                            let target = NameRef (relationKeyName childKey) (relationKeyTemp childKey)
+                                effect = DataWrite target childKind childColumns [] [] False
+                             in modify' (\eval -> eval {evalCapturedCascades = Just (effect : captured)})
+                    writeRelation sid childKey childKind childColumns False
         applyReferentialAction action childKey foreignKey =
             case (referentialAction action foreignKey, action) of
                 (Cascade, DeleteWrite _) ->

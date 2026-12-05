@@ -23,6 +23,7 @@ module Occam.Dependency.Query (
     relationAllDeps,
     allForeignKeys,
     foreignKeyParentKeys,
+    hasUnresolvedForeignKeyDefinition,
     constraintNameIdent,
     installConstraints,
     resolveUsingIndex,
@@ -41,6 +42,7 @@ import Occam.Core.Schema (
     Constraint (..),
     DeleteScope (..),
     ForeignKey (..),
+    ForeignKeyParentBinding (..),
     Ident (..),
     IndexRef (..),
     IndexRole (..),
@@ -59,6 +61,7 @@ import Occam.Core.Types (StatementId)
 import Occam.Dependency.Resolve (
     qualifyRenameName,
     resolveIndexKeys,
+    resolvePostgresForeignKeyParent,
     resolveRelationKeys,
     resolveViewSourceKeys,
  )
@@ -160,13 +163,13 @@ coupledForeignKeyColumnSets :: SessionState -> Catalog -> RelationKey -> [[Ident
 coupledForeignKeyColumnSets session catalog key =
     [ fkCols state foreignKey
     | (_, state, foreignKey) <- allForeignKeys catalog
-    , key `elem` resolveRelationKeys session catalog (foreignKeyParent foreignKey)
+    , key `elem` foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey
     ]
     where
         fkCols state foreignKey
             | constraintStateTable state == key =
-                foreignKeyChildColumns foreignKey ++ referencedParentColumns session catalog foreignKey
-            | otherwise = referencedParentColumns session catalog foreignKey
+                foreignKeyChildColumns foreignKey ++ referencedParentColumns catalog key foreignKey
+            | otherwise = referencedParentColumns catalog key foreignKey
 
 -- | All local column names explicitly referenced by a 'Constraint'.
 constraintColumnsOf :: Constraint -> [Ident]
@@ -181,20 +184,14 @@ constraintColumnsOf constraint =
         OtherConstraint _ -> []
 
 -- | Columns referenced in the parent table of a foreign key.
-referencedParentColumns :: SessionState -> Catalog -> ForeignKey -> [Ident]
-referencedParentColumns session catalog foreignKey
-    | not (null (foreignKeyParentColumns foreignKey)) =
-        foreignKeyParentColumns foreignKey
+referencedParentColumns :: Catalog -> RelationKey -> ForeignKey -> [Ident]
+referencedParentColumns catalog key foreignKey
+    | not (null (foreignKeyParentColumns foreignKey)) = foreignKeyParentColumns foreignKey
     | otherwise =
         concat
             [ keyColumns
-            | parentKey <-
-                resolveRelationKeys
-                    session
-                    catalog
-                    (foreignKeyParent foreignKey)
-            , (_, state) <- Map.toList (catalogConstraints catalog)
-            , constraintStateTable state == parentKey
+            | (_, state) <- Map.toList (catalogConstraints catalog)
+            , constraintStateTable state == key
             , PrimaryKeyConstraint _ keyColumns <- [constraintValue state]
             ]
 
@@ -525,11 +522,30 @@ allForeignKeys catalog =
 -- ordinary TEMP-first table lookup.
 foreignKeyParentKeys :: SessionState -> Catalog -> RelationKey -> ForeignKey -> [RelationKey]
 foreignKeyParentKeys session catalog child foreignKey =
-    case foreignKeyParent foreignKey of
-        NameRef name@(Name [_]) False
-            | Just _ <- sessDefaultRelationSchema session ->
-                [RelationKey (relationKeyTemp child) (qualifyRenameName (relationKeyName child) name)]
-        ref -> resolveRelationKeys session catalog ref
+    case foreignKeyParentBinding foreignKey of
+        BoundParent (NameRef name temporary) -> [RelationKey temporary name]
+        UnresolvedBoundParent -> []
+        BindParentAtDefinition -> resolvePostgresForeignKeyParent session catalog (foreignKeyParent foreignKey)
+        ParentByName -> case foreignKeyParent foreignKey of
+            NameRef name@(Name [_]) False
+                | Just _ <- sessDefaultRelationSchema session ->
+                    [RelationKey (relationKeyTemp child) (qualifyRenameName (relationKeyName child) name)]
+            ref -> resolveRelationKeys session catalog ref
+
+-- An unbound PostgreSQL constraint must not attach to whatever table a
+-- later search_path happens to find. Fence the defining statement instead.
+hasUnresolvedForeignKeyDefinition :: StatementId -> RelationKey -> Catalog -> Bool
+hasUnresolvedForeignKeyDefinition sid child catalog =
+    case lookupRelation catalog child of
+        Nothing -> False
+        Just relation -> any unresolved (relConstraints relation)
+    where
+        unresolved key =
+            case Map.lookup key (catalogForeignKeys catalog) of
+                Just (state, fk) ->
+                    constraintDefinition state == Just sid
+                        && foreignKeyParentBinding fk == UnresolvedBoundParent
+                Nothing -> False
 
 constraintNameIdent :: Constraint -> Maybe Ident
 constraintNameIdent constraint =
@@ -556,7 +572,7 @@ installConstraints session sid key constraints catalog =
      in (catalog', keys)
     where
         install (current, keys, next) constraint =
-            let resolved = resolveUsingIndex session current key constraint
+            let resolved = bindParent current (resolveUsingIndex session current key constraint)
                 (identity, next') =
                     case constraintNameIdent resolved of
                         Just name -> (NamedConstraint name, next)
@@ -574,6 +590,18 @@ installConstraints session sid key constraints catalog =
                 , Set.insert constraintKey keys
                 , next'
                 )
+
+        bindParent current (ForeignKeyConstraint fk)
+            | foreignKeyParentBinding fk == BindParentAtDefinition =
+                ForeignKeyConstraint fk {foreignKeyParentBinding = parentBinding}
+            where
+                parentBinding =
+                    case filter
+                        (`Map.member` catalogRelations current)
+                        (foreignKeyParentKeys session current key fk) of
+                        [RelationKey temporary name] -> BoundParent (NameRef name temporary)
+                        _ -> UnresolvedBoundParent
+        bindParent _ constraint = constraint
 
 -- | Resolve @PRIMARY KEY / UNIQUE USING INDEX@ constraints using the index's columns.
 resolveUsingIndex :: SessionState -> Catalog -> RelationKey -> Constraint -> Constraint

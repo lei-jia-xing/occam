@@ -38,10 +38,18 @@ import Occam.Core (
     UpdateScope (..),
     WriteKind (..),
     dataWriteKind,
+    dataWriteTarget,
     dataWriteUnqualifiedColumns,
+    nameRefName,
+    nameText,
     tableLikeReads,
  )
-import Occam.Dependency (DependencyGraph (..), analyzeStatements, cascadeWrites)
+import Occam.Dependency (
+    DependencyGraph (..),
+    analyzeStatements,
+    cascadeWrites,
+    postgresCascadeWrites,
+ )
 import Occam.Facts (StatementFacts (..), StatementUnit (..))
 import Occam.Frontend.Pipeline (parseFrontend)
 import Occam.Oracle.DuckDB (executeDuckDBCandidate)
@@ -894,7 +902,77 @@ postgresSemanticTests :: TestTree
 postgresSemanticTests =
     testGroup
         "PostgreSQL 18 semantic alignment"
-        [ testCase "multiple LIKE clauses snapshot columns and keep schema-only inputs" $ do
+        [ testCase "PostgreSQL foreign-key cascade follows the parent bound before search_path changes" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA a;"
+                        , "CREATE SCHEMA b;"
+                        , "CREATE TABLE a.p(k int PRIMARY KEY);"
+                        , "CREATE TABLE b.p(k int PRIMARY KEY);"
+                        , "SET search_path=a,b;"
+                        , "CREATE TABLE a.c(v int REFERENCES p(k) ON UPDATE CASCADE);"
+                        , "INSERT INTO a.p VALUES(1);"
+                        , "INSERT INTO b.p VALUES(1);"
+                        , "INSERT INTO a.c VALUES(1);"
+                        , "SET search_path=b,a;"
+                        , "UPDATE b.p SET k=9;"
+                        , "UPDATE a.p SET k=2;"
+                        , "SELECT v FROM a.c;"
+                        ]
+            (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 13
+            let cascades = postgresCascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "updating the bound parent changes the child" (IntSet.member 12 deps)
+            assertBool "same-named table update is independent" (not (IntSet.member 11 deps))
+            assertBool "no cascade from the decoy" (Map.notMember (StatementId 11) cascades)
+            assertEqual
+                "dump-facts includes the bound child's cascade"
+                [("a.c", UpdateWrite UpdateFilteredRows)]
+                [ (nameText (nameRefName (dataWriteTarget w)), dataWriteKind w)
+                | w <- Map.findWithDefault [] (StatementId 12) cascades
+                ]
+        , testCase "PostgreSQL ALTER-added foreign key follows relation and column renames" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA a;"
+                        , "CREATE SCHEMA b;"
+                        , "CREATE TABLE a.p(k int PRIMARY KEY);"
+                        , "CREATE TABLE b.p(k int PRIMARY KEY);"
+                        , "CREATE TABLE a.c(v int);"
+                        , "SET search_path=a,b;"
+                        , "ALTER TABLE a.c ADD CONSTRAINT link FOREIGN KEY(v) REFERENCES p(k) ON UPDATE CASCADE;"
+                        , "INSERT INTO a.p VALUES(1);"
+                        , "SET search_path=b,a;"
+                        , "ALTER TABLE a.p RENAME TO renamed;"
+                        , "ALTER TABLE a.renamed RENAME COLUMN k TO new_k;"
+                        , "INSERT INTO a.c VALUES(1);"
+                        , "UPDATE a.renamed SET new_k=2;"
+                        , "SELECT v FROM a.c;"
+                        ]
+            (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 14
+            let cascades = postgresCascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+                childCheck = Map.findWithDefault Set.empty (StatementId 12) (graphEdges graph)
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "child INSERT checks the bound parent's rows" (Set.member (StatementId 8) childCheck)
+            assertBool "renamed parent column triggers cascade" (IntSet.member 13 deps)
+            assertEqual "one bound child cascade" [UpdateWrite UpdateFilteredRows] $
+                map dataWriteKind (Map.findWithDefault [] (StatementId 13) cascades)
+        , testCase "PostgreSQL unresolved foreign-key parent never rebinds to a later table" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA off_path;"
+                        , "CREATE TABLE off_path.missing(k int PRIMARY KEY);"
+                        , "CREATE TABLE c(v int REFERENCES missing(k) ON UPDATE CASCADE);"
+                        , "CREATE TABLE missing(k int PRIMARY KEY);"
+                        , "UPDATE off_path.missing SET k=9;"
+                        , "UPDATE missing SET k=2;"
+                        , "SELECT v FROM c;"
+                        ]
+            (parsed, graph, _, _) <- parseAndSlice PostgreSQL sql 7
+            assertBool "unbound parent is fenced" (graphHasGlobalBarrier graph)
+            assertEqual "neither the off-path table nor the later relation binds" Map.empty $
+                postgresCascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+        , testCase "multiple LIKE clauses snapshot columns and keep schema-only inputs" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE a(x int);"

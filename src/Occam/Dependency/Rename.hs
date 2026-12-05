@@ -22,6 +22,7 @@ import Occam.Core.Schema (
     Constraint (..),
     DmlEvent (..),
     ForeignKey (..),
+    ForeignKeyParentBinding (..),
     Ident,
     IndexSchemaPlacement (..),
     Name (..),
@@ -35,7 +36,12 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (TriggerBody (..), TriggerEffect (..))
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (relationTouchKeys)
-import Occam.Dependency.Query (relationAllDeps, relationConstraintDeps, schemaPrefixDeps)
+import Occam.Dependency.Query (
+    foreignKeyParentKeys,
+    relationAllDeps,
+    relationConstraintDeps,
+    schemaPrefixDeps,
+ )
 import Occam.Dependency.Resolve (
     qualifyRenameName,
     resolvePermanentRelationKeys,
@@ -381,8 +387,18 @@ updateForeignKeyParents session resolutionCatalog oldKey newKey catalog
         newRef = NameRef (relationKeyName newKey) (relationKeyTemp newKey)
         adjust state
             | ForeignKeyConstraint foreignKey <- constraintValue state
-            , resolveRelationKeys session resolutionCatalog (foreignKeyParent foreignKey) == [oldKey] =
-                state {constraintValue = ForeignKeyConstraint (foreignKey {foreignKeyParent = newRef})}
+            , foreignKeyParentKeys session resolutionCatalog (constraintStateTable state) foreignKey == [oldKey] =
+                let binding = case foreignKeyParentBinding foreignKey of
+                        BoundParent _ -> BoundParent newRef
+                        other -> other
+                 in state
+                        { constraintValue =
+                            ForeignKeyConstraint
+                                foreignKey
+                                    { foreignKeyParent = newRef
+                                    , foreignKeyParentBinding = binding
+                                    }
+                        }
             | otherwise = state
 
 updatePartitionParents ::
@@ -539,7 +555,7 @@ renameForeignKeyParentColumn ::
     ConstraintState
 renameForeignKeyParentColumn session catalog key rename state
     | ForeignKeyConstraint foreignKey <- constraintValue state
-    , key `elem` resolveRelationKeys session catalog (foreignKeyParent foreignKey) =
+    , key `elem` foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey =
         let fk' = foreignKey {foreignKeyParentColumns = map rename (foreignKeyParentColumns foreignKey)}
          in state {constraintValue = ForeignKeyConstraint fk'}
     | otherwise = state

@@ -107,7 +107,11 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import GHC.Generics (Generic)
-import Occam.Core.Schema (Ident, Name (..))
+import Occam.Core.Schema (
+    DataWrite,
+    Ident,
+    Name (..),
+ )
 import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
@@ -298,6 +302,8 @@ data Eval = Eval
     , evalSessionTouched :: !Bool
     , evalVisitedTriggers :: !(Set TriggerKey)
     , evalVisitedWrites :: !(Set (RelationKey, WriteSignature))
+    , evalCapturedCascades :: !(Maybe [DataWrite])
+    -- ^ Enabled only for diagnostics; writes are accumulated in reverse order.
     , evalDropForeignKeyCheck :: !(Maybe Bool)
     -- ^ During SQLite implicit deletes, whether a row-dependent FK check was reached.
     , evalFrameId :: !(Maybe Int)
@@ -318,6 +324,7 @@ initialEval _ state =
         , evalSession = scanSession state
         , evalVisitedTriggers = Set.empty
         , evalVisitedWrites = Set.empty
+        , evalCapturedCascades = Nothing
         , evalDropForeignKeyCheck = Nothing
         , evalFrameId = frameId <$> listToMaybe (scanTransactions state)
         , evalTransactionActive = active
