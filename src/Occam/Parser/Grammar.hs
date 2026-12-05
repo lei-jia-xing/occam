@@ -33,6 +33,7 @@ module Occam.Parser.Grammar (
     TableValuedFuncPolicy (..),
     QueryGrammar (..),
     QueryTailStyle (..),
+    TableSampleStyle (..),
     SetOperationStyle (..),
     DmlGrammar (..),
     NamedArgStyle (..),
@@ -410,6 +411,14 @@ data SelectIntoMode
 data QueryTailStyle = TailMySQL | TailSQLite | TailPostgreSQL | TailDuckDB | TailClickHouse
     deriving (Eq, Ord, Show)
 
+-- | Table-source sampling syntax. Query-level sampling is a separate rule.
+data TableSampleStyle
+    = TableSampleNone
+    | TableSamplePostgreSQL
+    | TableSampleDuckDB
+    | TableSampleClickHouse
+    deriving (Eq, Ord, Show)
+
 -- | Dialect rules for grouping set operations and matching result columns.
 data SetOperationStyle = SetOperationsStandard | SetOperationsSQLite | SetOperationsDuckDB
     deriving (Eq, Ord, Show)
@@ -452,8 +461,7 @@ data QueryGrammar = QueryGrammar
     , qryFromOnly :: !Support
     , qryFromDescendantStar :: !Support
     , qryFromFinal :: !Support
-    , qryFromTableSample :: !Support
-    , qryFromSampleClickHouse :: !Support
+    , qryTableSampleStyle :: !TableSampleStyle
     , qryLateral :: !Support
     , qryTableFunctions :: !TableValuedFuncPolicy
     , qryJoinFull :: !Support
@@ -1061,8 +1069,7 @@ defaultBaseGrammar =
                 , qryFromOnly = Unsupported
                 , qryFromDescendantStar = Unsupported
                 , qryFromFinal = Unsupported
-                , qryFromTableSample = Unsupported
-                , qryFromSampleClickHouse = Unsupported
+                , qryTableSampleStyle = TableSampleNone
                 , qryLateral = Unsupported
                 , qryTableFunctions = TVFAny
                 , qryJoinFull = Native

@@ -594,9 +594,7 @@ visitTableRef :: (Located AST.Query -> EditM ()) -> Located AST.TableRef -> Edit
 visitTableRef visitQ (L _ tr) = do
     visitTableSource (AST.tableRefSource tr)
     forM_ (AST.tableRefSample tr) \(L _ sample) -> do
-        visitExpr visitQ (AST.tableSampleAmount sample)
-        traverse_ (visitExpr visitQ) (AST.tableSampleRepeatable sample)
-        traverse_ (visitExpr visitQ) (AST.tableSampleOffset sample)
+        traverse_ (visitExpr visitQ) (AST.tableSampleExpressions sample)
     forM_ (AST.tableRefJoins tr) \(L _ jc) -> do
         case AST.joinTarget jc of
             AST.JoinTargetTable targetRef -> visitTableRef visitQ targetRef

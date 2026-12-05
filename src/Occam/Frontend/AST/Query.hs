@@ -27,6 +27,7 @@ module Occam.Frontend.AST.Query (
     TableRef (..),
     SqliteIndexHint (..),
     TableSample (..),
+    tableSampleExpressions,
     TableSource (..),
     JoinClause (..),
     JoinKind (..),
@@ -44,6 +45,7 @@ module Occam.Frontend.AST.Query (
 ) where
 
 import Data.ByteString (ByteString)
+import Data.Maybe (maybeToList)
 import Occam.Frontend.AST.Expr
 import {-# SOURCE #-} Occam.Frontend.AST.Statement (Statement)
 import Occam.Frontend.Span (Located (..))
@@ -272,18 +274,23 @@ data TableRef = TableRef
 data SqliteIndexHint = IndexedBy !(Located NamePart) | NotIndexed
     deriving (Eq, Show)
 
-{- | A TABLESAMPLE clause.  'tableSamplePercent' records a trailing @%@ on
-the amount so @50%@ and @50@ remain distinguishable; the amount span covers
-only the expression itself.
+{- | The PostgreSQL form keeps its qualified method, arguments and repeatable seed.
+The DuckDB/ClickHouse form keeps the existing amount, unit, seed and offset.
 -}
-data TableSample = TableSample
-    { tableSampleMethod :: !(Located ByteString)
-    , tableSampleAmount :: !(Located Expr)
-    , tableSamplePercent :: !Bool
-    , tableSampleRepeatable :: !(Maybe (Located Expr))
-    , tableSampleOffset :: !(Maybe (Located Expr))
-    }
+data TableSample
+    = PostgreSQLTableSample !(Located Name) ![Located Expr] !(Maybe (Located Expr))
+    | TableSample
+        !(Located ByteString)
+        !(Located Expr)
+        !Bool
+        !(Maybe (Located Expr))
+        !(Maybe (Located Expr))
     deriving (Eq, Show)
+
+-- | Every sampling expression, in source order.
+tableSampleExpressions :: TableSample -> [Located Expr]
+tableSampleExpressions (PostgreSQLTableSample _ args seed) = args ++ maybeToList seed
+tableSampleExpressions (TableSample _ amount _ seed offset) = amount : maybeToList seed ++ maybeToList offset
 
 -- | Table name, subquery, VALUES, function call, parenthesized FROM, or LATERAL.
 data TableSource

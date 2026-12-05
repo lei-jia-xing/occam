@@ -338,9 +338,7 @@ foldQueryExprs step q st0 =
             AST.TableSourceParens fc -> foldFrom a fc
             AST.TableSourceLateral (L _ inner) -> foldTableSource a inner
         foldSample a smp =
-            let a1 = step (locValue (AST.tableSampleAmount smp)) a
-                a2 = maybe a1 (flip step a1 . locValue) (AST.tableSampleRepeatable smp)
-             in maybe a2 (flip step a2 . locValue) (AST.tableSampleOffset smp)
+            Foldable.foldl' (\acc (L _ expr) -> step expr acc) a (AST.tableSampleExpressions smp)
         foldJoin a (L _ j) =
             let a1 = case AST.joinTarget j of
                     AST.JoinTargetTable (L _ tr) -> foldTableRef a tr

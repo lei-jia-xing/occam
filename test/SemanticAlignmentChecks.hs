@@ -1007,7 +1007,22 @@ postgresSemanticTests :: TestTree
 postgresSemanticTests =
     testGroup
         "PostgreSQL 18 semantic alignment"
-        [ testCase "zero-column SELECT still depends on source rows and predicate writes" $ do
+        [ testCase "TABLESAMPLE arguments and repeatable seed retain their reads" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE rows_to_sample(a INT);"
+                        , "INSERT INTO rows_to_sample VALUES (1),(2);"
+                        , "CREATE TABLE parameters(p INT,s INT);"
+                        , "INSERT INTO parameters VALUES (0,0);"
+                        , "UPDATE parameters SET p=100;"
+                        , "UPDATE parameters SET s=42;"
+                        , "SELECT a FROM rows_to_sample TABLESAMPLE BERNOULLI ((SELECT p FROM parameters)) REPEATABLE ((SELECT s FROM parameters));"
+                        ]
+            (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 7
+            assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "no parse fence needed" (not (graphHasGlobalBarrier graph))
+            assertBool "sample reads the rowset, argument and seed" (all (`IntSet.member` deps) [2, 5, 6])
+        , testCase "zero-column SELECT still depends on source rows and predicate writes" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE t(id INT, enabled BOOL);"

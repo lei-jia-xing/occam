@@ -933,35 +933,50 @@ dialectAstTests =
             assertEqual "pivot ON count" 1 (length (pivotOn pivot))
             assertEqual "pivot IN count" 2 (length (pivotIn pivot))
             assertEqual "pivot GROUP BY count" 1 (length (pivotGroupBy pivot))
-        , testCase "PostgreSQL TABLESAMPLE keeps amount, seed, and exact spans" $ do
-            let sql = BSC.pack "SELECT a FROM t TABLESAMPLE SYSTEM (10) REPEATABLE (42);"
+        , testCase "PostgreSQL TABLESAMPLE keeps the qualified method, expressions and seed" $ do
+            let sql = "SELECT q.a FROM t q TABLESAMPLE pg_catalog.system (10 + 1, 100 % 7) REPEATABLE (40 + 2);"
             tableRef <- expectSingleFromRef =<< parseSelect postgresqlProfile sql
-            L sampleSpan (TableSample method amount percent repeatable _offset) <-
-                expectJust "expected a TABLESAMPLE clause" (tableRefSample tableRef)
-            assertEqual "sample span" (ByteSpan 16 55) sampleSpan
-            assertSlice sql sampleSpan "TABLESAMPLE SYSTEM (10) REPEATABLE (42)"
-            assertEqual "method" "SYSTEM" (locValue method)
-            assertEqual "method span" (ByteSpan 28 34) (locSpan method)
-            assertEqual "percent flag" False percent
-            assertEqual "amount span" (ByteSpan 36 38) (locSpan amount)
-            assertSlice sql (locSpan amount) "10"
-            seed <- expectJust "expected a REPEATABLE seed" repeatable
-            assertEqual "seed span" (ByteSpan 52 54) (locSpan seed)
-            assertSlice sql (locSpan seed) "42"
-        , testCase "PostgreSQL TABLESAMPLE percent suffix is structural" $ do
-            let sql = BSC.pack "SELECT a FROM t TABLESAMPLE BERNOULLI (50%) REPEATABLE (42);"
-            tableRef <- expectSingleFromRef =<< parseSelect postgresqlProfile sql
-            L sampleSpan (TableSample method amount percent repeatable _offset) <-
-                expectJust "expected a TABLESAMPLE clause" (tableRefSample tableRef)
-            assertEqual "sample span" (ByteSpan 16 59) sampleSpan
-            assertSlice sql sampleSpan "TABLESAMPLE BERNOULLI (50%) REPEATABLE (42)"
-            assertEqual "method" "BERNOULLI" (locValue method)
-            assertEqual "method span" (ByteSpan 28 37) (locSpan method)
-            assertEqual "percent flag" True percent
-            assertEqual "amount span" (ByteSpan 39 41) (locSpan amount)
-            assertSlice sql (locSpan amount) "50"
-            seed <- expectJust "expected a REPEATABLE seed" repeatable
-            assertSlice sql (locSpan seed) "42"
+            assertBool "alias precedes sampling" (isJust (tableRefAlias tableRef))
+            sample <- expectJust "expected a TABLESAMPLE clause" (tableRefSample tableRef)
+            case sample of
+                L sampleSpan (PostgreSQLTableSample (L methodSpan (Name [L _ schema, L _ method])) args (Just seed)) -> do
+                    assertSlice sql sampleSpan "TABLESAMPLE pg_catalog.system (10 + 1, 100 % 7) REPEATABLE (40 + 2)"
+                    assertSlice sql methodSpan "pg_catalog.system"
+                    assertEqual "name components" ["pg_catalog", "system"] (map namePartRaw [schema, method])
+                    case args of
+                        [L addSpan (ExprBinary OpAdd _ _), L modSpan (ExprBinary OpMod _ _)] -> do
+                            assertSlice sql addSpan "10 + 1"
+                            assertSlice sql modSpan "100 % 7"
+                        other -> assertFailure ("expected two complete expressions: " <> show other)
+                    assertSlice sql (locSpan seed) "40 + 2"
+                    assertEqual "visitor order" (args ++ [seed]) (tableSampleExpressions (locValue sample))
+                other -> assertFailure (show other)
+        , testCase "PostgreSQL TABLESAMPLE rejects missing syntax and misplaced clauses"
+            $ forM_
+                [ ("SELECT a FROM t TABLESAMPLE (10);", "(")
+                , ("SELECT a FROM t TABLESAMPLE SYSTEM 10;", "10")
+                , ("SELECT a FROM t TABLESAMPLE BERNOULLI (50%) REPEATABLE (42);", ")")
+                , ("SELECT a FROM t TABLESAMPLE SYSTEM ();", ")")
+                , ("SELECT a FROM t TABLESAMPLE SYSTEM (100) AS q;", "AS")
+                , ("SELECT a FROM (SELECT a FROM t) q TABLESAMPLE SYSTEM (100);", "TABLESAMPLE")
+                ]
+            $ \(sql, token) ->
+                case parseScript postgresqlProfile sql of
+                    Left err -> do
+                        assertEqual "error kind" ParseUnexpectedToken (parseErrorKind err)
+                        assertSlice sql (parseErrorSpan err) token
+                    Right parsed -> assertFailure ("unexpected sampling syntax: " <> show parsed)
+        , testCase "DuckDB TABLESAMPLE retains its percent unit" $ do
+            let sql = "SELECT a FROM t TABLESAMPLE BERNOULLI (50%) REPEATABLE (42);"
+            tableRef <- expectSingleFromRef =<< parseSelect duckdbProfile sql
+            sample <- expectJust "expected a TABLESAMPLE clause" (tableRefSample tableRef)
+            case sample of
+                L sampleSpan (TableSample method amount True (Just seed) Nothing) -> do
+                    assertSlice sql sampleSpan "TABLESAMPLE BERNOULLI (50%) REPEATABLE (42)"
+                    assertSlice sql (locSpan method) "BERNOULLI"
+                    assertSlice sql (locSpan amount) "50"
+                    assertSlice sql (locSpan seed) "42"
+                other -> assertFailure (show other)
         , testCase "GROUPING SETS keeps the empty set as GroupByParens []" $ do
             let sql = BSC.pack "SELECT a FROM t GROUP BY GROUPING SETS ((a), ());"
             core <- parseSelect postgresqlProfile sql

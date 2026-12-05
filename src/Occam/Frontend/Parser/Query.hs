@@ -48,6 +48,7 @@ import Occam.Parser.Grammar (
     SelectIntoMode (..),
     SelectTrailingCommaRule (..),
     SetOperationStyle (..),
+    TableSampleStyle (..),
     TableValuedFuncPolicy (..),
     ValuesRowStyle (..),
     isSupported,
@@ -796,20 +797,21 @@ parseTableRef = withLocated do
                     pure True
                 Nothing -> pure False
         _ -> pure False
-    sample1 <- parseTableSample
+    sampleStyle <- asksGrammar (qryTableSampleStyle . gramQuery)
+    let sampleParser = parseTableSample sampleStyle source
+    sample1 <- if sampleStyle == TableSamplePostgreSQL then pure Nothing else sampleParser
     alias <- parseOptionalAlias True
     indexHint <- case locValue source of
         TableSourceName _ -> parseSqliteIndexHint
         _ -> pure Nothing
     sample2 <- case sample1 of
         Just _ -> pure Nothing
-        Nothing -> parseTableSample
+        Nothing -> sampleParser
     finalFlag <-
         isJust
             <$> whenWordTok "FINAL" \tok ->
                 requireSupport (qryFromFinal . gramQuery) (locSpan tok) "FINAL modifier" $> ()
-    chSample <- allowSupport (qryFromSampleClickHouse . gramQuery)
-    sample3 <- if chSample then parseTableSample else pure Nothing
+    sample3 <- if sampleStyle == TableSampleClickHouse then sampleParser else pure Nothing
     joins <- manyWhile isJoinStart parseJoinClause
     pure
         ( TableRef
@@ -850,13 +852,22 @@ parseSqliteIndexHint = do
             pure Nothing
         else pure Nothing
 
-parseTableSample :: P (Maybe (Located TableSample))
-parseTableSample = do
-    chSample <- allowSupport (qryFromSampleClickHouse . gramQuery)
-    if chSample then parseClickHouseSample else parseTablesample
+parseTableSample :: TableSampleStyle -> Located TableSource -> P (Maybe (Located TableSample))
+parseTableSample style source = case style of
+    TableSamplePostgreSQL -> whenWordTok "TABLESAMPLE" \tok -> do
+        case locValue source of
+            TableSourceName _ -> pure ()
+            _ -> throwParse ParseUnexpectedToken (locSpan tok) "TABLESAMPLE requires a named relation"
+        method <- parseName
+        args <- parseParenList parseExpr
+        seed <- whenWord "REPEATABLE" (inParens parseExpr)
+        locatedSpanning (locSpan tok) (PostgreSQLTableSample method args seed)
+    TableSampleDuckDB -> parseDuckDBSample
+    TableSampleClickHouse -> parseClickHouseSample
+    TableSampleNone -> whenWordTok "TABLESAMPLE" \tok ->
+        throwParse ParseUnsupported (locSpan tok) "TABLESAMPLE is not supported in this dialect"
     where
-        parseTablesample = whenWordTok "TABLESAMPLE" \tok -> do
-            _ <- requireSupport (qryFromTableSample . gramQuery) (locSpan tok) "TABLESAMPLE"
+        parseDuckDBSample = whenWordTok "TABLESAMPLE" \tok -> do
             mw <- currentWord
             method <- case mw of
                 Just (mTok, w) -> advanceTok $> L (locSpan mTok) w
