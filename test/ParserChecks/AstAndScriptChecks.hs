@@ -1094,6 +1094,82 @@ duckdbPrefixAliasTests =
             assertSlice sql colon ":"
             assertEqual "no column aliases" [] (aliasColumns a)
 
+clickhouseOrderFillTests :: TestTree
+clickhouseOrderFillTests =
+    testGroup
+        "ClickHouse ORDER BY WITH FILL"
+        [ testCase "per-key AST retains mixed keys, option spans, and separate LIMIT/OFFSET" $ do
+            let sql =
+                    "SELECT n,p,z FROM t ORDER BY n DESC NULLS LAST WITH FILL FROM 9 TO 1 STEP -2, p, z WITH FILL STEP 2 LIMIT 2 OFFSET 1;"
+            q <- queryFor sql
+            assertBool "query fills rows" (queryHasOrderFill q)
+            case queryOrderBy q of
+                Just (L _ (OrderByExpressions [L firstSp first, L _ middle, L lastSp final])) -> do
+                    assertSlice sql firstSp "n DESC NULLS LAST WITH FILL FROM 9 TO 1 STEP -2"
+                    assertSlice sql lastSp "z WITH FILL STEP 2"
+                    assertEqual "sort direction" (Just SortDescending) (orderDirection (locValue (queryOrderKey first)))
+                    assertEqual "middle key remains ordinary" Nothing (queryOrderFill middle)
+                    L fillSp firstFill <- expectJust "FILL on n" (queryOrderFill first)
+                    assertSlice sql fillSp "WITH FILL FROM 9 TO 1 STEP -2"
+                    forM_
+                        [(orderFillFrom firstFill, "9"), (orderFillTo firstFill, "1"), (orderFillStep firstFill, "-2")]
+                        \(value, target) -> do
+                            L sp _ <- expectJust "FILL value" value
+                            assertSlice sql sp target
+                    L _ lastFill <- expectJust "FILL on z" (queryOrderFill final)
+                    assertEqual "omitted bounds" (Nothing, Nothing) (orderFillFrom lastFill, orderFillTo lastFill)
+                    L stepSp _ <- expectJust "second STEP" (orderFillStep lastFill)
+                    assertSlice sql stepSp "2"
+                    assertEqual
+                        "all expressions in source order"
+                        ["n", "9", "1", "-2", "p", "z", "2"]
+                        [BSC.take (end - start) (BSC.drop start sql) | L (ByteSpan start end) _ <- queryOrderExpressions q]
+                other -> assertFailure (show other)
+            assertBool
+                "LIMIT and OFFSET belong to the query tail"
+                (isJust (queryLimit q) && isJust (queryOffset q))
+        , testCase "FILL accepts intervals and a quoted ALL key" $ do
+            let sql = "SELECT d FROM t ORDER BY d WITH FILL STEP INTERVAL 1 DAY, \"ALL\" WITH FILL;"
+            q <- queryFor sql
+            case queryOrderBy q of
+                Just (L _ (OrderByExpressions [L _ first, L _ second])) -> do
+                    L _ fill <- expectJust "interval fill" (queryOrderFill first)
+                    L sp _ <- expectJust "interval STEP" (orderFillStep fill)
+                    assertSlice sql sp "INTERVAL 1 DAY"
+                    assertBool "quoted ALL is a key" (isJust (queryOrderFill second))
+                other -> assertFailure (show other)
+        , testCase "a later unquoted ALL is an ordinary sort key" $ do
+            let sql = "SELECT n,p FROM t ORDER BY n, ALL WITH FILL FROM 0 TO 3;"
+            q <- queryFor sql
+            case queryOrderBy q of
+                Just (L _ (OrderByExpressions [L _ first, L sp second])) -> do
+                    assertEqual "leading key has no FILL" Nothing (queryOrderFill first)
+                    assertBool "later ALL has its own FILL" (isJust (queryOrderFill second))
+                    assertSlice sql sp "ALL WITH FILL FROM 0 TO 3"
+                other -> assertFailure (show other)
+        , testCase "option order and query placement are explicit" $ do
+            forM_
+                [ ("SELECT n FROM t ORDER BY n WITH FILL STEP 1 TO 5;", ParseUnexpectedToken, "TO")
+                , ("SELECT n FROM t ORDER BY n WITH FILL FROM 0 FROM 1;", ParseUnexpectedToken, "FROM")
+                , ("SELECT n FROM t ORDER BY n WITH FILL STALENESS 2;", ParseUnsupported, "STALENESS")
+                , ("SELECT n,p FROM t ORDER BY n WITH FILL, p INTERPOLATE (p);", ParseUnsupported, "INTERPOLATE")
+                , ("SELECT n FROM t ORDER BY ALL WITH FILL;", ParseUnexpectedToken, "WITH")
+                , ("SELECT sum(n) OVER (ORDER BY n WITH FILL) FROM t;", ParseUnexpectedToken, "WITH")
+                ]
+                \(sql, kind, word) -> reject clickhouseProfile sql kind word
+            reject postgresqlProfile "SELECT n FROM t ORDER BY n WITH FILL;" ParseUnexpectedToken "WITH"
+        ]
+    where
+        queryFor sql =
+            parseSingle clickhouseProfile sql >>= \case
+                L _ (StatementQuery (L _ q)) -> pure q
+                other -> assertFailure (show other)
+        reject profile sql kind word = case parseScript profile sql of
+            Left err -> do
+                assertEqual "error kind" kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) word
+            Right parsed -> assertFailure ("unexpected FILL: " <> show parsed)
+
 fetchStyleTests :: TestTree
 fetchStyleTests =
     testGroup
@@ -1256,6 +1332,7 @@ dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
         [ duckdbFilterTests
+        , clickhouseOrderFillTests
         , fetchStyleTests
         , duckdbLimitPercentTests
         , duckdbPrefixAliasTests
@@ -1381,7 +1458,7 @@ dialectAstTests =
             quoted <- parseSingle duckdbProfile "SELECT x FROM t ORDER BY \"all\";"
             case locValue quoted of
                 StatementQuery (L _ query) -> case queryOrderBy query of
-                    Just (L _ (OrderByExpressions [L _ item])) -> assertColumn "\"all\"" (orderExpr item)
+                    Just (L _ (OrderByExpressions [L _ (QueryOrderItem (L _ item) Nothing)])) -> assertColumn "\"all\"" (orderExpr item)
                     other -> assertFailure ("expected an ordinary quoted sort column, got " ++ show other)
                 other -> assertFailure ("expected a query, got " ++ show other)
         , testCase "DuckDB E'...' literal keeps its escape-literal lexical kind" $ do

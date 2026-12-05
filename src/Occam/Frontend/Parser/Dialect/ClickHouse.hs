@@ -83,6 +83,7 @@ clickhouseGrammar =
                 , qrySettings = Native
                 , qryFormat = Native
                 , qryWithTotals = Native
+                , qryOrderByWithFill = Native
                 , qryLimitBy = Native
                 , qryQualify = Native
                 , qryLimitComma = Native

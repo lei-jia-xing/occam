@@ -270,7 +270,7 @@ foldQueryExprs :: (AST.Expr -> s -> s) -> AST.Query -> s -> s
 foldQueryExprs step q st0 =
     let s1 = maybe st0 (flip foldWith st0 . locValue) (AST.queryWith q)
         s2 = foldQueryBody (locValue (AST.queryBody q)) s1
-        s3 = Foldable.foldl' (\a (L _ oi) -> step (locValue (AST.orderExpr oi)) a) s2 (AST.queryOrderItems q)
+        s3 = Foldable.foldl' (\a (L _ e) -> step e a) s2 (AST.queryOrderExpressions q)
         s4 = maybe s3 (flip foldLimit s3 . locValue) (AST.queryLimit q)
         s4b = maybe s4 (flip foldLimitBy s4 . locValue) (AST.queryLimitBy q)
         s5 = maybe s4b (flip step s4b . locValue) (AST.queryOffset q)

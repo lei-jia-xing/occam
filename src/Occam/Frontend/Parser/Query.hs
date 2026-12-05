@@ -191,8 +191,14 @@ parseQueryTail body = do
                 then do
                     _ <- expectWordCI "ALL"
                     OrderByAll <$> parseSortDirection <*> parseNullsOrder
-                else OrderByExpressions <$> parseCommaSeparated (parseQueryOrderItem hasOrderByAll)
+                else do
+                    first <- parseQueryOrderItem hasOrderByAll True
+                    rest <- manyPrefix (matchTok TokComma) (parseQueryOrderItem hasOrderByAll False)
+                    pure (OrderByExpressions (first : rest))
         locatedSpanning (locSpan tok) ordering
+    when (maybe False (orderingHasFill . locValue) order) $
+        void $ whenWordTok "INTERPOLATE" \tok ->
+            throwParse ParseUnsupported (locSpan tok) "ORDER BY WITH FILL INTERPOLATE is not modeled"
     earlyLocks <- if style == TailPostgreSQL then parseLocks style else pure []
     (limitClause, limitBy, offset, fetch) <- parsePagination style
     intoBeforeLocks <- if style == TailMySQL then parseInto else pure Nothing
@@ -206,11 +212,30 @@ parseQueryTail body = do
         pure (settings, fmt)
     pure (QueryTailInfo order limitClause limitBy offset fetch locks settings format into)
     where
-        parseQueryOrderItem allowsAll = do
+        parseQueryOrderItem allowsAll leading = withLocated do
             when allowsAll $ do
                 startsAll <- wordIsCurrent "ALL"
                 when startsAll (unexpectedHere "ORDER BY ALL cannot be combined with other sort items")
-            parseOrderItem
+            key <- parseOrderItem
+            fillEnabled <- allowSupport (qryOrderByWithFill . gramQuery)
+            startsFill <-
+                if fillEnabled then (&&) <$> wordIsCurrent "WITH" <*> wordIsAt 1 "FILL" else pure False
+            when (leading && startsFill) $
+                case locValue (orderExpr (locValue key)) of
+                    ExprColumn (L _ (Name [L _ (NamePart raw False)]))
+                        | asciiEqCI "ALL" raw -> unexpectedHere "ORDER BY ALL does not accept WITH FILL"
+                    _ -> pure ()
+            fill <- if startsFill then Just <$> parseOrderFill else pure Nothing
+            pure (QueryOrderItem key fill)
+
+        parseOrderFill = withLocated do
+            _ <- expectWordsCI ["WITH", "FILL"]
+            from <- whenWord "FROM" parseExpr
+            to <- whenWord "TO" parseExpr
+            step <- whenWord "STEP" parseExpr
+            void $ whenWordTok "STALENESS" \tok ->
+                throwParse ParseUnsupported (locSpan tok) "ORDER BY WITH FILL STALENESS is not modeled"
+            pure (OrderFill from to step)
 
         parseLocks TailPostgreSQL = manyWhile (wordIsCurrent "FOR") parseForClause
         parseLocks tailStyle = do

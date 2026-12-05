@@ -47,6 +47,7 @@ import Occam.Core (
     TruncateBehavior (TruncateCascade),
     TruncateIdentity (RestartIdentity),
     UpdateScope (..),
+    ViewDef (viewColumnLineage, viewSources),
     WriteKind (..),
     dataWriteColumns,
     dataWriteKind,
@@ -96,6 +97,7 @@ tests extraOracles =
           , mysqlStraightJoinDependencyTests
           , mysqlShareModeEditTests
           , clickhouseMergeModelTests
+          , clickhouseOrderFillModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
             ++ [mariadbSemanticTests srv | Just srv <- [oracleMariaDB extraOracles]]
@@ -2644,11 +2646,87 @@ clickhouseMergeModelTests =
                 (map barrierReason (factBarriers facts))
         ]
 
+clickhouseOrderFillCases :: [(String, [ByteString], T.Text)]
+clickhouseOrderFillCases =
+    [ ("ties and pagination", [fill <> " LIMIT 3 OFFSET 1;"], "0\t9\n1\t0\n2\t8")
+    ,
+        ( "ordinary view"
+        , ["CREATE VIEW filled AS " <> fill <> ";", "SELECT k,p FROM filled ORDER BY k,p;"]
+        , allRows
+        )
+    ,
+        ( "CTAS"
+        , ["CREATE TABLE filled ENGINE=Memory AS " <> fill <> ";", "SELECT k,p FROM filled ORDER BY k,p;"]
+        , allRows
+        )
+    ,
+        ( "empty nested input"
+        , ["SELECT count(*) FROM (" <> input <> " WHERE 0" <> sorting <> ") nested;"]
+        , "4"
+        )
+    ]
+    where
+        input = "SELECT k,p FROM src"
+        sorting = " ORDER BY k WITH FILL FROM 0 TO CAST((SELECT max(n) FROM bounds) AS UInt64) STEP 1, p"
+        fill = input <> sorting
+        allRows = "0\t7\n0\t9\n1\t0\n2\t8\n3\t0"
+
+clickhouseOrderFillSetup :: [ByteString]
+clickhouseOrderFillSetup =
+    [ "CREATE TABLE src(k UInt64,p UInt64) ENGINE=Memory;"
+    , "INSERT INTO src VALUES (0,9),(0,7),(2,8);"
+    , "CREATE TABLE bounds(n UInt64) ENGINE=Memory;"
+    , "INSERT INTO bounds VALUES (4);"
+    , "CREATE TABLE noise(z UInt64) ENGINE=Memory;"
+    ]
+
+clickhouseOrderFillModelTests :: TestTree
+clickhouseOrderFillModelTests =
+    testGroup
+        "ClickHouse ORDER BY WITH FILL dependencies"
+        ( testCase
+            "EXISTS with FILL is a data read, not a plain row-existence shortcut"
+            ( do
+                let sql =
+                        "CREATE TABLE src(k UInt64) ENGINE=Memory; SELECT EXISTS (SELECT 1 FROM src ORDER BY k WITH FILL FROM 0 TO 3);"
+                (parsed, _, _, _) <- parseAndSlice ClickHouse sql 2
+                facts <- singleUnitFacts parsed 2
+                assertEqual "empty input can still produce rows" [ReadData] [readMode r | ReadOp r <- factOps facts]
+            )
+            : [ testCase scenario $ do
+                    let sql = BSC.unlines (clickhouseOrderFillSetup ++ stmts)
+                        root = length clickhouseOrderFillSetup + length stmts
+                    (parsed, _, deps, _) <- parseAndSlice ClickHouse sql root
+                    assertBool "every unit parses" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "keep fill bound's insert" (IntSet.member 4 deps)
+                    assertBool "leave out unrelated table" (not (IntSet.member 5 deps))
+                    if scenario == "ordinary view"
+                        then do
+                            facts <- singleUnitFacts parsed 6
+                            case [v | DefineViewOp v <- factOps facts] of
+                                [view] -> do
+                                    assertEqual "synthesized values do not have plain column lineage" [] (viewColumnLineage view)
+                                    assertBool "view retains bound source" (any readsBounds (viewSources view))
+                                other -> assertFailure (show other)
+                        else pure ()
+              | (scenario, stmts, _) <- clickhouseOrderFillCases
+              ]
+        )
+    where
+        readsBounds = (== "bounds") . nameText . nameRefName . readSource
+
 clickhouseSemanticTests :: TestTree
 clickhouseSemanticTests =
     testGroup
         "ClickHouse 26.8 vs clickhouse local live semantic alignment"
-        [ testCase "Merge reads matching tables and rows created after its declaration" $ do
+        [ testCase "ClickHouse ORDER BY WITH FILL live slices preserve synthesized rows" $
+            forM_ clickhouseOrderFillCases \(scenario, stmts, expected) -> do
+                let sql = BSC.unlines (clickhouseOrderFillSetup ++ stmts)
+                    root = length clickhouseOrderFillSetup + length stmts
+                (_, _, _, sliceSql) <- parseAndSlice ClickHouse sql root
+                assertEqual (scenario <> " original") expected =<< execClickHouseOrFail sql
+                assertEqual (scenario <> " slice") expected =<< execClickHouseOrFail sliceSql
+        , testCase "Merge reads matching tables and rows created after its declaration" $ do
             original <- execClickHouseOrFail clickhouseMergeLiveSQL
             assertEqual "live Merge returns all matching source rows" "1\n2\n3" original
             (_, _, _, sliceSql) <- parseAndSlice ClickHouse clickhouseMergeLiveSQL 8

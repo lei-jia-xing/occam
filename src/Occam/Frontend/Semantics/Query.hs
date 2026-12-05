@@ -715,7 +715,7 @@ visitQuery q = do
     when (nested == 0) (recordTableCommands (locSpan (AST.queryBody q)) (locValue (AST.queryBody q)))
     traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.queryWith q))
     visitQueryBody (locValue (AST.queryBody q))
-    traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.queryOrderItems q)
+    traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
     forM_ (AST.queryLimit q) \(L _ lim) -> do
         visitLocatedExpr (AST.limitFirst lim)
         traverse_ visitLocatedExpr (AST.limitSecond lim)
@@ -1484,7 +1484,9 @@ extractViewLineage ::
     [ByteSpan] ->
     ([Core.ViewColumnLineage], [Core.SourceColumn])
 extractViewLineage ctx query mExplicitCols visitor excluded
-    | isJust (AST.queryWith query) = ([], [])
+    -- A synthesized value is not necessarily the value of its projection
+    -- expression on any input row. Retain the complete recorded reads.
+    | isJust (AST.queryWith query) || AST.queryHasOrderFill query = ([], [])
     | AST.QueryBodySelect sc <- locValue (AST.queryBody query)
     , Just (AST.FromClause fromRefs) <- AST.selectFrom sc
     , not (null fromRefs)
@@ -1555,7 +1557,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
                 Just (L _ AST.OrderByAll {}) -> projectionParts
                 _ ->
                     concat
-                        <$> traverse (collectExprColParts ctx . locValue . AST.orderExpr . locValue) (AST.queryOrderItems query)
+                        <$> traverse (collectExprColParts ctx . locValue) (AST.queryOrderExpressions query)
             pure (p1 ++ p2 ++ p3 ++ p4 ++ p5)
 
         collectFromJoinParts (L _ tr) = concat <$> traverse (collectJoinParts . locValue) (AST.tableRefJoins tr)
