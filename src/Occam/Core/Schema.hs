@@ -158,6 +158,7 @@ data OnCommitAction = OnCommitDeleteRows | OnCommitDrop
 data ColumnDef = ColumnDef
     { columnName :: !Ident
     , columnNotNull :: !Bool
+    -- ^ Known non-null stored values, not necessarily a syntactic NOT NULL clause.
     , columnHasDefault :: !Bool
     , columnGenerated :: !Bool
     , columnGeneratedInputs :: ![Ident]
