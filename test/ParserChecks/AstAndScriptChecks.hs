@@ -14,6 +14,7 @@ import Data.List (isPrefixOf, sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import FrontendAstInvariants (validateStatementInvariants)
+import JoinContractFixtures qualified as Join
 import Occam.Frontend.Parser
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Frontend.Splitter (countSQLStatements, splitSQL)
@@ -911,11 +912,17 @@ duckdbFilterJoinTests =
                     assertEqual "following join" JoinLeft (joinKind trailing)
                     assertEqual "natural constraint is implicit" Nothing (joinConstraint semi)
                 other -> assertFailure (show other)
-        , testCase "conditionless DuckDB joins reduce left, but a required condition can follow the RHS join" $ do
+        , testCase "JOIN contract: conditionless joins reduce left; ON may follow an RHS join" $ do
             forM_ [("CROSS JOIN", JoinCross), ("NATURAL JOIN", JoinInner), ("POSITIONAL JOIN", JoinPositional)] \(prefix, kind) -> do
-                let sql = "SELECT * FROM a " <> prefix <> " b SEMI JOIN c ON a.k=c.z;"
+                let sql = Join.chainQuery prefix
                 ref <- expectSingleFromRef =<< parseSelect duckdbProfile sql
                 assertEqual "left-to-right chain" [kind, JoinSemi] (map (joinKind . locValue) (tableRefJoins ref))
+                case tableRefJoins ref of
+                    [L first lhs, L second _] -> do
+                        assertEqual "NATURAL is explicit" (prefix == "NATURAL JOIN") (joinNatural lhs)
+                        assertSlice sql first (prefix <> " b")
+                        assertSlice sql second "SEMI JOIN c ON a.k=c.z"
+                    other -> assertFailure (show other)
             ref <-
                 expectSingleFromRef
                     =<< parseSelect duckdbProfile "SELECT * FROM a JOIN b SEMI JOIN c ON b.k=c.k ON a.k=b.k;"
@@ -924,13 +931,38 @@ duckdbFilterJoinTests =
                     assertEqual "outer JOIN waits for ON" JoinInner (joinKind outer)
                     assertEqual "inner filtering input" [JoinSemi] (map (joinKind . locValue) (tableRefJoins rhs))
                 other -> assertFailure (show other)
-        , testCase "empty/missing conditions, invalid combinations and alias holes fail explicitly" $ do
+        , testCase "JOIN contract: USING has a quoted key token" $ do
+            let sql = Join.filteringQuery "SEMI"
+            ref <- expectSingleFromRef =<< parseSelect duckdbProfile sql
+            case map (joinConstraint . locValue) (tableRefJoins ref) of
+                [Just (JoinUsing [L keySpan (NamePart _ True)])] -> assertSlice sql keySpan "\"id\""
+                other -> assertFailure (show other)
+        , testCase "JOIN contract: group alias and ON expressions attach at distinct levels" $ do
+            let sql = Join.groupedQuery
+            ref <- expectSingleFromRef =<< parseSelect duckdbProfile sql
+            case map locValue (tableRefJoins ref) of
+                [j]
+                    | JoinSemi <- joinKind j
+                    , JoinTargetTable (L _ rhs) <- joinTarget j
+                    , Just (JoinOn outer) <- joinConstraint j -> do
+                        alias <- expectJust "right group alias" (tableRefAlias rhs)
+                        assertSlice sql (locSpan (aliasName (locValue alias))) "g"
+                        assertSlice sql (locSpan outer) "a.id=g.k"
+                        case tableRefSource rhs of
+                            L sp (TableSourceParens (FromClause [L _ grouped])) -> do
+                                assertSlice sql sp "(b INNER JOIN c ON b.inner_key=c.inner_key)"
+                                case map (joinConstraint . locValue) (tableRefJoins grouped) of
+                                    [Just (JoinOn inner)] -> assertSlice sql (locSpan inner) "b.inner_key=c.inner_key"
+                                    other -> assertFailure (show other)
+                            other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        , testCase "JOIN contract: invalid shapes fail at the required condition or offending token" $ do
             case parseScript duckdbProfile "SELECT * FROM a SEMI JOIN b;" of
                 Left err -> assertEqual "required join condition" ParseUnexpectedEnd (parseErrorKind err)
                 Right parsed -> assertFailure (show parsed)
             forM_
                 [ ("SELECT * FROM a ANTI JOIN b USING ();", ")")
-                , ("SELECT * FROM a LEFT SEMI JOIN b USING (id);", "SEMI")
+                , (Join.filteringQuery "LEFT SEMI", "SEMI")
                 , ("SELECT * FROM a ANTI OUTER JOIN b ON true;", "OUTER")
                 , ("SELECT * FROM a AS anti JOIN b ON true;", "anti")
                 ]
