@@ -239,6 +239,13 @@ definedTableRelation sid frameId session catalog definition unresolved =
     (newRelation TableRelation)
         { relDefinition = Just sid
         , relColumns = Set.fromList (map columnName (tableColumns definition))
+        , relGeneratedInputs =
+            Map.fromList
+                [ (columnName column, Set.fromList inputs)
+                | column <- tableColumns definition
+                , let inputs = columnGeneratedInputs column
+                , not (null inputs)
+                ]
         , relSources = resolvedSourceKeys session catalog (tableSources definition)
         , relUnresolvedSources = unresolved
         , relSourceReads = tableSources definition

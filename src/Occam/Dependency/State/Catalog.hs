@@ -143,6 +143,7 @@ data RelationState = RelationState
     { relKind :: !RelationKind
     , relDefinition :: !(Maybe StatementId)
     , relColumns :: !(Set Ident)
+    , relGeneratedInputs :: !(Map Ident (Set Ident))
     , relDataWrites :: !(Set StatementId)
     , relCardinalityWrites :: !(Set StatementId)
     , relColumnWrites :: !(Map Ident (Set StatementId))
@@ -289,6 +290,7 @@ newRelation kind =
         { relKind = kind
         , relDefinition = Nothing
         , relColumns = Set.empty
+        , relGeneratedInputs = Map.empty
         , relDataWrites = Set.empty
         , relCardinalityWrites = Set.empty
         , relColumnWrites = Map.empty

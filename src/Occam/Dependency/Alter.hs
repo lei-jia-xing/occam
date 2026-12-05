@@ -344,6 +344,9 @@ applyAddColumn session sid key (catalog, relation) column constraints =
      in ( catalog1
         , relation
             { relColumns = Set.insert (columnName column) (relColumns relation)
+            , relGeneratedInputs = case columnGeneratedInputs column of
+                [] -> relGeneratedInputs relation
+                inputs -> Map.insert (columnName column) (Set.fromList inputs) (relGeneratedInputs relation)
             , relConstraints = Set.union keys (relConstraints relation)
             }
         )
@@ -459,13 +462,16 @@ applyDropColumn session key (catalog, relation) column cascade =
             relation
                 { relColumns = Set.delete column (relColumns relation)
                 , relColumnWrites = Map.delete column (relColumnWrites relation)
+                , relGeneratedInputs = Map.delete column (relGeneratedInputs relation)
                 , relConstraints = relConstraints relation `Set.difference` Set.fromList removedConstraints
                 , relIndexes = relIndexes relation `Set.difference` Set.fromList removedIndexes
                 , relStatistics = relStatistics relation `Set.difference` Set.fromList removedStats
                 , relColumnTypes = withoutCol (relColumnTypes relation)
                 , relColumnDomains = withoutCol (relColumnDomains relation)
                 }
-     in if not cascade && dceHasExternalDependents effects
+        -- SQLite refuses to drop a column used by another generated expression.
+        usedByGenerated = any (Set.member column) (Map.delete column (relGeneratedInputs relation))
+     in if usedByGenerated || (not cascade && dceHasExternalDependents effects)
             then (catalog, relation)
             else (catalog2, relation1)
 

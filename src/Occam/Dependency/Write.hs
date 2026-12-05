@@ -65,6 +65,7 @@ import Occam.Dependency.Barrier (relationTouchKeys, sequenceTouchKeys, triggerTo
 import Occam.Dependency.Query (
     allForeignKeys,
     childrenOf,
+    generatedRowidNames,
     partitionChildrenOf,
     referencedParentColumns,
     relationReadDeps,
@@ -309,10 +310,13 @@ processDataWrite sid write = do
         targetKeys = resolveRelationKeys session catalog (dataWriteTarget write)
         unqualified = dataWriteUnqualifiedColumns write
         writeColumns key =
-            let knownColumns = maybe Set.empty relColumns (lookupRelation catalog key)
+            let relation = lookupRelation catalog key
+                knownColumns = maybe Set.empty relColumns relation
+                possibleRowidNames = maybe Set.empty generatedRowidNames relation
                 resolved
                     | Set.null knownColumns = unqualified
-                    | otherwise = filter (`Set.member` knownColumns) unqualified
+                    | otherwise =
+                        filter (\col -> Set.member col knownColumns || Set.member col possibleRowidNames) unqualified
              in dataWriteColumns write ++ resolved
         applyTarget key =
             let columns = writeColumns key

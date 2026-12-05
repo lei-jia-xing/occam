@@ -198,6 +198,80 @@ sqliteSemanticTests =
                     assertBool "the slice retains the relevant prior write" (IntSet.member predecessor deps)
                     assertEqual "original SQLite result" expected =<< execSqliteOrFail sql
                     assertEqual "slice preserves the SQLite result" expected =<< execSqliteOrFail sliceSql
+        , testCase "SQLite generated column reads keep source updates and drop unrelated writes" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a INT, noise INT, b INT GENERATED ALWAYS AS(a * 2) STORED);"
+                        , "INSERT INTO t(a, noise) VALUES (1, 0);"
+                        , "UPDATE t SET a = 3;"
+                        , "UPDATE t SET noise = 99;"
+                        , "SELECT b FROM t;"
+                        ]
+            (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 5
+            assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool "source update retained" (IntSet.member 3 deps)
+            assertBool "unrelated update excluded" (not (IntSet.member 4 deps))
+            assertEqual "original result" [[Number 6]] =<< execSqliteOrFail sql
+            assertEqual "slice result" [[Number 6]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite generated column chains follow renamed inputs and outputs" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a INT, b INT AS(a * 2) VIRTUAL, c INT AS(b + 1) STORED);"
+                        , "INSERT INTO t(a) VALUES (1);"
+                        , "ALTER TABLE t RENAME COLUMN a TO src;"
+                        , "ALTER TABLE t RENAME COLUMN b TO derived;"
+                        , "UPDATE t SET src = 4;"
+                        , "SELECT c FROM t;"
+                        ]
+            (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 6
+            assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool "transitive source update retained" (IntSet.member 5 deps)
+            assertEqual "original result" [[Number 9]] =<< execSqliteOrFail sql
+            assertEqual "slice result" [[Number 9]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite generated column add after drop replaces the old inputs" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a INT, z INT, b INT AS(a * 2) VIRTUAL);"
+                        , "INSERT INTO t(a, z) VALUES (1, 1);"
+                        , "ALTER TABLE t DROP COLUMN b;"
+                        , "ALTER TABLE t ADD COLUMN b INT AS(z * 2) VIRTUAL;"
+                        , "UPDATE t SET a = 3;"
+                        , "UPDATE t SET z = 4;"
+                        , "SELECT b FROM t;"
+                        ]
+            (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 7
+            assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool "new source update retained" (IntSet.member 6 deps)
+            assertBool "old source update excluded" (not (IntSet.member 5 deps))
+            assertEqual "original result" [[Number 8]] =<< execSqliteOrFail sql
+            assertEqual "slice result" [[Number 8]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite generated column sourced from INTEGER PRIMARY KEY keeps rowid writes" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(id INTEGER PRIMARY KEY, b INT AS(id * 2) STORED);"
+                        , "INSERT INTO t(id) VALUES (1);"
+                        , "UPDATE t SET rowid = 4;"
+                        , "SELECT b FROM t;"
+                        ]
+            (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 4
+            assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+            assertBool "rowid update retained" (IntSet.member 3 deps)
+            assertEqual "original result" [[Number 8]] =<< execSqliteOrFail sql
+            assertEqual "slice result" [[Number 8]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite generated column dependencies distinguish shadowed and real rowid aliases" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(id INTEGER PRIMARY KEY, rowid INT, b INT AS(id * 2) STORED);"
+                        , "INSERT INTO t(id, rowid) VALUES (1, 0);"
+                        , "UPDATE t SET rowid = 99;"
+                        , "UPDATE t SET _rowid_ = 4;"
+                        , "SELECT b FROM t;"
+                        ]
+            (_, _, deps, sliceSql) <- parseAndSlice SQLite sql 5
+            assertBool "the declared rowid column does not affect b" (not (IntSet.member 3 deps))
+            assertBool "the unshadowed alias changes id" (IntSet.member 4 deps)
+            assertEqual "original result" [[Number 8]] =<< execSqliteOrFail sql
+            assertEqual "slice result" [[Number 8]] =<< execSqliteOrFail sliceSql
         , testCase "table metadata pragmas preserve SQLite schema and TEMP lookup in slices" $ do
             let tableSetup =
                     [ "CREATE TABLE Orders (id INT);"

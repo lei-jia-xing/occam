@@ -449,7 +449,7 @@ checks =
                     (objectName ["t"])
                     False
                     True
-                    [ColumnDef (Ident "id") False False False []]
+                    [ColumnDef (Ident "id") False False False [] []]
                     []
                     []
                     Nothing
