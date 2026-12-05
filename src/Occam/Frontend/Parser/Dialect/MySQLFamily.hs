@@ -116,6 +116,7 @@ mysqlFamilyGrammar =
                 , dmlMultiTableDelete = Native
                 , dmlDeleteOrderLimit = Native
                 , dmlUseNamespace = Native
+                , dmlInsertEmptyLists = Native
                 }
         , gramExpr =
             (gramExpr defaultBaseGrammar)

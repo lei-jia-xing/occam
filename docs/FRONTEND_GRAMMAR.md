@@ -44,6 +44,10 @@ span-annotated AST; it does not execute SQL or model catalog state.
   explicit grouping list. `DISTINCT` deduplicates grouping sets, not the
   final result rows. DuckDB and ClickHouse's standalone `GROUP BY ALL`
   instead use projection grouping keys, with its own AST case.
+- `INSERT ... DEFAULT VALUES` is a separate source form in PostgreSQL,
+  SQLite, and DuckDB. MySQL/MariaDB use empty rows such as
+  `INSERT INTO t () VALUES ()` instead. ClickHouse does not support the
+  `DEFAULT VALUES` source form.
 - `parseScript` returns the first error and omits client delimiter directives.
   `parseScriptUnits` returns each split unit with its own parse result and span,
   including recognized delimiter directives. Invalid UTF-8 fails the whole

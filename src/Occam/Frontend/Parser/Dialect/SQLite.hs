@@ -89,6 +89,7 @@ sqliteGrammar =
                 , dmlUpdateFrom = Native
                 , dmlUpdateOrderLimit = Native
                 , dmlDeleteOrderLimit = Native
+                , dmlInsertDefaultValues = Native
                 }
         , gramExpr =
             (gramExpr defaultBaseGrammar)

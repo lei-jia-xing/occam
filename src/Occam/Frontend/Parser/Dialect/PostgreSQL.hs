@@ -170,6 +170,7 @@ postgresqlGrammar =
                 , dmlDeleteOnly = Native
                 , dmlDeleteStar = Native
                 , dmlDeleteUsing = Native
+                , dmlInsertDefaultValues = Native
                 }
         , gramExpr =
             (gramExpr defaultBaseGrammar)
