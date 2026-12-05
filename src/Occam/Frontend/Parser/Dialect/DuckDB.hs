@@ -108,6 +108,7 @@ duckdbGrammar =
                 , exprPositionInAllowCompare = True
                 , exprWithinGroup = Native
                 , exprAggregateFilter = Native
+                , exprAggregateFilterWithoutWhere = True
                 , exprForbidCommonSubexprModifiers = True
                 , exprNullsOrder = Native
                 , exprWindowFrameGroups = Native

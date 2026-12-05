@@ -872,7 +872,31 @@ duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
         "DuckDB 1.5.5 live semantic alignment"
-        [ testCase "DuckDB percentage LIMIT preserves reads in its operand and the live slice" $ do
+        [ testCase "DuckDB FILTER without WHERE retains predicate-only writes in aggregates and windows" $ do
+            let prefix =
+                    BSC.unlines
+                        [ "CREATE TABLE t(i INT, p BOOL);"
+                        , "INSERT INTO t VALUES (1,false), (2,false), (3,true);"
+                        , "UPDATE t SET p=true WHERE i=2;"
+                        , "CREATE TABLE noise(z INT);"
+                        ]
+            forM_
+                [ ("SELECT sum(i) FILTER(p) FROM t;", [[Number 5]])
+                ,
+                    ( "SELECT i, sum(i) FILTER(p) OVER(ORDER BY i) FROM t ORDER BY i;"
+                    , [[Number 1, Null], [Number 2, Number 2], [Number 3, Number 5]]
+                    )
+                ]
+                $ \(query, expected) -> do
+                    let sql = prefix <> query
+                    (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 5
+                    assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "predicate-only update retained" (IntSet.member 3 deps)
+                    assertBool "unrelated table excluded" (not (IntSet.member 4 deps))
+                    fullRows <- execDuckOrFail sql
+                    assertEqual "native result" expected fullRows
+                    assertEqual "native slice agrees" fullRows =<< execDuckOrFail sliceSql
+        , testCase "DuckDB percentage LIMIT preserves reads in its operand and the live slice" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE pct(v INT);"

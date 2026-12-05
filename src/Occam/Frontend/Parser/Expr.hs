@@ -47,6 +47,7 @@ import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.SpecialFuncs (
     ExprCallbacks (..),
+    parseFilterPredicate,
     parseNormalizationForm,
     tryParseSpecialScalarFunc,
  )
@@ -1163,7 +1164,7 @@ finishFunctionCallWith name paramArgs distinct args orderBy sep lim = do
     filterExpr <- whenWordTok "FILTER" \tok -> do
         _ <- requireSupport (exprAggregateFilter . gramExpr) (locSpan tok) "aggregate FILTER clause"
         rejectCommonSubexprModifier tok "FILTER"
-        inParens (expectWordCI "WHERE" *> parseExpr)
+        parseFilterPredicate parseExpr
     overRef <- whenWordTok "OVER" \tok -> do
         rejectCommonSubexprModifier tok "OVER"
         rejectDisallowedMySQLOver tok

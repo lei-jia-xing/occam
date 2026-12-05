@@ -8,6 +8,7 @@ module Occam.Frontend.Parser.SpecialFuncs (
     ExprCallbacks (..),
     tryParseSpecialScalarFunc,
     tryParseSpecialTableFunc,
+    parseFilterPredicate,
     parseNormalizationForm,
 ) where
 

@@ -133,6 +133,18 @@ tests =
             (_, plain) <- firstUnitEdits DuckDB False "SELECT (SELECT 1);"
             _ <- requireEdit "simplify-scalar-subquery" plain
             pure ()
+        , testCase "DuckDB FILTER simplification stays inside the predicate" $ do
+            let sql = "SELECT sum(i) FILTER(p > 0) OVER (ORDER BY i) FROM t;"
+            (_, edits) <- firstUnitEdits DuckDB False sql
+            let label = "simplify-binary_expression"
+            candidates <- traverse (applyEdit sql) (filter ((== label) . parserEditLabel) edits)
+            assertBool
+                "predicate simplification is available"
+                ("SELECT sum(i) FILTER(p) OVER (ORDER BY i) FROM t;" `elem` candidates)
+            forM_ candidates (assertReparses DuckDB sql label)
+            assertBool
+                "never replace the entire filtered call"
+                (all ((/= "simplify-function_literal") . parserEditLabel) edits)
         , testCase "DuckDB percentage LIMIT edits remove the unit and leave OFFSET in either order"
             $ forM_
                 [ ("SELECT 1 LIMIT 20% OFFSET 1;", "SELECT 1 OFFSET 1;", "SELECT 1 LIMIT 20%;")
