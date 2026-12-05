@@ -175,7 +175,7 @@ duckdbGrammar =
                 , builtinJsonArrayAggDistinct = Native
                 , builtinJsonArrayAggAll = Native
                 , builtinVariadicArg = Native
-                , builtinArgNullTreatment = Native
+                , builtinNullTreatment = NullTreatmentArgumentRespectOrIgnore
                 , builtinNiladicFuncs =
                     Set.fromList
                         [ "CURRENT_TIMESTAMP"

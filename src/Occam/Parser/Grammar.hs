@@ -59,6 +59,7 @@ module Occam.Parser.Grammar (
     TransactionGrammar (..),
     ExtractFieldStyle (..),
     JsonTableExistsBehaviorStyle (..),
+    NullTreatmentStyle (..),
     BuiltinGrammar (..),
     SplitterGrammar (..),
     GrammarProfile (..),
@@ -798,6 +799,14 @@ data JsonTableExistsBehaviorStyle
     | JsonTableExistsMySQLDefaultNullError
     deriving (Eq, Ord, Show, Read, Enum, Bounded)
 
+-- | Where a function null treatment is written and which forms are supported.
+data NullTreatmentStyle
+    = NullTreatmentAbsent
+    | NullTreatmentSuffixRespectOnly
+    | NullTreatmentSuffixRespectOrIgnore
+    | NullTreatmentArgumentRespectOrIgnore
+    deriving (Eq, Ord, Show)
+
 {- | Declarative keyword-syntax and modifier rules for dialect built-in functions.
 Upstream doc: https://www.postgresql.org/docs/18/functions.html
 Upstream source: REL_18_0 gram.y#L15747,#L17058; mysql-8.4.11 sql_yacc.yy#L10529,#L10639,#L11077,#L11483; mariadb-11.4.13 sql_yacc.yy#L1168,#L11004,#L11349,#L11377
@@ -851,8 +860,7 @@ data BuiltinGrammar = BuiltinGrammar
     , builtinCallLimitFuncs :: !(Maybe (Set ByteString))
     , builtinVariadicArg :: !Support
     , builtinCurriedCall :: !Support
-    , builtinRespectIgnoreNulls :: !Support
-    , builtinArgNullTreatment :: !Support
+    , builtinNullTreatment :: !NullTreatmentStyle
     , builtinWithinGroupFuncs :: !(Maybe (Set ByteString))
     , builtinNiladicFuncs :: !(Set ByteString)
     }
@@ -1314,8 +1322,7 @@ defaultBaseGrammar =
                 , builtinCallLimitFuncs = Just Set.empty
                 , builtinVariadicArg = Unsupported
                 , builtinCurriedCall = Unsupported
-                , builtinRespectIgnoreNulls = Unsupported
-                , builtinArgNullTreatment = Unsupported
+                , builtinNullTreatment = NullTreatmentAbsent
                 , builtinWithinGroupFuncs = Nothing
                 , builtinNiladicFuncs = Set.empty
                 }

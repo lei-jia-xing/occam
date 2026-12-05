@@ -52,6 +52,7 @@ import Occam.Frontend.Parser.SpecialFuncs (
     tryParseSpecialScalarFunc,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan, spanEnd, spanStart)
+import Occam.Parser.Dialect (dialectCanonicalName)
 import Occam.Parser.Grammar (
     BuiltinGrammar (..),
     ExprGrammar (..),
@@ -60,6 +61,7 @@ import Occam.Parser.Grammar (
     IntervalStyle (..),
     MySQLPipesMode (..),
     NamedArgStyle (..),
+    NullTreatmentStyle (..),
     OverFuncRestriction (..),
     StarModifierStyle (..),
     Support (..),
@@ -1203,11 +1205,7 @@ finishFunctionCallWith name paramArgs distinct args orderBy sep lim = do
                 items <- inParens (expectWordsCI ["ORDER", "BY"] *> parseCommaSeparated parseOrderItem)
                 pure (Just (locSpan tok), items)
             else pure (Nothing, [])
-    nullTreatment <-
-        matchAnyWordCI ["RESPECT", "IGNORE"] >>= traverse \(tok, word) -> do
-            _ <- requireSupport (builtinRespectIgnoreNulls . gramBuiltins) (locSpan tok) "RESPECT/IGNORE NULLS"
-            _ <- expectWordCI "NULLS"
-            pure (if asciiEqCI "RESPECT" word then NullTreatmentRespect else NullTreatmentIgnore)
+    nullTreatment <- parseSuffixNullTreatment
     filterExpr <- whenWordTok "FILTER" \tok -> do
         _ <- requireSupport (exprAggregateFilter . gramExpr) (locSpan tok) "aggregate FILTER clause"
         rejectCommonSubexprModifier tok "FILTER"
@@ -1265,6 +1263,28 @@ isAllowedNamedFunc allowed (Name [L _ (NamePart raw False)]) =
     Set.member (asciiUpperBS raw) allowed
 isAllowedNamedFunc _ _ = False
 
+parseSuffixNullTreatment :: P (Maybe NullTreatment)
+parseSuffixNullTreatment =
+    matchAnyWordCI ["RESPECT", "IGNORE"] >>= traverse \(tok, word) -> do
+        let span' = locSpan tok
+            treatment = if asciiEqCI "RESPECT" word then NullTreatmentRespect else NullTreatmentIgnore
+            unsupported = do
+                profile <- gets psProfile
+                throwParse
+                    ParseUnsupported
+                    span'
+                    ("RESPECT/IGNORE NULLS is not supported by " <> dialectCanonicalName profile)
+        style <- asksGrammar (builtinNullTreatment . gramBuiltins)
+        allowIgnore <- case style of
+            NullTreatmentAbsent -> unsupported
+            NullTreatmentArgumentRespectOrIgnore -> unsupported
+            NullTreatmentSuffixRespectOnly -> pure False
+            NullTreatmentSuffixRespectOrIgnore -> pure True
+        _ <- expectWordCI "NULLS"
+        when (not allowIgnore && treatment == NullTreatmentIgnore) $
+            throwParse ParseUnsupported span' "IGNORE NULLS is not implemented in this dialect"
+        pure treatment
+
 parseFunctionArg :: P (Located FunctionArg)
 parseFunctionArg = withLocated $ evalContT do
     onTok TokStar (pure FunctionArgStar)
@@ -1300,7 +1320,8 @@ parseFunctionArg = withLocated $ evalContT do
                 else pure Nothing
 
         parseOptionalArgNullTreatment e = do
-            allowArgNulls <- allowSupport (builtinArgNullTreatment . gramBuiltins)
+            allowArgNulls <-
+                asksGrammar ((== NullTreatmentArgumentRespectOrIgnore) . builtinNullTreatment . gramBuiltins)
             isNullKw <-
                 if allowArgNulls
                     then (||) <$> wordIsCurrent "RESPECT" <*> wordIsCurrent "IGNORE"
