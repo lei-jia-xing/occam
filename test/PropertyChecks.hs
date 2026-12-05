@@ -114,7 +114,7 @@ buildFactGraph rawFacts =
         ]
 
 defaultSessionInit :: SessionInit
-defaultSessionInit = SessionInit [] [] Nothing Nothing True True Map.empty False False True
+defaultSessionInit = SessionInit [] [] Nothing Nothing True True Map.empty False False True True
 
 -- Data.Graph independently computes reachability along each statement's predecessors.
 backwardReachabilityOracle ::

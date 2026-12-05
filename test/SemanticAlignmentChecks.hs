@@ -87,6 +87,7 @@ tests extraOracles =
           , mysqlFamilyEngineRollbackTests
           , mysqlFamilyExecutableCommentTests
           , mysqlFamilyPipesModeTests
+          , mysqlFamilyCascadeTriggerTests
           , clickhouseMergeModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
@@ -1767,11 +1768,113 @@ mysqlFamilyPipesModeTests =
         | dialect <- [MySQL, MariaDB]
         ]
 
+-- The mutation is last in the setup so the slice assertion concerns
+-- precisely the write that either starts a cascade or targets the child.
+mysqlFamilyCascadeTriggerFixtures :: [(String, [ByteString], ByteString, T.Text, Bool)]
+mysqlFamilyCascadeTriggerFixtures =
+    [
+        ( "ON DELETE CASCADE"
+        , fixture "ON DELETE CASCADE" "DELETE" "DELETE FROM p WHERE id=1;"
+        , "SELECT id FROM c;"
+        , ""
+        , False
+        )
+    ,
+        ( "ON UPDATE CASCADE"
+        , fixture "ON UPDATE CASCADE" "UPDATE" "UPDATE p SET id=2 WHERE id=1;"
+        , "SELECT id FROM c;"
+        , "2"
+        , False
+        )
+    ,
+        ( "ON DELETE SET NULL"
+        , fixture "ON DELETE SET NULL" "UPDATE" "DELETE FROM p WHERE id=1;"
+        , "SELECT id IS NULL FROM c;"
+        , "1"
+        , False
+        )
+    ,
+        ( "explicit child DELETE"
+        , fixture "ON DELETE CASCADE" "DELETE" "DELETE FROM c WHERE id=1;"
+        , "SELECT id FROM c;"
+        , ""
+        , True
+        )
+    ]
+    where
+        fixture fk event mutation =
+            [ "CREATE TABLE p(id INT PRIMARY KEY);"
+            , "CREATE TABLE c(id INT, FOREIGN KEY(id) REFERENCES p(id) " <> fk <> ");"
+            , "CREATE TABLE log_t(id INT);"
+            , "CREATE TRIGGER c_log AFTER " <> event <> " ON c FOR EACH ROW INSERT INTO log_t VALUES(OLD.id);"
+            , "INSERT INTO p VALUES(1);"
+            , "INSERT INTO c VALUES(1);"
+            , mutation
+            ]
+
+mysqlFamilyCascadeTriggerTests :: TestTree
+mysqlFamilyCascadeTriggerTests =
+    testGroup
+        "MySQL-family foreign-key cascade trigger policy"
+        ( [ testCase (show dialect <> " " <> label) $ do
+                let count = length setup
+                    root = count + 1
+                    logSql = BSC.unlines (setup ++ ["SELECT id FROM log_t;"])
+                    childSql = BSC.unlines (setup ++ [childQuery])
+                (parsed, graph, logDeps, _) <- parseAndSlice dialect logSql root
+                assertBool "all statements parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertBool "trigger expansion does not create a global barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual
+                    "log retains mutation exactly when the trigger can fire"
+                    fires
+                    (IntSet.member count logDeps)
+                assertEqual "trigger definition follows the same rule" fires (IntSet.member 4 logDeps)
+                (_, _, childDeps, _) <- parseAndSlice dialect childSql root
+                assertBool
+                    "child write survives slicing whether or not trigger runs"
+                    (IntSet.member count childDeps)
+          | dialect <- [MySQL, MariaDB]
+          , (label, setup, childQuery, _, fires) <- mysqlFamilyCascadeTriggerFixtures
+          ]
+            ++ [ testCase (show dialect <> " transitive cascade reaches the leaf but not its trigger") $ do
+                    let setup =
+                            [ "CREATE TABLE p(id INT PRIMARY KEY);"
+                            , "CREATE TABLE c(id INT PRIMARY KEY, FOREIGN KEY(id) REFERENCES p(id) ON DELETE CASCADE);"
+                            , "CREATE TABLE g(id INT, FOREIGN KEY(id) REFERENCES c(id) ON DELETE CASCADE);"
+                            , "CREATE TABLE log_t(id INT);"
+                            , "CREATE TRIGGER g_log AFTER DELETE ON g FOR EACH ROW INSERT INTO log_t VALUES(OLD.id);"
+                            , "INSERT INTO p VALUES(1);"
+                            , "INSERT INTO c VALUES(1);"
+                            , "INSERT INTO g VALUES(1);"
+                            , "DELETE FROM p WHERE id=1;"
+                            ]
+                    (_, _, leafDeps, _) <- parseAndSlice dialect (BSC.unlines (setup ++ ["SELECT id FROM g;"])) 10
+                    (_, _, logDeps, _) <- parseAndSlice dialect (BSC.unlines (setup ++ ["SELECT id FROM log_t;"])) 10
+                    assertBool "parent mutation reaches the leaf" (IntSet.member 9 leafDeps)
+                    assertBool "parent mutation cannot write the leaf log" (not (IntSet.member 9 logDeps))
+               | dialect <- [MySQL, MariaDB]
+               ]
+        )
+
+mysqlFamilyNativeCascadeTriggerTests :: SQLDialect -> MysqlServer -> TestTree
+mysqlFamilyNativeCascadeTriggerTests dialect srv =
+    testGroup
+        "foreign-key cascade vs explicit child trigger"
+        [ testCase label $
+            forM_ [(childQuery, childResult), ("SELECT id FROM log_t;", if fires then "1" else "")] \(query, expected) -> do
+                let sql = BSC.unlines (setup ++ [query])
+                (_, _, _, sliceSql) <- parseAndSlice dialect sql (length setup + 1)
+                assertEqual "native result" expected =<< execMysqlOrFail (show dialect) srv [] sql
+                assertEqual "native slice" expected =<< execMysqlOrFail (show dialect) srv [] sliceSql
+        | (label, setup, childQuery, childResult, fires) <- mysqlFamilyCascadeTriggerFixtures
+        ]
+
 mysqlSemanticTests :: MysqlServer -> TestTree
 mysqlSemanticTests srv =
     testGroup
         "MySQL 8.4 vs mysqld live semantic alignment"
-        [ testCase "DROP TEMPORARY TABLE does not implicitly commit whereas DROP TABLE commits" $ do
+        [ mysqlFamilyNativeCascadeTriggerTests MySQL srv
+        , testCase "DROP TEMPORARY TABLE does not implicitly commit whereas DROP TABLE commits" $ do
             let sqlNoCommit =
                     BSC.unlines
                         [ "CREATE TABLE base (a INT) ENGINE=InnoDB;"
@@ -1898,7 +2001,8 @@ mariadbSemanticTests :: MysqlServer -> TestTree
 mariadbSemanticTests srv =
     testGroup
         "MariaDB 11.4 vs mariadbd live semantic alignment"
-        [ testCase "DROP TEMPORARY TABLE/SEQUENCE do not commit; CREATE TEMPORARY SEQUENCE commits" $ do
+        [ mysqlFamilyNativeCascadeTriggerTests MariaDB srv
+        , testCase "DROP TEMPORARY TABLE/SEQUENCE do not commit; CREATE TEMPORARY SEQUENCE commits" $ do
             let sqlDropTemp =
                     BSC.unlines
                         [ "CREATE TABLE base (a INT) ENGINE=InnoDB;"
