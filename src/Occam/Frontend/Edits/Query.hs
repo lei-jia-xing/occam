@@ -533,6 +533,7 @@ tableFactorSpan ctx ti tr
     | AST.tableRefOnly tr
         || AST.tableRefIncludeDescendants tr
         || AST.tableRefFinal tr
+        || isJust (AST.tableRefOrdinality tr)
         || isJust (AST.tableRefSample tr) =
         Nothing
     | otherwise = do
