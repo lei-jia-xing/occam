@@ -144,6 +144,7 @@ data RelationState = RelationState
     { relKind :: !RelationKind
     , relDefinition :: !(Maybe StatementId)
     , relViewPopulation :: !(Maybe MaterializedViewPopulation)
+    , relDeferredSequenceEffects :: !Bool
     , relColumns :: !(Set Ident)
     , relOpaqueLike :: !Bool
     -- ^ LIKE copied metadata not represented by the catalog model.
@@ -294,6 +295,7 @@ newRelation kind =
         { relKind = kind
         , relDefinition = Nothing
         , relViewPopulation = Nothing
+        , relDeferredSequenceEffects = False
         , relColumns = Set.empty
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty

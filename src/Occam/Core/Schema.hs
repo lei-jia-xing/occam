@@ -246,6 +246,8 @@ data ViewDef = ViewDef
     , viewMaterialized :: !Bool
     , viewPopulation :: !(Maybe MaterializedViewPopulation)
     -- ^ Present only for PostgreSQL materialized views.
+    , viewDeferredSequenceEffects :: !Bool
+    -- ^ A schema-only definition binds sequence calls whose evaluation is deferred.
     , viewColumns :: ![Ident]
     , viewSources :: ![ReadFact]
     , viewIfNotExists :: !Bool

@@ -274,6 +274,7 @@ alterViewQueryFacts ctx visitor stmt query baseFacts =
                         , Core.viewTemporary = temp
                         , Core.viewMaterialized = False
                         , Core.viewPopulation = Nothing
+                        , Core.viewDeferredSequenceEffects = False
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
                         , Core.viewIfNotExists = False

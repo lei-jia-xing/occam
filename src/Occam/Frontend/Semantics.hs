@@ -208,7 +208,8 @@ analyzeStatement ctx stmt =
                 , Core.factBarriers = fnBarriers ++ selectIntoOutsideBarriers ++ indexHintBarriers
                 , Core.factReadsSessionConfig = readsSessionConfig stmt || vsHasFunction visitor
                 }
-        (factsWithBody, inertPragma) = dispatchStatement ctx visitor stmt baseFacts
+        deferredSequences = schemaOnlyMatView && not (null (seqReads seqState) && null (seqWrites seqState))
+        (factsWithBody, inertPragma) = dispatchStatement ctx visitor deferredSequences stmt baseFacts
         hasUnmodeledSession =
             not inertPragma
                 && any
@@ -306,10 +307,11 @@ dedupSequenceWrites = reverse . fst . Foldable.foldl' step ([], Set.empty)
 dispatchStatement ::
     AnalysisContext ->
     VisitorState ->
+    Bool ->
     AST.Statement ->
     Core.SemanticFacts ->
     (Core.SemanticFacts, Bool)
-dispatchStatement ctx visitor stmt baseFacts = case stmt of
+dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
     AST.StatementQuery (L _ query) ->
         (queryFacts ctx visitor query baseFacts, False)
     AST.StatementPivot (L _ piv) ->
@@ -327,7 +329,7 @@ dispatchStatement ctx visitor stmt baseFacts = case stmt of
     AST.StatementCopy (L _ cp) ->
         (copyFacts analyzeStatement ctx visitor cp baseFacts, False)
     AST.StatementCreate (L _ cr) ->
-        (createFacts ctx visitor cr baseFacts, False)
+        (createFacts ctx visitor deferredSequences cr baseFacts, False)
     AST.StatementDrop (L _ dr) ->
         (dropFacts ctx dr baseFacts, False)
     AST.StatementAlter (L _ alt) ->
@@ -750,10 +752,15 @@ pivotFacts analyzeStmt ctx visitor piv baseFacts =
      in mergeNested facts1 nested
 
 createFacts ::
-    AnalysisContext -> VisitorState -> AST.CreateStmt -> Core.SemanticFacts -> Core.SemanticFacts
-createFacts ctx visitor cr baseFacts = case locValue (AST.createObject cr) of
+    AnalysisContext ->
+    VisitorState ->
+    Bool ->
+    AST.CreateStmt ->
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+createFacts ctx visitor deferredSequences cr baseFacts = case locValue (AST.createObject cr) of
     AST.CreateTableObject ct -> createTableFacts analyzeStatement ctx visitor cr ct baseFacts
-    AST.CreateViewObject cv -> createViewFacts analyzeStatement ctx visitor cr cv baseFacts
+    AST.CreateViewObject cv -> createViewFacts analyzeStatement ctx visitor cr cv deferredSequences baseFacts
     AST.CreateIndexObject ci -> createIndexFacts ctx visitor cr ci baseFacts
     AST.CreateTriggerObject tr -> createTriggerFacts analyzeStatement ctx cr tr baseFacts
     AST.CreateSequenceObject cs -> createSequenceFacts ctx cr cs baseFacts

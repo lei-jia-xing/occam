@@ -583,9 +583,10 @@ createViewFacts ::
     VisitorState ->
     AST.CreateStmt ->
     AST.CreateView ->
+    Bool ->
     Core.SemanticFacts ->
     Core.SemanticFacts
-createViewFacts analyzeStmt ctx visitor createStmt cv baseFacts =
+createViewFacts analyzeStmt ctx visitor createStmt cv deferredSequences baseFacts =
     let excluded = [locSpan (AST.createViewName cv)]
         materialized = AST.createViewMaterialized cv
         population = createViewPopulation ctx cv
@@ -604,7 +605,7 @@ createViewFacts analyzeStmt ctx visitor createStmt cv baseFacts =
             | not materialized && not (null nested)
             ]
         sources = visitorReads visitor excluded sourceMode
-        (ops', defBarriers) = viewCatalogEffects ctx visitor excluded createStmt cv population sources
+        (ops', defBarriers) = viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequences sources
         barriers' =
             addUnmodeledBarriers
                 visitor
@@ -620,9 +621,10 @@ viewCatalogEffects ::
     AST.CreateStmt ->
     AST.CreateView ->
     Maybe Core.MaterializedViewPopulation ->
+    Bool ->
     [Core.ReadFact] ->
     ([Core.CatalogOp], [Core.ScopedBarrier])
-viewCatalogEffects ctx visitor excluded createStmt cv population sources =
+viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequences sources =
     case definitionName ctx (AST.createTemp createStmt) (locValue (AST.createViewName cv)) of
         Just (name, temporary) ->
             let explicitCols =
@@ -637,6 +639,7 @@ viewCatalogEffects ctx visitor excluded createStmt cv population sources =
                         , Core.viewTemporary = temporary
                         , Core.viewMaterialized = AST.createViewMaterialized cv
                         , Core.viewPopulation = population
+                        , Core.viewDeferredSequenceEffects = deferredSequences
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
                         , Core.viewIfNotExists = AST.createViewIfNotExists cv

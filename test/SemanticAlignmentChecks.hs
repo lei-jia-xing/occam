@@ -992,6 +992,21 @@ postgresSemanticTests =
             assertBool
                 "keep the sequence definition but not the earlier nextval"
                 (IntSet.member 1 deps && not (IntSet.member 2 deps))
+        , testCase "PostgreSQL only a data refresh fences deferred sequence calls" $
+            forM_ [("WITH DATA", True), ("WITH NO DATA", False)] $ \(clause, evaluatesSequence) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE SEQUENCE s;"
+                            , "CREATE MATERIALIZED VIEW mv AS SELECT pg_catalog.nextval('s') AS x WITH NO DATA;"
+                            , "REFRESH MATERIALIZED VIEW mv " <> clause <> ";"
+                            , "SELECT pg_catalog.nextval('s');"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+                assertEqual "only data refresh needs a fence" evaluatesSequence (graphHasGlobalBarrier graph)
+                assertEqual
+                    "nextval keeps only the refresh that advances the sequence"
+                    evaluatesSequence
+                    (IntSet.member 3 deps)
         , testCase "PostgreSQL unpopulated views fence scans, including live views and cardinality reads" $
             forM_ ["SELECT x FROM mv;", "SELECT count(*) FROM live;", "SELECT EXISTS (SELECT 1 FROM live);"] $ \query -> do
                 let sql =

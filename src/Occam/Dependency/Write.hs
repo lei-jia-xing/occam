@@ -727,7 +727,7 @@ processRefresh sid refresh =
                     withTarget
             | otherwise =
                 if Set.null unpopulated
-                    then withSources {evalCatalog = insertRelation key refreshed catalog}
+                    then fenceDeferredSequences (withSources {evalCatalog = insertRelation key refreshed catalog})
                     else withSources
             where
                 targetDeps =
@@ -757,6 +757,13 @@ processRefresh sid refresh =
                     ]
                 withSources =
                     addReadBarriers unresolved (Foldable.foldl' (processReadWith resolveSource) withTarget sourceReads)
+                -- Stored sequence expressions are not replayed as exact catalog
+                -- effects yet. Only a data refresh can evaluate them.
+                fenceDeferredSequences
+                    | mode == ReadData && relDeferredSequenceEffects relation =
+                        addBarrier
+                            (ScopedBarrier GlobalScope UnknownStatementBarrier (Just "unmodeled refresh-time sequence effects"))
+                    | otherwise = id
                 refreshed =
                     relation
                         { relViewPopulation = population <$ relViewPopulation relation
