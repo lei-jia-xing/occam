@@ -459,6 +459,8 @@ data DropObject
 data DropOp = DropOp
     { dropObjects :: ![DropObject]
     , dropMode :: !DropMode
+    , dropImplicitDelete :: !Bool
+    -- ^ SQLite removes the table after applying its enabled foreign-key actions.
     }
     deriving (Eq, Show)
 

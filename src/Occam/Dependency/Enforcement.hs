@@ -26,6 +26,7 @@ import Occam.Core.Schema (
     Name (..),
     NameRef (..),
     ReferentialAction (..),
+    RelationKind (TableRelation),
     RenameOp (..),
     TableDef (..),
     UpdateScope (..),
@@ -171,7 +172,7 @@ applyOp initial catalog op = case op of
                 else Map.insert key info catalog
     AlterTableOp alter ->
         Foldable.foldl' (applyChange initial (alterTableTarget alter)) catalog (alterTableChanges alter)
-    DropCatalogOp dropOp -> Foldable.foldl' (applyDrop initial) catalog (dropObjects dropOp)
+    DropCatalogOp dropOp -> Foldable.foldl' (applyDrop initial (dropImplicitDelete dropOp)) catalog (dropObjects dropOp)
     RenameOp rename -> applyRename initial rename catalog
     _ -> catalog
 
@@ -208,10 +209,19 @@ applyChange initial target catalog = \case
         removeNamedFK name info =
             info {infoFKs = [fk | fk <- infoFKs info, foreignKeyName fk /= Just name]}
 
-applyDrop :: SessionInit -> Map TableKey TableInfo -> DropObject -> Map TableKey TableInfo
-applyDrop initial catalog (DropRelation ref _) =
-    maybe catalog (`Map.delete` catalog) (resolveTableKey initial catalog ref)
-applyDrop _ catalog (DropSchema schema) =
+resolveDropTableKey :: SessionInit -> Map TableKey TableInfo -> Bool -> NameRef -> Maybe TableKey
+resolveDropTableKey initial catalog implicitDelete ref
+    | implicitDelete
+    , Name [_] <- nameRefName ref
+    , let temp = tableKeyOf ref {nameRefTemp = True}
+    , Map.member temp catalog =
+        Just temp
+    | otherwise = resolveTableKey initial catalog ref
+
+applyDrop :: SessionInit -> Bool -> Map TableKey TableInfo -> DropObject -> Map TableKey TableInfo
+applyDrop initial implicitDelete catalog (DropRelation ref _) =
+    maybe catalog (`Map.delete` catalog) (resolveDropTableKey initial catalog implicitDelete ref)
+applyDrop _ _ catalog (DropSchema schema) =
     Map.filterWithKey (\key _ -> notInSchema key) catalog
     where
         schemaParts = map lowerIdent (nameParts schema)
@@ -221,7 +231,7 @@ applyDrop _ catalog (DropSchema schema) =
                 || length parts <= length schemaParts
                 || take (length schemaParts) parts /= schemaParts
         notInSchema _ = True
-applyDrop _ catalog _ = catalog
+applyDrop _ _ catalog _ = catalog
 
 applyRename :: SessionInit -> RenameOp -> Map TableKey TableInfo -> Map TableKey TableInfo
 applyRename initial (RenameRelation old new _) catalog =
@@ -268,6 +278,14 @@ renameColumn initial targetRef old new catalog = Map.mapWithKey fix catalog
 
 expand :: SessionInit -> Map TableKey TableInfo -> CatalogOp -> [DataWrite]
 expand initial catalog (WriteDataOp write) = expandWrite initial catalog write
+expand initial catalog (DropCatalogOp dropOp)
+    | dropImplicitDelete dropOp =
+        concat
+            [ expandWrite initial catalog (DataWrite ref (DeleteWrite DeleteAllRows) [] [] [] True)
+            | DropRelation name TableRelation <- dropObjects dropOp
+            , Just (TableKey temporary parts) <- [resolveDropTableKey initial catalog True name]
+            , let ref = NameRef (Name (map Ident parts)) temporary
+            ]
 expand _ _ _ = []
 
 -- | Breadth-first fan-out; visited guard is per (table, write flavor, columns).
@@ -312,9 +330,16 @@ cascadeChildren initial catalog parentKey isDelete columns =
     [ (childKey, infoRef info, childIsDelete, foreignKeyChildColumns foreignKey)
     | (childKey, info) <- Map.toList catalog
     , foreignKey <- infoFKs info
-    , resolveTableKey initial catalog (foreignKeyParent foreignKey) == Just parentKey
+    , parentFor childKey (foreignKeyParent foreignKey) == Just parentKey
     , Just childIsDelete <- [matchCascadeAction catalog parentKey isDelete columns foreignKey]
     ]
+    where
+        parentFor (TableKey temporary childParts) ref
+            | Just _ <- sessionDefaultRelationSchema initial
+            , Name [parent] <- nameRefName ref
+            , not (nameRefTemp ref) =
+                Just (TableKey temporary (take (length childParts - 1) childParts ++ [lowerIdent parent]))
+            | otherwise = resolveTableKey initial catalog ref
 
 matchCascadeAction ::
     Map TableKey TableInfo -> TableKey -> Bool -> [Text] -> ForeignKey -> Maybe Bool

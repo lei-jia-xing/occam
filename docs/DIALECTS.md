@@ -27,6 +27,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   - Direct standalone `SELECT a INTO copied FROM src` creates a snapshot on PostgreSQL (procedural variables, nested/set-operation `INTO`, and other dialects remain opaque).
   - `CREATE TABLE ... AS ... WITH NO DATA` binds source schema without consuming source rows.
   - CTAS and materialized-view reads/writes do not follow later base-table mutations; ordinary views remain live. `REFRESH MATERIALIZED VIEW` explicitly reads recorded sources, distinguishing `WITH DATA` from `WITH NO DATA`.
+- **SQLite DROP TABLE**: with foreign keys enabled, the implicit delete records child writes for supported referential actions. The dropped table's SQL triggers are removed before those actions; cascaded child triggers can still run. Reachable `RESTRICT` and `NO ACTION` checks remain fenced because success depends on live rows and deferral. With enforcement disabled, no child writes are inferred.
 - **Schema & namespace moves**: `ALTER VIEW s.v SET SCHEMA dest` preserves lineage at the new name; unqualified renames retain the resolved source schema. Schema-owned definitions, namespace switches, and moves retain schema-generation dependencies. Ambiguous mutation targets are fenced rather than mutating every possible match.
 - **Partitioning & inheritance**: `PARTITION OF` / `INHERITS` parents, `ATTACH` / `DETACH PARTITION`, and `ONLY`-aware parent/child reads and writes are modeled.
 - **Session & storage settings**:

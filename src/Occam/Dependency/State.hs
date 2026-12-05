@@ -295,6 +295,8 @@ data Eval = Eval
     , evalSessionTouched :: !Bool
     , evalVisitedTriggers :: !(Set TriggerKey)
     , evalVisitedWrites :: !(Set (RelationKey, WriteSignature))
+    , evalDropForeignKeyCheck :: !(Maybe Bool)
+    -- ^ During SQLite implicit deletes, whether a row-dependent FK check was reached.
     , evalFrameId :: !(Maybe Int)
     , evalTransactionActive :: !Bool
     , evalTransactionBoundary :: Maybe StatementId
@@ -313,6 +315,7 @@ initialEval _ state =
         , evalSession = scanSession state
         , evalVisitedTriggers = Set.empty
         , evalVisitedWrites = Set.empty
+        , evalDropForeignKeyCheck = Nothing
         , evalFrameId = frameId <$> listToMaybe (scanTransactions state)
         , evalTransactionActive = active
         , evalTransactionBoundary = if active then transactionOpener state else scanLastTransactionExit state

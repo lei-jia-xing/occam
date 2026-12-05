@@ -71,7 +71,7 @@ import Text.Read (readMaybe)
 dropFacts :: AnalysisContext -> AST.DropStmt -> Core.SemanticFacts -> Core.SemanticFacts
 dropFacts ctx stmt baseFacts = case locValue (AST.dropObject stmt) of
     AST.DropTrigger ->
-        recordDropOrBarrier ctx Core.DropRestrict (dropTriggerObjects ctx stmt) baseFacts
+        recordDropOrBarrier ctx Core.DropRestrict False (dropTriggerObjects ctx stmt) baseFacts
     objKind
         | objKind `elem` [AST.DropPolicy, AST.DropRule] ->
             case AST.dropOnTable stmt >>= relationRef ctx . locValue of
@@ -114,6 +114,7 @@ dropFacts ctx stmt baseFacts = case locValue (AST.dropObject stmt) of
             recordDropOrBarrier
                 ctx
                 (dropMode ctx stmt objKind)
+                (ctxDialect ctx == SQLite && objKind == AST.DropTable)
                 (dropObjects ctx stmt objKind)
                 baseFacts
 
@@ -172,13 +173,14 @@ dropMode ctx stmt objKind
 recordDropOrBarrier ::
     AnalysisContext ->
     Core.DropMode ->
+    Bool ->
     Maybe [Core.DropObject] ->
     Core.SemanticFacts ->
     Core.SemanticFacts
-recordDropOrBarrier ctx mode mObjects baseFacts = case mObjects of
+recordDropOrBarrier ctx mode implicitDelete mObjects baseFacts = case mObjects of
     Just objects
         | not (null objects) ->
-            appendFactOps [Core.DropCatalogOp (Core.DropOp objects mode)] baseFacts
+            appendFactOps [Core.DropCatalogOp (Core.DropOp objects mode implicitDelete)] baseFacts
     _ ->
         appendFactBarriers [unknownDropBarrier ctx] baseFacts
 

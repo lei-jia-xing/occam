@@ -22,6 +22,7 @@ import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
+    DeleteScope (..),
     DropMode (..),
     DropObject (..),
     DropOp (..),
@@ -32,7 +33,13 @@ import Occam.Core.Schema (
     NameRef,
     RelationKind (..),
     TriggerRef,
+    WriteKind (..),
     lowerIdent,
+ )
+import Occam.Core.Semantics (
+    BarrierReason (UnknownDropBarrier),
+    BarrierScope (GlobalScope),
+    ScopedBarrier (..),
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
@@ -79,11 +86,12 @@ import Occam.Dependency.State (
     RelationState (..),
     SequenceKey (..),
     SequenceState (..),
-    SessionState (sessViewsBoundToRelations),
+    SessionState (sessForeignKeyChecks, sessViewsBoundToRelations),
     StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
     TypeState (..),
+    addBarrier,
     addDeps,
     addTouch,
     addTouches,
@@ -103,12 +111,17 @@ import Occam.Dependency.State (
     nameSuffix,
     newRelation,
  )
+import Occam.Dependency.Write (applyParentActions)
 import Optics.Core ((%~), (&))
 
 -- | Apply a DROP operation to each object in source order.
 processDrop :: StatementId -> DropOp -> State Eval ()
 processDrop sid dropOp =
-    Foldable.traverse_ (dropOne sid (dropMode dropOp)) (dropObjects dropOp)
+    Foldable.traverse_ dropTarget (dropObjects dropOp)
+    where
+        dropTarget (DropRelation reference TableRelation)
+            | dropImplicitDelete dropOp = dropSqliteTable sid reference
+        dropTarget object = dropOne sid (dropMode dropOp) object
 
 -- | Statement dependencies recorded by a definition and its last rollback.
 definitionDeps :: Maybe StatementId -> Maybe StatementId -> Set StatementId
@@ -173,6 +186,51 @@ dropRelation sid mode reference = do
                  in (addTouches (relationTouchKeys key) (addDeps deps current))
                         { evalCatalog = catalog1
                         }
+
+-- SQLite performs an implicit delete with FK checks enabled. The dropped
+-- table's own triggers are removed first; triggers on cascaded children can
+-- still run. SQLite does not remove incoming FK definitions from those children.
+-- https://www.sqlite.org/foreignkeys.html#fk_schemacommands
+dropSqliteTable :: StatementId -> NameRef -> State Eval ()
+dropSqliteTable sid reference = do
+    eval <- get
+    let session = evalSession eval
+        catalog = evalCatalog eval
+        existing = filter (`Map.member` catalogRelations catalog) (resolveRelationKeys session catalog reference)
+    case existing of
+        [] -> modify' (addTouch (RelationBarrierKey (relationFallbackKey session reference)))
+        _ : _ : _ -> modify' ambiguousMutation
+        [key]
+            | Just relation <- lookupRelation catalog key
+            , relKind relation == TableRelation -> do
+                let deps = relationAllDeps session catalog key `Set.union` relationConstraintDeps catalog relation
+                    finishDrop = modifyCatalog (clearRelationObjects key . markResolutionChange sid key)
+                modify' (addTouches (relationTouchKeys key) . addDeps deps)
+                if not (sessForeignKeyChecks session)
+                    then modify' finishDrop
+                    else do
+                        modify' $ \current ->
+                            current
+                                { evalCatalog = Foldable.foldl' (flip deleteTrigger) catalog (relTriggers relation)
+                                , evalDropForeignKeyCheck = Just False
+                                }
+                        applyParentActions sid key (DeleteWrite DeleteAllRows) []
+                        modify' $ \current ->
+                            let restored = current {evalDropForeignKeyCheck = evalDropForeignKeyCheck eval}
+                             in case evalDropForeignKeyCheck current of
+                                    Just True ->
+                                        -- Success depends on live rows and deferred checks.
+                                        addBarrier
+                                            (ScopedBarrier GlobalScope UnknownDropBarrier (Just "SQLite DROP TABLE foreign-key check"))
+                                            restored
+                                                { evalCatalog = catalog
+                                                , evalVisitedTriggers = evalVisitedTriggers eval
+                                                , evalVisitedWrites = evalVisitedWrites eval
+                                                }
+                                    _ -> finishDrop restored
+            | otherwise ->
+                modify'
+                    (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "SQLite DROP TABLE target kind")))
 
 dropIndex :: IndexRef -> State Eval ()
 dropIndex reference =
