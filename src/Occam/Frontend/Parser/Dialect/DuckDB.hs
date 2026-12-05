@@ -105,6 +105,7 @@ duckdbGrammar =
                 , exprAggregateFilter = Native
                 , exprForbidCommonSubexprModifiers = True
                 , exprNullsOrder = Native
+                , exprWindowFrameGroups = Native
                 , exprNamedArgStyle = NamedArgColonEqOrArrow
                 , exprBitwiseGenericPrec = True
                 , exprPowerRightAssociative = False

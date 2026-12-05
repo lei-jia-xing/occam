@@ -29,6 +29,9 @@ span-annotated AST; it does not execute SQL or model catalog state.
   `AS MATERIALIZED` in its grammar; whether the engine materializes the
   CTE depends on `enable_materialized_cte`. MySQL and MariaDB allow neither hint. Plain
   `AS (…)` is unchanged.
+- The `GROUPS` window frame is supported by PostgreSQL, SQLite, DuckDB, and
+  the ClickHouse 26.8+ profile. MySQL and MariaDB reject it at the frame
+  keyword in both inline and named windows. `ROWS` and `RANGE` are unchanged.
 - `parseScript` returns the first error and omits client delimiter directives.
   `parseScriptUnits` returns each split unit with its own parse result and span,
   including recognized delimiter directives. Invalid UTF-8 fails the whole

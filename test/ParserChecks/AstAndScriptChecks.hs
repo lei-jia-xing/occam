@@ -163,11 +163,53 @@ cteMaterializationTests =
                     assertSlice sql (parseErrorSpan err) rejected
                 Right parsed -> assertFailure ("expected a committed hint error, got " <> show parsed)
 
+windowFrameGroupsTests :: TestTree
+windowFrameGroupsTests =
+    testGroup
+        "GROUPS window frame dialect gate"
+        ( [ testCase (show (dialectId profile) <> " preserves GROUPS and its frame bounds") $
+                checkFrame profile "GROUPS" FrameGroups
+          | profile <- [postgresqlProfile, sqliteProfile, duckdbProfile, clickhouseProfile]
+          ]
+            ++ [ testCase (show (dialectId profile) <> " rejects GROUPS in inline and named windows") $ do
+                    rejectGroups profile (sqlFor "GROUPS")
+                    rejectGroups profile "SELECT sum(x) OVER w FROM t WINDOW w AS (ORDER BY x GROUPS 1 PRECEDING);"
+                    checkFrame profile "ROWS" FrameRows
+                    checkFrame profile "RANGE" FrameRange
+                    named <-
+                        singleSelectExpr profile "SELECT sum(x) OVER `groups` FROM t WINDOW `groups` AS (ORDER BY x);"
+                    case locValue named of
+                        ExprCall (L _ fn)
+                            | Just (WindowRefName (L _ part)) <- functionOver fn ->
+                                assertEqual "quoted name is not a frame keyword" "`groups`" (namePartRaw part)
+                        other -> assertFailure ("expected a window name, got " <> show other)
+               | profile <- [mysqlProfile, mariadbProfile]
+               ]
+        )
+    where
+        sqlFor unit = "SELECT sum(x) OVER (ORDER BY x " <> unit <> " BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t;"
+        checkFrame profile unit expected = do
+            e <- singleSelectExpr profile (sqlFor unit)
+            case locValue e of
+                ExprCall (L _ fn)
+                    | Just (WindowRefSpec spec) <- functionOver fn
+                    , Just (WindowFrame actual (BoundPreceding preceding) (Just BoundCurrentRow)) <- windowFrame spec -> do
+                        assertEqual "frame unit" expected actual
+                        assertNumberLiteral "1" preceding
+                other -> assertFailure ("expected the window frame and both bounds, got " <> show other)
+        rejectGroups profile sql =
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error kind" ParseUnsupported (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) "GROUPS"
+                Right parsed -> assertFailure ("accepted unsupported GROUPS frame: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ cteMaterializationTests
+        [ windowFrameGroupsTests
+        , cteMaterializationTests
         , mysqlSymbolicOperators
         , expressionAndSetRegressions
         , testCase "MySQL index prefix is a structured IndexKeyPart, not a function call" $ do

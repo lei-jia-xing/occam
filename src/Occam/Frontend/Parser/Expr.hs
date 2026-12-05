@@ -1261,11 +1261,7 @@ parseWindowSpec = do
     orderBy <-
         fromMaybe [] <$> whenWord "ORDER" (expectWordCI "BY" *> parseCommaSeparated parseOrderItem)
     frame <-
-        matchAnyWordCI ["ROWS", "RANGE", "GROUPS"] >>= traverse \(_, unitWord) -> do
-            let unit
-                    | asciiEqCI "ROWS" unitWord = FrameRows
-                    | asciiEqCI "RANGE" unitWord = FrameRange
-                    | otherwise = FrameGroups
+        parseWindowFrameUnit >>= traverse \unit -> do
             hasBetween <- isJust <$> matchWordCI "BETWEEN"
             startBound <- parseWindowBound
             endBound <- if hasBetween then Just <$> (expectWordCI "AND" *> parseWindowBound) else pure Nothing
@@ -1277,6 +1273,15 @@ parseWindowSpec = do
             , windowOrderBy = orderBy
             , windowFrame = frame
             }
+
+parseWindowFrameUnit :: P (Maybe WindowFrameUnit)
+parseWindowFrameUnit = evalContT do
+    onWord "ROWS" (pure (Just FrameRows))
+    onWord "RANGE" (pure (Just FrameRange))
+    onWordTok "GROUPS" \tok ->
+        requireSupport (exprWindowFrameGroups . gramExpr) (locSpan tok) "GROUPS window frame"
+            $> Just FrameGroups
+    pure Nothing
 
 parseWindowBound :: P WindowBound
 parseWindowBound = evalContT do
