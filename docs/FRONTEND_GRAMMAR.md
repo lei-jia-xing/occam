@@ -371,7 +371,8 @@ Dockerfiles and zero test-oracle linkage in production binaries.
   (wired into `make census-check` and CI) verifies semantic barrier discipline on
   the 71-case / 383-statement real-fuzz corpus: `syntax_errors: 0`,
   `cases_with_global_fences: 20` (down from 40),
-  `cases_without_barrier_statements: 42`, `barrier_actions: 65` (down from 97),
+  `cases_without_barrier_statements: 41`, `barrier_actions: 67` (down from 97,
+  including two intentional PostgreSQL LIKE metadata fences),
   `UnknownDDLBarrier: 11`, and `UnknownStatementBarrier: 13` (down from 53),
   with zero circular `splitSQL` pre-splitting in MySQL/MariaDB/ClickHouse oracle
   harnesses.

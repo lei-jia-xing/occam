@@ -1349,7 +1349,7 @@ selectIntoDefinition ctx sc
                 , Core.tableColumns = colDefs
                 , Core.tableConstraints = []
                 , Core.tableSources = []
-                , Core.tableLike = Nothing
+                , Core.tableLike = []
                 , Core.tablePartitionParent = Nothing
                 , Core.tableInheritParents = []
                 , Core.tableOnCommit = Nothing

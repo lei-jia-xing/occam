@@ -44,6 +44,7 @@ import Occam.Core.Schema (
     ViewDef (..),
     WriteKind (..),
     nameText,
+    tableLikeReads,
  )
 import Occam.Core.Semantics (
     BarrierReason (..),
@@ -101,7 +102,7 @@ statementFactsJson extras idx unit =
 opReads :: CatalogOp -> [ReadFact]
 opReads (ReadOp r) = [r]
 opReads (WriteDataOp w) = dataWriteReads w
-opReads (DefineTableOp t) = tableSources t
+opReads (DefineTableOp t) = tableSources t ++ tableLikeReads t
 opReads (DefineViewOp v) = viewSources v
 opReads (DefineTypeOp t) = typeSources t
 opReads _ = []

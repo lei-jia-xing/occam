@@ -160,7 +160,7 @@ collectReads facts = concatMap opReads (Core.factOps facts)
         opReads = \case
             Core.ReadOp r -> [r]
             Core.WriteDataOp w -> Core.dataWriteReads w
-            Core.DefineTableOp t -> Core.tableSources t
+            Core.DefineTableOp t -> Core.tableSources t ++ Core.tableLikeReads t
             Core.DefineViewOp v -> Core.viewSources v
             Core.DefineTriggerOp tr ->
                 Core.triggerWhenReads tr ++ case Core.triggerBody tr of

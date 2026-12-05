@@ -19,6 +19,9 @@ module Occam.Core.Schema (
     OnCommitAction (..),
     ColumnDef (..),
     TableDef (..),
+    TableLike (..),
+    TableLikePolicy (..),
+    tableLikeReads,
     SourceColumn (..),
     ViewColumnLineage (..),
     ViewDef (..),
@@ -175,7 +178,7 @@ data TableDef = TableDef
     , tableColumns :: ![ColumnDef]
     , tableConstraints :: ![Constraint]
     , tableSources :: ![ReadFact]
-    , tableLike :: !(Maybe NameRef)
+    , tableLike :: ![TableLike]
     , tablePartitionParent :: !(Maybe NameRef)
     -- ^ PostgreSQL @PARTITION OF@ parent.
     , tableInheritParents :: ![NameRef]
@@ -185,6 +188,22 @@ data TableDef = TableDef
     , tableOrReplace :: !Bool
     }
     deriving (Eq, Show)
+
+-- | A schema-copy clause in declaration order. It is not a live source link.
+data TableLike = TableLike
+    { likeSource :: !NameRef
+    , likePolicy :: !TableLikePolicy
+    }
+    deriving (Eq, Show)
+
+data TableLikePolicy
+    = LikeDependencyOnly
+    | LikeColumnSnapshot
+    | LikeOpaqueSnapshot
+    deriving (Eq, Show)
+
+tableLikeReads :: TableDef -> [ReadFact]
+tableLikeReads = map (\clause -> ReadFact (likeSource clause) ReadSchema [] True) . tableLike
 
 -- | Single qualified source column referenced in a view output expression.
 data SourceColumn = SourceColumn

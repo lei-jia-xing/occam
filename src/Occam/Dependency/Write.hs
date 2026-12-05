@@ -315,7 +315,7 @@ processDataWrite sid write = do
                 knownColumns = maybe Set.empty relColumns relation
                 possibleRowidNames = maybe Set.empty generatedRowidNames relation
                 resolved
-                    | Set.null knownColumns = unqualified
+                    | Set.null knownColumns || maybe False relOpaqueLike relation = unqualified
                     | otherwise =
                         filter (\col -> Set.member col knownColumns || Set.member col possibleRowidNames) unqualified
              in dataWriteColumns write ++ resolved
@@ -359,6 +359,11 @@ applyRelationWrite sid key kind columns only = do
         isView = relKind relation `elem` [ViewRelation, MaterializedViewRelation]
         suppressOriginal = isView && not (null insteadOf)
         signature = writeSignature kind columns
+    when (relOpaqueLike relation) $
+        modify'
+            ( addBarrier
+                (ScopedBarrier GlobalScope UnknownDMLBarrier (Just "write to table with unmodeled LIKE metadata"))
+            )
     modify' $ \current ->
         let evalMarked =
                 current

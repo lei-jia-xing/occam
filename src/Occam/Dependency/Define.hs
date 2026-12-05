@@ -52,10 +52,13 @@ import Occam.Core.Schema (
     SequenceWrite (..),
     StatisticsDef (..),
     TableDef (..),
+    TableLike (..),
+    TableLikePolicy (..),
     TypeDef (..),
     TypeRefOp (..),
     ViewDef (..),
     nameText,
+    tableLikeReads,
  )
 import Occam.Core.Semantics (
     BarrierReason (..),
@@ -201,28 +204,14 @@ definedTableKey session definition =
         (tableTemporary definition)
         (qualifyRelationDefinitionName session (tableName definition) (tableTemporary definition))
 
--- | Dependencies incurred by resolving one relation reference at the supplied read mode.
-relationReferenceDeps :: SessionState -> Catalog -> ReadMode -> NameRef -> Set StatementId
-relationReferenceDeps session catalog mode reference =
-    Set.unions
-        [ relationReadDeps session catalog key mode [] False
-        | key <- resolveRelationKeys session catalog reference
-        ]
-
 -- | Dependencies required before replacing a table definition.
 tableDefinitionDeps ::
     SessionState -> Catalog -> RelationKey -> TableDef -> Maybe RelationState -> Set StatementId
 tableDefinitionDeps session catalog key definition existing =
-    likeDeps
-        `Set.union` existingDeps
+    existingDeps
         `Set.union` parentDeps
         `Set.union` schemaPrefixDeps catalog (relationKeyName key)
     where
-        likeDeps =
-            maybe
-                Set.empty
-                (relationReferenceDeps session catalog ReadSchema)
-                (tableLike definition)
         existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing
         parentDeps = foreignKeyParentDeps session catalog (tableConstraintValues definition)
 
@@ -234,11 +223,17 @@ definedTableRelation ::
     Catalog ->
     TableDef ->
     Set NameRef ->
+    [RelationState] ->
+    Bool ->
     RelationState
-definedTableRelation sid frameId session catalog definition unresolved =
+definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike =
     (newRelation TableRelation)
         { relDefinition = Just sid
-        , relColumns = Set.fromList (map columnName (tableColumns definition))
+        , relColumns =
+            Set.fromList (map columnName (tableColumns definition)) `Set.union` foldMap relColumns copies
+        , relColumnTypes = Map.unionsWith Set.union (map relColumnTypes copies)
+        , relColumnDomains = Map.unionsWith Set.union (map relColumnDomains copies)
+        , relOpaqueLike = opaqueLike
         , relGeneratedInputs =
             Map.fromList
                 [ (columnName column, Set.fromList inputs)
@@ -266,17 +261,33 @@ installDefinedTable ::
     RelationKey ->
     TableDef ->
     Set NameRef ->
+    [RelationState] ->
+    Bool ->
     Catalog ->
     Catalog
-installDefinedTable sid frameId session key definition unresolved catalog =
+installDefinedTable sid frameId session key definition unresolved copies opaqueLike catalog =
     let catalog1 = insertRelation key (newRelation TableRelation) (clearRelationObjects key catalog)
         (catalog2, constraintKeys) =
             installConstraints session sid key (tableConstraintValues definition) catalog1
         relation =
-            (definedTableRelation sid frameId session catalog definition unresolved)
+            (definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike)
                 { relConstraints = constraintKeys
                 }
      in insertRelation key relation catalog2
+
+-- A resolved relation is not necessarily a complete column snapshot.
+-- Inheritance and partition links are kept separately from local columns,
+-- and cloning an earlier opaque snapshot does not make it complete.
+incompleteLikeSnapshot :: (TableLikePolicy, [RelationState]) -> Bool
+incompleteLikeSnapshot (LikeColumnSnapshot, [source]) =
+    not (isJust (relDefinition source))
+        || relOpaqueLike source
+        || not (Set.null (relInheritParents source))
+        || not (Set.null (relPartitionParents source))
+        || ( Set.null (relColumns source)
+                && (relKind source /= TableRelation || not (null (relSourceReads source)))
+           )
+incompleteLikeSnapshot _ = True
 
 -- | Install a table definition, its constraints, source links, and dependencies.
 processDefineTable :: StatementId -> TableDef -> State Eval ()
@@ -286,20 +297,45 @@ processDefineTable sid definition =
             catalog = evalCatalog eval
             key = definedTableKey session definition
             existing = lookupRelation catalog key
-            evalReads = Foldable.foldl' processRead eval (tableSources definition)
+            likeReads = tableLikeReads definition
+            evalReads = Foldable.foldl' processRead eval (tableSources definition ++ likeReads)
+            knownSnapshot clause =
+                [ rel
+                | sourceKey <- resolveRelationKeys session catalog (likeSource clause)
+                , Just rel <- [lookupRelation catalog sourceKey]
+                ]
+            snapshots =
+                [ (likePolicy clause, knownSnapshot clause)
+                | clause <- tableLike definition
+                , likePolicy clause /= LikeDependencyOnly
+                ]
+            copies = concatMap snd snapshots
+            opaqueLike = any incompleteLikeSnapshot snapshots
             deps = tableDefinitionDeps session catalog key definition existing
             eval1 =
                 addTouches
                     (relationTouchKeys key)
                     (addDeps deps evalReads)
             unresolved = unresolvedSourceRefs session catalog (tableSources definition)
-            eval2 = addUnresolvedSourceBarriers "table" (tableName definition) unresolved eval1
+            missingLikeSources = unresolvedSourceRefs session catalog likeReads
+            eval2 =
+                addUnresolvedSourceBarriers
+                    "table"
+                    (tableName definition)
+                    (unresolved `Set.union` missingLikeSources)
+                    eval1
+            eval3
+                | opaqueLike =
+                    addBarrier
+                        (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "unmodeled CREATE TABLE LIKE metadata"))
+                        eval2
+                | otherwise = eval2
          in if tableIfNotExists definition && isJust existing
                 then eval2
                 else
-                    eval2
+                    eval3
                         & modifyCatalog
-                            (installDefinedTable sid (evalFrameId eval) session key definition unresolved)
+                            (installDefinedTable sid (evalFrameId eval) session key definition unresolved copies opaqueLike)
 
 -- | Install a view definition and its source/lineage metadata.
 processDefineView :: StatementId -> ViewDef -> State Eval ()

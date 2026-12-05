@@ -34,13 +34,13 @@ data BarrierCensusGate = BarrierCensusGate
     }
     deriving (Eq, Show)
 
--- | Post-Phase-6 real-fuzz census thresholds (65 actions / 13 unknown-stmt / 20 global cases / 0 syntax errors).
+-- | Real-fuzz census thresholds. The two LIKE metadata fences cover the copy and its first write.
 defaultRealFuzzGate :: BarrierCensusGate
 defaultRealFuzzGate =
     BarrierCensusGate
         { gateMaxSyntaxErrors = 0
         , gateMaxGlobalFenceCases = 20
-        , gateMaxBarrierActions = 65
+        , gateMaxBarrierActions = 67
         , gateMaxUnknownStatementBarriers = 13
         }
 

@@ -143,6 +143,8 @@ data RelationState = RelationState
     { relKind :: !RelationKind
     , relDefinition :: !(Maybe StatementId)
     , relColumns :: !(Set Ident)
+    , relOpaqueLike :: !Bool
+    -- ^ LIKE copied metadata not represented by the catalog model.
     , relGeneratedInputs :: !(Map Ident (Set Ident))
     , relDataWrites :: !(Set StatementId)
     , relCardinalityWrites :: !(Set StatementId)
@@ -290,6 +292,7 @@ newRelation kind =
         { relKind = kind
         , relDefinition = Nothing
         , relColumns = Set.empty
+        , relOpaqueLike = False
         , relGeneratedInputs = Map.empty
         , relDataWrites = Set.empty
         , relCardinalityWrites = Set.empty
