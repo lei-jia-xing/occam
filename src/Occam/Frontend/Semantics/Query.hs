@@ -1388,7 +1388,6 @@ classifyQueryReadMode ctx query st
                 && isNothing (AST.selectPrewhere sc)
                 && null (AST.selectWindows sc)
                 && isNothing (AST.selectGrouping sc)
-                && not (AST.selectGroupByTotals sc)
 
         isUnconditionalRowCountSelect sc =
             isBasePlainSelect sc
@@ -1494,6 +1493,9 @@ extractViewLineage ctx query mExplicitCols visitor excluded
     , not (null fromRefs)
     , all isPlainFromItem fromRefs
     , isNothing (AST.selectSample sc)
+    , -- Subtotals can synthesize keys. Aliases and ordinal keys can also hide
+      -- reads from the plain view-lineage extractor; keep all recorded reads.
+      not (maybe False (AST.groupByHasModifiers . locValue) (AST.selectGrouping sc))
     , null (duckdbStructRows visitor)
     , not (null (AST.selectItems sc))
     , all (isJust . selectItemNonStarExpr . locValue) (AST.selectItems sc) =
@@ -1552,7 +1554,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
                     concat
                         <$> traverse (collectExprColParts ctx . locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
             p3 <- case AST.selectGrouping sc of
-                Just (L _ AST.GroupByAllProjection) -> projectionParts
+                Just (L _ AST.GroupByClause {AST.groupByKeys = AST.GroupByAllProjection}) -> projectionParts
                 _ -> concat <$> traverse (collectGroupPart . locValue) (AST.selectGroupBy sc)
             p4 <- maybe (Just []) (collectExprColParts ctx . locValue) (AST.selectHaving sc)
             p5 <- case AST.queryOrderBy query of

@@ -898,7 +898,6 @@ conditionSelect cond =
         , AST.selectWhere = Just (L emptySpan cond)
         , AST.selectPrewhere = Nothing
         , AST.selectGrouping = Nothing
-        , AST.selectGroupByTotals = False
         , AST.selectHaving = Nothing
         , AST.selectWindows = []
         , AST.selectQualify = Nothing

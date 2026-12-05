@@ -143,6 +143,26 @@ tests =
                 ["LEFT JOIN c ON a.id=c.id"]
                 (map (BSC.dropWhile (== ' ') . sliceEdit sql) joins)
             forM_ joins $ \edit -> applyEdit sql edit >>= assertReparses DuckDB sql "remove-join"
+        , testCase "ClickHouse GROUP BY modifiers are removed only as a complete clause" $
+            forM_
+                [ "a,b WITH ROLLUP WITH TOTALS"
+                , "a,b WITH TOTALS WITH CUBE"
+                , "ALL WITH CUBE"
+                , "ROLLUP(a,b) WITH TOTALS"
+                , "a,b WITH TOTALS"
+                ]
+                \group -> do
+                    let prefix = "SELECT count() AS n FROM t"
+                        tailSql = " HAVING n > 1 ORDER BY n LIMIT 2 SETTINGS max_threads=1;"
+                        sql = prefix <> " GROUP BY " <> group <> tailSql
+                    (_, edits) <- firstUnitEdits ClickHouse False sql
+                    assertBool
+                        "do not remove individual grouping keys under a modifier"
+                        (not (any ((== "remove-group_by_expression") . parserEditLabel) edits))
+                    e <- requireEdit "remove-group_by" edits
+                    candidate <- applyEdit sql e
+                    assertEqual "remove all grouping modifiers, keep query tail" (prefix <> tailSql) candidate
+                    assertReparses ClickHouse sql "remove-group_by" candidate
         , testCase "ClickHouse LIMIT WITH TIES keeps ordering and removes only the complete global LIMIT" $
             forM_
                 [ ("LIMIT 2 OFFSET 1 WITH TIES", "")
