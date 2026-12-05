@@ -18,7 +18,11 @@ import ExtraEngineOracles (
     mysqlClientExecIsolated,
  )
 import Occam.Core (
-    BarrierReason (UnmodeledMergeEngineSourcesBarrier, UnmodeledSequenceOwnershipBarrier),
+    BarrierReason (
+        UnmodeledMergeEngineSourcesBarrier,
+        UnmodeledSequenceOwnershipBarrier,
+        UnmodeledStorageEngineRollbackBarrier
+    ),
     BarrierScope (..),
     BeginPolicy (..),
     CatalogOp (..),
@@ -77,6 +81,7 @@ tests extraOracles =
           , duckdbSemanticTests
           , postgresSemanticTests
           , mysqlFamilyTemporaryRollbackTests
+          , mysqlFamilyEngineRollbackTests
           , clickhouseMergeModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
@@ -1555,6 +1560,93 @@ mysqlFamilyTemporaryRollbackTests =
                 (_, _, deps, _) <- parseAndSlice dialect sql 5
                 assertBool "keep the nontransactional INSERT" (IntSet.member 3 deps)
                 assertBool "no rollback needed for this table" (not (IntSet.member 4 deps))
+            ]
+        | dialect <- [MySQL, MariaDB]
+        ]
+
+mysqlFamilyEngineRollbackTests :: TestTree
+mysqlFamilyEngineRollbackTests =
+    testGroup
+        "MySQL-family permanent engine rollback"
+        [ testGroup
+            (show dialect)
+            [ testCase "MyISAM and MEMORY writes survive full rollback without a fence" $
+                forM_ ["MyISAM", "mEmOrY"] $ \engine -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE t(a int) ENGINE=" <> engine <> ";"
+                                , "START TRANSACTION;"
+                                , "INSERT INTO t VALUES (7);"
+                                , "ROLLBACK;"
+                                , "SELECT a FROM t;"
+                                ]
+                    (_, graph, deps, _) <- parseAndSlice dialect sql 5
+                    assertEqual "known engine needs no fence" 0 (graphBarrierActions graph)
+                    assertBool "retain the surviving row write" (IntSet.member 3 deps)
+                    assertBool "the read does not need rollback" (not (IntSet.member 4 deps))
+            , testCase "one rollback undoes InnoDB rows but retains MyISAM rows" $ do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE a(x int) ENGINE=MyISAM;"
+                            , "CREATE TABLE b(x int) ENGINE=InnoDB;"
+                            , "START TRANSACTION;"
+                            , "INSERT INTO a VALUES (7);"
+                            , "INSERT INTO b VALUES (9);"
+                            , "ROLLBACK;"
+                            , "SELECT (SELECT count(*) FROM a) * 10 + (SELECT count(*) FROM b);"
+                            ]
+                (_, _, deps, _) <- parseAndSlice dialect sql 7
+                assertBool
+                    "preserve the nontransactional write and the rollback"
+                    (all (`IntSet.member` deps) [4, 6])
+                assertBool "exclude the transactional write" (not (IntSet.member 5 deps))
+            , testCase "MyISAM rows written after a savepoint survive rollback to it" $ do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(a int) ENGINE=MyISAM;"
+                            , "START TRANSACTION;"
+                            , "INSERT INTO t VALUES(1);"
+                            , "SAVEPOINT s;"
+                            , "INSERT INTO t VALUES(2);"
+                            , "ROLLBACK TO SAVEPOINT s;"
+                            , "SELECT count(*) FROM t;"
+                            ]
+                (_, _, deps, _) <- parseAndSlice dialect sql 7
+                assertBool "both writes required" (all (`IntSet.member` deps) [3, 5])
+                assertBool "savepoint rollback does not affect these rows" (not (IntSet.member 6 deps))
+            , testCase "unmodeled explicit engine is fenced, omitted engine is not assigned a name" $ do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE plain(a int);"
+                            , "CREATE TABLE t(a int NOT NULL) ENGINE=CSV;"
+                            , "START TRANSACTION;"
+                            , "INSERT INTO t VALUES (7);"
+                            , "ROLLBACK;"
+                            , "SELECT a FROM t;"
+                            ]
+                (parsed, _, deps, _) <- parseAndSlice dialect sql 6
+                plain <- singleUnitFacts parsed 1
+                unknown <- singleUnitFacts parsed 2
+                assertEqual "omitted engine policy unchanged" [] (factBarriers plain)
+                assertEqual
+                    "unknown engine row behavior is visibly fenced"
+                    [(GlobalScope, UnmodeledStorageEngineRollbackBarrier)]
+                    [(barrierScope b, barrierReason b) | b <- factBarriers unknown]
+                assertBool "do not prune either the write or rollback" (all (`IntSet.member` deps) [4, 5])
+            , testCase "unmodeled ALTER ENGINE preserves later transaction effects" $ do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(a int) ENGINE=MyISAM;"
+                            , "ALTER TABLE t ENGINE=InnoDB;"
+                            , "START TRANSACTION;"
+                            , "INSERT INTO t VALUES (7);"
+                            , "ROLLBACK;"
+                            , "SELECT count(*) FROM t;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice dialect sql 6
+                assertBool
+                    "keep conversion and later transaction intact"
+                    (graphHasGlobalBarrier graph && all (`IntSet.member` deps) [2 .. 5])
             ]
         | dialect <- [MySQL, MariaDB]
         ]
