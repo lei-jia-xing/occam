@@ -275,11 +275,83 @@ windowFrameExclusionTests =
                     assertSlice sql (parseErrorSpan err) raw
                 Right parsed -> assertFailure ("unexpectedly accepted frame: " <> show parsed)
 
+zeroColumnSelectTests :: TestTree
+zeroColumnSelectTests =
+    testGroup
+        "PostgreSQL zero-column SELECT"
+        ( [ testCase "empty AST target list at EOF or a legal next clause" $ do
+                let cases =
+                        [ ("SELECT", SelectDefault)
+                        , ("SELECT ALL", SelectAll)
+                        , ("SELECT FROM (VALUES (1)) AS v(x);", SelectDefault)
+                        , ("SELECT ALL FROM (VALUES (1)) AS v(x);", SelectAll)
+                        , ("SELECT WHERE false;", SelectDefault)
+                        , ("SELECT INTO empty_columns;", SelectDefault)
+                        , ("SELECT OFFSET 1;", SelectDefault)
+                        ]
+                forM_ cases \(sql, quantifier) -> do
+                    core <- parseSelect postgresqlProfile sql
+                    assertEqual "quantifier" quantifier (selectQuantifier core)
+                    assertEqual "zero columns" [] (selectItems core)
+          , testCase "parenthesized and set-operation forms retain empty projections" $ do
+                paren <- rootBody "(SELECT)"
+                case paren of
+                    QueryBodyParen (L _ q) -> checkEmpty (queryBody q)
+                    other -> assertFailure ("expected a parenthesized query: " <> show other)
+                combined <- rootBody "SELECT UNION ALL SELECT"
+                case combined of
+                    QueryBodySet SetUnion SetAll lhs rhs -> checkEmpty lhs >> checkEmpty rhs
+                    other -> assertFailure ("expected UNION ALL: " <> show other)
+          , testCase "an enclosing CTAS or INSERT consumes its own trailing clause" $ do
+                table <-
+                    expectCreateTable =<< parseSingle postgresqlProfile "CREATE TABLE t AS SELECT WITH NO DATA;"
+                assertEqual "CTAS still consumes WITH NO DATA" (Just False) (createTableWithData table)
+                L _ q <- expectJust "CTAS query" (createTableAs table)
+                checkEmpty (queryBody q)
+                let sql = "INSERT INTO t SELECT ON CONFLICT DO NOTHING RETURNING 1;"
+                parseSingle postgresqlProfile sql >>= \case
+                    L _ (StatementInsert (L _ ins))
+                        | InsertQuery (L _ query) <- insertSource ins -> do
+                            checkEmpty (queryBody query)
+                            assertEqual "ON CONFLICT remains attached to INSERT" 1 (length (insertOnConflict ins))
+                            assertEqual "RETURNING remains attached to INSERT" 1 (length (insertReturning ins))
+                    other -> assertFailure ("expected an INSERT with a zero-column source: " <> show other)
+                reject postgresqlProfile "SELECT WITH NO DATA" "WITH"
+          , testCase "DISTINCT cannot use an empty target list" $ do
+                reject postgresqlProfile "SELECT DISTINCT FROM t" "FROM"
+                reject postgresqlProfile "SELECT DISTINCT ON (x) FROM t" "FROM"
+          , testCase "commas are not recovered as omitted targets" $ do
+                reject postgresqlProfile "SELECT , FROM t" ","
+                reject postgresqlProfile "SELECT 1, FROM t" "FROM"
+          , testCase "a quoted clause word is an expression, not an empty target list" $ do
+                expr <- singleSelectExpr postgresqlProfile "SELECT \"from\" FROM t;"
+                assertColumn "\"from\"" expr
+          ]
+            ++ [ testCase (show (dialectId profile) <> " still requires a projection") $
+                    reject profile "SELECT FROM t" "FROM"
+               | profile <- [mysqlProfile, mariadbProfile, sqliteProfile, duckdbProfile, clickhouseProfile]
+               ]
+        )
+    where
+        rootBody sql =
+            parseSingle postgresqlProfile sql >>= \case
+                L _ (StatementQuery (L _ q)) -> pure (locValue (queryBody q))
+                other -> assertFailure ("expected a query: " <> show other)
+        checkEmpty (L _ (QueryBodySelect core)) = assertEqual "zero columns" [] (selectItems core)
+        checkEmpty other = assertFailure ("expected a SELECT: " <> show other)
+        reject profile sql raw =
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error kind" ParseUnexpectedToken (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) raw
+                Right parsed -> assertFailure ("unexpectedly accepted projection: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ windowFrameExclusionTests
+        [ zeroColumnSelectTests
+        , windowFrameExclusionTests
         , windowFrameGroupsTests
         , cteMaterializationTests
         , mysqlSymbolicOperators

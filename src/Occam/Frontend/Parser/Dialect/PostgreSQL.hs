@@ -148,6 +148,7 @@ postgresqlGrammar =
                 , qryLateral = Native
                 , qryJoinInnerNeedsCondition = True
                 , qryJoinOuterNeedsCondition = True
+                , qryEmptySelectList = Native
                 , qryCteMaterialized = Native
                 , qryCteNotMaterialized = Native
                 }

@@ -36,6 +36,10 @@ span-annotated AST; it does not execute SQL or model catalog state.
   `GROUP`, `TIES`, and `NO OTHERS`. The AST retains the explicit rule and
   its source span, including explicit `NO OTHERS` versus omission.
   MySQL, MariaDB and ClickHouse reject the clause at `EXCLUDE`.
+- PostgreSQL permits an empty target list after `SELECT` and `SELECT ALL`.
+  A zero-column result can still have rows; its `FROM`, filters and ordering
+  retain their dependencies. `DISTINCT` and `DISTINCT ON` still require a
+  target list; commas are not recovered as empty projections.
 - `parseScript` returns the first error and omits client delimiter directives.
   `parseScriptUnits` returns each split unit with its own parse result and span,
   including recognized delimiter directives. Invalid UTF-8 fails the whole

@@ -988,7 +988,28 @@ postgresSemanticTests :: TestTree
 postgresSemanticTests =
     testGroup
         "PostgreSQL 18 semantic alignment"
-        [ testCase "PostgreSQL RESTART IDENTITY retains identity creation, generation, and restart" $ do
+        [ testCase "zero-column SELECT still depends on source rows and predicate writes" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(id INT, enabled BOOL);"
+                        , "INSERT INTO t VALUES (1, false), (2, false);"
+                        , "UPDATE t SET enabled=true WHERE id=1;"
+                        , "SELECT FROM t WHERE enabled ORDER BY id LIMIT 1;"
+                        ]
+            (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+            assertBool
+                "source and zero-column SELECT parse"
+                (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "no global barrier needed" (not (graphHasGlobalBarrier graph))
+            assertBool
+                "both the insert and predicate update affect row existence"
+                (all (`IntSet.member` deps) [1, 2, 3])
+            facts <- singleUnitFacts parsed 4
+            assertEqual
+                "only predicate and ordering columns are read"
+                (Set.fromList [Ident "enabled", Ident "id"])
+                $ Set.fromList [c | ReadOp r <- factOps facts, c <- readColumns r]
+        , testCase "PostgreSQL RESTART IDENTITY retains identity creation, generation, and restart" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE t(id int GENERATED ALWAYS AS IDENTITY);"
