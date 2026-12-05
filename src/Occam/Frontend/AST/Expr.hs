@@ -194,6 +194,7 @@ data LikeOp
     | LikeILike
     | LikeGlob
     | LikeRegexp
+    | LikeMatch
     | LikeSimilar
     deriving (Eq, Ord, Show)
 

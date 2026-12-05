@@ -225,6 +225,23 @@ sqliteSemanticTests =
     testGroup
         "SQLite 3 live semantic alignment"
         [ windowFrameExclusionNativeTest SQLite execSqliteOrFail
+        , testCase "MATCH retains its FTS source, search term read and function effects" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE VIRTUAL TABLE ft USING fts5(x,y);"
+                        , "INSERT INTO ft VALUES ('term','body'),('other','term');"
+                        , "CREATE TABLE cfg(q TEXT);"
+                        , "INSERT INTO cfg VALUES ('other');"
+                        , "UPDATE cfg SET q='term';"
+                        , "SELECT x FROM ft WHERE x MATCH (SELECT q FROM cfg) ORDER BY x;"
+                        ]
+            (parsed, _, deps, _) <- parseAndSlice SQLite sql 6
+            assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            facts <- singleUnitFacts parsed 6
+            let names = [nameText (nameRefName (readSource r)) | ReadOp r <- factOps facts]
+            assertBool "both operands keep their source reads" (all (`elem` names) ["ft", "cfg"])
+            assertBool "do not assume the SQLite match() implementation is pure" (factReadsSessionConfig facts)
+            assertBool "both source mutations reach the result" (all (`IntSet.member` deps) [2, 5])
         , testCase "permanent CREATE VIEW ignores TEMP TABLE shadow and slice executes identically" $ do
             let sql =
                     BSC.unlines
