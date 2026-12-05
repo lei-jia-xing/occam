@@ -230,6 +230,7 @@ data BarrierReason
     | UnsupportedTriggerBodyBarrier
     | UnsupportedTransactionBarrier
     | ExecutableCommentBarrier
+    | UnknownMySQLPipesModeBarrier
     | UnmodeledStorageEngineRollbackBarrier
     | UnresolvedViewSourceBarrier
     | MaterializedViewPopulationBarrier

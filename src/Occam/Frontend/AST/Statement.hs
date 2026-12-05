@@ -65,6 +65,7 @@ import Occam.Frontend.Span (Located)
 data Statement
     = StatementDelimiter !(Located ByteString)
     | StatementOpaqueExecutableComment
+    | StatementOpaqueMySQLPipes
     | StatementQuery !(Located Query)
     | StatementInsert !(Located InsertStmt)
     | StatementUpdate !(Located UpdateStmt)

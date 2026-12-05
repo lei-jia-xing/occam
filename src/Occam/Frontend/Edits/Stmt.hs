@@ -241,6 +241,7 @@ visitStatementAt isNested stmt = do
                     visitE (L fnSp (AST.ExprCall fn))
         AST.StatementDelimiter _ -> pure ()
         AST.StatementOpaqueExecutableComment -> pure ()
+        AST.StatementOpaqueMySQLPipes -> pure ()
         AST.StatementDrop _ -> pure ()
         AST.StatementReset _ -> pure ()
         AST.StatementLockTables _ -> pure ()

@@ -36,7 +36,7 @@ import Occam.Frontend.Context (
  )
 import Occam.Frontend.Edits (statementEdits)
 import Occam.Frontend.Lexer (LexError (..), SpannedToken)
-import Occam.Frontend.Parser (ParseError (..), parseUnit)
+import Occam.Frontend.Parser (ParseError (..), configureSqlMode, parseSplitUnits)
 import Occam.Frontend.Semantics (statementSemantics)
 import Occam.Frontend.Span (
     ByteSpan (..),
@@ -94,7 +94,7 @@ parseFrontend options sql = do
         Right units -> Right (filter (isNothing . splitUnitDelimiterDirective) units)
     let !hasLexError = any (isJust . splitUnitLexError) splitUnits
         !sqlLen = BS.length sql
-        pending = parsePending profile sqlLen hasLexError splitUnits
+        pending = parsePending sqlLen hasLexError (parseSplitUnits profile splitUnits)
         !pureTableEnabled =
             needsSemantics
                 && not hasLexError
@@ -122,7 +122,7 @@ parseFrontend options sql = do
     columns <- validateColumns sql units rawColumns
     pure (ParsedSQL (sessionInit options) units columns)
     where
-        profile = dialectProfile (parseDialect options)
+        profile = configureSqlMode (parseServerConfig options) (dialectProfile (parseDialect options))
         needsSemantics =
             not (parseSpanOnly options)
                 && (not (parseSyntaxOnly options) || parseColumnIR options || parseColumnBundles options)
@@ -171,13 +171,14 @@ sessionSearchPathEntry rules raw =
             then Core.SearchPathCurrentUser
             else Core.SearchPathName (Core.Name [sessionConfigIdent rules trimmed])
 
-parsePending :: DialectProfile -> Int -> Bool -> [SplitUnit] -> [PendingUnit]
-parsePending profile sqlLen hasLexError = go
+parsePending ::
+    Int -> Bool -> [(SplitUnit, Either ParseError (Located AST.Statement))] -> [PendingUnit]
+parsePending sqlLen hasLexError = go
     where
         go [] = []
-        go (su : rest) = parseOne su (null rest) : go rest
+        go ((su, parsed) : rest) = parseOne su parsed (null rest) : go rest
 
-        parseOne su isLast
+        parseOne su parsed isLast
             | Just lexErr <- splitUnitLexError su =
                 PendingUnit
                     { pendingStart = spanStart (splitUnitSpan su)
@@ -187,7 +188,7 @@ parsePending profile sqlLen hasLexError = go
                     }
             | otherwise =
                 let ByteSpan start end = splitUnitSpan su
-                 in case parseUnit profile su of
+                 in case parsed of
                         Right (L _ stmt) ->
                             PendingUnit
                                 { pendingStart = start
@@ -306,9 +307,10 @@ statementCannotProduceResult = \case
     AST.StatementDelete (L _ del) -> isNothing (AST.deleteWith del) && null (AST.deleteReturning del)
     _ -> False
 
--- | Opaque executable comments may also change user routines.
+-- | Opaque units may also change user routines.
 mayChangeRoutineDefinitions :: AST.Statement -> Bool
 mayChangeRoutineDefinitions AST.StatementOpaqueExecutableComment = True
+mayChangeRoutineDefinitions AST.StatementOpaqueMySQLPipes = True
 mayChangeRoutineDefinitions stmt = isRoutineDDL stmt
 
 {- | True when a statement defines or drops a user-defined routine (function,

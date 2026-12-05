@@ -116,6 +116,15 @@ statementSemantics _ AST.StatementOpaqueExecutableComment =
                 (Just "unmodeled vendor executable comment")
             ]
         }
+statementSemantics _ AST.StatementOpaqueMySQLPipes =
+    emptySemanticFacts
+        { Core.factBarriers =
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnknownMySQLPipesModeBarrier
+                (Just "cannot determine the SQL mode of MySQL-family '||'")
+            ]
+        }
 statementSemantics ctx rawStmt
     | ctxSyntaxOnly ctx && not (ctxColumnIR ctx) = emptySemanticFacts
     | otherwise = analyzeStatement ctx (unwrapExplainAnalyze rawStmt)

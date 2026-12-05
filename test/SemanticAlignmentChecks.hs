@@ -20,6 +20,7 @@ import ExtraEngineOracles (
 import Occam.Core (
     BarrierReason (
         ExecutableCommentBarrier,
+        UnknownMySQLPipesModeBarrier,
         UnmodeledMergeEngineSourcesBarrier,
         UnmodeledSequenceOwnershipBarrier,
         UnmodeledStorageEngineRollbackBarrier
@@ -63,6 +64,7 @@ import Occam.Frontend.Pipeline (parseFrontend)
 import Occam.Oracle.DuckDB (executeDuckDBCandidate)
 import Occam.Oracle.Sqlite (executeSqliteCandidate)
 import Occam.Parser (
+    ParseOptions (..),
     ParsedSQL (..),
     SQLDialect (..),
     SemanticsProfile (..),
@@ -84,6 +86,7 @@ tests extraOracles =
           , mysqlFamilyTemporaryRollbackTests
           , mysqlFamilyEngineRollbackTests
           , mysqlFamilyExecutableCommentTests
+          , mysqlFamilyPipesModeTests
           , clickhouseMergeModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
@@ -1725,6 +1728,42 @@ mysqlFamilyExecutableCommentTests =
                     [(barrierScope b, barrierReason b) | b <- factBarriers facts]
             plain <- singleUnitFacts parsed 5
             assertEqual "ordinary comments stay trivia" [] (factBarriers plain)
+        | dialect <- [MySQL, MariaDB]
+        ]
+
+mysqlFamilyPipesModeTests :: TestTree
+mysqlFamilyPipesModeTests =
+    testGroup
+        "MySQL-family pipe mode dependencies"
+        [ testCase (show dialect) $ do
+            let sql =
+                    BSC.unlines
+                        [ "SET @m='PIPES_AS_CONCAT';"
+                        , "SET SESSION sql_mode=@m;"
+                        , "SELECT 1 + 2 || 3;"
+                        , "SET SESSION sql_mode='';"
+                        , "SELECT 1 || 0 AND 0;"
+                        ]
+            let options = (defaultParseOptions dialect) {parseSyntaxEdits = True, parseColumnIR = True}
+            parsed <- either (assertFailure . show) pure (parseFrontend options sql)
+            case drop 2 (parsedUnits parsed) of
+                u : _ -> do
+                    assertEqual "opaque is not a syntax error" Nothing (unitParseError u)
+                    assertEqual "exact bytes" "SELECT 1 + 2 || 3" (stmtRaw (unitStatement u))
+                    assertEqual "no edits from a guessed AST" (Just []) (factEdits <$> unitFacts u)
+                _ -> assertFailure "missing ambiguous unit"
+            facts <- singleUnitFacts parsed 3
+            assertEqual "opaque unit has no modeled operations" [] (factOps facts)
+            assertEqual
+                "dedicated dependency fence"
+                [(GlobalScope, UnknownMySQLPipesModeBarrier)]
+                [(barrierScope b, barrierReason b) | b <- factBarriers facts]
+            afterReset <- singleUnitFacts parsed 5
+            assertEqual "literal reset resumes exact parsing" [] (factBarriers afterReset)
+            (_, graph, deps, _) <- parseAndSlice dialect sql 3
+            assertBool
+                "retain the session-mode inputs"
+                (graphHasGlobalBarrier graph && all (`IntSet.member` deps) [1, 2])
         | dialect <- [MySQL, MariaDB]
         ]
 

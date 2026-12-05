@@ -6,11 +6,18 @@ module Occam.Frontend.Parser (
     parseUnit,
     parseScript,
     parseScriptUnits,
+    parseSplitUnits,
+    configureSqlMode,
     module Occam.Frontend.AST,
 ) where
 
 import Data.ByteString (ByteString)
+import Data.ByteString.Char8 qualified as BSC
+import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, isNothing)
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Vector (Vector)
 import Data.Vector qualified as V
 import Occam.Frontend.AST
@@ -18,6 +25,7 @@ import Occam.Frontend.Lexer (
     LexError (..),
     SpannedToken,
     Token (..),
+    asciiUpperBS,
     isExecutableCommentToken,
     isTriviaToken,
  )
@@ -26,19 +34,26 @@ import Occam.Frontend.Parser.Query (parseQuery)
 import Occam.Frontend.Parser.Stmt (parseStatement)
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanStart)
 import Occam.Frontend.Splitter (SplitUnit (..), splitSQL)
-import Occam.Parser.Dialect (DialectProfile)
+import Occam.Parser.Dialect (DialectProfile (..))
+import Occam.Parser.Grammar (
+    ExprGrammar (..),
+    GrammarProfile (..),
+    MySQLPipesMode (..),
+    SymbolicOperatorStyle (..),
+ )
+import Occam.Parser.Types (SQLDialect (MariaDB), ServerConfig (..))
 
 {- | Parse a single split unit.  Leading/trailing trivia and a trailing
 statement terminator are excluded from the returned statement span.
 -}
 parseUnit :: DialectProfile -> SplitUnit -> Either ParseError (Located Statement)
-parseUnit profile unit = do
-    result <- parseUnitStatement profile unit
-    case result of
-        Just statement -> Right statement
-        Nothing ->
-            let s = spanStart (splitUnitSpan unit)
-             in Left (ParseError ParseUnexpectedEnd (ByteSpan s s) "empty SQL statement")
+parseUnit profile unit = parseUnitStatement profile unit >>= requireStatement unit
+
+requireStatement :: SplitUnit -> Maybe (Located Statement) -> Either ParseError (Located Statement)
+requireStatement _ (Just statement) = Right statement
+requireStatement unit Nothing =
+    let s = spanStart (splitUnitSpan unit)
+     in Left (ParseError ParseUnexpectedEnd (ByteSpan s s) "empty SQL statement")
 
 parseUnitStatement :: DialectProfile -> SplitUnit -> Either ParseError (Maybe (Located Statement))
 parseUnitStatement profile unit
@@ -47,6 +62,9 @@ parseUnitStatement profile unit
         Right (Just (L (splitUnitSpan unit) (StatementDelimiter delimiter)))
     | V.any (isExecutableCommentToken . locValue) (splitUnitTokens unit) =
         Right (Just (L (splitUnitSpan unit) StatementOpaqueExecutableComment))
+    | MySQLSymbolicOperators PipesModeUnknown <- symbolicOperators profile
+    , V.any ((== TokOperator "||") . locValue) tokens =
+        Right (Just (L (splitUnitSpan unit) StatementOpaqueMySQLPipes))
     | V.null tokens = Right Nothing
     | otherwise = Just <$> runUnitParser profile tokens (spanEnd (splitUnitSpan unit))
     where
@@ -59,14 +77,101 @@ parseScript :: DialectProfile -> ByteString -> Either ParseError ParsedScript
 parseScript profile sql = do
     units <- either (Left . lexErrorToParseError) Right (splitSQL profile sql)
     ParsedScript . catMaybes
-        <$> traverse (parseUnitStatement profile) (filter (isNothing . splitUnitDelimiterDirective) units)
+        <$> traverse snd (parseSplitStatements profile (filter (isNothing . splitUnitDelimiterDirective) units))
 
 {- | Keep each unit and its own parse result, including recognized client directives.
 Invalid UTF-8 is a script-wide error. A trailing lexical failure belongs to its unit.
 -}
 parseScriptUnits ::
     DialectProfile -> ByteString -> Either LexError [(SplitUnit, Either ParseError (Located Statement))]
-parseScriptUnits profile sql = map (\unit -> (unit, parseUnit profile unit)) <$> splitSQL profile sql
+parseScriptUnits profile sql = parseSplitUnits profile <$> splitSQL profile sql
+
+{- | A single lexer/splitter profile is used for the script. Only the
+interpretation of the already-tokenized operator changes between units.
+-}
+parseSplitUnits ::
+    DialectProfile -> [SplitUnit] -> [(SplitUnit, Either ParseError (Located Statement))]
+parseSplitUnits profile =
+    map (\(unit, result) -> (unit, result >>= requireStatement unit)) . parseSplitStatements profile
+
+parseSplitStatements ::
+    DialectProfile -> [SplitUnit] -> [(SplitUnit, Either ParseError (Maybe (Located Statement)))]
+parseSplitStatements profile = case symbolicOperators profile of
+    SharedSymbolicOperators -> map (\unit -> (unit, parseUnitStatement profile unit))
+    MySQLSymbolicOperators initial -> go initial
+    where
+        go _ [] = []
+        go !mode (unit : rest) =
+            let parsed = parseUnitStatement (withPipesMode mode profile) unit
+             in (unit, parsed) : go (afterStatement profile mode parsed) rest
+
+{- | An absent configuration means the dialect default. A configured value
+is the session's comma-separated mode list, not a SQL expression.
+-}
+configureSqlMode :: ServerConfig -> DialectProfile -> DialectProfile
+configureSqlMode server profile
+    | MySQLSymbolicOperators _ <- symbolicOperators profile
+    , Just modes <- Map.lookup "sql_mode" (serverVariables server) =
+        withPipesMode (pipesMode profile modes) profile
+    | otherwise = profile
+
+symbolicOperators :: DialectProfile -> SymbolicOperatorStyle
+symbolicOperators = exprSymbolicOperators . gramExpr . dialectGrammar
+
+withPipesMode :: MySQLPipesMode -> DialectProfile -> DialectProfile
+withPipesMode mode profile =
+    let grammar = dialectGrammar profile
+        expr = (gramExpr grammar) {exprSymbolicOperators = MySQLSymbolicOperators mode}
+     in profile {dialectGrammar = grammar {gramExpr = expr}}
+
+pipesMode :: DialectProfile -> Text -> MySQLPipesMode
+pipesMode profile raw
+    | not (all (T.all modeChar) modes) = PipesModeUnknown
+    | any (`elem` concatModes) modes = PipesAsConcat
+    | otherwise = PipesAsOr
+    where
+        modes = map (T.toUpper . T.strip) (T.splitOn "," raw)
+        modeChar c = ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_'
+        -- MariaDB's compatibility modes additionally imply PIPES_AS_CONCAT.
+        concatModes =
+            ["PIPES_AS_CONCAT", "ANSI"]
+                ++ if dialectId profile == MariaDB then ["DB2", "MAXDB", "MSSQL", "ORACLE", "POSTGRESQL"] else []
+
+afterStatement ::
+    DialectProfile -> MySQLPipesMode -> Either ParseError (Maybe (Located Statement)) -> MySQLPipesMode
+afterStatement profile old = \case
+    Left _ -> PipesModeUnknown
+    Right Nothing -> old
+    Right (Just (L _ stmt)) -> case stmt of
+        StatementOpaqueExecutableComment -> PipesModeUnknown
+        StatementOpaqueMySQLPipes -> PipesModeUnknown
+        StatementCall _ -> PipesModeUnknown
+        StatementExecute _ -> PipesModeUnknown
+        StatementSet (L _ st) -> foldl' (afterSet profile (setScope st)) old (setItems st)
+        _ -> old
+
+afterSet :: DialectProfile -> SetScope -> MySQLPipesMode -> Located SetItem -> MySQLPipesMode
+afterSet profile scope old (L _ item)
+    | setsSessionMode scope (setItemTarget item) =
+        case setItemValue item of
+            [L _ (ExprLiteral (Literal LitString raw))]
+                | Just ('\'', rest) <- BSC.uncons raw
+                , Just (value, '\'') <- BSC.unsnoc rest ->
+                    pipesMode profile (TE.decodeUtf8 value)
+            _ -> PipesModeUnknown
+    | otherwise = old
+
+setsSessionMode :: SetScope -> SetTarget -> Bool
+setsSessionMode scope target = case target of
+    SetTargetName (L _ (Name [L _ part])) ->
+        scope /= SetScopeGlobal && isModeName (namePartRaw part)
+    SetTargetSysVar (L _ raw) -> case BSC.split '.' (BSC.drop 2 (asciiUpperBS raw)) of
+        [name] -> scope /= SetScopeGlobal && isModeName name
+        [qualifier, name] -> qualifier `elem` ["SESSION", "LOCAL"] && isModeName name
+        _ -> False
+    _ -> False
+    where
+        isModeName name = asciiUpperBS name `elem` ["SQL_MODE", "`SQL_MODE`"]
 
 runUnitParser ::
     DialectProfile -> Vector SpannedToken -> Int -> Either ParseError (Located Statement)

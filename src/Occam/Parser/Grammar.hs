@@ -40,6 +40,8 @@ module Occam.Parser.Grammar (
     StarModifierStyle (..),
     IntervalStyle (..),
     ExprGrammar (..),
+    SymbolicOperatorStyle (..),
+    MySQLPipesMode (..),
     VacuumStyle (..),
     AttachDetachStyle (..),
     PrepareStyle (..),
@@ -526,6 +528,15 @@ data IntervalStyle
     | IntervalAnyUnit
     deriving (Eq, Ord, Show, Read, Enum, Bounded)
 
+data SymbolicOperatorStyle
+    = SharedSymbolicOperators
+    | MySQLSymbolicOperators !MySQLPipesMode
+    deriving (Eq, Ord, Show)
+
+-- | Session-sensitive meaning of MySQL-family double pipes.
+data MySQLPipesMode = PipesAsOr | PipesAsConcat | PipesModeUnknown
+    deriving (Eq, Ord, Show)
+
 {- | Declarative expression, operator, cast, and aggregate/window modifier rules.
 Upstream doc: https://www.postgresql.org/docs/18/sql-expressions.html
 Upstream source: REL_18_0 gram.y#L14824,#L14945,#L15747; mysql-8.4.11 sql_yacc.yy#L10278,#L10467,#L10529,#L10651; mariadb-11.4.13 sql_yacc.yy#L1168; v26.8.7.19-lts Lexer.cpp#L454
@@ -557,6 +568,7 @@ data ExprGrammar = ExprGrammar
     , exprPowerRightAssociative :: !Bool
     , exprWordArithmetic :: !Support
     , exprLogicalXor :: !Support
+    , exprSymbolicOperators :: !SymbolicOperatorStyle
     , exprPatternKeywords :: !(Set ByteString)
     , exprSqlitePredicates :: !Support
     , exprSimilarTo :: !Support
@@ -1100,6 +1112,7 @@ defaultBaseGrammar =
                 , exprPowerRightAssociative = True
                 , exprWordArithmetic = Unsupported
                 , exprLogicalXor = Unsupported
+                , exprSymbolicOperators = SharedSymbolicOperators
                 , exprPatternKeywords = Set.empty
                 , exprSqlitePredicates = Unsupported
                 , exprSimilarTo = Unsupported

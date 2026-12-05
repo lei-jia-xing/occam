@@ -17,6 +17,13 @@ span-annotated AST; it does not execute SQL or model catalog state.
   boundaries. A statement containing one is explicitly opaque, with a global
   dependency barrier and no partial-AST edits. The frontend does not evaluate
   version guards. MariaDB-specific markers stay ordinary comments elsewhere.
+- In MySQL/MariaDB, `&&` is logical AND; `||` is logical OR by default
+  and high-precedence concatenation with `PIPES_AS_CONCAT`. Set the initial
+  session mode list via `serverVariables["sql_mode"]`. The script parser
+  tracks simple single-quoted session assignments, never executes a SET
+  expression, and preserves a unit containing `||` as opaque if its mode is
+  unknown (for example, after a dynamic SET or executable comment). This
+  does not change lexing or model other mode-dependent grammar.
 - `parseScript` returns the first error and omits client delimiter directives.
   `parseScriptUnits` returns each split unit with its own parse result and span,
   including recognized delimiter directives. Invalid UTF-8 fails the whole
