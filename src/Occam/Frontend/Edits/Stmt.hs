@@ -266,7 +266,8 @@ emitJoinRemovals ::
 emitJoinRemovals _ _ _ [] = pure ()
 emitJoinRemovals ti ctx prevEnd (j : js) = case (prevEnd, joinEnd ctx ti j) of
     (Just s, Just e) | s < e -> do
-        addEditBytes s e "" EditList "remove-join"
+        unless (AST.joinContainsFilteringJoin (locValue j)) $
+            addEditBytes s e "" EditList "remove-join"
         emitJoinRemovals ti ctx (Just e) js
     _ -> pure ()
 

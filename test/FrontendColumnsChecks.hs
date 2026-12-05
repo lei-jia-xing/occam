@@ -248,6 +248,14 @@ assembleColumnsTests =
             tgtB <- findTarget targets "b"
             assertEqual "a star" (Just "column-star-projection") (targetBlocked tgtA)
             assertEqual "b star" (Just "column-star-projection") (targetBlocked tgtB)
+        , testCase "DuckDB filtering join star exposes only the left input" do
+            let sql =
+                    "CREATE TABLE a(id INT, a_value INT); CREATE TABLE b(id INT, b_value INT); INSERT INTO a VALUES (1,2); INSERT INTO b VALUES (1,3); SELECT * FROM a SEMI JOIN b USING (id);"
+            (_, targets) <- parseAndAssemble DuckDB sql
+            lhs <- findTarget targets "a_value"
+            rhs <- findTarget targets "b_value"
+            assertEqual "left column is returned" (Just "column-star-projection") (targetBlocked lhs)
+            assertEqual "right non-key column is not returned" Nothing (targetBlocked rhs)
         , testCase "mixed star and explicit read still blocks as star" do
             let sql =
                     "CREATE TABLE t(a INT, b INT);\nINSERT INTO t(a, b) VALUES (1, 2);\nSELECT t1.*, t2.a FROM t AS t1 JOIN t AS t2 ON t1.a = t2.a;"

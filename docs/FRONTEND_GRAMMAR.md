@@ -237,7 +237,7 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
 
 - Queries: WITH/CTE, SELECT, `TABLE`, `VALUES`, `FROM`-first queries with optional
   projection, filtering, grouping, and window clauses, LATERAL,
-  ASOF joins (left/right), `TABLESAMPLE`, `DISTINCT ON`, `QUALIFY`, window
+  ASOF joins (left/right), `SEMI JOIN` / `ANTI JOIN` (ON, USING, NATURAL), `TABLESAMPLE`, `DISTINCT ON`, `QUALIFY`, window
   functions, set operations, PIVOT/UNPIVOT, `GROUP_CONCAT`.
 - DML: INSERT, UPDATE ... FROM, DELETE ... USING, MERGE, RETURNING.
 - DDL: CREATE/DROP/ALTER TABLE, INDEX, VIEW, SEQUENCE, SCHEMA, MACRO

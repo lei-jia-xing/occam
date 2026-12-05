@@ -79,7 +79,7 @@ import Occam.Parser.Dialect (
     postgresqlProfile,
     sqliteProfile,
  )
-import Occam.Parser.Types (SQLDialect, defaultServerConfig)
+import Occam.Parser.Types (SQLDialect (DuckDB), defaultServerConfig)
 
 -- | One @CREATE TABLE@ column list in definition order with optional deletion spans.
 newtype CreateColumns = CreateColumns
@@ -214,7 +214,9 @@ analyzeFacts mPreParsed source unit facts =
         hasUnknownDml = any ((== Core.UnknownDMLBarrier) . Core.barrierReason) (Core.factBarriers sem)
         needsCreateParse = any needsColumnParse tableDefs
         needsInsert = any isInsertWriteOp (Core.factOps sem) || hasUnknownDml
-        needsStar = any (null . Core.readColumns) readsList && (BS.elem 42 raw || hasAsciiWord "TABLE" raw)
+        needsStar =
+            any (null . Core.readColumns) readsList
+                && (BS.elem 42 raw || any (\w -> hasAsciiWord w raw) ["TABLE", "NATURAL", "SEMI", "ANTI"])
         parsed
             | not (needsCreateParse || needsInsert || needsStar) = Nothing
             | Just pp <- mPreParsed = Just (ppProfile pp, ppRules pp, ppTokens pp, ppAst pp, source, 0)
@@ -865,10 +867,17 @@ collectStmtStars dialect rules = walkStmt Set.empty
         aliasText = fmap (cteIdent . AST.aliasName . locValue)
 
         collectTableSource ctes mAlias = \case
-            AST.TableSourceName (L _ name) -> namedSource ctes mAlias name
+            AST.TableSourceName (L _ name) ->
+                let (entries, acc) = namedSource ctes mAlias name
+                    renamedColumns = dialect == DuckDB && maybe False (not . null . AST.aliasColumns . locValue) mAlias
+                 in ( entries
+                    , if renamedColumns then combineStar [acc, ([nr | BaseFrom nr _ <- entries], False)] else acc
+                    )
             AST.TableSourceSubquery (L _ q) -> (aliasedEntries mAlias, walkQuery ctes q)
             AST.TableSourceLateral (L _ inner) -> collectTableSource ctes mAlias inner
-            AST.TableSourceParens fc -> collectFrom ctes fc
+            AST.TableSourceParens fc ->
+                let (entries, acc) = collectFrom ctes fc
+                 in (entries, combineStar [acc, ([], dialect == DuckDB && isJust mAlias)])
             AST.TableSourceValues rows ->
                 (aliasedEntries mAlias, combineStar (concatMap (map (walkExpr ctes . locValue)) rows))
             AST.TableSourceFunction (L _ fc) ->
@@ -886,8 +895,12 @@ collectStmtStars dialect rules = walkStmt Set.empty
                     | otherwise = ([], ([], True))
 
         collectJoin ctes jc =
-            (targetEntries, combineStar [targetAcc, constraintAcc])
+            ( if filtersLeft then [] else targetEntries
+            , combineStar
+                [targetAcc, constraintAcc, ([], (filtersLeft || dialect == DuckDB) && AST.joinNatural jc)]
+            )
             where
+                filtersLeft = AST.joinKeepsLeftOnly (AST.joinKind jc)
                 (targetEntries, targetAcc) = case AST.joinTarget jc of
                     AST.JoinTargetTable (L _ ref) -> collectTableRef ctes ref
                     AST.JoinTargetArray items ->

@@ -881,6 +881,76 @@ sqliteAlterTableTests =
                 assertSlice sql (parseErrorSpan err) token
             Right parsed -> assertFailure ("unexpected ALTER: " <> show parsed)
 
+duckdbFilterJoinTests :: TestTree
+duckdbFilterJoinTests =
+    testGroup
+        "DuckDB filtering joins"
+        [ testCase "SEMI with quoted bindings and ANTI with ON are distinct join kinds" $ do
+            let sql = "SELECT * FROM a AS \"anti\" SEMI JOIN b AS bb USING (\"key\") ANTI JOIN c ON \"anti\".id=c.id;"
+            tr <- expectSingleFromRef =<< parseSelect duckdbProfile sql
+            case tableRefJoins tr of
+                [L semiSp semi, L antiSp anti] -> do
+                    assertEqual "SEMI" JoinSemi (joinKind semi)
+                    assertEqual "ANTI" JoinAnti (joinKind anti)
+                    assertEqual "not ClickHouse strictness" [Nothing, Nothing] (map joinStrictness [semi, anti])
+                    assertSlice sql semiSp "SEMI JOIN b AS bb USING (\"key\")"
+                    assertSlice sql antiSp "ANTI JOIN c ON \"anti\".id=c.id"
+                    case (joinConstraint semi, joinConstraint anti) of
+                        (Just (JoinUsing [L keySp (NamePart _ True)]), Just (JoinOn _)) ->
+                            assertSlice sql keySp "\"key\""
+                        other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        , testCase "NATURAL filtering joins do not capture the next join as their RHS" $ do
+            tr <-
+                expectSingleFromRef
+                    =<< parseSelect duckdbProfile "SELECT * FROM a NATURAL SEMI JOIN b LEFT JOIN c ON a.id=c.id;"
+            case tableRefJoins tr of
+                [L _ semi, L _ trailing] -> do
+                    assertBool "natural" (joinNatural semi)
+                    assertEqual "filtering kind" JoinSemi (joinKind semi)
+                    assertEqual "following join" JoinLeft (joinKind trailing)
+                    assertEqual "natural constraint is implicit" Nothing (joinConstraint semi)
+                other -> assertFailure (show other)
+        , testCase "conditionless DuckDB joins reduce left, but a required condition can follow the RHS join" $ do
+            forM_ [("CROSS JOIN", JoinCross), ("NATURAL JOIN", JoinInner), ("POSITIONAL JOIN", JoinPositional)] \(prefix, kind) -> do
+                let sql = "SELECT * FROM a " <> prefix <> " b SEMI JOIN c ON a.k=c.z;"
+                ref <- expectSingleFromRef =<< parseSelect duckdbProfile sql
+                assertEqual "left-to-right chain" [kind, JoinSemi] (map (joinKind . locValue) (tableRefJoins ref))
+            ref <-
+                expectSingleFromRef
+                    =<< parseSelect duckdbProfile "SELECT * FROM a JOIN b SEMI JOIN c ON b.k=c.k ON a.k=b.k;"
+            case tableRefJoins ref of
+                [L _ outer] | JoinTargetTable (L _ rhs) <- joinTarget outer -> do
+                    assertEqual "outer JOIN waits for ON" JoinInner (joinKind outer)
+                    assertEqual "inner filtering input" [JoinSemi] (map (joinKind . locValue) (tableRefJoins rhs))
+                other -> assertFailure (show other)
+        , testCase "empty/missing conditions, invalid combinations and alias holes fail explicitly" $ do
+            case parseScript duckdbProfile "SELECT * FROM a SEMI JOIN b;" of
+                Left err -> assertEqual "required join condition" ParseUnexpectedEnd (parseErrorKind err)
+                Right parsed -> assertFailure (show parsed)
+            forM_
+                [ ("SELECT * FROM a ANTI JOIN b USING ();", ")")
+                , ("SELECT * FROM a LEFT SEMI JOIN b USING (id);", "SEMI")
+                , ("SELECT * FROM a ANTI OUTER JOIN b ON true;", "OUTER")
+                , ("SELECT * FROM a AS anti JOIN b ON true;", "anti")
+                ]
+                \(sql, token) ->
+                    case parseScript duckdbProfile sql of
+                        Left err -> do
+                            assertEqual "error kind" ParseUnexpectedToken (parseErrorKind err)
+                            assertSlice sql (parseErrorSpan err) token
+                        Right parsed -> assertFailure (show parsed)
+        , testCase "PostgreSQL rejects filtering joins and still accepts quoted aliases" $ do
+            case parseScript postgresqlProfile "SELECT a.id FROM a SEMI JOIN b USING (id);" of
+                Left _ -> pure ()
+                Right parsed -> assertFailure (show parsed)
+            tr <-
+                expectSingleFromRef
+                    =<< parseSelect postgresqlProfile "SELECT \"semi\".id FROM a \"semi\" JOIN b USING (id);"
+            assertEqual "ordinary inner join" [JoinInner] (map (joinKind . locValue) (tableRefJoins tr))
+            assertBool "quoted table alias" (isJust (tableRefAlias tr))
+        ]
+
 duckdbQuerySampleTests :: TestTree
 duckdbQuerySampleTests =
     testGroup
@@ -1092,6 +1162,7 @@ dialectAstTests =
         [ duckdbFilterTests
         , duckdbLimitPercentTests
         , duckdbPrefixAliasTests
+        , duckdbFilterJoinTests
         , duckdbQuerySampleTests
         , sqliteAlterTableTests
         , tableFunctionOrdinalityTests

@@ -21,7 +21,7 @@ module Occam.Frontend.Parser.Query (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (unless, void, when)
+import Control.Monad (forM_, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Control.Monad.Trans.State.Strict (gets)
@@ -927,7 +927,12 @@ parseFromClause = FromClause <$> parseCommaSeparated parseTableRef
 
 -- | Parse one table source with ONLY/descendant markers, sample, alias, FINAL, and joins.
 parseTableRef :: P (Located TableRef)
-parseTableRef = withLocated do
+parseTableRef = parseTableRefWithJoins True
+
+-- A conditionless DuckDB join consumes one table factor, so the next
+-- top-level join stays outside its right-hand input.
+parseTableRefWithJoins :: Bool -> P (Located TableRef)
+parseTableRefWithJoins allowJoins = withLocated do
     prefixProfile <- asksGrammar (qryPrefixAliasReserved . gramQuery)
     first <- peekTok
     second <- peekTokAt 1
@@ -1003,7 +1008,13 @@ parseTableRef = withLocated do
             <$> whenWordTok "FINAL" \tok ->
                 requireSupport (qryFromFinal . gramQuery) (locSpan tok) "FINAL modifier" $> ()
     sample3 <- if sampleStyle == TableSampleClickHouse then sampleParser alias else pure Nothing
-    joins <- manyWhile isJoinStart parseJoinClause
+    semiAnti <- allowSupport (qryJoinSemiAnti . gramQuery)
+    when semiAnti $ forM_ alias \(L _ a) -> case locValue (aliasName a) of
+        NamePart raw False
+            | wordIn ["SEMI", "ANTI"] raw ->
+                throwParse ParseUnexpectedToken (locSpan (aliasName a)) "quote SEMI/ANTI when used as a table alias"
+        _ -> pure ()
+    joins <- if allowJoins then manyWhile isJoinStart parseJoinClause else pure []
     pure
         ( TableRef
             onlyFlag
@@ -1034,6 +1045,7 @@ parseTableRef = withLocated do
                         || (isSupported (qryJoinFull qryGram) && asciiEqCI "FULL" w)
                         || (isSupported (qryJoinPositional qryGram) && asciiEqCI "POSITIONAL" w)
                         || (isSupported (qryJoinAsof qryGram) && asciiEqCI "ASOF" w)
+                        || (isSupported (qryJoinSemiAnti qryGram) && wordIn ["SEMI", "ANTI"] w)
                         || (isSupported (qryJoinClickHouseModifiers qryGram) && wordIn ["ALL", "ANY", "SEMI", "ANTI"] w)
 
 {- | Function suffix before its alias; unrelated WITH clauses stay with
@@ -1116,7 +1128,9 @@ parseJoinClause = withLocated do
         whenWordTok "GLOBAL" \tok ->
             requireSupport (qryJoinClickHouseModifiers . gramQuery) (locSpan tok) "GLOBAL JOIN" $> locSpan tok
     let globalFlag = isJust mGlobalSpan
-    strictness <- fmap (\(L sp _, w) -> L sp w) <$> matchAnyWordCI ["ALL", "ANY", "SEMI", "ANTI"]
+    semiAnti <- allowSupport (qryJoinSemiAnti . gramQuery)
+    let strictnessWords = if semiAnti then ["ALL", "ANY"] else ["ALL", "ANY", "SEMI", "ANTI"]
+    strictness <- fmap (\(L sp _, w) -> L sp w) <$> matchAnyWordCI strictnessWords
     traverse_
         (\(L sp _) -> requireSupport (qryJoinClickHouseModifiers . gramQuery) sp "join strictness")
         strictness
@@ -1146,7 +1160,12 @@ parseJoinClause = withLocated do
         unexpectedHere "POSITIONAL JOIN does not accept NATURAL"
     target <- case kind of
         JoinArray bool -> JoinTargetArray <$> parseArrayJoinItems bool
-        _ -> JoinTargetTable <$> parseTableRef
+        _ ->
+            -- DuckDB reduces conditionless joins on the left. An explicit
+            -- parenthesized join is still a factor; a join requiring ON/USING
+            -- can still consume a right-hand join before its own constraint.
+            JoinTargetTable
+                <$> parseTableRefWithJoins (not (semiAnti && (natural || kind `elem` [JoinCross, JoinPositional])))
     constraint <- parseConstraint natural kind
     pure (JoinClause natural globalFlag strictness kind target constraint)
     where
@@ -1190,6 +1209,8 @@ parseJoinClause = withLocated do
         needsCondition qryGram = \case
             JoinInner -> qryJoinInnerNeedsCondition qryGram
             JoinStraight -> False
+            JoinSemi -> True
+            JoinAnti -> True
             JoinLeft -> qryJoinOuterNeedsCondition qryGram
             JoinRight -> qryJoinOuterNeedsCondition qryGram
             JoinFull -> qryJoinOuterNeedsCondition qryGram
@@ -1213,6 +1234,10 @@ parseJoinKind natural = evalContT do
             void (requireSupport (qryJoinNaturalStraight . gramQuery) (locSpan tok) "NATURAL STRAIGHT_JOIN")
         pure (ParsedJoinKind JoinStraight False False)
     onWord "INNER" (expectWordCI "JOIN" $> ParsedJoinKind JoinInner True False)
+    forM_ [("SEMI", JoinSemi), ("ANTI", JoinAnti)] \(keyword, kind) ->
+        onWordTok keyword \tok -> do
+            _ <- requireSupport (qryJoinSemiAnti . gramQuery) (locSpan tok) "SEMI/ANTI JOIN"
+            expectWordCI "JOIN" $> ParsedJoinKind kind False False
     onWordTok "LEFT" \tok -> evalContT do
         onWord "ARRAY" do
             _ <- requireSupport (qryJoinArray . gramQuery) (locSpan tok) "LEFT ARRAY JOIN"

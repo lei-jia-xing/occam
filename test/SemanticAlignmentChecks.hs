@@ -968,6 +968,143 @@ duckdbSemanticTests =
             assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
             assertBool "predicate-only write retained" (IntSet.member 3 deps)
             assertBool "unrelated relation is excluded" (not (IntSet.member 4 deps))
+        , testCase "DuckDB filtering joins match RHS keys without projecting RHS rows" $ do
+            let setup =
+                    [ "CREATE TABLE a(id INT, x INT);"
+                    , "INSERT INTO a VALUES (1,10),(1,11),(2,20),(NULL,9);"
+                    , "CREATE TABLE b(id INT, x INT);"
+                    , "INSERT INTO b VALUES (0,30),(0,31),(NULL,32);"
+                    , "UPDATE b SET id=1 WHERE x IN (30,31);"
+                    , "UPDATE b SET x=99 WHERE x=32;"
+                    ]
+            forM_
+                [ ("SEMI", [[Number 1, Number 10], [Number 1, Number 11]])
+                , ("ANTI", [[Null, Number 9], [Number 2, Number 20]])
+                ]
+                \(kind, rows) -> do
+                    let sql = BSC.unlines (setup ++ ["SELECT * FROM a " <> kind <> " JOIN b USING (\"id\") ORDER BY x;"])
+                    (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 7
+                    facts <- singleUnitFacts parsed 7
+                    let rhs = [readColumns r | ReadOp r <- factOps facts, nameText (nameRefName (readSource r)) == "b"]
+                    assertEqual "right contributes match key, not whole-row output" [[Ident "id"]] rhs
+                    assertBool "retain right key-changing update" (IntSet.member 5 deps)
+                    assertBool "non-key RHS update is irrelevant" (not (IntSet.member 6 deps))
+                    assertEqual "native left-only rows, duplicates and NULLs" rows =<< execDuckOrFail sql
+                    assertEqual "slice keeps results" rows =<< execDuckOrFail sliceSql
+        , testCase "DuckDB filter join supports correlated ON and view consumers" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE a(id INT, payload INT);"
+                        , "INSERT INTO a VALUES (1,10),(2,20);"
+                        , "CREATE TABLE b(id INT, enabled BOOL);"
+                        , "INSERT INTO b VALUES (1,false),(2,false);"
+                        , "UPDATE b SET enabled=true WHERE id=2;"
+                        , "CREATE TABLE c(i INT);"
+                        , "INSERT INTO c VALUES (2);"
+                        , "CREATE VIEW matched AS SELECT l.payload FROM a l SEMI JOIN b r ON l.id=r.id AND r.enabled AND EXISTS (SELECT 1 FROM c WHERE c.i=r.id);"
+                        , "SELECT payload FROM matched;"
+                        ]
+            (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 9
+            _ <- singleUnitFacts parsed 8
+            assertBool "right predicate and subquery writes retained" (all (`IntSet.member` deps) [5, 7])
+            assertEqual "native result" [[Number 20]] =<< execDuckOrFail sql
+            assertEqual "slice preserves result" [[Number 20]] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB NATURAL filtering joins retain implicit matching-column writes" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE a(i INT, keep INT);"
+                        , "INSERT INTO a VALUES (1,10),(2,20);"
+                        , "CREATE TABLE b(i INT);"
+                        , "INSERT INTO b VALUES (3);"
+                        , "UPDATE b SET i=2;"
+                        , "CREATE VIEW unmatched AS SELECT keep FROM a NATURAL ANTI JOIN b;"
+                        , "SELECT keep FROM unmatched ORDER BY keep;"
+                        ]
+            (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 7
+            _ <- singleUnitFacts parsed 6
+            assertBool "implicit key write retained" (IntSet.member 5 deps)
+            assertEqual "native result" [[Number 10]] =<< execDuckOrFail sql
+            assertEqual "slice preserves result" [[Number 10]] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB filtering joins retain other USING keys and conservatively read renamed columns" $ do
+            let setup =
+                    [ "CREATE TABLE a(id INT, bridge INT, payload INT);"
+                    , "INSERT INTO a VALUES (1,9,10);"
+                    , "CREATE TABLE c(bridge INT, tag INT);"
+                    , "INSERT INTO c VALUES (3,7);"
+                    , "UPDATE c SET bridge=9 WHERE tag=7;"
+                    , "CREATE TABLE b(id INT);"
+                    , "INSERT INTO b VALUES (2);"
+                    , "UPDATE b SET id=1;"
+                    ]
+            forM_
+                [ "SELECT a.payload FROM a INNER JOIN c USING (bridge) SEMI JOIN b r(renamed) ON a.id=r.renamed;"
+                , "SELECT a.payload FROM (a INNER JOIN c USING (bridge)) SEMI JOIN b r(renamed) ON a.id=r.renamed;"
+                ]
+                \query -> do
+                    let sql = BSC.unlines (setup ++ [query])
+                    (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 9
+                    _ <- singleUnitFacts parsed 9
+                    assertBool "retain both match-changing updates" (all (`IntSet.member` deps) [5, 8])
+                    assertEqual "native result" [[Number 10]] =<< execDuckOrFail sql
+                    assertEqual "slice retains both joins" [[Number 10]] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB filtering joins retain match reads inside a CTE and a separate view" $ do
+            let inputs =
+                    [ "CREATE TABLE a(id INT, p INT);"
+                    , "INSERT INTO a VALUES (1,10);"
+                    , "CREATE TABLE b(id INT, bridge INT);"
+                    , "INSERT INTO b VALUES (1,9);"
+                    , "CREATE TABLE c(bridge INT, tag INT);"
+                    , "INSERT INTO c VALUES (3,7);"
+                    , "UPDATE c SET bridge=9 WHERE tag=7;"
+                    ]
+                rhs = "SELECT b.id FROM b JOIN c USING (bridge) WHERE c.tag=7"
+                selectMatched = "SELECT a.p FROM a SEMI JOIN rhs USING (id);"
+            forM_
+                [ (inputs ++ ["WITH rhs AS (" <> rhs <> ") " <> selectMatched], 8)
+                , (inputs ++ ["CREATE VIEW rhs AS " <> rhs <> ";", selectMatched], 9)
+                ]
+                \(stmts, root) -> do
+                    let sql = BSC.unlines stmts
+                    (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql root
+                    _ <- singleUnitFacts parsed root
+                    assertBool "retain unprojected CTE/view join key" (IntSet.member 7 deps)
+                    assertEqual "native result" [[Number 10]] =<< execDuckOrFail sql
+                    assertEqual "slice retains match" [[Number 10]] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB filtering joins keep matches through grouped relation aliases" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE a(id INT);"
+                        , "INSERT INTO a VALUES (1),(2);"
+                        , "CREATE TABLE b(k INT, inner_key INT);"
+                        , "INSERT INTO b VALUES (3,7);"
+                        , "CREATE TABLE c(inner_key INT);"
+                        , "INSERT INTO c VALUES (7);"
+                        , "UPDATE b SET k=2 WHERE inner_key=7;"
+                        , "SELECT a.id FROM a SEMI JOIN (b INNER JOIN c ON b.inner_key=c.inner_key) g ON a.id=g.k;"
+                        ]
+            (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 8
+            _ <- singleUnitFacts parsed 8
+            assertBool "group output match-changing update" (IntSet.member 7 deps)
+            assertEqual "native result" [[Number 2]] =<< execDuckOrFail sql
+            assertEqual "slice preserves group key match" [[Number 2]] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB conditionless joins expose their combined left row before SEMI" $ do
+            let setup =
+                    [ "CREATE TABLE a(id INT, k INT);"
+                    , "INSERT INTO a VALUES (1,8);"
+                    , "CREATE TABLE b(id INT, payload INT);"
+                    , "INSERT INTO b VALUES (1,10);"
+                    , "CREATE TABLE c(z INT);"
+                    , "INSERT INTO c VALUES (0);"
+                    , "UPDATE c SET z=8;"
+                    ]
+            forM_ ["CROSS JOIN", "NATURAL JOIN", "POSITIONAL JOIN"] \joinPrefix -> do
+                let query = "SELECT b.payload FROM a " <> joinPrefix <> " b SEMI JOIN c ON a.k=c.z;"
+                    sql = BSC.unlines (setup ++ [query])
+                (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 8
+                _ <- singleUnitFacts parsed 8
+                assertBool "retain right matching write" (IntSet.member 7 deps)
+                assertEqual "native result" [[Number 10]] =<< execDuckOrFail sql
+                assertEqual "slice preserves cardinality" [[Number 10]] =<< execDuckOrFail sliceSql
         , testCase "DuckDB TABLESAMPLE keeps physical-order writes through tables, CTEs, and views" $ do
             let sample = " TABLESAMPLE reservoir(2 ROWS) REPEATABLE(42)"
                 setup =
