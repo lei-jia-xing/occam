@@ -36,10 +36,10 @@ module Occam.Frontend.AST.Query (
     TableSource (..),
     JoinClause (..),
     JoinKind (..),
-    joinKeepsLeftOnly,
-    joinContainsFilteringJoin,
-    tableRefContainsFilteringJoin,
     JoinTarget (..),
+    JoinRightInput (..),
+    joinRightInput,
+    joinContainsFilteringJoin,
     ArrayJoinItem (..),
     JoinConstraint (..),
     LimitClause (..),
@@ -359,19 +359,37 @@ data JoinKind
     | JoinArray !Bool
     deriving (Eq, Ord, Show)
 
--- | Filtering joins expose the left side only; the right side is used for matching.
-joinKeepsLeftOnly :: JoinKind -> Bool
-joinKeepsLeftOnly JoinSemi = True
-joinKeepsLeftOnly JoinAnti = True
-joinKeepsLeftOnly _ = False
+-- | Table-reference join target or ClickHouse ARRAY JOIN item list.
+data JoinTarget
+    = JoinTargetTable !(Located TableRef)
+    | JoinTargetArray ![Located ArrayJoinItem]
+    deriving (Eq, Show)
+
+{- | The left input remains exposed to the surrounding query. The right table
+participates in matching in both cases, but only 'JoinOutputTable' also
+exposes its bindings to the surrounding query. ARRAY JOIN has expressions
+rather than a right table input.
+-}
+data JoinRightInput
+    = JoinOutputTable !(Located TableRef)
+    | JoinMatchOnlyTable !(Located TableRef)
+    | JoinArrayExpressions ![Located ArrayJoinItem]
+    deriving (Eq, Show)
+
+-- | Structural exposure of a join. This does not resolve catalog names or keys.
+joinRightInput :: JoinClause -> JoinRightInput
+joinRightInput j = case (joinKind j, joinTarget j) of
+    (JoinSemi, JoinTargetTable rhs) -> JoinMatchOnlyTable rhs
+    (JoinAnti, JoinTargetTable rhs) -> JoinMatchOnlyTable rhs
+    (_, JoinTargetTable rhs) -> JoinOutputTable rhs
+    (_, JoinTargetArray exprs) -> JoinArrayExpressions exprs
 
 -- | A filtering join in this join tree (including grouped joins, not subqueries).
 joinContainsFilteringJoin :: JoinClause -> Bool
-joinContainsFilteringJoin j =
-    joinKeepsLeftOnly (joinKind j)
-        || case joinTarget j of
-            JoinTargetTable (L _ rhs) -> tableRefContainsFilteringJoin rhs
-            JoinTargetArray _ -> False
+joinContainsFilteringJoin j = case joinRightInput j of
+    JoinMatchOnlyTable _ -> True
+    JoinOutputTable (L _ rhs) -> tableRefContainsFilteringJoin rhs
+    JoinArrayExpressions _ -> False
 
 tableRefContainsFilteringJoin :: TableRef -> Bool
 tableRefContainsFilteringJoin ref =
@@ -382,12 +400,6 @@ tableRefContainsFilteringJoin ref =
             TableSourceParens (FromClause refs) -> any (tableRefContainsFilteringJoin . locValue) refs
             TableSourceLateral (L _ inner) -> sourceContainsFilter inner
             _ -> False
-
--- | Table-reference join target or ClickHouse ARRAY JOIN item list.
-data JoinTarget
-    = JoinTargetTable !(Located TableRef)
-    | JoinTargetArray ![Located ArrayJoinItem]
-    deriving (Eq, Show)
 
 -- | ARRAY JOIN expression and optional output name.
 data ArrayJoinItem = ArrayJoinItem
