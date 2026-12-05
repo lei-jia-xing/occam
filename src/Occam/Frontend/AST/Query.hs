@@ -378,11 +378,12 @@ data JoinConstraint
     | JoinUsing ![Located NamePart]
     deriving (Eq, Show)
 
--- | LIMIT with @offset, count@ or @count OFFSET@ forms.
+-- | LIMIT in rows or, in DuckDB query tails, as a percentage.
 data LimitClause = LimitClause
     { limitFirst :: !(Located Expr)
     , limitSecond :: !(Maybe (Located Expr))
     , limitCommaForm :: !Bool
+    , limitIsPercent :: !Bool
     }
     deriving (Eq, Show)
 

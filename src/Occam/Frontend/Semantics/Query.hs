@@ -1387,7 +1387,7 @@ queryHasPositiveLimit :: AST.Query -> Bool
 queryHasPositiveLimit query =
     isNothing (AST.queryOffset query)
         && case AST.queryLimit query of
-            Just (L _ (AST.LimitClause (L _ (AST.ExprLiteral (AST.Literal _ raw))) Nothing False)) ->
+            Just (L _ (AST.LimitClause (L _ (AST.ExprLiteral (AST.Literal _ raw))) Nothing False False)) ->
                 maybe False (> (0 :: Integer)) (readMaybe (T.unpack (TE.decodeUtf8 raw)))
             _ -> False
 

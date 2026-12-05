@@ -872,7 +872,29 @@ duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
         "DuckDB 1.5.5 live semantic alignment"
-        [ testCase "DuckDB prefix aliases resolve view outputs and qualified reads" $ do
+        [ testCase "DuckDB percentage LIMIT preserves reads in its operand and the live slice" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE pct(v INT);"
+                        , "INSERT INTO pct VALUES (5);"
+                        , "UPDATE pct SET v=20;"
+                        , "CREATE TABLE noise(z INT);"
+                        , "SELECT range FROM range(10) ORDER BY range OFFSET 1 LIMIT (SELECT v FROM pct)%;"
+                        ]
+            (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 5
+            assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "percentage expression reads the update" (IntSet.member 3 deps)
+            assertBool "unrelated table is excluded" (not (IntSet.member 4 deps))
+            fullRows <- execDuckOrFail sql
+            assertEqual "percentage applies to the source cardinality" [[Number 1], [Number 2]] fullRows
+            sliceRows <- execDuckOrFail sliceSql
+            assertEqual "native slice equals original" fullRows sliceRows
+        , testCase "DuckDB percentage LIMIT can round down to no rows" $ do
+            let sql = "SELECT 1 FROM range(10) LIMIT 5 PERCENT;"
+            (parsed, _, _, _) <- parseAndSlice DuckDB sql 1
+            assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertEqual "a positive percentage need not produce a row" [] =<< execDuckOrFail sql
+        , testCase "DuckDB prefix aliases resolve view outputs and qualified reads" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE base(i INT, v INT);"

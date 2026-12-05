@@ -273,7 +273,7 @@ emitJoinRemovals ti ctx prevEnd (j : js) = case (prevEnd, joinEnd ctx ti j) of
 emitDmlLimitEdit ::
     AnalysisContext -> TokenIndex -> Int -> Maybe (Located AST.LimitClause) -> EditM ()
 emitDmlLimitEdit _ _ _ Nothing = pure ()
-emitDmlLimitEdit ctx ti scopeStart (Just (L _ (AST.LimitClause firstExpr mSecond _))) = case mSecond of
+emitDmlLimitEdit ctx ti scopeStart (Just (L _ (AST.LimitClause firstExpr mSecond _ _))) = case mSecond of
     Nothing ->
         forM_ (exprSpan ctx ti firstExpr) \rng ->
             clauseEditRange SafeClause "LIMIT" rng scopeStart "remove-limit"

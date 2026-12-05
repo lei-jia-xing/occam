@@ -249,7 +249,7 @@ parsePagination style
     | otherwise = do
         let flexibleOffset = style `elem` [TailPostgreSQL, TailDuckDB]
         firstOffset <- if flexibleOffset then parseOffset style else pure Nothing
-        limitClause <- whenWord "LIMIT" parseLimitClause
+        limitClause <- whenWord "LIMIT" (if style == TailDuckDB then parseDuckDBLimit else parseLimitClause)
         fetch <- if isNothing limitClause then whenWordTok "FETCH" parseFetchClause else pure Nothing
         offset <- case firstOffset of
             Just _ -> pure firstOffset
@@ -294,7 +294,47 @@ parseLimitClause = withLocated do
             _ <- requireSupport (qryLimitComma . gramQuery) (locSpan commaTok) "LIMIT offset, count"
             Just <$> parseExpr
         Nothing -> pure Nothing
-    pure (LimitClause first mSecond (isJust mSecond))
+    pure (LimitClause first mSecond (isJust mSecond) False)
+
+parseDuckDBLimit :: P (Located LimitClause)
+parseDuckDBLimit = withLocated do
+    -- The keyword form takes an unsigned numeric token. The symbol form
+    -- takes an expression; an interior percent sign is still modulo.
+    firstToken <- peekTok
+    keywordPercent <- wordIsAt 1 "PERCENT"
+    case firstToken of
+        Just (L sp (TokLiteral LitNumber raw)) | keywordPercent -> do
+            requireDecimal sp raw
+            _ <- advanceTok
+            _ <- expectWordCI "PERCENT"
+            pure (LimitClause (L sp (ExprLiteral (Literal LitNumber raw))) Nothing False True)
+        _ -> do
+            allRows <- wordIsCurrent "ALL"
+            value <- parseExprUntil atPercentSuffix
+            suffix <- if allRows then pure Nothing else matchTok (TokOperator "%")
+            when (isJust suffix) $
+                case value of
+                    L sp (ExprLiteral (Literal LitNumber raw)) -> requireDecimal sp raw
+                    _ -> pure ()
+            pure (LimitClause value Nothing False (isJust suffix))
+    where
+        requireDecimal sp raw =
+            when (any (`BS.isPrefixOf` raw) ["0x", "0X", "0b", "0B"]) $
+                throwParse ParseUnexpectedToken sp "DuckDB percentage LIMIT requires a decimal numeric literal here"
+        atPercentSuffix =
+            (== Just (TokOperator "%")) <$> peekToken >>= \case
+                False -> pure False
+                True -> do
+                    next <- fmap locValue <$> peekTokAt 1
+                    offsetOrReturning <- (||) <$> wordIsAt 1 "OFFSET" <*> wordIsAt 1 "RETURNING"
+                    onConflict <- (&&) <$> wordIsAt 1 "ON" <*> wordIsAt 2 "CONFLICT"
+                    withData <- (&&) <$> wordIsAt 1 "WITH" <*> ((||) <$> wordIsAt 2 "DATA" <*> wordIsAt 2 "NO")
+                    pure
+                        ( offsetOrReturning
+                            || onConflict
+                            || withData
+                            || next `elem` [Nothing, Just TokRParen, Just TokSemicolon]
+                        )
 
 parseFetchClause :: SpannedToken -> P (Located FetchClause)
 parseFetchClause tok = do

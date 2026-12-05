@@ -219,7 +219,7 @@ limitAndOffsetEdits (Just (scopeStart, scopeEnd)) mLimit mOffset = do
     src <- askSource
     ti <- askTokens
     case mLimit of
-        Just (L _ (AST.LimitClause firstExpr (Just secondExpr) True)) ->
+        Just (L _ (AST.LimitClause firstExpr (Just secondExpr) True _)) ->
             forM_ ((,) <$> exprSpan ctx ti firstExpr <*> exprSpan ctx ti secondExpr) \((offStart, offEnd), (_, limEnd)) ->
                 forM_ (keywordBefore ti "LIMIT" scopeStart offStart) \kwTok ->
                     addClauseEdit
@@ -229,32 +229,39 @@ limitAndOffsetEdits (Just (scopeStart, scopeEnd)) mLimit mOffset = do
                         ""
                         "remove-limit"
         _ -> do
-            let limitRange = mLimit >>= \(L _ (AST.LimitClause firstExpr _ _)) -> exprSpan ctx ti firstExpr
+            let isPercent = maybe False (AST.limitIsPercent . locValue) mLimit
+                limitRange =
+                    mLimit >>= \(L clauseSpan lim) -> do
+                        (start, end) <- exprSpan ctx ti (AST.limitFirst lim)
+                        pure (start, if isPercent then snd (absTuple ctx clauseSpan) else end)
                 offsetRange = mOffset >>= exprSpan ctx ti
                 limitTok = limitRange >>= \(s, _) -> keywordBefore ti "LIMIT" scopeStart s
                 offsetTok = offsetRange >>= \(s, _) -> keywordBefore ti "OFFSET" scopeStart s
+                tokenAfter end =
+                    let !afterIdx = partitionPoint (\t -> spanStart (locSpan t) < end) (tiTokens ti)
+                     in snd <$> nextSignificant ti afterIdx (BS.length src)
+                deletionStart tok end
+                    | isPercent
+                    , Just (L following (TokWord _)) <- tokenAfter end
+                    , spanStart following == end =
+                        spanStart (locSpan tok)
+                    | otherwise = precedingSpace src (spanStart (locSpan tok))
             forM_ limitTok \tok -> do
                 let end0 = maybe scopeEnd snd limitRange
-                    endPos = maybe end0 (precedingSpace src . spanStart . locSpan) offsetTok
-                addClauseEdit
-                    SafeClause
-                    (precedingSpace src (spanStart (locSpan tok)))
-                    endPos
-                    ""
-                    "remove-limit"
+                    endPos = case offsetTok of
+                        Just off
+                            | not isPercent
+                            , spanStart (locSpan off) > spanStart (locSpan tok) ->
+                                precedingSpace src (spanStart (locSpan off))
+                        _ -> end0
+                addClauseEdit SafeClause (deletionStart tok endPos) endPos "" "remove-limit"
             forM_ ((,) <$> offsetTok <*> offsetRange) \(tok, (_, offEnd)) -> do
-                let !afterIdx = partitionPoint (\t -> spanStart (locSpan t) < offEnd) (tiTokens ti)
-                    endPos = case nextSignificant ti afterIdx (BS.length src) of
-                        Just (_, nextTok)
+                let endPos = case tokenAfter offEnd of
+                        Just nextTok
                             | isWordCI "ROW" nextTok || isWordCI "ROWS" nextTok ->
                                 spanEnd (locSpan nextTok)
                         _ -> offEnd
-                addClauseEdit
-                    SafeClause
-                    (precedingSpace src (spanStart (locSpan tok)))
-                    endPos
-                    ""
-                    "remove-offset"
+                addClauseEdit SafeClause (deletionStart tok endPos) endPos "" "remove-offset"
 
 fetchSourceSpan ::
     AnalysisContext -> TokenIndex -> AST.FetchClause -> (Int, Int) -> Maybe (Int, Int)
