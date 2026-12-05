@@ -6,6 +6,7 @@ module Occam.Frontend.Parser.SpecialFuncs.Common (
     fallbackCommaCall,
     mkSpecialExpr,
     parseNormalizationForm,
+    parseFilterPredicate,
     parseOptionalFilterAndOver,
     parseSpecialCommaCall,
     requireBuiltinP,
@@ -107,11 +108,18 @@ requireBuiltinP :: (BuiltinGrammar -> Support) -> ByteSpan -> Text -> P ()
 requireBuiltinP sel sp label =
     void (requireSupport (sel . gramBuiltins) sp label)
 
+-- | Parse a FILTER body after the caller has checked dialect and function support.
+parseFilterPredicate :: P (Located Expr) -> P (Located Expr)
+parseFilterPredicate predicate = inParens do
+    withoutWhere <- asksGrammar (exprAggregateFilterWithoutWhere . gramExpr)
+    if withoutWhere then void (matchWordCI "WHERE") else void (expectWordCI "WHERE")
+    predicate
+
 parseOptionalFilterAndOver :: ExprCallbacks -> P (Maybe (Located Expr), Maybe WindowRef)
 parseOptionalFilterAndOver cb = do
     flt <- whenWordTok "FILTER" \tok -> do
         _ <- requireSupport (exprAggregateFilter . gramExpr) (locSpan tok) "aggregate FILTER clause"
-        inParens (expectWordCI "WHERE" *> ecExpr cb)
+        parseFilterPredicate (ecExpr cb)
     ovr <- whenWord "OVER" (ecWindowRef cb)
     pure (flt, ovr)
 

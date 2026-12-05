@@ -1040,11 +1040,57 @@ duckdbLimitPercentTests =
                 L _ (StatementQuery (L _ q)) -> (q,) <$> expectJust "query LIMIT" (queryLimit q)
                 other -> assertFailure (show other)
 
+duckdbFilterTests :: TestTree
+duckdbFilterTests =
+    testGroup
+        "DuckDB FILTER predicate"
+        [ testCase "optional WHERE shares the same predicate AST and retains the window tail" $
+            forM_ ["", "WHERE "] $ \whereWord -> do
+                let call = "sum(i) FILTER(" <> whereWord <> "p > 0) OVER (ORDER BY i)"
+                    sql = "SELECT " <> call <> " FROM t;"
+                e <- singleSelectExpr duckdbProfile sql
+                assertSlice sql (locSpan e) call
+                case locValue e of
+                    ExprCall (L _ fn)
+                        | Just (L predicateSp (ExprBinary OpGt _ _)) <- functionFilter fn
+                        , Just (WindowRefSpec _) <- functionOver fn ->
+                            assertSlice sql predicateSp "p > 0"
+                    other -> assertFailure (show other)
+        , testCase "quoted WHERE remains a predicate, not the optional keyword" $ do
+            let sql = "SELECT count(*) FILTER(\"where\") FROM t;"
+            e <- singleSelectExpr duckdbProfile sql
+            case locValue e of
+                ExprCall (L _ fn)
+                    | Just (L predicateSp _) <- functionFilter fn ->
+                        assertSlice sql predicateSp "\"where\""
+                other -> assertFailure (show other)
+        , testCase "missing predicate, extra arguments and missing parentheses report syntax errors"
+            $ forM_
+                [ ("SELECT count(*) FILTER();", ")")
+                , ("SELECT count(*) FILTER(WHERE);", ")")
+                , ("SELECT count(*) FILTER(p,q);", ",")
+                , ("SELECT count(*) FILTER p;", "p")
+                ]
+            $ \(sql, at) -> reject duckdbProfile sql ParseUnexpectedToken at
+        , testCase "PostgreSQL and SQLite still require WHERE; MySQL does not gain FILTER" $ do
+            forM_ [postgresqlProfile, sqliteProfile] $ \profile -> do
+                _ <- singleSelectExpr profile "SELECT count(*) FILTER(WHERE p) FROM t;"
+                reject profile "SELECT count(*) FILTER(p) FROM t;" ParseUnexpectedToken "p"
+            reject mysqlProfile "SELECT count(*) FILTER(WHERE p) FROM t;" ParseUnsupported "FILTER"
+        ]
+    where
+        reject profile sql kind at = case parseScript profile sql of
+            Left err -> do
+                assertEqual "error kind" kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) at
+            Right parsed -> assertFailure ("unexpected FILTER: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ duckdbLimitPercentTests
+        [ duckdbFilterTests
+        , duckdbLimitPercentTests
         , duckdbPrefixAliasTests
         , duckdbQuerySampleTests
         , sqliteAlterTableTests

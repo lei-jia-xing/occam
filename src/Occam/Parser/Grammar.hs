@@ -584,6 +584,7 @@ data ExprGrammar = ExprGrammar
     , exprWithinGroup :: !Support
     , exprWithinGroupRequireOver :: !Bool
     , exprAggregateFilter :: !Support
+    , exprAggregateFilterWithoutWhere :: !Bool
     , exprForbidCommonSubexprModifiers :: !Bool
     , exprOverRestrictedFuncs :: !OverFuncRestriction
     , exprNullsOrder :: !Support
@@ -1146,6 +1147,7 @@ defaultBaseGrammar =
                 , exprWithinGroup = Unsupported
                 , exprWithinGroupRequireOver = False
                 , exprAggregateFilter = Unsupported
+                , exprAggregateFilterWithoutWhere = False
                 , exprForbidCommonSubexprModifiers = False
                 , exprOverRestrictedFuncs = OverFuncUnrestricted
                 , exprNullsOrder = Unsupported
