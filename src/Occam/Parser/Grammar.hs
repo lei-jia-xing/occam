@@ -341,8 +341,7 @@ data AlterGrammar = AlterGrammar
     , alterTableUpdateDelete :: !Support
     , alterTableRls :: !Support
     , alterTableAddIndex :: !Support
-    , alterTableAddOnlyColumn :: !Bool
-    , alterTableDropOnlyColumn :: !Bool
+    , alterTableSqliteSyntax :: !Bool
     , alterTableOptionWords :: !(Set ByteString)
     , alterColumnGeneratedIdentity :: !Support
     , alterColumnOptions :: !Support
@@ -1002,8 +1001,7 @@ defaultBaseGrammar =
                 , alterTableUpdateDelete = Unsupported
                 , alterTableRls = Unsupported
                 , alterTableAddIndex = Unsupported
-                , alterTableAddOnlyColumn = False
-                , alterTableDropOnlyColumn = False
+                , alterTableSqliteSyntax = False
                 , alterTableOptionWords = Set.empty
                 , alterColumnGeneratedIdentity = Unsupported
                 , alterColumnOptions = Unsupported

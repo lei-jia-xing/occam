@@ -820,11 +820,73 @@ tableFunctionOrdinalityTests =
                     assertSlice sql (parseErrorSpan err) "WITH ORDINALITY"
                 Right parsed -> assertFailure ("unexpected WITH ORDINALITY: " <> show parsed)
 
+sqliteAlterTableTests :: TestTree
+sqliteAlterTableTests =
+    testGroup
+        "SQLite ALTER TABLE action boundaries"
+        [ testCase "one supported action with or without COLUMN" $ do
+            forM_
+                [ ("ALTER TABLE main.t ALTER COLUMN v SET NOT NULL;", AlterSetNotNull)
+                , ("ALTER TABLE t ALTER v DROP NOT NULL;", AlterDropNotNull)
+                ]
+                $ \(sql, expected) -> do
+                    L (ByteSpan start _) action <- singleAction sql
+                    case action of
+                        AlterAlterColumn (L colSpan _) actual -> do
+                            assertEqual "nullability action" expected actual
+                            assertSlice sql colSpan "v"
+                            let ByteSpan columnStart _ = colSpan
+                            assertBool "includes ALTER keyword" (start < columnStart)
+                        other -> assertFailure (show other)
+            forM_
+                [ "ALTER TABLE t ADD v INTEGER DEFAULT 3;"
+                , "ALTER TABLE t DROP COLUMN v;"
+                , "ALTER TABLE t RENAME v TO w;"
+                , "ALTER TABLE t RENAME TO \"new.t\";"
+                ]
+                $ \sql -> do
+                    _ <- singleAction sql
+                    pure ()
+        , testCase "reject non-SQLite actions at their distinguishing token"
+            $ forM_
+                [ ("ALTER TABLE IF EXISTS t ADD COLUMN v INT;", "IF")
+                , ("ALTER TABLE t ADD COLUMN IF NOT EXISTS v INT;", "IF")
+                , ("ALTER TABLE t DROP COLUMN IF EXISTS v;", "IF")
+                , ("ALTER TABLE t ADD (v INT);", "(")
+                , ("ALTER TABLE t ADD v INT, ADD w INT;", ",")
+                , ("ALTER TABLE t ALTER COLUMN v SET DEFAULT 1;", "DEFAULT")
+                , ("ALTER TABLE t ALTER COLUMN v TYPE TEXT;", "TYPE")
+                , ("ALTER TABLE t DROP COLUMN v CASCADE;", "CASCADE")
+                , ("ALTER TABLE t SET SCHEMA s;", "SET")
+                , ("ALTER VIEW t RENAME TO u;", "VIEW")
+                ]
+            $ \(sql, token) -> reject sql ParseUnexpectedToken token
+        , testCase "native but unmodeled options and other dialects remain distinct" $ do
+            reject "ALTER TABLE t ADD CHECK(v > 0);" ParseUnsupported "CHECK"
+            reject "ALTER TABLE t DROP CONSTRAINT c;" ParseUnsupported "CONSTRAINT"
+            reject "ALTER TABLE t ALTER v SET NOT NULL ON CONFLICT ABORT;" ParseUnsupported "ON"
+            _ <- parseSingle postgresqlProfile "ALTER TABLE IF EXISTS t ALTER v SET DEFAULT 1, ADD w INT;"
+            pure ()
+        ]
+    where
+        singleAction sql =
+            parseSingle sqliteProfile sql >>= \case
+                L _ (StatementAlter (L _ alter)) -> case alterActions alter of
+                    [action] -> pure action
+                    other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        reject sql kind token = case parseScript sqliteProfile sql of
+            Left err -> do
+                assertEqual "error kind" kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right parsed -> assertFailure ("unexpected ALTER: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ tableFunctionOrdinalityTests
+        [ sqliteAlterTableTests
+        , tableFunctionOrdinalityTests
         , postgresMergeActionTests
         , mysqlStraightJoinTests
         , mysqlSelectModifierTests

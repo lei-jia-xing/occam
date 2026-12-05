@@ -223,7 +223,7 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   RETURNING.
 - DDL: CREATE/DROP TABLE (`STRICT`, `WITHOUT ROWID`), INDEX (partial),
   VIEW, VIRTUAL TABLE, TRIGGER (body opaque), ALTER TABLE ADD/DROP/RENAME
-  COLUMN and RENAME TO.
+  COLUMN and RENAME TO, plus ALTER COLUMN SET/DROP NOT NULL (SQLite 3.53).
 - Utility: PRAGMA, ATTACH/DETACH, VACUUM (including `INTO`), ANALYZE,
   transactions/savepoints, EXPLAIN.
 - `PRAGMA table_info` and `table_xinfo` emit schema reads for one ordinary
@@ -295,7 +295,8 @@ are not silently re-emitted as opaque bodies unless listed as opaque.
   `CREATE/DROP SPATIAL`, `CHECK TABLE`, and multi-option `SHOW` forms beyond
   `ShowStmt`. `RETURNING` is rejected for MySQL and supported for MariaDB.
 - SQLite: trigger bodies are parsed as statements only inside `BEGIN ... END`;
-  `ALTER TABLE` is limited to ADD/DROP/RENAME COLUMN and RENAME TO; complex
+  `ALTER TABLE` allows one action. Column constraint changes beyond plain
+  SET/DROP NOT NULL (including ADD/DROP CHECK constraints) are unmodeled; complex
   `CREATE VIRTUAL TABLE` module arguments may degrade to expression/column
   nodes; there is no `DELETE ... USING`.
 - DuckDB: external-resource DDL outside `INSTALL`/`LOAD`/`CREATE SECRET`/
