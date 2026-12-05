@@ -56,6 +56,10 @@ span-annotated AST; it does not execute SQL or model catalog state.
   or comma-separated targets are multi-table syntax even when SET writes to
   just one table, including if the targets are parenthesized. The current
   MariaDB profile continues to allow these clauses on multi-table UPDATE.
+- MySQL and MariaDB recognize `LOCK IN SHARE MODE` as a distinct query-tail
+  form. MySQL's legacy spelling takes no `OF` list or wait suffix; these are
+  available with `FOR SHARE`. MariaDB's legacy spelling allows `WAIT n`,
+  `NOWAIT`, or `SKIP LOCKED`, but no `OF` list.
 - `parseScript` returns the first error and omits client delimiter directives.
   `parseScriptUnits` returns each split unit with its own parse result and span,
   including recognized delimiter directives. Invalid UTF-8 fails the whole

@@ -141,6 +141,7 @@ import Occam.Parser.Dialect (DialectProfile (..))
 import Occam.Parser.Grammar (
     GrammarProfile (..),
     QueryGrammar (..),
+    RowLockingGrammar (lockInShareMode),
     Support (..),
     UtilityGrammar (..),
     isSupported,
@@ -711,6 +712,7 @@ tokenStartsBareAliasP mt = case mt of
                 "ASOF" -> pure (not (isSupported (qryJoinAsof qry)))
                 "FULL" | not (isSupported (qryJoinFull qry)) -> pure True
                 "FORMAT" -> pure (not (isSupported (qryFormat qry)))
+                "LOCK" | isSupported (lockInShareMode (qryRowLocking qry)) -> pure False
                 "PREWHERE" -> pure (not (isSupported (qryPrewhere qry)))
                 "QUALIFY" -> pure (not (isSupported (qryQualify qry)))
                 "SETTINGS" -> pure (not (isSupported (qrySettings qry)))

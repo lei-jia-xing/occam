@@ -139,6 +139,8 @@ postgresqlGrammar =
                     RowLockingGrammar
                         { lockSupported = Native
                         , lockForShare = Native
+                        , lockInShareMode = Unsupported
+                        , lockNumericWait = Unsupported
                         , lockForNoKeyUpdate = Native
                         , lockForKeyShare = Native
                         , lockOfTables = Native

@@ -104,7 +104,7 @@ visitQuery visitStmt isTopProj (L qSp q) = do
                 "ORDER"
                 body
                 scope
-                ["LIMIT", "OFFSET", "FETCH", "FOR", "SETTINGS", "FORMAT"]
+                ["LIMIT", "OFFSET", "FETCH", "FOR", "LOCK", "SETTINGS", "FORMAT"]
                 "remove-order_by"
         when (length orderBy > 1) $
             listEdits "remove-order_by_expression" orderBy (pure . exprSpan ctx ti . AST.orderExpr . locValue)
@@ -112,7 +112,13 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     forM_ (AST.queryFetch q) \(L _ fetch) ->
         forM_ mQueryScope \scope ->
             forM_ (fetchSourceSpan ctx ti fetch scope) \body ->
-                clauseEditComplete SafeClause "FETCH" body scope ["FOR", "SETTINGS", "FORMAT"] "remove-fetch"
+                clauseEditComplete
+                    SafeClause
+                    "FETCH"
+                    body
+                    scope
+                    ["FOR", "LOCK", "SETTINGS", "FORMAT"]
+                    "remove-fetch"
     case AST.queryBody q of
         L bodySp (AST.QueryBodyValues rows)
             | length rows > 1 ->
@@ -431,6 +437,7 @@ groupByEdits bodyStart unitEnd (Just (L groupSpan groupClause)) = do
             , "OFFSET"
             , "FETCH"
             , "FOR"
+            , "LOCK"
             , "CONNECT"
             , "CLUSTER"
             , "DISTRIBUTE"

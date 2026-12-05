@@ -541,11 +541,75 @@ mysqlUpdateTailTests =
             assertEqual "one ORDER item" 1 (length (updateOrderBy u))
             assertBool "LIMIT preserved" (isJust (updateLimit u))
 
+shareModeLockTests :: TestTree
+shareModeLockTests =
+    testGroup
+        "MySQL-family LOCK IN SHARE MODE"
+        [ testCase "MySQL preserves the legacy form after ORDER and LIMIT" $ do
+            let sql = "SELECT a FROM t ORDER BY a LIMIT 1 LOCK IN SHARE MODE;"
+            L sp clause <- lock mysqlProfile sql
+            assertEqual "legacy is not FOR SHARE" LockInShareMode (forStrength clause)
+            assertEqual "legacy form is unqualified" [] (forTables clause)
+            assertEqual "legacy form has no wait option" Nothing (forWait clause)
+            assertSlice sql sp "LOCK IN SHARE MODE"
+        , testCase "MySQL still accepts FOR SHARE table selection and wait options" $ do
+            L _ clause <- lock mysqlProfile "SELECT a FROM t FOR SHARE OF t NOWAIT;"
+            assertEqual "standard form" ForShare (forStrength clause)
+            assertEqual "one table" 1 (length (forTables clause))
+            assertEqual "NOWAIT" (Just LockNoWait) (locValue <$> forWait clause)
+        , testCase "MySQL legacy form commits to its own syntax and rejects modifiers" $ do
+            forM_ ["OF t", "WAIT 1", "NOWAIT", "SKIP LOCKED"] \tailSql ->
+                reject
+                    mysqlProfile
+                    ("SELECT a FROM t LOCK IN SHARE MODE " <> tailSql <> ";")
+                    (BSC.takeWhile (/= ' ') tailSql)
+            reject mysqlProfile "SELECT a FROM t LOCK IN SHARE bogus;" "bogus"
+        , testCase "MariaDB legacy form preserves numeric, NOWAIT and SKIP LOCKED options" $ do
+            let sql = "SELECT a FROM t LOCK IN SHARE MODE WAIT 5;"
+            L _ clause <- lock mariadbProfile sql
+            case forWait clause of
+                Just (L sp (LockWaitSeconds (L nSp "5"))) -> do
+                    assertSlice sql sp "WAIT 5"
+                    assertSlice sql nSp "5"
+                other -> assertFailure ("expected numeric WAIT: " <> show other)
+            forM_ [("NOWAIT", LockNoWait), ("SKIP LOCKED", LockSkipLocked)] \(tailSql, expected) -> do
+                L _ cl <- lock mariadbProfile ("SELECT a FROM t LOCK IN SHARE MODE " <> tailSql <> ";")
+                assertEqual "legacy lock" LockInShareMode (forStrength cl)
+                assertEqual "wait mode" (Just expected) (locValue <$> forWait cl)
+            reject mariadbProfile "SELECT a FROM t LOCK IN SHARE MODE WAIT 1.5;" "1.5"
+            reject mariadbProfile "SELECT a FROM t LOCK IN SHARE MODE OF t;" "OF"
+        , testCase "other profiles do not gain the legacy form" $
+            forM_ [postgresqlProfile, sqliteProfile, duckdbProfile, clickhouseProfile] \profile ->
+                case parseScript profile "SELECT a FROM t LOCK IN SHARE MODE;" of
+                    Left _ -> pure ()
+                    Right parsed -> assertFailure ("unexpected legacy lock: " <> show parsed)
+        , testCase "quoted LOCK remains an alias, not a legacy lock clause" $ do
+            core <- parseSelect mysqlProfile "SELECT a FROM t AS `lock`;"
+            ref <- expectSingleFromRef core
+            case tableRefAlias ref of
+                Just (L _ (Alias (L _ part) [])) -> assertEqual "quoted table alias" "`lock`" (namePartRaw part)
+                other -> assertFailure ("expected a table alias: " <> show other)
+        ]
+    where
+        lock profile sql =
+            parseSingle profile sql >>= \case
+                L _ (StatementQuery (L _ q)) -> case queryFor q of
+                    [clause] -> pure clause
+                    other -> assertFailure ("expected one query lock: " <> show other)
+                other -> assertFailure ("expected SELECT: " <> show other)
+        reject profile sql raw =
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error kind" ParseUnexpectedToken (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) raw
+                Right parsed -> assertFailure ("unexpected locking syntax: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ mysqlUpdateTailTests
+        [ shareModeLockTests
+        , mysqlUpdateTailTests
         , mysqlInsertSourceTests
         , insertDefaultValuesTests
         , groupByQuantifierTests

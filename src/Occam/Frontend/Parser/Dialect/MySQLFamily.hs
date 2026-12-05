@@ -97,6 +97,8 @@ mysqlFamilyGrammar =
                     RowLockingGrammar
                         { lockSupported = Native
                         , lockForShare = Unsupported
+                        , lockInShareMode = Native
+                        , lockNumericWait = Unsupported
                         , lockForNoKeyUpdate = Unsupported
                         , lockForKeyShare = Unsupported
                         , lockOfTables = Unsupported

@@ -110,6 +110,7 @@ deriving instance Data LimitByClause
 deriving instance Data FetchClause
 deriving instance Data ForClause
 deriving instance Data ForStrength
+deriving instance Data LockWait
 deriving instance Data WindowDef
 deriving instance Data SettingItem
 deriving instance Data Statement
