@@ -919,6 +919,24 @@ postgresSemanticTests =
             assertBool "source rename after LIKE is independent" (not (IntSet.member 5 deps))
             assertBool "a copied column participates in unqualified UPDATE" (IntSet.member 7 deps)
             assertBool "plain LIKE needs no global fence" (not (graphHasGlobalBarrier graph))
+        , testCase "LIKE retains writes to inherited columns through chained copies" $ do
+            forM_ [[], ["CREATE TABLE chained(LIKE dst);"]] \chain -> do
+                let target = if null chain then "dst" else "chained"
+                    setup =
+                        [ "CREATE TABLE parent(x int);"
+                        , "CREATE TABLE src(y int) INHERITS(parent);"
+                        , "CREATE TABLE dst(LIKE src);"
+                        ]
+                    writes =
+                        [ "INSERT INTO " <> target <> "(x,y) VALUES(1,2);"
+                        , "UPDATE " <> target <> " SET x=3;"
+                        , "SELECT x FROM " <> target <> ";"
+                        ]
+                    statements = setup ++ chain ++ writes
+                    root = length statements
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines statements) root
+                assertBool "UPDATE of inherited x stays in the slice" (IntSet.member (root - 1) deps)
+                assertBool "incomplete source metadata triggers a fence" (graphHasGlobalBarrier graph)
         , testCase "LIKE retains copied column type dependencies after source drop" $ do
             let sql =
                     BSC.unlines

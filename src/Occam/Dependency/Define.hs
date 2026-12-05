@@ -275,6 +275,20 @@ installDefinedTable sid frameId session key definition unresolved copies opaqueL
                 }
      in insertRelation key relation catalog2
 
+-- A resolved relation is not necessarily a complete column snapshot.
+-- Inheritance and partition links are kept separately from local columns,
+-- and cloning an earlier opaque snapshot does not make it complete.
+incompleteLikeSnapshot :: (TableLikePolicy, [RelationState]) -> Bool
+incompleteLikeSnapshot (LikeColumnSnapshot, [source]) =
+    not (isJust (relDefinition source))
+        || relOpaqueLike source
+        || not (Set.null (relInheritParents source))
+        || not (Set.null (relPartitionParents source))
+        || ( Set.null (relColumns source)
+                && (relKind source /= TableRelation || not (null (relSourceReads source)))
+           )
+incompleteLikeSnapshot _ = True
+
 -- | Install a table definition, its constraints, source links, and dependencies.
 processDefineTable :: StatementId -> TableDef -> State Eval ()
 processDefineTable sid definition =
@@ -296,7 +310,7 @@ processDefineTable sid definition =
                 , likePolicy clause /= LikeDependencyOnly
                 ]
             copies = concatMap snd snapshots
-            opaqueLike = any (\(policy, sources) -> policy == LikeOpaqueSnapshot || length sources /= 1) snapshots
+            opaqueLike = any incompleteLikeSnapshot snapshots
             deps = tableDefinitionDeps session catalog key definition existing
             eval1 =
                 addTouches
