@@ -50,8 +50,7 @@ sqliteGrammar =
                 }
         , gramAlter =
             (gramAlter defaultBaseGrammar)
-                { alterTableAddOnlyColumn = True
-                , alterTableDropOnlyColumn = True
+                { alterTableSqliteSyntax = True
                 }
         , gramDrop =
             (gramDrop defaultBaseGrammar)

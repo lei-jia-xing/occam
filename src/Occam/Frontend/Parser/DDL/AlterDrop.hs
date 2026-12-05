@@ -264,6 +264,64 @@ parseDropObjectWord upper objTok =
 parseAlter :: P (Located AlterStmt)
 parseAlter = withLocated do
     _ <- expectWordCI "ALTER"
+    sqliteSyntax <- asksGrammar (alterTableSqliteSyntax . gramAlter)
+    if sqliteSyntax then parseSqliteAlterTable else parseOtherAlter
+
+parseSqliteAlterTable :: P AlterStmt
+parseSqliteAlterTable = do
+    _ <- expectWordCI "TABLE"
+    rejectIfExists "ALTER TABLE"
+    table <- parseName
+    action <- withLocated $ evalContT do
+        onWord "ADD" do
+            _ <- matchWordCI "COLUMN"
+            notExists <- and <$> sequence [wordIsCurrent "IF", wordIsAt 1 "NOT", wordIsAt 2 "EXISTS"]
+            when notExists (unexpectedHere "SQLite ADD COLUMN does not accept IF NOT EXISTS")
+            unsupportedConstraint ["CONSTRAINT", "CHECK", "FOREIGN"]
+            col <- parseColumnDef
+            pure (AlterAddColumn False [col] Nothing)
+        onWord "DROP" do
+            _ <- matchWordCI "COLUMN"
+            rejectIfExists "DROP COLUMN"
+            unsupportedConstraint ["CONSTRAINT"]
+            name <- parseNamePart
+            pure (AlterDropColumn False name Nothing)
+        onWord "RENAME" $ evalContT do
+            onWord "TO" do
+                part <- parseNamePart
+                pure (AlterRenameTable (L (locSpan part) (Name [part])))
+            lift do
+                _ <- matchWordCI "COLUMN"
+                AlterRenameColumn <$> parseNamePart <*> (expectWordCI "TO" *> parseNamePart)
+        onWord "ALTER" do
+            _ <- matchWordCI "COLUMN"
+            name <- parseNamePart
+            change <- evalContT do
+                onWord "SET" do
+                    expectWordsCI ["NOT", "NULL"]
+                    conflict <- (&&) <$> wordIsCurrent "ON" <*> wordIsAt 1 "CONFLICT"
+                    when conflict do
+                        sp <- currentSpan
+                        throwParse ParseUnsupported sp "SQLite ALTER SET NOT NULL conflict policy is not modeled"
+                    pure AlterSetNotNull
+                onWord "DROP" (expectWordsCI ["NOT", "NULL"] $> AlterDropNotNull)
+                lift (unexpectedHere "expected SET NOT NULL or DROP NOT NULL")
+            pure (AlterAlterColumn name change)
+        lift (unexpectedHere "expected ADD, DROP, RENAME, or ALTER after SQLite ALTER TABLE")
+    comma <- (== Just TokComma) <$> peekToken
+    when comma (unexpectedHere "SQLite ALTER TABLE accepts one action")
+    pure (AlterStmt AlterObjectTable False False table [action] [])
+    where
+        rejectIfExists form = do
+            starts <- (&&) <$> wordIsCurrent "IF" <*> wordIsAt 1 "EXISTS"
+            when starts (unexpectedHere (form <> " does not accept IF EXISTS in SQLite"))
+        unsupportedConstraint keywords =
+            currentWord >>= traverse_ \(tok, word) ->
+                when (wordIn keywords word) $
+                    throwParse ParseUnsupported (locSpan tok) "SQLite ALTER TABLE constraint changes are not modeled"
+
+parseOtherAlter :: P AlterStmt
+parseOtherAlter = do
     objectKind <-
         matchAnyWordCI ["TABLE", "VIEW", "TYPE", "DOMAIN", "STATISTICS"] >>= \case
             Just (tok, word)
@@ -629,24 +687,13 @@ parseAlterAdd = evalContT do
                 currentHeadWord >>= \case
                     Just w
                         | wordIn ["CONSTRAINT", "PRIMARY", "FOREIGN", "CHECK", "UNIQUE", "FULLTEXT", "LIKE"] w -> do
-                            rejectAddOnlyColumn
                             AlterAddConstraint <$> parseTableConstraint
                         | wordIn ["INDEX", "KEY"] w -> do
-                            rejectAddOnlyColumn
                             sp <- currentSpan
                             _ <- requireSupport (alterTableAddIndex . gramAlter) sp "ALTER TABLE ... ADD INDEX"
                             uncurry AlterAddIndex <$> parseAlterAddIndexBody
                     _ -> parseAlterAddColumns
             _ -> parseAlterAddColumns
-    where
-        rejectAddOnlyColumn = do
-            addOnlyCol <- asksGrammar (alterTableAddOnlyColumn . gramAlter)
-            when addOnlyCol $ do
-                sp <- currentSpan
-                throwParse
-                    ParseUnsupported
-                    sp
-                    "dialect supports only ALTER TABLE ... ADD COLUMN"
 
 parseAlterAddColumns :: P AlterAction
 parseAlterAddColumns = do
@@ -681,30 +728,17 @@ parseAlterAddIndexBody = do
 parseAlterDrop :: P AlterAction
 parseAlterDrop = evalContT do
     onWord "COLUMN" (AlterDropColumn <$> parseIfExists <*> parseNamePart <*> parseDropBehavior)
-    onWordTok "CONSTRAINT" \tok -> do
-        rejectDropOnlyColumn tok
+    onWord "CONSTRAINT" $
         AlterDropConstraint <$> parseIfExists <*> parseNamePart <*> parseDropBehavior
-    onWordTok "INDEX" \tok -> do
-        rejectDropOnlyColumn tok
+    onWord "INDEX" $
         AlterDropIndex <$> parseIfExists <*> parseNamePart <*> parseDropBehavior
-    onWordTok "KEY" \tok -> do
-        rejectDropOnlyColumn tok
+    onWord "KEY" $
         AlterDropIndex <$> parseIfExists <*> parseNamePart <*> parseDropBehavior
-    onWordTok "PRIMARY" \tok -> do
-        rejectDropOnlyColumn tok
+    onWord "PRIMARY" $
         expectWordCI "KEY" $> AlterDropPrimaryKey
-    onWordTok "FOREIGN" \tok -> do
-        rejectDropOnlyColumn tok
+    onWord "FOREIGN" $
         expectWordCI "KEY" *> (AlterDropConstraint False <$> parseNamePart <*> parseDropBehavior)
     lift (AlterDropColumn <$> parseIfExists <*> parseNamePart <*> parseDropBehavior)
-    where
-        rejectDropOnlyColumn tok = do
-            dropOnlyCol <- asksGrammar (alterTableDropOnlyColumn . gramAlter)
-            when dropOnlyCol $
-                throwParse
-                    ParseUnsupported
-                    (locSpan tok)
-                    "dialect supports only ALTER TABLE ... DROP [COLUMN]"
 
 parseAlterRename :: P AlterAction
 parseAlterRename = evalContT do
