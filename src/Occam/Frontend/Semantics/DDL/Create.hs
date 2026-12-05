@@ -358,9 +358,18 @@ sqlitePrimaryKeyNotNullColumns ctx table constraints =
                 && isIntegerType (locValue <$> AST.columnType col)
                 && not (any (inlinePrimaryKeyDesc . locValue) (AST.columnConstraints col))
         isRowidAlias _ _ = False
-        isIntegerType (Just (AST.TypeName [L _ part] [] [] 0)) =
+        isIntegerType (Just (AST.TypeName [L _ part] [] suffix 0)) =
             asciiEqCI "INTEGER" (TE.encodeUtf8 (unquoteNamePart part))
+                && onlyCollations suffix
         isIntegerType _ = False
+
+        -- The frontend keeps COLLATE before column constraints in the
+        -- type's suffix, but SQLite doesn't count it in the declared type.
+        -- Accept only COLLATE/name pairs, not actual type modifiers.
+        onlyCollations [] = True
+        onlyCollations (L _ (AST.NamePart word False) : _ : rest) =
+            asciiEqCI word "COLLATE" && onlyCollations rest
+        onlyCollations _ = False
 
         -- Inline PRIMARY KEY DESC is the exception; PRIMARY KEY (k DESC)
         -- as a table constraint still aliases the rowid.

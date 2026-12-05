@@ -419,6 +419,9 @@ sqliteSemanticTests =
                     (sqlitePrimaryKeyNullTest (Right [[Null], [Null]]))
                     [ ("inline TEXT", "(k TEXT PRIMARY KEY)", ["k"], [False])
                     , ("inline INT", "(k INT PRIMARY KEY)", ["k"], [False])
+                    , ("sized INTEGER with COLLATE", "(k INTEGER(8) COLLATE BINARY PRIMARY KEY)", ["k"], [False])
+                    , ("type modifier with COLLATE", "(k INTEGER UNSIGNED COLLATE BINARY PRIMARY KEY)", ["k"], [False])
+                    , ("inline DESC with COLLATE", "(k INTEGER COLLATE BINARY PRIMARY KEY DESC)", ["k"], [False])
                     , ("sized INTEGER", "(k INTEGER(8) PRIMARY KEY)", ["k"], [False])
                     ,
                         ( "inline INTEGER DESC"
@@ -433,6 +436,9 @@ sqliteSemanticTests =
                 map
                     (sqlitePrimaryKeyNullTest (Right [[Number 1], [Number 2]]))
                     [ ("inline INTEGER ASC", "(k INTEGER PRIMARY KEY ASC)", ["k"], [True])
+                    , ("COLLATE before PRIMARY KEY", "(k INTEGER COLLATE BINARY PRIMARY KEY)", ["k"], [True])
+                    , ("COLLATE after PRIMARY KEY", "(k INTEGER PRIMARY KEY COLLATE BINARY)", ["k"], [True])
+                    , ("repeated COLLATE", "(k INTEGER COLLATE BINARY COLLATE \"NOCASE\" PRIMARY KEY)", ["k"], [True])
                     , ("quoted declared type", "(k \"integer\" PRIMARY KEY)", ["k"], [True])
                     , ("table INTEGER DESC", "(k INTEGER, PRIMARY KEY(k DESC))", ["k"], [True])
                     ]
