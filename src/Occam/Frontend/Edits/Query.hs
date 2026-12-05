@@ -485,6 +485,7 @@ groupBySpan ctx ti items = case (items, reverse items) of
 groupByItemSpan :: AnalysisContext -> TokenIndex -> Located AST.GroupByItem -> Maybe (Int, Int)
 groupByItemSpan ctx ti (L sp item) = case item of
     AST.GroupByExpr e -> exprSpan ctx ti e
+    AST.GroupByDirected _ _ -> Just (absTuple ctx sp)
     AST.GroupByParens inner -> case (inner, reverse inner) of
         (firstItem : _, lastItem : _) -> do
             _ <- groupByItemSpan ctx ti firstItem
@@ -498,6 +499,7 @@ groupByItemSpan ctx ti (L sp item) = case item of
 visitGroupByItem :: (Located AST.Expr -> EditM ()) -> Located AST.GroupByItem -> EditM ()
 visitGroupByItem visitE (L _ item) = case item of
     AST.GroupByExpr e -> visitE e
+    AST.GroupByDirected e _ -> visitE e
     AST.GroupByParens inner -> mapM_ (visitGroupByItem visitE) inner
     AST.GroupByGroupingSets inner -> mapM_ (visitGroupingSetItem visitE) inner
     AST.GroupByRollup inner -> mapM_ (visitGroupByItem visitE) inner
@@ -510,6 +512,7 @@ visitGroupingSetItem visitE (L sp item) = case item of
     AST.GroupByGroupingSets inner -> mapM_ (visitGroupingSetItem visitE) inner
     AST.GroupByParens inner -> mapM_ (visitGroupingSetItem visitE) inner
     AST.GroupByExpr e -> visitE e
+    AST.GroupByDirected e _ -> visitE e
     where
         emitGroupingFunc callSp items = do
             ctx <- askCtx

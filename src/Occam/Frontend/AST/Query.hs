@@ -318,7 +318,10 @@ data GroupByKeys
     deriving (Eq, Show)
 
 -- | One grouping expansion for the entire key list, not a grouping item.
-data GroupByExpansion = GroupByWithRollup | GroupByWithCube
+data GroupByExpansion
+    = GroupByWithRollup
+    | GroupByWithCube
+    | GroupByPrefixRollup
     deriving (Eq, Ord, Show)
 
 groupByHasModifiers :: GroupByClause -> Bool
@@ -340,6 +343,7 @@ constructs may nest as allowed by PostgreSQL, DuckDB, and ClickHouse.
 -}
 data GroupByItem
     = GroupByExpr !(Located Expr)
+    | GroupByDirected !(Located Expr) !(Located SortDirection)
     | GroupByParens ![Located GroupByItem]
     | GroupByGroupingSets ![Located GroupByItem]
     | GroupByRollup ![Located GroupByItem]

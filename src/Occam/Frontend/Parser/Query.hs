@@ -186,6 +186,12 @@ parseQueryTail body = do
             unexpectedHere "SQLite VALUES cannot be followed by ORDER BY or LIMIT"
     order <- whenWordTok "ORDER" \tok -> do
         _ <- expectWordCI "BY"
+        groupStyle <- asksGrammar (qryGroupByModifierStyle . gramQuery)
+        when (groupStyle == GroupByMariaDBRollup && selectHasSuffixRollup body) $
+            throwParse
+                ParseUnsupported
+                (locSpan tok)
+                "MariaDB does not support ORDER BY in the same SELECT as WITH ROLLUP"
         hasOrderByAll <- allowSupport (qryOrderByAll . gramQuery)
         allColumns <- (hasOrderByAll &&) <$> wordIsCurrent "ALL"
         ordering <-
@@ -217,6 +223,20 @@ parseQueryTail body = do
         pure (settings, fmt)
     pure (QueryTailInfo order limitClause limitBy offset fetch locks settings format into)
     where
+        selectHasSuffixRollup (QueryBodySelect core) =
+            Just GroupByWithRollup == (locValue <$> (selectGrouping core >>= groupByExpansion . locValue))
+        -- MariaDB binds the tail of bare parentheses back to their SELECT.
+        -- A tail already written inside the parentheses makes an outer ORDER
+        -- BY use a derived scope instead, as do compound queries.
+        selectHasSuffixRollup (QueryBodyParen (L _ q)) =
+            isNothing (queryOrderBy q)
+                && isNothing (queryLimit q)
+                && isNothing (queryOffset q)
+                && isNothing (queryFetch q)
+                && null (queryFor q)
+                && selectHasSuffixRollup (locValue (queryBody q))
+        selectHasSuffixRollup _ = False
+
         checkWithTies queryBody ordering sp = do
             -- ClickHouse ordinary UNION tails bind to an individual SELECT,
             -- not to the entire compound query as our outer tail does.
@@ -607,11 +627,28 @@ parseValueRows = do
 parseGroupByClause :: P GroupByClause
 parseGroupByClause = do
     grammar <- asksGrammar gramQuery
-    keys <- parseGroupByKeys (qryGroupByQuantifier grammar)
-    parseGroupByModifiers (qryGroupByModifierStyle grammar) (GroupByClause keys Nothing Nothing)
+    let style = qryGroupByModifierStyle grammar
+    prefixRollup <-
+        if style == GroupByMySQLRollup then groupingKeywordBeforeParen "ROLLUP" else pure False
+    if prefixRollup
+        then do
+            tok <- expectWordCI "ROLLUP"
+            items <- parseParenList (parseGroupByItem style)
+            hasSuffix <- isJust <$> peekGroupByModifier
+            when hasSuffix $
+                unexpectedHere "ROLLUP(...) is a complete GROUP BY clause without WITH modifiers"
+            pure
+                ( GroupByClause
+                    (GroupByExpressions Nothing items)
+                    (Just (L (locSpan tok) GroupByPrefixRollup))
+                    Nothing
+                )
+        else do
+            keys <- parseGroupByKeys style (qryGroupByQuantifier grammar)
+            parseGroupByModifiers style (GroupByClause keys Nothing Nothing)
 
-parseGroupByKeys :: Support -> P GroupByKeys
-parseGroupByKeys quantifierSupport =
+parseGroupByKeys :: GroupByModifierStyle -> Support -> P GroupByKeys
+parseGroupByKeys style quantifierSupport =
     if isSupported quantifierSupport
         then do
             quantifier <- evalContT do
@@ -622,16 +659,17 @@ parseGroupByKeys quantifierSupport =
                 word <- currentHeadWord
                 when (maybe False (\w -> isSelectClauseWord w || wordIn ["ALL", "DISTINCT"] w) word) $
                     unexpectedHere "expected a grouping expression after the quantifier"
-            GroupByExpressions quantifier <$> parseCommaSeparated parseGroupByItem
+            GroupByExpressions quantifier <$> parseCommaSeparated (parseGroupByItem style)
         else evalContT do
             onWordTok "ALL" \tok -> do
                 _ <- requireSupport (qryGroupByAll . gramQuery) (locSpan tok) "standalone GROUP BY ALL"
                 pure GroupByAllProjection
-            lift (GroupByExpressions Nothing <$> parseCommaSeparated parseGroupByItem)
+            lift (GroupByExpressions Nothing <$> parseCommaSeparated (parseGroupByItem style))
 
 data GroupByModifier
     = ExpandGroups !GroupByExpansion
     | IncludeTotals
+    deriving (Eq)
 
 parseGroupByModifiers :: GroupByModifierStyle -> GroupByClause -> P GroupByClause
 parseGroupByModifiers style = go
@@ -642,11 +680,14 @@ parseGroupByModifiers style = go
                 Just modifier -> do
                     withTok <- expectWordCI "WITH"
                     let start = locSpan withTok
-                    when (style == GroupByNoModifiers) $
+                    unless (supportsModifier modifier) $
                         throwParse
                             ParseUnsupported
                             start
-                            "GROUP BY WITH ROLLUP, CUBE, or TOTALS is not supported in this dialect"
+                            ( if style == GroupByNoModifiers
+                                then "GROUP BY WITH ROLLUP, CUBE, or TOTALS is not supported in this dialect"
+                                else "this GROUP BY WITH modifier is not supported in this dialect"
+                            )
                     end <- locSpan <$> advanceTok
                     let suffixSpan = mergeSpan start end
                         keys = case groupByKeys clause of
@@ -670,6 +711,12 @@ parseGroupByModifiers style = go
                             pure clause {groupByExpansion = Just (L suffixSpan expansion)}
                     go next
 
+        supportsModifier modifier = case style of
+            GroupByNoModifiers -> False
+            GroupByMySQLRollup -> modifier == ExpandGroups GroupByWithRollup
+            GroupByMariaDBRollup -> modifier == ExpandGroups GroupByWithRollup
+            GroupByClickHouseModifiers -> True
+
         isGroupingSets (L _ (GroupByGroupingSets _)) = True
         isGroupingSets _ = False
         isGroupingConstruct (L _ item) = case item of
@@ -691,11 +738,11 @@ peekGroupByModifier = do
             | with && asciiEqCI word "TOTALS" -> Just IncludeTotals
         _ -> Nothing
 
-parseGroupByItem :: P (Located GroupByItem)
-parseGroupByItem = do
+parseGroupByItem :: GroupByModifierStyle -> P (Located GroupByItem)
+parseGroupByItem style = do
     isGroupingSets <- (&&) <$> wordIsCurrent "GROUPING" <*> wordIsAt 1 "SETS"
-    isRollup <- keywordBeforeParen "ROLLUP"
-    isCube <- keywordBeforeParen "CUBE"
+    isRollup <- groupingKeywordBeforeParen "ROLLUP"
+    isCube <- groupingKeywordBeforeParen "CUBE"
     if isGroupingSets || isRollup || isCube
         then evalContT do
             onWordTok "GROUPING" \tok -> do
@@ -704,20 +751,33 @@ parseGroupByItem = do
             onWordTok "ROLLUP" \tok -> groupingConstruct tok "ROLLUP" GroupByRollup
             onWordTok "CUBE" \tok -> groupingConstruct tok "CUBE" GroupByCube
             lift (unexpectedHere "expected GROUPING SETS, ROLLUP, or CUBE")
-        else groupByExprItem
+        else do
+            expr <- parseExpr
+            case style of
+                GroupByMySQLRollup -> mysqlFamilyKey expr
+                GroupByMariaDBRollup -> do
+                    mk <- currentSpan
+                    parseSortDirection >>= \case
+                        Just dir -> do
+                            _ <- mysqlFamilyKey expr
+                            locatedSpanning (locSpan expr) (GroupByDirected expr (L mk dir))
+                        Nothing -> mysqlFamilyKey expr
+                _ -> pure (groupByItemFromExpr expr)
     where
-        keywordBeforeParen keyword = do
-            current <- wordIsCurrent keyword
-            mnext <- peekTokAt 1
-            pure (current && maybe False ((== TokLParen) . locValue) mnext)
-
         groupingConstruct tok what ctor = do
             _ <- requireSupport (qryGroupingSetsCubeRollup . gramQuery) (locSpan tok) what
-            items <- parseParenList parseGroupByItem
+            items <- parseParenList (parseGroupByItem style)
             locatedSpanning (locSpan tok) (ctor items)
 
-groupByExprItem :: P (Located GroupByItem)
-groupByExprItem = groupByItemFromExpr <$> parseExpr
+        mysqlFamilyKey expr = case groupByItemFromExpr expr of
+            L sp (GroupByParens []) -> throwParse ParseUnexpectedToken sp "expected a grouping expression"
+            item -> pure item
+
+groupingKeywordBeforeParen :: ByteString -> P Bool
+groupingKeywordBeforeParen keyword = do
+    current <- wordIsCurrent keyword
+    mnext <- peekTokAt 1
+    pure (current && maybe False ((== TokLParen) . locValue) mnext)
 
 {- | Normalise parenthesised expressions into structural grouping sets so
 @()@ and @(a, b)@ survive as grouping constructs rather than expression

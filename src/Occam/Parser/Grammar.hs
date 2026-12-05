@@ -417,7 +417,11 @@ data FetchStyle
     deriving (Eq, Ord, Show)
 
 -- | Dialect rules for GROUP BY's WITH modifiers.
-data GroupByModifierStyle = GroupByNoModifiers | GroupByClickHouseModifiers
+data GroupByModifierStyle
+    = GroupByNoModifiers
+    | GroupByMySQLRollup
+    | GroupByMariaDBRollup
+    | GroupByClickHouseModifiers
     deriving (Eq, Ord, Show)
 
 -- | Dialect rules for the order of pagination and locking clauses.

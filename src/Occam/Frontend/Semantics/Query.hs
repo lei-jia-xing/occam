@@ -833,6 +833,7 @@ recordQualifiedWholeRow use ctx scope name = case nameParts ctx IdentRelation na
 visitGroupByItem :: AST.GroupByItem -> VisitM ()
 visitGroupByItem = \case
     AST.GroupByExpr e -> visitLocatedExpr e
+    AST.GroupByDirected e _ -> visitLocatedExpr e
     AST.GroupByParens xs -> traverse_ (visitGroupByItem . locValue) xs
     AST.GroupByGroupingSets xs -> traverse_ (visitGroupByItem . locValue) xs
     AST.GroupByRollup xs -> traverse_ (visitGroupByItem . locValue) xs
@@ -1621,6 +1622,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
 
         collectGroupPart = \case
             AST.GroupByExpr (L _ e) -> collectExprColParts ctx e
+            AST.GroupByDirected (L _ e) _ -> collectExprColParts ctx e
             _ -> Nothing
 
 -- ---------------------------------------------------------------------------

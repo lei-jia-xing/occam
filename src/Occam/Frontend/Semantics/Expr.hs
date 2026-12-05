@@ -331,6 +331,7 @@ foldQueryExprs step q st0 =
              in maybe a8 (flip step a8 . locValue . locValue) (AST.selectQualify sc)
         foldGroupBy a (L _ item) = case item of
             AST.GroupByExpr (L _ e) -> step e a
+            AST.GroupByDirected (L _ e) _ -> step e a
             AST.GroupByParens xs -> Foldable.foldl' foldGroupBy a xs
             AST.GroupByGroupingSets xs -> Foldable.foldl' foldGroupBy a xs
             AST.GroupByRollup xs -> Foldable.foldl' foldGroupBy a xs

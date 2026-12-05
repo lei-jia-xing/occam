@@ -54,7 +54,8 @@ mariadbGrammar =
                 }
         , gramQuery =
             (gramQuery mysqlFamilyGrammar)
-                { qrySelectIntoInSubquery = Unsupported
+                { qryGroupByModifierStyle = GroupByMariaDBRollup
+                , qrySelectIntoInSubquery = Unsupported
                 , qryJoinNaturalStraight = Native
                 , qryRowLocking = (qryRowLocking (gramQuery mysqlFamilyGrammar)) {lockNumericWait = Native}
                 }

@@ -33,6 +33,7 @@ mysqlGrammar =
                         { lockForShare = Native
                         , lockOfTables = Native
                         }
+                , qryGroupByModifierStyle = GroupByMySQLRollup
                 , qryValuesStyle = ValuesMySQLRowKeyword
                 , qryLateral = Native
                 }

@@ -424,6 +424,7 @@ visitQuerySeq ctx q st0 =
              in maybe a8 (\(L _ (L s e)) -> visitExprSeq ctx s e a8) (AST.selectQualify sc)
         visitGroupBy acc (L _ item) = case item of
             AST.GroupByExpr (L s e) -> visitExprSeq ctx s e acc
+            AST.GroupByDirected (L s e) _ -> visitExprSeq ctx s e acc
             AST.GroupByParens xs -> Foldable.foldl' visitGroupBy acc xs
             AST.GroupByGroupingSets xs -> Foldable.foldl' visitGroupBy acc xs
             AST.GroupByRollup xs -> Foldable.foldl' visitGroupBy acc xs
