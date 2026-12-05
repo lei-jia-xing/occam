@@ -40,7 +40,7 @@ import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query
-import Occam.Frontend.Span (ByteSpan (..), Located (..), spanIsEmpty, spanStart)
+import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan, spanIsEmpty, spanStart)
 import Occam.Parser.Grammar (
     DefaultExprPolicy (..),
     EngineClauseMode (..),
@@ -66,7 +66,7 @@ parseOptionalOnCluster = do
 
 data CreateTableTail = CreateTableTail
     { cttOptions :: ![Located TableOption]
-    , cttEngine :: !(Maybe OpaqueBody)
+    , cttEngine :: !(Maybe TableEngineClause)
     , cttSettings :: ![Located SettingItem]
     , cttPartitionBy :: !(Maybe (Located PartitionBy))
     , cttPartitionSpec :: !(Maybe OpaqueBody)
@@ -203,9 +203,12 @@ parseCreateTableTail =
                         body <- lift do
                             _ <- expectWordCI "ENGINE"
                             _ <- matchTok TokEq
-                            b <- parseOpaqueUntil OpaqueEngineExpression ["AS", "SETTINGS", "TO", "POPULATE"]
-                            when (spanIsEmpty (opaqueBodySpan b)) (unexpectedHere "expected an ENGINE expression")
-                            pure b
+                            engineName <- parseNamePart
+                            rest <- parseOpaqueUntil OpaqueEngineExpression ["AS", "SETTINGS", "TO", "POPULATE"]
+                            let sp
+                                    | spanIsEmpty (opaqueBodySpan rest) = locSpan engineName
+                                    | otherwise = mergeSpan (locSpan engineName) (opaqueBodySpan rest)
+                            pure (TableEngineClause engineName (OpaqueBody sp OpaqueEngineExpression))
                         modify' (\s -> s {cttEngine = Just body})
                     EngineTableOption -> do
                         option <- lift parseTableOption

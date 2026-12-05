@@ -136,6 +136,7 @@ deriving instance Data CreateDomain
 deriving instance Data CreateDictionary
 deriving instance Data CreateSecret
 deriving instance Data CreateTable
+deriving instance Data TableEngineClause
 deriving instance Data PartitionBy
 deriving instance Data PartitionBound
 deriving instance Data TablePartition

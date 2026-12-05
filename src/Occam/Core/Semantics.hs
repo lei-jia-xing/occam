@@ -234,6 +234,7 @@ data BarrierReason
     | WriteThroughViewBarrier
     | OpaqueTriggerBodyBarrier
     | UnmodeledRelationSourceBarrier
+    | UnmodeledMergeEngineSourcesBarrier
     deriving (Eq, Ord, Show)
 
 -- | Reference to a named catalog object protected or invalidated by a 'BarrierScope'.

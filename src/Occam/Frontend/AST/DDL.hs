@@ -10,6 +10,7 @@ module Occam.Frontend.AST.DDL (
     CreateDictionary (..),
     CreateSecret (..),
     CreateTable (..),
+    TableEngineClause (..),
     PartitionBy (..),
     PartitionBound (..),
     TablePartition (..),
@@ -166,13 +167,22 @@ data CreateSecret = CreateSecret
     }
     deriving (Eq, Ord, Show)
 
+{- | ClickHouse ENGINE identifies a storage engine; only its arguments and
+modifiers remain opaque. Keep the complete expression span for edit rules.
+-}
+data TableEngineClause = TableEngineClause
+    { tableEngineName :: !(Located NamePart)
+    , tableEngineExpression :: !OpaqueBody
+    }
+    deriving (Eq, Show)
+
 -- | CREATE TABLE elements, options, engine, partition, and CTAS body.
 data CreateTable = CreateTable
     { createTableName :: !(Located Name)
     , createTableIfNotExists :: !Bool
     , createTableElements :: ![Located TableElement]
     , createTableOptions :: ![Located TableOption]
-    , createTableEngine :: !(Maybe OpaqueBody)
+    , createTableEngine :: !(Maybe TableEngineClause)
     , createTableSettings :: ![Located SettingItem]
     , createTablePartitionOf :: !(Maybe (Located TablePartition))
     , createTablePartitionBy :: !(Maybe (Located PartitionBy))

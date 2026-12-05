@@ -207,7 +207,7 @@ visitCreateStmt visitStmt create = do
                     traverse_ visitE (AST.skippingIndexGranularity idx)
                 L _ (AST.TableElementPeriod {}) -> pure ()
             forM_ (AST.createTableOptions ct) (visitTableOption visitE . locValue)
-            traverse_ (visitOpaqueEngine visitE) (AST.createTableEngine ct)
+            traverse_ (visitOpaqueEngine visitE . AST.tableEngineExpression) (AST.createTableEngine ct)
             forM_ (AST.createTableSettings ct) (visitE . AST.settingValue . locValue)
             forM_ (AST.createTablePartitionOf ct) \(L _ part) ->
                 visitPartitionBound visitE (AST.tablePartitionBound part)

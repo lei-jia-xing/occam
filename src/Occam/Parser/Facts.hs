@@ -294,6 +294,7 @@ barrierReasonName reason = case reason of
     WriteThroughViewBarrier -> "WriteThroughViewBarrier"
     OpaqueTriggerBodyBarrier -> "OpaqueTriggerBodyBarrier"
     UnmodeledRelationSourceBarrier -> "UnmodeledRelationSourceBarrier"
+    UnmodeledMergeEngineSourcesBarrier -> "UnmodeledMergeEngineSourcesBarrier"
 
 barrierScopeName :: BarrierScope -> T.Text
 barrierScopeName GlobalScope = "global"
