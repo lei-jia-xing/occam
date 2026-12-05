@@ -5,6 +5,7 @@ module Occam.Dependency (
     buildGraph,
     analyzeStatements,
     cascadeWrites,
+    postgresCascadeWrites,
 ) where
 
 import Control.Monad.Trans.State.Strict (State, execState, modify', state)
@@ -18,6 +19,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Occam.Core.Schema (DataWrite)
 import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
@@ -134,9 +136,28 @@ analyzeStatements initialSession units =
 
 -- | Construct a dependency graph from extracted statement facts.
 buildGraph :: SessionInit -> [(StatementId, SemanticFacts)] -> DependencyGraph
-buildGraph initialSession stmtFacts =
-    let (finalState, fastEdges, barrierEdgeCount, barrierStmtCount, barrierActionCount) =
-            Foldable.foldl' step (initialScanState initialSession, IntMap.empty, 0, 0, 0) stmtFacts
+buildGraph initialSession stmtFacts = fst (buildGraphWithCascades False initialSession stmtFacts)
+
+{- | PostgreSQL diagnostics use the same bound foreign keys and transaction
+state as the dependency graph, rather than the independent census.
+-}
+postgresCascadeWrites :: SessionInit -> [StatementUnit] -> Map StatementId [DataWrite]
+postgresCascadeWrites initialSession units =
+    snd (buildGraphWithCascades True initialSession facts)
+    where
+        facts = [(stmtId (unitStatement unit), extractFacts unit) | unit <- units]
+
+buildGraphWithCascades ::
+    Bool ->
+    SessionInit ->
+    [(StatementId, SemanticFacts)] ->
+    (DependencyGraph, Map StatementId [DataWrite])
+buildGraphWithCascades capture initialSession stmtFacts =
+    let (finalState, fastEdges, barrierEdgeCount, barrierStmtCount, barrierActionCount, cascades) =
+            Foldable.foldl'
+                (step capture)
+                (initialScanState initialSession, IntMap.empty, 0, 0, 0, Map.empty)
+                stmtFacts
         !edgeCount = sum (map IntSet.size (IntMap.elems fastEdges))
         -- Derive public Map/Set views on demand
         edges =
@@ -144,7 +165,7 @@ buildGraph initialSession stmtFacts =
                 [ (StatementId sid, Set.fromDistinctAscList (map StatementId (IntSet.toAscList preds)))
                 | (sid, preds) <- IntMap.toAscList fastEdges
                 ]
-     in DependencyGraph
+     in ( DependencyGraph
             { graphStmts = Set.fromList (map fst stmtFacts)
             , graphFacts = Map.fromList stmtFacts
             , graphEdges = edges
@@ -155,17 +176,22 @@ buildGraph initialSession stmtFacts =
             , graphBarrierEdges = barrierEdgeCount
             , graphEdgeCount = edgeCount
             }
+        , cascades
+        )
 
 step ::
-    (ScanState, IntMap IntSet, Int, Int, Int) ->
+    Bool ->
+    (ScanState, IntMap IntSet, Int, Int, Int, Map StatementId [DataWrite]) ->
     (StatementId, SemanticFacts) ->
-    (ScanState, IntMap IntSet, Int, Int, Int)
-step (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActionCount) (sid, facts) =
+    (ScanState, IntMap IntSet, Int, Int, Int, Map StatementId [DataWrite])
+step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActionCount, cascades) (sid, facts) =
     let
         (state1, _) = ensureFrame priorState
         (state2, preTxDeps) = applyTxEffects sid (factPreTx facts) state1
         state3 = ensureFrameForOps state2
-        eval0 = initialEval sid state3
+        eval0
+            | capture = (initialEval sid state3) {evalCapturedCascades = Just []}
+            | otherwise = initialEval sid state3
         eval1 = execState (processOps sid (factOps facts)) eval0
         eval1' = Foldable.foldl' (flip addBarrier) eval1 (factBarriers facts)
         (eval2, sessionTouched) = applySessionEffects sid (factSession facts) eval1'
@@ -182,12 +208,17 @@ step (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActionCount)
         state8 = finishStatement sid state7
         !fastDeps = IntSet.fromDistinctAscList (map unStatementId (Set.toAscList deps))
         edges' = IntMap.insert (unStatementId sid) fastDeps edges
+        !cascades'
+            | Just writes@(_ : _) <- evalCapturedCascades eval3 =
+                Map.insert sid (reverse writes) cascades
+            | otherwise = cascades
      in
         ( state8
         , edges'
         , barrierEdgeCount + newBarrierEdges
         , barrierStmtCount + if hasBarrier then 1 else 0
         , barrierActionCount + barrierActions
+        , cascades'
         )
 
 -- ----------------------------------------------------------------------------

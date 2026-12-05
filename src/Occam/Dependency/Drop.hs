@@ -26,7 +26,6 @@ import Occam.Core.Schema (
     DropMode (..),
     DropObject (..),
     DropOp (..),
-    ForeignKey (..),
     Ident,
     IndexRef,
     Name (..),
@@ -56,6 +55,7 @@ import Occam.Dependency.Query (
     allForeignKeys,
     domainStateAllDeps,
     domainStateDeps,
+    foreignKeyParentKeys,
     relationAllDeps,
     relationConstraintDeps,
     statsStateDeps,
@@ -618,7 +618,7 @@ dependentForeignKeys session catalog currentKey =
     [ constraintKey
     | (constraintKey, state, foreignKey) <- allForeignKeys catalog
     , constraintStateTable state /= currentKey
-    , currentKey `elem` resolveRelationKeys session catalog (foreignKeyParent foreignKey)
+    , currentKey `elem` foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey
     ]
 
 -- | Catalog objects selected by a schema drop, grouped by object kind.

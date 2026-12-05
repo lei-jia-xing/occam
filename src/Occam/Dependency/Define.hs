@@ -82,6 +82,7 @@ import Occam.Dependency.Barrier (
 import Occam.Dependency.Query (
     domainStateAllDeps,
     domainStateDeps,
+    hasUnresolvedForeignKeyDefinition,
     installConstraints,
     relationAllDeps,
     relationReadDeps,
@@ -333,9 +334,16 @@ processDefineTable sid definition =
          in if tableIfNotExists definition && isJust existing
                 then eval2
                 else
-                    eval3
-                        & modifyCatalog
-                            (installDefinedTable sid (evalFrameId eval) session key definition unresolved copies opaqueLike)
+                    let installed =
+                            modifyCatalog
+                                (installDefinedTable sid (evalFrameId eval) session key definition unresolved copies opaqueLike)
+                                eval3
+                     in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
+                            then
+                                addBarrier
+                                    (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "unresolved PostgreSQL foreign-key parent"))
+                                    installed
+                            else installed
 
 -- | Install a view definition and its source/lineage metadata.
 processDefineView :: StatementId -> ViewDef -> State Eval ()

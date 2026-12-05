@@ -8,6 +8,7 @@ module Occam.Dependency.Resolve (
     relationFallbackKey,
     sequenceFallbackKey,
     resolveRelationKeys,
+    resolvePostgresForeignKeyParent,
     resolvePermanentRelationKeys,
     resolveViewSourceKeys,
     resolveSequenceKeys,
@@ -25,9 +26,11 @@ module Occam.Dependency.Resolve (
 
 import Data.List (find, unsnoc)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (maybeToList)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
     ConstraintRef (..),
+    Ident (..),
     IndexRef (..),
     Name (..),
     NameRef (..),
@@ -207,6 +210,30 @@ resolveRelationWildcard catalog name =
 -- | Resolve all matching permanent and temporary relation keys in the catalog.
 resolveRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationKey]
 resolveRelationKeys = resolveNamespacedKeys True catalogRelations resolveRelationWildcard relationFallbackKey
+
+{- | PostgreSQL FK creation binds an existing relation in the active path;
+suffix matches in unrelated schemas are not evidence of a binding.
+-}
+resolvePostgresForeignKeyParent :: SessionState -> Catalog -> NameRef -> [RelationKey]
+resolvePostgresForeignKeyParent session catalog ref@(NameRef name temporary) =
+    case name of
+        Name [_]
+            | not temporary ->
+                maybeToList (find present (RelationKey True name : candidates))
+        _ -> filter present (resolveRelationKeys session catalog ref)
+    where
+        present = (`Map.member` catalogRelations catalog)
+        path = effectiveSearchPath session
+        prefix = effectiveNamespacePrefix session
+        public = Name [Ident "public"]
+        -- The default catalog representation can store public tables unqualified.
+        inSchema schema@(Name parts) =
+            RelationKey False (Name (parts ++ nameParts name))
+                : [RelationKey False name | schema == public]
+        candidates =
+            case prefix of
+                _ : _ -> inSchema (Name prefix)
+                [] -> concatMap inSchema (if null path then [public] else path)
 
 -- | Resolve only permanent (non-temporary) relation keys in the catalog.
 resolvePermanentRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationKey]

@@ -162,6 +162,8 @@ foreignKey ctx fk childCols = do
             { Core.foreignKeyName = Nothing
             , Core.foreignKeyChildColumns = childCols
             , Core.foreignKeyParent = parent
+            , Core.foreignKeyParentBinding =
+                if ctxDialect ctx == PostgreSQL then Core.BindParentAtDefinition else Core.ParentByName
             , Core.foreignKeyParentColumns = parentCols
             , Core.foreignKeyOnDelete = referentialAction (AST.foreignKeyOnDelete fk)
             , Core.foreignKeyOnUpdate = referentialAction (AST.foreignKeyOnUpdate fk)

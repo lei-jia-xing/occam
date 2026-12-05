@@ -15,6 +15,7 @@ module Occam.Core.Schema (
     IndexSchemaPlacement (..),
     Constraint (..),
     ForeignKey (..),
+    ForeignKeyParentBinding (..),
     ReferentialAction (..),
     OnCommitAction (..),
     ColumnDef (..),
@@ -141,12 +142,21 @@ data ForeignKey = ForeignKey
     { foreignKeyName :: !(Maybe Ident)
     , foreignKeyChildColumns :: ![Ident]
     , foreignKeyParent :: !NameRef
+    , foreignKeyParentBinding :: !ForeignKeyParentBinding
     , foreignKeyParentColumns :: ![Ident]
     , foreignKeyOnDelete :: !ReferentialAction
     , foreignKeyOnUpdate :: !ReferentialAction
     , foreignKeyNotValid :: !Bool
     , foreignKeyDeferrable :: !Bool
     }
+    deriving (Eq, Show)
+
+-- | Whether a parent uses name lookup or is bound when the constraint is installed.
+data ForeignKeyParentBinding
+    = ParentByName
+    | BindParentAtDefinition
+    | BoundParent !NameRef
+    | UnresolvedBoundParent
     deriving (Eq, Show)
 
 -- | Referential integrity action for @ON DELETE@ \/ @ON UPDATE@ foreign-key clauses.

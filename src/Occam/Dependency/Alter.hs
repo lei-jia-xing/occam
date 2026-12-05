@@ -46,6 +46,11 @@ import Occam.Core.Schema (
     RelationKind (..),
     lowerIdent,
  )
+import Occam.Core.Semantics (
+    BarrierReason (UnknownAlterBarrier),
+    BarrierScope (GlobalScope),
+    ScopedBarrier (..),
+ )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchKeys, typeTouchKeys)
 import Occam.Dependency.Define (resolveTypeOrDomainDeps)
@@ -54,6 +59,8 @@ import Occam.Dependency.Query (
     allForeignKeys,
     constraintColumnsOf,
     domainStateAllDeps,
+    foreignKeyParentKeys,
+    hasUnresolvedForeignKeyDefinition,
     installConstraints,
     referencedParentColumns,
     relationAllDeps,
@@ -85,6 +92,7 @@ import Occam.Dependency.State (
     SessionState,
     StatisticsState (..),
     TypeState (..),
+    addBarrier,
     addDeps,
     addTouches,
     ambiguousMutation,
@@ -207,7 +215,7 @@ alterRelationKey session sid changes foreignKeyDeps key =
                     , constraintKeyIdentity constraintKey == NamedConstraint name
                     , Just state <- [Map.lookup constraintKey (catalogConstraints currentCatalog)]
                     , ForeignKeyConstraint foreignKey <- [constraintValue state]
-                    , parentKey <- resolveRelationKeys session currentCatalog (foreignKeyParent foreignKey)
+                    , parentKey <- foreignKeyParentKeys session currentCatalog key foreignKey
                     ]
             dropColumnViewDeps =
                 Set.unions
@@ -226,7 +234,13 @@ alterRelationKey session sid changes foreignKeyDeps key =
             current1 = addTouches (relationTouchKeys key) (addDeps deps current)
             (catalog1, relation1) = Foldable.foldl' (applyAlterChange session sid key) (currentCatalog, relation) changes
             relation2 = relation1 {relSchemaWrites = Set.insert sid (relSchemaWrites relation1)}
-         in current1 {evalCatalog = insertRelation key relation2 catalog1}
+            installed = current1 {evalCatalog = insertRelation key relation2 catalog1}
+         in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
+                then
+                    addBarrier
+                        (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "unresolved PostgreSQL foreign-key parent"))
+                        installed
+                else installed
 
 -- | Process @ALTER TABLE ... ATTACH PARTITION@.
 processAttachPartition :: StatementId -> PartitionLink -> State Eval ()
@@ -366,13 +380,9 @@ data DropColumnEffects = DropColumnEffects
 dropColumnEffects ::
     SessionState -> Catalog -> RelationKey -> RelationState -> Ident -> DropColumnEffects
 dropColumnEffects session catalog key relation column =
-    let isParentColumn foreignKey =
-            column `elem` referencedParentColumns session catalog foreignKey
-                && key
-                    `elem` resolveRelationKeys
-                        session
-                        catalog
-                        (foreignKeyParent foreignKey)
+    let isParentColumn child foreignKey =
+            key `elem` foreignKeyParentKeys session catalog child foreignKey
+                && column `elem` referencedParentColumns catalog key foreignKey
         sameTableKeys =
             [ constraintKey
             | constraintKey <- Set.toList (relConstraints relation)
@@ -380,7 +390,7 @@ dropColumnEffects session catalog key relation column =
             , let constraint = constraintValue state
             , column `elem` constraintColumnsOf constraint
                 || case constraint of
-                    ForeignKeyConstraint foreignKey -> isParentColumn foreignKey
+                    ForeignKeyConstraint foreignKey -> isParentColumn (constraintStateTable state) foreignKey
                     _ -> False
             ]
         sameTableStatistics =
@@ -400,13 +410,13 @@ dropColumnEffects session catalog key relation column =
             [ constraintKey
             | (constraintKey, state, foreignKey) <- allForeignKeys catalog
             , constraintStateTable state /= key
-            , isParentColumn foreignKey
+            , isParentColumn (constraintStateTable state) foreignKey
             ]
         selfParentKeys =
             [ constraintKey
             | (constraintKey, state, foreignKey) <- allForeignKeys catalog
             , constraintStateTable state == key
-            , isParentColumn foreignKey
+            , isParentColumn (constraintStateTable state) foreignKey
             ]
         dependentViews = dropColumnDependentViews session catalog key column
         hasExternalDependents =
@@ -502,13 +512,9 @@ constraintDropTarget state =
 
 -- | Test whether a foreign key depends on the dropped unique or primary key.
 foreignKeyDependsOnDrop ::
-    SessionState -> Catalog -> RelationKey -> (Bool, Set Ident) -> ForeignKey -> Bool
-foreignKeyDependsOnDrop session catalog key (primary, targetColumns) foreignKey =
-    key
-        `elem` resolveRelationKeys
-            session
-            catalog
-            (foreignKeyParent foreignKey)
+    SessionState -> Catalog -> RelationKey -> RelationKey -> (Bool, Set Ident) -> ForeignKey -> Bool
+foreignKeyDependsOnDrop session catalog key child (primary, targetColumns) foreignKey =
+    key `elem` foreignKeyParentKeys session catalog child foreignKey
         && if Set.null parentColumns
             then primary
             else parentColumns == targetColumns
@@ -531,9 +537,9 @@ dropConstraintEffects session catalog key relation name =
                 , Just droppedState <- [Map.lookup droppedKey (catalogConstraints catalog)]
                 , Just target <- [constraintDropTarget droppedState]
                 , not (Set.null (snd target))
-                , (foreignKey, _, keyValue) <- allForeignKeys catalog
+                , (foreignKey, childState, keyValue) <- allForeignKeys catalog
                 , foreignKey `notElem` matching
-                , foreignKeyDependsOnDrop session catalog key target keyValue
+                , foreignKeyDependsOnDrop session catalog key (constraintStateTable childState) target keyValue
                 ]
      in DropConstraintEffects
             { dceMatchingConstraints = matching
