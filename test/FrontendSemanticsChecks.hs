@@ -567,6 +567,35 @@ sqlitePragmaAndVirtualTableTests =
             fIgnore <- parseSingleFacts SQLite "PRAGMA foreign_key_checks = 1;"
             assertEqual "foreign_key_checks ignored on SQLite" [] (factSession fIgnore)
             assertEqual "foreign_key_checks no barriers" [] (factBarriers fIgnore)
+        , testCase "SQLite hidden state: temp_store assignments can clear the TEMP catalog" do
+            readFacts' <- parseSingleFacts SQLite "PRAGMA temp_store;"
+            assertEqual "bare temp_store read remains unfenced" [] (factBarriers readFacts')
+            forM_ ["PRAGMA temp_store = MEMORY;", "PRAGMA temp_store(2);"] \sql -> do
+                facts <- parseSingleFacts SQLite sql
+                assertEqual "assignment does not claim a modeled storage effect" [] (factSession facts)
+                assertEqual
+                    "assignment globally protects both TEMP and permanent relations"
+                    [GlobalScope]
+                    (map barrierScope (factBarriers facts))
+        , testCase "SQLite hidden state: unresolved PRAGMA qualifiers are not foreign_keys assignments" do
+            facts <- parseSingleFacts SQLite "PRAGMA missing.foreign_keys = OFF;"
+            assertEqual "no false SET effect" [] (factSession facts)
+            assertEqual "unknown qualifier is fenced" [GlobalScope] (map barrierScope (factBarriers facts))
+        , testCase "SQLite hidden state: direct sqlite_sequence access is fenced but CTEs are not" do
+            forM_
+                [ "SELECT seq FROM sqlite_sequence;"
+                , "SELECT seq FROM main.\"SQLITE_SEQUENCE\";"
+                , "DELETE FROM main.sqlite_sequence;"
+                , "WITH w(x) AS (SELECT 't') DELETE FROM sqlite_sequence WHERE name IN (SELECT x FROM w);"
+                ]
+                \sql -> do
+                    facts <- parseSingleFacts SQLite sql
+                    assertEqual "protect sequence effects" [GlobalScope] (map barrierScope (factBarriers facts))
+            cte <-
+                parseSingleFacts SQLite "WITH sqlite_sequence AS (SELECT 1 AS seq) SELECT seq FROM sqlite_sequence;"
+            assertEqual "a CTE of the same name is not the internal table" [] (factBarriers cte)
+            postgres <- parseSingleFacts PostgreSQL "SELECT seq FROM sqlite_sequence;"
+            assertEqual "the relation name is ordinary in other dialects" [] (factBarriers postgres)
         , testCase "inert storage PRAGMAs record without fence; effectful PRAGMAs stay fenced" do
             fInert <- parseSingleFacts SQLite "PRAGMA journal_mode = 'wal';"
             assertEqual
@@ -889,6 +918,12 @@ builtinFunctionSemanticsTests =
                     DuckDB
                     "SELECT list_transform(xs, x -> x + 1), first_value(x IGNORE NULLS) OVER (), TODAY() FROM t;"
                 checkNoBarrier ClickHouse "SELECT sumIf(x, p), quantileExactState(0.5)(x), now() FROM t;"
+        , testCase "SQLite hidden state: connection counters retain an ordering barrier" do
+            forM_ ["changes()", "total_changes()", "last_insert_rowid()"] \fn -> do
+                facts <- parseSingleFacts SQLite ("SELECT " <> fn <> ";")
+                assertEqual (BSC.unpack fn) [GlobalScope] (map barrierScope (factBarriers facts))
+            randomFacts <- parseSingleFacts SQLite "SELECT random();"
+            assertEqual "unrelated volatile scalar stays unfenced" [] (factBarriers randomFacts)
         , testCase "dialect-scoped niladic built-ins read columns in non-supporting dialects" do
             fSqlite <- parseSingleFacts SQLite "SELECT localtime, current_catalog FROM t;"
             assertEqual

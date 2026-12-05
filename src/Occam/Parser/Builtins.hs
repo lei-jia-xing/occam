@@ -508,16 +508,21 @@ sqliteBuiltins =
                 \unixepoch unknown unlikely upper zeroblob"
         , catVolatileReadOnly =
             wordsSet
-                "changes current_date current_time current_timestamp diskused last_insert_rowid \
-                \random randomblob sqlite_compileoption_get sqlite_compileoption_used \
-                \sqlite_offset sqlite_source_id sqlite_version stmtrand total_changes"
+                "current_date current_time current_timestamp diskused random randomblob \
+                \sqlite_compileoption_get sqlite_compileoption_used sqlite_offset sqlite_source_id \
+                \sqlite_version stmtrand"
         , catSequence = Set.empty
         , catSequenceRequiresSystemSchema = False
         , catTableGenerator = wordsSet "generate_series json_each json_tree"
         , catExternalIO = wordsSet "edit load_extension readfile writefile"
         , catExternalIOPrefixes = ["shell_"]
         , catVolatileReadOnlyPrefixes = []
-        , catSessionEffect = wordsSet "fts3_tokenizer optimize sha1_query sha3_query sqlite_log usleep"
+        , -- These counters observe preceding DML, not just this expression's inputs.
+          -- https://www.sqlite.org/lang_corefunc.html
+          catSessionEffect =
+            wordsSet
+                "changes fts3_tokenizer last_insert_rowid optimize sha1_query sha3_query \
+                \sqlite_log total_changes usleep"
         , catAggregateFuncs =
             wordsSet
                 "avg count decimal_sum group_concat json_group_array json_group_object \
