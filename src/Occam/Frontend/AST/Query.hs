@@ -48,7 +48,7 @@ import Data.ByteString (ByteString)
 import Data.Maybe (maybeToList)
 import Occam.Frontend.AST.Expr
 import {-# SOURCE #-} Occam.Frontend.AST.Statement (Statement)
-import Occam.Frontend.Span (Located (..))
+import Occam.Frontend.Span (ByteSpan, Located (..))
 
 -- ---------------------------------------------------------------------------
 -- Queries
@@ -262,6 +262,7 @@ data TableRef = TableRef
     { tableRefOnly :: !Bool
     , tableRefSource :: !(Located TableSource)
     , tableRefIncludeDescendants :: !Bool
+    , tableRefOrdinality :: !(Maybe ByteSpan)
     , tableRefAlias :: !(Maybe (Located Alias))
     , tableRefFinal :: !Bool
     , tableRefSample :: !(Maybe (Located TableSample))

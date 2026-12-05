@@ -320,6 +320,7 @@ parseUpdateFrom start mWith = do
                     isOnly
                     (L (locSpan name) (TableSourceName name))
                     includeDescendants
+                    Nothing
                     alias
                     False
                     Nothing

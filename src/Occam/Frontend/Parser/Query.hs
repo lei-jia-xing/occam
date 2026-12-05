@@ -797,6 +797,7 @@ parseTableRef = withLocated do
                     pure True
                 Nothing -> pure False
         _ -> pure False
+    ordinality <- parseTableOrdinality source
     sampleStyle <- asksGrammar (qryTableSampleStyle . gramQuery)
     let sampleParser = parseTableSample sampleStyle source
     sample1 <- if sampleStyle == TableSamplePostgreSQL then pure Nothing else sampleParser
@@ -818,6 +819,7 @@ parseTableRef = withLocated do
             onlyFlag
             source
             includeDescendants
+            ordinality
             alias
             finalFlag
             (sample1 <|> sample2 <|> sample3)
@@ -837,6 +839,28 @@ parseTableRef = withLocated do
                         || (isSupported (qryJoinPositional qryGram) && asciiEqCI "POSITIONAL" w)
                         || (isSupported (qryJoinAsof qryGram) && asciiEqCI "ASOF" w)
                         || (isSupported (qryJoinClickHouseModifiers qryGram) && wordIn ["ALL", "ANY", "SEMI", "ANTI"] w)
+
+{- | Function suffix before its alias; unrelated WITH clauses stay with
+the surrounding statement (for instance CREATE TABLE AS ... WITH DATA).
+-}
+parseTableOrdinality :: Located TableSource -> P (Maybe ByteSpan)
+parseTableOrdinality source = do
+    starts <- (&&) <$> wordIsCurrent "WITH" <*> wordIsAt 1 "ORDINALITY"
+    if starts
+        then do
+            start <- expectWordCI "WITH"
+            end <- expectWordCI "ORDINALITY"
+            let sp = mergeSpan (locSpan start) (locSpan end)
+            _ <- requireSupport (qryTableFunctionOrdinality . gramQuery) sp "WITH ORDINALITY"
+            unless (isFunction (locValue source)) $
+                throwParse ParseUnexpectedToken sp "WITH ORDINALITY requires a table function"
+            pure (Just sp)
+        else pure Nothing
+    where
+        isFunction = \case
+            TableSourceFunction _ -> True
+            TableSourceLateral inner -> isFunction (locValue inner)
+            _ -> False
 
 -- | SQLite's required access path, following the table's optional alias.
 parseSqliteIndexHint :: P (Maybe (Located SqliteIndexHint))

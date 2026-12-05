@@ -784,11 +784,48 @@ postgresMergeActionTests =
             MergeInsertDefaultValues -> "DEFAULT"
             MergeDoNothing -> "NOTHING"
 
+tableFunctionOrdinalityTests :: TestTree
+tableFunctionOrdinalityTests =
+    testGroup
+        "table function WITH ORDINALITY"
+        [ testCase "PostgreSQL records the suffix before the alias and its output names" $
+            check
+                postgresqlProfile
+                "SELECT * FROM unnest(ARRAY[1]) WiTh /*keep*/ OrDiNaLiTy AS u(v,n);"
+                "WiTh /*keep*/ OrDiNaLiTy"
+                True
+        , testCase "DuckDB supports optional aliases and LATERAL table functions" $ do
+            check duckdbProfile "SELECT * FROM range(3) WITH ORDINALITY;" "WITH ORDINALITY" False
+            check duckdbProfile "SELECT * FROM LATERAL range(3) WITH ORDINALITY u(v,n);" "WITH ORDINALITY" True
+        , testCase "gate the whole suffix and reject named or derived relations" $ do
+            reject sqliteProfile "SELECT * FROM generate_series(1,3) WITH ORDINALITY;" ParseUnsupported
+            reject postgresqlProfile "SELECT * FROM t WITH ORDINALITY;" ParseUnexpectedToken
+            reject duckdbProfile "SELECT * FROM (SELECT 1) WITH ORDINALITY;" ParseUnexpectedToken
+        ]
+    where
+        check profile sql raw aliased = do
+            tr <- expectSingleFromRef =<< parseSelect profile sql
+            sp <- expectJust "ordinality span" (tableRefOrdinality tr)
+            assertSlice sql sp raw
+            assertEqual "alias present" aliased (isJust (tableRefAlias tr))
+            forM_ (tableRefAlias tr) \(L _ a) ->
+                assertEqual
+                    "ordinality column can be renamed"
+                    ["v", "n"]
+                    (map (namePartRaw . locValue) (aliasColumns a))
+        reject profile sql kind =
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error category" kind (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) "WITH ORDINALITY"
+                Right parsed -> assertFailure ("unexpected WITH ORDINALITY: " <> show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
         "dialect-specific AST shapes"
-        [ postgresMergeActionTests
+        [ tableFunctionOrdinalityTests
+        , postgresMergeActionTests
         , mysqlStraightJoinTests
         , mysqlSelectModifierTests
         , shareModeLockTests
