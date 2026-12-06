@@ -50,6 +50,7 @@ module Occam.Frontend.AST.Query (
     joinRightInput,
     joinUsesSpecialMatching,
     joinContainsSpecialMatch,
+    fromUsesPasteJoin,
     ArrayJoinItem (..),
     JoinConstraint (..),
     LimitClause (..),
@@ -422,6 +423,7 @@ data JoinKind
     | JoinFull
     | JoinCross
     | JoinPositional
+    | JoinPaste
     | JoinAsof !Bool
     | JoinArray !Bool
     deriving (Eq, Ord, Show)
@@ -464,9 +466,10 @@ joinRightInput j = case (joinKind j, joinTarget j) of
 
 -- | Matching beyond a normal product of the pairs satisfying ON/USING.
 joinUsesSpecialMatching :: JoinClause -> Bool
-joinUsesSpecialMatching j = case joinRightInput j of
-    JoinMatchOnlyTable _ -> True
-    _ -> maybe False ((/= JoinStrictAll) . locValue) (joinStrictness j)
+joinUsesSpecialMatching j =
+    joinKind j == JoinPaste || case joinRightInput j of
+        JoinMatchOnlyTable _ -> True
+        _ -> maybe False ((/= JoinStrictAll) . locValue) (joinStrictness j)
 
 -- | A special match in this join tree (including grouped joins, not subqueries).
 joinContainsSpecialMatch :: JoinClause -> Bool
@@ -483,6 +486,22 @@ tableRefContainsSpecialMatch ref =
         sourceContainsSpecialMatch = \case
             TableSourceParens (FromClause refs) -> any (tableRefContainsSpecialMatch . locValue) refs
             TableSourceLateral (L _ inner) -> sourceContainsSpecialMatch inner
+            _ -> False
+
+{- | A PASTE changes the pairing across its FROM block, including any
+parenthesized join groups. Inline subqueries get their own FROM edits.
+-}
+fromUsesPasteJoin :: FromClause -> Bool
+fromUsesPasteJoin (FromClause refs) = any table refs
+    where
+        table (L _ ref) = source (tableRefSource ref) || any join (tableRefJoins ref)
+        join (L _ j) =
+            joinKind j == JoinPaste || case joinTarget j of
+                JoinTargetTable rhs -> table rhs
+                JoinTargetArray _ -> False
+        source (L _ src) = case src of
+            TableSourceParens fc -> fromUsesPasteJoin fc
+            TableSourceLateral inner -> source inner
             _ -> False
 
 -- | ARRAY JOIN expression and optional output name.

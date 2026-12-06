@@ -88,6 +88,7 @@ import Occam.Frontend.Semantics.Query (
     runAnalysisVisitor,
     visitorReads,
     visitorTypeNames,
+    visitorViewSources,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanStart)
 import Occam.Parser.Dialect (
@@ -664,7 +665,9 @@ createViewFacts analyzeStmt ctx visitor createStmt cv deferredSequences baseFact
                 (Just "data-modifying CTE in a non-materialized view")
             | not materialized && not (null nested)
             ]
-        sources = visitorReads visitor excluded sourceMode
+        sources
+            | materialized = visitorReads visitor excluded sourceMode
+            | otherwise = visitorViewSources visitor excluded
         (ops', defBarriers) = viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequences sources
         barriers' =
             addUnmodeledBarriers

@@ -55,6 +55,7 @@ import Occam.Frontend.Semantics.Query (
     queryOutputColumns,
     visitorReads,
     visitorTypeNames,
+    visitorViewSources,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd)
 import Occam.Parser.Dialect (DialectProfile (..), NamespaceRule (..), SemanticsProfile (..))
@@ -265,7 +266,7 @@ alterViewQueryFacts ctx visitor stmt query baseFacts =
     case definitionName ctx False (locValue (AST.alterTable stmt)) of
         Just (name, temp) ->
             let excluded = [locSpan (AST.alterTable stmt)]
-                sources = visitorReads visitor excluded Core.ReadSchema
+                sources = visitorViewSources visitor excluded
                 cols = fromMaybe [] (queryOutputColumns ctx query)
                 (lineage, condCols) = extractViewLineage ctx query Nothing visitor excluded
                 viewDef =

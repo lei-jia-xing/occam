@@ -351,7 +351,13 @@ collectTableFences ::
     (Set Core.Name, Set Core.Name, Set Core.Name) ->
     (Set Core.Name, Set Core.Name, Set Core.Name)
 collectTableFences facts (dep0, rel0, sch0) =
-    let dep1 = Foldable.foldl' addDependent dep0 (Core.factOps facts)
+    let positional =
+            Set.fromList
+                [ Core.nameRefName (Core.readSource r)
+                | r <- collectReads facts
+                , Core.readMode r == Core.ReadPositionalInput
+                ]
+        dep1 = Foldable.foldl' addDependent (dep0 `Set.union` positional) (Core.factOps facts)
      in Foldable.foldl' addBarrier (dep1, rel0, sch0) (Core.factBarriers facts)
     where
         addDependent dep = \case

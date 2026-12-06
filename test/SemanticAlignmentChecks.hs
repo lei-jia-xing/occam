@@ -35,7 +35,7 @@ import Occam.Core (
     DeleteScope (..),
     Ident (..),
     ReadFact (readColumns, readMode, readSource),
-    ReadMode (ReadData, ReadSchema),
+    ReadMode (ReadData, ReadPositionalInput, ReadSchema),
     RenameOp (..),
     ScopedBarrier (barrierReason, barrierScope),
     SemanticFacts (..),
@@ -103,6 +103,7 @@ tests extraOracles =
           , clickhouseLimitTiesModelTests
           , clickhouseGroupModifiersModelTests
           , clickhouseJoinStrictnessModelTests
+          , clickhousePasteJoinModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
             ++ [mariadbSemanticTests srv | Just srv <- [oracleMariaDB extraOracles]]
@@ -3028,11 +3029,216 @@ clickhouseJoinStrictnessModelTests =
                ]
         )
 
+clickhousePasteSetup :: [ByteString]
+clickhousePasteSetup =
+    [ "CREATE TABLE lsrc (lk UInt8, p UInt8) ENGINE=MergeTree ORDER BY tuple();"
+    , "CREATE TABLE rsrc (rk UInt8, z UInt8) ENGINE=MergeTree ORDER BY tuple();"
+    , "INSERT INTO lsrc VALUES (1,11),(2,12),(4,14);"
+    , "INSERT INTO rsrc VALUES (1,20),(2,21);"
+    ]
+
+clickhousePastePair :: ByteString
+clickhousePastePair =
+    "SELECT l.p AS p,r.z AS z FROM (SELECT p FROM lsrc ORDER BY lk LIMIT 3) l PASTE JOIN "
+
+clickhousePasteNoise :: ByteString
+clickhousePasteNoise = "CREATE TABLE noise (z UInt8) ENGINE=Memory;"
+
+clickhousePasteCases :: [(String, [ByteString], ByteString, T.Text, T.Text)]
+clickhousePasteCases =
+    [
+        ( "inline source order"
+        , []
+        , clickhousePastePair <> "(SELECT z FROM rsrc ORDER BY rk LIMIT 2) r" <> tailSql
+        , after
+        , before
+        )
+    ,
+        ( "stored view containing PASTE"
+        , ["CREATE VIEW paired AS " <> clickhousePastePair <> "(SELECT z FROM rsrc ORDER BY rk LIMIT 2) r;"]
+        , "SELECT p,z FROM paired" <> tailSql
+        , after
+        , before
+        )
+    ,
+        ( "ordinary view feeding PASTE"
+        , ["CREATE VIEW ranked AS SELECT z FROM rsrc ORDER BY rk LIMIT 2;"]
+        , clickhousePastePair <> "ranked r" <> tailSql
+        , after
+        , before
+        )
+    ,
+        ( "CTE feeding PASTE"
+        , []
+        , "WITH r AS (SELECT z FROM rsrc ORDER BY rk LIMIT 2) " <> clickhousePastePair <> "r" <> tailSql
+        , after
+        , before
+        )
+    ]
+    where
+        tailSql = " ORDER BY p SETTINGS max_threads=1;"
+        after = "11\t21\n12\t20"
+        before = "11\t20\n12\t21"
+
+clickhousePasteMutation :: ByteString
+clickhousePasteMutation = "ALTER TABLE rsrc UPDATE rk=3 WHERE z=20 SETTINGS mutations_sync=2;"
+
+clickhousePasteDedupSetup :: [ByteString]
+clickhousePasteDedupSetup =
+    [ "CREATE TABLE lt (id UInt8,p UInt8) ENGINE=MergeTree ORDER BY id;"
+    , "CREATE TABLE rt (id UInt8,z UInt8) ENGINE=Memory;"
+    , "INSERT INTO lt VALUES (1,11),(1,11),(2,12);"
+    , "INSERT INTO rt VALUES (1,21),(2,22),(3,23);"
+    , "CREATE VIEW paired AS SELECT a.p AS p,b.z AS z FROM (SELECT p FROM lt ORDER BY id) a PASTE JOIN (SELECT z FROM rt ORDER BY id) b;"
+    ]
+
+clickhousePasteDedupQuery :: ByteString
+clickhousePasteDedupQuery = "SELECT p,z FROM paired ORDER BY z SETTINGS max_threads=1;"
+
+clickhousePasteNamespaceScript :: [ByteString]
+clickhousePasteNamespaceScript =
+    [ "CREATE DATABASE old_ns;"
+    , "CREATE DATABASE new_ns;"
+    , "CREATE TABLE old_ns.x (k UInt8) ENGINE=Memory;"
+    , "CREATE TABLE new_ns.x (k UInt8) ENGINE=Memory;"
+    , "INSERT INTO old_ns.x VALUES (4),(5);"
+    , "INSERT INTO new_ns.x VALUES (7),(8);"
+    , "USE old_ns;"
+    , "CREATE VIEW v AS SELECT k FROM x ORDER BY k;"
+    , "USE new_ns;"
+    , "CREATE TABLE r (z UInt8) ENGINE=Memory;"
+    , "INSERT INTO r VALUES (21),(22);"
+    , "SELECT l.k,r.z FROM old_ns.v l PASTE JOIN (SELECT z FROM r ORDER BY z) r ORDER BY l.k SETTINGS max_threads=1;"
+    ]
+
+clickhousePasteJoinModelTests :: TestTree
+clickhousePasteJoinModelTests =
+    testGroup
+        "ClickHouse PASTE JOIN dependencies"
+        ( [ testCase scenario $ do
+                let stmts = clickhousePasteSetup ++ definitions ++ [clickhousePasteMutation, clickhousePasteNoise, root]
+                    mutationIdx = length clickhousePasteSetup + length definitions + 1
+                (parsed, graph, deps, _) <- parseAndSlice ClickHouse (BSC.unlines stmts) (length stmts)
+                assertBool "all statements parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertBool "known input histories are relation-local" (not (graphHasGlobalBarrier graph))
+                assertBool "retains update of the unprojected order key" (IntSet.member mutationIdx deps)
+                assertBool "excludes unrelated DDL" (not (IntSet.member (mutationIdx + 1) deps))
+          | (scenario, definitions, root, _, _) <- clickhousePasteCases
+          ]
+            ++ [ testCase "view definition preserves markers but does not evaluate its candidate-order pipeline" $ do
+                    let sql =
+                            BSC.unlines
+                                (clickhousePasteSetup ++ ["CREATE VIEW paired AS " <> clickhousePastePair <> "rsrc r;"])
+                    (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 5
+                    facts <- singleUnitFacts parsed 5
+                    assertEqual "no runtime barrier on the view definition" 0 (graphBarrierActions graph)
+                    case [v | DefineViewOp v <- factOps facts] of
+                        [definition] -> do
+                            assertEqual "no narrow output-only view lineage" [] (viewColumnLineage definition)
+                            assertEqual
+                                "both markers survive for evaluation"
+                                [ReadPositionalInput, ReadPositionalInput]
+                                (map readMode (viewSources definition))
+                        other -> assertFailure (show other)
+               , testCase "renamed positional inputs retain old-name history" $ do
+                    let stmts =
+                            clickhousePasteSetup
+                                ++ [ clickhousePasteMutation
+                                   , "RENAME TABLE rsrc TO moved;"
+                                   , clickhousePastePair <> "(SELECT z FROM moved ORDER BY rk) r;"
+                                   ]
+                    (parsed, graph, deps, _) <- parseAndSlice ClickHouse (BSC.unlines stmts) 7
+                    assertBool "rename fixture parses" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "unproved name history fences" (graphHasGlobalBarrier graph)
+                    assertBool "keeps the update under the old name and the rename" (all (`IntSet.member` deps) [5, 6])
+               , testCase "stored PASTE view keeps an input storage operation at evaluation" $ do
+                    let stmts =
+                            clickhousePasteDedupSetup
+                                ++ ["OPTIMIZE TABLE lt FINAL DEDUPLICATE;", clickhousePasteNoise, clickhousePasteDedupQuery]
+                    (parsed, graph, deps, _) <- parseAndSlice ClickHouse (BSC.unlines stmts) (length stmts)
+                    assertBool "DEDUPLICATE fixture parses" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "known input history stays local" (not (graphHasGlobalBarrier graph))
+                    assertBool
+                        "includes input OPTIMIZE but not unrelated table"
+                        (IntSet.member 6 deps && not (IntSet.member 7 deps))
+               , testCase "a changed query namespace does not discard the original view input" $ do
+                    let stmts = clickhousePasteNamespaceScript
+                    (parsed, graph, deps, _) <- parseAndSlice ClickHouse (BSC.unlines stmts) (length stmts)
+                    assertBool
+                        "cross-database view fixture parses"
+                        (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "changed input binding takes conservative path" (graphHasGlobalBarrier graph)
+                    assertBool "original input still has its data" (IntSet.member 5 deps)
+               , testCase "only preceding comma sources are positional inputs" $ do
+                    let sql = "SELECT a.p,b.z,c.d,after.q FROM a,b PASTE JOIN c,after;"
+                    (parsed, _, _, _) <- parseAndSlice ClickHouse sql 1
+                    facts <- singleUnitFacts parsed 1
+                    assertEqual
+                        "left comma input participates; following comma input does not"
+                        ( Map.fromList
+                            [ ("a", ReadPositionalInput)
+                            , ("b", ReadPositionalInput)
+                            , ("c", ReadPositionalInput)
+                            , ("after", ReadData)
+                            ]
+                        )
+                        (Map.fromList [(nameText (nameRefName (readSource r)), readMode r) | ReadOp r <- factOps facts])
+               ]
+        )
+
 clickhouseSemanticTests :: TestTree
 clickhouseSemanticTests =
     testGroup
         "ClickHouse 26.8 vs clickhouse local live semantic alignment"
-        [ testCase "ClickHouse JOIN strictness preserves native mutations through slicing" $
+        [ testCase "ClickHouse PASTE JOIN native slices retain order-key updates" $
+            forM_ clickhousePasteCases \(scenario, definitions, root, expected, withoutMutation) -> do
+                let prefix = clickhousePasteSetup ++ definitions
+                    stmts = prefix ++ [clickhousePasteMutation, clickhousePasteNoise, root]
+                    sql = BSC.unlines stmts
+                (_, _, _, sliceSql) <- parseAndSlice ClickHouse sql (length stmts)
+                assertEqual (scenario <> " original") expected =<< execClickHouseOrFail sql
+                assertEqual (scenario <> " slice") expected =<< execClickHouseOrFail sliceSql
+                assertEqual (scenario <> " without the unprojected update") withoutMutation
+                    =<< execClickHouseOrFail (BSC.unlines (prefix ++ [root]))
+        , testCase "ClickHouse PASTE JOIN native views preserve storage and namespace behavior" $ do
+            let dedup =
+                    clickhousePasteDedupSetup
+                        ++ ["OPTIMIZE TABLE lt FINAL DEDUPLICATE;", clickhousePasteNoise, clickhousePasteDedupQuery]
+            forM_ [(dedup, "11\t21\n12\t22"), (clickhousePasteNamespaceScript, "4\t21\n5\t22")] $ \(stmts, expected) -> do
+                let sql = BSC.unlines stmts
+                (_, _, _, sliceSql) <- parseAndSlice ClickHouse sql (length stmts)
+                assertEqual "original results" expected =<< execClickHouseOrFail sql
+                assertEqual "slice matches" expected =<< execClickHouseOrFail sliceSql
+            assertEqual "without the storage operation" "11\t21\n11\t22\n12\t23"
+                =<< execClickHouseOrFail (BSC.unlines (clickhousePasteDedupSetup ++ [clickhousePasteDedupQuery]))
+        , testCase "ClickHouse PASTE JOIN native generator projection changes ordinal pairing" $ do
+            assertEqual "ORDER BY 2 sorts by z with the original projection" "0\t21\n1\t22"
+                =<< execClickHouseOrFail (Join.generatorOrdinalQuery "PASTE" True)
+            assertEqual "removing pad makes ORDER BY 2 sort by k" "0\t22\n1\t21"
+                =<< execClickHouseOrFail (Join.generatorOrdinalQuery "PASTE" False)
+        , testCase "ClickHouse PASTE JOIN natively truncates and scopes comma pairing" $ do
+            let run tailSql =
+                    execClickHouseOrFail $
+                        BSC.unlines $
+                            [ "CREATE TABLE a (p UInt8) ENGINE=Memory;"
+                            , "CREATE TABLE b (z UInt8) ENGINE=Memory;"
+                            , "CREATE TABLE c (q UInt8) ENGINE=Memory;"
+                            , "CREATE TABLE empty (e UInt8) ENGINE=Memory;"
+                            , "INSERT INTO a VALUES (1),(2);"
+                            , "INSERT INTO b VALUES (3),(4);"
+                            , "INSERT INTO c VALUES (5),(6),(7);"
+                            , "SELECT count() FROM " <> tailSql <> " SETTINGS max_threads=1;"
+                            ]
+            forM_
+                [ ("a, b PASTE JOIN c", "3")
+                , ("a CROSS JOIN b PASTE JOIN c", "3")
+                , ("a PASTE JOIN b, c", "6")
+                , ("a PASTE JOIN b CROSS JOIN c", "6")
+                , ("a PASTE JOIN empty", "0")
+                , ("empty PASTE JOIN c", "0")
+                ]
+                (\(tailSql, rows) -> assertEqual "native row cardinality" rows =<< run tailSql)
+        , testCase "ClickHouse JOIN strictness preserves native mutations through slicing" $
             forM_ clickhouseJoinStrictnessCases \(scenario, pre, mutation, root, expected, withoutMutation) -> do
                 let stmts = clickhouseJoinStrictnessScript pre [mutation] root
                     sql = BSC.unlines stmts

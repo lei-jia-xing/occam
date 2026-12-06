@@ -51,6 +51,7 @@ import Occam.Core.Schema (
     TruncateIdentity (..),
     UpdateScope (..),
     WriteKind (..),
+    nameParts,
     nameText,
     populationReadMode,
  )
@@ -196,6 +197,66 @@ readsSampledView session catalog _ keys = go Set.empty keys
                         (Map.keys (viewSourceRequirements session catalog (relationKeyTemp key) rel Nothing) ++ rest)
             | otherwise = go seen rest
 
+{- | PASTE observes physical order as well as candidate values. Use the
+existing relation touch history, not the latest data/column-write frontier.
+An ordinary view may contain PASTE or itself feed a PASTE input.
+-}
+positionalInputBarriers :: SessionState -> Catalog -> ReadMode -> [RelationKey] -> [ScopedBarrier]
+positionalInputBarriers _ _ ReadSchema _ = []
+positionalInputBarriers session catalog mode keys
+    | mode == ReadPositionalInput && null keys = [unknownIdentity]
+    | otherwise = go Set.empty [(False, mode == ReadPositionalInput, key) | key <- keys]
+    where
+        go _ [] = []
+        go seen (entry@(uncertain, ordered, key) : rest)
+            | Set.member entry seen = go seen rest
+            | otherwise =
+                let seen' = Set.insert entry seen
+                 in case lookupRelation catalog key of
+                        Nothing -> [unknownIdentity | ordered] ++ go seen' rest
+                        Just rel ->
+                            let own = [if uncertain then unknownIdentity else barrier key rel | ordered]
+                                sources =
+                                    [ (readMode source == ReadPositionalInput, sourceKey)
+                                    | relKind rel == ViewRelation
+                                    , source <- relSourceReads rel
+                                    , sourceKey <- storedViewSourceKeys session catalog (relationKeyTemp key) rel (readSource source)
+                                    ]
+                                -- Resolve under current rules, but treat a changed
+                                -- unqualified binding as unproved physical identity.
+                                -- Keep discovering positional views along both paths.
+                                changedBinding =
+                                    any ((== 1) . length . nameParts . nameRefName . readSource) (relSourceReads rel)
+                                        && Set.fromList (map snd sources) /= relSources rel
+                                present =
+                                    [(uncertain || changedBinding, ordered || marked, k) | (marked, k) <- sources]
+                                prior =
+                                    [ (True, ordered || any fst sources, k)
+                                    | changedBinding
+                                    , relKind rel == ViewRelation
+                                    , k <- Set.toList (relSources rel)
+                                    ]
+                             in own ++ go seen' (present ++ prior ++ rest)
+
+        -- Table renames retain catalog state but change the keys of scan
+        -- touchers. Do not reconstruct prior physical identity from a name.
+        barrier key rel
+            | not (Set.null (relSchemaWrites rel)) =
+                ScopedBarrier
+                    GlobalScope
+                    PositionalInputOrderBarrier
+                    (Just "schema changes can obscure positional input history")
+            | otherwise =
+                ScopedBarrier
+                    (RelationScope (NameRef (relationKeyName key) (relationKeyTemp key)))
+                    PositionalInputOrderBarrier
+                    Nothing
+        unknownIdentity =
+            ScopedBarrier
+                GlobalScope
+                PositionalInputOrderBarrier
+                (Just "unresolved physical input to a positional join")
+
 -- | Apply sequence read dependencies after relation reads.
 applySequenceReads :: Catalog -> ReadMode -> [SequenceKey] -> Eval -> Eval
 applySequenceReads catalog mode sequenceKeys eval =
@@ -287,6 +348,7 @@ processReadWith resolveRelKeys eval readFact =
                 [ ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing
                 | readsSampledView session catalog (readMode readFact) relationKeys
                 ]
+            & addReadBarriers (positionalInputBarriers session catalog (readMode readFact) relationKeys)
             & addReadBarriers (unresolvedReadBarriers session catalog readFact relationKeys)
             & addReadBarriers
                 [ populationBarrier key "scan of an unpopulated materialized view"

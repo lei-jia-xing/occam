@@ -388,7 +388,13 @@ processDefineView sid definition =
                 | bindSources = fromMaybe [] boundConditions
                 | otherwise = viewConditionColumns definition
             existing = lookupRelation catalog key
-            evalReads = Foldable.foldl' (processReadWith resolveSource) eval (viewSources definition)
+            evalReads = Foldable.foldl' (processReadWith resolveSource) eval (map definingRead (viewSources definition))
+            -- Binding an ordinary view does not evaluate the positional
+            -- pipeline. Keep the original markers for reads of that view.
+            definingRead readFact
+                | kind == ViewRelation && readMode readFact == ReadPositionalInput =
+                    readFact {readMode = ReadSchema}
+                | otherwise = readFact
             existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing
             eval1 =
                 addTouches

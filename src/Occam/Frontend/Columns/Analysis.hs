@@ -177,6 +177,8 @@ data PreParsedUnit = PreParsedUnit
     -- ^ Identifier normalization rules for that dialect.
     , ppTokens :: !(Vector SpannedToken)
     -- ^ Original token stream with exact byte spans.
+    , ppHasPositionalJoin :: !Bool
+    -- ^ Shared AST edit-plan marker; a positional input need not read a physical table.
     , ppAst :: !AST.Statement
     -- ^ Parsed AST reused by column recovery.
     }
@@ -193,11 +195,11 @@ analyzeFacts mPreParsed source unit facts =
         , cuInserts = inserts
         , cuStars = stars
         , cuUnknownSource = unknownSource
-        , cuProjections =
-            maybe
-                []
-                (\pp -> localProjections (ppRules pp) (buildTokenTable (ppTokens pp)) (ppAst pp))
-                mPreParsed
+        , cuProjections = case mPreParsed of
+            Just pp
+                | not (ppHasPositionalJoin pp) ->
+                    localProjections (ppRules pp) (buildTokenTable (ppTokens pp)) (ppAst pp)
+            _ -> []
         }
     where
         sem = factSemantics facts

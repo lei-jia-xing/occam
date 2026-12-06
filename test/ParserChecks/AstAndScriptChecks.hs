@@ -993,6 +993,58 @@ sqliteAlterTableTests =
                 assertSlice sql (parseErrorSpan err) token
             Right parsed -> assertFailure ("unexpected ALTER: " <> show parsed)
 
+clickhousePasteJoinTests :: TestTree
+clickhousePasteJoinTests =
+    testGroup
+        "ClickHouse PASTE JOIN"
+        [ testCase "positional pairing has a right output, not a CROSS or DuckDB positional kind" $
+            forM_ ["", "GLOBAL "] $ \locality -> do
+                let clause = locality <> "PASTE JOIN b AS rr"
+                    sql = "SELECT paste.p,rr.z FROM a AS paste " <> clause <> " ORDER BY paste.p;"
+                tr <- expectSingleFromRef =<< parseSelect clickhouseProfile sql
+                case tableRefJoins tr of
+                    [L sp j] -> do
+                        assertSlice sql sp clause
+                        assertEqual "ClickHouse positional kind" JoinPaste (joinKind j)
+                        assertEqual "GLOBAL is preserved" (locality == "GLOBAL ") (joinGlobal j)
+                        assertEqual "no predicate" Nothing (joinConstraint j)
+                        assertEqual "no matching strictness" Nothing (joinStrictness j)
+                        case joinRightInput j of
+                            JoinOutputTable _ -> pure ()
+                            other -> assertFailure (show other)
+                    other -> assertFailure (show other)
+        , testCase "PASTE rejects predicates, strictness, and unsupported locality at the offending token"
+            $ forM_
+                [ ("PASTE JOIN b ON a.id=b.id", ParseUnsupported, "ON")
+                , ("PASTE JOIN b USING(id)", ParseUnsupported, "USING")
+                , ("LOCAL PASTE JOIN b", ParseUnsupported, "LOCAL")
+                , ("NATURAL PASTE JOIN b", ParseUnexpectedToken, "NATURAL")
+                , ("ANY PASTE JOIN b", ParseUnexpectedToken, "ANY")
+                , ("PASTE ALL JOIN b", ParseUnexpectedToken, "ALL")
+                , ("PASTE OUTER JOIN b", ParseUnexpectedToken, "OUTER")
+                , ("LEFT PASTE JOIN b", ParseUnexpectedToken, "PASTE")
+                ]
+            $ \(clause, kind, at) -> do
+                let sql = "SELECT * FROM a " <> clause <> ";"
+                case parseScript clickhouseProfile sql of
+                    Left err -> do
+                        assertEqual "error category" kind (parseErrorKind err)
+                        assertSlice sql (parseErrorSpan err) at
+                    Right parsed -> assertFailure (show parsed)
+        , testCase "quoted aliases remain visible after positional chain reduction" $ do
+            let sql = "SELECT * FROM a `paste` PASTE JOIN b PASTE JOIN c;"
+            tr <- expectSingleFromRef =<< parseSelect clickhouseProfile sql
+            assertEqual
+                "one left-associative join per operator"
+                [JoinPaste, JoinPaste]
+                (map (joinKind . locValue) (tableRefJoins tr))
+        , testCase "a non-ClickHouse bare paste alias remains an alias" $ do
+            let sql = "SELECT paste.p FROM a paste;"
+            tr <- expectSingleFromRef =<< parseSelect postgresqlProfile sql
+            L _ alias <- expectJust "table alias" (tableRefAlias tr)
+            assertSlice sql (locSpan (aliasName alias)) "paste"
+        ]
+
 clickhouseJoinStrictnessTests :: TestTree
 clickhouseJoinStrictnessTests =
     testGroup
@@ -1965,6 +2017,7 @@ dialectAstTests =
         , duckdbPrefixAliasTests
         , duckdbFilterJoinTests
         , clickhouseJoinStrictnessTests
+        , clickhousePasteJoinTests
         , duckdbQuerySampleTests
         , sqliteAlterTableTests
         , tableFunctionOrdinalityTests

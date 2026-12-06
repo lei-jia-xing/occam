@@ -295,8 +295,11 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   `LEFT` and `RIGHT` in either order and default to `LEFT` without an
   explicit direction. `OUTER`, if written, follows the direction and
   strictness. Occam rejects two explicit strictnesses rather than silently
-  overwriting the first. Explicit `LOCAL`, `ONLY`, and `PASTE` forms are
-  not modeled here.
+  overwriting the first. Explicit `LOCAL` and `ONLY` forms are not modeled.
+- `[GLOBAL] PASTE JOIN` pairs the left and right inputs by their row
+  positions and exposes both sets of columns. It does not accept
+  `ON`, `USING`, `NATURAL`, or join strictness. Write a quoted or
+  explicit `AS paste` alias when the name would otherwise start the operator.
 - An explicit `GROUP BY` key list (or `GROUP BY ALL`) accepts one
   `WITH ROLLUP` or `WITH CUBE`; `WITH TOTALS` may appear on either side of
   that modifier. Each suffix keeps its own source span and belongs to the
