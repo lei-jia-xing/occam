@@ -62,7 +62,12 @@ import Occam.Parser.Dialect (
     PragmaForeignKeyPolicy (..),
     SemanticsProfile (..),
  )
-import Occam.Parser.Grammar (GrammarProfile (..), Support (..), TransactionGrammar (..))
+import Occam.Parser.Grammar (
+    GrammarProfile (..),
+    Support (..),
+    TransactionGrammar (..),
+    TxCompletionStyle (..),
+ )
 import Occam.Parser.Types (SQLDialect (..))
 
 -- | Declarative transaction support check driven by 'SemanticsProfile' and 'TransactionGrammar'.
@@ -72,15 +77,19 @@ supportsTransactionStmt profile stmt
     | otherwise = case AST.transactionCommand stmt of
         AST.TransactionBegin -> True
         AST.TransactionStart -> txStart txGram /= Unsupported
-        AST.TransactionEnd -> txEnd txGram /= Unsupported
-        AST.TransactionCommit -> chainOk
-        AST.TransactionRollback -> chainOk
+        AST.TransactionEnd -> txEnd txGram /= Unsupported && completionOk
+        AST.TransactionCommit -> completionOk
+        AST.TransactionRollback -> completionOk
         AST.TransactionRollbackTo -> savepointOk
         AST.TransactionSavepoint -> savepointOk
         AST.TransactionReleaseSavepoint -> savepointOk
     where
         txGram = gramTx (dialectGrammar profile)
-        chainOk = isNothing (AST.transactionChain stmt) || txChain txGram /= Unsupported
+        style = txCompletionStyle txGram
+        completion = AST.transactionCompletion stmt
+        completionOk =
+            (isNothing (AST.transactionChain completion) || style /= TxCompletionPlain)
+                && (isNothing (AST.transactionRelease completion) || style == TxCompletionChainRelease)
         savepointOk = txSavepoint txGram /= Unsupported
 
 -- | Extract transaction control effects and barriers for a 'AST.TransactionStmt'.
@@ -91,16 +100,24 @@ transactionFacts ctx stmt baseFacts
     | otherwise = case AST.transactionCommand stmt of
         AST.TransactionBegin -> beginFacts
         AST.TransactionStart -> beginFacts
-        AST.TransactionCommit -> after [Core.TxCommit chain]
-        AST.TransactionEnd -> after [Core.TxCommit chain]
-        AST.TransactionRollback -> after (Core.TxRollbackAll : [Core.TxBegin Core.BeginIgnore | chain])
+        AST.TransactionCommit -> complete [Core.TxCommit chain]
+        AST.TransactionEnd -> complete [Core.TxCommit chain]
+        AST.TransactionRollback -> complete (Core.TxRollbackAll : [Core.TxBegin Core.BeginIgnore | chain])
         AST.TransactionRollbackTo -> savepoint Core.TxRollbackTo
         AST.TransactionSavepoint -> savepoint Core.TxSavepoint
         AST.TransactionReleaseSavepoint -> savepoint Core.TxReleaseSavepoint
     where
         profile = ctxProfile ctx
-        chain = AST.transactionChain stmt == Just True
+        completion = AST.transactionCompletion stmt
+        chainModifier = locValue <$> AST.transactionChain completion
+        releaseModifier = locValue <$> AST.transactionRelease completion
+        chain = chainModifier == Just True
         after effects = appendFactPostTx effects baseFacts
+        complete effects = case (chainModifier, releaseModifier) of
+            (_, Just True) -> opaque "RELEASE ends the current connection"
+            (Nothing, Just False) -> opaque "NO RELEASE without an explicit CHAIN mode depends on completion_type"
+            _ -> after effects
+        opaque detail = appendFactBarriers [unsupportedTransactionBarrier (Just detail)] baseFacts
         savepoint mk =
             maybe
                 baseFacts

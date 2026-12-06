@@ -216,6 +216,7 @@ deriving instance Data LockTablesStmt
 deriving instance Data LockTableItem
 deriving instance Data GrantStmt
 deriving instance Data TransactionStmt
+deriving instance Data TransactionCompletion
 deriving instance Data TransactionCommand
 deriving instance Data TransactionMode
 deriving instance Data ExplainStmt
