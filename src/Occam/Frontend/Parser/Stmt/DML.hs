@@ -17,7 +17,7 @@ module Occam.Frontend.Parser.Stmt.DML (
     parseUse,
 ) where
 
-import Control.Monad (when)
+import Control.Monad (forM_, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Data.ByteString.Char8 qualified as BSC
@@ -37,6 +37,7 @@ import Occam.Parser.Grammar (
     DmlLimitStyle (..),
     GrammarProfile (..),
     QueryGrammar (..),
+    UpdateDeleteStyle (..),
     ValuesRowStyle (..),
  )
 
@@ -270,6 +271,12 @@ parseAssignment = withLocated do
 parseUpdateFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located UpdateStmt)
 parseUpdateFrom start mWith = do
     _ <- expectWordCI "UPDATE"
+    asksGrammar (dmlUpdateDeleteStyle . gramDml) >>= \case
+        UpdateDeleteGeneral -> parseGeneralUpdate start mWith
+        UpdateDeleteClickHouseLightweight -> parseClickHouseUpdate start mWith
+
+parseGeneralUpdate :: ByteSpan -> Maybe (Located WithClause) -> P (Located UpdateStmt)
+parseGeneralUpdate start mWith = do
     multiTableUpdate <- allowSupport (dmlMultiTableUpdate . gramDml)
     (only, targets) <-
         if multiTableUpdate
@@ -302,7 +309,7 @@ parseUpdateFrom start mWith = do
             , updateTargets = targets
             , updateAssignments = assignments
             , updateFrom = fromClause
-            , updateWhere = whereExpr
+            , updateFilter = DmlOptionalWhere whereExpr
             , updateOrderBy = orderBy
             , updateLimit = limitClause
             , updateReturningAliases = returningAliases
@@ -348,6 +355,12 @@ hasMultipleUpdateTargets (FromClause refs) = case refs of
 parseDeleteFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located DeleteStmt)
 parseDeleteFrom start mWith = do
     _ <- expectWordCI "DELETE"
+    asksGrammar (dmlUpdateDeleteStyle . gramDml) >>= \case
+        UpdateDeleteGeneral -> parseGeneralDelete start mWith
+        UpdateDeleteClickHouseLightweight -> parseClickHouseDelete start mWith
+
+parseGeneralDelete :: ByteSpan -> Maybe (Located WithClause) -> P (Located DeleteStmt)
+parseGeneralDelete start mWith = do
     multiTableDelete <- allowSupport (dmlMultiTableDelete . gramDml)
     (only, includeDescendants, table, alias, targets, fromTables, usingClause) <-
         matchWordCI "FROM" >>= \case
@@ -420,7 +433,7 @@ parseDeleteFrom start mWith = do
             , deleteIndexHint = indexHint
             , deleteFromTables = fromTables
             , deleteUsing = usingClause
-            , deleteWhere = whereExpr
+            , deleteFilter = DmlOptionalWhere whereExpr
             , deleteOrderBy = orderBy
             , deleteLimit = limitClause
             , deleteReturningAliases = returningAliases
@@ -431,6 +444,182 @@ parseDeleteFrom start mWith = do
         parseDeleteTargetSuffix name = do
             star <- whenTok TokDot (expectTok TokStar)
             locatedSpanning (locSpan name) (DeleteTarget name (isJust star))
+
+-- ClickHouse's local lightweight commands are not the general UPDATE/DELETE
+-- productions and do not share syntax with the ALTER TABLE mutation commands.
+parseClickHouseUpdate :: ByteSpan -> Maybe (Located WithClause) -> P (Located UpdateStmt)
+parseClickHouseUpdate start mWith = do
+    table <- parseLightweightTarget mWith
+    _ <- expectWordCI "SET"
+    assignments <- parseCommaSeparated $ withLocated do
+        name <- withLocated (Name . pure <$> parseNamePart)
+        let target = L (locSpan name) (AssignColumn name)
+        _ <- expectTok TokEq
+        Assignment target <$> parseExprBeforeClause atInPartition
+    rowFilter <- parseLightweightFilter
+    let tr =
+            TableRef
+                False
+                (L (locSpan table) (TableSourceName table))
+                False
+                Nothing
+                Nothing
+                False
+                Nothing
+                Nothing
+                []
+    locatedSpanning start $
+        UpdateStmt
+            { updateWith = Nothing
+            , updateOnly = False
+            , updateTargets = FromClause [L (locSpan table) tr]
+            , updateAssignments = assignments
+            , updateFrom = Nothing
+            , updateFilter = rowFilter
+            , updateOrderBy = []
+            , updateLimit = Nothing
+            , updateReturningAliases = []
+            , updateReturning = []
+            }
+
+parseClickHouseDelete :: ByteSpan -> Maybe (Located WithClause) -> P (Located DeleteStmt)
+parseClickHouseDelete start mWith = do
+    _ <- expectWordCI "FROM"
+    table <- parseLightweightTarget mWith
+    rowFilter <- parseLightweightFilter
+    locatedSpanning start $
+        DeleteStmt
+            { deleteWith = Nothing
+            , deleteOnly = False
+            , deleteIncludeDescendants = False
+            , deleteTargets = []
+            , deleteTable = table
+            , deleteAlias = Nothing
+            , deleteIndexHint = Nothing
+            , deleteFromTables = Nothing
+            , deleteUsing = Nothing
+            , deleteFilter = rowFilter
+            , deleteOrderBy = []
+            , deleteLimit = Nothing
+            , deleteReturningAliases = []
+            , deleteReturning = []
+            }
+
+parseLightweightTarget :: Maybe (Located WithClause) -> P (Located Name)
+parseLightweightTarget mWith = do
+    forM_ mWith $ \clause ->
+        throwParse
+            ParseUnsupported
+            (locSpan clause)
+            "a leading WITH is not supported for ClickHouse lightweight UPDATE/DELETE"
+    table <- withLocated do
+        first <- parseNamePart
+        second <- whenTok TokDot parseNamePart
+        pure (Name (first : maybeToList second))
+    on <- matchWordCI "ON"
+    forM_ on $ \tok -> do
+        _ <- expectWordCI "CLUSTER"
+        throwParse
+            ParseUnsupported
+            (locSpan tok)
+            "distributed lightweight UPDATE/DELETE (ON CLUSTER) is not modeled"
+    pure table
+
+atInPartition :: P Bool
+atInPartition = (&&) <$> wordIsCurrent "IN" <*> wordIsAt 1 "PARTITION"
+
+parseLightweightFilter :: P DmlFilter
+parseLightweightFilter = do
+    partitions <- whenWordTok "IN" \tok -> do
+        _ <- expectWordCI "PARTITION"
+        item <- parsePartitionItem
+        comma <- matchTok TokComma
+        forM_ comma $ \separator ->
+            throwParse
+                ParseUnsupported
+                (locSpan separator)
+                "multiple IN PARTITION items are not supported by ClickHouse 26.8"
+        locatedSpanning (locSpan tok) item
+    _ <- expectWordCI "WHERE"
+    predicate <- parseExprBeforeClause atInPartition
+    settings <- whenWordTok "SETTINGS" \tok ->
+        parseCommaSeparated parseLightweightSetting >>= locatedSpanning (locSpan tok)
+    pure (DmlLightweightFilter partitions predicate settings)
+
+-- ParserSetQuery accepts a literal or DEFAULT here, not a general expression.
+-- Leave structured settings and parameter substitution to their own grammar.
+parseLightweightSetting :: P (Located SettingItem)
+parseLightweightSetting = withLocated do
+    name <- parseName
+    case nameParts (locValue name) of
+        L sp part : _
+            | BSC.isPrefixOf "param_" (unquotePart part) ->
+                throwParse ParseUnsupported sp "ClickHouse query parameter settings are not modeled"
+        _ -> pure ()
+    _ <- expectTok TokEq
+    peekTok >>= \case
+        Just (L sp TokLBrace) ->
+            throwParse ParseUnsupported sp "ClickHouse map and query parameter settings are not modeled"
+        _ -> pure ()
+    SettingItem name <$> parseLiteralSettingValue "SETTINGS"
+    where
+        unquotePart (NamePart raw quoted) = if quoted then BSC.drop 1 raw else raw
+
+parsePartitionItem :: P DmlPartition
+parsePartitionItem = do
+    allPartitions <- matchWordCI "ALL"
+    forM_ allPartitions $ \tok ->
+        throwParse
+            ParseUnsupported
+            (locSpan tok)
+            "PARTITION ALL is not supported for ClickHouse lightweight UPDATE/DELETE"
+    matchWordCI "ID" >>= \case
+        Just _ ->
+            peekTok >>= \case
+                Just (L sp (TokLiteral LitString raw)) ->
+                    advanceTok $> DmlPartitionId (L sp (Literal LitString raw))
+                Just (L sp TokLBrace) -> rejectParameter sp
+                _ -> unexpectedHere "expected a string literal after PARTITION ID"
+        Nothing -> do
+            peekTok >>= \case
+                Just (L sp TokLBrace) -> rejectParameter sp
+                _ -> pure ()
+            value <- parseExprWithTrailingTuple
+            if partitionValue (locValue value)
+                then pure (DmlPartitionValue value)
+                else
+                    throwParse
+                        ParseUnexpectedToken
+                        (locSpan value)
+                        "expected a ClickHouse partition literal, tuple, or cast of one"
+    where
+        rejectParameter sp = throwParse ParseUnsupported sp "ClickHouse partition query parameters are not modeled"
+
+        -- ParserPartition accepts a restricted outer AST shape, not a generic
+        -- scalar expression. Tuple elements, however, can themselves be expressions.
+        partitionValue = \case
+            ExprParen e -> partitionValue (locValue e)
+            ExprCast CastFunction e _ -> partitionValueAtom (locValue e)
+            ExprCast CastDoubleColon e _ -> partitionValueAtom (locValue e)
+            ExprCastExpr e (L _ (ExprLiteral (Literal LitString _))) -> partitionValueAtom (locValue e)
+            e -> partitionValueAtom e
+
+        partitionValueAtom = \case
+            ExprParen e -> partitionValueAtom (locValue e)
+            ExprTuple _ -> True
+            ExprCall (L _ call)
+                | Name [L _ part] <- locValue (functionName call)
+                , namePartRaw part == "tuple" || namePartRaw part == "`tuple`" || namePartRaw part == "\"tuple\"" ->
+                    True
+            e -> literalValue e
+
+        literalValue = \case
+            ExprLiteral _ -> True
+            ExprBoolean _ -> True
+            ExprNull -> True
+            ExprArray es -> all (literalValue . locValue) es
+            ExprUnary op (L _ (ExprLiteral (Literal LitNumber _))) -> op == UnaryPositive || op == UnaryNegate
+            _ -> False
 
 {- | A MySQL-family UPDATE/DELETE takes one limit_option, not the SELECT
 list of limit options. A name is parsed as a stored-routine variable spelling;

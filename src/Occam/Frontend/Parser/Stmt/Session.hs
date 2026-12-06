@@ -321,24 +321,14 @@ parseSetValue = do
                         throwParse ParseUnsupported sp "unexpected reserved keyword in SET"
                 _ -> parseExpr
             SetValuePgVar -> parsePgSetVar mt
-            SetValueLiteralOnly -> parseLiteralSetVar mt
+            SetValueLiteralOnly -> parseLiteralSettingValue "SET"
     where
-        parseSignedNumberLit op = do
-            tok <- advanceTok
-            let sp = locSpan tok
-            peekTok >>= \case
-                Just (L numSp (TokLiteral LitNumber raw)) -> do
-                    _ <- advanceTok
-                    let numExpr = L numSp (ExprLiteral (Literal LitNumber raw))
-                    pure (L (mergeSpan sp numSp) (ExprUnary op numExpr))
-                _ -> throwParse ParseUnexpectedToken sp "expected numeric literal after sign in SET"
-
         parsePgSetVar = \case
             Just (L sp (TokLiteral kind raw))
                 | isPgVarLiteralKind kind ->
                     advanceTok $> L sp (ExprLiteral (Literal kind raw))
-            Just (L _ TokPlus) -> parseSignedNumberLit UnaryPositive
-            Just (L _ TokMinus) -> parseSignedNumberLit UnaryNegate
+            Just (L _ TokPlus) -> parseSignedNumberLiteral "SET" UnaryPositive
+            Just (L _ TokMinus) -> parseSignedNumberLiteral "SET" UnaryNegate
             Just (L sp (TokWord wt)) -> case unquotedWord wt of
                 Nothing -> parseSingleIdentSetExpr
                 Just uw -> parsePgSetWord sp (wordRaw uw)
@@ -356,25 +346,6 @@ parseSetValue = do
             part <- parseNamePart
             pure (L (locSpan part) (ExprColumn (L (locSpan part) (Name [part]))))
 
-        parseLiteralSetVar = \case
-            Just (L sp (TokLiteral kind raw))
-                | isLiteralOnlySetKind kind ->
-                    advanceTok $> L sp (ExprLiteral (Literal kind raw))
-            Just (L _ TokPlus) -> parseSignedNumberLit UnaryPositive
-            Just (L _ TokMinus) -> parseSignedNumberLit UnaryNegate
-            Just (L sp (TokWord wt))
-                | Just uw <- unquotedWord wt ->
-                    parseLiteralSetWord sp (wordRaw uw)
-            _ -> unexpectedHere "expected a literal SET value"
-
-        parseLiteralSetWord sp raw
-            | asciiEqCI "DEFAULT" raw = advanceTok $> L sp ExprDefault
-            | asciiEqCI "TRUE" raw = advanceTok $> L sp (ExprBoolean True)
-            | asciiEqCI "FALSE" raw = advanceTok $> L sp (ExprBoolean False)
-            | asciiEqCI "NULL" raw = advanceTok $> L sp ExprNull
-            | otherwise =
-                throwParse ParseUnexpectedToken sp "SET value must be a literal, boolean, NULL, or DEFAULT"
-
         isPgVarLiteralKind = \case
             LitNumber -> True
             LitString -> True
@@ -382,16 +353,6 @@ parseSetValue = do
             LitUnicodeString -> True
             LitDollarString -> True
             LitNationalString -> True
-            LitHexString -> False
-            LitBitString -> False
-
-        isLiteralOnlySetKind = \case
-            LitNumber -> True
-            LitString -> True
-            LitEscapeString -> True
-            LitDollarString -> True
-            LitUnicodeString -> False
-            LitNationalString -> False
             LitHexString -> False
             LitBitString -> False
 

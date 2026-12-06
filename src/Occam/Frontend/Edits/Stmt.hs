@@ -51,6 +51,13 @@ visitStatement = \case
         visitQuery visitNestedStmt (isTopLevelSelectableQuery query) q
     stmt -> visitStatementAt False stmt
 
+-- Lightweight WHERE is required. Its partition selector and settings are not
+-- separately editable; its predicate still has the usual expression edits.
+optionalWhereEdit :: AST.DmlFilter -> Maybe (Located AST.Expr)
+optionalWhereEdit = \case
+    AST.DmlOptionalWhere predicate -> predicate
+    AST.DmlLightweightFilter {} -> Nothing
+
 visitNestedStmt :: Located AST.Statement -> EditM ()
 visitNestedStmt = visitStatementAt True . locValue
 
@@ -101,7 +108,7 @@ visitStatementAt isNested stmt = do
             listEdits "remove-update_assignment" (AST.updateAssignments upd) (pure . assignmentSpan ctx ti)
             forM_ targets \(L _ tr) ->
                 emitJoinRemovals ti ctx (snd <$> tableFactorSpan ctx ti tr) (AST.tableRefJoins tr)
-            forM_ (AST.updateWhere upd) \whereExpr ->
+            forM_ (optionalWhereEdit (AST.updateFilter upd)) \whereExpr ->
                 forM_ (exprSpan ctx ti whereExpr) \rng ->
                     clauseEditRange FragileClause "WHERE" rng updStart "remove-where"
             unless (null orderBy) do
@@ -122,7 +129,7 @@ visitStatementAt isNested stmt = do
             mapM_ (visitTableRef visitQ) targets
             forM_ (AST.updateAssignments upd) (visitE . AST.assignValue . locValue)
             forM_ (AST.updateFrom upd) (mapM_ (visitTableRef visitQ) . AST.fromItems)
-            traverse_ visitE (AST.updateWhere upd)
+            traverse_ visitE (AST.dmlFilterWhere (AST.updateFilter upd))
             forM_ returning (visitE . AST.selectItemExpr . locValue)
             forM_ orderBy (visitE . AST.orderExpr . locValue)
             forM_ (AST.updateLimit upd) \(L _ lc) -> do
@@ -133,7 +140,7 @@ visitStatementAt isNested stmt = do
                 orderBy = AST.deleteOrderBy del
                 returning = AST.deleteReturning del
             forM_ (AST.deleteWith del) withClauseEdits
-            forM_ (AST.deleteWhere del) \whereExpr ->
+            forM_ (optionalWhereEdit (AST.deleteFilter del)) \whereExpr ->
                 forM_ (exprSpan ctx ti whereExpr) \rng ->
                     clauseEditRange FragileClause "WHERE" rng delStart "remove-where"
             unless (null orderBy) do
@@ -153,7 +160,7 @@ visitStatementAt isNested stmt = do
             forM_ (AST.deleteWith del) (visitWithClause visitNestedStmt)
             forM_ (AST.deleteFromTables del) (mapM_ (visitTableRef visitQ) . AST.fromItems)
             forM_ (AST.deleteUsing del) (mapM_ (visitTableRef visitQ) . AST.fromItems)
-            traverse_ visitE (AST.deleteWhere del)
+            traverse_ visitE (AST.dmlFilterWhere (AST.deleteFilter del))
             forM_ returning (visitE . AST.selectItemExpr . locValue)
             forM_ orderBy (visitE . AST.orderExpr . locValue)
             forM_ (AST.deleteLimit del) \(L _ lc) -> do

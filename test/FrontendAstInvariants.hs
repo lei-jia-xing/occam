@@ -139,6 +139,8 @@ deriving instance Data Assignment
 deriving instance Data AssignmentTarget
 deriving instance Data UpdateStmt
 deriving instance Data DeleteStmt
+deriving instance Data DmlFilter
+deriving instance Data DmlPartition
 deriving instance Data DeleteTarget
 deriving instance Data MergeStmt
 deriving instance Data MergeClause

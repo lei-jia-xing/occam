@@ -103,6 +103,7 @@ clickhouseGrammar =
             (gramDml defaultBaseGrammar)
                 { dmlUseNamespace = Native
                 , dmlInsertFormat = Native
+                , dmlUpdateDeleteStyle = UpdateDeleteClickHouseLightweight
                 }
         , gramExpr =
             (gramExpr defaultBaseGrammar)

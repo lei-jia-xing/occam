@@ -309,8 +309,14 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   suffixes to implicit global aggregation (no written `GROUP BY`) or change
   the existing grammar for mixed prefix constructs. Other dialect profiles
   reject these suffixes explicitly; their accepted forms are unchanged.
-- DML: INSERT, UPDATE/DELETE via `ALTER TABLE ... UPDATE/DELETE` (lightweight
-  mutations), no `RETURNING`.
+- DML: INSERT, local lightweight `UPDATE table SET ... [IN PARTITION ...] WHERE ...`
+  and `DELETE FROM table [IN PARTITION ...] WHERE ...`, and separate heavyweight
+  `ALTER TABLE ... UPDATE/DELETE` mutations. Lightweight statements require a
+  predicate, may append literal or `DEFAULT` settings, and accept a single
+  partition selector (a literal, tuple, direct cast of one, or `ID '...'`).
+  The pinned 26.8 parser does not accept comma-separated partition selectors
+  (newer releases do). Distributed `ON CLUSTER`, `PARTITION ALL`, structured
+  settings, and query parameter substitution are not modeled. No `RETURNING`.
 - DDL: CREATE/DROP/ALTER TABLE (including `ENGINE`, `SETTINGS`, projections,
   skipping indexes, partitions, trailing `ALTER TABLE ... SETTINGS`),
   DROP `TEMPORARY TABLE`/`VIEW`, CREATE `[TEMP|OR REPLACE]` VIEW, CREATE

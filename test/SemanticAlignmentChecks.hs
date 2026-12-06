@@ -104,6 +104,7 @@ tests extraOracles =
           , clickhouseGroupModifiersModelTests
           , clickhouseJoinStrictnessModelTests
           , clickhousePasteJoinModelTests
+          , clickhouseLightweightDmlModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
             ++ [mariadbSemanticTests srv | Just srv <- [oracleMariaDB extraOracles]]
@@ -3111,6 +3112,67 @@ clickhousePasteNamespaceScript =
     , "SELECT l.k,r.z FROM old_ns.v l PASTE JOIN (SELECT z FROM r ORDER BY z) r ORDER BY l.k SETTINGS max_threads=1;"
     ]
 
+clickhouseLightweightDmlScript :: [ByteString]
+clickhouseLightweightDmlScript =
+    [ "CREATE TABLE target(p UInt8, q UInt8, id UInt8, v Int32) ENGINE=MergeTree PARTITION BY (p,q) ORDER BY id SETTINGS enable_block_number_column=1,enable_block_offset_column=1;"
+    , "INSERT INTO target VALUES (1,1,1,10),(1,1,2,11),(1,2,1,20),(1,2,2,21),(2,2,1,30),(2,2,2,31);"
+    , "CREATE TABLE cfg(k UInt8) ENGINE=Memory;"
+    , "INSERT INTO cfg VALUES (1);"
+    , "INSERT INTO cfg VALUES (2);"
+    , "CREATE TABLE picked(k UInt8) ENGINE=Memory;"
+    , "INSERT INTO picked VALUES (1);"
+    , "INSERT INTO picked VALUES (2);"
+    , "CREATE TABLE unrelated(z UInt8) ENGINE=Memory;"
+    , "UPDATE target SET v=v+100 IN PARTITION tuple(1,(SELECT max(k) FROM cfg)) WHERE id=(SELECT max(k) FROM picked);"
+    , "DELETE FROM target IN PARTITION tuple(2,(SELECT max(k) FROM cfg)) WHERE id=(SELECT max(k) FROM picked) SETTINGS lightweight_deletes_sync=2;"
+    , "SELECT p,q,id,v FROM target ORDER BY p,q,id;"
+    ]
+
+clickhouseLightweightDmlModelTests :: TestTree
+clickhouseLightweightDmlModelTests =
+    testGroup
+        "ClickHouse lightweight DML dependencies"
+        [ testCase "partition expressions and predicates contribute independent reads to filtered writes" $ do
+            let stmts = clickhouseLightweightDmlScript
+            (parsed, graph, deps, _) <- parseAndSlice ClickHouse (BSC.unlines stmts) (length stmts)
+            assertEqual
+                "all statements parse"
+                (replicate (length stmts) Nothing)
+                (map unitParseError (parsedUnits parsed))
+            assertBool "no global fallback" (not (graphHasGlobalBarrier graph))
+            assertEqual
+                "keeps both partition and predicate inserts, omits unrelated table"
+                (IntSet.fromList [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12])
+                deps
+            forM_ [(10, UpdateWrite UpdateFilteredRows), (11, DeleteWrite DeleteFilteredRows)] $ \(idx, scope) -> do
+                facts <- singleUnitFacts parsed idx
+                case [w | WriteDataOp w <- factOps facts] of
+                    [write] -> do
+                        assertEqual "write kind" scope (dataWriteKind write)
+                        assertEqual
+                            "write is on the target relation"
+                            "target"
+                            (nameText (nameRefName (dataWriteTarget write)))
+                        forM_ ["cfg", "picked"] $ \name ->
+                            assertBool "native selector relation contributes to write dependencies" $
+                                any
+                                    (\r -> nameText (nameRefName (readSource r)) == name && readColumns r == [Ident "k"])
+                                    (dataWriteReads write)
+                    other -> assertFailure (show other)
+        , testCase "a constant predicate on one partition is not a full-relation overwrite" $ do
+            forM_
+                [ ("UPDATE t SET v=7 IN PARTITION 1 WHERE 1;", UpdateWrite UpdateFilteredRows)
+                , ("DELETE FROM t IN PARTITION ID '1' WHERE 1;", DeleteWrite DeleteFilteredRows)
+                ]
+                $ \(sql, scope) -> do
+                    (parsed, _, _, _) <- parseAndSlice ClickHouse sql 1
+                    facts <- singleUnitFacts parsed 1
+                    assertEqual
+                        "filtered write even with WHERE 1"
+                        [scope]
+                        [dataWriteKind w | WriteDataOp w <- factOps facts]
+        ]
+
 clickhousePasteJoinModelTests :: TestTree
 clickhousePasteJoinModelTests =
     testGroup
@@ -3190,7 +3252,36 @@ clickhouseSemanticTests :: TestTree
 clickhouseSemanticTests =
     testGroup
         "ClickHouse 26.8 vs clickhouse local live semantic alignment"
-        [ testCase "ClickHouse PASTE JOIN native slices retain order-key updates" $
+        [ testCase "ClickHouse lightweight DML native slice preserves partition and predicate selection" $ do
+            let statements = clickhouseLightweightDmlScript
+                sql = BSC.unlines statements
+                expected = "1\t1\t1\t10\n1\t1\t2\t11\n1\t2\t1\t20\n1\t2\t2\t121\n2\t2\t1\t30"
+            (_, _, _, sliceSql) <- parseAndSlice ClickHouse sql (length statements)
+            assertEqual "UPDATE/DELETE affect only the selected partitions and rows" expected
+                =<< execClickHouseOrFail sql
+            assertEqual "graph-selected SQL preserves the native result" expected
+                =<< execClickHouseOrFail sliceSql
+            assertEqual
+                "without the partition source's second insert"
+                "1\t1\t1\t10\n1\t1\t2\t111\n1\t2\t1\t20\n1\t2\t2\t21\n2\t2\t1\t30\n2\t2\t2\t31"
+                =<< execClickHouseOrFail (BSC.unlines (filter (/= "INSERT INTO cfg VALUES (2);") statements))
+            assertEqual
+                "without the predicate source's second insert"
+                "1\t1\t1\t10\n1\t1\t2\t11\n1\t2\t1\t120\n1\t2\t2\t21\n2\t2\t2\t31"
+                =<< execClickHouseOrFail (BSC.unlines (filter (/= "INSERT INTO picked VALUES (2);") statements))
+        , testCase "ClickHouse lightweight DML native handles ID, trailing tuples, and assignment membership" $ do
+            let statements =
+                    [ "CREATE TABLE demo(p UInt8,id UInt8,v Int32) ENGINE=MergeTree PARTITION BY p ORDER BY id SETTINGS enable_block_number_column=1,enable_block_offset_column=1;"
+                    , "INSERT INTO demo VALUES (1,1,10),(1,2,20),(2,1,30),(2,2,40);"
+                    , "UPDATE demo SET v=id=1 OR NOT id IN (7) IN PARTITION (1,) WHERE id=1 SETTINGS max_threads=DEFAULT;"
+                    , "DELETE FROM demo IN PARTITION ID '2' WHERE id=1;"
+                    , "SELECT p,id,v FROM demo ORDER BY p,id;"
+                    ]
+            assertEqual
+                "UPDATE's IN and DELETE's exact part ID have independent meanings"
+                "1\t1\t1\n1\t2\t20\n2\t2\t40"
+                =<< execClickHouseOrFail (BSC.unlines statements)
+        , testCase "ClickHouse PASTE JOIN native slices retain order-key updates" $
             forM_ clickhousePasteCases \(scenario, definitions, root, expected, withoutMutation) -> do
                 let prefix = clickhousePasteSetup ++ definitions
                     stmts = prefix ++ [clickhousePasteMutation, clickhousePasteNoise, root]
