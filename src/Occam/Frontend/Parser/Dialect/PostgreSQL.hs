@@ -196,7 +196,7 @@ postgresqlGrammar =
                 , exprWindowFrameExclude = Native
                 , exprNamedArgStyle = NamedArgColonEqOrArrow
                 , exprBitwiseGenericPrec = True
-                , exprIntervalStyle = IntervalLiteral
+                , exprIntervalStyle = IntervalPostgreSQL
                 }
         , gramUtility =
             (gramUtility defaultBaseGrammar)

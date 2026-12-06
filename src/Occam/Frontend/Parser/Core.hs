@@ -127,6 +127,7 @@ import Occam.Frontend.AST.DDL (OpaqueBody (..), OpaqueKind)
 import Occam.Frontend.AST.Expr (Alias (..), Name (..), NamePart (..))
 import Occam.Frontend.AST.Query (Query)
 import Occam.Frontend.AST.Statement (Statement)
+import Occam.Frontend.Diagnostic (ParseError (..), ParseErrorKind (..))
 import Occam.Frontend.Lexer (
     SpannedToken,
     Token (..),
@@ -157,22 +158,6 @@ import Occam.Parser.Grammar (
 -- ---------------------------------------------------------------------------
 -- Public error and result types
 -- ---------------------------------------------------------------------------
-
--- | Why parsing stopped.
-data ParseErrorKind
-    = ParseUnexpectedToken
-    | ParseUnexpectedEnd
-    | ParseUnsupported
-    | ParseLexicalError
-    deriving (Eq, Ord, Show)
-
--- | First parser failure, with the exact token or lexical-error span.
-data ParseError = ParseError
-    { parseErrorKind :: !ParseErrorKind
-    , parseErrorSpan :: !ByteSpan
-    , parseErrorMessage :: !Text
-    }
-    deriving (Eq, Ord, Show)
 
 -- | Statements parsed from a script, in source order.
 newtype ParsedScript = ParsedScript

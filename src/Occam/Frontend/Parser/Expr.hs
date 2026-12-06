@@ -730,55 +730,83 @@ parseWordExpr endsHere minPrec sp raw
 
         parseIntervalExpr = do
             style <- asksGrammar (exprIntervalStyle . gramExpr)
+            next <- peekTokAt 1
             case style of
-                IntervalNone -> parseName >>= nameSuffix
-                IntervalLiteral ->
-                    peekTokAt 1 >>= \case
-                        Just (L litSp (TokLiteral LitString litRaw)) -> do
-                            _ <- advanceTok
-                            _ <- advanceTok
-                            mUnit <- parseOptionalPgIntervalUnit
-                            endOff <- lastConsumedEnd
-                            pure
-                                ( L
-                                    (ByteSpan (spanStart sp) endOff)
-                                    (ExprInterval (L litSp (ExprLiteral (Literal LitString litRaw))) mUnit)
-                                )
-                        _ -> parseName >>= nameSuffix
-                IntervalExprUnit ->
-                    tryP
-                        ( do
-                            _ <- advanceTok
-                            inner <- parseExprPrec precUnary
-                            (uTok, uWord) <-
-                                matchAnyWordCI mysqlIntervalUnits
-                                    >>= maybe (unexpectedHere "expected interval unit") pure
-                            pure (L (mergeSpan sp (locSpan uTok)) (ExprInterval inner (Just (L (locSpan uTok) uWord))))
-                        )
-                        >>= maybe (parseName >>= nameSuffix) pure
-                IntervalAnyUnit ->
-                    peekTokAt 1 >>= \case
-                        Just (L litSp (TokLiteral LitString litRaw)) -> do
-                            _ <- advanceTok
-                            _ <- advanceTok
-                            mUnit <- parseOptionalAnyIntervalUnit
-                            endOff <- lastConsumedEnd
-                            pure
-                                ( L
-                                    (ByteSpan (spanStart sp) endOff)
-                                    (ExprInterval (L litSp (ExprLiteral (Literal LitString litRaw))) mUnit)
-                                )
-                        _ ->
-                            tryP
-                                ( do
-                                    _ <- advanceTok
-                                    inner <- parseExprPrec precUnary
-                                    mUnit <- parseOptionalAnyIntervalUnit
-                                    unitTok <- maybe (unexpectedHere "expected interval unit") pure mUnit
-                                    endOff <- lastConsumedEnd
-                                    pure (L (ByteSpan (spanStart sp) endOff) (ExprInterval inner (Just unitTok)))
-                                )
-                                >>= maybe (parseName >>= nameSuffix) pure
+                IntervalNone -> asName
+                IntervalPostgreSQL -> case next of
+                    Just (L litSp (TokLiteral LitString litRaw)) ->
+                        parseLiteralInterval litSp LitString litRaw parseOptionalPgIntervalUnit
+                    _ -> asName
+                IntervalMySQL -> do
+                    -- The reserved keyword names a lookup function if its
+                    -- own parentheses contain a top-level comma.
+                    mArgs <- case next of
+                        Just (L _ TokLParen) -> intervalGroupEnd 1
+                        _ -> pure Nothing
+                    case mArgs of
+                        Just (_, True) -> asName
+                        _ -> parseIntervalValue mysqlIntervalUnits
+                IntervalDuckDB -> case next of
+                    Just (L litSp (TokLiteral litKind litRaw))
+                        | litKind `elem` [LitString, LitNumber] ->
+                            parseLiteralInterval litSp litKind litRaw parseOptionalAnyIntervalUnit
+                    Just (L parenSp TokLParen) -> do
+                        _ <- advanceTok
+                        _ <- expectTok TokLParen
+                        startsQuery <- queryStartsAt 0
+                        when startsQuery (unexpectedHere "expected an expression in DuckDB INTERVAL")
+                        inner <- parseExpr
+                        _ <- expectTok TokRParen
+                        paren <- locatedSpanning parenSp (ExprParen inner)
+                        finishInterval paren =<< parseOptionalAnyIntervalUnit
+                    _ -> asName
+                IntervalClickHouse -> case next of
+                    Just (L litSp (TokLiteral LitString litRaw)) ->
+                        parseLiteralInterval litSp LitString litRaw (parseSimpleUnit anyIntervalUnits)
+                    _ -> do
+                        temporal <- clickHouseIntervalPrefix next
+                        if temporal then parseIntervalValue anyIntervalUnits else asName
+            where
+                asName = parseName >>= nameSuffix
+                finishInterval inner unit = locatedSpanning sp (ExprInterval inner unit)
+                parseLiteralInterval litSp kind litRaw unit = do
+                    _ <- advanceTok
+                    _ <- advanceTok
+                    finishInterval (L litSp (ExprLiteral (Literal kind litRaw))) =<< unit
+                parseIntervalValue units = do
+                    _ <- advanceTok
+                    inner <- parseExpr
+                    unit <- parseSimpleUnit units >>= maybe (unexpectedHere "expected interval unit") pure
+                    finishInterval inner (Just unit)
+                parseSimpleUnit units =
+                    fmap (\(tok, unit) -> L (locSpan tok) unit) <$> matchAnyWordCI units
+
+        -- ClickHouse permits bare INTERVAL and ordinary function application.
+        -- Numbers and CASE commit to the temporal form. For an otherwise
+        -- ambiguous operand check for a unit just past a primary boundary.
+        -- A clause such as FROM cannot be the operand, even if the next
+        -- table name is DAY. No expression is parsed speculatively.
+        clickHouseIntervalPrefix = \case
+            Just (L _ (TokLiteral LitNumber _)) -> pure True
+            Just tok
+                | Just rawWord <- headWordOf (locValue tok)
+                , asciiEqCI "CASE" rawWord ->
+                    pure True
+                | otherwise -> do
+                    allowed <- case locValue tok of
+                        TokWord _
+                            | Just rawWord <- headWordOf (locValue tok)
+                            , wordIn ["CAST", "TRY_CAST", "ARRAY"] rawWord ->
+                                pure True
+                            | otherwise -> tokenStartsBareAliasP (Just tok)
+                        _ -> pure True
+                    if allowed
+                        then intervalOperandEnd 1 >>= maybe (pure False) intervalUnitAt
+                        else pure False
+            Nothing -> pure False
+            where
+                intervalUnitAt offset =
+                    maybe False (wordIn anyIntervalUnits . snd) <$> wordAt offset
 
         parseOptionalPgIntervalUnit =
             matchAnyWordCI pgIntervalUnits >>= \case
@@ -860,6 +888,58 @@ parseWordExpr endsHere minPrec sp raw
             , "MILLENNIUM"
             , "MILLENNIA"
             ]
+
+{- | End offset and comma shape of one delimited lookahead group. No
+expressions are parsed or rolled back to classify this prefix.
+-}
+intervalGroupEnd :: Int -> P (Maybe (Int, Bool))
+intervalGroupEnd start =
+    peekTokAt start >>= \case
+        Just (L _ tok) | Just close <- closing tok -> go (start + 1) [close] False
+        _ -> pure Nothing
+    where
+        closing = \case
+            TokLParen -> Just TokRParen
+            TokLBracket -> Just TokRBracket
+            TokLBrace -> Just TokRBrace
+            _ -> Nothing
+        go _ [] _ = pure Nothing
+        go offset (expected : pending) comma =
+            peekTokAt offset >>= \case
+                Just (L _ tok)
+                    | tok == expected ->
+                        case pending of
+                            [] -> pure (Just (offset + 1, comma))
+                            _ -> go (offset + 1) pending comma
+                    | tok `elem` [TokRParen, TokRBracket, TokRBrace] -> pure Nothing
+                    | Just close <- closing tok -> go (offset + 1) (close : expected : pending) comma
+                    | otherwise ->
+                        go (offset + 1) (expected : pending) (comma || (tok == TokComma && null pending))
+                _ -> pure Nothing
+
+{- | End of a single primary lexical form including signs, qualification and
+a delimited operand. The Pratt parser alone validates the expression.
+-}
+intervalOperandEnd :: Int -> P (Maybe Int)
+intervalOperandEnd offset =
+    peekTokAt offset >>= \case
+        Just (L _ tok) -> case tok of
+            TokPlus -> intervalOperandEnd (offset + 1)
+            TokMinus -> intervalOperandEnd (offset + 1)
+            TokWord _ -> afterName (offset + 1)
+            TokLiteral {} -> pure (Just (offset + 1))
+            TokParam _ -> pure (Just (offset + 1))
+            _ -> fmap fst <$> intervalGroupEnd offset
+        Nothing -> pure Nothing
+    where
+        afterName pos =
+            peekTokAt pos >>= \case
+                Just (L _ TokDot) ->
+                    peekTokAt (pos + 1) >>= \case
+                        Just (L _ (TokWord _)) -> afterName (pos + 2)
+                        _ -> pure Nothing
+                Just (L _ TokLParen) -> fmap fst <$> intervalGroupEnd pos
+                _ -> pure (Just pos)
 
 exprCallbacks :: ExprCallbacks
 exprCallbacks =

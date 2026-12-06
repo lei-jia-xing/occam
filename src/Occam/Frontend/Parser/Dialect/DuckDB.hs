@@ -120,7 +120,7 @@ duckdbGrammar =
                 , exprPatternKeywords = Set.fromList ["GLOB", "ILIKE", "NOT ILIKE"]
                 , exprStarModifiers = StarModifierDuckExclude
                 , exprListComprehension = Native
-                , exprIntervalStyle = IntervalAnyUnit
+                , exprIntervalStyle = IntervalDuckDB
                 , exprStructTypeArgs = Native
                 }
         , gramUtility =

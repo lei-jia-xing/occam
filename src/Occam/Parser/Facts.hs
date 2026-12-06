@@ -62,6 +62,8 @@ import Occam.Core.Semantics (
 import Occam.Core.Types (Span (..), Statement (..), StatementId)
 import Occam.Dependency (cascadeWrites, postgresCascadeWrites)
 import Occam.Facts (StatementFacts (..), StatementUnit (..))
+import Occam.Frontend.Diagnostic (ParseError (..), ParseErrorKind (..))
+import Occam.Frontend.Span (ByteSpan (..))
 import Occam.Parser.Types (ParsedSQL (..), SQLDialect (..), dialectName)
 
 factDumpJson :: SQLDialect -> ParsedSQL -> Value
@@ -82,7 +84,7 @@ statementFactsJson extras idx unit =
         [ "index" .= idx
         , "start" .= startByte
         , "end" .= endByte
-        , "parse_error" .= unitParseError unit
+        , "parse_error" .= fmap parseErrorJson (unitParseError unit)
         , "reads" .= readsJson
         , "writes" .= writesJson
         , "ddl" .= ddlJson
@@ -100,6 +102,22 @@ statementFactsJson extras idx unit =
         readsJson = map readFactJson (concatMap opReads ops)
         writesJson = concatMap opWrites ops ++ map dataWriteJson cascadeExtras
         ddlJson = concatMap opDdl ops
+
+parseErrorJson :: ParseError -> Value
+parseErrorJson (ParseError kind (ByteSpan start end) message) =
+    object
+        [ "kind" .= kindName kind
+        , "start" .= start
+        , "end" .= end
+        , "message" .= message
+        ]
+    where
+        kindName :: ParseErrorKind -> T.Text
+        kindName = \case
+            ParseUnexpectedToken -> "unexpected_token"
+            ParseUnexpectedEnd -> "unexpected_end"
+            ParseUnsupported -> "unsupported"
+            ParseLexicalError -> "lexical_error"
 
 -- | Reads evaluated when the statement executes directly.
 opReads :: CatalogOp -> [ReadFact]

@@ -13,6 +13,26 @@ span-annotated AST; it does not execute SQL or model catalog state.
   its declarative `GrammarProfile` (`Occam.Parser.Grammar`). There is no generic
   fallback grammar; a construct marked `Unsupported` (or outside the active
   dialect) fails with `ParseUnsupported` / `ParseUnexpectedToken`.
+- Expression dispatch selects the dialect's production before consuming its
+  distinguishing prefix. A failed committed production is not retried as
+  an identifier. The `INTERVAL` pilot uses a following string in PostgreSQL;
+  MySQL/MariaDB distinguish the lookup function by a comma at the first
+  parenthesis level; DuckDB treats a following literal or parenthesized
+  value as an interval conversion; ClickHouse distinguishes a temporal
+  value from an ordinary name or call with a numeric or `CASE` prefix, a
+  string, or a recognized unit immediately after an ambiguous primary form.
+  SQLite treats the word as an ordinary name. This dispatch contract does
+  not extend the modeled unit vocabulary or validate every native qualifier:
+  PostgreSQL and DuckDB interval ranges still store the first unit in the
+  AST and cover the complete range in the expression span.
+- Strict script parsing returns the first classified failure. The product
+  parser retains failed units and their original typed diagnostics while
+  recovering other statements. `--dump-facts` reports `parse_error: null`
+  or a diagnostic object (`kind`, `start`, `end`, `message`); offsets
+  are half-open UTF-8 byte offsets in the input. An unsupported production,
+  an invalid or incomplete token stream, and a lexical failure remain
+  distinct. Opaque nodes remain successful parses of a named outer
+  production, not validated enclosed syntax or failed units.
 - MySQL/MariaDB executable-comment tokens keep their source bytes and statement
   boundaries. A statement containing one is explicitly opaque, with a global
   dependency barrier and no partial-AST edits. The frontend does not evaluate

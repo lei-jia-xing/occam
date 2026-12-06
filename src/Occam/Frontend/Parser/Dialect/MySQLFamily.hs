@@ -141,7 +141,7 @@ mysqlFamilyGrammar =
                 , exprOverRestrictedFuncs = OverFuncRestricted mysqlFamilyWindowAggFuncs
                 , exprCaretIsBitXor = True
                 , exprNotForbidsHigherPrec = True
-                , exprIntervalStyle = IntervalExprUnit
+                , exprIntervalStyle = IntervalMySQL
                 , exprSignedIntTypeSuffix = True
                 }
         , gramUtility =

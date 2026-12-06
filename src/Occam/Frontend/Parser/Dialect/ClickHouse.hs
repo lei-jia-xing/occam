@@ -124,7 +124,7 @@ clickhouseGrammar =
                 , exprNullsOrder = Native
                 , exprWindowFrameGroups = Native
                 , exprStarModifiers = StarModifierClickHouseExcept
-                , exprIntervalStyle = IntervalAnyUnit
+                , exprIntervalStyle = IntervalClickHouse
                 }
         , gramUtility =
             (gramUtility defaultBaseGrammar)

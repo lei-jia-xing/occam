@@ -1,8 +1,12 @@
 module FrontendPipelineChecks (tests) where
 
+import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString qualified as BS
 import Data.Maybe (isJust, isNothing)
+import Data.Text (Text)
 import Data.Text.Encoding (encodeUtf8)
+import Data.Vector qualified as V
 import Occam.Core (
     Ident (..),
     Name (..),
@@ -35,7 +39,7 @@ import Occam.Frontend.Context (
     stripTempSchema,
     unquoteNamePart,
  )
-import Occam.Frontend.Parser (ParsedScript (..), parseScript)
+import Occam.Frontend.Parser (ParseError (..), ParseErrorKind (..), ParsedScript (..), parseScript)
 import Occam.Frontend.Pipeline (isRoutineDDL, parseFrontend, sessionInit)
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Parser (
@@ -49,6 +53,7 @@ import Occam.Parser (
     defaultParseOptions,
     defaultServerConfig,
     dialectProfile,
+    factDumpJson,
     spanOnlyOptions,
  )
 import Test.Tasty (TestTree, testGroup)
@@ -214,12 +219,64 @@ pipelineBehaviorTests =
                     assertBool "unit 1 parsed" (isNothing (unitParseError u1) && isJust (unitFacts u1))
                     assertBool "unit 2 parse error" (isJust (unitParseError u2) && isNothing (unitFacts u2))
                     assertBool "unit 3 lex error" (isJust (unitParseError u3) && isNothing (unitFacts u3))
+                    assertEqual
+                        "lexical error kind and opening byte"
+                        (Just (ParseLexicalError, ByteSpan 30 30))
+                        ((\e -> (parseErrorKind e, parseErrorSpan e)) <$> unitParseError u3)
                     -- Lexical error anywhere disables cannotProduceResult script-wide.
                     assertEqual
                         "cannotProduceResult disabled on lex error"
                         [False, False, False]
                         (map unitCannotProduceResult units)
                 _ -> assertFailure ("expected 3 units, got " <> show (length units))
+        , testCase "committed INTERVAL errors keep their UTF-8 byte span through recovery and dump-facts" do
+            let sql = encodeUtf8 "SELECT '前'; SELECT INTERVAL '1' DAY TO 7; SELECT 3;"
+            firstFailure <- case parseScript (dialectProfile PostgreSQL) sql of
+                Left err -> pure err
+                Right ok -> assertFailure (show ok)
+            assertEqual
+                "first production error is located at 7"
+                (ParseUnexpectedToken, ByteSpan 41 42)
+                (parseErrorKind firstFailure, parseErrorSpan firstFailure)
+            assertEqual "exact UTF-8 source bytes" "7" (BS.take 1 (BS.drop 41 sql))
+            parsed <- expectRight (parseFrontend (defaultParseOptions PostgreSQL) sql)
+            let units = parsedUnits parsed
+            assertEqual
+                "other units survive"
+                [Nothing, Just firstFailure, Nothing]
+                (map unitParseError units)
+            assertEqual
+                "the error has no structural facts"
+                [True, False, True]
+                (map (isJust . unitFacts) units)
+            case factDumpJson PostgreSQL parsed of
+                Object top
+                    | Just (Array xs) <- KeyMap.lookup "statements" top
+                    , [Object first, Object bad, Object lastUnit] <- V.toList xs -> do
+                        assertEqual
+                            "accepted units have no diagnostic"
+                            [Just Null, Just Null]
+                            (map (KeyMap.lookup "parse_error") [first, lastUnit])
+                        assertEqual
+                            "CLI facts retain the same classified first failure"
+                            ( Just
+                                ( object
+                                    [ "kind" .= ("unexpected_token" :: Text)
+                                    , "start" .= (41 :: Int)
+                                    , "end" .= (42 :: Int)
+                                    , "message" .= parseErrorMessage firstFailure
+                                    ]
+                                )
+                            )
+                            (KeyMap.lookup "parse_error" bad)
+                other -> assertFailure (show other)
+        , testCase "recovery does not collapse identified unsupported syntax into invalid syntax" do
+            let sql = "SELECT * FROM t FOR SYSTEM_TIME ALL; SELECT 1;"
+            units <- parsedUnits <$> expectRight (parseFrontend (defaultParseOptions PostgreSQL) sql)
+            assertEqual
+                "explicit unsupported followed by a valid statement"
+                [Just ParseUnsupported, Nothing]
+                (map (fmap parseErrorKind . unitParseError) units)
         , testCase "respects spanOnly, syntaxOnly, and syntaxEdits flags" do
             let sql = encodeUtf8 "PRAGMA foreign_keys = ON; BEGIN; SELECT 1;"
             spanParsed <- expectRight (parseFrontend (spanOnlyOptions SQLite) sql)
