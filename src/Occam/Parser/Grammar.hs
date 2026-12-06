@@ -38,6 +38,7 @@ module Occam.Parser.Grammar (
     TableSampleStyle (..),
     SetOperationStyle (..),
     DmlLimitStyle (..),
+    LeadingWithDml (..),
     UpdateDeleteStyle (..),
     DmlGrammar (..),
     NamedArgStyle (..),
@@ -515,13 +516,23 @@ data DmlLimitStyle
 data UpdateDeleteStyle = UpdateDeleteGeneral | UpdateDeleteClickHouseLightweight
     deriving (Eq, Ord, Show)
 
+{- | Statement heads allowed after a leading CTE list. A @WITH@ belonging
+to a DML source query is governed by the query parser, not this policy.
+-}
+data LeadingWithDml
+    = WithInsert
+    | WithReplace
+    | WithUpdate
+    | WithDelete
+    deriving (Eq, Ord, Show)
+
 {- | Declarative @INSERT@ / @UPDATE@ / @DELETE@ / @MERGE@ rules.
 Upstream doc: https://www.postgresql.org/docs/18/dml.html
 Upstream source: REL_18_0 gram.y#L12239,#L12427,#L12497,#L12573; mysql-8.4.11 sql_yacc.yy#L13064,#L13389,#L13445; mariadb-11.4.13 sql_yacc.yy#L13194; version-3.53.3 parse.y#L1114; v26.8.7.19-lts ParserInsertQuery.cpp#L48
 -}
 data DmlGrammar = DmlGrammar
     { dmlReplace :: !Support
-    , dmlWithReplace :: !Support
+    , dmlLeadingWith :: !(Set LeadingWithDml)
     , dmlInsertOrAction :: !Support
     , dmlInsertDefaultValues :: !Support
     , dmlInsertEmptyLists :: !Support
@@ -1150,7 +1161,7 @@ defaultBaseGrammar =
         , gramDml =
             DmlGrammar
                 { dmlReplace = Unsupported
-                , dmlWithReplace = Unsupported
+                , dmlLeadingWith = Set.fromList [WithInsert, WithUpdate, WithDelete]
                 , dmlInsertOrAction = Unsupported
                 , dmlInsertDefaultValues = Unsupported
                 , dmlInsertEmptyLists = Unsupported

@@ -113,6 +113,7 @@ mysqlFamilyGrammar =
         , gramDml =
             (gramDml defaultBaseGrammar)
                 { dmlReplace = Native
+                , dmlLeadingWith = Set.empty
                 , dmlInsertPartition = Native
                 , dmlOnDuplicateKey = Native
                 , dmlUpdateOrderLimit = Native
