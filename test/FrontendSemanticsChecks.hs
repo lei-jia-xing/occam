@@ -472,22 +472,33 @@ mysqlFamilyWithPlacementTests =
                         "keep the physical source and its change, not the shadowed table"
                         (IntSet.fromList [1, 2, 3, 6, 7, 8])
                         deps
-        , testCase "MySQL leading UPDATE and DELETE keep reads from the leading CTE"
-            $ forM_
-                [ "UPDATE sink SET v=(SELECT v FROM batch) WHERE id=1;"
-                , "DELETE FROM sink WHERE id IN (SELECT id FROM batch);"
-                ]
-            $ \stmt -> do
-                facts <- parseSingleFacts MySQL ("WITH batch AS (SELECT id,v FROM src WHERE v>0) " <> stmt)
-                case writeFacts facts of
-                    [w] -> do
-                        assertBool "the CTE source is read by the write" $
-                            any
-                                (\r -> readSource r == plainRef [Ident "src"] && Ident "v" `elem` readColumns r)
-                                (dataWriteReads w)
-                        assertBool "the CTE name is not a physical read" $
-                            all ((/= plainRef [Ident "batch"]) . readSource) (dataWriteReads w)
-                    other -> assertFailure (show other)
+        , testCase "leading UPDATE and DELETE retain the real CTE source, not a shadowed table" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_
+                    [ "UPDATE sink SET v=(SELECT v FROM batch WHERE batch.id=sink.id) WHERE id IN (SELECT id FROM batch);"
+                    , "DELETE FROM sink WHERE id IN (SELECT id FROM batch);"
+                    ]
+                    $ \stmt -> do
+                        let sql =
+                                BSC.unlines
+                                    [ "CREATE TABLE src (id INT PRIMARY KEY,v INT);"
+                                    , "INSERT INTO src VALUES(1,1),(2,0);"
+                                    , "UPDATE src SET v=9 WHERE id=2;"
+                                    , "CREATE TABLE batch (id INT PRIMARY KEY,v INT);"
+                                    , "INSERT INTO batch VALUES(1,99);"
+                                    , "CREATE TABLE sink (id INT PRIMARY KEY,v INT);"
+                                    , "INSERT INTO sink VALUES(1,0),(2,0);"
+                                    , "WITH batch AS (SELECT id,v FROM src WHERE v>5) " <> stmt
+                                    , "SELECT id,v FROM sink ORDER BY id;"
+                                    ]
+                        parsed <- either (assertFailure . show) pure (parseFrontend (defaultParseOptions dialect) sql)
+                        let units = parsedUnits parsed
+                        assertEqual "all statements parse" [] [err | unit <- units, Just err <- [unitParseError unit]]
+                        let graph = analyzeStatements (parsedInitialSession parsed) units
+                        assertEqual
+                            "keep the source mutation but not the shadowed table"
+                            (IntSet.fromList [1, 2, 3, 6, 7, 8, 9])
+                            (backwardSliceFast 9 graph)
         ]
 
 mysqlAndMariaDbTests :: TestTree

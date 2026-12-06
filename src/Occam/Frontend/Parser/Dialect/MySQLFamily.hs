@@ -1,7 +1,7 @@
-{- | Shared MySQL-family declarative grammar foundation (MySQL 8.4 & MariaDB 11.4).
+{- | Shared MySQL-family declarative grammar foundation (MySQL and MariaDB).
 
 Upstream doc (MySQL 8.4): https://dev.mysql.com/doc/refman/8.4/en/sql-statements.html
-Upstream doc (MariaDB 11.4): https://mariadb.com/kb/en/sql-statements/
+Upstream doc (MariaDB): https://mariadb.com/kb/en/sql-statements/
 Upstream source tags: mysql-8.4.11 (sql/sql_yacc.yy#L11077,#L11483,#L15780); mariadb-11.4.13 (sql/sql_yacc.yy#L11004,#L11349)
 -}
 module Occam.Frontend.Parser.Dialect.MySQLFamily (
@@ -113,7 +113,9 @@ mysqlFamilyGrammar =
         , gramDml =
             (gramDml defaultBaseGrammar)
                 { dmlReplace = Native
-                , dmlLeadingWith = Set.empty
+                , -- MySQL 8.4 and MariaDB 13.1.2 share this placement.
+                  -- INSERT/REPLACE may instead begin their source query with WITH.
+                  dmlLeadingWith = Set.fromList [WithUpdate, WithDelete]
                 , dmlInsertPartition = Native
                 , dmlOnDuplicateKey = Native
                 , dmlUpdateOrderLimit = Native

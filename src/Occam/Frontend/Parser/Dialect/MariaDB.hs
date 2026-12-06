@@ -1,7 +1,8 @@
-{- | Declarative grammar profile for MariaDB 11.4.
+{- | Declarative grammar profile for current MariaDB GA.
 
 Upstream doc: https://mariadb.com/kb/en/sql-statements/
-Upstream source tag: mariadb-11.4.13 (sql/sql_yacc.yy#L2494,#L6101,#L7200,#L8657,#L11004,#L11349,#L11377,#L13028,#L13194,#L18347, sql/sql_lex.cc#L2094,#L2397)
+Current DML WITH placement: mariadb-13.1.2 (sql/sql_yacc.yy#L14173,#L14195,#L14490,#L14585).
+Earlier provenance for other productions: mariadb-11.4.13 (sql/sql_yacc.yy#L2494,#L6101,#L7200,#L8657,#L11004,#L11349,#L11377,#L13028,#L13194,#L18347, sql/sql_lex.cc#L2094,#L2397)
 -}
 module Occam.Frontend.Parser.Dialect.MariaDB (
     mariadbGrammar,
@@ -16,7 +17,7 @@ import Occam.Frontend.Parser.Dialect.MySQLFamily (
  )
 import Occam.Parser.Grammar
 
--- | Declarative grammar profile for MariaDB 11.4.13 (@mariadb-11.4.13@).
+-- | Single declarative grammar profile for MariaDB, targeting current GA.
 mariadbGrammar :: GrammarProfile
 mariadbGrammar =
     mysqlFamilyGrammar
