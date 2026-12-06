@@ -198,10 +198,20 @@ readsSampledView session catalog _ keys = go Set.empty keys
                         (Map.keys (viewSourceRequirements session catalog (relationKeyTemp key) rel Nothing) ++ rest)
             | otherwise = go seen rest
 
+{- | Observations requiring statement history rather than only the latest
+value/cardinality frontier.
+-}
+data HistoryDependency
+    = PositionalHistory
+    | MySQLAccessHistory
+    | MariaDBSystemTimeHistory
+    deriving (Eq, Ord)
+
 {- | Some table inputs observe history beyond the latest row/value frontier.
 PASTE observes physical order; MySQL partition and index names observe
-catalog history and may narrow the physical input. Reuse relation touchers,
-including when the read is deferred inside an ordinary view.
+catalog history and may narrow the physical input. MariaDB system-time
+scans observe older versions. Reuse relation touchers, including reads
+deferred inside an ordinary view.
 -}
 historySensitiveInputBarriers ::
     SessionState -> Catalog -> ReadMode -> [RelationKey] -> [ScopedBarrier]
@@ -245,40 +255,45 @@ historySensitiveInputBarriers session catalog mode keys
                              in own ++ go seen' (present ++ prior ++ rest)
 
         historyReason = \case
-            ReadPositionalInput -> Just PositionalInputOrderBarrier
-            ReadMySQLTableAccess -> Just MySQLTableAccessBarrier
+            ReadPositionalInput -> Just PositionalHistory
+            ReadMySQLTableAccess -> Just MySQLAccessHistory
+            ReadMariaDBSystemTime -> Just MariaDBSystemTimeHistory
             _ -> Nothing
 
         -- A rename can retain catalog state but change the keys of scan
         -- touchers. A modifier applied to a view is not a known base-table
         -- access. Neither case is proof of one relation's full history.
         barrier reason key rel
-            | reason == MySQLTableAccessBarrier && relKind rel /= TableRelation =
+            | reason == MySQLAccessHistory && relKind rel /= TableRelation =
                 unknownIdentity reason
             | not (Set.null (relSchemaWrites rel)) =
-                ScopedBarrier
-                    GlobalScope
-                    reason
-                    ( Just
-                        ( if reason == PositionalInputOrderBarrier
-                            then "schema changes can obscure positional input history"
-                            else "schema changes can obscure modified table access history"
-                        )
-                    )
+                let (barrierKind, schemaDetail, _) = historyDescription reason
+                 in ScopedBarrier GlobalScope barrierKind (Just schemaDetail)
             | otherwise =
-                ScopedBarrier
-                    (RelationScope (NameRef (relationKeyName key) (relationKeyTemp key)))
-                    reason
-                    Nothing
+                let (barrierKind, _, _) = historyDescription reason
+                 in ScopedBarrier
+                        (RelationScope (NameRef (relationKeyName key) (relationKeyTemp key)))
+                        barrierKind
+                        Nothing
         unknownIdentity reason =
-            ScopedBarrier
-                GlobalScope
-                reason
-                ( Just
-                    ( if reason == PositionalInputOrderBarrier
-                        then "unresolved physical input to a positional join"
-                        else "unresolved physical input to MySQL table modifiers"
-                    )
+            let (barrierKind, _, unknownDetail) = historyDescription reason
+             in ScopedBarrier GlobalScope barrierKind (Just unknownDetail)
+
+        historyDescription = \case
+            PositionalHistory ->
+                ( PositionalInputOrderBarrier
+                , "schema changes can obscure positional input history"
+                , "unresolved physical input to a positional join"
+                )
+            MySQLAccessHistory ->
+                ( MySQLTableAccessBarrier
+                , "schema changes can obscure modified table access history"
+                , "unresolved physical input to MySQL table modifiers"
+                )
+            MariaDBSystemTimeHistory ->
+                ( MariaDBSystemTimeHistoryBarrier
+                , "schema changes can obscure system-versioned input history"
+                , "unresolved system-versioned input"
                 )
 
 -- | Apply sequence read dependencies after relation reads.

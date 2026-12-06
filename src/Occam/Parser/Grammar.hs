@@ -489,6 +489,7 @@ data QueryGrammar = QueryGrammar
     , qryCteTraversal :: !CteTraversalStyle
     , qryIndexedBy :: !Support
     , qryMySQLTableModifiers :: !Support
+    , qryMariaDBSystemTime :: !Support
     , qryJoinPositional :: !Support
     , qryRowLocking :: !RowLockingGrammar
     , qryTrailingComma :: !SelectTrailingCommaRule
@@ -1155,6 +1156,7 @@ defaultBaseGrammar =
                 , qryCteTraversal = CteTraversalNone
                 , qryIndexedBy = Unsupported
                 , qryMySQLTableModifiers = Unsupported
+                , qryMariaDBSystemTime = Unsupported
                 , qryJoinPositional = Unsupported
                 , qryRowLocking =
                     RowLockingGrammar

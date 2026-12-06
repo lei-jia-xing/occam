@@ -108,6 +108,9 @@ deriving instance Data FromClause
 deriving instance Data RowsFromItem
 deriving instance Data FunctionRecordColumn
 deriving instance Data TableRef
+deriving instance Data MariaDBSystemTime
+deriving instance Data SystemTimePoint
+deriving instance Data SystemTimeUnit
 deriving instance Data SqliteIndexHint
 deriving instance Data MySQLIndexHint
 deriving instance Data MySQLIndexAction

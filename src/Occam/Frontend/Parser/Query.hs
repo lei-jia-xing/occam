@@ -18,6 +18,7 @@ module Occam.Frontend.Parser.Query (
     parseSelectItem,
     parseLimitClause,
     parseSqliteIndexHint,
+    parseSystemTimePoint,
 ) where
 
 import Control.Applicative ((<|>))
@@ -1323,6 +1324,7 @@ parseTableRefWithJoins context allowJoins = withLocated do
                 requireModifierName source tok
                 parseParenList parseNamePart >>= locatedSpanning (locSpan tok)
             else pure Nothing
+    systemTime <- if context == QueryTableRef then parseSystemTime source else pure Nothing
     ordinality <- parseTableOrdinality source
     sampleStyle <- asksGrammar (qryTableSampleStyle . gramQuery)
     let sampleParser = parseTableSample sampleStyle source
@@ -1338,6 +1340,11 @@ parseTableRefWithJoins context allowJoins = withLocated do
                 Just _ -> pure prefix
                 Nothing -> if beginsHint then pure Nothing else parseOptionalAlias True
             pure (ordinary, Nothing)
+    case locValue source of
+        TableSourceSubquery _
+            | isJust systemTime && isNothing alias ->
+                unexpectedHere "a derived FOR SYSTEM_TIME input requires an alias"
+        _ -> pure ()
     mysqlHints <-
         if mysqlModifiers
             then manyWhile startsMySQLIndexHint (parseMySQLIndexHint source)
@@ -1380,6 +1387,7 @@ parseTableRefWithJoins context allowJoins = withLocated do
             , tableRefFinal = finalFlag
             , tableRefSample = sample1 <|> sample2 <|> sample3
             , tableRefIndexHint = indexHint
+            , tableRefSystemTime = systemTime
             , tableRefMySQLPartitions = partitions
             , tableRefMySQLIndexHints = mysqlHints
             , tableRefJoins = joins
@@ -1431,6 +1439,46 @@ parseTableOrdinality source = do
             TableSourceRowsFrom _ -> True
             TableSourceLateral inner -> isFunction (locValue inner)
             _ -> False
+
+{- | MariaDB puts the temporal selector after PARTITION and before alias
+or legacy index hints. A named view or a derived SELECT may expose history.
+-}
+parseSystemTime :: Located TableSource -> P (Maybe (Located MariaDBSystemTime))
+parseSystemTime source = do
+    temporal <- (&&) <$> wordIsCurrent "FOR" <*> wordIsAt 1 "SYSTEM_TIME"
+    if not temporal
+        then pure Nothing
+        else do
+            start <- expectWordCI "FOR"
+            _ <- expectWordCI "SYSTEM_TIME"
+            _ <- requireSupport (qryMariaDBSystemTime . gramQuery) (locSpan start) "FOR SYSTEM_TIME"
+            case locValue source of
+                TableSourceName _ -> pure ()
+                TableSourceSubquery _ -> pure ()
+                _ ->
+                    throwParse
+                        ParseUnexpectedToken
+                        (locSpan start)
+                        "FOR SYSTEM_TIME requires a named or derived query source"
+            selector <- evalContT do
+                onWord "AS" (expectWordCI "OF" *> (SystemTimeAsOf <$> parseSystemTimePoint))
+                onWord "ALL" (pure SystemTimeAll)
+                onWord
+                    "FROM"
+                    (SystemTimeFromTo <$> parseSystemTimePoint <*> (expectWordCI "TO" *> parseSystemTimePoint))
+                onWord
+                    "BETWEEN"
+                    (SystemTimeBetween <$> parseSystemTimePoint <*> (expectWordCI "AND" *> parseSystemTimePoint))
+                lift (unexpectedHere "expected AS OF, ALL, FROM or BETWEEN after FOR SYSTEM_TIME")
+            Just <$> locatedSpanning (locSpan start) selector
+
+parseSystemTimePoint :: P (Located SystemTimePoint)
+parseSystemTimePoint = withLocated do
+    unit <- evalContT do
+        onWordTok "TIMESTAMP" (\tok -> pure (Just (L (locSpan tok) SystemTimeTimestamp)))
+        onWordTok "TRANSACTION" (\tok -> pure (Just (L (locSpan tok) SystemTimeTransaction)))
+        pure Nothing
+    SystemTimePoint unit <$> parseBitExpr
 
 requireModifierName :: Located TableSource -> SpannedToken -> P ()
 requireModifierName source tok =

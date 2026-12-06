@@ -47,6 +47,10 @@ module Occam.Frontend.AST.Query (
     MySQLIndexHintScope (..),
     TableSample (..),
     tableSampleExpressions,
+    MariaDBSystemTime (..),
+    SystemTimePoint (..),
+    SystemTimeUnit (..),
+    tableRefSystemTimeExpressions,
     TableSource (..),
     RowsFromItem (..),
     FunctionRecordColumn (..),
@@ -392,6 +396,7 @@ data TableRef = TableRef
     , tableRefFinal :: !Bool
     , tableRefSample :: !(Maybe (Located TableSample))
     , tableRefIndexHint :: !(Maybe (Located SqliteIndexHint))
+    , tableRefSystemTime :: !(Maybe (Located MariaDBSystemTime))
     , tableRefMySQLPartitions :: !(Maybe (Located [Located NamePart]))
     , tableRefMySQLIndexHints :: ![Located MySQLIndexHint]
     , tableRefJoins :: ![Located JoinClause]
@@ -434,6 +439,33 @@ tableSampleExpressions :: TableSample -> [Located Expr]
 tableSampleExpressions (PostgreSQLTableSample _ args seed) = args ++ maybeToList seed
 tableSampleExpressions (DuckDBTableSample _) = []
 tableSampleExpressions (ClickHouseSample amount offset) = amount : maybeToList offset
+
+-- | MariaDB's single snapshot, full history, and two endpoint conventions.
+data MariaDBSystemTime
+    = SystemTimeAsOf !(Located SystemTimePoint)
+    | SystemTimeAll
+    | SystemTimeFromTo !(Located SystemTimePoint) !(Located SystemTimePoint)
+    | SystemTimeBetween !(Located SystemTimePoint) !(Located SystemTimePoint)
+    deriving (Eq, Show)
+
+data SystemTimePoint = SystemTimePoint
+    { systemTimeUnit :: !(Maybe (Located SystemTimeUnit))
+    , systemTimeExpr :: !(Located Expr)
+    }
+    deriving (Eq, Show)
+
+data SystemTimeUnit = SystemTimeTimestamp | SystemTimeTransaction
+    deriving (Eq, Show)
+
+tableRefSystemTimeExpressions :: TableRef -> [Located Expr]
+tableRefSystemTimeExpressions tr = case locValue <$> tableRefSystemTime tr of
+    Just (SystemTimeAsOf point) -> [value point]
+    Just (SystemTimeFromTo start end) -> [value start, value end]
+    Just (SystemTimeBetween start end) -> [value start, value end]
+    Just SystemTimeAll -> []
+    Nothing -> []
+    where
+        value = systemTimeExpr . locValue
 
 -- | Table name, subquery, VALUES, function call, parenthesized FROM, or LATERAL.
 data TableSource

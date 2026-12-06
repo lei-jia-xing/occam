@@ -2992,6 +2992,82 @@ mariadbCycleRestrictTests =
                 assertSlice sql (parseErrorSpan err) token
             Right result -> assertFailure ("unexpected acceptance: " <> BSC.unpack sql <> show result)
 
+mariadbSystemTimeTests :: TestTree
+mariadbSystemTimeTests =
+    testGroup
+        "MariaDB FOR SYSTEM_TIME AST"
+        [ testCase "AS OF sits between partition selection and alias/hints" $ do
+            let clock = "'2025-01-01 00:00:15'"
+                token = "TIMESTAMP " <> clock
+                suffix = "FOR SYSTEM_TIME AS OF " <> token
+                sql = "SELECT q.v FROM h PARTITION(p0) " <> suffix <> " AS q USE INDEX(ix);"
+            ref <- expectSingleFromRef =<< parseSelect mariadbProfile sql
+            L sp (SystemTimeAsOf (L pSp point)) <- expectJust "AS OF node" (tableRefSystemTime ref)
+            assertSlice sql sp suffix
+            assertSlice sql pSp token
+            L unitSpan SystemTimeTimestamp <- expectJust "timestamp qualifier" (systemTimeUnit point)
+            assertSlice sql unitSpan "TIMESTAMP"
+            assertSlice sql (locSpan (systemTimeExpr point)) clock
+            L partitionSpan _ <- expectJust "partition standalone span" (tableRefMySQLPartitions ref)
+            assertSlice sql partitionSpan "PARTITION(p0)"
+            L aliasSpan _ <- expectJust "source alias" (tableRefAlias ref)
+            assertSlice sql aliasSpan "q"
+            case tableRefMySQLIndexHints ref of
+                [L hintSpan _] -> assertSlice sql hintSpan "USE INDEX(ix)"
+                other -> assertFailure (show other)
+            validateStatementInvariants sql =<< parseSingle mariadbProfile sql
+        , testCase "ALL, half-open FROM TO and inclusive BETWEEN remain distinct" $ do
+            let sql branch = "SELECT v FROM (SELECT v FROM h) FOR SYSTEM_TIME " <> branch <> " q;"
+                parts profile branch = do
+                    ref <- expectSingleFromRef =<< parseSelect profile (sql branch)
+                    m <- expectJust "temporal clause" (tableRefSystemTime ref)
+                    assertSlice (sql branch) (locSpan m) ("FOR SYSTEM_TIME " <> branch)
+                    pure (locValue m)
+            assertEqual "all versions" SystemTimeAll =<< parts mariadbProfile "ALL"
+            assertWindow
+                (sql "FROM TRANSACTION 1+2 TO TRANSACTION 7")
+                ("1+2", "7")
+                =<< parts mariadbProfile "FROM TRANSACTION 1+2 TO TRANSACTION 7"
+            assertWindow
+                (sql "BETWEEN (SELECT a FROM cfg) AND '2025-01-01'")
+                ("(SELECT a FROM cfg)", "'2025-01-01'")
+                =<< parts mariadbProfile "BETWEEN (SELECT a FROM cfg) AND '2025-01-01'"
+        , testCase "committed temporal read rejects malformed or unsupported neighbors" $ do
+            forM_
+                [ ("SELECT * FROM h FOR SYSTEM_TIME FOO;", "FOO")
+                , ("SELECT * FROM h FOR SYSTEM_TIME AS 1;", "1")
+                , ("SELECT * FROM h FOR SYSTEM_TIME BETWEEN 1 OR 2;", "OR")
+                , ("SELECT * FROM h FOR SYSTEM_TIME FROM 1 AND 2;", "AND")
+                , ("SELECT * FROM h FOR SYSTEM_TIME AS OF 1=1;", "=")
+                , ("SELECT * FROM h AS q FOR SYSTEM_TIME ALL;", "SYSTEM_TIME")
+                , ("SELECT * FROM (SELECT v FROM h) FOR SYSTEM_TIME ALL WHERE v=1;", "WHERE")
+                , ("SELECT * FROM (h,j) FOR SYSTEM_TIME ALL;", "FOR")
+                ]
+                $ \(sql, token) -> reject mariadbProfile sql ParseUnexpectedToken token
+            reject mysqlProfile "SELECT * FROM h FOR SYSTEM_TIME ALL;" ParseUnsupported "FOR"
+            _ <- parseSelect mariadbProfile "SELECT * FROM h FOR UPDATE;"
+            pure ()
+        , testCase "unmodeled history mutation is not parsed as ordinary multi-table DELETE" $ do
+            forM_ ["", " BEFORE SYSTEM_TIME '2025-01-01'"] $ \tailSql ->
+                reject mariadbProfile ("DELETE HISTORY FROM h" <> tailSql <> ";") ParseUnsupported "HISTORY"
+            _ <- parseSingle mysqlProfile "DELETE history FROM history JOIN u ON history.i=u.i;"
+            _ <- parseSingle mariadbProfile "DELETE `history` FROM `history` JOIN u ON `history`.i=u.i;"
+            pure ()
+        ]
+    where
+        reject profile sql kind token = case parseScript profile sql of
+            Left err -> do
+                assertEqual (BSC.unpack sql <> " error class") kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right ok -> assertFailure (BSC.unpack sql <> " unexpectedly parsed: " <> show ok)
+        assertWindow sql (a, b) = \case
+            SystemTimeFromTo p q | " FROM TRANSACTION" `BS.isInfixOf` sql -> check sql p q a b
+            SystemTimeBetween p q | " BETWEEN " `BS.isInfixOf` sql -> check sql p q a b
+            other -> assertFailure (show other)
+        check sql p q a b = do
+            assertSlice sql (locSpan (systemTimeExpr (locValue p))) a
+            assertSlice sql (locSpan (systemTimeExpr (locValue q))) b
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
@@ -3024,6 +3100,7 @@ dialectAstTests =
         , mysqlSelectModifierTests
         , mysqlTableModifierTests
         , mariadbCycleRestrictTests
+        , mariadbSystemTimeTests
         , shareModeLockTests
         , mysqlUpdateTailTests
         , mysqlFamilyDmlLimitTests

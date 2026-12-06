@@ -404,6 +404,7 @@ parseGeneralUpdate start mWith = do
                     Nothing
                     indexHint
                     Nothing
+                    Nothing
                     []
                     []
                 )
@@ -425,6 +426,12 @@ hasMultipleUpdateTargets (FromClause refs) = case refs of
 parseDeleteFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located DeleteStmt)
 parseDeleteFrom start mWith = do
     _ <- expectWordCI "DELETE"
+    temporal <- allowSupport (qryMariaDBSystemTime . gramQuery)
+    when temporal do
+        history <- (&&) <$> wordIsCurrent "HISTORY" <*> wordIsAt 1 "FROM"
+        when history do
+            sp <- currentSpan
+            throwParse ParseUnsupported sp "MariaDB DELETE HISTORY is a separate unmodeled history mutation"
     asksGrammar (dmlUpdateDeleteStyle . gramDml) >>= \case
         UpdateDeleteGeneral -> parseGeneralDelete start mWith
         UpdateDeleteClickHouseLightweight -> parseClickHouseDelete start mWith
@@ -536,6 +543,7 @@ parseClickHouseUpdate start mWith = do
                 Nothing
                 Nothing
                 False
+                Nothing
                 Nothing
                 Nothing
                 Nothing

@@ -240,6 +240,7 @@ data BarrierReason
     | DuckDBSampleOrderBarrier
     | PositionalInputOrderBarrier
     | MySQLTableAccessBarrier
+    | MariaDBSystemTimeHistoryBarrier
     | UnmodeledRelationSourceBarrier
     | UnmodeledMergeEngineSourcesBarrier
     deriving (Eq, Ord, Show)

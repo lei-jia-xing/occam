@@ -69,6 +69,12 @@ span-annotated AST; it does not execute SQL or model catalog state.
   There is no `SEARCH` or PostgreSQL-style `SET ... USING` in this form.
   Keys are output column names; existence and uniqueness are checked by
   the engine.
+- MariaDB [system-time selectors](https://mariadb.com/docs/server/reference/sql-structure/temporal-tables/system-versioned-tables)
+  belong to a named or derived query input, after `PARTITION` and before its
+  alias and index hints. `AS OF`, `ALL`, `FROM ... TO`, and `BETWEEN ... AND`
+  are distinct; temporal points accept optional `TIMESTAMP` or
+  `TRANSACTION` units. `DELETE HISTORY` is explicitly unmodeled and is
+  not an ordinary multi-table delete.
 - MySQL/MariaDB named query factors accept `PARTITION (p0, ...)`
   before their optional alias, and legacy `USE`, `FORCE`, or `IGNORE`
   `INDEX`/`KEY` hints after the alias, optionally scoped by

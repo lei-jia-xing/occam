@@ -895,7 +895,8 @@ collectStmtStars dialect rules = walkStmt Set.empty
                 joined leftRowsFrom (L _ j) =
                     let eitherRowsFrom = leftRowsFrom || AST.joinRightCarriesRowsFrom j
                      in (eitherRowsFrom, collectJoin ctes eitherRowsFrom j)
-             in (srcEntries ++ concatMap fst joinRes, combineStar (srcAcc : map snd joinRes))
+                timeAcc = map (walkExpr ctes . locValue) (AST.tableRefSystemTimeExpressions ref)
+             in (srcEntries ++ concatMap fst joinRes, combineStar (srcAcc : timeAcc ++ map snd joinRes))
 
         aliasText = fmap (cteIdent . AST.aliasName . locValue)
 

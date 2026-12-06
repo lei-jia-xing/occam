@@ -389,10 +389,11 @@ processDefineView sid definition =
                 | otherwise = viewConditionColumns definition
             existing = lookupRelation catalog key
             evalReads = Foldable.foldl' (processReadWith resolveSource) eval (map definingRead (viewSources definition))
-            -- Binding an ordinary view does not evaluate the positional
-            -- pipeline. Keep the original markers for reads of that view.
+            -- Binding an ordinary view does not evaluate these sources.
+            -- Keep the original markers for reads of the view.
             definingRead readFact
-                | kind == ViewRelation && readMode readFact == ReadPositionalInput =
+                | kind == ViewRelation
+                , readMode readFact `elem` [ReadPositionalInput, ReadMariaDBSystemTime] =
                     readFact {readMode = ReadSchema}
                 | otherwise = readFact
             existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing

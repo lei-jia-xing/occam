@@ -160,6 +160,7 @@ data VisitorState = VisitorState
     , vsDuckDBTableSample :: !Bool
     , vsPositionalInputs :: ![ByteSpan]
     , vsMySQLTableAccess :: ![ByteSpan]
+    , vsMariaDBSystemTime :: ![ByteSpan]
     , vsHasFunction :: !Bool
     , vsIgnoredFunctionRoots :: ![ByteSpan]
     , vsIgnoredRelationSpans :: ![ByteSpan]
@@ -200,6 +201,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsDuckDBTableSample = False
         , vsPositionalInputs = []
         , vsMySQLTableAccess = []
+        , vsMariaDBSystemTime = []
         , vsHasFunction = False
         , vsIgnoredFunctionRoots = ignoredFnRoots
         , vsIgnoredRelationSpans = []
@@ -963,6 +965,9 @@ visitTableRefFrom mLeftStart ref = do
                         ]
                  in s {vsWholeRows = groupReads ++ vsWholeRows s}
         _ -> pure ()
+    when (nested == 0 && isJust (AST.tableRefSystemTime ref)) $
+        modify' (\s -> s {vsMariaDBSystemTime = locSpan (AST.tableRefSource ref) : vsMariaDBSystemTime s})
+    traverse_ visitLocatedExpr (AST.tableRefSystemTimeExpressions ref)
     forM_ (AST.tableRefSample ref) \(L _ sample) -> case sample of
         AST.DuckDBTableSample _ -> modify' (\s -> s {vsDuckDBTableSample = True})
         _ -> traverse_ visitLocatedExpr (AST.tableSampleExpressions sample)
@@ -1457,52 +1462,58 @@ visitorWholeRows st = recorded ++ duckdbStructRows st ++ unresolved
 visitorReads :: VisitorState -> [ByteSpan] -> Core.ReadMode -> [Core.ReadFact]
 visitorReads st excluded mode =
     [ let cols =
-            if mode `elem` [Core.ReadRowCount, Core.ReadRowExistence] || readMode == Core.ReadMySQLTableAccess
+            if mode `elem` [Core.ReadRowCount, Core.ReadRowExistence] || readsWholeHistory readMode
                 then []
                 else relationColumns ref usage (vsColumns st) wholeRows (vsAliases st)
-          readMode = inputReadMode st mode positional usage
+          readMode = readModeFor usage
        in Core.ReadFact ref readMode cols (relOnly usage)
     | (ref, usage) <- visitorRelations st excluded
     ]
     where
         wholeRows = visitorWholeRows st
-        positional = isPositionalInput st
+        readModeFor = inputReadMode st mode
 
 {- | Keep history-sensitive source reads for evaluation of ordinary views.
 MySQL table modifiers can also bind a partition or index during definition.
 -}
 visitorViewSources :: VisitorState -> [ByteSpan] -> [Core.ReadFact]
 visitorViewSources st excluded =
-    [ if Core.readMode r `elem` [Core.ReadPositionalInput, Core.ReadMySQLTableAccess]
+    [ if Core.readMode r
+        `elem` [Core.ReadPositionalInput, Core.ReadMySQLTableAccess, Core.ReadMariaDBSystemTime]
         then r
         else r {Core.readMode = Core.ReadSchema}
     | r <- visitorReads st excluded Core.ReadData
     ]
 
-{- | Inputs are both sides of PASTE up to its right factor, including reads
-within derived tables. A participating CTE may depend on other CTEs outside
-those spans; preserve the reads of this statement rather than guessing that
-binding's transitive query lineage.
+{- | A marked input includes reads inside its derived query. A participating
+CTE can depend on other CTEs outside those spans; preserve the statement's
+physical reads without guessing transitive CTE binding.
 -}
-isPositionalInput :: VisitorState -> RelationUse -> Bool
-isPositionalInput st
-    | null scopes = const False
+withinHistoryInputs :: [ByteSpan] -> VisitorState -> RelationUse -> Bool
+withinHistoryInputs spans st
+    | null spans = const False
     | any (\u -> relIsCte u && inside u) (vsRelations st) = const True
     | otherwise = inside
     where
-        scopes = vsPositionalInputs st
         inside usage =
             let ByteSpan start end = relSpan usage
              in relSpan usage == ByteSpan 0 0
-                    || any (\(ByteSpan a b) -> a <= start && end <= b) scopes
+                    || any (\(ByteSpan a b) -> a <= start && end <= b) spans
 
-inputReadMode ::
-    VisitorState -> Core.ReadMode -> (RelationUse -> Bool) -> RelationUse -> Core.ReadMode
-inputReadMode st mode positional usage
-    | mode == Core.ReadSchema = mode
-    | relSpan usage `elem` vsMySQLTableAccess st = Core.ReadMySQLTableAccess
-    | positional usage = Core.ReadPositionalInput
-    | otherwise = mode
+inputReadMode :: VisitorState -> Core.ReadMode -> RelationUse -> Core.ReadMode
+inputReadMode st mode = pick
+    where
+        temporal = withinHistoryInputs (vsMariaDBSystemTime st) st
+        positional = withinHistoryInputs (vsPositionalInputs st) st
+        pick usage
+            | mode == Core.ReadSchema = mode
+            | temporal usage = Core.ReadMariaDBSystemTime
+            | relSpan usage `elem` vsMySQLTableAccess st = Core.ReadMySQLTableAccess
+            | positional usage = Core.ReadPositionalInput
+            | otherwise = mode
+
+readsWholeHistory :: Core.ReadMode -> Bool
+readsWholeHistory mode = elem mode [Core.ReadMySQLTableAccess, Core.ReadMariaDBSystemTime]
 
 -- | Deduplicated user type\/domain names collected from casts and special built-in types.
 visitorTypeNames :: VisitorState -> [Core.Name]
@@ -1515,10 +1526,10 @@ updateVisitorReads st excluded targetSpans isAll mode =
     mapMaybe build (visitorRelations st excluded)
     where
         wholeRows = visitorWholeRows st
-        positional = isPositionalInput st
+        readModeFor = inputReadMode st mode
         build (ref, usage) =
-            let readMode = inputReadMode st mode positional usage
-                isWholeRow = readMode == Core.ReadMySQLTableAccess || relationWholeRow ref usage wholeRows (vsAliases st)
+            let readMode = readModeFor usage
+                isWholeRow = readsWholeHistory readMode || relationWholeRow ref usage wholeRows (vsAliases st)
                 cols = if isWholeRow then [] else relationColumns ref usage (vsColumns st) wholeRows (vsAliases st)
              in if isAll && relSpan usage `elem` targetSpans && null cols && not isWholeRow
                     then Nothing
@@ -1584,6 +1595,7 @@ isPlainTableRef :: AST.TableRef -> Bool
 isPlainTableRef tr =
     isNothing (AST.tableRefSample tr)
         && not (AST.tableRefFinal tr)
+        && isNothing (AST.tableRefSystemTime tr)
         && not (AST.tableRefHasMySQLModifiers tr)
         && case locValue (AST.tableRefSource tr) of
             AST.TableSourceName _ -> True
@@ -1611,6 +1623,7 @@ classifyQueryReadMode ctx query st
         || vsUnmodeledTableSource st
         || not (null (vsUnmodeledRelationSpans st))
         || not (null (vsMySQLTableAccess st))
+        || not (null (vsMariaDBSystemTime st))
         || length (vsRelations st) /= 1 =
         Core.ReadData
     | AST.QueryBodySelect sc <- locValue (AST.queryBody query) =
@@ -1743,7 +1756,8 @@ extractViewLineage ctx query mExplicitCols visitor excluded
         || AST.queryHasLimitWithTies query
         || (ctxDialect ctx == ClickHouse && AST.queryHasFetchOrRowOffset query)
         || not (null (vsPositionalInputs visitor))
-        || not (null (vsMySQLTableAccess visitor)) =
+        || not (null (vsMySQLTableAccess visitor))
+        || not (null (vsMariaDBSystemTime visitor)) =
         ([], [])
     | AST.QueryBodySelect sc <- locValue (AST.queryBody query)
     , Just (AST.FromClause fromRefs) <- AST.selectFrom sc

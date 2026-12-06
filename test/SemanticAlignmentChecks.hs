@@ -37,7 +37,7 @@ import Occam.Core (
     DeleteScope (..),
     Ident (..),
     ReadFact (readColumns, readMode, readSource),
-    ReadMode (ReadData, ReadMySQLTableAccess, ReadPositionalInput, ReadSchema),
+    ReadMode (ReadData, ReadMariaDBSystemTime, ReadMySQLTableAccess, ReadPositionalInput, ReadSchema),
     RenameOp (..),
     ScopedBarrier (barrierReason, barrierScope),
     SemanticFacts (..),
@@ -92,6 +92,7 @@ tests extraOracles =
           , postgresSemanticTests
           , postgresRowsFromModelTests
           , mariadbCycleRestrictModelTests
+          , mariaSystemTimeModelTests
           , mysqlFamilyTemporaryRollbackTests
           , mysqlFamilyEngineRollbackTests
           , mysqlFamilyExecutableCommentTests
@@ -2467,6 +2468,80 @@ limitedDeleteDependencyTests =
                         assertBool "limited DELETE keeps the surviving row's UPDATE" (IntSet.member 3 deps)
         | dialect <- [MySQL, MariaDB, SQLite]
         ]
+
+mariaSystemTimeModelTests :: TestTree
+mariaSystemTimeModelTests =
+    testGroup
+        "MariaDB FOR SYSTEM_TIME dependencies"
+        [ testCase "an overwritten value remains a historical dependency, not a live read" $ do
+            let historic =
+                    BSC.unlines (fixture ++ ["SELECT v FROM h FOR SYSTEM_TIME AS OF TIMESTAMP '2025-01-01 00:00:15';"])
+                live = BSC.unlines (fixture ++ ["SELECT v FROM h;"])
+            (parsed, graph, keepHistory, _) <- parseAndSlice MariaDB historic 6
+            facts <- singleUnitFacts parsed 6
+            assertEqual
+                "whole source history, not just the live v frontier"
+                [("h", ReadMariaDBSystemTime, [])]
+                (readShape facts)
+            assertBool "known physical history stays relation-scoped" (not (graphHasGlobalBarrier graph))
+            assertEqual "preserve overwritten UPDATE; drop noise" [1, 2, 3, 4, 6] (IntSet.toList keepHistory)
+            (_, _, keepLive, _) <- parseAndSlice MariaDB live 6
+            assertBool "live frontier can discard the overwritten write" (not (IntSet.member 3 keepLive))
+        , testCase "both stored and caller-applied history flow through views" $
+            forM_ [True, False] $ \stored -> do
+                let clock = " FOR SYSTEM_TIME AS OF '2025-01-01 00:00:15'"
+                    definition = "CREATE VIEW hv AS SELECT v FROM h" <> (if stored then clock else "") <> ";"
+                    query = "SELECT v FROM hv" <> (if stored then "" else clock) <> ";"
+                    sql = BSC.unlines (take 2 fixture ++ [definition] ++ drop 2 fixture ++ [query])
+                (parsed, graph, deps, _) <- parseAndSlice MariaDB sql 7
+                facts <- singleUnitFacts parsed 3
+                case [v | DefineViewOp v <- factOps facts] of
+                    [v] -> do
+                        assertEqual
+                            "stored view retains its source observation"
+                            [if stored then ReadMariaDBSystemTime else ReadSchema]
+                            (map readMode (viewSources v))
+                        when stored $
+                            assertEqual "historical reads must not narrow to a live output column" [] (viewColumnLineage v)
+                    other -> assertFailure (show other)
+                assertBool "known view history stays scoped" (not (graphHasGlobalBarrier graph))
+                assertEqual
+                    "retain writes after definition but drop unrelated DDL"
+                    [1, 2, 3, 4, 5, 7]
+                    (IntSet.toList deps)
+        , testCase "defining a historical view does not execute its stored scan" $ do
+            let definition = "CREATE VIEW hv AS SELECT v FROM h FOR SYSTEM_TIME ALL;"
+                sql = BSC.unlines (take 2 fixture ++ [definition])
+            (_, _, deps, _) <- parseAndSlice MariaDB sql 3
+            assertEqual "keep the underlying schema without reading history yet" [1, 3] (IntSet.toList deps)
+        , testCase "derived and CTE inputs retain history; scalar point subqueries keep their own reads" $ do
+            let prefix =
+                    BSC.unlines
+                        (fixture ++ ["CREATE TABLE cfg(c DATETIME);", "INSERT INTO cfg VALUES ('2025-01-01 00:00:15');"])
+                clauses =
+                    [ "SELECT v FROM (SELECT v FROM h) FOR SYSTEM_TIME AS OF (SELECT c FROM cfg) a;"
+                    , "WITH a AS (SELECT v FROM h) SELECT v FROM a FOR SYSTEM_TIME AS OF (SELECT c FROM cfg);"
+                    ]
+            forM_ clauses $ \query -> do
+                (parsed, _, deps, _) <- parseAndSlice MariaDB (prefix <> query) 8
+                facts <- singleUnitFacts parsed 8
+                let modes = Map.fromList [(n, m) | (n, m, _) <- readShape facts]
+                assertEqual "physical input h carries history" (Just ReadMariaDBSystemTime) (Map.lookup "h" modes)
+                assertBool "time point retains cfg" (Map.member "cfg" modes)
+                assertEqual
+                    "retain older h write, point setup but not unrelated table"
+                    [1, 2, 3, 4, 6, 7, 8]
+                    (IntSet.toList deps)
+        ]
+    where
+        fixture =
+            [ "CREATE TABLE h(id INT PRIMARY KEY,v INT) ENGINE=InnoDB WITH SYSTEM VERSIONING;"
+            , "INSERT INTO h VALUES(1,10);"
+            , "UPDATE h SET v=20;"
+            , "UPDATE h SET v=30;"
+            , "CREATE TABLE noise(x INT);"
+            ]
+        readShape facts = [(nameText (nameRefName (readSource r)), readMode r, readColumns r) | ReadOp r <- factOps facts]
 
 mariadbCycleRestrictModelTests :: TestTree
 mariadbCycleRestrictModelTests =

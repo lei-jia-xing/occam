@@ -435,7 +435,8 @@ visitQuerySeq ctx q st0 =
         visitTableRefSeq acc r =
             let a1 = visitTableSourceSeq acc (locValue (AST.tableRefSource r))
                 a2 = maybe a1 (visitSampleSeq a1 . locValue) (AST.tableRefSample r)
-             in Foldable.foldl' visitJoinSeq a2 (AST.tableRefJoins r)
+                a3 = Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a) a2 (AST.tableRefSystemTimeExpressions r)
+             in Foldable.foldl' visitJoinSeq a3 (AST.tableRefJoins r)
         visitTableSourceSeq acc = \case
             AST.TableSourceName _ -> acc
             AST.TableSourceSubquery (L _ iq) -> visitQuerySeq ctx iq acc

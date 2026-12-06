@@ -166,6 +166,20 @@ tests =
             (_, plain) <- firstUnitEdits MySQL False "SELECT * FROM (SELECT 1 AS a) q;"
             _ <- requireEdit "unwrap-derived-query" plain
             pure ()
+        , testCase "MariaDB FOR SYSTEM_TIME edit keeps the temporal factor boundary" $ do
+            let query =
+                    "SELECT q.v FROM a LEFT JOIN h FOR SYSTEM_TIME AS OF (SELECT '2025-01-01') q ON a.i=q.i;"
+            (_, edits) <- firstUnitEdits MariaDB False query
+            assertBool
+                "do not cut a temporal factor before its suffix/alias"
+                (not (any ((== "remove-join") . parserEditLabel) edits))
+            inner <- requireEdit "simplify-scalar-subquery" edits
+            candidate <- applyEdit query inner
+            assertEqual
+                "historical expression edits do not detach the temporal clause"
+                "SELECT q.v FROM a LEFT JOIN h FOR SYSTEM_TIME AS OF '2025-01-01' q ON a.i=q.i;"
+                candidate
+            assertReparses MariaDB query "simplify-scalar-subquery" candidate
         , testCase "MariaDB CYCLE RESTRICT keeps the recursive body and removes a whole CTE" $ do
             let cte = "r(n,k) AS (SELECT 1,0 UNION ALL SELECT n+1,2-n FROM r WHERE n<4)"
                 suffix = "CYCLE k RESTRICT"
