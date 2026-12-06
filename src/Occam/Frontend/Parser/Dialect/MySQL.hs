@@ -39,8 +39,7 @@ mysqlGrammar =
                 }
         , gramDml =
             (gramDml mysqlFamilyGrammar)
-                { dmlLeadingWith = Set.fromList [WithUpdate, WithDelete]
-                , dmlInsertValuesRowAlias = Native
+                { dmlInsertValuesRowAlias = Native
                 , dmlInsertRowStyle = ValuesMySQLRowKeyword
                 }
         , gramUtility =

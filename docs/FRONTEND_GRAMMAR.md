@@ -75,7 +75,7 @@ from these releases:
 | --- | --- | --- |
 | PostgreSQL 18 | `REL_18_0` | <https://www.postgresql.org/docs/18/sql-commands.html> |
 | MySQL 8.4 | `mysql-8.4.11` | <https://dev.mysql.com/doc/refman/8.4/en/sql-statements.html> |
-| MariaDB 11.4 | `mariadb-11.4.13` | <https://mariadb.com/kb/en/sql-statements/> |
+| MariaDB 13.1 GA | `mariadb-13.1.2` | <https://mariadb.com/kb/en/sql-statements/> |
 | SQLite 3.53 | `version-3.53.3` | <https://www.sqlite.org/lang.html> |
 | DuckDB 1.5 | `v1.5.5` | <https://duckdb.org/docs/1.5/sql/statements/overview> |
 | ClickHouse 26.8 LTS | `v26.8.7.19-lts` | <https://clickhouse.com/docs/reference/syntax.md> |
@@ -237,10 +237,11 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
 
 ### MariaDB
 
-- MariaDB 11.4 supports `WITH` on queries, including the source query after
-  an `INSERT` or `REPLACE` target. It does not permit a statement-leading
-  `WITH` before those verbs or before `UPDATE`/`DELETE`. The latter
-  placement was introduced in MariaDB 12.3.
+- MariaDB's current GA profile allows a statement-leading `WITH` before
+  `SELECT`, `UPDATE`, and `DELETE`; the two DML forms were introduced in
+  MariaDB 12.3. Like MySQL, MariaDB places a `WITH` for `INSERT` or
+  `REPLACE` at the beginning of the source query after the target and
+  rejects a statement-leading `WITH` before those verbs.
 - Same statement families as MySQL, with MariaDB extensions: `TABLE t`
   queries, `RETURNING` after INSERT/REPLACE and single-table DELETE,
   `GROUP_CONCAT(... SEPARATOR ... [LIMIT ...])`, `PASSWORD()`,
@@ -252,7 +253,7 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   MySQL.
 - Joined UPDATE may use count-only `LIMIT`. A single-table DELETE places
   `LIMIT` before `RETURNING`.
-- The MariaDB 11.4 profile accepts `GROUP BY keys WITH ROLLUP`, not
+- The MariaDB profile accepts `GROUP BY keys WITH ROLLUP`, not
   MySQL's prefix `ROLLUP(keys)`. Individual grouping keys may use `ASC`
   or `DESC`; the same SELECT cannot use query-level `ORDER BY` with
   `WITH ROLLUP`. Bare parentheses do not create a separate sort scope.
@@ -482,7 +483,9 @@ Dockerfiles and zero test-oracle linkage in production binaries.
   ClickHouse `26.8.7.19-lts` (`clickhouse format --multiquery`), MySQL
   `8.4.11`, and MariaDB `11.4.13` (unix-socket `mysqld`/`mariadbd` daemons
   queried via `dlopen libmariadb.so.3` plus client CLI for `DELIMITER` scripts),
-  without Dockerfiles or C oracle linkage in production binaries.
+  without Dockerfiles or C oracle linkage in production binaries. The
+  bundled MariaDB 11.4 engine predates leading `WITH UPDATE/DELETE`;
+  use MariaDB 13.1.2 to check those forms against a server.
 - `test/FrontendChecks.hs` covers span/UTF-8 boundaries, lexer dialect
   isolation, splitter boundaries/DELIMITER, and oracle-proof parity.
 - `test/FrontendSeedChecks.hs` runs the 6-dialect seed matrix (`172` cases /

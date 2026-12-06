@@ -640,15 +640,16 @@ mysqlFamilyWithPlacementTests =
             forM_ [mysqlProfile, mariadbProfile] $ \profile ->
                 forM_ ["iNsErT", "rEpLaCe"] $ \verb ->
                     rejectLeading profile verb " INTO t SELECT id FROM c;"
-        , testCase "only MySQL 8.4 accepts statement-leading WITH for UPDATE and DELETE" $ do
-            rejectLeading mariadbProfile "uPdAtE" " t SET id=(SELECT id FROM c);"
-            rejectLeading mariadbProfile "dElEtE" " FROM t WHERE id IN (SELECT id FROM c);"
-            parseSingle mysqlProfile (prefix <> "UPDATE t SET id=(SELECT id FROM c);") >>= \case
-                L _ (StatementUpdate (L _ upd)) -> checkWith (prefix <> "UPDATE") (updateWith upd)
-                other -> assertFailure (show other)
-            parseSingle mysqlProfile (prefix <> "DELETE FROM t WHERE id IN (SELECT id FROM c);") >>= \case
-                L _ (StatementDelete (L _ del)) -> checkWith (prefix <> "DELETE") (deleteWith del)
-                other -> assertFailure (show other)
+        , testCase "UPDATE and DELETE accept statement-leading WITH in both profiles" $
+            forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                let updateSql = prefix <> "uPdAtE t SET id=(SELECT id FROM c);"
+                    deleteSql = prefix <> "dElEtE FROM t WHERE id IN (SELECT id FROM c);"
+                parseSingle profile updateSql >>= \case
+                    L _ (StatementUpdate (L _ upd)) -> checkWith updateSql (updateWith upd)
+                    other -> assertFailure (show other)
+                parseSingle profile deleteSql >>= \case
+                    L _ (StatementDelete (L _ del)) -> checkWith deleteSql (deleteWith del)
+                    other -> assertFailure (show other)
         , testCase "WITH after the target belongs to the INSERT or REPLACE source query" $
             forM_ [mysqlProfile, mariadbProfile] $ \profile ->
                 forM_ [("INSERT", False), ("REPLACE", True)] $ \(verb, replace) -> do
