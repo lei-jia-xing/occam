@@ -195,13 +195,16 @@ data CteSearch = CteSearch !CteSearchOrder ![Located NamePart] !(Located NamePar
 data CteSearchOrder = CteSearchBreadthFirst | CteSearchDepthFirst
     deriving (Eq, Show)
 
--- | PostgreSQL recursive cycle detection and its two generated output columns.
-data CteCycle = CteCycle
-    { cteCycleKeys :: ![Located NamePart]
-    , cteCycleMark :: !(Located NamePart)
-    , cteCycleValues :: !(Maybe (Located Expr, Located Expr))
-    , cteCyclePath :: !(Located NamePart)
-    }
+{- | PostgreSQL adds a mark and path to the output; MariaDB restricts
+repeated keys without adding either column.
+-}
+data CteCycle
+    = PostgreSQLCteCycle
+        ![Located NamePart]
+        !(Located NamePart)
+        !(Maybe (Located Expr, Located Expr))
+        !(Located NamePart)
+    | MariaDBCteCycleRestrict !(NonEmpty (Located NamePart))
     deriving (Eq, Show)
 
 -- | Optional request to materialize or avoid materializing a CTE.

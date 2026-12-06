@@ -134,7 +134,7 @@ postgresqlGrammar =
                 , qrySelectIntoMode = SelectIntoTable
                 , qryFetchStyle = FetchOnlyOrWithTies
                 , qryTailStyle = TailPostgreSQL
-                , qryCteSearchCycle = Native
+                , qryCteTraversal = CteTraversalPostgreSQL
                 , qryRowLocking =
                     RowLockingGrammar
                         { lockSupported = Native

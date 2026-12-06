@@ -238,9 +238,14 @@ withClauseEdits (L withSp withClause) = do
 -- | Traverse CTE bodies inside a WITH clause.
 visitWithClause :: (Located AST.Statement -> EditM ()) -> Located AST.WithClause -> EditM ()
 visitWithClause visitStmt (L _ withClause) =
-    forM_ (AST.withCtes withClause) \(L _ cte) -> case locValue (AST.cteBody cte) of
-        AST.CteQuery inner -> visitQuery visitStmt False inner
-        AST.CteStatement stmt -> visitStmt stmt
+    forM_ (AST.withCtes withClause) \(L _ cte) -> case AST.cteCycle cte of
+        -- The declared key names refer to positions shared by the anchor
+        -- and recursive arms. Do not offer independent edits inside that
+        -- body; whole-CTE removal still owns the complete clause span.
+        Just (L _ AST.MariaDBCteCycleRestrict {}) -> pure ()
+        _ -> case locValue (AST.cteBody cte) of
+            AST.CteQuery inner -> visitQuery visitStmt False inner
+            AST.CteStatement stmt -> visitStmt stmt
 
 limitAndOffsetEdits ::
     Maybe (Int, Int) ->

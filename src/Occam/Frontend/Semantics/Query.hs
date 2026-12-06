@@ -766,6 +766,8 @@ visitSet stmt =
 
 visitWithCteBody :: AST.Cte -> VisitM ()
 visitWithCteBody cte = case locValue (AST.cteBody cte) of
+    -- Visit every output position of every arm: CYCLE keys can affect
+    -- the result even when the CTE's consumer does not project them.
     AST.CteQuery (L _ q) -> visitQuery q
     AST.CteStatement (L _ s) -> visitStatement s
 

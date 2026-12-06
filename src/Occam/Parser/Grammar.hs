@@ -34,6 +34,7 @@ module Occam.Parser.Grammar (
     ValuesRowStyle (..),
     TableValuedFuncPolicy (..),
     QueryGrammar (..),
+    CteTraversalStyle (..),
     QueryTailStyle (..),
     TableSampleStyle (..),
     SetOperationStyle (..),
@@ -448,6 +449,13 @@ data TableSampleStyle
 data SetOperationStyle = SetOperationsStandard | SetOperationsSQLite | SetOperationsDuckDB
     deriving (Eq, Ord, Show)
 
+-- | SEARCH and CYCLE spell different CTE output semantics across dialects.
+data CteTraversalStyle
+    = CteTraversalNone
+    | CteTraversalPostgreSQL
+    | CteTraversalMariaDB
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
 {- | Declarative @SELECT@ / @VALUES@ / @JOIN@ / @FROM@ grammar rules.
 Upstream doc: https://www.postgresql.org/docs/18/sql-select.html
 Upstream source: REL_18_0 gram.y#L12823,#L13011; mysql-8.4.11 sql_yacc.yy#L9672; mariadb-11.4.13 sql_yacc.yy#L8657; version-3.53.3 parse.y#L609; v1.5.5 parser.cpp#L221; v26.8.7.19-lts ParserSelectQuery.cpp#L249,#L536,#L653
@@ -478,7 +486,7 @@ data QueryGrammar = QueryGrammar
     , qryEmptySelectList :: !Support
     , qryCteMaterialized :: !Support
     , qryCteNotMaterialized :: !Support
-    , qryCteSearchCycle :: !Support
+    , qryCteTraversal :: !CteTraversalStyle
     , qryIndexedBy :: !Support
     , qryMySQLTableModifiers :: !Support
     , qryJoinPositional :: !Support
@@ -1144,7 +1152,7 @@ defaultBaseGrammar =
                 , qryEmptySelectList = Unsupported
                 , qryCteMaterialized = Unsupported
                 , qryCteNotMaterialized = Unsupported
-                , qryCteSearchCycle = Unsupported
+                , qryCteTraversal = CteTraversalNone
                 , qryIndexedBy = Unsupported
                 , qryMySQLTableModifiers = Unsupported
                 , qryJoinPositional = Unsupported
