@@ -163,6 +163,7 @@ postgresqlGrammar =
                 , dmlInsertOverriding = Native
                 , dmlReturningAliases = Native
                 , dmlTupleAssignment = Native
+                , dmlAssignmentTargetStyle = AssignmentPostgreSQLPath
                 , dmlOnConflictOnConstraint = Native
                 , dmlReturning = Native
                 , dmlUpdateReturning = Native

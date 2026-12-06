@@ -93,6 +93,7 @@ tests =
         , mysqlFamilyWithPlacementTests
         , sqlitePragmaAndVirtualTableTests
         , postgresRulePartitionAndOnlyTests
+        , postgresAssignmentTargetTests
         , duckdbSemanticsTests
         , clickhouseSemanticsTests
         , builtinFunctionSemanticsTests
@@ -752,6 +753,113 @@ sqlitePragmaAndVirtualTableTests =
 -- ---------------------------------------------------------------------------
 -- 6. PostgreSQL Rules, Partitioning, ONLY, Writable CTEs, DEFAULT, Constraints
 -- ---------------------------------------------------------------------------
+
+postgresAssignmentTargetTests :: TestTree
+postgresAssignmentTargetTests =
+    testGroup
+        "PostgreSQL assignment targets"
+        [ testCase "a path writes the root column and reads the old value and bound" $ do
+            facts <-
+                parseSingleFacts PostgreSQL "UPDATE ONLY t AS u SET (t.a[(SELECT pos FROM cfg)], p.x) = ROW(7,8);"
+            case writeFacts facts of
+                [w] -> do
+                    assertEqual "resolved update table" (plainRef [Ident "t"]) (dataWriteTarget w)
+                    assertEqual "root columns, never field names" [Ident "t", Ident "p"] (dataWriteUnqualifiedColumns w)
+                    assertEqual "WHERE-free update still visits every row" (UpdateWrite UpdateAllRows) (dataWriteKind w)
+                    assertBool "old values are read from the ONLY target" $
+                        any
+                            (\r -> readSource r == plainRef [Ident "t"] && readOnly r && readColumns r == [Ident "t", Ident "p"])
+                            (dataWriteReads w)
+                    assertRead w "cfg" "pos"
+                other -> assertFailure (show other)
+        , testCase "the UPDATE target is not rebound to a same-named FROM table" $ do
+            facts <-
+                parseSingleFacts PostgreSQL "UPDATE t SET a[1]=7 FROM other.t WHERE public.t.id=other.t.id;"
+            case writeFacts facts of
+                [w] -> do
+                    assertEqual "actual UPDATE target" (plainRef [Ident "t"]) (dataWriteTarget w)
+                    assertRead w "t" "a"
+                    assertRead w "t" "id"
+                other -> assertFailure (show other)
+        , testCase "ON CONFLICT and MERGE retain old roots and bound expressions" $ do
+            let cases =
+                    [ "INSERT INTO t(id) VALUES(1) ON CONFLICT(id) DO UPDATE SET a[(SELECT pos FROM cfg)]=8;"
+                    , "MERGE INTO t USING cfg ON t.id=cfg.id WHEN MATCHED THEN UPDATE SET a[cfg.pos]=8;"
+                    ]
+            forM_ cases $ \sql -> do
+                facts <- parseSingleFacts PostgreSQL sql
+                case writeFacts facts of
+                    [w] -> do
+                        assertRead w "t" "a"
+                        assertRead w "cfg" "pos"
+                    other -> assertFailure (show other)
+        , testCase "a same-named CTE does not hide UPDATE or MERGE predicate reads"
+            $ forM_
+                [ "WITH t AS (SELECT 1 AS pos) UPDATE t SET a[(SELECT pos FROM t)]=7 WHERE p;"
+                , "WITH t AS (SELECT 99 AS ignored) MERGE INTO t AS dst USING (SELECT 1 AS id) AS src ON dst.id=src.id WHEN MATCHED AND dst.p THEN UPDATE SET a[1]=7;"
+                ]
+            $ \stmt -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(id INT,p BOOLEAN,a INT[]);"
+                            , "INSERT INTO t VALUES(1,FALSE,ARRAY[1,2]);"
+                            , "UPDATE t SET p=TRUE;"
+                            , stmt
+                            , "SELECT a FROM t;"
+                            ]
+                assertSliceStatements sql 5 [1, 2, 3, 4, 5]
+        , testCase "conflict keys do not narrow a whole-row bound read" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(id INT PRIMARY KEY,n INT,a INT[]);"
+                        , "INSERT INTO t VALUES(1,1,ARRAY[1,2]);"
+                        , "UPDATE t SET n=2 WHERE id=1;"
+                        , "INSERT INTO t(id) VALUES(1) ON CONFLICT(id) DO UPDATE SET a[(SELECT x.n FROM (SELECT * FROM t WHERE id=1) x)]=7;"
+                        , "SELECT a FROM t;"
+                        ]
+            assertSliceStatements sql 5 [1, 2, 3, 4, 5]
+        , testCase "a conflict bound can read the aliased old composite row" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(id INT PRIMARY KEY,n INT,a INT[]);"
+                        , "INSERT INTO t VALUES(1,1,ARRAY[1,2]);"
+                        , "UPDATE t SET n=2;"
+                        , "WITH t AS (SELECT 1) INSERT INTO t AS dst(id) VALUES(1) ON CONFLICT(id) DO UPDATE SET a[(dst.*).n]=7;"
+                        , "SELECT a FROM t;"
+                        ]
+            assertSliceStatements sql 5 [1, 2, 3, 4, 5]
+        , testCase "an unconditional partial update keeps old values and source-bound writes" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(id INT PRIMARY KEY,a INT[]);"
+                        , "INSERT INTO t VALUES(1,ARRAY[1,2]);"
+                        , "UPDATE t SET a=ARRAY[7,8];"
+                        , "CREATE TABLE cfg(pos INT);"
+                        , "INSERT INTO cfg VALUES(1);"
+                        , "UPDATE cfg SET pos=2;"
+                        , "CREATE TABLE noise(x INT);"
+                        , "INSERT INTO noise VALUES(100);"
+                        , "UPDATE t SET a[(SELECT pos FROM cfg)]=9;"
+                        , "SELECT a FROM t;"
+                        ]
+            assertSliceStatements sql 10 [1, 2, 3, 4, 5, 6, 9, 10]
+        ]
+    where
+        assertSliceStatements sql target expected = do
+            parsed <- either (assertFailure . show) pure (parseFrontend (defaultParseOptions PostgreSQL) sql)
+            let units = parsedUnits parsed
+            assertEqual "all statements parse" [] [e | u <- units, Just e <- [unitParseError u]]
+            let graph = analyzeStatements (parsedInitialSession parsed) units
+            assertEqual "material dependencies" (IntSet.fromList expected) (backwardSliceFast target graph)
+        assertRead w table column =
+            assertBool "column retained as a data read" $
+                any
+                    ( \r ->
+                        readSource r == plainRef [Ident table]
+                            && readMode r == ReadData
+                            && Ident column `elem` readColumns r
+                    )
+                    (dataWriteReads w)
 
 postgresRulePartitionAndOnlyTests :: TestTree
 postgresRulePartitionAndOnlyTests =

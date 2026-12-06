@@ -210,7 +210,18 @@ assembleColumnsTests :: TestTree
 assembleColumnsTests =
     testGroup
         "assembleColumns"
-        [ testCase "explicit bundle forms exact joint sites" do
+        [ testCase "PostgreSQL assignment targets retain a bound query's star columns" $ do
+            let sql =
+                    "CREATE TABLE t(a INT[]); INSERT INTO t VALUES (ARRAY[1,2]); "
+                        <> "CREATE TABLE cfg(p INT,spare INT); INSERT INTO cfg VALUES(1,99); "
+                        <> "UPDATE t SET a[(SELECT q.p FROM (SELECT * FROM cfg) q)]=7; SELECT a FROM t;"
+            (_, targets) <- parseAndAssemble PostgreSQL sql
+            spare <- findTarget targets "spare"
+            assertEqual
+                "nested star stays visible to column editing"
+                (Just "column-star-projection")
+                (targetBlocked spare)
+        , testCase "explicit bundle forms exact joint sites" do
             let sql =
                     "CREATE TABLE t(a INT, b INT);\nINSERT INTO t(a, b) VALUES (1, 10), (3, 20);\nSELECT a FROM t ORDER BY a;"
             (_, targets) <- parseAndAssemble SQLite sql

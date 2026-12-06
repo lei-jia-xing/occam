@@ -22,6 +22,8 @@ import Occam.Frontend.Edits.Core (
     clauseEditComplete,
     clauseEditRange,
     listEdits,
+    mapEmittedEdits,
+    separateDeletionTokens,
  )
 import Occam.Frontend.Edits.DDL (visitAlterStmt, visitCreateStmt)
 import Occam.Frontend.Edits.Expr (addScalarEdit, exprSpan, visitExpr)
@@ -43,6 +45,7 @@ import Occam.Frontend.Edits.Tokens (
  )
 import Occam.Frontend.Lexer (LiteralKind (..), Token (..), asciiEqCI)
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
+import Occam.Parser.Types (SQLDialect (PostgreSQL))
 
 -- | Traverse a top-level statement, emitting all non-column edits.
 visitStatement :: AST.Statement -> EditM ()
@@ -82,7 +85,7 @@ visitStatementAt isNested stmt = do
                         forM_ (valuesRowSpans ti keywordEnd insEnd (length rows)) \spans ->
                             listEdits "remove-values_row" (zip rows spans) (pure . Just . snd)
                     mapM_ (mapM_ visitE) rows
-                AST.InsertSet assigns -> mapM_ (visitE . AST.assignValue . locValue) assigns
+                AST.InsertSet assigns -> mapM_ (traverse_ visitE . AST.assignmentExpressions . locValue) assigns
                 AST.InsertQuery q -> visitQ q
                 AST.InsertDefaultValues -> pure ()
                 AST.InsertFormat _ _ -> pure ()
@@ -94,18 +97,22 @@ visitStatementAt isNested stmt = do
                 case AST.onConflictAction oc of
                     AST.OnConflictDoNothing -> pure ()
                     AST.OnConflictDoUpdate assigns mWhere -> do
-                        forM_ assigns (visitE . AST.assignValue . locValue)
+                        forM_ assigns (traverse_ visitE . AST.assignmentExpressions . locValue)
                         traverse_ visitE mWhere
             forM_ (AST.insertOnDuplicate ins) $
-                mapM_ (visitE . AST.assignValue . locValue)
+                mapM_ (traverse_ visitE . AST.assignmentExpressions . locValue)
             forM_ (AST.insertReturning ins) (visitE . AST.selectItemExpr . locValue)
         AST.StatementUpdate (L updSp upd) -> do
-            let updAbs@(updStart, _) = absTuple ctx updSp
+            let updAbs@(updStart, updEnd) = absTuple ctx updSp
                 targets = AST.fromItems (AST.updateTargets upd)
                 orderBy = AST.updateOrderBy upd
                 returning = AST.updateReturning upd
             forM_ (AST.updateWith upd) withClauseEdits
-            listEdits "remove-update_assignment" (AST.updateAssignments upd) (pure . assignmentSpan ctx ti)
+            let keepTokenBoundary
+                    | ctxDialect ctx == PostgreSQL = mapEmittedEdits (separateDeletionTokens ti updEnd)
+                    | otherwise = id
+            keepTokenBoundary $
+                listEdits "remove-update_assignment" (AST.updateAssignments upd) (pure . assignmentSpan ctx ti)
             forM_ targets \(L _ tr) ->
                 emitJoinRemovals ti ctx (snd <$> tableFactorSpan ctx ti tr) (AST.tableRefJoins tr)
             forM_ (optionalWhereEdit (AST.updateFilter upd)) \whereExpr ->
@@ -127,7 +134,7 @@ visitStatementAt isNested stmt = do
             -- Visit children in Rust sqlparser Visit order.
             forM_ (AST.updateWith upd) (visitWithClause visitNestedStmt)
             mapM_ (visitTableRef visitQ) targets
-            forM_ (AST.updateAssignments upd) (visitE . AST.assignValue . locValue)
+            forM_ (AST.updateAssignments upd) (traverse_ visitE . AST.assignmentExpressions . locValue)
             forM_ (AST.updateFrom upd) (mapM_ (visitTableRef visitQ) . AST.fromItems)
             traverse_ visitE (AST.dmlFilterWhere (AST.updateFilter upd))
             forM_ returning (visitE . AST.selectItemExpr . locValue)
@@ -174,7 +181,7 @@ visitStatementAt isNested stmt = do
             forM_ (AST.mergeClauses merge) \(L _ mc) -> do
                 traverse_ visitE (AST.mergeClauseCondition mc)
                 case AST.mergeClauseAction mc of
-                    AST.MergeUpdate assigns -> forM_ assigns (visitE . AST.assignValue . locValue)
+                    AST.MergeUpdate assigns -> forM_ assigns (traverse_ visitE . AST.assignmentExpressions . locValue)
                     AST.MergeInsert _ vals -> mapM_ visitE vals
                     AST.MergeInsertDefaultValues -> pure ()
                     AST.MergeDelete -> pure ()

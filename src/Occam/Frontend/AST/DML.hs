@@ -9,9 +9,15 @@ module Occam.Frontend.AST.DML (
     InsertValuesKeyword (..),
     OnConflictClause (..),
     OnConflictAction (..),
+    insertConflictAssignments,
     Assignment (..),
     AssignmentTarget (..),
+    AssignmentColumn (..),
+    AssignmentIndirection (..),
     assignmentTargetNames,
+    assignmentPartialRoots,
+    assignmentTargetExpressions,
+    assignmentExpressions,
     UpdateStmt (..),
     DeleteStmt (..),
     DeleteTarget (..),
@@ -23,6 +29,7 @@ module Occam.Frontend.AST.DML (
     MergeAction (..),
 ) where
 
+import Data.List.NonEmpty (NonEmpty)
 import Data.Maybe (maybeToList)
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
@@ -100,6 +107,15 @@ data OnConflictAction
         !(Maybe (Located Expr))
     deriving (Eq, Show)
 
+-- | Assignments evaluated by a possible ON CONFLICT update.
+insertConflictAssignments :: InsertStmt -> [Located Assignment]
+insertConflictAssignments ins =
+    [ assignment
+    | L _ clause <- insertOnConflict ins
+    , OnConflictDoUpdate assignments _ <- [onConflictAction clause]
+    , assignment <- assignments
+    ]
+
 data Assignment = Assignment
     { assignTarget :: !(Located AssignmentTarget)
     , assignValue :: !(Located Expr)
@@ -107,13 +123,56 @@ data Assignment = Assignment
     deriving (Eq, Show)
 
 -- | One target column or a parenthesized list assigned as a row.
-data AssignmentTarget = AssignColumn !(Located Name) | AssignRow ![Located Name]
+data AssignmentTarget
+    = AssignColumn !(Located AssignmentColumn)
+    | AssignRow ![Located AssignmentColumn]
     deriving (Eq, Show)
 
+{- | In a partial PostgreSQL target the root is a column, never a relation
+qualifier. Other dialects may qualify a plain assignment column.
+-}
+data AssignmentColumn
+    = AssignName !(Located Name)
+    | AssignPath !(Located NamePart) !(NonEmpty (Located AssignmentIndirection))
+    deriving (Eq, Show)
+
+data AssignmentIndirection
+    = AssignField !(Located NamePart)
+    | AssignSubscript !(Located Expr)
+    | AssignSlice !(Maybe (Located Expr)) !(Maybe (Located Expr))
+    deriving (Eq, Show)
+
+assignmentColumnsOf :: Assignment -> [Located AssignmentColumn]
+assignmentColumnsOf assignment = case locValue (assignTarget assignment) of
+    AssignColumn column -> [column]
+    AssignRow columns -> columns
+
 assignmentTargetNames :: Assignment -> [Located Name]
-assignmentTargetNames assignment = case assignTarget assignment of
-    L _ (AssignColumn name) -> [name]
-    L _ (AssignRow names) -> names
+assignmentTargetNames = map (rootName . locValue) . assignmentColumnsOf
+    where
+        rootName (AssignName name) = name
+        rootName (AssignPath root _) = L (locSpan root) (Name [root])
+
+-- | Roots of read-modify-write targets, excluding whole-column writes.
+assignmentPartialRoots :: Assignment -> [Located NamePart]
+assignmentPartialRoots assignment =
+    [root | L _ (AssignPath root _) <- assignmentColumnsOf assignment]
+
+-- | Explicit executable expressions inside the target itself.
+assignmentTargetExpressions :: Assignment -> [Located Expr]
+assignmentTargetExpressions assignment =
+    concat
+        [concatMap (bounds . locValue) path | L _ (AssignPath _ path) <- assignmentColumnsOf assignment]
+    where
+        bounds (AssignField _) = []
+        bounds (AssignSubscript index) = [index]
+        bounds (AssignSlice lower upper) = maybeToList lower ++ maybeToList upper
+
+{- | Expressions evaluated by the assignment (implicit old-column reads are
+resolved separately against the write's target).
+-}
+assignmentExpressions :: Assignment -> [Located Expr]
+assignmentExpressions assignment = assignmentTargetExpressions assignment ++ [assignValue assignment]
 
 -- | UPDATE target, assignments, FROM, WHERE, ORDER BY, LIMIT, and RETURNING.
 data UpdateStmt = UpdateStmt

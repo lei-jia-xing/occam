@@ -352,7 +352,7 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             Foldable.foldl' (flip (collectLocatedExprs depth)) acc rows
         collectAssignments depth assignments acc =
             Foldable.foldl'
-                (\state (L _ asgn) -> collectExpr depth (locValue (AST.assignValue asgn)) state)
+                (\state (L _ asgn) -> collectLocatedExprs depth (AST.assignmentExpressions asgn) state)
                 acc
                 assignments
         collectOrderItems depth items acc =

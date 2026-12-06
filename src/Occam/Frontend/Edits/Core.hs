@@ -19,6 +19,7 @@ module Occam.Frontend.Edits.Core (
     addEditBytesWithFlags,
     markEditsTopProjection,
     mapEmittedEdits,
+    separateDeletionTokens,
     addRecursivePredicateSpans,
     markLastEditRecursiveIf,
     markPositionalJoin,
@@ -57,8 +58,12 @@ import Occam.Frontend.Edits.Tokens (
     findComma,
     firstWordInRange,
     keywordBefore,
+    nextSignificant,
     precedingSpace,
+    previousSignificant,
+    tokenIndexAt,
  )
+import Occam.Frontend.Lexer (Token (..))
 import Occam.Frontend.Span (ByteSpan (..), Located (..), isUtf8Boundary, sliceSpan)
 
 -- | Mutable state threaded through the edit-generation traversal.
@@ -262,6 +267,22 @@ addEditBytesWithFlags start end replacement category tier label isString lowYiel
 -- | Run @action@ and mark every edit emitted during @action@ with 'parserEditTopProjection'.
 markEditsTopProjection :: EditM () -> EditM ()
 markEditsTopProjection = mapEmittedEdits (\e -> e {parserEditTopProjection = True})
+
+{- | Keep surviving tokens distinct when both abut a deletion span.
+A trailing structural delimiter already preserves their boundary.
+-}
+separateDeletionTokens :: TokenIndex -> Int -> ParserEdit -> ParserEdit
+separateDeletionTokens ti unitEnd edit
+    | Just (_, left) <- previousSignificant ti start
+    , spanEnd (locSpan left) == start
+    , Just (_, right) <- nextSignificant ti (tokenIndexAt ti end) unitEnd
+    , spanStart (locSpan right) == end
+    , locValue right `notElem` [TokComma, TokRParen, TokSemicolon] =
+        edit {parserEditReplacement = " "}
+    | otherwise = edit
+    where
+        start = parserEditStart edit
+        end = parserEditEnd edit
 
 -- | Transform just the edits emitted by one action, without changing their order.
 mapEmittedEdits :: (ParserEdit -> ParserEdit) -> EditM () -> EditM ()

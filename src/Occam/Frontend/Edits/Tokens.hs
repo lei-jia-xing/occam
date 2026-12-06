@@ -15,6 +15,7 @@ module Occam.Frontend.Edits.Tokens (
 
     -- * Indexed lookups
     partitionPoint,
+    tokenIndexAt,
     nextSignificant,
     previousSignificant,
     matchingParentheses,
@@ -59,6 +60,10 @@ data TokenIndex = TokenIndex
     , tiParens :: !(Vector (Maybe ByteSpan))
     -- ^ For each '(' or ')' token index, the full @[openStart, closeEnd)@ span of its matched pair.
     }
+
+-- | Index of the first token starting at or after a source offset.
+tokenIndexAt :: TokenIndex -> Int -> Int
+tokenIndexAt ti offset = partitionPoint (\tok -> spanStart (locSpan tok) < offset) (tiTokens ti)
 
 -- | Build a 'TokenIndex' from a unit's token slice, shifting spans by @shift@.
 buildTokenIndex :: Int -> Vector SpannedToken -> TokenIndex

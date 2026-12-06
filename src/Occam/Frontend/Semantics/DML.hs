@@ -144,7 +144,9 @@ conflictReadColumns ctx occ =
         updateCols = case AST.onConflictAction occ of
             AST.OnConflictDoNothing -> []
             AST.OnConflictDoUpdate assigns mSel ->
-                concatMap (conflictExprColumns ctx . locValue . AST.assignValue . locValue) assigns
+                concatMap
+                    (concatMap (conflictExprColumns ctx . locValue) . AST.assignmentExpressions . locValue)
+                    assigns
                     ++ maybe [] (conflictExprColumns ctx . locValue) mSel
      in dedupPreserve (arbiterCols ++ predCols ++ updateCols)
 
@@ -162,9 +164,13 @@ duplicateReadColumns ctx ins assigns =
 mergeTargetReads :: [Core.ReadFact] -> Core.NameRef -> [Core.Ident] -> [Core.ReadFact]
 mergeTargetReads reads0 target extra
     | null extra = reads0
+    -- An empty ReadData list keeps the whole row in the graph. Retain that
+    -- read and independently record named columns for column edit analysis.
+    | any (\r -> matchesTarget r && null (Core.readColumns r)) reads0 = reads0 ++ [extraRead]
     | any matchesTarget reads0 = map extendMatching reads0
-    | otherwise = reads0 ++ [Core.ReadFact target Core.ReadData extra False]
+    | otherwise = reads0 ++ [extraRead]
     where
+        extraRead = Core.ReadFact target Core.ReadData extra False
         matchesTarget r = Core.readMode r == Core.ReadData && Core.readSource r == target
         extendMatching r
             | matchesTarget r =
@@ -183,6 +189,25 @@ unknownDmlBarrier ctx sp =
         Core.GlobalScope
         Core.UnknownDMLBarrier
         (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))
+
+{- | Partial updates preserve the parts they do not assign. Read their roots
+from the actual write relation, independently of aliases and FROM inputs.
+-}
+readPartialAssignmentRoots ::
+    AnalysisContext ->
+    Core.NameRef ->
+    Bool ->
+    [Located AST.Assignment] ->
+    [Core.ReadFact] ->
+    [Core.ReadFact]
+readPartialAssignmentRoots ctx target only assignments priorReads =
+    case dedupPreserve
+        [ canonicalIdent ctx IdentColumn (locValue root)
+        | L _ a <- assignments
+        , root <- AST.assignmentPartialRoots a
+        ] of
+        [] -> priorReads
+        columns -> Core.ReadFact target Core.ReadData columns only : priorReads
 
 -- | Merge nested facts and outer writes in their CTE-sensitive execution order.
 mergeNestedWithWrites ::
@@ -207,7 +232,16 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
      in case relationRef ctx tblName of
             Nothing -> appendFactBarriers [unknownDmlBarrier ctx tblSpan] baseFacts
             Just target ->
-                let reads0 = visitorReads visitor excluded Core.ReadData
+                let conflictAssignments = AST.insertConflictAssignments ins
+                    partialConflict =
+                        ctxDialect ctx == PostgreSQL
+                            && any (not . null . AST.assignmentPartialRoots . locValue) conflictAssignments
+                    -- Omit an unreferenced write target, but retain columns
+                    -- and a composite old-row reference used in SET bounds.
+                    reads0 =
+                        if partialConflict
+                            then updateVisitorReads visitor [] [tblSpan] True Core.ReadData
+                            else visitorReads visitor excluded Core.ReadData
                     conflictReads = concatMap (conflictReadColumns ctx . locValue) (AST.insertOnConflict ins)
                     duplicateReads = maybe [] (duplicateReadColumns ctx ins) (AST.insertOnDuplicate ins)
                     reads1 = mergeTargetReads reads0 target (dedupPreserve (conflictReads ++ duplicateReads))
@@ -217,7 +251,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                             , Core.dataWriteKind = Core.InsertWrite (insertConflict ins)
                             , Core.dataWriteColumns = insertColumns ctx ins
                             , Core.dataWriteUnqualifiedColumns = []
-                            , Core.dataWriteReads = reads1
+                            , Core.dataWriteReads = readPartialAssignmentRoots ctx target False conflictAssignments reads1
                             , Core.dataWriteOnly = False
                             }
                     -- SQLite chooses INSERT or DO UPDATE for each proposed row.
@@ -275,7 +309,8 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
         initialTargets :: [(TableSource, Maybe ByteSpan)]
         initialTargets = case mPrimary of
             Just p
-                | isNothing (tsAlias p)
+                | ctxDialect ctx /= PostgreSQL
+                , isNothing (tsAlias p)
                 , length (tsParts p) == 1
                 , Just src <- findSource ctx (tsName p) fromList ->
                     [(src, Just (tsSpan p))]
@@ -320,7 +355,8 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                                     Core.UpdateWrite (if isAll then Core.UpdateAllRows else Core.UpdateFilteredRows)
                                 , Core.dataWriteColumns = cols
                                 , Core.dataWriteUnqualifiedColumns = unqualCols
-                                , Core.dataWriteReads = readFacts
+                                , Core.dataWriteReads =
+                                    readPartialAssignmentRoots ctx ref onlyFlag (AST.updateAssignments upd) readFacts
                                 , Core.dataWriteOnly = onlyFlag
                                 }
                         | (ref, cols, unqualCols, onlyFlag) <- resolved
@@ -427,6 +463,8 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
             Nothing -> appendFactBarriers [unknownDmlBarrier ctx tblSpan] baseFacts
             Just target ->
                 let readFacts = visitorReads visitor [] Core.ReadData
+                    assigns =
+                        concat [xs | L _ cl <- AST.mergeClauses m, AST.MergeUpdate xs <- [AST.mergeClauseAction cl]]
                     cols = mergeColumns ctx m
                     dw =
                         Core.DataWrite
@@ -434,7 +472,7 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                             , Core.dataWriteKind = Core.MergeWrite
                             , Core.dataWriteColumns = cols
                             , Core.dataWriteUnqualifiedColumns = []
-                            , Core.dataWriteReads = readFacts
+                            , Core.dataWriteReads = readPartialAssignmentRoots ctx target (AST.mergeOnly m) assigns readFacts
                             , Core.dataWriteOnly = AST.mergeOnly m
                             }
                     facts1 = appendFactOps [Core.WriteDataOp dw] (appendUnmodeledBarriers visitor [] baseFacts)

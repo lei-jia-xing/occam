@@ -3,6 +3,7 @@ module Occam.Frontend.Semantics.Query (
     CteScope (..),
     AliasScope (..),
     RelationUse (..),
+    relIsCte,
     WholeRowUse (..),
     VisitorState (..),
     TableSource (..),
@@ -108,11 +109,17 @@ data AliasScope = AliasScope
     }
     deriving (Eq, Show)
 
+{- | PostgreSQL DML targets name physical relations even when an equally
+named CTE is visible to ordinary query sources.
+-}
+data RelationBinding = LookupRelation | CteRelation | PostgreSQLWriteTarget
+    deriving (Eq, Show)
+
 -- | A relation reference recorded during statement traversal.
 data RelationUse = RelationUse
     { relName :: !(Maybe Core.NameRef)
     , relSpan :: !ByteSpan
-    , relIsCte :: !Bool
+    , relBinding :: !RelationBinding
     , relScope :: !Int
     , relAlias :: !(Maybe Text)
     , relFactor :: !Int
@@ -282,13 +289,18 @@ isCteReference parts start = case parts of
              in fmap fst (find (matches . snd) (zip [0 ..] spans))
 
 recordRelationWith :: Maybe Core.NameRef -> ByteSpan -> Int -> Maybe Text -> Bool -> VisitM ()
-recordRelationWith mRef sp factor mAlias only = do
+recordRelationWith = recordRelationUse LookupRelation
+
+recordRelationUse ::
+    RelationBinding -> Maybe Core.NameRef -> ByteSpan -> Int -> Maybe Text -> Bool -> VisitM ()
+recordRelationUse role mRef sp factor mAlias only = do
     ignored <- gets (elem sp . vsIgnoredRelationSpans)
     nested <- gets vsNestedDmlDepth
     when (nested == 0 && not ignored) do
         isCte <- case mRef of
             Just ref
-                | not (Core.nameRefTemp ref) ->
+                | role == LookupRelation
+                , not (Core.nameRefTemp ref) ->
                     isCteReference (Core.nameParts (Core.nameRefName ref)) (spanStart sp)
             _ -> pure False
         scopeIdx <- currentAliasScope
@@ -296,7 +308,7 @@ recordRelationWith mRef sp factor mAlias only = do
                 RelationUse
                     { relName = mRef
                     , relSpan = sp
-                    , relIsCte = isCte
+                    , relBinding = if isCte then CteRelation else role
                     , relScope = scopeIdx
                     , relAlias = mAlias
                     , relFactor = factor
@@ -304,6 +316,19 @@ recordRelationWith mRef sp factor mAlias only = do
                     , relJoinKeys = []
                     }
         modify' (\s -> s {vsRelations = use : vsRelations s})
+
+relIsCte :: RelationUse -> Bool
+relIsCte usage = relBinding usage == CteRelation
+
+recordNamedRelation ::
+    RelationBinding -> Int -> Bool -> Maybe (Located AST.Alias) -> Located AST.Name -> VisitM ()
+recordNamedRelation role factorIdx onlyFlag mAlias (L sp name) = do
+    ctx <- gets vsContext
+    let mRef = relationRef ctx name
+        aliasTxt = canonicalIdentText ctx IdentRelation . locValue . AST.aliasName . locValue <$> mAlias
+        targetParts = map Core.identText . Core.nameParts . Core.nameRefName <$> mRef
+    recordRelationUse role mRef sp factorIdx aliasTxt onlyFlag
+    recordAliasOpt mAlias targetParts
 
 recordUserVar :: Core.Ident -> VisitM ()
 recordUserVar var =
@@ -385,25 +410,35 @@ visitInsert ins = do
     ctx <- gets vsContext
     when (isJust (AST.insertWith ins)) (pushCteScope (AST.insertWith ins))
     traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.insertWith ins))
-    let L tblSpan tblName = AST.insertTable ins
-    recordRelationWith (relationRef ctx tblName) tblSpan 0 Nothing False
+    let target@(L tblSpan tblName) = AST.insertTable ins
+        partialConflict =
+            ctxDialect ctx == PostgreSQL
+                && any (not . null . AST.assignmentPartialRoots . locValue) (AST.insertConflictAssignments ins)
+    unless partialConflict $
+        recordRelationWith (relationRef ctx tblName) tblSpan 0 Nothing False
     traverse_ (visitLocatedExpr . AST.settingValue . locValue) (AST.insertSettings ins)
     case AST.insertSource ins of
         AST.InsertValues _ rows -> traverse_ (traverse_ visitLocatedExpr) rows
-        AST.InsertSet assigns -> traverse_ (visitLocatedExpr . AST.assignValue . locValue) assigns
+        AST.InsertSet assigns -> traverse_ (traverse_ visitLocatedExpr . AST.assignmentExpressions . locValue) assigns
         AST.InsertQuery (L _ q) -> visitQuery q
         AST.InsertDefaultValues -> pure ()
         AST.InsertFormat _ _ -> pure ()
+    -- In a partial conflict update the old target row is available to
+    -- the SET bounds, but not to the INSERT's source query.
+    when partialConflict $ do
+        nested <- gets vsNestedDmlDepth
+        when (nested == 0) $
+            recordNamedRelation PostgreSQLWriteTarget 0 False (AST.insertAlias ins) target
     forM_ (AST.insertOnConflict ins) \(L _ occ) -> do
         traverse_ (visitLocatedExpr . AST.indexKeyExpr . locValue) (AST.onConflictKeys occ)
         traverse_ visitLocatedExpr (AST.onConflictWhere occ)
         case AST.onConflictAction occ of
             AST.OnConflictDoNothing -> pure ()
             AST.OnConflictDoUpdate assigns mWhere -> do
-                traverse_ (visitLocatedExpr . AST.assignValue . locValue) assigns
+                traverse_ (traverse_ visitLocatedExpr . AST.assignmentExpressions . locValue) assigns
                 traverse_ visitLocatedExpr mWhere
     forM_ (AST.insertOnDuplicate ins) $
-        traverse_ (visitLocatedExpr . AST.assignValue . locValue)
+        traverse_ (traverse_ visitLocatedExpr . AST.assignmentExpressions . locValue)
     visitReturning (Just tblName) (AST.insertReturningAliases ins) (AST.insertReturning ins)
     when (isJust (AST.insertWith ins)) popCteScope
 
@@ -411,8 +446,13 @@ visitUpdate :: AST.UpdateStmt -> VisitM ()
 visitUpdate upd = do
     when (isJust (AST.updateWith upd)) (pushCteScope (AST.updateWith upd))
     traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.updateWith upd))
-    visitFromClause (AST.updateTargets upd)
-    traverse_ (visitLocatedExpr . AST.assignValue . locValue) (AST.updateAssignments upd)
+    dialect <- gets (ctxDialect . vsContext)
+    if dialect == PostgreSQL
+        then traverse_ (visitPostgreSQLUpdateTarget . locValue) (AST.fromItems (AST.updateTargets upd))
+        else visitFromClause (AST.updateTargets upd)
+    traverse_
+        (traverse_ visitLocatedExpr . AST.assignmentExpressions . locValue)
+        (AST.updateAssignments upd)
     traverse_ visitFromClause (AST.updateFrom upd)
     traverse_ visitLocatedExpr (AST.dmlFilterExpressions (AST.updateFilter upd))
     traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.updateOrderBy upd)
@@ -426,6 +466,21 @@ visitUpdate upd = do
                 _ -> Nothing
     visitReturning target (AST.updateReturningAliases upd) (AST.updateReturning upd)
     when (isJust (AST.updateWith upd)) popCteScope
+
+visitPostgreSQLUpdateTarget :: AST.TableRef -> VisitM ()
+visitPostgreSQLUpdateTarget target =
+    case locValue (AST.tableRefSource target) of
+        AST.TableSourceName name -> do
+            nested <- gets vsNestedDmlDepth
+            when (nested == 0) do
+                factor <- nextFactor
+                recordNamedRelation
+                    PostgreSQLWriteTarget
+                    factor
+                    (AST.tableRefOnly target)
+                    (AST.tableRefAlias target)
+                    name
+        _ -> visitTableRef target
 
 visitDelete :: AST.DeleteStmt -> VisitM ()
 visitDelete del = do
@@ -469,20 +524,14 @@ visitMerge m = do
     nested <- gets vsNestedDmlDepth
     when (nested == 0) do
         factorIdx <- nextFactor
-        let L tblSpan tblName = AST.mergeTarget m
-            mRef = relationRef ctx tblName
-            aliasTxt =
-                canonicalIdentText ctx IdentRelation . locValue . AST.aliasName . locValue
-                    <$> AST.mergeTargetAlias m
-            targetParts = map Core.identText . Core.nameParts . Core.nameRefName <$> mRef
-        recordRelationWith mRef tblSpan factorIdx aliasTxt (AST.mergeOnly m)
-        recordAliasOpt (AST.mergeTargetAlias m) targetParts
+        let binding = if ctxDialect ctx == PostgreSQL then PostgreSQLWriteTarget else LookupRelation
+        recordNamedRelation binding factorIdx (AST.mergeOnly m) (AST.mergeTargetAlias m) (AST.mergeTarget m)
     visitTableRef (locValue (AST.mergeSource m))
     visitLocatedExpr (AST.mergeOn m)
     forM_ (AST.mergeClauses m) \(L _ cl) -> do
         traverse_ visitLocatedExpr (AST.mergeClauseCondition cl)
         case AST.mergeClauseAction cl of
-            AST.MergeUpdate assigns -> traverse_ (visitLocatedExpr . AST.assignValue . locValue) assigns
+            AST.MergeUpdate assigns -> traverse_ (traverse_ visitLocatedExpr . AST.assignmentExpressions . locValue) assigns
             AST.MergeInsert _ exprs -> traverse_ visitLocatedExpr exprs
             AST.MergeInsertDefaultValues -> pure ()
             AST.MergeDelete -> pure ()
@@ -673,7 +722,7 @@ visitAlter alt = case AST.alterObject alt of
                 AST.AlterType _ mUsing -> traverse_ visitLocatedExpr mUsing
                 _ -> pure ()
             AST.AlterUpdate assigns parts whereExpr -> do
-                traverse_ (visitLocatedExpr . AST.assignValue . locValue) assigns
+                traverse_ (traverse_ visitLocatedExpr . AST.assignmentExpressions . locValue) assigns
                 traverse_ visitLocatedExpr parts
                 visitLocatedExpr whereExpr
             AST.AlterDelete parts whereExpr -> do
@@ -977,12 +1026,7 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
     case src of
         AST.TableSourceLateral (L _ inner) ->
             visitTableSource True factorIdx onlyFlag mAlias (L srcSpan inner)
-        AST.TableSourceName (L nameSpan name) -> do
-            let mRef = relationRef ctx name
-                aliasTxt = canonicalIdentText ctx IdentRelation . locValue . AST.aliasName . locValue <$> mAlias
-                targetParts = map Core.identText . Core.nameParts . Core.nameRefName <$> mRef
-            recordRelationWith mRef nameSpan factorIdx aliasTxt onlyFlag
-            recordAliasOpt mAlias targetParts
+        AST.TableSourceName name -> recordNamedRelation LookupRelation factorIdx onlyFlag mAlias name
         AST.TableSourceFunction (L _fnSpan fn) -> do
             let fnName = locValue (AST.functionName fn)
                 fnNameSpan = locSpan (AST.functionName fn)
@@ -1214,7 +1258,12 @@ relationQualifierMatches relation usage qualifier colScope aliases = case qualif
     _ ->
         isNothing (relAlias usage)
             && relationVisible (relScope usage) (relFactor usage) colScope aliases
-            && qualifier == map Core.identText (Core.nameParts (Core.nameRefName relation))
+            && (qualifier == parts || writeTargetMayMatch)
+    where
+        parts = map Core.identText (Core.nameParts (Core.nameRefName relation))
+        -- A qualified column can name the physical target reached through
+        -- search_path. Keep that possible read without retargeting the write.
+        writeTargetMayMatch = relBinding usage == PostgreSQLWriteTarget && parts `isSuffixOf` qualifier
 
 -- | True when @usage@ has a whole-row (@*@ or @TABLE@) read.
 relationWholeRow :: Core.NameRef -> RelationUse -> [WholeRowUse] -> Seq AliasScope -> Bool

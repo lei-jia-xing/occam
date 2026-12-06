@@ -694,16 +694,26 @@ collectStmtStars dialect rules = walkStmt Set.empty
                     AST.InsertSet assigns -> combineStar [walkExpr ctes' (locValue (AST.assignValue a)) | L _ a <- assigns]
                     AST.InsertDefaultValues -> ([], False)
                     AST.InsertFormat _ _ -> ([], False)
+                conflictTargetAcc =
+                    combineStar
+                        [ walkExpr ctes' (locValue e)
+                        | L _ clause <- AST.insertOnConflict ins
+                        , AST.OnConflictDoUpdate assigns _ <- [AST.onConflictAction clause]
+                        , L _ a <- assigns
+                        , e <- AST.assignmentTargetExpressions a
+                        ]
                 retAcc =
                     combineStar [walkExpr ctes' (locValue (AST.selectItemExpr it)) | L _ it <- AST.insertReturning ins]
-             in combineStar [withAcc, settingsAcc, srcAcc, retAcc]
+             in combineStar [withAcc, settingsAcc, srcAcc, conflictTargetAcc, retAcc]
 
         walkUpdate ctes upd =
             let ctes' = maybe ctes ((`withCteNames` ctes) . locValue) (AST.updateWith upd)
                 withAcc = maybe ([], False) (walkWith ctes . locValue) (AST.updateWith upd)
                 tgtAcc = walkFromSubqueries ctes' (AST.updateTargets upd)
                 fromAcc = maybe ([], False) (walkFromSubqueries ctes') (AST.updateFrom upd)
-                assnAcc = combineStar [walkExpr ctes' (locValue (AST.assignValue a)) | L _ a <- AST.updateAssignments upd]
+                assnAcc =
+                    combineStar
+                        [walkExpr ctes' (locValue e) | L _ a <- AST.updateAssignments upd, e <- AST.assignmentExpressions a]
                 whereAcc = combineStar (map (walkExpr ctes' . locValue) (AST.dmlFilterExpressions (AST.updateFilter upd)))
                 retAcc =
                     combineStar [walkExpr ctes' (locValue (AST.selectItemExpr it)) | L _ it <- AST.updateReturning upd]
@@ -724,7 +734,15 @@ collectStmtStars dialect rules = walkStmt Set.empty
                 withAcc = maybe ([], False) (walkWith ctes . locValue) (AST.mergeWith mrg)
                 srcAcc = walkTableRefSubqueries ctes' (locValue (AST.mergeSource mrg))
                 onAcc = walkExpr ctes' (locValue (AST.mergeOn mrg))
-             in combineStar [withAcc, srcAcc, onAcc]
+                assignmentTargetAcc =
+                    combineStar
+                        [ walkExpr ctes' (locValue e)
+                        | L _ clause <- AST.mergeClauses mrg
+                        , AST.MergeUpdate assigns <- [AST.mergeClauseAction clause]
+                        , L _ a <- assigns
+                        , e <- AST.assignmentTargetExpressions a
+                        ]
+             in combineStar [withAcc, srcAcc, onAcc, assignmentTargetAcc]
 
         walkCreate ctes cr = case locValue (AST.createObject cr) of
             AST.CreateTableObject ct ->
