@@ -185,7 +185,11 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   does not try to decompose it. This does not change tokenization of other
   PostgreSQL operators or add qualified `OPERATOR(...)` syntax.
 - DML: INSERT with `ON CONFLICT`, UPDATE ... FROM, DELETE ... USING, MERGE,
-  RETURNING.
+  RETURNING. In PostgreSQL assignment targets, a field or subscript path
+  begins with a target column, not a table or alias. UPDATE, conflict
+  updates, and MERGE update actions accept field paths, subscripts and
+  slices, including inside tuple targets. The parser does not resolve
+  column existence, field types, or type-specific subscripting rules.
 - DDL: CREATE/DROP/ALTER TABLE, INDEX (name optional, `INCLUDE`, partial
   `WHERE`), VIEW, SEQUENCE, SCHEMA, DATABASE, TYPE (composite, enum, range,
   shell), DOMAIN, STATISTICS (optional name, stats kinds, `FROM ONLY` vs `*`),

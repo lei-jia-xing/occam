@@ -85,6 +85,33 @@ tests =
                 assertBool "partition and settings are not editable fragments" (all disjoint edits)
                 assertBool "safe expression candidates still exist" (not (null edits))
                 forM_ edits $ \edit -> applyEdit sql edit >>= assertReparses ClickHouse sql (parserEditLabel edit)
+        , testCase "PostgreSQL assignment targets retain bracket and tuple edit boundaries" $ do
+            let sql = "UPDATE t SET a[(SELECT 1)]=7, (p.x,b[2:])=ROW(2,ARRAY[8]);"
+            (_, edits) <- firstUnitEdits PostgreSQL False sql
+            let candidates = filter ((== "remove-update_assignment") . parserEditLabel) edits
+            assertEqual
+                "whole assignments, not individual bounds or row targets"
+                [ "UPDATE t SET (p.x,b[2:])=ROW(2,ARRAY[8]);"
+                , "UPDATE t SET a[(SELECT 1)]=7;"
+                ]
+                =<< traverse (applyEdit sql) candidates
+            liftScalar <- requireEdit "simplify-scalar-subquery" edits
+            assertEqual
+                "bound query edit retains the subscript"
+                "UPDATE t SET a[1]=7, (p.x,b[2:])=ROW(2,ARRAY[8]);"
+                =<< applyEdit sql liftScalar
+            forM_ edits $ \edit -> applyEdit sql edit >>= assertReparses PostgreSQL sql (parserEditLabel edit)
+        , testCase "PostgreSQL assignment targets preserve compact token boundaries"
+            $ forM_
+                [ ("UPDATE t SET(a[1],b)=ROW(1,2),x=3;", "UPDATE t SET x=3;")
+                , ("UPDATE t SET x=b,a[1]='4'WHERE x=2;", "UPDATE t SET x=b WHERE x=2;")
+                ]
+            $ \(sql, expected) -> do
+                (_, edits) <- firstUnitEdits PostgreSQL False sql
+                let candidates = filter ((== "remove-update_assignment") . parserEditLabel) edits
+                rewritten <- traverse (applyEdit sql) candidates
+                assertBool "the separated candidate is offered" (expected `elem` rewritten)
+                forM_ rewritten (assertReparses PostgreSQL sql "remove-update_assignment")
         , testCase "MariaDB DELETE removes a count-only LIMIT without consuming RETURNING" $ do
             let sql = "DELETE FROM t ORDER BY id LIMIT ? RETURNING id;"
             (_, edits) <- firstUnitEdits MariaDB False sql

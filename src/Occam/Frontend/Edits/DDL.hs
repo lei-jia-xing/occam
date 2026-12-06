@@ -435,7 +435,7 @@ visitAlterStmt visitStmt alter = do
         AST.AlterModifySetting items -> forM_ items (visitE . AST.settingValue . locValue)
         AST.AlterAttachPartition _ bound -> visitPartitionBound visitE bound
         AST.AlterUpdate assigns parts whereExpr -> do
-            forM_ assigns (visitE . AST.assignValue . locValue)
+            forM_ assigns (traverse_ visitE . AST.assignmentExpressions . locValue)
             mapM_ visitE parts
             visitE whereExpr
         AST.AlterDelete parts whereExpr -> do

@@ -19,7 +19,7 @@ import Data.Foldable (traverse_)
 import Data.Maybe (isJust, isNothing, maybeToList)
 import Data.Text (Text)
 import Data.Vector qualified as V
-import Occam.Facts (ClauseTier (..), ExprTier (..), ParserEdit (..), ParserEditCategory (..))
+import Occam.Facts (ClauseTier (..), ExprTier (..), ParserEditCategory (..))
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
@@ -43,6 +43,7 @@ import Occam.Frontend.Edits.Core (
     markPositionalJoin,
     plainSelect,
     protectIfPositionalJoin,
+    separateDeletionTokens,
     sliceAbs,
  )
 import Occam.Frontend.Edits.Expr (exprSpan, visitExpr, visitWindowSpec)
@@ -55,9 +56,9 @@ import Occam.Frontend.Edits.Tokens (
     nextSignificant,
     partitionPoint,
     precedingSpace,
-    previousSignificant,
     querySourceScope,
     selectScope,
+    tokenIndexAt,
     topLevelKeyword,
     valuesRowSpans,
  )
@@ -116,7 +117,7 @@ visitQuery visitStmt isTopProj (L qSp q) = do
             -- Removing a prefix could turn a later bare ALL column into the
             -- special leading ORDER BY ALL production. Keep this list intact.
             promoteAll = hasLocale && any (startsBareAll ti . absTuple ctx . locSpan) (drop 1 orderBy)
-            keepWordBoundary = if hasLocale then mapEmittedEdits (separateOrderDeletion ti unitEnd) else id
+            keepWordBoundary = if hasLocale then mapEmittedEdits (separateDeletionTokens ti unitEnd) else id
         unless (null orderBy) $ keepWordBoundary do
             forM_ ((,) <$> itemsSpan itemSpan orderBy <*> mQueryScope) \(body, scope) ->
                 clauseEditComplete
@@ -638,25 +639,6 @@ startsBareAll ti (s, e) =
     case nextSignificant ti (tokenIndexAt ti s) e of
         Just (_, tok) -> spanStart (locSpan tok) == s && isWordCI "ALL" tok
         Nothing -> False
-
-tokenIndexAt :: TokenIndex -> Int -> Int
-tokenIndexAt ti offset = partitionPoint (\tok -> spanStart (locSpan tok) < offset) (tiTokens ti)
-
--- Compact syntax such as `COLLATE 'de'LIMIT` is legal. When both
--- surviving tokens abut the removed span, separate them unless a
--- structural delimiter already preserves their boundary.
-separateOrderDeletion :: TokenIndex -> Int -> ParserEdit -> ParserEdit
-separateOrderDeletion ti unitEnd edit
-    | Just (_, left) <- previousSignificant ti start
-    , spanEnd (locSpan left) == start
-    , Just (_, right) <- nextSignificant ti (tokenIndexAt ti end) unitEnd
-    , spanStart (locSpan right) == end
-    , locValue right `notElem` [TokComma, TokRParen, TokSemicolon] =
-        edit {parserEditReplacement = " "}
-    | otherwise = edit
-    where
-        start = parserEditStart edit
-        end = parserEditEnd edit
 
 -- | Span from first ORDER BY expression start to last ORDER BY expression end.
 orderByExprsSpan :: AnalysisContext -> TokenIndex -> [Located AST.OrderItem] -> Maybe (Int, Int)

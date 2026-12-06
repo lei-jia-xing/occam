@@ -548,6 +548,90 @@ mysqlUpdateTailTests =
             assertEqual "one ORDER item" 1 (length (updateOrderBy u))
             assertBool "LIMIT preserved" (isJust (updateLimit u))
 
+postgresAssignmentTargetTests :: TestTree
+postgresAssignmentTargetTests =
+    testGroup
+        "PostgreSQL assignment targets"
+        [ testCase "a tuple retains each column root, field and slice span" $ do
+            let sql = "UPDATE t AS u SET (t.a[lo:hi], \"b\"[:]) = ROW(ARRAY[2], ARRAY[3]);"
+            parseSingle postgresqlProfile sql >>= \case
+                L _ (StatementUpdate (L _ upd)) -> case updateAssignments upd of
+                    [L _ a] -> case assignTarget a of
+                        L sp (AssignRow [L _ (AssignPath root (field :| [slice])), L _ (AssignPath second (full :| []))]) -> do
+                            assertSlice sql sp "(t.a[lo:hi], \"b\"[:])"
+                            assertEqual "the first part is a column, not the update relation" "t" (namePartRaw (locValue root))
+                            assertSlice sql (locSpan field) ".a"
+                            assertSlice sql (locSpan slice) "[lo:hi]"
+                            assertSlice sql (locSpan second) "\"b\""
+                            assertSlice sql (locSpan full) "[:]"
+                            case (locValue field, locValue slice, locValue full) of
+                                (AssignField (L _ f), AssignSlice (Just lo) (Just hi), AssignSlice Nothing Nothing) -> do
+                                    assertEqual "field name" "a" (namePartRaw f)
+                                    assertColumn "lo" lo
+                                    assertColumn "hi" hi
+                                other -> assertFailure (show other)
+                        other -> assertFailure (show other)
+                    other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        , testCase "a scalar target preserves endpoint omission and nonnumeric subscripts" $ do
+            let sql = "UPDATE t SET a[1]=7, a[2:]=ARRAY[4], b[:3]=ARRAY[1], j['k']='2';"
+            assignments <-
+                parseSingle postgresqlProfile sql >>= \case
+                    L _ (StatementUpdate (L _ upd)) -> pure (updateAssignments upd)
+                    other -> assertFailure (show other)
+            let paths =
+                    [ (locSpan part, locValue part)
+                    | L _ asgn <- assignments
+                    , AssignColumn (L _ (AssignPath _ (part :| []))) <- [locValue (assignTarget asgn)]
+                    ]
+            case paths of
+                [ (index, AssignSubscript e)
+                    , (lo, AssignSlice (Just l) Nothing)
+                    , (hi, AssignSlice Nothing (Just h))
+                    , (key, AssignSubscript _)
+                    ] -> do
+                        assertSlice sql index "[1]"
+                        assertSlice sql lo "[2:]"
+                        assertSlice sql hi "[:3]"
+                        assertSlice sql key "['k']"
+                        assertNumberLiteral "1" e
+                        assertNumberLiteral "2" l
+                        assertNumberLiteral "3" h
+                other -> assertFailure (show other)
+        , testCase "unusable path syntax reports the offending token" $
+            forM_ [("a[]", "]"), ("p.*", "*"), ("(p).x", "."), ("SELECT.x", "SELECT"), ("INNER.x", "INNER")] $ \(target, bad) -> do
+                let sql = "UPDATE t SET " <> target <> " = 1;"
+                case parseScript postgresqlProfile sql of
+                    Left err -> do
+                        assertEqual "syntax error" ParseUnexpectedToken (parseErrorKind err)
+                        assertSlice sql (parseErrorSpan err) bad
+                    Right actual -> assertFailure ("unexpected assignment target: " <> show actual)
+        , testCase "keyword fields and quoted target roots remain valid" $ do
+            let sql = "UPDATE t SET \"select\".x=1, p.select=2, integer.x=3;"
+            parseSingle postgresqlProfile sql >>= \case
+                L _ (StatementUpdate (L _ upd)) ->
+                    assertEqual
+                        "root and field spans"
+                        [("\"select\"", ".x"), ("p", ".select"), ("integer", ".x")]
+                        [ (BSC.take (spanEndByte - spanStartByte) (BSC.drop spanStartByte sql), labelRaw)
+                        | L _ assignment <- updateAssignments upd
+                        , AssignColumn
+                            (L _ (AssignPath (L (ByteSpan spanStartByte spanEndByte) _) (L _ (AssignField (L _ part)) :| []))) <-
+                            [locValue (assignTarget assignment)]
+                        , let labelRaw = "." <> namePartRaw part
+                        ]
+                other -> assertFailure (show other)
+        , testCase "MySQL keeps a qualified target, not a PostgreSQL path" $
+            parseSingle mysqlProfile "UPDATE t AS p SET p.a=1;" >>= \case
+                L _ (StatementUpdate (L _ upd)) -> case updateAssignments upd of
+                    [L _ a] -> case locValue (assignTarget a) of
+                        AssignColumn (L _ (AssignName (L _ (Name parts)))) ->
+                            assertEqual "qualifier and column" ["p", "a"] (map (namePartRaw . locValue) parts)
+                        other -> assertFailure (show other)
+                    other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        ]
+
 mysqlFamilyWithPlacementTests :: TestTree
 mysqlFamilyWithPlacementTests =
     testGroup
@@ -2433,6 +2517,7 @@ dialectAstTests =
         , sqliteAlterTableTests
         , tableFunctionOrdinalityTests
         , postgresMergeActionTests
+        , postgresAssignmentTargetTests
         , mysqlStraightJoinTests
         , mysqlSelectModifierTests
         , shareModeLockTests

@@ -38,6 +38,7 @@ module Occam.Parser.Grammar (
     TableSampleStyle (..),
     SetOperationStyle (..),
     DmlLimitStyle (..),
+    AssignmentTargetStyle (..),
     LeadingWithDml (..),
     UpdateDeleteStyle (..),
     DmlGrammar (..),
@@ -526,6 +527,12 @@ data LeadingWithDml
     | WithDelete
     deriving (Eq, Ord, Show)
 
+{- | Whether a dotted assignment target names a qualified column or a
+field path rooted at one PostgreSQL target column.
+-}
+data AssignmentTargetStyle = AssignmentNamedColumn | AssignmentPostgreSQLPath
+    deriving (Eq, Ord, Show)
+
 {- | Declarative @INSERT@ / @UPDATE@ / @DELETE@ / @MERGE@ rules.
 Upstream doc: https://www.postgresql.org/docs/18/dml.html
 Upstream source: REL_18_0 gram.y#L12239,#L12427,#L12497,#L12573; mysql-8.4.11 sql_yacc.yy#L13064,#L13389,#L13445; mariadb-11.4.13 sql_yacc.yy#L13194; version-3.53.3 parse.y#L1114; v26.8.7.19-lts ParserInsertQuery.cpp#L48
@@ -548,6 +555,7 @@ data DmlGrammar = DmlGrammar
     , dmlInsertColumnOrder :: !Support
     , dmlReturningAliases :: !Support
     , dmlTupleAssignment :: !Support
+    , dmlAssignmentTargetStyle :: !AssignmentTargetStyle
     , dmlOnConflictOnConstraint :: !Support
     , dmlOnDuplicateKey :: !Support
     , dmlReturning :: !Support
@@ -1177,6 +1185,7 @@ defaultBaseGrammar =
                 , dmlInsertColumnOrder = Unsupported
                 , dmlReturningAliases = Unsupported
                 , dmlTupleAssignment = Unsupported
+                , dmlAssignmentTargetStyle = AssignmentNamedColumn
                 , dmlOnConflictOnConstraint = Unsupported
                 , dmlOnDuplicateKey = Unsupported
                 , dmlReturning = Unsupported

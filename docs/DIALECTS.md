@@ -39,6 +39,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   - Direct standalone `SELECT a INTO copied FROM src` creates a snapshot on PostgreSQL (procedural variables, nested/set-operation `INTO`, and other dialects remain opaque).
   - `CREATE TABLE ... AS ... WITH NO DATA` binds source schema without consuming source rows.
   - CTAS and materialized-view reads/writes do not follow later base-table mutations; ordinary views remain live. `REFRESH MATERIALIZED VIEW` explicitly reads recorded sources, distinguishing `WITH DATA` from `WITH NO DATA`.
+- **PostgreSQL partial assignments**: the root column is read and written for
+  field, subscript or slice assignments. Bound expressions contribute their
+  ordinary dependencies, including nested queries. Occam does not infer
+  which elements or fields can change, or whether the engine can bind a
+  particular target path.
 - **PostgreSQL ordinary views**: column lineage, condition columns, and conservative source reads refer to the relations bound at definition time, not to same-named relations in a later `search_path`. Catalog renames update those references. DuckDB's dynamic view resolution is unchanged.
 - **PostgreSQL materialized views**: refresh reads the sources bound by the stored definition, including after an underlying rename or a change to `search_path`. Reads use the stored snapshot. `CREATE` or `REFRESH ... WITH NO DATA` binds source schema without scanning rows and leaves the view unpopulated. Scans of an unpopulated view, including through ordinary views, receive a relation-scoped barrier. Refresh with data makes the snapshot scannable even if it has zero rows; transaction rollback restores the prior population state.
 - **PostgreSQL TRUNCATE**: `RESTART IDENTITY` retains the existing table and cascade writes and adds an explicit ordering barrier for the unmodeled owned-sequence reset. The analyzer does not guess the name of a generated sequence or treat the reset as a nontransactional `nextval` write. Default and explicit `CONTINUE IDENTITY` do not add this barrier.

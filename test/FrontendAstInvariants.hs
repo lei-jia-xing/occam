@@ -137,6 +137,8 @@ deriving instance Data OnConflictClause
 deriving instance Data OnConflictAction
 deriving instance Data Assignment
 deriving instance Data AssignmentTarget
+deriving instance Data AssignmentColumn
+deriving instance Data AssignmentIndirection
 deriving instance Data UpdateStmt
 deriving instance Data DeleteStmt
 deriving instance Data DmlFilter

@@ -69,6 +69,7 @@ import Occam.Frontend.Semantics.Query (
     addUnmodeledBarriers,
     classifyQueryReadMode,
     isMySqlUserVarSelectInto,
+    relIsCte,
     runAnalysisVisitor,
     selectIntoDefinition,
     visitorReads,

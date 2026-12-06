@@ -23,6 +23,8 @@ import Control.Monad.Trans.Cont (evalContT)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Char (isDigit)
 import Data.Functor (void, ($>))
+import Data.HashSet qualified as HashSet
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (fromMaybe, isJust, isNothing, maybeToList)
 import Occam.Frontend.AST.DML
 import Occam.Frontend.AST.Expr
@@ -33,6 +35,7 @@ import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query
 import Occam.Frontend.Span (ByteSpan, Located (..), spanIsEmpty)
 import Occam.Parser.Grammar (
+    AssignmentTargetStyle (..),
     DmlGrammar (..),
     DmlLimitStyle (..),
     GrammarProfile (..),
@@ -253,16 +256,83 @@ parseAssignmentList = parseCommaSeparated parseAssignment
 
 parseAssignment :: P (Located Assignment)
 parseAssignment = withLocated do
+    style <- asksGrammar (dmlAssignmentTargetStyle . gramDml)
+    let singleName = withLocated (Name . pure <$> parseNamePart)
+        column plain = withLocated $ case style of
+            AssignmentNamedColumn -> AssignName <$> plain
+            AssignmentPostgreSQLPath -> parsePostgreSQLAssignmentColumn
     target <- withLocated do
         row <- (== Just TokLParen) <$> peekToken
         if row
             then do
                 sp <- currentSpan
                 _ <- requireSupport (dmlTupleAssignment . gramDml) sp "row assignment"
-                AssignRow <$> parseParenList (withLocated (Name . pure <$> parseNamePart))
-            else AssignColumn <$> parseName
+                AssignRow <$> parseParenList (column singleName)
+            else AssignColumn <$> column parseName
     _ <- expectTok TokEq
     Assignment target <$> parseExpr
+
+parsePostgreSQLAssignmentColumn :: P AssignmentColumn
+parsePostgreSQLAssignmentColumn = do
+    root <- parseNamePart
+    let NamePart raw quoted = locValue root
+    when (not quoted && HashSet.member (asciiUpperBS raw) nonColumnKeywords) $
+        throwParse ParseUnexpectedToken (locSpan root) "expected a PostgreSQL target column identifier"
+    path <-
+        manyWhile
+            (maybe False (`elem` [TokDot, TokLBracket]) <$> peekToken)
+            (withLocated parseIndirection)
+    pure $ case path of
+        [] -> AssignName (L (locSpan root) (Name [root]))
+        first : rest -> AssignPath root (first :| rest)
+    where
+        -- ColId excludes reserved and type/function-name keywords, unlike
+        -- the ColLabel production used by field selectors after a dot.
+        -- PostgreSQL REL_18_0 gram.y:16616,17083–17106.
+        nonColumnKeywords =
+            pgReservedKeywords
+                <> HashSet.fromList
+                    [ "AUTHORIZATION"
+                    , "BINARY"
+                    , "COLLATION"
+                    , "CONCURRENTLY"
+                    , "CROSS"
+                    , "CURRENT_SCHEMA"
+                    , "FREEZE"
+                    , "FULL"
+                    , "ILIKE"
+                    , "INNER"
+                    , "IS"
+                    , "ISNULL"
+                    , "JOIN"
+                    , "LEFT"
+                    , "LIKE"
+                    , "NATURAL"
+                    , "NOTNULL"
+                    , "OUTER"
+                    , "OVERLAPS"
+                    , "RIGHT"
+                    , "SIMILAR"
+                    , "TABLESAMPLE"
+                    , "VERBOSE"
+                    ]
+        parseIndirection = do
+            dot <- matchTok TokDot
+            case dot of
+                Just _ -> AssignField <$> parseNamePart
+                Nothing -> do
+                    _ <- expectTok TokLBracket
+                    lower <- optionalBound TokColon
+                    indirection <- case lower of
+                        Nothing -> expectTok TokColon *> (AssignSlice Nothing <$> optionalBound TokRBracket)
+                        Just index -> do
+                            slice <- whenTok TokColon (optionalBound TokRBracket)
+                            pure $ maybe (AssignSubscript index) (AssignSlice (Just index)) slice
+                    _ <- expectTok TokRBracket
+                    pure indirection
+        optionalBound delimiter = do
+            next <- peekToken
+            if next == Just delimiter then pure Nothing else Just <$> parseExpr
 
 -- | Parse @UPDATE [ONLY] ... SET ... [FROM ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [RETURNING ...]@.
 parseUpdateFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located UpdateStmt)
@@ -450,7 +520,7 @@ parseClickHouseUpdate start mWith = do
     _ <- expectWordCI "SET"
     assignments <- parseCommaSeparated $ withLocated do
         name <- withLocated (Name . pure <$> parseNamePart)
-        let target = L (locSpan name) (AssignColumn name)
+        let target = L (locSpan name) (AssignColumn (L (locSpan name) (AssignName name)))
         _ <- expectTok TokEq
         Assignment target <$> parseExprBeforeClause atInPartition
     rowFilter <- parseLightweightFilter
