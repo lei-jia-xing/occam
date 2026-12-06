@@ -272,6 +272,20 @@ assembleColumnsTests =
             rhs <- findTarget targets "b_value"
             assertEqual "left column is returned" (Just "column-star-projection") (targetBlocked lhs)
             assertEqual "right non-key column is not returned" Nothing (targetBlocked rhs)
+        , testCase "MariaDB CYCLE RESTRICT disables positional key bundles only for the keyed CTE" $ do
+            let sql clause =
+                    "WITH RECURSIVE r(n,k) AS (SELECT 1,0 UNION ALL SELECT 2,0)"
+                        <> clause
+                        <> " SELECT n FROM r;"
+                cteColumns = map targetColumn . filter ((== Name [Ident "r"]) . targetTable)
+            (_, ordinary) <- parseAndAssemble MariaDB (sql "")
+            assertEqual
+                "ordinary set branches still offer the unused ordinal"
+                [Ident "k"]
+                (filter (== Ident "k") (cteColumns ordinary))
+            (units, keyed) <- parseAndAssemble MariaDB (sql " CYCLE k RESTRICT")
+            assertEqual "the keyed variant parses" [Nothing] (map unitParseError units)
+            assertEqual "no positional bundle can delete the cycle key" [] (cteColumns keyed)
         , testCase "PostgreSQL ROWS FROM join keys cannot be removed as unrelated columns" $
             forM_ ["JOIN", "NATURAL JOIN"] $ \joinText -> do
                 let sql =

@@ -91,6 +91,7 @@ tests extraOracles =
           , duckdbSemanticTests
           , postgresSemanticTests
           , postgresRowsFromModelTests
+          , mariadbCycleRestrictModelTests
           , mysqlFamilyTemporaryRollbackTests
           , mysqlFamilyEngineRollbackTests
           , mysqlFamilyExecutableCommentTests
@@ -2466,6 +2467,54 @@ limitedDeleteDependencyTests =
                         assertBool "limited DELETE keeps the surviving row's UPDATE" (IntSet.member 3 deps)
         | dialect <- [MySQL, MariaDB, SQLite]
         ]
+
+mariadbCycleRestrictModelTests :: TestTree
+mariadbCycleRestrictModelTests =
+    testGroup
+        "MariaDB CYCLE RESTRICT dependencies"
+        [ testCase "preserves the unprojected cycle key's producer, not the apparent physical name" $ do
+            let sql = BSC.unlines (setup ++ [change, cycleQuery <> " ORDER BY n;"])
+            (parsed, graph, deps, _) <- parseAndSlice MariaDB sql 5
+            facts <- singleUnitFacts parsed 5
+            let sourceReads =
+                    [ (nameText (nameRefName (readSource r)), readMode r, Set.fromList (readColumns r))
+                    | ReadOp r <- factOps facts
+                    ]
+            assertEqual
+                "positional CTE output key is backed by seed.source_key"
+                [("seed", ReadData, Set.fromList [Ident "n", Ident "source_key"])]
+                sourceReads
+            assertBool "modeled producer needs no global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual
+                "keep the observed update but drop the table named like the CTE"
+                [1, 2, 4, 5]
+                (IntSet.toList deps)
+        , testCase "ordinary view evaluation keeps post-definition cycle-key writes" $ do
+            let sql =
+                    BSC.unlines
+                        (setup ++ ["CREATE VIEW v AS " <> cycleQuery <> ";", change, "SELECT n FROM v ORDER BY n;"])
+            (parsed, _, deps, _) <- parseAndSlice MariaDB sql 6
+            viewFacts <- singleUnitFacts parsed 4
+            case [v | DefineViewOp v <- factOps viewFacts] of
+                [v] -> do
+                    assertEqual "complete body reads; no output-only lineage" [] (viewColumnLineage v)
+                    assertEqual
+                        "view keeps the cycle-key source read"
+                        [Set.fromList [Ident "n", Ident "source_key"]]
+                        (map (Set.fromList . readColumns) (viewSources v))
+                other -> assertFailure (show other)
+            assertEqual "retain late data mutation and drop decoy" [1, 2, 4, 5, 6] (IntSet.toList deps)
+        ]
+    where
+        setup =
+            [ "CREATE TABLE seed(n INT,source_key INT);"
+            , "INSERT INTO seed VALUES(1,0);"
+            , "CREATE TABLE r(decoy INT);"
+            ]
+        change = "UPDATE seed SET source_key=1;"
+        cycleQuery =
+            "WITH RECURSIVE r(n,k) AS (SELECT s.n,s.source_key FROM seed AS s "
+                <> "UNION ALL SELECT n+1,2-n FROM r WHERE n<4) CYCLE k RESTRICT SELECT n FROM r"
 
 postgresRowsFromModelTests :: TestTree
 postgresRowsFromModelTests =

@@ -166,6 +166,23 @@ tests =
             (_, plain) <- firstUnitEdits MySQL False "SELECT * FROM (SELECT 1 AS a) q;"
             _ <- requireEdit "unwrap-derived-query" plain
             pure ()
+        , testCase "MariaDB CYCLE RESTRICT keeps the recursive body and removes a whole CTE" $ do
+            let cte = "r(n,k) AS (SELECT 1,0 UNION ALL SELECT n+1,2-n FROM r WHERE n<4)"
+                suffix = "CYCLE k RESTRICT"
+                sql = "WITH RECURSIVE " <> cte <> " " <> suffix <> ", s AS (SELECT 1) SELECT * FROM s;"
+                plain = "WITH RECURSIVE " <> cte <> ", s AS (SELECT 1) SELECT * FROM s;"
+                bodyLabels = ["remove-select_expression", "simplify-set_operation_left", "simplify-set_operation_right"]
+                insideBody = filter ((flip elem bodyLabels) . parserEditLabel)
+            (_, edits) <- firstUnitEdits MariaDB False sql
+            assertEqual "no independent projection or set arm deletion in the keyed body" [] (insideBody edits)
+            (_, comparison) <- firstUnitEdits MariaDB False plain
+            assertBool "ordinary recursive CTE body edits are unaffected" (not (null (insideBody comparison)))
+            let removals = filter ((== "remove-cte") . parserEditLabel) edits
+            candidates <- traverse (applyEdit sql) removals
+            assertBool
+                "remove the whole keyed CTE without dangling RESTRICT"
+                (elem "WITH RECURSIVE s AS (SELECT 1) SELECT * FROM s;" candidates)
+            forM_ candidates (assertReparses MariaDB sql "remove-cte")
         , testCase "PostgreSQL ROWS FROM keeps the group and both calls when editing arguments" $ do
             let group = "ROWS FROM (generate_series(1,1),generate_series(1,(SELECT 4)))"
                 sql = "SELECT r.a FROM t CROSS JOIN LATERAL " <> group <> " WITH ORDINALITY AS r(a,b,n);"

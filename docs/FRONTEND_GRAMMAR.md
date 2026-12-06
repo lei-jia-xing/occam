@@ -63,6 +63,12 @@ span-annotated AST; it does not execute SQL or model catalog state.
   An outer typed RECORD list is allowed only for one function without a
   child definition or ordinality. SQL special expressions such as `CAST`
   inside the group are not modeled as named function applications.
+- MariaDB 13.1 uses [its own CTE CYCLE production](https://mariadb.com/docs/server/reference/sql-statements/data-manipulation/selecting-data/common-table-expressions/with):
+  `CYCLE key [, key ...] RESTRICT` after each CTE's closing parenthesis
+  within `WITH RECURSIVE`. A CTE in that list need not reference itself.
+  There is no `SEARCH` or PostgreSQL-style `SET ... USING` in this form.
+  Keys are output column names; existence and uniqueness are checked by
+  the engine.
 - MySQL/MariaDB named query factors accept `PARTITION (p0, ...)`
   before their optional alias, and legacy `USE`, `FORCE`, or `IGNORE`
   `INDEX`/`KEY` hints after the alias, optionally scoped by

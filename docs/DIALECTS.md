@@ -55,6 +55,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **PostgreSQL ordinary views**: column lineage, condition columns, and conservative source reads refer to the relations bound at definition time, not to same-named relations in a later `search_path`. Catalog renames update those references. DuckDB's dynamic view resolution is unchanged.
 - **PostgreSQL materialized views**: refresh reads the sources bound by the stored definition, including after an underlying rename or a change to `search_path`. Reads use the stored snapshot. `CREATE` or `REFRESH ... WITH NO DATA` binds source schema without scanning rows and leaves the view unpopulated. Scans of an unpopulated view, including through ordinary views, receive a relation-scoped barrier. Refresh with data makes the snapshot scannable even if it has zero rows; transaction rollback restores the prior population state.
 - **PostgreSQL TRUNCATE**: `RESTART IDENTITY` retains the existing table and cascade writes and adds an explicit ordering barrier for the unmodeled owned-sequence reset. The analyzer does not guess the name of a generated sequence or treat the reset as a nontransactional `nextval` write. Default and explicit `CONTINUE IDENTITY` do not add this barrier.
+- **MariaDB CTE cycle restriction**: `CYCLE ... RESTRICT` matches keys
+  against the CTE's output, without creating a mark or path column.
+  The analyzer retains reads from all arms, including producers of
+  unprojected cycle keys, but does not infer row counts or termination.
+  The editor preserves the keyed CTE body and positional column list;
+  full CTE removal still includes the suffix.
 - **MySQL/MariaDB named table modifiers**: `PARTITION (...)` restricts the
   input; legacy index hints affect access paths and may require named indexes.
   The analyzer retains the resolved relation's reads and schema/write history,

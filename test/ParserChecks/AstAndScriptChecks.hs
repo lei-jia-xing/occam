@@ -2912,6 +2912,86 @@ postgresRowsFromTests =
                 assertSlice sql (parseErrorSpan err) token
             Right parsed -> assertFailure (show parsed)
 
+mariadbCycleRestrictTests :: TestTree
+mariadbCycleRestrictTests =
+    testGroup
+        "MariaDB CYCLE RESTRICT AST"
+        [ testCase "keys and whole-clause span end before the next CTE" $ do
+            let sql =
+                    "WITH RECURSIVE r(n,k) AS (SELECT 1,2 UNION ALL SELECT n+1,k FROM r WHERE n<3) "
+                        <> "CYCLE n,`k` RESTRICT, a(x) AS (SELECT n FROM r) CYCLE x RESTRICT SELECT x FROM a;"
+            withClause <- getWith mariadbProfile sql
+            assertBool "WITH RECURSIVE is written" (withRecursive withClause)
+            case withCtes withClause of
+                [L first a, L _ b] -> do
+                    L cycleSpan (MariaDBCteCycleRestrict (n :| [k])) <- expectJust "first cycle" (cteCycle a)
+                    assertSlice sql cycleSpan "CYCLE n,`k` RESTRICT"
+                    assertSlice sql (locSpan n) "n"
+                    assertSlice sql (locSpan k) "`k`"
+                    assertSlice
+                        sql
+                        first
+                        "r(n,k) AS (SELECT 1,2 UNION ALL SELECT n+1,k FROM r WHERE n<3) CYCLE n,`k` RESTRICT"
+                    L second (MariaDBCteCycleRestrict (_ :| [])) <- expectJust "second cycle" (cteCycle b)
+                    assertSlice sql second "CYCLE x RESTRICT"
+                other -> assertFailure (show other)
+            validateStatementInvariants sql =<< parseSingle mariadbProfile sql
+        , testCase "outer keyword is required but a particular item needs no self-reference" $ do
+            _ <-
+                getWith
+                    mariadbProfile
+                    "WITH RECURSIVE r(cycle) AS (SELECT 1) CYCLE cycle RESTRICT SELECT cycle FROM r;"
+            reject
+                mariadbProfile
+                "WITH r(n) AS (SELECT 1) CYCLE n RESTRICT SELECT n FROM r;"
+                ParseUnexpectedToken
+                "CYCLE"
+        , testCase "nonempty identifiers, not expressions, and a mandatory RESTRICT"
+            $ forM_
+                [ ("(n) RESTRICT", "(")
+                , ("r.n RESTRICT", ".")
+                , ("n+1 RESTRICT", "+")
+                , ("RESTRICT", "RESTRICT")
+                , ("n, RESTRICT", "RESTRICT")
+                , ("n", "SELECT")
+                , ("n SET mark USING path", "SET")
+                ]
+            $ \(tailSql, token) ->
+                reject mariadbProfile (statement ("CYCLE " <> tailSql)) ParseUnexpectedToken token
+        , testCase "MariaDB's cycle list is not PostgreSQL SEARCH or mark/path CYCLE" $ do
+            reject
+                mariadbProfile
+                (statement "SEARCH DEPTH FIRST BY n SET seq")
+                ParseUnsupported
+                "SEARCH"
+            reject mysqlProfile (statement "CYCLE n RESTRICT") ParseUnsupported "CYCLE"
+            reject postgresqlProfile (statement "CYCLE n RESTRICT") ParseUnexpectedToken "RESTRICT"
+            let phase = "SEARCH DEPTH FIRST BY n SET seq CYCLE n SET mark TO 1 DEFAULT 0 USING path"
+                sql = statement phase
+            withClause <- getWith postgresqlProfile sql
+            case withCtes withClause of
+                [L _ cte] -> do
+                    L sp (PostgreSQLCteCycle [_] _ (Just (_, _)) _) <- expectJust "PostgreSQL CYCLE" (cteCycle cte)
+                    assertSlice sql sp "CYCLE n SET mark TO 1 DEFAULT 0 USING path"
+                    L searchSpan _ <- expectJust "PostgreSQL SEARCH" (cteSearch cte)
+                    assertSlice sql searchSpan "SEARCH DEPTH FIRST BY n SET seq"
+                other -> assertFailure (show other)
+        ]
+    where
+        statement cycleSql =
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) "
+                <> cycleSql
+                <> " SELECT n FROM r;"
+        getWith profile sql =
+            parseSingle profile sql >>= \case
+                L _ (StatementQuery (L _ q)) -> locValue <$> expectJust "WITH" (queryWith q)
+                other -> assertFailure (show other)
+        reject profile sql kind token = case parseScript profile sql of
+            Left err -> do
+                assertEqual ("classification for " <> BSC.unpack sql) kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right result -> assertFailure ("unexpected acceptance: " <> BSC.unpack sql <> show result)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
@@ -2943,6 +3023,7 @@ dialectAstTests =
         , mysqlStraightJoinTests
         , mysqlSelectModifierTests
         , mysqlTableModifierTests
+        , mariadbCycleRestrictTests
         , shareModeLockTests
         , mysqlUpdateTailTests
         , mysqlFamilyDmlLimitTests

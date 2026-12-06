@@ -49,6 +49,7 @@ import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan)
 import Occam.Parser.Dialect (dialectCanonicalName)
 import Occam.Parser.Grammar (
     CollationStyle (..),
+    CteTraversalStyle (..),
     ExprGrammar (exprCollationStyle),
     FetchStyle (..),
     GrammarProfile (..),
@@ -74,11 +75,11 @@ import Occam.Parser.Grammar (
 parseOptionalWith :: P (Maybe (Located WithClause))
 parseOptionalWith = whenWordTok "WITH" \tok -> do
     recursive <- isJust <$> matchWordCI "RECURSIVE"
-    ctes <- parseCommaSeparated parseCte
+    ctes <- parseCommaSeparated (parseCte recursive)
     locatedSpanning (locSpan tok) (WithClause recursive ctes)
 
-parseCte :: P (Located Cte)
-parseCte = withLocated do
+parseCte :: Bool -> P (Located Cte)
+parseCte recursive = withLocated do
     namePart <- parseNamePart
     cols <- parseOptionalColumnNames
     _ <- expectWordCI "AS"
@@ -95,8 +96,10 @@ parseCte = withLocated do
                             StatementQuery q -> pure (CteQuery q)
                             _ -> pure (CteStatement stmt)
                     else CteQuery <$> parseQuery
+    traversal <- asksGrammar (qryCteTraversal . gramQuery)
     search <- whenWordTok "SEARCH" \tok -> do
-        _ <- requireSupport (qryCteSearchCycle . gramQuery) (locSpan tok) "CTE SEARCH"
+        unless (traversal == CteTraversalPostgreSQL) $
+            throwParse ParseUnsupported (locSpan tok) "CTE SEARCH is not supported in this dialect"
         order <- evalContT do
             onWord "BREADTH" (pure CteSearchBreadthFirst)
             lift (expectWordCI "DEPTH" $> CteSearchDepthFirst)
@@ -104,15 +107,35 @@ parseCte = withLocated do
         by <- parseCommaSeparated parseNamePart
         column <- expectWordCI "SET" *> parseNamePart
         locatedSpanning (locSpan tok) (CteSearch order by column)
-    cycleClause <- whenWordTok "CYCLE" \tok -> do
-        _ <- requireSupport (qryCteSearchCycle . gramQuery) (locSpan tok) "CTE CYCLE"
-        keys <- parseCommaSeparated parseNamePart
-        mark <- expectWordCI "SET" *> parseNamePart
-        values <- whenWord "TO" ((,) <$> parseCycleValue <*> (expectWordCI "DEFAULT" *> parseCycleValue))
-        path <- expectWordCI "USING" *> parseNamePart
-        locatedSpanning (locSpan tok) (CteCycle keys mark values path)
+    cycleClause <- whenWordTok "CYCLE" \tok -> case traversal of
+        CteTraversalNone ->
+            throwParse ParseUnsupported (locSpan tok) "CTE CYCLE is not supported in this dialect"
+        CteTraversalPostgreSQL -> do
+            keys <- parseCommaSeparated parseNamePart
+            mark <- expectWordCI "SET" *> parseNamePart
+            values <- whenWord "TO" ((,) <$> parseCycleValue <*> (expectWordCI "DEFAULT" *> parseCycleValue))
+            path <- expectWordCI "USING" *> parseNamePart
+            locatedSpanning (locSpan tok) (PostgreSQLCteCycle keys mark values path)
+        CteTraversalMariaDB -> do
+            unless recursive $
+                throwParse ParseUnexpectedToken (locSpan tok) "CYCLE ... RESTRICT requires WITH RECURSIVE"
+            case locValue body of
+                CteStatement _ ->
+                    throwParse ParseUnexpectedToken (locSpan tok) "CYCLE ... RESTRICT requires a CTE query body"
+                CteQuery _ -> pure ()
+            keys <- nonEmptyList parseRestrictKey
+            _ <- expectWordCI "RESTRICT"
+            locatedSpanning (locSpan tok) (MariaDBCteCycleRestrict keys)
     pure (Cte namePart cols materialized body search cycleClause)
     where
+        parseRestrictKey = do
+            key <- parseNamePart
+            case locValue key of
+                NamePart raw False
+                    | wordIn ["RESTRICT", "SELECT", "SET", "USING"] raw ->
+                        throwParse ParseUnexpectedToken (locSpan key) "expected a CYCLE output column"
+                _ -> pure key
+
         parseCycleValue = do
             value <- parseExpr
             case locValue value of
