@@ -43,6 +43,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable (traverse_)
 import Data.Functor (($>))
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (fromMaybe, isJust)
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Statement
@@ -53,6 +54,7 @@ import Occam.Frontend.Parser.DDL (
     parseIfExists,
     parseIfNotExists,
     parseOptionalOnCluster,
+    parseOptionalOnClusterName,
  )
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query (parseQuery, parseSelectItem, parseTableRef)
@@ -62,6 +64,7 @@ import Occam.Parser.Grammar (
     CallStyle (..),
     DoStyle (..),
     GrammarProfile (..),
+    OptimizeStyle (..),
     PrepareStyle (..),
     QueryGrammar (..),
     ReindexStyle (..),
@@ -578,14 +581,97 @@ parseRenameTable = withLocated do
 parseOptimize :: P (Located OptimizeStmt)
 parseOptimize = withLocated do
     tok <- expectWordCI "OPTIMIZE"
-    _ <- requireSupport (utilOptimizeTable . gramUtility) (locSpan tok) "OPTIMIZE TABLE"
+    style <- asksGrammar (utilOptimizeStyle . gramUtility)
+    when (style == OptimizeUnsupported) $
+        throwParse ParseUnsupported (locSpan tok) "OPTIMIZE TABLE is not supported"
     _ <- expectWordCI "TABLE"
     table <- parseName
-    parseOptionalOnCluster
-    part <- whenWord "PARTITION" parseExpr
+    clusterStart <- currentSpan
+    cluster <- parseOptionalOnClusterName
+    part <-
+        whenWord "PARTITION" $
+            if style == OptimizeClickHouse
+                then parseClickHousePartition
+                else withLocated (PartitionValue <$> parseExpr)
     finalFlag <- isJust <$> matchWordCI "FINAL"
-    dedup <- isJust <$> matchWordCI "DEDUPLICATE"
-    pure (OptimizeStmt table part finalFlag dedup)
+    dedup <- whenWord "DEDUPLICATE" do
+        fromMaybe OptimizeDeduplicateAll <$> whenWordTok "BY" \byTok -> do
+            when (style /= OptimizeClickHouse) $
+                throwParse
+                    ParseUnsupported
+                    (locSpan byTok)
+                    "OPTIMIZE ... DEDUPLICATE BY is only supported for ClickHouse"
+            traverse_
+                ( \_ ->
+                    throwParse
+                        ParseUnsupported
+                        clusterStart
+                        "OPTIMIZE ... DEDUPLICATE BY with ON CLUSTER is not modeled"
+                )
+                cluster
+            OptimizeDeduplicateBy
+                <$> (parseOptimizeList parseOptimizeSelector >>= locatedSpanning (locSpan byTok))
+    pure (OptimizeStmt table cluster part finalFlag (fromMaybe OptimizeNoDeduplication dedup))
+
+-- OPTIMIZE chooses stored columns. Unlike SELECT's wildcard modifiers it
+-- cannot transform their values, and a quoted or bare column named COLUMNS
+-- is still a name unless the unquoted keyword starts the selector syntax.
+parseOptimizeSelector :: P (Located OptimizeSelector)
+parseOptimizeSelector = withLocated do
+    peekToken >>= \case
+        Just TokStar -> do
+            _ <- advanceTok
+            like <- matchAnyWordCI ["LIKE", "ILIKE"]
+            traverse_
+                (\(tok, _) -> throwParse ParseUnsupported (locSpan tok) "DEDUPLICATE BY * LIKE/ILIKE is not modeled")
+                like
+            expand OptimizeStar
+        _ -> do
+            columns <-
+                (&&) <$> wordIsCurrent "COLUMNS" <*> ((== Just TokLParen) . fmap locValue <$> peekTokAt 1)
+            if columns
+                then do
+                    _ <- expectWordCI "COLUMNS"
+                    selection <- inParens (parseOptimizeColumnSet parseName)
+                    expand (OptimizeColumns selection)
+                else OptimizeColumn <$> parseNamePart
+    where
+        expand source =
+            OptimizeExpandedColumns source <$> manyWhile (wordIsCurrent "EXCEPT") parseExclusion
+        parseExclusion = do
+            tok <- expectWordCI "EXCEPT"
+            strict <- isJust <$> matchWordCI "STRICT"
+            excluded <- singleColumnSet
+            locatedSpanning (locSpan tok) (OptimizeExclusion strict excluded)
+
+        singleColumnSet =
+            peekToken >>= \case
+                Just TokLParen -> inParens (parseOptimizeColumnSet singleColumn)
+                _ ->
+                    parseOptimizeRegex >>= \case
+                        Just regex -> pure (OptimizeColumnRegex regex)
+                        Nothing -> OptimizeColumnNames . (:| []) <$> singleColumn
+
+        singleColumn = withLocated (Name . pure <$> parseNamePart)
+
+parseOptimizeColumnSet :: P (Located Name) -> P OptimizeColumnSet
+parseOptimizeColumnSet parseColumn =
+    parseOptimizeRegex >>= \case
+        Just regex -> pure (OptimizeColumnRegex regex)
+        Nothing -> OptimizeColumnNames <$> parseOptimizeList parseColumn
+
+parseOptimizeRegex :: P (Maybe (Located Literal))
+parseOptimizeRegex =
+    peekTok >>= \case
+        Just (L sp (TokLiteral kind raw))
+            | kind == LitString || kind == LitDollarString ->
+                advanceTok $> Just (L sp (Literal kind raw))
+            | kind == LitHexString || kind == LitBitString ->
+                throwParse ParseUnsupported sp "prefixed byte strings as DEDUPLICATE BY patterns are not modeled"
+        _ -> pure Nothing
+
+parseOptimizeList :: P a -> P (NonEmpty a)
+parseOptimizeList item = (:|) <$> item <*> manyPrefix (matchTok TokComma) item
 
 -- | Parse a dialect-specific @SHOW@ subject, target, and filters.
 parseShow :: P (Located ShowStmt)

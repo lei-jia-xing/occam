@@ -16,7 +16,6 @@ module Occam.Frontend.AST.DML (
     DeleteStmt (..),
     DeleteTarget (..),
     DmlFilter (..),
-    DmlPartition (..),
     dmlFilterWhere,
     dmlFilterExpressions,
     MergeStmt (..),
@@ -154,13 +153,9 @@ data DeleteStmt = DeleteStmt
 data DmlFilter
     = DmlOptionalWhere !(Maybe (Located Expr))
     | DmlLightweightFilter
-        !(Maybe (Located DmlPartition))
+        !(Maybe (Located PartitionSelection))
         !(Located Expr)
         !(Maybe (Located [Located SettingItem]))
-    deriving (Eq, Show)
-
--- | A ClickHouse partition value in key order, or a literal partition ID.
-data DmlPartition = DmlPartitionValue !(Located Expr) | DmlPartitionId !(Located Literal)
     deriving (Eq, Show)
 
 dmlFilterWhere :: DmlFilter -> Maybe (Located Expr)
@@ -173,7 +168,7 @@ dmlFilterExpressions :: DmlFilter -> [Located Expr]
 dmlFilterExpressions = \case
     DmlOptionalWhere predicate -> maybeToList predicate
     DmlLightweightFilter partitions predicate settings ->
-        [value | L _ (DmlPartitionValue value) <- maybeToList partitions]
+        maybeToList (partitions >>= partitionSelectionExpr . locValue)
             ++ [predicate]
             ++ [settingValue setting | L _ items <- maybeToList settings, L _ setting <- items]
 

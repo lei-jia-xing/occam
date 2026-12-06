@@ -4,6 +4,8 @@ module Occam.Frontend.AST.Expr (
     Name (..),
     Alias (..),
     Literal (..),
+    PartitionSelection (..),
+    partitionSelectionExpr,
     ParamKind (..),
     Expr (..),
     UnaryOp (..),
@@ -74,6 +76,14 @@ data Literal = Literal
     , literalRaw :: !ByteString
     }
     deriving (Eq, Ord, Show)
+
+-- | A storage partition value or a written ClickHouse partition ID.
+data PartitionSelection = PartitionValue !(Located Expr) | PartitionId !(Located Literal)
+    deriving (Eq, Show)
+
+partitionSelectionExpr :: PartitionSelection -> Maybe (Located Expr)
+partitionSelectionExpr (PartitionValue value) = Just value
+partitionSelectionExpr PartitionId {} = Nothing
 
 -- | Distinguishes positional placeholders from user and system variables.
 data ParamKind

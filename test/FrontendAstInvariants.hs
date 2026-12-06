@@ -140,7 +140,7 @@ deriving instance Data AssignmentTarget
 deriving instance Data UpdateStmt
 deriving instance Data DeleteStmt
 deriving instance Data DmlFilter
-deriving instance Data DmlPartition
+deriving instance Data PartitionSelection
 deriving instance Data DeleteTarget
 deriving instance Data MergeStmt
 deriving instance Data MergeClause
@@ -236,6 +236,11 @@ deriving instance Data TruncateTarget
 deriving instance Data TruncateStmt
 deriving instance Data PivotStmt
 deriving instance Data OptimizeStmt
+deriving instance Data OptimizeDeduplication
+deriving instance Data OptimizeSelector
+deriving instance Data OptimizeExpansion
+deriving instance Data OptimizeColumnSet
+deriving instance Data OptimizeExclusion
 deriving instance Data ShowStmt
 deriving instance Data RefreshMaterializedViewStmt
 deriving instance Data CommentTargetKind

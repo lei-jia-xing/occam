@@ -219,7 +219,7 @@ visitStatementAt isNested stmt = do
         AST.StatementAttach (L _ a) -> case a of
             AST.AttachDatabase e _ _ -> visitE e
             AST.AttachObject {} -> pure ()
-        AST.StatementOptimize (L _ o) -> traverse_ visitE (AST.optimizePartition o)
+        AST.StatementOptimize (L _ o) -> traverse_ visitE (AST.optimizePartitionExpr o)
         AST.StatementShow (L _ s) -> do
             traverse_ visitE (AST.showLike s)
             traverse_ visitE (AST.showWhere s)
