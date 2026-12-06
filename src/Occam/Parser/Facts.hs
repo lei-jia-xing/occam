@@ -181,6 +181,7 @@ readFactJson r =
             ReadRowExistence -> "row_existence"
             ReadPositionalInput -> "positional_input"
             ReadMySQLTableAccess -> "mysql_table_access"
+            ReadMariaDBSystemTime -> "mariadb_system_time"
         ]
 
 dataWriteJson :: DataWrite -> Value
@@ -301,6 +302,7 @@ barrierReasonName reason = case reason of
     DuckDBSampleOrderBarrier -> "DuckDBSampleOrderBarrier"
     PositionalInputOrderBarrier -> "PositionalInputOrderBarrier"
     MySQLTableAccessBarrier -> "MySQLTableAccessBarrier"
+    MariaDBSystemTimeHistoryBarrier -> "MariaDBSystemTimeHistoryBarrier"
     UnmodeledRelationSourceBarrier -> "UnmodeledRelationSourceBarrier"
     UnmodeledMergeEngineSourcesBarrier -> "UnmodeledMergeEngineSourcesBarrier"
 

@@ -355,7 +355,8 @@ collectTableFences facts (dep0, rel0, sch0) =
             Set.fromList
                 [ Core.nameRefName (Core.readSource r)
                 | r <- collectReads facts
-                , Core.readMode r `elem` [Core.ReadPositionalInput, Core.ReadMySQLTableAccess]
+                , Core.readMode r
+                    `elem` [Core.ReadPositionalInput, Core.ReadMySQLTableAccess, Core.ReadMariaDBSystemTime]
                 ]
         dep1 = Foldable.foldl' addDependent (dep0 `Set.union` historySensitive) (Core.factOps facts)
      in Foldable.foldl' addBarrier (dep1, rel0, sch0) (Core.factBarriers facts)

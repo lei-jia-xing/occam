@@ -277,6 +277,7 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
         collectTableRef depth tr acc =
             collectTableSource depth acc (locValue (AST.tableRefSource tr))
                 & maybe id (collectSample depth . locValue) (AST.tableRefSample tr)
+                & collectLocatedExprs depth (AST.tableRefSystemTimeExpressions tr)
                 & collectJoins depth (AST.tableRefJoins tr)
 
         collectTableSource depth acc = \case

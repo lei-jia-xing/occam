@@ -104,6 +104,7 @@ data ReadMode
     | ReadRowExistence
     | ReadPositionalInput
     | ReadMySQLTableAccess
+    | ReadMariaDBSystemTime
     deriving (Eq, Ord, Show)
 
 -- | Relation read observation produced during statement semantic analysis.

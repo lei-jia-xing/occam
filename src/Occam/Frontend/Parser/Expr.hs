@@ -15,6 +15,7 @@ module Occam.Frontend.Parser.Expr (
     parseExprPrec,
     parseExprUntil,
     parseExprBeforeClause,
+    parseBitExpr,
     parseClickHousePartition,
     parseTypeName,
     parseTypeNameBeforeCollation,
@@ -126,6 +127,13 @@ parseExpr = parseExprPrec 0
 -- | Parse an expression whose operators bind at least as tightly as @minPrec@.
 parseExprPrec :: Int -> P (Located Expr)
 parseExprPrec = parseExprPrecWithin NoExprEnd
+
+{- | The common MySQL-family bit_expr layer: parentheses and subqueries
+accept a full expression, but comparisons/boolean operators do not
+extend this layer. MariaDB uses it for system-time points.
+-}
+parseBitExpr :: P (Located Expr)
+parseBitExpr = parseExprPrec precBitOr
 
 data ExprEnd
     = NoExprEnd

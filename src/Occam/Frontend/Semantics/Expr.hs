@@ -340,7 +340,8 @@ foldQueryExprs step q st0 =
         foldTableRef a r =
             let a1 = foldTableSource a (locValue (AST.tableRefSource r))
                 a2 = maybe a1 (foldSample a1 . locValue) (AST.tableRefSample r)
-             in Foldable.foldl' foldJoin a2 (AST.tableRefJoins r)
+                a3 = Foldable.foldl' (\acc -> flip (step . locValue) acc) a2 (AST.tableRefSystemTimeExpressions r)
+             in Foldable.foldl' foldJoin a3 (AST.tableRefJoins r)
         foldTableSource a = \case
             AST.TableSourceName _ -> a
             AST.TableSourceSubquery (L _ iq) -> foldQueryExprs step iq a

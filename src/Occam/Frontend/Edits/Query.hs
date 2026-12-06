@@ -594,6 +594,7 @@ tableFactorSpan ctx ti tr
         || AST.tableRefFinal tr
         || isJust (AST.tableRefOrdinality tr)
         || isJust (AST.tableRefSample tr)
+        || isJust (AST.tableRefSystemTime tr)
         || AST.tableRefHasMySQLModifiers tr =
         Nothing
     | otherwise = do
@@ -664,6 +665,7 @@ itemsSpan itemSpan items = case (items, reverse items) of
 visitTableRef :: (Located AST.Query -> EditM ()) -> Located AST.TableRef -> EditM ()
 visitTableRef visitQ (L _ tr) = do
     visitTableSource (AST.tableRefSource tr)
+    traverse_ (visitExpr visitQ) (AST.tableRefSystemTimeExpressions tr)
     forM_ (AST.tableRefSample tr) \(L _ sample) -> do
         traverse_ (visitExpr visitQ) (AST.tableSampleExpressions sample)
     forM_ (AST.tableRefJoins tr) \(L _ jc) -> do
