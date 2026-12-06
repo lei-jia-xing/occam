@@ -166,6 +166,17 @@ tests =
             (_, plain) <- firstUnitEdits MySQL False "SELECT * FROM (SELECT 1 AS a) q;"
             _ <- requireEdit "unwrap-derived-query" plain
             pure ()
+        , testCase "MySQL-family table modifiers cannot leave a partial relation edit" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                do
+                    let sql = "SELECT a.i,q.i FROM a LEFT JOIN p PARTITION(p0) AS q USE INDEX(ix) ON a.i=q.i;"
+                    (_, edited) <- firstUnitEdits dialect False sql
+                    let removals = filter ((`elem` ["remove-from", "remove-from-relation", "remove-join"]) . parserEditLabel)
+                    assertEqual "decorated input has no partial factor removal" [] (removals edited)
+                    let ordinary = "SELECT a.i FROM a LEFT JOIN p AS q ON a.i=q.i;"
+                    (_, plain) <- firstUnitEdits dialect False ordinary
+                    candidate <- applyEdit ordinary =<< requireEdit "remove-join" plain
+                    assertReparses dialect ordinary "remove-join" candidate
         , testCase "MySQL remove-join ends after the STRAIGHT_JOIN constraint" $
             forM_ ["ON t.i=q.i", "USING (i)"] \condition -> do
                 let sql = "SELECT t.i FROM t STRAIGHT_JOIN (SELECT i FROM u) q " <> condition <> " WHERE t.i > 1;"

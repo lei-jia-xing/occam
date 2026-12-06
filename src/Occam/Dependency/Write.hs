@@ -24,11 +24,12 @@ module Occam.Dependency.Write (
     processRefresh,
 ) where
 
+import Control.Applicative ((<|>))
 import Control.Monad (when)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe)
+import Data.Maybe (catMaybes, fromMaybe, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -197,65 +198,88 @@ readsSampledView session catalog _ keys = go Set.empty keys
                         (Map.keys (viewSourceRequirements session catalog (relationKeyTemp key) rel Nothing) ++ rest)
             | otherwise = go seen rest
 
-{- | PASTE observes physical order as well as candidate values. Use the
-existing relation touch history, not the latest data/column-write frontier.
-An ordinary view may contain PASTE or itself feed a PASTE input.
+{- | Some table inputs observe history beyond the latest row/value frontier.
+PASTE observes physical order; MySQL partition and index names observe
+catalog history and may narrow the physical input. Reuse relation touchers,
+including when the read is deferred inside an ordinary view.
 -}
-positionalInputBarriers :: SessionState -> Catalog -> ReadMode -> [RelationKey] -> [ScopedBarrier]
-positionalInputBarriers _ _ ReadSchema _ = []
-positionalInputBarriers session catalog mode keys
-    | mode == ReadPositionalInput && null keys = [unknownIdentity]
-    | otherwise = go Set.empty [(False, mode == ReadPositionalInput, key) | key <- keys]
+historySensitiveInputBarriers ::
+    SessionState -> Catalog -> ReadMode -> [RelationKey] -> [ScopedBarrier]
+historySensitiveInputBarriers _ _ ReadSchema _ = []
+historySensitiveInputBarriers session catalog mode keys
+    | null keys = maybeToList (unknownIdentity <$> startMode)
+    | otherwise = go Set.empty [(False, startMode, key) | key <- keys]
     where
+        startMode = historyReason mode
+
         go _ [] = []
-        go seen (entry@(uncertain, ordered, key) : rest)
+        go seen (entry@(uncertain, reason, key) : rest)
             | Set.member entry seen = go seen rest
             | otherwise =
                 let seen' = Set.insert entry seen
                  in case lookupRelation catalog key of
-                        Nothing -> [unknownIdentity | ordered] ++ go seen' rest
+                        Nothing -> maybeToList (unknownIdentity <$> reason) ++ go seen' rest
                         Just rel ->
-                            let own = [if uncertain then unknownIdentity else barrier key rel | ordered]
+                            let own = [if uncertain then unknownIdentity why else barrier why key rel | why <- maybeToList reason]
                                 sources =
-                                    [ (readMode source == ReadPositionalInput, sourceKey)
+                                    [ (historyReason (readMode source), sourceKey)
                                     | relKind rel == ViewRelation
                                     , source <- relSourceReads rel
                                     , sourceKey <- storedViewSourceKeys session catalog (relationKeyTemp key) rel (readSource source)
                                     ]
-                                -- Resolve under current rules, but treat a changed
-                                -- unqualified binding as unproved physical identity.
-                                -- Keep discovering positional views along both paths.
+                                -- An unqualified stored source whose binding
+                                -- changed cannot prove a physical identity.
                                 changedBinding =
                                     any ((== 1) . length . nameParts . nameRefName . readSource) (relSourceReads rel)
                                         && Set.fromList (map snd sources) /= relSources rel
                                 present =
-                                    [(uncertain || changedBinding, ordered || marked, k) | (marked, k) <- sources]
+                                    [(uncertain || changedBinding, reason <|> marked, k) | (marked, k) <- sources]
+                                priorReason =
+                                    reason <|> listToMaybe (mapMaybe (historyReason . readMode) (relSourceReads rel))
                                 prior =
-                                    [ (True, ordered || any fst sources, k)
+                                    [ (True, priorReason, k)
                                     | changedBinding
                                     , relKind rel == ViewRelation
                                     , k <- Set.toList (relSources rel)
                                     ]
                              in own ++ go seen' (present ++ prior ++ rest)
 
-        -- Table renames retain catalog state but change the keys of scan
-        -- touchers. Do not reconstruct prior physical identity from a name.
-        barrier key rel
+        historyReason = \case
+            ReadPositionalInput -> Just PositionalInputOrderBarrier
+            ReadMySQLTableAccess -> Just MySQLTableAccessBarrier
+            _ -> Nothing
+
+        -- A rename can retain catalog state but change the keys of scan
+        -- touchers. A modifier applied to a view is not a known base-table
+        -- access. Neither case is proof of one relation's full history.
+        barrier reason key rel
+            | reason == MySQLTableAccessBarrier && relKind rel /= TableRelation =
+                unknownIdentity reason
             | not (Set.null (relSchemaWrites rel)) =
                 ScopedBarrier
                     GlobalScope
-                    PositionalInputOrderBarrier
-                    (Just "schema changes can obscure positional input history")
+                    reason
+                    ( Just
+                        ( if reason == PositionalInputOrderBarrier
+                            then "schema changes can obscure positional input history"
+                            else "schema changes can obscure modified table access history"
+                        )
+                    )
             | otherwise =
                 ScopedBarrier
                     (RelationScope (NameRef (relationKeyName key) (relationKeyTemp key)))
-                    PositionalInputOrderBarrier
+                    reason
                     Nothing
-        unknownIdentity =
+        unknownIdentity reason =
             ScopedBarrier
                 GlobalScope
-                PositionalInputOrderBarrier
-                (Just "unresolved physical input to a positional join")
+                reason
+                ( Just
+                    ( if reason == PositionalInputOrderBarrier
+                        then "unresolved physical input to a positional join"
+                        else "unresolved physical input to MySQL table modifiers"
+                    )
+                )
 
 -- | Apply sequence read dependencies after relation reads.
 applySequenceReads :: Catalog -> ReadMode -> [SequenceKey] -> Eval -> Eval
@@ -348,7 +372,7 @@ processReadWith resolveRelKeys eval readFact =
                 [ ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing
                 | readsSampledView session catalog (readMode readFact) relationKeys
                 ]
-            & addReadBarriers (positionalInputBarriers session catalog (readMode readFact) relationKeys)
+            & addReadBarriers (historySensitiveInputBarriers session catalog (readMode readFact) relationKeys)
             & addReadBarriers (unresolvedReadBarriers session catalog readFact relationKeys)
             & addReadBarriers
                 [ populationBarrier key "scan of an unpopulated materialized view"

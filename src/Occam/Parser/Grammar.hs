@@ -480,6 +480,7 @@ data QueryGrammar = QueryGrammar
     , qryCteNotMaterialized :: !Support
     , qryCteSearchCycle :: !Support
     , qryIndexedBy :: !Support
+    , qryMySQLTableModifiers :: !Support
     , qryJoinPositional :: !Support
     , qryRowLocking :: !RowLockingGrammar
     , qryTrailingComma :: !SelectTrailingCommaRule
@@ -1144,6 +1145,7 @@ defaultBaseGrammar =
                 , qryCteNotMaterialized = Unsupported
                 , qryCteSearchCycle = Unsupported
                 , qryIndexedBy = Unsupported
+                , qryMySQLTableModifiers = Unsupported
                 , qryJoinPositional = Unsupported
                 , qryRowLocking =
                     RowLockingGrammar

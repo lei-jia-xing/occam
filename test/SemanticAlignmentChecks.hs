@@ -37,7 +37,7 @@ import Occam.Core (
     DeleteScope (..),
     Ident (..),
     ReadFact (readColumns, readMode, readSource),
-    ReadMode (ReadData, ReadPositionalInput, ReadSchema),
+    ReadMode (ReadData, ReadMySQLTableAccess, ReadPositionalInput, ReadSchema),
     RenameOp (..),
     ScopedBarrier (barrierReason, barrierScope),
     SemanticFacts (..),
@@ -100,6 +100,7 @@ tests extraOracles =
           , mysqlShareModeEditTests
           , limitedDeleteDependencyTests
           , mysqlFamilyRollupModelTests
+          , mysqlTableModifierModelTests
           , clickhouseMergeModelTests
           , clickhouseOrderFillModelTests
           , clickhouseLimitTiesModelTests
@@ -2464,6 +2465,75 @@ limitedDeleteDependencyTests =
                         assertBool "limited DELETE keeps the surviving row's UPDATE" (IntSet.member 3 deps)
         | dialect <- [MySQL, MariaDB, SQLite]
         ]
+
+mysqlTableModifierModelTests :: TestTree
+mysqlTableModifierModelTests =
+    testGroup
+        "MySQL-family table modifiers dependencies"
+        ( [ testCase (show dialect <> " retains the named index and unprojected partition-key UPDATE") $ do
+                let sql = BSC.unlines (setup ++ [move, selected <> ";"])
+                (parsed, _, deps, _) <- parseAndSlice dialect sql 6
+                facts <- singleUnitFacts parsed 6
+                assertEqual
+                    "selection has a dedicated whole-source read"
+                    [("p", ReadMySQLTableAccess, [])]
+                    (readShape facts)
+                assertEqual
+                    "schema, index and needed data including partition movement"
+                    [1, 2, 3, 5, 6]
+                    (IntSet.toList deps)
+          | dialect <- [MySQL, MariaDB]
+          ]
+            ++ [ testCase "a stored view retains the late removal of its required index" $ do
+                    let sql =
+                            BSC.unlines
+                                ( setup
+                                    ++ [ "CREATE VIEW chosen AS " <> selected <> ";"
+                                       , "DROP INDEX ix ON p;"
+                                       , "SELECT i FROM chosen ORDER BY i;"
+                                       ]
+                                )
+                    (parsed, _, deps, _) <- parseAndSlice MySQL sql 7
+                    facts <- singleUnitFacts parsed 5
+                    case [view | DefineViewOp view <- factOps facts] of
+                        [view] ->
+                            assertEqual
+                                "definition retains the access read for later expansion"
+                                [ReadMySQLTableAccess]
+                                (map readMode (viewSources view))
+                        other -> assertFailure (show other)
+                    assertEqual
+                        "keep DROP INDEX even though the index is no longer live"
+                        [1, 2, 3, 5, 6, 7]
+                        (IntSet.toList deps)
+               , testCase "a modifier on a MySQL CTE does not bind its same-named physical decoy" $ do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE src(i INT);"
+                                , "INSERT INTO src VALUES (9);"
+                                , "CREATE TABLE p(i INT);"
+                                , "INSERT INTO p VALUES (10);"
+                                , "WITH p AS (SELECT i FROM src) SELECT i FROM p PARTITION(absent) USE INDEX(absent);"
+                                ]
+                    (parsed, _, deps, _) <- parseAndSlice MySQL sql 5
+                    facts <- singleUnitFacts parsed 5
+                    assertEqual
+                        "CTE resolves to its actual SELECT input"
+                        ["src"]
+                        [nameText (nameRefName (readSource r)) | ReadOp r <- factOps facts]
+                    assertEqual "keep the CTE source only" [1, 2, 5] (IntSet.toList deps)
+               ]
+        )
+    where
+        setup =
+            [ "CREATE TABLE p(i INT NOT NULL,k INT NOT NULL,PRIMARY KEY(i,k)) PARTITION BY RANGE(k) (PARTITION p0 VALUES LESS THAN (3),PARTITION p1 VALUES LESS THAN MAXVALUE);"
+            , "CREATE INDEX ix ON p(i);"
+            , "INSERT INTO p VALUES (1,1),(5,8),(8,8);"
+            , "CREATE TABLE noise(x INT);"
+            ]
+        move = "UPDATE p SET k=1 WHERE i=8;"
+        selected = "SELECT i FROM p PARTITION(p0) USE INDEX(ix) ORDER BY i"
+        readShape facts = [(nameText (nameRefName (readSource r)), readMode r, readColumns r) | ReadOp r <- factOps facts]
 
 mysqlFamilyRollupViewSQL :: ByteString -> ByteString
 mysqlFamilyRollupViewSQL group =

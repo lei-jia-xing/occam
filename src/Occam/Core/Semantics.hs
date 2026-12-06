@@ -239,6 +239,7 @@ data BarrierReason
     | OpaqueTriggerBodyBarrier
     | DuckDBSampleOrderBarrier
     | PositionalInputOrderBarrier
+    | MySQLTableAccessBarrier
     | UnmodeledRelationSourceBarrier
     | UnmodeledMergeEngineSourcesBarrier
     deriving (Eq, Ord, Show)

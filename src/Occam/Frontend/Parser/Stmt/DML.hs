@@ -402,6 +402,8 @@ parseGeneralUpdate start mWith = do
                     False
                     Nothing
                     indexHint
+                    Nothing
+                    []
                     []
                 )
 
@@ -534,6 +536,8 @@ parseClickHouseUpdate start mWith = do
                 False
                 Nothing
                 Nothing
+                Nothing
+                []
                 []
     locatedSpanning start $
         UpdateStmt

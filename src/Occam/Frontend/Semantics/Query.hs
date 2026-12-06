@@ -157,6 +157,7 @@ data VisitorState = VisitorState
     , vsUnmodeledTableSource :: !Bool
     , vsDuckDBTableSample :: !Bool
     , vsPositionalInputs :: ![ByteSpan]
+    , vsMySQLTableAccess :: ![ByteSpan]
     , vsHasFunction :: !Bool
     , vsIgnoredFunctionRoots :: ![ByteSpan]
     , vsIgnoredRelationSpans :: ![ByteSpan]
@@ -196,6 +197,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsUnmodeledTableSource = False
         , vsDuckDBTableSample = False
         , vsPositionalInputs = []
+        , vsMySQLTableAccess = []
         , vsHasFunction = False
         , vsIgnoredFunctionRoots = ignoredFnRoots
         , vsIgnoredRelationSpans = []
@@ -939,6 +941,8 @@ visitTableRefFrom mLeftStart ref = do
     case locValue (AST.tableRefSource ref) of
         AST.TableSourceName (L nameSp name) -> do
             recordIndexHint name (AST.tableRefIndexHint ref)
+            when (nested == 0 && AST.tableRefHasMySQLModifiers ref) $
+                modify' (\s -> s {vsMySQLTableAccess = nameSp : vsMySQLTableAccess s})
             -- A DuckDB positional alias list changes the names used in the match.
             -- Until bound to catalog columns, those names must not narrow reads.
             when
@@ -1426,22 +1430,25 @@ visitorWholeRows st = recorded ++ duckdbStructRows st ++ unresolved
 visitorReads :: VisitorState -> [ByteSpan] -> Core.ReadMode -> [Core.ReadFact]
 visitorReads st excluded mode =
     [ let cols =
-            if mode `elem` [Core.ReadRowCount, Core.ReadRowExistence]
+            if mode `elem` [Core.ReadRowCount, Core.ReadRowExistence] || readMode == Core.ReadMySQLTableAccess
                 then []
                 else relationColumns ref usage (vsColumns st) wholeRows (vsAliases st)
-       in Core.ReadFact ref (inputReadMode mode positional usage) cols (relOnly usage)
+          readMode = inputReadMode st mode positional usage
+       in Core.ReadFact ref readMode cols (relOnly usage)
     | (ref, usage) <- visitorRelations st excluded
     ]
     where
         wholeRows = visitorWholeRows st
         positional = isPositionalInput st
 
-{- | Ordinary views bind source schemas at definition, but save positional
-evaluation requirements for when the view is actually read.
+{- | Keep history-sensitive source reads for evaluation of ordinary views.
+MySQL table modifiers can also bind a partition or index during definition.
 -}
 visitorViewSources :: VisitorState -> [ByteSpan] -> [Core.ReadFact]
 visitorViewSources st excluded =
-    [ if Core.readMode r == Core.ReadPositionalInput then r else r {Core.readMode = Core.ReadSchema}
+    [ if Core.readMode r `elem` [Core.ReadPositionalInput, Core.ReadMySQLTableAccess]
+        then r
+        else r {Core.readMode = Core.ReadSchema}
     | r <- visitorReads st excluded Core.ReadData
     ]
 
@@ -1462,9 +1469,12 @@ isPositionalInput st
              in relSpan usage == ByteSpan 0 0
                     || any (\(ByteSpan a b) -> a <= start && end <= b) scopes
 
-inputReadMode :: Core.ReadMode -> (RelationUse -> Bool) -> RelationUse -> Core.ReadMode
-inputReadMode mode positional usage
-    | mode /= Core.ReadSchema && positional usage = Core.ReadPositionalInput
+inputReadMode ::
+    VisitorState -> Core.ReadMode -> (RelationUse -> Bool) -> RelationUse -> Core.ReadMode
+inputReadMode st mode positional usage
+    | mode == Core.ReadSchema = mode
+    | relSpan usage `elem` vsMySQLTableAccess st = Core.ReadMySQLTableAccess
+    | positional usage = Core.ReadPositionalInput
     | otherwise = mode
 
 -- | Deduplicated user type\/domain names collected from casts and special built-in types.
@@ -1480,11 +1490,12 @@ updateVisitorReads st excluded targetSpans isAll mode =
         wholeRows = visitorWholeRows st
         positional = isPositionalInput st
         build (ref, usage) =
-            let isWholeRow = relationWholeRow ref usage wholeRows (vsAliases st)
-                cols = relationColumns ref usage (vsColumns st) wholeRows (vsAliases st)
+            let readMode = inputReadMode st mode positional usage
+                isWholeRow = readMode == Core.ReadMySQLTableAccess || relationWholeRow ref usage wholeRows (vsAliases st)
+                cols = if isWholeRow then [] else relationColumns ref usage (vsColumns st) wholeRows (vsAliases st)
              in if isAll && relSpan usage `elem` targetSpans && null cols && not isWholeRow
                     then Nothing
-                    else Just (Core.ReadFact ref (inputReadMode mode positional usage) cols (relOnly usage))
+                    else Just (Core.ReadFact ref readMode cols (relOnly usage))
 
 -- ---------------------------------------------------------------------------
 -- Query Output Columns, Read Modes, SELECT INTO, and View Lineage
@@ -1546,6 +1557,7 @@ isPlainTableRef :: AST.TableRef -> Bool
 isPlainTableRef tr =
     isNothing (AST.tableRefSample tr)
         && not (AST.tableRefFinal tr)
+        && not (AST.tableRefHasMySQLModifiers tr)
         && case locValue (AST.tableRefSource tr) of
             AST.TableSourceName _ -> True
             _ -> False
@@ -1571,6 +1583,7 @@ classifyQueryReadMode ctx query st
         || isJust (AST.queryFormat query)
         || vsUnmodeledTableSource st
         || not (null (vsUnmodeledRelationSpans st))
+        || not (null (vsMySQLTableAccess st))
         || length (vsRelations st) /= 1 =
         Core.ReadData
     | AST.QueryBodySelect sc <- locValue (AST.queryBody query) =
@@ -1702,7 +1715,8 @@ extractViewLineage ctx query mExplicitCols visitor excluded
         || AST.queryHasOrderLocale query
         || AST.queryHasLimitWithTies query
         || (ctxDialect ctx == ClickHouse && AST.queryHasFetchOrRowOffset query)
-        || not (null (vsPositionalInputs visitor)) =
+        || not (null (vsPositionalInputs visitor))
+        || not (null (vsMySQLTableAccess visitor)) =
         ([], [])
     | AST.QueryBodySelect sc <- locValue (AST.queryBody query)
     , Just (AST.FromClause fromRefs) <- AST.selectFrom sc

@@ -97,7 +97,13 @@ data NameRef = NameRef
     deriving (Eq, Ord, Show)
 
 -- | Kind of table read performed by a statement, determining whether data writes or only schema\/cardinality affect it.
-data ReadMode = ReadData | ReadSchema | ReadRowCount | ReadRowExistence | ReadPositionalInput
+data ReadMode
+    = ReadData
+    | ReadSchema
+    | ReadRowCount
+    | ReadRowExistence
+    | ReadPositionalInput
+    | ReadMySQLTableAccess
     deriving (Eq, Ord, Show)
 
 -- | Relation read observation produced during statement semantic analysis.

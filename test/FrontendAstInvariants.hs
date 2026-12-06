@@ -107,6 +107,9 @@ deriving instance Data GroupByQuantifier
 deriving instance Data FromClause
 deriving instance Data TableRef
 deriving instance Data SqliteIndexHint
+deriving instance Data MySQLIndexHint
+deriving instance Data MySQLIndexAction
+deriving instance Data MySQLIndexHintScope
 deriving instance Data TableSample
 deriving instance Data TableSource
 deriving instance Data JoinClause

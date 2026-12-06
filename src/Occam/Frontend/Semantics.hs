@@ -97,7 +97,7 @@ import Occam.Parser.Grammar (
     UtilityGrammar (..),
     isSupported,
  )
-import Occam.Parser.Types (SQLDialect (SQLite))
+import Occam.Parser.Types (SQLDialect (MariaDB, SQLite))
 
 -- | Empty 'Core.SemanticFacts' with no catalog ops, session effects, tx effects, or barriers.
 emptySemanticFacts :: Core.SemanticFacts
@@ -218,6 +218,14 @@ analyzeStatement ctx stmt =
             [ Core.ScopedBarrier (Core.RelationScope target) Core.UnknownIndexBarrier (Just "INDEXED BY")
             | target <- dedupPreserve (reverse (vsIndexHints visitor))
             ]
+        cteModifierBarriers =
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.MySQLTableAccessBarrier
+                (Just "modifiers on a CTE reference")
+            | ctxDialect ctx == MariaDB
+            , any (\r -> relIsCte r && relSpan r `elem` vsMySQLTableAccess visitor) (vsRelations visitor)
+            ]
         txCommitEffs = [Core.TxCommit False | implicitCommit ctx stmt]
         baseFacts =
             Core.SemanticFacts
@@ -225,7 +233,8 @@ analyzeStatement ctx stmt =
                 , Core.factSession = []
                 , Core.factPreTx = txCommitEffs
                 , Core.factPostTx = txCommitEffs
-                , Core.factBarriers = fnBarriers ++ selectIntoOutsideBarriers ++ indexHintBarriers
+                , Core.factBarriers =
+                    fnBarriers ++ selectIntoOutsideBarriers ++ indexHintBarriers ++ cteModifierBarriers
                 , Core.factReadsSessionConfig = readsSessionConfig stmt || vsHasFunction visitor
                 }
         deferredSequences = schemaOnlyMatView && not (null (seqReads seqState) && null (seqWrites seqState))

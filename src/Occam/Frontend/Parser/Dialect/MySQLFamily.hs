@@ -92,6 +92,7 @@ mysqlFamilyGrammar =
             (gramQuery defaultBaseGrammar)
                 { qryStandaloneTable = Native
                 , qryMySQLSelectModifiers = Native
+                , qryMySQLTableModifiers = Native
                 , qrySelectIntoMode = SelectIntoVariables
                 , qryLimitComma = Native
                 , qryRowLocking =
