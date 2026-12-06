@@ -579,6 +579,7 @@ data DmlGrammar = DmlGrammar
     , dmlUpdateStar :: !Support
     , dmlUpdateFrom :: !Support
     , dmlUpdateOrderLimit :: !Support
+    , dmlMariaDBDeleteHistory :: !Support
     , dmlDeleteOnly :: !Support
     , dmlDeleteStar :: !Support
     , dmlDeleteUsing :: !Support
@@ -1223,6 +1224,7 @@ defaultBaseGrammar =
                 , dmlUpdateStar = Unsupported
                 , dmlUpdateFrom = Unsupported
                 , dmlUpdateOrderLimit = Unsupported
+                , dmlMariaDBDeleteHistory = Unsupported
                 , dmlDeleteOnly = Unsupported
                 , dmlDeleteStar = Unsupported
                 , dmlDeleteUsing = Unsupported

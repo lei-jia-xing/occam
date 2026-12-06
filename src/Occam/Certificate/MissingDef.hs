@@ -203,6 +203,9 @@ opReferencedRelNames :: CatalogOp -> [Text]
 opReferencedRelNames = \case
     ReadOp rf
         | readMode rf /= ReadSchema -> [baseRelName (nameRefName (readSource rf))]
+    PurgeMariaDBHistoryOp target cutoffReads ->
+        baseRelName (nameRefName target)
+            : [baseRelName (nameRefName (readSource rf)) | rf <- cutoffReads, readMode rf /= ReadSchema]
     WriteDataOp dw ->
         baseRelName (nameRefName (dataWriteTarget dw))
             : [baseRelName (nameRefName (readSource rf)) | rf <- dataWriteReads dw, readMode rf /= ReadSchema]

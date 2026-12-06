@@ -78,6 +78,7 @@ data Statement
     | StatementInsert !(Located InsertStmt)
     | StatementUpdate !(Located UpdateStmt)
     | StatementDelete !(Located DeleteStmt)
+    | StatementDeleteHistory !(Located DeleteHistoryStmt)
     | StatementMerge !(Located MergeStmt)
     | StatementCreate !(Located CreateStmt)
     | StatementDrop !(Located DropStmt)

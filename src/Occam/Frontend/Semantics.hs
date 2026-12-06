@@ -54,6 +54,7 @@ import Occam.Frontend.Semantics.DDL (
 import Occam.Frontend.Semantics.DML (
     copyFacts,
     deleteFacts,
+    deleteHistoryFacts,
     insertFacts,
     mergeFacts,
     truncateFacts,
@@ -149,6 +150,7 @@ analyzeStatement ctx stmt =
             AST.StatementInsert _ -> True
             AST.StatementUpdate _ -> True
             AST.StatementDelete _ -> True
+            AST.StatementDeleteHistory _ -> True
             AST.StatementMerge _ -> True
             AST.StatementCopy _ -> True
             AST.StatementDo (L _ (AST.DoExprs _)) -> True
@@ -201,6 +203,10 @@ analyzeStatement ctx stmt =
                 (Just "unmodeled routine or deferred expression effects")
             | seqUnknown seqState || deferredFn
             ]
+        diagnosticsBarriers =
+            [ Core.ScopedBarrier Core.GlobalScope Core.MariaDBRowCountBarrier Nothing
+            | not isPlainExplain && vsMariaDBRowCount visitor
+            ]
         selectIntoOutsideQuery =
             vsSelectIntoCount visitor > 0
                 && case stmt of
@@ -234,7 +240,11 @@ analyzeStatement ctx stmt =
                 , Core.factPreTx = txCommitEffs
                 , Core.factPostTx = txCommitEffs
                 , Core.factBarriers =
-                    fnBarriers ++ selectIntoOutsideBarriers ++ indexHintBarriers ++ cteModifierBarriers
+                    fnBarriers
+                        ++ diagnosticsBarriers
+                        ++ selectIntoOutsideBarriers
+                        ++ indexHintBarriers
+                        ++ cteModifierBarriers
                 , Core.factReadsSessionConfig = readsSessionConfig stmt || vsHasFunction visitor
                 }
         deferredSequences = schemaOnlyMatView && not (null (seqReads seqState) && null (seqWrites seqState))
@@ -351,6 +361,8 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
         (updateFacts analyzeStatement ctx visitor sp upd baseFacts, False)
     AST.StatementDelete (L sp del) ->
         (deleteFacts analyzeStatement ctx visitor sp del baseFacts, False)
+    AST.StatementDeleteHistory (L _ del) ->
+        (deleteHistoryFacts ctx visitor del baseFacts, False)
     AST.StatementMerge (L sp m) ->
         (mergeFacts analyzeStatement ctx visitor sp m baseFacts, False)
     AST.StatementTruncate (L _ tr) ->

@@ -62,6 +62,17 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   the statement's physical input histories. The analyzer does not evaluate
   timestamp windows, infer which versions survive, or model an implicit
   session-wide as-of selector.
+- **MariaDB history purges**: `DELETE HISTORY` removes archived versions,
+  not current rows. A resolved base-table purge reads its cutoff and touches
+  the table's history without advancing the live write frontier or propagating
+  an ordinary DELETE event. A later system-time scan, including a stored
+  view, retains the purge. Explicit transactions, uncertain target identity,
+  and cutoff reads that may resolve back to the target use a named global
+  barrier. In particular, MariaDB 13.1.2 can use its multi-table DELETE path
+  and fire triggers for a self-reading cutoff or legacy index hints; hints
+  and explicit target partition selection are not modeled. `ROW_COUNT()`
+  observes the affected history rows, so that diagnostic has an explicit
+  ordering barrier.
 - **MariaDB CTE cycle restriction**: `CYCLE ... RESTRICT` matches keys
   against the CTE's output, without creating a mark or path column.
   The analyzer retains reads from all arms, including producers of

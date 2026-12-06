@@ -101,7 +101,7 @@ parseStatement = do
             | Just w <- headWordOf tok
             , asciiEqCI "DELETE" w ->
                 afterWith mWith WithDelete sp "DELETE" $
-                    rewrap StatementDelete <$> parseDeleteFrom start mWith
+                    parseDeleteFrom start mWith
             | Just w <- headWordOf tok
             , asciiEqCI "MERGE" w ->
                 rewrap StatementMerge <$> parseMergeFrom start mWith

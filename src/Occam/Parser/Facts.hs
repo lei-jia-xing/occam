@@ -105,6 +105,7 @@ statementFactsJson extras idx unit =
 opReads :: CatalogOp -> [ReadFact]
 opReads (ReadOp r) = [r]
 opReads (WriteDataOp w) = dataWriteReads w
+opReads (PurgeMariaDBHistoryOp _ cutoffReads) = cutoffReads
 opReads (DefineTableOp t) = tableSources t ++ tableLikeReads t
 opReads (DefineViewOp v) = viewSources v
 opReads (DefineTypeOp t) = typeSources t
@@ -112,6 +113,14 @@ opReads _ = []
 
 opWrites :: CatalogOp -> [Value]
 opWrites (WriteDataOp w) = [dataWriteJson w]
+opWrites (PurgeMariaDBHistoryOp target _) =
+    [ object
+        [ "target" .= nameText (nameRefName target)
+        , "kind" .= ("purge-history" :: T.Text)
+        , "columns" .= ([] :: [T.Text])
+        , "unqualified_columns" .= ([] :: [T.Text])
+        ]
+    ]
 opWrites (RefreshCatalogOp r) =
     [ object
         [ "target" .= nameText (nameRefName (refreshTarget r))
@@ -303,6 +312,8 @@ barrierReasonName reason = case reason of
     PositionalInputOrderBarrier -> "PositionalInputOrderBarrier"
     MySQLTableAccessBarrier -> "MySQLTableAccessBarrier"
     MariaDBSystemTimeHistoryBarrier -> "MariaDBSystemTimeHistoryBarrier"
+    MariaDBDeleteHistoryBarrier -> "MariaDBDeleteHistoryBarrier"
+    MariaDBRowCountBarrier -> "MariaDBRowCountBarrier"
     UnmodeledRelationSourceBarrier -> "UnmodeledRelationSourceBarrier"
     UnmodeledMergeEngineSourcesBarrier -> "UnmodeledMergeEngineSourcesBarrier"
 

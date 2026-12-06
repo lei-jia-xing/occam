@@ -150,6 +150,7 @@ deriving instance Data AssignmentColumn
 deriving instance Data AssignmentIndirection
 deriving instance Data UpdateStmt
 deriving instance Data DeleteStmt
+deriving instance Data DeleteHistoryStmt
 deriving instance Data DmlFilter
 deriving instance Data PartitionSelection
 deriving instance Data DeleteTarget

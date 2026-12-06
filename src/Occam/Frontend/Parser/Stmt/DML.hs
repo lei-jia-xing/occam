@@ -29,6 +29,7 @@ import Data.Maybe (fromMaybe, isJust, isNothing, maybeToList)
 import Occam.Frontend.AST.DML
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
+import Occam.Frontend.AST.Statement (Statement (..))
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr
@@ -422,19 +423,44 @@ hasMultipleUpdateTargets (FromClause refs) = case refs of
         nested (TableSourceLateral (L _ inner)) = nested inner
         nested _ = False
 
--- | Parse single-table DELETE or either MySQL/MariaDB multi-table form.
-parseDeleteFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located DeleteStmt)
+-- | Choose MariaDB history pruning before entering ordinary DELETE grammar.
+parseDeleteFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located Statement)
 parseDeleteFrom start mWith = do
     _ <- expectWordCI "DELETE"
-    temporal <- allowSupport (qryMariaDBSystemTime . gramQuery)
-    when temporal do
-        history <- (&&) <$> wordIsCurrent "HISTORY" <*> wordIsAt 1 "FROM"
-        when history do
-            sp <- currentSpan
-            throwParse ParseUnsupported sp "MariaDB DELETE HISTORY is a separate unmodeled history mutation"
-    asksGrammar (dmlUpdateDeleteStyle . gramDml) >>= \case
-        UpdateDeleteGeneral -> parseGeneralDelete start mWith
-        UpdateDeleteClickHouseLightweight -> parseClickHouseDelete start mWith
+    temporal <- allowSupport (dmlMariaDBDeleteHistory . gramDml)
+    history <- if temporal then (&&) <$> wordIsCurrent "HISTORY" <*> wordIsAt 1 "FROM" else pure False
+    if history
+        then rewrap StatementDeleteHistory <$> parseDeleteHistory start mWith
+        else do
+            ordinary <-
+                asksGrammar (dmlUpdateDeleteStyle . gramDml) >>= \case
+                    UpdateDeleteGeneral -> parseGeneralDelete start mWith
+                    UpdateDeleteClickHouseLightweight -> parseClickHouseDelete start mWith
+            pure (rewrap StatementDelete ordinary)
+
+parseDeleteHistory :: ByteSpan -> Maybe (Located WithClause) -> P (Located DeleteHistoryStmt)
+parseDeleteHistory start mWith = do
+    _ <- expectWordCI "HISTORY"
+    _ <- expectWordCI "FROM"
+    table <- parseName
+    rejectUnmodeledModifier
+    cutoffStarts <- wordIsCurrent "BEFORE"
+    alias <- if cutoffStarts then pure Nothing else parseOptionalAlias False
+    rejectUnmodeledModifier
+    before <- whenWordTok "BEFORE" \tok -> do
+        _ <- expectWordCI "SYSTEM_TIME"
+        point <- parseSystemTimePoint
+        locatedSpanning (locSpan tok) (locValue point)
+    locatedSpanning start (DeleteHistoryStmt mWith table alias before)
+    where
+        rejectUnmodeledModifier = do
+            word <- currentHeadWord
+            when (maybe False (wordIn ["USE", "FORCE", "IGNORE", "PARTITION"]) word) do
+                sp <- currentSpan
+                throwParse
+                    ParseUnsupported
+                    sp
+                    "index hints and explicit partition selection in DELETE HISTORY are not modeled"
 
 parseGeneralDelete :: ByteSpan -> Maybe (Located WithClause) -> P (Located DeleteStmt)
 parseGeneralDelete start mWith = do

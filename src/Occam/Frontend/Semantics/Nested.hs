@@ -29,6 +29,7 @@ isDmlStatement = \case
     AST.StatementInsert _ -> True
     AST.StatementUpdate _ -> True
     AST.StatementDelete _ -> True
+    AST.StatementDeleteHistory _ -> True
     AST.StatementMerge _ -> True
     _ -> False
 
@@ -68,6 +69,9 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             AST.StatementInsert (L _ ins) -> collectInsert depth acc ins
             AST.StatementUpdate (L _ upd) -> collectUpdate depth acc upd
             AST.StatementDelete (L _ del) -> collectDelete depth acc del
+            AST.StatementDeleteHistory (L _ del) ->
+                collectOptionalWith depth acc (AST.deleteHistoryWith del)
+                    & maybe id (collectLocatedExpr depth) (AST.deleteHistoryCutoffExpr del)
             AST.StatementMerge (L _ m) -> collectMerge depth acc m
             AST.StatementCreate (L _ cr) -> collectCreate depth acc cr
             AST.StatementCopy (L _ cp) -> collectCopy depth acc cp

@@ -657,6 +657,13 @@ collectStmtStars dialect rules = walkStmt Set.empty
             AST.StatementInsert (L _ ins) -> walkInsert ctes ins
             AST.StatementUpdate (L _ upd) -> walkUpdate ctes upd
             AST.StatementDelete (L _ del) -> walkDelete ctes del
+            AST.StatementDeleteHistory (L _ del) ->
+                let mWith = AST.deleteHistoryWith del
+                    ctes' = maybe ctes ((`withCteNames` ctes) . locValue) mWith
+                 in combineStar
+                        [ maybe ([], False) (walkWith ctes . locValue) mWith
+                        , maybe ([], False) (walkExpr ctes' . locValue) (AST.deleteHistoryCutoffExpr del)
+                        ]
             AST.StatementMerge (L _ mrg) -> walkMerge ctes mrg
             AST.StatementCreate (L _ cr) -> walkCreate ctes cr
             AST.StatementAlter (L _ alt) ->

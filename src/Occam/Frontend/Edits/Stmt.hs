@@ -142,6 +142,10 @@ visitStatementAt isNested stmt = do
             forM_ (AST.updateLimit upd) \(L _ lc) -> do
                 visitE (AST.limitFirst lc)
                 traverse_ visitE (AST.limitSecond lc)
+        AST.StatementDeleteHistory (L _ del) -> do
+            -- Removing BEFORE would prune more history, not just simplify a filter.
+            forM_ (AST.deleteHistoryWith del) (visitWithClause visitNestedStmt)
+            traverse_ visitE (AST.deleteHistoryCutoffExpr del)
         AST.StatementDelete (L delSp del) -> do
             let delAbs@(delStart, _) = absTuple ctx delSp
                 orderBy = AST.deleteOrderBy del

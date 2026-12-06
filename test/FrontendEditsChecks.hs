@@ -180,6 +180,20 @@ tests =
                 "SELECT q.v FROM a LEFT JOIN h FOR SYSTEM_TIME AS OF '2025-01-01' q ON a.i=q.i;"
                 candidate
             assertReparses MariaDB query "simplify-scalar-subquery" candidate
+        , testCase "MariaDB DELETE HISTORY edits never remove the cutoff clause" $ do
+            let sql = "DELETE HISTORY FROM h BEFORE SYSTEM_TIME (SELECT '2025-01-01');"
+            (_, historyEdits) <- firstUnitEdits MariaDB False sql
+            scalar <- requireEdit "simplify-scalar-subquery" historyEdits
+            assertEqual
+                "the inner expression can still be reduced"
+                "DELETE HISTORY FROM h BEFORE SYSTEM_TIME '2025-01-01';"
+                =<< applyEdit sql scalar
+            forM_ historyEdits $ \edit -> do
+                candidate <- applyEdit sql edit
+                assertBool
+                    "the required cutoff phrase survives expression edits"
+                    ("BEFORE SYSTEM_TIME" `BSC.isInfixOf` candidate)
+                assertReparses MariaDB sql (parserEditLabel edit) candidate
         , testCase "MariaDB CYCLE RESTRICT keeps the recursive body and removes a whole CTE" $ do
             let cte = "r(n,k) AS (SELECT 1,0 UNION ALL SELECT n+1,2-n FROM r WHERE n<4)"
                 suffix = "CYCLE k RESTRICT"
