@@ -60,6 +60,7 @@ exprSpan ctx ti (L sp node) = case node of
     AST.ExprParam AST.ParamPositional _ -> Just absSp
     AST.ExprParam AST.ParamUser _ -> Just absSp
     AST.ExprParam AST.ParamSystem _ -> Just absSp
+    AST.ExprTypedQueryParam {} -> Just absSp
     AST.ExprColumn _ -> Just absSp
     AST.ExprStar -> Just absSp
     AST.ExprDefault -> Just absSp
@@ -466,7 +467,14 @@ visitExpr visitQuery expr@(L sp node) = do
             traverse_ (visitExpr visitQuery) lo
             traverse_ (visitExpr visitQuery) hi
         AST.ExprField base _ -> visitExpr visitQuery base
-        AST.ExprFieldIndex base _ -> visitExpr visitQuery base
+        AST.ExprFieldIndex base index
+            | ctxDialect ctx == ClickHouse
+            , AST.ExprParen (L _ AST.ExprTypedQueryParam {}) <- locValue base
+            , spanEnd (locSpan base) + 1 == spanStart (locSpan index) ->
+                -- Unwrapping the last pair in (parameter).1 would change
+                -- the numeric field index to a leading-dot number.
+                pure ()
+            | otherwise -> visitExpr visitQuery base
         AST.ExprFieldStar base -> visitExpr visitQuery base
         AST.ExprIsTrue _ inner -> visitExpr visitQuery inner
         AST.ExprIsFalse _ inner -> visitExpr visitQuery inner
@@ -507,6 +515,7 @@ visitExpr visitQuery expr@(L sp node) = do
         AST.ExprQualifiedStar _ -> pure ()
         AST.ExprParam AST.ParamUser _ -> pure ()
         AST.ExprParam AST.ParamSystem _ -> pure ()
+        AST.ExprTypedQueryParam {} -> pure ()
         AST.ExprDefault -> pure ()
         AST.ExprBareKeyword _ -> pure ()
 

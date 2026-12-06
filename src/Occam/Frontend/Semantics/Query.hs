@@ -1517,6 +1517,7 @@ selectOutputColumns ctx sc = do
             AST.ExprNull -> True
             AST.ExprBoolean _ -> True
             AST.ExprParam _ _ -> True
+            AST.ExprTypedQueryParam {} -> True
             AST.ExprUnary _ e -> knownScalar (locValue e)
             AST.ExprBinary _ a b -> knownScalar (locValue a) && knownScalar (locValue b)
             AST.ExprCast _ e _ -> knownScalar (locValue e)

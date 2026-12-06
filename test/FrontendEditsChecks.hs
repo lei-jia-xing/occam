@@ -205,6 +205,42 @@ tests =
                     [" CROSS JOIN b"]
                     (map (sliceEdit sql) removals)
                 forM_ removals $ \edit -> applyEdit sql edit >>= assertReparses ClickHouse sql "remove-join"
+        , testCase "ClickHouse typed query parameters are atomic and keep local binding clauses" $ do
+            let parameter = "{x:FixedString(3)}"
+                sql = "SELECT " <> parameter <> " AS p, 7 AS n SETTINGS param_x='abc';"
+            (_, edits) <- firstUnitEdits ClickHouse False sql
+            assertBool
+                "local bindings cannot be removed wholesale"
+                (all ((/= "remove-settings") . parserEditLabel) edits)
+            let byteStart = BS.length ("SELECT " :: ByteString)
+                byteEnd = byteStart + BS.length parameter
+                inside i = i > byteStart && i < byteEnd
+            assertBool
+                "no edits split the parameter/type spelling"
+                (all (\e -> not (inside (parserEditStart e) || inside (parserEditEnd e))) edits)
+            let projections = filter ((== "remove-select_expression") . parserEditLabel) edits
+            assertEqual "both whole-projection edits remain available" 2 (length projections)
+            forM_ projections $ \e ->
+                applyEdit sql e >>= assertReparses ClickHouse sql "whole projection including parameter"
+            (_, tuning) <- firstUnitEdits ClickHouse False "SELECT {x:UInt8} SETTINGS max_threads=1;"
+            _ <- requireEdit "remove-settings" tuning
+            let cte = "WITH c AS (SELECT {x:UInt8} AS n) SELECT n FROM c"
+            (_, bindingCte) <- firstUnitEdits ClickHouse False (cte <> " SETTINGS param_x='7';")
+            assertBool
+                "promoting the CTE would drop an outer binding"
+                (all ((/= "promote-cte-body") . parserEditLabel) bindingCte)
+            (_, externalCte) <- firstUnitEdits ClickHouse False (cte <> ";")
+            _ <- requireEdit "promote-cte-body" externalCte
+            pure ()
+        , testCase "ClickHouse typed query parameters keep parentheses needed before compact numeric access" $ do
+            (_, edits) <- firstUnitEdits ClickHouse False "SELECT ({x:Tuple(UInt8)}).1;"
+            let label = "simplify-parenthesized_expression"
+            assertBool
+                "must not rewrite the native .1 token boundary"
+                (all ((/= label) . parserEditLabel) edits)
+            (_, spaced) <- firstUnitEdits ClickHouse False "SELECT ({x:Tuple(UInt8)}). 1;"
+            _ <- requireEdit label spaced
+            pure ()
         , testCase "ClickHouse ORDER BY COLLATE list edits retain complete surviving sort terms" $ do
             let prefix = "SELECT id FROM t "
                 first = "s DESC NULLS FIRST COLLATE 'de'"

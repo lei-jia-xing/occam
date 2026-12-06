@@ -18,12 +18,18 @@ import Data.ByteString qualified as BS
 import Data.Foldable (traverse_)
 import Data.Maybe (isJust, isNothing, maybeToList)
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Vector qualified as V
 import Occam.Facts (ClauseTier (..), ExprTier (..), ParserEditCategory (..))
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
-import Occam.Frontend.Context (AnalysisContext (..), IdentifierClass (..), canonicalIdentText)
+import Occam.Frontend.Context (
+    AnalysisContext (..),
+    IdentifierClass (..),
+    canonicalIdentText,
+    unquoteNamePart,
+ )
 import Occam.Frontend.Edits.Core (
     EditM,
     absTuple,
@@ -94,7 +100,10 @@ visitQuery visitStmt isTopProj (L qSp q) = do
         qAbs = absTuple ctx qSp
         mQueryScope = querySourceScope unitStart unitEnd ti qAbs
     let keepOrdering = AST.queryHasOrderFill q || AST.queryHasLimitWithTies q
-    unless keepOrdering $
+        hasLocalBindings =
+            ctxDialect ctx == ClickHouse
+                && any (any (bindsQueryParameter . locValue) . locValue) (AST.querySettings q)
+    unless (keepOrdering || hasLocalBindings) $
         forM_ (singleCteQuery q) (liftInnerQuery ctx qAbs "promote-cte-body")
     forM_ (plainDerivedQuery q) (liftInnerQuery ctx qAbs "unwrap-derived-query")
     forM_ (AST.queryWith q) \clause -> do
@@ -171,7 +180,14 @@ visitQuery visitStmt isTopProj (L qSp q) = do
         let (s, e) = absTuple ctx setSp
         when (ctxDialect ctx == ClickHouse) (protectIfPositionalJoin (s, e))
         forM_ items (visitExpr (visitQuery visitStmt False) . AST.settingValue . locValue)
-        addClauseEdit SafeClause s e "" "remove-settings"
+        -- A ClickHouse SETTINGS clause can supply bindings needed by the
+        -- query and its descendants, not just tune the engine.
+        unless hasLocalBindings $
+            addClauseEdit SafeClause s e "" "remove-settings"
+    where
+        bindsQueryParameter item = case AST.nameParts (locValue (AST.settingName item)) of
+            [L _ name] -> T.isPrefixOf "param_" (unquoteNamePart name)
+            _ -> False
 
 singleCteQuery :: AST.Query -> Maybe (Located AST.Query)
 singleCteQuery q

@@ -1230,6 +1230,112 @@ sqliteAlterTableTests =
                 assertSlice sql (parseErrorSpan err) token
             Right parsed -> assertFailure ("unexpected ALTER: " <> show parsed)
 
+clickhouseTypedParameterTests :: TestTree
+clickhouseTypedParameterTests =
+    testGroup
+        "ClickHouse typed query parameters"
+        [ testCase "the brace atom, bare name, and nested types have independent spans" $ do
+            let sql = "SELECT {arg$ /* name */ : Map(String, Array(Nullable(UInt8)))}::String;"
+            L _ expr <- singleSelectExpr clickhouseProfile sql
+            case expr of
+                ExprCast CastDoubleColon (L whole (ExprTypedQueryParam (L ns "arg$") (L ts ty))) _ -> do
+                    assertSlice sql whole "{arg$ /* name */ : Map(String, Array(Nullable(UInt8)))}"
+                    assertSlice sql ns "arg$"
+                    assertSlice sql ts "Map(String, Array(Nullable(UInt8)))"
+                    case ty of
+                        TypeName
+                            [L _ (NamePart "Map" False)]
+                            [L _ (TypeArgType str), L _ (TypeArgType arr)]
+                            []
+                            0 -> do
+                                assertSlice sql (locSpan str) "String"
+                                assertSlice sql (locSpan arr) "Array(Nullable(UInt8))"
+                                case locValue arr of
+                                    TypeName _ [L _ (TypeArgType nullable)] [] 0 ->
+                                        assertSlice sql (locSpan nullable) "Nullable(UInt8)"
+                                    other -> assertFailure (show other)
+                        other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        , testCase "named tuple fields, quoted type names and literal type arguments stay typed" $ do
+            let sql = "SELECT {p:Tuple(i `UInt8`, label FixedString(3))};"
+            L _ expr <- singleSelectExpr clickhouseProfile sql
+            case expr of
+                ExprTypedQueryParam
+                    _
+                    ( L
+                            _
+                            ( TypeName
+                                    _
+                                    [ L
+                                            _
+                                            (TypeArgField (L _ (NamePart "i" False)) (L tick (TypeName [L _ (NamePart "`UInt8`" True)] [] [] 0)))
+                                        , L
+                                            _
+                                            ( TypeArgField
+                                                    _
+                                                    (L _ (TypeName _ [L _ (TypeArgExpr (L num (ExprLiteral (Literal LitNumber "3"))))] [] 0))
+                                                )
+                                        ]
+                                    []
+                                    0
+                                )
+                        ) -> do
+                        assertSlice sql tick "`UInt8`"
+                        assertSlice sql num "3"
+                other -> assertFailure (show other)
+        , testCase "malformed placeholders report the offending syntax and never retry as structs"
+            $ forM_
+                [ ("SELECT {\"x\":UInt8}", "\"x\"")
+                , ("SELECT {`x`:UInt8}", "`x`")
+                , ("SELECT {x UInt8}", "UInt8")
+                , ("SELECT {x:UInt8[]}", "[")
+                , ("SELECT {x:NULL}", "NULL")
+                , ("SELECT {x:`NULL`}", "`NULL`")
+                , ("SELECT {x:Tuple(UInt8)}.1", ".1")
+                , ("SELECT {x:Tuple(UInt8)} .1", ".1")
+                , ("SELECT {x:UInt8(7,)}", ")")
+                , ("SELECT {x:Decimal32(1+2)}", "+")
+                , ("SELECT {x:DateTime((SELECT 1))}", "(")
+                , ("SELECT {x:UInt8)", ")")
+                ]
+            $ \(sql, at) -> rejected clickhouseProfile ParseUnexpectedToken sql at
+        , testCase "parentheses or spacing preserve the tuple index; named fields are unaffected" $ do
+            forM_ ["SELECT ({x:Tuple(UInt8)}).1", "SELECT {x:Tuple(UInt8)}. 1"] $ \sql -> do
+                L _ expr <- singleSelectExpr clickhouseProfile sql
+                case expr of
+                    ExprFieldIndex _ (L sp "1") -> assertSlice sql sp "1"
+                    other -> assertFailure (show other)
+            L _ expr <- singleSelectExpr clickhouseProfile "SELECT {x:Tuple(i UInt8)}.i"
+            case expr of
+                ExprField (L _ ExprTypedQueryParam {}) (L _ (NamePart "i" False)) -> pure ()
+                other -> assertFailure (show other)
+        , testCase "dynamic relation, alias and column bindings are explicitly unsupported"
+            $ forM_
+                [ "SELECT {key:Identifier} FROM t"
+                , "SELECT t.{key:Identifier} FROM t"
+                , "SELECT 1 FROM {key:Identifier}"
+                , "SELECT 1 FROM db.{key:Identifier}"
+                , "SELECT 1 AS {key:Identifier}"
+                , "SELECT 1 FROM t {key:Identifier}"
+                , "UPDATE {key:Identifier} SET n=1 WHERE n=0"
+                ]
+            $ \sql -> rejected clickhouseProfile ParseUnsupported sql "{key:Identifier}"
+        , testCase "DuckDB structs and other dialects keep their brace alternatives" $ do
+            L _ expr <- singleSelectExpr duckdbProfile "SELECT {'k': 7}"
+            case expr of
+                ExprStruct [_] -> pure ()
+                other -> assertFailure (show other)
+            forM_ [postgresqlProfile, mysqlProfile, mariadbProfile, sqliteProfile] $ \profile ->
+                rejected profile ParseUnsupported "SELECT {x:UInt8}" "{"
+        ]
+    where
+        rejected profile kind sql offending =
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error kind" kind (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) offending
+                Right result -> assertFailure (show result)
+
 clickhouseOptimizeDedupTests :: TestTree
 clickhouseOptimizeDedupTests =
     testGroup
@@ -2580,6 +2686,7 @@ dialectAstTests =
         , clickhouseJoinStrictnessTests
         , clickhousePasteJoinTests
         , clickhouseOrderCollationTests
+        , clickhouseTypedParameterTests
         , clickhouseOptimizeDedupTests
         , clickhouseLightweightDmlTests
         , duckdbQuerySampleTests

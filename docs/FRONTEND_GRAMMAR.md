@@ -366,6 +366,24 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   are not modeled here. ClickHouse checks the expanded set, including its
   required sorting and partition keys.
 
+- ClickHouse scalar expressions accept `{name:Type}` as a typed value atom,
+  with a bare ASCII identifier (letter or underscore first) and a located data type (simple names, including
+  quoted spellings, and nested/literal arguments such as
+  `Map(String, Array(Nullable(UInt8)))` and named `Tuple` fields).
+  The engine resolves the type, binding and decoding. A parameter is not a
+  relation, column, or numeric ORDER BY/GROUP BY ordinal. Exact unquoted
+  `{name:Identifier}` dynamically supplies a name and is unsupported in
+  modeled expression, relation and alias positions. Specialized type
+  arguments (such as enum definitions and JSON paths), trailing type-argument
+  commas, multi-word type names, dedicated partition/utility selector forms and
+  lightweight-DML parameter settings are outside this production. Query-local
+  `SETTINGS param_name='...'` bindings outlive generic SETTINGS clause edits.
+  See ClickHouse stable 26.11.11.13
+  [substitution and identifier parsers](https://github.com/ClickHouse/ClickHouse/blob/v26.11.11.13-stable/src/Parsers/ExpressionElementParsers.cpp#L2480-L2522)
+  and [data type parser](https://github.com/ClickHouse/ClickHouse/blob/v26.11.11.13-stable/src/Parsers/ParserDataType.cpp#L247).
+  A compact numeric tuple selector uses `({name:Tuple(UInt8)}).1`; bare `}.1`
+  lexes as a leading-dot number in ClickHouse.
+
 ## Known unsupported and over-accepted forms
 
 Unsupported forms fail with `ParseUnsupported` or `ParseUnexpectedToken`; they

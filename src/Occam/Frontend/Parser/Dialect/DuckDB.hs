@@ -103,7 +103,7 @@ duckdbGrammar =
         , gramExpr =
             (gramExpr defaultBaseGrammar)
                 { exprColonCast = Native
-                , exprDuckStructLiteral = Native
+                , exprBraceStyle = BraceExprDuckStruct
                 , exprTryCast = Native
                 , exprPositionIn = Native
                 , exprPositionInAllowCompare = True
