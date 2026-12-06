@@ -32,6 +32,8 @@ import Data.Char (isDigit)
 import Data.Either (partitionEithers)
 import Data.Foldable (traverse_)
 import Data.Functor (($>))
+import Data.HashSet qualified as HashSet
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -1306,9 +1308,13 @@ parseTableRefWithJoins context allowJoins = withLocated do
             then pure Nothing
             else sampleParser Nothing
     beginsHint <- if mysqlModifiers then startsMySQLIndexHint else pure False
-    alias <- case prefix of
-        Just _ -> pure prefix
-        Nothing -> if beginsHint then pure Nothing else parseOptionalAlias True
+    (alias, rowsFromDef) <- case rowsFromItems (locValue source) of
+        Just items -> parseRowsFromAlias items ordinality
+        Nothing -> do
+            ordinary <- case prefix of
+                Just _ -> pure prefix
+                Nothing -> if beginsHint then pure Nothing else parseOptionalAlias True
+            pure (ordinary, Nothing)
     mysqlHints <-
         if mysqlModifiers
             then manyWhile startsMySQLIndexHint (parseMySQLIndexHint source)
@@ -1346,6 +1352,7 @@ parseTableRefWithJoins context allowJoins = withLocated do
             , tableRefSource = source
             , tableRefIncludeDescendants = includeDescendants
             , tableRefOrdinality = ordinality
+            , tableRefRowsFromDefinition = rowsFromDef
             , tableRefAlias = alias
             , tableRefFinal = finalFlag
             , tableRefSample = sample1 <|> sample2 <|> sample3
@@ -1398,6 +1405,7 @@ parseTableOrdinality source = do
     where
         isFunction = \case
             TableSourceFunction _ -> True
+            TableSourceRowsFrom _ -> True
             TableSourceLateral inner -> isFunction (locValue inner)
             _ -> False
 
@@ -1742,12 +1750,18 @@ parseTableSourceBase context allowBareValues =
                         when (length (nameParts (locValue name)) == 1 && parens) $
                             unexpectedHere "VALUES after a DuckDB prefix alias requires a parenthesized subquery"
                         parseRelationOrTvf name
-            | otherwise = do
-                allowOnly <- allowSupport (qryFromOnly . gramQuery)
-                when (allowOnly && maybe False (asciiEqCI "ONLY" . wordRaw) (unquotedWord wt)) $
-                    throwParse ParseUnexpectedToken tokSp "ONLY cannot be used as an unquoted relation name here"
-                name <- parseName
-                tryParseSpecialTableFunc exprCallbacks name >>= maybe (parseRelationOrTvf name) pure
+            | Just uw <- unquotedWord wt
+            , asciiEqCI "ROWS" (wordRaw uw) = do
+                from <- wordIsAt 1 "FROM"
+                if from then parseRowsFrom else namedSource tokSp wt
+            | otherwise = namedSource tokSp wt
+
+        namedSource tokSp wt = do
+            allowOnly <- allowSupport (qryFromOnly . gramQuery)
+            when (allowOnly && maybe False (asciiEqCI "ONLY" . wordRaw) (unquotedWord wt)) $
+                throwParse ParseUnexpectedToken tokSp "ONLY cannot be used as an unquoted relation name here"
+            name <- parseName
+            tryParseSpecialTableFunc exprCallbacks name >>= maybe (parseRelationOrTvf name) pure
 
         parseRelationOrTvf name =
             peekTok >>= \case
@@ -1766,3 +1780,105 @@ parseTableSourceBase context allowBareValues =
 
         isAllowedTvf allowed (Name [L _ (NamePart raw False)]) = Set.member (asciiUpperBS raw) allowed
         isAllowedTvf _ _ = False
+
+-- | A ROWS FROM token pair selects this production, not a table named ROWS.
+parseRowsFrom :: P (Located TableSource)
+parseRowsFrom = withLocated do
+    rows <- expectWordCI "ROWS"
+    _ <- requireSupport (qryRowsFrom . gramQuery) (locSpan rows) "ROWS FROM table source"
+    _ <- expectWordCI "FROM"
+    TableSourceRowsFrom <$> inParens (nonEmptyList parseItem)
+    where
+        parseItem = withLocated do
+            name <- parseName
+            case nameParts (locValue name) of
+                [L sp (NamePart raw False)]
+                    | wordIn ["CAST", "COLLATION", "EXTRACT", "OVERLAY", "POSITION", "SUBSTRING", "TRIM", "TREAT"] raw ->
+                        throwParse ParseUnsupported sp "SQL special expressions in ROWS FROM are not modeled"
+                first : _ -> rejectReservedRowsFromName first
+                [] -> pure ()
+            call <- parseFunctionApplication name
+            definition <- whenWordTok "AS" \tok ->
+                locatedSpanning (locSpan tok) =<< inParens (nonEmptyList parseRecordColumn)
+            pure (RowsFromItem call definition)
+
+rowsFromItems :: TableSource -> Maybe (NonEmpty (Located RowsFromItem))
+rowsFromItems = \case
+    TableSourceRowsFrom items -> Just items
+    TableSourceLateral (L _ inner) -> rowsFromItems inner
+    _ -> Nothing
+
+{- | A plain output-name list and a typed RECORD list have one name in
+common. A comma/close selects the name list; a type selects RECORD.
+This is a committed choice, not backtracking through either grammar.
+-}
+parseRowsFromAlias ::
+    NonEmpty (Located RowsFromItem) ->
+    Maybe ByteSpan ->
+    P (Maybe (Located Alias), Maybe (Located (NonEmpty (Located FunctionRecordColumn))))
+parseRowsFromAlias items ordinal = do
+    unnamed <- (&&) <$> wordIsCurrent "AS" <*> ((== Just TokLParen) . fmap locValue <$> peekTokAt 1)
+    if unnamed
+        then do
+            _ <- expectWordCI "AS"
+            open <- expectTok TokLParen
+            definitions <- nonEmptyList parseRecordColumn
+            completeDefinition open Nothing definitions
+        else
+            parseOptionalAlias False >>= \case
+                Nothing -> pure (Nothing, Nothing)
+                alias@(Just a) -> do
+                    rejectReservedRowsFromName (aliasName (locValue a))
+                    matchTok TokLParen >>= \case
+                        Nothing -> pure (alias, Nothing)
+                        Just open -> do
+                            first <- parseRowsFromNamePart
+                            next <- peekToken
+                            if elem next [Just TokComma, Just TokRParen]
+                                then do
+                                    rest <- manyWhile atComma (advanceTok *> parseRowsFromNamePart)
+                                    _ <- expectTok TokRParen
+                                    amended <- locatedSpanning (locSpan a) ((locValue a) {aliasColumns = first : rest})
+                                    pure (Just amended, Nothing)
+                                else do
+                                    headDef <- locatedSpanning (locSpan first) =<< parseRecordColumnTail first
+                                    tailDefs <- manyWhile atComma (advanceTok *> parseRecordColumn)
+                                    completeDefinition open alias (headDef :| tailDefs)
+    where
+        completeDefinition open alias definitions = do
+            _ <- expectTok TokRParen
+            let firstSpan = case definitions of L sp _ :| _ -> sp
+                incompatible msg = throwParse ParseUnexpectedToken firstSpan msg
+            case items of
+                L _ child :| [] -> do
+                    when (isJust (rowsFromDefinition child)) $
+                        incompatible "ROWS FROM function already has a RECORD column definition"
+                    when (isJust ordinal) $
+                        incompatible "WITH ORDINALITY requires RECORD definitions inside ROWS FROM"
+                _ -> incompatible "put each RECORD definition inside the multi-function ROWS FROM list"
+            typed <- locatedSpanning (locSpan open) definitions
+            pure (alias, Just typed)
+
+parseRecordColumn :: P (Located FunctionRecordColumn)
+parseRecordColumn = withLocated (parseRowsFromNamePart >>= parseRecordColumnTail)
+
+parseRecordColumnTail :: Located NamePart -> P FunctionRecordColumn
+parseRecordColumnTail name =
+    FunctionRecordColumn name <$> parseTypeNameBeforeCollation <*> whenWord "COLLATE" parseName
+
+parseRowsFromNamePart :: P (Located NamePart)
+parseRowsFromNamePart = do
+    name <- parseNamePart
+    rejectReservedRowsFromName name
+    pure name
+
+rejectReservedRowsFromName :: Located NamePart -> P ()
+rejectReservedRowsFromName (L sp (NamePart raw quoted)) =
+    when (not quoted && HashSet.member (asciiUpperBS raw) pgReservedKeywords) $
+        throwParse ParseUnexpectedToken sp "reserved keyword is not a bare ROWS FROM identifier"
+
+nonEmptyList :: P a -> P (NonEmpty a)
+nonEmptyList item = (:|) <$> item <*> manyWhile atComma (advanceTok *> item)
+
+atComma :: P Bool
+atComma = (== Just TokComma) <$> peekToken

@@ -148,6 +148,7 @@ postgresqlGrammar =
                 , qryFromOnly = Native
                 , qryFromDescendantStar = Native
                 , qryTableSampleStyle = TableSamplePostgreSQL
+                , qryRowsFrom = Native
                 , qryTableFunctionOrdinality = Native
                 , qryLateral = Native
                 , qryJoinInnerNeedsCondition = True

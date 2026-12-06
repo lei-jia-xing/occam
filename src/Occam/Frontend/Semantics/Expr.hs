@@ -346,6 +346,11 @@ foldQueryExprs step q st0 =
             AST.TableSourceSubquery (L _ iq) -> foldQueryExprs step iq a
             AST.TableSourceValues rows -> Foldable.foldl' (Foldable.foldl' (\acc (L _ e) -> step e acc)) a rows
             AST.TableSourceFunction (L _ fn) -> foldFunctionCall step fn a
+            AST.TableSourceRowsFrom items ->
+                Foldable.foldl'
+                    (\acc -> flip (foldFunctionCall step . locValue . AST.rowsFromCall . locValue) acc)
+                    a
+                    items
             AST.TableSourceSpecialFunc _ exprs -> Foldable.foldl' (\acc (L _ e) -> step e acc) a exprs
             AST.TableSourceParens fc -> foldFrom a fc
             AST.TableSourceLateral (L _ inner) -> foldTableSource a inner

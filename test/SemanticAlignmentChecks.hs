@@ -90,6 +90,7 @@ tests extraOracles =
         ( [ sqliteSemanticTests
           , duckdbSemanticTests
           , postgresSemanticTests
+          , postgresRowsFromModelTests
           , mysqlFamilyTemporaryRollbackTests
           , mysqlFamilyEngineRollbackTests
           , mysqlFamilyExecutableCommentTests
@@ -2465,6 +2466,73 @@ limitedDeleteDependencyTests =
                         assertBool "limited DELETE keeps the surviving row's UPDATE" (IntSet.member 3 deps)
         | dialect <- [MySQL, MariaDB, SQLite]
         ]
+
+postgresRowsFromModelTests :: TestTree
+postgresRowsFromModelTests =
+    testGroup
+        "PostgreSQL ROWS FROM dependencies"
+        [ testCase "an unprojected child's arguments still determine result row count" $ do
+            let query = "SELECT r.a,r.n FROM cfg c CROSS JOIN LATERAL " <> group <> " ORDER BY r.n;"
+                sql = BSC.unlines (setup ++ [write, query])
+            (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+            facts <- singleUnitFacts parsed 5
+            assertEqual
+                "the unprojected child reads hi"
+                [("cfg", [Ident "hi"])]
+                [(nameText (nameRefName (readSource r)), readColumns r) | ReadOp r <- factOps facts]
+            assertBool "recognized generators need no global barrier" (not (graphHasGlobalBarrier graph))
+            assertEqual "preserve the bound write but drop noise" [1, 2, 4, 5] (IntSet.toList deps)
+        , testCase "an ordinary view keeps an unprojected child's argument dependency" $ do
+            let view = "CREATE VIEW z AS SELECT r.a,r.n FROM cfg c, " <> group <> ";"
+                sql = BSC.unlines (setup ++ [view, write, "SELECT a FROM z ORDER BY n;"])
+            (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 6
+            facts <- singleUnitFacts parsed 4
+            case [v | DefineViewOp v <- factOps facts] of
+                [v] -> do
+                    assertEqual "retain complete recorded source reads" [] (viewColumnLineage v)
+                    assertEqual
+                        "keep source hi through implicit LATERAL"
+                        [[Ident "hi"]]
+                        (map readColumns (viewSources v))
+                other -> assertFailure (show other)
+            assertBool "known physical identity stays scoped" (not (graphHasGlobalBarrier graph))
+            assertEqual
+                "late write changes view cardinality, unrelated table does not"
+                [1, 2, 4, 5, 6]
+                (IntSet.toList deps)
+        , testCase "adjacent USING/NATURAL keep the unprojected matching key on the other input"
+            $ forM_
+                [("JOIN", " USING (id)", [Ident "id", Ident "payload"]), ("NATURAL JOIN", "", [])]
+            $ \(joinText, suffix, columns) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE cfg(id int,payload int);"
+                            , "INSERT INTO cfg VALUES (2,9);"
+                            , "CREATE TABLE unrelated(noise int);"
+                            , "UPDATE cfg SET id=1 WHERE payload=9;"
+                            , "SELECT c.payload FROM cfg c "
+                                <> joinText
+                                <> " ROWS FROM (generate_series(1,1)) AS r(id)"
+                                <> suffix
+                                <> ";"
+                            ]
+                (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+                facts <- singleUnitFacts parsed 5
+                assertEqual
+                    "USING records its key; NATURAL conservatively reads the whole input"
+                    [Set.fromList columns]
+                    [Set.fromList (readColumns r) | ReadOp r <- factOps facts]
+                assertBool "unrelated scopes are not globally fenced" (not (graphHasGlobalBarrier graph))
+                assertEqual "preserve key movement and drop noise" [1, 2, 4, 5] (IntSet.toList deps)
+        ]
+    where
+        setup =
+            [ "CREATE TABLE cfg(id int,hi int);"
+            , "INSERT INTO cfg VALUES (1,1);"
+            , "CREATE TABLE unrelated(noise int);"
+            ]
+        write = "UPDATE cfg SET hi=3 WHERE id=1;"
+        group = "ROWS FROM (generate_series(1,1),generate_series(1,c.hi)) WITH ORDINALITY AS r(a,b,n)"
 
 mysqlTableModifierModelTests :: TestTree
 mysqlTableModifierModelTests =

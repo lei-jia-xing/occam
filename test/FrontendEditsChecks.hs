@@ -166,6 +166,24 @@ tests =
             (_, plain) <- firstUnitEdits MySQL False "SELECT * FROM (SELECT 1 AS a) q;"
             _ <- requireEdit "unwrap-derived-query" plain
             pure ()
+        , testCase "PostgreSQL ROWS FROM keeps the group and both calls when editing arguments" $ do
+            let group = "ROWS FROM (generate_series(1,1),generate_series(1,(SELECT 4)))"
+                sql = "SELECT r.a FROM t CROSS JOIN LATERAL " <> group <> " WITH ORDINALITY AS r(a,b,n);"
+            (_, edits) <- firstUnitEdits PostgreSQL False sql
+            assertBool
+                "the positional group is not a removable join"
+                (not (any ((== "remove-join") . parserEditLabel) edits))
+            let inside = filter ((== "simplify-scalar-subquery") . parserEditLabel) edits
+            -- Other valid nested edits may be emitted, but none may change
+            -- the number of children or split the group's output alias list.
+            assertBool "normal expression/subquery editing remains reachable" (not (null inside))
+            forM_ inside $ \edit -> do
+                candidate <- applyEdit sql edit
+                assertBool "keep both calls" ("generate_series(1,1),generate_series" `BS.isInfixOf` candidate)
+                assertBool
+                    "keep one ordinality/alias suffix"
+                    ("WITH ORDINALITY AS r(a,b,n)" `BS.isInfixOf` candidate)
+                assertReparses PostgreSQL sql "simplify-scalar-subquery" candidate
         , testCase "MySQL-family table modifiers cannot leave a partial relation edit" $
             forM_ [MySQL, MariaDB] $ \dialect ->
                 do

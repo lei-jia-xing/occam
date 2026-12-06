@@ -41,6 +41,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   - Direct standalone `SELECT a INTO copied FROM src` creates a snapshot on PostgreSQL (procedural variables, nested/set-operation `INTO`, and other dialects remain opaque).
   - `CREATE TABLE ... AS ... WITH NO DATA` binds source schema without consuming source rows.
   - CTAS and materialized-view reads/writes do not follow later base-table mutations; ordinary views remain live. `REFRESH MATERIALIZED VIEW` explicitly reads recorded sources, distinguishing `WITH DATA` from `WITH NO DATA`.
+- **PostgreSQL ROWS FROM**: a single FROM input zips its function results
+  and NULL-pads shorter results. The analyzer visits every child's arguments
+  and RECORD types even when its result columns are not projected; it does
+  not infer result widths or cardinalities. A directly joined group keeps
+  `USING` keys and conservatively retains the rows used for `NATURAL`
+  matching. The editor does not delete individual functions from the group.
 - **PostgreSQL partial assignments**: the root column is read and written for
   field, subscript or slice assignments. Bound expressions contribute their
   ordinary dependencies, including nested queries. Occam does not infer

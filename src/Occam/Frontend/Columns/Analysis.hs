@@ -18,6 +18,8 @@ import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum, isAsciiUpper, toLower)
+import Data.Foldable (toList)
+import Data.List (mapAccumL)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
@@ -888,7 +890,11 @@ collectStmtStars dialect rules = walkStmt Set.empty
 
         collectTableRef ctes ref =
             let (srcEntries, srcAcc) = collectTableSource ctes (AST.tableRefAlias ref) (locValue (AST.tableRefSource ref))
-                joinRes = map (collectJoin ctes . locValue) (AST.tableRefJoins ref)
+                initialRowsFrom = AST.tableSourceCarriesRowsFrom (locValue (AST.tableRefSource ref))
+                (_, joinRes) = mapAccumL joined initialRowsFrom (AST.tableRefJoins ref)
+                joined leftRowsFrom (L _ j) =
+                    let eitherRowsFrom = leftRowsFrom || AST.joinRightCarriesRowsFrom j
+                     in (eitherRowsFrom, collectJoin ctes eitherRowsFrom j)
              in (srcEntries ++ concatMap fst joinRes, combineStar (srcAcc : map snd joinRes))
 
         aliasText = fmap (cteIdent . AST.aliasName . locValue)
@@ -909,6 +915,14 @@ collectStmtStars dialect rules = walkStmt Set.empty
                 (aliasedEntries mAlias, combineStar (concatMap (map (walkExpr ctes . locValue)) rows))
             AST.TableSourceFunction (L _ fc) ->
                 (aliasedEntries mAlias, walkFuncArgs ctes (AST.functionParamArgs fc ++ AST.functionArgs fc))
+            AST.TableSourceRowsFrom items ->
+                (aliasedEntries mAlias, combineStar (map walkChild (toList items)))
+                where
+                    walkChild (L _ child) =
+                        let fc = locValue (AST.rowsFromCall child)
+                         in combineStar $
+                                walkFuncArgs ctes (AST.functionParamArgs fc ++ AST.functionArgs fc)
+                                    : map (walkExpr ctes . locValue . AST.orderExpr . locValue) (AST.functionOrderBy fc)
             AST.TableSourceSpecialFunc _ exprs ->
                 (aliasedEntries mAlias, combineStar [walkExpr ctes (locValue e) | e <- exprs])
             where
@@ -921,9 +935,9 @@ collectStmtStars dialect rules = walkStmt Set.empty
                         ([BaseFrom (relationFromParts dialect parts) (aliasText ma)], ([], False))
                     | otherwise = ([], ([], True))
 
-        collectJoin ctes jc = case AST.joinRightInput jc of
+        collectJoin ctes rowsFrom jc = case AST.joinRightInput jc of
             AST.JoinOutputTable (L _ ref) ->
-                withConstraint (dialect `elem` [DuckDB, ClickHouse]) (collectTableRef ctes ref)
+                withConstraint (rowsFrom || dialect `elem` [DuckDB, ClickHouse]) (collectTableRef ctes ref)
             AST.JoinMatchOnlyTable (L _ ref) ->
                 withConstraint True ([], snd (collectTableRef ctes ref))
             AST.JoinArrayExpressions items ->

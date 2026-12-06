@@ -48,12 +48,16 @@ module Occam.Frontend.AST.Query (
     TableSample (..),
     tableSampleExpressions,
     TableSource (..),
+    RowsFromItem (..),
+    FunctionRecordColumn (..),
     JoinClause (..),
     JoinKind (..),
     JoinStrictness (..),
     JoinTarget (..),
     JoinRightInput (..),
     joinRightInput,
+    tableSourceCarriesRowsFrom,
+    joinRightCarriesRowsFrom,
     joinUsesSpecialMatching,
     joinContainsSpecialMatch,
     fromUsesPasteJoin,
@@ -74,6 +78,7 @@ module Occam.Frontend.AST.Query (
 ) where
 
 import Data.ByteString (ByteString)
+import Data.List.NonEmpty (NonEmpty)
 import Data.Maybe (catMaybes, isJust, maybeToList)
 import Occam.Frontend.AST.Expr
 import {-# SOURCE #-} Occam.Frontend.AST.Statement (Statement)
@@ -379,6 +384,7 @@ data TableRef = TableRef
     , tableRefSource :: !(Located TableSource)
     , tableRefIncludeDescendants :: !Bool
     , tableRefOrdinality :: !(Maybe ByteSpan)
+    , tableRefRowsFromDefinition :: !(Maybe (Located (NonEmpty (Located FunctionRecordColumn))))
     , tableRefAlias :: !(Maybe (Located Alias))
     , tableRefFinal :: !Bool
     , tableRefSample :: !(Maybe (Located TableSample))
@@ -432,9 +438,25 @@ data TableSource
     | TableSourceSubquery !(Located Query)
     | TableSourceValues ![[Located Expr]]
     | TableSourceFunction !(Located FunctionCall)
+    | TableSourceRowsFrom !(NonEmpty (Located RowsFromItem))
     | TableSourceSpecialFunc !(Located Name) ![Located Expr]
     | TableSourceParens !FromClause
     | TableSourceLateral !(Located TableSource)
+    deriving (Eq, Show)
+
+-- | One child of PostgreSQL ROWS FROM, optionally declaring its RECORD result.
+data RowsFromItem = RowsFromItem
+    { rowsFromCall :: !(Located FunctionCall)
+    , rowsFromDefinition :: !(Maybe (Located (NonEmpty (Located FunctionRecordColumn))))
+    }
+    deriving (Eq, Show)
+
+-- | A table function RECORD attribute (not a CREATE TABLE column definition).
+data FunctionRecordColumn = FunctionRecordColumn
+    { functionRecordColumnName :: !(Located NamePart)
+    , functionRecordColumnType :: !(Located TypeName)
+    , functionRecordColumnCollation :: !(Maybe (Located Name))
+    }
     deriving (Eq, Show)
 
 -- | One JOIN clause with modifiers, kind, target, and constraint.
@@ -499,6 +521,26 @@ joinRightInput j = case (joinKind j, joinTarget j) of
     (JoinAnti, JoinTargetTable rhs) -> JoinMatchOnlyTable rhs
     (_, JoinTargetTable rhs) -> JoinOutputTable rhs
     (_, JoinTargetArray exprs) -> JoinArrayExpressions exprs
+
+{- | Whether this join input exposes a direct zipped ROWS FROM group.
+A grouped join shares the input tree; a subquery has its own query block.
+-}
+tableSourceCarriesRowsFrom :: TableSource -> Bool
+tableSourceCarriesRowsFrom = \case
+    TableSourceRowsFrom _ -> True
+    TableSourceLateral (L _ inner) -> tableSourceCarriesRowsFrom inner
+    TableSourceParens (FromClause refs) -> any (refCarriesRowsFrom . locValue) refs
+    _ -> False
+
+joinRightCarriesRowsFrom :: JoinClause -> Bool
+joinRightCarriesRowsFrom j = case joinRightInput j of
+    JoinOutputTable (L _ rhs) -> refCarriesRowsFrom rhs
+    _ -> False
+
+refCarriesRowsFrom :: TableRef -> Bool
+refCarriesRowsFrom ref =
+    tableSourceCarriesRowsFrom (locValue (tableRefSource ref))
+        || any (joinRightCarriesRowsFrom . locValue) (tableRefJoins ref)
 
 -- | Matching beyond a normal product of the pairs satisfying ON/USING.
 joinUsesSpecialMatching :: JoinClause -> Bool
