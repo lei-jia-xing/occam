@@ -163,6 +163,7 @@ data VisitorState = VisitorState
     , vsIgnoredUserVarSpans :: ![ByteSpan]
     , vsSelectIntoCount :: !Int
     , vsColumns :: ![([Text], Int)]
+    , vsInsideAssignmentTarget :: !Bool
     , vsWholeRows :: ![WholeRowUse]
     , vsAliases :: !(Seq AliasScope)
     , vsAliasScopeStack :: ![Int]
@@ -201,6 +202,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsIgnoredUserVarSpans = ignoredVarSpans
         , vsSelectIntoCount = 0
         , vsColumns = []
+        , vsInsideAssignmentTarget = False
         , vsWholeRows = []
         , vsAliases = Seq.singleton (AliasScope Nothing [] Nothing Nothing 0)
         , vsAliasScopeStack = [0]
@@ -419,7 +421,7 @@ visitInsert ins = do
     traverse_ (visitLocatedExpr . AST.settingValue . locValue) (AST.insertSettings ins)
     case AST.insertSource ins of
         AST.InsertValues _ rows -> traverse_ (traverse_ visitLocatedExpr) rows
-        AST.InsertSet assigns -> traverse_ (traverse_ visitLocatedExpr . AST.assignmentExpressions . locValue) assigns
+        AST.InsertSet assigns -> traverse_ visitAssignment assigns
         AST.InsertQuery (L _ q) -> visitQuery q
         AST.InsertDefaultValues -> pure ()
         AST.InsertFormat _ _ -> pure ()
@@ -435,12 +437,25 @@ visitInsert ins = do
         case AST.onConflictAction occ of
             AST.OnConflictDoNothing -> pure ()
             AST.OnConflictDoUpdate assigns mWhere -> do
-                traverse_ (traverse_ visitLocatedExpr . AST.assignmentExpressions . locValue) assigns
+                traverse_ visitAssignment assigns
                 traverse_ visitLocatedExpr mWhere
     forM_ (AST.insertOnDuplicate ins) $
-        traverse_ (traverse_ visitLocatedExpr . AST.assignmentExpressions . locValue)
+        traverse_ visitAssignment
     visitReturning (Just tblName) (AST.insertReturningAliases ins) (AST.insertReturning ins)
     when (isJust (AST.insertWith ins)) popCteScope
+
+-- The old-row interpretation discussed in visitLocatedExpr applies only
+-- to executable expressions within the assignment target, not its RHS.
+visitAssignment :: Located AST.Assignment -> VisitM ()
+visitAssignment (L _ assignment) = do
+    case AST.assignmentTargetExpressions assignment of
+        [] -> pure ()
+        bounds -> do
+            outer <- gets vsInsideAssignmentTarget
+            modify' (\s -> s {vsInsideAssignmentTarget = True})
+            traverse_ visitLocatedExpr bounds
+            modify' (\s -> s {vsInsideAssignmentTarget = outer})
+    visitLocatedExpr (AST.assignValue assignment)
 
 visitUpdate :: AST.UpdateStmt -> VisitM ()
 visitUpdate upd = do
@@ -451,7 +466,7 @@ visitUpdate upd = do
         then traverse_ (visitPostgreSQLUpdateTarget . locValue) (AST.fromItems (AST.updateTargets upd))
         else visitFromClause (AST.updateTargets upd)
     traverse_
-        (traverse_ visitLocatedExpr . AST.assignmentExpressions . locValue)
+        visitAssignment
         (AST.updateAssignments upd)
     traverse_ visitFromClause (AST.updateFrom upd)
     traverse_ visitLocatedExpr (AST.dmlFilterExpressions (AST.updateFilter upd))
@@ -531,7 +546,7 @@ visitMerge m = do
     forM_ (AST.mergeClauses m) \(L _ cl) -> do
         traverse_ visitLocatedExpr (AST.mergeClauseCondition cl)
         case AST.mergeClauseAction cl of
-            AST.MergeUpdate assigns -> traverse_ (traverse_ visitLocatedExpr . AST.assignmentExpressions . locValue) assigns
+            AST.MergeUpdate assigns -> traverse_ visitAssignment assigns
             AST.MergeInsert _ exprs -> traverse_ visitLocatedExpr exprs
             AST.MergeInsertDefaultValues -> pure ()
             AST.MergeDelete -> pure ()
@@ -722,7 +737,7 @@ visitAlter alt = case AST.alterObject alt of
                 AST.AlterType _ mUsing -> traverse_ visitLocatedExpr mUsing
                 _ -> pure ()
             AST.AlterUpdate assigns parts whereExpr -> do
-                traverse_ (traverse_ visitLocatedExpr . AST.assignmentExpressions . locValue) assigns
+                traverse_ visitAssignment assigns
                 traverse_ visitLocatedExpr parts
                 visitLocatedExpr whereExpr
             AST.AlterDelete parts whereExpr -> do
@@ -1111,6 +1126,17 @@ visitWindowSpec spec = do
         visitBound (AST.BoundFollowing e) = visitLocatedExpr e
         visitBound _ = pure ()
 
+{- | Extract one bare name through parentheses, not an arbitrary expression
+or qualified column. A field on such a name can be a relation's field.
+-}
+parenthesizedName :: Located AST.Expr -> Maybe AST.NamePart
+parenthesizedName (L _ (AST.ExprParen inner)) = bareName inner
+    where
+        bareName (L _ (AST.ExprColumn (L _ (AST.Name [L _ part])))) = Just part
+        bareName (L _ (AST.ExprParen expr)) = bareName expr
+        bareName _ = Nothing
+parenthesizedName _ = Nothing
+
 visitLocatedExpr :: Located AST.Expr -> VisitM ()
 visitLocatedExpr (L sp expr) = do
     ctx <- gets vsContext
@@ -1160,6 +1186,19 @@ visitLocatedExpr (L sp expr) = do
             AST.ExprQualifiedStar (L _ name)
                 | ctxDialect ctx == PostgreSQL ->
                     recordQualifiedWholeRow WholeRowComposite ctx scopeIdx name
+            AST.ExprField base (L _ field)
+                | ctxDialect ctx == PostgreSQL
+                , Just relation <- parenthesizedName base -> do
+                    inTarget <- gets vsInsideAssignmentTarget
+                    when inTarget do
+                        -- PostgreSQL can bind (r).field to the row named r.
+                        -- Keep this possible scoped read as well as visiting
+                        -- the base, which may be a real composite column r.
+                        let parts =
+                                [ canonicalIdentText ctx IdentRelation relation
+                                , canonicalIdentText ctx IdentColumn field
+                                ]
+                        modify' (\s -> s {vsColumns = (parts, scopeIdx) : vsColumns s})
             _ -> pure ()
     case expr of
         AST.ExprUnary _ e -> visitLocatedExpr e

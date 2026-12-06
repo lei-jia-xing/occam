@@ -828,6 +828,48 @@ postgresAssignmentTargetTests =
                         , "SELECT a FROM t;"
                         ]
             assertSliceStatements sql 5 [1, 2, 3, 4, 5]
+        , testCase
+            "bare composite assignment bounds read a relation field in UPDATE, MERGE and conflict UPDATE"
+            $ forM_
+                [ "UPDATE t AS dst SET a[(dst).n]=7;"
+                , "MERGE INTO t AS dst USING (SELECT 1 AS id) src ON dst.id=src.id WHEN MATCHED THEN UPDATE SET a[((dst)).n]=7;"
+                , "INSERT INTO t AS dst(id) VALUES(1) ON CONFLICT(id) DO UPDATE SET a[(dst).n]=7;"
+                ]
+            $ \stmt -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(id INT PRIMARY KEY,n INT,a INT[]);"
+                            , "INSERT INTO t VALUES(1,1,ARRAY[1,2]);"
+                            , "UPDATE t SET n=2;"
+                            , "CREATE TABLE noise(x INT);"
+                            , stmt
+                            , "SELECT a FROM t;"
+                            ]
+                assertSliceStatements sql 6 [1, 2, 3, 5, 6]
+        , testCase "bare composite assignment bounds also preserve a real column that shadows the alias" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TYPE pair AS (n INT);"
+                        , "CREATE TABLE t(id INT PRIMARY KEY,n INT,dst pair,a INT[]);"
+                        , "INSERT INTO t VALUES(1,1,ROW(1),ARRAY[1,2]);"
+                        , "UPDATE t SET dst=ROW(2);"
+                        , "UPDATE t AS dst SET a[(dst).n]=7;"
+                        , "SELECT a FROM t;"
+                        ]
+            assertSliceStatements sql 6 [1, 2, 3, 4, 5, 6]
+        , testCase "bare composite assignment bounds respect inner aliases" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(id INT PRIMARY KEY,n INT,a INT[]);"
+                        , "INSERT INTO t VALUES(1,1,ARRAY[1,2]);"
+                        , "UPDATE t SET n=2;"
+                        , "CREATE TABLE cfg(n INT);"
+                        , "INSERT INTO cfg VALUES(1);"
+                        , "UPDATE cfg SET n=2;"
+                        , "UPDATE t AS dst SET a[(SELECT (dst).n FROM cfg AS dst)]=7;"
+                        , "SELECT a FROM t;"
+                        ]
+            assertSliceStatements sql 8 [1, 2, 4, 5, 6, 7, 8]
         , testCase "an unconditional partial update keeps old values and source-bound writes" $ do
             let sql =
                     BSC.unlines
