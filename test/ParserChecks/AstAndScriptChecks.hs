@@ -548,6 +548,89 @@ mysqlUpdateTailTests =
             assertEqual "one ORDER item" 1 (length (updateOrderBy u))
             assertBool "LIMIT preserved" (isJust (updateLimit u))
 
+mysqlFamilyWithPlacementTests :: TestTree
+mysqlFamilyWithPlacementTests =
+    testGroup
+        "MySQL-family DML WITH placement"
+        [ testCase "INSERT and REPLACE reject statement-leading WITH at their verb" $
+            forM_ [mysqlProfile, mariadbProfile] $ \profile ->
+                forM_ ["iNsErT", "rEpLaCe"] $ \verb ->
+                    rejectLeading profile verb " INTO t SELECT id FROM c;"
+        , testCase "only MySQL 8.4 accepts statement-leading WITH for UPDATE and DELETE" $ do
+            rejectLeading mariadbProfile "uPdAtE" " t SET id=(SELECT id FROM c);"
+            rejectLeading mariadbProfile "dElEtE" " FROM t WHERE id IN (SELECT id FROM c);"
+            parseSingle mysqlProfile (prefix <> "UPDATE t SET id=(SELECT id FROM c);") >>= \case
+                L _ (StatementUpdate (L _ upd)) -> checkWith (prefix <> "UPDATE") (updateWith upd)
+                other -> assertFailure (show other)
+            parseSingle mysqlProfile (prefix <> "DELETE FROM t WHERE id IN (SELECT id FROM c);") >>= \case
+                L _ (StatementDelete (L _ del)) -> checkWith (prefix <> "DELETE") (deleteWith del)
+                other -> assertFailure (show other)
+        , testCase "WITH after the target belongs to the INSERT or REPLACE source query" $
+            forM_ [mysqlProfile, mariadbProfile] $ \profile ->
+                forM_ [("INSERT", False), ("REPLACE", True)] $ \(verb, replace) -> do
+                    let selectSql = prefix <> "SELECT id FROM c"
+                    forM_
+                        [ (verb <> " INTO t(id) " <> selectSql <> ";", False, 1)
+                        , (verb <> " INTO t(id) (" <> selectSql <> ");", True, 1)
+                        , (verb <> " INTO t (" <> selectSql <> ");", True, 0)
+                        ]
+                        $ \(sql, parenthesized, columns) ->
+                            parseSingle profile sql >>= \case
+                                L _ (StatementInsert (L _ stmt)) -> do
+                                    assertEqual "not a statement CTE" Nothing (insertWith stmt)
+                                    assertEqual "statement verb" replace (insertReplace stmt)
+                                    assertEqual "explicit target columns" columns (length (insertColumns stmt))
+                                    case (parenthesized, insertSource stmt) of
+                                        (False, InsertQuery (L _ q)) -> checkWith sql (queryWith q)
+                                        (True, InsertQuery (L _ q)) -> do
+                                            assertEqual "not an outer query CTE" Nothing (queryWith q)
+                                            case locValue (queryBody q) of
+                                                QueryBodyParen (L _ inner) -> checkWith sql (queryWith inner)
+                                                other -> assertFailure (show other)
+                                        other -> assertFailure (show other)
+                                other -> assertFailure (show other)
+        , testCase "ordinary WITH SELECT remains available in both profiles" $
+            forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                let sql = prefix <> "SELECT id FROM c;"
+                parseSingle profile sql >>= \case
+                    L _ (StatementQuery (L _ q)) -> checkWith sql (queryWith q)
+                    other -> assertFailure (show other)
+        , testCase "the source query cannot dispatch to a DML statement" $
+            forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                let sql = "INSERT INTO t " <> prefix <> "UPDATE t SET id=4;"
+                case parseScript profile sql of
+                    Left err -> do
+                        assertEqual "error kind" ParseUnexpectedToken (parseErrorKind err)
+                        assertSlice sql (parseErrorSpan err) "UPDATE"
+                    Right actual -> assertFailure ("unexpected DML in the source query: " <> show actual)
+        , testCase "other profiles keep leading WITH before INSERT and SQLite REPLACE"
+            $ forM_
+                [(postgresqlProfile, "INSERT"), (sqliteProfile, "REPLACE"), (duckdbProfile, "INSERT")]
+            $ \(profile, verb) -> do
+                let sql = prefix <> verb <> " INTO t SELECT id FROM c;"
+                parseSingle profile sql >>= \case
+                    L _ (StatementInsert (L _ stmt)) -> checkWith sql (insertWith stmt)
+                    other -> assertFailure (show other)
+        ]
+    where
+        withSql = "WiTh c AS (SELECT 1 AS id)"
+        prefix = withSql <> " /* between CTE and statement */ "
+        checkWith sql cte = do
+            L sp clause <- expectJust "missing WITH" cte
+            assertSlice sql sp withSql
+            assertEqual "one named CTE" 1 (length (withCtes clause))
+        rejectLeading profile verb tailSql = do
+            let sql = prefix <> verb <> tailSql
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "error kind" ParseUnsupported (parseErrorKind err)
+                    assertEqual
+                        "statement head span"
+                        (ByteSpan (BS.length prefix) (BS.length prefix + BS.length verb))
+                        (parseErrorSpan err)
+                    assertSlice sql (parseErrorSpan err) verb
+                Right actual -> assertFailure ("unexpected leading WITH: " <> show actual)
+
 mysqlFamilyDmlLimitTests :: TestTree
 mysqlFamilyDmlLimitTests =
     testGroup
@@ -2355,6 +2438,7 @@ dialectAstTests =
         , shareModeLockTests
         , mysqlUpdateTailTests
         , mysqlFamilyDmlLimitTests
+        , mysqlFamilyWithPlacementTests
         , mysqlInsertSourceTests
         , insertDefaultValuesTests
         , groupByQuantifierTests

@@ -196,6 +196,10 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
 
 ### MySQL
 
+- In MySQL 8.4 a statement-leading `WITH` can prefix `SELECT`, `UPDATE`,
+  or `DELETE`. For `INSERT` and `REPLACE`, put it after the target (and
+  optional target columns), at the start of the source query. A
+  statement-leading `WITH` before either write is rejected at its verb.
 - Queries: WITH/CTE, SELECT (including `INTO @user_var`), `TABLE t`, `VALUES ROW(...)`, joins, LATERAL,
   `LIMIT offset,count`, DISTINCT, GROUP BY/HAVING, window/OVER; `GROUP_CONCAT`
   with `ORDER BY` and string/hex/bit `SEPARATOR` literals (`LIMIT` in `GROUP_CONCAT`
@@ -229,6 +233,10 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
 
 ### MariaDB
 
+- MariaDB 11.4 supports `WITH` on queries, including the source query after
+  an `INSERT` or `REPLACE` target. It does not permit a statement-leading
+  `WITH` before those verbs or before `UPDATE`/`DELETE`. The latter
+  placement was introduced in MariaDB 12.3.
 - Same statement families as MySQL, with MariaDB extensions: `TABLE t`
   queries, `RETURNING` after INSERT/REPLACE and single-table DELETE,
   `GROUP_CONCAT(... SEPARATOR ... [LIMIT ...])`, `PASSWORD()`,

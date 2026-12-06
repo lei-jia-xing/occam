@@ -90,6 +90,7 @@ tests =
         , triggerTests
         , sequenceAndPureTableTests
         , mysqlAndMariaDbTests
+        , mysqlFamilyWithPlacementTests
         , sqlitePragmaAndVirtualTableTests
         , postgresRulePartitionAndOnlyTests
         , duckdbSemanticsTests
@@ -442,6 +443,51 @@ sequenceAndPureTableTests =
 -- ---------------------------------------------------------------------------
 -- 4. MySQL & MariaDB Semantics
 -- ---------------------------------------------------------------------------
+
+mysqlFamilyWithPlacementTests :: TestTree
+mysqlFamilyWithPlacementTests =
+    testGroup
+        "MySQL-family DML WITH placement"
+        [ testCase "INSERT and REPLACE source CTEs preserve physical dependencies, not shadowed tables" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_ ["INSERT", "REPLACE"] $ \verb -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE src (id INT PRIMARY KEY, v INT);"
+                                , "INSERT INTO src VALUES (1,4);"
+                                , "UPDATE src SET v=8 WHERE id=1;"
+                                , "CREATE TABLE batch (id INT, v INT);"
+                                , "INSERT INTO batch VALUES (1,99);"
+                                , "CREATE TABLE sink (id INT PRIMARY KEY, v INT);"
+                                , verb <> " INTO sink(id,v) WITH batch AS (SELECT id,v FROM src) SELECT id,v FROM batch;"
+                                , "SELECT v FROM sink;"
+                                ]
+                    parsed <- either (assertFailure . show) pure (parseFrontend (defaultParseOptions dialect) sql)
+                    let units = parsedUnits parsed
+                    assertEqual "all statements parse" [] [err | unit <- units, Just err <- [unitParseError unit]]
+                    let graph = analyzeStatements (parsedInitialSession parsed) units
+                        deps = backwardSliceFast 8 graph
+                    assertEqual
+                        "keep the physical source and its change, not the shadowed table"
+                        (IntSet.fromList [1, 2, 3, 6, 7, 8])
+                        deps
+        , testCase "MySQL leading UPDATE and DELETE keep reads from the leading CTE"
+            $ forM_
+                [ "UPDATE sink SET v=(SELECT v FROM batch) WHERE id=1;"
+                , "DELETE FROM sink WHERE id IN (SELECT id FROM batch);"
+                ]
+            $ \stmt -> do
+                facts <- parseSingleFacts MySQL ("WITH batch AS (SELECT id,v FROM src WHERE v>0) " <> stmt)
+                case writeFacts facts of
+                    [w] -> do
+                        assertBool "the CTE source is read by the write" $
+                            any
+                                (\r -> readSource r == plainRef [Ident "src"] && Ident "v" `elem` readColumns r)
+                                (dataWriteReads w)
+                        assertBool "the CTE name is not a physical read" $
+                            all ((/= plainRef [Ident "batch"]) . readSource) (dataWriteReads w)
+                    other -> assertFailure (show other)
+        ]
 
 mysqlAndMariaDbTests :: TestTree
 mysqlAndMariaDbTests =

@@ -47,10 +47,7 @@ parseInsertFrom isReplace start mWith = do
     orAction <-
         if isReplace
             then do
-                tok <- expectWordCI "REPLACE"
-                _ <- requireSupport (dmlReplace . gramDml) (locSpan tok) "REPLACE"
-                when (isJust mWith) $
-                    void (requireSupport (dmlWithReplace . gramDml) (locSpan tok) "WITH ... REPLACE")
+                _ <- expectWordCI "REPLACE"
                 pure Nothing
             else do
                 _ <- expectWordCI "INSERT"
