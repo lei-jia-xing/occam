@@ -285,6 +285,40 @@ assembleColumnsTests =
             assertEqual "unreferenced column is still eligible" Nothing
                 . targetBlocked
                 =<< findTarget targets "unused"
+        , testCase
+            "ClickHouse OPTIMIZE DEDUPLICATE BY protects comparison and survivor columns only in its table"
+            $ do
+                let sql =
+                        "CREATE TABLE t(k UInt8,g UInt8,payload UInt8) ENGINE=MergeTree ORDER BY k;"
+                            <> "INSERT INTO t VALUES (1,2,3),(1,2,4);"
+                            <> "CREATE TABLE noise(z UInt8, unused UInt8) ENGINE=Memory;"
+                            <> "INSERT INTO noise VALUES (5,6);"
+                            <> "OPTIMIZE TABLE t FINAL DEDUPLICATE BY k,g; SELECT count() FROM t;"
+                (units, targets) <- parseAndAssemble ClickHouse sql
+                assertEqual "all statements parse" (replicate (length units) Nothing) (map unitParseError units)
+                forM_ ["g", "payload"] $ \name ->
+                    assertEqual "scoped storage operation protects this column" (Just "column-unknown-source")
+                        . targetBlocked
+                        =<< findTarget targets name
+                assertEqual "unrelated table remains editable" Nothing . targetBlocked
+                    =<< findTarget targets "unused"
+        , testCase
+            "ClickHouse OPTIMIZE DEDUPLICATE BY preserves the input columns of a partition query's star"
+            $ do
+                let sql =
+                        "CREATE TABLE t(p UInt8,q UInt8,k UInt8,g UInt8) ENGINE=MergeTree PARTITION BY (p,q) ORDER BY k;"
+                            <> "INSERT INTO t VALUES (1,2,1,3);"
+                            <> "CREATE TABLE cfg(pick UInt8,next_pick UInt8,padding UInt8) ENGINE=Memory;"
+                            <> "INSERT INTO cfg VALUES (2,1,3);"
+                            <> "OPTIMIZE TABLE t PARTITION tuple(1,tupleElement((SELECT * FROM cfg),1)) FINAL DEDUPLICATE BY p,q,k,g;"
+                (units, targets) <- parseAndAssemble ClickHouse sql
+                assertEqual
+                    "statement parsed with typed partition selector"
+                    (replicate (length units) Nothing)
+                    (map unitParseError units)
+                assertEqual "star keeps its positional projection" (Just "column-star-projection")
+                    . targetBlocked
+                    =<< findTarget targets "pick"
         , testCase "ClickHouse PASTE JOIN protects both physical inputs from column removal" $ do
             let sql =
                     "CREATE TABLE a(k UInt8, a_unused UInt8) ENGINE=Memory;"

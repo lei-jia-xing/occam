@@ -368,6 +368,7 @@ visitStatementBody = \case
         AST.CopySourceTable _ _ -> pure ()
     AST.StatementExplain (L _ ex) -> visitStatement (locValue (AST.explainStatement ex))
     AST.StatementVacuum (L _ vac) -> traverse_ visitLocatedExpr (AST.vacuumInto vac)
+    AST.StatementOptimize (L _ opt) -> traverse_ visitLocatedExpr (AST.optimizePartitionExpr opt)
     AST.StatementDo (L _ (AST.DoExprs es)) -> traverse_ visitLocatedExpr es
     AST.StatementCall (L _ call) -> traverse_ visitFunctionArg (AST.callArgs call)
     AST.StatementDescribe (L _ desc) -> forM_ (AST.describeTarget desc) \case

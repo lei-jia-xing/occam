@@ -659,6 +659,8 @@ collectStmtStars dialect rules = walkStmt Set.empty
             AST.StatementCreate (L _ cr) -> walkCreate ctes cr
             AST.StatementAlter (L _ alt) ->
                 combineStar [walkAlterAction ctes a | L _ a <- AST.alterActions alt]
+            AST.StatementOptimize (L _ opt) ->
+                maybe ([], False) (walkExpr ctes . locValue) (AST.optimizePartitionExpr opt)
             AST.StatementCopy (L _ cp) -> case AST.copySource cp of
                 AST.CopySourceQuery (L _ q) -> walkQuery ctes q
                 _ -> ([], False)

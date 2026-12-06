@@ -35,6 +35,12 @@ module Occam.Frontend.AST.Statement (
     TruncateStmt (..),
     PivotStmt (..),
     OptimizeStmt (..),
+    optimizePartitionExpr,
+    OptimizeDeduplication (..),
+    OptimizeSelector (..),
+    OptimizeExpansion (..),
+    OptimizeColumnSet (..),
+    OptimizeExclusion (..),
     ShowStmt (..),
     RefreshMaterializedViewStmt (..),
     CommentTargetKind (..),
@@ -51,11 +57,12 @@ module Occam.Frontend.AST.Statement (
 ) where
 
 import Data.ByteString (ByteString)
+import Data.List.NonEmpty (NonEmpty)
 import Occam.Frontend.AST.DDL
 import Occam.Frontend.AST.DML
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
-import Occam.Frontend.Span (Located)
+import Occam.Frontend.Span (Located (locValue))
 
 -- ---------------------------------------------------------------------------
 -- Statements
@@ -378,9 +385,45 @@ data PivotStmt = PivotStmt
 -- | ClickHouse/MySQL OPTIMIZE TABLE statement.
 data OptimizeStmt = OptimizeStmt
     { optimizeTable :: !(Located Name)
-    , optimizePartition :: !(Maybe (Located Expr))
+    , optimizeOnCluster :: !(Maybe (Located NamePart))
+    , optimizePartition :: !(Maybe (Located PartitionSelection))
     , optimizeFinal :: !Bool
-    , optimizeDeduplicate :: !Bool
+    , optimizeDeduplicate :: !OptimizeDeduplication
+    }
+    deriving (Eq, Show)
+
+optimizePartitionExpr :: OptimizeStmt -> Maybe (Located Expr)
+optimizePartitionExpr opt = optimizePartition opt >>= partitionSelectionExpr . locValue
+
+{- | Deduplication is distinct from a plain OPTIMIZE. A written BY must
+contain at least one selector, but selector expansion is engine-dependent.
+-}
+data OptimizeDeduplication
+    = OptimizeNoDeduplication
+    | OptimizeDeduplicateAll
+    | OptimizeDeduplicateBy !(Located (NonEmpty (Located OptimizeSelector)))
+    deriving (Eq, Show)
+
+-- | A column name or a set of storage columns, never an arbitrary SQL expression.
+data OptimizeSelector
+    = OptimizeColumn !(Located NamePart)
+    | OptimizeExpandedColumns !OptimizeExpansion ![Located OptimizeExclusion]
+    deriving (Eq, Show)
+
+-- | ClickHouse wildcard and COLUMNS(...) selector sources.
+data OptimizeExpansion = OptimizeStar | OptimizeColumns !OptimizeColumnSet
+    deriving (Eq, Show)
+
+-- | Named or regex-matched columns. Name lists retain written qualifiers.
+data OptimizeColumnSet
+    = OptimizeColumnNames !(NonEmpty (Located Name))
+    | OptimizeColumnRegex !(Located Literal)
+    deriving (Eq, Show)
+
+-- | A written EXCEPT [STRICT] applied in the order it appears.
+data OptimizeExclusion = OptimizeExclusion
+    { optimizeExceptStrict :: !Bool
+    , optimizeExceptColumns :: !OptimizeColumnSet
     }
     deriving (Eq, Show)
 

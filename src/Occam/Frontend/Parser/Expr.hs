@@ -15,7 +15,7 @@ module Occam.Frontend.Parser.Expr (
     parseExprPrec,
     parseExprUntil,
     parseExprBeforeClause,
-    parseExprWithTrailingTuple,
+    parseClickHousePartition,
     parseTypeName,
     parseWindowSpec,
     parseWindowRef,
@@ -164,6 +164,65 @@ parseExprWithTrailingTuple =
     peekToken >>= \case
         Just TokLParen -> parseParenExpr NoExprEnd True >>= infixLoopUntil NoExprEnd 0
         _ -> parseExpr
+
+{- | The shared ClickHouse 26.8 storage partition production used by the
+lightweight DML tails and OPTIMIZE. The enclosing command owns PARTITION.
+-}
+parseClickHousePartition :: P (Located PartitionSelection)
+parseClickHousePartition = withLocated do
+    allPartitions <- matchWordCI "ALL"
+    for_ allPartitions $ \tok ->
+        throwParse
+            ParseUnsupported
+            (locSpan tok)
+            "PARTITION ALL is not supported by this ClickHouse statement"
+    matchWordCI "ID" >>= \case
+        Just _ ->
+            peekTok >>= \case
+                Just (L sp (TokLiteral LitString raw)) ->
+                    advanceTok $> PartitionId (L sp (Literal LitString raw))
+                Just (L sp TokLBrace) -> rejectParameter sp
+                _ -> unexpectedHere "expected a string literal after PARTITION ID"
+        Nothing -> do
+            peekTok >>= \case
+                Just (L sp TokLBrace) -> rejectParameter sp
+                _ -> pure ()
+            value <- parseExprWithTrailingTuple
+            if partitionValue (locValue value)
+                then pure (PartitionValue value)
+                else
+                    throwParse
+                        ParseUnexpectedToken
+                        (locSpan value)
+                        "expected a ClickHouse partition literal, tuple, or cast of one"
+    where
+        rejectParameter sp = throwParse ParseUnsupported sp "ClickHouse partition query parameters are not modeled"
+
+        -- ParserPartition accepts a restricted outer AST shape, not a generic
+        -- scalar expression. Tuple elements, however, can themselves be expressions.
+        partitionValue = \case
+            ExprParen e -> partitionValue (locValue e)
+            ExprCast CastFunction e _ -> partitionValueAtom (locValue e)
+            ExprCast CastDoubleColon e _ -> partitionValueAtom (locValue e)
+            ExprCastExpr e (L _ (ExprLiteral (Literal LitString _))) -> partitionValueAtom (locValue e)
+            e -> partitionValueAtom e
+
+        partitionValueAtom = \case
+            ExprParen e -> partitionValueAtom (locValue e)
+            ExprTuple _ -> True
+            ExprCall (L _ call)
+                | Name [L _ part] <- locValue (functionName call)
+                , namePartRaw part == "tuple" || namePartRaw part == "`tuple`" || namePartRaw part == "\"tuple\"" ->
+                    True
+            e -> literalValue e
+
+        literalValue = \case
+            ExprLiteral _ -> True
+            ExprBoolean _ -> True
+            ExprNull -> True
+            ExprArray es -> all (literalValue . locValue) es
+            ExprUnary op (L _ (ExprLiteral (Literal LitNumber _))) -> op == UnaryPositive || op == UnaryNegate
+            _ -> False
 
 infixLoopUntil :: ExprEnd -> Int -> Located Expr -> P (Located Expr)
 infixLoopUntil boundary minPrec lhs =

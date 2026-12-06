@@ -336,6 +336,16 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   (literal/boolean/`NULL`/`DEFAULT` values only; rejects scopes, `TO`, bare keywords, and compound expressions),
   EXPLAIN, `SYNC` drop/detach modifiers.
 
+- `OPTIMIZE TABLE ... DEDUPLICATE BY` accepts a nonempty list of column
+  names, `*`, and `COLUMNS` with names or a regex. Star and COLUMNS support
+  repeated `EXCEPT [STRICT]` name or regex exclusions. BY does not accept
+  arbitrary SQL expressions or APPLY/REPLACE. ClickHouse OPTIMIZE shares
+  the literal/tuple/cast and `PARTITION ID '...'` syntax of lightweight DML.
+  BY with ON CLUSTER, star LIKE/ILIKE, prefixed byte-string regexes, query
+  parameters, and additional utility tails such as CLEANUP or SETTINGS/FORMAT
+  are not modeled here. ClickHouse checks the expanded set, including its
+  required sorting and partition keys.
+
 ## Known unsupported and over-accepted forms
 
 Unsupported forms fail with `ParseUnsupported` or `ParseUnexpectedToken`; they

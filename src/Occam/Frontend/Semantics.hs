@@ -92,6 +92,7 @@ import Occam.Parser.Grammar (
     AttachDetachStyle (..),
     DmlGrammar (..),
     GrammarProfile (..),
+    OptimizeStyle (..),
     UtilityGrammar (..),
     isSupported,
  )
@@ -374,18 +375,33 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
             , False
             )
     AST.StatementOptimize (L _ opt)
-        | isSupported (utilOptimizeTable (gramUtility (dialectGrammar (ctxProfile ctx))))
+        | let style = utilOptimizeStyle (gramUtility (dialectGrammar (ctxProfile ctx)))
+        , style /= OptimizeUnsupported
         , L _ table <- AST.optimizeTable opt
         , length (AST.nameParts table) `elem` [1, 2]
         , Just target <- relationRef ctx table ->
-            ( appendFactOps
-                [Core.ReadOp (Core.ReadFact target Core.ReadData [] False)]
-                ( appendFactBarriers
-                    [Core.ScopedBarrier (Core.RelationScope target) Core.UnknownAlterBarrier (Just "OPTIMIZE TABLE")]
-                    baseFacts
-                )
-            , False
-            )
+            let inputs = Core.ReadFact target Core.ReadData [] False : visitorReads visitor [] Core.ReadData
+                ops
+                    | style == OptimizeClickHouse
+                    , isNothing (AST.optimizeOnCluster opt)
+                    , AST.optimizeDeduplicate opt /= AST.OptimizeNoDeduplication =
+                        -- Retain the entire input (including survivor payloads)
+                        -- and publish row removal to later reads through views.
+                        [ Core.WriteDataOp
+                            Core.DataWrite
+                                { Core.dataWriteTarget = target
+                                , Core.dataWriteKind = Core.DeleteWrite Core.DeleteFilteredRows
+                                , Core.dataWriteColumns = []
+                                , Core.dataWriteUnqualifiedColumns = []
+                                , Core.dataWriteReads = inputs
+                                , Core.dataWriteOnly = False
+                                }
+                        ]
+                    | otherwise = map Core.ReadOp inputs
+                barriers =
+                    Core.ScopedBarrier (Core.RelationScope target) Core.UnknownAlterBarrier (Just "OPTIMIZE TABLE")
+                        : addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)
+             in (appendFactOps ops (replaceFactBarriers barriers baseFacts), False)
     AST.StatementAttach (L _ (AST.AttachObject kindTok (L _ table) _))
         | utilAttachDetach (gramUtility (dialectGrammar (ctxProfile ctx))) == AttachDetachClickHouse
         , T.toUpper (TE.decodeUtf8 (locValue kindTok)) == "TABLE"

@@ -11,6 +11,7 @@ import Control.Monad (forM_)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.List (isPrefixOf, sort)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import FrontendAstInvariants (validateStatementInvariants)
@@ -993,6 +994,122 @@ sqliteAlterTableTests =
                 assertSlice sql (parseErrorSpan err) token
             Right parsed -> assertFailure ("unexpected ALTER: " <> show parsed)
 
+clickhouseOptimizeDedupTests :: TestTree
+clickhouseOptimizeDedupTests =
+    testGroup
+        "ClickHouse OPTIMIZE DEDUPLICATE BY"
+        [ testCase "typed selectors and partition ID retain their respective source spans" $ do
+            let body = "BY p, COLUMNS('^(k|g)$') EXCEPT STRICT k, * EXCEPT (payload) EXCEPT $$^ignored$$"
+                sql = "OPTIMIZE TABLE db.t PARTITION ID '1' FINAL DEDUPLICATE " <> body <> ";"
+            opt <- optimizeStatement clickhouseProfile sql
+            assertBool "FINAL is preserved" (optimizeFinal opt)
+            L idSpan partition <- expectJust "located partition ID" (optimizePartition opt)
+            assertSlice sql idSpan "ID '1'"
+            case partition of
+                PartitionId (L sp (Literal LitString _)) -> assertSlice sql sp "'1'"
+                other -> assertFailure (show other)
+            case optimizeDeduplicate opt of
+                OptimizeDeduplicateBy
+                    ( L
+                            bySpan
+                            ( L pSp (OptimizeColumn p)
+                                    :| [ L cSp (OptimizeExpandedColumns (OptimizeColumns (OptimizeColumnRegex regex)) [L eSp exceptStrict])
+                                        , L wSp (OptimizeExpandedColumns OptimizeStar [L nSp exceptions, L reSp exceptRegex])
+                                        ]
+                                )
+                        ) -> do
+                        assertSlice sql bySpan body
+                        assertSlice sql pSp "p"
+                        assertSlice sql (locSpan p) "p"
+                        assertSlice sql cSp "COLUMNS('^(k|g)$') EXCEPT STRICT k"
+                        assertEqual "regex is not a column" (Literal LitString "'^(k|g)$'") (locValue regex)
+                        assertSlice sql eSp "EXCEPT STRICT k"
+                        assertBool "STRICT is preserved" (optimizeExceptStrict exceptStrict)
+                        assertSlice sql wSp "* EXCEPT (payload) EXCEPT $$^ignored$$"
+                        assertSlice sql nSp "EXCEPT (payload)"
+                        assertSlice sql reSp "EXCEPT $$^ignored$$"
+                        case (optimizeExceptColumns exceptions, optimizeExceptColumns exceptRegex) of
+                            (OptimizeColumnNames (L sp _ :| []), OptimizeColumnRegex (L patSp (Literal LitDollarString _))) -> do
+                                assertSlice sql sp "payload"
+                                assertSlice sql patSp "$$^ignored$$"
+                            other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        , testCase "a COLUMNS name list and columns named COLUMNS are distinct" $ do
+            let sql = "OPTIMIZE TABLE t DEDUPLICATE BY columns, `COLUMNS`, COLUMNS(t.k,g);"
+            opt <- optimizeStatement clickhouseProfile sql
+            case optimizeDeduplicate opt of
+                OptimizeDeduplicateBy
+                    ( L
+                            _
+                            ( L bare (OptimizeColumn (L _ (NamePart "columns" False)))
+                                    :| [ L quoted (OptimizeColumn (L _ (NamePart "`COLUMNS`" True)))
+                                        , L
+                                            _
+                                            (OptimizeExpandedColumns (OptimizeColumns (OptimizeColumnNames (L qualified _ :| [L plain _]))) [])
+                                        ]
+                                )
+                        ) -> do
+                        assertSlice sql bare "columns"
+                        assertSlice sql quoted "`COLUMNS`"
+                        assertSlice sql qualified "t.k"
+                        assertSlice sql plain "g"
+                other -> assertFailure (show other)
+        , testCase "ordinary expressions and unsupported options stop at the offending token"
+            $ forM_
+                [ ("OPTIMIZE TABLE t FINAL BY k", ParseUnexpectedToken, "BY")
+                , ("OPTIMIZE TABLE t FINAL DEDUPLICATE BY", ParseUnexpectedEnd, "")
+                , ("OPTIMIZE TABLE t FINAL DEDUPLICATE BY k,", ParseUnexpectedEnd, "")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY k+1", ParseUnexpectedToken, "+")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY f(k)", ParseUnexpectedToken, "(")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY (k)", ParseUnexpectedToken, "(")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY t.k", ParseUnexpectedToken, ".")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY 123", ParseUnexpectedToken, "123")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY k AS a", ParseUnexpectedToken, "AS")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY COLUMNS()", ParseUnexpectedToken, ")")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY COLUMNS(k+1)", ParseUnexpectedToken, "+")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY * EXCEPT ()", ParseUnexpectedToken, ")")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY * EXCEPT (t.k)", ParseUnexpectedToken, ".")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY * APPLY f", ParseUnexpectedToken, "APPLY")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY * REPLACE (1 AS k)", ParseUnexpectedToken, "REPLACE")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY k BY p", ParseUnexpectedToken, "BY")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY k DEDUPLICATE", ParseUnexpectedToken, "DEDUPLICATE")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY k CLEANUP", ParseUnexpectedToken, "CLEANUP")
+                , ("OPTIMIZE TABLE t FINAL DEDUPLICATE CLEANUP BY k", ParseUnexpectedToken, "CLEANUP")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY * LIKE 'x%'", ParseUnsupported, "LIKE")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY * ILIKE 'x%'", ParseUnsupported, "ILIKE")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY COLUMNS(X'GG')", ParseUnsupported, "X'GG'")
+                , ("OPTIMIZE TABLE t DEDUPLICATE BY * EXCEPT B'2'", ParseUnsupported, "B'2'")
+                , ("OPTIMIZE TABLE t ON CLUSTER sample_cluster FINAL DEDUPLICATE BY k", ParseUnsupported, "ON")
+                ]
+            $ \(sql, kind, at) -> reject clickhouseProfile sql kind at
+        , testCase "existing OPTIMIZE without BY and MySQL-family profiles keep their paths" $ do
+            plain <- optimizeStatement clickhouseProfile "OPTIMIZE TABLE t;"
+            allColumns <-
+                optimizeStatement clickhouseProfile "OPTIMIZE TABLE t ON CLUSTER sample_cluster FINAL DEDUPLICATE;"
+            assertEqual "not a deduplicating request" OptimizeNoDeduplication (optimizeDeduplicate plain)
+            assertEqual "legacy DEDUPLICATE form" OptimizeDeduplicateAll (optimizeDeduplicate allColumns)
+            assertEqual
+                "legacy locality is part of the AST"
+                (Just (NamePart "sample_cluster" False))
+                (locValue <$> optimizeOnCluster allColumns)
+            forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                existing <- optimizeStatement profile "OPTIMIZE TABLE t;"
+                assertEqual "ordinary optimize" OptimizeNoDeduplication (optimizeDeduplicate existing)
+                reject profile "OPTIMIZE TABLE t DEDUPLICATE BY x" ParseUnsupported "BY"
+        ]
+    where
+        optimizeStatement profile sql = do
+            stmt <- parseSingle profile sql
+            validateStatementInvariants sql stmt
+            case locValue stmt of
+                StatementOptimize (L _ opt) -> pure opt
+                other -> assertFailure (show other)
+        reject profile sql kind at = case parseScript profile sql of
+            Left err -> do
+                assertEqual ("error category in " <> BSC.unpack sql) kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) at
+            Right parsed -> assertFailure (show parsed)
+
 clickhouseOrderCollationTests :: TestTree
 clickhouseOrderCollationTests =
     testGroup
@@ -1111,7 +1228,7 @@ clickhouseLightweightDmlTests =
                         other -> assertFailure (show other)
                     case updateFilter upd of
                         DmlLightweightFilter
-                            (Just (L psp (DmlPartitionValue (L vsp (ExprCall _)))))
+                            (Just (L psp (PartitionValue (L vsp (ExprCall _)))))
                             predicate
                             (Just (L ssp [_])) -> do
                                 assertSlice sql psp partition
@@ -1126,7 +1243,7 @@ clickhouseLightweightDmlTests =
             validateStatementInvariants sql stmt
             case locValue stmt of
                 StatementDelete (L _ del) -> case deleteFilter del of
-                    DmlLightweightFilter (Just (L psp (DmlPartitionId partitionId))) predicate Nothing -> do
+                    DmlLightweightFilter (Just (L psp (PartitionId partitionId))) predicate Nothing -> do
                         assertSlice sql psp "IN PARTITION ID '2'"
                         assertEqual "literal partition ID" (Literal LitString "'2'") (locValue partitionId)
                         assertSlice sql (locSpan partitionId) "'2'"
@@ -2227,6 +2344,7 @@ dialectAstTests =
         , clickhouseJoinStrictnessTests
         , clickhousePasteJoinTests
         , clickhouseOrderCollationTests
+        , clickhouseOptimizeDedupTests
         , clickhouseLightweightDmlTests
         , duckdbQuerySampleTests
         , sqliteAlterTableTests

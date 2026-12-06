@@ -13,6 +13,7 @@ module Occam.Frontend.Parser.DDL.CreateTable (
     parseCreateTable,
     parseIfNotExists,
     parseOptionalOnCluster,
+    parseOptionalOnClusterName,
     parseColumnDef,
     parseColumnDefWith,
     parseTableConstraint,
@@ -56,13 +57,19 @@ parseIfNotExists = isJust <$> whenWord "IF" (expectWordsCI ["NOT", "EXISTS"])
 
 -- | Consume optional ClickHouse @ON CLUSTER name@ clause when supported.
 parseOptionalOnCluster :: P ()
-parseOptionalOnCluster = do
+parseOptionalOnCluster = void parseOptionalOnClusterName
+
+-- | Retain the cluster name for a caller that models locality.
+parseOptionalOnClusterName :: P (Maybe (Located NamePart))
+parseOptionalOnClusterName = do
     hasOnCluster <- (&&) <$> wordIsCurrent "ON" <*> wordIsAt 1 "CLUSTER"
-    when hasOnCluster do
-        clTok <- expectWordCI "ON"
-        _ <- requireSupport (utilClickHouseOnCluster . gramUtility) (locSpan clTok) "ON CLUSTER"
-        _ <- expectWordCI "CLUSTER"
-        void parseNamePart
+    if hasOnCluster
+        then do
+            clTok <- expectWordCI "ON"
+            _ <- requireSupport (utilClickHouseOnCluster . gramUtility) (locSpan clTok) "ON CLUSTER"
+            _ <- expectWordCI "CLUSTER"
+            Just <$> parseNamePart
+        else pure Nothing
 
 data CreateTableTail = CreateTableTail
     { cttOptions :: ![Located TableOption]

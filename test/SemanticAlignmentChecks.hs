@@ -23,6 +23,7 @@ import Occam.Core (
     BarrierReason (
         DuckDBSampleOrderBarrier,
         ExecutableCommentBarrier,
+        UnknownAlterBarrier,
         UnknownMySQLPipesModeBarrier,
         UnmodeledMergeEngineSourcesBarrier,
         UnmodeledSequenceOwnershipBarrier,
@@ -105,6 +106,8 @@ tests extraOracles =
           , clickhouseGroupModifiersModelTests
           , clickhouseJoinStrictnessModelTests
           , clickhousePasteJoinModelTests
+          , clickhouseOptimizeDedupModelTests
+          , clickhouseOptimizeClusterModelTests
           , clickhouseCollationModelTests
           , clickhouseLightweightDmlModelTests
           ]
@@ -3114,6 +3117,97 @@ clickhousePasteNamespaceScript =
     , "SELECT l.k,r.z FROM old_ns.v l PASTE JOIN (SELECT z FROM r ORDER BY z) r ORDER BY l.k SETTINGS max_threads=1;"
     ]
 
+clickhouseOptimizeDedupScript :: [ByteString] -> ByteString -> [ByteString]
+clickhouseOptimizeDedupScript omitted tailSql =
+    filter
+        (\stmt -> notElem stmt omitted)
+        [ "CREATE TABLE t (p UInt8,q UInt8,k UInt8,g UInt8,payload UInt8) ENGINE=MergeTree PARTITION BY (p,q) ORDER BY k SETTINGS enable_block_number_column=1,enable_block_offset_column=1;"
+        , "INSERT INTO t VALUES (1,1,1,5,10),(1,1,1,5,20),(1,2,1,5,30),(1,2,1,6,40);"
+        , clickhouseDedupUpdate
+        , "CREATE TABLE cfg(pick UInt8) ENGINE=Memory;"
+        , "INSERT INTO cfg VALUES (1);"
+        , clickhouseDedupPartitionInput
+        , "CREATE TABLE unrelated(z UInt8) ENGINE=Memory;"
+        , "INSERT INTO unrelated VALUES (99);"
+        , "CREATE VIEW v AS SELECT p,q FROM t;"
+        , clickhouseDedupOptimize tailSql
+        , "SELECT p,q,count() FROM v GROUP BY p,q ORDER BY p,q;"
+        ]
+
+clickhouseDedupUpdate, clickhouseDedupPartitionInput :: ByteString
+clickhouseDedupUpdate = "UPDATE t SET g=5 WHERE q=2 AND payload=40;"
+clickhouseDedupPartitionInput = "INSERT INTO cfg VALUES (2);"
+
+clickhouseDedupOptimize :: ByteString -> ByteString
+clickhouseDedupOptimize tailSql =
+    "OPTIMIZE TABLE t PARTITION tuple(1,(SELECT max(pick) FROM cfg)) FINAL DEDUPLICATE"
+        <> tailSql
+        <> ";"
+
+clickhouseOptimizeDedupModelTests :: TestTree
+clickhouseOptimizeDedupModelTests =
+    testCase
+        "ClickHouse OPTIMIZE DEDUPLICATE BY retains the partition source and row-removing operation through a view"
+        $ forM_
+            [ " BY p,q,k,g"
+            , " BY * EXCEPT payload"
+            , " BY COLUMNS('^(p|q|k|g|payload)$') EXCEPT STRICT payload"
+            , ""
+            ]
+        $ \tailSql -> do
+            let stmts = clickhouseOptimizeDedupScript [] tailSql
+            (parsed, graph, deps, _) <- parseAndSlice ClickHouse (BSC.unlines stmts) (length stmts)
+            assertEqual
+                "all statements parse"
+                (replicate (length stmts) Nothing)
+                (map unitParseError (parsedUnits parsed))
+            assertBool "not a global fallback" (not (graphHasGlobalBarrier graph))
+            assertEqual
+                "keeps both sources and OPTIMIZE through the already-defined view, omits unrelated writes"
+                (IntSet.fromList [1, 2, 3, 4, 5, 6, 9, 10, 11])
+                deps
+            facts <- singleUnitFacts parsed 10
+            case [w | WriteDataOp w <- factOps facts] of
+                [write] -> do
+                    assertEqual "not a full deletion" (DeleteWrite DeleteFilteredRows) (dataWriteKind write)
+                    assertEqual
+                        "reads the whole target (including survivor values) and the dynamic partition selector"
+                        [("t", ReadData, []), ("cfg", ReadData, [Ident "pick"])]
+                        [(nameText (nameRefName (readSource r)), readMode r, readColumns r) | r <- dataWriteReads write]
+                    case factBarriers facts of
+                        [barrier] -> do
+                            assertEqual
+                                "existing relation-scoped storage fence"
+                                (RelationScope (dataWriteTarget write))
+                                (barrierScope barrier)
+                            assertEqual "existing storage barrier kind" UnknownAlterBarrier (barrierReason barrier)
+                        other -> assertFailure (show other)
+                other -> assertFailure (show other)
+
+clickhouseOptimizeClusterModelTests :: TestTree
+clickhouseOptimizeClusterModelTests =
+    testCase
+        "ClickHouse OPTIMIZE DEDUPLICATE BY leaves legacy distributed DEDUPLICATE unmodeled as a local write"
+        $ do
+            let sql = "OPTIMIZE TABLE t ON CLUSTER sample_cluster FINAL DEDUPLICATE;"
+            (parsed, _, _, _) <- parseAndSlice ClickHouse sql 1
+            assertEqual
+                "legacy distributed syntax still parses"
+                [Nothing]
+                (map unitParseError (parsedUnits parsed))
+            facts <- singleUnitFacts parsed 1
+            case factOps facts of
+                [ReadOp rd] -> do
+                    assertEqual
+                        "whole target is still read"
+                        ("t", ReadData, [])
+                        (nameText (nameRefName (readSource rd)), readMode rd, readColumns rd)
+                    assertEqual
+                        "legacy relation fence is retained"
+                        [RelationScope (readSource rd)]
+                        (map barrierScope (factBarriers facts))
+                other -> assertFailure ("expected legacy read, not a local deletion: " <> show other)
+
 clickhouseCollationScript :: Bool -> ByteString -> [ByteString]
 clickhouseCollationScript mutation locale =
     [ "CREATE TABLE words(id UInt8, label String) ENGINE=MergeTree ORDER BY id SETTINGS enable_block_number_column=1,enable_block_offset_column=1;"
@@ -3296,6 +3390,55 @@ clickhouseSemanticTests =
     testGroup
         "ClickHouse 26.8 vs clickhouse local live semantic alignment"
         [ testCase
+            "ClickHouse OPTIMIZE DEDUPLICATE BY native slice keeps an input write and OPTIMIZE through an existing view"
+            $ do
+                forM_
+                    [" BY p,q,k,g", " BY * EXCEPT payload", " BY COLUMNS('^(p|q|k|g|payload)$') EXCEPT STRICT payload"]
+                    $ \selector -> do
+                        let stmts = clickhouseOptimizeDedupScript [] selector
+                            sql = BSC.unlines stmts
+                        (_, _, _, sliceSql) <- parseAndSlice ClickHouse sql (length stmts)
+                        assertEqual "only the selected partition loses a duplicate" "1\t1\t2\n1\t2\t1"
+                            =<< execClickHouseOrFail sql
+                        assertEqual "graph-selected SQL preserves both partition counts" "1\t1\t2\n1\t2\t1"
+                            =<< execClickHouseOrFail sliceSql
+                let selector = " BY p,q,k,g"
+                    replay omitted = execClickHouseOrFail (BSC.unlines (clickhouseOptimizeDedupScript omitted selector))
+                assertEqual "without the write the selected keys differ" "1\t1\t2\n1\t2\t2"
+                    =<< replay [clickhouseDedupUpdate]
+                assertEqual
+                    "without the second selector input write a different partition is deduplicated"
+                    "1\t1\t1\n1\t2\t2"
+                    =<< replay [clickhouseDedupPartitionInput]
+                assertEqual "without the storage operation the stored view still sees both rows" "1\t1\t2\n1\t2\t2"
+                    =<< replay [clickhouseDedupOptimize selector]
+                assertEqual "including the payload prevents the same duplicate removal" "1\t1\t2\n1\t2\t2"
+                    =<< execClickHouseOrFail (BSC.unlines (clickhouseOptimizeDedupScript [] " BY *"))
+        , testCase "ClickHouse OPTIMIZE DEDUPLICATE BY native star partition reads column positions" $ do
+            let choose =
+                    "OPTIMIZE TABLE t PARTITION tuple(1,tupleElement((SELECT * FROM cfg),1)) FINAL DEDUPLICATE BY p,q,k,g;"
+                scenario removeFirst =
+                    let cfg =
+                            if removeFirst
+                                then
+                                    ["CREATE TABLE cfg(next_pick UInt8, padding UInt8) ENGINE=Memory;", "INSERT INTO cfg VALUES (1,3);"]
+                                else
+                                    [ "CREATE TABLE cfg(pick UInt8, next_pick UInt8, padding UInt8) ENGINE=Memory;"
+                                    , "INSERT INTO cfg VALUES (2,1,3);"
+                                    ]
+                        setup = take 3 (clickhouseOptimizeDedupScript [] "")
+                     in BSC.unlines (setup ++ cfg ++ [choose, "SELECT q,count() FROM t GROUP BY q ORDER BY q;"])
+            assertEqual "SELECT * first field picks partition 2" "1\t2\n2\t1"
+                =<< execClickHouseOrFail (scenario False)
+            assertEqual "deleting the first field would silently pick a different partition" "1\t1\n2\t2"
+                =<< execClickHouseOrFail (scenario True)
+        , testCase "ClickHouse OPTIMIZE DEDUPLICATE BY native rejects missing partition keys" $ do
+            let sql = BSC.unlines (clickhouseOptimizeDedupScript [] " BY q,k,g")
+            clickhouseLocalQuery sql >>= \case
+                Left err ->
+                    assertBool "engine requires the remaining key" (T.isInfixOf "PARTITION BY but 'p' is missing" err)
+                Right rows -> assertFailure ("native unexpectedly accepted omitted partition key: " <> T.unpack rows)
+        , testCase
             "ClickHouse ORDER BY COLLATE natively changes a view's top row without losing its source write"
             $ do
                 let stmts = clickhouseCollationScript True " COLLATE 'de'"

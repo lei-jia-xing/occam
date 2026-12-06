@@ -55,6 +55,7 @@ module Occam.Parser.Grammar (
     CallStyle (..),
     ReindexStyle (..),
     UtilityGrammar (..),
+    OptimizeStyle (..),
     SetValueRule (..),
     SessionGrammar (..),
     TxBeginStyle (..),
@@ -698,6 +699,10 @@ data ReindexStyle
     | ReindexPg
     deriving (Eq, Ord, Show, Read, Enum, Bounded)
 
+-- | A ClickHouse storage OPTIMIZE is distinct from the legacy utility form.
+data OptimizeStyle = OptimizeUnsupported | OptimizeGeneric | OptimizeClickHouse
+    deriving (Eq, Ord, Show)
+
 {- | Declarative utility statement rules (@COPY@, @ANALYZE@, @VACUUM@, @TRUNCATE@, etc.).
 Upstream doc: https://www.postgresql.org/docs/18/sql-commands.html
 Upstream source: REL_18_0 gram.y#L1150,#L3385,#L4925,#L7126,#L7150,#L9145,#L9297,#L11908,#L11940,#L12049,#L12107,#L12137; mysql-8.4.11 sql_yacc.yy#L2557,#L3820,#L12720; mariadb-11.4.13 sql_yacc.yy#L8264; version-3.53.3 parse.y#L1705,#L1869; v26.8.7.19-lts ParserOptimizeQuery.cpp#L26, ParserSystemQuery.cpp#L268
@@ -722,7 +727,7 @@ data UtilityGrammar = UtilityGrammar
     , utilPivotUnpivot :: !Support
     , utilNotify :: !Support
     , utilRenameTable :: !Support
-    , utilOptimizeTable :: !Support
+    , utilOptimizeStyle :: !OptimizeStyle
     , utilShow :: !Support
     , utilClickHouseOnCluster :: !Support
     , utilCommentOn :: !Support
@@ -1248,7 +1253,7 @@ defaultBaseGrammar =
                 , utilPivotUnpivot = Unsupported
                 , utilNotify = Unsupported
                 , utilRenameTable = Unsupported
-                , utilOptimizeTable = Unsupported
+                , utilOptimizeStyle = OptimizeUnsupported
                 , utilShow = Unsupported
                 , utilClickHouseOnCluster = Unsupported
                 , utilCommentOn = Unsupported
