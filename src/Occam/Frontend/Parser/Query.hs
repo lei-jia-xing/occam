@@ -46,6 +46,8 @@ import Occam.Frontend.Parser.SpecialFuncs (tryParseSpecialTableFunc)
 import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan)
 import Occam.Parser.Dialect (dialectCanonicalName)
 import Occam.Parser.Grammar (
+    CollationStyle (..),
+    ExprGrammar (exprCollationStyle),
     FetchStyle (..),
     GrammarProfile (..),
     GroupByModifierStyle (..),
@@ -200,8 +202,9 @@ parseQueryTail body = do
                     _ <- expectWordCI "ALL"
                     OrderByAll <$> parseSortDirection <*> parseNullsOrder
                 else do
-                    first <- parseQueryOrderItem hasOrderByAll True
-                    rest <- manyPrefix (matchTok TokComma) (parseQueryOrderItem hasOrderByAll False)
+                    collation <- asksGrammar (exprCollationStyle . gramExpr)
+                    first <- parseQueryOrderItem collation hasOrderByAll True
+                    rest <- manyPrefix (matchTok TokComma) (parseQueryOrderItem collation hasOrderByAll False)
                     pure (OrderByExpressions (first : rest))
         locatedSpanning (locSpan tok) ordering
     when (maybe False (orderingHasFill . locValue) order) $
@@ -256,21 +259,45 @@ parseQueryTail body = do
                         throwParse ParseUnexpectedToken sp "LIMIT WITH TIES cannot be combined with DISTINCT ON"
                     _ -> pure ()
 
-        parseQueryOrderItem allowsAll leading = withLocated do
+        parseQueryOrderItem collation allowsAll leading = withLocated do
             when allowsAll $ do
                 startsAll <- wordIsCurrent "ALL"
                 when startsAll (unexpectedHere "ORDER BY ALL cannot be combined with other sort items")
-            key <- parseOrderItem
+            leadingBareAll <- (leading &&) <$> wordIsCurrent "ALL"
+            (key, locale) <- case collation of
+                CollationExpressionName -> (,Nothing) <$> parseOrderItem
+                CollationClickHouseOrderLocale -> do
+                    item <- if leadingBareAll then parseOrderItem else parseClickHouseOrderKey
+                    locale <- whenWordTok "COLLATE" \tok -> do
+                        when leadingBareAll $
+                            throwParse ParseUnexpectedToken (locSpan tok) "ORDER BY ALL does not accept COLLATE"
+                        peekTok >>= \case
+                            Just (L sp (TokLiteral kind raw))
+                                | kind == LitString || kind == LitDollarString ->
+                                    advanceTok $> L sp (Literal kind raw)
+                                | kind == LitHexString || kind == LitBitString ->
+                                    throwParse ParseUnsupported sp "prefixed byte strings as collation locales are not modeled"
+                            _ -> unexpectedHere "expected a string literal after COLLATE"
+                    pure (item, locale)
             fillEnabled <- allowSupport (qryOrderByWithFill . gramQuery)
             startsFill <-
                 if fillEnabled then (&&) <$> wordIsCurrent "WITH" <*> wordIsAt 1 "FILL" else pure False
-            when (leading && startsFill) $
-                case locValue (orderExpr (locValue key)) of
-                    ExprColumn (L _ (Name [L _ (NamePart raw False)]))
-                        | asciiEqCI "ALL" raw -> unexpectedHere "ORDER BY ALL does not accept WITH FILL"
-                    _ -> pure ()
+            when (leadingBareAll && startsFill) $
+                unexpectedHere "ORDER BY ALL does not accept WITH FILL"
             fill <- if startsFill then Just <$> parseOrderFill else pure Nothing
-            pure (QueryOrderItem key fill)
+            pure (QueryOrderItem key locale fill)
+
+        -- Unlike a storage key or the generic ORDER BY item, this query
+        -- production accepts both native spellings of each direction.
+        parseClickHouseOrderKey = withLocated do
+            expr <- parseExpr
+            direction <-
+                matchAnyWordCI ["ASC", "ASCENDING", "DESC", "DESCENDING"] >>= \case
+                    Just (_, raw)
+                        | wordIn ["ASC", "ASCENDING"] raw -> pure (Just SortAscending)
+                        | otherwise -> pure (Just SortDescending)
+                    Nothing -> pure Nothing
+            OrderItem expr direction <$> parseNullsOrder
 
         parseOrderFill = withLocated do
             _ <- expectWordsCI ["WITH", "FILL"]

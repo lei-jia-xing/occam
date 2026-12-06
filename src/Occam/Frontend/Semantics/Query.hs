@@ -1603,11 +1603,12 @@ extractViewLineage ::
     [ByteSpan] ->
     ([Core.ViewColumnLineage], [Core.SourceColumn])
 extractViewLineage ctx query mExplicitCols visitor excluded
-    -- FILL can synthesize values, and tied limits select rows based on sort
-    -- keys (including aliases for expressions not read by a view consumer).
+    -- FILL can synthesize values, and collated sorts or tied limits can
+    -- depend on aliases for expressions not read by a view consumer.
     -- Do not replace the complete reads with plain output-column lineage.
     | isJust (AST.queryWith query)
         || AST.queryHasOrderFill query
+        || AST.queryHasOrderLocale query
         || AST.queryHasLimitWithTies query
         || not (null (vsPositionalInputs visitor)) =
         ([], [])

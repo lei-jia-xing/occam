@@ -296,6 +296,14 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   explicit direction. `OUTER`, if written, follows the direction and
   strictness. Occam rejects two explicit strictnesses rather than silently
   overwriting the first. Explicit `LOCAL` and `ONLY` forms are not modeled.
+- Each explicit query `ORDER BY` term can use `COLLATE 'locale'` (or a
+  dollar-quoted locale) after its optional sort direction and `NULLS` clause,
+  before any `WITH FILL`. The locale is not a SQL expression. This does not
+  add collation to `ORDER BY ALL`, window/aggregate ordering, table keys, or
+  ordinary ClickHouse expressions. Native window-order collation and prefixed
+  byte-string locale literals are outside this profile's supported syntax.
+  Opaque engine tails keep their original text without validating storage keys.
+  ClickHouse validates the locale and key type.
 - `[GLOBAL] PASTE JOIN` pairs the left and right inputs by their row
   positions and exposes both sets of columns. It does not accept
   `ON`, `USING`, `NATURAL`, or join strictness. Write a quoted or

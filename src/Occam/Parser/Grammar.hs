@@ -45,6 +45,7 @@ module Occam.Parser.Grammar (
     StarModifierStyle (..),
     IntervalStyle (..),
     ExprGrammar (..),
+    CollationStyle (..),
     SymbolicOperatorStyle (..),
     MySQLPipesMode (..),
     VacuumStyle (..),
@@ -598,12 +599,19 @@ data SymbolicOperatorStyle
 data MySQLPipesMode = PipesAsOr | PipesAsConcat | PipesModeUnknown
     deriving (Eq, Ord, Show)
 
+{- | The two collate productions are distinct: a named expression modifier
+or a string locale attached to a ClickHouse query ORDER BY item.
+-}
+data CollationStyle = CollationExpressionName | CollationClickHouseOrderLocale
+    deriving (Eq, Ord, Show)
+
 {- | Declarative expression, operator, cast, and aggregate/window modifier rules.
 Upstream doc: https://www.postgresql.org/docs/18/sql-expressions.html
 Upstream source: REL_18_0 gram.y#L14824,#L14945,#L15747; mysql-8.4.11 sql_yacc.yy#L10278,#L10467,#L10529,#L10651; mariadb-11.4.13 sql_yacc.yy#L1168; v26.8.7.19-lts Lexer.cpp#L454
 -}
 data ExprGrammar = ExprGrammar
-    { exprColonCast :: !Support
+    { exprCollationStyle :: !CollationStyle
+    , exprColonCast :: !Support
     , exprDotColonCast :: !Support
     , exprTupleFieldIndex :: !Support
     , exprCompositeWildcard :: !Support
@@ -1177,7 +1185,8 @@ defaultBaseGrammar =
                 }
         , gramExpr =
             ExprGrammar
-                { exprColonCast = Unsupported
+                { exprCollationStyle = CollationExpressionName
+                , exprColonCast = Unsupported
                 , exprDotColonCast = Unsupported
                 , exprTupleFieldIndex = Unsupported
                 , exprCompositeWildcard = Unsupported

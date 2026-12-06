@@ -178,6 +178,87 @@ tests =
                     [" CROSS JOIN b"]
                     (map (sliceEdit sql) removals)
                 forM_ removals $ \edit -> applyEdit sql edit >>= assertReparses ClickHouse sql "remove-join"
+        , testCase "ClickHouse ORDER BY COLLATE list edits retain complete surviving sort terms" $ do
+            let prefix = "SELECT id FROM t "
+                first = "s DESC NULLS FIRST COLLATE 'de'"
+                second = "label ASC COLLATE $$sv$$"
+                lastKey = "id ASC"
+                suffix = " LIMIT 2 SETTINGS max_threads=1;"
+                withOrder keys = prefix <> "ORDER BY " <> BSC.intercalate ", " keys <> suffix
+                sql = withOrder [first, second, lastKey]
+            (_, edits) <- firstUnitEdits ClickHouse False sql
+            removeOrder <- requireEdit "remove-order_by" edits >>= applyEdit sql
+            assertEqual "no locale or sort suffix is left behind" ("SELECT id FROM t" <> suffix) removeOrder
+            candidates <-
+                traverse (applyEdit sql) (filter ((== "remove-order_by_expression") . parserEditLabel) edits)
+            assertEqual
+                "remove one complete term, including its own locale and direction"
+                (map withOrder [[second, lastKey], [first, lastKey], [first, second]])
+                candidates
+            forM_ (removeOrder : candidates) (assertReparses ClickHouse sql "complete collated sort term")
+        , testCase "ClickHouse ORDER BY COLLATE compact deletion never joins adjacent words" $ do
+            let sql = "SELECT id FROM t ORDER BY a DESC,s COLLATE 'de'LIMIT 1;"
+            (_, edits) <- firstUnitEdits ClickHouse False sql
+            removed <- requireEdit "remove-order_by" edits >>= applyEdit sql
+            members <-
+                traverse (applyEdit sql) (filter ((== "remove-order_by_expression") . parserEditLabel) edits)
+            assertEqual
+                "a separating space remains after removing the clause"
+                "SELECT id FROM t LIMIT 1;"
+                removed
+            assertEqual
+                "deleting the last term separates DESC from LIMIT"
+                ["SELECT id FROM t ORDER BY s COLLATE 'de'LIMIT 1;", "SELECT id FROM t ORDER BY a DESC LIMIT 1;"]
+                members
+            forM_ (removed : members) (assertReparses ClickHouse sql "compact collated sort term")
+            forM_ ["1", "$$x$$", "X'61'", "B'01100001'"] $ \lastTerm -> do
+                let compactHead = "SELECT s FROM t ORDER BY(s) COLLATE 'en'," <> lastTerm <> " LIMIT 1;"
+                (_, headEdits) <- firstUnitEdits ClickHouse False compactHead
+                headMembers <-
+                    traverse
+                        (applyEdit compactHead)
+                        (filter ((== "remove-order_by_expression") . parserEditLabel) headEdits)
+                assertEqual
+                    "deleting the first term separates BY from the remaining sort key"
+                    [ "SELECT s FROM t ORDER BY " <> lastTerm <> " LIMIT 1;"
+                    , "SELECT s FROM t ORDER BY(s) COLLATE 'en' LIMIT 1;"
+                    ]
+                    headMembers
+                forM_ headMembers (assertReparses ClickHouse compactHead "compact collated first term")
+        , testCase "ClickHouse ORDER BY COLLATE does not promote a later bare ALL column" $ do
+            let labels sql = snd <$> firstUnitEdits ClickHouse False sql
+            forM_
+                [ "SELECT id FROM t ORDER BY id, ALL COLLATE 'de';"
+                , "SELECT id FROM t ORDER BY id COLLATE 'de', ALL;"
+                ]
+                $ \sql -> do
+                    edits <- labels sql
+                    assertBool
+                        "a bare ALL must not become the leading term"
+                        (all ((/= "remove-order_by_expression") . parserEditLabel) edits)
+                    removed <- requireEdit "remove-order_by" edits >>= applyEdit sql
+                    assertReparses ClickHouse sql "whole ORDER clause" removed
+            forM_ ["\"ALL\"", "(ALL)"] $ \name -> do
+                let sql = "SELECT id FROM t ORDER BY id, " <> name <> " COLLATE 'de';"
+                edits <- labels sql
+                candidates <-
+                    traverse (applyEdit sql) (filter ((== "remove-order_by_expression") . parserEditLabel) edits)
+                assertEqual "quoted/parenthesized ALL can become the first explicit term" 2 (length candidates)
+                forM_ candidates (assertReparses ClickHouse sql "non-bare ALL")
+        , testCase "ClickHouse ORDER BY COLLATE does not bypass TIES, FILL, or positional input guards"
+            $ forM_
+                [ "SELECT id FROM t ORDER BY label COLLATE 'de', id LIMIT 1 WITH TIES;"
+                , "SELECT s, n FROM t ORDER BY s COLLATE 'de', n WITH FILL FROM 0 TO 3 STEP 1;"
+                , "SELECT l.id,r.z FROM (SELECT id FROM t ORDER BY label COLLATE 'de') l PASTE JOIN r;"
+                ]
+            $ \sql -> do
+                (_, edits) <- firstUnitEdits ClickHouse False sql
+                assertBool "protected ordering stays intact" $
+                    all
+                        ( \edit ->
+                            parserEditLabel edit /= "remove-order_by" && parserEditLabel edit /= "remove-order_by_expression"
+                        )
+                        edits
         , testCase "ClickHouse PASTE JOIN protects input order and lets the output ORDER edit stand alone" $ do
             let sql =
                     "WITH r AS (SELECT z FROM b ORDER BY rk, z LIMIT 2) "

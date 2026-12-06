@@ -107,7 +107,8 @@ clickhouseGrammar =
                 }
         , gramExpr =
             (gramExpr defaultBaseGrammar)
-                { exprColonCast = Native
+                { exprCollationStyle = CollationClickHouseOrderLocale
+                , exprColonCast = Native
                 , exprWordArithmetic = Native
                 , exprCaret = Unsupported
                 , exprPatternKeywords = Set.fromList ["ILIKE", "NOT ILIKE", "REGEXP"]

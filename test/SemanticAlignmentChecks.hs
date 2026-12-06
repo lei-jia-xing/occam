@@ -11,6 +11,7 @@ import Data.IntSet qualified as IntSet
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
+import Data.Text.Encoding (encodeUtf8)
 import ExtraEngineOracles (
     ExtraOracles (..),
     MysqlServer,
@@ -104,6 +105,7 @@ tests extraOracles =
           , clickhouseGroupModifiersModelTests
           , clickhouseJoinStrictnessModelTests
           , clickhousePasteJoinModelTests
+          , clickhouseCollationModelTests
           , clickhouseLightweightDmlModelTests
           ]
             ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
@@ -3112,6 +3114,47 @@ clickhousePasteNamespaceScript =
     , "SELECT l.k,r.z FROM old_ns.v l PASTE JOIN (SELECT z FROM r ORDER BY z) r ORDER BY l.k SETTINGS max_threads=1;"
     ]
 
+clickhouseCollationScript :: Bool -> ByteString -> [ByteString]
+clickhouseCollationScript mutation locale =
+    [ "CREATE TABLE words(id UInt8, label String) ENGINE=MergeTree ORDER BY id SETTINGS enable_block_number_column=1,enable_block_offset_column=1;"
+    , "INSERT INTO words VALUES (2,'z'),(3,'zz');"
+    ]
+        ++ ["UPDATE words SET label='" <> encodeUtf8 "ä" <> "' WHERE id=3;" | mutation]
+        ++ [ "CREATE TABLE unrelated(x UInt8) ENGINE=Memory;"
+           , "CREATE VIEW chosen AS SELECT id,label AS sort_key FROM words ORDER BY sort_key ASC NULLS LAST"
+                <> locale
+                <> " LIMIT 1;"
+           , "SELECT id FROM chosen ORDER BY id;"
+           ]
+
+clickhouseCollationModelTests :: TestTree
+clickhouseCollationModelTests =
+    testCase "ClickHouse ORDER BY COLLATE retains view sort-key writes without inventing a locale read" $ do
+        let stmts = clickhouseCollationScript True " COLLATE 'de'"
+        (parsed, graph, deps, _) <- parseAndSlice ClickHouse (BSC.unlines stmts) (length stmts)
+        assertEqual
+            "all statements parse"
+            (replicate (length stmts) Nothing)
+            (map unitParseError (parsedUnits parsed))
+        assertBool "no global fallback" (not (graphHasGlobalBarrier graph))
+        assertEqual
+            "keeps sort-key-only UPDATE and omits unrelated table"
+            (IntSet.fromList [1, 2, 3, 5, 6])
+            deps
+        facts <- singleUnitFacts parsed 5
+        case [v | DefineViewOp v <- factOps facts] of
+            [definition] -> do
+                assertEqual
+                    "keeps the complete source reads, not narrow view lineage"
+                    []
+                    (viewColumnLineage definition)
+                case map readColumns (viewSources definition) of
+                    [columns] -> do
+                        assertBool "underlying alias input is still read" (Ident "label" `elem` columns)
+                        assertBool "locale is not read" (Ident "de" `notElem` columns)
+                    other -> assertFailure (show other)
+            other -> assertFailure (show other)
+
 clickhouseLightweightDmlScript :: [ByteString]
 clickhouseLightweightDmlScript =
     [ "CREATE TABLE target(p UInt8, q UInt8, id UInt8, v Int32) ENGINE=MergeTree PARTITION BY (p,q) ORDER BY id SETTINGS enable_block_number_column=1,enable_block_offset_column=1;"
@@ -3252,7 +3295,25 @@ clickhouseSemanticTests :: TestTree
 clickhouseSemanticTests =
     testGroup
         "ClickHouse 26.8 vs clickhouse local live semantic alignment"
-        [ testCase "ClickHouse lightweight DML native slice preserves partition and predicate selection" $ do
+        [ testCase
+            "ClickHouse ORDER BY COLLATE natively changes a view's top row without losing its source write"
+            $ do
+                let stmts = clickhouseCollationScript True " COLLATE 'de'"
+                    sql = BSC.unlines stmts
+                    run mutation locale = execClickHouseOrFail (BSC.unlines (clickhouseCollationScript mutation locale))
+                (_, _, _, sliceSql) <- parseAndSlice ClickHouse sql (length stmts)
+                assertEqual "German sorts ä before z" "3" =<< execClickHouseOrFail sql
+                assertEqual "actual graph slice preserves the German top row" "3" =<< execClickHouseOrFail sliceSql
+                assertEqual "without the update, the row's label is zz" "2" =<< run False " COLLATE 'de'"
+                assertEqual "Swedish sorts ä after z" "2" =<< run True " COLLATE $$sv$$"
+                assertEqual "binary sorting selects another row" "2" =<< run True ""
+        , testCase "ClickHouse ORDER BY COLLATE and a distinct WITH FILL key compose natively" $
+            assertEqual
+                "collated groups are ordered before filling their numeric gaps"
+                "a\t0\na\t1\na\t2\nZ\t0\nZ\t1\nZ\t2"
+                =<< execClickHouseOrFail
+                    "SELECT s,n FROM values('s String,n UInt8',('a',1),('Z',0)) ORDER BY s COLLATE 'en',n WITH FILL FROM 0 TO 3 STEP 1;"
+        , testCase "ClickHouse lightweight DML native slice preserves partition and predicate selection" $ do
             let statements = clickhouseLightweightDmlScript
                 sql = BSC.unlines statements
                 expected = "1\t1\t1\t10\n1\t1\t2\t11\n1\t2\t1\t20\n1\t2\t2\t121\n2\t2\t1\t30"
