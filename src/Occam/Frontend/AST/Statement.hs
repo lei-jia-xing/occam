@@ -14,6 +14,7 @@ module Occam.Frontend.AST.Statement (
     GrantStmt (..),
     TransactionStmt (..),
     TransactionCommand (..),
+    TransactionCompletion (..),
     TransactionMode (..),
     ExplainStmt (..),
     ExplainOption (..),
@@ -203,12 +204,21 @@ data GrantStmt = GrantStmt
     }
     deriving (Eq, Ord, Show)
 
--- | Transaction control command with optional savepoint, modes, and chain.
+-- | Transaction control command with optional savepoint, modes, and completion.
 data TransactionStmt = TransactionStmt
     { transactionCommand :: !TransactionCommand
     , transactionName :: !(Maybe (Located NamePart))
     , transactionModes :: ![TransactionMode]
-    , transactionChain :: !(Maybe Bool)
+    , transactionCompletion :: !TransactionCompletion
+    }
+    deriving (Eq, Ord, Show)
+
+{- | The two independent completion modifiers. Nothing means omitted, not
+an explicit NO; MySQL-family execution may consult the session default.
+-}
+data TransactionCompletion = TransactionCompletion
+    { transactionChain :: !(Maybe (Located Bool))
+    , transactionRelease :: !(Maybe (Located Bool))
     }
     deriving (Eq, Ord, Show)
 

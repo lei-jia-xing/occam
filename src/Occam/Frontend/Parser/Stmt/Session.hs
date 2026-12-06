@@ -41,6 +41,7 @@ import Occam.Parser.Grammar (
     SetValueRule (..),
     TransactionGrammar (..),
     TxBeginStyle (..),
+    TxCompletionStyle (..),
     TxModeStyle (..),
  )
 
@@ -518,20 +519,20 @@ parseTransaction = withLocated $ evalContT do
             TxBeginRequireTransaction -> do
                 _ <- expectWordCI "TRANSACTION"
                 if allowBeginModes then parseTransactionModes modeStyle else pure []
-        pure (TransactionStmt TransactionBegin Nothing modes Nothing)
+        pure (TransactionStmt TransactionBegin Nothing modes noTransactionCompletion)
     onWordTok "START" \tok -> do
         _ <- requireSupport (txStart . gramTx) (locSpan tok) "START TRANSACTION"
         _ <- expectWordCI "TRANSACTION"
         modeStyle <- asksGrammar (txModes . gramTx)
         modes <- parseTransactionModes modeStyle
-        pure (TransactionStmt TransactionStart Nothing modes Nothing)
+        pure (TransactionStmt TransactionStart Nothing modes noTransactionCompletion)
     onWord "COMMIT" do
         parseCommitRollbackSuffix
-        TransactionStmt TransactionCommit Nothing [] <$> parseChainClause
+        TransactionStmt TransactionCommit Nothing [] <$> parseTransactionCompletion
     onWordTok "END" \tok -> do
         _ <- requireSupport (txEnd . gramTx) (locSpan tok) "END transaction"
         parseCommitRollbackSuffix
-        TransactionStmt TransactionEnd Nothing [] <$> parseChainClause
+        TransactionStmt TransactionEnd Nothing [] <$> parseTransactionCompletion
     onWord "ROLLBACK" do
         parseCommitRollbackSuffix
         evalContT do
@@ -539,12 +540,12 @@ parseTransaction = withLocated $ evalContT do
                 requireSavepointSupport (locSpan toTok)
                 _ <- matchWordCI "SAVEPOINT"
                 namePart <- parseNamePart
-                pure (TransactionStmt TransactionRollbackTo (Just namePart) [] Nothing)
-            lift (TransactionStmt TransactionRollback Nothing [] <$> parseChainClause)
+                pure (TransactionStmt TransactionRollbackTo (Just namePart) [] noTransactionCompletion)
+            lift (TransactionStmt TransactionRollback Nothing [] <$> parseTransactionCompletion)
     onWordTok "SAVEPOINT" \tok -> do
         requireSavepointSupport (locSpan tok)
         namePart <- parseNamePart
-        pure (TransactionStmt TransactionSavepoint (Just namePart) [] Nothing)
+        pure (TransactionStmt TransactionSavepoint (Just namePart) [] noTransactionCompletion)
     onWordTok "RELEASE" \tok -> do
         requireSavepointSupport (locSpan tok)
         reqSavepoint <- asksGrammar (txReleaseRequireSavepoint . gramTx)
@@ -552,7 +553,7 @@ parseTransaction = withLocated $ evalContT do
             then void (expectWordCI "SAVEPOINT")
             else void (matchWordCI "SAVEPOINT")
         namePart <- parseNamePart
-        pure (TransactionStmt TransactionReleaseSavepoint (Just namePart) [] Nothing)
+        pure (TransactionStmt TransactionReleaseSavepoint (Just namePart) [] noTransactionCompletion)
     lift (unexpectedHere "expected a transaction command")
 
 requireSavepointSupport :: ByteSpan -> P ()
@@ -631,7 +632,30 @@ parseReadOnlyWriteMode = do
         matchAnyWordCI ["ONLY", "WRITE"] >>= maybe (unexpectedHere "expected ONLY or WRITE") pure
     pure (TransactionReadOnly (asciiEqCI "ONLY" access))
 
-parseChainClause :: P (Maybe Bool)
-parseChainClause = whenWordTok "AND" \tok -> do
-    _ <- requireSupport (txChain . gramTx) (locSpan tok) "AND [NO] CHAIN"
-    isNothing <$> matchWordCI "NO" <* expectWordCI "CHAIN"
+noTransactionCompletion :: TransactionCompletion
+noTransactionCompletion = TransactionCompletion Nothing Nothing
+
+parseTransactionCompletion :: P TransactionCompletion
+parseTransactionCompletion = do
+    style <- asksGrammar (txCompletionStyle . gramTx)
+    chain <- whenWordTok "AND" \tok -> do
+        when (style == TxCompletionPlain) $
+            throwParse ParseUnsupported (locSpan tok) "AND [NO] CHAIN is not supported"
+        yes <- isNothing <$> matchWordCI "NO"
+        _ <- expectWordCI "CHAIN"
+        locatedSpanning (locSpan tok) yes
+    release <- case style of
+        TxCompletionChainRelease -> parseReleaseClause
+        _ -> pure Nothing
+    case (chain, release) of
+        (Just (L _ True), Just (L sp True)) ->
+            throwParse ParseUnexpectedToken sp "AND CHAIN and RELEASE cannot be combined"
+        _ -> pure (TransactionCompletion chain release)
+    where
+        -- The RELEASE clause, if present, always follows CHAIN.
+        parseReleaseClause = evalContT do
+            onWordTok "RELEASE" (pure . Just . flip L True . locSpan)
+            onWordTok "NO" \tok -> do
+                _ <- expectWordCI "RELEASE"
+                Just <$> locatedSpanning (locSpan tok) False
+            pure Nothing

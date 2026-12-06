@@ -62,6 +62,7 @@ module Occam.Parser.Grammar (
     SessionGrammar (..),
     TxBeginStyle (..),
     TxModeStyle (..),
+    TxCompletionStyle (..),
     TransactionGrammar (..),
     ExtractFieldStyle (..),
     JsonTableExistsBehaviorStyle (..),
@@ -819,6 +820,10 @@ data TxModeStyle
     | TxModeMySQLFamily
     deriving (Eq, Ord, Show, Read, Enum, Bounded)
 
+-- | The completion tail following COMMIT or a full ROLLBACK.
+data TxCompletionStyle = TxCompletionPlain | TxCompletionChain | TxCompletionChainRelease
+    deriving (Eq, Ord, Show)
+
 {- | Declarative transaction and savepoint rules.
 Upstream doc: https://www.postgresql.org/docs/18/sql-begin.html
 Upstream source: REL_18_0 gram.y#L991; version-3.53.3 parse.y#L181
@@ -831,7 +836,7 @@ data TransactionGrammar = TransactionGrammar
     , txReleaseRequireSavepoint :: !Bool
     , txStart :: !Support
     , txEnd :: !Support
-    , txChain :: !Support
+    , txCompletionStyle :: !TxCompletionStyle
     , txCommitRollbackWork :: !Support
     , txCommitRollbackTransaction :: !Support
     }
@@ -1323,7 +1328,7 @@ defaultBaseGrammar =
                 , txReleaseRequireSavepoint = False
                 , txStart = Native
                 , txEnd = Native
-                , txChain = Unsupported
+                , txCompletionStyle = TxCompletionPlain
                 , txCommitRollbackWork = Native
                 , txCommitRollbackTransaction = Native
                 }

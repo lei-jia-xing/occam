@@ -177,7 +177,7 @@ mysqlFamilyGrammar =
                 , txReleaseRequireSavepoint = True
                 , txStart = Native
                 , txEnd = Unsupported
-                , txChain = Native
+                , txCompletionStyle = TxCompletionChainRelease
                 , txCommitRollbackWork = Native
                 , txCommitRollbackTransaction = Unsupported
                 }

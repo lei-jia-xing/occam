@@ -234,6 +234,13 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
 - Utility: SET (including `SET NAMES`, `CHARACTER SET`, scoped values),
   transaction control, PREPARE/EXECUTE/DEALLOCATE, ANALYZE, OPTIMIZE, RENAME
   TABLE, SHOW, TRUNCATE, EXPLAIN; `RESET` is rejected.
+- MySQL and MariaDB share `COMMIT`/`ROLLBACK [WORK] [AND [NO] CHAIN]
+  [[NO] RELEASE]` (confirmed in MySQL 26.10 and MariaDB 13.1). The two
+  positive modifiers cannot be combined; rollback to a savepoint is separate.
+  Explicit `AND CHAIN` or `AND NO CHAIN` with `NO RELEASE` has the
+  corresponding transaction effect. Positive `RELEASE` and `NO RELEASE`
+  with omitted `CHAIN` retain an AST and a conservative barrier: the former
+  closes the connection and the latter still depends on `completion_type`.
 
 ### MariaDB
 

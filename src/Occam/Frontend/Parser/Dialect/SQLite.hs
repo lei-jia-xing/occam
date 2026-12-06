@@ -124,7 +124,7 @@ sqliteGrammar =
                 , txSavepoint = Native
                 , txStart = Unsupported
                 , txEnd = Native
-                , txChain = Unsupported
+                , txCompletionStyle = TxCompletionPlain
                 , txCommitRollbackWork = Unsupported
                 , txCommitRollbackTransaction = Native
                 }

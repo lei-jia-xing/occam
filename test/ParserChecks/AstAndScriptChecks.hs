@@ -632,6 +632,74 @@ postgresAssignmentTargetTests =
                 other -> assertFailure (show other)
         ]
 
+mysqlFamilyTransactionCompletionTests :: TestTree
+mysqlFamilyTransactionCompletionTests =
+    testGroup
+        "MySQL-family transaction completion"
+        [ testCase "CHAIN and RELEASE are independent located modifiers" $
+            forM_ [mysqlProfile, mariadbProfile] $ \profile ->
+                forM_ [("COMMIT", TransactionCommit), ("ROLLBACK", TransactionRollback)] $ \(verb, command) ->
+                    forM_
+                        [ ("", Nothing, Nothing)
+                        , (" WORK AND NO CHAIN NO RELEASE", Just (False, "AND NO CHAIN"), Just (False, "NO RELEASE"))
+                        , (" AND CHAIN NO RELEASE", Just (True, "AND CHAIN"), Just (False, "NO RELEASE"))
+                        , (" WORK AND NO CHAIN RELEASE", Just (False, "AND NO CHAIN"), Just (True, "RELEASE"))
+                        , (" NO RELEASE", Nothing, Just (False, "NO RELEASE"))
+                        , (" RELEASE", Nothing, Just (True, "RELEASE"))
+                        ]
+                        $ \(suffix, chain, release) -> do
+                            let sql = verb <> suffix <> ";"
+                            parseSingle profile sql >>= \case
+                                L _ (StatementTransaction (L _ txn)) -> do
+                                    assertEqual "command" command (transactionCommand txn)
+                                    let completion = transactionCompletion txn
+                                    checkModifier sql chain (transactionChain completion)
+                                    checkModifier sql release (transactionRelease completion)
+                                other -> assertFailure (show other)
+        , testCase "invalid order, repeated modifiers and two positive modifiers are rejected" $
+            forM_ [mysqlProfile, mariadbProfile] $ \profile ->
+                forM_ ["COMMIT", "ROLLBACK"] $ \verb ->
+                    forM_
+                        [ (" AND CHAIN RELEASE;", "RELEASE")
+                        , (" NO RELEASE AND NO CHAIN;", "AND")
+                        , (" AND NO CHAIN AND CHAIN;", "AND")
+                        , (" NO RELEASE NO RELEASE;", "NO")
+                        , (" NO CHAIN;", "CHAIN")
+                        ]
+                        $ \(tailSql, token) -> reject profile (verb <> tailSql) token
+        , testCase "savepoint and other dialects retain their separate productions" $ do
+            forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                parseSingle profile "ROLLBACK WORK TO SAVEPOINT p;" >>= \case
+                    L _ (StatementTransaction (L _ txn)) -> do
+                        assertEqual "rollback to savepoint" TransactionRollbackTo (transactionCommand txn)
+                        assertEqual
+                            "no completion modifiers"
+                            (TransactionCompletion Nothing Nothing)
+                            (transactionCompletion txn)
+                    other -> assertFailure (show other)
+                reject profile "ROLLBACK TO SAVEPOINT p NO RELEASE;" "NO"
+            parseSingle postgresqlProfile "COMMIT AND NO CHAIN;" >>= \case
+                L _ (StatementTransaction (L _ txn)) ->
+                    checkModifier
+                        "COMMIT AND NO CHAIN;"
+                        (Just (False, "AND NO CHAIN"))
+                        (transactionChain (transactionCompletion txn))
+                other -> assertFailure (show other)
+            forM_ [postgresqlProfile, sqliteProfile, duckdbProfile] $ \profile ->
+                reject profile "COMMIT NO RELEASE;" "NO"
+        ]
+    where
+        checkModifier _ Nothing Nothing = pure ()
+        checkModifier sql (Just (enabled, raw)) (Just (L sp actual)) = do
+            assertEqual "explicit polarity" enabled actual
+            assertSlice sql sp raw
+        checkModifier _ expected actual = assertFailure (show (expected, actual))
+        reject profile sql token = case parseScript profile sql of
+            Left err -> do
+                assertEqual "syntax error" ParseUnexpectedToken (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right actual -> assertFailure (show actual)
+
 mysqlFamilyWithPlacementTests :: TestTree
 mysqlFamilyWithPlacementTests =
     testGroup
@@ -2525,6 +2593,7 @@ dialectAstTests =
         , mysqlUpdateTailTests
         , mysqlFamilyDmlLimitTests
         , mysqlFamilyWithPlacementTests
+        , mysqlFamilyTransactionCompletionTests
         , mysqlInsertSourceTests
         , insertDefaultValuesTests
         , groupByQuantifierTests

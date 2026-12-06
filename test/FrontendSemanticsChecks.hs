@@ -91,6 +91,7 @@ tests =
         , sequenceAndPureTableTests
         , mysqlAndMariaDbTests
         , mysqlFamilyWithPlacementTests
+        , mysqlFamilyTransactionCompletionTests
         , sqlitePragmaAndVirtualTableTests
         , postgresRulePartitionAndOnlyTests
         , postgresAssignmentTargetTests
@@ -499,6 +500,61 @@ mysqlFamilyWithPlacementTests =
                             "keep the source mutation but not the shadowed table"
                             (IntSet.fromList [1, 2, 3, 6, 7, 8, 9])
                             (backwardSliceFast 9 graph)
+        ]
+
+mysqlFamilyTransactionCompletionTests :: TestTree
+mysqlFamilyTransactionCompletionTests =
+    testGroup
+        "MySQL-family transaction completion"
+        [ testCase "explicit chain and no release retain precise commit and rollback effects" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_
+                    [ ("COMMIT AND NO CHAIN NO RELEASE;", [TxCommit False])
+                    , ("COMMIT AND CHAIN NO RELEASE;", [TxCommit True])
+                    , ("ROLLBACK AND NO CHAIN NO RELEASE;", [TxRollbackAll])
+                    , ("ROLLBACK AND CHAIN NO RELEASE;", [TxRollbackAll, TxBegin BeginIgnore])
+                    ]
+                    $ \(sql, expected) -> do
+                        facts <- parseSingleFacts dialect sql
+                        assertEqual "transaction effects" expected (factPostTx facts)
+                        assertEqual "no barrier" [] (factBarriers facts)
+        , testCase "connection release and unresolved defaults do not claim ordinary completion" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_
+                    [ ("COMMIT RELEASE;", "RELEASE ends the current connection")
+                    , ("ROLLBACK AND NO CHAIN RELEASE;", "RELEASE ends the current connection")
+                    , ("COMMIT NO RELEASE;", "NO RELEASE without an explicit CHAIN mode depends on completion_type")
+                    , ("ROLLBACK NO RELEASE;", "NO RELEASE without an explicit CHAIN mode depends on completion_type")
+                    ]
+                    $ \(sql, message) -> do
+                        facts <- parseSingleFacts dialect sql
+                        assertEqual "transaction is not guessed" [] (factPostTx facts)
+                        assertEqual
+                            "explicit conservative boundary"
+                            [ScopedBarrier GlobalScope UnsupportedTransactionBarrier (Just message)]
+                            (factBarriers facts)
+        , testCase "chained COMMIT retains the previous write, not a rolled-back write or unrelated table" $
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(id INT PRIMARY KEY) ENGINE=InnoDB;"
+                            , "CREATE TABLE noise(id INT);"
+                            , "START TRANSACTION;"
+                            , "INSERT INTO t VALUES(1);"
+                            , "COMMIT AND CHAIN NO RELEASE;"
+                            , "INSERT INTO t VALUES(2);"
+                            , "ROLLBACK AND NO CHAIN NO RELEASE;"
+                            , "SELECT id FROM t ORDER BY id;"
+                            ]
+                parsed <- either (assertFailure . show) pure (parseFrontend (defaultParseOptions dialect) sql)
+                let units = parsedUnits parsed
+                assertEqual "all statements parse" [] [e | u <- units, Just e <- [unitParseError u]]
+                let graph = analyzeStatements (parsedInitialSession parsed) units
+                    closure = backwardSliceFast 8 graph
+                assertBool
+                    "the committed write and chaining command are material"
+                    (all (`IntSet.member` closure) [4, 5])
+                assertBool "noise and rolled-back write are not needed" (all (`IntSet.notMember` closure) [2, 6])
         ]
 
 mysqlAndMariaDbTests :: TestTree
