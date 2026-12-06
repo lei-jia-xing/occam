@@ -413,7 +413,7 @@ visitUpdate upd = do
     visitFromClause (AST.updateTargets upd)
     traverse_ (visitLocatedExpr . AST.assignValue . locValue) (AST.updateAssignments upd)
     traverse_ visitFromClause (AST.updateFrom upd)
-    traverse_ visitLocatedExpr (AST.updateWhere upd)
+    traverse_ visitLocatedExpr (AST.dmlFilterExpressions (AST.updateFilter upd))
     traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.updateOrderBy upd)
     forM_ (AST.updateLimit upd) \(L _ lim) -> do
         visitLocatedExpr (AST.limitFirst lim)
@@ -449,7 +449,7 @@ visitDelete del = do
     recordIndexHint (locValue (AST.deleteTable del)) (AST.deleteIndexHint del)
     traverse_ visitFromClause (AST.deleteFromTables del)
     traverse_ visitFromClause (AST.deleteUsing del)
-    traverse_ visitLocatedExpr (AST.deleteWhere del)
+    traverse_ visitLocatedExpr (AST.dmlFilterExpressions (AST.deleteFilter del))
     traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.deleteOrderBy del)
     forM_ (AST.deleteLimit del) \(L _ lim) -> do
         visitLocatedExpr (AST.limitFirst lim)

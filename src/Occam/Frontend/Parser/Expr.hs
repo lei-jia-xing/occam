@@ -14,6 +14,8 @@ module Occam.Frontend.Parser.Expr (
     parseExpr,
     parseExprPrec,
     parseExprUntil,
+    parseExprBeforeClause,
+    parseExprWithTrailingTuple,
     parseTypeName,
     parseWindowSpec,
     parseWindowRef,
@@ -21,6 +23,8 @@ module Occam.Frontend.Parser.Expr (
     parseSortDirection,
     parseNullsOrder,
     parseSettingItem,
+    parseLiteralSettingValue,
+    parseSignedNumberLiteral,
     parseFunctionCallTail,
     parseFunctionArg,
     parseIndexKeyList,
@@ -41,6 +45,7 @@ import Data.Foldable (find, for_, traverse_)
 import Data.Functor (($>))
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import Occam.Frontend.Lexer hiding (LiteralKind)
@@ -116,31 +121,65 @@ parseExpr = parseExprPrec 0
 
 -- | Parse an expression whose operators bind at least as tightly as @minPrec@.
 parseExprPrec :: Int -> P (Located Expr)
-parseExprPrec minPrec = parsePrefix minPrec >>= infixLoop minPrec
+parseExprPrec = parseExprPrecWithin NoExprEnd
 
-infixLoop :: Int -> Located Expr -> P (Located Expr)
-infixLoop = infixLoopUntil (pure False)
+data ExprEnd
+    = NoExprEnd
+    | RootExprEnd !(P Bool)
+    | ClauseExprEnd !(P Bool)
 
--- | Leave a caller-owned suffix at the outer expression level only.
+-- An operator suffix (DuckDB's percent sign) may follow the outer expression
+-- but must not interrupt an operand. A clause separator belongs to neither.
+operandEnd :: ExprEnd -> ExprEnd
+operandEnd end = case end of
+    RootExprEnd _ -> NoExprEnd
+    _ -> end
+
+atExprEnd :: ExprEnd -> P Bool
+atExprEnd = \case
+    NoExprEnd -> pure False
+    RootExprEnd endsHere -> endsHere
+    ClauseExprEnd endsHere -> endsHere
+
+parseExprPrecWithin :: ExprEnd -> Int -> P (Located Expr)
+parseExprPrecWithin boundary minPrec =
+    parsePrefix (operandEnd boundary) minPrec >>= infixLoopUntil boundary minPrec
+
+-- | Leave a suffix at the root of the expression, not within a Pratt operand.
 parseExprUntil :: P Bool -> P (Located Expr)
-parseExprUntil endsHere = parsePrefix 0 >>= infixLoopUntil endsHere 0
+parseExprUntil endsHere = parseExprPrecWithin (RootExprEnd endsHere) 0
 
-infixLoopUntil :: P Bool -> Int -> Located Expr -> P (Located Expr)
-infixLoopUntil endsHere minPrec lhs =
+{- | Leave a caller-owned clause boundary even when parsing a Pratt operand.
+Explicit parentheses and argument lists still start their own expression.
+-}
+parseExprBeforeClause :: P Bool -> P (Located Expr)
+parseExprBeforeClause endsHere = parseExprPrecWithin (ClauseExprEnd endsHere) 0
+
+{- | Parse an expression with a caller-owned tuple production at its root.
+Only that parenthesized tuple may have a final comma.
+-}
+parseExprWithTrailingTuple :: P (Located Expr)
+parseExprWithTrailingTuple =
+    peekToken >>= \case
+        Just TokLParen -> parseParenExpr NoExprEnd True >>= infixLoopUntil NoExprEnd 0
+        _ -> parseExpr
+
+infixLoopUntil :: ExprEnd -> Int -> Located Expr -> P (Located Expr)
+infixLoopUntil boundary minPrec lhs =
     tryPostfix minPrec lhs >>= \case
         Just next -> continue next
         Nothing -> do
-            atEnd <- endsHere
+            atEnd <- atExprEnd boundary
             if atEnd
                 then pure lhs
                 else
                     peekInfix >>= \case
                         Just desc
                             | infixDescPrecedence desc >= minPrec ->
-                                parseInfix desc lhs >>= continue
+                                parseInfix (operandEnd boundary) desc lhs >>= continue
                         _ -> pure lhs
     where
-        continue = infixLoopUntil endsHere minPrec
+        continue = infixLoopUntil boundary minPrec
 
 data InfixKind
     = InfixBinary !BinaryOp
@@ -311,8 +350,8 @@ unmodeledQuestionOperator raw = BS.elem 63 raw && raw `notElem` ["?|", "?&"]
 usesPostgreSQLOperators :: ExprGrammar -> Bool
 usesPostgreSQLOperators = (== PostgreSQLSymbolicOperators) . exprSymbolicOperators
 
-parseInfix :: InfixDesc -> Located Expr -> P (Located Expr)
-parseInfix desc lhs = case infixDescKind desc of
+parseInfix :: ExprEnd -> InfixDesc -> Located Expr -> P (Located Expr)
+parseInfix endsHere desc lhs = case infixDescKind desc of
     InfixBinary op -> do
         tok <- advanceTok
         when (op == OpJsonbExists && isExpansionOperand lhs) $
@@ -339,7 +378,7 @@ parseInfix desc lhs = case infixDescKind desc of
                         if infixDescRightAssoc desc
                             then infixDescPrecedence desc
                             else infixDescPrecedence desc + 1
-                rhs <- parseExprPrec nextPrec
+                rhs <- parseExprPrecWithin endsHere nextPrec
                 when (op == OpJsonbExists && isExpansionOperand rhs) $
                     throwParse ParseUnexpectedToken (locSpan rhs) "wildcard expansion cannot be an operand of '?'"
                 pure (L (mergeSpan (locSpan lhs) (locSpan rhs)) (ExprBinary op lhs rhs))
@@ -351,7 +390,7 @@ parseInfix desc lhs = case infixDescKind desc of
         where
             parseSqliteIs negated = do
                 spelledDistinct <- isJust <$> whenWord "DISTINCT" (expectWordCI "FROM")
-                rhs <- parseExprPrec (precCompare + 1)
+                rhs <- parseExprPrecWithin endsHere (precCompare + 1)
                 let expr = case locValue rhs of
                         ExprNull | not spelledDistinct -> ExprIsNull negated lhs
                         ExprBoolean True | not spelledDistinct -> ExprIsTrue negated lhs
@@ -362,7 +401,7 @@ parseInfix desc lhs = case infixDescKind desc of
             parseStandardIs negated = evalContT do
                 onWord "DISTINCT" do
                     _ <- expectWordCI "FROM"
-                    rhs <- parseExprPrec (precCompare + 1)
+                    rhs <- parseExprPrecWithin endsHere (precCompare + 1)
                     pure (L (mergeSpan (locSpan lhs) (locSpan rhs)) (ExprIsDistinct negated lhs rhs))
                 onWordTok "NULL" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsNull negated lhs))
                 onWordTok "TRUE" \tok -> pure (L (mergeSpan (locSpan lhs) (locSpan tok)) (ExprIsTrue negated lhs))
@@ -383,9 +422,9 @@ parseInfix desc lhs = case infixDescKind desc of
     InfixBetween negated -> do
         when negated (void (expectWordCI "NOT"))
         _ <- expectWordCI "BETWEEN"
-        low <- parseExprPrec (precCompare + 1)
+        low <- parseExprPrecWithin endsHere (precCompare + 1)
         _ <- expectWordCI "AND"
-        high <- parseExprPrec (precCompare + 1)
+        high <- parseExprPrecWithin endsHere (precCompare + 1)
         pure (L (mergeSpan (locSpan lhs) (locSpan high)) (ExprBetween negated lhs low high))
     InfixIn negated -> do
         when negated (void (expectWordCI "NOT"))
@@ -407,8 +446,8 @@ parseInfix desc lhs = case infixDescKind desc of
         when negated (void (expectWordCI "NOT"))
         _ <- advanceTok
         when (likeOp == LikeSimilar) (void (expectWordCI "TO"))
-        rhs <- parseExprPrec (precCompare + 1)
-        escapeExpr <- whenWord "ESCAPE" (parseExprPrec (precCompare + 1))
+        rhs <- parseExprPrecWithin endsHere (precCompare + 1)
+        escapeExpr <- whenWord "ESCAPE" (parseExprPrecWithin endsHere (precCompare + 1))
         let endLoc = maybe (locSpan rhs) locSpan escapeExpr
         pure
             (L (ByteSpan (spanStart (locSpan lhs)) (spanEnd endLoc)) (ExprLike negated likeOp lhs rhs escapeExpr))
@@ -494,8 +533,8 @@ tryPostfix minPrec lhs = runMaybeT do
                     locatedSpanning (locSpan lhs) (ExprIsNull (word /= "ISNULL") lhs)
         _ -> MaybeT (pure Nothing)
 
-parsePrefix :: Int -> P (Located Expr)
-parsePrefix minPrec = do
+parsePrefix :: ExprEnd -> Int -> P (Located Expr)
+parsePrefix endsHere minPrec = do
     mt <- peekTok
     case mt of
         Nothing -> unexpectedHere "expected an expression"
@@ -525,11 +564,11 @@ parsePrefix minPrec = do
             TokPlus -> unaryExpr UnaryPositive precUnary
             TokMinus -> unaryExpr UnaryNegate precUnary
             TokOperator "~" -> unaryExpr UnaryBitNot precUnary
-            TokLParen -> parseParenExpr
+            TokLParen -> parseParenExpr endsHere False
             TokLBracket -> parseBracketExpr
             TokLBrace -> parseStructLiteral
             TokWord wt -> case unquotedWord wt of
-                Just uw -> parseWordExpr minPrec sp (wordRaw uw)
+                Just uw -> parseWordExpr endsHere minPrec sp (wordRaw uw)
                 Nothing -> parseName >>= nameSuffix
             _ -> unexpectedHere "expected an expression"
     where
@@ -543,11 +582,11 @@ parsePrefix minPrec = do
         unaryExpr op prec = do
             start <- currentSpan
             _ <- advanceTok
-            operand <- parseExprPrec prec
+            operand <- parseExprPrecWithin endsHere prec
             pure (L (ByteSpan (spanStart start) (spanEnd (locSpan operand))) (ExprUnary op operand))
 
-parseWordExpr :: Int -> ByteSpan -> ByteString -> P (Located Expr)
-parseWordExpr minPrec sp raw
+parseWordExpr :: ExprEnd -> Int -> ByteSpan -> ByteString -> P (Located Expr)
+parseWordExpr endsHere minPrec sp raw
     | asciiEqCI "NULL" raw = advanceTok $> L sp ExprNull
     | asciiEqCI "TRUE" raw = advanceTok $> L sp (ExprBoolean True)
     | asciiEqCI "FALSE" raw = advanceTok $> L sp (ExprBoolean False)
@@ -557,7 +596,7 @@ parseWordExpr minPrec sp raw
         when (notForbidsHigher && minPrec > precNot) $
             throwParse ParseUnexpectedToken sp "NOT requires parentheses in this operand"
         _ <- advanceTok
-        operand <- parseExprPrec precNot
+        operand <- parseExprPrecWithin endsHere precNot
         locatedSpanning sp (ExprUnary UnaryNot operand)
     | asciiEqCI "CASE" raw = withLocated (ExprCase <$> parseCaseExpr)
     | asciiEqCI "CAST" raw = withLocated parseCastExpr
@@ -606,7 +645,7 @@ parseWordExpr minPrec sp raw
                 Just (L _ TokArrow) | allowLambda -> do
                     param <- parseNamePart
                     _ <- expectTok TokArrow
-                    body <- parseExpr
+                    body <- parseExprPrecWithin endsHere 0
                     pure (L (mergeSpan (locSpan param) (locSpan body)) (ExprLambda [param] body))
                 _ -> parseName >>= nameSuffix
 
@@ -854,8 +893,8 @@ parseOptionalWildcardModifier baseExpr = do
                     Nothing -> pure True
                 _ -> pure False
 
-parseParenExpr :: P (Located Expr)
-parseParenExpr = do
+parseParenExpr :: ExprEnd -> Bool -> P (Located Expr)
+parseParenExpr endsHere trailingComma = do
     parenExpr <- withLocated $ inParens do
         isQuery <- queryStartsAt 0
         if isQuery
@@ -868,16 +907,29 @@ parseParenExpr = do
                         first <- parseExpr
                         matchTok TokComma >>= \case
                             Nothing -> pure (ExprParen first)
-                            Just _ -> ExprTuple . (first :) <$> parseCommaSeparated parseExpr
+                            Just _ -> ExprTuple . (first :) <$> parseTupleRest
     allowLambda <- allowSupport (exprLambdaArrow . gramExpr)
     mArrow <- peekTok
     case (mArrow, extractLambdaParams (locValue parenExpr)) of
         (Just (L _ TokArrow), Just params) | allowLambda -> do
             _ <- advanceTok
-            body <- parseExpr
+            body <- parseExprPrecWithin endsHere 0
             pure (L (mergeSpan (locSpan parenExpr) (locSpan body)) (ExprLambda params body))
         _ -> pure parenExpr
     where
+        parseTupleRest
+            | trailingComma = go []
+            | otherwise = parseCommaSeparated parseExpr
+            where
+                go acc =
+                    peekToken >>= \case
+                        Just TokRParen -> pure (reverse acc)
+                        _ -> do
+                            item <- parseExpr
+                            matchTok TokComma >>= \case
+                                Just _ -> go (item : acc)
+                                Nothing -> pure (reverse (item : acc))
+
         extractLambdaParams = \case
             ExprTuple [] -> Just []
             ExprParen item -> (: []) <$> unwrapLambdaParam item
@@ -1044,7 +1096,7 @@ parsePositionExpr = do
                         let toArg e = L (locSpan e) (FunctionArgExpr e)
                         mkPlainCall [toArg lhsCmp, toArg haystack]
                     Nothing -> do
-                        firstExpr <- infixLoop 0 lhsCmp
+                        firstExpr <- infixLoopUntil NoExprEnd 0 lhsCmp
                         let firstArg = L (locSpan firstExpr) (FunctionArgExpr firstExpr)
                         restArgs <- fromMaybe [] <$> whenTok TokComma (parseCommaSeparated parseFunctionArg)
                         checkFallback (1 + length restArgs) (locSpan posName)
@@ -1066,7 +1118,7 @@ parsePositionExpr = do
                 Just desc
                     | InfixBinary _ <- infixDescKind desc
                     , infixDescPrecedence desc == precCompare ->
-                        parseInfix desc lhs >>= parsePositionCompareLhs
+                        parseInfix NoExprEnd desc lhs >>= parsePositionCompareLhs
                 _ -> pure lhs
 
 parseExistsExpr :: P Expr
@@ -1431,6 +1483,40 @@ parseSettingItem = withLocated do
     name <- parseName
     _ <- expectTok TokEq
     SettingItem name <$> parseExpr
+
+{- | Scalar literals accepted by literal-only SET/SETTINGS productions.
+Clause-specific special forms are selected by the caller.
+-}
+parseLiteralSettingValue :: Text -> P (Located Expr)
+parseLiteralSettingValue clause =
+    peekTok >>= \case
+        Just (L sp (TokLiteral kind raw))
+            | kind `elem` [LitNumber, LitString, LitEscapeString, LitDollarString] ->
+                advanceTok $> L sp (ExprLiteral (Literal kind raw))
+        Just (L _ TokPlus) -> parseSignedNumberLiteral clause UnaryPositive
+        Just (L _ TokMinus) -> parseSignedNumberLiteral clause UnaryNegate
+        Just (L sp (TokWord wt))
+            | Just uw <- unquotedWord wt ->
+                case wordRaw uw of
+                    raw
+                        | asciiEqCI "DEFAULT" raw -> advanceTok $> L sp ExprDefault
+                        | asciiEqCI "TRUE" raw -> advanceTok $> L sp (ExprBoolean True)
+                        | asciiEqCI "FALSE" raw -> advanceTok $> L sp (ExprBoolean False)
+                        | asciiEqCI "NULL" raw -> advanceTok $> L sp ExprNull
+                        | otherwise ->
+                            throwParse ParseUnexpectedToken sp (clause <> " value must be a literal, boolean, NULL, or DEFAULT")
+        _ -> unexpectedHere ("expected a literal " <> clause <> " value")
+
+parseSignedNumberLiteral :: Text -> UnaryOp -> P (Located Expr)
+parseSignedNumberLiteral clause op = do
+    sign <- advanceTok
+    let sp = locSpan sign
+    peekTok >>= \case
+        Just (L numSp (TokLiteral LitNumber raw)) -> do
+            _ <- advanceTok
+            let numExpr = L numSp (ExprLiteral (Literal LitNumber raw))
+            pure (L (mergeSpan sp numSp) (ExprUnary op numExpr))
+        _ -> throwParse ParseUnexpectedToken sp ("expected numeric literal after sign in " <> clause)
 
 -- ---------------------------------------------------------------------------
 -- Type names

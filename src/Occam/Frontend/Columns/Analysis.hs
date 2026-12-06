@@ -702,7 +702,7 @@ collectStmtStars dialect rules = walkStmt Set.empty
                 tgtAcc = walkFromSubqueries ctes' (AST.updateTargets upd)
                 fromAcc = maybe ([], False) (walkFromSubqueries ctes') (AST.updateFrom upd)
                 assnAcc = combineStar [walkExpr ctes' (locValue (AST.assignValue a)) | L _ a <- AST.updateAssignments upd]
-                whereAcc = maybe ([], False) (walkExpr ctes' . locValue) (AST.updateWhere upd)
+                whereAcc = combineStar (map (walkExpr ctes' . locValue) (AST.dmlFilterExpressions (AST.updateFilter upd)))
                 retAcc =
                     combineStar [walkExpr ctes' (locValue (AST.selectItemExpr it)) | L _ it <- AST.updateReturning upd]
              in combineStar [withAcc, tgtAcc, fromAcc, assnAcc, whereAcc, retAcc]
@@ -712,7 +712,7 @@ collectStmtStars dialect rules = walkStmt Set.empty
                 withAcc = maybe ([], False) (walkWith ctes . locValue) (AST.deleteWith del)
                 fromAcc = maybe ([], False) (walkFromSubqueries ctes') (AST.deleteFromTables del)
                 usingAcc = maybe ([], False) (walkFromSubqueries ctes') (AST.deleteUsing del)
-                whereAcc = maybe ([], False) (walkExpr ctes' . locValue) (AST.deleteWhere del)
+                whereAcc = combineStar (map (walkExpr ctes' . locValue) (AST.dmlFilterExpressions (AST.deleteFilter del)))
                 retAcc =
                     combineStar [walkExpr ctes' (locValue (AST.selectItemExpr it)) | L _ it <- AST.deleteReturning del]
              in combineStar [withAcc, fromAcc, usingAcc, whereAcc, retAcc]

@@ -67,6 +67,24 @@ tests =
         , testCase
             "UPDATE and DELETE emit assignment, clause, join, and returning edits"
             testUpdateAndDeleteEdits
+        , testCase "ClickHouse lightweight DML keeps WHERE, partition, and settings intact as clauses"
+            $ forM_
+                [ "UPDATE t SET a=a+10, b=20 IN PARTITION tuple(1,(SELECT max(k) FROM p)) WHERE id>5 SETTINGS max_threads=1;"
+                , "DELETE FROM t IN PARTITION ID '202611' WHERE id>5 SETTINGS lightweight_deletes_sync=2;"
+                ]
+            $ \sql -> do
+                (_, edits) <- firstUnitEdits ClickHouse False sql
+                assertBool "no removal of a required predicate" (all ((/= "remove-where") . parserEditLabel) edits)
+                let beforeWhere = fst (BSC.breakSubstring "WHERE" sql)
+                    (_, partition) = BSC.breakSubstring "IN PARTITION" beforeWhere
+                    settingsStart = BS.length (fst (BSC.breakSubstring "SETTINGS" sql))
+                    partitionStart = BS.length beforeWhere - BS.length partition
+                    disjoint edit =
+                        parserEditEnd edit <= partitionStart
+                            || (parserEditStart edit >= BS.length beforeWhere && parserEditEnd edit <= settingsStart)
+                assertBool "partition and settings are not editable fragments" (all disjoint edits)
+                assertBool "safe expression candidates still exist" (not (null edits))
+                forM_ edits $ \edit -> applyEdit sql edit >>= assertReparses ClickHouse sql (parserEditLabel edit)
         , testCase "MariaDB DELETE removes a count-only LIMIT without consuming RETURNING" $ do
             let sql = "DELETE FROM t ORDER BY id LIMIT ? RETURNING id;"
             (_, edits) <- firstUnitEdits MariaDB False sql

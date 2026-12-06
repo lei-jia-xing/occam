@@ -306,7 +306,7 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
             _ ->
                 let targetSpans = [tsSpan src | (src, _, _, _) <- attributed]
                     isAll =
-                        isNothing (AST.updateWhere upd)
+                        isNothing (AST.dmlFilterWhere (AST.updateFilter upd))
                             && isNothing (AST.updateFrom upd)
                             && length targetItems == 1
                             && all (null . AST.tableRefJoins . locValue) targetItems
@@ -390,7 +390,8 @@ deleteFacts analyzeStmt ctx visitor stmtSpan del baseFacts =
                 let readFacts = visitorReads visitor excluded Core.ReadData
                     -- A row limit can leave earlier column writes observable.
                     delScope
-                        | isNothing (AST.deleteWhere del) && isNothing (AST.deleteLimit del) = Core.DeleteAllRows
+                        | isNothing (AST.dmlFilterWhere (AST.deleteFilter del)) && isNothing (AST.deleteLimit del) =
+                            Core.DeleteAllRows
                         | otherwise = Core.DeleteFilteredRows
                     writes =
                         [ Core.WriteDataOp

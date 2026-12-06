@@ -993,6 +993,114 @@ sqliteAlterTableTests =
                 assertSlice sql (parseErrorSpan err) token
             Right parsed -> assertFailure ("unexpected ALTER: " <> show parsed)
 
+clickhouseLightweightDmlTests :: TestTree
+clickhouseLightweightDmlTests =
+    testGroup
+        "ClickHouse lightweight DML"
+        [ testCase "UPDATE distinguishes assignment IN from a located partition clause" $ do
+            let rhs = "id=1 OR NOT id IN (7)"
+                partition = "IN /* gap */ PARTITION tuple(1, 2)"
+                sql = "UPDATE db.t SET z=1, v=" <> rhs <> " " <> partition <> " WHERE id>0 SETTINGS max_threads=1;"
+            stmt <- parseSingle clickhouseProfile sql
+            validateStatementInvariants sql stmt
+            case locValue stmt of
+                StatementUpdate (L _ upd) -> do
+                    case map (assignValue . locValue) (updateAssignments upd) of
+                        [_, L rhsSp (ExprBinary OpOr _ (L _ (ExprUnary UnaryNot (L _ (ExprInList False _ [_])))))] ->
+                            assertSlice sql rhsSp rhs
+                        other -> assertFailure (show other)
+                    case updateFilter upd of
+                        DmlLightweightFilter
+                            (Just (L psp (DmlPartitionValue (L vsp (ExprCall _)))))
+                            predicate
+                            (Just (L ssp [_])) -> do
+                                assertSlice sql psp partition
+                                assertSlice sql vsp "tuple(1, 2)"
+                                assertSlice sql (locSpan predicate) "id>0"
+                                assertSlice sql ssp "SETTINGS max_threads=1"
+                        other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        , testCase "DELETE keeps partition ID and predicate separately located" $ do
+            let sql = "DELETE FROM db.t IN PARTITION ID '2' WHERE id IN (1,2);"
+            stmt <- parseSingle clickhouseProfile sql
+            validateStatementInvariants sql stmt
+            case locValue stmt of
+                StatementDelete (L _ del) -> case deleteFilter del of
+                    DmlLightweightFilter (Just (L psp (DmlPartitionId partitionId))) predicate Nothing -> do
+                        assertSlice sql psp "IN PARTITION ID '2'"
+                        assertEqual "literal partition ID" (Literal LitString "'2'") (locValue partitionId)
+                        assertSlice sql (locSpan partitionId) "'2'"
+                        case predicate of
+                            L wsp (ExprInList False _ [_, _]) -> assertSlice sql wsp "id IN (1,2)"
+                            other -> assertFailure (show other)
+                    other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        , testCase "partition values admit tuples and a single cast but not arbitrary outer expressions" $ do
+            forM_ ["2", "(1,)", "(1,2,)", "(1,2)", "`tuple`(1)", "CAST(1 AS UInt8)", "1::UInt8", "'202611'"] $ \value -> do
+                let sql = "UPDATE t SET v=1 IN PARTITION " <> value <> " WHERE 1"
+                stmt <- parseSingle clickhouseProfile sql
+                validateStatementInvariants sql stmt
+            forM_
+                [ ("1+2", ParseUnexpectedToken, "1+2")
+                , ("(SELECT k FROM cfg)", ParseUnexpectedToken, "(SELECT k FROM cfg)")
+                , ("toUInt8(1)", ParseUnexpectedToken, "toUInt8(1)")
+                , ("TUPLE(1)", ParseUnexpectedToken, "TUPLE(1)")
+                , ("CAST(CAST(1 AS UInt8) AS UInt16)", ParseUnexpectedToken, "CAST(CAST(1 AS UInt8) AS UInt16)")
+                , ("ID name", ParseUnexpectedToken, "name")
+                , ("ID {p:String}", ParseUnsupported, "{")
+                , ("{p:UInt8}", ParseUnsupported, "{")
+                , ("ALL", ParseUnsupported, "ALL")
+                , ("1,2", ParseUnsupported, ",")
+                ]
+                $ \(value, kind, at) -> reject ("DELETE FROM t IN PARTITION " <> value <> " WHERE 1") kind at
+        , testCase "missing WHERE, wrong tail order, and distributed commands fail at their boundary" $ do
+            forM_ ["UPDATE t SET v=1", "DELETE FROM t", "DELETE FROM t IN PARTITION 1"] $ \sql ->
+                reject sql ParseUnexpectedEnd ""
+            forM_
+                [ ("UPDATE t IN PARTITION 1 SET v=1 WHERE 1", ParseUnexpectedToken, "IN")
+                , ("UPDATE t SET v=1 WHERE 1 IN PARTITION 1", ParseUnexpectedToken, "IN")
+                , ("UPDATE t AS x SET v=1 WHERE 1", ParseUnexpectedToken, "AS")
+                , ("UPDATE t SET t.v=1 WHERE 1", ParseUnexpectedToken, ".")
+                , ("DELETE FROM t USING u WHERE 1", ParseUnexpectedToken, "USING")
+                , ("DELETE FROM t WHERE 1 RETURNING v", ParseUnexpectedToken, "RETURNING")
+                , ("DELETE FROM t WHERE 1 LIMIT 1", ParseUnexpectedToken, "LIMIT")
+                , ("DELETE FROM t ON CLUSTER 'srv' WHERE 1", ParseUnsupported, "ON")
+                , ("UPDATE t ON CLUSTER srv SET v=1 WHERE 1", ParseUnsupported, "ON")
+                ]
+                $ \(sql, kind, at) -> reject sql kind at
+        , testCase "lightweight SETTINGS accepts literals and DEFAULT, not general expressions" $ do
+            forM_ ["DEFAULT", "2", "+2", "-2", "TRUE", "'auto'"] $ \value -> do
+                let sql = "DELETE FROM t WHERE 0 SETTINGS settings_name=" <> value
+                stmt <- parseSingle clickhouseProfile sql
+                validateStatementInvariants sql stmt
+            forM_
+                [ ("1+1", ParseUnexpectedToken, "+")
+                , ("auto", ParseUnexpectedToken, "auto")
+                , ("(SELECT 1)", ParseUnexpectedToken, "(")
+                , ("{v:UInt8}", ParseUnsupported, "{")
+                ]
+                $ \(value, kind, at) -> reject ("DELETE FROM t WHERE 0 SETTINGS max_threads=" <> value) kind at
+        , testCase "ordinary optional filters and ClickHouse ALTER mutation grammar are unchanged" $ do
+            forM_ [postgresqlProfile, duckdbProfile, sqliteProfile, mysqlProfile, mariadbProfile] $ \profile ->
+                parseStatements profile "UPDATE t SET v=1; DELETE FROM t;" >>= \case
+                    [L _ (StatementUpdate (L _ upd)), L _ (StatementDelete (L _ del))] -> do
+                        assertEqual "ordinary UPDATE has an optional filter" (DmlOptionalWhere Nothing) (updateFilter upd)
+                        assertEqual "ordinary DELETE has an optional filter" (DmlOptionalWhere Nothing) (deleteFilter del)
+                    other -> assertFailure (show other)
+            forM_
+                ["ALTER TABLE t UPDATE v=1 WHERE id=2 SETTINGS mutations_sync=2", "ALTER TABLE t DELETE WHERE id=2"]
+                $ \sql ->
+                    parseSingle clickhouseProfile sql >>= \case
+                        L _ (StatementAlter _) -> pure ()
+                        other -> assertFailure (show other)
+        ]
+    where
+        reject sql kind at = case parseScript clickhouseProfile sql of
+            Left err -> do
+                assertEqual "error category" kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) at
+            Right parsed -> assertFailure (show parsed)
+
 clickhousePasteJoinTests :: TestTree
 clickhousePasteJoinTests =
     testGroup
@@ -2018,6 +2126,7 @@ dialectAstTests =
         , duckdbFilterJoinTests
         , clickhouseJoinStrictnessTests
         , clickhousePasteJoinTests
+        , clickhouseLightweightDmlTests
         , duckdbQuerySampleTests
         , sqliteAlterTableTests
         , tableFunctionOrdinalityTests

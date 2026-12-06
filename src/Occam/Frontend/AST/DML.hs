@@ -15,11 +15,16 @@ module Occam.Frontend.AST.DML (
     UpdateStmt (..),
     DeleteStmt (..),
     DeleteTarget (..),
+    DmlFilter (..),
+    DmlPartition (..),
+    dmlFilterWhere,
+    dmlFilterExpressions,
     MergeStmt (..),
     MergeClause (..),
     MergeAction (..),
 ) where
 
+import Data.Maybe (maybeToList)
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import Occam.Frontend.Span (Located (..))
@@ -118,7 +123,7 @@ data UpdateStmt = UpdateStmt
     , updateTargets :: !FromClause
     , updateAssignments :: ![Located Assignment]
     , updateFrom :: !(Maybe FromClause)
-    , updateWhere :: !(Maybe (Located Expr))
+    , updateFilter :: !DmlFilter
     , updateOrderBy :: ![Located OrderItem]
     , updateLimit :: !(Maybe (Located LimitClause))
     , updateReturningAliases :: ![Located ReturningAlias]
@@ -137,13 +142,40 @@ data DeleteStmt = DeleteStmt
     , deleteIndexHint :: !(Maybe (Located SqliteIndexHint))
     , deleteFromTables :: !(Maybe FromClause)
     , deleteUsing :: !(Maybe FromClause)
-    , deleteWhere :: !(Maybe (Located Expr))
+    , deleteFilter :: !DmlFilter
     , deleteOrderBy :: ![Located OrderItem]
     , deleteLimit :: !(Maybe (Located LimitClause))
     , deleteReturningAliases :: ![Located ReturningAlias]
     , deleteReturning :: ![Located SelectItem]
     }
     deriving (Eq, Show)
+
+-- | Optional ordinary WHERE versus the mandatory lightweight ClickHouse tail.
+data DmlFilter
+    = DmlOptionalWhere !(Maybe (Located Expr))
+    | DmlLightweightFilter
+        !(Maybe (Located DmlPartition))
+        !(Located Expr)
+        !(Maybe (Located [Located SettingItem]))
+    deriving (Eq, Show)
+
+-- | A ClickHouse partition value in key order, or a literal partition ID.
+data DmlPartition = DmlPartitionValue !(Located Expr) | DmlPartitionId !(Located Literal)
+    deriving (Eq, Show)
+
+dmlFilterWhere :: DmlFilter -> Maybe (Located Expr)
+dmlFilterWhere = \case
+    DmlOptionalWhere predicate -> predicate
+    DmlLightweightFilter _ predicate _ -> Just predicate
+
+-- | Expressions in source order. A written partition ID is not an expression.
+dmlFilterExpressions :: DmlFilter -> [Located Expr]
+dmlFilterExpressions = \case
+    DmlOptionalWhere predicate -> maybeToList predicate
+    DmlLightweightFilter partitions predicate settings ->
+        [value | L _ (DmlPartitionValue value) <- maybeToList partitions]
+            ++ [predicate]
+            ++ [settingValue setting | L _ items <- maybeToList settings, L _ setting <- items]
 
 -- | One target in a MySQL/MariaDB multi-table DELETE.
 data DeleteTarget = DeleteTarget
