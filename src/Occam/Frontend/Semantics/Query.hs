@@ -162,6 +162,7 @@ data VisitorState = VisitorState
     , vsMySQLTableAccess :: ![ByteSpan]
     , vsMariaDBSystemTime :: ![ByteSpan]
     , vsHasFunction :: !Bool
+    , vsMariaDBRowCount :: !Bool
     , vsIgnoredFunctionRoots :: ![ByteSpan]
     , vsIgnoredRelationSpans :: ![ByteSpan]
     , vsIgnoredUserVarSpans :: ![ByteSpan]
@@ -203,6 +204,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsMySQLTableAccess = []
         , vsMariaDBSystemTime = []
         , vsHasFunction = False
+        , vsMariaDBRowCount = False
         , vsIgnoredFunctionRoots = ignoredFnRoots
         , vsIgnoredRelationSpans = []
         , vsIgnoredUserVarSpans = ignoredVarSpans
@@ -392,6 +394,7 @@ visitStatementBody = \case
     AST.StatementInsert (L _ ins) -> visitInsert ins
     AST.StatementUpdate (L _ upd) -> visitUpdate upd
     AST.StatementDelete (L _ del) -> visitDelete del
+    AST.StatementDeleteHistory (L _ del) -> visitDeleteHistory del
     AST.StatementMerge (L _ m) -> visitMerge m
     AST.StatementCreate (L _ cr) -> visitCreate cr
     AST.StatementAlter (L _ alt) -> visitAlter alt
@@ -502,6 +505,21 @@ visitPostgreSQLUpdateTarget target =
                     (AST.tableRefAlias target)
                     name
         _ -> visitTableRef target
+
+visitDeleteHistory :: AST.DeleteHistoryStmt -> VisitM ()
+visitDeleteHistory del = do
+    let mWith = AST.deleteHistoryWith del
+    when (isJust mWith) (pushCteScope mWith)
+    traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) mWith)
+    factor <- nextFactor
+    recordNamedRelation
+        LookupRelation
+        factor
+        False
+        (AST.deleteHistoryAlias del)
+        (AST.deleteHistoryTable del)
+    traverse_ visitLocatedExpr (AST.deleteHistoryCutoffExpr del)
+    when (isJust mWith) popCteScope
 
 visitDelete :: AST.DeleteStmt -> VisitM ()
 visitDelete del = do
@@ -1181,6 +1199,14 @@ visitLocatedExpr (L sp expr) = do
         modify' (\s -> s {vsSequences = Just (recordSequenceExpr ctx sp expr seqSt)})
     roots <- gets vsIgnoredFunctionRoots
     let ignoredFn = inIgnoredFunctionRoot roots sp
+    case expr of
+        AST.ExprCall (L _ fn)
+            | ctxDialect ctx == MariaDB
+            , [L _ part] <- AST.nameParts (locValue (AST.functionName fn))
+            , T.toLower (unquoteNamePart part) == "row_count"
+            , null (AST.functionArgs fn) ->
+                modify' (\s -> s {vsMariaDBRowCount = True})
+        _ -> pure ()
     case expr of
         AST.ExprCall (L _ fn)
             | not ignoredFn && not (isPureDeterministicCallInCtx ctx fn) ->

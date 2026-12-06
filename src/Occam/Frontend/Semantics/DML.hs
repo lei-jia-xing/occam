@@ -6,6 +6,7 @@ module Occam.Frontend.Semantics.DML (
     insertFacts,
     updateFacts,
     deleteFacts,
+    deleteHistoryFacts,
     mergeFacts,
     truncateFacts,
     copyFacts,
@@ -41,12 +42,14 @@ import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps)
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
 import Occam.Frontend.Semantics.Pure (dedupPreserve, isValuesMarker)
 import Occam.Frontend.Semantics.Query (
+    RelationUse (..),
     TableSource (..),
     VisitorState (..),
     addUnmodeledBarriers,
     findSource,
     fromSources,
     queryOutputColumns,
+    relIsCte,
     sourceFromName,
     tableFactorSource,
     tableWithJoinsSources,
@@ -446,6 +449,25 @@ deleteFacts analyzeStmt ctx visitor stmtSpan del baseFacts =
                         nested
                         writes
                         (appendUnmodeledBarriers visitor excluded baseFacts)
+
+-- | Read the actual cutoff and keep the history effect separate from live DML.
+deleteHistoryFacts ::
+    AnalysisContext -> VisitorState -> AST.DeleteHistoryStmt -> Core.SemanticFacts -> Core.SemanticFacts
+deleteHistoryFacts ctx visitor del baseFacts =
+    let L tableSpan table = AST.deleteHistoryTable del
+        cutoffReads = visitorReads visitor [tableSpan] Core.ReadData
+        facts = appendUnmodeledBarriers visitor [tableSpan] baseFacts
+        cteTarget = any (\use -> relSpan use == tableSpan && relIsCte use) (vsRelations visitor)
+     in case relationRef ctx table of
+            Just target | not cteTarget -> appendFactOps [Core.PurgeMariaDBHistoryOp target cutoffReads] facts
+            _ ->
+                appendFactBarriers
+                    [ Core.ScopedBarrier
+                        Core.GlobalScope
+                        Core.MariaDBDeleteHistoryBarrier
+                        (Just "unresolved history purge target")
+                    ]
+                    (appendFactOps (map Core.ReadOp cutoffReads) facts)
 
 -- | Extract MERGE target writes and source reads, retaining nested DML effects.
 mergeFacts ::

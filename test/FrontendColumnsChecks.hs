@@ -7,7 +7,12 @@ import Data.List (find)
 import Data.Text (Text)
 import Data.Text qualified as T
 import JoinContractFixtures qualified as Join
-import Occam.Core (CatalogOp (ReadOp), Ident (..), Name (..), SemanticFacts (factOps))
+import Occam.Core (
+    CatalogOp (ReadOp),
+    Ident (..),
+    Name (..),
+    SemanticFacts (factOps, factPostTx, factPreTx),
+ )
 import Occam.Facts (
     ColumnSite (..),
     ColumnSiteKind (..),
@@ -17,11 +22,18 @@ import Occam.Facts (
     StatementFacts (..),
     StatementUnit (..),
  )
+import Occam.Frontend.Columns (PreParsedUnit (..), assembleColumnsWith)
+import Occam.Frontend.Context (identifierRulesFor)
+import Occam.Frontend.Parser (parseScriptUnits)
+import Occam.Frontend.Span (Located (..))
+import Occam.Frontend.Splitter (SplitUnit (splitUnitTokens))
 import Occam.Parser (
     ParseOptions (..),
     ParsedSQL (..),
     SQLDialect (..),
     defaultParseOptions,
+    defaultServerConfig,
+    dialectProfile,
     parseSQL,
  )
 import Test.Tasty (TestTree, testGroup)
@@ -325,6 +337,7 @@ assembleColumnsTests =
             assertEqual "unreferenced column is still eligible" Nothing
                 . targetBlocked
                 =<< findTarget targets "unused"
+        , mariaDBHistoryCutoffColumnsTests
         , testCase
             "ClickHouse OPTIMIZE DEDUPLICATE BY protects comparison and survivor columns only in its table"
             $ do
@@ -557,3 +570,61 @@ assembleColumnsTests =
             (_, t2) <- parseAndAssemble PostgreSQL sql2
             assertEqual "b tx opaque" (Just "column-unknown-source") . targetBlocked =<< findTarget t2 "b"
         ]
+
+mariaDBHistoryCutoffColumnsTests :: TestTree
+mariaDBHistoryCutoffColumnsTests =
+    testGroup
+        "MariaDB DELETE HISTORY cutoff preserves"
+        [ testCase "the source column but not unrelated padding" $ do
+            targets <- isolateCutoff "SELECT cutoff FROM cfg"
+            pad <- findTarget targets "padding"
+            assertEqual "unrelated cutoff-table column is still editable" Nothing (targetBlocked pad)
+            assertEqual
+                "padding has atomically aligned CREATE and INSERT sites"
+                [CreateDefSite, ValuesItemSite]
+                (map siteKind (targetSites pad))
+            assertEqual "the required cutoff column is not a deletion candidate" (Just "column-read-elsewhere")
+                . targetBlocked
+                =<< findTarget targets "cutoff"
+        , testCase "a nested star's shape" $ do
+            targets <- isolateCutoff "SELECT cutoff FROM (SELECT * FROM cfg) AS s"
+            forM_ ["cutoff", "padding"] $ \name ->
+                assertEqual "nested star still protects every position" (Just "column-star-projection")
+                    . targetBlocked
+                    =<< findTarget targets name
+        ]
+    where
+        isolateCutoff query = do
+            let sql =
+                    "CREATE TABLE h(i INT PRIMARY KEY) ENGINE=InnoDB WITH SYSTEM VERSIONING;"
+                        <> "CREATE TABLE cfg(cutoff DATETIME(6),padding INT);"
+                        <> "INSERT INTO cfg VALUES ('2025-01-01',7);"
+                        <> "DELETE HISTORY FROM h BEFORE SYSTEM_TIME ("
+                        <> query
+                        <> ");"
+                profile = dialectProfile MariaDB
+                rules = identifierRulesFor MariaDB defaultServerConfig
+            (units, guardedTargets) <- parseAndAssemble MariaDB sql
+            assertEqual "typed history purge parses" (replicate 4 Nothing) (map unitParseError units)
+            assertEqual
+                "production still has the unrelated implicit-commit fence"
+                (Just "column-unknown-source")
+                . targetBlocked
+                =<< findTarget guardedTargets "padding"
+            -- At this layer isolate the read fence from the CREATE's independent
+            -- implicit-commit fence. A TEMPORARY cfg has a generation fence instead.
+            isolated <- case units of
+                [h, cfg, ins, purge] ->
+                    pure [h, cfg {unitFacts = omitImplicitCommit <$> unitFacts cfg}, ins, purge]
+                other -> assertFailure (show other)
+            script <- either (assertFailure . show) pure (parseScriptUnits profile sql)
+            asts <-
+                traverse
+                    ( \(unit, stmt) -> do
+                        L _ ast <- either (assertFailure . show) pure stmt
+                        pure (Just (PreParsedUnit profile rules (splitUnitTokens unit) False ast))
+                    )
+                    script
+            pure (assembleColumnsWith sql (zip isolated asts))
+        omitImplicitCommit facts =
+            facts {factSemantics = (factSemantics facts) {factPreTx = [], factPostTx = []}}

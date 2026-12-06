@@ -143,6 +143,7 @@ data CatalogOp
     | ReadOp !ReadFact
     | ReadTypeOp !TypeRefOp
     | WriteDataOp !DataWrite
+    | PurgeMariaDBHistoryOp !NameRef ![ReadFact]
     | WriteSequenceOp !SequenceWrite
     | AlterTableOp !AlterTable
     | AlterTypeOp !AlterTypeDef
@@ -241,6 +242,8 @@ data BarrierReason
     | PositionalInputOrderBarrier
     | MySQLTableAccessBarrier
     | MariaDBSystemTimeHistoryBarrier
+    | MariaDBDeleteHistoryBarrier
+    | MariaDBRowCountBarrier
     | UnmodeledRelationSourceBarrier
     | UnmodeledMergeEngineSourcesBarrier
     deriving (Eq, Ord, Show)

@@ -23,6 +23,7 @@ import Occam.Core (
     BarrierReason (
         DuckDBSampleOrderBarrier,
         ExecutableCommentBarrier,
+        MariaDBRowCountBarrier,
         UnknownAlterBarrier,
         UnknownMySQLPipesModeBarrier,
         UnmodeledMergeEngineSourcesBarrier,
@@ -93,6 +94,7 @@ tests extraOracles =
           , postgresRowsFromModelTests
           , mariadbCycleRestrictModelTests
           , mariaSystemTimeModelTests
+          , mariaDeleteHistoryModelTests
           , mysqlFamilyTemporaryRollbackTests
           , mysqlFamilyEngineRollbackTests
           , mysqlFamilyExecutableCommentTests
@@ -2468,6 +2470,97 @@ limitedDeleteDependencyTests =
                         assertBool "limited DELETE keeps the surviving row's UPDATE" (IntSet.member 3 deps)
         | dialect <- [MySQL, MariaDB, SQLite]
         ]
+
+mariaDeleteHistoryModelTests :: TestTree
+mariaDeleteHistoryModelTests =
+    testGroup
+        "MariaDB DELETE HISTORY dependencies"
+        [ testCase "cutoff source and older writes survive in historical, not live slices" $ do
+            let body =
+                    setup
+                        ++ [ "CREATE TABLE cfg(c DATETIME(6));"
+                           , "INSERT INTO cfg VALUES ('2025-01-01');"
+                           , "UPDATE cfg SET c=(SELECT row_start FROM h);"
+                           , "WITH clock AS (SELECT c FROM cfg) DELETE HISTORY FROM h AS target BEFORE SYSTEM_TIME (SELECT c FROM clock);"
+                           , "UPDATE h SET v=40;"
+                           , "CREATE TABLE noise(x INT);"
+                           ]
+                run root = parseAndSlice MariaDB (BSC.unlines (body ++ [root])) (length body + 1)
+            (parsed, graph, kept, _) <- run "SELECT v FROM h FOR SYSTEM_TIME ALL;"
+            assertBool "known physical history remains scoped" (not (graphHasGlobalBarrier graph))
+            facts <- singleUnitFacts parsed 8
+            assertEqual "a history mutation has no ordinary data writes" [] [w | WriteDataOp w <- factOps facts]
+            case [(target, cutoffReads) | PurgeMariaDBHistoryOp target cutoffReads <- factOps facts] of
+                [(target, cutoffReads)] -> do
+                    assertEqual "physical target" "h" (nameText (nameRefName target))
+                    assertEqual
+                        "cutoff follows the actual table through a CTE"
+                        [("cfg", [Ident "c"])]
+                        [(nameText (nameRefName (readSource r)), readColumns r) | r <- cutoffReads]
+                other -> assertFailure (show other)
+            assertEqual
+                "later normal writes do not erase the history effect"
+                [1 .. 9]
+                (IntSet.toList (IntSet.delete 11 kept))
+            (_, liveGraph, live, _) <- run "SELECT v FROM h;"
+            assertBool "no global fence masking live behavior" (not (graphHasGlobalBarrier liveGraph))
+            assertEqual
+                "live update and row creation without history purge or cutoff"
+                [1, 2, 9, 11]
+                (IntSet.toList live)
+        , testCase "stored temporal view sees a later purge without forcing it at definition" $ do
+            let body = setup ++ ["CREATE VIEW hv AS SELECT v FROM h FOR SYSTEM_TIME ALL;", "DELETE HISTORY FROM h;"]
+            (_, graph, kept, _) <- parseAndSlice MariaDB (BSC.unlines (body ++ ["SELECT v FROM hv;"])) 7
+            assertBool "no unrelated global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "stored read observes purge at runtime" (IntSet.member 6 kept)
+            (_, _, defineOnly, _) <- parseAndSlice MariaDB (BSC.unlines body) 5
+            assertEqual "view declaration only binds schema" [1, 5] (IntSet.toList defineOnly)
+        , testCase "possible self-source trigger effects keep even unrelated observers safe" $ do
+            let direct = "DELETE HISTORY FROM h BEFORE SYSTEM_TIME (SELECT row_start FROM h);"
+                throughView =
+                    "CREATE VIEW clock AS SELECT row_start AS c FROM h;\n"
+                        <> "DELETE HISTORY FROM h BEFORE SYSTEM_TIME (SELECT c FROM clock);"
+                probe mutation =
+                    let additional = BSC.lines mutation
+                        statements = setup ++ ["CREATE TABLE log(v INT);"] ++ additional ++ ["SELECT count(*) FROM log;"]
+                     in parseAndSlice MariaDB (BSC.unlines statements) (length statements)
+            forM_ [direct, throughView] $ \mutation -> do
+                (_, graph, kept, _) <- probe mutation
+                assertBool
+                    "source identity cannot establish a trigger-free engine path"
+                    (graphHasGlobalBarrier graph)
+                assertBool
+                    "global fence reaches an ordinary unrelated observer"
+                    (IntSet.member (5 + length (BSC.lines mutation)) kept)
+        , testCase "ROW_COUNT observes affected history rows" $ do
+            let script =
+                    BSC.unlines $
+                        setup ++ ["DELETE HISTORY FROM h;", "SELECT ROW_COUNT();"]
+            (parsed, _, kept, _) <- parseAndSlice MariaDB script 6
+            facts <- singleUnitFacts parsed 6
+            assertBool "affected-row diagnostics are not an independent read" $
+                MariaDBRowCountBarrier `elem` map barrierReason (factBarriers facts)
+            assertBool "statement diagnostics keep the purge" (IntSet.member 5 kept)
+        , testCase "explicit transaction keeps rollback rather than reviving a rolled-back purge" $ do
+            let script =
+                    BSC.unlines $
+                        setup
+                            ++ [ "START TRANSACTION;"
+                               , "DELETE HISTORY FROM h;"
+                               , "ROLLBACK;"
+                               , "SELECT v FROM h FOR SYSTEM_TIME ALL;"
+                               ]
+            (_, graph, kept, _) <- parseAndSlice MariaDB script 8
+            assertBool "transactional history is conservatively fenced" (graphHasGlobalBarrier graph)
+            assertBool "preserve rollback in a history slice" (all (flip IntSet.member kept) [5, 6, 7])
+        ]
+    where
+        setup =
+            [ "CREATE TABLE h(id INT PRIMARY KEY,v INT) ENGINE=InnoDB WITH SYSTEM VERSIONING;"
+            , "INSERT INTO h VALUES(1,10);"
+            , "UPDATE h SET v=20;"
+            , "UPDATE h SET v=30;"
+            ]
 
 mariaSystemTimeModelTests :: TestTree
 mariaSystemTimeModelTests =

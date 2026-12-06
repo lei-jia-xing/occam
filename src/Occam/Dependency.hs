@@ -74,7 +74,13 @@ import Occam.Dependency.Transaction (
     finishStatement,
     settleAutocommit,
  )
-import Occam.Dependency.Write (processDataWrite, processRead, processRefresh, processSequenceWrite)
+import Occam.Dependency.Write (
+    processDataWrite,
+    processHistoryPurge,
+    processRead,
+    processRefresh,
+    processSequenceWrite,
+ )
 import Occam.Facts (StatementFacts (..), StatementUnit (..))
 
 -- | Directed acyclic dependency graph across SQL statements.
@@ -192,7 +198,7 @@ step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActi
         eval0
             | capture = (initialEval sid state3) {evalCapturedCascades = Just []}
             | otherwise = initialEval sid state3
-        eval1 = execState (processOps sid (factOps facts)) eval0
+        eval1 = execState (processOps state3 sid (factOps facts)) eval0
         eval1' = Foldable.foldl' (flip addBarrier) eval1 (factBarriers facts)
         (eval2, sessionTouched) = applySessionEffects sid (factSession facts) eval1'
         state4 = evalToState eval2 state3
@@ -225,18 +231,18 @@ step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActi
 -- Catalog operation dispatch
 -- ----------------------------------------------------------------------------
 
-processOps :: StatementId -> [CatalogOp] -> State Eval ()
-processOps sid ops =
+processOps :: ScanState -> StatementId -> [CatalogOp] -> State Eval ()
+processOps scan sid ops =
     state $ \eval ->
         let !eval' =
                 Foldable.foldl'
-                    (\current op -> execState (processOp sid op) current)
+                    (\current op -> execState (processOp scan sid op) current)
                     eval
                     ops
          in ((), eval')
 
-processOp :: StatementId -> CatalogOp -> State Eval ()
-processOp sid op =
+processOp :: ScanState -> StatementId -> CatalogOp -> State Eval ()
+processOp scan sid op =
     case op of
         DefineTableOp definition -> processDefineTable sid definition
         DefineViewOp definition -> processDefineView sid definition
@@ -250,6 +256,7 @@ processOp sid op =
         ReadOp readFact -> modify' (`processRead` readFact)
         ReadTypeOp typeRef -> processReadType sid typeRef
         WriteDataOp write -> processDataWrite sid write
+        PurgeMariaDBHistoryOp target cutoffReads -> modify' (processHistoryPurge scan target cutoffReads)
         WriteSequenceOp write -> processSequenceWrite sid write
         AlterTableOp alter -> processAlterTable sid alter
         AlterTypeOp alter -> processAlterType sid alter

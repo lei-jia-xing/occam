@@ -20,6 +20,8 @@ module Occam.Frontend.AST.DML (
     assignmentExpressions,
     UpdateStmt (..),
     DeleteStmt (..),
+    DeleteHistoryStmt (..),
+    deleteHistoryCutoffExpr,
     DeleteTarget (..),
     DmlFilter (..),
     dmlFilterWhere,
@@ -207,6 +209,18 @@ data DeleteStmt = DeleteStmt
     , deleteReturning :: ![Located SelectItem]
     }
     deriving (Eq, Show)
+
+-- | MariaDB history pruning is not an ordinary DELETE.
+data DeleteHistoryStmt = DeleteHistoryStmt
+    { deleteHistoryWith :: !(Maybe (Located WithClause))
+    , deleteHistoryTable :: !(Located Name)
+    , deleteHistoryAlias :: !(Maybe (Located Alias))
+    , deleteHistoryBefore :: !(Maybe (Located SystemTimePoint))
+    }
+    deriving (Eq, Show)
+
+deleteHistoryCutoffExpr :: DeleteHistoryStmt -> Maybe (Located Expr)
+deleteHistoryCutoffExpr = fmap (systemTimeExpr . locValue) . deleteHistoryBefore
 
 -- | Optional ordinary WHERE versus the mandatory lightweight ClickHouse tail.
 data DmlFilter

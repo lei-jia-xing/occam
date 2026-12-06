@@ -2992,6 +2992,73 @@ mariadbCycleRestrictTests =
                 assertSlice sql (parseErrorSpan err) token
             Right result -> assertFailure ("unexpected acceptance: " <> BSC.unpack sql <> show result)
 
+mariadbDeleteHistoryTests :: TestTree
+mariadbDeleteHistoryTests =
+    testGroup
+        "MariaDB DELETE HISTORY AST"
+        [ testCase "timestamp cutoff, alias, and spans are distinct" $ do
+            let pointSql = "TIMESTAMP '2025-01-01 00:00:15'"
+                cutoff = "BEFORE SYSTEM_TIME " <> pointSql
+                sql = "DELETE HISTORY FROM h AS keep " <> cutoff <> ";"
+            del <- history sql
+            assertSlice sql (locSpan (deleteHistoryTable del)) "h"
+            L aliasSpan _ <- expectJust "target alias" (deleteHistoryAlias del)
+            assertSlice sql aliasSpan "keep"
+            L cutoffSpan point <- expectJust "cutoff" (deleteHistoryBefore del)
+            assertSlice sql cutoffSpan cutoff
+            L unitSpan SystemTimeTimestamp <- expectJust "timestamp unit" (systemTimeUnit point)
+            assertSlice sql unitSpan "TIMESTAMP"
+            assertSlice sql (locSpan (systemTimeExpr point)) "'2025-01-01 00:00:15'"
+        , testCase "no cutoff, leading WITH, and TRANSACTION use the same history AST" $ do
+            plain <- history "DELETE HISTORY FROM h;"
+            assertEqual "absence of cutoff means all old versions" Nothing (deleteHistoryBefore plain)
+            let sql =
+                    "WITH clock AS (SELECT 7 AS x) DELETE HISTORY FROM h BEFORE SYSTEM_TIME TRANSACTION (SELECT x FROM clock);"
+            del <- history sql
+            _ <- expectJust "leading WITH scope" (deleteHistoryWith del)
+            L _ point <- expectJust "before clause" (deleteHistoryBefore del)
+            L unitSpan SystemTimeTransaction <- expectJust "transaction unit" (systemTimeUnit point)
+            assertSlice sql unitSpan "TRANSACTION"
+            assertSlice sql (locSpan (systemTimeExpr point)) "(SELECT x FROM clock)"
+        , testCase "committed history grammar rejects ordinary DELETE tails at their first token"
+            $ forM_
+                [ (" WHERE i=1", "WHERE")
+                , (" ORDER BY i", "ORDER")
+                , (" LIMIT 1", "LIMIT")
+                , (" RETURNING i", "RETURNING")
+                , (" BEFORE '2025-01-01'", "'2025-01-01'")
+                , (" BEFORE SYSTEM_TIME 1=2", "=")
+                ]
+            $ \(tailSql, token) ->
+                reject ("DELETE HISTORY FROM h" <> tailSql <> ";") ParseUnexpectedToken token
+        , testCase "distinct unsupported mutation routes cannot silently become local purge effects" $ do
+            forM_
+                [ (" FORCE INDEX (PRIMARY)", "FORCE")
+                , (" AS alias USE INDEX (i)", "USE")
+                , (" PARTITION (p0)", "PARTITION")
+                ]
+                $ \(tailSql, token) ->
+                    reject ("DELETE HISTORY FROM h" <> tailSql <> ";") ParseUnsupported token
+            ordinary mysqlProfile "DELETE history FROM history JOIN u ON history.i=u.i;"
+            ordinary mariadbProfile "DELETE `history` FROM `history` JOIN u ON `history`.i=u.i;"
+        ]
+    where
+        history sql = do
+            stmt <- parseSingle mariadbProfile sql
+            validateStatementInvariants sql stmt
+            case stmt of
+                L _ (StatementDeleteHistory (L _ del)) -> pure del
+                other -> assertFailure (show other)
+        ordinary profile sql =
+            parseSingle profile sql >>= \case
+                L _ (StatementDelete _) -> pure ()
+                other -> assertFailure (show other)
+        reject sql kind token = case parseScript mariadbProfile sql of
+            Left err -> do
+                assertEqual (BSC.unpack sql <> " error class") kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right ok -> assertFailure (BSC.unpack sql <> " unexpectedly parsed: " <> show ok)
+
 mariadbSystemTimeTests :: TestTree
 mariadbSystemTimeTests =
     testGroup
@@ -3047,12 +3114,6 @@ mariadbSystemTimeTests =
             reject mysqlProfile "SELECT * FROM h FOR SYSTEM_TIME ALL;" ParseUnsupported "FOR"
             _ <- parseSelect mariadbProfile "SELECT * FROM h FOR UPDATE;"
             pure ()
-        , testCase "unmodeled history mutation is not parsed as ordinary multi-table DELETE" $ do
-            forM_ ["", " BEFORE SYSTEM_TIME '2025-01-01'"] $ \tailSql ->
-                reject mariadbProfile ("DELETE HISTORY FROM h" <> tailSql <> ";") ParseUnsupported "HISTORY"
-            _ <- parseSingle mysqlProfile "DELETE history FROM history JOIN u ON history.i=u.i;"
-            _ <- parseSingle mariadbProfile "DELETE `history` FROM `history` JOIN u ON `history`.i=u.i;"
-            pure ()
         ]
     where
         reject profile sql kind token = case parseScript profile sql of
@@ -3101,6 +3162,7 @@ dialectAstTests =
         , mysqlTableModifierTests
         , mariadbCycleRestrictTests
         , mariadbSystemTimeTests
+        , mariadbDeleteHistoryTests
         , shareModeLockTests
         , mysqlUpdateTailTests
         , mysqlFamilyDmlLimitTests

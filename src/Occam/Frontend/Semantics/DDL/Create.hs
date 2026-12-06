@@ -989,6 +989,14 @@ triggerEffectsFromFacts facts =
             Core.WriteDataOp w ->
                 map Core.TriggerRead (Core.dataWriteReads w) ++ [Core.TriggerDml (dmlEventFromWrite w)]
             Core.WriteSequenceOp sw -> [Core.TriggerWriteSequence sw]
+            Core.PurgeMariaDBHistoryOp _ _ ->
+                [ Core.TriggerBarrier
+                    ( Core.ScopedBarrier
+                        Core.GlobalScope
+                        Core.MariaDBDeleteHistoryBarrier
+                        (Just "history purge in trigger body")
+                    )
+                ]
             _ ->
                 [ Core.TriggerBarrier
                     ( Core.ScopedBarrier

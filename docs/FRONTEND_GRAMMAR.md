@@ -73,8 +73,11 @@ span-annotated AST; it does not execute SQL or model catalog state.
   belong to a named or derived query input, after `PARTITION` and before its
   alias and index hints. `AS OF`, `ALL`, `FROM ... TO`, and `BETWEEN ... AND`
   are distinct; temporal points accept optional `TIMESTAMP` or
-  `TRANSACTION` units. `DELETE HISTORY` is explicitly unmodeled and is
-  not an ordinary multi-table delete.
+  `TRANSACTION` units. MariaDB's separate `DELETE HISTORY FROM name [alias]`
+  accepts an optional `BEFORE SYSTEM_TIME` point with the same expression and
+  units, and can use a leading `WITH`. It has no ordinary DELETE tail.
+  Legacy index hints and explicit partition selection on the purge target
+  are recognized as unsupported; they do not fall back to ordinary DELETE.
 - MySQL/MariaDB named query factors accept `PARTITION (p0, ...)`
   before their optional alias, and legacy `USE`, `FORCE`, or `IGNORE`
   `INDEX`/`KEY` hints after the alias, optionally scoped by
