@@ -105,6 +105,7 @@ data Expr
     | ExprStar
     | ExprQualifiedStar !(Located Name)
     | ExprParam !ParamKind !ByteString
+    | ExprTypedQueryParam !(Located ByteString) !(Located TypeName)
     | ExprDefault
     | ExprUnary !UnaryOp !(Located Expr)
     | ExprBinary !BinaryOp !(Located Expr) !(Located Expr)

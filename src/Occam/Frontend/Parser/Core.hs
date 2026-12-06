@@ -76,6 +76,8 @@ module Occam.Frontend.Parser.Core (
     matchAnyWordCI,
     expectWordCI,
     parseNamePart,
+    rejectDynamicNameAt,
+    clickHouseBareParameterName,
     parseName,
     pgReservedKeywords,
     parsePgColIdName,
@@ -110,6 +112,7 @@ import Control.Monad.Trans.Cont (ContT (..), evalContT)
 import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
 import Control.Monad.Trans.State.Strict (StateT (..), evalStateT, get, gets, modify', put)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.Foldable as Foldable (find, foldl', traverse_)
 import Data.Functor (($>))
 import Data.HashSet qualified as HashSet
@@ -140,6 +143,8 @@ import Occam.Frontend.Span (
  )
 import Occam.Parser.Dialect (DialectProfile (..))
 import Occam.Parser.Grammar (
+    BraceExprStyle (..),
+    ExprGrammar (exprBraceStyle),
     GrammarProfile (..),
     QueryGrammar (..),
     RowLockingGrammar (lockInShareMode),
@@ -493,7 +498,46 @@ parseNamePart = do
     case mt of
         Just (L sp (TokWord wt)) ->
             advanceTok $> L sp (NamePart (wordRaw wt) (isJust (wordQuote wt)))
-        _ -> unexpectedHere "expected identifier"
+        _ -> rejectDynamicNameAt 0 *> unexpectedHere "expected identifier"
+
+{- | ClickHouse uses lexer BareWord, not a quoted or Unicode identifier, for
+both value- and identifier-parameter names.
+-}
+clickHouseBareParameterName :: SpannedToken -> Maybe (Located ByteString)
+clickHouseBareParameterName (L sp (TokWord wt))
+    | Just uw <- unquotedWord wt
+    , let raw = wordRaw uw
+    , Just (headByte, rest) <- BS.uncons raw
+    , asciiStart headByte && BS.all asciiContinue rest =
+        Just (L sp raw)
+    where
+        asciiStart b = b == 95 || b >= 65 && b <= 90 || b >= 97 && b <= 122
+        asciiContinue b = asciiStart b || b == 36 || b >= 48 && b <= 57
+clickHouseBareParameterName _ = Nothing
+
+{- | Refuse native dynamic identifiers rather than treating them as static
+names or (at expression starts) dependency-free value parameters.
+-}
+rejectDynamicNameAt :: Int -> P ()
+rejectDynamicNameAt offset = do
+    peekTokAt offset >>= \case
+        Just (L sp TokLBrace) -> do
+            mode <- asksGrammar (exprBraceStyle . gramExpr)
+            when (mode == BraceExprClickHouseParameter) do
+                name <- peekTokAt (offset + 1)
+                colon <- peekTokAt (offset + 2)
+                typeWord <- peekTokAt (offset + 3)
+                close <- peekTokAt (offset + 4)
+                case (name >>= clickHouseBareParameterName, fmap locValue colon, typeWord, close) of
+                    (Just _, Just TokColon, Just (L _ (TokWord wt)), Just (L end TokRBrace))
+                        | Just uw <- unquotedWord wt
+                        , wordRaw uw == "Identifier" ->
+                            throwParse
+                                ParseUnsupported
+                                (mergeSpan sp end)
+                                "ClickHouse dynamic identifier parameters are not modeled"
+                    _ -> pure ()
+        _ -> pure ()
 
 -- | Parse a possibly schema-qualified name with exact span.
 parseName :: P (Located Name)
@@ -506,6 +550,7 @@ parseName = do
     where
         dotWordAhead = runMaybeT do
             L _ TokDot <- MaybeT peekTok
+            lift (rejectDynamicNameAt 1)
             L _ (TokWord _) <- MaybeT (peekTokAt 1)
             lift (Just <$> advanceTok)
 
@@ -695,6 +740,7 @@ parseOptionalAlias allowColumns = evalContT do
     onWord "AS" (Just <$> parseAlias allowColumns)
     lift do
         mt <- peekTok
+        when (fmap locValue mt == Just TokLBrace) (rejectDynamicNameAt 0)
         isBare <- tokenStartsBareAliasP mt
         if isBare
             then Just <$> parseAlias allowColumns

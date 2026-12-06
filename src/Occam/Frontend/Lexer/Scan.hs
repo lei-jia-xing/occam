@@ -40,7 +40,7 @@ import Occam.Frontend.Lexer.Token (
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), unsafeSliceSpan, validateUtf8)
 import Occam.Parser.Dialect (DialectProfile (..), LexicalProfile (..))
-import Occam.Parser.Types (SQLDialect (PostgreSQL))
+import Occam.Parser.Types (SQLDialect (ClickHouse, PostgreSQL))
 
 -- | Strict lexer returning 'Left' on any lexical error (including invalid UTF-8).
 lexSQLStrict :: DialectProfile -> ByteString -> Either LexError (Vector SpannedToken)
@@ -673,7 +673,9 @@ scanAll profile kwTable bs = do
             TokLiteral LitNumber _ -> True
             TokRParen -> True
             TokRBracket -> True
-            TokRBrace -> True
+            -- ClickHouse scans }.1 as a leading-dot number after a
+            -- substitution; use (substitution).1 or substitution. 1.
+            TokRBrace -> dialectId profile /= ClickHouse
             TokDot -> True
             _ -> False
     loop 0

@@ -59,6 +59,7 @@ import Occam.Frontend.Parser.SpecialFuncs (
 import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan, spanEnd, spanStart)
 import Occam.Parser.Dialect (dialectCanonicalName)
 import Occam.Parser.Grammar (
+    BraceExprStyle (..),
     BuiltinGrammar (..),
     CollationStyle (..),
     ExprGrammar (..),
@@ -627,7 +628,14 @@ parsePrefix endsHere minPrec = do
             TokOperator "~" -> unaryExpr UnaryBitNot precUnary
             TokLParen -> parseParenExpr endsHere False
             TokLBracket -> parseBracketExpr
-            TokLBrace -> parseStructLiteral
+            TokLBrace ->
+                asksGrammar (exprBraceStyle . gramExpr) >>= \case
+                    BraceExprDuckStruct -> parseStructLiteral
+                    BraceExprClickHouseParameter -> parseClickHouseValueParameter
+                    -- Preserve the existing diagnostic for other profiles.
+                    BraceExprNone -> do
+                        dialect <- gets (dialectCanonicalName . psProfile)
+                        throwParse ParseUnsupported sp ("struct literal is not supported by " <> dialect)
             TokWord wt -> case unquotedWord wt of
                 Just uw -> parseWordExpr endsHere minPrec sp (wordRaw uw)
                 Nothing -> parseName >>= nameSuffix
@@ -1037,8 +1045,7 @@ parseBracketArrayItems = do
 -- | DuckDB struct literal @{ 'k': expr, ... }@.
 parseStructLiteral :: P (Located Expr)
 parseStructLiteral = withLocated do
-    lbrace <- expectTok TokLBrace
-    _ <- requireSupport (exprDuckStructLiteral . gramExpr) (locSpan lbrace) "struct literal"
+    _ <- expectTok TokLBrace
     mClose <- peekToken
     fields <- case mClose of
         Just TokRBrace -> pure []
@@ -1051,6 +1058,86 @@ parseStructLiteral = withLocated do
             _ <- expectTok TokColon
             val <- parseExpr
             pure (key, val)
+
+{- | Upstream ParserSubstitution accepts a bare name and a data type, not
+a general expression after the colon. Do not pass identifier substitutions
+on to this production: their meaning changes name binding.
+-}
+parseClickHouseValueParameter :: P (Located Expr)
+parseClickHouseValueParameter = withLocated do
+    rejectDynamicNameAt 0
+    _ <- expectTok TokLBrace
+    nameToken <- peekTok
+    name <- case nameToken >>= clickHouseBareParameterName of
+        Just parameter -> advanceTok $> parameter
+        Nothing -> unexpectedHere "expected a bare ClickHouse query parameter name"
+    _ <- expectTok TokColon
+    ty <- parseClickHouseParameterType
+    _ <- expectTok TokRBrace
+    pure (ExprTypedQueryParam name ty)
+
+{- | The structural subset of ClickHouse ParserDataType used in value
+substitutions. Use the ordinary type AST, but not the multi-dialect
+suffix, array-dimension, or general SQL expression argument parsers.
+-}
+parseClickHouseParameterType :: P (Located TypeName)
+parseClickHouseParameterType = withLocated do
+    part@(L sp (NamePart raw quoted)) <- parseNamePart
+    let typeWord = if quoted then BS.drop 1 (BS.take (BS.length raw - 1) raw) else raw
+    unless (plainTypeWord typeWord) $
+        throwParse ParseUnsupported sp "unsupported ClickHouse query parameter type spelling"
+    -- ParserDataType excludes literal words and column-declaration
+    -- attributes even when quoted as type names.
+    when (wordIn excludedTypeWords typeWord) $
+        throwParse ParseUnexpectedToken sp "expected a ClickHouse data type name"
+    args <- parseOptParenList (parseClickHouseParameterTypeArg (asciiEqCI "Tuple" typeWord))
+    pure (TypeName [part] args [] 0)
+    where
+        excludedTypeWords =
+            [ "NOT"
+            , "NULL"
+            , "DEFAULT"
+            , "MATERIALIZED"
+            , "EPHEMERAL"
+            , "ALIAS"
+            , "AUTO"
+            , "PRIMARY"
+            , "TTL"
+            , "COMMENT"
+            , "CODEC"
+            , "SETTINGS"
+            , "STATISTICS"
+            , "TRUE"
+            , "FALSE"
+            , "INF"
+            , "INFINITY"
+            , "NAN"
+            ]
+        plainTypeWord raw =
+            not (BS.null raw)
+                && not (isDigit (BS.head raw))
+                && BS.all (\b -> isDigit b || b == 36 || b == 95 || b >= 65 && b <= 90 || b >= 97 && b <= 122) raw
+        isDigit b = b >= 48 && b <= 57
+
+parseClickHouseParameterTypeArg :: Bool -> P (Located TypeArg)
+parseClickHouseParameterTypeArg namedTuple = withLocated do
+    mt <- peekTok
+    next <- peekTokAt 1
+    case (fmap locValue mt, fmap locValue next) of
+        (Just (TokWord _), Just (TokWord _))
+            | namedTuple ->
+                TypeArgField <$> parseNamePart <*> parseClickHouseParameterType
+        (Just (TokWord wt), _)
+            | Just uw <- unquotedWord wt
+            , wordIn ["NULL", "TRUE", "FALSE"] (wordRaw uw) ->
+                TypeArgExpr <$> parseLiteralSettingValue "ClickHouse type argument"
+            | otherwise -> TypeArgType <$> parseClickHouseParameterType
+        (Just (TokLiteral kind _), _)
+            | kind `elem` [LitNumber, LitString, LitDollarString] ->
+                TypeArgExpr <$> parseLiteralSettingValue "ClickHouse type argument"
+        (Just TokPlus, _) -> TypeArgExpr <$> parseSignedNumberLiteral "ClickHouse type argument" UnaryPositive
+        (Just TokMinus, _) -> TypeArgExpr <$> parseSignedNumberLiteral "ClickHouse type argument" UnaryNegate
+        _ -> unexpectedHere "expected a literal or nested ClickHouse query parameter type"
 
 parseCaseExpr :: P CaseExpr
 parseCaseExpr = do

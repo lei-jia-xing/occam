@@ -46,6 +46,7 @@ module Occam.Parser.Grammar (
     OverFuncRestriction (..),
     StarModifierStyle (..),
     IntervalStyle (..),
+    BraceExprStyle (..),
     ExprGrammar (..),
     CollationStyle (..),
     SymbolicOperatorStyle (..),
@@ -626,6 +627,13 @@ or a string locale attached to a ClickHouse query ORDER BY item.
 data CollationStyle = CollationExpressionName | CollationClickHouseOrderLocale
     deriving (Eq, Ord, Show)
 
+-- | Mutually exclusive expressions starting with an opening brace.
+data BraceExprStyle
+    = BraceExprNone
+    | BraceExprDuckStruct
+    | BraceExprClickHouseParameter
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
 {- | Declarative expression, operator, cast, and aggregate/window modifier rules.
 Upstream doc: https://www.postgresql.org/docs/18/sql-expressions.html
 Upstream source: REL_18_0 gram.y#L14824,#L14945,#L15747; mysql-8.4.11 sql_yacc.yy#L10278,#L10467,#L10529,#L10651; mariadb-11.4.13 sql_yacc.yy#L1168; v26.8.7.19-lts Lexer.cpp#L454
@@ -640,7 +648,7 @@ data ExprGrammar = ExprGrammar
     , exprEmptyInList :: !Support
     , exprCharsetStringIntroducer :: !Support
     , exprLambdaArrow :: !Support
-    , exprDuckStructLiteral :: !Support
+    , exprBraceStyle :: !BraceExprStyle
     , exprClickHouseTwoArgCast :: !Support
     , exprTryCast :: !Support
     , exprPositionIn :: !Support
@@ -1224,7 +1232,7 @@ defaultBaseGrammar =
                 , exprEmptyInList = Unsupported
                 , exprCharsetStringIntroducer = Unsupported
                 , exprLambdaArrow = Unsupported
-                , exprDuckStructLiteral = Unsupported
+                , exprBraceStyle = BraceExprNone
                 , exprClickHouseTwoArgCast = Unsupported
                 , exprTryCast = Unsupported
                 , exprPositionIn = Unsupported

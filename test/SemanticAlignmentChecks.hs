@@ -108,6 +108,7 @@ tests extraOracles =
           , clickhousePasteJoinModelTests
           , clickhouseOptimizeDedupModelTests
           , clickhouseOptimizeClusterModelTests
+          , clickhouseTypedParameterModelTests
           , clickhouseCollationModelTests
           , clickhouseLightweightDmlModelTests
           ]
@@ -3220,6 +3221,38 @@ clickhouseCollationScript mutation locale =
                 <> " LIMIT 1;"
            , "SELECT id FROM chosen ORDER BY id;"
            ]
+
+clickhouseTypedParameterModelTests :: TestTree
+clickhouseTypedParameterModelTests =
+    testGroup
+        "ClickHouse typed query parameters"
+        [ testCase "typed value filters do not add invented relation or column reads" $ do
+            let script =
+                    BSC.unlines
+                        [ "CREATE TABLE t(k UInt8,v UInt8) ENGINE=Memory;"
+                        , "INSERT INTO t VALUES(1,10),(2,20);"
+                        , "CREATE TABLE noise(n UInt8) ENGINE=Memory;"
+                        , "SELECT v FROM t WHERE k={x:UInt8};"
+                        ]
+            (parsed, graph, deps, _) <- parseAndSlice ClickHouse script 4
+            assertEqual "parsed" (replicate 4 Nothing) (map unitParseError (parsedUnits parsed))
+            assertBool "no global fallback for an externally bound value" (not (graphHasGlobalBarrier graph))
+            assertEqual "only statement inputs kept" (IntSet.fromList [1, 2, 4]) deps
+            facts <- singleUnitFacts parsed 4
+            let inputColumns = [readColumns r | ReadOp r <- factOps facts, readMode r == ReadData]
+            case inputColumns of
+                [cols] ->
+                    assertBool
+                        "one source with only its actual columns"
+                        (length cols == 2 && all (`elem` cols) [Ident "v", Ident "k"])
+                other -> assertFailure (show other)
+        , testCase "existing session effect conservatively keeps SET param_ before the consumer" $ do
+            let script = "SET param_x='2'; SELECT {x:UInt8};"
+            (parsed, graph, deps, _) <- parseAndSlice ClickHouse script 2
+            assertEqual "parsed" [Nothing, Nothing] (map unitParseError (parsedUnits parsed))
+            assertBool "existing session effect remains conservative" (graphHasGlobalBarrier graph)
+            assertEqual "binding and consumer both survive" (IntSet.fromList [1, 2]) deps
+        ]
 
 clickhouseCollationModelTests :: TestTree
 clickhouseCollationModelTests =

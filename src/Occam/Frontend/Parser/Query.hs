@@ -1580,7 +1580,7 @@ parseTableSourceBase allowBareValues =
                 then TableSourceSubquery <$> inSubqueryP parseQuery
                 else TableSourceParens <$> parseFromClause
         Just (L tokSp (TokWord wt)) -> parseWordTableSource tokSp wt
-        _ -> unexpectedHere "expected a table name or subquery"
+        _ -> rejectDynamicNameAt 0 *> unexpectedHere "expected a table name or subquery"
     where
         parseWordTableSource tokSp wt
             | Just uw <- unquotedWord wt
