@@ -2527,7 +2527,7 @@ fetchStyleTests =
                     q <- queryFor duckdbProfile sql
                     L sp fetch <- expectJust "FETCH node" (queryFetch q)
                     assertSlice sql sp spelling
-                    assertEqual "no ties" False (fetchWithTies fetch)
+                    assertEqual "no ties" Nothing (fetchWithTies fetch)
                     assertEqual "optional count" (isJust count) (isJust (fetchCount fetch))
                     forM_ ((,) <$> count <*> fetchCount fetch) \(raw, expr) -> assertSlice sql (locSpan expr) raw
                     assertEqual "offset presence" hasOffset (isJust (queryOffset q))
@@ -2556,12 +2556,11 @@ fetchStyleTests =
                 let sql = selectSql tailSql
                 q <- queryFor postgresqlProfile sql
                 L sp fetch <- expectJust "PostgreSQL FETCH" (queryFetch q)
-                assertEqual "ties policy" ties (fetchWithTies fetch)
+                assertEqual "ties policy" ties (isJust (fetchWithTies fetch))
                 assertSlice sql sp tailSql
             let sql = selectSql "FETCH FIRST 1 ROWS ONLY"
             forM_ [mysqlProfile, mariadbProfile, sqliteProfile] \profile ->
                 reject profile sql ParseUnsupported "FETCH"
-            reject clickhouseProfile sql ParseUnexpectedToken "FETCH"
         ]
     where
         selectSql tailSql = "SELECT 1 ORDER BY 1 " <> tailSql <> ";"
@@ -2574,6 +2573,95 @@ fetchStyleTests =
                 assertEqual "error category" kind (parseErrorKind err)
                 assertSlice sql (parseErrorSpan err) token
             Right parsed -> assertFailure ("unexpected FETCH syntax: " <> show parsed)
+
+clickhouseOffsetFetchTests :: TestTree
+clickhouseOffsetFetchTests =
+    testGroup
+        "ClickHouse OFFSET FETCH"
+        [ testCase "explicit OFFSET and FETCH keep independent full spans, bounds and suffixes" $ do
+            let sql =
+                    "SELECT number FROM numbers(5) ORDER BY number OFFSET (SELECT 2) /*skip*/ ROWS "
+                        <> "FETCH NEXT 2-1 ROW ONLY SETTINGS max_threads=1;"
+            stmt <- parseSingle clickhouseProfile sql
+            validateStatementInvariants sql stmt
+            q <- asQuery stmt
+            L offSp off <- expectJust "written offset" (queryOffset q)
+            assertSlice sql offSp "OFFSET (SELECT 2) /*skip*/ ROWS"
+            assertSlice sql (locSpan (offsetCount off)) "(SELECT 2)"
+            rows <- expectJust "ROW(S) suffix" (offsetRowKeyword off)
+            assertSlice sql rows "ROWS"
+            L fetchSp fetch <- expectJust "written fetch" (queryFetch q)
+            assertSlice sql fetchSp "FETCH NEXT 2-1 ROW ONLY"
+            count <- expectJust "required count" (fetchCount fetch)
+            assertSlice sql (locSpan count) "2-1"
+            assertEqual "no inferred ties" Nothing (fetchWithTies fetch)
+            assertEqual "not rewritten as LIMIT" Nothing (queryLimit q)
+        , testCase "both OFFSET spellings, standalone FETCH and LIMIT BY are separate productions" $ do
+            forM_ [("OFFSET 2", False), ("OFFSET 2 ROW", True), ("OFFSET 2 ROWS", True)] \(tailSql, row) -> do
+                q <- queryFor ("SELECT 1 " <> tailSql)
+                L _ offset <- expectJust "offset" (queryOffset q)
+                assertEqual "suffix presence" row (isJust (offsetRowKeyword offset))
+                assertEqual "no FETCH" Nothing (queryFetch q)
+            q <- queryFor "SELECT 1 FETCH FIRST 1 ROW ONLY"
+            assertEqual "ONLY does not require ORDER BY" Nothing (queryOrderBy q)
+            assertBool "FETCH can stand alone" (isJust (queryFetch q))
+            ordinary <- queryFor "SELECT number FROM numbers(5) LIMIT 1 OFFSET 2"
+            assertBool "legacy global limit" (isJust (queryLimit ordinary))
+            assertEqual
+                "ordinary offset is unsuffixed"
+                Nothing
+                (queryOffset ordinary >>= offsetRowKeyword . locValue)
+            let combined =
+                    "SELECT number FROM numbers(5) ORDER BY number LIMIT 2 BY number FETCH NEXT {n:UInt8} ROWS WITH TIES"
+            grouped <- queryFor combined
+            assertBool "per-group cap is separate" (isJust (queryLimitBy grouped))
+            L _ fetch <- expectJust "global FETCH" (queryFetch grouped)
+            token <- expectJust "WITH token" (fetchWithTies fetch)
+            assertSlice combined token "WITH"
+        , testCase "native-invalid or intentionally unmodeled shapes are not rewritten" $
+            forM_
+                [ ("SELECT 1 OFFSET 2 FETCH NEXT 1 ROW ONLY", ParseUnexpectedToken, "FETCH")
+                , ("SELECT 1 OFFSET 2 ROW ROWS", ParseUnexpectedToken, "ROWS")
+                , ("SELECT 1 FETCH FIRST ROW ONLY", ParseUnexpectedToken, "ONLY")
+                , ("SELECT 1 FETCH FIRST 2 ONLY", ParseUnexpectedToken, "ONLY")
+                , ("SELECT 1 FETCH FIRST NEXT 1 ROW ONLY", ParseUnexpectedToken, "NEXT")
+                , ("SELECT 1 FETCH FIRST 1 ROW WITH TIES", ParseUnexpectedToken, "WITH")
+                , ("SELECT * FROM (SELECT 1 ORDER BY 1) t FETCH FIRST 1 ROW WITH TIES", ParseUnexpectedToken, "WITH")
+                , ("SELECT 1 LIMIT 1 OFFSET 2 ROWS", ParseUnexpectedToken, "ROWS")
+                , ("SELECT 1 OFFSET 2 ROWS LIMIT 1", ParseUnexpectedToken, "LIMIT")
+                , ("SELECT 1 FETCH FIRST 1 ROW ONLY LIMIT 2", ParseUnexpectedToken, "LIMIT")
+                , ("SELECT 1 LIMIT 1 FETCH FIRST 2 ROWS ONLY", ParseUnsupported, "FETCH")
+                , ("SELECT 1 LIMIT 2 OFFSET 1 BY 1 FETCH FIRST 2 ROWS ONLY", ParseUnexpectedToken, "FETCH")
+                , ("SELECT 1 UNION ALL SELECT 2 FETCH FIRST 1 ROW ONLY", ParseUnsupported, "FETCH FIRST 1 ROW ONLY")
+                , ("SELECT 1 OFFSET 1 ROWS UNION ALL SELECT 2", ParseUnsupported, "OFFSET 1 ROWS")
+                , ("(SELECT 1) OFFSET 1 ROWS", ParseUnexpectedToken, "OFFSET 1 ROWS")
+                ]
+                \(sql, kind, token) ->
+                    case parseScript clickhouseProfile sql of
+                        Left err -> do
+                            assertEqual "error kind" kind (parseErrorKind err)
+                            assertSlice sql (parseErrorSpan err) token
+                        Right parsed -> assertFailure (show parsed)
+        , testCase "parenthesized arm, a separate outer query, and WITH FILL keep their scopes" $ do
+            q <-
+                queryFor
+                    "(SELECT number FROM numbers(3) ORDER BY number WITH FILL FROM 0 TO 5 FETCH FIRST 4 ROWS ONLY) UNION ALL SELECT 9"
+            assertEqual "no compound fetch" Nothing (queryFetch q)
+            case locValue (queryBody q) of
+                QueryBodySet _ _ (L _ (QueryBodyParen (L _ inner))) _ -> do
+                    assertBool "inner fill" (queryHasOrderFill inner)
+                    assertBool "inner cap" (isJust (queryFetch inner))
+                other -> assertFailure (show other)
+            derived <-
+                queryFor
+                    "SELECT * FROM (SELECT number FROM numbers(5) ORDER BY number OFFSET 2 ROWS FETCH NEXT 1 ROW ONLY) p"
+            assertEqual "no outer offset" Nothing (queryOffset derived)
+            assertEqual "no outer fetch" Nothing (queryFetch derived)
+        ]
+    where
+        queryFor sql = parseSingle clickhouseProfile sql >>= asQuery
+        asQuery (L _ (StatementQuery (L _ q))) = pure q
+        asQuery other = assertFailure (show other)
 
 duckdbLimitPercentTests :: TestTree
 duckdbLimitPercentTests =
@@ -2680,6 +2768,7 @@ dialectAstTests =
         , clickhouseGroupModifiersTests
         , clickhouseOrderFillTests
         , fetchStyleTests
+        , clickhouseOffsetFetchTests
         , duckdbLimitPercentTests
         , duckdbPrefixAliasTests
         , duckdbFilterJoinTests

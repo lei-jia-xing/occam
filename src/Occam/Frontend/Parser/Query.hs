@@ -171,7 +171,7 @@ data QueryTailInfo = QueryTailInfo
     { queryTailOrder :: !(Maybe (Located QueryOrdering))
     , queryTailLimit :: !(Maybe (Located LimitClause))
     , queryTailLimitBy :: !(Maybe (Located LimitByClause))
-    , queryTailOffset :: !(Maybe (Located Expr))
+    , queryTailOffset :: !(Maybe (Located OffsetClause))
     , queryTailFetch :: !(Maybe (Located FetchClause))
     , queryTailFor :: ![Located ForClause]
     , queryTailSettings :: !(Maybe (Located [Located SettingItem]))
@@ -213,8 +213,13 @@ parseQueryTail body = do
     earlyLocks <- if style == TailPostgreSQL then parseLocks style else pure []
     (limitClause, limitBy, offset, fetch) <- parsePagination style
     forM_ limitClause \(L _ lim) -> case limitMode lim of
-        LimitWithTies sp -> checkWithTies body order sp
+        LimitWithTies sp -> checkLimitWithTies body order sp
         _ -> pure ()
+    when (style == TailClickHouse) do
+        let explicitOffset = offset >>= \o -> o <$ offsetRowKeyword (locValue o)
+            newPagination = fmap locSpan explicitOffset <|> fmap locSpan fetch
+        forM_ newPagination $ checkClickHousePaginationScope body
+        forM_ (fetch >>= fetchWithTies . locValue) $ requireTieOrder "FETCH" order
     intoBeforeLocks <- if style == TailMySQL then parseInto else pure Nothing
     locks <- if null earlyLocks then parseLocks style else pure earlyLocks
     into <- if isJust intoBeforeLocks then pure intoBeforeLocks else parseInto
@@ -240,7 +245,28 @@ parseQueryTail body = do
                 && selectHasSuffixRollup (locValue (queryBody q))
         selectHasSuffixRollup _ = False
 
-        checkWithTies queryBody ordering sp = do
+        checkClickHousePaginationScope queryBody sp = do
+            case queryBody of
+                QueryBodySet {} ->
+                    throwParse
+                        ParseUnsupported
+                        sp
+                        "ClickHouse OFFSET ROW(S)/FETCH belongs inside an individual SELECT of a compound query"
+                QueryBodyParen {} ->
+                    throwParse
+                        ParseUnexpectedToken
+                        sp
+                        "ClickHouse OFFSET ROW(S)/FETCH belongs inside the parenthesized SELECT"
+                _ -> pure ()
+            next <- currentHeadWord
+            when (maybe False (wordIn ["UNION", "EXCEPT", "INTERSECT"]) next) $
+                throwParse ParseUnsupported sp "parenthesize ClickHouse SELECT arms with OFFSET ROW(S)/FETCH"
+
+        requireTieOrder clause ordering sp =
+            when (isNothing ordering) $
+                throwParse ParseUnexpectedToken sp (clause <> " WITH TIES requires ORDER BY in the same SELECT")
+
+        checkLimitWithTies queryBody ordering sp = do
             -- ClickHouse ordinary UNION tails bind to an individual SELECT,
             -- not to the entire compound query as our outer tail does.
             case queryBody of
@@ -251,8 +277,7 @@ parseQueryTail body = do
                 QueryBodySelect core -> rejectDistinctOn core
                 QueryBodyFrom core -> rejectDistinctOn core
                 _ -> pure ()
-            when (isNothing ordering) $
-                throwParse ParseUnexpectedToken sp "LIMIT WITH TIES requires ORDER BY in the same SELECT"
+            requireTieOrder "LIMIT" ordering sp
             where
                 rejectDistinctOn core = case selectQuantifier core of
                     SelectDistinctOn _ ->
@@ -329,7 +354,7 @@ parsePagination ::
     P
         ( Maybe (Located LimitClause)
         , Maybe (Located LimitByClause)
-        , Maybe (Located Expr)
+        , Maybe (Located OffsetClause)
         , Maybe (Located FetchClause)
         )
 parsePagination style
@@ -337,12 +362,25 @@ parsePagination style
         first <- whenWordTok "LIMIT" parseClickHouseLimit
         case first of
             Just (Left limitBy) -> do
-                globalLimit <- whenWord "LIMIT" parseClickHouseGlobalLimit
-                pure (fst <$> globalLimit, Just limitBy, globalLimit >>= snd, Nothing)
-            Just (Right (limitClause, offset)) -> pure (Just limitClause, Nothing, offset, Nothing)
+                fetch <- whenWordTok "FETCH" \tok -> do
+                    when (isJust (limitByOffset (locValue limitBy))) $
+                        throwParse ParseUnexpectedToken (locSpan tok) "FETCH cannot follow LIMIT BY with a keyword OFFSET"
+                    parseClickHouseFetch tok
+                globalLimit <- if isNothing fetch then whenWord "LIMIT" parseClickHouseGlobalLimit else pure Nothing
+                unless (isNothing globalLimit && isNothing fetch) rejectFetchAfterLimit
+                when (isJust fetch) rejectLimitAfterFetch
+                pure (fst <$> globalLimit, Just limitBy, globalLimit >>= snd, fetch)
+            Just (Right (limitClause, offset)) -> do
+                rejectFetchAfterLimit
+                pure (Just limitClause, Nothing, offset, Nothing)
             Nothing -> do
                 offset <- parseOffset style
-                pure (Nothing, Nothing, offset, Nothing)
+                fetch <- whenWordTok "FETCH" \tok -> do
+                    when (any (isNothing . offsetRowKeyword . locValue) offset) $
+                        throwParse ParseUnexpectedToken (locSpan tok) "OFFSET requires ROW or ROWS before FETCH"
+                    parseClickHouseFetch tok
+                when (isJust fetch || any (isJust . offsetRowKeyword . locValue) offset) rejectLimitAfterFetch
+                pure (Nothing, Nothing, offset, fetch)
     | otherwise = do
         let flexibleOffset = style `elem` [TailPostgreSQL, TailDuckDB]
         firstOffset <- if flexibleOffset then parseOffset style else pure Nothing
@@ -355,6 +393,15 @@ parsePagination style
                 | otherwise -> parseOffsetAfterLimit style limitClause
         pure (limitClause, Nothing, offset, fetch)
     where
+        rejectFetchAfterLimit = void $ whenWordTok "FETCH" \tok ->
+            throwParse ParseUnsupported (locSpan tok) "FETCH with a separate global LIMIT is not modeled"
+
+        rejectLimitAfterFetch = void $ whenWordTok "LIMIT" \tok ->
+            throwParse
+                ParseUnexpectedToken
+                (locSpan tok)
+                "cannot use a global LIMIT after OFFSET ROW(S) or FETCH"
+
         parseClickHouseLimit tok = do
             limitClause <- parseLimitClause
             offset <- parseOffsetAfterLimit style (Just limitClause)
@@ -378,17 +425,29 @@ parsePagination style
                     locatedSpanning (locSpan limit) ((locValue limit) {limitMode = LimitWithTies sp})
             pure (finished, offset)
 
-parseOffsetAfterLimit :: QueryTailStyle -> Maybe (Located LimitClause) -> P (Maybe (Located Expr))
+parseOffsetAfterLimit ::
+    QueryTailStyle -> Maybe (Located LimitClause) -> P (Maybe (Located OffsetClause))
 parseOffsetAfterLimit style = \case
-    Just (L _ lim) | not (limitCommaForm lim) -> parseOffset style
+    Just (L _ lim)
+        | not (limitCommaForm lim) ->
+            if style == TailClickHouse then parseOffsetWith (const (pure Nothing)) else parseOffset style
     _ -> pure Nothing
 
-parseOffset :: QueryTailStyle -> P (Maybe (Located Expr))
-parseOffset style = whenWord "OFFSET" do
+parseOffset :: QueryTailStyle -> P (Maybe (Located OffsetClause))
+parseOffset style = parseOffsetWith \expr -> do
+    let atom = style `elem` [TailPostgreSQL, TailDuckDB]
+    if atom || style == TailClickHouse
+        then do
+            rows <- matchAnyWordCI ["ROW", "ROWS"]
+            when atom $ traverse_ (const (requireRowCountAtom expr)) rows
+            pure (locSpan . fst <$> rows)
+        else pure Nothing
+
+parseOffsetWith :: (Located Expr -> P (Maybe ByteSpan)) -> P (Maybe (Located OffsetClause))
+parseOffsetWith parseRows = whenWordTok "OFFSET" \tok -> do
     expr <- parseExpr
-    when (style `elem` [TailPostgreSQL, TailDuckDB]) $
-        traverse_ (const (requireRowCountAtom expr)) =<< matchAnyWordCI ["ROW", "ROWS"]
-    pure expr
+    rows <- parseRows expr
+    locatedSpanning (locSpan tok) (OffsetClause expr rows)
 
 -- | Parse LIMIT forms; comma form is gated to dialects that support offset,count.
 parseLimitClause :: P (Located LimitClause)
@@ -452,28 +511,48 @@ parseFetchClause tok =
         FetchNone -> do
             dialect <- gets (dialectCanonicalName . psProfile)
             throwParse ParseUnsupported (locSpan tok) ("FETCH clause is not supported by " <> dialect)
-        FetchOnly -> parseFetch (expectWordCI "ONLY" $> False)
-        FetchOnlyOrWithTies -> parseFetch parseOnlyOrWithTies
+        FetchOnly -> parseFetchSyntax tok parseAnsiCount (expectWordCI "ONLY" $> Nothing)
+        FetchOnlyOrWithTies -> parseFetchSyntax tok parseAnsiCount parseOnlyOrWithTies
     where
-        parseFetch ending = do
-            firstOrNext <- matchAnyWordCI ["FIRST", "NEXT"]
-            when (isNothing firstOrNext) (unexpectedHere "expected FIRST or NEXT after FETCH")
+        parseAnsiCount _ = do
             rowKeyword <- maybe False (wordIn ["ROW", "ROWS"]) <$> currentHeadWord
             endKeyword <- (||) <$> wordIsAt 1 "ONLY" <*> wordIsAt 1 "WITH"
-            count <-
-                if rowKeyword && endKeyword
-                    then pure Nothing
-                    else do
-                        expr <- parseExpr
-                        requireRowCountAtom expr
-                        pure (Just expr)
-            rows <- matchAnyWordCI ["ROW", "ROWS"]
-            when (isNothing rows) (unexpectedHere "expected ROW or ROWS in FETCH")
-            ties <- ending
-            locatedSpanning (locSpan tok) (FetchClause count ties)
-        parseOnlyOrWithTies = evalContT do
-            onWord "ONLY" (pure False)
-            lift (expectWordsCI ["WITH", "TIES"] $> True)
+            if rowKeyword && endKeyword
+                then pure Nothing
+                else do
+                    expr <- parseExpr
+                    requireRowCountAtom expr
+                    pure (Just expr)
+
+parseClickHouseFetch :: SpannedToken -> P (Located FetchClause)
+parseClickHouseFetch tok = parseFetchSyntax tok parseCount parseOnlyOrWithTies
+    where
+        parseCount direction = do
+            when (asciiEqCI "FIRST" direction) $
+                void $ whenWordTok "NEXT" \next ->
+                    throwParse ParseUnexpectedToken (locSpan next) "cannot use FIRST and NEXT together"
+            Just <$> parseExpr
+
+parseFetchSyntax ::
+    SpannedToken ->
+    (ByteString -> P (Maybe (Located Expr))) ->
+    P (Maybe ByteSpan) ->
+    P (Located FetchClause)
+parseFetchSyntax tok parseCount ending = do
+    firstOrNext <- matchAnyWordCI ["FIRST", "NEXT"]
+    count <- maybe (unexpectedHere "expected FIRST or NEXT after FETCH") (parseCount . snd) firstOrNext
+    rows <- matchAnyWordCI ["ROW", "ROWS"]
+    when (isNothing rows) (unexpectedHere "expected ROW or ROWS in FETCH")
+    ties <- ending
+    locatedSpanning (locSpan tok) (FetchClause count ties)
+
+parseOnlyOrWithTies :: P (Maybe ByteSpan)
+parseOnlyOrWithTies = evalContT do
+    onWord "ONLY" (pure Nothing)
+    lift do
+        withTok <- expectWordCI "WITH"
+        _ <- expectWordCI "TIES"
+        pure (Just (locSpan withTok))
 
 -- PostgreSQL's select_fetch_first_value accepts c_expr and signed numeric
 -- literals. DuckDB also requires parentheses around compound expressions here.

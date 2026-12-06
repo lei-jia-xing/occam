@@ -59,6 +59,8 @@ module Occam.Frontend.AST.Query (
     LimitMode (..),
     queryHasLimitWithTies,
     LimitByClause (..),
+    OffsetClause (..),
+    queryHasFetchOrRowOffset,
     FetchClause (..),
     ForClause (..),
     ForStrength (..),
@@ -84,7 +86,7 @@ data Query = Query
     , queryOrderBy :: !(Maybe (Located QueryOrdering))
     , queryLimit :: !(Maybe (Located LimitClause))
     , queryLimitBy :: !(Maybe (Located LimitByClause))
-    , queryOffset :: !(Maybe (Located Expr))
+    , queryOffset :: !(Maybe (Located OffsetClause))
     , queryFetch :: !(Maybe (Located FetchClause))
     , queryFor :: ![Located ForClause]
     , querySettings :: !(Maybe (Located [Located SettingItem]))
@@ -148,7 +150,7 @@ queryOrderingItems = maybe [] (orderingItems . locValue) . queryOrderBy
 -- | ClickHouse @LIMIT ... [OFFSET ...] BY exprs@ per-group row-limit clause.
 data LimitByClause = LimitByClause
     { limitByLimit :: !(Located LimitClause)
-    , limitByOffset :: !(Maybe (Located Expr))
+    , limitByOffset :: !(Maybe (Located OffsetClause))
     , limitByExprs :: ![Located Expr]
     }
     deriving (Eq, Show)
@@ -549,12 +551,25 @@ queryHasLimitWithTies query =
         Just (LimitWithTies _) -> True
         _ -> False
 
--- | FETCH FIRST/NEXT clause.
-data FetchClause = FetchClause
-    { fetchCount :: !(Maybe (Located Expr))
-    , fetchWithTies :: !Bool
+-- | A keyword OFFSET. The containing span includes OFFSET and any ROW(S).
+data OffsetClause = OffsetClause
+    { offsetCount :: !(Located Expr)
+    , offsetRowKeyword :: !(Maybe ByteSpan)
     }
     deriving (Eq, Show)
+
+-- | FETCH FIRST/NEXT clause. Retain the WITH token for scope diagnostics.
+data FetchClause = FetchClause
+    { fetchCount :: !(Maybe (Located Expr))
+    , fetchWithTies :: !(Maybe ByteSpan)
+    }
+    deriving (Eq, Show)
+
+-- | Identify FETCH or a written ROW(S) offset separately from bare OFFSET.
+queryHasFetchOrRowOffset :: Query -> Bool
+queryHasFetchOrRowOffset q =
+    isJust (queryFetch q)
+        || any (isJust . offsetRowKeyword . locValue) (queryOffset q)
 
 -- | FOR or LOCK IN SHARE MODE locking clause.
 data ForClause = ForClause

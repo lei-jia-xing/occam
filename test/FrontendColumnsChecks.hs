@@ -330,6 +330,16 @@ assembleColumnsTests =
                 assertEqual "star keeps its positional projection" (Just "column-star-projection")
                     . targetBlocked
                     =<< findTarget targets "pick"
+        , testCase "ClickHouse OFFSET FETCH preserves source columns of a count subquery's star" $ do
+            let sql =
+                    "CREATE TABLE cfg(pad UInt8, n UInt8, extra UInt8) ENGINE=Memory;"
+                        <> "INSERT INTO cfg VALUES (8,1,3);"
+                        <> "SELECT number FROM numbers(4) ORDER BY number FETCH NEXT tupleElement((SELECT * FROM cfg),2) ROWS ONLY;"
+            (units, targets) <- parseAndAssemble ClickHouse sql
+            assertEqual "all statements parse" (replicate 3 Nothing) (map unitParseError units)
+            assertEqual "the tuple's first position cannot disappear" (Just "column-star-projection")
+                . targetBlocked
+                =<< findTarget targets "pad"
         , testCase "ClickHouse PASTE JOIN protects both physical inputs from column removal" $ do
             let sql =
                     "CREATE TABLE a(k UInt8, a_unused UInt8) ENGINE=Memory;"

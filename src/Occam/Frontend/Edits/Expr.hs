@@ -297,14 +297,16 @@ visitExpr visitQuery expr@(L sp node) = do
                 addExprEdit AggressiveExpr start end "0" "simplify-exists"
             visitQuery q
         AST.ExprSubquery q -> do
-            let replacement = case scalarLiteralSpan (locValue q) of
-                    Just litSp -> sliceAbs src (absTuple ctx litSp)
-                    Nothing -> do
-                        core <- plainSelect (locValue q)
-                        guard (isNothing (AST.selectFrom core))
-                        [L _ item] <- Just (AST.selectItems core)
-                        bytes <- sliceExpr ctx ti (AST.selectItemExpr item)
-                        pure ("(" <> bytes <> ")")
+            let replacement
+                    | ctxDialect ctx == ClickHouse && AST.queryHasFetchOrRowOffset (locValue q) = Nothing
+                    | otherwise = case scalarLiteralSpan (locValue q) of
+                        Just litSp -> sliceAbs src (absTuple ctx litSp)
+                        Nothing -> do
+                            core <- plainSelect (locValue q)
+                            guard (isNothing (AST.selectFrom core))
+                            [L _ item] <- Just (AST.selectItems core)
+                            bytes <- sliceExpr ctx ti (AST.selectItemExpr item)
+                            pure ("(" <> bytes <> ")")
             forM_ (exprSpan ctx ti expr) \(start, end) ->
                 forM_ replacement \repl ->
                     when (BS.length repl < end - start) $

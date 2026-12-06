@@ -241,6 +241,29 @@ tests =
             (_, spaced) <- firstUnitEdits ClickHouse False "SELECT ({x:Tuple(UInt8)}). 1;"
             _ <- requireEdit label spaced
             pure ()
+        , testCase "ClickHouse OFFSET FETCH deletes complete clauses without taking their neighbors" $ do
+            let base = "SELECT number FROM numbers(5) ORDER BY number"
+                skip = " OFFSET (2)/*skip*/ROWS"
+                cap = " FETCH NEXT (1)/*cap*/ROW WITH TIES"
+                settings = " SETTINGS max_threads=1;"
+                sql = base <> skip <> cap <> settings
+            (_, edits) <- firstUnitEdits ClickHouse False sql
+            forM_ [("remove-offset", base <> cap <> settings), ("remove-fetch", base <> skip <> settings)] \(label, expected) -> do
+                candidate <- requireEdit label edits >>= applyEdit sql
+                assertEqual "complete clause only" expected candidate
+                assertReparses ClickHouse sql label candidate
+            assertBool
+                "pagination uses its ordering"
+                (all (\e -> parserEditLabel e `notElem` ["remove-order_by", "remove-order_by_expression"]) edits)
+        , testCase "ClickHouse OFFSET FETCH does not promote away a row cap or erase scalar emptiness" $ do
+            (_, capped) <-
+                firstUnitEdits ClickHouse False "WITH t AS (SELECT 1) SELECT * FROM t FETCH FIRST 0 ROWS ONLY;"
+            assertBool
+                "CTE promotion would bypass FETCH"
+                (all ((/= "promote-cte-body") . parserEditLabel) capped)
+            forM_ ["OFFSET 1 ROWS", "FETCH FIRST 0 ROWS ONLY"] \tailSql -> do
+                (_, scalar) <- firstUnitEdits ClickHouse False ("SELECT (SELECT 42 " <> tailSql <> ");")
+                assertBool "scalar can be empty" (all ((/= "simplify-scalar-subquery") . parserEditLabel) scalar)
         , testCase "ClickHouse ORDER BY COLLATE list edits retain complete surviving sort terms" $ do
             let prefix = "SELECT id FROM t "
                 first = "s DESC NULLS FIRST COLLATE 'de'"

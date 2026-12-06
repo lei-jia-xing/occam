@@ -118,6 +118,7 @@ deriving instance Data JoinConstraint
 deriving instance Data LimitClause
 deriving instance Data LimitMode
 deriving instance Data LimitByClause
+deriving instance Data OffsetClause
 deriving instance Data FetchClause
 deriving instance Data ForClause
 deriving instance Data ForStrength

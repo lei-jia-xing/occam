@@ -795,9 +795,9 @@ visitQuery q = do
         let L _ lim = AST.limitByLimit lb
         visitLocatedExpr (AST.limitFirst lim)
         traverse_ visitLocatedExpr (AST.limitSecond lim)
-        traverse_ visitLocatedExpr (AST.limitByOffset lb)
+        traverse_ (visitLocatedExpr . AST.offsetCount . locValue) (AST.limitByOffset lb)
         traverse_ visitLocatedExpr (AST.limitByExprs lb)
-    traverse_ visitLocatedExpr (AST.queryOffset q)
+    traverse_ (visitLocatedExpr . AST.offsetCount . locValue) (AST.queryOffset q)
     forM_ (AST.queryFetch q) \(L _ f) -> traverse_ visitLocatedExpr (AST.fetchCount f)
     forM_ (AST.querySettings q) \(L _ items) ->
         traverse_ (visitLocatedExpr . AST.settingValue . locValue) items
@@ -1695,11 +1695,13 @@ extractViewLineage ::
 extractViewLineage ctx query mExplicitCols visitor excluded
     -- FILL can synthesize values, and collated sorts or tied limits can
     -- depend on aliases for expressions not read by a view consumer.
+    -- ANSI-style ClickHouse pagination also selects rows by these keys.
     -- Do not replace the complete reads with plain output-column lineage.
     | isJust (AST.queryWith query)
         || AST.queryHasOrderFill query
         || AST.queryHasOrderLocale query
         || AST.queryHasLimitWithTies query
+        || (ctxDialect ctx == ClickHouse && AST.queryHasFetchOrRowOffset query)
         || not (null (vsPositionalInputs visitor)) =
         ([], [])
     | AST.QueryBodySelect sc <- locValue (AST.queryBody query)
