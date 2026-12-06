@@ -179,6 +179,7 @@ readFactJson r =
             ReadSchema -> "schema"
             ReadRowCount -> "row_count"
             ReadRowExistence -> "row_existence"
+            ReadPositionalInput -> "positional_input"
         ]
 
 dataWriteJson :: DataWrite -> Value
@@ -297,6 +298,7 @@ barrierReasonName reason = case reason of
     WriteThroughViewBarrier -> "WriteThroughViewBarrier"
     OpaqueTriggerBodyBarrier -> "OpaqueTriggerBodyBarrier"
     DuckDBSampleOrderBarrier -> "DuckDBSampleOrderBarrier"
+    PositionalInputOrderBarrier -> "PositionalInputOrderBarrier"
     UnmodeledRelationSourceBarrier -> "UnmodeledRelationSourceBarrier"
     UnmodeledMergeEngineSourcesBarrier -> "UnmodeledMergeEngineSourcesBarrier"
 

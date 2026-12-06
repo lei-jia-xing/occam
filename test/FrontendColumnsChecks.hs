@@ -7,7 +7,7 @@ import Data.List (find)
 import Data.Text (Text)
 import Data.Text qualified as T
 import JoinContractFixtures qualified as Join
-import Occam.Core (Ident (..))
+import Occam.Core (CatalogOp (ReadOp), Ident (..), Name (..), SemanticFacts (factOps))
 import Occam.Facts (
     ColumnSite (..),
     ColumnSiteKind (..),
@@ -40,12 +40,16 @@ tests =
 -- ---------------------------------------------------------------------------
 
 parseAndAssemble :: SQLDialect -> ByteString -> IO ([StatementUnit], [ColumnTarget])
-parseAndAssemble dialect sql = do
+parseAndAssemble = parseAndAssembleWithSyntaxEdits True
+
+parseAndAssembleWithSyntaxEdits ::
+    Bool -> SQLDialect -> ByteString -> IO ([StatementUnit], [ColumnTarget])
+parseAndAssembleWithSyntaxEdits syntaxEdits dialect sql = do
     let opts =
             (defaultParseOptions dialect)
                 { parseColumnIR = True
                 , parseColumnBundles = True
-                , parseSyntaxEdits = True
+                , parseSyntaxEdits = syntaxEdits
                 }
     res <- parseSQL opts sql
     case res of
@@ -281,6 +285,52 @@ assembleColumnsTests =
             assertEqual "unreferenced column is still eligible" Nothing
                 . targetBlocked
                 =<< findTarget targets "unused"
+        , testCase "ClickHouse PASTE JOIN protects both physical inputs from column removal" $ do
+            let sql =
+                    "CREATE TABLE a(k UInt8, a_unused UInt8) ENGINE=Memory;"
+                        <> "CREATE TABLE b(z UInt8, b_rank UInt8) ENGINE=Memory;"
+                        <> "INSERT INTO a VALUES (1,2); INSERT INTO b VALUES (3,4);"
+                        <> "SELECT l.k,r.z FROM (SELECT k FROM a) l "
+                        <> "PASTE JOIN (SELECT z,b_rank FROM b ORDER BY 2) r;"
+            (_, targets) <- parseAndAssemble ClickHouse sql
+            forM_ ["a_unused", "b_rank"] $ \name ->
+                assertEqual "positional source is fenced" (Just "column-dependent-object")
+                    . targetBlocked
+                    =<< findTarget targets name
+        , testCase "ClickHouse PASTE JOIN disables local projection bundles that shift an ordinal sort" $ do
+            let sql op =
+                    "CREATE TABLE a(p UInt8) ENGINE=Memory;"
+                        <> "CREATE TABLE b(pad UInt8,z UInt8,k UInt8) ENGINE=Memory;"
+                        <> "INSERT INTO a VALUES (1); INSERT INTO b VALUES (2,3,4);"
+                        <> "WITH r(pad,z,k) AS (SELECT pad,z,k FROM b ORDER BY 2) SELECT a.p,r.z FROM a "
+                        <> op
+                        <> " JOIN r;"
+                aliases ts = [targetColumn t | t <- ts, targetTable t == Name [Ident "r"]]
+            (_, ordinary) <- parseAndAssemble ClickHouse (sql "CROSS")
+            (_, positional) <- parseAndAssemble ClickHouse (sql "PASTE")
+            assertEqual
+                "ordinary query has the CTE projection candidates"
+                [Ident "pad", Ident "z", Ident "k"]
+                (aliases ordinary)
+            assertEqual "no ordinal-shifting bundle for PASTE" [] (aliases positional)
+        , testCase "ClickHouse PASTE JOIN guards generator projection bundles with no read facts" $
+            forM_ [True, False] $ \syntaxEdits -> do
+                let assemble = parseAndAssembleWithSyntaxEdits syntaxEdits ClickHouse
+                    ordinarySql = Join.generatorOrdinalQuery "CROSS" True
+                (_, ordinary) <- assemble ordinarySql
+                (units, positional) <- assemble (Join.generatorOrdinalQuery "PASTE" True)
+                pad <- findTarget ordinary "pad"
+                assertEqual "ordinary CROSS still offers the CTE column bundle" Nothing (targetBlocked pad)
+                assertEqual
+                    "the candidate rewrites both ordinal lists"
+                    (Join.generatorOrdinalQuery "CROSS" False)
+                    (applySites ordinarySql pad)
+                assertEqual "the generator query really parsed" [Nothing] (map unitParseError units)
+                assertEqual
+                    "there are no physical relation reads"
+                    []
+                    [r | u <- units, Just f <- [unitFacts u], ReadOp r <- factOps (factSemantics f)]
+                assertEqual "PASTE must not offer the same ordinal-shifting bundle" [] positional
         , testCase "PostgreSQL JSONB existence operator blocks edits to composite columns" $
             forM_
                 [ "SELECT q.n, q.* ? 'x' FROM t AS q;"

@@ -238,6 +238,7 @@ data BarrierReason
     | WriteThroughViewBarrier
     | OpaqueTriggerBodyBarrier
     | DuckDBSampleOrderBarrier
+    | PositionalInputOrderBarrier
     | UnmodeledRelationSourceBarrier
     | UnmodeledMergeEngineSourcesBarrier
     deriving (Eq, Ord, Show)

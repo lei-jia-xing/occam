@@ -4,21 +4,17 @@ Emits exact-span clause, list, constraint, type, expression, and literal edits,
 including ClickHouse @PREWHERE@ / @SETTINGS@ and DuckDB @QUALIFY@ removals.
 -}
 module Occam.Frontend.Edits (
-    statementEdits,
+    statementEditPlan,
+    StatementEditPlan (..),
 ) where
 
-import Occam.Facts (ParserEdit)
 import Occam.Frontend.AST.Statement qualified as AST
-import Occam.Frontend.Context (AnalysisContext (..))
-import Occam.Frontend.Edits.Core (runEditM)
+import Occam.Frontend.Context (AnalysisContext)
+import Occam.Frontend.Edits.Core (StatementEditPlan (..), runEditM)
 import Occam.Frontend.Edits.Stmt (visitStatement)
 
-{- | Generate intra-statement 'ParserEdit' candidates for one parsed statement.
-
-Returns @[]@ when 'ctxSyntaxEdits' is 'False'. Respects 'ctxChunkEdits' for
-coarse-to-fine list-chunk edits.
+{- | Generate intra-statement edits and record whether a positional join was
+visited. With syntax edits off the traversal only reports the marker.
 -}
-statementEdits :: AnalysisContext -> AST.Statement -> [ParserEdit]
-statementEdits ctx stmt
-    | not (ctxSyntaxEdits ctx) = []
-    | otherwise = runEditM ctx (visitStatement stmt)
+statementEditPlan :: AnalysisContext -> AST.Statement -> StatementEditPlan
+statementEditPlan ctx stmt = runEditM ctx (visitStatement stmt)

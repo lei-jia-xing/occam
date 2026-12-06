@@ -715,6 +715,7 @@ tokenStartsBareAliasP mt = case mt of
                 "ASOF" -> pure (not (isSupported (qryJoinAsof qry)))
                 "SEMI" | isSupported (qryJoinSemiAnti qry) -> pure False
                 "ANTI" | isSupported (qryJoinSemiAnti qry) -> pure False
+                "PASTE" | isSupported (qryJoinClickHouseModifiers qry) -> pure False
                 _
                     | wordIn ["LOCAL", "ONLY"] upper && isSupported (qryJoinClickHouseModifiers qry) ->
                         not <$> clickHouseJoinFollows
@@ -743,6 +744,7 @@ clickHouseJoinFollows =
             , "RIGHT"
             , "FULL"
             , "CROSS"
+            , "PASTE"
             , "ARRAY"
             , "ALL"
             , "ANY"

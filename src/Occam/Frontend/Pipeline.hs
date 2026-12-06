@@ -34,7 +34,7 @@ import Occam.Frontend.Context (
     makeAnalysisContext,
     unwrapExplainAnalyze,
  )
-import Occam.Frontend.Edits (statementEdits)
+import Occam.Frontend.Edits (StatementEditPlan (..), statementEditPlan)
 import Occam.Frontend.Lexer (LexError (..), SpannedToken)
 import Occam.Frontend.Parser (ParseError (..), configureSqlMode, parseSplitUnits)
 import Occam.Frontend.Semantics (statementSemantics)
@@ -55,7 +55,7 @@ import Occam.Parser.Types (
     ParsedSQL (..),
     ParserError (..),
     ParserErrorKind (..),
-    SQLDialect (SQLite),
+    SQLDialect (ClickHouse, SQLite),
     ServerConfig (..),
  )
 import Occam.Parser.Validate (validateColumns)
@@ -99,23 +99,24 @@ parseFrontend options sql = do
             needsSemantics
                 && not hasLexError
                 && all (either (const False) (not . mayChangeRoutineDefinitions) . pendingResult) pending
-    units <- buildUnits options sql hasLexError pureTableEnabled pending
-    let rules = identifierRulesFor (parseDialect options) (parseServerConfig options)
+    built <- buildUnits options sql hasLexError pureTableEnabled pending
+    let units = map fst built
+        rules = identifierRulesFor (parseDialect options) (parseServerConfig options)
         rawColumns =
             if parseColumnBundles options && not (parseSpanOnly options)
                 then
                     assembleColumnsWith
                         sql
                         ( zipWith
-                            ( \unit p ->
+                            ( \(unit, positionalJoin) p ->
                                 ( unit
                                 , either
                                     (const Nothing)
-                                    (Just . PreParsedUnit profile rules (pendingTokens p))
+                                    (Just . PreParsedUnit profile rules (pendingTokens p) positionalJoin)
                                     (pendingResult p)
                                 )
                             )
-                            units
+                            built
                             pending
                         )
                 else []
@@ -216,7 +217,7 @@ buildUnits ::
     Bool ->
     Bool ->
     [PendingUnit] ->
-    Either ParserError [StatementUnit]
+    Either ParserError [(StatementUnit, Bool)]
 buildUnits options sql hasLexError pureTableEnabled = go 0 1 []
     where
         !sqlLen = BS.length sql
@@ -228,7 +229,7 @@ buildUnits options sql hasLexError pureTableEnabled = go 0 1 []
             | not (isUtf8Boundary sql start && isUtf8Boundary sql end) =
                 Left (ParserError ParserInvalidSourceRange "frontend returned a source range splitting UTF-8")
             | otherwise = do
-                mFacts <- analyzeUnit unit
+                (mFacts, positionalJoin) <- analyzeUnit unit
                 let !statement =
                         Core.Statement
                             (Core.StatementId idx)
@@ -245,14 +246,14 @@ buildUnits options sql hasLexError pureTableEnabled = go 0 1 []
                             , unitParseError = parseErr
                             , unitCannotProduceResult = cannotProduceResult
                             }
-                go end (idx + 1) (built : acc) rest
+                go end (idx + 1) ((built, positionalJoin) : acc) rest
             where
                 !start = pendingStart unit
                 !end = pendingEnd unit
 
         analyzeUnit unit
-            | parseSpanOnly options = Right Nothing
-            | Left _ <- pendingResult unit = Right Nothing
+            | parseSpanOnly options = Right (Nothing, False)
+            | Left _ <- pendingResult unit = Right (Nothing, False)
             | Right rawStmt <- pendingResult unit =
                 let !start = pendingStart unit
                     !end = pendingEnd unit
@@ -265,11 +266,15 @@ buildUnits options sql hasLexError pureTableEnabled = go 0 1 []
                             pureTableEnabled
                     stmt = unwrapExplainAnalyze rawStmt
                     sem = statementSemantics ctx stmt
+                    plan
+                        | ctxSyntaxEdits ctx || (ctxDialect ctx == ClickHouse && parseColumnBundles options) =
+                            statementEditPlan ctx stmt
+                        | otherwise = StatementEditPlan [] False
                     edits =
-                        (if ctxSyntaxEdits ctx then statementEdits ctx stmt else [])
+                        statementEditCandidates plan
                             ++ (if ctxColumnIR ctx then columnEdits ctx stmt else [])
                  in if all (validEdit start end) edits
-                        then Right (Just (StatementFacts sem edits))
+                        then Right (Just (StatementFacts sem edits), statementHasPositionalJoin plan)
                         else Left (ParserError ParserInvalidEditRange "frontend returned an invalid edit range")
 
         validEdit !unitStart !unitEnd edit =

@@ -39,7 +39,9 @@ import Occam.Frontend.Edits.Core (
     listEdits,
     markEditsTopProjection,
     markLastEditRecursiveIf,
+    markPositionalJoin,
     plainSelect,
+    protectIfPositionalJoin,
     sliceAbs,
  )
 import Occam.Frontend.Edits.Expr (exprSpan, visitExpr, visitWindowSpec)
@@ -92,7 +94,10 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     unless keepOrdering $
         forM_ (singleCteQuery q) (liftInnerQuery ctx qAbs "promote-cte-body")
     forM_ (plainDerivedQuery q) (liftInnerQuery ctx qAbs "unwrap-derived-query")
-    forM_ (AST.queryWith q) withClauseEdits
+    forM_ (AST.queryWith q) \clause -> do
+        when (ctxDialect ctx == ClickHouse) $
+            protectIfPositionalJoin (absTuple ctx (locSpan clause))
+        withClauseEdits clause
     unless keepOrdering do
         forM_ (AST.queryOrderBy q) \case
             L orderSpan AST.OrderByAll {} ->
@@ -150,9 +155,10 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     forM_ (AST.queryFetch q) \(L _ fc) ->
         traverse_ (visitExpr (visitQuery visitStmt False)) (AST.fetchCount fc)
     forM_ (AST.querySettings q) \(L setSp items) -> do
-        forM_ items (visitExpr (visitQuery visitStmt False) . AST.settingValue . locValue)
         let (s, e) = absTuple ctx setSp
-         in addClauseEdit SafeClause s e "" "remove-settings"
+        when (ctxDialect ctx == ClickHouse) (protectIfPositionalJoin (s, e))
+        forM_ items (visitExpr (visitQuery visitStmt False) . AST.settingValue . locValue)
+        addClauseEdit SafeClause s e "" "remove-settings"
 
 singleCteQuery :: AST.Query -> Maybe (Located AST.Query)
 singleCteQuery q
@@ -340,6 +346,8 @@ visitSelectCore visitStmt isTopProj bodySp core = do
         (bodyStart, _) = absTuple ctx bodySp
         visitQ = visitQuery visitStmt False
         fromItems = maybe [] AST.fromItems (AST.selectFrom core)
+        positionalInputs = maybe False AST.fromUsesPasteJoin (AST.selectFrom core)
+    when positionalInputs markPositionalJoin
     if isTopProj
         then
             markEditsTopProjection
@@ -355,16 +363,17 @@ visitSelectCore visitStmt isTopProj bodySp core = do
                     let (s, e) = absTuple ctx sp
                      in addClauseEdit SafeClause s e "" "remove-distinct"
                 _ -> pure ()
-    listEdits "remove-from-relation" fromItems (pure . tableRefSpan ctx ti)
-    forM_ fromItems \(L _ tr) -> do
-        let goJoins _ [] = pure ()
-            goJoins prevEnd (j : js) = case (prevEnd, joinEnd ctx ti j) of
-                (Just s, Just e) | s < e -> do
-                    unless (AST.joinContainsSpecialMatch (locValue j)) $
-                        addEditBytes s e "" EditList "remove-join"
-                    goJoins (Just e) js
-                _ -> pure ()
-        goJoins (snd <$> tableFactorSpan ctx ti tr) (AST.tableRefJoins tr)
+    unless positionalInputs do
+        listEdits "remove-from-relation" fromItems (pure . tableRefSpan ctx ti)
+        forM_ fromItems \(L _ tr) -> do
+            let goJoins _ [] = pure ()
+                goJoins prevEnd (j : js) = case (prevEnd, joinEnd ctx ti j) of
+                    (Just s, Just e) | s < e -> do
+                        unless (AST.joinContainsSpecialMatch (locValue j)) $
+                            addEditBytes s e "" EditList "remove-join"
+                        goJoins (Just e) js
+                    _ -> pure ()
+            goJoins (snd <$> tableFactorSpan ctx ti tr) (AST.tableRefJoins tr)
     forM_ (AST.selectWhere core) \sel ->
         markLastEditRecursiveIf
             (\preds -> maybe False (`elem` preds) (exprSpan ctx ti sel))
@@ -379,7 +388,9 @@ visitSelectCore visitStmt isTopProj bodySp core = do
         AST.SelectDistinctOn exprs -> mapM_ (visitExpr visitQ) exprs
         _ -> pure ()
     forM_ (AST.selectItems core) (visitExpr visitQ . AST.selectItemExpr . locValue)
-    mapM_ (visitTableRef visitQ) fromItems
+    -- Editing an input (including its ORDER BY, LIMIT, or settings) can
+    -- change how its rows align, even if its edited columns are not projected.
+    unless positionalInputs (mapM_ (visitTableRef visitQ) fromItems)
     forM_ (AST.selectPrewhere core) (visitExpr visitQ . locValue)
     traverse_ (visitExpr visitQ) (AST.selectWhere core)
     mapM_ (visitGroupByItem (visitExpr visitQ)) (AST.selectGroupBy core)

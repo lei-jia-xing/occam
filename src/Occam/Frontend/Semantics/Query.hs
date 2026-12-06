@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.Query (
     runAnalysisVisitor,
     visitorRelations,
     visitorReads,
+    visitorViewSources,
     visitorTypeNames,
     updateVisitorReads,
     hasUnmodeledRelation,
@@ -148,6 +149,7 @@ data VisitorState = VisitorState
     , vsUnmodeledRelationSpans :: ![ByteSpan]
     , vsUnmodeledTableSource :: !Bool
     , vsDuckDBTableSample :: !Bool
+    , vsPositionalInputs :: ![ByteSpan]
     , vsHasFunction :: !Bool
     , vsIgnoredFunctionRoots :: ![ByteSpan]
     , vsIgnoredRelationSpans :: ![ByteSpan]
@@ -185,6 +187,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsUnmodeledRelationSpans = []
         , vsUnmodeledTableSource = False
         , vsDuckDBTableSample = False
+        , vsPositionalInputs = []
         , vsHasFunction = False
         , vsIgnoredFunctionRoots = ignoredFnRoots
         , vsIgnoredRelationSpans = []
@@ -895,6 +898,8 @@ visitTableRefFrom mLeftStart ref = do
 visitJoin :: SQLDialect -> Int -> Int -> Located AST.JoinClause -> VisitM ()
 visitJoin dialect nested leftStart (L sp j) = do
     scope <- currentAliasScope
+    when (nested == 0 && AST.joinKind j == AST.JoinPaste) $
+        modify' (\s -> s {vsPositionalInputs = ByteSpan leftStart (spanEnd sp) : vsPositionalInputs s})
     case AST.joinRightInput j of
         AST.JoinOutputTable (L _ rhs) ->
             visitTableRef rhs >> visitConstraint [scope]
@@ -1335,11 +1340,43 @@ visitorReads st excluded mode =
             if mode `elem` [Core.ReadRowCount, Core.ReadRowExistence]
                 then []
                 else relationColumns ref usage (vsColumns st) wholeRows (vsAliases st)
-       in Core.ReadFact ref mode cols (relOnly usage)
+       in Core.ReadFact ref (inputReadMode mode positional usage) cols (relOnly usage)
     | (ref, usage) <- visitorRelations st excluded
     ]
     where
         wholeRows = visitorWholeRows st
+        positional = isPositionalInput st
+
+{- | Ordinary views bind source schemas at definition, but save positional
+evaluation requirements for when the view is actually read.
+-}
+visitorViewSources :: VisitorState -> [ByteSpan] -> [Core.ReadFact]
+visitorViewSources st excluded =
+    [ if Core.readMode r == Core.ReadPositionalInput then r else r {Core.readMode = Core.ReadSchema}
+    | r <- visitorReads st excluded Core.ReadData
+    ]
+
+{- | Inputs are both sides of PASTE up to its right factor, including reads
+within derived tables. A participating CTE may depend on other CTEs outside
+those spans; preserve the reads of this statement rather than guessing that
+binding's transitive query lineage.
+-}
+isPositionalInput :: VisitorState -> RelationUse -> Bool
+isPositionalInput st
+    | null scopes = const False
+    | any (\u -> relIsCte u && inside u) (vsRelations st) = const True
+    | otherwise = inside
+    where
+        scopes = vsPositionalInputs st
+        inside usage =
+            let ByteSpan start end = relSpan usage
+             in relSpan usage == ByteSpan 0 0
+                    || any (\(ByteSpan a b) -> a <= start && end <= b) scopes
+
+inputReadMode :: Core.ReadMode -> (RelationUse -> Bool) -> RelationUse -> Core.ReadMode
+inputReadMode mode positional usage
+    | mode /= Core.ReadSchema && positional usage = Core.ReadPositionalInput
+    | otherwise = mode
 
 -- | Deduplicated user type\/domain names collected from casts and special built-in types.
 visitorTypeNames :: VisitorState -> [Core.Name]
@@ -1352,12 +1389,13 @@ updateVisitorReads st excluded targetSpans isAll mode =
     mapMaybe build (visitorRelations st excluded)
     where
         wholeRows = visitorWholeRows st
+        positional = isPositionalInput st
         build (ref, usage) =
             let isWholeRow = relationWholeRow ref usage wholeRows (vsAliases st)
                 cols = relationColumns ref usage (vsColumns st) wholeRows (vsAliases st)
              in if isAll && relSpan usage `elem` targetSpans && null cols && not isWholeRow
                     then Nothing
-                    else Just (Core.ReadFact ref mode cols (relOnly usage))
+                    else Just (Core.ReadFact ref (inputReadMode mode positional usage) cols (relOnly usage))
 
 -- ---------------------------------------------------------------------------
 -- Query Output Columns, Read Modes, SELECT INTO, and View Lineage
@@ -1568,7 +1606,10 @@ extractViewLineage ctx query mExplicitCols visitor excluded
     -- FILL can synthesize values, and tied limits select rows based on sort
     -- keys (including aliases for expressions not read by a view consumer).
     -- Do not replace the complete reads with plain output-column lineage.
-    | isJust (AST.queryWith query) || AST.queryHasOrderFill query || AST.queryHasLimitWithTies query =
+    | isJust (AST.queryWith query)
+        || AST.queryHasOrderFill query
+        || AST.queryHasLimitWithTies query
+        || not (null (vsPositionalInputs visitor)) =
         ([], [])
     | AST.QueryBodySelect sc <- locValue (AST.queryBody query)
     , Just (AST.FromClause fromRefs) <- AST.selectFrom sc

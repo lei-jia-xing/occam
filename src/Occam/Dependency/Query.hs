@@ -444,13 +444,17 @@ relationReadDeps session catalog key mode columns only =
                 Set.unions
                     [ go seen' sourceKey sourceMode neededCols
                     | (sourceKey, neededCols) <-
-                        Map.toList (viewSourceRequirements session catalog (relationKeyTemp viewKey) relation currentCols)
+                        Map.toList (viewSourceRequirements session catalog (relationKeyTemp viewKey) relation viewCols)
                     , Map.member sourceKey (catalogRelations catalog)
                     ]
             where
                 sourceMode
                     | currentMode == ReadSchema && viewSourcesBound session (relKind relation) = ReadSchema
+                    | currentMode == ReadPositionalInput = ReadPositionalInput
                     | otherwise = ReadData
+                viewCols
+                    | currentMode == ReadPositionalInput = Nothing
+                    | otherwise = currentCols
         -- Child relations contribute rows to parent reads unless ONLY is set.
         childReadDeps seen' current currentMode currentCols
             | only = Set.empty
@@ -469,15 +473,16 @@ readModeDataDeps session catalog current relation mode cols = case mode of
     ReadSchema -> Set.empty
     ReadRowCount -> relCardinalityWrites relation
     ReadRowExistence -> relCardinalityWrites relation
+    ReadPositionalInput -> allData
     ReadData -> case cols of
-        Nothing ->
-            relDataWrites relation
-                `Set.union` Set.unions (Map.elems (relColumnWrites relation))
+        Nothing -> allData
         Just cs
             | Set.null cs -> relDataWrites relation
             | otherwise ->
                 relDataWrites relation
                     `Set.union` relationColumnWriteDeps session catalog current relation (Set.toList cs)
+    where
+        allData = relDataWrites relation `Set.union` Set.unions (Map.elems (relColumnWrites relation))
 
 -- | Transitive dependency edges required to perform a DML write on @key@.
 relationWriteDeps ::

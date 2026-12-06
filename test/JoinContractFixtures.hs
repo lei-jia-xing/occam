@@ -9,6 +9,7 @@ module JoinContractFixtures (
     filteringQuery,
     groupedSetup,
     groupedQuery,
+    generatorOrdinalQuery,
     script,
 ) where
 
@@ -62,6 +63,22 @@ groupedSetup =
 groupedQuery :: ByteString
 groupedQuery =
     "SELECT a.id FROM a SEMI JOIN (b INNER JOIN c ON b.inner_key=c.inner_key) g ON a.id=g.k;"
+
+-- | Removing the first CTE column changes which value ORDER BY 2 sorts.
+generatorOrdinalQuery :: ByteString -> Bool -> ByteString
+generatorOrdinalQuery joinKind keepPad =
+    "WITH r("
+        <> names
+        <> ") AS (SELECT "
+        <> columns
+        <> " FROM numbers(2) ORDER BY 2) "
+        <> "SELECT l.number,r.z FROM numbers(2) l "
+        <> joinKind
+        <> " JOIN r "
+        <> "ORDER BY l.number SETTINGS max_threads=1;"
+    where
+        names = if keepPad then "pad,z,k" else "z,k"
+        columns = (if keepPad then "number AS pad," else "") <> "number+21 AS z,2-number AS k"
 
 script :: [ByteString] -> ByteString -> ByteString
 script setup query = BSC.unlines (setup ++ [query])

@@ -1238,7 +1238,7 @@ parseTableRefWithJoins allowJoins = withLocated do
                             || (isSupported (qryJoinPositional qryGram) && asciiEqCI "POSITIONAL" w)
                             || (isSupported (qryJoinAsof qryGram) && asciiEqCI "ASOF" w)
                             || (isSupported (qryJoinSemiAnti qryGram) && wordIn ["SEMI", "ANTI"] w)
-                            || (isSupported (qryJoinClickHouseModifiers qryGram) && wordIn ["ALL", "ANY", "SEMI", "ANTI"] w)
+                            || (isSupported (qryJoinClickHouseModifiers qryGram) && wordIn ["ALL", "ANY", "SEMI", "ANTI", "PASTE"] w)
 
 {- | Function suffix before its alias; unrelated WITH clauses stay with
 the surrounding statement (for instance CREATE TABLE AS ... WITH DATA).
@@ -1356,6 +1356,9 @@ parseJoinClause = withLocated do
         parseConstraint False JoinPositional = do
             rejectJoinConstraint ["ON", "USING"] "POSITIONAL JOIN does not accept ON/USING"
             pure Nothing
+        parseConstraint False JoinPaste = do
+            rejectJoinConstraint ["ON", "USING"] "PASTE JOIN does not accept ON/USING"
+            pure Nothing
         parseConstraint False JoinCross = do
             crossConstraint <- allowSupport (qryJoinCrossAllowsConstraint . gramQuery)
             if crossConstraint
@@ -1391,6 +1394,7 @@ parseJoinClause = withLocated do
             JoinAsof _ -> True
             JoinCross -> False
             JoinPositional -> False
+            JoinPaste -> False
             JoinArray _ -> False
 
 -- ClickHouse allows one explicit strictness before or after the direction,
@@ -1421,11 +1425,16 @@ parseClickHouseJoinOperator = do
                 throwParse ParseUnsupported (locSpan s) "specify ClickHouse JOIN strictness only once"
             let strictness = before <|> after
                 kind = fromMaybe (implicitDirection (locValue <$> strictness)) direction
+            when (kind == JoinPaste) $
+                forM_ natural \tok ->
+                    throwParse ParseUnexpectedToken (locSpan tok) "PASTE JOIN does not accept NATURAL"
             forM_ strictness \(L sp s) -> do
                 when isNatural $
                     throwParse ParseUnexpectedToken sp "NATURAL JOIN does not support join strictness"
                 when (kind == JoinCross) $
                     throwParse ParseUnexpectedToken sp "CROSS JOIN does not support join strictness"
+                when (kind == JoinPaste) $
+                    throwParse ParseUnexpectedToken sp "PASTE JOIN does not support join strictness"
                 when (s `elem` [JoinStrictSemi, JoinStrictAnti] && kind `notElem` [JoinLeft, JoinRight]) $
                     throwParse ParseUnexpectedToken sp "ClickHouse SEMI/ANTI JOIN requires LEFT or RIGHT"
                 when (s == JoinStrictAny && kind == JoinFull) $
@@ -1459,6 +1468,7 @@ parseClickHouseJoinOperator = do
                 , ("RIGHT", JoinRight)
                 , ("FULL", JoinFull)
                 , ("CROSS", JoinCross)
+                , ("PASTE", JoinPaste)
                 ]
                 \(keyword, kind) -> onWord keyword (pure (Just kind))
             pure Nothing

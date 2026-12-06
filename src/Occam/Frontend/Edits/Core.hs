@@ -3,6 +3,7 @@ module Occam.Frontend.Edits.Core (
     EditEnv (..),
     EditM,
     runEditM,
+    StatementEditPlan (..),
     askCtx,
     askTokens,
     askSource,
@@ -19,6 +20,8 @@ module Occam.Frontend.Edits.Core (
     markEditsTopProjection,
     addRecursivePredicateSpans,
     markLastEditRecursiveIf,
+    markPositionalJoin,
+    protectIfPositionalJoin,
 
     -- * List, chunk, clause, and type helpers
     listEdits,
@@ -65,16 +68,32 @@ data EditEnv = EditEnv
     -- ^ Reversed accumulator of emitted edits.
     , editRecursivePreds :: ![(Int, Int)]
     -- ^ Absolute @(start, end)@ spans of predicates inside recursive CTE members.
+    , editHasPositionalJoin :: !Bool
+    , editPositionalRanges :: ![(Int, Int)]
     }
 
 -- | Strict state monad collecting intra-statement 'ParserEdit' candidates.
 type EditM = State EditEnv
 
+{- | Both outputs of the existing AST traversal. The positional join marker
+also protects projection bundles, even when no base-table reads exist.
+-}
+data StatementEditPlan = StatementEditPlan
+    { statementEditCandidates :: [ParserEdit]
+    , statementHasPositionalJoin :: !Bool
+    }
+
 -- | Execute an 'EditM' traversal for a single statement unit.
-runEditM :: AnalysisContext -> EditM () -> [ParserEdit]
-runEditM ctx action =
-    reverse (editAcc (execState action initialEnv))
+runEditM :: AnalysisContext -> EditM () -> StatementEditPlan
+runEditM ctx action = StatementEditPlan (reverse candidates) (editHasPositionalJoin finalEnv)
     where
+        finalEnv = execState action initialEnv
+        candidates
+            | editHasPositionalJoin finalEnv = filter outside (editAcc finalEnv)
+            | otherwise = editAcc finalEnv
+        outside edit =
+            not
+                (any (\(s, e) -> parserEditStart edit < e && s < parserEditEnd edit) (editPositionalRanges finalEnv))
         !tokIdx = buildTokenIndex (ctxAstSpanShift ctx) (ctxUnitTokens ctx)
         initialEnv =
             EditEnv
@@ -82,7 +101,21 @@ runEditM ctx action =
                 , editTokens = tokIdx
                 , editAcc = []
                 , editRecursivePreds = []
+                , editHasPositionalJoin = False
+                , editPositionalRanges = []
                 }
+
+{- | Register a real PASTE reached by the ordinary edit traversal, including
+when it occurs in a scalar subquery.
+-}
+markPositionalJoin :: EditM ()
+markPositionalJoin = modify' (\s -> s {editHasPositionalJoin = True})
+
+{- | Preserve CTE and settings spans of this statement if a PASTE uses row
+order. We do not guess which containing CTEs contribute to a nested input.
+-}
+protectIfPositionalJoin :: (Int, Int) -> EditM ()
+protectIfPositionalJoin range = modify' (\s -> s {editPositionalRanges = range : editPositionalRanges s})
 
 {-# INLINE askCtx #-}
 askCtx :: EditM AnalysisContext

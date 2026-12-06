@@ -160,6 +160,49 @@ tests =
                     [" CROSS JOIN b"]
                     (map (sliceEdit sql) removals)
                 forM_ removals $ \edit -> applyEdit sql edit >>= assertReparses ClickHouse sql "remove-join"
+        , testCase "ClickHouse PASTE JOIN protects input order and lets the output ORDER edit stand alone" $ do
+            let sql =
+                    "WITH r AS (SELECT z FROM b ORDER BY rk, z LIMIT 2) "
+                        <> "SELECT l.p,r.z FROM (SELECT p FROM a ORDER BY lk LIMIT 3) l "
+                        <> "PASTE JOIN r ORDER BY l.p SETTINGS max_threads=1;"
+            (_, edits) <- firstUnitEdits ClickHouse False sql
+            let order = filter ((== "remove-order_by") . parserEditLabel) edits
+            assertEqual
+                "only the output order is editable"
+                ["ORDER BY l.p"]
+                (map (BSC.dropWhile (== ' ') . sliceEdit sql) order)
+            assertBool
+                "no input or input-ordering clause is removable"
+                ( not
+                    ( any
+                        ( ( `elem`
+                                ["remove-join", "remove-order_by_expression", "remove-limit", "remove-with", "remove-settings"]
+                          )
+                            . parserEditLabel
+                        )
+                        edits
+                    )
+                )
+            forM_ order $ \edit -> applyEdit sql edit >>= assertReparses ClickHouse sql "remove-order_by"
+        , testCase "ClickHouse PASTE JOIN protects the preceding comma and CROSS inputs" $ do
+            let sql = "SELECT a.p FROM a, b CROSS JOIN c PASTE JOIN d;"
+            (_, edits) <- firstUnitEdits ClickHouse False sql
+            assertBool
+                "the aligned FROM block cannot be shortened one input at a time"
+                (not (any ((`elem` ["remove-join", "remove-from-relation"]) . parserEditLabel) edits))
+        , testCase "a scalar PASTE JOIN protects its containing CTE and settings" $ do
+            let sql =
+                    "WITH l AS (SELECT p FROM a ORDER BY id DESC) "
+                        <> "SELECT (SELECT l.p FROM l PASTE JOIN b LIMIT 1) SETTINGS max_threads=1;"
+            (_, edits) <- firstUnitEdits ClickHouse False sql
+            assertBool
+                "scalar traversal protects WITH expansion, ORDER BY, and settings"
+                ( not
+                    ( any
+                        ((`elem` ["remove-with", "remove-order_by", "remove-settings", "promote-cte-body"]) . parserEditLabel)
+                        edits
+                    )
+                )
         , testCase "PostgreSQL JSONB existence operator edits keep complete operands" $ do
             let sql = "SELECT id FROM t WHERE doc->'outer'?key::text AND enabled ORDER BY id;"
             (_, edits) <- firstUnitEdits PostgreSQL False sql
