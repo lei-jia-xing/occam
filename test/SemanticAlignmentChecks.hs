@@ -109,6 +109,7 @@ tests extraOracles =
           , clickhouseOptimizeDedupModelTests
           , clickhouseOptimizeClusterModelTests
           , clickhouseTypedParameterModelTests
+          , clickhouseOffsetFetchModelTests
           , clickhouseCollationModelTests
           , clickhouseLightweightDmlModelTests
           ]
@@ -3221,6 +3222,41 @@ clickhouseCollationScript mutation locale =
                 <> " LIMIT 1;"
            , "SELECT id FROM chosen ORDER BY id;"
            ]
+
+clickhouseOffsetFetchViewScript :: [ByteString]
+clickhouseOffsetFetchViewScript =
+    [ "CREATE TABLE src(id UInt8, rank UInt8) ENGINE=MergeTree ORDER BY id SETTINGS enable_block_number_column=1,enable_block_offset_column=1;"
+    , "INSERT INTO src VALUES (1,1),(2,2),(3,3),(4,4);"
+    , "CREATE TABLE skips(o UInt8) ENGINE=Memory;"
+    , "INSERT INTO skips VALUES (0);"
+    , "CREATE TABLE caps(n UInt8) ENGINE=Memory;"
+    , "INSERT INTO caps VALUES (1);"
+    , "CREATE TABLE unrelated(z UInt8) ENGINE=Memory;"
+    , "CREATE VIEW paged AS SELECT id,rank AS page_key FROM src ORDER BY page_key OFFSET (SELECT max(o) FROM skips) ROWS FETCH NEXT (SELECT max(n) FROM caps) ROWS ONLY;"
+    , "UPDATE src SET rank=0 WHERE id=4;"
+    , "INSERT INTO skips VALUES (1);"
+    , "INSERT INTO caps VALUES (2);"
+    , "SELECT id FROM paged ORDER BY id;"
+    ]
+
+clickhouseOffsetFetchModelTests :: TestTree
+clickhouseOffsetFetchModelTests =
+    testCase "ClickHouse OFFSET FETCH preserves ordering and both live bounds through a view" $ do
+        let stmts = clickhouseOffsetFetchViewScript
+        (parsed, graph, deps, _) <- parseAndSlice ClickHouse (BSC.unlines stmts) (length stmts)
+        assertEqual
+            "all statements parse"
+            (replicate (length stmts) Nothing)
+            (map unitParseError (parsedUnits parsed))
+        assertBool "no new global barrier" (not (graphHasGlobalBarrier graph))
+        assertEqual
+            "keeps live ordering and later writes to both bounds, omits unrelated table"
+            (IntSet.fromList ([1 .. 6] ++ [8 .. 12]))
+            deps
+        facts <- singleUnitFacts parsed 8
+        case [v | DefineViewOp v <- factOps facts] of
+            [view] -> assertEqual "does not narrow to id and lose sort alias inputs" [] (viewColumnLineage view)
+            other -> assertFailure (show other)
 
 clickhouseTypedParameterModelTests :: TestTree
 clickhouseTypedParameterModelTests =

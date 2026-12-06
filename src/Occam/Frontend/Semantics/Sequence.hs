@@ -371,7 +371,7 @@ visitQuerySeq ctx q st0 =
                 (AST.queryOrderExpressions q)
         st4 = maybe st3 (\(L _ lim) -> visitLimitSeq lim st3) (AST.queryLimit q)
         st4b = maybe st4 (\(L _ lb) -> visitLimitBySeq lb st4) (AST.queryLimitBy q)
-        st5 = maybe st4b (\(L s e) -> visitExprSeq ctx s e st4b) (AST.queryOffset q)
+        st5 = maybe st4b (flip visitOffsetSeq st4b . locValue) (AST.queryOffset q)
         st6 = maybe st5 (\(L _ f) -> visitFetchSeq f st5) (AST.queryFetch q)
      in maybe
             st6
@@ -380,9 +380,11 @@ visitQuerySeq ctx q st0 =
             )
             (AST.querySettings q)
     where
+        visitOffsetSeq off acc = case AST.offsetCount off of
+            L s e -> visitExprSeq ctx s e acc
         visitLimitBySeq lb acc =
             let a1 = visitLimitSeq (locValue (AST.limitByLimit lb)) acc
-                a2 = maybe a1 (\(L s e) -> visitExprSeq ctx s e a1) (AST.limitByOffset lb)
+                a2 = maybe a1 (flip visitOffsetSeq a1 . locValue) (AST.limitByOffset lb)
              in Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a) a2 (AST.limitByExprs lb)
         visitWithSeq w =
             Foldable.foldl'

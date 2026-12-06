@@ -198,13 +198,13 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
                 & collectLocatedExprs depth (AST.queryOrderExpressions q)
                 & maybe id (collectLimit depth . locValue) (AST.queryLimit q)
                 & maybe id (collectLimitBy depth . locValue) (AST.queryLimitBy q)
-                & maybe id (collectLocatedExpr depth) (AST.queryOffset q)
+                & maybe id (collectLocatedExpr depth . AST.offsetCount . locValue) (AST.queryOffset q)
                 & collectFetch depth (AST.queryFetch q)
                 & maybe id (collectSettings depth . locValue) (AST.querySettings q)
 
         collectLimitBy depth lb acc =
             collectLimit depth (locValue (AST.limitByLimit lb)) acc
-                & maybe id (collectLocatedExpr depth) (AST.limitByOffset lb)
+                & maybe id (collectLocatedExpr depth . AST.offsetCount . locValue) (AST.limitByOffset lb)
                 & collectLocatedExprs depth (AST.limitByExprs lb)
 
         collectFetch depth mFetch acc = case mFetch of

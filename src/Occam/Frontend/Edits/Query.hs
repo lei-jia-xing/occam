@@ -65,7 +65,6 @@ import Occam.Frontend.Edits.Tokens (
     querySourceScope,
     selectScope,
     tokenIndexAt,
-    topLevelKeyword,
     valuesRowSpans,
  )
 import Occam.Frontend.Lexer (Token (..))
@@ -99,7 +98,10 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     let ByteSpan unitStart unitEnd = ctxUnitSpan ctx
         qAbs = absTuple ctx qSp
         mQueryScope = querySourceScope unitStart unitEnd ti qAbs
-    let keepOrdering = AST.queryHasOrderFill q || AST.queryHasLimitWithTies q
+    let keepOrdering =
+            AST.queryHasOrderFill q
+                || AST.queryHasLimitWithTies q
+                || (ctxDialect ctx == ClickHouse && AST.queryHasFetchOrRowOffset q)
         hasLocalBindings =
             ctxDialect ctx == ClickHouse
                 && any (any (bindsQueryParameter . locValue) . locValue) (AST.querySettings q)
@@ -139,16 +141,8 @@ visitQuery visitStmt isTopProj (L qSp q) = do
             unless promoteAll $
                 listEdits "remove-order_by_expression" orderBy (pure . itemSpan)
     limitAndOffsetEdits mQueryScope (AST.queryLimit q) (AST.queryOffset q)
-    forM_ (AST.queryFetch q) \(L _ fetch) ->
-        forM_ mQueryScope \scope ->
-            forM_ (fetchSourceSpan ctx ti fetch scope) \body ->
-                clauseEditComplete
-                    SafeClause
-                    "FETCH"
-                    body
-                    scope
-                    ["FOR", "LOCK", "SETTINGS", "FORMAT"]
-                    "remove-fetch"
+    forM_ (AST.queryFetch q) \fetch ->
+        removePaginationClause (locSpan fetch) "remove-fetch"
     case AST.queryBody q of
         L bodySp (AST.QueryBodyValues rows)
             | length rows > 1 ->
@@ -171,9 +165,11 @@ visitQuery visitStmt isTopProj (L qSp q) = do
         let L _ lc = AST.limitByLimit lb
         visitExpr (visitQuery visitStmt False) (AST.limitFirst lc)
         traverse_ (visitExpr (visitQuery visitStmt False)) (AST.limitSecond lc)
-        traverse_ (visitExpr (visitQuery visitStmt False)) (AST.limitByOffset lb)
+        traverse_
+            (visitExpr (visitQuery visitStmt False) . AST.offsetCount . locValue)
+            (AST.limitByOffset lb)
         mapM_ (visitExpr (visitQuery visitStmt False)) (AST.limitByExprs lb)
-    traverse_ (visitExpr (visitQuery visitStmt False)) (AST.queryOffset q)
+    traverse_ (visitExpr (visitQuery visitStmt False) . AST.offsetCount . locValue) (AST.queryOffset q)
     forM_ (AST.queryFetch q) \(L _ fc) ->
         traverse_ (visitExpr (visitQuery visitStmt False)) (AST.fetchCount fc)
     forM_ (AST.querySettings q) \(L setSp items) -> do
@@ -249,7 +245,7 @@ visitWithClause visitStmt (L _ withClause) =
 limitAndOffsetEdits ::
     Maybe (Int, Int) ->
     Maybe (Located AST.LimitClause) ->
-    Maybe (Located AST.Expr) ->
+    Maybe (Located AST.OffsetClause) ->
     EditM ()
 limitAndOffsetEdits Nothing _ _ = pure ()
 limitAndOffsetEdits (Just (scopeStart, scopeEnd)) mLimit mOffset = do
@@ -283,9 +279,8 @@ limitAndOffsetEdits (Just (scopeStart, scopeEnd)) mLimit mOffset = do
                     mLimit >>= \(L clauseSpan lim) -> do
                         (start, end) <- exprSpan ctx ti (AST.limitFirst lim)
                         pure (start, if isPercent then snd (absTuple ctx clauseSpan) else end)
-                offsetRange = mOffset >>= exprSpan ctx ti
                 limitTok = limitRange >>= \(s, _) -> keywordBefore ti "LIMIT" scopeStart s
-                offsetTok = offsetRange >>= \(s, _) -> keywordBefore ti "OFFSET" scopeStart s
+                offsetStart = fst . absTuple ctx . locSpan <$> mOffset
                 tokenAfter end =
                     let !afterIdx = partitionPoint (\t -> spanStart (locSpan t) < end) (tiTokens ti)
                      in snd <$> nextSignificant ti afterIdx (BS.length src)
@@ -297,30 +292,24 @@ limitAndOffsetEdits (Just (scopeStart, scopeEnd)) mLimit mOffset = do
                     | otherwise = precedingSpace src (spanStart (locSpan tok))
             forM_ limitTok \tok -> do
                 let end0 = maybe scopeEnd snd limitRange
-                    endPos = case offsetTok of
-                        Just off
-                            | not isPercent
-                            , spanStart (locSpan off) > spanStart (locSpan tok) ->
-                                precedingSpace src (spanStart (locSpan off))
+                    endPos = case offsetStart of
+                        Just off | not isPercent, off > spanStart (locSpan tok) -> precedingSpace src off
                         _ -> end0
                 addClauseEdit SafeClause (deletionStart tok endPos) endPos "" "remove-limit"
-            forM_ ((,) <$> offsetTok <*> offsetRange) \(tok, (_, offEnd)) -> do
-                let endPos = case tokenAfter offEnd of
-                        Just nextTok
-                            | isWordCI "ROW" nextTok || isWordCI "ROWS" nextTok ->
-                                spanEnd (locSpan nextTok)
-                        _ -> offEnd
-                addClauseEdit SafeClause (deletionStart tok endPos) endPos "" "remove-offset"
+            forM_ mOffset \off -> removePaginationClause (locSpan off) "remove-offset"
 
-fetchSourceSpan ::
-    AnalysisContext -> TokenIndex -> AST.FetchClause -> (Int, Int) -> Maybe (Int, Int)
-fetchSourceSpan ctx ti fetch scope = do
-    fetchTok <- topLevelKeyword ti "FETCH" scope
-    case AST.fetchCount fetch of
-        Nothing ->
-            let !e = spanEnd (locSpan fetchTok)
-             in Just (e, e)
-        Just qty -> exprSpan ctx ti qty
+{- | Whole OFFSET/FETCH productions own their suffixes. Use their source
+spans rather than looking past a count for optional keywords.
+-}
+removePaginationClause :: ByteSpan -> Text -> EditM ()
+removePaginationClause sp label = do
+    ctx <- askCtx
+    ti <- askTokens
+    let (s, e) = absTuple ctx sp
+        unitEnd = spanEnd (ctxUnitSpan ctx)
+        start = precedingSpace (ctxSource ctx) s
+    mapEmittedEdits (separateDeletionTokens ti unitEnd) $
+        addClauseEdit SafeClause start e "" label
 
 setExprSourceSpan :: AnalysisContext -> TokenIndex -> Located AST.QueryBody -> Maybe (Int, Int)
 setExprSourceSpan ctx ti (L bodySp body)

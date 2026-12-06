@@ -384,6 +384,19 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   A compact numeric tuple selector uses `({name:Tuple(UInt8)}).1`; bare `}.1`
   lexes as a leading-dot number in ClickHouse.
 
+- ClickHouse accepts `OFFSET expr [ROW | ROWS]` without a global LIMIT, and
+  `FETCH {FIRST | NEXT} expr {ROW | ROWS} {ONLY | WITH TIES}`. FETCH needs an
+  explicit count; when preceded by OFFSET it also needs the OFFSET row suffix.
+  WITH TIES requires ORDER BY in that SELECT; ONLY does not. These are distinct
+  from ordinary `LIMIT ... OFFSET expr` and per-group `LIMIT ... BY`. A
+  `LIMIT ... BY ... FETCH` may cap the combined groups, but a global LIMIT
+  plus FETCH is not modeled: ClickHouse can overwrite one count with the other.
+  Parenthesize individual SELECT arms that paginate in a compound query. Other
+  standalone parenthesized tails are not accepted. The analyzer does not evaluate
+  numeric bounds (ClickHouse also has engine-specific signed and fractional
+  limits). See the [OFFSET/FETCH reference](https://clickhouse.com/docs/reference/statements/select/offset)
+  and [ClickHouse stable 26.11.11.13 query parser](https://github.com/ClickHouse/ClickHouse/blob/v26.11.11.13-stable/src/Parsers/ParserSelectQuery.cpp#L701-L801).
+
 ## Known unsupported and over-accepted forms
 
 Unsupported forms fail with `ParseUnsupported` or `ParseUnexpectedToken`; they
