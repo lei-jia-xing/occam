@@ -705,7 +705,7 @@ parseQueryPrimary = evalContT do
         locatedSpanning (locSpan tok) (QueryBodyTable name onlyFlag)
     onWordTok "FROM" \tok -> do
         _ <- requireSupport (qryFromFirst . gramQuery) (locSpan tok) "FROM-first query"
-        fromClause <- parseFromClause
+        fromClause <- parseFromClauseIn QueryTableRef
         (quantifier, modifiers, items) <-
             fromMaybe (SelectDefault, [], []) <$> whenWord "SELECT" parseProjection
         core <- parseSelectCoreTail quantifier modifiers items Nothing (Just fromClause)
@@ -900,7 +900,7 @@ parseSelectCore :: P SelectCore
 parseSelectCore = do
     (quantifier, modifiers, items) <- parseProjection
     into <- whenWordTok "INTO" parseSelectInto
-    fromClause <- whenWord "FROM" parseFromClause
+    fromClause <- whenWord "FROM" (parseFromClauseIn QueryTableRef)
     parseSelectCoreTail quantifier modifiers items into fromClause
 
 parseProjection :: P (SelectQuantifier, [Located MySQLSelectModifier], [Located SelectItem])
@@ -1215,18 +1215,27 @@ parseWindowDef = withLocated (WindowDef <$> parseNamePart <*> (expectWordCI "AS"
 -- FROM and joins
 -- ---------------------------------------------------------------------------
 
--- | Parse a comma-separated FROM list.
+{- | Parse a comma-separated FROM list.
+Legacy MySQL modifiers are introduced on SELECT inputs, not on the
+shared DML target route (where a partition would restrict the write).
+-}
+data TableRefContext = QueryTableRef | OtherTableRef
+    deriving (Eq)
+
 parseFromClause :: P FromClause
-parseFromClause = FromClause <$> parseCommaSeparated parseTableRef
+parseFromClause = parseFromClauseIn OtherTableRef
+
+parseFromClauseIn :: TableRefContext -> P FromClause
+parseFromClauseIn context = FromClause <$> parseCommaSeparated (parseTableRefWithJoins context True)
 
 -- | Parse one table source with ONLY/descendant markers, sample, alias, FINAL, and joins.
 parseTableRef :: P (Located TableRef)
-parseTableRef = parseTableRefWithJoins True
+parseTableRef = parseTableRefWithJoins OtherTableRef True
 
 -- A conditionless DuckDB join consumes one table factor, so the next
 -- top-level join stays outside its right-hand input.
-parseTableRefWithJoins :: Bool -> P (Located TableRef)
-parseTableRefWithJoins allowJoins = withLocated do
+parseTableRefWithJoins :: TableRefContext -> Bool -> P (Located TableRef)
+parseTableRefWithJoins context allowJoins = withLocated do
     prefixProfile <- asksGrammar (qryPrefixAliasReserved . gramQuery)
     first <- peekTok
     second <- peekTokAt 1
@@ -1245,7 +1254,7 @@ parseTableRefWithJoins allowJoins = withLocated do
         Just name -> pure (True, L (locSpan name) (TableSourceName name))
         Nothing ->
             (False,) <$> case prefix of
-                Nothing -> parseTableSource
+                Nothing -> parseTableSource context
                 Just _ -> do
                     lateral <- wordIsCurrent "LATERAL"
                     when lateral (unexpectedHere "LATERAL cannot follow a DuckDB prefix alias")
@@ -1253,7 +1262,7 @@ parseTableRefWithJoins allowJoins = withLocated do
                     when onlyPrefix do
                         sp <- currentSpan
                         throwParse ParseUnsupported sp "DuckDB prefix alias with ONLY is not modeled"
-                    source <- parseTableSourceBase False
+                    source <- parseTableSourceBase context False
                     case locValue source of
                         TableSourceParens group
                             | containsJoin group ->
@@ -1281,6 +1290,14 @@ parseTableRefWithJoins allowJoins = withLocated do
                     pure True
                 Nothing -> pure False
         _ -> pure False
+    mysqlModifiers <-
+        (context == QueryTableRef &&) <$> allowSupport (qryMySQLTableModifiers . gramQuery)
+    partitions <-
+        if mysqlModifiers
+            then whenWordTok "PARTITION" \tok -> do
+                requireModifierName source tok
+                parseParenList parseNamePart >>= locatedSpanning (locSpan tok)
+            else pure Nothing
     ordinality <- parseTableOrdinality source
     sampleStyle <- asksGrammar (qryTableSampleStyle . gramQuery)
     let sampleParser = parseTableSample sampleStyle source
@@ -1288,9 +1305,23 @@ parseTableRefWithJoins allowJoins = withLocated do
         if sampleStyle `elem` [TableSamplePostgreSQL, TableSampleDuckDB]
             then pure Nothing
             else sampleParser Nothing
+    beginsHint <- if mysqlModifiers then startsMySQLIndexHint else pure False
     alias <- case prefix of
         Just _ -> pure prefix
-        Nothing -> parseOptionalAlias True
+        Nothing -> if beginsHint then pure Nothing else parseOptionalAlias True
+    mysqlHints <-
+        if mysqlModifiers
+            then manyWhile startsMySQLIndexHint (parseMySQLIndexHint source)
+            else pure []
+    when (isJust partitions || not (null mysqlHints)) $
+        forM_ alias \(L _ a) ->
+            case aliasColumns a of
+                L sp _ : _ ->
+                    throwParse
+                        ParseUnexpectedToken
+                        sp
+                        "a MySQL named table modifier does not allow an alias column list"
+                [] -> pure ()
     indexHint <- case locValue source of
         TableSourceName _ -> parseSqliteIndexHint
         _ -> pure Nothing
@@ -1308,19 +1339,21 @@ parseTableRefWithJoins allowJoins = withLocated do
             | wordIn ["SEMI", "ANTI"] raw ->
                 throwParse ParseUnexpectedToken (locSpan (aliasName a)) "quote SEMI/ANTI when used as a table alias"
         _ -> pure ()
-    joins <- if allowJoins then manyWhile isJoinStart parseJoinClause else pure []
+    joins <- if allowJoins then manyWhile isJoinStart (parseJoinClause context) else pure []
     pure
-        ( TableRef
-            onlyFlag
-            source
-            includeDescendants
-            ordinality
-            alias
-            finalFlag
-            (sample1 <|> sample2 <|> sample3)
-            indexHint
-            joins
-        )
+        TableRef
+            { tableRefOnly = onlyFlag
+            , tableRefSource = source
+            , tableRefIncludeDescendants = includeDescendants
+            , tableRefOrdinality = ordinality
+            , tableRefAlias = alias
+            , tableRefFinal = finalFlag
+            , tableRefSample = sample1 <|> sample2 <|> sample3
+            , tableRefIndexHint = indexHint
+            , tableRefMySQLPartitions = partitions
+            , tableRefMySQLIndexHints = mysqlHints
+            , tableRefJoins = joins
+            }
     where
         containsJoin (FromClause [L _ tr])
             | not (null (tableRefJoins tr)) = True
@@ -1367,6 +1400,39 @@ parseTableOrdinality source = do
             TableSourceFunction _ -> True
             TableSourceLateral inner -> isFunction (locValue inner)
             _ -> False
+
+requireModifierName :: Located TableSource -> SpannedToken -> P ()
+requireModifierName source tok =
+    case locValue source of
+        TableSourceName _ -> pure ()
+        _ ->
+            throwParse ParseUnexpectedToken (locSpan tok) "MySQL table modifiers require a named table factor"
+
+startsMySQLIndexHint :: P Bool
+startsMySQLIndexHint = maybe False (wordIn ["USE", "FORCE", "IGNORE"]) <$> currentHeadWord
+
+parseMySQLIndexHint :: Located TableSource -> P (Located MySQLIndexHint)
+parseMySQLIndexHint source = withLocated do
+    (tok, action) <- evalContT do
+        onWordTok "USE" \tok -> pure (tok, MySQLUseIndex)
+        onWordTok "FORCE" \tok -> pure (tok, MySQLForceIndex)
+        onWordTok "IGNORE" \tok -> pure (tok, MySQLIgnoreIndex)
+        lift (unexpectedHere "expected USE, FORCE, or IGNORE")
+    requireModifierName source tok
+    indexWord <- matchAnyWordCI ["INDEX", "KEY"]
+    when (isNothing indexWord) (unexpectedHere "expected INDEX or KEY in index hint")
+    scope <- whenWordTok "FOR" \start -> do
+        kind <- evalContT do
+            onWord "JOIN" (pure MySQLIndexJoin)
+            onWord "ORDER" (expectWordCI "BY" $> MySQLIndexOrder)
+            onWord "GROUP" (expectWordCI "BY" $> MySQLIndexGroup)
+            lift (unexpectedHere "expected JOIN, ORDER BY, or GROUP BY in index hint")
+        locatedSpanning (locSpan start) kind
+    names <-
+        if action == MySQLUseIndex
+            then parseOptionalParenList parseNamePart
+            else parseParenList parseNamePart
+    pure (MySQLIndexHint action scope names)
 
 -- | SQLite's required access path, following the table's optional alias.
 parseSqliteIndexHint :: P (Maybe (Located SqliteIndexHint))
@@ -1419,8 +1485,8 @@ parseTableSample style source alias = case style of
                 (locSpan tok)
                 (ClickHouseSample amount offset)
 
-parseJoinClause :: P (Located JoinClause)
-parseJoinClause = withLocated do
+parseJoinClause :: TableRefContext -> P (Located JoinClause)
+parseJoinClause context = withLocated do
     clickHouse <- allowSupport (qryJoinClickHouseModifiers . gramQuery)
     semiAnti <- allowSupport (qryJoinSemiAnti . gramQuery)
     (natural, globalFlag, strictness, kind) <-
@@ -1445,6 +1511,7 @@ parseJoinClause = withLocated do
             -- next operator. DuckDB reduces conditionless joins similarly.
             JoinTargetTable
                 <$> parseTableRefWithJoins
+                    context
                     (not (clickHouse || (semiAnti && (natural || kind `elem` [JoinCross, JoinPositional]))))
     constraint <- parseConstraint natural kind
     pure (JoinClause natural globalFlag strictness kind target constraint)
@@ -1643,21 +1710,21 @@ parseJoinConstraint = evalContT do
         onWord "USING" (Just . JoinUsing <$> parseParenList parseNamePart)
     pure Nothing
 
-parseTableSource :: P (Located TableSource)
-parseTableSource = evalContT do
+parseTableSource :: TableRefContext -> P (Located TableSource)
+parseTableSource context = evalContT do
     onWordTok "LATERAL" \tok -> do
         _ <- requireSupport (qryLateral . gramQuery) (locSpan tok) "LATERAL table source"
-        parseTableSourceBase True >>= locatedSpanning (locSpan tok) . TableSourceLateral
-    lift (parseTableSourceBase True)
+        parseTableSourceBase context True >>= locatedSpanning (locSpan tok) . TableSourceLateral
+    lift (parseTableSourceBase context True)
 
-parseTableSourceBase :: Bool -> P (Located TableSource)
-parseTableSourceBase allowBareValues =
+parseTableSourceBase :: TableRefContext -> Bool -> P (Located TableSource)
+parseTableSourceBase context allowBareValues =
     peekTok >>= \case
         Just (L _ TokLParen) -> withLocated $ inParens do
             isQuery <- queryStartsAt 0
             if isQuery
                 then TableSourceSubquery <$> inSubqueryP parseQuery
-                else TableSourceParens <$> parseFromClause
+                else TableSourceParens <$> parseFromClauseIn context
         Just (L tokSp (TokWord wt)) -> parseWordTableSource tokSp wt
         _ -> rejectDynamicNameAt 0 *> unexpectedHere "expected a table name or subquery"
     where

@@ -351,13 +351,13 @@ collectTableFences ::
     (Set Core.Name, Set Core.Name, Set Core.Name) ->
     (Set Core.Name, Set Core.Name, Set Core.Name)
 collectTableFences facts (dep0, rel0, sch0) =
-    let positional =
+    let historySensitive =
             Set.fromList
                 [ Core.nameRefName (Core.readSource r)
                 | r <- collectReads facts
-                , Core.readMode r == Core.ReadPositionalInput
+                , Core.readMode r `elem` [Core.ReadPositionalInput, Core.ReadMySQLTableAccess]
                 ]
-        dep1 = Foldable.foldl' addDependent (dep0 `Set.union` positional) (Core.factOps facts)
+        dep1 = Foldable.foldl' addDependent (dep0 `Set.union` historySensitive) (Core.factOps facts)
      in Foldable.foldl' addBarrier (dep1, rel0, sch0) (Core.factBarriers facts)
     where
         addDependent dep = \case

@@ -2756,6 +2756,87 @@ duckdbFilterTests =
                 assertSlice sql (parseErrorSpan err) at
             Right parsed -> assertFailure ("unexpected FILTER: " <> show parsed)
 
+mysqlTableModifierTests :: TestTree
+mysqlTableModifierTests =
+    testGroup
+        "MySQL-family table modifiers AST"
+        [ testGroup
+            (show (dialectId profile))
+            [ testCase "partition, alias and scoped hints have independent exact spans" $ do
+                let sql =
+                        "SELECT a.i FROM t PARTITION(p0,`archive`) AS a "
+                            <> "USE KEY FOR JOIN(ix) IGNORE INDEX FOR ORDER BY(ix);"
+                ref <- expectSingleFromRef =<< parseSelect profile sql
+                L sp partitions <- expectJust "typed partition selection" (tableRefMySQLPartitions ref)
+                assertSlice sql sp "PARTITION(p0,`archive`)"
+                assertEqual "partition names" ["p0", "`archive`"] (map (namePartRaw . locValue) partitions)
+                L aliasSpan _ <- expectJust "table alias" (tableRefAlias ref)
+                assertSlice sql aliasSpan "a"
+                case tableRefMySQLIndexHints ref of
+                    [useHint, ignoreHint] -> do
+                        checkHint sql useHint MySQLUseIndex MySQLIndexJoin "USE KEY FOR JOIN(ix)" "FOR JOIN" ["ix"]
+                        checkHint
+                            sql
+                            ignoreHint
+                            MySQLIgnoreIndex
+                            MySQLIndexOrder
+                            "IGNORE INDEX FOR ORDER BY(ix)"
+                            "FOR ORDER BY"
+                            ["ix"]
+                    other -> assertFailure ("unexpected hints: " <> show other)
+                validateStatementInvariants sql =<< parseSingle profile sql
+            , testCase "USE may be empty; joined named inputs allow FORCE with PRIMARY" $ do
+                let sql = "SELECT t.i FROM t USE INDEX() JOIN p PARTITION(p0) FORCE KEY FOR GROUP BY(PRIMARY) USING(i);"
+                ref <- expectSingleFromRef =<< parseSelect profile sql
+                assertEqual
+                    "empty USE is meaningful"
+                    [MySQLIndexHint MySQLUseIndex Nothing []]
+                    (map locValue (tableRefMySQLIndexHints ref))
+                case tableRefJoins ref of
+                    [L _ clause] -> case joinRightInput clause of
+                        JoinOutputTable (L _ rhs) -> case tableRefMySQLIndexHints rhs of
+                            [hint] ->
+                                checkHint
+                                    sql
+                                    hint
+                                    MySQLForceIndex
+                                    MySQLIndexGroup
+                                    "FORCE KEY FOR GROUP BY(PRIMARY)"
+                                    "FOR GROUP BY"
+                                    ["PRIMARY"]
+                            other -> assertFailure (show other)
+                        other -> assertFailure (show other)
+                    other -> assertFailure (show other)
+            , testCase "commits to modifier placement and required lists"
+                $ forM_
+                    [ ("SELECT * FROM t PARTITION();", ")")
+                    , ("SELECT * FROM t FORCE INDEX();", ")")
+                    , ("SELECT * FROM t IGNORE KEY();", ")")
+                    , ("SELECT * FROM (SELECT 1) q USE INDEX(i);", "USE")
+                    , ("SELECT * FROM (SELECT 1) PARTITION(p0);", "PARTITION")
+                    , ("SELECT * FROM t USE KEY FOR WHERE(i);", "WHERE")
+                    ]
+                $ \(sql, token) ->
+                    case parseScript profile sql of
+                        Left err -> do
+                            assertEqual "committed syntax error" ParseUnexpectedToken (parseErrorKind err)
+                            assertSlice sql (parseErrorSpan err) token
+                        Right accepted -> assertFailure (show accepted)
+            , testCase "quoted alias and unmodified sibling remain ordinary names" $ do
+                ref <- expectSingleFromRef =<< parseSelect profile "SELECT * FROM t AS `USE`;"
+                assertBool "quoted alias is not a hint" (not (tableRefHasMySQLModifiers ref))
+            ]
+        | profile <- [mysqlProfile, mariadbProfile]
+        ]
+    where
+        checkHint sql (L sp hint) action scope raw scopeRaw names = do
+            assertSlice sql sp raw
+            assertEqual "action" action (mysqlIndexAction hint)
+            L scopeSpan actualScope <- expectJust "written scope" (mysqlIndexHintScope hint)
+            assertSlice sql scopeSpan scopeRaw
+            assertEqual "scope" scope actualScope
+            assertEqual "index names" names (map (namePartRaw . locValue) (mysqlIndexHintNames hint))
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
@@ -2785,6 +2866,7 @@ dialectAstTests =
         , postgresAssignmentTargetTests
         , mysqlStraightJoinTests
         , mysqlSelectModifierTests
+        , mysqlTableModifierTests
         , shareModeLockTests
         , mysqlUpdateTailTests
         , mysqlFamilyDmlLimitTests

@@ -474,6 +474,7 @@ readModeDataDeps session catalog current relation mode cols = case mode of
     ReadRowCount -> relCardinalityWrites relation
     ReadRowExistence -> relCardinalityWrites relation
     ReadPositionalInput -> allData
+    ReadMySQLTableAccess -> allData
     ReadData -> case cols of
         Nothing -> allData
         Just cs

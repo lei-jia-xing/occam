@@ -588,7 +588,8 @@ tableFactorSpan ctx ti tr
         || AST.tableRefIncludeDescendants tr
         || AST.tableRefFinal tr
         || isJust (AST.tableRefOrdinality tr)
-        || isJust (AST.tableRefSample tr) =
+        || isJust (AST.tableRefSample tr)
+        || AST.tableRefHasMySQLModifiers tr =
         Nothing
     | otherwise = do
         (s, e0) <- sourceSpan (AST.tableRefSource tr)

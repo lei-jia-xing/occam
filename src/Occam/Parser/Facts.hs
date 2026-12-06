@@ -180,6 +180,7 @@ readFactJson r =
             ReadRowCount -> "row_count"
             ReadRowExistence -> "row_existence"
             ReadPositionalInput -> "positional_input"
+            ReadMySQLTableAccess -> "mysql_table_access"
         ]
 
 dataWriteJson :: DataWrite -> Value
@@ -299,6 +300,7 @@ barrierReasonName reason = case reason of
     OpaqueTriggerBodyBarrier -> "OpaqueTriggerBodyBarrier"
     DuckDBSampleOrderBarrier -> "DuckDBSampleOrderBarrier"
     PositionalInputOrderBarrier -> "PositionalInputOrderBarrier"
+    MySQLTableAccessBarrier -> "MySQLTableAccessBarrier"
     UnmodeledRelationSourceBarrier -> "UnmodeledRelationSourceBarrier"
     UnmodeledMergeEngineSourcesBarrier -> "UnmodeledMergeEngineSourcesBarrier"
 

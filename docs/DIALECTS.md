@@ -49,6 +49,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **PostgreSQL ordinary views**: column lineage, condition columns, and conservative source reads refer to the relations bound at definition time, not to same-named relations in a later `search_path`. Catalog renames update those references. DuckDB's dynamic view resolution is unchanged.
 - **PostgreSQL materialized views**: refresh reads the sources bound by the stored definition, including after an underlying rename or a change to `search_path`. Reads use the stored snapshot. `CREATE` or `REFRESH ... WITH NO DATA` binds source schema without scanning rows and leaves the view unpopulated. Scans of an unpopulated view, including through ordinary views, receive a relation-scoped barrier. Refresh with data makes the snapshot scannable even if it has zero rows; transaction rollback restores the prior population state.
 - **PostgreSQL TRUNCATE**: `RESTART IDENTITY` retains the existing table and cascade writes and adds an explicit ordering barrier for the unmodeled owned-sequence reset. The analyzer does not guess the name of a generated sequence or treat the reset as a nontransactional `nextval` write. Default and explicit `CONTINUE IDENTITY` do not add this barrier.
+- **MySQL/MariaDB named table modifiers**: `PARTITION (...)` restricts the
+  input; legacy index hints affect access paths and may require named indexes.
+  The analyzer retains the resolved relation's reads and schema/write history,
+  including through ordinary views. It does not infer partition membership,
+  key availability, optimizer plans, or row counts. Where physical identity
+  cannot be proved, the `MySQLTableAccessBarrier` conservatively preserves
+  history; a MySQL CTE reference is not a same-named physical table. Column
+  removal does not rewrite partition or hint requirements.
 - **MySQL/MariaDB temporary InnoDB tables**: `CREATE TEMPORARY TABLE ... ENGINE=InnoDB` keeps the definition across rollback while transactional row changes are restored, including rollback to a savepoint. Drops are not undone; a replacement table does not inherit the old table's rows. This rule requires an explicit InnoDB engine; the analyzer does not infer the temporary engine from the session default.
 - **MySQL/MariaDB storage engines**: explicit `ENGINE=MyISAM` and `ENGINE=MEMORY` writes survive transaction and savepoint rollback, without changing permanent DDL's implicit-commit behavior. Explicit unmodeled engines get a global ordering barrier. Omitted engines keep the existing default-policy path; the analyzer does not assign them a storage-engine name.
 - **MySQL/MariaDB foreign keys**: engine-driven referential actions retain child writes, including transitive cascades, without firing child SQL triggers. Direct SQL writes, including statements inside a trigger body, still use the normal trigger path.

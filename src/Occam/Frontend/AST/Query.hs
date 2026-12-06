@@ -40,7 +40,11 @@ module Occam.Frontend.AST.Query (
     selectGroupBy,
     FromClause (..),
     TableRef (..),
+    tableRefHasMySQLModifiers,
     SqliteIndexHint (..),
+    MySQLIndexHint (..),
+    MySQLIndexAction (..),
+    MySQLIndexHintScope (..),
     TableSample (..),
     tableSampleExpressions,
     TableSource (..),
@@ -379,12 +383,34 @@ data TableRef = TableRef
     , tableRefFinal :: !Bool
     , tableRefSample :: !(Maybe (Located TableSample))
     , tableRefIndexHint :: !(Maybe (Located SqliteIndexHint))
+    , tableRefMySQLPartitions :: !(Maybe (Located [Located NamePart]))
+    , tableRefMySQLIndexHints :: ![Located MySQLIndexHint]
     , tableRefJoins :: ![Located JoinClause]
     }
     deriving (Eq, Show)
 
+-- | Access modifiers that require the named relation's catalog and row history.
+tableRefHasMySQLModifiers :: TableRef -> Bool
+tableRefHasMySQLModifiers ref = isJust (tableRefMySQLPartitions ref) || not (null (tableRefMySQLIndexHints ref))
+
 -- | SQLite plan requirement for a named table.
 data SqliteIndexHint = IndexedBy !(Located NamePart) | NotIndexed
+    deriving (Eq, Show)
+
+{- | A legacy MySQL-family optimizer hint on a named table. This is not a
+row filter. The list is empty only for USE and scope is optional.
+-}
+data MySQLIndexHint = MySQLIndexHint
+    { mysqlIndexAction :: !MySQLIndexAction
+    , mysqlIndexHintScope :: !(Maybe (Located MySQLIndexHintScope))
+    , mysqlIndexHintNames :: ![Located NamePart]
+    }
+    deriving (Eq, Show)
+
+data MySQLIndexAction = MySQLUseIndex | MySQLForceIndex | MySQLIgnoreIndex
+    deriving (Eq, Show)
+
+data MySQLIndexHintScope = MySQLIndexJoin | MySQLIndexOrder | MySQLIndexGroup
     deriving (Eq, Show)
 
 -- | Sampling is attached to its table factor, not to the enclosing SELECT.
