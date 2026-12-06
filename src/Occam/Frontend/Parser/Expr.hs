@@ -60,6 +60,7 @@ import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan, spanEnd, spa
 import Occam.Parser.Dialect (dialectCanonicalName)
 import Occam.Parser.Grammar (
     BuiltinGrammar (..),
+    CollationStyle (..),
     ExprGrammar (..),
     GrammarProfile (..),
     IndexGrammar (..),
@@ -515,6 +516,7 @@ tryPostfix minPrec lhs = runMaybeT do
         TokWord wt
             | Just uw <- unquotedWord wt
             , asciiEqCI "COLLATE" (wordRaw uw) -> do
+                guard =<< lift (asksGrammar ((== CollationExpressionName) . exprCollationStyle . gramExpr))
                 next <- lift (peekTokAt 1)
                 guard (fmap locValue next /= Just TokEq)
                 lift do

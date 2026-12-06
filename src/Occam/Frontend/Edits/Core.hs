@@ -18,6 +18,7 @@ module Occam.Frontend.Edits.Core (
     addLowYieldExprEdit,
     addEditBytesWithFlags,
     markEditsTopProjection,
+    mapEmittedEdits,
     addRecursivePredicateSpans,
     markLastEditRecursiveIf,
     markPositionalJoin,
@@ -260,7 +261,11 @@ addEditBytesWithFlags start end replacement category tier label isString lowYiel
 
 -- | Run @action@ and mark every edit emitted during @action@ with 'parserEditTopProjection'.
 markEditsTopProjection :: EditM () -> EditM ()
-markEditsTopProjection action = do
+markEditsTopProjection = mapEmittedEdits (\e -> e {parserEditTopProjection = True})
+
+-- | Transform just the edits emitted by one action, without changing their order.
+mapEmittedEdits :: (ParserEdit -> ParserEdit) -> EditM () -> EditM ()
+mapEmittedEdits transform action = do
     before <- gets (length . editAcc)
     action
     modify' \env ->
@@ -270,7 +275,7 @@ markEditsTopProjection action = do
                 then env
                 else
                     let (newEdits, oldEdits) = splitAt added acc
-                     in env {editAcc = map (\e -> e {parserEditTopProjection = True}) newEdits ++ oldEdits}
+                     in env {editAcc = map transform newEdits ++ oldEdits}
 
 -- | Append recursive-member predicate spans to the active set.
 addRecursivePredicateSpans :: [(Int, Int)] -> EditM ()

@@ -993,6 +993,106 @@ sqliteAlterTableTests =
                 assertSlice sql (parseErrorSpan err) token
             Right parsed -> assertFailure ("unexpected ALTER: " <> show parsed)
 
+clickhouseOrderCollationTests :: TestTree
+clickhouseOrderCollationTests =
+    testGroup
+        "ClickHouse ORDER BY COLLATE"
+        [ testCase "locale is a located string after direction and nulls, not part of the sort expression" $ do
+            let sql =
+                    "SELECT label, n FROM t ORDER BY label DESCENDING NULLS FIRST COLLATE /* locale */ $loc$sv$loc$, n ASC WITH FILL FROM 0 TO 5 STEP 1;"
+            stmt <- parseSingle clickhouseProfile sql
+            validateStatementInvariants sql stmt
+            case locValue stmt of
+                StatementQuery (L _ q) -> do
+                    assertEqual "only two keys and three bounds are expressions" 5 (length (queryOrderExpressions q))
+                    case queryOrderingItems q of
+                        [L kSp collated, L _ filled] -> do
+                            let L sortSp key = queryOrderKey collated
+                            assertColumn "label" (orderExpr key)
+                            assertSlice sql sortSp "label DESCENDING NULLS FIRST"
+                            assertEqual "direction" (Just SortDescending) (orderDirection key)
+                            assertEqual "null placement" (Just NullsFirst) (orderNulls key)
+                            L localeSp literal <- expectJust "located locale" (queryOrderLocale collated)
+                            assertEqual "dollar string is preserved" (Literal LitDollarString "$loc$sv$loc$") literal
+                            assertSlice sql localeSp "$loc$sv$loc$"
+                            assertSlice sql kSp "label DESCENDING NULLS FIRST COLLATE /* locale */ $loc$sv$loc$"
+                            assertEqual "no FILL on the first key" Nothing (queryOrderFill collated)
+                            assertEqual "no locale inherited by the next key" Nothing (queryOrderLocale filled)
+                            L fillSp _ <- expectJust "FILL on second key only" (queryOrderFill filled)
+                            assertSlice sql fillSp "WITH FILL FROM 0 TO 5 STEP 1"
+                        other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        , testCase "single quoted locales are preserved; quoted ALL is a sort column" $ do
+            let sql = "SELECT \"ALL\" FROM t ORDER BY \"ALL\" ASCENDING COLLATE 'zz_BAD';"
+            stmt <- parseSingle clickhouseProfile sql
+            case locValue stmt of
+                StatementQuery (L _ q) -> case queryOrderingItems q of
+                    [L _ item] -> do
+                        assertColumn "\"ALL\"" (orderExpr (locValue (queryOrderKey item)))
+                        L sp literal <- expectJust "locale validation belongs to the engine" (queryOrderLocale item)
+                        assertEqual "single quoted literal" (Literal LitString "'zz_BAD'") literal
+                        assertSlice sql sp "'zz_BAD'"
+                    other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        , testCase "wrong locale token, tail position, and query context are not reinterpreted"
+            $ forM_
+                [ ("SELECT s FROM t ORDER BY s COLLATE sv", "sv")
+                , ("SELECT s FROM t ORDER BY s COLLATE \"sv\"", "\"sv\"")
+                , ("SELECT s FROM t ORDER BY s COLLATE 42", "42")
+                , ("SELECT s FROM t ORDER BY s COLLATE ('sv')", "(")
+                , ("SELECT s FROM t ORDER BY s COLLATE 'sv' DESC", "DESC")
+                , ("SELECT s FROM t ORDER BY s COLLATE 'sv' NULLS FIRST", "NULLS")
+                , ("SELECT s FROM t ORDER BY s COLLATE 'sv' COLLATE 'de'", "COLLATE")
+                , ("SELECT s FROM t ORDER BY s WITH FILL FROM 1 COLLATE 'sv'", "COLLATE")
+                , ("SELECT s FROM t ORDER BY ALL COLLATE 'sv'", "COLLATE")
+                , ("SELECT s FROM t ORDER BY ALL.s COLLATE 'sv'", "COLLATE")
+                , ("SELECT s FROM t ORDER BY ALL || 'x' COLLATE 'sv'", "COLLATE")
+                , ("SELECT s FROM t ORDER BY ALL DESCENDING", "DESCENDING")
+                , ("SELECT (s COLLATE sv) FROM t", "COLLATE")
+                , ("SELECT row_number() OVER (ORDER BY s COLLATE 'sv') FROM t", "COLLATE")
+                ]
+            $ \(sql, at) -> case parseScript clickhouseProfile sql of
+                Left err -> do
+                    assertEqual "error category" ParseUnexpectedToken (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) at
+                Right parsed -> assertFailure (show parsed)
+        , testCase "aggregate ordering and opaque storage ordering keep their existing paths" $ do
+            let agg = "SELECT f(s ORDER BY s COLLATE 'sv') FROM t"
+            case parseScript clickhouseProfile agg of
+                Left err -> do
+                    assertEqual "aggregate ORDER BY remains unsupported" ParseUnsupported (parseErrorKind err)
+                    assertSlice agg (parseErrorSpan err) "ORDER"
+                Right parsed -> assertFailure (show parsed)
+            let storage = "CREATE TABLE t(s String) ENGINE=MergeTree ORDER BY s COLLATE 'sv'"
+            table <- expectCreateTable =<< parseSingle clickhouseProfile storage
+            case createTableEngine table of
+                Just (TableEngineClause _ (OpaqueBody sp OpaqueEngineExpression)) ->
+                    assertSlice storage sp "MergeTree ORDER BY s COLLATE 'sv'"
+                other -> assertFailure (show other)
+            assertEqual "this is not a structured query ORDER BY" Nothing (createTableAs table)
+        , testCase "ClickHouse byte string locale is explicitly unsupported" $
+            forM_ ["X'656e'", "B'0110010101101110'"] $ \locale -> do
+                let sql = "SELECT s FROM t ORDER BY s COLLATE " <> locale <> ";"
+                case parseScript clickhouseProfile sql of
+                    Left err -> do
+                        assertEqual "error category" ParseUnsupported (parseErrorKind err)
+                        assertSlice sql (parseErrorSpan err) locale
+                    Right parsed -> assertFailure (show parsed)
+        , testCase "other dialects retain their ordinary named COLLATE expression" $
+            forM_ [postgresqlProfile, sqliteProfile, mysqlProfile, mariadbProfile, duckdbProfile] $ \profile -> do
+                let sql = "SELECT s FROM t ORDER BY s COLLATE en DESC;"
+                stmt <- parseSingle profile sql
+                case locValue stmt of
+                    StatementQuery (L _ q) -> case queryOrderingItems q of
+                        [L _ item] -> do
+                            assertEqual "not a query locale" Nothing (queryOrderLocale item)
+                            case locValue (orderExpr (locValue (queryOrderKey item))) of
+                                ExprCollate key (L sp _) -> assertColumn "s" key >> assertSlice sql sp "en"
+                                other -> assertFailure (show other)
+                        other -> assertFailure (show other)
+                    other -> assertFailure (show other)
+        ]
+
 clickhouseLightweightDmlTests :: TestTree
 clickhouseLightweightDmlTests =
     testGroup
@@ -2126,6 +2226,7 @@ dialectAstTests =
         , duckdbFilterJoinTests
         , clickhouseJoinStrictnessTests
         , clickhousePasteJoinTests
+        , clickhouseOrderCollationTests
         , clickhouseLightweightDmlTests
         , duckdbQuerySampleTests
         , sqliteAlterTableTests
@@ -2249,7 +2350,7 @@ dialectAstTests =
             quoted <- parseSingle duckdbProfile "SELECT x FROM t ORDER BY \"all\";"
             case locValue quoted of
                 StatementQuery (L _ query) -> case queryOrderBy query of
-                    Just (L _ (OrderByExpressions [L _ (QueryOrderItem (L _ item) Nothing)])) -> assertColumn "\"all\"" (orderExpr item)
+                    Just (L _ (OrderByExpressions [L _ (QueryOrderItem (L _ item) Nothing Nothing)])) -> assertColumn "\"all\"" (orderExpr item)
                     other -> assertFailure ("expected an ordinary quoted sort column, got " ++ show other)
                 other -> assertFailure ("expected a query, got " ++ show other)
         , testCase "DuckDB E'...' literal keeps its escape-literal lexical kind" $ do

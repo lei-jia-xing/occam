@@ -5,6 +5,8 @@ module Occam.Frontend.AST.Query (
     QueryOrderItem (..),
     OrderFill (..),
     queryOrderItems,
+    queryOrderingItems,
+    queryHasOrderLocale,
     queryOrderExpressions,
     orderingHasFill,
     queryHasOrderFill,
@@ -99,6 +101,8 @@ data QueryOrdering
 -- | A query-level sort key. Window and aggregate ORDER BY use plain 'OrderItem'.
 data QueryOrderItem = QueryOrderItem
     { queryOrderKey :: !(Located OrderItem)
+    , queryOrderLocale :: !(Maybe (Located Literal))
+    -- ^ ClickHouse collation locale, not a SQL expression or column reference.
     , queryOrderFill :: !(Maybe (Located OrderFill))
     }
     deriving (Eq, Show)
@@ -133,6 +137,10 @@ queryOrderExpressions = concatMap (orderExpressions . locValue) . queryOrderingI
             orderExpr (locValue (queryOrderKey item))
                 : maybe [] (fillExpressions . locValue) (queryOrderFill item)
         fillExpressions (OrderFill from to step) = catMaybes [from, to, step]
+
+-- | A locale is a sort modifier rather than an expression dependency.
+queryHasOrderLocale :: Query -> Bool
+queryHasOrderLocale = any (isJust . queryOrderLocale . locValue) . queryOrderingItems
 
 queryOrderingItems :: Query -> [Located QueryOrderItem]
 queryOrderingItems = maybe [] (orderingItems . locValue) . queryOrderBy
