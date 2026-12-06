@@ -441,6 +441,12 @@ visitQuerySeq ctx q st0 =
             AST.TableSourceSubquery (L _ iq) -> visitQuerySeq ctx iq acc
             AST.TableSourceValues rows -> Foldable.foldl' (Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a)) acc rows
             AST.TableSourceFunction (L _ fn) -> visitFunctionCallSeq ctx fn acc
+            AST.TableSourceRowsFrom items ->
+                Foldable.foldl'
+                    ( \a (L _ child) -> let call@(L sp _) = AST.rowsFromCall child in visitExprSeq ctx sp (AST.ExprCall call) a
+                    )
+                    acc
+                    items
             AST.TableSourceSpecialFunc _ exprs -> Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a) acc exprs
             AST.TableSourceParens fc -> visitFromSeq acc fc
             AST.TableSourceLateral (L _ inner) -> visitTableSourceSeq acc inner

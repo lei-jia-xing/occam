@@ -493,6 +493,7 @@ data QueryGrammar = QueryGrammar
     , qryPrefixAliasReserved :: !(Maybe (Set ByteString))
     , qryLateral :: !Support
     , qryTableFunctions :: !TableValuedFuncPolicy
+    , qryRowsFrom :: !Support
     , qryTableFunctionOrdinality :: !Support
     , qryJoinFull :: !Support
     , qryJoinSemiAnti :: !Support
@@ -1167,6 +1168,7 @@ defaultBaseGrammar =
                 , qryPrefixAliasReserved = Nothing
                 , qryLateral = Unsupported
                 , qryTableFunctions = TVFAny
+                , qryRowsFrom = Unsupported
                 , qryTableFunctionOrdinality = Unsupported
                 , qryJoinFull = Native
                 , qryJoinSemiAnti = Unsupported

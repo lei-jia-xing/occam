@@ -34,10 +34,12 @@ module Occam.Frontend.Semantics.Query (
     sourceFromName,
 ) where
 
-import Control.Monad (forM_, guard, unless, when)
+import Control.Monad (foldM_, forM_, guard, unless, when)
 import Control.Monad.Trans.State.Strict (State, execState, gets, modify')
 import Data.Foldable as Foldable (find, foldl', traverse_)
+import Data.Functor (($>))
 import Data.List (isSuffixOf)
+import Data.List.NonEmpty (NonEmpty)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Sequence (Seq)
 import Data.Sequence qualified as Seq
@@ -938,6 +940,7 @@ visitTableRefFrom mLeftStart ref = do
             (AST.tableRefOnly ref)
             (AST.tableRefAlias ref)
             (AST.tableRefSource ref)
+    traverse_ visitRecordDefinition (AST.tableRefRowsFromDefinition ref)
     case locValue (AST.tableRefSource ref) of
         AST.TableSourceName (L nameSp name) -> do
             recordIndexHint name (AST.tableRefIndexHint ref)
@@ -962,10 +965,13 @@ visitTableRefFrom mLeftStart ref = do
         AST.DuckDBTableSample _ -> modify' (\s -> s {vsDuckDBTableSample = True})
         _ -> traverse_ visitLocatedExpr (AST.tableSampleExpressions sample)
     let leftStart = fromMaybe (spanStart (locSpan (AST.tableRefSource ref))) mLeftStart
-    traverse_ (visitJoin dialect nested leftStart) (AST.tableRefJoins ref)
+    foldM_
+        (visitJoin dialect nested leftStart)
+        (AST.tableSourceCarriesRowsFrom (locValue (AST.tableRefSource ref)))
+        (AST.tableRefJoins ref)
 
-visitJoin :: SQLDialect -> Int -> Int -> Located AST.JoinClause -> VisitM ()
-visitJoin dialect nested leftStart (L sp j) = do
+visitJoin :: SQLDialect -> Int -> Int -> Bool -> Located AST.JoinClause -> VisitM Bool
+visitJoin dialect nested leftStart leftRowsFrom (L sp j) = do
     scope <- currentAliasScope
     when (nested == 0 && AST.joinKind j == AST.JoinPaste) $
         modify' (\s -> s {vsPositionalInputs = ByteSpan leftStart (spanEnd sp) : vsPositionalInputs s})
@@ -977,21 +983,23 @@ visitJoin dialect nested leftStart (L sp j) = do
                 visitTableRef rhs >> visitConstraint [scope, rightScope]
         AST.JoinArrayExpressions items ->
             traverse_ (visitLocatedExpr . AST.arrayJoinExpr . locValue) items >> visitConstraint [scope]
+    pure joinedRowsFrom
     where
+        joinedRowsFrom = leftRowsFrom || AST.joinRightCarriesRowsFrom j
         modelsKeys = nested == 0 && (AST.joinKind j == AST.JoinStraight || dialect == DuckDB)
-        clickHouseKeys = nested == 0 && dialect == ClickHouse
+        scopedKeys = nested == 0 && (dialect == ClickHouse || joinedRowsFrom)
         visitConstraint inputScopes = case AST.joinConstraint j of
             Just (AST.JoinOn e) -> visitLocatedExpr e
-            Just (AST.JoinUsing cols) | clickHouseKeys -> do
+            Just (AST.JoinUsing cols) | scopedKeys -> do
                 ctx <- gets vsContext
-                markClickHouseInputs (map (canonicalIdent ctx IdentColumn . locValue) cols)
+                markJoinInputs (map (canonicalIdent ctx IdentColumn . locValue) cols)
             Just (AST.JoinUsing cols) | modelsKeys -> do
                 ctx <- gets vsContext
                 scope <- currentAliasScope
                 -- A USING key is read on both sides, even if neither is projected.
                 let keys = [([canonicalIdentText ctx IdentColumn p], scope) | L _ p <- cols]
                 modify' (\s -> s {vsColumns = keys ++ vsColumns s})
-            Nothing | AST.joinNatural j && clickHouseKeys -> markClickHouseInputs []
+            Nothing | AST.joinNatural j && scopedKeys -> markJoinInputs []
             Nothing | AST.joinNatural j && modelsKeys -> do
                 -- Without catalog column binding the NATURAL match can use any column.
                 let wholeRows = map (WholeRowProjection []) inputScopes
@@ -1001,7 +1009,7 @@ visitJoin dialect nested leftStart (L sp j) = do
         -- and must also be read by its right input. Bound it to this chain,
         -- excluding subsequent comma inputs, outer scopes, and separately
         -- visited subqueries (whose projections record their dependencies).
-        markClickHouseInputs keys = do
+        markJoinInputs keys = do
             scope <- currentAliasScope
             let belongs usage =
                     let ByteSpan start end = relSpan usage
@@ -1046,29 +1054,20 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
         AST.TableSourceLateral (L _ inner) ->
             visitTableSource True factorIdx onlyFlag mAlias (L srcSpan inner)
         AST.TableSourceName name -> recordNamedRelation LookupRelation factorIdx onlyFlag mAlias name
-        AST.TableSourceFunction (L _fnSpan fn) -> do
-            let fnName = locValue (AST.functionName fn)
-                fnNameSpan = locSpan (AST.functionName fn)
-                fnArgs = map locValue (AST.functionParamArgs fn ++ AST.functionArgs fn)
-                isGen = isTableGeneratorNameInCtx ctx fnName
-                isExt = isExternalIOTableFuncInCtx ctx fnName
-                paths = extractPathsFromFunctionArgs fnArgs
-            case () of
-                _
-                    | isGen -> do
-                        modify' (\s -> s {vsIgnoredRelationSpans = fnNameSpan : vsIgnoredRelationSpans s})
-                        recordAliasOpt mAlias Nothing
-                    | isExt
-                    , not (null paths) -> do
-                        modify' (\s -> s {vsIgnoredRelationSpans = fnNameSpan : vsIgnoredRelationSpans s})
-                        forM_ paths \path -> do
-                            let parts = [Core.Ident path]
-                            recordRelationWith (Just (relationFromParts (ctxDialect ctx) parts)) (ByteSpan 0 0) 0 Nothing False
-                        recordAliasOpt mAlias (fmap (: []) (listToMaybe paths))
-                    | otherwise -> do
-                        modify' (\s -> s {vsUnmodeledRelationSpans = fnNameSpan : vsUnmodeledRelationSpans s})
-                        recordAliasOpt mAlias Nothing
+        AST.TableSourceFunction (L _ fn) -> do
+            visitTableFunction ctx fn >>= recordAliasOpt mAlias
             visitFunctionCallArgs fn
+        AST.TableSourceRowsFrom items -> do
+            forM_ items \(L _ child) -> do
+                let call@(L sp fn) = AST.rowsFromCall child
+                mSeq <- gets vsSequences
+                forM_ mSeq \seqSt ->
+                    modify' (\s -> s {vsSequences = Just (recordSequenceExpr ctx sp (AST.ExprCall call) seqSt)})
+                _ <- visitTableFunction ctx fn
+                visitFunctionCallArgs fn
+                traverse_ visitRecordDefinition (AST.rowsFromDefinition child)
+            -- A zipped result has one alias, not one binding per child.
+            recordAliasOpt mAlias Nothing
         AST.TableSourceSpecialFunc (L fnSpan _) exprs -> do
             modify' (\s -> s {vsIgnoredRelationSpans = fnSpan : vsIgnoredRelationSpans s})
             recordAliasOpt mAlias Nothing
@@ -1090,6 +1089,32 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
         AST.TableSourceParens fc -> do
             recordAliasOpt mAlias Nothing
             visitFromClause fc
+
+visitTableFunction :: AnalysisContext -> AST.FunctionCall -> VisitM (Maybe [Text])
+visitTableFunction ctx fn = do
+    let fnName = locValue (AST.functionName fn)
+        fnNameSpan = locSpan (AST.functionName fn)
+        fnArgs = map locValue (AST.functionParamArgs fn ++ AST.functionArgs fn)
+        paths = extractPathsFromFunctionArgs fnArgs
+        ignored = modify' (\s -> s {vsIgnoredRelationSpans = fnNameSpan : vsIgnoredRelationSpans s})
+    target <- case () of
+        _
+            | isTableGeneratorNameInCtx ctx fnName -> ignored $> Nothing
+            | isExternalIOTableFuncInCtx ctx fnName
+            , not (null paths) -> do
+                ignored
+                forM_ paths \path -> do
+                    let parts = [Core.Ident path]
+                    recordRelationWith (Just (relationFromParts (ctxDialect ctx) parts)) (ByteSpan 0 0) 0 Nothing False
+                pure (fmap (: []) (listToMaybe paths))
+            | otherwise -> do
+                modify' (\s -> s {vsUnmodeledRelationSpans = fnNameSpan : vsUnmodeledRelationSpans s})
+                pure Nothing
+    pure target
+
+visitRecordDefinition :: Located (NonEmpty (Located AST.FunctionRecordColumn)) -> VisitM ()
+visitRecordDefinition =
+    traverse_ (recordTypeName . locValue . AST.functionRecordColumnType . locValue) . locValue
 
 visitFunctionArg :: Located AST.FunctionArg -> VisitM ()
 visitFunctionArg (L _ arg) = case arg of

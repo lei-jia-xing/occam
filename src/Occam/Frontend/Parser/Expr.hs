@@ -17,6 +17,7 @@ module Occam.Frontend.Parser.Expr (
     parseExprBeforeClause,
     parseClickHousePartition,
     parseTypeName,
+    parseTypeNameBeforeCollation,
     parseWindowSpec,
     parseWindowRef,
     parseOrderItem,
@@ -26,6 +27,7 @@ module Occam.Frontend.Parser.Expr (
     parseLiteralSettingValue,
     parseSignedNumberLiteral,
     parseFunctionCallTail,
+    parseFunctionApplication,
     parseFunctionArg,
     parseIndexKeyList,
     parseIndexKeyPart,
@@ -1274,19 +1276,39 @@ parseExistsExpr = expectWordCI "EXISTS" *> (ExprExists <$> inParens parseQueryHo
 
 -- | Parse arguments, ordering, SEPARATOR, LIMIT, FILTER, NULL treatment, and OVER after the name.
 parseFunctionCallTail :: Located Name -> P (Located FunctionCall)
-parseFunctionCallTail name = do
+parseFunctionCallTail = parseFunctionCallWith FunctionModifiers
+
+{- | The PostgreSQL func_application production, without direct window or
+aggregate suffixes. Expressions inside the argument list are unchanged.
+-}
+parseFunctionApplication :: Located Name -> P (Located FunctionCall)
+parseFunctionApplication = parseFunctionCallWith ApplicationOnly
+
+data FunctionCallEnding = FunctionModifiers | ApplicationOnly
+
+parseFunctionCallWith :: FunctionCallEnding -> Located Name -> P (Located FunctionCall)
+parseFunctionCallWith ending name = do
     _ <- expectTok TokLParen
     (distinct, args, orderBy, sep, lim) <- parseCallBody name
     _ <- expectTok TokRParen
     mSecond <- peekTok
-    case mSecond of
-        Just (L sp TokLParen) | not distinct && null orderBy && isNothing sep && isNothing lim -> do
+    case (ending, mSecond) of
+        (FunctionModifiers, Just (L sp TokLParen)) | not distinct && null orderBy && isNothing sep && isNothing lim -> do
             _ <- requireSupport (builtinCurriedCall . gramBuiltins) sp "curried function call"
             _ <- advanceTok
             (distinct2, args2, orderBy2, sep2, lim2) <- parseCallBody name
             _ <- expectTok TokRParen
-            finishFunctionCallWith name args distinct2 args2 orderBy2 sep2 lim2
-        _ -> finishFunctionCallWith name [] distinct args orderBy sep lim
+            finish ending name args distinct2 args2 orderBy2 sep2 lim2
+        _ -> finish ending name [] distinct args orderBy sep lim
+    where
+        finish mode fnName params distinct args orderBy sep lim = do
+            case mode of
+                FunctionModifiers -> pure ()
+                ApplicationOnly -> do
+                    suffix <- matchAnyWordCI ["WITHIN", "FILTER", "OVER", "RESPECT", "IGNORE"]
+                    for_ suffix \(tok, _) ->
+                        throwParse ParseUnexpectedToken (locSpan tok) "expected a windowless function application"
+            finishFunctionCallWith fnName params distinct args orderBy sep lim
 
 parseCallBody ::
     Located Name ->
@@ -1672,7 +1694,17 @@ parseSignedNumberLiteral clause op = do
 
 -- | Parse a dialect type name with arguments, suffix words, and array dims.
 parseTypeName :: P (Located TypeName)
-parseTypeName = withLocated do
+parseTypeName = parseTypeNameWith TypeCollationSuffix
+
+-- | RECORD attributes own their COLLATE clause; it is not part of the type.
+parseTypeNameBeforeCollation :: P (Located TypeName)
+parseTypeNameBeforeCollation = parseTypeNameWith BeforeTypeCollation
+
+data TypeCollation = TypeCollationSuffix | BeforeTypeCollation
+    deriving (Eq)
+
+parseTypeNameWith :: TypeCollation -> P (Located TypeName)
+parseTypeNameWith collation = withLocated do
     name <- parseName
     allowStruct <- allowSupport (exprStructTypeArgs . gramExpr)
     let argParser = case nameParts (locValue name) of
@@ -1685,7 +1717,7 @@ parseTypeName = withLocated do
         if null argsBefore && isSignedOrUnsigned (nameParts (locValue name))
             then asksGrammar (exprSignedIntTypeSuffix . gramExpr)
             else pure False
-    suffix <- parseTypeSuffix allowSignedIntSuffix []
+    suffix <- parseTypeSuffix collation allowSignedIntSuffix []
     args <- if null argsBefore then parseOptParenList argParser else pure argsBefore
     dims <- parseArrayDims 0
     pure (TypeName (nameParts (locValue name)) args suffix dims)
@@ -1708,15 +1740,15 @@ parseTypeArg = withLocated do
         (Just (L _ (TokWord _)), _) -> TypeArgType <$> parseTypeName
         _ -> TypeArgExpr <$> parseExpr
 
-parseTypeSuffix :: Bool -> [Located NamePart] -> P [Located NamePart]
-parseTypeSuffix allowSignedInt acc = do
+parseTypeSuffix :: TypeCollation -> Bool -> [Located NamePart] -> P [Located NamePart]
+parseTypeSuffix collation allowSignedInt acc = do
     mw <- currentWord
     case mw of
         Just (_, raw)
             | allowSignedInt && wordIn ["INT", "INTEGER"] raw ->
-                parseNamePart >>= \part -> parseTypeSuffix False (part : acc)
+                parseNamePart >>= \part -> parseTypeSuffix collation False (part : acc)
             | wordIn ["UNSIGNED", "ZEROFILL", "SIGNED", "PRECISION", "VARYING", "ARRAY"] raw ->
-                parseNamePart >>= \part -> parseTypeSuffix False (part : acc)
+                parseNamePart >>= \part -> parseTypeSuffix collation False (part : acc)
             | asciiEqCI "CHARACTER" raw -> do
                 isSet <- wordIsAt 1 "SET"
                 if isSet
@@ -1725,19 +1757,19 @@ parseTypeSuffix allowSignedInt acc = do
                         setPart <- parseNamePart
                         name <- parseName
                         let setParts = setPart : nameParts (locValue name)
-                        parseTypeSuffix False (reverse setParts ++ (characterPart : acc))
-                    else parseNamePart >>= \part -> parseTypeSuffix False (part : acc)
-            | asciiEqCI "COLLATE" raw -> do
+                        parseTypeSuffix collation False (reverse setParts ++ (characterPart : acc))
+                    else parseNamePart >>= \part -> parseTypeSuffix collation False (part : acc)
+            | collation == TypeCollationSuffix && asciiEqCI "COLLATE" raw -> do
                 collatePart <- parseNamePart
                 name <- parseName
-                parseTypeSuffix False (reverse (nameParts (locValue name)) ++ (collatePart : acc))
+                parseTypeSuffix collation False (reverse (nameParts (locValue name)) ++ (collatePart : acc))
             | asciiEqCI "WITHOUT" raw || asciiEqCI "WITH" raw -> do
                 isTime <- wordIsAt 1 "TIME"
                 isZone <- wordIsAt 2 "ZONE"
                 if isTime && isZone
                     then do
                         parts <- replicateM 3 parseNamePart
-                        parseTypeSuffix False (reverse parts ++ acc)
+                        parseTypeSuffix collation False (reverse parts ++ acc)
                     else pure (reverse acc)
         _ -> pure (reverse acc)
 

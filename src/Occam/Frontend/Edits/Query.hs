@@ -674,30 +674,36 @@ visitTableRef visitQ (L _ tr) = do
             AST.TableSourceName _ -> pure ()
             AST.TableSourceSubquery q -> visitQ q
             AST.TableSourceValues rows -> mapM_ (mapM_ (visitExpr visitQ)) rows
-            AST.TableSourceFunction (L _ fc) -> do
-                ctx <- askCtx
-                forM_ (AST.functionParamArgs fc ++ AST.functionArgs fc) \(L _ arg) -> case arg of
-                    AST.FunctionArgExpr
-                        (L _ (AST.ExprBinary AST.OpEq (L _ (AST.ExprColumn (L _ (AST.Name [_])))) rhs))
-                            | ctxDialect ctx == DuckDB ->
-                                visitExpr visitQ rhs
-                    AST.FunctionArgExpr e -> visitExpr visitQ e
-                    AST.FunctionArgNamed _ e -> visitExpr visitQ e
-                    AST.FunctionArgVariadic e -> visitExpr visitQ e
-                    AST.FunctionArgNulls e _ -> visitExpr visitQ e
-                    AST.FunctionArgStar -> pure ()
-                forM_ (AST.functionOrderBy fc) (visitExpr visitQ . AST.orderExpr . locValue)
-                forM_ (AST.functionLimit fc) \(L _ lim) -> do
-                    visitExpr visitQ (AST.funcLimitFirst lim)
-                    traverse_ (visitExpr visitQ) (AST.funcLimitSecond lim)
-                forM_ (AST.functionWithinGroup fc) (visitExpr visitQ . AST.orderExpr . locValue)
-                traverse_ (visitExpr visitQ) (AST.functionFilter fc)
-                forM_ (AST.functionOver fc) \case
-                    AST.WindowRefSpec spec -> visitWindowSpec visitQ spec
-                    AST.WindowRefName _ -> pure ()
+            AST.TableSourceFunction (L _ fc) -> visitTableFunction fc
+            AST.TableSourceRowsFrom items ->
+                traverse_ (visitTableFunction . locValue . AST.rowsFromCall . locValue) items
             AST.TableSourceSpecialFunc _ exprs -> mapM_ (visitExpr visitQ) exprs
             AST.TableSourceParens (AST.FromClause items) -> mapM_ (visitTableRef visitQ) items
             AST.TableSourceLateral inner -> visitTableSource inner
+
+        -- Visit arguments but never offer a list edit that deletes a function
+        -- from the positional ROWS FROM group or reassigns its output columns.
+        visitTableFunction fc = do
+            ctx <- askCtx
+            forM_ (AST.functionParamArgs fc ++ AST.functionArgs fc) \(L _ arg) -> case arg of
+                AST.FunctionArgExpr
+                    (L _ (AST.ExprBinary AST.OpEq (L _ (AST.ExprColumn (L _ (AST.Name [_])))) rhs))
+                        | ctxDialect ctx == DuckDB ->
+                            visitExpr visitQ rhs
+                AST.FunctionArgExpr e -> visitExpr visitQ e
+                AST.FunctionArgNamed _ e -> visitExpr visitQ e
+                AST.FunctionArgVariadic e -> visitExpr visitQ e
+                AST.FunctionArgNulls e _ -> visitExpr visitQ e
+                AST.FunctionArgStar -> pure ()
+            forM_ (AST.functionOrderBy fc) (visitExpr visitQ . AST.orderExpr . locValue)
+            forM_ (AST.functionLimit fc) \(L _ lim) -> do
+                visitExpr visitQ (AST.funcLimitFirst lim)
+                traverse_ (visitExpr visitQ) (AST.funcLimitSecond lim)
+            forM_ (AST.functionWithinGroup fc) (visitExpr visitQ . AST.orderExpr . locValue)
+            traverse_ (visitExpr visitQ) (AST.functionFilter fc)
+            forM_ (AST.functionOver fc) \case
+                AST.WindowRefSpec spec -> visitWindowSpec visitQ spec
+                AST.WindowRefName _ -> pure ()
 
 -- ---------------------------------------------------------------------------
 -- Recursive CTE predicate collection

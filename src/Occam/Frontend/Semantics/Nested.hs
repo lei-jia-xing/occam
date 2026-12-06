@@ -284,6 +284,8 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             AST.TableSourceSubquery (L _ q) -> collectQuery depth q acc
             AST.TableSourceValues rows -> collectValueRows depth rows acc
             AST.TableSourceFunction (L _ fn) -> collectFn depth fn acc
+            AST.TableSourceRowsFrom items ->
+                Foldable.foldl' (\a -> flip (collectFn depth . locValue . AST.rowsFromCall . locValue) a) acc items
             AST.TableSourceSpecialFunc _ exprs -> collectLocatedExprs depth exprs acc
             AST.TableSourceParens fc -> collectFrom depth fc acc
             AST.TableSourceLateral (L _ inner) -> collectTableSource depth acc inner

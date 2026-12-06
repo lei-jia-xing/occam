@@ -272,6 +272,21 @@ assembleColumnsTests =
             rhs <- findTarget targets "b_value"
             assertEqual "left column is returned" (Just "column-star-projection") (targetBlocked lhs)
             assertEqual "right non-key column is not returned" Nothing (targetBlocked rhs)
+        , testCase "PostgreSQL ROWS FROM join keys cannot be removed as unrelated columns" $
+            forM_ ["JOIN", "NATURAL JOIN"] $ \joinText -> do
+                let sql =
+                        "CREATE TABLE cfg(id int,payload int); INSERT INTO cfg VALUES (2,9);"
+                            <> "SELECT c.payload FROM cfg c "
+                            <> joinText
+                            <> " ROWS FROM (generate_series(1,1)) AS r(id)"
+                            <> (if joinText == "JOIN" then " USING (id);" else ";")
+                (units, targets) <- parseAndAssemble PostgreSQL sql
+                assertEqual "all statements parse" (replicate 3 Nothing) (map unitParseError units)
+                let reason =
+                        if joinText == "JOIN" then "column-read-elsewhere" else "column-unknown-source"
+                assertEqual "the table's unprojected match key is protected" (Just reason)
+                    . targetBlocked
+                    =<< findTarget targets "id"
         , testCase "ClickHouse JOIN strictness wildcard retains both projected inputs" $ do
             let sql =
                     "CREATE TABLE a(id UInt8, a_value UInt8) ENGINE=Memory;"

@@ -2837,6 +2837,81 @@ mysqlTableModifierTests =
             assertEqual "scope" scope actualScope
             assertEqual "index names" names (map (namePartRaw . locValue) (mysqlIndexHintNames hint))
 
+postgresRowsFromTests :: TestTree
+postgresRowsFromTests =
+    testGroup
+        "PostgreSQL ROWS FROM AST"
+        [ testCase "one lateral input with located children, record attributes and group ordinality" $ do
+            let group = "ROWS FROM (json_to_record('{}') AS (v text COLLATE \"C\"),generate_series(1,2))"
+                sql = "SELECT * FROM LATERAL " <> group <> " WITH ORDINALITY AS r(v,n,o);"
+            ref <- expectSingleFromRef =<< parseSelect postgresqlProfile sql
+            case tableRefSource ref of
+                L lateral (TableSourceLateral (L span0 (TableSourceRowsFrom (headItem :| [tailItem])))) -> do
+                    assertSlice sql lateral ("LATERAL " <> group)
+                    assertSlice sql span0 group
+                    assertSlice sql (locSpan (rowsFromCall (locValue headItem))) "json_to_record('{}')"
+                    L defSpan (L columnSpan def :| []) <-
+                        expectJust "child record definition" (rowsFromDefinition (locValue headItem))
+                    assertSlice sql defSpan "AS (v text COLLATE \"C\")"
+                    assertSlice sql columnSpan "v text COLLATE \"C\""
+                    assertSlice sql (locSpan (functionRecordColumnType def)) "text"
+                    L collateSpan _ <- expectJust "written collation" (functionRecordColumnCollation def)
+                    assertSlice sql collateSpan "\"C\""
+                    assertSlice sql (locSpan tailItem) "generate_series(1,2)"
+                other -> assertFailure (show other)
+            assertEqual "no outer RECORD list" Nothing (tableRefRowsFromDefinition ref)
+            ordSpan <- expectJust "shared ordinality" (tableRefOrdinality ref)
+            assertSlice sql ordSpan "WITH ORDINALITY"
+            L aliasSpan alias <- expectJust "one group alias" (tableRefAlias ref)
+            assertSlice sql aliasSpan "r(v,n,o)"
+            assertEqual
+                "alias names, not record attributes"
+                ["v", "n", "o"]
+                (map (namePartRaw . locValue) (aliasColumns alias))
+            validateStatementInvariants sql =<< parseSingle postgresqlProfile sql
+        , testCase "one child can use an outer record definition with or without a name" $
+            forM_ [(" AS (v integer)", Nothing), (" AS r(v integer)", Just "r"), (" r(v integer)", Just "r")] $ \(suffix, expectedAlias) -> do
+                let sql = "SELECT * FROM ROWS FROM (json_to_record('{}'))" <> suffix <> ";"
+                ref <- expectSingleFromRef =<< parseSelect postgresqlProfile sql
+                L defSpan (L _ def :| []) <- expectJust "outer record definition" (tableRefRowsFromDefinition ref)
+                assertSlice sql defSpan "(v integer)"
+                assertSlice sql (locSpan (functionRecordColumnType def)) "integer"
+                assertEqual
+                    "only optional relation name on alias node"
+                    expectedAlias
+                    (namePartRaw . locValue . aliasName . locValue <$> tableRefAlias ref)
+                validateStatementInvariants sql =<< parseSingle postgresqlProfile sql
+        , testCase "commits at ROWS FROM and rejects invalid list and suffix boundaries"
+            $ forM_
+                [ ("SELECT * FROM ROWS FROM ();", ")")
+                , ("SELECT * FROM ROWS FROM (f(1),);", ")")
+                , ("SELECT * FROM ROWS FROM (f(1) + 1);", "+")
+                , ("SELECT * FROM ROWS FROM (f(1) OVER ());", "OVER")
+                , ("SELECT * FROM ROWS FROM (f(1) WITH ORDINALITY);", "WITH")
+                , ("SELECT * FROM ROWS FROM (SELECT(1));", "SELECT")
+                , ("SELECT * FROM ROWS FROM (f()) AS SELECT;", "SELECT")
+                , ("SELECT * FROM ROWS FROM (f() AS (SELECT int));", "SELECT")
+                , ("SELECT * FROM ROWS FROM (f() (b int));", "(")
+                , ("SELECT * FROM ROWS FROM (f() AS (a int)) r(b int);", "b int")
+                , ("SELECT * FROM ROWS FROM (f(), g()) AS r(b int);", "b int")
+                , ("SELECT * FROM ROWS FROM (f()) WITH ORDINALITY AS (b int);", "b int")
+                ]
+            $ \(sql, token) -> reject postgresqlProfile sql ParseUnexpectedToken token
+        , testCase "other profiles and the unquoted table name rows remain distinct" $ do
+            reject sqliteProfile "SELECT * FROM ROWS FROM (f());" ParseUnsupported "ROWS"
+            forM_ [postgresqlProfile, sqliteProfile] $ \profile -> do
+                ref <- expectSingleFromRef =<< parseSelect profile "SELECT rows.n FROM rows;"
+                case locValue (tableRefSource ref) of
+                    TableSourceName name -> assertSlice "SELECT rows.n FROM rows;" (locSpan name) "rows"
+                    other -> assertFailure (show other)
+        ]
+    where
+        reject profile sql kind token = case parseScript profile sql of
+            Left err -> do
+                assertEqual "diagnostic class" kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right parsed -> assertFailure (show parsed)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
@@ -2861,6 +2936,7 @@ dialectAstTests =
         , clickhouseLightweightDmlTests
         , duckdbQuerySampleTests
         , sqliteAlterTableTests
+        , postgresRowsFromTests
         , tableFunctionOrdinalityTests
         , postgresMergeActionTests
         , postgresAssignmentTargetTests

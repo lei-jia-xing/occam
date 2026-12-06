@@ -56,6 +56,13 @@ span-annotated AST; it does not execute SQL or model catalog state.
   or comma-separated targets are multi-table syntax even when SET writes to
   just one table, including if the targets are parenthesized. The current
   MariaDB profile continues to allow these clauses on multi-table UPDATE.
+- PostgreSQL [19.0's ROWS FROM production](https://www.postgresql.org/docs/19/sql-select.html)
+  is one FROM item, optionally `LATERAL`. Its nonempty list of named function
+  applications accepts a per-function `AS (name type [COLLATE name], ...)`,
+  optional group-wide `WITH ORDINALITY`, and ordinary result-column aliases.
+  An outer typed RECORD list is allowed only for one function without a
+  child definition or ordinality. SQL special expressions such as `CAST`
+  inside the group are not modeled as named function applications.
 - MySQL/MariaDB named query factors accept `PARTITION (p0, ...)`
   before their optional alias, and legacy `USE`, `FORCE`, or `IGNORE`
   `INDEX`/`KEY` hints after the alias, optionally scoped by

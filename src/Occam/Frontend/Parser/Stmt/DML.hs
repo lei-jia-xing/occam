@@ -398,6 +398,7 @@ parseGeneralUpdate start mWith = do
                     (L (locSpan name) (TableSourceName name))
                     includeDescendants
                     Nothing
+                    Nothing
                     alias
                     False
                     Nothing
@@ -531,6 +532,7 @@ parseClickHouseUpdate start mWith = do
                 False
                 (L (locSpan table) (TableSourceName table))
                 False
+                Nothing
                 Nothing
                 Nothing
                 False
