@@ -393,6 +393,10 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   explicit direction. `OUTER`, if written, follows the direction and
   strictness. Occam rejects two explicit strictnesses rather than silently
   overwriting the first. Explicit `LOCAL` and `ONLY` forms are not modeled.
+- A single leading bare `ORDER BY ALL` is distinct from a quoted name or
+  an ordinary key in a comma-separated list. Occam keeps both the projection
+  keys (the native default) and a possible lowercase `all` column read when
+  `enable_order_by_all = 0`, without guessing the session's setting.
 - Each explicit query `ORDER BY` term can use `COLLATE 'locale'` (or a
   dollar-quoted locale) after its optional sort direction and `NULLS` clause,
   before any `WITH FILL`. The locale is not a SQL expression. This does not

@@ -112,11 +112,14 @@ visitQuery visitStmt isTopProj (L qSp q) = do
         when (ctxDialect ctx == ClickHouse) $
             protectIfPositionalJoin (absTuple ctx (locSpan clause))
         withClauseEdits clause
+    let removeWholeOrder orderSpan =
+            let (s, e) = absTuple ctx orderSpan
+             in addClauseEdit SafeClause s e "" "remove-order_by"
     unless keepOrdering do
         forM_ (AST.queryOrderBy q) \case
-            L orderSpan AST.OrderByAll {} ->
-                let (s, e) = absTuple ctx orderSpan
-                 in addClauseEdit SafeClause s e "" "remove-order_by"
+            L orderSpan AST.OrderByAll {} -> removeWholeOrder orderSpan
+            L orderSpan AST.OrderByClickHouseAll {} ->
+                mapEmittedEdits (separateDeletionTokens ti unitEnd) (removeWholeOrder orderSpan)
             _ -> pure ()
         let orderBy = AST.queryOrderingItems q
             hasLocale = AST.queryHasOrderLocale q
@@ -127,7 +130,9 @@ visitQuery visitStmt isTopProj (L qSp q) = do
                 pure (if hasLocale then absTuple ctx (locSpan item) else expression)
             -- Removing a prefix could turn a later bare ALL column into the
             -- special leading ORDER BY ALL production. Keep this list intact.
-            promoteAll = hasLocale && any (startsBareAll ti . absTuple ctx . locSpan) (drop 1 orderBy)
+            promoteAll =
+                ctxDialect ctx == ClickHouse
+                    && any (startsBareAll ti . absTuple ctx . locSpan) orderBy
             keepWordBoundary = if hasLocale then mapEmittedEdits (separateDeletionTokens ti unitEnd) else id
         unless (null orderBy) $ keepWordBoundary do
             forM_ ((,) <$> itemsSpan itemSpan orderBy <*> mQueryScope) \(body, scope) ->

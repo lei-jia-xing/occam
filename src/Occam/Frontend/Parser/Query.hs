@@ -222,17 +222,14 @@ parseQueryTail body = do
                 (locSpan tok)
                 "MariaDB does not support ORDER BY in the same SELECT as WITH ROLLUP"
         hasOrderByAll <- allowSupport (qryOrderByAll . gramQuery)
-        allColumns <- (hasOrderByAll &&) <$> wordIsCurrent "ALL"
-        ordering <-
-            if allColumns
-                then do
-                    _ <- expectWordCI "ALL"
-                    OrderByAll <$> parseSortDirection <*> parseNullsOrder
-                else do
-                    collation <- asksGrammar (exprCollationStyle . gramExpr)
-                    first <- parseQueryOrderItem collation hasOrderByAll True
-                    rest <- manyPrefix (matchTok TokComma) (parseQueryOrderItem collation hasOrderByAll False)
-                    pure (OrderByExpressions (first : rest))
+        startsAll <- wordIsCurrent "ALL"
+        collation <- asksGrammar (exprCollationStyle . gramExpr)
+        ordering <- case (style, hasOrderByAll, startsAll) of
+            (TailClickHouse, _, True) -> parseClickHouseLeadingAll collation
+            (_, True, True) -> do
+                _ <- expectWordCI "ALL"
+                OrderByAll <$> parseSortDirection <*> parseNullsOrder
+            _ -> OrderByExpressions <$> parseCommaSeparated (parseQueryOrderItem collation hasOrderByAll)
         locatedSpanning (locSpan tok) ordering
     when (maybe False (orderingHasFill . locValue) order) $
         void $ whenWordTok "INTERPOLATE" \tok ->
@@ -311,45 +308,54 @@ parseQueryTail body = do
                         throwParse ParseUnexpectedToken sp "LIMIT WITH TIES cannot be combined with DISTINCT ON"
                     _ -> pure ()
 
-        parseQueryOrderItem collation allowsAll leading = withLocated do
+        -- A leading bare ALL followed by a comma is an ordinary column,
+        -- including any direction/NULLS modifiers before the comma. Consume
+        -- the shared prefix once rather than retrying the list grammar.
+        parseClickHouseLeadingAll collation = do
+            L sp raw <- parseNamePart
+            let name = L sp raw
+                expr = L sp (ExprColumn (L sp (Name [name])))
+            key <- locatedSpanning sp =<< (OrderItem expr <$> parseClickHouseDirection <*> parseNullsOrder)
+            comma <- matchTok TokComma
+            case comma of
+                Just _ -> do
+                    rest <- parseCommaSeparated (parseQueryOrderItem collation False)
+                    pure (OrderByExpressions (L (locSpan key) (QueryOrderItem key Nothing Nothing) : rest))
+                Nothing ->
+                    pure (OrderByClickHouseAll name (orderDirection (locValue key)) (orderNulls (locValue key)))
+
+        parseQueryOrderItem collation allowsAll = withLocated do
             when allowsAll $ do
                 startsAll <- wordIsCurrent "ALL"
                 when startsAll (unexpectedHere "ORDER BY ALL cannot be combined with other sort items")
-            leadingBareAll <- (leading &&) <$> wordIsCurrent "ALL"
             (key, locale) <- case collation of
                 CollationExpressionName -> (,Nothing) <$> parseOrderItem
                 CollationClickHouseOrderLocale -> do
-                    item <- if leadingBareAll then parseOrderItem else parseClickHouseOrderKey
-                    locale <- whenWordTok "COLLATE" \tok -> do
-                        when leadingBareAll $
-                            throwParse ParseUnexpectedToken (locSpan tok) "ORDER BY ALL does not accept COLLATE"
-                        peekTok >>= \case
-                            Just (L sp (TokLiteral kind raw))
-                                | kind == LitString || kind == LitDollarString ->
-                                    advanceTok $> L sp (Literal kind raw)
-                                | kind == LitHexString || kind == LitBitString ->
-                                    throwParse ParseUnsupported sp "prefixed byte strings as collation locales are not modeled"
-                            _ -> unexpectedHere "expected a string literal after COLLATE"
+                    item <-
+                        withLocated $
+                            OrderItem <$> parseExpr <*> parseClickHouseDirection <*> parseNullsOrder
+                    locale <-
+                        whenWord "COLLATE" $
+                            peekTok >>= \case
+                                Just (L sp (TokLiteral kind raw))
+                                    | kind == LitString || kind == LitDollarString ->
+                                        advanceTok $> L sp (Literal kind raw)
+                                    | kind == LitHexString || kind == LitBitString ->
+                                        throwParse ParseUnsupported sp "prefixed byte strings as collation locales are not modeled"
+                                _ -> unexpectedHere "expected a string literal after COLLATE"
                     pure (item, locale)
             fillEnabled <- allowSupport (qryOrderByWithFill . gramQuery)
             startsFill <-
                 if fillEnabled then (&&) <$> wordIsCurrent "WITH" <*> wordIsAt 1 "FILL" else pure False
-            when (leadingBareAll && startsFill) $
-                unexpectedHere "ORDER BY ALL does not accept WITH FILL"
             fill <- if startsFill then Just <$> parseOrderFill else pure Nothing
             pure (QueryOrderItem key locale fill)
 
-        -- Unlike a storage key or the generic ORDER BY item, this query
-        -- production accepts both native spellings of each direction.
-        parseClickHouseOrderKey = withLocated do
-            expr <- parseExpr
-            direction <-
-                matchAnyWordCI ["ASC", "ASCENDING", "DESC", "DESCENDING"] >>= \case
-                    Just (_, raw)
-                        | wordIn ["ASC", "ASCENDING"] raw -> pure (Just SortAscending)
-                        | otherwise -> pure (Just SortDescending)
-                    Nothing -> pure Nothing
-            OrderItem expr direction <$> parseNullsOrder
+        parseClickHouseDirection =
+            matchAnyWordCI ["ASC", "ASCENDING", "DESC", "DESCENDING"] >>= \case
+                Just (_, raw)
+                    | wordIn ["ASC", "ASCENDING"] raw -> pure (Just SortAscending)
+                    | otherwise -> pure (Just SortDescending)
+                Nothing -> pure Nothing
 
         parseOrderFill = withLocated do
             _ <- expectWordsCI ["WITH", "FILL"]

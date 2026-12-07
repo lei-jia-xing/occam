@@ -97,6 +97,7 @@ tests =
         , postgresAssignmentTargetTests
         , duckdbSemanticsTests
         , clickhouseSemanticsTests
+        , clickhouseOrderByAllReads
         , builtinFunctionSemanticsTests
         , phase4And5ScopedBarrierTests
         , round2AuditSemanticsTests
@@ -1139,6 +1140,33 @@ duckdbSemanticsTests =
 -- ---------------------------------------------------------------------------
 -- 8. ClickHouse Semantics
 -- ---------------------------------------------------------------------------
+
+clickhouseOrderByAllReads :: TestTree
+clickhouseOrderByAllReads =
+    testCase "ClickHouse ORDER BY ALL keeps projection keys and possible physical all column"
+        $ forM_
+            [ ("label", "label,id", "")
+            , ("`all`", "id", " SETTINGS enable_order_by_all=0")
+            ]
+        $ \(key, projection, settings) -> do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE words(id UInt8,label UInt8,`all` UInt8) ENGINE=MergeTree ORDER BY id;"
+                        , "INSERT INTO words VALUES (1,2,2),(2,3,3);"
+                        , "UPDATE words SET " <> key <> "=0 WHERE id=2;"
+                        , "CREATE TABLE unrelated(x Int32) ENGINE=Memory;"
+                        , "CREATE VIEW chosen AS SELECT "
+                            <> projection
+                            <> " FROM words ORDER BY ALL LIMIT 1"
+                            <> settings
+                            <> ";"
+                        , "SELECT id FROM chosen;"
+                        ]
+            parsed <- either (assertFailure . show) pure (parseFrontend (defaultParseOptions ClickHouse) sql)
+            let units = parsedUnits parsed
+                graph = analyzeStatements (parsedInitialSession parsed) units
+            assertEqual "all statements parse" [] [e | u <- units, Just e <- [unitParseError u]]
+            assertEqual "material dependencies" (IntSet.fromList [1, 2, 3, 5, 6]) (backwardSliceFast 6 graph)
 
 clickhouseSemanticsTests :: TestTree
 clickhouseSemanticsTests =
