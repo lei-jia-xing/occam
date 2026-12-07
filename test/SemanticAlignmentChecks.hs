@@ -101,6 +101,7 @@ tests =
         , mysqlFamilyCascadeTriggerTests
         , mysqlFamilyInsertSourceTests
         , mysqlStraightJoinDependencyTests
+        , implicitJoinDependencyTests
         , mysqlShareModeEditTests
         , limitedDeleteDependencyTests
         , mysqlFamilyRollupModelTests
@@ -2433,6 +2434,128 @@ mysqlStraightJoinDependencyTests =
                     (_, graph, deps, _) <- parseAndSlice dialect (sql <> query) root
                     assertBool "no global parse barrier" (not (graphHasGlobalBarrier graph))
                     assertBool "the RHS update controls result membership" (IntSet.member 5 deps)
+
+implicitJoinDependencyTests :: TestTree
+implicitJoinDependencyTests =
+    testGroup
+        "Ordinary joins keep implicit matching-key dependencies"
+        ( [ testCase (show dialect <> " " <> label <> " keeps both independent key updates") do
+                let query = "SELECT lhs.payload,rhs.extra FROM a AS lhs " <> joinSql <> ";"
+                forM_ [(query, 8), ("CREATE VIEW matched AS " <> query <> "\nSELECT payload FROM matched;", 9)] \(tailSql, root) -> do
+                    deps <- checkedDeps dialect (fixture <> tailSql) root
+                    assertBool "left key determines whether the row matches" (IntSet.member 5 deps)
+                    assertBool "right key determines whether the row matches" (IntSet.member 6 deps)
+                    when (label == "USING") $
+                        assertBool "right non-key write remains removable" (not (IntSet.member 7 deps))
+          | dialect <- [SQLite, PostgreSQL, MySQL, MariaDB]
+          , (label, joinSql) <- [("USING", "JOIN b AS rhs USING(id)"), ("NATURAL", "NATURAL JOIN b AS rhs")]
+          ]
+            ++ [ testCase "SQLite preceding comma input can supply the left key" $ do
+                    let sql =
+                            fixture
+                                <> "CREATE TABLE bridge(v INT);\nINSERT INTO bridge VALUES (8);\n"
+                                <> "SELECT a.payload FROM a, bridge JOIN b USING(id);"
+                    deps <- checkedDeps SQLite sql 10
+                    assertBool "preceding comma input supplies id" (IntSet.member 5 deps)
+                    assertBool "right key remains necessary" (IntSet.member 6 deps)
+               , testCase "nested USING does not add keys to a following comma or an outer scope" $
+                    forM_ [SQLite, PostgreSQL, MySQL, MariaDB] \dialect -> do
+                        let sql =
+                                fixture
+                                    <> "CREATE TABLE noise(id INT, note INT);\nINSERT INTO noise VALUES (0,7);\n"
+                                    <> "UPDATE noise SET id=1;\n"
+                                    <> "SELECT q.payload, n.note FROM noise AS n, "
+                                    <> "(SELECT l.payload FROM a AS l JOIN b AS r USING(id), noise AS trailing WHERE trailing.note=7) AS q;"
+                        deps <- checkedDeps dialect sql 11
+                        assertBool "both inner join keys still read" (all (`IntSet.member` deps) [5, 6])
+                        assertBool "sibling and outer aliases do not supply matching key" (not (IntSet.member 10 deps))
+               , testCase "stored USING view reads only the implicit keys of the joined inputs" $
+                    forM_ [SQLite, PostgreSQL, MySQL, MariaDB] \dialect -> do
+                        let sql =
+                                fixture
+                                    <> "CREATE TABLE noise(id INT, note INT);\nINSERT INTO noise VALUES (0,7);\n"
+                                    <> "UPDATE noise SET id=1;\n"
+                                    <> "CREATE VIEW matched AS SELECT l.payload,n.note FROM "
+                                    <> "a AS l JOIN b AS r USING(id), noise AS n WHERE n.note=7;\n"
+                                    <> "SELECT payload FROM matched;"
+                        deps <- checkedDeps dialect sql 12
+                        assertBool "view evaluation keeps both match writers" (all (`IntSet.member` deps) [5, 6])
+                        assertBool "later comma source does not supply id" (not (IntSet.member 10 deps))
+               , testCase "PostgreSQL grouped join alias reads both values, not an unrelated source row" $ do
+                    let setupFor columns values =
+                            fixture
+                                <> "UPDATE a SET payload=99;\nUPDATE b SET extra=88;\n"
+                                <> "CREATE TABLE noise("
+                                <> columns
+                                <> ");\nINSERT INTO noise VALUES ("
+                                <> values
+                                <> ");\n"
+                                <> "UPDATE noise SET id=1;\n"
+                        setup = setupFor "id INT, note INT" "0,7"
+                        query = "SELECT g.payload,g.extra,n.note FROM (a JOIN b USING(id)) AS g CROSS JOIN noise AS n;"
+                    forM_ [(query, 13), ("CREATE VIEW paired AS " <> query <> "\nSELECT payload FROM paired;", 14)] \(tailSql, root) -> do
+                        deps <- checkedDeps PostgreSQL (setup <> tailSql) root
+                        assertBool "the grouped alias reads both underlying values" (all (`IntSet.member` deps) [8, 9])
+                        assertBool "the alias does not read the whole sibling row" (not (IntSet.member 12 deps))
+                    let unused = "SELECT n.note FROM (a JOIN b USING(id)) AS g CROSS JOIN noise AS n;"
+                    deps <- checkedDeps PostgreSQL (setup <> unused) 13
+                    assertBool
+                        "an unreferenced group alias still matches using both keys"
+                        (all (`IntSet.member` deps) [5, 6])
+                    assertBool
+                        "an unreferenced group alias does not read its payloads"
+                        (all (`IntSet.notMember` deps) [8, 9])
+                    forM_ ["g", "g.*", "(g).payload"] \projection -> do
+                        let grouped = "SELECT " <> projection <> ",n.note FROM (a JOIN b USING(id)) AS g CROSS JOIN noise AS n;"
+                        rows <- checkedDeps PostgreSQL (setup <> grouped) 13
+                        assertBool "group-valued references retain both group rows" (all (`IntSet.member` rows) [8, 9])
+                        assertBool "group-valued references do not read sibling id" (IntSet.notMember 12 rows)
+                    let shadowed =
+                            setupFor "id INT, note INT, g INT" "0,7,0"
+                                <> "UPDATE noise SET g=77;\n"
+                                <> "SELECT g FROM (a JOIN b USING(id)) AS g CROSS JOIN noise AS n;"
+                    shadowDeps <- checkedDeps PostgreSQL shadowed 14
+                    assertBool "a same-named physical column keeps its own producer" (IntSet.member 13 shadowDeps)
+                    assertBool "a same-named column does not require sibling id" (IntSet.notMember 12 shadowDeps)
+               , testCase "PostgreSQL grouped join positional alias conservatively covers its unnamed inputs" $ do
+                    let sql =
+                            fixture
+                                <> "CREATE TABLE bridge(v INT);\nINSERT INTO bridge VALUES (8);\n"
+                                <> "SELECT g.payload FROM (a CROSS JOIN bridge) AS g(join_id,payload,v) "
+                                <> "JOIN b AS rhs(join_id,extra) USING(join_id);"
+                    deps <- checkedDeps PostgreSQL sql 10
+                    assertBool
+                        "grouped and simple aliases keep their physical key writes"
+                        (all (`IntSet.member` deps) [5, 6])
+               , testCase "PostgreSQL positional alias columns do not displace their physical key dependencies" $ do
+                    let query = "SELECT lhs.payload FROM a AS lhs(join_id,payload) JOIN b AS rhs(join_id,extra) USING(join_id);"
+                    forM_ [(query, 8), ("CREATE VIEW matched AS " <> query <> "\nSELECT payload FROM matched;", 9)] \(tailSql, root) -> do
+                        deps <- checkedDeps PostgreSQL (fixture <> tailSql) root
+                        assertBool
+                            "unresolved name-to-position mapping conservatively retains both updates"
+                            (all (`IntSet.member` deps) [5, 6])
+               ]
+        )
+    where
+        fixture =
+            BSC.unlines
+                [ "CREATE TABLE a(id INT, payload INT);"
+                , "INSERT INTO a VALUES(0,10);"
+                , "CREATE TABLE b(id INT, extra INT, spare INT);"
+                , "INSERT INTO b VALUES(2,20,21);"
+                , "UPDATE a SET id=1;"
+                , "UPDATE b SET id=1;"
+                , "UPDATE b SET spare=99;"
+                ]
+        checkedDeps dialect sql root = do
+            (parsed, graph, deps, _) <- parseAndSlice dialect sql root
+            assertEqual "fixture statement count" root (length (parsedUnits parsed))
+            assertEqual
+                "no parse error masquerades as protection"
+                (replicate root Nothing)
+                (map unitParseError (parsedUnits parsed))
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            pure deps
 
 mysqlShareModeEditTests :: TestTree
 mysqlShareModeEditTests =
