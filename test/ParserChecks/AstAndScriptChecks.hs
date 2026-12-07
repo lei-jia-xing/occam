@@ -2905,6 +2905,72 @@ mysqlTableModifierTests =
             assertEqual "scope" scope actualScope
             assertEqual "index names" names (map (namePartRaw . locValue) (mysqlIndexHintNames hint))
 
+postgresLateralSourceTests :: TestTree
+postgresLateralSourceTests =
+    testGroup
+        "PostgreSQL LATERAL source"
+        [ testCase "reject named, grouped, ONLY, or bare VALUES sources at the invalid input" $
+            forM_
+                [ ("SELECT * FROM LATERAL t;", "t")
+                , ("SELECT * FROM LATERAL public.t AS named;", "public.t")
+                , ("WITH x AS (SELECT 1) SELECT * FROM LATERAL x;", "x")
+                , ("SELECT * FROM LATERAL ONLY t;", "ONLY")
+                , ("SELECT * FROM LATERAL (t);", "t")
+                , ("SELECT * FROM LATERAL (t CROSS JOIN u) AS q;", "t")
+                , ("SELECT * FROM LATERAL VALUES (1) AS q(n);", "VALUES")
+                , ("SELECT * FROM LATERAL t TABLESAMPLE SYSTEM (100);", "t")
+                , ("SELECT * FROM LATERAL generate_series(1,1) TABLESAMPLE SYSTEM (100);", "TABLESAMPLE")
+                , ("UPDATE u SET n=3 FROM LATERAL t;", "t")
+                ]
+                \(sql, token) -> case parseScript postgresqlProfile sql of
+                    Left err -> do
+                        assertEqual "not a dialect-wide unsupported feature" ParseUnexpectedToken (parseErrorKind err)
+                        assertSlice sql (parseErrorSpan err) token
+                    Right parsed -> assertFailure (show parsed)
+        , testCase "nested queries, VALUES, TABLE and table functions are still valid" $
+            forM_
+                [ ("((SELECT 1))", isQuery)
+                , ("(VALUES (1))", isQuery)
+                , ("(TABLE t)", isQuery)
+                , ("pg_catalog.generate_series(1,2)", isFunction)
+                , ("ROWS FROM (generate_series(1,2))", isRowsFrom)
+                , ("JSON_TABLE('[7]', '$[*]' COLUMNS (j int PATH '$'))", isSpecial)
+                , ("XMLTABLE('/r' PASSING '<r>7</r>' COLUMNS j int PATH '.')", isSpecial)
+                ]
+                \(source, correctShape) -> do
+                    let sql = "SELECT * FROM LATERAL " <> source <> " AS q;"
+                    ref <- expectSingleFromRef =<< parseSelect postgresqlProfile sql
+                    case tableRefSource ref of
+                        L sp (TableSourceLateral (L operandSpan operand)) -> do
+                            assertSlice sql sp ("LATERAL " <> source)
+                            assertSlice sql operandSpan source
+                            assertBool "exact source family" (correctShape operand)
+                            assertBool "outer alias survived" (isJust (tableRefAlias ref))
+                        other -> assertFailure (show other)
+                    validateStatementInvariants sql =<< parseSingle postgresqlProfile sql
+        , testCase "ordinary PostgreSQL relation clauses and other LATERAL profiles keep their grammar" $ do
+            let plainOnly = "SELECT * FROM ONLY t;"
+                plainSample = "SELECT * FROM t TABLESAMPLE SYSTEM (100);"
+            forM_ [plainOnly, plainSample, "SELECT * FROM (t CROSS JOIN u) AS q;"] \sql ->
+                validateStatementInvariants sql =<< parseSingle postgresqlProfile sql
+            let my = "SELECT * FROM LATERAL (SELECT 1 AS n) u;"
+            validateStatementInvariants my =<< parseSingle mysqlProfile my
+            let duck = "SELECT * FROM LATERAL range(2) u(n);"
+            ref <- expectSingleFromRef =<< parseSelect duckdbProfile duck
+            case locValue (tableRefSource ref) of
+                TableSourceLateral (L _ (TableSourceFunction _)) -> pure ()
+                other -> assertFailure (show other)
+        ]
+    where
+        isQuery (TableSourceSubquery _) = True
+        isQuery _ = False
+        isFunction (TableSourceFunction _) = True
+        isFunction _ = False
+        isRowsFrom (TableSourceRowsFrom _) = True
+        isRowsFrom _ = False
+        isSpecial (TableSourceSpecialFunc _ _) = True
+        isSpecial _ = False
+
 postgresRowsFromTests :: TestTree
 postgresRowsFromTests =
     testGroup
@@ -3387,6 +3453,7 @@ dialectAstTests =
         , clickhouseLightweightDmlTests
         , duckdbQuerySampleTests
         , sqliteAlterTableTests
+        , postgresLateralSourceTests
         , postgresRowsFromTests
         , tableFunctionOrdinalityTests
         , postgresMergeActionTests

@@ -35,7 +35,7 @@ mysqlGrammar =
                         }
                 , qryGroupByModifierStyle = GroupByMySQLRollup
                 , qryValuesStyle = ValuesMySQLRowKeyword
-                , qryLateral = Native
+                , qryLateral = LateralOrdinarySource
                 }
         , gramDml =
             (gramDml mysqlFamilyGrammar)
