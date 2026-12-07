@@ -25,6 +25,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.
   Other nonstandard modifier permutations are not added by this rule.
+- **SQLite UPDATE OF triggers**: the event list matches the written SET names,
+  even for `SET x=x`. SQLite accepts unknown event names without rejecting the
+  trigger; they are not treated as a wildcard. Different names for rowid are
+  not interchangeable in a filter. A subject-column rename updates the event
+  list. Potentially firing filtered triggers conservatively retain the prior
+  target row for OLD/NEW, and the existing trigger-owner column-edit fence
+  remains in effect.
 - **SQLite UPDATE OR IGNORE**: a constraint violation may skip one row without
   skipping the remaining updates. The graph keeps prior values of skipped rows,
   complete current target-row inputs (including inputs to CHECKs and generated

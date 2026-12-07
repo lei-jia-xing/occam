@@ -41,6 +41,7 @@ module Occam.Frontend.AST.DDL (
     CreatePolicy (..),
     CreateRule (..),
     CreateTrigger (..),
+    CreateTriggerEvent (..),
     MySQLTriggerOptions (..),
     MySQLTriggerOrder (..),
     TriggerAction (..),
@@ -64,6 +65,7 @@ module Occam.Frontend.AST.DDL (
 ) where
 
 import Data.ByteString (ByteString)
+import Data.List.NonEmpty (NonEmpty)
 import Occam.Frontend.AST.DML (Assignment (..))
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
@@ -453,11 +455,20 @@ data CreateRule = CreateRule
     }
     deriving (Eq, Show)
 
+-- | A trigger's written event. UPDATE OF always names at least one column.
+data CreateTriggerEvent
+    = CreateTriggerInsert
+    | CreateTriggerUpdate
+    | CreateTriggerUpdateOf !(NonEmpty (Located NamePart))
+    | CreateTriggerDelete
+    | CreateTriggerTruncate
+    deriving (Eq, Show)
+
 -- | Trigger header and action.
 data CreateTrigger = CreateTrigger
     { createTriggerName :: !(Located Name)
     , createTriggerTiming :: !(Maybe (Located ByteString))
-    , createTriggerEvents :: ![Located ByteString]
+    , createTriggerEvents :: ![Located CreateTriggerEvent]
     , createTriggerTable :: !(Located Name)
     , createTriggerGranularity :: !(Maybe (Located TriggerGranularity))
     , createTriggerWhen :: !(Maybe (Located Expr))

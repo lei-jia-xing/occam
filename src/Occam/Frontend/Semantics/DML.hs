@@ -319,10 +319,9 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
         initialTargets :: [(TableSource, Maybe ByteSpan)]
         initialTargets = case mPrimary of
             Just p
-                -- SQLite OR IGNORE always targets the written table, not
-                -- a FROM source that happens to use the same alias.
-                | not sqliteIgnore
-                , ctxDialect ctx /= PostgreSQL
+                -- SQLite and PostgreSQL always target the written table,
+                -- not a FROM source that happens to use the same alias.
+                | ctxDialect ctx `notElem` [PostgreSQL, SQLite]
                 , isNothing (tsAlias p)
                 , length (tsParts p) == 1
                 , Just src <- findSource ctx (tsName p) fromList ->

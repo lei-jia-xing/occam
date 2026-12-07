@@ -33,7 +33,7 @@ import Occam.Core.Schema (
     SourceColumn (..),
     ViewColumnLineage (..),
  )
-import Occam.Core.Semantics (TriggerBody (..), TriggerEffect (..))
+import Occam.Core.Semantics (TriggerBody (..), TriggerEffect (..), TriggerEvent (..))
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (relationTouchKeys)
 import Occam.Dependency.Query (
@@ -490,9 +490,15 @@ renameTriggerColumns ::
     (Ident -> Ident) ->
     TriggerState ->
     TriggerState
-renameTriggerColumns session catalog key rename =
-    renameTriggerReadsAndBody renameRead renameEvent
+renameTriggerColumns session catalog key rename state =
+    renameTriggerReadsAndBody renameRead renameEvent stateWithEvents
     where
+        stateWithEvents
+            | triggerStateTable state == Just key =
+                state {triggerStateEvents = map renameHeader (triggerStateEvents state)}
+            | otherwise = state
+        renameHeader (TriggerUpdate columns) = TriggerUpdate (map rename columns)
+        renameHeader other = other
         resolvesToKey reference =
             resolveRelationKeys session catalog reference == [key]
         renameRead readFact

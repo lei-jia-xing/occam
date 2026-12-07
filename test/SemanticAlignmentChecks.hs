@@ -49,7 +49,8 @@ import Occam.Core (
     StatementId (..),
     TableDef (tableColumns, tableConstraints),
     TriggerBody (TriggerInline, TriggerOpaque),
-    TriggerDef (triggerBody, triggerIfNotExists),
+    TriggerDef (triggerBody, triggerEvents, triggerIfNotExists),
+    TriggerEvent (TriggerUpdate),
     TruncateBehavior (TruncateCascade),
     TruncateIdentity (RestartIdentity),
     UpdateScope (..),
@@ -583,6 +584,105 @@ sqliteLeftRightJoinTests =
     where
         omit n sqls = BSC.unlines [sql | (i, sql) <- zip [1 :: Int ..] sqls, i /= n]
 
+sqliteTriggerUpdateOfTests :: TestTree
+sqliteTriggerUpdateOfTests =
+    testGroup
+        "SQLite UPDATE OF trigger dependencies"
+        [ testCase "SET x=x fires, despite unchanged value and an unknown adjacent name" $ do
+            let statements =
+                    [ "CREATE TABLE t(x INT,y INT);"
+                    , "INSERT INTO t VALUES(4,7);"
+                    , "CREATE TABLE log(v INT);"
+                    , "CREATE TRIGGER tr AFTER UPDATE OF nonexistent,'X' ON t BEGIN INSERT INTO log VALUES (OLD.x); END;"
+                    , "CREATE TRIGGER missing AFTER UPDATE OF nonexistent ON t BEGIN INSERT INTO log VALUES (99); END;"
+                    , "UPDATE t SET x=x;"
+                    , "SELECT v FROM log;"
+                    ]
+            (parsed, graph, deps, sliced) <- parseAndSlice SQLite (BSC.unlines statements) 7
+            validateNoFence parsed graph
+            facts <- singleUnitFacts parsed 4
+            assertEqual
+                "native ASCII case folding preserves the unbound name"
+                [[TriggerUpdate [Ident "nonexistent", Ident "x"]]]
+                [triggerEvents tr | DefineTriggerOp tr <- factOps facts]
+            assertBool "the no-op assignment still triggers an external write" (IntSet.member 6 deps)
+            assertEqual "original" [[Number 4]] =<< execSqliteOrFail (BSC.unlines statements)
+            assertEqual "slice" [[Number 4]] =<< execSqliteOrFail sliced
+            assertEqual "without matching assignment" [] =<< execSqliteOrFail (omit 6 statements)
+            let nonmatching = BSC.unlines (take 5 statements ++ ["UPDATE t SET y=y;", last statements])
+            (_, _, notNeeded, nonmatchingSlice) <- parseAndSlice SQLite nonmatching 7
+            assertBool "the unlisted assignment does not write log" (IntSet.notMember 6 notNeeded)
+            assertEqual "nonmatching original" [] =<< execSqliteOrFail nonmatching
+            assertEqual "nonmatching slice" [] =<< execSqliteOrFail nonmatchingSlice
+        , testCase "OLD and NEW preserve earlier writes before an all-row update" $ do
+            let statements =
+                    [ "CREATE TABLE t(x INT,y INT);"
+                    , "INSERT INTO t VALUES(1,0);"
+                    , "UPDATE t SET x=5;"
+                    , "CREATE TABLE log(v INT);"
+                    , "CREATE TRIGGER tr AFTER UPDATE OF x ON t WHEN NEW.y=7 BEGIN INSERT INTO log VALUES (OLD.x); END;"
+                    , "UPDATE t SET y=7;"
+                    , "CREATE TABLE noise(n INT);"
+                    , "UPDATE t SET x=8;"
+                    , "SELECT v FROM log;"
+                    ]
+            (parsed, graph, deps, sliced) <- parseAndSlice SQLite (BSC.unlines statements) 9
+            validateNoFence parsed graph
+            assertEqual
+                "keep OLD.x and NEW.y but not the unrelated table"
+                [1, 2, 3, 4, 5, 6, 8, 9]
+                (IntSet.toList deps)
+            assertEqual "original" [[Number 5]] =<< execSqliteOrFail (BSC.unlines statements)
+            assertEqual "slice" [[Number 5]] =<< execSqliteOrFail sliced
+            assertEqual "without x write" [[Number 1]] =<< execSqliteOrFail (omit 3 statements)
+            assertEqual "without y write" [] =<< execSqliteOrFail (omit 6 statements)
+        , testCase "renaming the subject column rewrites the filter without losing unknown names" $ do
+            let sql =
+                    "CREATE TABLE t(x INT,y INT); INSERT INTO t VALUES(5,0); CREATE TABLE log(v INT); "
+                        <> "CREATE TRIGGER tr AFTER UPDATE OF X,missing ON t BEGIN INSERT INTO log VALUES(1); END; "
+                        <> "ALTER TABLE t RENAME COLUMN x TO z; UPDATE t SET z=z; SELECT v FROM log;"
+            check 7 [4, 5, 6] [[Number 1]] sql
+        , testCase "rowid aliases do not share a matching spelling" $
+            forM_ [("rowid", "oid"), ("_rowid_", "rowid"), ("id", "_rowid_")] \(match, nonmatch) -> do
+                let setup =
+                        "CREATE TABLE t(id INTEGER PRIMARY KEY,x INT); INSERT INTO t VALUES(1,7); CREATE TABLE log(v INT); "
+                            <> "CREATE TRIGGER tr AFTER UPDATE OF "
+                            <> match
+                            <> " ON t BEGIN INSERT INTO log VALUES(7); END; "
+                    runWith column = setup <> "UPDATE t SET " <> column <> "=" <> column <> "; SELECT v FROM log;"
+                check 6 [5] [[Number 7]] (runWith match)
+                (_, _, deps, sliced) <- parseAndSlice SQLite (runWith nonmatch) 6
+                assertBool "same storage, but no syntactic match" (IntSet.notMember 5 deps)
+                assertEqual "nonmatching native columns" [] =<< execSqliteOrFail (runWith nonmatch)
+                assertEqual "nonmatching slice" [] =<< execSqliteOrFail sliced
+        , testCase "view INSTEAD OF filter and chained UPDATE filters keep both firing operations" $ do
+            let sql =
+                    "CREATE TABLE t(x INT,y INT); INSERT INTO t VALUES(1,7); CREATE TABLE log(v INT); "
+                        <> "CREATE VIEW v AS SELECT x,y FROM t; "
+                        <> "CREATE TRIGGER first_tr INSTEAD OF UPDATE OF x ON v BEGIN UPDATE t SET y=NEW.y; END; "
+                        <> "CREATE TRIGGER second_tr AFTER UPDATE OF y ON t BEGIN INSERT INTO log VALUES(OLD.y); END; "
+                        <> "UPDATE v SET x=x; SELECT v FROM log;"
+            check 8 [2, 4, 5, 6, 7] [[Number 7]] sql
+        , testCase "a FROM alias cannot redirect trigger activation away from the SQLite subject" $ do
+            let sql =
+                    "CREATE TABLE t(x INT); INSERT INTO t VALUES(1); CREATE TABLE log(v INT); "
+                        <> "CREATE TABLE cfg(n INT); INSERT INTO cfg VALUES(8); "
+                        <> "CREATE TRIGGER tr AFTER UPDATE OF x ON t BEGIN INSERT INTO log VALUES(NEW.x); END; "
+                        <> "UPDATE t SET x=t.n FROM cfg AS t; SELECT v FROM log;"
+            check 8 [4, 5, 6, 7] [[Number 8]] sql
+        ]
+    where
+        omit n statements = BSC.unlines [sql | (idx, sql) <- zip [1 :: Int ..] statements, idx /= n]
+        validateNoFence parsed graph = do
+            assertBool "all statements modeled" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "no global fence masks missed edges" (not (graphHasGlobalBarrier graph))
+        check count required expected sql = do
+            (parsed, graph, deps, sliced) <- parseAndSlice SQLite sql count
+            validateNoFence parsed graph
+            assertBool "required statements remain" (all (`IntSet.member` deps) required)
+            assertEqual "native original" expected =<< execSqliteOrFail sql
+            assertEqual "native slice" expected =<< execSqliteOrFail sliced
+
 sqliteSemanticTests :: TestTree
 sqliteSemanticTests =
     testGroup
@@ -591,6 +691,7 @@ sqliteSemanticTests =
         , sqliteIgnoreConflictKeyTests
         , sqliteUpdateIgnoreTests
         , sqliteLeftRightJoinTests
+        , sqliteTriggerUpdateOfTests
         , testCase "MATCH retains its FTS source, search term read and function effects" $ do
             let sql =
                     BSC.unlines

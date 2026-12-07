@@ -14,6 +14,7 @@ import Data.List (isPrefixOf, sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
+import Data.Text.Encoding (encodeUtf8)
 import FrontendAstInvariants (validateStatementInvariants)
 import JoinContractFixtures qualified as Join
 import Occam.Frontend.Parser
@@ -3487,6 +3488,66 @@ mariadbSystemTimeTests =
             assertSlice sql (locSpan (systemTimeExpr (locValue p))) a
             assertSlice sql (locSpan (systemTimeExpr (locValue q))) b
 
+sqliteTriggerUpdateOfTests :: TestTree
+sqliteTriggerUpdateOfTests =
+    testGroup
+        "SQLite UPDATE OF trigger grammar"
+        [ testCase "typed list, UTF-8 name spans, and BEGIN body stay separate" $ do
+            let event = encodeUtf8 "uPdAtE /* selector */ OF [X], 'é', \"ON\", missing, BEGIN, LEFT"
+                body = "BEGIN INSERT INTO log VALUES (1); END"
+                sql = "CREATE TRIGGER tr AFTER " <> event <> " ON t " <> body <> "; SELECT 1;"
+            [first, _] <- parseStatements sqliteProfile sql
+            CreateTriggerObject tr <- expectCreateObject first
+            [L eventSpan (CreateTriggerUpdateOf columns)] <- pure (createTriggerEvents tr)
+            assertSlice sql eventSpan event
+            let expected = ["[X]", encodeUtf8 "'é'", "\"ON\"", "missing", "BEGIN", "LEFT"]
+            assertEqual "original names and quoting" expected (map (namePartRaw . locValue) (toList columns))
+            forM_ (zip (toList columns) expected) \(col, raw) -> assertSlice sql (locSpan col) raw
+            TriggerRawBody opaque <- pure (createTriggerAction tr)
+            assertSlice sql (opaqueBodySpan opaque) body
+        , testCase "empty, trailing, qualified, and reserved names fail at the first offending token" $ do
+            forM_
+                [ ("OF ", "ON")
+                , ("OF x, ", "ON")
+                , ("OF x.y ", ".")
+                , ("OF SELECT ", "SELECT")
+                , ("OF JOIN ", "JOIN")
+                , ("OF (x) ", "(")
+                ]
+                \(suffix, token) ->
+                    reject
+                        sqliteProfile
+                        ("CREATE TRIGGER tr AFTER UPDATE " <> suffix <> "ON t BEGIN SELECT 1; END;")
+                        ParseUnexpectedToken
+                        token
+        , testCase "UPDATE OF is SQLite-only here; other event and body rules remain" $ do
+            forM_
+                [ (postgresqlProfile, " EXECUTE FUNCTION f();", ParseUnsupported)
+                , (mysqlProfile, " FOR EACH ROW SELECT 1;", ParseUnexpectedToken)
+                , (mariadbProfile, " FOR EACH ROW SELECT 1;", ParseUnsupported)
+                ]
+                \(profile, body, kind) -> reject profile ("CREATE TRIGGER tr AFTER UPDATE OF x ON t" <> body) kind "OF"
+            CreateTriggerObject ordinary <-
+                parseSingle sqliteProfile "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN SELECT 1; END;"
+                    >>= expectCreateObject
+            assertEqual
+                "plain UPDATE has no filter"
+                [CreateTriggerUpdate]
+                (map locValue (createTriggerEvents ordinary))
+            reject
+                sqliteProfile
+                "CREATE TRIGGER tr AFTER UPDATE OF x ON t SELECT 1;"
+                ParseUnexpectedToken
+                "SELECT"
+        ]
+    where
+        toList (a :| as) = a : as
+        reject profile sql kind token = case parseScript profile sql of
+            Left err -> do
+                assertEqual (BSC.unpack sql) kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right ok -> assertFailure (show ok)
+
 sqliteLeftRightJoinTests :: TestTree
 sqliteLeftRightJoinTests =
     testGroup
@@ -3621,6 +3682,7 @@ dialectAstTests =
         , sqliteAlterTableTests
         , sqliteUpdateIgnoreTests
         , sqliteLeftRightJoinTests
+        , sqliteTriggerUpdateOfTests
         , postgresLateralSourceTests
         , postgresRowsFromTests
         , tableFunctionOrdinalityTests

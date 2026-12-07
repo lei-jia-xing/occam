@@ -5,8 +5,10 @@ Upstream source tag: version-3.53.3 (src/parse.y#L181,#L609,#L1114,#L1705,#L1869
 -}
 module Occam.Frontend.Parser.Dialect.SQLite (
     sqliteGrammar,
+    sqliteReservedNameWords,
 ) where
 
+import Data.ByteString (ByteString)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Occam.Parser.Grammar
@@ -143,3 +145,71 @@ sqliteGrammar =
                         ]
                 }
         }
+
+{- | The unquoted keyword spellings that cannot be SQLite `nm` names.
+SQLite 3.54.1's parse.y uses ID, INDEXED, JOIN_KW, STRING, and the
+declared ID fallback tokens here. The set below is the complement in
+mkkeywordhash.c, not the list of words forbidden as bare aliases.
+-}
+sqliteReservedNameWords :: Set.Set ByteString
+sqliteReservedNameWords =
+    Set.fromList
+        [ "ADD"
+        , "ALL"
+        , "ALTER"
+        , "AND"
+        , "AS"
+        , "AUTOINCREMENT"
+        , "BETWEEN"
+        , "CASE"
+        , "CHECK"
+        , "COLLATE"
+        , "COMMIT"
+        , "CONSTRAINT"
+        , "CREATE"
+        , "DEFAULT"
+        , "DEFERRABLE"
+        , "DELETE"
+        , "DISTINCT"
+        , "DROP"
+        , "ELSE"
+        , "ESCAPE"
+        , "EXCEPT"
+        , "EXISTS"
+        , "FOREIGN"
+        , "FROM"
+        , "GROUP"
+        , "HAVING"
+        , "IN"
+        , "INDEX"
+        , "INSERT"
+        , "INTERSECT"
+        , "INTO"
+        , "IS"
+        , "ISNULL"
+        , "JOIN"
+        , "LIMIT"
+        , "NOT"
+        , "NOTHING"
+        , "NOTNULL"
+        , "NULL"
+        , "ON"
+        , "OR"
+        , "ORDER"
+        , "PRIMARY"
+        , "REFERENCES"
+        , "RETURNING"
+        , "SELECT"
+        , "SET"
+        , "TABLE"
+        , "THEN"
+        , "TO"
+        , "TRANSACTION"
+        , "UNION"
+        , "UNIQUE"
+        , "UPDATE"
+        , "USING"
+        , "VALUES"
+        , "WHEN"
+        , "WHERE"
+        ]
