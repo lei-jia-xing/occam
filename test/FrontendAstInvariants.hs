@@ -50,6 +50,7 @@ deriving instance Data Alias
 deriving instance Data Literal
 deriving instance Data ParamKind
 deriving instance Data Expr
+deriving instance Data IntervalModifier
 deriving instance Data UnaryOp
 deriving instance Data BinaryOp
 deriving instance Data LikeOp

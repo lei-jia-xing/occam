@@ -3134,11 +3134,63 @@ intervalContractTests =
                 checkInterval postgresqlProfile "INTERVAL '1' DAY TO SECOND" "'1'" (Just "DAY")
                 expectColumn postgresqlProfile
                 reject postgresqlProfile "SELECT INTERVAL '1' DAY TO 7;" "7"
+          , testCase "PostgreSQL INTERVAL prefix retains the typed precision and full literal span" $ do
+                forM_
+                    [ ("0", 0, "'1.234'")
+                    , ("02", 2, "E'1.234'")
+                    , ("0x2", 2, "$p$1.234$p$")
+                    , ("0b10", 2, "U&'1!002E234' UESCAPE '!'")
+                    , ("7", 7, "'1.234567'")
+                    , ("2147483647", 2147483647, "'1'")
+                    ]
+                    \(digits, value, string) -> do
+                        let body = "INTERVAL /* precision */ (" <> digits <> ")" <> string
+                            sql = "SELECT " <> body <> " AS day;"
+                        L exprSpan (ExprInterval literal (IntervalPrefixPrecision (L precisionSpan actual))) <-
+                            singleSelectExpr postgresqlProfile sql
+                        assertEqual "written precision, not clamped by Occam" value actual
+                        assertSlice sql exprSpan body
+                        assertSlice sql precisionSpan digits
+                        assertSlice sql (locSpan literal) string
+          , testCase "PostgreSQL INTERVAL prefix commits to ICONST and SCONST" $ do
+                forM_
+                    [ ("INTERVAL(+2) '1'", "+")
+                    , ("INTERVAL(-2) '1'", "-")
+                    , ("INTERVAL(2.0) '1'", "2.0")
+                    , ("INTERVAL(2e0) '1'", "2e0")
+                    , ("INTERVAL(2147483648) '1'", "2147483648")
+                    , ("INTERVAL(0x80000000) '1'", "0x80000000")
+                    , ("INTERVAL(2+1) '1'", "+")
+                    , ("INTERVAL(2,3) '1'", ",")
+                    , ("INTERVAL() '1'", ")")
+                    , ("INTERVAL(n) '1'", "n")
+                    , ("INTERVAL(2) 1", "1")
+                    , ("INTERVAL(2) B'10'", "B'10'")
+                    , ("INTERVAL(2) '1' DAY TO SECOND", "DAY")
+                    , ("INTERVAL(2) FROM t", "FROM")
+                    ]
+                    \(body, token) -> reject postgresqlProfile ("SELECT " <> body <> ";") token
+          , testCase "PostgreSQL INTERVAL prefix does not steal quoted calls, types, suffixes, or labels" $ do
+                forM_ ["\"interval\"", "public.interval"] \name -> do
+                    L _ (ExprCall (L _ call)) <-
+                        singleSelectExpr postgresqlProfile ("SELECT " <> name <> "(2);")
+                    assertSlice ("SELECT " <> name <> "(2);") (locSpan (functionName call)) name
+                forM_ ["CAST('1.234' AS interval(2))", "'1.234'::interval(2)"] \body -> do
+                    let sql = "SELECT " <> body <> ";"
+                    L _ (ExprCast _ _ (L typeSpan ty)) <- singleSelectExpr postgresqlProfile sql
+                    assertSlice sql typeSpan "interval(2)"
+                    assertEqual "type argument preserved by existing type parser" 1 (length (typeNameArgs ty))
+                checkInterval postgresqlProfile "INTERVAL '1.234' SECOND(2)" "'1.234'" (Just "SECOND")
+                L _ (ExprInterval _ (IntervalPrefixPrecision _)) <-
+                    singleSelectExpr postgresqlProfile "SELECT INTERVAL(2) '1.234' \"day\";"
+                pure ()
           , testCase "DuckDB parentheses denote a cast operand, not a function call" $ do
                 checkInterval duckdbProfile "INTERVAL (1+2) DAY" "(1+2)" (Just "DAY")
                 checkInterval duckdbProfile "interval('1 day')" "('1 day')" Nothing
                 let sql = "SELECT INTERVAL ((SELECT 1)) DAY;"
-                L intervalSpan (ExprInterval (L valueSpan (ExprParen (L subSpan (ExprSubquery _)))) (Just unit)) <-
+                L
+                    intervalSpan
+                    (ExprInterval (L valueSpan (ExprParen (L subSpan (ExprSubquery _)))) (IntervalUnit unit)) <-
                     singleSelectExpr duckdbProfile sql
                 assertSlice sql intervalSpan "INTERVAL ((SELECT 1)) DAY"
                 assertSlice sql valueSpan "((SELECT 1))"
@@ -3173,7 +3225,7 @@ intervalContractTests =
                         sp
                         ( ExprInterval
                                 (L valueSpan (ExprCast CastDoubleColon (L leftSpan (ExprParen _)) castType))
-                                (Just unit)
+                                (IntervalUnit unit)
                             ) <-
                         singleSelectExpr clickhouseProfile sql
                     assertSlice sql sp body
@@ -3204,7 +3256,7 @@ intervalContractTests =
                     _
                     ( ExprBinary
                             OpAdd
-                            (L intervalSpan (ExprInterval (L operandSpan (ExprBinary OpAdd _ _)) (Just unit)))
+                            (L intervalSpan (ExprInterval (L operandSpan (ExprBinary OpAdd _ _)) (IntervalUnit unit)))
                             _
                         ) <-
                     singleSelectExpr clickhouseProfile sql
@@ -3245,15 +3297,20 @@ intervalContractTests =
         checkInterval profile body operand unit = do
             let sql = "SELECT " <> body <> ";"
             singleSelectExpr profile sql >>= \case
-                L sp (ExprInterval inner actualUnit) -> do
+                L sp (ExprInterval inner modifier) -> do
                     assertSlice sql sp body
                     assertSlice sql (locSpan inner) operand
-                    assertEqual "unit as written" unit (locValue <$> actualUnit)
-                    forM_ actualUnit \(L unitSpan rawUnit) -> assertSlice sql unitSpan rawUnit
+                    case modifier of
+                        IntervalUnqualified -> assertEqual "no unit" unit Nothing
+                        IntervalUnit (L unitSpan rawUnit) -> do
+                            assertEqual "unit as written" unit (Just rawUnit)
+                            assertSlice sql unitSpan rawUnit
+                        other -> assertFailure (show other)
                 other -> assertFailure (BSC.unpack sql <> ": expected interval AST, got " <> show other)
         family profile = testCase (show (dialectId profile) <> " distinguishes lookup calls from date arithmetic") $ do
             let sql = "SELECT '2025-01-01' + INTERVAL (1+2) DAY;"
-            L _ (ExprBinary OpAdd _ (L sp (ExprInterval inner (Just unit)))) <- singleSelectExpr profile sql
+            L _ (ExprBinary OpAdd _ (L sp (ExprInterval inner (IntervalUnit unit)))) <-
+                singleSelectExpr profile sql
             assertSlice sql sp "INTERVAL (1+2) DAY"
             assertSlice sql (locSpan inner) "(1+2)"
             assertSlice sql (locSpan unit) "DAY"
@@ -3264,7 +3321,9 @@ intervalContractTests =
             L _ (ExprCall (L _ dateAdd)) <- singleSelectExpr profile (call "DAY")
             case functionArgs dateAdd of
                 [ _
-                    , L _ (FunctionArgExpr (L valueSpan (ExprInterval (L querySpan (ExprSubquery (L _ q))) (Just u))))
+                    , L
+                        _
+                        (FunctionArgExpr (L valueSpan (ExprInterval (L querySpan (ExprSubquery (L _ q))) (IntervalUnit u))))
                     ] -> do
                         assertSlice (call "DAY") valueSpan ("INTERVAL " <> query <> " DAY")
                         assertSlice (call "DAY") querySpan query

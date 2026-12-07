@@ -491,6 +491,9 @@ visitExpr visitQuery expr@(L sp node) = do
         AST.ExprStruct fields -> forM_ fields \(_, v) ->
             visitExpr visitQuery v
         AST.ExprCollate inner _ -> visitExpr visitQuery inner
+        -- Like a typed string, this production requires a string token.
+        -- Generic scalar edits could replace it with a number or NULL.
+        AST.ExprInterval _ AST.IntervalPrefixPrecision {} -> pure ()
         AST.ExprInterval inner _ -> visitExpr visitQuery inner
         AST.ExprWildcardModifier base _ repls -> do
             visitExpr visitQuery base

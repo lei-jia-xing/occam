@@ -46,10 +46,12 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable (find, for_, traverse_)
 import Data.Functor (($>))
+import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Vector qualified as V
+import Data.Word (Word8)
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import Occam.Frontend.Lexer hiding (LiteralKind)
@@ -739,6 +741,7 @@ parseWordExpr endsHere minPrec sp raw
             case style of
                 IntervalNone -> asName
                 IntervalPostgreSQL -> case next of
+                    Just (L _ TokLParen) -> parsePgPrecisionInterval
                     Just (L litSp (TokLiteral LitString litRaw)) ->
                         parseLiteralInterval litSp LitString litRaw parseOptionalPgIntervalUnit
                     _ -> asName
@@ -785,7 +788,32 @@ parseWordExpr endsHere minPrec sp raw
                         if temporal then parseIntervalValue clickHouseIntervalUnits else asName
             where
                 asName = parseName >>= nameSuffix
-                finishInterval inner unit = locatedSpanning sp (ExprInterval inner unit)
+                finishInterval inner unit =
+                    locatedSpanning sp (ExprInterval inner (maybe IntervalUnqualified IntervalUnit unit))
+                -- PostgreSQL: ConstInterval '(' Iconst ')' Sconst. A bare
+                -- INTERVAL followed by '(' is not a function name here.
+                parsePgPrecisionInterval = do
+                    _ <- advanceTok
+                    _ <- expectTok TokLParen
+                    precision <-
+                        peekTok >>= \case
+                            Just (L precisionSpan (TokLiteral LitNumber numeric))
+                                | Just value <- pgIntervalPrecision numeric ->
+                                    advanceTok $> L precisionSpan value
+                            _ -> unexpectedHere "expected an unsigned PostgreSQL integer interval precision"
+                    _ <- expectTok TokRParen
+                    inner <-
+                        peekTok >>= \case
+                            Just (L _ (TokLiteral kind _))
+                                | kind `elem` [LitString, LitEscapeString, LitDollarString, LitUnicodeString] ->
+                                    parsePrefix endsHere minPrec
+                            _ -> unexpectedHere "expected a PostgreSQL interval string after precision"
+                    -- This production has no opt_interval suffix, and these
+                    -- field keywords require AS when used as output aliases.
+                    unit <- wordAt 0
+                    when (maybe False (wordIn pgIntervalUnits . snd) unit) $
+                        unexpectedHere "interval fields cannot follow a prefixed precision"
+                    locatedSpanning sp (ExprInterval inner (IntervalPrefixPrecision precision))
                 parseLiteralInterval litSp kind litRaw unit = do
                     _ <- advanceTok
                     _ <- advanceTok
@@ -926,6 +954,31 @@ parseWordExpr endsHere minPrec sp raw
             , "MILLENNIUM"
             , "MILLENNIA"
             ]
+
+-- PostgreSQL's lexer emits ICONST only up to signed int32 max. Larger
+-- values are FCONST; typmod handling (including a warning above 6) is
+-- an engine concern. Handle integer spellings already tokenized as a
+-- single number by the shared lexer.
+pgIntervalPrecision :: ByteString -> Maybe Int
+pgIntervalPrecision raw = do
+    let (base, digits)
+            | asciiEqCI "0X" (BS.take 2 raw) = (16, BS.drop 2 raw)
+            | asciiEqCI "0B" (BS.take 2 raw) = (2, BS.drop 2 raw)
+            | otherwise = (10, raw)
+    guard (not (BS.null digits))
+    fromIntegral <$> BS.foldl' (step base) (Just 0) digits
+    where
+        step :: Int64 -> Maybe Int64 -> Word8 -> Maybe Int64
+        step base acc byte = do
+            value <- acc
+            digit <- case byte of
+                b | b >= 48 && b <= 57 -> Just (fromIntegral (b - 48))
+                b | b >= 65 && b <= 70 -> Just (fromIntegral (b - 55))
+                b | b >= 97 && b <= 102 -> Just (fromIntegral (b - 87))
+                _ -> Nothing
+            let next = value * base + digit
+            guard (digit < base && next <= 2147483647)
+            pure next
 
 -- ClickHouse v26.11.11.13-stable, src/Parsers/parseIntervalKind.cpp.
 -- This is not the EXTRACT field grammar, which also has DECADE and larger units.

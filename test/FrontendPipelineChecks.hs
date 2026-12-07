@@ -476,46 +476,51 @@ pipelineBehaviorTests =
                         (map unitCannotProduceResult units)
                 _ -> assertFailure ("expected 3 units, got " <> show (length units))
         , testCase "committed INTERVAL errors keep their UTF-8 byte span through recovery and dump-facts" do
-            let sql = encodeUtf8 "SELECT '前'; SELECT INTERVAL '1' DAY TO 7; SELECT 3;"
-            firstFailure <- case parseScript (dialectProfile PostgreSQL) sql of
-                Left err -> pure err
-                Right ok -> assertFailure (show ok)
-            assertEqual
-                "first production error is located at 7"
-                (ParseUnexpectedToken, ByteSpan 41 42)
-                (parseErrorKind firstFailure, parseErrorSpan firstFailure)
-            assertEqual "exact UTF-8 source bytes" "7" (BS.take 1 (BS.drop 41 sql))
-            parsed <- expectRight (parseFrontend (defaultParseOptions PostgreSQL) sql)
-            let units = parsedUnits parsed
-            assertEqual
-                "other units survive"
-                [Nothing, Just firstFailure, Nothing]
-                (map unitParseError units)
-            assertEqual
-                "the error has no structural facts"
-                [True, False, True]
-                (map (isJust . unitFacts) units)
-            case factDumpJson PostgreSQL parsed of
-                Object top
-                    | Just (Array xs) <- KeyMap.lookup "statements" top
-                    , [Object first, Object bad, Object lastUnit] <- V.toList xs -> do
-                        assertEqual
-                            "accepted units have no diagnostic"
-                            [Just Null, Just Null]
-                            (map (KeyMap.lookup "parse_error") [first, lastUnit])
-                        assertEqual
-                            "CLI facts retain the same classified first failure"
-                            ( Just
-                                ( object
-                                    [ "kind" .= ("unexpected_token" :: Text)
-                                    , "start" .= (41 :: Int)
-                                    , "end" .= (42 :: Int)
-                                    , "message" .= parseErrorMessage firstFailure
-                                    ]
-                                )
-                            )
-                            (KeyMap.lookup "parse_error" bad)
-                other -> assertFailure (show other)
+            forM_
+                [ ("SELECT '前'; SELECT INTERVAL '1' DAY TO 7; SELECT 3;", 41, "7")
+                , ("SELECT '前'; SELECT INTERVAL(2+1) '1'; SELECT 3;", 31, "+")
+                ]
+                $ \(input, startByte, token) -> do
+                    let sql = encodeUtf8 input
+                    firstFailure <- case parseScript (dialectProfile PostgreSQL) sql of
+                        Left err -> pure err
+                        Right ok -> assertFailure (show ok)
+                    assertEqual
+                        "first production error remains at the invalid token"
+                        (ParseUnexpectedToken, ByteSpan startByte (startByte + 1))
+                        (parseErrorKind firstFailure, parseErrorSpan firstFailure)
+                    assertEqual "exact UTF-8 source bytes" token (BS.take 1 (BS.drop startByte sql))
+                    parsed <- expectRight (parseFrontend (defaultParseOptions PostgreSQL) sql)
+                    let units = parsedUnits parsed
+                    assertEqual
+                        "other units survive"
+                        [Nothing, Just firstFailure, Nothing]
+                        (map unitParseError units)
+                    assertEqual
+                        "the error has no structural facts"
+                        [True, False, True]
+                        (map (isJust . unitFacts) units)
+                    case factDumpJson PostgreSQL parsed of
+                        Object top
+                            | Just (Array xs) <- KeyMap.lookup "statements" top
+                            , [Object first, Object bad, Object lastUnit] <- V.toList xs -> do
+                                assertEqual
+                                    "accepted units have no diagnostic"
+                                    [Just Null, Just Null]
+                                    (map (KeyMap.lookup "parse_error") [first, lastUnit])
+                                assertEqual
+                                    "CLI facts retain the same classified first failure"
+                                    ( Just
+                                        ( object
+                                            [ "kind" .= ("unexpected_token" :: Text)
+                                            , "start" .= startByte
+                                            , "end" .= (startByte + 1)
+                                            , "message" .= parseErrorMessage firstFailure
+                                            ]
+                                        )
+                                    )
+                                    (KeyMap.lookup "parse_error" bad)
+                        other -> assertFailure (show other)
         , testCase "DuckDB INTERVAL rejects only the directly enclosed query after a UTF-8 prefix" do
             let sql = encodeUtf8 "SELECT '前'; SELECT INTERVAL (SELECT 1) DAY; SELECT INTERVAL ((SELECT 1)) DAY;"
             units <- parsedUnits <$> expectRight (parseFrontend (defaultParseOptions DuckDB) sql)

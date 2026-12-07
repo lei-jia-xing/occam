@@ -15,8 +15,9 @@ span-annotated AST; it does not execute SQL or model catalog state.
   dialect) fails with `ParseUnsupported` / `ParseUnexpectedToken`.
 - Expression dispatch selects the dialect's production before consuming its
   distinguishing prefix. A failed committed production is not retried as
-  an identifier. The `INTERVAL` pilot uses a following string in PostgreSQL;
-  MySQL/MariaDB distinguish the lookup function by a comma at the first
+  an identifier. In PostgreSQL a following string selects an interval literal,
+  and unquoted `INTERVAL(` commits to a single integer precision followed by
+  a string (not an unqualified function call). MySQL/MariaDB distinguish the lookup function by a comma at the first
   parenthesis level outside a scalar query. DuckDB's parentheses enclose
   an expression, so a scalar query needs its own parentheses. ClickHouse
   distinguishes a temporal value from an ordinary name or call with a
@@ -25,7 +26,12 @@ span-annotated AST; it does not execute SQL or model catalog state.
   SQLite treats the word as an ordinary name. This dispatch contract does
   not extend the modeled unit vocabulary or validate every native qualifier:
   PostgreSQL and DuckDB interval ranges still store the first unit in the
-  AST and cover the complete range in the expression span.
+  AST and cover the complete range in the expression span. PostgreSQL's
+  prefix precision is stored separately from unit/range forms. Its parser
+  handles decimal, hexadecimal and binary integer tokens; octal and
+  digit separators are not currently tokenized as PostgreSQL numbers.
+  Payload interpretation, rounding, and precision-clamping warnings remain
+  engine behavior.
 - Strict script parsing returns the first classified failure. The product
   parser retains failed units and their original typed diagnostics while
   recovering other statements. `--dump-facts` reports `parse_error: null`

@@ -59,6 +59,18 @@ tests =
         , testCase
             "PostgreSQL projection deletion keeps cast and dollar-quote boundaries"
             testPgCastDollarProjection
+        , testCase "PostgreSQL INTERVAL prefix stays whole in projection edits" $ do
+            forM_ ["'1.234'", "$$1.234$$", "U&'1!002E234' UESCAPE '!'"] \literal -> do
+                let body = "INTERVAL (2) " <> literal
+                    sql = "SELECT " <> body <> ", 23;"
+                (_, edits) <- firstUnitEdits PostgreSQL False sql
+                let projections = filter ((== "remove-select_expression") . parserEditLabel) edits
+                assertEqual "both items can be removed at their full boundary" 2 (length projections)
+                let start = BS.length ("SELECT " :: ByteString)
+                assertBool
+                    "no edit inside the required precision/string production"
+                    (all (\edit -> parserEditStart edit <= start || parserEditStart edit >= start + BS.length body) edits)
+                forM_ edits $ \edit -> applyEdit sql edit >>= assertReparses PostgreSQL sql (parserEditLabel edit)
         , testCase "final statement edits stop before following comments" testFinalStatementCommentBoundary
         , testCase "window function candidates do not cut off OVER" testWindowFunctionOverBoundary
         , testCase

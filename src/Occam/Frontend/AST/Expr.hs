@@ -8,6 +8,7 @@ module Occam.Frontend.AST.Expr (
     partitionSelectionExpr,
     ParamKind (..),
     Expr (..),
+    IntervalModifier (..),
     UnaryOp (..),
     BinaryOp (..),
     LikeOp (..),
@@ -152,7 +153,16 @@ data Expr
     | ExprWildcardModifier !(Located Expr) ![Located NamePart] ![(Located Expr, Located NamePart)]
     | ExprWildcardApply !(Located Expr) !(Located Expr) !(Maybe (Located Literal))
     | ExprListComprehension !(Located Expr) !(Located NamePart) !(Located Expr) !(Maybe (Located Expr))
-    | ExprInterval !(Located Expr) !(Maybe (Located ByteString))
+    | ExprInterval !(Located Expr) !IntervalModifier
+    deriving (Eq, Show)
+
+{- | A written unit, or PostgreSQL's precision before the interval string.
+Existing range productions retain only their first unit.
+-}
+data IntervalModifier
+    = IntervalUnqualified
+    | IntervalUnit !(Located ByteString)
+    | IntervalPrefixPrecision !(Located Int)
     deriving (Eq, Show)
 
 -- | Prefix operator applied to one operand.
