@@ -36,6 +36,12 @@ span-annotated AST; it does not execute SQL or model catalog state.
   production, not validated enclosed syntax or failed units.
 - The `CREATE TRIGGER` pilot separates PostgreSQL's parsed `EXECUTE`
   invocation from the raw trigger bodies of MySQL, MariaDB and SQLite.
+  MySQL/MariaDB require BEFORE or AFTER, one event, FOR EACH ROW, and a
+  nonempty body. FOLLOWS/PRECEDES and their unqualified names belong to the
+  header, so the raw span starts at the first body token. The header supports
+  IF NOT EXISTS and DEFINER = CURRENT_USER[()]. Other definers and MariaDB's
+  UPDATE OF and multi-event triggers are not yet modeled. A raw body is not
+  a claim that the stored program passed native syntax or binding checks.
   `--dump-facts` reports the latter in `opaque_regions` as
   `{kind: "OpaqueTriggerBody", start, end}`. The UTF-8 byte range covers
   the preserved source body, not the statement delimiter. An empty list

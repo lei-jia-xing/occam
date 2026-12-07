@@ -44,6 +44,7 @@ mariadbGrammar =
                         , (ObjFunction, CreateObjectSpec ParseOnly Native Unsupported Unsupported)
                         , (ObjProcedure, CreateObjectSpec ParseOnly Native Unsupported Unsupported)
                         ]
+                , objTriggerBody = TriggerBodyMariaDB
                 }
         , gramDrop =
             (gramDrop mysqlFamilyGrammar)

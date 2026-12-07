@@ -44,7 +44,13 @@ import Occam.Frontend.Splitter.Delimiter (
     parseDelimiterDirective,
  )
 import Occam.Parser.Dialect (DialectProfile (..), LexicalProfile (..))
-import Occam.Parser.Grammar (GrammarProfile (..), SplitterGrammar (..), isSupported)
+import Occam.Parser.Grammar (
+    GrammarProfile (..),
+    ObjectDdlGrammar (objTriggerBody),
+    SplitterGrammar (..),
+    isSupported,
+    mysqlFamilyTriggerHeader,
+ )
 
 isPrevKeyword :: Keyword -> Maybe Token -> Bool
 isPrevKeyword expected = \case
@@ -135,6 +141,8 @@ data HeaderKind
     | HeaderCreate
     | HeaderAlter
     | HeaderAllowCompound
+    | HeaderMySQLTrigger
+    | HeaderMySQLTriggerBody !Int
     | HeaderDisallowCompound
     deriving (Eq, Show)
 
@@ -344,7 +352,7 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
                 , ssParenDepth st == 0
                 , ssBracketDepth st == 0
                 , ssBraceDepth st == 0 ->
-                    let !stHdr = updateHeaderState isFirst wt mKw st
+                    let !stHdr = updateHeaderState isFirst i wt mKw st
                      in case mKw of
                             Just kw
                                 | ssPrevNonTrivia stHdr /= Just TokDot ->
@@ -352,12 +360,15 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
                             _ -> advance (i + 1) tok stHdr
             _ -> advance (i + 1) tok st
 
-        updateHeaderState !isFirst wt mKw st
+        updateHeaderState !isFirst !i wt mKw st
             | isFirst = st
             | not (null (ssBlockStack st)) = st
             | otherwise = case ssHeaderKind st of
                 HeaderCreate -> case mKw of
-                    Just KwTrigger -> st {ssHeaderKind = HeaderAllowCompound}
+                    Just KwTrigger
+                        | mysqlFamilyTriggerHeader (objTriggerBody (gramObjects (dialectGrammar profile))) ->
+                            st {ssHeaderKind = HeaderMySQLTrigger}
+                        | otherwise -> st {ssHeaderKind = HeaderAllowCompound}
                     Just KwProcedure -> st {ssHeaderKind = HeaderAllowCompound}
                     Just KwFunction -> st {ssHeaderKind = HeaderAllowCompound}
                     Nothing | asciiEqCI (wordRaw wt) "EVENT" -> st {ssHeaderKind = HeaderAllowCompound}
@@ -372,7 +383,31 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
                         | Set.member (asciiUpperBS (wordRaw wt)) (splitCreateNonCompoundWords sg) ->
                             st {ssHeaderKind = HeaderDisallowCompound}
                     _ -> st
+                HeaderMySQLTrigger
+                    | Just KwFor <- mKw
+                    , Just body <- mysqlTriggerBodyStart (i + 1) ->
+                        st {ssHeaderKind = HeaderMySQLTriggerBody body}
                 _ -> st
+
+        -- Locate the outer block opener after the fixed row marker. The
+        -- parser validates the header; the splitter skips at most the order
+        -- keyword and one name, which may itself be the nonreserved BEGIN.
+        mysqlTriggerBodyStart k = do
+            each <- nextNonTriviaFrom k
+            guard (splitIsUnquotedKeyword KwEach (Just (locValue (tokAt each))))
+            row <- nextNonTriviaFrom (each + 1)
+            guard (splitIsUnquotedKeyword KwRow (Just (locValue (tokAt row))))
+            firstTok <- nextNonTriviaFrom (row + 1)
+            body <- case locValue (tokAt firstTok) of
+                TokWord WordToken {wordQuote = Nothing, wordRaw}
+                    | any (`asciiEqCI` wordRaw) ["FOLLOWS", "PRECEDES"] ->
+                        nextNonTriviaFrom (firstTok + 1) >>= nextNonTriviaFrom . (+ 1)
+                _ -> Just firstTok
+            case (locValue (tokAt body), nextNonTriviaFrom (body + 1)) of
+                (TokWord _, Just colon)
+                    | locValue (tokAt colon) == TokColon ->
+                        nextNonTriviaFrom (colon + 1)
+                _ -> Just body
 
         {-# INLINE advance #-}
         advance !nextIdx !lastTok !st =
@@ -399,9 +434,11 @@ runSplit profile sql vec mErr emitStatement emitDirective initial = go 0 initSta
                                     && splitAllowAnonymousBeginBlock sg
                                     && not (isTransactionBegin (nextTwoNonTriviaToks (i + 1)))
                                 )
-                                    || ( ssHeaderKind st == HeaderAllowCompound
-                                            && (not (isBeginExcludedPrev prev) || startsBodyAfterAs prev (i + 1))
-                                       )
+                                    || case ssHeaderKind st of
+                                        HeaderAllowCompound ->
+                                            not (isBeginExcludedPrev prev) || startsBodyAfterAs prev (i + 1)
+                                        HeaderMySQLTriggerBody body -> i == body
+                                        _ -> False
                                     || (isSupported (splitAllowBeginAtomic sg) && isBeginAtomic (i + 1))
                             else isCompoundStmtStart prev
                         )

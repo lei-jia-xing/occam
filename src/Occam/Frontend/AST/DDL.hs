@@ -41,6 +41,8 @@ module Occam.Frontend.AST.DDL (
     CreatePolicy (..),
     CreateRule (..),
     CreateTrigger (..),
+    MySQLTriggerOptions (..),
+    MySQLTriggerOrder (..),
     TriggerAction (..),
     TriggerGranularity (..),
     CreateRoutine (..),
@@ -66,7 +68,7 @@ import Occam.Frontend.AST.DML (Assignment (..))
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import {-# SOURCE #-} Occam.Frontend.AST.Statement (Statement)
-import Occam.Frontend.Span (Located)
+import Occam.Frontend.Span (ByteSpan, Located)
 
 -- ---------------------------------------------------------------------------
 -- DDL
@@ -460,7 +462,21 @@ data CreateTrigger = CreateTrigger
     , createTriggerGranularity :: !(Maybe (Located TriggerGranularity))
     , createTriggerWhen :: !(Maybe (Located Expr))
     , createTriggerAction :: !TriggerAction
+    , createTriggerMySQLOptions :: !(Maybe MySQLTriggerOptions)
     }
+    deriving (Eq, Show)
+
+-- | MySQL-family declaration metadata, separate from the stored-program body.
+data MySQLTriggerOptions = MySQLTriggerOptions
+    { mysqlTriggerCurrentUser :: !(Maybe ByteSpan)
+    , mysqlTriggerIfNotExists :: !Bool
+    , mysqlTriggerOrder :: !(Maybe (Located MySQLTriggerOrder))
+    }
+    deriving (Eq, Show)
+
+data MySQLTriggerOrder
+    = MySQLTriggerFollows !(Located NamePart)
+    | MySQLTriggerPrecedes !(Located NamePart)
     deriving (Eq, Show)
 
 -- | A parsed invocation or a body preserved without validating its grammar.
