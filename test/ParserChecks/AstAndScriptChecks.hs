@@ -3487,6 +3487,78 @@ mariadbSystemTimeTests =
             assertSlice sql (locSpan (systemTimeExpr (locValue p))) a
             assertSlice sql (locSpan (systemTimeExpr (locValue q))) b
 
+sqliteLeftRightJoinTests :: TestTree
+sqliteLeftRightJoinTests =
+    testGroup
+        "SQLite LEFT RIGHT JOIN"
+        [ testCase "FULL keeps USING, quoted aliases, and original operator bytes" $ do
+            let joined = "LeFt /* compatibility */ RiGhT JOIN b AS \"right\" USING (k)"
+                sql = "SELECT \"left\".p,\"right\".q FROM a AS \"left\" " <> joined <> " WHERE 1;"
+            lhs <- fromRef sql
+            [L sp j] <- pure (tableRefJoins lhs)
+            assertSlice sql sp joined
+            assertEqual "same join kind as FULL" JoinFull (joinKind j)
+            assertEqual "not NATURAL" False (joinNatural j)
+            assertAlias sql lhs "\"left\""
+            JoinTargetTable (L _ rhs) <- pure (joinTarget j)
+            assertAlias sql rhs "\"right\""
+            Just (JoinUsing [L keySpan _]) <- pure (joinConstraint j)
+            assertSlice sql keySpan "k"
+        , testCase "OUTER spelling and orthogonal NATURAL modifier preserve FULL semantics" $ do
+            forM_ [("LEFT RIGHT OUTER", False), ("NATURAL LEFT RIGHT", True)] \(op, natural) -> do
+                lhs <- fromRef ("SELECT * FROM a " <> op <> " JOIN b;")
+                [L _ j] <- pure (tableRefJoins lhs)
+                assertEqual "full join" JoinFull (joinKind j)
+                assertEqual "natural flag" natural (joinNatural j)
+        , testCase "ordinary ON and conditionless chains bind left before the next operator" $ do
+            forM_
+                [ ("LEFT JOIN b ON a.k=b.k", JoinLeft)
+                , ("FULL JOIN b", JoinFull)
+                , ("LEFT RIGHT JOIN b", JoinFull)
+                ]
+                \(first, kind) -> do
+                    let lastJoin = "LEFT JOIN c USING(k)"
+                        sql = "SELECT a.p,c.q FROM a " <> first <> " " <> lastJoin <> ";"
+                    lhs <- fromRef sql
+                    [L firstSpan firstJoin, L lastSpan secondJoin] <- pure (tableRefJoins lhs)
+                    assertEqual "left-to-right siblings" [kind, JoinLeft] (map joinKind [firstJoin, secondJoin])
+                    assertSlice sql firstSpan first
+                    assertSlice sql lastSpan lastJoin
+        , testCase "explicit right input parentheses still group the inner join" $ do
+            let group = "(b LEFT JOIN c USING(k))"
+                sql = "SELECT * FROM a LEFT RIGHT JOIN " <> group <> " ON a.k=b.k;"
+            lhs <- fromRef sql
+            [L _ outer] <- pure (tableRefJoins lhs)
+            assertEqual "outer join" JoinFull (joinKind outer)
+            JoinTargetTable (L rhsSpan rhs) <- pure (joinTarget outer)
+            assertSlice sql rhsSpan group
+            TableSourceParens (FromClause [L _ inner]) <- pure (locValue (tableRefSource rhs))
+            assertEqual
+                "right group retains its own join"
+                [JoinLeft]
+                (map (joinKind . locValue) (tableRefJoins inner))
+        , testCase "standard join kinds remain distinct" $
+            forM_ [("FULL", JoinFull), ("LEFT", JoinLeft), ("RIGHT", JoinRight)] \(keyword, kind) -> do
+                lhs <- fromRef ("SELECT * FROM a " <> keyword <> " OUTER JOIN b ON a.k=b.k;")
+                assertEqual "standard join" [kind] (map (joinKind . locValue) (tableRefJoins lhs))
+        , testCase "unexpected tokens after the compound operator and in other dialects" $ do
+            reject sqliteProfile "SELECT * FROM a LEFT RIGHT b;" ParseUnexpectedToken "b"
+            reject sqliteProfile "SELECT * FROM a LEFT RIGHT INNER JOIN b;" ParseUnexpectedToken "INNER"
+            reject sqliteProfile "SELECT * FROM a NATURAL LEFT RIGHT OUTER JOIN b;" ParseUnexpectedToken "OUTER"
+            forM_ [postgresqlProfile, mysqlProfile, mariadbProfile, duckdbProfile, clickhouseProfile] \profile ->
+                reject profile "SELECT * FROM a LEFT RIGHT JOIN b ON a.k=b.k;" ParseUnexpectedToken "RIGHT"
+        ]
+    where
+        fromRef sql = parseSelect sqliteProfile sql >>= expectSingleFromRef
+        assertAlias sql ref expected = do
+            L _ alias <- expectJust "table alias" (tableRefAlias ref)
+            assertSlice sql (locSpan (aliasName alias)) expected
+        reject profile sql kind token = case parseScript profile sql of
+            Left err -> do
+                assertEqual (BSC.unpack sql) kind (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right ok -> assertFailure (show ok)
+
 sqliteUpdateIgnoreTests :: TestTree
 sqliteUpdateIgnoreTests =
     testGroup
@@ -3548,6 +3620,7 @@ dialectAstTests =
         , duckdbQuerySampleTests
         , sqliteAlterTableTests
         , sqliteUpdateIgnoreTests
+        , sqliteLeftRightJoinTests
         , postgresLateralSourceTests
         , postgresRowsFromTests
         , tableFunctionOrdinalityTests

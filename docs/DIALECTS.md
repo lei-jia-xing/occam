@@ -21,6 +21,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 
 ## 2. Modeled Dependency Semantics
 
+- **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
+  as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
+  when an earlier join omits ON or USING; explicit grouping still applies.
+  Other nonstandard modifier permutations are not added by this rule.
 - **SQLite UPDATE OR IGNORE**: a constraint violation may skip one row without
   skipping the remaining updates. The graph keeps prior values of skipped rows,
   complete current target-row inputs (including inputs to CHECKs and generated
