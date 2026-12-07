@@ -104,17 +104,22 @@ or Home Manager, use `overlays.default` with `pkgs.occam`, or
 
 ### Arch Linux
 
-The [`occam-bin` recipe](packaging/aur/occam-bin/) repackages the prebuilt
-x86-64 Linux [release artifact](https://github.com/lei-jia-xing/occam/releases).
-From the cloned repository, build and install the package locally:
+Install [`occam-bin`](https://aur.archlinux.org/packages/occam-bin) from the AUR
+using an AUR helper (such as `yay` or `paru`) or manually with `makepkg`:
 
 ```bash
-cd packaging/aur/occam-bin
+yay -S occam-bin
+# Or manually from the AUR git repository:
+git clone https://aur.archlinux.org/occam-bin.git
+cd occam-bin
 makepkg -si
 ```
 
-The recipe is provided here; these steps do not require an AUR listing.
-The old `occam-git` source recipe is no longer maintained.
+The package repackages the prebuilt x86-64 Linux
+[release artifact](https://github.com/lei-jia-xing/occam/releases) (mirrored in
+[`packaging/aur/occam-bin/`](packaging/aur/occam-bin/)). Install the optional
+`duckdb` package for the native DuckDB result oracle. The old `occam-git`
+source recipe is no longer maintained.
 
 ### Cabal or Stack
 

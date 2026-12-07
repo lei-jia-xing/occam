@@ -26,4 +26,5 @@ For a local install, run `makepkg --install`, then check `occam --version`.
    shared-library requirements still match the package dependencies.
 3. Regenerate metadata with `makepkg --printsrcinfo > .SRCINFO`, then run the
    checks above. When ready to publish, copy only `PKGBUILD` and `.SRCINFO` to
-   the AUR package repository.
+   the [AUR package](https://aur.archlinux.org/packages/occam-bin) repository
+   (`ssh://aur@aur.archlinux.org/occam-bin.git`, `master` branch).
