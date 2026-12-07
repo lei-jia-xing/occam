@@ -5,15 +5,19 @@ module Runner (
     runOccam,
 ) where
 
+import Control.Exception (Handler (..), IOException, catches)
 import Control.Monad (forM_, when)
 import Data.Aeson (toJSON)
 import Data.ByteString qualified as BS
+import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.List (find)
 import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import GHC.Clock (getMonotonicTimeNSec)
 import Occam.Certificate (FailingPrefixCache, newFailingPrefixCacheFor)
-import Occam.Core (ResultTrace, SessionInit)
+import Occam.Core (ResultTrace, SessionInit, Span (..), Statement (..), StatementId (..))
 import Occam.Evaluation (
     EvaluationConfig (..),
     EvaluationMetrics (..),
@@ -40,7 +44,9 @@ import Occam.Logger (
  )
 import Occam.Metrics (MetricPolicy (..))
 import Occam.Oracle (
+    OracleObservation (..),
     OracleObservationDetails (..),
+    OracleReapFailed (..),
     observeExternalOracleDetailedWithContext,
     prepareOracleWithContext,
     resolveOracleContext,
@@ -51,7 +57,7 @@ import Occam.Oracle.Inline (newResultTraceTracker, prepareResultOracleWithValida
 import Occam.Parser (
     ParsedSQL (..),
     SQLDialect (..),
-    StatementUnit,
+    StatementUnit (unitStatement),
     defaultParseOptions,
     parseSQL,
     spanOnlyOptions,
@@ -100,6 +106,7 @@ import Options (
 import Output (
     computeSessionStats,
     countStatementsForCLI,
+    displayText,
     dumpDependencyGraph,
     dumpStatementFacts,
     exitCliError,
@@ -107,9 +114,10 @@ import Output (
     explainSliceRetention,
     readInputBytes,
     resolveOutputTargets,
+    statementLabel,
     writeReductionOutputs,
  )
-import System.Exit (exitFailure, exitSuccess)
+import System.Exit (ExitCode (..), exitFailure, exitSuccess, exitWith)
 import System.IO (hIsTerminalDevice, hPutStrLn, stderr)
 import System.Timeout (timeout)
 
@@ -160,6 +168,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
         exitSuccess
 
     oracleCmd <- if valResultOracle then pure Nothing else Just <$> requireOracleCommand valOracleCmd
+    forM_ valProbeDelete (runProbeDelete logger opts oracleCmd)
     (writeToStdout, targetMinimalPath, statsPath) <-
         resolveOutputTargets valInputFile valOut valInPlace valStatsFile
     let spanOnly =
@@ -376,21 +385,16 @@ prepareSessionOracle ValidatedOptions {..} oracleCmd timeoutMicros reductionConf
             else pure Nothing
     let totalBudgetMicros = round . (* 1000000) <$> valBudgetSecs :: Maybe Integer
     (initialStart, initialEnd, preflightDetails, observer, validate, preflightMicros) <-
-        runPreflight totalBudgetMicros $ case oracleCmd of
-            Nothing ->
-                prepareResultOracleWithValidation
-                    needTraces
-                    failPrefixCache
-                    rememberTrace
-                    valDialect
-                    timeoutMicros
-                    initialSQL
-            Just command -> do
-                let config = shellOracleConfig command timeoutMicros valResetCmd
-                context <- resolveOracleContext config
-                prepared <- prepareOracleWithContext config context initialSQL
-                let observe started = observeExternalOracleDetailedWithContext started config context
-                pure ((,observe,observe) <$> prepared)
+        runPreflight totalBudgetMicros $
+            prepareOracleObservers
+                valDialect
+                oracleCmd
+                valResetCmd
+                timeoutMicros
+                needTraces
+                failPrefixCache
+                rememberTrace
+                initialSQL
     let budgetConfig =
             configuredBudget
                 { preflightMicros = preflightMicros
@@ -409,6 +413,116 @@ prepareSessionOracle ValidatedOptions {..} oracleCmd timeoutMicros reductionConf
             , poFailPrefixCache = failPrefixCache
             , poLookupTrace = lookupTrace
             }
+
+-- | The common baseline check, search observer and fresh validation observer.
+prepareOracleObservers ::
+    SQLDialect ->
+    Maybe String ->
+    Maybe String ->
+    Int ->
+    Bool ->
+    Maybe FailingPrefixCache ->
+    (BS.ByteString -> ResultTrace -> IO ()) ->
+    BS.ByteString ->
+    IO (Either T.Text (OracleObservationDetails, EvaluationObserver, EvaluationObserver))
+prepareOracleObservers dialect oracleCmd reset micros needTraces failPrefixCache rememberTrace initialSQL =
+    case oracleCmd of
+        Nothing ->
+            prepareResultOracleWithValidation needTraces failPrefixCache rememberTrace dialect micros initialSQL
+        Just command -> do
+            let config = shellOracleConfig command micros reset
+            context <- resolveOracleContext config
+            prepared <- prepareOracleWithContext config context initialSQL
+            let observe started = observeExternalOracleDetailedWithContext started config context
+            pure ((,observe,observe) <$> prepared)
+
+-- | Compare the baseline with exactly one deletion, without proposing or applying an edit in a reducer.
+runProbeDelete :: Logger -> ValidatedOptions -> Maybe String -> Int -> IO a
+runProbeDelete logger ValidatedOptions {..} oracleCmd sid = do
+    sql <- readInputBytes (Just logger) valInputFile
+    parsed <- parseSQL (spanOnlyOptions valDialect) sql
+    units <- case parsed of
+        Left err -> hPutStrLn stderr ("error: failed to parse input: " ++ show err) >> exitCliError
+        Right p -> pure (parsedUnits p)
+    stmt <- case find ((== StatementId sid) . stmtId) (map unitStatement units) of
+        Just found -> pure found
+        Nothing -> do
+            hPutStrLn
+                stderr
+                ( "error: statement #"
+                    ++ show sid
+                    ++ " does not exist (input has "
+                    ++ show (length units)
+                    ++ " statements)"
+                )
+            exitCliError
+    let Span start end = stmtSpan stmt
+        -- Client directives live between statement spans. Unlike a reduction
+        -- cut, an isolated counterfactual must not delete them or the separators.
+        candidate = BS.take start sql <> BS.drop end sql
+        perRunMicros = round (valTimeoutSecs * 1000000)
+        totalMicros = round . (* 1000000) <$> valBudgetSecs
+        finish code status detail = do
+            BS.putStr $
+                TE.encodeUtf8 $
+                    "Delete "
+                        <> statementLabel stmt
+                        <> " (UTF-8 bytes)\n"
+                        <> "Candidate: "
+                        <> status
+                        <> " ("
+                        <> displayText (T.unwords (T.words detail))
+                        <> ")\n"
+            exitWith code
+        notTested = finish (ExitFailure 3) "not tested"
+    started <- toInteger <$> getMonotonicTimeNSec
+    baseline <-
+        runWithinBudget started totalMicros $
+            probeIO $
+                prepareOracleObservers
+                    valDialect
+                    oracleCmd
+                    valResetCmd
+                    perRunMicros
+                    False
+                    Nothing
+                    (\_ _ -> pure ())
+                    sql
+    case baseline of
+        Nothing -> finish (ExitFailure 124) "not tested" "total time budget expired during baseline"
+        Just (Left reason) -> notTested ("baseline error: " <> reason)
+        Just (Right (Left reason)) -> notTested ("baseline did not pass: " <> reason)
+        Just (Right (Right (_, _, validate)))
+            | valMaxOracleExecutions == Just 1 ->
+                finish (ExitFailure 124) "not tested" "baseline accepted; execution cap leaves no candidate check"
+            | otherwise -> do
+                entered <- newIORef False
+                observation <-
+                    runWithinBudget started totalMicros $
+                        probeIO $
+                            validate (writeIORef entered True) candidate
+                candidateStarted <- readIORef entered
+                let stage = if candidateStarted then "candidate oracle started" else "candidate oracle not started"
+                    verdict code status detail = finish code status ("baseline accepted; " <> stage <> "; " <> detail)
+                case observation of
+                    Nothing -> verdict (ExitFailure 124) "timed out" "total time budget expired"
+                    Just (Left reason) -> verdict (ExitFailure 3) "error" reason
+                    Just (Right details) -> case detailedObservation details of
+                        OracleFinished ExitSuccess -> finish ExitSuccess "accepted" "baseline accepted; one candidate check"
+                        OracleFinished (ExitFailure code)
+                            | code < 0 ->
+                                verdict (ExitFailure 3) "error" ("oracle terminated by signal " <> T.pack (show (negate code)))
+                            | otherwise -> finish (ExitFailure 1) "rejected" "baseline accepted; one candidate check"
+                        OracleTimedOut -> verdict (ExitFailure 124) "timed out" "per-check timeout"
+                        OracleResetFailed -> verdict (ExitFailure 3) "error" "reset failed"
+                        OracleIOFailed reason -> verdict (ExitFailure 3) "error" reason
+
+probeIO :: IO a -> IO (Either T.Text a)
+probeIO action =
+    (Right <$> action)
+        `catches` [ Handler (\err -> pure (Left (T.pack (show (err :: IOException)))))
+                  , Handler (\OracleReapFailed -> pure (Left "failed to stop the oracle process group"))
+                  ]
 
 resolveMetricsPolicy ::
     Logger ->

@@ -289,6 +289,13 @@ rawOptionsParser =
                     <> help "With --dump-deps, restrict the graph to this one-based backward-slice root"
                 )
             )
+        <*> optional
+            ( strOption
+                ( long "probe-delete"
+                    <> metavar "STATEMENT"
+                    <> help "Check one exact statement deletion with --oracle or --result-oracle; do not reduce"
+                )
+            )
 
 optionSpecified :: ReadM a -> Mod OptionFields (Specified a) -> Specified a -> Parser (Specified a)
 optionSpecified reader mods def = option (Explicit <$> reader) mods <|> pure def

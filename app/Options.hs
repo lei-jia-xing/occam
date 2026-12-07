@@ -215,6 +215,7 @@ data RawOptions = RawOptions
     , rawExplainSlice :: !(Maybe String)
     , rawDumpDeps :: !Bool
     , rawGraphRoot :: !(Maybe String)
+    , rawProbeDelete :: !(Maybe String)
     }
     deriving (Eq, Show)
 
@@ -254,6 +255,7 @@ defaultRawOptions =
         , rawExplainSlice = Nothing
         , rawDumpDeps = False
         , rawGraphRoot = Nothing
+        , rawProbeDelete = Nothing
         }
 
 -- | One-based IDs in the supplied script, not IDs from a previous reduction.
@@ -477,6 +479,7 @@ data ValidatedOptions = ValidatedOptions
     , valDumpFacts :: !Bool
     , valDumpFactsFkOn :: !Bool
     , valDependencyReport :: !(Maybe DependencyReport)
+    , valProbeDelete :: !(Maybe Int)
     }
     deriving (Eq, Show)
 
@@ -489,6 +492,7 @@ validateCliOptions :: RawOptions -> Either ConfigError ValidatedOptions
 validateCliOptions opts@RawOptions {..} = do
     dialect <- maybe (Left ConfigMissingDialect) Right rawDialect
     report <- dependencyReport opts
+    probe <- traverse parseProbeId rawProbeDelete
     let verbose = getSpecified rawVerbose
         quiet = getSpecified rawQuiet
         inPlace = getSpecified rawInPlace
@@ -511,6 +515,18 @@ validateCliOptions opts@RawOptions {..} = do
                 ( ConfigMutuallyExclusive
                     (reportFlag mode <> " cannot be combined with oracle, output, or fact-dump options")
                 )
+    forM_ probe \_ -> do
+        when
+            (isJust report || inPlace || rawDumpFacts || rawDumpFactsFkOn || isJust rawOut || isJust rawStatsFile)
+            $ Left
+                ( ConfigMutuallyExclusive
+                    "--probe-delete cannot be combined with graph reports, output, or fact-dump options"
+                )
+        when (jobs /= 1 || hasSearchOverrides opts) $
+            Left
+                (ConfigMutuallyExclusive "--probe-delete does not run a reduction strategy or parallel searches")
+        when (not resultOracle && not (isJust rawOracleCmd)) $
+            Left (ConfigMutuallyExclusive "--probe-delete requires --oracle COMMAND or --result-oracle")
     when (verbose && quiet) $
         Left (ConfigMutuallyExclusive "Cannot specify both --verbose and --quiet")
     when (inPlace && isJust rawOut) $
@@ -578,7 +594,29 @@ validateCliOptions opts@RawOptions {..} = do
             , valDumpFacts = rawDumpFacts
             , valDumpFactsFkOn = rawDumpFactsFkOn
             , valDependencyReport = report
+            , valProbeDelete = probe
             }
+
+parseProbeId :: String -> Either ConfigError Int
+parseProbeId raw =
+    maybe
+        (Left (ConfigNumericBounds "--probe-delete expects a positive one-based statement ID"))
+        Right
+        (positiveStatementId raw)
+
+hasSearchOverrides :: RawOptions -> Bool
+hasSearchOverrides RawOptions {..} =
+    or
+        [ isExplicit rawStrategy
+        , isExplicit rawSlicing
+        , isExplicit rawClosure
+        , isExplicit rawIntraStatement
+        , isExplicit rawStatementOrder
+        , isExplicit rawAstBatching
+        , isExplicit rawColumnMode
+        , isExplicit rawUnrestricted
+        , isExplicit rawCache
+        ]
 
 reportFlag :: DependencyReport -> Text
 reportFlag = \case

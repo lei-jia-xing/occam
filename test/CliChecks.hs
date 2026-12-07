@@ -12,6 +12,7 @@ import Data.List (isInfixOf, isPrefixOf, subsequences)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Occam.Core (
     BarrierReason (OpaqueTriggerBodyBarrier),
     OracleOutcome (OracleAccepted),
@@ -415,6 +416,131 @@ dumpDependenciesTests =
             assertEqual err (ExitFailure 2) code
             assertEqual "invalid options do not write partial graphs" "" out
             assertContains "usage diagnostic" part err
+
+probeDeleteTests :: TestTree
+probeDeleteTests =
+    testGroup
+        "CLI probe-delete"
+        [ testCase "SQLite accepts a noise deletion and rejects a change to typed rows" $ do
+            let sql = "CREATE TABLE t(x); INSERT INTO t VALUES(1); UPDATE t SET x='1'; SELECT 9; SELECT x FROM t;"
+                probe sid = ["-d", "sqlite", "--result-oracle", "--probe-delete", sid, "-"]
+            check ExitSuccess (probe "4") sql "Candidate: accepted (baseline accepted; one candidate check)"
+            check (ExitFailure 1) (probe "3") sql "Candidate: rejected (baseline accepted; one candidate check)"
+        , testCase "two external checks see exact bytes, including adjacent MySQL client directives" $ do
+            let headSQL = "-- 前\nDELIMITER $$\n"
+                trigger = "CREATE TRIGGER tr AFTER UPDATE ON t FOR EACH ROW BEGIN SET @x='后'; END"
+                tailSQL = "$$\nDELIMITER ;\nSELECT 1; -- 后\n"
+                encodeSQL = TE.encodeUtf8
+                sql = encodeSQL (headSQL <> trigger <> tailSQL)
+                candidate = encodeSQL (headSQL <> tailSQL)
+                spanText =
+                    "["
+                        ++ show (BS.length (encodeSQL headSQL))
+                        ++ ","
+                        ++ show (BS.length (encodeSQL (headSQL <> trigger)))
+                        ++ ")"
+            withCLIInput sql $ \input outFile ->
+                withCLIInput "" $ \observed _ ->
+                    withCLIInput "" $ \resets _ -> do
+                        let reset = "printf r >> " ++ show resets ++ "; : > \"$OCCAM_WORKDIR/ready\""
+                            oracle = "test -f \"$OCCAM_WORKDIR/ready\" || exit 1; cat >> " ++ show observed
+                            args =
+                                [ input
+                                , "-d"
+                                , "mysql"
+                                , "--oracle"
+                                , oracle
+                                , "--reset"
+                                , reset
+                                , "--probe-delete"
+                                , "1"
+                                , "--max-evals"
+                                , "2"
+                                ]
+                        check ExitSuccess args "" ("Delete #1 " ++ spanText)
+                        assertEqual "one reset for each actual oracle check" "rr" =<< BS.readFile resets
+                        assertEqual "original once, then exactly the selected byte span removed" (sql <> candidate)
+                            =<< BS.readFile observed
+                        assertEqual "input unchanged" sql =<< BS.readFile input
+                        assertEqual "no default reducer output" False =<< doesFileExist outFile
+        , testCase "deleting the only statement without a terminator tests empty input" $
+            withCLIInput "" $ \calls _ -> do
+                let oracle =
+                        "printf x >> "
+                            ++ show calls
+                            ++ "; test -z \"$(cat)\" || test \"$(wc -c < "
+                            ++ show calls
+                            ++ ")\" = 1"
+                check ExitSuccess (external oracle "1") "SELECT 1" "Candidate: accepted"
+                assertEqual "zero-byte candidate was actually checked" "xx" =<< BS.readFile calls
+        , testCase "baseline rejection, a one-call cap and a spent deadline do not test the candidate" $
+            withCLIInput "" $ \calls _ -> do
+                let record = "printf x >> " ++ show calls ++ "; cat >/dev/null; "
+                check
+                    (ExitFailure 3)
+                    (external (record ++ "false") "1")
+                    "SELECT 1;"
+                    "Candidate: not tested (baseline did not pass:"
+                assertEqual "baseline only" "x" =<< BS.readFile calls
+                BS.writeFile calls ""
+                check
+                    (ExitFailure 124)
+                    (external (record ++ ":") "1" ++ ["--max-evals", "1"])
+                    "SELECT 1;"
+                    "execution cap leaves no candidate check"
+                assertEqual "baseline consumed cap" "x" =<< BS.readFile calls
+                BS.writeFile calls ""
+                check
+                    (ExitFailure 124)
+                    (external (record ++ ":") "1" ++ ["--budget", "0.0000001"])
+                    "SELECT 1;"
+                    "not tested (total time budget expired during baseline)"
+                assertEqual "deadline already spent, no oracle starts" "" =<< BS.readFile calls
+        , testCase "candidate reset failure cannot report rejection or start the oracle" $
+            withCLIInput "" $ \calls _ -> do
+                let oracle = "cat >/dev/null; printf x >> " ++ show calls
+                    reset = "if test -s " ++ show calls ++ "; then exit 1; fi"
+                check
+                    (ExitFailure 3)
+                    (external oracle "1" ++ ["--reset", reset])
+                    "SELECT 1;"
+                    "candidate oracle not started; reset failed"
+                assertEqual "exactly the baseline reached the oracle" "x" =<< BS.readFile calls
+        , testCase "candidate timeout and signals are distinct from rejection" $ do
+            let oracle effect = "case \"$(cat)\" in 'SELECT 1;') exit 0;; *) " ++ effect ++ ";; esac"
+            check
+                (ExitFailure 124)
+                (external (oracle "exec sleep 2") "1" ++ ["--timeout", "0.1"])
+                "SELECT 1;"
+                "Candidate: timed out (baseline accepted; candidate oracle started; per-check timeout)"
+            check
+                (ExitFailure 3)
+                (external (oracle "kill -TERM $$") "1")
+                "SELECT 1;"
+                "Candidate: error (baseline accepted; candidate oracle started; oracle terminated by signal 15)"
+        , testCase "invalid IDs, incompatible modes and missing oracle stop before execution" $
+            withCLIInput "" $ \calls _ -> do
+                let record = "printf x >> " ++ show calls
+                    invalid args message = do
+                        (code, out, err) <- runOccamCLIWithStdin args "SELECT 1;"
+                        assertEqual err (ExitFailure 2) code
+                        assertEqual "no apparent verdict on invalid invocation" "" out
+                        assertBool err (message `isInfixOf` err)
+                invalid (external record "0") "expects a positive one-based statement ID"
+                invalid (external record "2") "statement #2 does not exist"
+                invalid (external record "1" ++ ["--dump-deps"]) "cannot be combined"
+                invalid (external record "1" ++ ["--stats", calls]) "cannot be combined"
+                invalid (external record "1" ++ ["--strategy", "audit-only"]) "does not run a reduction strategy"
+                invalid ["-d", "sqlite", "--probe-delete", "1", "-"] "requires --oracle COMMAND or --result-oracle"
+                assertEqual "no preflight or candidate on invalid flags" "" =<< BS.readFile calls
+        ]
+    where
+        external command sid = ["-d", "sqlite", "--oracle", command, "--probe-delete", sid, "-"]
+        check wanted args sql fragment = do
+            (code, out, err) <- runOccamCLIWithStdin args sql
+            assertEqual (out ++ err) wanted code
+            assertEqual "probe result is not mixed with reduction logs" "" err
+            assertBool out (fragment `isInfixOf` out)
 
 tests :: TestTree
 tests =
@@ -856,7 +982,7 @@ tests =
             assertEqual "help must exit zero" ExitSuccess helpCode
             assertEqual
                 "usage and options should appear before any explanatory text"
-                [ "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle | --explain-slice ROOT:STATEMENT | --dump-deps [--root STATEMENT]) [OPTIONS]"
+                [ "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle | --explain-slice ROOT:STATEMENT | --dump-deps [--root STATEMENT]) [--probe-delete STATEMENT] [OPTIONS]"
                 , ""
                 , "Available options:"
                 ]
@@ -908,6 +1034,7 @@ tests =
                 case eitherDecodeStrict' (BSC.pack out) :: Either String Value of
                     Left e -> assertFailure ("--dump-facts output is not JSON: " ++ e)
                     Right _ -> assertBool "missing statements key" ("\"statements\"" `isInfixOf` out)
+        , probeDeleteTests
         , explainSliceTests
         , dumpDependenciesTests
         , testCase "informational actions exit 0 without input file" $ do

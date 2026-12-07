@@ -118,6 +118,7 @@ Run `occam --help` for the full flag list, or use `--list-dialects`, `--list-str
 | `--stats FILE` | Write structured JSON reduction and evaluation metrics |
 | `--explain-slice ROOT:STATEMENT` | Show static backward-slice retention for one statement without running an oracle |
 | `--dump-deps [--root STATEMENT]` | Write the static dependency graph to stdout as Graphviz DOT |
+| `--probe-delete STATEMENT` | Ask the configured oracle about exactly one statement deletion, without running reduction |
 | `--timeout` / `--budget` / `--max-oracle-executions` | Per-probe timeout (`10s` default), total wall-time budget, uncached attempt cap |
 | `-j, --jobs N` | Max concurrent oracle/reset executions (`1` default; caller must isolate DB state) |
 | `--strategy STRATEGY` | `full` (default), `ddmin-only`, `audit-only`, or `exact` |
@@ -157,6 +158,33 @@ Input can be `-` for stdin. Occam writes only DOT to stdout; Graphviz is an
 optional, separate renderer. Like `--explain-slice`, this is the conservative
 static input graph: no SQL, oracle or reset commands are run, and the graph
 does not represent a specific reducer trial or result-oracle proposal.
+
+### What happens if I remove statement #5?
+
+```sh
+occam case.sql -d sqlite --result-oracle --probe-delete 5
+# Or run the same predicate used for reduction:
+occam case.sql -d sqlite --oracle ./check.sh --probe-delete 5
+```
+
+The probe uses one-based input statement IDs, as in `--explain-slice`. It checks
+the original input first. Only if that passes and the budget allows it does
+Occam check one candidate, with exactly the displayed half-open UTF-8 byte
+range removed. All bytes outside that range stay unchanged, including statement
+terminators and client directives; this is not the reducer's larger deletion
+extent. Even an empty candidate is given to the oracle. There is no search,
+graph rule, extra validation replay, or SQL output file.
+
+The probe honors `--timeout`, a single `--budget` across both checks, and the
+usual oracle reset (external mode). An execution cap of one permits the baseline
+but not the candidate. The candidate verdict is one observation for this
+snapshot and predicate, not an explanation of an earlier reduction or proof
+that the deletion is universally valid. The probe returns `0` for accepted,
+`1` for rejected, `2` for invalid options or statement selection, `3` if the baseline does not
+pass or the probe encounters an execution error, and `124` for a candidate
+timeout or exhausted budget. As in normal external mode, the shell command
+must implement the predicate: a positive nonzero shell exit status is treated
+as rejection, not as a diagnostic of the script's internals.
 
 ### Choosing a reduction strategy
 

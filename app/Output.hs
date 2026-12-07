@@ -4,6 +4,7 @@
 module Output (
     computeSessionStats,
     countStatementsForCLI,
+    displayText,
     dumpDependencyGraph,
     dumpStatementFacts,
     explainSliceRetention,
@@ -11,6 +12,7 @@ module Output (
     exitTimeout,
     readInputBytes,
     resolveOutputTargets,
+    statementLabel,
     writeReductionOutputs,
 ) where
 

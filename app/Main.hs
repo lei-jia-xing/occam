@@ -50,7 +50,7 @@ main = do
                 helpText
                     { helpUsage =
                         stringChunk
-                            "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle | --explain-slice ROOT:STATEMENT | --dump-deps [--root STATEMENT]) [OPTIONS]"
+                            "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle | --explain-slice ROOT:STATEMENT | --dump-deps [--root STATEMENT]) [--probe-delete STATEMENT] [OPTIONS]"
                     }
 
 runAction :: Action -> IO ()
