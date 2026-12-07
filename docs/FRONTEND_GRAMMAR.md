@@ -237,7 +237,9 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
 ### PostgreSQL
 
 - Queries: WITH/CTE (query or DML body), SELECT list, `SELECT INTO` table form,
-  `DISTINCT ON`, FROM/joins (including LATERAL), `TABLESAMPLE`,
+  `DISTINCT ON`, FROM/joins (including LATERAL on a parenthesized query, table
+  function, `ROWS FROM`, `JSON_TABLE` or `XMLTABLE`, not on a named table or
+  a parenthesized join), `TABLESAMPLE`,
   GROUPING SETS/ROLLUP/CUBE, `FOR UPDATE/SHARE/NO KEY UPDATE/KEY SHARE`,
   `LIMIT/OFFSET/FETCH`, set operations.
 - Infix `jsonb ? text` is modeled as a binary existence operator, with

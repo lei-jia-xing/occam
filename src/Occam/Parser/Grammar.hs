@@ -34,6 +34,7 @@ module Occam.Parser.Grammar (
     GroupByModifierStyle (..),
     ValuesRowStyle (..),
     TableValuedFuncPolicy (..),
+    LateralStyle (..),
     QueryGrammar (..),
     CteTraversalStyle (..),
     QueryTailStyle (..),
@@ -463,6 +464,13 @@ data CteTraversalStyle
     | CteTraversalMariaDB
     deriving (Eq, Ord, Show, Read, Enum, Bounded)
 
+-- | Which source grammar is selected after @LATERAL@.
+data LateralStyle
+    = LateralUnsupported
+    | LateralQueryOrFunction
+    | LateralOrdinarySource
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
 {- | Declarative @SELECT@ / @VALUES@ / @JOIN@ / @FROM@ grammar rules.
 Upstream doc: https://www.postgresql.org/docs/18/sql-select.html
 Upstream source: REL_18_0 gram.y#L12823,#L13011; mysql-8.4.11 sql_yacc.yy#L9672; mariadb-11.4.13 sql_yacc.yy#L8657; version-3.53.3 parse.y#L609; v1.5.5 parser.cpp#L221; v26.8.7.19-lts ParserSelectQuery.cpp#L249,#L536,#L653
@@ -507,7 +515,7 @@ data QueryGrammar = QueryGrammar
     , qryTableSampleStyle :: !TableSampleStyle
     , qryUsingSample :: !Support
     , qryPrefixAliasReserved :: !(Maybe (Set ByteString))
-    , qryLateral :: !Support
+    , qryLateral :: !LateralStyle
     , qryTableFunctions :: !TableValuedFuncPolicy
     , qryRowsFrom :: !Support
     , qryTableFunctionOrdinality :: !Support
@@ -1183,7 +1191,7 @@ defaultBaseGrammar =
                 , qryTableSampleStyle = TableSampleNone
                 , qryUsingSample = Unsupported
                 , qryPrefixAliasReserved = Nothing
-                , qryLateral = Unsupported
+                , qryLateral = LateralUnsupported
                 , qryTableFunctions = TVFAny
                 , qryRowsFrom = Unsupported
                 , qryTableFunctionOrdinality = Unsupported

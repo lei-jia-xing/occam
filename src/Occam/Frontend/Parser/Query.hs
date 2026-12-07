@@ -55,6 +55,7 @@ import Occam.Parser.Grammar (
     FetchStyle (..),
     GrammarProfile (..),
     GroupByModifierStyle (..),
+    LateralStyle (..),
     QueryGrammar (..),
     QueryTailStyle (..),
     RowLockingGrammar (..),
@@ -1288,7 +1289,7 @@ parseTableRefWithJoins context allowJoins = withLocated do
                     when onlyPrefix do
                         sp <- currentSpan
                         throwParse ParseUnsupported sp "DuckDB prefix alias with ONLY is not modeled"
-                    source <- parseTableSourceBase context False
+                    source <- parseTableSourceBase context PrefixAliasSource
                     case locValue source of
                         TableSourceParens group
                             | containsJoin group ->
@@ -1794,38 +1795,53 @@ parseJoinConstraint = evalContT do
         onWord "USING" (Just . JoinUsing <$> parseParenList parseNamePart)
     pure Nothing
 
+data TableSourceMode = OrdinaryTableSource | PrefixAliasSource | QueryOrFunctionSource
+    deriving (Eq)
+
 parseTableSource :: TableRefContext -> P (Located TableSource)
 parseTableSource context = evalContT do
     onWordTok "LATERAL" \tok -> do
-        _ <- requireSupport (qryLateral . gramQuery) (locSpan tok) "LATERAL table source"
-        parseTableSourceBase context True >>= locatedSpanning (locSpan tok) . TableSourceLateral
-    lift (parseTableSourceBase context True)
+        mode <-
+            asksGrammar (qryLateral . gramQuery) >>= \case
+                LateralUnsupported -> do
+                    dialect <- gets (dialectCanonicalName . psProfile)
+                    throwParse ParseUnsupported (locSpan tok) ("LATERAL table source is not supported by " <> dialect)
+                LateralQueryOrFunction -> pure QueryOrFunctionSource
+                LateralOrdinarySource -> pure OrdinaryTableSource
+        parseTableSourceBase context mode >>= locatedSpanning (locSpan tok) . TableSourceLateral
+    lift (parseTableSourceBase context OrdinaryTableSource)
 
-parseTableSourceBase :: TableRefContext -> Bool -> P (Located TableSource)
-parseTableSourceBase context allowBareValues =
+parseTableSourceBase :: TableRefContext -> TableSourceMode -> P (Located TableSource)
+parseTableSourceBase context mode =
     peekTok >>= \case
         Just (L _ TokLParen) -> withLocated $ inParens do
             isQuery <- queryStartsAt 0
             if isQuery
                 then TableSourceSubquery <$> inSubqueryP parseQuery
-                else TableSourceParens <$> parseFromClauseIn context
+                else do
+                    when requiresQueryOrFunction $
+                        unexpectedHere "expected a query inside parentheses after LATERAL"
+                    TableSourceParens <$> parseFromClauseIn context
         Just (L tokSp (TokWord wt)) -> parseWordTableSource tokSp wt
         _ -> rejectDynamicNameAt 0 *> unexpectedHere "expected a table name or subquery"
     where
+        requiresQueryOrFunction = mode == QueryOrFunctionSource
+
         parseWordTableSource tokSp wt
             | Just uw <- unquotedWord wt
-            , asciiEqCI "VALUES" (wordRaw uw) =
-                if allowBareValues
-                    then do
-                        _ <- requireSupport (qryFromValues . gramQuery) tokSp "FROM VALUES"
-                        rows <- parseValuesRows
-                        locatedSpanning tokSp (TableSourceValues rows)
-                    else do
-                        name <- parseName
-                        parens <- (== Just TokLParen) <$> peekToken
-                        when (length (nameParts (locValue name)) == 1 && parens) $
-                            unexpectedHere "VALUES after a DuckDB prefix alias requires a parenthesized subquery"
-                        parseRelationOrTvf name
+            , asciiEqCI "VALUES" (wordRaw uw) = case mode of
+                QueryOrFunctionSource ->
+                    throwParse ParseUnexpectedToken tokSp "LATERAL VALUES requires parentheses"
+                OrdinaryTableSource -> do
+                    _ <- requireSupport (qryFromValues . gramQuery) tokSp "FROM VALUES"
+                    rows <- parseValuesRows
+                    locatedSpanning tokSp (TableSourceValues rows)
+                PrefixAliasSource -> do
+                    name <- parseName
+                    parens <- (== Just TokLParen) <$> peekToken
+                    when (length (nameParts (locValue name)) == 1 && parens) $
+                        unexpectedHere "VALUES after a DuckDB prefix alias requires a parenthesized subquery"
+                    parseRelationOrTvf name
             | Just uw <- unquotedWord wt
             , asciiEqCI "ROWS" (wordRaw uw) = do
                 from <- wordIsAt 1 "FROM"
@@ -1852,7 +1868,13 @@ parseTableSourceBase context allowBareValues =
                                     (locSpan name)
                                     "table-valued functions in FROM are not supported in this dialect"
                     rewrap TableSourceFunction <$> parseFunctionCallTail name
-                _ -> pure (L (locSpan name) (TableSourceName name))
+                _
+                    | requiresQueryOrFunction ->
+                        throwParse
+                            ParseUnexpectedToken
+                            (locSpan name)
+                            "LATERAL requires a table function or a parenthesized query, not a named relation"
+                    | otherwise -> pure (L (locSpan name) (TableSourceName name))
 
         isAllowedTvf allowed (Name [L _ (NamePart raw False)]) = Set.member (asciiUpperBS raw) allowed
         isAllowedTvf _ _ = False

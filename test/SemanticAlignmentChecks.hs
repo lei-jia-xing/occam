@@ -94,6 +94,7 @@ tests =
         [ sqliteSemanticTests
         , postgresSemanticTests
         , postgresRowsFromModelTests
+        , postgresLateralSourceModelTests
         , mariadbCycleRestrictModelTests
         , mariaSystemTimeModelTests
         , mariaDeleteHistoryModelTests
@@ -3058,6 +3059,31 @@ mariadbCycleRestrictModelTests =
         cycleQuery =
             "WITH RECURSIVE r(n,k) AS (SELECT s.n,s.source_key FROM seed AS s "
                 <> "UNION ALL SELECT n+1,2-n FROM r WHERE n<4) CYCLE k RESTRICT SELECT n FROM r"
+
+postgresLateralSourceModelTests :: TestTree
+postgresLateralSourceModelTests =
+    testCase "PostgreSQL LATERAL keeps correlated reads through query and function sources" $
+        forM_
+            [ "SELECT q.x FROM src s CROSS JOIN LATERAL (SELECT s.n AS x) q ORDER BY q.x;"
+            , "SELECT q.x FROM src s CROSS JOIN LATERAL (VALUES (s.n)) q(x) ORDER BY q.x;"
+            , "SELECT g.x FROM src s CROSS JOIN LATERAL generate_series(1,s.n) g(x) ORDER BY g.x;"
+            ]
+            \query -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE src(id INT,n INT);"
+                            , "INSERT INTO src VALUES (1,1);"
+                            , "UPDATE src SET n=2 WHERE id=1;"
+                            , "CREATE TABLE noise(v INT);"
+                            , query
+                            ]
+                (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+                assertEqual
+                    "the correlated input parses"
+                    (replicate 5 Nothing)
+                    (map unitParseError (parsedUnits parsed))
+                assertBool "no global fence substitutes for a correlation edge" (not (graphHasGlobalBarrier graph))
+                assertEqual "correlation retains only relevant statements" (IntSet.fromList [1, 2, 3, 5]) deps
 
 postgresRowsFromModelTests :: TestTree
 postgresRowsFromModelTests =
