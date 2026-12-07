@@ -15,7 +15,6 @@ module Occam.Dependency.Barrier (
     touchersForBarrier,
 ) where
 
-import Data.Foldable qualified as Foldable
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (maybeToList)
@@ -110,7 +109,7 @@ barrierKeysForScope session catalog scope =
 
 -- | Collect the statement IDs of the most recent barriers matching any key in the supplied list.
 lastBarrierDeps :: ScanState -> [BarrierKey] -> Set StatementId
-lastBarrierDeps state = Foldable.foldl' addLast Set.empty
+lastBarrierDeps state = foldl' addLast Set.empty
     where
         barriers = scanLastBarriers state
         addLast !acc key = case Map.lookup key barriers of

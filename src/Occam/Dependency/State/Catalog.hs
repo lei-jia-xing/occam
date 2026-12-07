@@ -48,7 +48,6 @@ module Occam.Dependency.State.Catalog (
     nameLast,
 ) where
 
-import Data.Foldable qualified as Foldable
 import Data.List (unsnoc)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -462,13 +461,13 @@ clearRelationObjects key catalog =
         Nothing -> catalog
         Just relation ->
             let withoutIndexes =
-                    Foldable.foldl' (flip deleteIndex) catalog (Set.toList (relIndexes relation))
+                    foldl' (flip deleteIndex) catalog (Set.toList (relIndexes relation))
                 withoutTriggers =
-                    Foldable.foldl' (flip deleteTrigger) withoutIndexes (Set.toList (relTriggers relation))
+                    foldl' (flip deleteTrigger) withoutIndexes (Set.toList (relTriggers relation))
                 withoutConstraints =
-                    Foldable.foldl' (flip deleteConstraint) withoutTriggers (Set.toList (relConstraints relation))
+                    foldl' (flip deleteConstraint) withoutTriggers (Set.toList (relConstraints relation))
                 withoutStats =
-                    Foldable.foldl' (flip deleteStatistics) withoutConstraints (Set.toList (relStatistics relation))
+                    foldl' (flip deleteStatistics) withoutConstraints (Set.toList (relStatistics relation))
              in deleteRelation key withoutStats
 
 -- Write signatures

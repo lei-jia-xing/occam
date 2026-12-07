@@ -25,7 +25,6 @@ module Occam.Dependency.Define (
 import Control.Monad (unless)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable (for_)
-import Data.Foldable qualified as Foldable
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe, maybeToList)
@@ -304,7 +303,7 @@ processDefineTable sid definition =
             key = definedTableKey session definition
             existing = lookupRelation catalog key
             likeReads = tableLikeReads definition
-            evalReads = Foldable.foldl' processRead eval (tableSources definition ++ likeReads)
+            evalReads = foldl' processRead eval (tableSources definition ++ likeReads)
             knownSnapshot clause =
                 [ rel
                 | sourceKey <- resolveRelationKeys session catalog (likeSource clause)
@@ -389,7 +388,7 @@ processDefineView sid definition =
                 | bindSources = fromMaybe [] boundConditions
                 | otherwise = viewConditionColumns definition
             existing = lookupRelation catalog key
-            evalReads = Foldable.foldl' (processReadWith resolveSource) eval (map definingRead (viewSources definition))
+            evalReads = foldl' (processReadWith resolveSource) eval (map definingRead (viewSources definition))
             -- Binding an ordinary view does not evaluate these sources.
             -- Keep the original markers for reads of the view.
             definingRead readFact
@@ -427,7 +426,7 @@ processDefineView sid definition =
 -- | Collect view-source barriers after the definition's read dependencies.
 addUnresolvedSourceBarriers :: Text -> Name -> Set NameRef -> Eval -> Eval
 addUnresolvedSourceBarriers kindLabel objName unresolved eval0 =
-    Foldable.foldl'
+    foldl'
         (flip addBarrier)
         eval0
         [ ScopedBarrier
@@ -504,7 +503,7 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                     }
             catalog1 = catalog0 {catalogIndexes = Map.insert indexKey newState (catalogIndexes catalog0)}
             catalog2 =
-                Foldable.foldl'
+                foldl'
                     ( \cat' tableKey ->
                         modifyRelation
                             tableKey
@@ -647,7 +646,7 @@ installDefinedTrigger sid definition catalog tableKeys triggerKey =
                     Nothing
             catalog1 = catalog0 {catalogTriggers = Map.insert triggerKey newState (catalogTriggers catalog0)}
             catalog2 =
-                Foldable.foldl'
+                foldl'
                     ( \cat' tableKey ->
                         modifyRelation
                             tableKey
@@ -692,7 +691,7 @@ processDefineSequence sid definition =
 resolveTypeOrDomainDeps ::
     SessionState -> Catalog -> [Name] -> (Set StatementId, Set Name, Set Name)
 resolveTypeOrDomainDeps session catalog =
-    Foldable.foldl' collect (Set.empty, Set.empty, Set.empty)
+    foldl' collect (Set.empty, Set.empty, Set.empty)
     where
         collect (depsAcc, typesAcc, domainsAcc) name =
             let matchedTypes =
@@ -719,7 +718,7 @@ resolveTypeOrDomainDeps session catalog =
 processDefineType :: StatementId -> TypeDef -> State Eval ()
 processDefineType sid definition = do
     unless (null (typeSources definition)) $
-        modify' (\eval -> Foldable.foldl' processRead eval (typeSources definition))
+        modify' (\eval -> foldl' processRead eval (typeSources definition))
     initial <- get
     let session = evalSession initial
         catalog = evalCatalog initial
@@ -845,7 +844,7 @@ attachTypeRefOwner session op matchedTypes matchedDomains catalog0 =
     case typeRefOwner op of
         Nothing -> catalog0
         Just ownerRef ->
-            Foldable.foldl'
+            foldl'
                 (\cat key -> modifyRelation key (attachToRelation op matchedTypes matchedDomains) cat)
                 catalog0
                 (resolveRelationKeys session catalog0 ownerRef)

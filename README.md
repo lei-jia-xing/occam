@@ -104,18 +104,16 @@ or Home Manager, use `overlays.default` with `pkgs.occam`, or
 
 ### Arch Linux
 
-Build [the occam-git package definition](packaging/aur/PKGBUILD):
-
-```bash
-cd packaging/aur
-makepkg -si
-```
-
-Install optional `duckdb` for the embedded DuckDB result oracle.
+The `occam-git` source recipe is no longer maintained. Use Nix or build
+with the toolchain below. A future `occam-bin` package would use prebuilt
+[release artifacts](https://github.com/lei-jia-xing/occam/releases); no
+replacement AUR package is provided here yet.
 
 ### Cabal or Stack
 
-With GHC 9.6 or newer (`base >= 4.18`), run from the cloned checkout:
+Occam uses GHC2024. Use GHC **9.10.1 or newer** (`base >= 4.20`) and
+`cabal-install` **3.12.1.0 or newer** for the Cabal commands, or use the Stack
+resolver checked into the repository. Run from the cloned checkout:
 
 ```bash
 cabal update

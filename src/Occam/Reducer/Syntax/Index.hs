@@ -29,7 +29,6 @@ module Occam.Reducer.Syntax.Index (
 
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.Foldable qualified as Foldable
 import Data.HashSet (HashSet)
 import Data.IORef (IORef)
 import Data.IntMap.Strict qualified as IntMap
@@ -170,7 +169,7 @@ data SyntaxIndex
 -- | Bucket all syntax edits extracted from a single statement unit.
 indexUnitEdits :: SyntaxContext -> StatementUnit -> IndexedUnitEdits
 indexUnitEdits context unit =
-    IntMap.mapWithKey finalize (fst (Foldable.foldl' insertEdit (IntMap.empty, Set.empty) filtered))
+    IntMap.mapWithKey finalize (fst (foldl' insertEdit (IntMap.empty, Set.empty) filtered))
     where
         edits = maybe [] factEdits (unitFacts unit)
         filtered = filter (syntaxShouldRun context) edits

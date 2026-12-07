@@ -8,7 +8,6 @@ module Occam.Frontend.Semantics (
     emptySemanticFacts,
 ) where
 
-import Data.Foldable qualified as Foldable
 import Data.List (unsnoc)
 import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
@@ -334,7 +333,7 @@ shouldEmitVisitorTypeOps = \case
     _ -> True
 
 dedupSequenceWrites :: [Core.CatalogOp] -> [Core.CatalogOp]
-dedupSequenceWrites = reverse . fst . Foldable.foldl' step ([], Set.empty)
+dedupSequenceWrites = reverse . fst . foldl' step ([], Set.empty)
     where
         step (acc, seen) op@(Core.WriteSequenceOp sw) =
             let target = Core.sequenceWriteTarget sw

@@ -2,7 +2,6 @@ module Fuzz (generativeFuzzTests) where
 
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
-import Data.Foldable qualified as Foldable
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -80,7 +79,7 @@ renderScriptSQL FuzzScript {..} =
     TE.encodeUtf8 (T.intercalate "\n" (scriptDdl ++ scriptDml))
 
 lastMay :: [a] -> Maybe a
-lastMay = Foldable.foldl' (\_ x -> Just x) Nothing
+lastMay = foldl' (\_ x -> Just x) Nothing
 
 -- ----------------------------------------------------------------------------
 -- SQL Rendering Helpers
@@ -234,7 +233,7 @@ genSelect tbl@TableDef {..} = do
     limitN <- chooseInt (1, 20)
     let uniqueColNames =
             reverse . snd $
-                Foldable.foldl'
+                foldl'
                     ( \(seen, acc) name ->
                         if Set.member name seen then (seen, acc) else (Set.insert name seen, name : acc)
                     )
@@ -312,7 +311,7 @@ genTableDefWithLast name mFk = do
     firstExtra <- genCol mFk (1 :: Int)
     restExtra <- mapM (genCol mFk) [2 .. extraColsCount]
     let extraCols = firstExtra : restExtra
-        lastExtra = Foldable.foldl' (\_ col -> col) firstExtra restExtra
+        lastExtra = foldl' (\_ col -> col) firstExtra restExtra
         pkCol =
             ColumnDef
                 { colName = "id"
