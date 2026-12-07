@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Six-engine live semantic alignment & backward-slice equivalence checks.
-module SemanticAlignmentChecks (tests) where
+module SemanticAlignmentChecks (tests, engineTests) where
 
 import Control.Monad (forM_, when)
 import Data.Aeson (Value (..))
@@ -84,45 +84,54 @@ import Occam.Slicer (backwardSliceFast)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
-tests :: ExtraOracles -> TestTree
-tests extraOracles =
+tests :: TestTree
+tests =
     testGroup
         "Multi-engine semantic alignment"
-        ( [ sqliteSemanticTests
-          , duckdbSemanticTests
-          , postgresSemanticTests
-          , postgresRowsFromModelTests
-          , mariadbCycleRestrictModelTests
-          , mariaSystemTimeModelTests
-          , mariaDeleteHistoryModelTests
-          , mysqlFamilyTemporaryRollbackTests
-          , mysqlFamilyEngineRollbackTests
-          , mysqlFamilyExecutableCommentTests
-          , mysqlFamilyPipesModeTests
-          , mysqlFamilyCascadeTriggerTests
-          , mysqlFamilyInsertSourceTests
-          , mysqlStraightJoinDependencyTests
-          , mysqlShareModeEditTests
-          , limitedDeleteDependencyTests
-          , mysqlFamilyRollupModelTests
-          , mysqlTableModifierModelTests
-          , clickhouseMergeModelTests
-          , clickhouseOrderFillModelTests
-          , clickhouseLimitTiesModelTests
-          , clickhouseGroupModifiersModelTests
-          , clickhouseJoinStrictnessModelTests
-          , clickhousePasteJoinModelTests
-          , clickhouseOptimizeDedupModelTests
-          , clickhouseOptimizeClusterModelTests
-          , clickhouseTypedParameterModelTests
-          , clickhouseOffsetFetchModelTests
-          , clickhouseCollationModelTests
-          , clickhouseLightweightDmlModelTests
-          ]
-            ++ [mysqlSemanticTests srv | Just srv <- [oracleMySQL extraOracles]]
-            ++ [mariadbSemanticTests srv | Just srv <- [oracleMariaDB extraOracles]]
-            ++ [clickhouseSemanticTests | oracleClickHouse extraOracles]
-        )
+        [ sqliteSemanticTests
+        , postgresSemanticTests
+        , postgresRowsFromModelTests
+        , mariadbCycleRestrictModelTests
+        , mariaSystemTimeModelTests
+        , mariaDeleteHistoryModelTests
+        , mysqlFamilyTemporaryRollbackTests
+        , mysqlFamilyEngineRollbackTests
+        , mysqlFamilyExecutableCommentTests
+        , mysqlFamilyPipesModeTests
+        , mysqlFamilyCascadeTriggerTests
+        , mysqlFamilyInsertSourceTests
+        , mysqlStraightJoinDependencyTests
+        , mysqlShareModeEditTests
+        , limitedDeleteDependencyTests
+        , mysqlFamilyRollupModelTests
+        , mysqlTableModifierModelTests
+        , clickhouseMergeModelTests
+        , clickhouseOrderFillModelTests
+        , clickhouseLimitTiesModelTests
+        , clickhouseGroupModifiersModelTests
+        , clickhouseJoinStrictnessModelTests
+        , clickhousePasteJoinModelTests
+        , clickhouseOptimizeDedupModelTests
+        , clickhouseOptimizeClusterModelTests
+        , clickhouseTypedParameterModelTests
+        , clickhouseOffsetFetchModelTests
+        , clickhouseCollationModelTests
+        , clickhouseLightweightDmlModelTests
+        ]
+
+{- | The existing PostgreSQL semantic checks are model/graph tests, not
+evaluations against a running PostgreSQL database.
+-}
+engineTests :: ExtraOracles -> SQLDialect -> Maybe TestTree
+engineTests oracles = \case
+    PostgreSQL -> Just postgresSemanticTests
+    SQLite -> Just sqliteSemanticTests
+    DuckDB -> Just duckdbSemanticTests
+    ClickHouse
+        | oracleClickHouse oracles -> Just clickhouseSemanticTests
+        | otherwise -> Nothing
+    MySQL -> mysqlSemanticTests <$> oracleMySQL oracles
+    MariaDB -> mariadbSemanticTests <$> oracleMariaDB oracles
 
 -- ---------------------------------------------------------------------------
 -- Shared slice & inspection helpers

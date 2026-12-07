@@ -10,9 +10,7 @@ import CrashEvidenceChecks qualified
 import DependencyChecks qualified
 import DialectAndControlChecks qualified
 import DialectFuzz qualified
-import DuckDBOracleChecks qualified
 import EvaluationChecks qualified
-import ExtraEngineOracles (withExtraOracles)
 import FrontendChecks qualified
 import FrontendColumnsChecks qualified
 import FrontendCorpusChecks qualified
@@ -24,6 +22,7 @@ import FrontendSemanticsChecks qualified
 import Fuzz (generativeFuzzTests)
 import FuzzerDriverChecks qualified
 import MutationalFuzz (mutationalFuzzTests)
+import NativeEngineChecks qualified
 import OracleAndResetChecks qualified
 import OracleChecks qualified
 import ParserChecks qualified
@@ -34,32 +33,25 @@ import ReductionChecks qualified
 import SemanticAlignmentChecks qualified
 import SqliteOracleChecks qualified
 import SyntaxAlignmentChecks qualified
+import System.Environment (getArgs)
+import System.Exit (die)
 import Test.Tasty (TestTree, defaultMain, testGroup)
 
 main :: IO ()
-main =
-    withExtraOracles \extraOracles -> do
-        frontendSeedTests <- FrontendSeedChecks.tests extraOracles
-        syntaxAlignmentTests <- SyntaxAlignmentChecks.tests extraOracles
-        defaultMain
-            (tests frontendSeedTests syntaxAlignmentTests (SemanticAlignmentChecks.tests extraOracles))
+main = do
+    native <- getArgs >>= either die pure . NativeEngineChecks.selectNative
+    if native
+        then NativeEngineChecks.run
+        else defaultMain . tests . FrontendSeedChecks.tests =<< FrontendSeedChecks.loadCorpus
 
-tests :: TestTree -> TestTree -> TestTree -> TestTree
-tests frontendSeedTests syntaxAlignmentTests semanticAlignmentTests =
+tests :: TestTree -> TestTree
+tests frontendSeedTests =
     testGroup
         "Occam Test Suite"
         [ DialectAndControlChecks.hierarchicalReducerTests
-        , FrontendChecks.tests
-        , FrontendColumnsChecks.tests
-        , FrontendCorpusChecks.tests
-        , FrontendEditsChecks.tests
-        , FrontendFacadeChecks.tests
-        , FrontendPipelineChecks.tests
-        , FrontendSemanticsChecks.tests
-        , ParserChecks.tests
-        , frontendSeedTests
-        , syntaxAlignmentTests
-        , semanticAlignmentTests
+        , frontendChecks frontendSeedTests
+        , SemanticAlignmentChecks.tests
+        , NativeEngineChecks.contractTests
         , CliChecks.tests
         , CacheChecks.tests
         , DialectAndControlChecks.dialectProfileTests
@@ -72,7 +64,6 @@ tests frontendSeedTests syntaxAlignmentTests semanticAlignmentTests =
         , ReductionChecks.tests
         , ColumnChecks.tests
         , SqliteOracleChecks.tests
-        , DuckDBOracleChecks.tests
         , BenchmarkMetricsChecks.tests
         , BatchReportChecks.tests
         , BatchRunnerChecks.tests
@@ -83,4 +74,20 @@ tests frontendSeedTests syntaxAlignmentTests semanticAlignmentTests =
         , generativeFuzzTests
         , mutationalFuzzTests
         , DialectFuzz.tests
+        ]
+
+frontendChecks :: TestTree -> TestTree
+frontendChecks frontendSeedTests =
+    testGroup
+        "Engine-free frontend"
+        [ FrontendChecks.tests
+        , FrontendColumnsChecks.tests
+        , FrontendCorpusChecks.tests
+        , FrontendEditsChecks.tests
+        , FrontendFacadeChecks.tests
+        , FrontendPipelineChecks.tests
+        , FrontendSemanticsChecks.tests
+        , ParserChecks.tests
+        , frontendSeedTests
+        , SyntaxAlignmentChecks.modelTests
         ]

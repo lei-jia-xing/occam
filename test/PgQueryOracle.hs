@@ -5,7 +5,7 @@
 -- | Test-only dynamic syntax oracle backed by @libpg_query@ (PostgreSQL 18).
 module PgQueryOracle (
     PgSyntaxError (..),
-    isPgQueryAvailable,
+    pgQueryVersion,
     pgQuerySplitCheck,
     pgQueryParseCheck,
 ) where
@@ -16,6 +16,8 @@ import Control.Exception.Safe (SomeException, displayException, try)
 import Control.Monad (filterM, guard)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
+import Data.Aeson (eitherDecodeStrict', withObject, (.:))
+import Data.Aeson.Types (parseEither)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
@@ -84,6 +86,29 @@ foreign import ccall safe "occam_pg_query_parse_check"
         CString ->
         CSize ->
         IO CInt
+
+foreign import ccall safe "occam_pg_query_probe_json"
+    c_pg_query_probe_json ::
+        FunPtr FnParse ->
+        FunPtr FnFreeParseResult ->
+        CString ->
+        CSize ->
+        IO CInt
+
+-- | PostgreSQL parser VERSION_NUM from the library's own parse result.
+pgQueryVersion :: IO Int
+pgQueryVersion = do
+    api <- requirePgQueryAPI
+    withMVar pgQueryLock \_ ->
+        allocaBytes errBufSize \buf -> do
+            status <-
+                c_pg_query_probe_json (apiParse api) (apiFreeParseResult api) buf (fromIntegral errBufSize)
+            if status /= 0
+                then fail "libpg_query did not return a parse tree for SELECT 1"
+                else do
+                    json <- BS.packCString buf
+                    either (fail . ("libpg_query version: " <>)) pure $
+                        eitherDecodeStrict' json >>= parseEither (withObject "parse tree" (.: "version"))
 
 data PgQueryAPI = PgQueryAPI
     { apiSplitWithParser :: !(FunPtr FnSplitWithParser)
@@ -213,13 +238,6 @@ getPgQueryAPI =
                 res <- loadPgQueryAPI
                 writeIORef pgQueryApiCache (Just res)
                 pure res
-
-isPgQueryAvailable :: IO Bool
-isPgQueryAvailable = do
-    res <- getPgQueryAPI
-    pure $ case res of
-        Right _ -> True
-        Left _ -> False
 
 requirePgQueryAPI :: IO PgQueryAPI
 requirePgQueryAPI =

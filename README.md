@@ -150,11 +150,13 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for process-group reaping, budg
 
 ## Building & Testing
 
-`nix develop` provides GHC, Cabal, Fourmolu, `cabal-gild`, HLint, Weeder, Stan, HLS, Lean (`elan`), DuckDB, and `libpg_query`. `nix develop .#syntax` additionally provides prebuilt ClickHouse `26.8`, MySQL `8.4`, and MariaDB `11.4` binaries for full six-engine syntax conformance without Dockerfiles. Occam has a 100% pure-Haskell SQL frontend with zero FFI/Cargo/C-toolchain dependencies for SQL parsing, lexing, splitting, semantic analysis, and edit generation. The core `occam` binary links the `occam-oracle` component, which uses `direct-sqlite` and small C shims for DuckDB/SQLite result handling, so those native dependencies apply to oracle-enabled builds. Run `make hooks` once per checkout to install the pre-commit hook.
+`nix develop` provides GHC, Cabal, Fourmolu, `cabal-gild`, HLint, Weeder, Stan, HLS, Lean (`elan`), DuckDB, and `libpg_query`. `nix develop .#syntax` additionally provides prebuilt ClickHouse `26.8`, MySQL `8.4`, and MariaDB `11.4` binaries for the strict six-dialect conformance suite without Dockerfiles. It checks PostgreSQL syntax with libpg_query, not live PostgreSQL execution. Occam has a 100% pure-Haskell SQL frontend with zero FFI/Cargo/C-toolchain dependencies for SQL parsing, lexing, splitting, semantic analysis, and edit generation. The core `occam` binary links the `occam-oracle` component, which uses `direct-sqlite` and small C shims for DuckDB/SQLite result handling, so those native dependencies apply to oracle-enabled builds. Run `make hooks` once per checkout to install the pre-commit hook.
 
 ```bash
 make build        # Build Haskell library and occam binary
-make test         # Run Haskell test & fuzz suites (-Werror)
+make parser-check # Frontend, AST and parser corpus tests; no DB engines configured
+make test         # General tests, including existing SQLite/DuckDB product tests
+nix develop .#syntax --command make syntax-check  # Strict DB conformance, no skips
 make weeder       # Detect dead code across built components from .hie files
 make stan         # Run curated static analysis checks from .stan.toml and .hie files
 make check        # Full gate: fmt, hlint, build, weeder, stan, tests, harness tests, Lean 4 proofs
