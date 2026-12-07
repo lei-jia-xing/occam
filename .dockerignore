@@ -1,9 +1,6 @@
 .git
 .direnv
 dist-newstyle
-rust/sqlparser-ffi/target
 occam-out
-benchmarks/**/results
-benchmarks/**/*.jsonl
 __pycache__
 *.pyc

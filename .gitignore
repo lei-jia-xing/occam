@@ -2,7 +2,6 @@
 dist/
 dist-*
 cabal.project.local
-cabal.project.local~
 .ghc.environment.*
 
 # GHC outputs
@@ -37,13 +36,3 @@ tmp/
 __pycache__/
 *.pyc
 occam-out/
-# Benchmark & Fuzz runtime results
-benchmarks/**/results/
-benchmarks/*.jsonl
-benchmarks/**/*.jsonl
-benchmarks/fuzz_benchmark_results.jsonl
-benchmarks/benchmark_artifacts/
-# Machine-regenerable cross-validation output (sqlite-version-sensitive; never golden).
-benchmarks/cross_validate_report.json
-benchmarks/*.summary.json
-benchmarks/fuzz_benchmark_summary.*
