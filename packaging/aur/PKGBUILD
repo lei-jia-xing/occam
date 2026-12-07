@@ -16,6 +16,7 @@ depends=(
   'haskell-aeson'
   'haskell-ansi-terminal'
   'haskell-base16-bytestring'
+  'haskell-cryptohash-sha256'
   'haskell-direct-sqlite'
   'haskell-fast-logger'
   'haskell-hashable'
@@ -48,12 +49,12 @@ sha256sums=('SKIP')
 
 pkgver() {
   cd "${pkgname}"
-  if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
-    git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  if git describe --long --tags --abbrev=7 --match 'v[0-9]*' >/dev/null 2>&1; then
+    git describe --long --tags --abbrev=7 --match 'v[0-9]*' | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
   else
     local cabal_ver
     cabal_ver="$(awk '/^version:/ {print $2; exit}' occam.cabal)"
-    printf "%s.r%s.%s" "${cabal_ver}" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+    printf "%s.r%s.g%s" "${cabal_ver}" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
   fi
 }
 
@@ -91,13 +92,35 @@ build() {
   runhaskell Setup.hs register --gen-script
   runhaskell Setup.hs unregister --gen-script
   sed -i -r -e "s|ghc-pkg.*update[^ ]* |&'--force' |" register.sh
-  sed -i -r -e "s|ghc-pkg.*unregister[^ ]* |&'--force' |" unregister.sh
+
+  # Cabal's generated unregister.sh only unregisters the main library, leaving
+  # private internal sublibraries (occam-oracle, occam-harness-lib) orphaned.
+  local _ghc_pkg
+  _ghc_pkg="$(awk '/ghc-pkg.*unregister/ { print $1; exit }' unregister.sh)"
+  if [[ -n "${_ghc_pkg}" ]]; then
+    local _unregister_tmp _ipid
+    local -a _ipids=()
+    mapfile -t _ipids < <(awk '/^id:/ { print $2 }' register.sh | tac)
+    _unregister_tmp="$(mktemp)"
+    awk '/ghc-pkg.*unregister/ { exit } { print }' unregister.sh > "${_unregister_tmp}"
+    for _ipid in "${_ipids[@]}"; do
+      printf "%s 'unregister' '--force' '--global' '--no-user-package-db' '--ipid' '%s' \"\$@\"\n" \
+        "${_ghc_pkg}" "${_ipid}" >> "${_unregister_tmp}"
+    done
+    mv "${_unregister_tmp}" unregister.sh
+    chmod 755 unregister.sh
+  else
+    sed -i -r -e "s|ghc-pkg.*unregister[^ ]* |&'--force' |" unregister.sh
+  fi
 }
 
 check() {
   cd "${pkgname}"
+  local _lib_dirs
+  _lib_dirs="$(find "${PWD}/dist/build" -type f -name '*.so' -printf '%h\n' | sort -u | paste -sd: -)"
   OCCAM_BIN="${PWD}/dist/build/occam/occam" \
-  LD_LIBRARY_PATH="${PWD}/dist/build${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+  OCCAM_HARNESS_BIN="${PWD}/dist/build/occam-harness/occam-harness" \
+  LD_LIBRARY_PATH="${_lib_dirs}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
     runhaskell Setup.hs test --show-details=direct
 }
 

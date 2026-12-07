@@ -18,6 +18,7 @@ pkgbase = occam-git
 	depends = haskell-aeson
 	depends = haskell-ansi-terminal
 	depends = haskell-base16-bytestring
+	depends = haskell-cryptohash-sha256
 	depends = haskell-direct-sqlite
 	depends = haskell-fast-logger
 	depends = haskell-hashable
