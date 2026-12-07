@@ -4,6 +4,7 @@
 module Output (
     computeSessionStats,
     countStatementsForCLI,
+    dumpDependencyGraph,
     dumpStatementFacts,
     explainSliceRetention,
     exitCliError,
@@ -63,6 +64,7 @@ import Occam.Reducer (
     columnModeName,
     statementSearchPolicyName,
  )
+import Occam.Slicer (backwardSliceFast)
 import Options (ReductionStrategy, SliceRequest (..), strategyName)
 import System.Directory (canonicalizePath, doesFileExist)
 import System.Exit (ExitCode (..), exitFailure, exitWith)
@@ -294,31 +296,9 @@ No candidate is generated or executed.
 -}
 explainSliceRetention :: SQLDialect -> FilePath -> SliceRequest -> IO ()
 explainSliceRetention dialect inputFile (SliceRequest root target) = do
-    sql <- readInputBytes Nothing inputFile
-    parsed <-
-        parseSQL (defaultParseOptions dialect) sql >>= \case
-            Left err -> do
-                hPutStrLn stderr ("error: failed to parse input: " ++ T.unpack (parserErrorMessage err))
-                exitFailure
-            Right result -> pure result
-    let statements =
-            IntMap.fromList
-                [ (unStatementId (stmtId stmt), stmt)
-                | stmt <- map unitStatement (parsedUnits parsed)
-                ]
-    when (IntMap.null statements) $
-        failCliPath "input contains no SQL statements"
-    forM_ [("root", root), ("statement", target)] \(label, sid) ->
-        unless (IntMap.member sid statements) $
-            failCliPath
-                ( label
-                    ++ " #"
-                    ++ show sid
-                    ++ " does not exist (valid statement IDs: 1.."
-                    ++ show (IntMap.size statements)
-                    ++ ")"
-                )
-    let (graph, barriers) = analyzeStatementsWithBarriers (parsedInitialSession parsed) (parsedUnits parsed)
+    (statements, graph, barriers) <- readDependencySnapshot dialect inputFile
+    requireStatement "root" root statements
+    requireStatement "statement" target statements
     case shortestDependencyPath (graphFastEdges graph) root target of
         Nothing ->
             putStrLn
@@ -342,20 +322,7 @@ explainSliceRetention dialect inputFile (SliceRequest root target) = do
             putStrLn "Graph path (dependent -> prerequisite; UTF-8 byte ranges):"
             forM_ (zip ("  " : repeat "  -> ") path) \(prefix, sid) ->
                 forM_ (IntMap.lookup sid statements) \stmt -> do
-                    let Span start end = stmtSpan stmt
-                        preview = T.unwords (T.words (TE.decodeUtf8With lenientDecode (stmtRaw stmt)))
-                        brief = T.take 96 preview <> if T.length preview > 96 then "…" else ""
-                    putStrLn
-                        ( prefix
-                            ++ "#"
-                            ++ show sid
-                            ++ " ["
-                            ++ show start
-                            ++ ","
-                            ++ show end
-                            ++ ") "
-                            ++ displayText brief
-                        )
+                    putStrLn (prefix ++ T.unpack (statementLabel stmt <> " " <> statementPreview stmt))
             let observed =
                     [ (sid, barrier)
                     | sid <- path
@@ -370,19 +337,114 @@ explainSliceRetention dialect inputFile (SliceRequest root target) = do
                             ++ ": "
                             ++ show (barrierReason barrier)
                             ++ " ("
-                            ++ scopeLabel (barrierScope barrier)
+                            ++ T.unpack (scopeLabel (barrierScope barrier))
                             ++ ")"
                         )
     putStrLn
         "This is the conservative input graph under static session defaults, not a reduction trace."
     putStrLn "No oracle was run. This does not decide whether deletion would be accepted."
+
+{- | Print the conservative input graph, or the real induced backward slice.
+Graphviz is not invoked by Occam.
+-}
+dumpDependencyGraph :: SQLDialect -> FilePath -> Maybe Int -> IO ()
+dumpDependencyGraph dialect inputFile root = do
+    (statements, graph, barriers) <- readDependencySnapshot dialect inputFile
+    forM_ root \sid -> requireStatement "root" sid statements
+    let visible =
+            maybe (IntMap.keysSet statements) (\sid -> backwardSliceFast sid graph) root
+                `IntSet.intersection` IntMap.keysSet statements
+        -- Numeric statement IDs never contain any input text.
+        nodeId sid = "s" <> T.pack (show sid)
+        line row = BS.putStr (TE.encodeUtf8 (row <> "\n"))
+    line "digraph occam_dependencies {"
+    line "  graph [rankdir=LR, charset=\"UTF-8\"];"
+    line "  node [shape=box];"
+    forM_ (IntMap.toAscList (IntMap.restrictKeys statements visible)) \(sid, stmt) -> do
+        let observed = Map.findWithDefault [] (StatementId sid) barriers
+            barrierLines =
+                [ "Barrier: "
+                    <> T.pack (show (barrierReason barrier))
+                    <> " ("
+                    <> scopeLabel (barrierScope barrier)
+                    <> ")"
+                | barrier <- observed
+                ]
+            label = dotLabel (statementLabel stmt : statementPreview stmt : barrierLines)
+            barrierAttrs = if null observed then "" else ", style=filled, fillcolor=\"#fff3cd\""
+            rootAttrs = if root == Just sid then ", peripheries=2" else ""
+        line ("  " <> nodeId sid <> " [label=" <> label <> barrierAttrs <> rootAttrs <> "];")
+    forM_ (IntMap.toAscList (IntMap.restrictKeys (graphFastEdges graph) visible)) \(sid, dependencies) ->
+        forM_ (IntSet.toAscList (IntSet.intersection dependencies visible)) \dep ->
+            line ("  " <> nodeId sid <> " -> " <> nodeId dep <> ";")
+    line "}"
+
+readDependencySnapshot ::
+    SQLDialect ->
+    FilePath ->
+    IO (IntMap.IntMap Statement, DependencyGraph, Map.Map StatementId [ScopedBarrier])
+readDependencySnapshot dialect inputFile = do
+    sql <- readInputBytes Nothing inputFile
+    parseSQL (defaultParseOptions dialect) sql >>= \case
+        Left err -> do
+            hPutStrLn stderr ("error: failed to parse input: " ++ T.unpack (parserErrorMessage err))
+            exitFailure
+        Right parsed ->
+            let units = parsedUnits parsed
+                statements = IntMap.fromList [(unStatementId (stmtId stmt), stmt) | stmt <- map unitStatement units]
+                (graph, barriers) = analyzeStatementsWithBarriers (parsedInitialSession parsed) units
+             in pure (statements, graph, barriers)
+
+requireStatement :: String -> Int -> IntMap.IntMap Statement -> IO ()
+requireStatement label sid statements
+    | IntMap.null statements = failCliPath "input contains no SQL statements"
+    | not (IntMap.member sid statements) =
+        failCliPath
+            ( label
+                ++ " #"
+                ++ show sid
+                ++ " does not exist (valid statement IDs: 1.."
+                ++ show (IntMap.size statements)
+                ++ ")"
+            )
+    | otherwise = pure ()
+
+statementLabel :: Statement -> T.Text
+statementLabel stmt =
+    let Span start end = stmtSpan stmt
+     in "#"
+            <> T.pack (show (unStatementId (stmtId stmt)))
+            <> " ["
+            <> T.pack (show start)
+            <> ","
+            <> T.pack (show end)
+            <> ")"
+
+statementPreview :: Statement -> T.Text
+statementPreview stmt =
+    let preview = T.unwords (T.words (TE.decodeUtf8With lenientDecode (stmtRaw stmt)))
+     in displayText (T.take 96 preview <> if T.length preview > 96 then "…" else "")
+
+displayText :: T.Text -> T.Text
+displayText = T.map (\c -> if isControl c || generalCategory c == Format then '�' else c)
+
+scopeLabel :: BarrierScope -> T.Text
+scopeLabel = \case
+    GlobalScope -> "global"
+    RelationScope nr -> "relation " <> displayText (nameText (nameRefName nr))
+    SchemaScope name -> "schema " <> displayText (nameText name)
+    other -> displayText (T.pack (show other))
+
+{- | Escape the quoted DOT token as well as Graphviz's escString
+substitutions (\\N, \\G, \\n, etc.). Only the caller's line breaks are
+introduced as Graphviz escapes; input backslashes always stay literal.
+-}
+dotLabel :: [T.Text] -> T.Text
+dotLabel lines' = "\"" <> T.intercalate "\\n" (map (T.concatMap escape) lines') <> "\""
     where
-        displayText = T.unpack . T.map (\c -> if isControl c || generalCategory c == Format then '�' else c)
-        scopeLabel = \case
-            GlobalScope -> "global"
-            RelationScope nr -> "relation " ++ displayText (nameText (nameRefName nr))
-            SchemaScope name -> "schema " ++ displayText (nameText name)
-            other -> displayText (T.pack (show other))
+        escape '"' = "\\\""
+        escape '\\' = "\\\\"
+        escape c = T.singleton c
 
 {- | Breadth-first search; increasing statement IDs break ties within each
 adjacency list. Predecessors stored in @parents@ form a genuine witness.
