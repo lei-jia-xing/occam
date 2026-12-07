@@ -312,13 +312,17 @@ updateFacts ::
     Core.SemanticFacts ->
     Core.SemanticFacts
 updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
-    let fromList = maybe [] (fromSources ctx) (AST.updateFrom upd)
+    let sqliteIgnore = Just AST.UpdateOrIgnore == (locValue <$> AST.updateOrAction upd)
+        fromList = maybe [] (fromSources ctx) (AST.updateFrom upd)
         targetItems = AST.fromItems (AST.updateTargets upd)
         mPrimary = listToMaybe targetItems >>= tableFactorSource ctx . locValue
         initialTargets :: [(TableSource, Maybe ByteSpan)]
         initialTargets = case mPrimary of
             Just p
-                | ctxDialect ctx /= PostgreSQL
+                -- SQLite OR IGNORE always targets the written table, not
+                -- a FROM source that happens to use the same alias.
+                | not sqliteIgnore
+                , ctxDialect ctx /= PostgreSQL
                 , isNothing (tsAlias p)
                 , length (tsParts p) == 1
                 , Just src <- findSource ctx (tsName p) fromList ->
@@ -350,22 +354,33 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
             _ ->
                 let targetSpans = [tsSpan src | (src, _, _, _) <- attributed]
                     isAll =
-                        isNothing (AST.dmlFilterWhere (AST.updateFilter upd))
+                        not sqliteIgnore
+                            && isNothing (AST.dmlFilterWhere (AST.updateFilter upd))
                             && isNothing (AST.updateFrom upd)
                             && length targetItems == 1
                             && all (null . AST.tableRefJoins . locValue) targetItems
                             && isNothing (AST.updateLimit upd)
+                    scope
+                        | sqliteIgnore = Core.UpdateSqliteIgnoreRows
+                        | isAll = Core.UpdateAllRows
+                        | otherwise = Core.UpdateFilteredRows
                     readFacts = updateVisitorReads visitor excluded targetSpans isAll Core.ReadData
+                    -- Unlike INSERT OR IGNORE, the new row includes prior
+                    -- values of unassigned columns. CHECKs, generated values
+                    -- and partial indexes can therefore observe non-key writes.
+                    ignoreReads ref onlyFlag =
+                        let targetRow = Core.ReadFact ref Core.ReadData [] onlyFlag
+                         in [targetRow | sqliteIgnore, targetRow `notElem` readFacts]
                     writes =
                         [ Core.WriteDataOp
                             Core.DataWrite
                                 { Core.dataWriteTarget = ref
-                                , Core.dataWriteKind =
-                                    Core.UpdateWrite (if isAll then Core.UpdateAllRows else Core.UpdateFilteredRows)
+                                , Core.dataWriteKind = Core.UpdateWrite scope
                                 , Core.dataWriteColumns = cols
                                 , Core.dataWriteUnqualifiedColumns = unqualCols
                                 , Core.dataWriteReads =
-                                    readPartialAssignmentRoots ctx ref onlyFlag (AST.updateAssignments upd) readFacts
+                                    ignoreReads ref onlyFlag
+                                        ++ readPartialAssignmentRoots ctx ref onlyFlag (AST.updateAssignments upd) readFacts
                                 , Core.dataWriteOnly = onlyFlag
                                 }
                         | (ref, cols, unqualCols, onlyFlag) <- resolved

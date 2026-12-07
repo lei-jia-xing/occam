@@ -3487,6 +3487,41 @@ mariadbSystemTimeTests =
             assertSlice sql (locSpan (systemTimeExpr (locValue p))) a
             assertSlice sql (locSpan (systemTimeExpr (locValue q))) b
 
+sqliteUpdateIgnoreTests :: TestTree
+sqliteUpdateIgnoreTests =
+    testGroup
+        "SQLite UPDATE OR IGNORE grammar"
+        [ testCase "modifier covers OR through IGNORE and preserves WITH, target and RETURNING" $ do
+            let sql =
+                    "WITH c(v) AS (VALUES(1)) UPDATE Or /* action */ IGNORE t AS d SET v=c.v FROM c WHERE d.id=1 RETURNING v;"
+            L _ (StatementUpdate (L _ upd)) <- parseSingle sqliteProfile sql
+            L sp UpdateOrIgnore <- expectJust "conflict modifier" (updateOrAction upd)
+            assertSlice sql sp "Or /* action */ IGNORE"
+            assertBool "WITH retained" (isJust (updateWith upd))
+            assertBool "FROM retained" (isJust (updateFrom upd))
+            assertEqual "RETURNING retained" 1 (length (updateReturning upd))
+        , testCase "bare UPDATE and a quoted keyword target have no modifier" $ do
+            L _ (StatementUpdate (L _ upd)) <- parseSingle sqliteProfile "UPDATE \"OR\" SET v=1;"
+            assertEqual "no conflict modifier" Nothing (updateOrAction upd)
+        , testCase "known unmodeled actions and malformed OR have different diagnostics" $ do
+            forM_ ["ROLLBACK", "ABORT", "FAIL", "REPLACE"] \action ->
+                reject sqliteProfile ("UPDATE OR " <> action <> " t SET v=1;") ParseUnsupported action
+            reject sqliteProfile "UPDATE OR UNKNOWN t SET v=1;" ParseUnexpectedToken "UNKNOWN"
+            reject sqliteProfile "UPDATE OR IGNORE t WHERE v=1;" ParseUnexpectedToken "WHERE"
+        , testCase "the modifier does not change other dialects' UPDATE syntax" $ do
+            forM_ [postgresqlProfile, duckdbProfile, mysqlProfile, mariadbProfile] \profile -> do
+                reject profile "UPDATE OR IGNORE t SET v=1;" ParseUnsupported "OR"
+                L _ (StatementUpdate (L _ upd)) <- parseSingle profile "UPDATE t SET v=1;"
+                assertEqual "ordinary update remains ordinary" Nothing (updateOrAction upd)
+            reject clickhouseProfile "UPDATE OR IGNORE t SET v=1 WHERE 1;" ParseUnexpectedToken "IGNORE"
+        ]
+    where
+        reject profile sql expected token = case parseScript profile sql of
+            Left err -> do
+                assertEqual (BSC.unpack sql) expected (parseErrorKind err)
+                assertSlice sql (parseErrorSpan err) token
+            Right ok -> assertFailure (show ok)
+
 dialectAstTests :: TestTree
 dialectAstTests =
     testGroup
@@ -3512,6 +3547,7 @@ dialectAstTests =
         , clickhouseLightweightDmlTests
         , duckdbQuerySampleTests
         , sqliteAlterTableTests
+        , sqliteUpdateIgnoreTests
         , postgresLateralSourceTests
         , postgresRowsFromTests
         , tableFunctionOrdinalityTests

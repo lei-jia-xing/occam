@@ -19,6 +19,7 @@ module Occam.Frontend.AST.DML (
     assignmentTargetExpressions,
     assignmentExpressions,
     UpdateStmt (..),
+    UpdateOrAction (..),
     DeleteStmt (..),
     DeleteHistoryStmt (..),
     deleteHistoryCutoffExpr,
@@ -179,6 +180,7 @@ assignmentExpressions assignment = assignmentTargetExpressions assignment ++ [as
 -- | UPDATE target, assignments, FROM, WHERE, ORDER BY, LIMIT, and RETURNING.
 data UpdateStmt = UpdateStmt
     { updateWith :: !(Maybe (Located WithClause))
+    , updateOrAction :: !(Maybe (Located UpdateOrAction))
     , updateOnly :: !Bool
     , updateTargets :: !FromClause
     , updateAssignments :: ![Located Assignment]
@@ -189,6 +191,10 @@ data UpdateStmt = UpdateStmt
     , updateReturningAliases :: ![Located ReturningAlias]
     , updateReturning :: ![Located SelectItem]
     }
+    deriving (Eq, Show)
+
+-- | SQLite's supported statement-level UPDATE conflict action.
+data UpdateOrAction = UpdateOrIgnore
     deriving (Eq, Show)
 
 -- | DELETE target, USING, WHERE, ORDER BY, LIMIT, and RETURNING, including multi-table forms.

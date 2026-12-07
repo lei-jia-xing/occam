@@ -314,8 +314,12 @@ data ConstraintRef = ConstraintRef
     }
     deriving (Eq, Ord, Show)
 
--- | Scope of an @UPDATE@ statement (unfiltered table rewrite vs conditional modification).
-data UpdateScope = UpdateAllRows | UpdateFilteredRows
+-- | Scope and conflict behavior of an @UPDATE@ statement.
+data UpdateScope
+    = UpdateAllRows
+    | UpdateFilteredRows
+    | -- | Rows can be skipped after evaluating SQLite constraints.
+      UpdateSqliteIgnoreRows
     deriving (Eq, Ord, Show)
 
 -- | Scope and origin of a deletion.

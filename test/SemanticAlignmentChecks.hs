@@ -376,12 +376,155 @@ sqliteIgnoreConflictKeyTests =
                 assertBool "unique index definition remains in the slice" (IntSet.member 2 deps)
             assertEqual "native slice has the same two rows" expected =<< execSqliteOrFail sliced
 
+sqliteUpdateIgnoreTests :: TestTree
+sqliteUpdateIgnoreTests =
+    testGroup
+        "SQLite UPDATE OR IGNORE preserves selective writes"
+        [ check
+            "composite conflict skips one row and preserves its last payload"
+            [ "CREATE TABLE t(id INTEGER PRIMARY KEY,a INT,b INT,v INT,UNIQUE(a,b));"
+            , "INSERT INTO t VALUES(1,1,7,100),(2,9,2,200),(3,3,8,300);"
+            , "UPDATE t SET b=7 WHERE id=2;"
+            , "UPDATE t SET v=111 WHERE id=1;"
+            ]
+            "UPDATE OR IGNORE t SET a=9,v=1000+id;"
+            3
+            [3, 4]
+            [111, 1002, 1003]
+            [1001, 1002, 1003]
+        , check
+            "CHECK consumes an unassigned input"
+            [ "CREATE TABLE t(id INTEGER PRIMARY KEY,floor INT,v INT CHECK(v>=floor));"
+            , "INSERT INTO t VALUES(1,0,100),(2,0,200);"
+            , "UPDATE t SET floor=50 WHERE id=1;"
+            ]
+            "UPDATE OR IGNORE t SET v=id+9;"
+            3
+            [3]
+            [100, 11]
+            [10, 11]
+        , check
+            "NOT NULL skips just the row assigned NULL"
+            [ "CREATE TABLE t(id INTEGER PRIMARY KEY,v INT NOT NULL);"
+            , "INSERT INTO t VALUES(1,100),(2,200);"
+            , "UPDATE t SET v=111 WHERE id=1;"
+            ]
+            "UPDATE OR IGNORE t SET v=CASE WHEN id=1 THEN NULL ELSE 2000+id END;"
+            3
+            [3]
+            [111, 2002]
+            [100, 2002]
+        , check
+            "generated unique key includes unassigned source columns"
+            [ "CREATE TABLE t(id INTEGER PRIMARY KEY,a INT,b INT,v INT,g INT AS (a+b) UNIQUE);"
+            , "INSERT INTO t(id,a,b,v) VALUES(1,1,7,100),(2,9,2,200),(3,3,9,300);"
+            , "UPDATE t SET b=7 WHERE id=2;"
+            ]
+            "UPDATE OR IGNORE t SET a=9,v=1000+id;"
+            3
+            [3]
+            [100, 1002, 1003]
+            [1001, 1002, 1003]
+        , check
+            "DROP of a unique index changes whether a row is skipped"
+            [ "CREATE TABLE t(id INTEGER PRIMARY KEY,a INT,v INT);"
+            , "CREATE UNIQUE INDEX u ON t(a);"
+            , "INSERT INTO t VALUES(1,1,100),(2,2,200);"
+            , "DROP INDEX u;"
+            ]
+            "UPDATE OR IGNORE t SET a=1,v=1000+id;"
+            4
+            [2, 4]
+            [1001, 1002]
+            [1001, 200]
+        , testCase "FROM alias does not redirect the write away from the named target" $ do
+            let sql =
+                    "CREATE TABLE t(v INT NOT NULL); INSERT INTO t VALUES(4); "
+                        <> "CREATE TABLE cfg(n INT); INSERT INTO cfg VALUES(9); "
+                        <> "UPDATE OR IGNORE t SET v=t.n FROM cfg AS t; SELECT v FROM t;"
+            (parsed, graph, deps, sliced) <- parseAndSlice SQLite sql 6
+            assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "the source alias does not require a global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual "the physical target and FROM input are both retained" [1 .. 6] (IntSet.toList deps)
+            assertEqual "native original" (rows [9]) =<< execSqliteOrFail sql
+            assertEqual "native graph slice" (rows [9]) =<< execSqliteOrFail sliced
+        , testCase "an inherited trigger conflict policy fences an external unique state read" $ do
+            let sqls =
+                    [ "CREATE TABLE src(id INTEGER PRIMARY KEY,v INT);"
+                    , "INSERT INTO src VALUES(1,0);"
+                    , "CREATE TABLE audit(k INTEGER UNIQUE,v INT);"
+                    , "INSERT INTO audit VALUES(1,100);"
+                    , "UPDATE audit SET k=2;"
+                    , "CREATE TRIGGER tr AFTER UPDATE ON src BEGIN INSERT INTO audit VALUES(1,200); END;"
+                    , "UPDATE OR IGNORE src SET v=1;"
+                    , "SELECT v FROM audit ORDER BY v;"
+                    ]
+                sql = BSC.unlines sqls
+            (parsed, graph, deps, sliced) <- parseAndSlice SQLite sql (length sqls)
+            assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "only triggered OR IGNORE needs a scoped global protection" (graphHasGlobalBarrier graph)
+            assertBool "retain the other table's key write" (IntSet.member 5 deps)
+            assertEqual "original rows" (rows [100, 200]) =<< execSqliteOrFail sql
+            assertEqual "slice rows" (rows [100, 200]) =<< execSqliteOrFail sliced
+            assertEqual "omitting its key write suppresses the trigger insert" (rows [100])
+                =<< execSqliteOrFail (omit 5 sqls)
+        , testCase "modifier inside a trigger remains conservative when the trigger fires" $ do
+            let sqls =
+                    [ "CREATE TABLE t(id INTEGER PRIMARY KEY,v INT NOT NULL);"
+                    , "INSERT INTO t VALUES(1,100),(2,200);"
+                    , "CREATE TABLE src(id INTEGER PRIMARY KEY,v INT);"
+                    , "INSERT INTO src VALUES(1,0);"
+                    , "CREATE TRIGGER tr AFTER UPDATE ON src BEGIN UPDATE OR IGNORE t SET v=CASE WHEN id=1 THEN NULL ELSE 201 END; END;"
+                    , "UPDATE src SET v=1;"
+                    , "SELECT v FROM t ORDER BY id;"
+                    ]
+                sql = BSC.unlines sqls
+            (parsed, graph, _, sliced) <- parseAndSlice SQLite sql (length sqls)
+            assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool
+                "trigger event lowering does not lose the unsupported conflict policy"
+                (graphHasGlobalBarrier graph)
+            assertEqual "original" (rows [100, 201]) =<< execSqliteOrFail sql
+            assertEqual "slice" (rows [100, 201]) =<< execSqliteOrFail sliced
+        ]
+    where
+        rows = map (pure . Number)
+        omit n sqls = BSC.unlines [sql | (i, sql) <- zip [1 :: Int ..] sqls, i /= n]
+        check label setup update required retained expected control = testCase label $ do
+            let sqls = setup ++ ["CREATE TABLE irrelevant(n INT);", update, "SELECT v FROM t ORDER BY id;"]
+                sql = BSC.unlines sqls
+            (parsed, graph, deps, sliced) <- parseAndSlice SQLite sql (length sqls)
+            assertEqual
+                "every statement parses"
+                (replicate (length sqls) Nothing)
+                (map unitParseError (parsedUnits parsed))
+            assertBool "no global protection for ordinary tables" (not (graphHasGlobalBarrier graph))
+            assertBool "preserve constraint and skipped-row inputs" (all (`IntSet.member` deps) retained)
+            assertBool "drop unrelated relation" (IntSet.notMember (length setup + 1) deps)
+            facts <- singleUnitFacts parsed (length sqls - 1)
+            case [w | WriteDataOp w <- factOps facts] of
+                [w] -> do
+                    assertEqual
+                        "not a guaranteed all-row overwrite"
+                        (UpdateWrite UpdateSqliteIgnoreRows)
+                        (dataWriteKind w)
+                    assertBool "conservative old-row input" $
+                        any
+                            (\r -> readMode r == ReadData && null (readColumns r) && readSource r == dataWriteTarget w)
+                            (dataWriteReads w)
+                other -> assertFailure (show other)
+            assertEqual "native original" (rows expected) =<< execSqliteOrFail sql
+            assertEqual "native graph slice" (rows expected) =<< execSqliteOrFail sliced
+            assertEqual "deleting the causal operation changes the result" (rows control)
+                =<< execSqliteOrFail (omit required sqls)
+
 sqliteSemanticTests :: TestTree
 sqliteSemanticTests =
     testGroup
         "SQLite 3 live semantic alignment"
         [ windowFrameExclusionNativeTest SQLite execSqliteOrFail
         , sqliteIgnoreConflictKeyTests
+        , sqliteUpdateIgnoreTests
         , testCase "MATCH retains its FTS source, search term read and function effects" $ do
             let sql =
                     BSC.unlines

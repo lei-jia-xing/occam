@@ -589,6 +589,7 @@ data DmlGrammar = DmlGrammar
     , dmlUpdateReturning :: !Support
     , dmlMerge :: !Support
     , dmlMergeRestrictActions :: !Bool
+    , dmlUpdateOrIgnore :: !Support
     , dmlUpdateOnly :: !Support
     , dmlUpdateStar :: !Support
     , dmlUpdateFrom :: !Support
@@ -1233,6 +1234,7 @@ defaultBaseGrammar =
                 , dmlUpdateReturning = Unsupported
                 , dmlMerge = Unsupported
                 , dmlMergeRestrictActions = False
+                , dmlUpdateOrIgnore = Unsupported
                 , dmlUpdateOnly = Unsupported
                 , dmlUpdateStar = Unsupported
                 , dmlUpdateFrom = Unsupported

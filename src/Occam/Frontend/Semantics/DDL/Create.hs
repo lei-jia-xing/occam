@@ -1003,7 +1003,16 @@ triggerEffectsFromFacts facts =
         opEffects = \case
             Core.ReadOp r -> [Core.TriggerRead r]
             Core.WriteDataOp w ->
-                map Core.TriggerRead (Core.dataWriteReads w) ++ [Core.TriggerDml (dmlEventFromWrite w)]
+                map Core.TriggerRead (Core.dataWriteReads w)
+                    ++ [Core.TriggerDml (dmlEventFromWrite w)]
+                    ++ [ Core.TriggerBarrier
+                            ( Core.ScopedBarrier
+                                Core.GlobalScope
+                                Core.UnsupportedTriggerBodyBarrier
+                                (Just "SQLite UPDATE OR IGNORE in a trigger body")
+                            )
+                       | Core.dataWriteKind w == Core.UpdateWrite Core.UpdateSqliteIgnoreRows
+                       ]
             Core.WriteSequenceOp sw -> [Core.TriggerWriteSequence sw]
             Core.PurgeMariaDBHistoryOp _ _ ->
                 [ Core.TriggerBarrier

@@ -85,6 +85,7 @@ sqliteGrammar =
                 , dmlTupleAssignment = Native
                 , dmlReturning = Native
                 , dmlUpdateReturning = Native
+                , dmlUpdateOrIgnore = Native
                 , dmlUpdateFrom = Native
                 , dmlUpdateOrderLimit = Native
                 , dmlDeleteOrderLimit = Native

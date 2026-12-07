@@ -576,6 +576,17 @@ applyRelationWrite origin sid key kind columns only = do
         isView = relKind relation `elem` [ViewRelation, MaterializedViewRelation]
         suppressOriginal = isView && not (null insteadOf)
         signature = writeSignature kind columns
+    -- The outer OR action overrides conflict policies in SQLite trigger
+    -- bodies. The inline event model does not carry that inherited policy.
+    when (kind == UpdateWrite UpdateSqliteIgnoreRows && not (null matching)) $
+        modify'
+            ( addBarrier
+                ( ScopedBarrier
+                    GlobalScope
+                    UnsupportedTriggerBodyBarrier
+                    (Just "SQLite UPDATE OR IGNORE inherits into triggers")
+                )
+            )
     when (relOpaqueLike relation) $
         modify'
             ( addBarrier
