@@ -8,6 +8,7 @@ import Data.Aeson (Value (..))
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.IntSet qualified as IntSet
+import Data.List qualified as List
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -554,18 +555,21 @@ sqliteLeftRightJoinTests =
     testGroup
         "SQLite LEFT RIGHT JOIN equivalence and scope"
         [ testCase "FULL preserves unmatched rows and both unprojected USING inputs" $ do
-            let setup =
+            let leftKeyWrite = "UPDATE a SET k=2 WHERE p='matched-left';"
+                rightKeyWrite = "UPDATE b SET k=2 WHERE q='matched-right';"
+                setup =
                     [ "CREATE TABLE a(k INT,p TEXT);"
                     , "INSERT INTO a VALUES(1,'left'),(4,'matched-left'),(NULL,'null-left');"
-                    , "UPDATE a SET k=2 WHERE p='matched-left';"
+                    , leftKeyWrite
                     , "CREATE TABLE b(k INT,q TEXT);"
                     , "INSERT INTO b VALUES(8,'matched-right'),(3,'right'),(NULL,'null-right');"
-                    , "UPDATE b SET k=2 WHERE q='matched-right';"
+                    , rightKeyWrite
                     , "CREATE TABLE noise(z INT);"
                     ]
                 query op = "SELECT l.p,r.q FROM a l " <> op <> " JOIN b r USING(k) ORDER BY l.p,r.q;"
-                sql = BSC.unlines (setup ++ [query "LEFT RIGHT"])
-                full = BSC.unlines (setup ++ [query "FULL OUTER"])
+                compatibilityQuery = query "LEFT RIGHT"
+                sql = Join.script setup compatibilityQuery
+                root = length setup + 1
                 expected =
                     [ [Null, String "null-right"]
                     , [Null, String "right"]
@@ -581,38 +585,41 @@ sqliteLeftRightJoinTests =
                     , [String "matched-left", Null]
                     , [String "null-left", Null]
                     ]
-            (_, graph, deps, sliced) <- parseAndSlice SQLite sql 8
-            assertEqual "both keys and no unrelated relation" [1, 2, 3, 4, 5, 6, 8] (IntSet.toList deps)
+            (_, graph, deps, sliced) <- parseAndSlice SQLite sql root
+            assertEqual "both key writes, not noise" ([1 .. root - 2] ++ [root]) (IntSet.toList deps)
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
             assertEqual "native compatibility form" expected =<< execSqliteOrFail sql
-            assertEqual "native canonical form" expected =<< execSqliteOrFail full
+            assertEqual "native canonical form" expected
+                =<< execSqliteOrFail (Join.script setup (query "FULL OUTER"))
             assertEqual "native graph slice" expected =<< execSqliteOrFail sliced
-            forM_ [3, 6] \keyWrite ->
-                assertEqual "omitting either unprojected key update loses the match" noMatch
-                    =<< execSqliteOrFail (omit keyWrite (setup ++ [query "LEFT RIGHT"]))
+            assertEqual "without the left key write, both rows are unmatched" noMatch
+                =<< execSqliteOrFail (Join.script (List.delete leftKeyWrite setup) compatibilityQuery)
+            assertEqual "without the right key write, both rows are unmatched" noMatch
+                =<< execSqliteOrFail (Join.script (List.delete rightKeyWrite setup) compatibilityQuery)
         , testCase "later USING can see the left input of a conditionless join" $
             forM_ ["FULL", "LEFT RIGHT"] \op -> do
-                let setup =
+                let leftKeyWrite = "UPDATE a SET k=2;"
+                    setup =
                         [ "CREATE TABLE a(k INT,p TEXT);"
                         , "INSERT INTO a VALUES (1,'a');"
-                        , "UPDATE a SET k=2;"
+                        , leftKeyWrite
                         , "CREATE TABLE b(x INT);"
                         , "INSERT INTO b VALUES (7);"
                         , "CREATE TABLE c(k INT,q TEXT);"
                         , "INSERT INTO c VALUES (2,'c');"
                         ]
-                    sqls = setup ++ ["SELECT a.p,c.q FROM a " <> op <> " JOIN b LEFT JOIN c USING(k);"]
-                    sql = BSC.unlines sqls
+                    query = "SELECT a.p,c.q FROM a " <> op <> " JOIN b LEFT JOIN c USING(k);"
+                    sql = Join.script setup query
+                    root = length setup + 1
                     expected = [[String "a", String "c"]]
-                (_, graph, deps, sliced) <- parseAndSlice SQLite sql 8
-                assertEqual "the left key update is a graph edge" [1 .. 8] (IntSet.toList deps)
+                (_, graph, deps, sliced) <- parseAndSlice SQLite sql root
+                assertEqual "all inputs and the left key write survive" [1 .. root] (IntSet.toList deps)
                 assertBool "no blanket protection" (not (graphHasGlobalBarrier graph))
                 assertEqual "native original" expected =<< execSqliteOrFail sql
                 assertEqual "native graph slice" expected =<< execSqliteOrFail sliced
-                assertEqual "without the key update" [[String "a", Null]] =<< execSqliteOrFail (omit 3 sqls)
+                assertEqual "without the left key write, c is unmatched" [[String "a", Null]]
+                    =<< execSqliteOrFail (Join.script (List.delete leftKeyWrite setup) query)
         ]
-    where
-        omit n sqls = BSC.unlines [sql | (i, sql) <- zip [1 :: Int ..] sqls, i /= n]
 
 sqliteTriggerUpdateOfTests :: TestTree
 sqliteTriggerUpdateOfTests =
@@ -1628,15 +1635,19 @@ duckdbSemanticTests =
                     assertEqual "native combined left row" [row] =<< execDuckOrFail sql
                     assertEqual "native slice" [row] =<< execDuckOrFail sliceSql
         , testCase "DuckDB ASOF JOIN directions preserve the right match and unmatched rows in native slices" $ do
-            let setup =
+            let leftKeyWrite = "UPDATE a SET ts=4 WHERE ts=7;"
+                rightKeyWrite = "UPDATE b SET ts=3 WHERE v=33;"
+                setup =
                     [ "CREATE TABLE a(ts INT);"
                     , "CREATE TABLE b(ts INT, v INT);"
                     , "INSERT INTO a VALUES (0),(2),(7);"
                     , "INSERT INTO b VALUES (1,11),(5,33),(6,66);"
-                    , "UPDATE a SET ts=4 WHERE ts=7;"
-                    , "UPDATE b SET ts=3 WHERE v=33;"
+                    , leftKeyWrite
+                    , rightKeyWrite
                     , "CREATE TABLE noise(z INT);"
                     ]
+                -- The original and slice assertions check unmatched rows, too.
+                matchedPairs = filter (notElem Null)
                 matched = [[Number 2, Number 11], [Number 4, Number 33]]
             forM_
                 [ ("ASOF", " ON a.ts>=b.ts", matched)
@@ -1645,21 +1656,25 @@ duckdbSemanticTests =
                 , ("ASOF RIGHT", " USING (ts)", matched ++ [[Null, Number 66]])
                 ]
                 \(op, constraint, expected) -> do
-                    let root = "SELECT a.ts,b.v FROM a " <> op <> " JOIN b" <> constraint <> " ORDER BY a.ts NULLS LAST,b.v;"
-                        script stmts = BSC.unlines (stmts ++ [root])
-                        index = length setup + 1
-                    (parsed, graph, deps, sliceSql) <- parseAndSlice DuckDB (script setup) index
-                    _ <- singleUnitFacts parsed index
+                    let query = "SELECT a.ts,b.v FROM a " <> op <> " JOIN b" <> constraint <> " ORDER BY a.ts NULLS LAST,b.v;"
+                        sql = Join.script setup query
+                        root = length setup + 1
+                    (parsed, graph, deps, sliceSql) <- parseAndSlice DuckDB sql root
+                    _ <- singleUnitFacts parsed root
                     assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
-                    assertEqual
-                        "both key-changing writes, not noise"
-                        (IntSet.fromList [1 .. 6] <> IntSet.singleton index)
-                        deps
-                    assertEqual "native original" expected =<< execDuckOrFail (script setup)
+                    assertEqual "both key writes, not noise" ([1 .. root - 2] ++ [root]) (IntSet.toList deps)
+                    assertEqual "native original" expected =<< execDuckOrFail sql
                     assertEqual "native graph slice" expected =<< execDuckOrFail sliceSql
-                    forM_ [4, 5] \i -> do
-                        changed <- execDuckOrFail (script (take i setup ++ drop (i + 1) setup))
-                        assertBool "removing either key update changes the match" (changed /= expected)
+                    assertEqual
+                        "without the left key write, ts=7 matches v=66"
+                        [[Number 2, Number 11], [Number 7, Number 66]]
+                        . matchedPairs
+                        =<< execDuckOrFail (Join.script (List.delete leftKeyWrite setup) query)
+                    assertEqual
+                        "without the right key write, ts=4 matches v=11"
+                        [[Number 2, Number 11], [Number 4, Number 11]]
+                        . matchedPairs
+                        =<< execDuckOrFail (Join.script (List.delete rightKeyWrite setup) query)
         , testCase "DuckDB ASOF JOIN views retain recorded reads and avoid generic join removal" $ do
             let sql =
                     BSC.unlines
