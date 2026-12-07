@@ -738,10 +738,13 @@ parseWordExpr endsHere minPrec sp raw
                         parseLiteralInterval litSp LitString litRaw parseOptionalPgIntervalUnit
                     _ -> asName
                 IntervalMySQL -> do
-                    -- The reserved keyword names a lookup function if its
-                    -- own parentheses contain a top-level comma.
+                    -- A scalar query owns its ORDER BY and other commas.
+                    -- A parenthesized query followed by an argument comma
+                    -- is instead an expression inside the lookup call.
                     mArgs <- case next of
-                        Just (L _ TokLParen) -> intervalGroupEnd 1
+                        Just (L _ TokLParen) -> do
+                            scalarQuery <- queryStartsAt 2
+                            if scalarQuery then pure Nothing else intervalGroupEnd 1
                         _ -> pure Nothing
                     case mArgs of
                         Just (_, True) -> asName
@@ -753,8 +756,12 @@ parseWordExpr endsHere minPrec sp raw
                     Just (L parenSp TokLParen) -> do
                         _ <- advanceTok
                         _ <- expectTok TokLParen
-                        startsQuery <- queryStartsAt 0
-                        when startsQuery (unexpectedHere "expected an expression in DuckDB INTERVAL")
+                        -- This pair encloses an expression, not a query.
+                        -- A further pair may form a scalar subquery expression.
+                        startsParen <- (== Just TokLParen) <$> peekToken
+                        unless startsParen do
+                            startsQuery <- queryStartsAt 0
+                            when startsQuery (unexpectedHere "expected an expression in DuckDB INTERVAL")
                         inner <- parseExpr
                         _ <- expectTok TokRParen
                         paren <- locatedSpanning parenSp (ExprParen inner)
@@ -783,8 +790,8 @@ parseWordExpr endsHere minPrec sp raw
 
         -- ClickHouse permits bare INTERVAL and ordinary function application.
         -- Numbers and CASE commit to the temporal form. For an otherwise
-        -- ambiguous operand check for a unit just past a primary boundary.
-        -- A clause such as FROM cannot be the operand, even if the next
+        -- ambiguous operand check for a unit after its primary form and
+        -- explicit postfix casts. A clause such as FROM cannot be the operand, even if the next
         -- table name is DAY. No expression is parsed speculatively.
         clickHouseIntervalPrefix = \case
             Just (L _ (TokLiteral LitNumber _)) -> pure True
@@ -917,21 +924,31 @@ intervalGroupEnd start =
                         go (offset + 1) (expected : pending) (comma || (tok == TokComma && null pending))
                 _ -> pure Nothing
 
-{- | End of a single primary lexical form including signs, qualification and
-a delimited operand. The Pratt parser alone validates the expression.
+{- | End of one primary lexical form and its ClickHouse `::` casts.
+The type head may have parenthesized arguments. Postfix lookahead does
+not validate expressions or types and a cast alone does not commit.
 -}
 intervalOperandEnd :: Int -> P (Maybe Int)
-intervalOperandEnd offset =
-    peekTokAt offset >>= \case
-        Just (L _ tok) -> case tok of
-            TokPlus -> intervalOperandEnd (offset + 1)
-            TokMinus -> intervalOperandEnd (offset + 1)
-            TokWord _ -> afterName (offset + 1)
-            TokLiteral {} -> pure (Just (offset + 1))
-            TokParam _ -> pure (Just (offset + 1))
-            _ -> fmap fst <$> intervalGroupEnd offset
-        Nothing -> pure Nothing
+intervalOperandEnd offset = primaryEnd offset >>= maybe (pure Nothing) castEnd
     where
+        primaryEnd pos =
+            peekTokAt pos >>= \case
+                Just (L _ tok) -> case tok of
+                    TokPlus -> primaryEnd (pos + 1)
+                    TokMinus -> primaryEnd (pos + 1)
+                    TokWord _ -> afterName (pos + 1)
+                    TokLiteral {} -> pure (Just (pos + 1))
+                    TokParam _ -> pure (Just (pos + 1))
+                    _ -> fmap fst <$> intervalGroupEnd pos
+                Nothing -> pure Nothing
+        castEnd pos =
+            peekTokAt pos >>= \case
+                Just (L _ TokDoubleColon) ->
+                    peekTokAt (pos + 1) >>= \case
+                        Just (L _ (TokWord _)) ->
+                            afterName (pos + 2) >>= maybe (pure Nothing) castEnd
+                        _ -> pure Nothing
+                _ -> pure (Just pos)
         afterName pos =
             peekTokAt pos >>= \case
                 Just (L _ TokDot) ->

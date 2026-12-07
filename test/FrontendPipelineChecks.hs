@@ -270,6 +270,14 @@ pipelineBehaviorTests =
                             )
                             (KeyMap.lookup "parse_error" bad)
                 other -> assertFailure (show other)
+        , testCase "DuckDB INTERVAL rejects only the directly enclosed query after a UTF-8 prefix" do
+            let sql = encodeUtf8 "SELECT '前'; SELECT INTERVAL (SELECT 1) DAY; SELECT INTERVAL ((SELECT 1)) DAY;"
+            units <- parsedUnits <$> expectRight (parseFrontend (defaultParseOptions DuckDB) sql)
+            assertEqual
+                "direct SELECT keyword span; the double-parenthesized scalar query survives"
+                [Nothing, Just (ParseUnexpectedToken, ByteSpan 31 37), Nothing]
+                (map (fmap (\e -> (parseErrorKind e, parseErrorSpan e)) . unitParseError) units)
+            assertEqual "the diagnostic covers SELECT bytes" "SELECT" (BS.take 6 (BS.drop 31 sql))
         , testCase "recovery does not collapse identified unsupported syntax into invalid syntax" do
             let sql = "SELECT * FROM t FOR SYSTEM_TIME ALL; SELECT 1;"
             units <- parsedUnits <$> expectRight (parseFrontend (defaultParseOptions PostgreSQL) sql)

@@ -17,10 +17,11 @@ span-annotated AST; it does not execute SQL or model catalog state.
   distinguishing prefix. A failed committed production is not retried as
   an identifier. The `INTERVAL` pilot uses a following string in PostgreSQL;
   MySQL/MariaDB distinguish the lookup function by a comma at the first
-  parenthesis level; DuckDB treats a following literal or parenthesized
-  value as an interval conversion; ClickHouse distinguishes a temporal
-  value from an ordinary name or call with a numeric or `CASE` prefix, a
-  string, or a recognized unit immediately after an ambiguous primary form.
+  parenthesis level outside a scalar query. DuckDB's parentheses enclose
+  an expression, so a scalar query needs its own parentheses. ClickHouse
+  distinguishes a temporal value from an ordinary name or call with a
+  numeric or `CASE` prefix, a string, or a recognized unit following an
+  ambiguous primary form and any `::` casts.
   SQLite treats the word as an ordinary name. This dispatch contract does
   not extend the modeled unit vocabulary or validate every native qualifier:
   PostgreSQL and DuckDB interval ranges still store the first unit in the
