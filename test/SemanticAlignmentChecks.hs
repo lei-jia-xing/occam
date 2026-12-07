@@ -26,6 +26,7 @@ import Occam.Core (
         MariaDBRowCountBarrier,
         UnknownAlterBarrier,
         UnknownMySQLPipesModeBarrier,
+        UnknownTriggerBarrier,
         UnmodeledMergeEngineSourcesBarrier,
         UnmodeledSequenceOwnershipBarrier,
         UnmodeledStorageEngineRollbackBarrier
@@ -47,6 +48,8 @@ import Occam.Core (
     Statement (stmtRaw),
     StatementId (..),
     TableDef (tableColumns, tableConstraints),
+    TriggerBody (TriggerInline, TriggerOpaque),
+    TriggerDef (triggerBody, triggerIfNotExists),
     TruncateBehavior (TruncateCascade),
     TruncateIdentity (RestartIdentity),
     UpdateScope (..),
@@ -97,6 +100,7 @@ tests =
         , mysqlFamilyTemporaryRollbackTests
         , mysqlFamilyEngineRollbackTests
         , mysqlFamilyExecutableCommentTests
+        , mysqlFamilyTriggerHeaderTests
         , mysqlFamilyPipesModeTests
         , mysqlFamilyCascadeTriggerTests
         , mysqlFamilyInsertSourceTests
@@ -2743,6 +2747,57 @@ implicitJoinDependencyTests =
                 (map unitParseError (parsedUnits parsed))
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
             pure deps
+
+mysqlFamilyTriggerHeaderTests :: TestTree
+mysqlFamilyTriggerHeaderTests =
+    testGroup
+        "MySQL-family trigger header dependencies"
+        [ testCase "ordered CREATE keeps its prerequisite and retains the firing-time fence" $
+            forM_ [MySQL, MariaDB] \dialect -> do
+                let script =
+                        "CREATE TABLE t(v INT);\nCREATE TABLE log(v INT);\nCREATE TABLE noise(v INT);\n"
+                            <> "CREATE TRIGGER first_tr AFTER INSERT ON t FOR EACH ROW INSERT INTO log VALUES(10);\n"
+                            <> "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW FOLLOWS first_tr INSERT INTO log VALUES(20);\n"
+                (parsed, graph, deps, _) <- parseAndSlice dialect script 5
+                assertBool "first trigger remains a definition prerequisite" (IntSet.member 4 deps)
+                assertBool "unrelated input is not a definition prerequisite" (not (IntSet.member 3 deps))
+                assertBool "only relation scope at definition time" (not (graphHasGlobalBarrier graph))
+                facts <- singleUnitFacts parsed 5
+                assertEqual
+                    "ordered body isn't analyzed as unordered"
+                    [TriggerOpaque]
+                    [triggerBody t | DefineTriggerOp t <- factOps facts]
+                case factBarriers facts of
+                    [b] -> assertEqual "order prerequisite fence" UnknownTriggerBarrier (barrierReason b)
+                    other -> assertFailure (show other)
+                (_, firedGraph, firedDeps, _) <-
+                    parseAndSlice dialect (script <> "INSERT INTO t VALUES(1);\nSELECT v FROM log;") 7
+                assertBool "unknown execution order stays fenced" (graphHasGlobalBarrier firedGraph)
+                assertBool
+                    "both ordered trigger definitions and activating insert survive"
+                    (all (`IntSet.member` firedDeps) [4, 5, 6])
+        , testCase "IF NOT EXISTS doesn't install the second trigger body" $
+            forM_ [MySQL, MariaDB] \dialect -> do
+                let fixture =
+                        "CREATE TABLE t(v INT);\nCREATE TABLE log(v INT);\n"
+                            <> "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW INSERT INTO log VALUES(10);\n"
+                            <> "CREATE DEFINER=CURRENT_USER TRIGGER IF NOT EXISTS tr AFTER INSERT ON t FOR EACH ROW SET @x=1;\n"
+                            <> "INSERT INTO t VALUES(1);\nSELECT v FROM log;"
+                (parsed, graph, deps, _) <- parseAndSlice dialect fixture 6
+                facts <- singleUnitFacts parsed 4
+                assertEqual
+                    "idempotent flag reaches the catalog"
+                    [True]
+                    [triggerIfNotExists t | DefineTriggerOp t <- factOps facts]
+                case [triggerBody t | DefineTriggerOp t <- factOps facts] of
+                    [TriggerInline _] -> pure ()
+                    other ->
+                        assertFailure
+                            ("explicit current user has the same body handling as the implicit definer: " <> show other)
+                assertBool "the first body still fires" (all (`IntSet.member` deps) [3, 5])
+                assertBool "skipped definition can be omitted" (not (IntSet.member 4 deps))
+                assertBool "no global fence masks order or idempotence" (not (graphHasGlobalBarrier graph))
+        ]
 
 mysqlShareModeEditTests :: TestTree
 mysqlShareModeEditTests =

@@ -13,7 +13,7 @@ module Occam.Frontend.Parser.DDL.CreateObject (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (unless, void, when)
+import Control.Monad (forM_, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Control.Monad.Trans.State.Strict (StateT, execStateT, modify')
@@ -52,6 +52,7 @@ import Occam.Parser.Grammar (
     TriggerBodyStyle (..),
     TypeDdlStyle (..),
     createSpecOf,
+    mysqlFamilyTriggerHeader,
  )
 
 -- ---------------------------------------------------------------------------
@@ -78,11 +79,16 @@ parseCreate :: P (Located CreateStmt)
 parseCreate = withLocated do
     _ <- expectWordCI "CREATE"
     flags <- parseCreateFlags emptyCreateFlags
+    triggerStyle <- asksGrammar (objTriggerBody . gramObjects)
+    definer <-
+        if mysqlFamilyTriggerHeader triggerStyle
+            then parseTriggerDefiner
+            else pure Nothing
     (objTok, objRaw) <-
         currentWord >>= maybe (unexpectedHere "expected an object type after CREATE") pure
     let upper = asciiUpperBS objRaw
     validateCreateFlags flags upper
-    obj <- parseCreateObject upper objTok flags
+    obj <- parseCreateObject upper objTok flags triggerStyle definer
     pure
         CreateStmt
             { createOrReplace = isJust (cfOrReplace flags)
@@ -116,10 +122,17 @@ toCreateTargetKind objRaw isMat = case objRaw of
     "SECRET" -> Just ObjSecret
     _ -> Nothing
 
-parseCreateObject :: ByteString -> SpannedToken -> CreateFlags -> P (Located CreateObject)
-parseCreateObject upper objTok flags =
+parseCreateObject ::
+    ByteString ->
+    SpannedToken ->
+    CreateFlags ->
+    TriggerBodyStyle ->
+    Maybe ByteSpan ->
+    P (Located CreateObject)
+parseCreateObject upper objTok flags triggerStyle definer =
     let sp = locSpan objTok
-        build p = advanceTok *> p >>= locatedSpanning sp
+        start = maybe sp (mergeSpan sp) definer
+        build p = advanceTok *> p >>= locatedSpanning start
         requireObj kind label p =
             build (requireSupport (cosCreate . flip createSpecOf kind) sp label *> p)
      in case upper of
@@ -137,7 +150,12 @@ parseCreateObject upper objTok flags =
             "MACRO" -> requireObj ObjMacro "CREATE MACRO" (CreateMacroObject <$> parseCreateMacro)
             "POLICY" -> requireObj ObjPolicy "CREATE POLICY" (CreatePolicyObject <$> parseCreatePolicy)
             "RULE" -> requireObj ObjRule "CREATE RULE" (CreateRuleObject <$> parseCreateRule)
-            "TRIGGER" -> requireObj ObjTrigger "CREATE TRIGGER" (CreateTriggerObject <$> parseCreateTrigger)
+            "TRIGGER" ->
+                requireObj ObjTrigger "CREATE TRIGGER" $
+                    CreateTriggerObject
+                        <$> if mysqlFamilyTriggerHeader triggerStyle
+                            then parseMySQLTrigger triggerStyle flags definer
+                            else parseCreateTrigger triggerStyle
             "FUNCTION" -> requireObj ObjFunction "CREATE FUNCTION" (CreateFunctionObject <$> parseCreateRoutine False)
             "PROCEDURE" -> requireObj ObjProcedure "CREATE PROCEDURE" (CreateProcedureObject <$> parseCreateRoutine True)
             "AGGREGATE" -> requireObj ObjAggregate "CREATE AGGREGATE" (CreateAggregateObject <$> parseCreateAggregate)
@@ -715,8 +733,96 @@ parseCreateRule = do
                 _ -> Just <$> parseStatementHook
     pure (CreateRule name eventTok table whereExpr instead action)
 
-parseCreateTrigger :: P CreateTrigger
-parseCreateTrigger = do
+-- This prefix selects only CREATE TRIGGER, not the wider account grammar
+-- used by other stored objects. CURRENT_USER is the implicit definer too.
+parseTriggerDefiner :: P (Maybe ByteSpan)
+parseTriggerDefiner = whenWordTok "DEFINER" \tok -> do
+    _ <- expectTok TokEq
+    current <- matchWordCI "CURRENT_USER"
+    when (isNothing current) $
+        peekTok >>= \case
+            Just (L sp _) -> throwParse ParseUnsupported sp "only DEFINER = CURRENT_USER is modeled for CREATE TRIGGER"
+            Nothing -> unexpectedHere "expected a trigger definer"
+    when (isJust current) $
+        void (matchTok TokLParen >>= traverse (const (expectTok TokRParen)))
+    end <- lastConsumedEnd
+    trigger <- wordIsCurrent "TRIGGER"
+    unless trigger $
+        throwParse ParseUnsupported (locSpan tok) "DEFINER is only modeled for CREATE TRIGGER"
+    pure (ByteSpan (spanStart (locSpan tok)) end)
+
+parseMySQLTrigger :: TriggerBodyStyle -> CreateFlags -> Maybe ByteSpan -> P CreateTrigger
+parseMySQLTrigger style flags definer = do
+    ifNotExists <- whenWordTok "IF" \tok -> do
+        when (isJust (cfOrReplace flags)) $
+            throwParse ParseUnexpectedToken (locSpan tok) "OR REPLACE and IF NOT EXISTS cannot be combined"
+        expectWordsCI ["NOT", "EXISTS"]
+    name <- parseName
+    timing <- required "expected BEFORE or AFTER" ["BEFORE", "AFTER"]
+    event <- required "expected INSERT, UPDATE or DELETE" ["INSERT", "UPDATE", "DELETE"]
+    when (locValue event == "UPDATE") $
+        rejectExtendedEvent "OF" "UPDATE OF"
+    rejectExtendedEvent "OR" "multiple OR"
+    _ <- expectWordCI "ON"
+    table <- parseName
+    granularity <- withLocated (expectWordsCI ["FOR", "EACH", "ROW"] $> TriggerForEachRow)
+    ordering <- evalContT do
+        onWordTok "FOLLOWS" (parseOrder MySQLTriggerFollows)
+        onWordTok "PRECEDES" (parseOrder MySQLTriggerPrecedes)
+        pure Nothing
+    forM_ ordering \_ -> do
+        on <- currentHeadWord
+        when (maybe False (wordIn ["FOLLOWS", "PRECEDES"]) on) $
+            unexpectedHere "expected a trigger body after FOLLOWS/PRECEDES"
+    rejectUnmodeled "WHEN" "CREATE TRIGGER ... WHEN is not supported"
+    rejectUnmodeled "EXECUTE" "CREATE TRIGGER ... EXECUTE is not supported"
+    action <- parseRawTriggerBody
+    pure
+        CreateTrigger
+            { createTriggerName = name
+            , createTriggerTiming = Just timing
+            , createTriggerEvents = [event]
+            , createTriggerTable = table
+            , createTriggerGranularity = Just granularity
+            , createTriggerWhen = Nothing
+            , createTriggerAction = action
+            , createTriggerMySQLOptions = Just (MySQLTriggerOptions definer (isJust ifNotExists) ordering)
+            }
+    where
+        required msg words' =
+            matchAnyWordCI words' >>= maybe (unexpectedHere msg) (\(L sp _, raw) -> pure (L sp raw))
+        rejectUnmodeled kw msg =
+            void $ whenWordTok kw \tok -> throwParse ParseUnsupported (locSpan tok) msg
+        rejectExtendedEvent kw form =
+            void $ whenWordTok kw \tok ->
+                if style == TriggerBodyMariaDB
+                    then throwParse ParseUnsupported (locSpan tok) (form <> " trigger events are not modeled")
+                    else throwParse ParseUnexpectedToken (locSpan tok) (form <> " is not a MySQL trigger event")
+        parseOrder mk tok = do
+            nameToken <- currentHeadWord
+            -- These adjacent tokens are reserved on both engines. A missing
+            -- anchor cannot consume one unquoted; this is not a keyword
+            -- table for all identifiers or a validator for the opaque body.
+            when
+                ( maybe
+                    False
+                    (wordIn ["SET", "INSERT", "UPDATE", "DELETE", "SELECT", "CREATE", "DROP", "ALTER", "CALL"])
+                    nameToken
+                )
+                $ unexpectedHere "expected an unqualified trigger name after FOLLOWS/PRECEDES"
+            anchor <- parseNamePart
+            peekTok >>= \case
+                Just (L sp TokDot) -> throwParse ParseUnexpectedToken sp "trigger order requires an unqualified name"
+                _ -> Just <$> locatedSpanning (locSpan tok) (mk anchor)
+
+parseRawTriggerBody :: P TriggerAction
+parseRawTriggerBody = do
+    opaque <- parseOpaqueToEnd OpaqueTriggerBody
+    when (spanIsEmpty (opaqueBodySpan opaque)) (unexpectedHere "expected a trigger body")
+    pure (TriggerRawBody opaque)
+
+parseCreateTrigger :: TriggerBodyStyle -> P CreateTrigger
+parseCreateTrigger triggerBody = do
     name <- parseName
     timing <-
         matchAnyWordCI ["BEFORE", "AFTER", "INSTEAD"] >>= traverse \(L sp _, tw) -> do
@@ -743,14 +849,10 @@ parseCreateTrigger = do
                     $> TriggerForEachStatement
             lift (unexpectedHere "expected ROW or STATEMENT")
         locatedSpanning (locSpan tok) mode
-    reqForEach <- asksGrammar (objTriggerRequireForEach . gramObjects)
-    when (reqForEach && isNothing granularity) $
-        unexpectedHere "triggers require FOR EACH ROW in this dialect"
     whenExpr <- whenWordTok "WHEN" \tok -> do
         _ <- requireSupport (objTriggerWhen . gramObjects) (locSpan tok) "CREATE TRIGGER ... WHEN"
         reqParen <- asksGrammar (objTriggerWhenRequireParen . gramObjects)
         if reqParen then inParens parseExpr else parseExpr
-    triggerBody <- asksGrammar (objTriggerBody . gramObjects)
     mExecute <- matchWordCI "EXECUTE"
     action <- case mExecute of
         Just exTok -> do
@@ -768,9 +870,7 @@ parseCreateTrigger = do
                 unless startsBegin $
                     unexpectedHere "SQLite triggers require a BEGIN ... END body"
                 parseRawTriggerBody
-            TriggerBodyOpaque -> parseRawTriggerBody
-            TriggerBodyUnsupported ->
-                unexpectedHere "triggers are not supported"
+            _ -> unexpectedHere "triggers are not supported"
     pure
         CreateTrigger
             { createTriggerName = name
@@ -780,12 +880,9 @@ parseCreateTrigger = do
             , createTriggerGranularity = granularity
             , createTriggerWhen = whenExpr
             , createTriggerAction = action
+            , createTriggerMySQLOptions = Nothing
             }
     where
-        parseRawTriggerBody = do
-            opaque <- parseOpaqueToEnd OpaqueTriggerBody
-            when (spanIsEmpty (opaqueBodySpan opaque)) (unexpectedHere "expected a trigger body")
-            pure (TriggerRawBody opaque)
         parseTriggerReferencing = do
             _ <-
                 matchAnyWordCI ["OLD", "NEW"]

@@ -21,6 +21,7 @@ module Occam.Parser.Grammar (
     TableGrammar (..),
     IndexGrammar (..),
     TriggerBodyStyle (..),
+    mysqlFamilyTriggerHeader,
     RoutineSyntaxStyle (..),
     TypeDdlStyle (..),
     ObjectDdlGrammar (..),
@@ -279,8 +280,15 @@ data TriggerBodyStyle
     = TriggerBodyUnsupported
     | TriggerBodyPgExecute
     | TriggerBodySqliteBeginEnd
-    | TriggerBodyOpaque
+    | TriggerBodyMySQL
+    | TriggerBodyMariaDB
     deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+{- | These dialects use the same row-trigger header, apart from MariaDB's
+extended event grammar (not yet modeled).
+-}
+mysqlFamilyTriggerHeader :: TriggerBodyStyle -> Bool
+mysqlFamilyTriggerHeader style = style == TriggerBodyMySQL || style == TriggerBodyMariaDB
 
 -- | Parameter/body syntax style of @CREATE FUNCTION / PROCEDURE@.
 data RoutineSyntaxStyle
@@ -311,7 +319,6 @@ data ObjectDdlGrammar = ObjectDdlGrammar
     , objTriggerInsteadOf :: !Support
     , objTriggerReferencing :: !Support
     , objTriggerOptionalEach :: !Bool
-    , objTriggerRequireForEach :: !Bool
     , objTriggerForEachStatement :: !Support
     , objTriggerWhen :: !Support
     , objTriggerWhenRequireParen :: !Bool
@@ -1067,7 +1074,6 @@ defaultBaseGrammar =
                 , objTriggerInsteadOf = Unsupported
                 , objTriggerReferencing = Unsupported
                 , objTriggerOptionalEach = False
-                , objTriggerRequireForEach = False
                 , objTriggerForEachStatement = Unsupported
                 , objTriggerWhen = Unsupported
                 , objTriggerWhenRequireParen = False

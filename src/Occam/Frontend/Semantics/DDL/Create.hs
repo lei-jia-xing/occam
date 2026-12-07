@@ -809,13 +809,26 @@ createTriggerFacts ::
     Core.SemanticFacts ->
     Core.SemanticFacts
 createTriggerFacts analyzeStmt ctx createStmt tr =
-    defineOrBarrier
-        (Core.DefineTriggerOp <$> triggerDefinition analyzeStmt ctx createStmt tr)
-        ( Core.ScopedBarrier
-            Core.GlobalScope
-            Core.UnknownTriggerBarrier
-            (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.createTriggerName tr)))))
-        )
+    case triggerDefinition analyzeStmt ctx createStmt tr of
+        Nothing ->
+            appendFactBarriers
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownTriggerBarrier
+                    (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.createTriggerName tr)))))
+                ]
+        Just definition ->
+            appendFactOps [Core.DefineTriggerOp definition]
+                . appendFactBarriers
+                    [ Core.ScopedBarrier
+                        (Core.RelationScope (Core.triggerTable definition))
+                        Core.UnknownTriggerBarrier
+                        (Just "trigger order depends on an existing trigger on this relation")
+                    | hasTriggerOrder tr
+                    ]
+
+hasTriggerOrder :: AST.CreateTrigger -> Bool
+hasTriggerOrder tr = isJust (AST.createTriggerMySQLOptions tr >>= AST.mysqlTriggerOrder)
 
 triggerDefinition ::
     (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
@@ -837,7 +850,7 @@ triggerDefinition analyzeStmt ctx createStmt tr = do
             , Core.triggerBody = triggerBody analyzeStmt ctx tr
             , Core.triggerReferencedTable = Nothing
             , Core.triggerTemporary = AST.createTemp createStmt
-            , Core.triggerIfNotExists = False
+            , Core.triggerIfNotExists = maybe False AST.mysqlTriggerIfNotExists (AST.createTriggerMySQLOptions tr)
             , Core.triggerOrReplace = AST.createOrReplace createStmt
             }
 
@@ -914,6 +927,11 @@ triggerBody ::
     AnalysisContext ->
     AST.CreateTrigger ->
     Core.TriggerBody
+triggerBody _ _ tr
+    | hasTriggerOrder tr =
+        -- The body boundary is known; the evaluation order relative to other
+        -- triggers is not. Keep the existing conservative firing behavior.
+        Core.TriggerOpaque
 triggerBody analyzeStmt ctx tr = case AST.createTriggerAction tr of
     AST.TriggerInvoke (L _ fnName) args ->
         case nameFromAST ctx IdentOther fnName of

@@ -45,7 +45,7 @@ import Occam.Frontend.Context (
  )
 import Occam.Frontend.Parser (ParseError (..), ParseErrorKind (..), ParsedScript (..), parseScript)
 import Occam.Frontend.Pipeline (isRoutineDDL, parseFrontend, sessionInit)
-import Occam.Frontend.Span (ByteSpan (..), Located (..), sliceSpan)
+import Occam.Frontend.Span (ByteSpan (..), Located (..), sliceSpan, spanStart)
 import Occam.Parser (
     CaseFolding (..),
     ParseOptions (..),
@@ -292,6 +292,107 @@ opaqueTriggerTests =
                                 assertEqual "CLI diagnostic byte end" (Just (toJSON end)) (KeyMap.lookup "end" err)
                             other -> assertFailure (show other)
                     other -> assertFailure (show other)
+        , testCase "MySQL-family trigger order and definer precede the exact opaque bytes" do
+            forM_ [MySQL, MariaDB] \dialect ->
+                forM_ [("FOLLOWS", AST.MySQLTriggerFollows), ("PRECEDES", AST.MySQLTriggerPrecedes)] \(order, ctor) -> do
+                    let definer = "DEFINER = CURRENT_USER()"
+                        anchor = encodeUtf8 "`前序`"
+                        header =
+                            "CREATE " <> definer <> " TRIGGER IF NOT EXISTS tr AFTER INSERT ON t FOR EACH ROW "
+                        prefix = encodeUtf8 "SELECT '前';\nDELIMITER //\n" <> header <> order <> " " <> anchor <> " /* gap */\n"
+                        body = encodeUtf8 "BEGIN INSERT INTO log VALUES('后'); END"
+                        sql = prefix <> body <> "//\nDELIMITER ;\nSELECT 2;"
+                        start = BS.length prefix
+                        end = start + BS.length body
+                        region = AST.OpaqueBody (ByteSpan start end) AST.OpaqueTriggerBody
+                    parsed <- expectRight (parseScript (dialectProfile dialect) sql)
+                    case parsedScriptStatements parsed of
+                        [_, located@(L _ (AST.StatementCreate (L _ stmt))), _]
+                            | L objSpan (AST.CreateTriggerObject tr) <- AST.createObject stmt
+                            , Just opts <- AST.createTriggerMySQLOptions tr
+                            , Just (L orderSpan orderNode) <- AST.mysqlTriggerOrder opts
+                            , Just definerSpan <- AST.mysqlTriggerCurrentUser opts -> do
+                                validateStatementInvariants sql located
+                                assertEqual "standalone header metadata" True (AST.mysqlTriggerIfNotExists opts)
+                                assertEqual "written definer" (Just definer) (sliceSpan definerSpan sql)
+                                assertEqual "located object starts at definer" (spanStart definerSpan) (spanStart objSpan)
+                                let name = case orderNode of
+                                        AST.MySQLTriggerFollows target -> target
+                                        AST.MySQLTriggerPrecedes target -> target
+                                assertEqual "direction" (ctor name) orderNode
+                                assertEqual "order clause span" (Just (order <> " " <> anchor)) (sliceSpan orderSpan sql)
+                                assertEqual "quoted target bytes" (Just anchor) (sliceSpan (locSpan name) sql)
+                                assertEqual "opaque action begins at BEGIN" (AST.TriggerRawBody region) (AST.createTriggerAction tr)
+                        other -> assertFailure (show other)
+                    units <- expectRight (parseFrontend (spanOnlyOptions dialect) sql)
+                    assertEqual "raw body only" [[], [region], []] (map unitOpaqueRegions (parsedUnits units))
+                    dump <- dumpStatements dialect units
+                    let expected = object ["kind" .= ("OpaqueTriggerBody" :: Text), "start" .= start, "end" .= end]
+                    assertEqual
+                        "facts JSON retains body boundary"
+                        [Just (Array V.empty), Just (Array (V.singleton expected)), Just (Array V.empty)]
+                        (map (KeyMap.lookup "opaque_regions") dump)
+        , testCase "MySQL-family trigger names do not open compound blocks in the splitter" do
+            forM_ [MySQL, MariaDB] \dialect ->
+                forM_
+                    [ ("begin", "SET @x=2")
+                    , ("begin", "BEGIN SET @x=2; SET @y=3; END")
+                    , ("`SET`", "b: BEGIN SET @x=2; SET @y=3; END")
+                    ]
+                    \(anchor, body) -> do
+                        let prefix =
+                                "CREATE TRIGGER "
+                                    <> anchor
+                                    <> " AFTER INSERT ON t FOR EACH ROW SET @x=1; "
+                                    <> "CREATE DEFINER=CURRENT_USER TRIGGER other AFTER INSERT ON t FOR EACH ROW FOLLOWS "
+                                    <> anchor
+                                    <> " "
+                            sql = prefix <> body <> "; SELECT 2;"
+                            start = BS.length prefix
+                            end = start + BS.length body
+                            region = AST.OpaqueBody (ByteSpan start end) AST.OpaqueTriggerBody
+                        parsed <- expectRight (parseFrontend (spanOnlyOptions dialect) sql)
+                        assertEqual
+                            "both triggers and the trailing SELECT"
+                            (replicate 3 Nothing)
+                            (map unitParseError (parsedUnits parsed))
+                        assertEqual
+                            "only the intended body is opaque"
+                            [region]
+                            (concatMap unitOpaqueRegions (take 1 (drop 1 (parsedUnits parsed))))
+        , testCase "MySQL-family trigger header errors never fabricate a raw body" do
+            let prefix = encodeUtf8 "SELECT '前'; CREATE TRIGGER tr "
+                complete = "AFTER INSERT ON t FOR EACH ROW "
+                cases eventError =
+                    [ ("INSERT ON t FOR EACH ROW SET @x=1", ParseUnexpectedToken, Just "INSERT")
+                    , ("AFTER INSERT ON t FOR ROW SET @x=1", ParseUnexpectedToken, Just "ROW")
+                    , (complete <> "FOLLOWS first_tr", ParseUnexpectedEnd, Nothing)
+                    , (complete <> "PRECEDES first_tr /*comment only*/", ParseUnexpectedEnd, Nothing)
+                    , (complete <> "FOLLOWS SET @x=1", ParseUnexpectedToken, Just "SET")
+                    , (complete <> "FOLLOWS db.first_tr SET @x=1", ParseUnexpectedToken, Just ".")
+                    , (complete <> "FOLLOWS first_tr PRECEDES other_tr SET @x=1", ParseUnexpectedToken, Just "PRECEDES")
+                    , ("AFTER UPDATE OF v ON t FOR EACH ROW SET @x=1", eventError, Just "OF")
+                    , ("AFTER INSERT OR UPDATE ON t FOR EACH ROW SET @x=1", eventError, Just "OR")
+                    ]
+            forM_ [(MySQL, ParseUnexpectedToken), (MariaDB, ParseUnsupported)] \(dialect, eventError) ->
+                forM_ (cases eventError) \(suffix, kind, token) -> do
+                    let sql = prefix <> suffix <> "; SELECT 2;"
+                    parsed <- expectRight (parseFrontend (spanOnlyOptions dialect) sql)
+                    case parsedUnits parsed of
+                        [firstUnit, tr, lastUnit]
+                            | Just err <- unitParseError tr -> do
+                                assertEqual "classification at selected production" kind (parseErrorKind err)
+                                case token of
+                                    Just bytes -> assertEqual "error token bytes" (Just bytes) (sliceSpan (parseErrorSpan err) sql)
+                                    Nothing -> do
+                                        let Span _ point = stmtSpan (unitStatement tr)
+                                        assertEqual "empty body span at the unit end" (ByteSpan point point) (parseErrorSpan err)
+                                assertEqual "no opaque region on failure" [] (unitOpaqueRegions tr)
+                                assertEqual
+                                    "neighboring units recover"
+                                    [Nothing, Nothing]
+                                    (map unitParseError [firstUnit, lastUnit])
+                        other -> assertFailure ("expected a classified trigger error: " <> show other)
         , testCase "PostgreSQL trigger is a typed invocation, not a raw body" do
             let sql = "CREATE TRIGGER tr AFTER INSERT ON t EXECUTE FUNCTION audit(1);"
             strict <- expectRight (parseScript (dialectProfile PostgreSQL) sql)

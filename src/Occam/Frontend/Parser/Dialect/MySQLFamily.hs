@@ -58,8 +58,7 @@ mysqlFamilyGrammar =
                         , (ObjProcedure, CreateObjectSpec ParseOnly Unsupported Unsupported Unsupported)
                         ]
                 , objViewAlgorithm = Native
-                , objTriggerRequireForEach = True
-                , objTriggerBody = TriggerBodyOpaque
+                , objTriggerBody = TriggerBodyMySQL
                 , objRoutineStyle = RoutineMySQLFamilyStyle
                 , objRoutineRejectReservedName = True
                 , objRoutineParamModes = Set.fromList ["IN", "OUT", "INOUT"]
