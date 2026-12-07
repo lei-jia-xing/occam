@@ -89,6 +89,7 @@ import Occam.UI (
     newUI,
  )
 import Options (
+    DependencyReport (..),
     ReductionStrategy (..),
     Specified (..),
     ValidatedOptions (..),
@@ -99,6 +100,7 @@ import Options (
 import Output (
     computeSessionStats,
     countStatementsForCLI,
+    dumpDependencyGraph,
     dumpStatementFacts,
     exitCliError,
     exitTimeout,
@@ -148,8 +150,10 @@ runOccam opts@ValidatedOptions {..} = do
 
 runOccamWithLogger :: Logger -> Bool -> ValidatedOptions -> IO ()
 runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
-    forM_ valExplainSlice \request -> do
-        explainSliceRetention valDialect valInputFile request
+    forM_ valDependencyReport \report -> do
+        case report of
+            ExplainSlice request -> explainSliceRetention valDialect valInputFile request
+            DumpDependencies root -> dumpDependencyGraph valDialect valInputFile root
         exitSuccess
     when valDumpFacts do
         dumpStatementFacts valDialect valDumpFactsFkOn valInputFile

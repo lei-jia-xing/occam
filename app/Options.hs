@@ -3,6 +3,7 @@ module Options (
     Action (..),
     ColorMode (..),
     ConfigPatch (..),
+    DependencyReport (..),
     RawOptions (..),
     SliceRequest (..),
     ReductionStrategy (..),
@@ -212,6 +213,8 @@ data RawOptions = RawOptions
     , rawDumpFacts :: !Bool
     , rawDumpFactsFkOn :: !Bool
     , rawExplainSlice :: !(Maybe String)
+    , rawDumpDeps :: !Bool
+    , rawGraphRoot :: !(Maybe String)
     }
     deriving (Eq, Show)
 
@@ -249,6 +252,8 @@ defaultRawOptions =
         , rawDumpFacts = False
         , rawDumpFactsFkOn = False
         , rawExplainSlice = Nothing
+        , rawDumpDeps = False
+        , rawGraphRoot = Nothing
         }
 
 -- | One-based IDs in the supplied script, not IDs from a previous reduction.
@@ -256,6 +261,12 @@ data SliceRequest = SliceRequest
     { sliceRoot :: !Int
     , sliceStatement :: !Int
     }
+    deriving (Eq, Show)
+
+-- | Read-only reports of the supplied static dependency graph.
+data DependencyReport
+    = ExplainSlice !SliceRequest
+    | DumpDependencies !(Maybe Int)
     deriving (Eq, Show)
 
 -- | Partial JSON configuration decoded from @--config@ (e.g. compiled from Dhall).
@@ -465,7 +476,7 @@ data ValidatedOptions = ValidatedOptions
     , valStrategy :: !ReductionStrategy
     , valDumpFacts :: !Bool
     , valDumpFactsFkOn :: !Bool
-    , valExplainSlice :: !(Maybe SliceRequest)
+    , valDependencyReport :: !(Maybe DependencyReport)
     }
     deriving (Eq, Show)
 
@@ -477,7 +488,7 @@ data ValidatedOptions = ValidatedOptions
 validateCliOptions :: RawOptions -> Either ConfigError ValidatedOptions
 validateCliOptions opts@RawOptions {..} = do
     dialect <- maybe (Left ConfigMissingDialect) Right rawDialect
-    explain <- traverse parseSliceRequest rawExplainSlice
+    report <- dependencyReport opts
     let verbose = getSpecified rawVerbose
         quiet = getSpecified rawQuiet
         inPlace = getSpecified rawInPlace
@@ -488,19 +499,18 @@ validateCliOptions opts@RawOptions {..} = do
         color = getSpecified rawColor
 
     -- 1. Mutually exclusive flags
-    when
-        ( isJust rawExplainSlice
-            && ( resultOracle
-                    || inPlace
-                    || rawDumpFacts
-                    || rawDumpFactsFkOn
-                    || any isJust [rawOracleCmd, rawResetCmd, rawOut, rawStatsFile]
-               )
-        )
-        $ Left
-            ( ConfigMutuallyExclusive
-                "--explain-slice cannot be combined with oracle, output, or fact-dump options"
+    forM_ report \mode ->
+        when
+            ( resultOracle
+                || inPlace
+                || rawDumpFacts
+                || rawDumpFactsFkOn
+                || any isJust [rawOracleCmd, rawResetCmd, rawOut, rawStatsFile]
             )
+            $ Left
+                ( ConfigMutuallyExclusive
+                    (reportFlag mode <> " cannot be combined with oracle, output, or fact-dump options")
+                )
     when (verbose && quiet) $
         Left (ConfigMutuallyExclusive "Cannot specify both --verbose and --quiet")
     when (inPlace && isJust rawOut) $
@@ -567,28 +577,51 @@ validateCliOptions opts@RawOptions {..} = do
             , valStrategy = strategy
             , valDumpFacts = rawDumpFacts
             , valDumpFactsFkOn = rawDumpFactsFkOn
-            , valExplainSlice = explain
+            , valDependencyReport = report
             }
+
+reportFlag :: DependencyReport -> Text
+reportFlag = \case
+    ExplainSlice _ -> "--explain-slice"
+    DumpDependencies _ -> "--dump-deps"
+
+dependencyReport :: RawOptions -> Either ConfigError (Maybe DependencyReport)
+dependencyReport RawOptions {..}
+    | rawDumpDeps && isJust rawExplainSlice =
+        Left (ConfigMutuallyExclusive "--dump-deps cannot be combined with --explain-slice")
+    | rawDumpDeps =
+        Just . DumpDependencies <$> traverse parseRoot rawGraphRoot
+    | isJust rawGraphRoot =
+        Left (ConfigMutuallyExclusive "--root requires --dump-deps")
+    | otherwise =
+        traverse (fmap ExplainSlice . parseSliceRequest) rawExplainSlice
+    where
+        parseRoot raw =
+            maybe
+                (Left (ConfigNumericBounds "--root expects a positive one-based statement ID"))
+                Right
+                (positiveStatementId raw)
 
 parseSliceRequest :: String -> Either ConfigError SliceRequest
 parseSliceRequest input = case break (== ':') input of
     (root, ':' : target)
-        | Just rootId <- positiveId root
-        , Just targetId <- positiveId target ->
+        | Just rootId <- positiveStatementId root
+        , Just targetId <- positiveStatementId target ->
             Right (SliceRequest rootId targetId)
     _ ->
         Left
             ( ConfigNumericBounds
                 "--explain-slice expects ROOT:STATEMENT with two positive one-based statement IDs"
             )
-    where
-        positiveId raw
-            | not (null raw)
-            , all (\c -> c >= '0' && c <= '9') raw
-            , Just n <- readMaybe raw :: Maybe Integer
-            , n > 0 && n <= toInteger (maxBound :: Int) =
-                Just (fromInteger n)
-            | otherwise = Nothing
+
+positiveStatementId :: String -> Maybe Int
+positiveStatementId raw
+    | not (null raw)
+    , all (\c -> c >= '0' && c <= '9') raw
+    , Just n <- readMaybe raw :: Maybe Integer
+    , n > 0 && n <= toInteger (maxBound :: Int) =
+        Just (fromInteger n)
+    | otherwise = Nothing
 
 validateStrategyConflicts :: RawOptions -> Either ConfigError ()
 validateStrategyConflicts RawOptions {..} = case rawStrategy of

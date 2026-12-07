@@ -278,6 +278,17 @@ rawOptionsParser =
                     <> help "Explain static backward-slice retention using one-based statement IDs; run no oracle"
                 )
             )
+        <*> switch
+            ( long "dump-deps"
+                <> help "Write the static dependency graph to stdout as Graphviz DOT; run no oracle"
+            )
+        <*> optional
+            ( strOption
+                ( long "root"
+                    <> metavar "STATEMENT"
+                    <> help "With --dump-deps, restrict the graph to this one-based backward-slice root"
+                )
+            )
 
 optionSpecified :: ReadM a -> Mod OptionFields (Specified a) -> Specified a -> Parser (Specified a)
 optionSpecified reader mods def = option (Explicit <$> reader) mods <|> pure def

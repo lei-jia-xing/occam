@@ -8,7 +8,7 @@ import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Char (isSpace)
-import Data.List (isInfixOf, subsequences)
+import Data.List (isInfixOf, isPrefixOf, subsequences)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -18,7 +18,11 @@ import Occam.Core (
     ScopedBarrier (barrierReason),
     StatementId (..),
  )
-import Occam.Dependency (analyzeStatements, analyzeStatementsWithBarriers)
+import Occam.Dependency (
+    DependencyGraph (graphEdges, graphStmts),
+    analyzeStatements,
+    analyzeStatementsWithBarriers,
+ )
 import Occam.Evaluation (
     EvaluationConfig (..),
     EvaluationMetrics (..),
@@ -28,6 +32,7 @@ import Occam.Evaluation (
  )
 import Occam.Oracle.Sqlite (generateSqliteContractTimeout, sqliteContractOracleTimeout)
 import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, dialectName, parseSQL)
+import Occam.Slicer (backwardSlice)
 import OracleChecks qualified
 import System.Directory (
     doesFileExist,
@@ -148,22 +153,37 @@ instance FromJSON CliStats where
             <*> stats .: "evaluation_metrics"
             <*> pure strategy
 
+dependencyJoinSQL :: BS.ByteString
+dependencyJoinSQL =
+    BSC.unlines
+        [ "CREATE TABLE a(k INT,p TEXT);"
+        , "INSERT INTO a VALUES(1,'a');"
+        , "CREATE TABLE b(k INT,q TEXT);"
+        , "INSERT INTO b VALUES(2,'b');"
+        , "UPDATE b SET k=1;"
+        , "CREATE TABLE noise(n INT);"
+        , "SELECT a.p,b.q FROM a JOIN b USING(k);"
+        ]
+
+dependencyTriggerSQL :: BS.ByteString
+dependencyTriggerSQL =
+    BSC.unlines
+        [ "CREATE TABLE t(x INT);"
+        , "INSERT INTO t VALUES(1);"
+        , "CREATE TABLE log(v INT);"
+        , "CREATE TABLE noise(n INT);"
+        , "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(NEW.x); UPDATE OR FAIL log SET v=v; END;"
+        , "UPDATE t SET x=2;"
+        , "SELECT v FROM log;"
+        ]
+
 explainSliceTests :: TestTree
 explainSliceTests =
     testGroup
         "CLI explain-slice"
         [ testCase "a USING key has a direct dependency witness; an unrelated table does not"
             $ withCLIInput
-                ( BSC.unlines
-                    [ "CREATE TABLE a(k INT,p TEXT);"
-                    , "INSERT INTO a VALUES(1,'a');"
-                    , "CREATE TABLE b(k INT,q TEXT);"
-                    , "INSERT INTO b VALUES(2,'b');"
-                    , "UPDATE b SET k=1;"
-                    , "CREATE TABLE noise(n INT);"
-                    , "SELECT a.p,b.q FROM a JOIN b USING(k);"
-                    ]
-                )
+                dependencyJoinSQL
             $ \input _ -> do
                 out <- success [input, "-d", "sqlite", "--explain-slice", "7:5"] ""
                 assertContains "retained and direct path" "Statement #5 is retained" out
@@ -189,16 +209,7 @@ explainSliceTests =
                 "  -> #4 [84,110) UPDATE t SET x=3 WHERE y=1\n  -> #3 [56,82) UPDATE t SET x=2 WHERE y=1"
                 out
         , testCase "dynamic trigger barrier is displayed without claiming an edge reason" $ do
-            let sql =
-                    BSC.unlines
-                        [ "CREATE TABLE t(x INT);"
-                        , "INSERT INTO t VALUES(1);"
-                        , "CREATE TABLE log(v INT);"
-                        , "CREATE TABLE noise(n INT);"
-                        , "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(NEW.x); UPDATE OR FAIL log SET v=v; END;"
-                        , "UPDATE t SET x=2;"
-                        , "SELECT v FROM log;"
-                        ]
+            let sql = dependencyTriggerSQL
             parsedResult <- parseSQL (defaultParseOptions SQLite) sql
             parsed <- either (assertFailure . show) pure parsedResult
             let session = parsedInitialSession parsed
@@ -272,6 +283,137 @@ explainSliceTests =
             (code, out, err) <- runOccamCLIWithStdin args sql
             assertEqual err (ExitFailure 2) code
             assertEqual "usage errors do not emit report fragments" "" out
+            assertContains "usage diagnostic" part err
+
+dumpDependenciesTests :: TestTree
+dumpDependenciesTests =
+    testGroup
+        "CLI dump-deps"
+        [ testCase "full graph and rooted subgraph emit the original nodes and edges in stable order" $
+            withCLIInput dependencyJoinSQL $ \input _ -> do
+                let args = [input, "-d", "sqlite", "--dump-deps"]
+                parsedResult <- parseSQL (defaultParseOptions SQLite) dependencyJoinSQL
+                parsed <- either (assertFailure . show) pure parsedResult
+                let graph = analyzeStatements (parsedInitialSession parsed) (parsedUnits parsed)
+                    allNodes = graphStmts graph
+                    sliced = backwardSlice (StatementId 7) graph
+                    expectedEdges visible =
+                        [ "  " <> nodeId source <> " -> " <> nodeId target <> ";"
+                        | (source, deps) <- Map.toAscList (graphEdges graph)
+                        , Set.member source visible
+                        , target <- Set.toAscList (Set.intersection visible deps)
+                        ]
+                whole <- success args ""
+                restricted <- success (args ++ ["--root", "7"]) ""
+                assertEqual "repeatable bytes" whole =<< success args ""
+                assertEqual
+                    "every node including the isolated table"
+                    (map nodeId (Set.toAscList allNodes))
+                    (nodes whole)
+                assertEqual "exact graph adjacency" (expectedEdges allNodes) (edges whole)
+                assertEqual
+                    "actual backward-slice IDs"
+                    [1, 2, 3, 4, 5, 7]
+                    (map unStatementId (Set.toAscList sliced))
+                assertEqual
+                    "root restricts nodes, no renumbering"
+                    (map nodeId (Set.toAscList sliced))
+                    (nodes restricted)
+                assertEqual
+                    "induced slice keeps every original edge internal to the slice"
+                    (expectedEdges sliced)
+                    (edges restricted)
+                assertContains "real USING key dependency" "s7 -> s5;" restricted
+                assertContains "root is marked without changing edges" "peripheries=2" restricted
+                assertContains "byte range and preview" "#5 [118,134)\\nUPDATE b SET k=1" restricted
+        , testCase "effective barrier labels the firing statement and never the edges" $ do
+            dot <- success ["-d", "sqlite", "--dump-deps", "--root", "7", "-"] (BSC.unpack dependencyTriggerSQL)
+            assertEqual
+                "the global barrier keeps the preceding isolated table"
+                (map (nodeId . StatementId) [1 .. 7])
+                (nodes dot)
+            case filter ("Barrier:" `isInfixOf`) (lines dot) of
+                [node] -> do
+                    assertBool "the real firing UPDATE carries the barrier" ("  s6 [label=" `isPrefixOf` node)
+                    assertContains "observed reason and scope" "Barrier: OpaqueTriggerBodyBarrier (global)" node
+                other -> assertFailure (show other)
+            assertContains "actual edge through the firing UPDATE" "s7 -> s6;" dot
+        , testCase "quoted labels preserve Unicode and protect both DOT and escString syntax" $ do
+            let sql =
+                    "SELECT '\" ]; pwn [URL=\"https://e.invalid/\"]; <b>前</b> \\N \\G \\L \\E \\T \\H \\l \\n \\r "
+                        ++ ['\x1b', '\x202e']
+                        ++ "';\nSELECT 2;"
+            dot <- success ["-d", "sqlite", "--dump-deps", "-"] sql
+            assertEqual "input cannot supply a node or edge" ["s1", "s2"] (nodes dot)
+            assertEqual "both statements are independent" [] (edges dot)
+            assertContains "escaped attribute-looking text" "\\\" ]; pwn [URL=\\\"https://e.invalid/\\\"]" dot
+            assertContains "literal markup and UTF-8 inside a quoted label" "<b>前</b>" dot
+            forM_ ("NGLETHlnr" :: String) \letter ->
+                assertContains "literal Graphviz control spelling" ("\\\\" ++ [letter]) dot
+            assertBool "format and control characters never reach DOT" (all (`notElem` dot) ['\x1b', '\x202e'])
+            assertContains "sanitized controls" "��" dot
+        , testCase "stdin supports empty graphs, isolated roots and parse error barrier nodes" $ do
+            empty <- success ["-d", "sqlite", "--dump-deps", "-"] "-- comment only"
+            assertEqual "valid empty DOT graph" [] (nodes empty)
+            root <- success ["-d", "sqlite", "--dump-deps", "--root", "2", "-"] "SELECT 1; SELECT 2;"
+            assertEqual "isolated chosen root" ["s2"] (nodes root)
+            assertEqual "no synthetic self-edge" [] (edges root)
+            bad <- success ["-d", "postgresql", "--dump-deps", "-"] "SELECT '前'; SELECT INTERVAL '1' DAY TO 7;"
+            assertContains "real conservative parse error barrier" "Barrier: SyntaxErrorBarrier (global)" bad
+            assertContains "UTF-8 byte range independent of character count" "#1 [0,12)" bad
+        , testCase "root validation and mutually exclusive modes fail before writing any output" $ do
+            let args = ["-d", "sqlite", "--dump-deps", "-"]
+            forM_ ["0", "-1", "a", "9999999999999999999999"] \raw ->
+                usage (args ++ ["--root", raw]) "SELECT 1;" "--root expects a positive one-based statement ID"
+            usage (args ++ ["--root", "2"]) "SELECT 1;" "root #2 does not exist"
+            usage (args ++ ["--root", "1"]) "-- comment" "input contains no SQL statements"
+            usage ["-d", "sqlite", "--root", "1", "-"] "SELECT 1;" "--root requires --dump-deps"
+            usage
+                (args ++ ["--explain-slice", "1:1"])
+                "SELECT 1;"
+                "--dump-deps cannot be combined with --explain-slice"
+            forM_
+                [ ["--oracle", "false"]
+                , ["--reset", "false"]
+                , ["--result-oracle"]
+                , ["--out", "-"]
+                , ["--stats", "-"]
+                , ["--in-place"]
+                , ["--dump-facts"]
+                ]
+                \other -> usage (args ++ other) "SELECT 1;" "--dump-deps cannot be combined"
+            withCLIInput "{\"oracle\":\"false\"}" $ \config _ ->
+                usage (args ++ ["--config", config]) "SELECT 1;" "--dump-deps cannot be combined"
+        ]
+    where
+        nodeId sid = 's' : show (unStatementId sid)
+        nodes dot =
+            [ sid
+            | row <- lines dot
+            , sid : attr : _ <- [words row]
+            , "[label=" `isPrefixOf` attr
+            ]
+        edges dot =
+            [ row
+            | row <- lines dot
+            , case words row of
+                [_, "->", _] -> True
+                _ -> False
+            ]
+        assertContains label needle actual = assertBool (label ++ ": " ++ actual) (needle `isInfixOf` actual)
+        success args sql = do
+            (code, dot, err) <- runOccamCLIWithStdin args sql
+            assertEqual ("DOT export failed: " ++ err) ExitSuccess code
+            assertEqual "no log or errors on stderr" "" err
+            assertBool
+                "stdout starts with DOT, without CLI prologue"
+                ("digraph occam_dependencies {" `isPrefixOf` dot)
+            assertEqual "stdout ends with DOT, without CLI summary" "}" (last (lines dot))
+            pure dot
+        usage args sql part = do
+            (code, out, err) <- runOccamCLIWithStdin args sql
+            assertEqual err (ExitFailure 2) code
+            assertEqual "invalid options do not write partial graphs" "" out
             assertContains "usage diagnostic" part err
 
 tests :: TestTree
@@ -714,7 +856,7 @@ tests =
             assertEqual "help must exit zero" ExitSuccess helpCode
             assertEqual
                 "usage and options should appear before any explanatory text"
-                [ "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle | --explain-slice ROOT:STATEMENT) [OPTIONS]"
+                [ "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle | --explain-slice ROOT:STATEMENT | --dump-deps [--root STATEMENT]) [OPTIONS]"
                 , ""
                 , "Available options:"
                 ]
@@ -767,6 +909,7 @@ tests =
                     Left e -> assertFailure ("--dump-facts output is not JSON: " ++ e)
                     Right _ -> assertBool "missing statements key" ("\"statements\"" `isInfixOf` out)
         , explainSliceTests
+        , dumpDependenciesTests
         , testCase "informational actions exit 0 without input file" $ do
             (dCode, dOut, _) <- runOccamCLI ["--list-dialects"]
             assertEqual "--list-dialects exit code" ExitSuccess dCode

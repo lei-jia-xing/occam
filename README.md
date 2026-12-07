@@ -117,6 +117,7 @@ Run `occam --help` for the full flag list, or use `--list-dialects`, `--list-str
 | `-o, --out PATH` / `-i, --in-place` | Output destination (`-` / `stdout` default) or safe in-place replacement |
 | `--stats FILE` | Write structured JSON reduction and evaluation metrics |
 | `--explain-slice ROOT:STATEMENT` | Show static backward-slice retention for one statement without running an oracle |
+| `--dump-deps [--root STATEMENT]` | Write the static dependency graph to stdout as Graphviz DOT |
 | `--timeout` / `--budget` / `--max-oracle-executions` | Per-probe timeout (`10s` default), total wall-time budget, uncached attempt cap |
 | `-j, --jobs N` | Max concurrent oracle/reset executions (`1` default; caller must isolate DB state) |
 | `--strategy STRATEGY` | `full` (default), `ddmin-only`, `audit-only`, or `exact` |
@@ -138,6 +139,24 @@ occam case.sql -d sqlite --explain-slice 7:5
 A retained statement has a witness like `#7 → #5`: the query at #7 depends on #5 in Occam's conservative input graph. Each hop has a UTF-8 byte range and a short SQL preview. If several paths exist, the command shows one shortest path, visiting dependencies in increasing statement order. It also lists barrier actions observed at the statements on that path, including barriers that only arise while analyzing a trigger invocation. Those are **statement-local observations**, not proof that a particular edge was caused by a given barrier.
 
 The graph uses the dialect's static session defaults and models supported session changes in the supplied script. The command does **not** execute SQL, invoke an oracle/reset, reproduce a reduction run, or use a result oracle's root or its relaxed proposal graph. A statement outside the static slice might still remain in an actual reduction: its deletion might have been rejected, or it might not have been tried at all. The command does not distinguish those cases. Keep oracle, output and fact-dump options out of this read-only invocation.
+
+### Visualizing the dependency graph
+
+```sh
+occam case.sql -d sqlite --dump-deps > deps.dot
+dot -Tsvg deps.dot -o deps.svg
+```
+
+This writes the whole graph, including isolated statements. Add `--root 7`
+to show only the backward slice of statement 7; IDs are the same one-based
+ordinals as in `--explain-slice`. Arrows run from dependent to prerequisite.
+Nodes show UTF-8 byte ranges and short SQL previews. Highlighted nodes list
+barrier actions observed on that statement, not causes assigned to its edges.
+
+Input can be `-` for stdin. Occam writes only DOT to stdout; Graphviz is an
+optional, separate renderer. Like `--explain-slice`, this is the conservative
+static input graph: no SQL, oracle or reset commands are run, and the graph
+does not represent a specific reducer trial or result-oracle proposal.
 
 ### Choosing a reduction strategy
 
