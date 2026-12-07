@@ -4,6 +4,7 @@ module Occam.Dependency (
     emptyGraph,
     buildGraph,
     analyzeStatements,
+    analyzeStatementsWithBarriers,
     cascadeWrites,
     postgresCascadeWrites,
 ) where
@@ -133,36 +134,53 @@ extractFacts unit =
 
 -- | Build a dependency graph from statement units and initial session state.
 analyzeStatements :: SessionInit -> [StatementUnit] -> DependencyGraph
-analyzeStatements initialSession units =
-    buildGraph
-        initialSession
-        [ (stmtId (unitStatement unit), extractFacts unit)
-        | unit <- units
-        ]
+analyzeStatements initialSession = buildGraph initialSession . statementFacts
+
+{- | Analyze the same graph, with the barrier actions emitted by each
+statement (including dynamic barriers from triggers, views, and cascades).
+The optional diagnostics do not attribute individual edges to reasons.
+-}
+analyzeStatementsWithBarriers ::
+    SessionInit -> [StatementUnit] -> (DependencyGraph, Map StatementId [ScopedBarrier])
+analyzeStatementsWithBarriers initialSession units =
+    let (graph, details) = buildGraphWithDetails CaptureBarriers initialSession (statementFacts units)
+     in (graph, detailedBarriers details)
+
+statementFacts :: [StatementUnit] -> [(StatementId, SemanticFacts)]
+statementFacts units =
+    [ (stmtId (unitStatement unit), extractFacts unit)
+    | unit <- units
+    ]
 
 -- | Construct a dependency graph from extracted statement facts.
 buildGraph :: SessionInit -> [(StatementId, SemanticFacts)] -> DependencyGraph
-buildGraph initialSession stmtFacts = fst (buildGraphWithCascades False initialSession stmtFacts)
+buildGraph initialSession stmtFacts = fst (buildGraphWithDetails CaptureNothing initialSession stmtFacts)
 
 {- | PostgreSQL diagnostics use the same bound foreign keys and transaction
 state as the dependency graph, rather than the independent census.
 -}
 postgresCascadeWrites :: SessionInit -> [StatementUnit] -> Map StatementId [DataWrite]
 postgresCascadeWrites initialSession units =
-    snd (buildGraphWithCascades True initialSession facts)
-    where
-        facts = [(stmtId (unitStatement unit), extractFacts unit) | unit <- units]
+    detailedCascades (snd (buildGraphWithDetails CaptureCascades initialSession (statementFacts units)))
 
-buildGraphWithCascades ::
-    Bool ->
+data GraphDetail = CaptureNothing | CaptureCascades | CaptureBarriers
+    deriving (Eq)
+
+data CapturedDetails = CapturedDetails
+    { detailedCascades :: !(Map StatementId [DataWrite])
+    , detailedBarriers :: !(Map StatementId [ScopedBarrier])
+    }
+
+buildGraphWithDetails ::
+    GraphDetail ->
     SessionInit ->
     [(StatementId, SemanticFacts)] ->
-    (DependencyGraph, Map StatementId [DataWrite])
-buildGraphWithCascades capture initialSession stmtFacts =
-    let (finalState, fastEdges, barrierEdgeCount, barrierStmtCount, barrierActionCount, cascades) =
+    (DependencyGraph, CapturedDetails)
+buildGraphWithDetails capture initialSession stmtFacts =
+    let (finalState, fastEdges, barrierEdgeCount, barrierStmtCount, barrierActionCount, details) =
             Foldable.foldl'
                 (step capture)
-                (initialScanState initialSession, IntMap.empty, 0, 0, 0, Map.empty)
+                (initialScanState initialSession, IntMap.empty, 0, 0, 0, CapturedDetails Map.empty Map.empty)
                 stmtFacts
         !edgeCount = sum (map IntSet.size (IntMap.elems fastEdges))
         -- Derive public Map/Set views on demand
@@ -182,21 +200,21 @@ buildGraphWithCascades capture initialSession stmtFacts =
             , graphBarrierEdges = barrierEdgeCount
             , graphEdgeCount = edgeCount
             }
-        , cascades
+        , details
         )
 
 step ::
-    Bool ->
-    (ScanState, IntMap IntSet, Int, Int, Int, Map StatementId [DataWrite]) ->
+    GraphDetail ->
+    (ScanState, IntMap IntSet, Int, Int, Int, CapturedDetails) ->
     (StatementId, SemanticFacts) ->
-    (ScanState, IntMap IntSet, Int, Int, Int, Map StatementId [DataWrite])
-step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActionCount, cascades) (sid, facts) =
+    (ScanState, IntMap IntSet, Int, Int, Int, CapturedDetails)
+step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActionCount, details) (sid, facts) =
     let
         (state1, _) = ensureFrame priorState
         (state2, preTxDeps) = applyTxEffects sid (factPreTx facts) state1
         state3 = ensureFrameForOps state2
         eval0
-            | capture = (initialEval sid state3) {evalCapturedCascades = Just []}
+            | capture == CaptureCascades = (initialEval sid state3) {evalCapturedCascades = Just []}
             | otherwise = initialEval sid state3
         eval1 = execState (processOps state3 sid (factOps facts)) eval0
         eval1' = Foldable.foldl' (flip addBarrier) eval1 (factBarriers facts)
@@ -214,17 +232,20 @@ step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActi
         state8 = finishStatement sid state7
         !fastDeps = IntSet.fromDistinctAscList (map unStatementId (Set.toAscList deps))
         edges' = IntMap.insert (unStatementId sid) fastDeps edges
-        !cascades'
+        !details'
+            | capture == CaptureBarriers
+            , barriers@(_ : _) <- evalBarriers eval3 =
+                details {detailedBarriers = Map.insert sid (reverse barriers) (detailedBarriers details)}
             | Just writes@(_ : _) <- evalCapturedCascades eval3 =
-                Map.insert sid (reverse writes) cascades
-            | otherwise = cascades
+                details {detailedCascades = Map.insert sid (reverse writes) (detailedCascades details)}
+            | otherwise = details
      in
         ( state8
         , edges'
         , barrierEdgeCount + newBarrierEdges
         , barrierStmtCount + if hasBarrier then 1 else 0
         , barrierActionCount + barrierActions
-        , cascades'
+        , details'
         )
 
 -- ----------------------------------------------------------------------------

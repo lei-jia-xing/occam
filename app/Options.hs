@@ -4,6 +4,7 @@ module Options (
     ColorMode (..),
     ConfigPatch (..),
     RawOptions (..),
+    SliceRequest (..),
     ReductionStrategy (..),
     Specified (..),
     ValidatedOptions (..),
@@ -58,6 +59,7 @@ import Occam.Reducer (
     statementRanked,
  )
 import System.Environment (lookupEnv)
+import Text.Read (readMaybe)
 
 -- | Tri-state distinguishing defaults from explicit CLI flags.
 data Specified a
@@ -209,6 +211,7 @@ data RawOptions = RawOptions
     , rawStrategy :: !(Specified ReductionStrategy)
     , rawDumpFacts :: !Bool
     , rawDumpFactsFkOn :: !Bool
+    , rawExplainSlice :: !(Maybe String)
     }
     deriving (Eq, Show)
 
@@ -245,7 +248,15 @@ defaultRawOptions =
         , rawStrategy = Default StrategyFull
         , rawDumpFacts = False
         , rawDumpFactsFkOn = False
+        , rawExplainSlice = Nothing
         }
+
+-- | One-based IDs in the supplied script, not IDs from a previous reduction.
+data SliceRequest = SliceRequest
+    { sliceRoot :: !Int
+    , sliceStatement :: !Int
+    }
+    deriving (Eq, Show)
 
 -- | Partial JSON configuration decoded from @--config@ (e.g. compiled from Dhall).
 data ConfigPatch = ConfigPatch
@@ -454,6 +465,7 @@ data ValidatedOptions = ValidatedOptions
     , valStrategy :: !ReductionStrategy
     , valDumpFacts :: !Bool
     , valDumpFactsFkOn :: !Bool
+    , valExplainSlice :: !(Maybe SliceRequest)
     }
     deriving (Eq, Show)
 
@@ -465,6 +477,7 @@ data ValidatedOptions = ValidatedOptions
 validateCliOptions :: RawOptions -> Either ConfigError ValidatedOptions
 validateCliOptions opts@RawOptions {..} = do
     dialect <- maybe (Left ConfigMissingDialect) Right rawDialect
+    explain <- traverse parseSliceRequest rawExplainSlice
     let verbose = getSpecified rawVerbose
         quiet = getSpecified rawQuiet
         inPlace = getSpecified rawInPlace
@@ -475,6 +488,19 @@ validateCliOptions opts@RawOptions {..} = do
         color = getSpecified rawColor
 
     -- 1. Mutually exclusive flags
+    when
+        ( isJust rawExplainSlice
+            && ( resultOracle
+                    || inPlace
+                    || rawDumpFacts
+                    || rawDumpFactsFkOn
+                    || any isJust [rawOracleCmd, rawResetCmd, rawOut, rawStatsFile]
+               )
+        )
+        $ Left
+            ( ConfigMutuallyExclusive
+                "--explain-slice cannot be combined with oracle, output, or fact-dump options"
+            )
     when (verbose && quiet) $
         Left (ConfigMutuallyExclusive "Cannot specify both --verbose and --quiet")
     when (inPlace && isJust rawOut) $
@@ -541,7 +567,28 @@ validateCliOptions opts@RawOptions {..} = do
             , valStrategy = strategy
             , valDumpFacts = rawDumpFacts
             , valDumpFactsFkOn = rawDumpFactsFkOn
+            , valExplainSlice = explain
             }
+
+parseSliceRequest :: String -> Either ConfigError SliceRequest
+parseSliceRequest input = case break (== ':') input of
+    (root, ':' : target)
+        | Just rootId <- positiveId root
+        , Just targetId <- positiveId target ->
+            Right (SliceRequest rootId targetId)
+    _ ->
+        Left
+            ( ConfigNumericBounds
+                "--explain-slice expects ROOT:STATEMENT with two positive one-based statement IDs"
+            )
+    where
+        positiveId raw
+            | not (null raw)
+            , all (\c -> c >= '0' && c <= '9') raw
+            , Just n <- readMaybe raw :: Maybe Integer
+            , n > 0 && n <= toInteger (maxBound :: Int) =
+                Just (fromInteger n)
+            | otherwise = Nothing
 
 validateStrategyConflicts :: RawOptions -> Either ConfigError ()
 validateStrategyConflicts RawOptions {..} = case rawStrategy of

@@ -5,7 +5,7 @@ module Runner (
     runOccam,
 ) where
 
-import Control.Monad (when)
+import Control.Monad (forM_, when)
 import Data.Aeson (toJSON)
 import Data.ByteString qualified as BS
 import Data.Maybe (isJust, isNothing)
@@ -102,6 +102,7 @@ import Output (
     dumpStatementFacts,
     exitCliError,
     exitTimeout,
+    explainSliceRetention,
     readInputBytes,
     resolveOutputTargets,
     writeReductionOutputs,
@@ -147,6 +148,9 @@ runOccam opts@ValidatedOptions {..} = do
 
 runOccamWithLogger :: Logger -> Bool -> ValidatedOptions -> IO ()
 runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
+    forM_ valExplainSlice \request -> do
+        explainSliceRetention valDialect valInputFile request
+        exitSuccess
     when valDumpFacts do
         dumpStatementFacts valDialect valDumpFactsFkOn valInputFile
         exitSuccess

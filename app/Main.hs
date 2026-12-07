@@ -49,7 +49,8 @@ main = do
             | otherwise =
                 helpText
                     { helpUsage =
-                        stringChunk "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle) [OPTIONS]"
+                        stringChunk
+                            "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle | --explain-slice ROOT:STATEMENT) [OPTIONS]"
                     }
 
 runAction :: Action -> IO ()

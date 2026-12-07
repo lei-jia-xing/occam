@@ -5,6 +5,7 @@ module Output (
     computeSessionStats,
     countStatementsForCLI,
     dumpStatementFacts,
+    explainSliceRetention,
     exitCliError,
     exitTimeout,
     readInputBytes,
@@ -16,10 +17,27 @@ import Control.Monad (forM_, unless, when)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BSL
+import Data.Char (GeneralCategory (Format), generalCategory, isControl)
+import Data.IntMap.Strict qualified as IntMap
+import Data.IntSet qualified as IntSet
+import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
+import Data.Sequence qualified as Seq
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, diffUTCTime)
 import Occam.AtomicFile (writeAtomicBytes, writeAtomicBytesWithPermissionsOf, writeAtomicLazyBytes)
+import Occam.Core (
+    BarrierScope (..),
+    NameRef (nameRefName),
+    ScopedBarrier (..),
+    Span (..),
+    Statement (..),
+    StatementId (..),
+    nameText,
+ )
+import Occam.Dependency (DependencyGraph (graphFastEdges), analyzeStatementsWithBarriers)
 import Occam.Evaluation (
     EvaluationConfig (..),
     EvaluationMetrics (..),
@@ -27,9 +45,11 @@ import Occam.Evaluation (
     Stats (..),
     sqlDialectName,
  )
+import Occam.Facts (StatementUnit (unitStatement))
 import Occam.Logger (Logger, logError)
 import Occam.Parser (
     ParseOptions (..),
+    ParsedSQL (..),
     SQLDialect,
     ServerConfig (..),
     countStatements,
@@ -43,7 +63,7 @@ import Occam.Reducer (
     columnModeName,
     statementSearchPolicyName,
  )
-import Options (ReductionStrategy, strategyName)
+import Options (ReductionStrategy, SliceRequest (..), strategyName)
 import System.Directory (canonicalizePath, doesFileExist)
 import System.Exit (ExitCode (..), exitFailure, exitWith)
 import System.IO (hFlush, hPutStrLn, stderr, stdout)
@@ -268,3 +288,124 @@ dumpStatementFacts dialect fkOn inputFile = do
             hPutStrLn stderr ("error: failed to parse input: " ++ T.unpack (parserErrorMessage err))
             exitFailure
         Right result -> BSL.putStr (encode (factDumpJson dialect result) <> "\n")
+
+{- | Explain a witness in the conservative graph for this supplied SQL snapshot.
+No candidate is generated or executed.
+-}
+explainSliceRetention :: SQLDialect -> FilePath -> SliceRequest -> IO ()
+explainSliceRetention dialect inputFile (SliceRequest root target) = do
+    sql <- readInputBytes Nothing inputFile
+    parsed <-
+        parseSQL (defaultParseOptions dialect) sql >>= \case
+            Left err -> do
+                hPutStrLn stderr ("error: failed to parse input: " ++ T.unpack (parserErrorMessage err))
+                exitFailure
+            Right result -> pure result
+    let statements =
+            IntMap.fromList
+                [ (unStatementId (stmtId stmt), stmt)
+                | stmt <- map unitStatement (parsedUnits parsed)
+                ]
+    when (IntMap.null statements) $
+        failCliPath "input contains no SQL statements"
+    forM_ [("root", root), ("statement", target)] \(label, sid) ->
+        unless (IntMap.member sid statements) $
+            failCliPath
+                ( label
+                    ++ " #"
+                    ++ show sid
+                    ++ " does not exist (valid statement IDs: 1.."
+                    ++ show (IntMap.size statements)
+                    ++ ")"
+                )
+    let (graph, barriers) = analyzeStatementsWithBarriers (parsedInitialSession parsed) (parsedUnits parsed)
+    case shortestDependencyPath (graphFastEdges graph) root target of
+        Nothing ->
+            putStrLn
+                ( "Statement #"
+                    ++ show target
+                    ++ " is outside the static backward slice of root #"
+                    ++ show root
+                    ++ "."
+                )
+        Just path -> do
+            if root == target
+                then putStrLn ("Statement #" ++ show root ++ " is the selected root.")
+                else
+                    putStrLn
+                        ( "Statement #"
+                            ++ show target
+                            ++ " is retained in the static backward slice of root #"
+                            ++ show root
+                            ++ "."
+                        )
+            putStrLn "Graph path (dependent -> prerequisite; UTF-8 byte ranges):"
+            forM_ (zip ("  " : repeat "  -> ") path) \(prefix, sid) ->
+                forM_ (IntMap.lookup sid statements) \stmt -> do
+                    let Span start end = stmtSpan stmt
+                        preview = T.unwords (T.words (TE.decodeUtf8With lenientDecode (stmtRaw stmt)))
+                        brief = T.take 96 preview <> if T.length preview > 96 then "…" else ""
+                    putStrLn
+                        ( prefix
+                            ++ "#"
+                            ++ show sid
+                            ++ " ["
+                            ++ show start
+                            ++ ","
+                            ++ show end
+                            ++ ") "
+                            ++ displayText brief
+                        )
+            let observed =
+                    [ (sid, barrier)
+                    | sid <- path
+                    , barrier <- Map.findWithDefault [] (StatementId sid) barriers
+                    ]
+            unless (null observed) do
+                putStrLn "Barrier actions observed on path statements (not edge attributions):"
+                forM_ observed \(sid, barrier) ->
+                    putStrLn
+                        ( "  #"
+                            ++ show sid
+                            ++ ": "
+                            ++ show (barrierReason barrier)
+                            ++ " ("
+                            ++ scopeLabel (barrierScope barrier)
+                            ++ ")"
+                        )
+    putStrLn
+        "This is the conservative input graph under static session defaults, not a reduction trace."
+    putStrLn "No oracle was run. This does not decide whether deletion would be accepted."
+    where
+        displayText = T.unpack . T.map (\c -> if isControl c || generalCategory c == Format then '�' else c)
+        scopeLabel = \case
+            GlobalScope -> "global"
+            RelationScope nr -> "relation " ++ displayText (nameText (nameRefName nr))
+            SchemaScope name -> "schema " ++ displayText (nameText name)
+            other -> displayText (T.pack (show other))
+
+{- | Breadth-first search; increasing statement IDs break ties within each
+adjacency list. Predecessors stored in @parents@ form a genuine witness.
+-}
+shortestDependencyPath :: IntMap.IntMap IntSet.IntSet -> Int -> Int -> Maybe [Int]
+shortestDependencyPath edges root target = walk (Seq.singleton root) (IntMap.singleton root root)
+    where
+        walk !pending !parents = case Seq.viewl pending of
+            Seq.EmptyL -> Nothing
+            node Seq.:< remaining
+                | node == target -> reconstruct parents target []
+                | otherwise ->
+                    let (more, nextParents) =
+                            IntSet.foldl'
+                                (add node)
+                                (remaining, parents)
+                                (IntMap.findWithDefault IntSet.empty node edges)
+                     in walk more nextParents
+        add parent (pending, parents) node
+            | IntMap.member node parents = (pending, parents)
+            | otherwise = (pending Seq.|> node, IntMap.insert node parent parents)
+        reconstruct parents node later
+            | node == root = Just (root : later)
+            | otherwise = do
+                parent <- IntMap.lookup node parents
+                reconstruct parents parent (node : later)

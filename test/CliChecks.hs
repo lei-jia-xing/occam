@@ -12,7 +12,13 @@ import Data.List (isInfixOf, subsequences)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
-import Occam.Core (OracleOutcome (OracleAccepted))
+import Occam.Core (
+    BarrierReason (OpaqueTriggerBodyBarrier),
+    OracleOutcome (OracleAccepted),
+    ScopedBarrier (barrierReason),
+    StatementId (..),
+ )
+import Occam.Dependency (analyzeStatements, analyzeStatementsWithBarriers)
 import Occam.Evaluation (
     EvaluationConfig (..),
     EvaluationMetrics (..),
@@ -21,7 +27,7 @@ import Occam.Evaluation (
     StatementDeletionBounds (..),
  )
 import Occam.Oracle.Sqlite (generateSqliteContractTimeout, sqliteContractOracleTimeout)
-import Occam.Parser (SQLDialect (..), dialectName)
+import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, dialectName, parseSQL)
 import OracleChecks qualified
 import System.Directory (
     doesFileExist,
@@ -141,6 +147,132 @@ instance FromJSON CliStats where
             <*> stats .: "evaluation_budget"
             <*> stats .: "evaluation_metrics"
             <*> pure strategy
+
+explainSliceTests :: TestTree
+explainSliceTests =
+    testGroup
+        "CLI explain-slice"
+        [ testCase "a USING key has a direct dependency witness; an unrelated table does not"
+            $ withCLIInput
+                ( BSC.unlines
+                    [ "CREATE TABLE a(k INT,p TEXT);"
+                    , "INSERT INTO a VALUES(1,'a');"
+                    , "CREATE TABLE b(k INT,q TEXT);"
+                    , "INSERT INTO b VALUES(2,'b');"
+                    , "UPDATE b SET k=1;"
+                    , "CREATE TABLE noise(n INT);"
+                    , "SELECT a.p,b.q FROM a JOIN b USING(k);"
+                    ]
+                )
+            $ \input _ -> do
+                out <- success [input, "-d", "sqlite", "--explain-slice", "7:5"] ""
+                assertContains "retained and direct path" "Statement #5 is retained" out
+                assertContains "selected root" "#7 [163,200) SELECT a.p,b.q FROM a JOIN b USING(k)" out
+                assertContains "unprojected key writer" "-> #5 [118,134) UPDATE b SET k=1" out
+                outside <- success [input, "-d", "sqlite", "--explain-slice", "7:6"] ""
+                assertContains "no path is not a deletion verdict" "outside the static backward slice" outside
+                assertContains "read-only" "No oracle was run" outside
+        , testCase "a transitive witness follows actual earlier writes" $ do
+            let sql =
+                    unlines
+                        [ "CREATE TABLE t(x INT,y INT);"
+                        , "INSERT INTO t VALUES(1,1);"
+                        , "UPDATE t SET x=2 WHERE y=1;"
+                        , "UPDATE t SET x=3 WHERE y=1;"
+                        , "SELECT x FROM t;"
+                        ]
+                args = ["--explain-slice", "5:3", "-d", "sqlite", "-"]
+            out <- success args sql
+            assertEqual "witness is deterministic" out =<< success args sql
+            assertContains
+                "both edges, not a direct link to the overwritten frontier"
+                "  -> #4 [84,110) UPDATE t SET x=3 WHERE y=1\n  -> #3 [56,82) UPDATE t SET x=2 WHERE y=1"
+                out
+        , testCase "dynamic trigger barrier is displayed without claiming an edge reason" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(x INT);"
+                        , "INSERT INTO t VALUES(1);"
+                        , "CREATE TABLE log(v INT);"
+                        , "CREATE TABLE noise(n INT);"
+                        , "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(NEW.x); UPDATE OR FAIL log SET v=v; END;"
+                        , "UPDATE t SET x=2;"
+                        , "SELECT v FROM log;"
+                        ]
+            parsedResult <- parseSQL (defaultParseOptions SQLite) sql
+            parsed <- either (assertFailure . show) pure parsedResult
+            let session = parsedInitialSession parsed
+                units = parsedUnits parsed
+                (detailed, barriers) = analyzeStatementsWithBarriers session units
+            assertEqual
+                "capturing barriers does not change any graph field"
+                (analyzeStatements session units)
+                detailed
+            assertEqual
+                "the effective barrier belongs to the firing UPDATE, not CREATE TRIGGER"
+                (Map.singleton (StatementId 6) [OpaqueTriggerBodyBarrier])
+                (Map.map (map barrierReason) barriers)
+            out <- success ["-d", "sqlite", "--explain-slice", "7:4", "-"] (BSC.unpack sql)
+            assertContains "path must contain the firing statement" "-> #6 [206,222) UPDATE t SET x=2" out
+            assertContains
+                "observation is separate from edge provenance"
+                "(not edge attributions):\n  #6: OpaqueTriggerBodyBarrier (global)"
+                out
+        , testCase "root identity and conservative parse barriers keep stable UTF-8 byte offsets" $ do
+            root <- success ["-d", "sqlite", "--explain-slice", "1:1", "-"] "SELECT 1;"
+            assertContains
+                "root is not described as a dependency on itself"
+                "Statement #1 is the selected root"
+                root
+            assertBool "no synthetic self edge" (not ("  -> " `isInfixOf` root))
+            out <-
+                success
+                    ["-d", "postgresql", "--explain-slice", "3:1", "-"]
+                    "SELECT '前'; SELECT INTERVAL '1' DAY TO 7; SELECT 3;"
+            assertContains "byte spans, not Unicode character offsets" "-> #1 [0,12) SELECT '前'" out
+            assertContains "parse failures are conservatively modeled" "#2: SyntaxErrorBarrier (global)" out
+        , testCase "invalid, missing and oversized IDs are usage errors" $ do
+            forM_ ["2", "2:0", "-1:2", "1:2:3", "9999999999999999999999:1"] \pair ->
+                usage
+                    ["-d", "sqlite", "--explain-slice", pair, "-"]
+                    "SELECT 1;"
+                    "two positive one-based statement IDs"
+            usage ["-d", "sqlite", "--explain-slice", "2:1", "-"] "SELECT 1;" "root #2 does not exist"
+            usage ["-d", "sqlite", "--explain-slice", "1:2", "-"] "SELECT 1;" "statement #2 does not exist"
+            usage
+                ["-d", "sqlite", "--explain-slice", "1:1", "-"]
+                "-- comment only"
+                "input contains no SQL statements"
+        , testCase "the diagnostic rejects execution and output options even when config supplies them" $
+            withCLIInput "SELECT 1;" $ \input output -> do
+                let args = [input, "-d", "sqlite", "--explain-slice", "1:1"]
+                forM_
+                    [ ["--oracle", "false"]
+                    , ["--result-oracle"]
+                    , ["--out", output]
+                    , ["--stats", output]
+                    , ["--in-place"]
+                    , ["--dump-facts"]
+                    ]
+                    \extra ->
+                        usage (args ++ extra) "" "--explain-slice cannot be combined"
+                withCLIInput "{\"oracle\":\"false\"}" $ \config _ ->
+                    usage (args ++ ["--config", config]) "" "--explain-slice cannot be combined"
+                assertEqual "no output file was created" False =<< doesFileExist output
+                assertEqual "input is unchanged" "SELECT 1;" =<< BS.readFile input
+        ]
+    where
+        assertContains label needle actual = assertBool (label ++ ": " ++ actual) (needle `isInfixOf` actual)
+        success args sql = do
+            (code, out, err) <- runOccamCLIWithStdin args sql
+            assertEqual ("read-only diagnostic failed: " ++ err) ExitSuccess code
+            assertEqual "diagnostic stderr is empty" "" err
+            pure out
+        usage args sql part = do
+            (code, out, err) <- runOccamCLIWithStdin args sql
+            assertEqual err (ExitFailure 2) code
+            assertEqual "usage errors do not emit report fragments" "" out
+            assertContains "usage diagnostic" part err
 
 tests :: TestTree
 tests =
@@ -582,7 +714,7 @@ tests =
             assertEqual "help must exit zero" ExitSuccess helpCode
             assertEqual
                 "usage and options should appear before any explanatory text"
-                [ "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle) [OPTIONS]"
+                [ "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle | --explain-slice ROOT:STATEMENT) [OPTIONS]"
                 , ""
                 , "Available options:"
                 ]
@@ -634,6 +766,7 @@ tests =
                 case eitherDecodeStrict' (BSC.pack out) :: Either String Value of
                     Left e -> assertFailure ("--dump-facts output is not JSON: " ++ e)
                     Right _ -> assertBool "missing statements key" ("\"statements\"" `isInfixOf` out)
+        , explainSliceTests
         , testCase "informational actions exit 0 without input file" $ do
             (dCode, dOut, _) <- runOccamCLI ["--list-dialects"]
             assertEqual "--list-dialects exit code" ExitSuccess dCode
