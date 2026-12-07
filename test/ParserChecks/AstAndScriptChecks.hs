@@ -1822,6 +1822,74 @@ clickhouseJoinStrictnessTests =
             assertEqual "typed strictness" strictness val
             assertSlice sql sp raw
 
+duckdbAsofJoinTests :: TestTree
+duckdbAsofJoinTests =
+    testGroup
+        "DuckDB ASOF JOIN"
+        [ testCase "bare and explicit inner stay distinct from left and right outer" $
+            forM_
+                [ ("ASOF", AsofInner)
+                , ("ASOF INNER", AsofInner)
+                , ("ASOF LEFT", AsofLeft)
+                , ("ASOF LEFT OUTER", AsofLeft)
+                , ("ASOF RIGHT", AsofRight)
+                , ("ASOF RIGHT OUTER", AsofRight)
+                ]
+                \(op, direction) -> do
+                    let clause = op <> " JOIN b AS r ON a.ts>=r.ts"
+                        sql = "SELECT a.ts,r.v FROM a " <> clause <> ";"
+                    ref <- expectSingleFromRef =<< parseSelect duckdbProfile sql
+                    case tableRefJoins ref of
+                        [L sp j] -> do
+                            assertEqual "typed direction" (JoinAsof direction) (joinKind j)
+                            assertEqual "no ClickHouse strictness" Nothing (joinStrictness j)
+                            assertSlice sql sp clause
+                            case (joinRightInput j, joinConstraint j) of
+                                (JoinOutputTable _, Just (JoinOn (L onSpan _))) -> assertSlice sql onSpan "a.ts>=r.ts"
+                                other -> assertFailure (show other)
+                        other -> assertFailure (show other)
+        , testCase "USING is retained as ordered keys and preserves the written identifier spans" $ do
+            let sql = "SELECT r.ts FROM a ASOF LEFT JOIN b AS r USING (id,\"ts\");"
+            ref <- expectSingleFromRef =<< parseSelect duckdbProfile sql
+            case map (joinConstraint . locValue) (tableRefJoins ref) of
+                [Just (JoinUsing [L idSp (NamePart _ False), L tsSp (NamePart _ True)])] -> do
+                    assertSlice sql idSp "id"
+                    assertSlice sql tsSp "\"ts\""
+                other -> assertFailure (show other)
+        , testCase "invalid operator placement is distinct from unmodeled ASOF variants" $
+            forM_
+                [ ("ASOF OUTER", ParseUnexpectedToken, "OUTER")
+                , ("ASOF INNER OUTER", ParseUnexpectedToken, "OUTER")
+                , ("LEFT ASOF", ParseUnexpectedToken, "ASOF")
+                , ("INNER ASOF", ParseUnexpectedToken, "ASOF")
+                , ("NATURAL ASOF", ParseUnexpectedToken, "ASOF")
+                , ("ASOF NATURAL", ParseUnexpectedToken, "NATURAL")
+                , ("ASOF CROSS", ParseUnexpectedToken, "CROSS")
+                , ("ASOF FULL OUTER", ParseUnsupported, "FULL")
+                , ("ASOF SEMI", ParseUnsupported, "SEMI")
+                , ("ASOF ANTI", ParseUnsupported, "ANTI")
+                ]
+                \(op, kind, at) -> do
+                    let sql = "SELECT * FROM a " <> op <> " JOIN b ON a.ts>=b.ts;"
+                    case parseScript duckdbProfile sql of
+                        Left err -> do
+                            assertEqual "error category" kind (parseErrorKind err)
+                            assertSlice sql (parseErrorSpan err) at
+                        Right parsed -> assertFailure (show parsed)
+        , testCase "condition is required and ASOF stays a name in PostgreSQL" $ do
+            case parseScript duckdbProfile "SELECT * FROM a ASOF LEFT JOIN b;" of
+                Left err -> assertEqual "missing condition" ParseUnexpectedEnd (parseErrorKind err)
+                Right parsed -> assertFailure (show parsed)
+            let pgSql = "SELECT asof.ts FROM a asof LEFT JOIN b ON asof.ts>=b.ts;"
+            pgRef <- expectSingleFromRef =<< parseSelect postgresqlProfile pgSql
+            L _ alias <- expectJust "ASOF relation alias" (tableRefAlias pgRef)
+            assertSlice pgSql (locSpan (aliasName alias)) "asof"
+            assertEqual
+                "ordinary PostgreSQL LEFT join"
+                [JoinLeft]
+                (map (joinKind . locValue) (tableRefJoins pgRef))
+        ]
+
 duckdbFilterJoinTests :: TestTree
 duckdbFilterJoinTests =
     testGroup
@@ -3260,6 +3328,7 @@ dialectAstTests =
         , duckdbLimitPercentTests
         , duckdbPrefixAliasTests
         , duckdbFilterJoinTests
+        , duckdbAsofJoinTests
         , clickhouseJoinStrictnessTests
         , clickhousePasteJoinTests
         , clickhouseOrderCollationTests
