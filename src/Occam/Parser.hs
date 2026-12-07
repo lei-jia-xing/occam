@@ -49,7 +49,6 @@ module Occam.Parser (
 
 import Control.Exception (evaluate)
 import Data.ByteString (ByteString)
-import Data.Foldable qualified as Foldable
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Occam.Core.Semantics (SemanticFacts (..))
@@ -148,7 +147,7 @@ microsBetween start end = fromIntegral ((end - start) `div` 1000)
 forceParsed :: Either ParserError ParsedSQL -> Either ParserError ParsedSQL
 forceParsed (Left err) = err `seq` Left err
 forceParsed (Right parsed) =
-    Foldable.foldl' (\() unit -> unit `seq` forceUnitFacts (unitFacts unit)) () (parsedUnits parsed) `seq`
+    foldl' (\() unit -> unit `seq` forceUnitFacts (unitFacts unit)) () (parsedUnits parsed) `seq`
         length (parsedColumns parsed) `seq`
             Right parsed
     where

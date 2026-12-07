@@ -34,7 +34,6 @@ module Occam.Dependency.Query (
     relationConstraintDeps,
 ) where
 
-import Data.Foldable qualified as Foldable
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe)
@@ -401,7 +400,7 @@ buildLineageReqs ::
     [SourceColumn] ->
     Map.Map RelationKey (Maybe (Set Ident))
 buildLineageReqs session catalog viewIsTemp relation collectedSCs =
-    Foldable.foldl' addSourceCol initMap (collectedSCs ++ relConditionColumns relation)
+    foldl' addSourceCol initMap (collectedSCs ++ relConditionColumns relation)
     where
         baseMap = Map.fromList [(sourceKey, Just Set.empty) | sourceKey <- Set.toList (relSources relation)]
         unresolvedBase =
@@ -413,7 +412,7 @@ buildLineageReqs session catalog viewIsTemp relation collectedSCs =
         addSourceCol m sc =
             let keys = storedViewSourceKeys session catalog viewIsTemp relation (sourceColumnRelation sc)
                 col = sourceColumnName sc
-             in Foldable.foldl' (\acc k -> Map.insertWith combineViewReq k (Just (Set.singleton col)) acc) m keys
+             in foldl' (\acc k -> Map.insertWith combineViewReq k (Just (Set.singleton col)) acc) m keys
 
 -- | Transitive dependency edges for reading @key@ (including views and child partitions unless @only@).
 relationReadDeps ::
@@ -643,7 +642,7 @@ installConstraints ::
     (Catalog, Set ConstraintKey)
 installConstraints session sid key constraints catalog =
     let (catalog', keys, _) =
-            Foldable.foldl' install (catalog, Set.empty, catalogNextUnnamedConstraint catalog) constraints
+            foldl' install (catalog, Set.empty, catalogNextUnnamedConstraint catalog) constraints
      in (catalog', keys)
     where
         install (current, keys, next) constraint =

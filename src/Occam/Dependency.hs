@@ -10,7 +10,6 @@ module Occam.Dependency (
 ) where
 
 import Control.Monad.Trans.State.Strict (State, execState, modify', state)
-import Data.Foldable qualified as Foldable
 import Data.IntMap.Lazy (IntMap)
 import Data.IntMap.Lazy qualified as IntMap
 import Data.IntSet (IntSet)
@@ -178,7 +177,7 @@ buildGraphWithDetails ::
     (DependencyGraph, CapturedDetails)
 buildGraphWithDetails capture initialSession stmtFacts =
     let (finalState, fastEdges, barrierEdgeCount, barrierStmtCount, barrierActionCount, details) =
-            Foldable.foldl'
+            foldl'
                 (step capture)
                 (initialScanState initialSession, IntMap.empty, 0, 0, 0, CapturedDetails Map.empty Map.empty)
                 stmtFacts
@@ -217,7 +216,7 @@ step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActi
             | capture == CaptureCascades = (initialEval sid state3) {evalCapturedCascades = Just []}
             | otherwise = initialEval sid state3
         eval1 = execState (processOps state3 sid (factOps facts)) eval0
-        eval1' = Foldable.foldl' (flip addBarrier) eval1 (factBarriers facts)
+        eval1' = foldl' (flip addBarrier) eval1 (factBarriers facts)
         (eval2, sessionTouched) = applySessionEffects sid (factSession facts) eval1'
         state4 = evalToState eval2 state3
         state5 = settleAutocommit sid state3 state4
@@ -256,7 +255,7 @@ processOps :: ScanState -> StatementId -> [CatalogOp] -> State Eval ()
 processOps scan sid ops =
     state $ \eval ->
         let !eval' =
-                Foldable.foldl'
+                foldl'
                     (\current op -> execState (processOp scan sid op) current)
                     eval
                     ops
@@ -349,14 +348,14 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
         inheritedGlobal = [GlobalBarrierKey | hasGlobalFence]
         registrationKeys = barrierKeys ++ sessionKeys ++ inheritedGlobal
         lastBarriers =
-            Foldable.foldl'
+            foldl'
                 (\current key -> Map.insert key sid current)
                 (scanLastBarriers priorState)
                 registrationKeys
         !sidSet = Set.singleton sid
         addToucher !acc key = Map.insertWith (\_ old -> Set.insert sid old) key sidSet acc
         touchers1 = Set.foldl' addToucher (scanTouchers priorState) (evalTouches eval)
-        touchers = Foldable.foldl' addToucher touchers1 registrationKeys
+        touchers = foldl' addToucher touchers1 registrationKeys
         addSchemaToucher (!byLast, !emptySet) = \case
             SchemaBarrierKey name -> case nameLast name of
                 Nothing -> (byLast, Set.insert sid emptySet)
@@ -371,7 +370,7 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
                 (scanSchemaTouchersByLast priorState, scanSchemaTouchersEmpty priorState)
                 (evalTouches eval)
         (!schemaTouchers, !schemaEmpty) =
-            Foldable.foldl' addSchemaToucher (schemaTouchers1, schemaEmpty1) registrationKeys
+            foldl' addSchemaToucher (schemaTouchers1, schemaEmpty1) registrationKeys
         state' =
             resolutionState
                 { scanLastBarriers = lastBarriers

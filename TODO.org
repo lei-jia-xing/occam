@@ -234,7 +234,7 @@ Goal: advance `occam` itself (`src/Occam/*`, `eval-lib/oracle/*`, `app/*`, `proo
 
 *** Phase 4: Modern Haskell Ergonomics (Performance- & Compile-Time-Safe)
 - [X] Replace `microlens`/manual `State.Lenses` with `optics-core` and migrate catalog Define/Write/Alter/Drop handlers to strict `State Eval`; preserve per-`CatalogOp` mutation order, pure helpers, and initial-vs-current catalog resolution.
-- [X] Apply module-local record-dot to application Evaluation callers and evaluation config/request/result records, plus Harness batch/worker/oracle/config/plan/IP records as applicable. Preserve existing JSON/CLI keys; GHC >=9.6 floor unchanged; this was targeted coverage, not a repo-wide label rename.
+- [X] Apply module-local record-dot to application Evaluation callers and evaluation config/request/result records, plus Harness batch/worker/oracle/config/plan/IP records as applicable. Preserve existing JSON/CLI keys; this was targeted coverage, not a repo-wide label rename.
 - [X] Evaluate `effectful-core` (available in Stackage LTS 24.68); do not adopt it. Keep existing `ExceptT`/`MaybeT`/`ContT` for confined IO flow and specialized lexer/parser/pool implementations; added dependencies, local-vs-shared unlift and continuation scope are not equivalent, and no measured speedup is asserted.
 - [X] Integrated compile verification: `cabal build exe:occam exe:occam-harness test:occam-test bench:occam-bench -j8` passed (exit 0); no runtime tests are claimed.
 

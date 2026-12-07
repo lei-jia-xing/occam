@@ -13,7 +13,6 @@ module Occam.Dependency.Rename (
     renameForeignKeyParentColumn,
 ) where
 
-import Data.Foldable qualified as Foldable
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -234,22 +233,22 @@ moveRelationObjects placement _sid _oldKey newKey relation catalog =
     (catalog4, relation1)
     where
         (catalog1, newIndexes) =
-            Foldable.foldl'
+            foldl'
                 (moveRelationIndex placement newKey)
                 (catalog, Set.empty)
                 (Set.toList (relIndexes relation))
         (catalog2, newTriggers) =
-            Foldable.foldl'
+            foldl'
                 (moveRelationTrigger newKey)
                 (catalog1, Set.empty)
                 (Set.toList (relTriggers relation))
         (catalog3, newConstraints) =
-            Foldable.foldl'
+            foldl'
                 (moveRelationConstraint newKey)
                 (catalog2, Set.empty)
                 (Set.toList (relConstraints relation))
         catalog4 =
-            Foldable.foldl'
+            foldl'
                 (moveRelationStatistics newKey)
                 catalog3
                 (Set.toList (relStatistics relation))

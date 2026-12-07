@@ -5,7 +5,6 @@ module Occam.Certificate.MissingDef (
     nativeSqliteTransactionRequirements,
 ) where
 
-import Data.Foldable qualified as Foldable
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
@@ -47,7 +46,7 @@ those predecessors. The other recognized statements preserve its binding.
 -}
 nativeMissingRelationRequirements ::
     [(Int, CatalogEffect)] -> IntMap (MissingSymbol, IntSet)
-nativeMissingRelationRequirements = finish . Foldable.foldl' step (Map.empty, IntSet.empty, IntMap.empty)
+nativeMissingRelationRequirements = finish . foldl' step (Map.empty, IntSet.empty, IntMap.empty)
     where
         finish (_, _, requirements) = requirements
         step (!creators, !opaque, !requirements) (sid, effect) =
@@ -71,7 +70,7 @@ commands and ordinary non-result DDL/DML cannot create an opener. Pin all
 other predecessors deleted and require the corresponding native diagnostic.
 -}
 nativeSqliteTransactionRequirements :: [StatementUnit] -> IntMap (MissingSymbol, IntSet)
-nativeSqliteTransactionRequirements = finish . Foldable.foldl' step ((IntSet.empty, Map.empty), IntSet.empty, IntMap.empty)
+nativeSqliteTransactionRequirements = finish . foldl' step ((IntSet.empty, Map.empty), IntSet.empty, IntMap.empty)
     where
         finish (_, _, requirements) = requirements
         step (!openers, !opaque, !requirements) unit
@@ -109,7 +108,7 @@ data MissingDefAcc = MissingDefAcc
 -- | Precompute per-statement required prior definers/openers in source order.
 buildMissingDefReqs :: [StatementUnit] -> IntMap [IntSet]
 buildMissingDefReqs =
-    mdaReqs . Foldable.foldl' stepMissingDefUnit emptyAcc
+    mdaReqs . foldl' stepMissingDefUnit emptyAcc
     where
         emptyAcc = MissingDefAcc Map.empty IntSet.empty Map.empty IntSet.empty IntSet.empty IntMap.empty
 
@@ -160,11 +159,11 @@ stepMissingDefFacts sid acc facts =
             ]
         allReqs = dedupIntSetsSmall (relReqs ++ txReqs)
         relDefs' =
-            Foldable.foldl'
+            foldl'
                 (\m rel -> Map.insertWith IntSet.union rel (IntSet.singleton sid) m)
                 (mdaRelDefs acc)
                 (Set.toList selfDefined)
-        (txOpens', spOpens') = Foldable.foldl' (recordTxOpener sid) (mdaTxOpens acc, mdaSpOpens acc) txs
+        (txOpens', spOpens') = foldl' (recordTxOpener sid) (mdaTxOpens acc, mdaSpOpens acc) txs
 
 isDeferredOrDropOp :: CatalogOp -> Bool
 isDeferredOrDropOp = \case

@@ -11,7 +11,6 @@ module Occam.Frontend.Semantics.Sequence (
     sequenceEffectsForStatement,
 ) where
 
-import Data.Foldable qualified as Foldable
 import Data.List (unsnoc)
 import Data.Maybe (isJust)
 import Data.Set (Set)
@@ -218,14 +217,14 @@ sequenceEffectsForStatement ctx stmt = case stmt of
         _ -> initialSequenceState []
     AST.StatementAlter (L _ alter)
         | AST.alterObject alter == AST.AlterObjectTable ->
-            Foldable.foldl' visitAlterAction (initialSequenceState []) (AST.alterActions alter)
+            foldl' visitAlterAction (initialSequenceState []) (AST.alterActions alter)
     _ -> initialSequenceState []
     where
         visitAlterAction st (L _ action) = case action of
-            AST.AlterAddColumn _ cols _ -> Foldable.foldl' visitColDefaults st cols
+            AST.AlterAddColumn _ cols _ -> foldl' visitColDefaults st cols
             _ -> st
         visitColDefaults st (L _ col) =
-            Foldable.foldl' visitColConstraint st (AST.columnConstraints col)
+            foldl' visitColConstraint st (AST.columnConstraints col)
         visitColConstraint st (L _ cc) = case cc of
             AST.ColumnConstraintNamed _ inner -> visitColConstraint st (L (ByteSpan 0 0) inner)
             AST.ColumnConstraintOnConflict inner _ -> visitColConstraint st (L (ByteSpan 0 0) inner)
@@ -253,7 +252,7 @@ visitExprSeq ctx sp expr st0 =
             AST.ExprCase (AST.CaseExpr mOp whens mElse) ->
                 let st2 = maybe st1 (\(L s e) -> visitExprSeq ctx s e st1) mOp
                     st3 =
-                        Foldable.foldl'
+                        foldl'
                             (\acc (L sw ew, L sr er) -> visitExprSeq ctx sr er (visitExprSeq ctx sw ew acc))
                             st2
                             whens
@@ -268,19 +267,19 @@ visitExprSeq ctx sp expr st0 =
             AST.ExprBetween _ (L s e) (L s1 e1) (L s2 e2) ->
                 visitExprSeq ctx s2 e2 (visitExprSeq ctx s1 e1 (visitExprSeq ctx s e st1))
             AST.ExprInList _ (L s e) xs ->
-                Foldable.foldl' (\acc (L sx ex) -> visitExprSeq ctx sx ex acc) (visitExprSeq ctx s e st1) xs
+                foldl' (\acc (L sx ex) -> visitExprSeq ctx sx ex acc) (visitExprSeq ctx s e st1) xs
             AST.ExprInSubquery _ (L s e) (L _ q) -> visitQuerySeq ctx q (visitExprSeq ctx s e st1)
             AST.ExprLike _ _ (L s1 e1) (L s2 e2) mEsc ->
                 let st2 = visitExprSeq ctx s2 e2 (visitExprSeq ctx s1 e1 st1)
                  in maybe st2 (\(L s3 e3) -> visitExprSeq ctx s3 e3 st2) mEsc
             AST.ExprQuantified _ _ (L s1 e1) (L s2 e2) -> visitExprSeq ctx s2 e2 (visitExprSeq ctx s1 e1 st1)
-            AST.ExprArray xs -> Foldable.foldl' (\acc (L sx ex) -> visitExprSeq ctx sx ex acc) st1 xs
+            AST.ExprArray xs -> foldl' (\acc (L sx ex) -> visitExprSeq ctx sx ex acc) st1 xs
             AST.ExprStruct pairs ->
-                Foldable.foldl'
+                foldl'
                     (\acc (L sk ek, L sv ev) -> visitExprSeq ctx sv ev (visitExprSeq ctx sk ek acc))
                     st1
                     pairs
-            AST.ExprTuple xs -> Foldable.foldl' (\acc (L sx ex) -> visitExprSeq ctx sx ex acc) st1 xs
+            AST.ExprTuple xs -> foldl' (\acc (L sx ex) -> visitExprSeq ctx sx ex acc) st1 xs
             AST.ExprSubquery (L _ q) -> visitQuerySeq ctx q st1
             AST.ExprParen (L s e) -> visitExprSeq ctx s e st1
             AST.ExprCollate (L s e) _ -> visitExprSeq ctx s e st1
@@ -288,7 +287,7 @@ visitExprSeq ctx sp expr st0 =
             AST.ExprWildcardApply (L s1 base) (L s2 fn) _ ->
                 visitExprSeq ctx s2 fn (visitExprSeq ctx s1 base st1)
             AST.ExprWildcardModifier (L s base) _ repls ->
-                Foldable.foldl'
+                foldl'
                     (\acc (L sr er, _) -> visitExprSeq ctx sr er acc)
                     (visitExprSeq ctx s base st1)
                     repls
@@ -299,14 +298,14 @@ visitExprSeq ctx sp expr st0 =
 
 visitFunctionCallSeq :: AnalysisContext -> AST.FunctionCall -> SequenceState -> SequenceState
 visitFunctionCallSeq ctx fn st0 =
-    let st1 = Foldable.foldl' visitArg st0 (AST.functionParamArgs fn ++ AST.functionArgs fn)
+    let st1 = foldl' visitArg st0 (AST.functionParamArgs fn ++ AST.functionArgs fn)
         st2 =
-            Foldable.foldl'
+            foldl'
                 (\acc (L _ oi) -> let L s e = AST.orderExpr oi in visitExprSeq ctx s e acc)
                 st1
                 (AST.functionOrderBy fn)
         st3 =
-            Foldable.foldl'
+            foldl'
                 (\acc (L _ oi) -> let L s e = AST.orderExpr oi in visitExprSeq ctx s e acc)
                 st2
                 (AST.functionWithinGroup fn)
@@ -331,9 +330,9 @@ visitFunctionCallSeq ctx fn st0 =
 
 visitSpecialFuncSeq :: AnalysisContext -> AST.SpecialFuncCall -> SequenceState -> SequenceState
 visitSpecialFuncSeq ctx sc st0 =
-    let st1 = Foldable.foldl' (\acc (L s e) -> visitExprSeq ctx s e acc) st0 (AST.specialFuncExprs sc)
+    let st1 = foldl' (\acc (L s e) -> visitExprSeq ctx s e acc) st0 (AST.specialFuncExprs sc)
         st2 =
-            Foldable.foldl'
+            foldl'
                 (\acc (L _ oi) -> let L s e = AST.orderExpr oi in visitExprSeq ctx s e acc)
                 st1
                 (AST.specialFuncOrderBy sc)
@@ -344,9 +343,9 @@ visitSpecialFuncSeq ctx sc st0 =
 
 visitWindowSpecSeq :: AnalysisContext -> AST.WindowSpec -> SequenceState -> SequenceState
 visitWindowSpecSeq ctx spec st0 =
-    let st1 = Foldable.foldl' (\acc (L s e) -> visitExprSeq ctx s e acc) st0 (AST.windowPartitionBy spec)
+    let st1 = foldl' (\acc (L s e) -> visitExprSeq ctx s e acc) st0 (AST.windowPartitionBy spec)
         st2 =
-            Foldable.foldl'
+            foldl'
                 (\acc (L _ oi) -> let L s e = AST.orderExpr oi in visitExprSeq ctx s e acc)
                 st1
                 (AST.windowOrderBy spec)
@@ -365,7 +364,7 @@ visitQuerySeq ctx q st0 =
     let st1 = maybe st0 (visitWithSeq . locValue) (AST.queryWith q)
         st2 = visitQueryBodySeq (locValue (AST.queryBody q)) st1
         st3 =
-            Foldable.foldl'
+            foldl'
                 (\acc (L s e) -> visitExprSeq ctx s e acc)
                 st2
                 (AST.queryOrderExpressions q)
@@ -375,7 +374,7 @@ visitQuerySeq ctx q st0 =
         st6 = maybe st5 (\(L _ f) -> visitFetchSeq f st5) (AST.queryFetch q)
      in maybe
             st6
-            ( Foldable.foldl' (\acc (L _ si) -> let L s e = AST.settingValue si in visitExprSeq ctx s e acc) st6
+            ( foldl' (\acc (L _ si) -> let L s e = AST.settingValue si in visitExprSeq ctx s e acc) st6
                 . locValue
             )
             (AST.querySettings q)
@@ -385,9 +384,9 @@ visitQuerySeq ctx q st0 =
         visitLimitBySeq lb acc =
             let a1 = visitLimitSeq (locValue (AST.limitByLimit lb)) acc
                 a2 = maybe a1 (flip visitOffsetSeq a1 . locValue) (AST.limitByOffset lb)
-             in Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a) a2 (AST.limitByExprs lb)
+             in foldl' (\a (L s e) -> visitExprSeq ctx s e a) a2 (AST.limitByExprs lb)
         visitWithSeq w =
-            Foldable.foldl'
+            foldl'
                 (\acc (L _ cte) -> visitCteBodySeq (locValue (AST.cteBody cte)) acc)
                 st0
                 (AST.withCtes w)
@@ -397,7 +396,7 @@ visitQuerySeq ctx q st0 =
             AST.QueryBodySelect sc -> visitSelectCoreSeq sc acc
             AST.QueryBodyFrom sc -> visitSelectCoreSeq sc acc
             AST.QueryBodySet _ _ (L _ l) (L _ r) -> visitQueryBodySeq r (visitQueryBodySeq l acc)
-            AST.QueryBodyValues rows -> Foldable.foldl' (Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a)) acc rows
+            AST.QueryBodyValues rows -> foldl' (foldl' (\a (L s e) -> visitExprSeq ctx s e a)) acc rows
             AST.QueryBodyTable _ _ -> acc
             AST.QueryBodyParen (L _ iq) -> visitQuerySeq ctx iq acc
         visitLimitSeq lim acc =
@@ -406,20 +405,20 @@ visitQuerySeq ctx q st0 =
         visitFetchSeq f acc = maybe acc (\(L s e) -> visitExprSeq ctx s e acc) (AST.fetchCount f)
         visitSelectCoreSeq sc acc =
             let a1 = case AST.selectQuantifier sc of
-                    AST.SelectDistinctOn exprs -> Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a) acc exprs
+                    AST.SelectDistinctOn exprs -> foldl' (\a (L s e) -> visitExprSeq ctx s e a) acc exprs
                     _ -> acc
                 a2 =
-                    Foldable.foldl'
+                    foldl'
                         (\a (L _ si) -> let L s e = AST.selectItemExpr si in visitExprSeq ctx s e a)
                         a1
                         (AST.selectItems sc)
                 a3 = maybe a2 (visitFromSeq a2) (AST.selectFrom sc)
                 a4 = maybe a3 (\(L s e) -> visitExprSeq ctx s e a3) (AST.selectWhere sc)
                 a5 = maybe a4 (\(L _ (L s e)) -> visitExprSeq ctx s e a4) (AST.selectPrewhere sc)
-                a6 = Foldable.foldl' visitGroupBy a5 (AST.selectGroupBy sc)
+                a6 = foldl' visitGroupBy a5 (AST.selectGroupBy sc)
                 a7 = maybe a6 (\(L s e) -> visitExprSeq ctx s e a6) (AST.selectHaving sc)
                 a8 =
-                    Foldable.foldl'
+                    foldl'
                         (\a (L _ wd) -> visitWindowSpecSeq ctx (AST.windowDefSpec wd) a)
                         a7
                         (AST.selectWindows sc)
@@ -427,37 +426,37 @@ visitQuerySeq ctx q st0 =
         visitGroupBy acc (L _ item) = case item of
             AST.GroupByExpr (L s e) -> visitExprSeq ctx s e acc
             AST.GroupByDirected (L s e) _ -> visitExprSeq ctx s e acc
-            AST.GroupByParens xs -> Foldable.foldl' visitGroupBy acc xs
-            AST.GroupByGroupingSets xs -> Foldable.foldl' visitGroupBy acc xs
-            AST.GroupByRollup xs -> Foldable.foldl' visitGroupBy acc xs
-            AST.GroupByCube xs -> Foldable.foldl' visitGroupBy acc xs
-        visitFromSeq acc (AST.FromClause refs) = Foldable.foldl' (\a (L _ r) -> visitTableRefSeq a r) acc refs
+            AST.GroupByParens xs -> foldl' visitGroupBy acc xs
+            AST.GroupByGroupingSets xs -> foldl' visitGroupBy acc xs
+            AST.GroupByRollup xs -> foldl' visitGroupBy acc xs
+            AST.GroupByCube xs -> foldl' visitGroupBy acc xs
+        visitFromSeq acc (AST.FromClause refs) = foldl' (\a (L _ r) -> visitTableRefSeq a r) acc refs
         visitTableRefSeq acc r =
             let a1 = visitTableSourceSeq acc (locValue (AST.tableRefSource r))
                 a2 = maybe a1 (visitSampleSeq a1 . locValue) (AST.tableRefSample r)
-                a3 = Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a) a2 (AST.tableRefSystemTimeExpressions r)
-             in Foldable.foldl' visitJoinSeq a3 (AST.tableRefJoins r)
+                a3 = foldl' (\a (L s e) -> visitExprSeq ctx s e a) a2 (AST.tableRefSystemTimeExpressions r)
+             in foldl' visitJoinSeq a3 (AST.tableRefJoins r)
         visitTableSourceSeq acc = \case
             AST.TableSourceName _ -> acc
             AST.TableSourceSubquery (L _ iq) -> visitQuerySeq ctx iq acc
-            AST.TableSourceValues rows -> Foldable.foldl' (Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a)) acc rows
+            AST.TableSourceValues rows -> foldl' (foldl' (\a (L s e) -> visitExprSeq ctx s e a)) acc rows
             AST.TableSourceFunction (L _ fn) -> visitFunctionCallSeq ctx fn acc
             AST.TableSourceRowsFrom items ->
-                Foldable.foldl'
+                foldl'
                     ( \a (L _ child) -> let call@(L sp _) = AST.rowsFromCall child in visitExprSeq ctx sp (AST.ExprCall call) a
                     )
                     acc
                     items
-            AST.TableSourceSpecialFunc _ exprs -> Foldable.foldl' (\a (L s e) -> visitExprSeq ctx s e a) acc exprs
+            AST.TableSourceSpecialFunc _ exprs -> foldl' (\a (L s e) -> visitExprSeq ctx s e a) acc exprs
             AST.TableSourceParens fc -> visitFromSeq acc fc
             AST.TableSourceLateral (L _ inner) -> visitTableSourceSeq acc inner
         visitSampleSeq acc smp =
-            Foldable.foldl' (\a (L s expr) -> visitExprSeq ctx s expr a) acc (AST.tableSampleExpressions smp)
+            foldl' (\a (L s expr) -> visitExprSeq ctx s expr a) acc (AST.tableSampleExpressions smp)
         visitJoinSeq acc (L _ j) =
             let a1 = case AST.joinTarget j of
                     AST.JoinTargetTable (L _ tr) -> visitTableRefSeq acc tr
                     AST.JoinTargetArray items ->
-                        Foldable.foldl'
+                        foldl'
                             (\a (L _ it) -> let L s e = AST.arrayJoinExpr it in visitExprSeq ctx s e a)
                             acc
                             items

@@ -13,7 +13,6 @@ module Occam.Frontend.Semantics.DML (
 ) where
 
 import Control.Applicative ((<|>))
-import Data.Foldable qualified as Foldable
 import Data.List (unsnoc)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Text (Text)
@@ -403,7 +402,7 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
             (qualParts, _) <- unsnoc (AST.nameParts astName)
             let qual = [canonicalIdentText ctx IdentRelation (locValue p) | p <- qualParts]
             pure (if null qual then Nothing else Just qual, colIdent)
-        splitCols src = Foldable.foldl' step ([], [])
+        splitCols src = foldl' step ([], [])
             where
                 step (cs, ucs) (Nothing, c)
                     -- SQLite has a single writable SET target. Filtering
@@ -560,7 +559,7 @@ truncateFacts ctx tr baseFacts
             ]
             baseFacts
     | otherwise =
-        Foldable.foldl' step (appendFactBarriers restartBarriers baseFacts) (AST.truncateTargets tr)
+        foldl' step (appendFactBarriers restartBarriers baseFacts) (AST.truncateTargets tr)
     where
         behavior =
             if AST.truncateBehavior tr == Just AST.DropCascade

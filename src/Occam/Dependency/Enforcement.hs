@@ -3,7 +3,6 @@ module Occam.Dependency.Enforcement (
     cascadeWrites,
 ) where
 
-import Data.Foldable qualified as Foldable
 import Data.List (find, unsnoc)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -144,9 +143,9 @@ cascadeWrites initial = go (sessionForeignKeyChecks initial) Map.empty (initialS
                 extras
                     | enforced = concatMap (expand initial catalog) ops
                     | otherwise = []
-                catalog' = Foldable.foldl' (applyOp initial) catalog ops
+                catalog' = foldl' (applyOp initial) catalog ops
                 enforced' =
-                    Foldable.foldl'
+                    foldl'
                         (applySession (sessionForeignKeyChecks initial) (transactionActive before))
                         enforced
                         effects
@@ -171,8 +170,8 @@ applyOp initial catalog op = case op of
                 then catalog
                 else Map.insert key info catalog
     AlterTableOp alter ->
-        Foldable.foldl' (applyChange initial (alterTableTarget alter)) catalog (alterTableChanges alter)
-    DropCatalogOp dropOp -> Foldable.foldl' (applyDrop initial (dropImplicitDelete dropOp)) catalog (dropObjects dropOp)
+        foldl' (applyChange initial (alterTableTarget alter)) catalog (alterTableChanges alter)
+    DropCatalogOp dropOp -> foldl' (applyDrop initial (dropImplicitDelete dropOp)) catalog (dropObjects dropOp)
     RenameOp rename -> applyRename initial rename catalog
     _ -> catalog
 

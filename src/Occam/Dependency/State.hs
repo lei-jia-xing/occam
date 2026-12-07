@@ -100,7 +100,6 @@ module Occam.Dependency.State (
     rebuildRelationsByLast,
 ) where
 
-import Data.Foldable qualified as Foldable
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, listToMaybe)
@@ -365,7 +364,7 @@ addTouch key eval = eval {evalTouches = Set.insert key (evalTouches eval)}
 -- | Record several barrier keys touched by the current statement.
 addTouches :: [BarrierKey] -> Eval -> Eval
 addTouches keys eval =
-    eval {evalTouches = Foldable.foldl' (flip Set.insert) (evalTouches eval) keys}
+    eval {evalTouches = foldl' (flip Set.insert) (evalTouches eval) keys}
 
 -- | Add one scoped barrier to the evaluation result.
 addBarrier :: ScopedBarrier -> Eval -> Eval
@@ -396,7 +395,7 @@ mutateResolved :: (Eval -> key -> Eval) -> Eval -> [key] -> Eval
 mutateResolved apply eval keys =
     case keys of
         _ : _ : _ -> ambiguousMutation eval
-        _ -> Foldable.foldl' apply eval keys
+        _ -> foldl' apply eval keys
 
 -- | Commit the evaluation's catalog and session values back into scan state.
 evalToState :: Eval -> ScanState -> ScanState

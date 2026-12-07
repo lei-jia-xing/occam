@@ -17,7 +17,6 @@ import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.Foldable qualified as Foldable
 import Data.List (partition, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
@@ -115,7 +114,7 @@ selectIndependentEdits edits = reverse selected
     where
         emptySelection = EditSelection 0 []
         ordered = sortOn editEndKey (filter ((> 0) . literalSavings) edits)
-        (_, EditSelection _ selected) = Foldable.foldl' choose (Map.empty, emptySelection) ordered
+        (_, EditSelection _ selected) = foldl' choose (Map.empty, emptySelection) ordered
 
         -- Each map entry records an improvement in the best schedule ending
         -- at or before its key. Keep the earlier finish on equal scores.
@@ -241,7 +240,7 @@ updateSyntaxBatchSnapshot context category currentUnits index currentBundles bat
         (freshUnits, freshIndex, unitDeltasRev) <-
             updateBatchUnits context category currentBundles 0 0 [] index [] currentUnits sortedEdits
         let freshBundles =
-                Foldable.foldl'
+                foldl'
                     (\bs (oldEnd, delta) -> map (shiftColumnTarget oldEnd delta) bs)
                     currentBundles
                     unitDeltasRev
