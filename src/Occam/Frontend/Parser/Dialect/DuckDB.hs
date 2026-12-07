@@ -83,7 +83,6 @@ duckdbGrammar =
                 , qryJoinInnerNeedsCondition = True
                 , qryJoinOuterNeedsCondition = True
                 , qryJoinAsof = Native
-                , qryJoinAsofRight = Native
                 , qryCteMaterialized = Native
                 , qryCteNotMaterialized = Native
                 }

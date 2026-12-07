@@ -56,6 +56,7 @@ module Occam.Frontend.AST.Query (
     FunctionRecordColumn (..),
     JoinClause (..),
     JoinKind (..),
+    AsofJoinDirection (..),
     JoinStrictness (..),
     JoinTarget (..),
     JoinRightInput (..),
@@ -505,7 +506,7 @@ data JoinClause = JoinClause
     }
     deriving (Eq, Show)
 
--- | Join family; parameterized ASOF/ARRAY forms retain their directional modifier.
+-- | Join family. DuckDB ASOF and ClickHouse ARRAY are not ordinary joins.
 data JoinKind
     = JoinInner
     | JoinStraight
@@ -517,8 +518,14 @@ data JoinKind
     | JoinCross
     | JoinPositional
     | JoinPaste
-    | JoinAsof !Bool
+    | JoinAsof !AsofJoinDirection
     | JoinArray !Bool
+    deriving (Eq, Ord, Show)
+
+{- | DuckDB ASOF JOIN: a bare ASOF has the same direction as ASOF INNER.
+ClickHouse instead uses its ordinary join direction with 'JoinStrictAsof'.
+-}
+data AsofJoinDirection = AsofInner | AsofLeft | AsofRight
     deriving (Eq, Ord, Show)
 
 {- | Explicit ClickHouse matching policy, separate from the join direction.
@@ -580,9 +587,12 @@ refCarriesRowsFrom ref =
 -- | Matching beyond a normal product of the pairs satisfying ON/USING.
 joinUsesSpecialMatching :: JoinClause -> Bool
 joinUsesSpecialMatching j =
-    joinKind j == JoinPaste || case joinRightInput j of
-        JoinMatchOnlyTable _ -> True
-        _ -> maybe False ((/= JoinStrictAll) . locValue) (joinStrictness j)
+    case joinKind j of
+        JoinAsof _ -> True
+        JoinPaste -> True
+        _ -> case joinRightInput j of
+            JoinMatchOnlyTable _ -> True
+            _ -> maybe False ((/= JoinStrictAll) . locValue) (joinStrictness j)
 
 -- | A special match in this join tree (including grouped joins, not subqueries).
 joinContainsSpecialMatch :: JoinClause -> Bool

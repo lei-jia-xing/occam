@@ -21,6 +21,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 
 ## 2. Modeled Dependency Semantics
 
+- **DuckDB ASOF joins**: bare ASOF and ASOF INNER use inner matching; ASOF
+  LEFT and ASOF RIGHT retain their respective outer direction. Both inputs
+  and the ON or USING keys remain visible to dependency analysis. Views keep
+  recorded reads, and generic join-removal edits do not drop these operators.
+  Occam does not infer the chosen match, output row count, or nullability.
+  See [DuckDB's ASOF join guide](https://duckdb.org/docs/2.0/guides/sql_features/asof_join).
 - **DuckDB ORDER BY ALL**: this orders by the projected values (using the optional direction and null placement), not by a source column named `all`. Quoted or qualified `all` remains an ordinary column reference. View dependencies retain the projection inputs needed for sorting, including a key not requested by an outer query.
 - **MySQL/MariaDB rollup**: Grouping keys and aggregate inputs remain data dependencies even when a consumer selects only the aggregate output of a rollup view. The analyzer does not infer the output row count or nullability of subtotal keys.
   Each native rollup slice case requires its corresponding server. To run both, enter `nix develop .#syntax`, verify that `$OCCAM_MYSQLD_BIN` and `$OCCAM_MARIADBD_BIN` are executable, then run:

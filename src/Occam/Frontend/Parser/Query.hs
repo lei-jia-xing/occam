@@ -1742,9 +1742,6 @@ parseJoinKind natural = evalContT do
         onWord "ARRAY" do
             _ <- requireSupport (qryJoinArray . gramQuery) (locSpan tok) "LEFT ARRAY JOIN"
             expectWordCI "JOIN" $> JoinArray True
-        onWord "ASOF" do
-            _ <- requireSupport (qryJoinClickHouseModifiers . gramQuery) (locSpan tok) "LEFT ASOF JOIN"
-            expectWordCI "JOIN" $> JoinAsof False
         lift (matchWordCI "OUTER" *> expectWordCI "JOIN" $> JoinLeft)
     onWord "RIGHT" (matchWordCI "OUTER" *> expectWordCI "JOIN" $> JoinRight)
     onWordTok "FULL" \tok -> do
@@ -1759,13 +1756,21 @@ parseJoinKind natural = evalContT do
         expectWordCI "JOIN" $> JoinArray False
     onWordTok "ASOF" \tok -> do
         _ <- requireSupport (qryJoinAsof . gramQuery) (locSpan tok) "ASOF JOIN"
-        mRight <- matchWordCI "RIGHT"
-        traverse_
-            (\rTok -> requireSupport (qryJoinAsofRight . gramQuery) (locSpan rTok) "ASOF RIGHT JOIN")
-            mRight
-        when (isNothing mRight) (void (matchWordCI "LEFT"))
-        expectWordCI "JOIN" $> JoinAsof (isJust mRight)
+        when natural $
+            throwParse ParseUnexpectedToken (locSpan tok) "DuckDB ASOF JOIN does not accept NATURAL"
+        parseDuckDBAsofKind
     lift (expectWordCI "JOIN" >>= (`unexpectedUnsupported` "expected JOIN"))
+
+parseDuckDBAsofKind :: P JoinKind
+parseDuckDBAsofKind = evalContT do
+    onWord "JOIN" (pure (JoinAsof AsofInner))
+    onWord "INNER" (expectWordCI "JOIN" $> JoinAsof AsofInner)
+    forM_ [("LEFT", AsofLeft), ("RIGHT", AsofRight)] \(keyword, direction) ->
+        onWord keyword (matchWordCI "OUTER" *> expectWordCI "JOIN" $> JoinAsof direction)
+    forM_ ["FULL", "SEMI", "ANTI"] \keyword ->
+        onWordTok keyword \tok ->
+            throwParse ParseUnsupported (locSpan tok) "this DuckDB ASOF JOIN direction is not modeled"
+    lift (unexpectedHere "expected ASOF JOIN direction or JOIN")
 
 parseArrayJoinItems :: Bool -> P [Located ArrayJoinItem]
 parseArrayJoinItems _ = parseCommaSeparated parseArrayJoinItem

@@ -119,6 +119,7 @@ deriving instance Data TableSample
 deriving instance Data TableSource
 deriving instance Data JoinClause
 deriving instance Data JoinKind
+deriving instance Data AsofJoinDirection
 deriving instance Data JoinStrictness
 deriving instance Data JoinTarget
 deriving instance Data ArrayJoinItem

@@ -514,7 +514,6 @@ data QueryGrammar = QueryGrammar
     , qryJoinOuterNeedsCondition :: !Bool
     , qryJoinArray :: !Support
     , qryJoinAsof :: !Support
-    , qryJoinAsofRight :: !Support
     , qryJoinClickHouseModifiers :: !Support
     }
     deriving (Eq, Ord, Show)
@@ -1192,7 +1191,6 @@ defaultBaseGrammar =
                 , qryJoinOuterNeedsCondition = False
                 , qryJoinArray = Unsupported
                 , qryJoinAsof = Unsupported
-                , qryJoinAsofRight = Unsupported
                 , qryJoinClickHouseModifiers = Unsupported
                 }
         , gramDml =

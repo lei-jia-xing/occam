@@ -1281,6 +1281,76 @@ duckdbSemanticTests =
                     assertBool "retain right matching write" (IntSet.member 7 deps)
                     assertEqual "native combined left row" [row] =<< execDuckOrFail sql
                     assertEqual "native slice" [row] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB ASOF JOIN directions preserve the right match and unmatched rows in native slices" $ do
+            let setup =
+                    [ "CREATE TABLE a(ts INT);"
+                    , "CREATE TABLE b(ts INT, v INT);"
+                    , "INSERT INTO a VALUES (0),(2),(7);"
+                    , "INSERT INTO b VALUES (1,11),(5,33),(6,66);"
+                    , "UPDATE a SET ts=4 WHERE ts=7;"
+                    , "UPDATE b SET ts=3 WHERE v=33;"
+                    , "CREATE TABLE noise(z INT);"
+                    ]
+                matched = [[Number 2, Number 11], [Number 4, Number 33]]
+            forM_
+                [ ("ASOF", " ON a.ts>=b.ts", matched)
+                , ("ASOF INNER", " USING (ts)", matched)
+                , ("ASOF LEFT OUTER", " ON a.ts>=b.ts", [Number 0, Null] : matched)
+                , ("ASOF RIGHT", " USING (ts)", matched ++ [[Null, Number 66]])
+                ]
+                \(op, constraint, expected) -> do
+                    let root = "SELECT a.ts,b.v FROM a " <> op <> " JOIN b" <> constraint <> " ORDER BY a.ts NULLS LAST,b.v;"
+                        script stmts = BSC.unlines (stmts ++ [root])
+                        index = length setup + 1
+                    (parsed, graph, deps, sliceSql) <- parseAndSlice DuckDB (script setup) index
+                    _ <- singleUnitFacts parsed index
+                    assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                    assertEqual
+                        "both key-changing writes, not noise"
+                        (IntSet.fromList [1 .. 6] <> IntSet.singleton index)
+                        deps
+                    assertEqual "native original" expected =<< execDuckOrFail (script setup)
+                    assertEqual "native graph slice" expected =<< execDuckOrFail sliceSql
+                    forM_ [4, 5] \i -> do
+                        changed <- execDuckOrFail (script (take i setup ++ drop (i + 1) setup))
+                        assertBool "removing either key update changes the match" (changed /= expected)
+        , testCase "DuckDB ASOF JOIN views retain recorded reads and avoid generic join removal" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE a(ts INT,p INT);"
+                        , "CREATE TABLE b(ts INT);"
+                        , "INSERT INTO a VALUES (0,10),(4,40);"
+                        , "INSERT INTO b VALUES (5);"
+                        , "CREATE VIEW matched AS SELECT a.p FROM a ASOF INNER JOIN b USING (ts);"
+                        , "UPDATE b SET ts=3;"
+                        , "SELECT p FROM matched ORDER BY p;"
+                        ]
+            (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 7
+            facts <- singleUnitFacts parsed 5
+            case [viewColumnLineage v | DefineViewOp v <- factOps facts] of
+                [[]] -> pure ()
+                other -> assertFailure ("expected recorded view reads rather than narrow lineage, got " <> show other)
+            assertBool "unprojected right-side key update survives" (IntSet.member 6 deps)
+            assertEqual "view result" [[Number 40]] =<< execDuckOrFail sql
+            assertEqual "native view slice" [[Number 40]] =<< execDuckOrFail sliceSql
+            let options = (defaultParseOptions DuckDB) {parseSyntaxEdits = True}
+            forM_ [("ASOF LEFT JOIN", False), ("LEFT JOIN", True)] \(op, removable) -> do
+                let query = "SELECT a.ts FROM a " <> op <> " b ON a.ts>=b.ts LEFT JOIN c ON a.ts=c.ts;"
+                edited <- either (assertFailure . show) pure (parseFrontend options query)
+                sf <- singleUnitFacts edited 1
+                assertBool "fixture has a SELECT rather than a parse error" (not (null (factOps sf)))
+                let removed =
+                        [ BSC.take (parserEditStart e) query <> parserEditReplacement e <> BSC.drop (parserEditEnd e) query
+                        | u <- parsedUnits edited
+                        , Just unit <- [unitFacts u]
+                        , e <- factEdits unit
+                        , parserEditLabel e == "remove-join"
+                        ]
+                assertEqual
+                    "only the ordinary sibling join may be removed from the ASOF query"
+                    (if removable then 2 else 1)
+                    (length removed)
+                assertBool "ASOF stays intact" (removable || all (BSC.isInfixOf op) removed)
         , testCase "DuckDB TABLESAMPLE keeps physical-order writes through tables, CTEs, and views" $ do
             let sample = " TABLESAMPLE reservoir(2 ROWS) REPEATABLE(42)"
                 setup =
