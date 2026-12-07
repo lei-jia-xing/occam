@@ -105,6 +105,8 @@ data ReadMode
     | ReadPositionalInput
     | ReadMySQLTableAccess
     | ReadMariaDBSystemTime
+    | -- | Existing row keys consulted by SQLite INSERT OR IGNORE.
+      ReadSQLiteConflictKeys
     deriving (Eq, Ord, Show)
 
 -- | Relation read observation produced during statement semantic analysis.

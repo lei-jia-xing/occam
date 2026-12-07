@@ -92,6 +92,7 @@ import Occam.Dependency.State (
     TriggerKey (..),
     TriggerState (..),
     TypeState (..),
+    UniqueIndexKeys (..),
     addBarrier,
     addDeps,
     addTouch,
@@ -158,7 +159,7 @@ dropOne :: StatementId -> DropMode -> DropObject -> State Eval ()
 dropOne sid mode object =
     case object of
         DropRelation reference _kind -> dropRelation sid mode reference
-        DropIndex reference -> dropIndex reference
+        DropIndex reference -> dropIndex sid reference
         DropTrigger reference -> dropTrigger reference
         DropSequence reference -> dropSequence reference
         DropType name -> dropType sid mode name
@@ -233,8 +234,8 @@ dropSqliteTable sid reference = do
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "SQLite DROP TABLE target kind")))
 
-dropIndex :: IndexRef -> State Eval ()
-dropIndex reference =
+dropIndex :: StatementId -> IndexRef -> State Eval ()
+dropIndex sid reference =
     dropTableOwned
         TableOwnedDropSpec
             { ownedResolve = \session catalog -> resolveIndexKeys session catalog reference
@@ -243,7 +244,14 @@ dropIndex reference =
             , ownedTouches = indexTouchKeys
             , ownedTable = indexStateTable
             , ownedDeps = \state -> definitionDeps (indexDefinition state) (indexRestoredBy state)
-            , ownedDetach = \key rel -> rel {relIndexes = Set.delete key (relIndexes rel)}
+            , ownedDetach = \key state rel ->
+                rel
+                    { relIndexes = Set.delete key (relIndexes rel)
+                    , relDroppedUniqueIndexes =
+                        if indexStateUniqueKeys state == IndexNotUnique
+                            then relDroppedUniqueIndexes rel
+                            else Set.insert sid (relDroppedUniqueIndexes rel)
+                    }
             }
 
 dropTrigger :: TriggerRef -> State Eval ()
@@ -256,7 +264,7 @@ dropTrigger reference =
             , ownedTouches = triggerTouchKeys
             , ownedTable = triggerStateTable
             , ownedDeps = \state -> definitionDeps (triggerDefinition state) (triggerRestoredBy state)
-            , ownedDetach = \key rel -> rel {relTriggers = Set.delete key (relTriggers rel)}
+            , ownedDetach = \key _ rel -> rel {relTriggers = Set.delete key (relTriggers rel)}
             }
 
 data TableOwnedDropSpec key st = TableOwnedDropSpec
@@ -266,7 +274,7 @@ data TableOwnedDropSpec key st = TableOwnedDropSpec
     , ownedTouches :: key -> Maybe RelationKey -> [BarrierKey]
     , ownedTable :: st -> Maybe RelationKey
     , ownedDeps :: st -> Set StatementId
-    , ownedDetach :: key -> RelationState -> RelationState
+    , ownedDetach :: key -> st -> RelationState -> RelationState
     }
 
 dropTableOwned :: TableOwnedDropSpec key st -> State Eval ()
@@ -287,7 +295,7 @@ dropTableOwned spec = do
                         let mTable = ownedTable spec state
                             tableDeps = maybe Set.empty (relationAllDeps session catalog) mTable
                             deps = ownedDeps spec state `Set.union` tableDeps
-                            detach = maybe id (\tk -> modifyRelation tk (ownedDetach spec key)) mTable
+                            detach = maybe id (\tk -> modifyRelation tk (ownedDetach spec key state)) mTable
                          in current
                                 & addTouches (ownedTouches spec key mTable)
                                 & addDeps deps

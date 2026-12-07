@@ -81,6 +81,7 @@ import Occam.Dependency.State (
     StatisticsState (..),
     TriggerState (..),
     TypeState (..),
+    UniqueIndexKeys (..),
     lookupRelation,
     newRelation,
  )
@@ -159,8 +160,12 @@ depending on that key without attributing UPDATE OF to a different column.
 generatedRowidNames :: RelationState -> Set Ident
 generatedRowidNames relation
     | Map.null (relGeneratedInputs relation) = Set.empty
-    | otherwise =
-        Set.fromList (map Ident ["rowid", "_rowid_", "oid"]) `Set.difference` relColumns relation
+    | otherwise = sqliteRowidNames relation
+
+-- Declared columns hide the corresponding implicit SQLite rowid names.
+sqliteRowidNames :: RelationState -> Set Ident
+sqliteRowidNames relation =
+    Set.fromList (map Ident ["rowid", "_rowid_", "oid"]) `Set.difference` relColumns relation
 
 coupledForeignKeyColumnSets :: SessionState -> Catalog -> RelationKey -> [[Ident]]
 coupledForeignKeyColumnSets session catalog key =
@@ -476,6 +481,7 @@ readModeDataDeps session catalog current relation mode cols = case mode of
     ReadPositionalInput -> allData
     ReadMySQLTableAccess -> allData
     ReadMariaDBSystemTime -> allData
+    ReadSQLiteConflictKeys -> sqliteConflictKeyWriteDeps session catalog current relation
     ReadData -> case cols of
         Nothing -> allData
         Just cs
@@ -485,6 +491,42 @@ readModeDataDeps session catalog current relation mode cols = case mode of
                     `Set.union` relationColumnWriteDeps session catalog current relation (Set.toList cs)
     where
         allData = relDataWrites relation `Set.union` Set.unions (Map.elems (relColumnWrites relation))
+
+{- | OR IGNORE observes existing unique entries before attempting an insert.
+An unmodeled uniqueness expression or membership predicate requires all
+target-row writes. For named keys, reuse generated-column dependency closure.
+-}
+sqliteConflictKeyWriteDeps ::
+    SessionState -> Catalog -> RelationKey -> RelationState -> Set StatementId
+sqliteConflictKeyWriteDeps session catalog key relation =
+    relDroppedUniqueIndexes relation `Set.union` relDataWrites relation `Set.union` keyWrites
+    where
+        indexes =
+            [ st
+            | idx <- Set.toList (relIndexes relation)
+            , Just st <- [Map.lookup idx (catalogIndexes catalog)]
+            ]
+        constraintKeys =
+            [ col
+            | constraint <- Set.toList (relConstraints relation)
+            , Just st <- [Map.lookup constraint (catalogConstraints catalog)]
+            , col <- case constraintValue st of
+                PrimaryKeyConstraint _ cols -> cols
+                UniqueConstraint _ cols -> cols
+                _ -> []
+            ]
+        indexKeys =
+            [ col
+            | st <- indexes
+            , indexStateUniqueKeys st == IndexUniqueColumns
+            , col <- indexStateColumns st
+            ]
+        keys = Set.fromList (constraintKeys ++ indexKeys) `Set.union` sqliteRowidNames relation
+        keyWrites
+            | any ((== IndexUniqueOpaque) . indexStateUniqueKeys) indexes =
+                Set.unions (Map.elems (relColumnWrites relation))
+            | Set.null keys = Set.empty
+            | otherwise = relationColumnWriteDeps session catalog key relation (Set.toList keys)
 
 -- | Transitive dependency edges required to perform a DML write on @key@.
 relationWriteDeps ::

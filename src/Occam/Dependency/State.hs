@@ -15,6 +15,7 @@ module Occam.Dependency.State (
     RelationState (..),
     -- | State for one index definition, its owning relation, and key columns.
     IndexState (..),
+    UniqueIndexKeys (..),
     -- | State for a trigger definition, timing, events, and body.
     TriggerState (..),
     -- | State for sequence definition and write history, including non-transactional writes.

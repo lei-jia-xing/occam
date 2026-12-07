@@ -15,6 +15,7 @@ module Occam.Dependency.State.Catalog (
     -- Catalog state
     RelationState (..),
     IndexState (..),
+    UniqueIndexKeys (..),
     TriggerState (..),
     SequenceState (..),
     ConstraintState (..),
@@ -170,6 +171,8 @@ data RelationState = RelationState
     , relOnCommitFrameId :: !(Maybe Int)
     , relRollbackPolicy :: !TableRollbackPolicy
     , relIndexes :: !(Set IndexKey)
+    , relDroppedUniqueIndexes :: !(Set StatementId)
+    -- ^ Removing an arbiter matters if its CREATE survives through an earlier write.
     , relTriggers :: !(Set TriggerKey)
     , relConstraints :: !(Set ConstraintKey)
     , relStatistics :: !(Set Name)
@@ -186,8 +189,15 @@ data IndexState = IndexState
     { indexDefinition :: !(Maybe StatementId)
     , indexStateTable :: !(Maybe RelationKey)
     , indexStateColumns :: ![Ident]
+    , indexStateUniqueKeys :: !UniqueIndexKeys
     , indexRestoredBy :: !(Maybe StatementId)
     }
+    deriving (Eq, Show)
+
+{- | Whether an index can reject duplicates and whether named key columns
+describe all the inputs to that test. Partial and expression indexes do not.
+-}
+data UniqueIndexKeys = IndexNotUnique | IndexUniqueColumns | IndexUniqueOpaque
     deriving (Eq, Show)
 
 data TriggerState = TriggerState
@@ -319,6 +329,7 @@ newRelation kind =
         , relOnCommitFrameId = Nothing
         , relRollbackPolicy = RollbackDefinitionAndRows
         , relIndexes = Set.empty
+        , relDroppedUniqueIndexes = Set.empty
         , relTriggers = Set.empty
         , relConstraints = Set.empty
         , relStatistics = Set.empty
