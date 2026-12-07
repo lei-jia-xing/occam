@@ -80,6 +80,11 @@
             nativeBuildInputs = dhallInputs;
           };
 
+          docs = pkgs.mkShell {
+            name = "occam-docs";
+            nativeBuildInputs = with pkgs; [ ghc cabal-install haskellPackages.hoogle ];
+          };
+
           default = pkgs.mkShell {
             name = "occam-dev";
             nativeBuildInputs = baseInputs;

@@ -131,7 +131,11 @@ extractFacts unit =
         factSemantics
         (unitFacts unit)
 
--- | Build a dependency graph from statement units and initial session state.
+{- | Build the conservative static graph from statement units in script
+order. Pass the initial session from the same parse. Edges point from
+dependent statements to their prerequisites; barriers can retain more
+than execution requires. This does not run SQL or an oracle.
+-}
 analyzeStatements :: SessionInit -> [StatementUnit] -> DependencyGraph
 analyzeStatements initialSession = buildGraph initialSession . statementFacts
 
