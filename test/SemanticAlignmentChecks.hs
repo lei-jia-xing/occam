@@ -518,6 +518,71 @@ sqliteUpdateIgnoreTests =
             assertEqual "deleting the causal operation changes the result" (rows control)
                 =<< execSqliteOrFail (omit required sqls)
 
+sqliteLeftRightJoinTests :: TestTree
+sqliteLeftRightJoinTests =
+    testGroup
+        "SQLite LEFT RIGHT JOIN equivalence and scope"
+        [ testCase "FULL preserves unmatched rows and both unprojected USING inputs" $ do
+            let setup =
+                    [ "CREATE TABLE a(k INT,p TEXT);"
+                    , "INSERT INTO a VALUES(1,'left'),(4,'matched-left'),(NULL,'null-left');"
+                    , "UPDATE a SET k=2 WHERE p='matched-left';"
+                    , "CREATE TABLE b(k INT,q TEXT);"
+                    , "INSERT INTO b VALUES(8,'matched-right'),(3,'right'),(NULL,'null-right');"
+                    , "UPDATE b SET k=2 WHERE q='matched-right';"
+                    , "CREATE TABLE noise(z INT);"
+                    ]
+                query op = "SELECT l.p,r.q FROM a l " <> op <> " JOIN b r USING(k) ORDER BY l.p,r.q;"
+                sql = BSC.unlines (setup ++ [query "LEFT RIGHT"])
+                full = BSC.unlines (setup ++ [query "FULL OUTER"])
+                expected =
+                    [ [Null, String "null-right"]
+                    , [Null, String "right"]
+                    , [String "left", Null]
+                    , [String "matched-left", String "matched-right"]
+                    , [String "null-left", Null]
+                    ]
+                noMatch =
+                    [ [Null, String "matched-right"]
+                    , [Null, String "null-right"]
+                    , [Null, String "right"]
+                    , [String "left", Null]
+                    , [String "matched-left", Null]
+                    , [String "null-left", Null]
+                    ]
+            (_, graph, deps, sliced) <- parseAndSlice SQLite sql 8
+            assertEqual "both keys and no unrelated relation" [1, 2, 3, 4, 5, 6, 8] (IntSet.toList deps)
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual "native compatibility form" expected =<< execSqliteOrFail sql
+            assertEqual "native canonical form" expected =<< execSqliteOrFail full
+            assertEqual "native graph slice" expected =<< execSqliteOrFail sliced
+            forM_ [3, 6] \keyWrite ->
+                assertEqual "omitting either unprojected key update loses the match" noMatch
+                    =<< execSqliteOrFail (omit keyWrite (setup ++ [query "LEFT RIGHT"]))
+        , testCase "later USING can see the left input of a conditionless join" $
+            forM_ ["FULL", "LEFT RIGHT"] \op -> do
+                let setup =
+                        [ "CREATE TABLE a(k INT,p TEXT);"
+                        , "INSERT INTO a VALUES (1,'a');"
+                        , "UPDATE a SET k=2;"
+                        , "CREATE TABLE b(x INT);"
+                        , "INSERT INTO b VALUES (7);"
+                        , "CREATE TABLE c(k INT,q TEXT);"
+                        , "INSERT INTO c VALUES (2,'c');"
+                        ]
+                    sqls = setup ++ ["SELECT a.p,c.q FROM a " <> op <> " JOIN b LEFT JOIN c USING(k);"]
+                    sql = BSC.unlines sqls
+                    expected = [[String "a", String "c"]]
+                (_, graph, deps, sliced) <- parseAndSlice SQLite sql 8
+                assertEqual "the left key update is a graph edge" [1 .. 8] (IntSet.toList deps)
+                assertBool "no blanket protection" (not (graphHasGlobalBarrier graph))
+                assertEqual "native original" expected =<< execSqliteOrFail sql
+                assertEqual "native graph slice" expected =<< execSqliteOrFail sliced
+                assertEqual "without the key update" [[String "a", Null]] =<< execSqliteOrFail (omit 3 sqls)
+        ]
+    where
+        omit n sqls = BSC.unlines [sql | (i, sql) <- zip [1 :: Int ..] sqls, i /= n]
+
 sqliteSemanticTests :: TestTree
 sqliteSemanticTests =
     testGroup
@@ -525,6 +590,7 @@ sqliteSemanticTests =
         [ windowFrameExclusionNativeTest SQLite execSqliteOrFail
         , sqliteIgnoreConflictKeyTests
         , sqliteUpdateIgnoreTests
+        , sqliteLeftRightJoinTests
         , testCase "MATCH retains its FTS source, search term read and function effects" $ do
             let sql =
                     BSC.unlines

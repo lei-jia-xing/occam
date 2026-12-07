@@ -1568,6 +1568,7 @@ parseTableSample style source alias = case style of
 parseJoinClause :: TableRefContext -> P (Located JoinClause)
 parseJoinClause context = withLocated do
     clickHouse <- allowSupport (qryJoinClickHouseModifiers . gramQuery)
+    leftAssociative <- asksGrammar (qryJoinLeftAssociative . gramQuery)
     semiAnti <- allowSupport (qryJoinSemiAnti . gramQuery)
     (natural, globalFlag, strictness, kind) <-
         if clickHouse
@@ -1587,12 +1588,13 @@ parseJoinClause context = withLocated do
     target <- case kind of
         JoinArray bool -> JoinTargetArray <$> parseArrayJoinItems bool
         _ ->
-            -- ClickHouse binds each right factor and constraint before the
-            -- next operator. DuckDB reduces conditionless joins similarly.
+            -- SQLite and ClickHouse bind each right factor before the next
+            -- operator. Explicit parentheses still parse their own FROM.
+            -- DuckDB reduces only its conditionless joins this way.
             JoinTargetTable
                 <$> parseTableRefWithJoins
                     context
-                    (not (clickHouse || (semiAnti && (natural || kind `elem` [JoinCross, JoinPositional]))))
+                    (not (leftAssociative || (semiAnti && (natural || kind `elem` [JoinCross, JoinPositional]))))
     constraint <- parseConstraint natural kind
     pure (JoinClause natural globalFlag strictness kind target constraint)
     where
@@ -1740,6 +1742,13 @@ parseJoinKind natural = evalContT do
             _ <- requireSupport (qryJoinSemiAnti . gramQuery) (locSpan tok) "SEMI/ANTI JOIN"
             expectWordCI "JOIN" $> kind
     onWordTok "LEFT" \tok -> evalContT do
+        leftRight <- lift (allowSupport (qryJoinLeftRight . gramQuery))
+        when leftRight $
+            onWord "RIGHT" do
+                -- SQLite's documented spelling is FULL, with at most
+                -- three modifiers (NATURAL and OUTER cannot both fit).
+                unless natural (void (matchWordCI "OUTER"))
+                expectWordCI "JOIN" $> JoinFull
         onWord "ARRAY" do
             _ <- requireSupport (qryJoinArray . gramQuery) (locSpan tok) "LEFT ARRAY JOIN"
             expectWordCI "JOIN" $> JoinArray True

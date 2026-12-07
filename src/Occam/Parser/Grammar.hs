@@ -520,6 +520,9 @@ data QueryGrammar = QueryGrammar
     , qryRowsFrom :: !Support
     , qryTableFunctionOrdinality :: !Support
     , qryJoinFull :: !Support
+    , qryJoinLeftRight :: !Support
+    , qryJoinLeftAssociative :: !Bool
+    -- ^ Unparenthesized JOINs bind each right factor before the next operator.
     , qryJoinSemiAnti :: !Support
     , qryJoinStraight :: !Support
     , qryJoinNaturalStraight :: !Support
@@ -1197,6 +1200,8 @@ defaultBaseGrammar =
                 , qryRowsFrom = Unsupported
                 , qryTableFunctionOrdinality = Unsupported
                 , qryJoinFull = Native
+                , qryJoinLeftRight = Unsupported
+                , qryJoinLeftAssociative = False
                 , qryJoinSemiAnti = Unsupported
                 , qryJoinStraight = Unsupported
                 , qryJoinNaturalStraight = Unsupported

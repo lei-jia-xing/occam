@@ -91,6 +91,7 @@ clickhouseGrammar =
                 , qryTrailingComma = TrailingCommaUnaliasedOnly
                 , qryFromFinal = Native
                 , qryTableSampleStyle = TableSampleClickHouse
+                , qryJoinLeftAssociative = True
                 , qryJoinInnerNeedsCondition = True
                 , qryJoinOuterNeedsCondition = True
                 , qryJoinArray = Native

@@ -6,6 +6,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.List (find, findIndex, findIndices)
 import Data.Maybe (isJust, isNothing, listToMaybe)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
@@ -71,6 +72,21 @@ tests =
                     "no edit inside the required precision/string production"
                     (all (\edit -> parserEditStart edit <= start || parserEditStart edit >= start + BS.length body) edits)
                 forM_ edits $ \edit -> applyEdit sql edit >>= assertReparses PostgreSQL sql (parserEditLabel edit)
+        , testCase "SQLite LEFT RIGHT JOIN chain deletes either complete operator span" $ do
+            let sql = "SELECT a.p FROM a LEFT /* both directions */ RIGHT JOIN b LEFT JOIN c ON a.k=c.k;"
+            (_, edits) <- firstUnitEdits SQLite False sql
+            let joins = filter ((== "remove-join") . parserEditLabel) edits
+            assertEqual "two distinct removable joins" 2 (length joins)
+            candidates <- traverse (applyEdit sql) joins
+            assertEqual
+                "never leave half the modifier or absorb the next JOIN"
+                ( Set.fromList
+                    [ "SELECT a.p FROM a LEFT JOIN c ON a.k=c.k;"
+                    , "SELECT a.p FROM a LEFT /* both directions */ RIGHT JOIN b;"
+                    ]
+                )
+                (Set.fromList candidates)
+            forM_ candidates (assertReparses SQLite sql "remove-join")
         , testCase "final statement edits stop before following comments" testFinalStatementCommentBoundary
         , testCase "window function candidates do not cut off OVER" testWindowFunctionOverBoundary
         , testCase
