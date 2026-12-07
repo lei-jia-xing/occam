@@ -16,7 +16,6 @@ module Occam.Frontend.Semantics.Query (
     hasUnmodeledRelation,
     addUnmodeledBarriers,
     relationVisible,
-    resolveAlias,
     relationQualifierMatches,
     relationWholeRow,
     relationColumns,
@@ -101,10 +100,19 @@ data CteScope = CteScope
     }
     deriving (Eq, Show)
 
+{- | A named relation, the output of a grouped FROM item, or an alias whose
+source is visited independently (for example, a derived query).
+-}
+data AliasTarget
+    = AliasRelation ![Text]
+    | AliasGroup !ByteSpan
+    | AliasOpaque
+    deriving (Eq, Show)
+
 -- | One lexical query scope for table aliases and @LATERAL@ sibling limits.
 data AliasScope = AliasScope
     { asParent :: !(Maybe Int)
-    , asAliases :: ![(Text, Maybe [Text])]
+    , asAliases :: ![(Text, AliasTarget)]
     , asParentAliasLimit :: !(Maybe Int)
     , asParentFactorLimit :: !(Maybe Int)
     , asFactors :: !Int
@@ -262,7 +270,10 @@ nextFactor = do
             pure factor
 
 recordAlias :: AST.Alias -> Maybe [Text] -> VisitM ()
-recordAlias alias target = do
+recordAlias alias = recordAliasTarget alias . maybe AliasOpaque AliasRelation
+
+recordAliasTarget :: AST.Alias -> AliasTarget -> VisitM ()
+recordAliasTarget alias target = do
     ctx <- gets vsContext
     let name = canonicalIdentText ctx IdentRelation (locValue (AST.aliasName alias))
     scopeIdx <- currentAliasScope
@@ -1133,7 +1144,11 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
             recordAliasOpt mAlias Nothing
             traverse_ (traverse_ visitLocatedExpr) rows
         AST.TableSourceParens fc -> do
-            recordAliasOpt mAlias Nothing
+            let target =
+                    if ordinaryJoinDialect (ctxDialect ctx)
+                        then AliasGroup srcSpan
+                        else AliasOpaque
+            forM_ mAlias (\(L _ alias) -> recordAliasTarget alias target)
             visitFromClause fc
 
 visitTableFunction :: AnalysisContext -> AST.FunctionCall -> VisitM (Maybe [Text])
@@ -1350,7 +1365,7 @@ relationVisible relScopeIdx relFactorIdx colScopeIdx aliases = go (Just colScope
                 Just entry -> go (asParent entry) (asParentFactorLimit entry)
 
 -- | Resolve a single-part qualifier through lexical alias scopes.
-resolveAlias :: Text -> Int -> Seq AliasScope -> Maybe (Int, Maybe [Text])
+resolveAlias :: Text -> Int -> Seq AliasScope -> Maybe (Int, AliasTarget)
 resolveAlias qualifier fromScope aliases = go (Just fromScope) Nothing
     where
         go Nothing _ = Nothing
@@ -1368,10 +1383,11 @@ relationQualifierMatches :: Core.NameRef -> RelationUse -> [Text] -> Int -> Seq 
 relationQualifierMatches relation usage qualifier colScope aliases = case qualifier of
     [] -> relationVisible (relScope usage) (relFactor usage) colScope aliases
     [single] -> case resolveAlias single colScope aliases of
-        Just (aliasScope, Just target) ->
+        Just (aliasScope, AliasRelation target) ->
             aliasScope == relScope usage
                 && target == map Core.identText (Core.nameParts (Core.nameRefName relation))
-        Just (_, Nothing) -> False
+        Just (aliasScope, AliasGroup groupSpan) -> relationInGroup aliasScope groupSpan usage
+        Just (_, AliasOpaque) -> False
         Nothing ->
             isNothing (relAlias usage)
                 && relationVisible (relScope usage) (relFactor usage) colScope aliases
@@ -1387,6 +1403,10 @@ relationQualifierMatches relation usage qualifier colScope aliases = case qualif
         -- search_path. Keep that possible read without retargeting the write.
         writeTargetMayMatch = relBinding usage == PostgreSQLWriteTarget && parts `isSuffixOf` qualifier
 
+relationInGroup :: Int -> ByteSpan -> RelationUse -> Bool
+relationInGroup scope (ByteSpan start end) usage =
+    relScope usage == scope && start <= spanStart (relSpan usage) && spanEnd (relSpan usage) <= end
+
 -- | True when @usage@ has a whole-row (@*@ or @TABLE@) read.
 relationWholeRow :: Core.NameRef -> RelationUse -> [WholeRowUse] -> Seq AliasScope -> Bool
 relationWholeRow relation usage wholeRows aliases = any matches wholeRows
@@ -1400,15 +1420,15 @@ relationWholeRow relation usage wholeRows aliases = any matches wholeRows
             WholeRowComposite qualifier scope ->
                 relationQualifierMatches relation usage qualifier scope aliases
                     || case qualifier of
-                        -- An alias on a parenthesized join can stand for any
-                        -- input column in that scope. Do not guess its lineage.
                         [q] -> case resolveAlias q scope aliases of
-                            Just (aliasScope, Nothing) -> relScope usage == aliasScope
+                            -- Without a bound source, keep the existing
+                            -- conservative composite read of this scope.
+                            Just (aliasScope, AliasOpaque) -> relScope usage == aliasScope
                             -- RETURNING aliases name a target in a parent scope.
-                            Just (_, Just target) ->
+                            Just (_, AliasRelation target) ->
                                 target == map Core.identText (Core.nameParts (Core.nameRefName relation))
                                     && relationVisible (relScope usage) (relFactor usage) scope aliases
-                            Nothing -> False
+                            _ -> False
                         _ ->
                             -- Search-path binding can resolve FROM t to
                             -- public.t, also when the reference spells public.t.*.
@@ -1476,7 +1496,7 @@ duckdbStructRows st
         aliasRows =
             [ WholeRowProjection [name] scope
             | ([name], scope) <- vsColumns st
-            , Just (_, Just _) <- [resolveAlias name scope (vsAliases st)]
+            , Just (_, AliasRelation _) <- [resolveAlias name scope (vsAliases st)]
             ]
         relationRows =
             [ WholeRowSource (relSpan usage)
@@ -1490,11 +1510,27 @@ duckdbStructRows st
         lastPart = listToMaybe . reverse
 
 visitorWholeRows :: VisitorState -> [WholeRowUse]
-visitorWholeRows st = recorded ++ duckdbStructRows st ++ unresolved
+visitorWholeRows st = recorded ++ duckdbStructRows st ++ grouped ++ unresolved
     where
         recorded = vsWholeRows st
         relations = visitorRelations st []
         aliases = vsAliases st
+        -- No output-to-input column mapping is known for a grouped join,
+        -- including USING's coalesced columns or positional alias lists.
+        -- Preserve that row only when its alias is read. PostgreSQL also
+        -- permits a bare alias as a composite value; keep the normal column
+        -- read too, since a same-named visible column can shadow the alias.
+        grouped =
+            [ WholeRowSource (relSpan usage)
+            | (parts, scope) <- vsColumns st
+            , alias <- maybeToList (groupAlias parts)
+            , Just (aliasScope, AliasGroup groupSpan) <- [resolveAlias alias scope aliases]
+            , (_, usage) <- relations
+            , relationInGroup aliasScope groupSpan usage
+            ]
+        groupAlias [alias, _] = Just alias
+        groupAlias [alias] | ctxDialect (vsContext st) == PostgreSQL = Just alias
+        groupAlias _ = Nothing
         unresolved =
             [ WholeRowSource (relSpan usage)
             | whole@(WholeRowComposite _ scope) <- recorded

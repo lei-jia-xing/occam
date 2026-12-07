@@ -2481,6 +2481,42 @@ implicitJoinDependencyTests =
                         deps <- checkedDeps dialect sql 12
                         assertBool "view evaluation keeps both match writers" (all (`IntSet.member` deps) [5, 6])
                         assertBool "later comma source does not supply id" (not (IntSet.member 10 deps))
+               , testCase "PostgreSQL grouped join alias reads both values, not an unrelated source row" $ do
+                    let setupFor columns values =
+                            fixture
+                                <> "UPDATE a SET payload=99;\nUPDATE b SET extra=88;\n"
+                                <> "CREATE TABLE noise("
+                                <> columns
+                                <> ");\nINSERT INTO noise VALUES ("
+                                <> values
+                                <> ");\n"
+                                <> "UPDATE noise SET id=1;\n"
+                        setup = setupFor "id INT, note INT" "0,7"
+                        query = "SELECT g.payload,g.extra,n.note FROM (a JOIN b USING(id)) AS g CROSS JOIN noise AS n;"
+                    forM_ [(query, 13), ("CREATE VIEW paired AS " <> query <> "\nSELECT payload FROM paired;", 14)] \(tailSql, root) -> do
+                        deps <- checkedDeps PostgreSQL (setup <> tailSql) root
+                        assertBool "the grouped alias reads both underlying values" (all (`IntSet.member` deps) [8, 9])
+                        assertBool "the alias does not read the whole sibling row" (not (IntSet.member 12 deps))
+                    let unused = "SELECT n.note FROM (a JOIN b USING(id)) AS g CROSS JOIN noise AS n;"
+                    deps <- checkedDeps PostgreSQL (setup <> unused) 13
+                    assertBool
+                        "an unreferenced group alias still matches using both keys"
+                        (all (`IntSet.member` deps) [5, 6])
+                    assertBool
+                        "an unreferenced group alias does not read its payloads"
+                        (all (`IntSet.notMember` deps) [8, 9])
+                    forM_ ["g", "g.*", "(g).payload"] \projection -> do
+                        let grouped = "SELECT " <> projection <> ",n.note FROM (a JOIN b USING(id)) AS g CROSS JOIN noise AS n;"
+                        rows <- checkedDeps PostgreSQL (setup <> grouped) 13
+                        assertBool "group-valued references retain both group rows" (all (`IntSet.member` rows) [8, 9])
+                        assertBool "group-valued references do not read sibling id" (IntSet.notMember 12 rows)
+                    let shadowed =
+                            setupFor "id INT, note INT, g INT" "0,7,0"
+                                <> "UPDATE noise SET g=77;\n"
+                                <> "SELECT g FROM (a JOIN b USING(id)) AS g CROSS JOIN noise AS n;"
+                    shadowDeps <- checkedDeps PostgreSQL shadowed 14
+                    assertBool "a same-named physical column keeps its own producer" (IntSet.member 13 shadowDeps)
+                    assertBool "a same-named column does not require sibling id" (IntSet.notMember 12 shadowDeps)
                , testCase "PostgreSQL grouped join positional alias conservatively covers its unnamed inputs" $ do
                     let sql =
                             fixture
