@@ -198,6 +198,7 @@ deriving instance Data MacroParam
 deriving instance Data CreatePolicy
 deriving instance Data CreateRule
 deriving instance Data CreateTrigger
+deriving instance Data TriggerAction
 deriving instance Data TriggerGranularity
 deriving instance Data CreateRoutine
 deriving instance Data RoutineParam

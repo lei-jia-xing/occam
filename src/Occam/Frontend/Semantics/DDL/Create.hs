@@ -914,15 +914,13 @@ triggerBody ::
     AnalysisContext ->
     AST.CreateTrigger ->
     Core.TriggerBody
-triggerBody analyzeStmt ctx tr
-    | Just (L _ fnName) <- AST.createTriggerExecute tr
-    , Just fn <- nameFromAST ctx IdentOther fnName =
-        Core.TriggerFunction
-            fn
-            (map (TE.decodeUtf8 . unsafeSliceSource ctx . locSpan) (AST.createTriggerExecuteArgs tr))
-    | Just (L _ _) <- AST.createTriggerExecute tr = Core.TriggerOpaque
-    | otherwise =
-        let bodySpan = AST.opaqueBodySpan (AST.createTriggerBody tr)
+triggerBody analyzeStmt ctx tr = case AST.createTriggerAction tr of
+    AST.TriggerInvoke (L _ fnName) args ->
+        case nameFromAST ctx IdentOther fnName of
+            Just fn -> Core.TriggerFunction fn (map (TE.decodeUtf8 . unsafeSliceSource ctx . locSpan) args)
+            Nothing -> Core.TriggerOpaque
+    AST.TriggerRawBody body ->
+        let bodySpan = AST.opaqueBodySpan body
             bodyBytes = fromMaybe BS.empty (sliceSource ctx bodySpan)
             interiorBytes = stripTriggerBlock (ctxProfile ctx) bodyBytes
             subCtx =

@@ -45,7 +45,7 @@ import Data.Word (Word64)
 import Occam.Certificate (EarlyRejectCertifier, EarlyRejectTracker)
 import Occam.Core.Types (ResultTrace, Span (..), Statement (..))
 import Occam.Facts (ClauseTier (..), EditTier (..), ExprTier (..), editCategoryName)
-import Occam.Frontend.Diagnostic (ParseError (..))
+import Occam.Frontend.Diagnostic (OpaqueBody (..), ParseError (..))
 import Occam.Frontend.Span (ByteSpan (..))
 import Occam.Logger (Logger)
 import Occam.Metrics (MetricsStore)
@@ -334,11 +334,12 @@ shiftStatementUnit delta unit =
         { unitStatement = shiftStatement delta (unitStatement unit)
         , unitFacts = fmap (shiftStatementFacts delta) (unitFacts unit)
         , unitParseError = fmap shiftError (unitParseError unit)
+        , unitOpaqueRegions = map shiftRegion (unitOpaqueRegions unit)
         }
     where
-        shiftError err =
-            let ByteSpan start end = parseErrorSpan err
-             in err {parseErrorSpan = ByteSpan (start + delta) (end + delta)}
+        shiftError err = err {parseErrorSpan = shiftBytes (parseErrorSpan err)}
+        shiftRegion region = region {opaqueBodySpan = shiftBytes (opaqueBodySpan region)}
+        shiftBytes (ByteSpan start end) = ByteSpan (start + delta) (end + delta)
 
 shiftStatement :: Int -> Statement -> Statement
 shiftStatement delta stmt =

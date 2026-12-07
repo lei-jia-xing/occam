@@ -1,7 +1,9 @@
--- | Typed failures shared by low-level parsing, recovered units, and diagnostics.
+-- | Source-facing parser diagnostics: failures and intentionally unparsed regions.
 module Occam.Frontend.Diagnostic (
     ParseErrorKind (..),
     ParseError (..),
+    OpaqueBody (..),
+    OpaqueKind (..),
 ) where
 
 import Data.Text (Text)
@@ -21,4 +23,28 @@ data ParseError = ParseError
     , parseErrorSpan :: !ByteSpan
     , parseErrorMessage :: !Text
     }
+    deriving (Eq, Ord, Show)
+
+-- | Byte range of a body that is intentionally not parsed.
+data OpaqueBody = OpaqueBody
+    { opaqueBodySpan :: !ByteSpan
+    , opaqueBodyKind :: !OpaqueKind
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Role of a byte range retained without parsing its body grammar.
+data OpaqueKind
+    = OpaqueFunctionBody
+    | OpaqueProcedureBody
+    | OpaqueTriggerBody
+    | OpaqueEngineExpression
+    | OpaqueViewBody
+    | OpaqueCodecArgs
+    | OpaqueDoBody
+    | OpaqueTypeBody
+    | OpaqueDictionaryBody
+    | OpaqueSecretBody
+    | OpaqueSystemStmt
+    | OpaquePartitionSpec
+    | OpaqueInsertData
     deriving (Eq, Ord, Show)

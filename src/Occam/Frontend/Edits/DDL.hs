@@ -249,9 +249,11 @@ visitCreateStmt visitStmt create = do
             traverse_ visitStmt (AST.createRuleAction cr)
         AST.CreateTriggerObject ctr -> do
             traverse_ visitE (AST.createTriggerWhen ctr)
-            mapM_ visitE (AST.createTriggerExecuteArgs ctr)
-            when (ctxDialect ctx == SQLite) $
-                visitSqliteTriggerBody visitStmt (AST.createTriggerBody ctr)
+            case AST.createTriggerAction ctr of
+                AST.TriggerInvoke _ args -> mapM_ visitE args
+                AST.TriggerRawBody body ->
+                    when (ctxDialect ctx == SQLite) $
+                        visitSqliteTriggerBody visitStmt body
         AST.CreateFunctionObject cr -> do
             forM_ (AST.createRoutineParams cr) (traverse_ visitE . AST.routineParamDefault . locValue)
             visitOpaqueBodyLiteral (AST.createRoutineBody cr)
