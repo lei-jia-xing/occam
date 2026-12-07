@@ -104,10 +104,17 @@ or Home Manager, use `overlays.default` with `pkgs.occam`, or
 
 ### Arch Linux
 
-The `occam-git` source recipe is no longer maintained. Use Nix or build
-with the toolchain below. A future `occam-bin` package would use prebuilt
-[release artifacts](https://github.com/lei-jia-xing/occam/releases); no
-replacement AUR package is provided here yet.
+The [`occam-bin` recipe](packaging/aur/occam-bin/) repackages the prebuilt
+x86-64 Linux [release artifact](https://github.com/lei-jia-xing/occam/releases).
+From the cloned repository, build and install the package locally:
+
+```bash
+cd packaging/aur/occam-bin
+makepkg -si
+```
+
+The recipe is provided here; these steps do not require an AUR listing.
+The old `occam-git` source recipe is no longer maintained.
 
 ### Cabal or Stack
 
