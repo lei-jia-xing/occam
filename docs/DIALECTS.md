@@ -21,6 +21,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 
 ## 2. Modeled Dependency Semantics
 
+- **SQLite UPDATE OR IGNORE**: a constraint violation may skip one row without
+  skipping the remaining updates. The graph keeps prior values of skipped rows,
+  complete current target-row inputs (including inputs to CHECKs and generated
+  values), and relevant unique-index history. It does not infer which individual
+  rows succeed. Trigger-body conflict-policy inheritance is fenced conservatively
+  when the trigger can fire. Other `UPDATE OR` actions remain unsupported.
 - **DuckDB ASOF joins**: bare ASOF and ASOF INNER use inner matching; ASOF
   LEFT and ASOF RIGHT retain their respective outer direction. Both inputs
   and the ON or USING keys remain visible to dependency analysis. Views keep

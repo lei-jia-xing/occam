@@ -335,7 +335,7 @@ parsePostgreSQLAssignmentColumn = do
             next <- peekToken
             if next == Just delimiter then pure Nothing else Just <$> parseExpr
 
--- | Parse @UPDATE [ONLY] ... SET ... [FROM ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [RETURNING ...]@.
+-- | Parse @UPDATE [OR IGNORE] [ONLY] ... SET ... [FROM ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [RETURNING ...]@.
 parseUpdateFrom :: ByteSpan -> Maybe (Located WithClause) -> P (Located UpdateStmt)
 parseUpdateFrom start mWith = do
     _ <- expectWordCI "UPDATE"
@@ -345,6 +345,14 @@ parseUpdateFrom start mWith = do
 
 parseGeneralUpdate :: ByteSpan -> Maybe (Located WithClause) -> P (Located UpdateStmt)
 parseGeneralUpdate start mWith = do
+    orAction <- whenWordTok "OR" \orTok -> do
+        _ <- requireSupport (dmlUpdateOrIgnore . gramDml) (locSpan orTok) "UPDATE OR"
+        evalContT do
+            onWord "IGNORE" (locatedSpanning (locSpan orTok) UpdateOrIgnore)
+            forM_ ["ROLLBACK", "ABORT", "FAIL", "REPLACE"] \action ->
+                onWordTok action \tok ->
+                    throwParse ParseUnsupported (locSpan tok) "only UPDATE OR IGNORE is modeled"
+            lift (unexpectedHere "expected a SQLite UPDATE conflict action")
     multiTableUpdate <- allowSupport (dmlMultiTableUpdate . gramDml)
     (only, targets) <-
         if multiTableUpdate
@@ -373,6 +381,7 @@ parseGeneralUpdate start mWith = do
         start
         UpdateStmt
             { updateWith = mWith
+            , updateOrAction = orAction
             , updateOnly = only
             , updateTargets = targets
             , updateAssignments = assignments
@@ -578,6 +587,7 @@ parseClickHouseUpdate start mWith = do
     locatedSpanning start $
         UpdateStmt
             { updateWith = Nothing
+            , updateOrAction = Nothing
             , updateOnly = False
             , updateTargets = FromClause [L (locSpan table) tr]
             , updateAssignments = assignments

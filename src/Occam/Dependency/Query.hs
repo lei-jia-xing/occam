@@ -556,9 +556,10 @@ writeKindDataDeps session catalog key relation kind columns = case kind of
     UpdateWrite UpdateAllRows
         | null columns -> relDataWrites relation
         | otherwise -> relCardinalityWrites relation
-    UpdateWrite UpdateFilteredRows ->
+    UpdateWrite scope ->
         relCardinalityWrites relation
             `Set.union` relationColumnWriteDeps session catalog key relation columns
+            `Set.union` (if scope == UpdateSqliteIgnoreRows then relDroppedUniqueIndexes relation else Set.empty)
     MergeWrite ->
         relDataWrites relation `Set.union` relationColumnWriteDeps session catalog key relation columns
 
