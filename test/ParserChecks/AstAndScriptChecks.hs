@@ -1457,7 +1457,23 @@ clickhouseOrderCollationTests :: TestTree
 clickhouseOrderCollationTests =
     testGroup
         "ClickHouse ORDER BY COLLATE"
-        [ testCase "locale is a located string after direction and nulls, not part of the sort expression" $ do
+        [ testCase "ClickHouse bare ALL has a distinct sort form, but neighbors and quoting make column keys" $ do
+            let ordering suffix = do
+                    let sql = "SELECT s FROM t ORDER BY " <> suffix
+                    L _ stmt <- parseSingle clickhouseProfile sql
+                    case stmt of
+                        StatementQuery (L _ q) -> locValue <$> expectJust "ordering" (queryOrderBy q)
+                        other -> assertFailure (show other)
+            ordering "AlL DESCENDING NULLS FIRST LIMIT 1" >>= \case
+                OrderByClickHouseAll (L sp name) (Just SortDescending) (Just NullsFirst) -> do
+                    assertEqual "original spelling" (NamePart "AlL" False) name
+                    assertSlice "SELECT s FROM t ORDER BY AlL DESCENDING NULLS FIRST LIMIT 1" sp "AlL"
+                other -> assertFailure (show other)
+            forM_ ["all DESCENDING NULLS FIRST, s", "s, ALL", "`all`", "(all)"] $ \sql ->
+                ordering sql >>= \case
+                    OrderByExpressions {} -> pure ()
+                    other -> assertFailure ("expected ordinary term: " <> show other)
+        , testCase "locale is a located string after direction and nulls, not part of the sort expression" $ do
             let sql =
                     "SELECT label, n FROM t ORDER BY label DESCENDING NULLS FIRST COLLATE /* locale */ $loc$sv$loc$, n ASC WITH FILL FROM 0 TO 5 STEP 1;"
             stmt <- parseSingle clickhouseProfile sql
@@ -1505,9 +1521,8 @@ clickhouseOrderCollationTests =
                 , ("SELECT s FROM t ORDER BY s COLLATE 'sv' COLLATE 'de'", "COLLATE")
                 , ("SELECT s FROM t ORDER BY s WITH FILL FROM 1 COLLATE 'sv'", "COLLATE")
                 , ("SELECT s FROM t ORDER BY ALL COLLATE 'sv'", "COLLATE")
-                , ("SELECT s FROM t ORDER BY ALL.s COLLATE 'sv'", "COLLATE")
-                , ("SELECT s FROM t ORDER BY ALL || 'x' COLLATE 'sv'", "COLLATE")
-                , ("SELECT s FROM t ORDER BY ALL DESCENDING", "DESCENDING")
+                , ("SELECT s FROM t ORDER BY ALL.s COLLATE 'sv'", ".")
+                , ("SELECT s FROM t ORDER BY ALL || 'x' COLLATE 'sv'", "||")
                 , ("SELECT (s COLLATE sv) FROM t", "COLLATE")
                 , ("SELECT row_number() OVER (ORDER BY s COLLATE 'sv') FROM t", "COLLATE")
                 ]

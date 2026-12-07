@@ -827,6 +827,12 @@ visitQuery q = do
     traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.queryWith q))
     visitQueryBody (locValue (AST.queryBody q))
     traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
+    -- The native parser normalizes the disabled-mode sort key to lowercase.
+    -- No session value is assumed: keep this read as well as the projection.
+    forM_ (AST.queryOrderBy q) \case
+        L _ (AST.OrderByClickHouseAll (L sp _) _ _) ->
+            visitLocatedExpr (L sp (AST.ExprColumn (L sp (AST.Name [L sp clickHouseAllColumn]))))
+        _ -> pure ()
     forM_ (AST.queryLimit q) \(L _ lim) -> do
         visitLocatedExpr (AST.limitFirst lim)
         traverse_ visitLocatedExpr (AST.limitSecond lim)
@@ -1820,6 +1826,9 @@ isMySqlUserVarSelectInto ctx query =
                 | Just (L _ (AST.SelectIntoUserVars vars)) <- AST.selectInto sc -> not (null vars)
             _ -> False
 
+clickHouseAllColumn :: AST.NamePart
+clickHouseAllColumn = AST.NamePart "all" False
+
 -- | Extract output column lineage and condition columns for @CREATE VIEW ... AS SELECT@.
 extractViewLineage ::
     AnalysisContext ->
@@ -1917,6 +1926,8 @@ extractViewLineage ctx query mExplicitCols visitor excluded
             p4 <- maybe (Just []) (collectExprColParts ctx . locValue) (AST.selectHaving sc)
             p5 <- case AST.queryOrderBy query of
                 Just (L _ AST.OrderByAll {}) -> projectionParts
+                Just (L _ AST.OrderByClickHouseAll {}) ->
+                    ([clickHouseAllColumn] :) <$> projectionParts
                 _ ->
                     concat
                         <$> traverse (collectExprColParts ctx . locValue) (AST.queryOrderExpressions query)

@@ -112,6 +112,10 @@ data Query = Query
 data QueryOrdering
     = OrderByExpressions ![Located QueryOrderItem]
     | OrderByAll !(Maybe SortDirection) !(Maybe NullsOrder)
+    | {- | The same bare syntax can sort by the lowercase column @all@ when
+      ClickHouse disables projection-wide ordering.
+      -}
+      OrderByClickHouseAll !(Located NamePart) !(Maybe SortDirection) !(Maybe NullsOrder)
     deriving (Eq, Show)
 
 -- | A query-level sort key. Window and aggregate ORDER BY use plain 'OrderItem'.
@@ -133,7 +137,8 @@ data OrderFill = OrderFill
 
 orderingItems :: QueryOrdering -> [Located QueryOrderItem]
 orderingItems (OrderByExpressions items) = items
-orderingItems (OrderByAll _ _) = []
+orderingItems OrderByAll {} = []
+orderingItems OrderByClickHouseAll {} = []
 
 orderingHasFill :: QueryOrdering -> Bool
 orderingHasFill = any (isJust . queryOrderFill . locValue) . orderingItems

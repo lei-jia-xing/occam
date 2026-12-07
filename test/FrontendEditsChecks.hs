@@ -418,6 +418,8 @@ tests =
             forM_
                 [ "SELECT id FROM t ORDER BY id, ALL COLLATE 'de';"
                 , "SELECT id FROM t ORDER BY id COLLATE 'de', ALL;"
+                , "SELECT id FROM t ORDER BY id, ALL;"
+                , "SELECT id FROM t ORDER BY ALL DESCENDING, id;"
                 ]
                 $ \sql -> do
                     edits <- labels sql
