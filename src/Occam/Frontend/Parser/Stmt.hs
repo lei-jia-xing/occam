@@ -12,7 +12,7 @@ module Occam.Frontend.Parser.Stmt (
     parseStatement,
 ) where
 
-import Control.Monad (when)
+import Control.Monad (unless, when)
 import Data.ByteString (ByteString)
 import Data.Foldable (find)
 import Data.Maybe (isJust, isNothing)
@@ -121,7 +121,7 @@ afterWith :: Maybe (Located WithClause) -> LeadingWithDml -> ByteSpan -> ByteStr
 afterWith mWith headKind sp keyword action = do
     when (isJust mWith) do
         allowed <- asksGrammar (Set.member headKind . dmlLeadingWith . gramDml)
-        when (not allowed) $
+        unless allowed $
             throwParse
                 ParseUnsupported
                 sp

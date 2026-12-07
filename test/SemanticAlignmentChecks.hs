@@ -3,7 +3,7 @@
 -- | Six-engine live semantic alignment & backward-slice equivalence checks.
 module SemanticAlignmentChecks (tests, engineTests) where
 
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, when, (<=<))
 import Data.Aeson (Value (..))
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
@@ -252,9 +252,8 @@ windowFrameExclusionNativeTest dialect execute =
                         ]
             (parsed, _, deps, sliceSql) <- parseAndSlice dialect sql 4
             assertBool "the source and frame parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
-            if rule `elem` ["GROUP", "TIES"]
-                then assertBool "the peer-group mutation affects the exclusion" (IntSet.member 3 deps)
-                else pure ()
+            when (rule `elem` ["GROUP", "TIES"]) $
+                assertBool "the peer-group mutation affects the exclusion" (IntSet.member 3 deps)
             assertEqual "native result" (rows expected) =<< execute sql
             assertEqual "slice result" (rows expected) =<< execute sliceSql
     where
@@ -1084,7 +1083,7 @@ sqliteSemanticTests =
                     let sql = BSC.unlines (setup ++ [query])
                     (parsed, graph, _, sliceSql) <- parseAndSlice SQLite sql 12
                     let modeled = analyzeStatements (parsedInitialSession parsed) (map omitRecursiveFence (parsedUnits parsed))
-                        expected = if keepsReplace then [[Number 1]] else []
+                        expected = [[Number 1] | keepsReplace]
                     assertBool "existing PRAGMA fence remains" (graphHasGlobalBarrier graph)
                     assertBool "only the existing PRAGMA fence was removed" (not (graphHasGlobalBarrier modeled))
                     assertEqual "the modeled graph keeps REPLACE only for an affected trigger" keepsReplace $
@@ -1387,7 +1386,7 @@ duckdbSemanticTests =
                 , "SELECT 1 AS into;"
                 , "CREATE TABLE dst AS SELECT 1 AS into; SELECT \"into\" FROM dst;"
                 ]
-                \sql -> assertEqual "native alias or CTAS" [[Number 1]] =<< execDuckOrFail sql
+                (assertEqual "native alias or CTAS" [[Number 1]] <=< execDuckOrFail)
         , testCase "DuckDB FILTER without WHERE retains predicate-only writes in aggregates and windows" $ do
             let prefix =
                     BSC.unlines
@@ -2564,7 +2563,7 @@ mysqlFamilyTemporaryRollbackTests =
                             ]
                 (_, graph, deps, _) <- parseAndSlice dialect sql 7
                 assertBool "definition, committed rows and rollback remain" (all (`IntSet.member` deps) [1, 2, 6])
-                assertBool "rolled-back inserts and updates are gone" (all (not . (`IntSet.member` deps)) [4, 5])
+                assertBool "rolled-back inserts and updates are gone" (not (any (`IntSet.member` deps) [4, 5]))
                 assertEqual "known semantics need no fence" 0 (graphBarrierActions graph)
             , testCase "a temporary table created in the transaction survives empty" $ do
                 let sql =
@@ -2632,7 +2631,7 @@ mysqlFamilyTemporaryRollbackTests =
                             ]
                 (_, _, deps, _) <- parseAndSlice dialect sql 8
                 assertBool "the new definition and rollback stay" (all (`IntSet.member` deps) [5, 7])
-                assertBool "neither the old nor the new writes survive" (all (not . (`IntSet.member` deps)) [2, 6])
+                assertBool "neither the old nor the new writes survive" (not (any (`IntSet.member` deps) [2, 6]))
             , testCase "temporary MEMORY keeps its rows on rollback" $ do
                 let sql =
                         BSC.unlines
@@ -3269,7 +3268,7 @@ mariaDeleteHistoryModelTests =
                                ]
             (_, graph, kept, _) <- parseAndSlice MariaDB script 8
             assertBool "transactional history is conservatively fenced" (graphHasGlobalBarrier graph)
-            assertBool "preserve rollback in a history slice" (all (flip IntSet.member kept) [5, 6, 7])
+            assertBool "preserve rollback in a history slice" (all (`IntSet.member` kept) [5, 6, 7])
         ]
     where
         setup =
@@ -3999,15 +3998,13 @@ clickhouseOrderFillModelTests =
                     assertBool "every unit parses" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
                     assertBool "keep fill bound's insert" (IntSet.member 4 deps)
                     assertBool "leave out unrelated table" (not (IntSet.member 5 deps))
-                    if scenario == "ordinary view"
-                        then do
-                            facts <- singleUnitFacts parsed 6
-                            case [v | DefineViewOp v <- factOps facts] of
-                                [view] -> do
-                                    assertEqual "synthesized values do not have plain column lineage" [] (viewColumnLineage view)
-                                    assertBool "view retains bound source" (any readsBounds (viewSources view))
-                                other -> assertFailure (show other)
-                        else pure ()
+                    when (scenario == "ordinary view") do
+                        facts <- singleUnitFacts parsed 6
+                        case [v | DefineViewOp v <- factOps facts] of
+                            [view] -> do
+                                assertEqual "synthesized values do not have plain column lineage" [] (viewColumnLineage view)
+                                assertBool "view retains bound source" (any readsBounds (viewSources view))
+                            other -> assertFailure (show other)
               | (scenario, stmts, _) <- clickhouseOrderFillCases
               ]
         )
@@ -4241,7 +4238,7 @@ clickhousePasteNamespaceScript =
 clickhouseOptimizeDedupScript :: [ByteString] -> ByteString -> [ByteString]
 clickhouseOptimizeDedupScript omitted tailSql =
     filter
-        (\stmt -> notElem stmt omitted)
+        (`notElem` omitted)
         [ "CREATE TABLE t (p UInt8,q UInt8,k UInt8,g UInt8,payload UInt8) ENGINE=MergeTree PARTITION BY (p,q) ORDER BY k SETTINGS enable_block_number_column=1,enable_block_offset_column=1;"
         , "INSERT INTO t VALUES (1,1,1,5,10),(1,1,1,5,20),(1,2,1,5,30),(1,2,1,6,40);"
         , clickhouseDedupUpdate
@@ -4702,7 +4699,7 @@ clickhouseSemanticTests =
         , testCase "ClickHouse PASTE JOIN natively truncates and scopes comma pairing" $ do
             let run tailSql =
                     execClickHouseOrFail $
-                        BSC.unlines $
+                        BSC.unlines
                             [ "CREATE TABLE a (p UInt8) ENGINE=Memory;"
                             , "CREATE TABLE b (z UInt8) ENGINE=Memory;"
                             , "CREATE TABLE c (q UInt8) ENGINE=Memory;"

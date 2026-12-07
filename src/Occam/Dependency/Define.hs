@@ -27,7 +27,7 @@ import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable (for_)
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -285,7 +285,7 @@ installDefinedTable sid frameId session key definition unresolved copies opaqueL
 -- and cloning an earlier opaque snapshot does not make it complete.
 incompleteLikeSnapshot :: (TableLikePolicy, [RelationState]) -> Bool
 incompleteLikeSnapshot (LikeColumnSnapshot, [source]) =
-    not (isJust (relDefinition source))
+    isNothing (relDefinition source)
         || relOpaqueLike source
         || not (Set.null (relInheritParents source))
         || not (Set.null (relPartitionParents source))

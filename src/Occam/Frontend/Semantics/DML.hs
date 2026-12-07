@@ -241,7 +241,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                 let conflictAssignments = AST.insertConflictAssignments ins
                     partialConflict =
                         ctxDialect ctx == PostgreSQL
-                            && any (not . null . AST.assignmentPartialRoots . locValue) conflictAssignments
+                            && not (all (null . AST.assignmentPartialRoots . locValue) conflictAssignments)
                     -- Omit an unreferenced write target, but retain columns
                     -- and a composite old-row reference used in SET bounds.
                     reads0 =

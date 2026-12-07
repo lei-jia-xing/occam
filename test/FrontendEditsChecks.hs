@@ -1,6 +1,6 @@
 module FrontendEditsChecks (tests) where
 
-import Control.Monad (forM_)
+import Control.Monad (forM_, (>=>))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
@@ -228,7 +228,7 @@ tests =
                 sql = "WITH RECURSIVE " <> cte <> " " <> suffix <> ", s AS (SELECT 1) SELECT * FROM s;"
                 plain = "WITH RECURSIVE " <> cte <> ", s AS (SELECT 1) SELECT * FROM s;"
                 bodyLabels = ["remove-select_expression", "simplify-set_operation_left", "simplify-set_operation_right"]
-                insideBody = filter ((flip elem bodyLabels) . parserEditLabel)
+                insideBody = filter ((`elem` bodyLabels) . parserEditLabel)
             (_, edits) <- firstUnitEdits MariaDB False sql
             assertEqual "no independent projection or set arm deletion in the keyed body" [] (insideBody edits)
             (_, comparison) <- firstUnitEdits MariaDB False plain
@@ -237,7 +237,7 @@ tests =
             candidates <- traverse (applyEdit sql) removals
             assertBool
                 "remove the whole keyed CTE without dangling RESTRICT"
-                (elem "WITH RECURSIVE s AS (SELECT 1) SELECT * FROM s;" candidates)
+                ("WITH RECURSIVE s AS (SELECT 1) SELECT * FROM s;" `elem` candidates)
             forM_ candidates (assertReparses MariaDB sql "remove-cte")
         , testCase "PostgreSQL ROWS FROM keeps the group and both calls when editing arguments" $ do
             let group = "ROWS FROM (generate_series(1,1),generate_series(1,(SELECT 4)))"
@@ -296,7 +296,7 @@ tests =
                 "only the following LEFT JOIN has a removal"
                 ["LEFT JOIN c ON a.id=c.id"]
                 (map (BSC.dropWhile (== ' ') . sliceEdit sql) joins)
-            forM_ joins $ \edit -> applyEdit sql edit >>= assertReparses DuckDB sql "remove-join"
+            forM_ joins (applyEdit sql >=> assertReparses DuckDB sql "remove-join")
         , testCase "ClickHouse strict matching cannot be removed as an ordinary join" $
             forM_ ["LEFT SEMI", "RIGHT ANTI", "ANY LEFT"] $ \op -> do
                 let sql = "SELECT a.p FROM a CROSS JOIN b " <> op <> " JOIN c USING(id);"
@@ -306,7 +306,7 @@ tests =
                     "only the independent CROSS is removable"
                     [" CROSS JOIN b"]
                     (map (sliceEdit sql) removals)
-                forM_ removals $ \edit -> applyEdit sql edit >>= assertReparses ClickHouse sql "remove-join"
+                forM_ removals (applyEdit sql >=> assertReparses ClickHouse sql "remove-join")
         , testCase "ClickHouse typed query parameters are atomic and keep local binding clauses" $ do
             let parameter = "{x:FixedString(3)}"
                 sql = "SELECT " <> parameter <> " AS p, 7 AS n SETTINGS param_x='abc';"
@@ -322,8 +322,9 @@ tests =
                 (all (\e -> not (inside (parserEditStart e) || inside (parserEditEnd e))) edits)
             let projections = filter ((== "remove-select_expression") . parserEditLabel) edits
             assertEqual "both whole-projection edits remain available" 2 (length projections)
-            forM_ projections $ \e ->
-                applyEdit sql e >>= assertReparses ClickHouse sql "whole projection including parameter"
+            forM_
+                projections
+                (applyEdit sql >=> assertReparses ClickHouse sql "whole projection including parameter")
             (_, tuning) <- firstUnitEdits ClickHouse False "SELECT {x:UInt8} SETTINGS max_threads=1;"
             _ <- requireEdit "remove-settings" tuning
             let cte = "WITH c AS (SELECT {x:UInt8} AS n) SELECT n FROM c"
@@ -472,7 +473,7 @@ tests =
                         edits
                     )
                 )
-            forM_ order $ \edit -> applyEdit sql edit >>= assertReparses ClickHouse sql "remove-order_by"
+            forM_ order (applyEdit sql >=> assertReparses ClickHouse sql "remove-order_by")
         , testCase "ClickHouse PASTE JOIN protects the preceding comma and CROSS inputs" $ do
             let sql = "SELECT a.p FROM a, b CROSS JOIN c PASTE JOIN d;"
             (_, edits) <- firstUnitEdits ClickHouse False sql
@@ -565,7 +566,7 @@ tests =
                     assertBool
                         "never remove peer-key ordering"
                         ( not
-                            (any (\edit -> elem (parserEditLabel edit) ["remove-order_by", "remove-order_by_expression"]) edits)
+                            (any (\edit -> parserEditLabel edit `elem` ["remove-order_by", "remove-order_by_expression"]) edits)
                         )
                     removal <- requireEdit "remove-limit" edits
                     candidate <- applyEdit sql removal
@@ -586,7 +587,7 @@ tests =
             assertBool
                 "never remove FILL as a sort clause or list item"
                 ( not
-                    (any (\edit -> elem (parserEditLabel edit) ["remove-order_by", "remove-order_by_expression"]) edits)
+                    (any (\edit -> parserEditLabel edit `elem` ["remove-order_by", "remove-order_by_expression"]) edits)
                 )
             limit <- requireEdit "remove-limit" edits
             candidate <- applyEdit sql limit

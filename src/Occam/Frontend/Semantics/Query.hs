@@ -437,7 +437,7 @@ visitInsert ins = do
     let target@(L tblSpan tblName) = AST.insertTable ins
         partialConflict =
             ctxDialect ctx == PostgreSQL
-                && any (not . null . AST.assignmentPartialRoots . locValue) (AST.insertConflictAssignments ins)
+                && not (all (null . AST.assignmentPartialRoots . locValue) (AST.insertConflictAssignments ins))
     unless partialConflict $
         recordRelationWith (relationRef ctx tblName) tblSpan 0 Nothing False
     traverse_ (visitLocatedExpr . AST.settingValue . locValue) (AST.insertSettings ins)
@@ -1164,7 +1164,7 @@ visitTableFunction ctx fn = do
         fnArgs = map locValue (AST.functionParamArgs fn ++ AST.functionArgs fn)
         paths = extractPathsFromFunctionArgs fnArgs
         ignored = modify' (\s -> s {vsIgnoredRelationSpans = fnNameSpan : vsIgnoredRelationSpans s})
-    target <- case () of
+    case () of
         _
             | isTableGeneratorNameInCtx ctx fnName -> ignored $> Nothing
             | isExternalIOTableFuncInCtx ctx fnName
@@ -1177,7 +1177,6 @@ visitTableFunction ctx fn = do
             | otherwise -> do
                 modify' (\s -> s {vsUnmodeledRelationSpans = fnNameSpan : vsUnmodeledRelationSpans s})
                 pure Nothing
-    pure target
 
 visitRecordDefinition :: Located (NonEmpty (Located AST.FunctionRecordColumn)) -> VisitM ()
 visitRecordDefinition =
@@ -1508,8 +1507,8 @@ duckdbStructRows st
             [ WholeRowSource (relSpan usage)
             | (ref, usage) <- visitorRelations st []
             , isNothing (relAlias usage)
-            , (parts, scope) <- vsColumns st
             , let tableName = map Core.identText (Core.nameParts (Core.nameRefName ref))
+            , (parts, scope) <- vsColumns st
             , lastPart parts == lastPart tableName
             , relationVisible (relScope usage) (relFactor usage) scope (vsAliases st)
             ]
@@ -1602,7 +1601,7 @@ inputReadMode st mode = pick
             | otherwise = mode
 
 readsWholeHistory :: Core.ReadMode -> Bool
-readsWholeHistory mode = elem mode [Core.ReadMySQLTableAccess, Core.ReadMariaDBSystemTime]
+readsWholeHistory mode = mode `elem` [Core.ReadMySQLTableAccess, Core.ReadMariaDBSystemTime]
 
 -- | Deduplicated user type\/domain names collected from casts and special built-in types.
 visitorTypeNames :: VisitorState -> [Core.Name]

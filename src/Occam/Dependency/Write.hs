@@ -26,7 +26,7 @@ module Occam.Dependency.Write (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (when)
+import Control.Monad (unless, when)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
@@ -554,7 +554,7 @@ writeRelationFrom origin sid key kind columns only
                     lookupRelation (evalCatalog eval) key
         -- A view can dispatch an INSTEAD OF INSERT; it has no stored row
         -- to delete. Writes in the trigger body are independent.
-        when (not isView) $
+        unless isView $
             applyRelationWrite origin sid key kind columns only
     | otherwise = applyRelationWrite origin sid key kind columns only
 

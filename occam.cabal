@@ -141,7 +141,6 @@ library
     Occam.Frontend.AST.Expr
     Occam.Frontend.AST.Query
     Occam.Frontend.AST.Statement
-    Occam.Frontend.Diagnostic
     Occam.Frontend.Columns.Analysis
     Occam.Frontend.Columns.Assemble
     Occam.Frontend.Columns.Assemble.Build
@@ -149,6 +148,7 @@ library
     Occam.Frontend.Columns.Assemble.Target
     Occam.Frontend.Columns.Assemble.Types
     Occam.Frontend.Columns.Edits
+    Occam.Frontend.Diagnostic
     Occam.Frontend.Edits.Core
     Occam.Frontend.Edits.DDL
     Occam.Frontend.Edits.Expr
@@ -342,7 +342,7 @@ executable occam-harness
     "-with-rtsopts=-N1 -A16m"
 
   build-depends:
-    occam:occam-harness-lib,
+    occam:occam-harness-lib
 
   hs-source-dirs: app
 

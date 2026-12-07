@@ -524,9 +524,8 @@ parseDuckDBLimit = withLocated do
             when (any (`BS.isPrefixOf` raw) ["0x", "0X", "0b", "0B"]) $
                 throwParse ParseUnexpectedToken sp "DuckDB percentage LIMIT requires a decimal numeric literal here"
         atPercentSuffix =
-            (== Just (TokOperator "%")) <$> peekToken >>= \case
-                False -> pure False
-                True -> do
+            peekToken >>= \case
+                Just (TokOperator "%") -> do
                     next <- fmap locValue <$> peekTokAt 1
                     offsetOrReturning <- (||) <$> wordIsAt 1 "OFFSET" <*> wordIsAt 1 "RETURNING"
                     onConflict <- (&&) <$> wordIsAt 1 "ON" <*> wordIsAt 2 "CONFLICT"
@@ -537,6 +536,7 @@ parseDuckDBLimit = withLocated do
                             || withData
                             || next `elem` [Nothing, Just TokRParen, Just TokSemicolon]
                         )
+                _ -> pure False
 
 parseFetchClause :: SpannedToken -> P (Located FetchClause)
 parseFetchClause tok =
@@ -1947,7 +1947,7 @@ parseRowsFromAlias items ordinal = do
                         Just open -> do
                             first <- parseRowsFromNamePart
                             next <- peekToken
-                            if elem next [Just TokComma, Just TokRParen]
+                            if next `elem` [Just TokComma, Just TokRParen]
                                 then do
                                     rest <- manyWhile atComma (advanceTok *> parseRowsFromNamePart)
                                     _ <- expectTok TokRParen
@@ -1961,7 +1961,7 @@ parseRowsFromAlias items ordinal = do
         completeDefinition open alias definitions = do
             _ <- expectTok TokRParen
             let firstSpan = case definitions of L sp _ :| _ -> sp
-                incompatible msg = throwParse ParseUnexpectedToken firstSpan msg
+                incompatible = throwParse ParseUnexpectedToken firstSpan
             case items of
                 L _ child :| [] -> do
                     when (isJust (rowsFromDefinition child)) $

@@ -339,7 +339,7 @@ foldQueryExprs step q st0 =
         foldTableRef a r =
             let a1 = foldTableSource a (locValue (AST.tableRefSource r))
                 a2 = maybe a1 (foldSample a1 . locValue) (AST.tableRefSample r)
-                a3 = foldl' (\acc -> flip (step . locValue) acc) a2 (AST.tableRefSystemTimeExpressions r)
+                a3 = foldl' (flip (step . locValue)) a2 (AST.tableRefSystemTimeExpressions r)
              in foldl' foldJoin a3 (AST.tableRefJoins r)
         foldTableSource a = \case
             AST.TableSourceName _ -> a
@@ -348,7 +348,7 @@ foldQueryExprs step q st0 =
             AST.TableSourceFunction (L _ fn) -> foldFunctionCall step fn a
             AST.TableSourceRowsFrom items ->
                 foldl'
-                    (\acc -> flip (foldFunctionCall step . locValue . AST.rowsFromCall . locValue) acc)
+                    (flip (foldFunctionCall step . locValue . AST.rowsFromCall . locValue))
                     a
                     items
             AST.TableSourceSpecialFunc _ exprs -> foldl' (\acc (L _ e) -> step e acc) a exprs

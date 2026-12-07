@@ -664,7 +664,7 @@ orderByExprsSpan ctx ti = itemsSpan (exprSpan ctx ti . AST.orderExpr . locValue)
 itemsSpan :: (a -> Maybe (Int, Int)) -> [a] -> Maybe (Int, Int)
 itemsSpan itemSpan items = case (items, reverse items) of
     (firstItem : _, lastItem : _) ->
-        (,) <$> (fst <$> itemSpan firstItem) <*> (snd <$> itemSpan lastItem)
+        ((,) . fst <$> itemSpan firstItem) <*> (snd <$> itemSpan lastItem)
     _ -> Nothing
 
 visitTableRef :: (Located AST.Query -> EditM ()) -> Located AST.TableRef -> EditM ()

@@ -7,7 +7,7 @@ module ParserChecks.AstAndScriptChecks (
     realFuzzCorpusTests,
 ) where
 
-import Control.Monad (forM_)
+import Control.Monad (forM_, (>=>))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.List (isPrefixOf, sort)
@@ -1088,8 +1088,8 @@ postgresMergeActionTests =
         "PostgreSQL MERGE selector/action matrix"
         [ testCase "MATCHED and BY SOURCE allow UPDATE/DELETE/DO NOTHING" $
             forM_ [("MATCHED", True, False), ("NOT MATCHED BY SOURCE", False, True)] \(selector, matched, bySource) -> do
-                forM_ [("UPDATE SET v = 9", "UPDATE"), ("DELETE", "DELETE"), ("DO NOTHING", "NOTHING")] \(body, tag) ->
-                    accept selector matched bySource body tag
+                forM_ [("UPDATE SET v = 9", "UPDATE"), ("DELETE", "DELETE"), ("DO NOTHING", "NOTHING")] $
+                    uncurry (accept selector matched bySource)
                 forM_ ["INSERT DEFAULT VALUES", "INSERT (id) VALUES (s.id)", "INSERT invalid payload"] \body ->
                     reject selector body "INSERT"
         , testCase "bare NOT MATCHED and BY TARGET allow INSERT/DO NOTHING" $
@@ -1299,7 +1299,7 @@ clickhouseTypedParameterTests =
                 , ("SELECT {x:DateTime((SELECT 1))}", "(")
                 , ("SELECT {x:UInt8)", ")")
                 ]
-            $ \(sql, at) -> rejected clickhouseProfile ParseUnexpectedToken sql at
+            $ uncurry (rejected clickhouseProfile ParseUnexpectedToken)
         , testCase "parentheses or spacing preserve the tuple index; named fields are unaffected" $ do
             forM_ ["SELECT ({x:Tuple(UInt8)}).1", "SELECT {x:Tuple(UInt8)}. 1"] $ \sql -> do
                 L _ expr <- singleSelectExpr clickhouseProfile sql
@@ -1469,10 +1469,12 @@ clickhouseOrderCollationTests =
                     assertEqual "original spelling" (NamePart "AlL" False) name
                     assertSlice "SELECT s FROM t ORDER BY AlL DESCENDING NULLS FIRST LIMIT 1" sp "AlL"
                 other -> assertFailure (show other)
-            forM_ ["all DESCENDING NULLS FIRST, s", "s, ALL", "`all`", "(all)"] $ \sql ->
-                ordering sql >>= \case
+            forM_
+                ["all DESCENDING NULLS FIRST, s", "s, ALL", "`all`", "(all)"]
+                ( ordering >=> \case
                     OrderByExpressions {} -> pure ()
                     other -> assertFailure ("expected ordinary term: " <> show other)
+                )
         , testCase "locale is a located string after direction and nulls, not part of the sort expression" $ do
             let sql =
                     "SELECT label, n FROM t ORDER BY label DESCENDING NULLS FIRST COLLATE /* locale */ $loc$sv$loc$, n ASC WITH FILL FROM 0 TO 5 STEP 1;"
@@ -1664,10 +1666,10 @@ clickhouseLightweightDmlTests =
                     other -> assertFailure (show other)
             forM_
                 ["ALTER TABLE t UPDATE v=1 WHERE id=2 SETTINGS mutations_sync=2", "ALTER TABLE t DELETE WHERE id=2"]
-                $ \sql ->
-                    parseSingle clickhouseProfile sql >>= \case
-                        L _ (StatementAlter _) -> pure ()
-                        other -> assertFailure (show other)
+                ( parseSingle clickhouseProfile >=> \case
+                    L _ (StatementAlter _) -> pure ()
+                    other -> assertFailure (show other)
+                )
         ]
     where
         reject sql kind at = case parseScript clickhouseProfile sql of
@@ -2428,10 +2430,12 @@ postgresJsonbExistenceTests =
                 , ("SELECT doc ? (t).* FROM t;", "(t).*")
                 ]
                 \(sql, raw) -> reject postgresqlProfile sql ParseUnexpectedToken raw
-            forM_ ["SELECT count(*) ? 'x' FROM t;", "SELECT t.* ? 'x' FROM t;", "SELECT doc ? t.* FROM t;"] $ \sql ->
-                singleSelectExpr postgresqlProfile sql >>= \case
+            forM_
+                ["SELECT count(*) ? 'x' FROM t;", "SELECT t.* ? 'x' FROM t;", "SELECT doc ? t.* FROM t;"]
+                ( singleSelectExpr postgresqlProfile >=> \case
                     L _ (ExprBinary OpJsonbExists _ _) -> pure ()
                     other -> assertFailure (show other)
+                )
         ]
     where
         reject profile sql kind raw = case parseScript profile sql of

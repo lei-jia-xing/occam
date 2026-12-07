@@ -290,13 +290,13 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             AST.TableSourceValues rows -> collectValueRows depth rows acc
             AST.TableSourceFunction (L _ fn) -> collectFn depth fn acc
             AST.TableSourceRowsFrom items ->
-                Foldable.foldl' (\a -> flip (collectFn depth . locValue . AST.rowsFromCall . locValue) a) acc items
+                Foldable.foldl' (flip (collectFn depth . locValue . AST.rowsFromCall . locValue)) acc items
             AST.TableSourceSpecialFunc _ exprs -> collectLocatedExprs depth exprs acc
             AST.TableSourceParens fc -> collectFrom depth fc acc
             AST.TableSourceLateral (L _ inner) -> collectTableSource depth acc inner
 
-        collectSample depth smp acc =
-            collectLocatedExprs depth (AST.tableSampleExpressions smp) acc
+        collectSample depth smp =
+            collectLocatedExprs depth (AST.tableSampleExpressions smp)
 
         collectJoin depth acc (L _ j) =
             collectJoinTarget depth acc (AST.joinTarget j)

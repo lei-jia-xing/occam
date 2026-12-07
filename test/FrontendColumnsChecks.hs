@@ -1,6 +1,6 @@
 module FrontendColumnsChecks (tests) where
 
-import Control.Monad (forM_)
+import Control.Monad (forM_, (<=<))
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.List (find)
@@ -334,10 +334,11 @@ assembleColumnsTests =
                         <> "INSERT INTO a VALUES (1,2); INSERT INTO b VALUES (1,3);"
                         <> "SELECT * FROM a RIGHT SEMI JOIN b USING(id);"
             (_, targets) <- parseAndAssemble ClickHouse sql
-            forM_ ["a_value", "b_value"] $ \col ->
-                assertEqual "projected column is exposed" (Just "column-star-projection")
-                    . targetBlocked
-                    =<< findTarget targets col
+            forM_
+                ["a_value", "b_value"]
+                ( assertEqual "projected column is exposed" (Just "column-star-projection") . targetBlocked
+                    <=< findTarget targets
+                )
         , testCase "ClickHouse JOIN strictness keeps explicit physical columns under an alias list" $ do
             let sql =
                     "CREATE TABLE a(id UInt8, p UInt8, unused UInt8) ENGINE=Memory;"
@@ -363,10 +364,12 @@ assembleColumnsTests =
                             <> "OPTIMIZE TABLE t FINAL DEDUPLICATE BY k,g; SELECT count() FROM t;"
                 (units, targets) <- parseAndAssemble ClickHouse sql
                 assertEqual "all statements parse" (replicate (length units) Nothing) (map unitParseError units)
-                forM_ ["g", "payload"] $ \name ->
-                    assertEqual "scoped storage operation protects this column" (Just "column-unknown-source")
+                forM_
+                    ["g", "payload"]
+                    ( assertEqual "scoped storage operation protects this column" (Just "column-unknown-source")
                         . targetBlocked
-                        =<< findTarget targets name
+                        <=< findTarget targets
+                    )
                 assertEqual "unrelated table remains editable" Nothing . targetBlocked
                     =<< findTarget targets "unused"
         , testCase
@@ -404,10 +407,11 @@ assembleColumnsTests =
                         <> "SELECT l.k,r.z FROM (SELECT k FROM a) l "
                         <> "PASTE JOIN (SELECT z,b_rank FROM b ORDER BY 2) r;"
             (_, targets) <- parseAndAssemble ClickHouse sql
-            forM_ ["a_unused", "b_rank"] $ \name ->
-                assertEqual "positional source is fenced" (Just "column-dependent-object")
-                    . targetBlocked
-                    =<< findTarget targets name
+            forM_
+                ["a_unused", "b_rank"]
+                ( assertEqual "positional source is fenced" (Just "column-dependent-object") . targetBlocked
+                    <=< findTarget targets
+                )
         , testCase "ClickHouse PASTE JOIN disables local projection bundles that shift an ordinal sort" $ do
             let sql op =
                     "CREATE TABLE a(p UInt8) ENGINE=Memory;"
@@ -602,10 +606,12 @@ mariaDBHistoryCutoffColumnsTests =
                 =<< findTarget targets "cutoff"
         , testCase "a nested star's shape" $ do
             targets <- isolateCutoff "SELECT cutoff FROM (SELECT * FROM cfg) AS s"
-            forM_ ["cutoff", "padding"] $ \name ->
-                assertEqual "nested star still protects every position" (Just "column-star-projection")
+            forM_
+                ["cutoff", "padding"]
+                ( assertEqual "nested star still protects every position" (Just "column-star-projection")
                     . targetBlocked
-                    =<< findTarget targets name
+                    <=< findTarget targets
+                )
         ]
     where
         isolateCutoff query = do

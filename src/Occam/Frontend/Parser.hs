@@ -13,6 +13,7 @@ module Occam.Frontend.Parser (
 
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
+import Data.Char (isAsciiUpper, isDigit)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, isNothing)
 import Data.Text (Text)
@@ -134,7 +135,7 @@ pipesMode profile raw
     | otherwise = PipesAsOr
     where
         modes = map (T.toUpper . T.strip) (T.splitOn "," raw)
-        modeChar c = ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_'
+        modeChar c = isAsciiUpper c || isDigit c || c == '_'
         -- MariaDB's compatibility modes additionally imply PIPES_AS_CONCAT.
         concatModes =
             ["PIPES_AS_CONCAT", "ANSI"]

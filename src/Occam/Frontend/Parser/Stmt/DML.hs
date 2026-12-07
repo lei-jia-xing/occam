@@ -720,7 +720,7 @@ parseDmlLimit =
         -- a clause boundary or a non-name expression keyword as the count.
         -- OFFSET and RETURNING are nonreserved identifiers in MySQL.
         isCountBoundary maria token =
-            maybe False blocks (wordRaw <$> unquotedWord token)
+            maybe False (blocks . wordRaw) (unquotedWord token)
             where
                 blocks name =
                     wordIn
@@ -789,12 +789,13 @@ parseMergeClause = withLocated do
     restrictActions <- asksGrammar (dmlMergeRestrictActions . gramDml)
     matched <- isNothing <$> matchWordCI "NOT"
     _ <- expectWordCI "MATCHED"
-    bySource <- fmap (fromMaybe False) $ whenWordTok "BY" \tok -> do
-        when (restrictActions && matched) $
-            throwParse ParseUnexpectedToken (locSpan tok) "BY SOURCE/TARGET requires WHEN NOT MATCHED"
-        evalContT do
-            onWord "SOURCE" (pure True)
-            lift (expectWordCI "TARGET" $> False)
+    bySource <-
+        fromMaybe False <$> whenWordTok "BY" \tok -> do
+            when (restrictActions && matched) $
+                throwParse ParseUnexpectedToken (locSpan tok) "BY SOURCE/TARGET requires WHEN NOT MATCHED"
+            evalContT do
+                onWord "SOURCE" (pure True)
+                lift (expectWordCI "TARGET" $> False)
     condition <- whenWord "AND" parseExpr
     _ <- expectWordCI "THEN"
     -- MATCHED and NOT MATCHED BY SOURCE have a target row; NOT MATCHED

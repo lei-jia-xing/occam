@@ -352,7 +352,7 @@ dumpDependencyGraph dialect inputFile root = do
     (statements, graph, barriers) <- readDependencySnapshot dialect inputFile
     forM_ root \sid -> requireStatement "root" sid statements
     let visible =
-            maybe (IntMap.keysSet statements) (\sid -> backwardSliceFast sid graph) root
+            maybe (IntMap.keysSet statements) (`backwardSliceFast` graph) root
                 `IntSet.intersection` IntMap.keysSet statements
         -- Numeric statement IDs never contain any input text.
         nodeId sid = "s" <> T.pack (show sid)

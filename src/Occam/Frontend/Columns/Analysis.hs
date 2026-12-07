@@ -222,7 +222,7 @@ analyzeFacts mPreParsed source unit facts =
         needsInsert = any isInsertWriteOp (Core.factOps sem) || hasUnknownDml
         needsStar =
             any (null . Core.readColumns) readsList
-                && (BS.elem 42 raw || any (\w -> hasAsciiWord w raw) ["TABLE", "NATURAL", "SEMI", "ANTI"])
+                && (BS.elem 42 raw || any (`hasAsciiWord` raw) ["TABLE", "NATURAL", "SEMI", "ANTI"])
         parsed
             | not (needsCreateParse || needsInsert || needsStar) = Nothing
             | Just pp <- mPreParsed = Just (ppProfile pp, ppRules pp, ppTokens pp, ppAst pp, source, 0)

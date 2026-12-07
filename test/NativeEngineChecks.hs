@@ -182,8 +182,9 @@ contractTests =
         [ testCase "strict mode cannot be filtered or listed" do
             assertEqual "ordinary selections unchanged" (Right False) (selectNative ["-p", "parser"])
             assertEqual "strict entry point" (Right True) (selectNative ["--native"])
-            forM_ [["--native", "-p", "parser"], ["--list-tests", "--native"]] \args ->
-                assertBool "narrow selection rejected" (isLeft (selectNative args))
+            forM_
+                [["--native", "-p", "parser"], ["--list-tests", "--native"]]
+                (assertBool "narrow selection rejected" . isLeft . selectNative)
         , testCase "missing and empty required groups are errors" do
             forM_ [Nothing, Just (testGroup "empty" [])] \group -> do
                 result <- try (requireStage "test engine syntax" group) :: IO (Either SomeException (TestTree, Int))

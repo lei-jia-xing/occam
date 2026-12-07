@@ -44,7 +44,7 @@ import Data.Aeson.Key qualified as AesonKey
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Aeson.Types (Parser)
 import Data.ByteString (ByteString)
-import Data.Char (toLower)
+import Data.Char (isDigit, toLower)
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -617,7 +617,7 @@ parseSliceRequest input = case break (== ':') input of
 positiveStatementId :: String -> Maybe Int
 positiveStatementId raw
     | not (null raw)
-    , all (\c -> c >= '0' && c <= '9') raw
+    , all isDigit raw
     , Just n <- readMaybe raw :: Maybe Integer
     , n > 0 && n <= toInteger (maxBound :: Int) =
         Just (fromInteger n)
