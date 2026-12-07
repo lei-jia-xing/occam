@@ -1,6 +1,8 @@
 cabal-version: 3.0
 name: occam
-version: 0.1.0.0
+-- x-release-please-start-version
+version: 0.1.0
+-- x-release-please-end
 synopsis: A Dependency-Aware Minimizer for Multi-Statement SQL
 description: Occam is a state- and dependency-aware test case reducer for fuzz-generated multi-statement SQL using external interestingness predicates.
 license: MIT

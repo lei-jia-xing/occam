@@ -1,42 +1,79 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_call:
+    inputs:
+      tag_name:
+        type: string
+        required: true
+      release_sha:
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag (e.g. v0.1.0, required if triggering manually without a tag)'
-        required: false
-        default: ''
+        description: Existing tag to release or recover, e.g. v0.1.0
+        type: string
+        required: true
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-assets-${{ inputs.tag_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   release-linux:
+    # Use the reviewed workflow on main even when recovering an older tag.
+    if: github.ref == 'refs/heads/main'
     name: Build & Release (Linux x86_64)
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag_name }}
+      EXPECTED_SHA: ${{ inputs.release_sha }}
 
     steps:
-      - name: Checkout code
+      - name: Validate release inputs
+        run: |
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected an existing tag in vMAJOR.MINOR.PATCH format."
+            exit 1
+          fi
+          if [[ -n "$EXPECTED_SHA" && ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid Release Please commit SHA."
+            exit 1
+          fi
+
+      - name: Checkout the release tag
         uses: actions/checkout@v7
         with:
+          ref: refs/tags/${{ inputs.tag_name }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Resolve Release Tag
-        id: vars
+      - name: Verify release source
         run: |
-          if [ -n "${{ github.event.inputs.tag_name }}" ]; then
-            TAG="${{ github.event.inputs.tag_name }}"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
-          else
-            TAG="v0.0.0-$(git rev-parse --short HEAD)"
+          head=$(git rev-parse HEAD)
+          test "$head" = "$(git rev-parse "refs/tags/$TAG^{commit}")"
+          git merge-base --is-ancestor "$head" refs/remotes/origin/main || {
+            echo "::error::The release tag must point to a commit on main."
+            exit 1
+          }
+          if [[ -n "$EXPECTED_SHA" && "$head" != "$EXPECTED_SHA" ]]; then
+            echo "::error::The release tag does not match the Release Please commit."
+            exit 1
           fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Using release tag: ${TAG}"
+          version=$(awk '$1 == "version:" {print $2; exit}' occam.cabal)
+          # The first tag used SemVer before normalizing the Cabal version field.
+          if [[ "v$version" != "$TAG" && ! ( "$TAG" == v0.1.0 && "$version" == 0.1.0.0 ) ]]; then
+            echo "::error::The Cabal version does not match the release tag."
+            exit 1
+          fi
 
       - name: Set up GHC and Cabal
         uses: haskell-actions/setup@v2
@@ -62,32 +99,86 @@ jobs:
       - name: Build occam executable
         run: cabal build exe:occam --builddir=dist-newstyle/release --disable-tests --disable-benchmarks --enable-split-sections --ghc-options=-optl-Wl,--gc-sections
 
-      - name: Package Binary & Generate Checksum
+      - name: Package and check release files
         run: |
-          TAG="${{ steps.vars.outputs.tag }}"
-          BIN_PATH="$(cabal list-bin exe:occam --builddir=dist-newstyle/release)"
-          echo "Found binary at: ${BIN_PATH}"
-
+          binary=$(cabal list-bin exe:occam --builddir=dist-newstyle/release --disable-tests --disable-benchmarks --enable-split-sections --ghc-options=-optl-Wl,--gc-sections)
+          version=$(awk '$1 == "version:" {print $2; exit}' occam.cabal)
+          artifact="occam-$TAG-linux-x86_64.tar.gz"
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cp "$binary" "$stage/occam"
+          strip --strip-unneeded "$stage/occam"
+          test "$("$stage/occam" --version)" = "Occam v$version"
+          cp README.md LICENSE "$stage/"
           mkdir -p dist
-          TARBALL_NAME="occam-${TAG}-linux-x86_64.tar.gz"
-          STAGE_DIR="$(mktemp -d)"
-
-          cp "${BIN_PATH}" "${STAGE_DIR}/occam"
-          strip --strip-unneeded "${STAGE_DIR}/occam"
-          "${STAGE_DIR}/occam" --version
-          [ -f README.md ] && cp README.md "${STAGE_DIR}/"
-          [ -f LICENSE ] && cp LICENSE "${STAGE_DIR}/"
-
-          tar -czvf "dist/${TARBALL_NAME}" -C "${STAGE_DIR}" .
+          timestamp=$(git show -s --format=%ct HEAD)
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$timestamp" \
+            -czf "dist/$artifact" -C "$stage" .
           cd dist
-          sha256sum "${TARBALL_NAME}" > "${TARBALL_NAME}.sha256"
+          sha256sum "$artifact" > "$artifact.sha256"
+          sha256sum --check "$artifact.sha256"
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ steps.vars.outputs.tag }}
-          name: ${{ steps.vars.outputs.tag }}
-          generate_release_notes: true
-          files: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
+      - name: Attach verified assets before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifact="occam-$TAG-linux-x86_64.tar.gz"
+          endpoint="repos/$GITHUB_REPOSITORY/releases"
+          lookup() {
+            gh api --paginate "$endpoint?per_page=100" |
+              jq -cs --arg tag "$TAG" '
+                [.[][] | select(.tag_name == $tag)] |
+                if length > 1 then error("duplicate releases for tag") else .[0] end // false
+              '
+          }
+
+          release=$(lookup)
+          if [[ "$release" == false ]]; then
+            if [[ -n "$EXPECTED_SHA" ]]; then
+              echo "::error::Release Please did not create an accessible draft."
+              exit 1
+            fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes
+            release=$(lookup)
+          fi
+          id=$(jq -er '.id | numbers' <<< "$release")
+
+          if [[ $(jq -er '.draft | tostring' <<< "$release") == false ]]; then
+            # Do not replace or add to assets of an already published release.
+            jq -e --arg archive "$artifact" --arg checksum "$artifact.sha256" '
+              [.assets[] | select(.state == "uploaded") | .name] as $names |
+              all([$archive, $checksum][]; . as $name | $names | index($name) != null)
+            ' <<< "$release" >/dev/null || {
+              echo "::error::Published release lacks the expected asset pair. Inspect it manually."
+              exit 1
+            }
+            echo "Release $TAG already has both assets; nothing to publish."
+            exit 0
+          fi
+
+          asset_digest() {
+            printf 'sha256:%s' "$(sha256sum "dist/$1" | cut -d' ' -f1)"
+          }
+          matching_asset() {
+            jq -e --arg name "$2" --arg digest "$(asset_digest "$2")" '
+              any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)
+            ' <<< "$1" >/dev/null
+          }
+
+          for name in "$artifact" "$artifact.sha256"; do
+            release=$(gh api "$endpoint/$id")
+            if ! matching_asset "$release" "$name"; then
+              jq -e --arg name "$name" '.draft and all(.assets[]; .name != $name)' <<< "$release" >/dev/null || {
+                echo "::error::Cannot safely upload $name. Inspect conflicting assets on the draft."
+                exit 1
+              }
+              gh release upload "$TAG" "dist/$name" --repo "$GITHUB_REPOSITORY"
+            fi
+          done
+
+          release=$(gh api "$endpoint/$id")
+          if ! matching_asset "$release" "$artifact" || ! matching_asset "$release" "$artifact.sha256"; then
+            echo "::error::GitHub did not confirm both uploaded digests."
+            exit 1
+          fi
+          gh api --method PATCH "$endpoint/$id" -F draft=false --silent
