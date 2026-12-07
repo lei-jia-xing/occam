@@ -406,6 +406,15 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   suffixes to implicit global aggregation (no written `GROUP BY`) or change
   the existing grammar for mixed prefix constructs. Other dialect profiles
   reject these suffixes explicitly; their accepted forms are unchanged.
+- ClickHouse `INTERVAL` supports expression operands such as `n + 1` and
+  `a[idx]` with an explicit unit, including ClickHouse aliases like `DD` and
+  `SQL_TSI_DAY`. Larger fields such as `DECADE` belong to `EXTRACT`, not
+  this unit list. Contextual `INTERVAL` columns and calls remain ordinary
+  expressions. A leading sign or parenthesized operand that also forms an
+  ordinary expression retains the existing bounded dispatch: place compound
+  operands inside parentheses (for example `INTERVAL (1 + 2) DAY`).
+  Full dispatch for native forms such as `INTERVAL +1 * 2 DAY` and
+  `INTERVAL (1)::Int32 + 2 DAY`, plus compound string ranges, is not modeled.
 - DML: INSERT, local lightweight `UPDATE table SET ... [IN PARTITION ...] WHERE ...`
   and `DELETE FROM table [IN PARTITION ...] WHERE ...`, and separate heavyweight
   `ALTER TABLE ... UPDATE/DELETE` mutations. Lightweight statements require a

@@ -112,6 +112,7 @@ tests =
         , mysqlTableModifierModelTests
         , clickhouseMergeModelTests
         , clickhouseOrderFillModelTests
+        , clickhouseIntervalOperandModelTest
         , clickhouseLimitTiesModelTests
         , clickhouseGroupModifiersModelTests
         , clickhouseJoinStrictnessModelTests
@@ -3509,6 +3510,28 @@ clickhouseMergeModelTests =
                 [UnmodeledMergeEngineSourcesBarrier]
                 (map barrierReason (factBarriers facts))
         ]
+
+clickhouseIntervalOperandModelTest :: TestTree
+clickhouseIntervalOperandModelTest =
+    testCase "ClickHouse INTERVAL reads nested subscript, cast, and arithmetic columns" $ do
+        let sql =
+                BSC.unlines
+                    [ "CREATE TABLE src(a Array(Int32),idx UInt64,n Int32) ENGINE=Memory;"
+                    , "INSERT INTO src VALUES ([3,6],1,1);"
+                    , "ALTER TABLE src UPDATE idx=2 WHERE 1 SETTINGS mutations_sync=2;"
+                    , "CREATE TABLE noise(v Int32) ENGINE=Memory;"
+                    , "SELECT toDate('2025-01-01') + INTERVAL abs(a[idx] + n::Int32) + 1 DD AS shifted FROM src;"
+                    ]
+        (parsed, graph, deps, _) <- parseAndSlice ClickHouse sql 5
+        assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+        assertBool "no global fence substitutes for precise reads" (not (graphHasGlobalBarrier graph))
+        facts <- singleUnitFacts parsed 5
+        assertEqual
+            "operand columns only, not the interval unit or output alias"
+            [Set.fromList [Ident "a", Ident "idx", Ident "n"]]
+            [Set.fromList (readColumns r) | ReadOp r <- factOps facts]
+        assertBool "subscript-changing update is kept" (IntSet.member 3 deps)
+        assertBool "unrelated table is removed" (not (IntSet.member 4 deps))
 
 clickhouseLimitTiesViewSQL :: ByteString
 clickhouseLimitTiesViewSQL =

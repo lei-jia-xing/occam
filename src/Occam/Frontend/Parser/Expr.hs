@@ -49,6 +49,7 @@ import Data.Functor (($>))
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Vector qualified as V
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import Occam.Frontend.Lexer hiding (LiteralKind)
@@ -266,28 +267,32 @@ data InfixDesc = InfixDesc
     }
 
 peekInfix :: P (Maybe InfixDesc)
-peekInfix = runMaybeT (wordInfix <|> tokInfix)
+peekInfix = peekInfixAt 0
+
+-- | Read the same operator grammar at a relative position without consuming it.
+peekInfixAt :: Int -> P (Maybe InfixDesc)
+peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
     where
         plain op prec = InfixDesc (InfixBinary op) prec False
         predDesc kind = InfixDesc kind precCompare False
 
         wordInfix = do
-            (_, raw) <- MaybeT currentWord
+            (_, raw) <- MaybeT (wordAt offset)
             grammar <- lift (asksGrammar gramExpr)
             desc <- case find (\(w, _) -> asciiEqCI w raw) (wordTable grammar) of
                 Just (_, found) -> pure found
                 Nothing -> do
                     guard (asciiEqCI "NOT" raw)
-                    (_, nextRaw) <- MaybeT (wordAt 1)
+                    (_, nextRaw) <- MaybeT (wordAt (offset + 1))
                     (_, kind) <- MaybeT . pure $ find (\(w, _) -> asciiEqCI w nextRaw) (notWordTable grammar)
                     pure (predDesc kind)
             case infixDescKind desc of
-                InfixLike negated LikeSimilar -> guard =<< lift (wordIsAt (if negated then 2 else 1) "TO")
+                InfixLike negated LikeSimilar -> guard =<< lift (wordIsAt (offset + if negated then 2 else 1) "TO")
                 _ -> pure ()
             pure desc
 
         tokInfix = do
-            L sp tok <- MaybeT peekTok
+            L sp tok <- MaybeT (peekTokAt offset)
             exprGram <- lift (asksGrammar gramExpr)
             case tok of
                 TokOperator raw
@@ -768,11 +773,16 @@ parseWordExpr endsHere minPrec sp raw
                         finishInterval paren =<< parseOptionalAnyIntervalUnit
                     _ -> asName
                 IntervalClickHouse -> case next of
-                    Just (L litSp (TokLiteral LitString litRaw)) ->
-                        parseLiteralInterval litSp LitString litRaw (parseSimpleUnit anyIntervalUnits)
+                    Just (L litSp (TokLiteral LitString litRaw)) -> do
+                        numeric <- clickHouseNumericString litRaw
+                        if numeric
+                            then parseIntervalValue clickHouseIntervalUnits
+                            -- Keep the existing packed-string representation.
+                            -- Its inner syntax and compound TO ranges are separate.
+                            else parseLiteralInterval litSp LitString litRaw (parseSimpleUnit clickHouseIntervalUnits)
                     _ -> do
                         temporal <- clickHouseIntervalPrefix next
-                        if temporal then parseIntervalValue anyIntervalUnits else asName
+                        if temporal then parseIntervalValue clickHouseIntervalUnits else asName
             where
                 asName = parseName >>= nameSuffix
                 finishInterval inner unit = locatedSpanning sp (ExprInterval inner unit)
@@ -788,32 +798,53 @@ parseWordExpr endsHere minPrec sp raw
                 parseSimpleUnit units =
                     fmap (\(tok, unit) -> L (locSpan tok) unit) <$> matchAnyWordCI units
 
-        -- ClickHouse permits bare INTERVAL and ordinary function application.
-        -- Numbers and CASE commit to the temporal form. For an otherwise
-        -- ambiguous operand check for a unit after its primary form and
-        -- explicit postfix casts. A clause such as FROM cannot be the operand, even if the next
-        -- table name is DAY. No expression is parsed speculatively.
+        -- After an operand name, a unit, postfix, or operator cannot follow
+        -- an implicit alias of the column INTERVAL. Commit there and let
+        -- Pratt parse the operand once, including its nested expressions.
+        -- A clause such as FROM still belongs to the surrounding statement.
         clickHouseIntervalPrefix = \case
-            Just (L _ (TokLiteral LitNumber _)) -> pure True
-            Just tok
-                | Just rawWord <- headWordOf (locValue tok)
-                , asciiEqCI "CASE" rawWord ->
-                    pure True
+            Just (L _ (TokLiteral _ _)) -> pure True
+            Just (L _ TokLBrace) -> pure True
+            Just wt@(L _ (TokWord _))
+                | maybe False (asciiEqCI "AS") (headWordOf (locValue wt)) -> pure False
+                | maybe False (asciiEqCI "CASE") (headWordOf (locValue wt)) -> pure True
                 | otherwise -> do
-                    allowed <- case locValue tok of
-                        TokWord _
-                            | Just rawWord <- headWordOf (locValue tok)
-                            , wordIn ["CAST", "TRY_CAST", "ARRAY"] rawWord ->
-                                pure True
-                            | otherwise -> tokenStartsBareAliasP (Just tok)
-                        _ -> pure True
+                    allowed <-
+                        if maybe False (wordIn ["CAST", "TRY_CAST", "ARRAY", "EXISTS"]) (headWordOf (locValue wt))
+                            then pure True
+                            else tokenStartsBareAliasP (Just wt)
                     if allowed
-                        then intervalOperandEnd 1 >>= maybe (pure False) intervalUnitAt
+                        then do
+                            unit <- clickHouseUnitAt 2
+                            continuation <- fmap locValue <$> peekTokAt 2
+                            case continuation of
+                                Just tok | tok `elem` [TokLParen, TokLBracket, TokDot, TokDoubleColon, TokDotColon] -> pure True
+                                Just (TokLiteral _ _) -> pure True
+                                _ -> if unit then pure True else isJust <$> peekInfixAt 2
                         else pure False
-            Nothing -> pure False
-            where
-                intervalUnitAt offset =
-                    maybe False (wordIn anyIntervalUnits . snd) <$> wordAt offset
+            -- A sign, parentheses or brackets can also continue the column
+            -- or function named INTERVAL. Keep the bounded primary/postfix
+            -- discrimination for these genuinely overlapping prefixes.
+            Just (L _ tok)
+                | tok `elem` [TokPlus, TokMinus, TokLParen, TokLBracket] ->
+                    intervalOperandEnd 1 >>= maybe (pure False) clickHouseUnitAt
+            _ -> pure False
+
+        clickHouseUnitAt offset =
+            maybe False (wordIn clickHouseIntervalUnits . snd) <$> wordAt offset
+
+        -- The engine gives a quoted number the expression form, not the
+        -- packed-string form. Recognize the simple numeric payload with the
+        -- existing lexer; escaped/compound payloads keep their original path.
+        clickHouseNumericString rawString = do
+            profile <- gets psProfile
+            let lexed = lexSQL profile (BS.dropEnd 1 (BS.drop 1 rawString))
+                tokens = filter (not . isTriviaToken) (map locValue (V.toList (lexTokens lexed)))
+            pure $
+                isNothing (lexError lexed) && case tokens of
+                    [TokLiteral LitNumber _] -> True
+                    [sign, TokLiteral LitNumber _] -> sign == TokPlus || sign == TokMinus
+                    _ -> False
 
         parseOptionalPgIntervalUnit =
             matchAnyWordCI pgIntervalUnits >>= \case
@@ -895,6 +926,24 @@ parseWordExpr endsHere minPrec sp raw
             , "MILLENNIUM"
             , "MILLENNIA"
             ]
+
+-- ClickHouse v26.11.11.13-stable, src/Parsers/parseIntervalKind.cpp.
+-- This is not the EXTRACT field grammar, which also has DECADE and larger units.
+clickHouseIntervalUnits :: [ByteString]
+clickHouseIntervalUnits =
+    concat
+        [ ["NANOSECOND", "NANOSECONDS", "SQL_TSI_NANOSECOND", "NS"]
+        , ["MICROSECOND", "MICROSECONDS", "SQL_TSI_MICROSECOND"]
+        , ["MILLISECOND", "MILLISECONDS", "SQL_TSI_MILLISECOND", "MS"]
+        , ["SECOND", "SECONDS", "SQL_TSI_SECOND", "SS", "S"]
+        , ["MINUTE", "MINUTES", "SQL_TSI_MINUTE", "MI", "N"]
+        , ["HOUR", "HOURS", "SQL_TSI_HOUR", "HH", "H"]
+        , ["DAY", "DAYS", "SQL_TSI_DAY", "DD", "D"]
+        , ["WEEK", "WEEKS", "SQL_TSI_WEEK", "WK", "WW"]
+        , ["MONTH", "MONTHS", "SQL_TSI_MONTH", "MM", "M"]
+        , ["QUARTER", "QUARTERS", "SQL_TSI_QUARTER", "QQ", "Q"]
+        , ["YEAR", "YEARS", "SQL_TSI_YEAR", "YYYY", "YY"]
+        ]
 
 {- | End offset and comma shape of one delimited lookahead group. No
 expressions are parsed or rolled back to classify this prefix.
