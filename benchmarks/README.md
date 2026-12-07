@@ -285,6 +285,36 @@ the same optimum. A fresh exact search required 255. These synthetic
 measurements exclude the original preflight and final validation and use
 byte-exact cached verdicts under one deterministic predicate.
 
+### Paired order-sensitivity witness
+
+```bash
+cabal build exe:occam
+python3 benchmarks/order_sensitivity/run.py "$(cabal list-bin exe:occam)" "$(mktemp -d)/paired"
+```
+
+This opt-in companion to `--external-search-eval` asks a different question:
+can a legal input permutation change the checkpoint when **every deletion
+mask** has the same cost and oracle answer? Two tiny scripts permute eight
+equal-sized integer updates. The external predicate starts a fresh SQLite
+database with `a.x = 0` and accepts only one integer row equal to 1.
+Occam parses the scripts as PostgreSQL; the updates also run in SQLite,
+which is the only database the predicate actually executes.
+
+The runner verifies all 256 pairs by statement ID, measuring actual bytes and
+typed SQLite results. It computes the 27-byte minimum in this finite deletion
+domain independently of Occam. Then it runs default search and the existing
+`ranked` option for both inputs, with one worker, statement deletion only,
+and a 24-physical-call cap. The cap includes baseline and validation.
+The report keeps the SQL checkpoints, CLI statistics, and independently logged
+oracle calls; it checks verdicts and work accounting, not a fixed winner.
+
+On Occam `c7f4d10` with SQLite 3.53.1, default search returned 108 and 216 bytes in 10 and
+14 calls respectively, **before** reaching the cap. Ranked found 27 bytes in
+both orders, in 8 calls each. This is an existence witness for order sensitivity,
+not a corpus-wide recommendation or a claim that ranked always finds the
+optimum. Wall times include external process startup; use byte sizes and call
+counts for this comparison.
+
 ### Resuming exact search from disk
 
 Run `cabal run bench:occam-bench -- --resume-eval /tmp/resume.json`.
