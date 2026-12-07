@@ -481,6 +481,8 @@ eventMatches :: DmlTag -> TriggerEvent -> Bool
 eventMatches tag event =
     case (tag, event) of
         (TagInsert, TriggerInsert) -> True
+        -- Match the written SET names; different names for the same
+        -- SQLite rowid do not make these filters equivalent.
         (TagUpdate columns, TriggerUpdate triggerColumns) ->
             null columns
                 || null triggerColumns
@@ -575,6 +577,16 @@ applyRelationWrite origin sid key kind columns only = do
         insteadOf = [triggerKey | (triggerKey, trigger) <- matching, triggerStateTiming trigger == TriggerInsteadOf]
         isView = relKind relation `elem` [ViewRelation, MaterializedViewRelation]
         suppressOriginal = isView && not (null insteadOf)
+        -- The current inline model does not bind NEW/OLD column reads.
+        -- A matching UPDATE OF can observe the entire row before the write
+        -- (including columns not mentioned by the outer assignment).
+        triggerInputDeps
+            | UpdateWrite _ <- kind
+            , any (any isUpdateOf . triggerStateEvents . snd) matching =
+                relationReadDeps session catalog key ReadData [] only
+            | otherwise = Set.empty
+        isUpdateOf (TriggerUpdate (_ : _)) = True
+        isUpdateOf _ = False
         signature = writeSignature kind columns
     -- The outer OR action overrides conflict policies in SQLite trigger
     -- bodies. The inline event model does not carry that inherited policy.
@@ -601,7 +613,7 @@ applyRelationWrite origin sid key kind columns only = do
             evalDeps =
                 addTouches
                     (relationTouchKeys key)
-                    (addDeps (relationWriteDeps session catalog key kind columns) evalMarked)
+                    (addDeps (relationWriteDeps session catalog key kind columns `Set.union` triggerInputDeps) evalMarked)
          in if suppressOriginal
                 then evalDeps
                 else

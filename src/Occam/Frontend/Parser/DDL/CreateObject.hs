@@ -21,6 +21,7 @@ import Data.ByteString (ByteString)
 import Data.Foldable (traverse_)
 import Data.Functor (($>))
 import Data.HashSet qualified as HashSet
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Occam.Frontend.AST.DDL
@@ -37,6 +38,7 @@ import Occam.Frontend.Parser.DDL.CreateTable (
     parseTableOption,
     parseTableOptionList,
  )
+import Occam.Frontend.Parser.Dialect.SQLite (sqliteReservedNameWords)
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query
 import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan, spanIsEmpty, spanStart)
@@ -759,9 +761,7 @@ parseMySQLTrigger style flags definer = do
         expectWordsCI ["NOT", "EXISTS"]
     name <- parseName
     timing <- required "expected BEFORE or AFTER" ["BEFORE", "AFTER"]
-    event <- required "expected INSERT, UPDATE or DELETE" ["INSERT", "UPDATE", "DELETE"]
-    when (locValue event == "UPDATE") $
-        rejectExtendedEvent "OF" "UPDATE OF"
+    event <- parseTriggerEvent style
     rejectExtendedEvent "OR" "multiple OR"
     _ <- expectWordCI "ON"
     table <- parseName
@@ -814,6 +814,36 @@ parseMySQLTrigger style flags definer = do
             peekTok >>= \case
                 Just (L sp TokDot) -> throwParse ParseUnexpectedToken sp "trigger order requires an unqualified name"
                 _ -> Just <$> locatedSpanning (locSpan tok) (mk anchor)
+
+parseTriggerEvent :: TriggerBodyStyle -> P (Located CreateTriggerEvent)
+parseTriggerEvent style = withLocated $ evalContT do
+    onWord "INSERT" (pure CreateTriggerInsert)
+    onWord "DELETE" (pure CreateTriggerDelete)
+    onWord "UPDATE" do
+        columns <- whenWordTok "OF" \tok -> case style of
+            TriggerBodySqliteBeginEnd ->
+                (:|) <$> sqliteEventColumn <*> manyPrefix (matchTok TokComma) sqliteEventColumn
+            TriggerBodyMySQL ->
+                throwParse ParseUnexpectedToken (locSpan tok) "UPDATE OF is not a MySQL trigger event"
+            _ ->
+                throwParse
+                    ParseUnsupported
+                    (locSpan tok)
+                    "UPDATE OF trigger events are not modeled for this dialect"
+        pure (maybe CreateTriggerUpdate CreateTriggerUpdateOf columns)
+    unless (mysqlFamilyTriggerHeader style) $
+        onWordTok "TRUNCATE" \tok -> do
+            _ <- requireSupport (objTriggerTruncate . gramObjects) (locSpan tok) "TRUNCATE trigger event"
+            pure CreateTriggerTruncate
+    lift (unexpectedHere "expected a trigger event")
+    where
+        sqliteEventColumn =
+            peekTok >>= \case
+                Just (L sp (TokLiteral LitString raw)) -> advanceTok $> L sp (NamePart raw True)
+                Just (L sp (TokWord wt))
+                    | isNothing (wordQuote wt) && Set.member (asciiUpperBS (wordRaw wt)) sqliteReservedNameWords ->
+                        throwParse ParseUnexpectedToken sp "expected a column name in SQLite UPDATE OF"
+                _ -> parseNamePart
 
 parseRawTriggerBody :: P TriggerAction
 parseRawTriggerBody = do
@@ -892,24 +922,17 @@ parseCreateTrigger triggerBody = do
             _ <- parseNamePart
             more <- (||) <$> wordIsCurrent "OLD" <*> wordIsCurrent "NEW"
             when more parseTriggerReferencing
-        parseTriggerEvents acc =
-            matchAnyWordCI ["INSERT", "UPDATE", "DELETE", "TRUNCATE"] >>= \case
-                Nothing -> unexpectedHere "expected a trigger event"
-                Just (L sp _, eventWord) -> do
-                    when (asciiEqCI "TRUNCATE" eventWord) $
-                        void (requireSupport (objTriggerTruncate . gramObjects) sp "TRUNCATE trigger event")
-                    when (asciiEqCI "UPDATE" eventWord) $
-                        void $
-                            whenWord "OF" (unexpectedHere "UPDATE OF trigger events are not supported")
-                    matchWordCI "OR" >>= \case
-                        Just orTok -> do
-                            _ <-
-                                requireSupport
-                                    (objTriggerMultiEvent . gramObjects)
-                                    (locSpan orTok)
-                                    "multiple OR trigger events"
-                            parseTriggerEvents (L sp eventWord : acc)
-                        Nothing -> pure (reverse (L sp eventWord : acc))
+        parseTriggerEvents acc = do
+            event <- parseTriggerEvent triggerBody
+            matchWordCI "OR" >>= \case
+                Just orTok -> do
+                    _ <-
+                        requireSupport
+                            (objTriggerMultiEvent . gramObjects)
+                            (locSpan orTok)
+                            "multiple OR trigger events"
+                    parseTriggerEvents (event : acc)
+                Nothing -> pure (reverse (event : acc))
 
 data RoutineAcc = RoutineAcc
     { raReturns :: !(Maybe (Located TypeName))

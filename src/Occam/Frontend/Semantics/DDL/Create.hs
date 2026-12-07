@@ -844,7 +844,7 @@ triggerDefinition analyzeStmt ctx createStmt tr = do
             { Core.triggerRef = triggerRef ctx trgName tbl
             , Core.triggerTable = tbl
             , Core.triggerTiming = triggerTiming tr
-            , Core.triggerEvents = map (triggerEvent . locValue) (AST.createTriggerEvents tr)
+            , Core.triggerEvents = map (triggerEvent ctx . locValue) (AST.createTriggerEvents tr)
             , Core.triggerForEachRow = triggerForEachRow ctx tr
             , Core.triggerWhenReads = triggerWhenReads ctx tr
             , Core.triggerBody = triggerBody analyzeStmt ctx tr
@@ -873,13 +873,14 @@ triggerWhenReads ctx tr = case AST.createTriggerWhen tr of
         let visitor = runAnalysisVisitor ctx True [] [] Nothing (wrapCondQuery cond)
          in visitorReads visitor [] Core.ReadData
 
-triggerEvent :: ByteString -> Core.TriggerEvent
-triggerEvent raw = case T.toUpper (TE.decodeUtf8 raw) of
-    "INSERT" -> Core.TriggerInsert
-    "UPDATE" -> Core.TriggerUpdate []
-    "DELETE" -> Core.TriggerDelete
-    "TRUNCATE" -> Core.TriggerTruncate
-    _ -> Core.TriggerInsert
+triggerEvent :: AnalysisContext -> AST.CreateTriggerEvent -> Core.TriggerEvent
+triggerEvent ctx = \case
+    AST.CreateTriggerInsert -> Core.TriggerInsert
+    AST.CreateTriggerUpdate -> Core.TriggerUpdate []
+    AST.CreateTriggerUpdateOf columns ->
+        Core.TriggerUpdate (map (canonicalIdent ctx IdentColumn . locValue) (Foldable.toList columns))
+    AST.CreateTriggerDelete -> Core.TriggerDelete
+    AST.CreateTriggerTruncate -> Core.TriggerTruncate
 
 wrapCondQuery :: AST.Expr -> AST.Statement
 wrapCondQuery cond = AST.StatementQuery (L emptySpan (conditionQuery cond))

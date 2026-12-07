@@ -233,6 +233,20 @@ assembleColumnsTests =
                 "nested star stays visible to column editing"
                 (Just "column-star-projection")
                 (targetBlocked spare)
+        , testCase "SQLite UPDATE OF keeps the subject's column geometry protected" $ do
+            let setup =
+                    "CREATE TABLE t(x INT,pad INT); INSERT INTO t VALUES(1,2); "
+                        <> "CREATE TABLE other(noise INT,free INT); INSERT INTO other VALUES(3,4); "
+                query = "SELECT x FROM t;"
+                trigger = "CREATE TRIGGER tr AFTER UPDATE OF x,missing ON t BEGIN SELECT OLD.x; END; "
+            (_, noTrigger) <- parseAndAssemble SQLite (setup <> query)
+            assertEqual "padding is ordinarily removable" Nothing . targetBlocked =<< findTarget noTrigger "pad"
+            (units, targets) <- parseAndAssemble SQLite (setup <> trigger <> query)
+            assertEqual "no parse failures obscure this test" (replicate 6 Nothing) (map unitParseError units)
+            assertEqual "trigger target keeps column geometry" (Just "column-dependent-object") . targetBlocked
+                =<< findTarget targets "pad"
+            assertEqual "unrelated table is still editable" Nothing . targetBlocked
+                =<< findTarget targets "free"
         , testCase "explicit bundle forms exact joint sites" do
             let sql =
                     "CREATE TABLE t(a INT, b INT);\nINSERT INTO t(a, b) VALUES (1, 10), (3, 20);\nSELECT a FROM t ORDER BY a;"

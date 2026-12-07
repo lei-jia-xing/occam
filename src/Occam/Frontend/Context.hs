@@ -260,6 +260,7 @@ unquoteNamePart (AST.NamePart raw quoted)
         (Just ('"', _), Just (interior, '"')) -> T.replace "\"\"" "\"" interior
         (Just ('`', _), Just (interior, '`')) -> T.replace "``" "`" interior
         (Just ('[', _), Just (interior, ']')) -> interior
+        (Just ('\'', _), Just (interior, '\'')) -> T.replace "''" "'" interior
         _ -> text
     where
         text = TE.decodeUtf8 raw
