@@ -554,14 +554,32 @@ SQL whose blocks can also be fed directly to the real engine CLIs.
 
 ### Coverage ledger
 
-PostgreSQL (`libpg_query` 18.0.0), DuckDB (`libduckdb` 1.5.5), and SQLite
-(`direct-sqlite`) run in-process inside `occam-test`. When run inside
-`nix develop .#syntax` (or `make syntax-check`), ClickHouse (`26.8.7.19-lts`
-via `clickhouse format --multiquery`), MySQL (`8.4.11` `mysqld` via
-`dlopen libmariadb.so.3` and `mysql` CLI), and MariaDB (`11.4.13` `mariadbd`
-via `dlopen libmariadb.so.3` and `mariadb` CLI) also run live against seeds,
-fuzz corpus cases, regression cases, and differential fuzz properties with zero
-Dockerfiles and zero test-oracle linkage in production binaries.
+`make parser-check` runs the engine-free frontend/AST/corpus checks.
+`nix develop .#syntax --command make syntax-check` runs the required
+six-dialect conformance suite. `make syntax-check` inside an already
+configured shell runs the same strict checks; it does not choose a fallback
+environment. Without Make, use
+`cabal test occam-test --test-options=--native --test-show-details=direct`.
+
+Strict mode probes each oracle and reports the versions actually observed,
+then runs unfiltered syntax and semantic stages with required case counts.
+A missing or unusable oracle, failed startup or probe, unknown version, or
+empty required group fails the run. PostgreSQL syntax uses real
+`libpg_query` parser output; PostgreSQL semantic cases check Occam's model
+and graph, not execution against a PostgreSQL server. The semantic cases for
+SQLite, DuckDB, ClickHouse, MySQL, and MariaDB execute natively. No engine
+version override or version-switching grammar is implied by this test entry
+point.
+
+The preflight uses in-process `direct-sqlite` and `libduckdb`, `libpg_query`,
+`clickhouse format` and `clickhouse local`, and isolated socket-only
+MySQL/MariaDB servers and clients. The existing `.#syntax` shell provides
+those tools on Linux. For local binaries use the usual overrides:
+`OCCAM_PG_QUERY_LIB`, `OCCAM_DUCKDB_LIB`, `OCCAM_CLICKHOUSE_BIN`,
+`OCCAM_MYSQLD_BIN`, `OCCAM_MYSQL_CLIENT_BIN`, `OCCAM_MARIADBD_BIN`,
+`OCCAM_MARIADB_CLIENT_BIN`, and `OCCAM_MARIADB_INSTALL_DB_BIN` as needed.
+The general `make test` target still includes existing product tests that
+use SQLite and DuckDB, separate from the engine-free parser target.
 
 | Dialect | Representative branches covered | Explicitly not yet covered |
 | --- | --- | --- |
@@ -571,7 +589,7 @@ Dockerfiles and zero test-oracle linkage in production binaries.
 | SQLite | `STRICT` table; shared partial index; `ALTER ADD`/`DROP`/`RENAME COLUMN`; upsert + `RETURNING`; opaque trigger body; `PRAGMA`/`ATTACH`/`DETACH`/`VACUUM`/`REINDEX`; `BEGIN IMMEDIATE` + savepoints; window aggregates + `FILTER`; recursive CTE; comma vs `OFFSET` limits; bracket vs double-quote + UTF-8/blob lexical; shared view | virtual tables/FTS (deliberately excluded until optional build features are verified); `RIGHT`/`FULL` joins |
 | DuckDB | `CREATE MACRO`, `CREATE OR REPLACE` table/macro/type (`ENUM`, `STRUCT`, `UNION`, alias); `SET` (`SESSION`/`GLOBAL`/`TO`/bare keywords); shared view; `INSERT`/`DELETE`/`UPDATE ... FROM ... RETURNING`; `FROM`-first query; `PIVOT`; `QUALIFY`; `ASOF RIGHT JOIN`; `* EXCLUDE`/`* REPLACE`; list comprehensions (`[x FOR x IN xs IF ...]`); `SUMMARIZE`/`DESCRIBE`; `VACUUM (ANALYZE)`; `ATTACH`/`DETACH`/`PRAGMA`/`PREPARE`/`EXECUTE`/`DEALLOCATE`; `COPY`; `GROUPING SETS`; `GROUP_CONCAT`; nested block comments, dollar/E lexical, sequence/merge/upsert/rename/CTE/limits | temporal/ASOF edge variants |
 | ClickHouse | MergeTree with projection/TTL (`TTL d + INTERVAL ...`)/settings; `MATERIALIZED`/`ALIAS` generated columns; `CREATE [OR REPLACE] FUNCTION` lambda; materialized view `TO`; `INSERT ... SELECT` & `INSERT ... FORMAT`/`SETTINGS`; `ALTER ... UPDATE`/`DELETE`; `OPTIMIZE ... FINAL`; `EXCHANGE TABLES`; `EXISTS`; `DROP DICTIONARY ... ON CLUSTER`; `FROM`-first query; `PREWHERE`/`ARRAY JOIN`/`SETTINGS`/`WITH TOTALS`/`LIMIT BY`/`FORMAT`; `* EXCEPT`/`* REPLACE`; `FILTER`; `.:` typed path cast; `arrayMap` lambda; `GLOBAL`/`ANY`/`ANTI`/`SEMI`/`ASOF` joins; `GROUPING SETS` and trailing select-list comma; `DETACH`/`ATTACH`; UTF-8/cast/bare select; `DISTINCT ON`, `QUALIFY`, view | JSON/Dynamic options |
-| Curated rejects | `DELIMITER;`; malformed `ALTER ... DROP KEY`; `BEFORE SELECT` trigger; missing routine body; `BEGIN FOOBAR`; ClickHouse `DROP MATERIALIZED VIEW`; SQLite `DELETE ... USING`; MySQL `INSERT ... RETURNING`; DuckDB `SAVEPOINT`, `SET LOCAL`, and `CREATE OR REPLACE TYPE IF NOT EXISTS`; PG `SET x = ALL/NULL`, `CREATE STATISTICS ... FROM ONLY t *`; MySQL `GROUP_CONCAT(... LIMIT ...)` and `PASSWORD()`; ClickHouse non-literal `SET` values; `NATURAL JOIN ... ON/USING`; non-locking `FOR UPDATE`; `CREATE TEMP POLICY`; PG multi-action `ALTER RENAME`; SQLite/MySQL and bare MariaDB `WITHIN GROUP`; `CROSS JOIN ... ON`; cross-dialect `* EXCLUDE`/`* EXCEPT`, `LIMIT ... LIMIT BY`, non-ClickHouse `WITH TOTALS`, non-MariaDB `ROW START`, PG/SQLite `INTERVAL <n> DAY`, empty `VACUUM ()`, non-DuckDB/SQLite list comprehension; Phase 3 special built-ins & transactions (invalid `NORMALIZE` forms, non-`AS` `TREAT`, numeric/quoted `EXTRACT` fields, un-escaped `SUBSTRING ... SIMILAR`, `SUBSTRING(s FOR ...)`, empty/multi-arg `TRIM`, DuckDB bare `OVERLAY`, comma `POSITION`, dangling `XMLSERIALIZE ... NO`, `XMLTABLE ... NOT NULL NULL`, empty/mixed `JSON_OBJECT`, `JSON_EXISTS` `WRAPPER`/`RETURNING`, extra-arg/`EMPTY` `JSON_VALUE`, comma `JSON_OBJECTAGG`, unsupported `JSON_ARRAYAGG`, `JSON_SCALAR ... RETURNING`, SQLite `START TRANSACTION`, unchained `COMMIT AND CHAIN`) | None — all six target engines are validated live via `occam-test` in `.#syntax` |
+| Curated rejects | `DELIMITER;`; malformed `ALTER ... DROP KEY`; `BEFORE SELECT` trigger; missing routine body; `BEGIN FOOBAR`; ClickHouse `DROP MATERIALIZED VIEW`; SQLite `DELETE ... USING`; MySQL `INSERT ... RETURNING`; DuckDB `SAVEPOINT`, `SET LOCAL`, and `CREATE OR REPLACE TYPE IF NOT EXISTS`; PG `SET x = ALL/NULL`, `CREATE STATISTICS ... FROM ONLY t *`; MySQL `GROUP_CONCAT(... LIMIT ...)` and `PASSWORD()`; ClickHouse non-literal `SET` values; `NATURAL JOIN ... ON/USING`; non-locking `FOR UPDATE`; `CREATE TEMP POLICY`; PG multi-action `ALTER RENAME`; SQLite/MySQL and bare MariaDB `WITHIN GROUP`; `CROSS JOIN ... ON`; cross-dialect `* EXCLUDE`/`* EXCEPT`, `LIMIT ... LIMIT BY`, non-ClickHouse `WITH TOTALS`, non-MariaDB `ROW START`, PG/SQLite `INTERVAL <n> DAY`, empty `VACUUM ()`, non-DuckDB/SQLite list comprehension; Phase 3 special built-ins & transactions (invalid `NORMALIZE` forms, non-`AS` `TREAT`, numeric/quoted `EXTRACT` fields, un-escaped `SUBSTRING ... SIMILAR`, `SUBSTRING(s FOR ...)`, empty/multi-arg `TRIM`, DuckDB bare `OVERLAY`, comma `POSITION`, dangling `XMLSERIALIZE ... NO`, `XMLTABLE ... NOT NULL NULL`, empty/mixed `JSON_OBJECT`, `JSON_EXISTS` `WRAPPER`/`RETURNING`, extra-arg/`EMPTY` `JSON_VALUE`, comma `JSON_OBJECTAGG`, unsupported `JSON_ARRAYAGG`, `JSON_SCALAR ... RETURNING`, SQLite `START TRANSACTION`, unchained `COMMIT AND CHAIN`) | Validated by the strict syntax stage |
 
 ## Verification
 
@@ -589,8 +607,7 @@ Dockerfiles and zero test-oracle linkage in production binaries.
   isolation, splitter boundaries/DELIMITER, and oracle-proof parity.
 - `test/FrontendSeedChecks.hs` runs the 6-dialect seed matrix (`172` cases /
   `297` units) plus bidirectional positive/invalid/cross-dialect alignment across
-  all six live engines (`libpg_query`, `libduckdb`, `direct-sqlite`, plus
-  ClickHouse 26.8, MySQL 8.4, and MariaDB 11.4 when `.#syntax` env vars are set).
+  all six required native syntax oracles in strict mode.
 - `test/SyntaxAlignmentChecks.hs` checks `benchmarks/real_fuzz_corpus/*.sql`
   across all six dialects (`71` cases total), `test/seeds/regression_cases.sql`
   (`PostgreSQL`, `DuckDB`, `SQLite`, `ClickHouse`, `MySQL`, `MariaDB`), and 49
@@ -617,5 +634,5 @@ Dockerfiles and zero test-oracle linkage in production binaries.
   dialects. The properties check statement counts, syntax, predicate
   preservation, size monotonicity, distractor removal, and fixed points.
 - Run `cabal build all --enable-tests` and
-  `make syntax-check` (or `nix develop .#syntax --command cabal test occam-test`)
-  for the full six-engine verification suite.
+  `nix develop .#syntax --command make syntax-check` for the strict
+  conformance check used in CI.

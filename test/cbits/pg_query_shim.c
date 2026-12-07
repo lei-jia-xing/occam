@@ -109,3 +109,23 @@ int occam_pg_query_parse_check(
     free_fn(res);
     return status;
 }
+
+/* Return the parse tree of the native probe so Haskell can check its version. */
+int occam_pg_query_probe_json(
+    occam_pg_query_parse_result (*parse_fn)(const char *),
+    void (*free_fn)(occam_pg_query_parse_result),
+    char *json_buf,
+    size_t json_buf_len
+) {
+    occam_pg_query_parse_result res = parse_fn("SELECT 1");
+    int status = 1;
+    if (res.error == NULL && res.parse_tree != NULL) {
+        size_t len = strlen(res.parse_tree);
+        if (len < json_buf_len) {
+            memcpy(json_buf, res.parse_tree, len + 1);
+            status = 0;
+        }
+    }
+    free_fn(res);
+    return status;
+}

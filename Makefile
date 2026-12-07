@@ -1,4 +1,4 @@
-.PHONY: all build build-check test syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder stan dhall-gen dhall-check harness-check census-check proof-check check hooks dev clean completions install-completions
+.PHONY: all build build-check test parser-check syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder stan dhall-gen dhall-check harness-check census-check proof-check check hooks dev clean completions install-completions
 
 all: build
 
@@ -11,12 +11,11 @@ build-check:
 test:
 	cabal test all
 
+parser-check:
+	cabal test occam-test --test-options='-p "/Engine-free frontend/"' --test-show-details=direct
+
 syntax-check:
-	@if [ -n "$$OCCAM_CLICKHOUSE_BIN" ] && [ -n "$$OCCAM_MYSQLD_BIN" ] && [ -n "$$OCCAM_MARIADBD_BIN" ]; then \
-		cabal test occam-test; \
-	else \
-		nix develop .#syntax --command cabal test occam-test; \
-	fi
+	cabal test occam-test --test-options=--native --test-show-details=direct
 
 bench:
 	cabal bench --benchmark-options="-p corpus --stdev 20 --timeout 5s"

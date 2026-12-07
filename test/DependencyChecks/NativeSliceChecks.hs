@@ -1,4 +1,4 @@
-module DependencyChecks.NativeSliceChecks (nativeSliceChecks) where
+module DependencyChecks.NativeSliceChecks (nativeSliceChecks, duckdbNativeSliceChecks) where
 
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
@@ -79,7 +79,14 @@ nativeSliceChecks =
                 [1]
                 [(4, "SELECT 42 AS answer;"), (7, "SELECT 42 AS answer;")]
         , sqliteForeignKeyBoundaryChecks
-        , generatedNativeSliceChecks
+        , generatedNativeSliceChecks SQLite
+        ]
+
+duckdbNativeSliceChecks :: TestTree
+duckdbNativeSliceChecks =
+    testGroup
+        "Execute DuckDB dependency slices"
+        [ generatedNativeSliceChecks DuckDB
         , testCase "DuckDB transaction rollback retains the committed value" $
             checkNativeSlice
                 DuckDB
@@ -96,66 +103,70 @@ nativeSliceChecks =
                 [(3, "SELECT 0 AS answer WHERE FALSE;")]
         ]
 
-generatedNativeSliceChecks :: TestTree
-generatedNativeSliceChecks =
+generatedNativeSliceChecks :: SQLDialect -> TestTree
+generatedNativeSliceChecks dialect =
     testGroup
         "Generated native traces"
-        [ testGroup
-            "Consecutive transactions"
-            [ testCase (show (dialect, keepFirst, keepSecond)) $
-                checkNativeSlice
-                    dialect
-                    (transactionInput keepFirst keepSecond)
-                    (transactionResult keepFirst keepSecond)
-                    [1]
-                    []
-            | dialect <- [SQLite, DuckDB]
-            , keepFirst <- [False, True]
-            , keepSecond <- [False, True]
-            ]
-        , testGroup
-            "Primary key conflict after a transaction"
-            [ testCase (show dialect) $
-                checkNativeConstraintSlice
-                    dialect
-                    [ noise
-                    , "CREATE TABLE t (x INT PRIMARY KEY);"
-                    , "BEGIN TRANSACTION;"
-                    , "INSERT INTO t VALUES (1);"
-                    , "COMMIT;"
-                    , "INSERT INTO t VALUES (1);"
-                    ]
-            | dialect <- [SQLite, DuckDB]
-            ]
-        , testCase "SQLite cascade preserves the payload of surviving children" $
-            checkNativeSlice
-                SQLite
-                [ noise
-                , "PRAGMA foreign_keys = 1;"
-                , "CREATE TABLE parent (id INT PRIMARY KEY);"
-                , "CREATE TABLE child (pid INT REFERENCES parent(id) ON DELETE CASCADE, payload INT);"
-                , "INSERT INTO parent VALUES (1), (2);"
-                , "INSERT INTO child VALUES (1, 0), (2, 0);"
-                , "UPDATE child SET payload = 42;"
-                , "DELETE FROM parent WHERE id = 1;"
-                , "SELECT payload FROM child;"
+        ( [ testGroup
+                "Consecutive transactions"
+                [ testCase (show (dialect, keepFirst, keepSecond)) $
+                    checkNativeSlice
+                        dialect
+                        (transactionInput keepFirst keepSecond)
+                        (transactionResult keepFirst keepSecond)
+                        [1]
+                        []
+                | keepFirst <- [False, True]
+                , keepSecond <- [False, True]
                 ]
-                "SELECT 42 AS payload;"
-                [1]
-                [(7, "SELECT 0 AS payload;")]
-        , testGroup
-            "SQLite savepoints with cascades and triggers"
-            [ testCase (show (reuseName, undoOuter, auditOnly)) $
-                checkNativeSlice
-                    SQLite
-                    (savepointInput reuseName undoOuter ++ [observer auditOnly])
-                    (savepointResult undoOuter auditOnly)
-                    [1]
-                    []
-            | (reuseName, undoOuter) <- [(False, False), (False, True), (True, False)]
-            , auditOnly <- [False, True]
-            ]
-        ]
+          , testGroup
+                "Primary key conflict after a transaction"
+                [ testCase (show dialect) $
+                    checkNativeConstraintSlice
+                        dialect
+                        [ noise
+                        , "CREATE TABLE t (x INT PRIMARY KEY);"
+                        , "BEGIN TRANSACTION;"
+                        , "INSERT INTO t VALUES (1);"
+                        , "COMMIT;"
+                        , "INSERT INTO t VALUES (1);"
+                        ]
+                ]
+          ]
+            ++ ( if dialect == SQLite
+                    then
+                        [ testCase "SQLite cascade preserves the payload of surviving children" $
+                            checkNativeSlice
+                                SQLite
+                                [ noise
+                                , "PRAGMA foreign_keys = 1;"
+                                , "CREATE TABLE parent (id INT PRIMARY KEY);"
+                                , "CREATE TABLE child (pid INT REFERENCES parent(id) ON DELETE CASCADE, payload INT);"
+                                , "INSERT INTO parent VALUES (1), (2);"
+                                , "INSERT INTO child VALUES (1, 0), (2, 0);"
+                                , "UPDATE child SET payload = 42;"
+                                , "DELETE FROM parent WHERE id = 1;"
+                                , "SELECT payload FROM child;"
+                                ]
+                                "SELECT 42 AS payload;"
+                                [1]
+                                [(7, "SELECT 0 AS payload;")]
+                        , testGroup
+                            "SQLite savepoints with cascades and triggers"
+                            [ testCase (show (reuseName, undoOuter, auditOnly)) $
+                                checkNativeSlice
+                                    SQLite
+                                    (savepointInput reuseName undoOuter ++ [observer auditOnly])
+                                    (savepointResult undoOuter auditOnly)
+                                    [1]
+                                    []
+                            | (reuseName, undoOuter) <- [(False, False), (False, True), (True, False)]
+                            , auditOnly <- [False, True]
+                            ]
+                        ]
+                    else []
+               )
+        )
     where
         noise = "CREATE TABLE noise (x INT);"
         finish True = "COMMIT;"

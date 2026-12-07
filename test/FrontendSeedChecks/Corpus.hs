@@ -2,7 +2,6 @@
 module FrontendSeedChecks.Corpus (
     positiveTest,
     invalidTest,
-    pgAvailabilityTest,
     pgPositiveTest,
     pgInvalidTest,
     pgCrossRejectTest,
@@ -101,8 +100,6 @@ import Occam.Parser (
  )
 import PgQueryOracle (PgSyntaxError (..), pgQuerySplitCheck)
 import SyntaxAlignmentChecks.Engine (duckdbExtractOne, sqlitePrepareSyntaxCheck)
-import System.Directory (doesDirectoryExist)
-import System.Environment (lookupEnv)
 import Test.Tasty (TestTree)
 import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase)
 
@@ -125,22 +122,6 @@ invalidTest :: SeedCase -> TestTree
 invalidTest seedCase =
     testCase (seedLabel seedCase) $
         for_ (seedCaseDialects seedCase) (assertRejectedInvalid seedCase . dialectProfile)
-
-pgAvailabilityTest :: Bool -> TestTree
-pgAvailabilityTest pgAvail =
-    testCase "libpg_query dynamic library available when configured" $ do
-        mEnv <- lookupEnv "OCCAM_PG_QUERY_LIB"
-        nixExists <- doesDirectoryExist "/nix/store"
-        case mEnv of
-            Just p
-                | not (null p) ->
-                    assertBool ("OCCAM_PG_QUERY_LIB is set (" <> p <> ") but libpg_query failed to load") pgAvail
-            _ ->
-                if pgAvail || not nixExists
-                    then pure ()
-                    else
-                        assertFailure
-                            "libpg_query was not loaded in a Nix environment; set OCCAM_PG_QUERY_LIB or install libpg_query"
 
 pgPositiveTest :: SeedCase -> TestTree
 pgPositiveTest seedCase = testCase (seedLabel seedCase) $ do

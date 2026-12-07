@@ -212,28 +212,36 @@ differentialFuzzTests pgAvail extraOracles =
                ]
         )
 
-grammarRegressionTests :: Bool -> ExtraOracles -> TestTree
-grammarRegressionTests pgAvailable oracles =
+grammarRegressionTests :: Maybe ExtraOracles -> TestTree
+grammarRegressionTests oracles =
     testGroup
         "reviewed grammar regressions"
-        [ checkEngine "SQLite" sqliteProfile (Just sqliteProbe) sqliteAccepted sqliteRejected
-        , checkEngine "DuckDB" duckdbProfile (Just duckdbExtractOne) duckAccepted duckRejected
-        , checkEngine
-            "PostgreSQL"
-            postgresqlProfile
-            (pgQueryParseCheck <$ guard pgAvailable)
-            pgAccepted
-            pgRejected
-        , checkEngine "MySQL" mysqlProfile (mysqlSyntaxCheckIsolated <$> oracleMySQL oracles) [] []
-        , checkEngine "MariaDB" mariadbProfile (mysqlSyntaxCheckIsolated <$> oracleMariaDB oracles) [] []
-        , checkEngine
-            "ClickHouse"
-            clickhouseProfile
-            (clickhouseSyntaxCheck <$ guard (oracleClickHouse oracles))
-            clickHouseAccepted
-            clickHouseRejected
-        , testCase "SQLite digit separators align with SQLite 3.46 and newer" sqliteNumericSeparators
-        ]
+        ( [ checkEngine "SQLite" sqliteProfile (sqliteProbe <$ oracles) sqliteAccepted sqliteRejected
+          , checkEngine "DuckDB" duckdbProfile (duckdbExtractOne <$ oracles) duckAccepted duckRejected
+          , checkEngine
+                "PostgreSQL"
+                postgresqlProfile
+                (pgQueryParseCheck <$ oracles)
+                pgAccepted
+                pgRejected
+          , checkEngine "MySQL" mysqlProfile (mysqlSyntaxCheckIsolated <$> (oracles >>= oracleMySQL)) [] []
+          , checkEngine
+                "MariaDB"
+                mariadbProfile
+                (mysqlSyntaxCheckIsolated <$> (oracles >>= oracleMariaDB))
+                []
+                []
+          , checkEngine
+                "ClickHouse"
+                clickhouseProfile
+                (clickhouseSyntaxCheck <$ (oracles >>= guard . oracleClickHouse))
+                clickHouseAccepted
+                clickHouseRejected
+          ]
+            ++ [ testCase "SQLite digit separators align with SQLite 3.46 and newer" sqliteNumericSeparators
+               | Just _ <- [oracles]
+               ]
+        )
     where
         checkEngine ::
             (Show err, Show result) =>

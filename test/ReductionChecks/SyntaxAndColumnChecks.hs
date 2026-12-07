@@ -347,7 +347,7 @@ checks =
     , testCase "Intra-statement rewrites reduce compound queries across set operations" $ do
         pool <- predicatePool (BSC.isInfixOf "42")
         let sql =
-                "SELECT 999 UNION ALL (SELECT 888) UNION ALL SELECT 42;"
+                "SELECT 999 UNION ALL SELECT 888 UNION ALL SELECT 42;"
             config = (defaultReductionConfigFor SQLite) {reductionIntraStatement = True}
         reduced <- reduceSQLWithConfig config nullLogger pool sql
         assertBool "keeps target value" (BSC.isInfixOf "42" reduced)

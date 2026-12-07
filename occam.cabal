@@ -400,6 +400,7 @@ test-suite occam-test
     FuzzerDriverChecks
     JoinContractFixtures
     MutationalFuzz
+    NativeEngineChecks
     OracleAndResetChecks
     OracleChecks
     ParserChecks
