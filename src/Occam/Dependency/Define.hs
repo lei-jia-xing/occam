@@ -123,6 +123,7 @@ import Occam.Dependency.State (
     TriggerKey (..),
     TriggerState (..),
     TypeState (..),
+    UniqueIndexKeys (..),
     addBarrier,
     addDeps,
     addTouches,
@@ -489,7 +490,18 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                             (evalCatalog current1)
                     )
                     (existing >>= indexStateTable)
-            newState = IndexState (Just sid) (listToMaybe tableKeys) (indexColumns definition) Nothing
+            uniqueKeys
+                | not (indexUnique definition) = IndexNotUnique
+                | indexPredicate definition || indexExpression definition = IndexUniqueOpaque
+                | otherwise = IndexUniqueColumns
+            newState =
+                IndexState
+                    { indexDefinition = Just sid
+                    , indexStateTable = listToMaybe tableKeys
+                    , indexStateColumns = indexColumns definition
+                    , indexStateUniqueKeys = uniqueKeys
+                    , indexRestoredBy = Nothing
+                    }
             catalog1 = catalog0 {catalogIndexes = Map.insert indexKey newState (catalogIndexes catalog0)}
             catalog2 =
                 Foldable.foldl'

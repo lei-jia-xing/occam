@@ -248,13 +248,19 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                     conflictReads = concatMap (conflictReadColumns ctx . locValue) (AST.insertOnConflict ins)
                     duplicateReads = maybe [] (duplicateReadColumns ctx ins) (AST.insertOnDuplicate ins)
                     reads1 = mergeTargetReads reads0 target (dedupPreserve (conflictReads ++ duplicateReads))
+                    sqliteIgnoreKeys =
+                        [ Core.ReadFact target Core.ReadSQLiteConflictKeys [] False
+                        | ctxDialect ctx == SQLite
+                        , Just AST.InsertOrIgnore <- [locValue <$> AST.insertOrAction ins]
+                        ]
                     dw =
                         Core.DataWrite
                             { Core.dataWriteTarget = target
                             , Core.dataWriteKind = Core.InsertWrite (insertConflict ins)
                             , Core.dataWriteColumns = insertColumns ctx ins
                             , Core.dataWriteUnqualifiedColumns = []
-                            , Core.dataWriteReads = readPartialAssignmentRoots ctx target False conflictAssignments reads1
+                            , Core.dataWriteReads =
+                                sqliteIgnoreKeys ++ readPartialAssignmentRoots ctx target False conflictAssignments reads1
                             , Core.dataWriteOnly = False
                             }
                     -- SQLite chooses INSERT or DO UPDATE for each proposed row.
@@ -378,8 +384,14 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
             pure (if null qual then Nothing else Just qual, colIdent)
         splitCols src = Foldable.foldl' step ([], [])
             where
-                step (cs, ucs) (Nothing, c) =
-                    if c `elem` ucs then (cs, ucs) else (cs, ucs ++ [c])
+                step (cs, ucs) (Nothing, c)
+                    -- SQLite has a single writable SET target. Filtering
+                    -- candidates through declared columns would discard its
+                    -- implicit rowid spellings before the catalog sees them.
+                    | ctxDialect ctx == SQLite =
+                        (if c `elem` cs then cs else cs ++ [c], ucs)
+                    | otherwise =
+                        if c `elem` ucs then (cs, ucs) else (cs, ucs ++ [c])
                 step (cs, ucs) (Just qual, c)
                     | sourceMatchesQualifier src qual && c `notElem` cs = (cs ++ [c], ucs)
                     | otherwise = (cs, ucs)

@@ -218,6 +218,7 @@ readFactJson r =
             ReadPositionalInput -> "positional_input"
             ReadMySQLTableAccess -> "mysql_table_access"
             ReadMariaDBSystemTime -> "mariadb_system_time"
+            ReadSQLiteConflictKeys -> "sqlite_conflict_keys"
         ]
 
 dataWriteJson :: DataWrite -> Value

@@ -254,11 +254,128 @@ windowFrameExclusionNativeTest dialect execute =
         rules = [("CURRENT ROW", [2, 2, 2]), ("GROUP", [1, 1, 2]), ("TIES", [2, 2, 3]), ("NO OTHERS", [3, 3, 3])]
         rows = map (pure . Number)
 
+sqliteIgnoreConflictKeyTests :: TestTree
+sqliteIgnoreConflictKeyTests =
+    testGroup
+        "SQLite OR IGNORE observes the existing unique state"
+        ( [ check
+                "inline unique key"
+                [ "CREATE TABLE t(id INTEGER UNIQUE,v INTEGER);"
+                , "INSERT INTO t VALUES(1,100);"
+                , "UPDATE t SET id=2;"
+                , "INSERT OR IGNORE INTO t VALUES(1,200);"
+                ]
+                3
+                []
+          , check
+                "explicit unique index; nonunique index and shadowed rowid column"
+                [ "CREATE TABLE t(id INTEGER,v INTEGER,oid INTEGER);"
+                , "CREATE UNIQUE INDEX idx_u ON t(id);"
+                , "CREATE INDEX idx_n ON t(oid);"
+                , "INSERT INTO t VALUES(1,100,0);"
+                , "UPDATE t SET id=2;"
+                , "UPDATE t SET oid=99;"
+                , "INSERT OR IGNORE INTO t VALUES(1,200,0);"
+                ]
+                5
+                [6]
+          , check
+                "partial unique index membership depends on the existing row"
+                [ "CREATE TABLE t(id INTEGER,v INTEGER,active INTEGER);"
+                , "CREATE UNIQUE INDEX idx_active ON t(id) WHERE active=1;"
+                , "INSERT INTO t VALUES(1,100,1);"
+                , "UPDATE t SET active=0;"
+                , "INSERT OR IGNORE INTO t VALUES(1,200,1);"
+                ]
+                4
+                []
+          , check
+                "unique expression index"
+                [ "CREATE TABLE t(id INTEGER,v INTEGER);"
+                , "CREATE UNIQUE INDEX idx_expr ON t(abs(id));"
+                , "INSERT INTO t VALUES(1,100);"
+                , "UPDATE t SET id=2;"
+                , "INSERT OR IGNORE INTO t VALUES(-1,200);"
+                ]
+                4
+                []
+          , check
+                "generated unique column keeps its source update"
+                [ "CREATE TABLE t(id INTEGER,v INTEGER,g INTEGER GENERATED ALWAYS AS (id*2) VIRTUAL UNIQUE);"
+                , "INSERT INTO t(id,v) VALUES(1,100);"
+                , "UPDATE t SET id=2;"
+                , "INSERT OR IGNORE INTO t(id,v) VALUES(1,200);"
+                ]
+                3
+                []
+          , check
+                "INTEGER PRIMARY KEY conflict can observe a rowid-spelled update"
+                [ "CREATE TABLE t(id INTEGER PRIMARY KEY,v INTEGER);"
+                , "INSERT INTO t VALUES(1,100);"
+                , "UPDATE t SET _rowid_=2;"
+                , "INSERT OR IGNORE INTO t VALUES(1,200);"
+                ]
+                3
+                []
+          , check
+                "implicit rowid uniqueness without a declared primary key"
+                [ "CREATE TABLE t(v INTEGER);"
+                , "INSERT INTO t(rowid,v) VALUES(1,100);"
+                , "UPDATE t SET oid=2;"
+                , "INSERT OR IGNORE INTO t(rowid,v) VALUES(1,200);"
+                ]
+                3
+                []
+          , check
+                "dropped unique index no longer rejects a duplicate when CREATE is retained"
+                [ "CREATE TABLE t(id INTEGER,v INTEGER);"
+                , "CREATE UNIQUE INDEX idx_u ON t(id);"
+                , "INSERT INTO t VALUES(1,100);"
+                , "DROP INDEX idx_u;"
+                , "INSERT OR IGNORE INTO t VALUES(1,200);"
+                ]
+                4
+                []
+          ]
+            ++ [ check
+                    ("composite UNIQUE component " <> BSC.unpack column)
+                    [ "CREATE TABLE t(a INTEGER,b INTEGER,v INTEGER,UNIQUE(a,b));"
+                    , "INSERT INTO t VALUES(1,1,100);"
+                    , "UPDATE t SET " <> column <> "=2;"
+                    , "INSERT OR IGNORE INTO t VALUES(1,1,200);"
+                    ]
+                    3
+                    []
+               | column <- ["a", "b"]
+               ]
+        )
+    where
+        check label body required irrelevant = testCase label $ do
+            let sqls = body ++ ["SELECT v FROM t ORDER BY v;"]
+                sql = BSC.unlines sqls
+                withoutRequired = BSC.unlines [line | (i, line) <- zip [1 ..] sqls, i /= required]
+                expected = [[Number 100], [Number 200]]
+            (parsed, graph, deps, sliced) <- parseAndSlice SQLite sql (length sqls)
+            assertEqual
+                "all statements parse"
+                (replicate (length sqls) Nothing)
+                (map unitParseError (parsedUnits parsed))
+            assertBool "no global barrier masks missing edges" (not (graphHasGlobalBarrier graph))
+            assertEqual "native original includes both rows" expected =<< execSqliteOrFail sql
+            assertEqual "without the relevant operation, OR IGNORE skips the second row" [[Number 100]]
+                =<< execSqliteOrFail withoutRequired
+            assertBool "retain the operation that changes the conflict decision" (IntSet.member required deps)
+            assertBool "leave irrelevant payload writes out" (all (`IntSet.notMember` deps) irrelevant)
+            when ("CREATE UNIQUE INDEX idx_u ON t(id);" `elem` body) $
+                assertBool "unique index definition remains in the slice" (IntSet.member 2 deps)
+            assertEqual "native slice has the same two rows" expected =<< execSqliteOrFail sliced
+
 sqliteSemanticTests :: TestTree
 sqliteSemanticTests =
     testGroup
         "SQLite 3 live semantic alignment"
         [ windowFrameExclusionNativeTest SQLite execSqliteOrFail
+        , sqliteIgnoreConflictKeyTests
         , testCase "MATCH retains its FTS source, search term read and function effects" $ do
             let sql =
                     BSC.unlines
