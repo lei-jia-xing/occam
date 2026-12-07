@@ -41,6 +41,7 @@ module Occam.Frontend.AST.DDL (
     CreatePolicy (..),
     CreateRule (..),
     CreateTrigger (..),
+    TriggerAction (..),
     TriggerGranularity (..),
     CreateRoutine (..),
     RoutineParam (..),
@@ -450,7 +451,7 @@ data CreateRule = CreateRule
     }
     deriving (Eq, Show)
 
--- | Trigger event, timing, granularity, condition, invocation, and opaque body.
+-- | Trigger header and action.
 data CreateTrigger = CreateTrigger
     { createTriggerName :: !(Located Name)
     , createTriggerTiming :: !(Maybe (Located ByteString))
@@ -458,10 +459,14 @@ data CreateTrigger = CreateTrigger
     , createTriggerTable :: !(Located Name)
     , createTriggerGranularity :: !(Maybe (Located TriggerGranularity))
     , createTriggerWhen :: !(Maybe (Located Expr))
-    , createTriggerExecute :: !(Maybe (Located Name))
-    , createTriggerExecuteArgs :: ![Located Expr]
-    , createTriggerBody :: !OpaqueBody
+    , createTriggerAction :: !TriggerAction
     }
+    deriving (Eq, Show)
+
+-- | A parsed invocation or a body preserved without validating its grammar.
+data TriggerAction
+    = TriggerInvoke !(Located Name) ![Located Expr]
+    | TriggerRawBody !OpaqueBody
     deriving (Eq, Show)
 
 -- | Whether a trigger fires once per affected row or once per statement.

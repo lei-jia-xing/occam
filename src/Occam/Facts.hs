@@ -22,13 +22,15 @@ import GHC.Generics (Generic)
 import Occam.Core.Schema (Ident (..), Name (..))
 import Occam.Core.Semantics (SemanticFacts (..))
 import Occam.Core.Types (Statement (..))
-import Occam.Frontend.Diagnostic (ParseError)
+import Occam.Frontend.Diagnostic (OpaqueBody, ParseError)
 
 -- | One parsed statement together with the facts the frontend extracted.
 data StatementUnit = StatementUnit
     { unitStatement :: !Statement
     , unitFacts :: !(Maybe StatementFacts)
     , unitParseError :: !(Maybe ParseError)
+    , unitOpaqueRegions :: ![OpaqueBody]
+    -- ^ Pilot-reported raw grammar regions, not a complete opacity inventory.
     , unitCannotProduceResult :: !Bool
     }
     deriving (Eq, Show)

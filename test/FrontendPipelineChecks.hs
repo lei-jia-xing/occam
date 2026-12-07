@@ -1,12 +1,15 @@
 module FrontendPipelineChecks (tests) where
 
-import Data.Aeson (Value (..), object, (.=))
+import Control.Monad (forM_)
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString qualified as BS
 import Data.Maybe (isJust, isNothing)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text.Encoding (encodeUtf8)
 import Data.Vector qualified as V
+import FrontendAstInvariants (validateStatementInvariants)
 import Occam.Core (
     Ident (..),
     Name (..),
@@ -18,6 +21,7 @@ import Occam.Core (
     Statement (..),
     StatementId (..),
  )
+import Occam.Dependency (analyzeStatements, graphHasGlobalBarrier)
 import Occam.Facts (
     ParserEdit (..),
     ParserEditCategory (..),
@@ -41,7 +45,7 @@ import Occam.Frontend.Context (
  )
 import Occam.Frontend.Parser (ParseError (..), ParseErrorKind (..), ParsedScript (..), parseScript)
 import Occam.Frontend.Pipeline (isRoutineDDL, parseFrontend, sessionInit)
-import Occam.Frontend.Span (ByteSpan (..), Located (..))
+import Occam.Frontend.Span (ByteSpan (..), Located (..), sliceSpan)
 import Occam.Parser (
     CaseFolding (..),
     ParseOptions (..),
@@ -56,6 +60,7 @@ import Occam.Parser (
     factDumpJson,
     spanOnlyOptions,
  )
+import Occam.Slicer (backwardSlice)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
@@ -67,6 +72,7 @@ tests =
         , nameNormalizationTests
         , sessionInitTests
         , pipelineBehaviorTests
+        , opaqueTriggerTests
         ]
 
 identifierRulesTests :: TestTree
@@ -194,6 +200,145 @@ sessionInitTests =
         assertEqual "autocommit" False (sessionAutocommit pgInit)
         assertEqual "PG default FK checks" True (sessionForeignKeyChecks pgInit)
         assertEqual "SQLite default FK checks" False (sessionForeignKeyChecks sqInit)
+
+opaqueTriggerTests :: TestTree
+opaqueTriggerTests =
+    testGroup
+        "opaque trigger-body contract"
+        [ testCase "MySQL-family reports exact UTF-8 raw regions, not body validation" do
+            forM_ [MySQL, MariaDB] \dialect ->
+                forM_ [encodeUtf8 "'触发'", ","] \payload -> do
+                    let prefix = encodeUtf8 "SELECT '前';\nDELIMITER //\nCREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW\n"
+                        body = "BEGIN\n  IF NEW.v > 0 THEN INSERT INTO log VALUES (" <> payload <> "); END IF;\nEND"
+                        sql = prefix <> body <> "//\nDELIMITER ;\nSELECT 2;"
+                        start = BS.length prefix
+                        end = start + BS.length body
+                        region = AST.OpaqueBody (ByteSpan start end) AST.OpaqueTriggerBody
+                    strict <- expectRight (parseScript (dialectProfile dialect) sql)
+                    case parsedScriptStatements strict of
+                        [_, tr, _] -> do
+                            action <- triggerAction tr
+                            assertEqual "raw AST action" (AST.TriggerRawBody region) action
+                            assertEqual
+                                "raw body excludes terminator and preserves bytes"
+                                (Just body)
+                                (sliceSpan (AST.opaqueBodySpan region) sql)
+                            validateStatementInvariants sql tr
+                        other -> assertFailure (show other)
+                    parsed <- expectRight (parseFrontend (defaultParseOptions dialect) sql)
+                    assertEqual
+                        "all outer statements recognized"
+                        (replicate 3 Nothing)
+                        (map unitParseError (parsedUnits parsed))
+                    assertEqual "only body reported" [[], [region], []] (map unitOpaqueRegions (parsedUnits parsed))
+                    spanOnly <- expectRight (parseFrontend (spanOnlyOptions dialect) sql)
+                    assertEqual
+                        "reports without semantic facts"
+                        [[], [region], []]
+                        (map unitOpaqueRegions (parsedUnits spanOnly))
+                    dump <- dumpStatements dialect parsed
+                    let jsonRegion = object ["kind" .= ("OpaqueTriggerBody" :: Text), "start" .= start, "end" .= end]
+                        jsonEmpty = Array V.empty
+                    assertEqual
+                        "raw marker on an otherwise successful unit"
+                        [Just jsonEmpty, Just (Array (V.singleton jsonRegion)), Just jsonEmpty]
+                        (map (KeyMap.lookup "opaque_regions") dump)
+                    assertEqual
+                        "does not re-label raw text as a parse error"
+                        (replicate 3 (Just Null))
+                        (map (KeyMap.lookup "parse_error") dump)
+        , testCase "outer invalid, incomplete, and unsupported do not yield a raw body" do
+            let prefix = encodeUtf8 "SELECT '前'; CREATE TRIGGER tr BEFORE "
+                control tailSql = prefix <> tailSql
+                cases =
+                    [
+                        ( control "SELECT ON t FOR EACH ROW SET @v = 1; SELECT 2;"
+                        , (ParseUnexpectedToken, ByteSpan 39 45)
+                        , Just "SELECT"
+                        )
+                    ,
+                        ( control "INSERT ON t FOR EACH ROW EXECUTE FUNCTION f(); SELECT 2;"
+                        , (ParseUnsupported, ByteSpan 64 71)
+                        , Just "EXECUTE"
+                        )
+                    , (control "INSERT ON t FOR EACH ROW;", (ParseUnexpectedEnd, ByteSpan 63 63), Nothing)
+                    ]
+            forM_ cases \(sql, (kind, sp@(ByteSpan start end)), token) -> do
+                strictError <- case parseScript (dialectProfile MariaDB) sql of
+                    Left err -> pure err
+                    Right ok -> assertFailure (show ok)
+                assertEqual
+                    "first classified failure"
+                    (kind, sp)
+                    (parseErrorKind strictError, parseErrorSpan strictError)
+                forM_ token \expected ->
+                    assertEqual "exact diagnostic token" (Just expected) (sliceSpan sp sql)
+                parsed <- expectRight (parseFrontend (defaultParseOptions MariaDB) sql)
+                assertEqual
+                    "only report the error from strict parse"
+                    [strictError]
+                    [err | u <- parsedUnits parsed, Just err <- [unitParseError u]]
+                assertBool "no pilot regions on any unit" (all (null . unitOpaqueRegions) (parsedUnits parsed))
+                dump <- dumpStatements MariaDB parsed
+                case dump of
+                    _ : bad : _ -> do
+                        assertEqual
+                            "invalid outer syntax has no opaque region"
+                            (Just (Array V.empty))
+                            (KeyMap.lookup "opaque_regions" bad)
+                        case KeyMap.lookup "parse_error" bad of
+                            Just (Object err) -> do
+                                assertEqual "CLI diagnostic byte start" (Just (toJSON start)) (KeyMap.lookup "start" err)
+                                assertEqual "CLI diagnostic byte end" (Just (toJSON end)) (KeyMap.lookup "end" err)
+                            other -> assertFailure (show other)
+                    other -> assertFailure (show other)
+        , testCase "PostgreSQL trigger is a typed invocation, not a raw body" do
+            let sql = "CREATE TRIGGER tr AFTER INSERT ON t EXECUTE FUNCTION audit(1);"
+            strict <- expectRight (parseScript (dialectProfile PostgreSQL) sql)
+            case parsedScriptStatements strict of
+                [tr] ->
+                    triggerAction tr >>= \case
+                        AST.TriggerInvoke (L nameSpan _) [L argSpan _] -> do
+                            assertEqual "typed function name" (Just "audit") (sliceSpan nameSpan sql)
+                            assertEqual "typed invocation argument" (Just "1") (sliceSpan argSpan sql)
+                        other -> assertFailure (show other)
+                other -> assertFailure (show other)
+            parsed <- expectRight (parseFrontend (defaultParseOptions PostgreSQL) sql)
+            assertEqual "no parse error" [Nothing] (map unitParseError (parsedUnits parsed))
+            dump <- dumpStatements PostgreSQL parsed
+            assertEqual
+                "no fabricated opaque region"
+                [Just (Array V.empty)]
+                (map (KeyMap.lookup "opaque_regions") dump)
+        , testCase "procedural trigger keeps the existing firing-time dependency barrier" do
+            let prefix =
+                    "CREATE TABLE t(v INT);\nCREATE TABLE log(v INT);\nDELIMITER //\n"
+                        <> "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW "
+                        <> "BEGIN IF NEW.v > 0 THEN INSERT INTO log VALUES (NEW.v); END IF; END//\nDELIMITER ;\n"
+                options = defaultParseOptions MariaDB
+                graph parsed = analyzeStatements (parsedInitialSession parsed) (parsedUnits parsed)
+            defined <- expectRight (parseFrontend options (prefix <> "SELECT v FROM log;"))
+            assertBool "definition is not execution" (not (graphHasGlobalBarrier (graph defined)))
+            fired <-
+                expectRight (parseFrontend options (prefix <> "INSERT INTO t VALUES (3);\nSELECT v FROM log;"))
+            assertEqual "all statements parse" (replicate 5 Nothing) (map unitParseError (parsedUnits fired))
+            let firedGraph = graph fired
+            assertBool "firing of an unmodeled trigger still fences globally" (graphHasGlobalBarrier firedGraph)
+            assertEqual
+                "backward slice retains trigger, producer and observer"
+                (Set.fromList (map StatementId [1 .. 5]))
+                (backwardSlice (StatementId 5) firedGraph)
+        ]
+    where
+        dumpStatements dialect parsed = case factDumpJson dialect parsed of
+            Object top
+                | Just (Array values) <- KeyMap.lookup "statements" top ->
+                    traverse (\case Object slot -> pure slot; other -> assertFailure (show other)) (V.toList values)
+            other -> assertFailure (show other)
+        triggerAction (L _ (AST.StatementCreate (L _ stmt)))
+            | AST.CreateTriggerObject tr <- locValue (AST.createObject stmt) =
+                pure (AST.createTriggerAction tr)
+        triggerAction other = assertFailure (show other)
 
 pipelineBehaviorTests :: TestTree
 pipelineBehaviorTests =

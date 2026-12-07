@@ -62,7 +62,7 @@ import Occam.Core.Semantics (
 import Occam.Core.Types (Span (..), Statement (..), StatementId)
 import Occam.Dependency (cascadeWrites, postgresCascadeWrites)
 import Occam.Facts (StatementFacts (..), StatementUnit (..))
-import Occam.Frontend.Diagnostic (ParseError (..), ParseErrorKind (..))
+import Occam.Frontend.Diagnostic (OpaqueBody (..), ParseError (..), ParseErrorKind (..))
 import Occam.Frontend.Span (ByteSpan (..))
 import Occam.Parser.Types (ParsedSQL (..), SQLDialect (..), dialectName)
 
@@ -85,6 +85,7 @@ statementFactsJson extras idx unit =
         , "start" .= startByte
         , "end" .= endByte
         , "parse_error" .= fmap parseErrorJson (unitParseError unit)
+        , "opaque_regions" .= map opaqueRegionJson (unitOpaqueRegions unit)
         , "reads" .= readsJson
         , "writes" .= writesJson
         , "ddl" .= ddlJson
@@ -102,6 +103,14 @@ statementFactsJson extras idx unit =
         readsJson = map readFactJson (concatMap opReads ops)
         writesJson = concatMap opWrites ops ++ map dataWriteJson cascadeExtras
         ddlJson = concatMap opDdl ops
+
+opaqueRegionJson :: OpaqueBody -> Value
+opaqueRegionJson (OpaqueBody (ByteSpan start end) kind) =
+    object
+        [ "kind" .= show kind
+        , "start" .= start
+        , "end" .= end
+        ]
 
 parseErrorJson :: ParseError -> Value
 parseErrorJson (ParseError kind (ByteSpan start end) message) =

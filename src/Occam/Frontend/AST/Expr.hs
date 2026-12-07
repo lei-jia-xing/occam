@@ -39,6 +39,7 @@ module Occam.Frontend.AST.Expr (
 
 import Data.ByteString (ByteString)
 import {-# SOURCE #-} Occam.Frontend.AST.Query (Query)
+import Occam.Frontend.Diagnostic (OpaqueBody (..), OpaqueKind (..))
 import Occam.Frontend.Lexer (LiteralKind (..))
 import Occam.Frontend.Span (ByteSpan, Located)
 
@@ -410,27 +411,3 @@ data IndexKeyPart = IndexKeyPart
     , indexKeyNulls :: !(Maybe NullsOrder)
     }
     deriving (Eq, Show)
-
--- | Byte range of a body that is intentionally not parsed.
-data OpaqueBody = OpaqueBody
-    { opaqueBodySpan :: !ByteSpan
-    , opaqueBodyKind :: !OpaqueKind
-    }
-    deriving (Eq, Ord, Show)
-
--- | Role of a byte range retained without parsing its body grammar.
-data OpaqueKind
-    = OpaqueFunctionBody
-    | OpaqueProcedureBody
-    | OpaqueTriggerBody
-    | OpaqueEngineExpression
-    | OpaqueViewBody
-    | OpaqueCodecArgs
-    | OpaqueDoBody
-    | OpaqueTypeBody
-    | OpaqueDictionaryBody
-    | OpaqueSecretBody
-    | OpaqueSystemStmt
-    | OpaquePartitionSpec
-    | OpaqueInsertData
-    deriving (Eq, Ord, Show)

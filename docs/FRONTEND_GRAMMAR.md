@@ -34,6 +34,16 @@ span-annotated AST; it does not execute SQL or model catalog state.
   an invalid or incomplete token stream, and a lexical failure remain
   distinct. Opaque nodes remain successful parses of a named outer
   production, not validated enclosed syntax or failed units.
+- The `CREATE TRIGGER` pilot separates PostgreSQL's parsed `EXECUTE`
+  invocation from the raw trigger bodies of MySQL, MariaDB and SQLite.
+  `--dump-facts` reports the latter in `opaque_regions` as
+  `{kind: "OpaqueTriggerBody", start, end}`. The UTF-8 byte range covers
+  the preserved source body, not the statement delimiter. An empty list
+  means no pilot region was reported, not that every part of the SQL was
+  validated. This is separate from semantic analysis: an inline body can
+  still yield known effects, SQLite can still offer edits for recognized
+  body statements, and a procedural body with unknown effects still fences
+  dependency analysis when it fires.
 - MySQL/MariaDB executable-comment tokens keep their source bytes and statement
   boundaries. A statement containing one is explicitly opaque, with a global
   dependency barrier and no partial-AST edits. The frontend does not evaluate

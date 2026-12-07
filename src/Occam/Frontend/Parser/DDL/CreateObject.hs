@@ -752,17 +752,14 @@ parseCreateTrigger = do
         if reqParen then inParens parseExpr else parseExpr
     triggerBody <- asksGrammar (objTriggerBody . gramObjects)
     mExecute <- matchWordCI "EXECUTE"
-    (executeName, executeArgs, body) <- case mExecute of
+    action <- case mExecute of
         Just exTok -> do
             when (triggerBody /= TriggerBodyPgExecute) $
                 throwParse ParseUnsupported (locSpan exTok) "CREATE TRIGGER ... EXECUTE is not supported"
             evalContT do
                 onWord "FUNCTION" (pure ())
                 lift (void (expectWordCI "PROCEDURE"))
-            fn <- parseName
-            args <- parseOptParenList parseExpr
-            end <- lastConsumedEnd
-            pure (Just fn, args, OpaqueBody (ByteSpan (spanStart (locSpan exTok)) end) OpaqueTriggerBody)
+            TriggerInvoke <$> parseName <*> parseOptParenList parseExpr
         Nothing -> case triggerBody of
             TriggerBodyPgExecute ->
                 unexpectedHere "PostgreSQL triggers require EXECUTE FUNCTION or EXECUTE PROCEDURE"
@@ -770,13 +767,8 @@ parseCreateTrigger = do
                 startsBegin <- wordIsCurrent "BEGIN"
                 unless startsBegin $
                     unexpectedHere "SQLite triggers require a BEGIN ... END body"
-                opaque <- parseOpaqueToEnd OpaqueTriggerBody
-                when (spanIsEmpty (opaqueBodySpan opaque)) (unexpectedHere "expected a trigger body")
-                pure (Nothing, [], opaque)
-            TriggerBodyOpaque -> do
-                opaque <- parseOpaqueToEnd OpaqueTriggerBody
-                when (spanIsEmpty (opaqueBodySpan opaque)) (unexpectedHere "expected a trigger body")
-                pure (Nothing, [], opaque)
+                parseRawTriggerBody
+            TriggerBodyOpaque -> parseRawTriggerBody
             TriggerBodyUnsupported ->
                 unexpectedHere "triggers are not supported"
     pure
@@ -787,11 +779,13 @@ parseCreateTrigger = do
             , createTriggerTable = table
             , createTriggerGranularity = granularity
             , createTriggerWhen = whenExpr
-            , createTriggerExecute = executeName
-            , createTriggerExecuteArgs = executeArgs
-            , createTriggerBody = body
+            , createTriggerAction = action
             }
     where
+        parseRawTriggerBody = do
+            opaque <- parseOpaqueToEnd OpaqueTriggerBody
+            when (spanIsEmpty (opaqueBodySpan opaque)) (unexpectedHere "expected a trigger body")
+            pure (TriggerRawBody opaque)
         parseTriggerReferencing = do
             _ <-
                 matchAnyWordCI ["OLD", "NEW"]

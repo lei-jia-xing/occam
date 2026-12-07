@@ -194,6 +194,16 @@ parsePending sqlLen hasLexError = go
             where
                 ByteSpan start end = splitUnitSpan su
 
+{- | Issue #11 pilot: report raw CREATE TRIGGER bodies only. Other statements
+may contain opaque syntax even when this list is empty.
+-}
+opaqueRegions :: AST.Statement -> [AST.OpaqueBody]
+opaqueRegions (AST.StatementCreate (L _ stmt))
+    | AST.CreateTriggerObject trigger <- locValue (AST.createObject stmt)
+    , AST.TriggerRawBody body <- AST.createTriggerAction trigger =
+        [body]
+opaqueRegions _ = []
+
 buildUnits ::
     ParseOptions ->
     ByteString ->
@@ -227,6 +237,7 @@ buildUnits options sql hasLexError pureTableEnabled = go 0 1 []
                             { unitStatement = statement
                             , unitFacts = mFacts
                             , unitParseError = parseErr
+                            , unitOpaqueRegions = either (const []) opaqueRegions (pendingResult unit)
                             , unitCannotProduceResult = cannotProduceResult
                             }
                 go end (idx + 1) ((built, positionalJoin) : acc) rest
