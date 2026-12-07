@@ -162,4 +162,24 @@ full project gate.
 | Performance, real fuzz cases, and crash replay | [Benchmarks](benchmarks/README.md) · [Crash corpus](benchmarks/real_fuzz_corpus/README.md) · [Harness](harness/README.md) |
 | What has been formally proved | [Lean proofs](proofs/README.md) |
 
+### Browse the library API with Hoogle
+
+Run from the repository root:
+
+```bash
+nix develop .#docs
+cabal update  # If the Cabal package index is missing or stale
+cabal haddock lib:occam --disable-tests --disable-benchmarks \
+  --haddock-html --haddock-hoogle --haddock-output-dir="$PWD/dist-newstyle/occam-docs"
+hoogle generate --local="$PWD/dist-newstyle/occam-docs" --download=no --database="$PWD/dist-newstyle/occam-docs/occam.hoo"
+hoogle search --database="$PWD/dist-newstyle/occam-docs/occam.hoo" analyzeStatements
+```
+
+The search finds `Occam.Dependency.analyzeStatements` and its type. Open
+`dist-newstyle/occam-docs/index.html` for the Haddock pages. This indexes the main library's
+public API, not private helpers or the Stackage package set. Rerun Haddock
+and regenerate the index after API changes.
+
+## License
+
 MIT License. See [LICENSE](LICENSE).

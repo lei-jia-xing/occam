@@ -110,7 +110,10 @@ nativeOracleCacheKey dialect sql = pure $! oracleCacheKey (dialectProfile dialec
 nativeDuckDBReplayUnits :: ByteString -> IO [DuckDBReplayUnit]
 nativeDuckDBReplayUnits sql = pure $! duckdbReplayUnits sql
 
--- | Untimed parse; delegates to the single timed implementation.
+{- | Parse SQL bytes with the selected dialect and options. A successful
+result provides the initial session and ordered statement units, including
+recoverable per-statement diagnostics. It does not execute SQL.
+-}
 parseSQL :: ParseOptions -> ByteString -> IO (Either ParserError ParsedSQL)
 parseSQL = parseSQLTimed Nothing ParseStatementOnly
 
