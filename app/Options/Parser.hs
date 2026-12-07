@@ -271,6 +271,13 @@ rawOptionsParser =
             ( long "dump-facts-fk-on"
                 <> internal
             )
+        <*> optional
+            ( strOption
+                ( long "explain-slice"
+                    <> metavar "ROOT:STATEMENT"
+                    <> help "Explain static backward-slice retention using one-based statement IDs; run no oracle"
+                )
+            )
 
 optionSpecified :: ReadM a -> Mod OptionFields (Specified a) -> Specified a -> Parser (Specified a)
 optionSpecified reader mods def = option (Explicit <$> reader) mods <|> pure def

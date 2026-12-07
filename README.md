@@ -116,6 +116,7 @@ Run `occam --help` for the full flag list, or use `--list-dialects`, `--list-str
 | `-d, --dialect DIALECT` | SQL dialect (**required**; 6 active dialects via `--list-dialects`) |
 | `-o, --out PATH` / `-i, --in-place` | Output destination (`-` / `stdout` default) or safe in-place replacement |
 | `--stats FILE` | Write structured JSON reduction and evaluation metrics |
+| `--explain-slice ROOT:STATEMENT` | Show static backward-slice retention for one statement without running an oracle |
 | `--timeout` / `--budget` / `--max-oracle-executions` | Per-probe timeout (`10s` default), total wall-time budget, uncached attempt cap |
 | `-j, --jobs N` | Max concurrent oracle/reset executions (`1` default; caller must isolate DB state) |
 | `--strategy STRATEGY` | `full` (default), `ddmin-only`, `audit-only`, or `exact` |
@@ -125,6 +126,18 @@ Run `occam --help` for the full flag list, or use `--list-dialects`, `--list-str
 | `--completion bash\|zsh\|fish` | Emit shell completion script |
 
 **Exit codes**: `0` completed & validated · `1` initial predicate failed or runtime error · `2` CLI usage/validation error · `124` time or execution budget exhausted (last accepted checkpoint preserved).
+
+### Why is a statement in the backward slice?
+
+Use the same SQL snapshot you want to inspect and choose its root and the statement in question. IDs are one-based top-level statement ordinals in that snapshot, not IDs saved from a previous reduction. This also works with stdin (input `-`).
+
+```sh
+occam case.sql -d sqlite --explain-slice 7:5
+```
+
+A retained statement has a witness like `#7 → #5`: the query at #7 depends on #5 in Occam's conservative input graph. Each hop has a UTF-8 byte range and a short SQL preview. If several paths exist, the command shows one shortest path, visiting dependencies in increasing statement order. It also lists barrier actions observed at the statements on that path, including barriers that only arise while analyzing a trigger invocation. Those are **statement-local observations**, not proof that a particular edge was caused by a given barrier.
+
+The graph uses the dialect's static session defaults and models supported session changes in the supplied script. The command does **not** execute SQL, invoke an oracle/reset, reproduce a reduction run, or use a result oracle's root or its relaxed proposal graph. A statement outside the static slice might still remain in an actual reduction: its deletion might have been rejected, or it might not have been tried at all. The command does not distinguish those cases. Keep oracle, output and fact-dump options out of this read-only invocation.
 
 ### Choosing a reduction strategy
 
