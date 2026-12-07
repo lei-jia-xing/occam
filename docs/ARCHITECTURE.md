@@ -1,83 +1,126 @@
-# Architecture & Execution Contract
+# Architecture and execution contract
 
-This document describes Occam's reduction pipeline, execution scheduler, external predicate contract, `stats.json` schema conventions, and verification boundaries.
+Occam uses the dependency graph to **suggest** smaller scripts. The oracle
+decides which candidates it accepts. Neither the graph nor a single accepted
+candidate proves that the script is minimal.
 
----
+<a id="1-system-pipeline"></a>
 
-## 1. System Pipeline
+## Follow one input through Occam
 
-```
-SQL input
-  │
-  ▼
-Pure-Haskell Strict Frontend (lexer, statement splitter, dialect LL(k)/Pratt parser, semantic facts, exact-span edits & column IR)
-  │
-  ▼
-Haskell Dependency Analysis (schema generations, scopes, transaction snapshots, fences)
-  │
-  ▼
-Multi-Stage Reducer (slice → closure → ddmin → audit → optional intra-statement)
-  │
-  ▼
-Ordered Bounded-Window Scheduler (cache + single-flight + process-group hygiene)
-  │
-  ▼
-External Predicate (--oracle / --reset)  OR  In-Process Result Oracle (SQLite / DuckDB)
-```
+| Question | Where to start |
+| :--- | :--- |
+| How did these bytes become statements, facts and edits? | [Parser facade](../src/Occam/Parser.hs) · [Frontend pipeline](../src/Occam/Frontend/Pipeline.hs) |
+| Why might one statement depend on another? | [Dependency analysis](../src/Occam/Dependency.hs) · [Dialect effects](DIALECTS.md) |
+| How are candidate deletions and rewrites chosen? | [Full reducer](../src/Occam/Reducer/Pipeline.hs) · [Exact reducer](../src/Occam/Reducer/Exact.hs) |
+| What executes a candidate and validates the output? | [CLI runner](../app/Runner.hs) · [Evaluation](../src/Occam/Evaluation.hs) · [Oracle](../src/Occam/Oracle.hs) |
 
-### Pure-Haskell Strict Frontend (`src/Occam/Frontend`, `src/Occam/Parser.hs`)
+### From SQL bytes to a conservative graph
 
-- 100% native Haskell with zero FFI/Cargo/C-toolchain dependencies for SQL parsing, lexing, statement splitting, semantic fact extraction, exact-span edit generation, column IR assembly, and oracle-source proofs.
-- Dispatches explicitly on `--dialect` (`postgresql`, `mysql`, `mariadb`, `sqlite`, `duckdb`, `clickhouse`) via `DialectProfile` with zero generic fallback and zero cross-dialect grammar bleed. Client `DELIMITER` directives adjust splitting and are excluded from the SQL statement count.
-- **Decoupled statement boundaries & exact-span edits only**: statement splitting runs on the token stream before statement-level grammar parsing, so syntax errors in one unit never corrupt surrounding statement spans. Intra-statement edits carry typed priority tiers (`ClauseTier` / `ExprTier` via `EditTier`) and exact UTF-8 byte spans only—AST pretty-printing is never used to regenerate SQL.
-- **Selective pass execution**: statement-level parses omit intra-statement edit IR and column bundles while returning identical statement spans and dependency facts. Syntax, column, clause-pruning, and expression-simplification passes opt into edit/column IR explicitly per call.
-- The grammar target is each engine's latest stable release, with no version dimension; see [Frontend Grammar](FRONTEND_GRAMMAR.md) for the module map, span/trivia contract, per-dialect coverage, and seed corpus.
+The pure-Haskell frontend lexes and splits the script before applying
+statement grammar. A parser error inside one split unit carries its own
+classification and UTF-8 byte span. MySQL-family client `DELIMITER`
+directives guide splitting but are not counted as SQL statements.
 
-### Dependency Analysis (`src/Occam/Dependency.hs`)
+A `DialectProfile` selects supported grammar explicitly; parsing does not
+fall back to another dialect. A recognized opaque fragment is different
+from a parser error: it has a known boundary, but its contents are not
+fully modeled. The frontend can report both without treating either as
+validated SQL. When requested, it also builds exact-span edit candidates
+and column bundles. Edits operate on source bytes, not pretty-printed ASTs.
+See the [grammar and span contract](FRONTEND_GRAMMAR.md) for scope and
+coverage.
 
-- Tracks recognized schema generations, table-owned columns/indexes, lexical CTE scopes, and transaction/savepoint catalog snapshots.
-- **Persistent global fence**: an unmodeled global effect establishes a fence so subsequent statements form a dependency chain that hidden lineage or writes cannot bypass (adding one inherited fence edge per statement rather than dense all-prior edges). This trades graph precision for soundness across the rest of the script.
-- When both unrestricted fallback and closure search are enabled, the reducer tries unrestricted deletion first if the current graph contains a global fence.
-- See [Dialect Semantic Coverage](DIALECTS.md) for per-dialect modeling details and opaque boundaries.
+Dependency analysis walks recognized catalog operations and reads in source
+order. It tracks object generations, scoped names and transaction/savepoint
+state. Missing knowledge can produce a named barrier instead of an assumed
+precise dependency. A global barrier conservatively links earlier state and
+propagates as a fence to later statements without a dense all-prior edge set.
 
-### Evaluation and effect boundaries (`src/Occam/Evaluation.hs`, `src/Occam/Dependency.hs`)
+The read-only `--explain-slice` and `--dump-deps` commands stop at this
+static graph. Their IDs refer to the current input, and their edges point
+from dependent to prerequisite. They do not run a predicate, use a native
+result trace, or reconstruct the reducer's actual search. Barriers label
+statements, not individual edges.
 
-- Catalog operations use strict `State Eval` from `transformers`, dispatched in `CatalogOp` order; pure read and rename helpers remain pure where useful.
-- Keep existing `ExceptT`, `MaybeT`, and `ContT` in their confined IO flows. Their local/shared unlift and continuation scopes are not equivalent to a broad effect runtime.
-- `effectful-core` is available in Stackage LTS 24.68, but adopting it adds dependencies and requires local-versus-shared unlift and continuation-scope choices that do not match the current confined transformer flows. No measured performance benefit is asserted; preserve the specialized lexer/parser loops and ordered pool scheduler without adopting `effectful`.
+### From proposals to a validated output
 
-### Reduction Stages (`src/Occam/Reducer.hs`)
+1. **Establish the baseline.** The external predicate must accept the original.
+   The embedded result oracle records the original result contract. This is a
+   real check, not a static graph property.
+2. **Choose and test proposals.** The default `full` strategy can use slicing,
+   deletion groups, closure-based search and graph-free search. Each proposal
+   that needs an oracle verdict is checked under the same baseline contract.
+   Caches and sound rejection certificates can avoid replay; a static
+   missing-definition guess cannot. Removing a definition can expose another
+   object of the same name.
+3. **Refine accepted bytes.** The default statement audit retries singleton
+   deletions after an accepted shrink. With `--intra-statement`, the audit and
+   exact-span syntax edits interleave until no further shrink is found.
+   Successful changes can restart analysis and expose new candidates. A
+   completed audit establishes statement-deletion 1-minimality: no one
+   remaining statement can be deleted directly under the tested predicate.
+4. **Validate without search caches.** Evaluation reserves up to two fresh
+   checks for the final accepted bytes when budget permits. The CLI reports
+   whether those checks passed. An interrupted run can preserve an accepted
+   checkpoint without completing the audit or fresh validation.
 
-1. **Root selection & backward slice**: starts from the last result-producing statement observed by `--result-oracle` when engine and frontend statement counts agree, otherwise from the script's last statement. Tests that statement's backward slice. An aligned deterministic trace can identify the earliest matching prefix directly. Prefix bisection remains a proposal strategy for inputs without that evidence. Selected candidates still require oracle acceptance.
-2. **Group and statement search**. The `full` pipeline tries dependency, transaction, and relation groups before the closure and graph-free searches. The default `bisect` schedule splits the accepted statements in two, tries deleting either half, and repeats after an acceptance. If both deletions fail, that coarse pass ends. `--statement-order ranked` also searches subsets.
-3. **Unrestricted fallback**: tests unrestricted statement deletions when graph edges may over-constrain reduction (`--no-unrestricted` disables this pass). On an edgeless graph, closure retains exactly the seed. If that search leaves the SQL unchanged, another pass would replay the same candidates and is skipped. A shrink can change statement extents and ranking, so the fallback can search the new snapshot.
-4. **Fixed-point statement audit**: runs independently of `--no-unrestricted` to establish statement 1-minimality.
-5. **Opt-in intra-statement rewrites (`--intra-statement`)**:
-   - The ordinary category order is **Clause → List → Constraint → Type → Expression → Literal**. Rejections advance the cursor. An accepted shrink reparses the affected statement and resumes at the accepted ordinal.
-   - After a productive cycle, the scheduler revisits edited statements and their transitive dependents first. It checks the rest of the script before confirming a fixed point. Edits spanning both scopes use the full snapshot. In the interleaved statement audit, an accepted deletion also restarts confirmation on the new bytes.
-   - Within **List**, comma-separated lists offer coarse-to-fine contiguous chunk deletions (halves, quarters, ...) leaving at least one survivor before single-item deletions. Only the syntax pass materializes chunks.
-   - Committed checkpoints strictly shrink in bytes.
-   - **Column co-reduction (`--column-mode off|atomic`, requires `--intra-statement`)**: `atomic` includes per-occurrence column deletions (`CREATE TABLE` definitions, `INSERT` column items, `VALUES` items) and attempts one joint bundle per column across exact, unambiguous, fence-free table scopes (skipping with a recorded cause rather than partially applying).
+For slicing, a native result trace can select the last result-producing
+statement when engine and frontend statement counts align, instead of
+using the last script statement. Deterministic evidence can identify an
+earlier matching prefix; otherwise prefix bisection is a proposal strategy.
+The proposal graph may also be relaxed, so it is not identical to the
+read-only graph.
 
-`--strategy exact` fixes the original statement extents and assigns each one a cost equal to its byte length. A priority queue explores disjoint regions in ascending lower-bound cost. When native preflight confirms the statement boundaries, the search excludes subsets that can produce no result set and reuses deterministic rejections for byte-aligned prefixes. During search, a conclusive rejection excludes the exact mask or every completion matching a signed certificate derived from a byte-exact native failure prefix. A missing-table error on a supported statement and a SQLite missing-savepoint or inactive-transaction error can each exclude masks that keep the failing statement and delete all predecessors that could supply its prerequisite. The first accepted improvement or exhaustion proves a global byte minimum in this deletion domain. After the two final validations, the evaluation records `original-statement-deletion-optimal`. The regular audit establishes statement-deletion 1-minimality on reparsed output.
+With a global fence and closure/unrestricted search enabled, `full` can try
+graph-free deletions first. If closure on an edgeless graph did not shrink
+the script, a duplicate unrestricted pass is skipped. `--no-unrestricted`
+also disables the `full` strategy's singleton audit; use `--strategy
+audit-only` for a standalone audit. `--strategy ddmin-only` defaults to
+`ranked`; `full` defaults to balanced deletion complements (`bisect`).
 
-For simple native table definitions, literal inserts, and constant or single-table aggregate queries, the search can partition candidates by their last result-producing statement. A constant query can run alone. A deterministic preflight mismatch rules out its entire region because its rows and metadata are independent of preceding statements in this fragment. DuckDB compares intermediate results during its existing diagnostic preflight run for scripts made entirely of supported literal queries. When a table query keeps its definition, only earlier writes to that table can affect its result. A separate region allows every earlier statement when that definition is removed, since a catalog object of the same name can become visible. Each accepting subset has an accepting representative of equal or lower byte cost in these regions. General exact search covers scripts outside this fragment.
+Syntax edits are off by default. When enabled, they visit clauses, lists,
+constraints, types, expressions and literals in that order. Committed
+edits shrink the input, and affected statements and dependents can be
+prioritized before a global fixed-point check. `--column-mode atomic`
+requires `--intra-statement`: per-column candidates and joint bundles
+depend on unambiguous table scopes. The reducer can skip an unsafe bundle
+without applying a partial edit.
 
-General exact search represents each run of `r` consecutive byte-identical extents by `r + 1` retained counts. For each count it keeps the first copies, which render the same SQL as any choice of that count. A certificate that pins a copy splits the possible counts at that copy's position. Extent equality includes comments, spacing, and separators.
+## Exact search and its claims
 
-With whole-candidate verdicts, exact search can represent interleaved repetitions by the sequence of retained extents. Each branch appends a distinct extent at its first available source position. An earlier position leaves at least as many choices for later extents. The queue orders these branches by retained byte cost.
+`--strategy exact` without intra-statement rewrites searches subsets of
+fixed original statement extents. The cost is the rendered byte count:
+the original preamble plus the retained extents in source order. This is
+not the domain of arbitrary SQL rewrites. The worst case has exponentially
+many subsets; use budgets for large inputs.
 
-The queue stores unexpanded branches of a split together. It orders split choices by extent weight and adds the lightest remaining choice to the parent cost to bound the whole group. When a group reaches the head of the queue, the search expands one branch and queues the rest under their new bound. If a branch requires additional identical copies, it returns to the queue at its full cost before any oracle probe.
+The [implementation](../src/Occam/Reducer/Exact.hs) orders a complete
+frontier by lower cost. It can group byte-identical extents without changing
+the rendered search domain, and use signed certificates backed by native
+evidence to exclude a failing prefix or prerequisite combination.
+Supported native fragments can partition by last result-producing
+statement; general exact search handles the remaining cases. The
+[Lean frontier model](../proofs/Proofs/ExactSearch.lean) describes the
+coverage and lower-bound assumptions: deterministic verdicts and sound
+rejection certificates.
 
-For consecutive source-order IDs, exact search indexes the original statement starts once per input. Candidate rendering reads the retained IDs and takes one slice per contiguous run of extents. The preamble and all retained extent bytes stay in source order.
+On a completed search with fresh validation, `--stats` can report
+`original-statement-deletion-optimal`. On interruption,
+`evaluation_metrics.evaluation_statement_deletion_bounds` reports
+`lower_bytes` and `upper_bytes` once a bound is known. The interval covers
+the minimum in that deletion domain, not all possible rewrites.
 
-The [Lean frontier model](../proofs/Proofs/ExactSearch.lean) proves coverage and termination of the general statement-deletion search, given deterministic oracle verdicts and sound rejection certificates. It also verifies the lower bound for grouped branches and byte preservation when choosing leftmost copies. The sum of the retained extent lengths plus the fixed preamble is exactly the rendered byte count. At interruption, the smaller of the incumbent cost and the lowest bound on the complete frontier is a certified lower bound.
+With `--intra-statement`, exact search instead includes reachable, shrinking
+frontend rewrites and can step through rejected intermediate snapshots.
+`--ast-batching` extends that domain with compatible simultaneous edits of
+one category, and `--column-mode atomic` adds enabled column bundles.
+After completion with validation, the claim is
+`reachable-rewrite-optimal`, not equivalence to arbitrary minimum-size SQL.
 
-Static relation dependencies guide deletion proposals. Early rejection requires evidence from the result contract or a native failure. A catalog reference can resolve after a script-defined relation with the same base name is deleted, so a static missing-definition guess is insufficient to skip an oracle call.
+## Ordered scheduling and caching
 
----
-
-## 2. Ordered Scheduler & Caching (`src/Occam/Pool.hs`, `src/Occam/Cache.hs`)
+See [Pool](../src/Occam/Pool.hs) and [Cache](../src/Occam/Cache.hs).
 
 - Every search phase uses ordered retirement under the `--jobs N` concurrency cap, which defaults to one. The audit and syntax sweeps build candidate SQL as slots become available.
 - The scheduler reserves cache entries and execution permits in candidate order before forking. Each window uses the fixed `--jobs` width.
@@ -89,15 +132,17 @@ Static relation dependencies guide deletion proposals. Early rejection requires 
 
 ---
 
-## 3. Predicate, Budget & Process Hygiene Contract
+## Oracle and process contract
 
-### External Predicate (`--oracle` / `--reset`)
+### External predicate (`--oracle` / `--reset`)
 
 - Candidate SQL is sent on `stdin`. **Exit `0` accepts**; **every nonzero exit** (including `125` and signal exits) **rejects**.
 - `stdout` and `stderr` are opaque and never influence the verdict.
 - Timeouts, process-start/I/O failures, and `--reset` failures are distinct control outcomes, never inferred from output text or reserved predicate exit codes. Occam does not interpret crashes or treat failures as interesting automatically.
 
-### Candidate Workdir & Process Groups (`src/Occam/Oracle.hs`)
+### Work directories and process groups
+
+See [Oracle.Process](../src/Occam/Oracle/Process.hs) for subprocess lifecycle.
 
 - Each execution receives a fresh temporary directory exported as `OCCAM_WORKDIR`, `TMP`, `TMPDIR`, and `TEMP` (shared by `--reset` and `--oracle`). The caller's original working directory is exported as `OCCAM_ORIGINAL_CWD`.
 - Set the parent process's `TMPDIR` to a writable tmpfs directory to place these fresh per-candidate directories on tmpfs.
@@ -105,7 +150,7 @@ Static relation dependencies guide deletion proposals. Early rejection requires 
 - Each in-flight worker holds a scheduler slot from reset spawn through oracle exit and process-group reaping. On timeout or cancellation, the owned POSIX process group is killed before pipe helpers are joined so blocked writers cannot stall cleanup.
 - If an owned process leader cannot be reaped after `SIGKILL` (e.g., kernel `D`-state), Occam fails loudly and refuses further oracle executions. Descendants calling `setsid` escape process groups, and full Windows process-tree cleanup is outside the verified contract; process groups provide job control, not a security sandbox.
 
-### Budgets & Final Validation (`src/Occam/Evaluation.hs`)
+### Budgets and final validation
 
 - The initial input must pass before reduction begins.
 - Shared `--budget` (wall time) and `--max-oracle-executions` (uncached executions) budgets include initial preflight and final checks.
@@ -113,7 +158,7 @@ Static relation dependencies guide deletion proposals. Early rejection requires 
 - If preflight exhausts the execution cap, Occam reports `execution-budget`, performs no reduction/final calls, and preserves the accepted checkpoint.
 - On budget exhaustion at any stage, Occam preserves the last accepted SQL checkpoint and exits nonzero (`124`).
 
-### In-Process Result Oracle (`--result-oracle`)
+### Embedded result oracle (`--result-oracle`)
 
 - Available with `--dialect sqlite` or `--dialect duckdb`; replaces both `--oracle` and `--reset`.
 - Evaluates the complete candidate in isolated in-memory state with external data access restricted. It preserves the **last result set** produced by the original script, including ordered rows, column names, and value types. Reduction may reuse an exact deterministic prefix under the same result contract. Each final validation starts with a fresh database and executes the entire SQL without replay.
@@ -123,7 +168,7 @@ Static relation dependencies guide deletion proposals. Early rejection requires 
 
 ---
 
-## 4. `stats.json` Accounting Conventions
+## JSON accounting with stats
 
 When `--stats FILE` is passed, Occam writes an atomic JSON report:
 
@@ -138,7 +183,51 @@ When `--stats FILE` is passed, Occam writes an atomic JSON report:
 
 ---
 
-## 5. Verification Boundaries
+## Changing the frontend or dependency model
+
+Start with one minimal SQL script and one nearby control. Choose the
+observable contract that changes:
+
+| Change | Find the rule | Add the smallest regression |
+| :--- | :--- | :--- |
+| A spelling, precedence rule, or dialect guard | [Dialect profiles](../src/Occam/Frontend/Parser/Dialect) and [statement parsers](../src/Occam/Frontend/Parser) | [Parser checks](../test/ParserChecks/AstAndScriptChecks.hs): AST shape, or classified error and byte span. Include a neighboring legal form. |
+| A missed read, write, or conservative boundary | [Frontend semantics](../src/Occam/Frontend/Semantics) and [graph analyzer](../src/Occam/Dependency.hs) | [Frontend semantics checks](../test/FrontendSemanticsChecks.hs) for facts; [facade checks](../test/FrontendFacadeChecks.hs) or [semantic alignment checks](../test/SemanticAlignmentChecks.hs) for the required slice. |
+| An unsafe edit | [Edit generation](../src/Occam/Frontend/Edits) and [column analysis](../src/Occam/Frontend/Columns) | [Edit checks](../test/FrontendEditsChecks.hs): assert the source extent and reparse the changed bytes, or assert an unsafe candidate is absent. |
+
+```bash
+cabal test occam-test --test-options='-p "/Engine-free frontend/"' --test-show-details=direct
+# Or use: make parser-check
+```
+
+For one regression, replace the Tasty pattern with its test name.
+`occam case.sql -d sqlite --dump-facts` (select your dialect) is a
+developer diagnostic for statement spans, parse errors, opaque regions and
+facts; it is not a native parser check or a stable API. When a graph edge
+matters, assert that the graph keeps the needed statement, replay the
+original and its static slice on the engine, and remove the suspected
+prerequisite in a control. A successful reducer run alone is not evidence
+for a static dependency: the oracle may have rejected a bad proposal.
+
+Run `make census-check` when changing barriers or dependency analysis.
+Use `make test` for the general suite. For strict conformance, run
+`nix develop .#syntax --command make syntax-check` or configure the
+required oracles from the [grammar verification section](FRONTEND_GRAMMAR.md#verification).
+That entry point fails missing or unusable oracles and unexecuted required
+coverage. It uses `libpg_query` for PostgreSQL syntax and modeled PostgreSQL
+semantics, not a live PostgreSQL server. The test environment's checked-in
+versions are not the grammar target; dialect policy targets each engine's
+latest stable release without per-version switches. Report the actual
+engine version you tested rather than inferring it from a fixture.
+
+Use `make check` for the broader gate (format, build, analysis, tests,
+census and proofs). For local incremental Haskell iteration if needed,
+put `package occam` and an indented `optimization: 0` in the ignored
+`cabal.project.local`; [cabal.project](../cabal.project) supplies shared
+build settings.
+
+<a id="5-verification-boundaries"></a>
+
+## What verification does and does not cover
 
 - **Formal proofs (`proofs/`)**: Lean 4 theorems verify DAG acyclicity, backward-slice soundness, reduction monotonicity/termination, and 1-minimality on the abstract model (see [proofs/README.md](../proofs/README.md)).
 - **Bounded property tests (`test/`)**: verify slicing and closure against independent `Data.Graph` reachability across all nodes and root subsets on graphs up to 8 statements, and compare two-table SQLite generation/latest-write snapshots across drop/recreate, rollback, savepoint rollback/release, and outer release. These exclude transaction-control barrier IDs and do not prove nested-savepoint, column/index/view, or general SQL semantics.
