@@ -3120,6 +3120,56 @@ intervalContractTests =
                 L _ (ExprCast CastDoubleColon (L _ (ExprColumn _)) _) <-
                     singleSelectExpr clickhouseProfile "SELECT interval::Int32 FROM t;"
                 reject clickhouseProfile "SELECT INTERVAL (1+)::Int32 DAY;" ")"
+          , testCase "ClickHouse reads the full operand before consuming a unit" $ do
+                forM_
+                    [ ("n + 1", "DD")
+                    , ("abs(-2)+1", "SQL_TSI_DAY")
+                    , ("a[2]", "DAYS")
+                    , ("t.2", "SQL_TSI_SECOND")
+                    , ("n::Int64 + 1", "DAY")
+                    , ("abs(a[idx] + n::Int32) + 1", "HH")
+                    , ("'1'::Int64 + 2", "DAY")
+                    , ("INTERVAL 1 DAY", "DAY")
+                    ]
+                    \(operand, unit) ->
+                        checkInterval clickhouseProfile ("INTERVAL " <> operand <> " " <> unit) operand (Just unit)
+                let sql = "SELECT INTERVAL abs(a[idx] + n::Int32) + 1 DD + 2 FROM src;"
+                L
+                    _
+                    ( ExprBinary
+                            OpAdd
+                            (L intervalSpan (ExprInterval (L operandSpan (ExprBinary OpAdd _ _)) (Just unit)))
+                            _
+                        ) <-
+                    singleSelectExpr clickhouseProfile sql
+                assertSlice sql intervalSpan "INTERVAL abs(a[idx] + n::Int32) + 1 DD"
+                assertSlice sql operandSpan "abs(a[idx] + n::Int32) + 1"
+                assertSlice sql (locSpan unit) "DD"
+                validateStatementInvariants sql =<< parseSingle clickhouseProfile sql
+          , testCase "ClickHouse INTERVAL aliases do not steal projection or window syntax" $ do
+                forM_
+                    [ "SELECT interval + 1 AS day FROM src;"
+                    , "SELECT interval + 1 AS day FROM src WINDOW w AS (ORDER BY n);"
+                    ]
+                    \sql -> do
+                        L _ (ExprBinary OpAdd (L sp (ExprColumn _)) _) <- singleSelectExpr clickhouseProfile sql
+                        assertSlice sql sp "interval"
+                let plain = "SELECT interval AS ordinary FROM src;"
+                L sp (ExprColumn _) <- singleSelectExpr clickhouseProfile plain
+                assertSlice plain sp "interval"
+                L _ (ExprCall (L _ fn)) <-
+                    singleSelectExpr clickhouseProfile "SELECT interval(1) AS day FROM src;"
+                assertEqual "the ordinary call keeps its argument" 1 (length (functionArgs fn))
+                validateStatementInvariants "SELECT interval n FROM src;"
+                    =<< parseSingle clickhouseProfile "SELECT interval n FROM src;"
+          , testCase "ClickHouse INTERVAL units differ from EXTRACT fields" $ do
+                forM_ ["DECADE", "DECADES", "CENTURY", "CENTURIES", "MILLENNIUM", "MILLENNIA"] \unit ->
+                    forM_ ["1", "'1'", "n + 1", "a[2]"] \operand ->
+                        reject clickhouseProfile ("SELECT INTERVAL " <> operand <> " " <> unit <> ";") unit
+                forM_ ["DECADE", "CENTURY", "MILLENNIUM"] \unit -> do
+                    let sql = "SELECT EXTRACT(" <> unit <> " FROM toDate('2026-01-02'));"
+                    validateStatementInvariants sql =<< parseSingle clickhouseProfile sql
+                reject mysqlProfile "SELECT DATE_ADD('2026-01-01', INTERVAL 1 DD);" "DD"
           , testCase "SQLite keeps INTERVAL as an ordinary identifier" $
                 expectColumn sqliteProfile
           ]
