@@ -492,7 +492,8 @@ readModeDataDeps session catalog current relation mode cols = case mode of
     where
         allData = relDataWrites relation `Set.union` Set.unions (Map.elems (relColumnWrites relation))
 
-{- | OR IGNORE observes existing unique entries before attempting an insert.
+{- | SQLite OR IGNORE and targetless UPSERT observe existing unique entries
+when choosing the insert or conflict arm.
 An unmodeled uniqueness expression or membership predicate requires all
 target-row writes. For named keys, reuse generated-column dependency closure.
 -}

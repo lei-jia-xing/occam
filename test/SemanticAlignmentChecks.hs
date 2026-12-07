@@ -264,7 +264,7 @@ windowFrameExclusionNativeTest dialect execute =
 sqliteIgnoreConflictKeyTests :: TestTree
 sqliteIgnoreConflictKeyTests =
     testGroup
-        "SQLite OR IGNORE observes the existing unique state"
+        "SQLite insert conflict handling observes the existing unique state"
         ( [ check
                 "inline unique key"
                 [ "CREATE TABLE t(id INTEGER UNIQUE,v INTEGER);"
@@ -273,6 +273,36 @@ sqliteIgnoreConflictKeyTests =
                 , "INSERT OR IGNORE INTO t VALUES(1,200);"
                 ]
                 3
+                []
+          , check
+                "targetless DO NOTHING after a targeted clause"
+                [ "CREATE TABLE t(id INTEGER UNIQUE,v INTEGER,other INTEGER UNIQUE,aux INTEGER);"
+                , "INSERT INTO t VALUES(1,100,5,0);"
+                , "UPDATE t SET id=2;"
+                , "UPDATE t SET aux=99;"
+                , "INSERT INTO t VALUES(1,200,6,0) ON CONFLICT(other) DO NOTHING ON CONFLICT DO NOTHING;"
+                ]
+                3
+                [4]
+          , checkWithConflictResult
+                [[Number 200]]
+                "targetless DO UPDATE"
+                [ "CREATE TABLE t(id INTEGER UNIQUE,v INTEGER);"
+                , "INSERT INTO t VALUES(1,100);"
+                , "UPDATE t SET id=2;"
+                , "INSERT INTO t VALUES(1,200) ON CONFLICT DO UPDATE SET v=excluded.v;"
+                ]
+                3
+                []
+          , check
+                "targetless DO NOTHING depends on partial unique index membership"
+                [ "CREATE TABLE t(id INTEGER,v INTEGER,active INTEGER);"
+                , "CREATE UNIQUE INDEX idx_active ON t(id) WHERE active=1;"
+                , "INSERT INTO t VALUES(1,100,1);"
+                , "UPDATE t SET active=0;"
+                , "INSERT INTO t VALUES(1,200,1) ON CONFLICT DO NOTHING;"
+                ]
+                4
                 []
           , check
                 "explicit unique index; nonunique index and shadowed rowid column"
@@ -357,7 +387,8 @@ sqliteIgnoreConflictKeyTests =
                ]
         )
     where
-        check label body required irrelevant = testCase label $ do
+        check = checkWithConflictResult [[Number 100]]
+        checkWithConflictResult conflictRows label body required irrelevant = testCase label $ do
             let sqls = body ++ ["SELECT v FROM t ORDER BY v;"]
                 sql = BSC.unlines sqls
                 withoutRequired = BSC.unlines [line | (i, line) <- zip [1 ..] sqls, i /= required]
@@ -369,7 +400,7 @@ sqliteIgnoreConflictKeyTests =
                 (map unitParseError (parsedUnits parsed))
             assertBool "no global barrier masks missing edges" (not (graphHasGlobalBarrier graph))
             assertEqual "native original includes both rows" expected =<< execSqliteOrFail sql
-            assertEqual "without the relevant operation, OR IGNORE skips the second row" [[Number 100]]
+            assertEqual "without the relevant operation, the conflict arm changes the result" conflictRows
                 =<< execSqliteOrFail withoutRequired
             assertBool "retain the operation that changes the conflict decision" (IntSet.member required deps)
             assertBool "leave irrelevant payload writes out" (all (`IntSet.notMember` deps) irrelevant)

@@ -130,6 +130,10 @@ assignmentColumns ctx assigns =
     , Just col <- [listToMaybe (reverse (Core.nameParts name))]
     ]
 
+isTargetlessConflict :: AST.OnConflictClause -> Bool
+isTargetlessConflict clause =
+    null (AST.onConflictKeys clause) && isNothing (AST.onConflictConstraint clause)
+
 hasConflictUpdate :: AST.InsertStmt -> Bool
 hasConflictUpdate = any (isUpdate . AST.onConflictAction . locValue) . AST.insertOnConflict
     where
@@ -248,10 +252,13 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                     conflictReads = concatMap (conflictReadColumns ctx . locValue) (AST.insertOnConflict ins)
                     duplicateReads = maybe [] (duplicateReadColumns ctx ins) (AST.insertOnDuplicate ins)
                     reads1 = mergeTargetReads reads0 target (dedupPreserve (conflictReads ++ duplicateReads))
-                    sqliteIgnoreKeys =
+                    -- A targetless UPSERT can arbitrate any unique key,
+                    -- including one not named by an earlier targeted clause.
+                    sqliteConflictKeys =
                         [ Core.ReadFact target Core.ReadSQLiteConflictKeys [] False
                         | ctxDialect ctx == SQLite
-                        , Just AST.InsertOrIgnore <- [locValue <$> AST.insertOrAction ins]
+                        , (locValue <$> AST.insertOrAction ins) == Just AST.InsertOrIgnore
+                            || any (isTargetlessConflict . locValue) (AST.insertOnConflict ins)
                         ]
                     dw =
                         Core.DataWrite
@@ -260,7 +267,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                             , Core.dataWriteColumns = insertColumns ctx ins
                             , Core.dataWriteUnqualifiedColumns = []
                             , Core.dataWriteReads =
-                                sqliteIgnoreKeys ++ readPartialAssignmentRoots ctx target False conflictAssignments reads1
+                                sqliteConflictKeys ++ readPartialAssignmentRoots ctx target False conflictAssignments reads1
                             , Core.dataWriteOnly = False
                             }
                     -- SQLite chooses INSERT or DO UPDATE for each proposed row.
