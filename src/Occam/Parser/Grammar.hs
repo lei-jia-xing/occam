@@ -618,9 +618,10 @@ data StarModifierStyle
 -- | Syntax of SQL @INTERVAL@ expressions.
 data IntervalStyle
     = IntervalNone
-    | IntervalLiteral
-    | IntervalExprUnit
-    | IntervalAnyUnit
+    | IntervalPostgreSQL
+    | IntervalMySQL
+    | IntervalDuckDB
+    | IntervalClickHouse
     deriving (Eq, Ord, Show, Read, Enum, Bounded)
 
 data SymbolicOperatorStyle

@@ -36,7 +36,7 @@ import Occam.Frontend.Context (
  )
 import Occam.Frontend.Edits (StatementEditPlan (..), statementEditPlan)
 import Occam.Frontend.Lexer (LexError (..), SpannedToken)
-import Occam.Frontend.Parser (ParseError (..), configureSqlMode, parseSplitUnits)
+import Occam.Frontend.Parser (ParseError, configureSqlMode, parseSplitUnits)
 import Occam.Frontend.Semantics (statementSemantics)
 import Occam.Frontend.Span (
     ByteSpan (..),
@@ -65,7 +65,7 @@ data PendingUnit = PendingUnit
     { pendingStart :: !Int
     , pendingEnd :: !Int
     , pendingTokens :: !(Vector SpannedToken)
-    , pendingResult :: !(Either Text AST.Statement)
+    , pendingResult :: !(Either ParseError AST.Statement)
     }
 
 {- | Parse @sql@ under @options@ using the pure-Haskell lexer, splitter, parser,
@@ -181,35 +181,18 @@ parsePending sqlLen hasLexError = go
         go [] = []
         go ((su, parsed) : rest) = parseOne su parsed (null rest) : go rest
 
-        parseOne su parsed isLast
-            | Just lexErr <- splitUnitLexError su =
-                PendingUnit
-                    { pendingStart = spanStart (splitUnitSpan su)
-                    , pendingEnd = spanEnd (splitUnitSpan su)
-                    , pendingTokens = splitUnitTokens su
-                    , pendingResult = Left (lexErrorMessage lexErr)
-                    }
-            | otherwise =
-                let ByteSpan start end = splitUnitSpan su
-                 in case parsed of
-                        Right (L _ stmt) ->
-                            PendingUnit
-                                { pendingStart = start
-                                , pendingEnd = end
-                                , pendingTokens = splitUnitTokens su
-                                , pendingResult = Right stmt
-                                }
-                        Left parseErr ->
-                            let end' =
-                                    if isLast && isNothing (splitUnitDelimiterSpan su) && not hasLexError
-                                        then sqlLen
-                                        else end
-                             in PendingUnit
-                                    { pendingStart = start
-                                    , pendingEnd = end'
-                                    , pendingTokens = splitUnitTokens su
-                                    , pendingResult = Left (parseErrorMessage parseErr)
-                                    }
+        parseOne su parsed isLast =
+            PendingUnit
+                { pendingStart = start
+                , pendingEnd = case parsed of
+                    Left _
+                        | isLast && isNothing (splitUnitDelimiterSpan su) && not hasLexError -> sqlLen
+                    _ -> end
+                , pendingTokens = splitUnitTokens su
+                , pendingResult = fmap locValue parsed
+                }
+            where
+                ByteSpan start end = splitUnitSpan su
 
 buildUnits ::
     ParseOptions ->

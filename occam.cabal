@@ -144,6 +144,7 @@ library
     Occam.Frontend.AST.Expr
     Occam.Frontend.AST.Query
     Occam.Frontend.AST.Statement
+    Occam.Frontend.Diagnostic
     Occam.Frontend.Columns.Analysis
     Occam.Frontend.Columns.Assemble
     Occam.Frontend.Columns.Assemble.Build

@@ -2992,6 +2992,121 @@ mariadbCycleRestrictTests =
                 assertSlice sql (parseErrorSpan err) token
             Right result -> assertFailure ("unexpected acceptance: " <> BSC.unpack sql <> show result)
 
+intervalContractTests :: TestTree
+intervalContractTests =
+    testGroup
+        "INTERVAL dispatch contract"
+        ( [ testCase "PostgreSQL keeps range literals and their identifier neighbors" $ do
+                checkInterval postgresqlProfile "INTERVAL '1' DAY TO SECOND" "'1'" (Just "DAY")
+                expectColumn postgresqlProfile
+                reject postgresqlProfile "SELECT INTERVAL '1' DAY TO 7;" "7"
+          , testCase "DuckDB parentheses denote a cast operand, not a function call" $ do
+                checkInterval duckdbProfile "INTERVAL (1+2) DAY" "(1+2)" (Just "DAY")
+                checkInterval duckdbProfile "interval('1 day')" "('1 day')" Nothing
+                let sql = "SELECT INTERVAL ((SELECT 1)) DAY;"
+                L intervalSpan (ExprInterval (L valueSpan (ExprParen (L subSpan (ExprSubquery _)))) (Just unit)) <-
+                    singleSelectExpr duckdbProfile sql
+                assertSlice sql intervalSpan "INTERVAL ((SELECT 1)) DAY"
+                assertSlice sql valueSpan "((SELECT 1))"
+                assertSlice sql subSpan "(SELECT 1)"
+                assertSlice sql (locSpan unit) "DAY"
+                reject duckdbProfile "SELECT INTERVAL (SELECT 1) DAY;" "SELECT"
+                expectColumn duckdbProfile
+                L _ (ExprBinary OpSub (L sp (ExprColumn _)) _) <-
+                    singleSelectExpr duckdbProfile "SELECT interval - 1 FROM t;"
+                assertSlice "SELECT interval - 1 FROM t;" sp "interval"
+                reject duckdbProfile "SELECT INTERVAL(1,2);" ","
+                reject duckdbProfile "SELECT INTERVAL (1+) DAY;" ")"
+                reject duckdbProfile "SELECT INTERVAL '1' DAY TO 7;" "7"
+          , testCase "ClickHouse commits only when a temporal prefix is distinguishable" $ do
+                checkInterval clickhouseProfile "INTERVAL (1+2) DAY" "(1+2)" (Just "DAY")
+                checkInterval clickhouseProfile "INTERVAL -1 DAY" "-1" (Just "DAY")
+                checkInterval clickhouseProfile "INTERVAL n DAY" "n" (Just "DAY")
+                checkInterval clickhouseProfile "INTERVAL '1 day'" "'1 day'" Nothing
+                expectColumn clickhouseProfile
+                L _ (ExprBinary OpSub (L sp (ExprColumn _)) _) <-
+                    singleSelectExpr clickhouseProfile "SELECT interval - 1 FROM day;"
+                assertSlice "SELECT interval - 1 FROM day;" sp "interval"
+                L _ (ExprCall (L _ fn)) <- singleSelectExpr clickhouseProfile "SELECT interval(2);"
+                assertEqual "ordinary function application, not interval conversion" 1 (length (functionArgs fn))
+                reject clickhouseProfile "SELECT INTERVAL 1 DYA;" "DYA"
+                reject clickhouseProfile "SELECT INTERVAL (1+) DAY;" ")"
+          , testCase "ClickHouse INTERVAL unit follows a postfix cast of the value" $ do
+                forM_ ["Int32", "Nullable(Int32)"] $ \ty -> do
+                    let body = "INTERVAL (1)::" <> ty <> " DAY"
+                        sql = "SELECT " <> body <> ";"
+                    L
+                        sp
+                        ( ExprInterval
+                                (L valueSpan (ExprCast CastDoubleColon (L leftSpan (ExprParen _)) castType))
+                                (Just unit)
+                            ) <-
+                        singleSelectExpr clickhouseProfile sql
+                    assertSlice sql sp body
+                    assertSlice sql valueSpan ("(1)::" <> ty)
+                    assertSlice sql leftSpan "(1)"
+                    assertSlice sql (locSpan castType) ty
+                    assertSlice sql (locSpan unit) "DAY"
+                L _ (ExprCast CastDoubleColon (L _ (ExprCall _)) _) <-
+                    singleSelectExpr clickhouseProfile "SELECT interval(1)::Int32;"
+                L _ (ExprCast CastDoubleColon (L _ (ExprColumn _)) _) <-
+                    singleSelectExpr clickhouseProfile "SELECT interval::Int32 FROM t;"
+                reject clickhouseProfile "SELECT INTERVAL (1+)::Int32 DAY;" ")"
+          , testCase "SQLite keeps INTERVAL as an ordinary identifier" $
+                expectColumn sqliteProfile
+          ]
+            ++ map family [mysqlProfile, mariadbProfile]
+        )
+    where
+        checkInterval profile body operand unit = do
+            let sql = "SELECT " <> body <> ";"
+            singleSelectExpr profile sql >>= \case
+                L sp (ExprInterval inner actualUnit) -> do
+                    assertSlice sql sp body
+                    assertSlice sql (locSpan inner) operand
+                    assertEqual "unit as written" unit (locValue <$> actualUnit)
+                    forM_ actualUnit \(L unitSpan rawUnit) -> assertSlice sql unitSpan rawUnit
+                other -> assertFailure (BSC.unpack sql <> ": expected interval AST, got " <> show other)
+        family profile = testCase (show (dialectId profile) <> " distinguishes lookup calls from date arithmetic") $ do
+            let sql = "SELECT '2025-01-01' + INTERVAL (1+2) DAY;"
+            L _ (ExprBinary OpAdd _ (L sp (ExprInterval inner (Just unit)))) <- singleSelectExpr profile sql
+            assertSlice sql sp "INTERVAL (1+2) DAY"
+            assertSlice sql (locSpan inner) "(1+2)"
+            assertSlice sql (locSpan unit) "DAY"
+            L _ (ExprCall (L _ fn)) <- singleSelectExpr profile "SELECT INTERVAL(2,1,3);"
+            assertEqual "lookup function needs its own argument production" 3 (length (functionArgs fn))
+            let query = "(SELECT n FROM t ORDER BY a, b LIMIT 1)"
+                call u = "SELECT DATE_ADD('2025-01-01', INTERVAL " <> query <> " " <> u <> ");"
+            L _ (ExprCall (L _ dateAdd)) <- singleSelectExpr profile (call "DAY")
+            case functionArgs dateAdd of
+                [ _
+                    , L _ (FunctionArgExpr (L valueSpan (ExprInterval (L querySpan (ExprSubquery (L _ q))) (Just u))))
+                    ] -> do
+                        assertSlice (call "DAY") valueSpan ("INTERVAL " <> query <> " DAY")
+                        assertSlice (call "DAY") querySpan query
+                        assertSlice (call "DAY") (locSpan u) "DAY"
+                        assertEqual "both ORDER BY keys are inside the scalar query" 2 (length (queryOrderingItems q))
+                other -> assertFailure ("expected a scalar interval value, got " <> show other)
+            let lookupCall = "SELECT INTERVAL((SELECT min(n) FROM t),1,3);"
+            L _ (ExprCall (L _ lookupFn)) <- singleSelectExpr profile lookupCall
+            case functionArgs lookupFn of
+                [L _ (FunctionArgExpr (L querySpan (ExprSubquery _))), _, _] ->
+                    assertSlice lookupCall querySpan "(SELECT min(n) FROM t)"
+                other -> assertFailure ("expected three lookup arguments, got " <> show other)
+            reject profile (call "DYA") "DYA"
+            reject profile "SELECT DATE_ADD('2025-01-01', INTERVAL 1 DYA);" "DYA"
+            reject profile "SELECT DATE_ADD('2025-01-01', INTERVAL (1+) DAY);" ")"
+        expectColumn profile = do
+            let sql = "SELECT interval FROM day;"
+            L sp (ExprColumn _) <- singleSelectExpr profile sql
+            assertSlice sql sp "interval"
+        reject profile sql token =
+            case parseScript profile sql of
+                Left err -> do
+                    assertEqual "syntax failure is not an unsupported feature" ParseUnexpectedToken (parseErrorKind err)
+                    assertSlice sql (parseErrorSpan err) token
+                Right ok -> assertFailure (show ok)
+
 mariadbDeleteHistoryTests :: TestTree
 mariadbDeleteHistoryTests =
     testGroup
@@ -3163,6 +3278,7 @@ dialectAstTests =
         , mariadbCycleRestrictTests
         , mariadbSystemTimeTests
         , mariadbDeleteHistoryTests
+        , intervalContractTests
         , shareModeLockTests
         , mysqlUpdateTailTests
         , mysqlFamilyDmlLimitTests
