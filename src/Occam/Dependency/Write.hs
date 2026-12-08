@@ -4,7 +4,6 @@
 module Occam.Dependency.Write (
     processRead,
     processReadWith,
-    sequenceReadDeps,
     DmlTag (..),
     dmlTagFor,
     eventMatches,
@@ -437,10 +436,6 @@ processReadWith resolveRelKeys eval readFact =
                 , key <- Set.toList (unpopulatedReadSources catalog (readMode readFact) relationKeys)
                 ]
             & finishRead session relationKeys sequenceKeys readFact
-
--- | Dependency edges incurred when reading or incrementing a sequence.
-sequenceReadDeps :: Catalog -> SequenceKey -> Set StatementId
-sequenceReadDeps catalog key = sequenceDeps catalog key True
 
 sequenceDeps :: Catalog -> SequenceKey -> Bool -> Set StatementId
 sequenceDeps catalog key withData =
