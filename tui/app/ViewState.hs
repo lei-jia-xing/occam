@@ -29,19 +29,22 @@ module ViewState (
     candidateFor,
     eventLabel,
     eventSearchText,
+    timelineLabel,
     stageName,
     candidateLabel,
+    compactFamilyLabel,
     showText,
 ) where
 
 import Data.ByteString qualified as BS
-import Data.Foldable (toList)
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
+import Data.IntSet (IntSet)
+import Data.IntSet qualified as IntSet
 import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Sequence (Seq)
 import Data.Sequence qualified as Seq
 import Data.Text (Text)
@@ -55,7 +58,8 @@ import System.Exit (ExitCode)
 data Update = TraceBatch ![TraceRecord] | InputEnded !(Maybe ExitCode) !(Maybe Text)
 data Inspector = Timeline | Dependencies | Metrics deriving (Eq, Show)
 data Focus = SqlFocus | InspectorFocus deriving (Eq, Show)
-data Filter = All | Accepted | CertSkips | Window | Stage deriving (Eq, Show, Enum, Bounded)
+data Filter = Changes | All | Accepted | CertSkips | Window | Stage
+    deriving (Eq, Show, Enum, Bounded)
 data InputMode = Browse | PendingG | SearchInput !Text | FilterMenu !Filter | HelpView
 
 data Totals = Totals
@@ -107,6 +111,7 @@ data Frame = Frame
 
 data ViewState = ViewState
     { frames :: !(Seq Frame)
+    , milestones :: !IntSet
     , tailWorld :: !World
     , cursor :: !Int
     , statementCursor :: !Int
@@ -117,6 +122,7 @@ data ViewState = ViewState
     , exitCode :: !(Maybe ExitCode)
     , problem :: !(Maybe Text)
     , inspector :: !Inspector
+    , inspectorDetails :: !Bool
     , focus :: !Focus
     , diffView :: !Bool
     , filterMode :: !Filter
@@ -150,6 +156,7 @@ initialState :: Bool -> ViewState
 initialState isLive =
     ViewState
         { frames = Seq.empty
+        , milestones = IntSet.empty
         , tailWorld = emptyWorld
         , cursor = 0
         , statementCursor = 0
@@ -160,9 +167,10 @@ initialState isLive =
         , exitCode = Nothing
         , problem = Nothing
         , inspector = Timeline
+        , inspectorDetails = False
         , focus = InspectorFocus
         , diffView = True
-        , filterMode = All
+        , filterMode = Changes
         , filterStage = Nothing
         , query = ""
         , inputMode = Browse
@@ -185,10 +193,15 @@ appendUpdate (TraceBatch batch) state
                 next = applyEvent previous (traceEvent entry)
                 shrink = isJust (incumbent previous) && incumbent next /= incumbent previous
                 firstIncumbent = isNothing (incumbent previous) && isJust (incumbent next)
+                index = Seq.length (frames current)
                 history = frames current Seq.|> Frame entry next shrink
-                parked = if firstIncumbent && parkOnInitial current then Seq.length history - 1 else cursor current
+                parked = if firstIncumbent && parkOnInitial current then index else cursor current
              in current
                     { frames = history
+                    , milestones =
+                        if isMilestone (traceEvent entry)
+                            then IntSet.insert index (milestones current)
+                            else milestones current
                     , tailWorld = next
                     , cursor = parked
                     , parkOnInitial = parkOnInitial current && not firstIncumbent
@@ -383,6 +396,7 @@ stageName frame = case traceEvent (record frame) of
 
 matchesFilter :: ViewState -> Frame -> Bool
 matchesFilter state frame = case filterMode state of
+    Changes -> isMilestone (traceEvent (record frame))
     All -> True
     Accepted -> acceptedShrink frame
     CertSkips -> case traceEvent (record frame) of
@@ -394,26 +408,41 @@ matchesFilter state frame = case filterMode state of
             && maybe False (isJust . candidatePosition . proposal) (candidateFor frame)
     Stage -> Just (stageName frame) == filterStage state
 
+isMilestone :: TraceEvent -> Bool
+isMilestone = \case
+    TraceRunStarted {} -> True
+    TraceIncumbentChanged {} -> True
+    TraceStageFinished _ _ before after -> after < before
+    TraceExactBound {} -> True
+    TraceRunFinished {} -> True
+    _ -> False
+
 historyRows :: Int -> ViewState -> [(Int, Frame)]
-historyRows height state = before ++ here ++ after
+historyRows height state = mapMaybe withFrame (before ++ [index] ++ after)
     where
         index = cursor state
-        history = frames state
-        earlier = Seq.take index history
-        later = Seq.drop (index + 1) history
-        before =
-            reverse $
-                take (max 1 (height `div` 3)) $
-                    filter (matchesFilter state . snd) $
-                        zip [index - 1, index - 2 ..] (toList (Seq.reverse earlier))
-        after = take height $ filter (matchesFilter state . snd) $ zip [index + 1 ..] (toList later)
-        here = maybe [] (pure . (index,)) (currentFrame state)
+        before = reverse (take (max 1 (height `div` 3)) (timelinePositions (-1) (Just index) state))
+        after = take height (timelinePositions 1 (Just index) state)
+        withFrame position = (position,) <$> Seq.lookup position (frames state)
+
+-- | Visit visible positions in the requested direction, optionally starting past a cursor.
+timelinePositions :: Int -> Maybe Int -> ViewState -> [Int]
+timelinePositions direction from state
+    | filterMode state == Changes = ordered (maybe (milestones state) beyond from)
+    | otherwise = filter (frameMatches state (matchesFilter state)) rawPositions
+    where
+        ordered = if direction < 0 then IntSet.toDescList else IntSet.toAscList
+        beyond index = (if direction < 0 then fst else snd) (IntSet.split index (milestones state))
+        lastIndex = Seq.length (frames state) - 1
+        rawPositions
+            | direction < 0 = let start = maybe lastIndex (subtract 1) from in [start, start - 1 .. 0]
+            | otherwise = [maybe 0 (+ 1) from .. lastIndex]
 
 moveFrame, moveAccepted, moveStage :: Int -> ViewState -> ViewState
 moveFrame count state =
     selectFrame target state
     where
-        eligible = filter (frameMatches state (matchesFilter state)) (positionsFromCursor count state)
+        eligible = timelinePositions count (Just (cursor state)) state
         target = listToMaybe (reverse (take (abs count) eligible))
 moveAccepted direction = jump direction acceptedShrink
 moveStage direction = jump direction $ \frame -> case traceEvent (record frame) of
@@ -424,12 +453,7 @@ jump :: Int -> (Frame -> Bool) -> ViewState -> ViewState
 jump direction predicate state = selectFrame (find (frameMatches state predicate) (positionsFromCursor direction state)) state
 
 moveToEdge :: Int -> ViewState -> ViewState
-moveToEdge direction state = selectFrame (find (frameMatches state (matchesFilter state)) positions) state
-    where
-        positions
-            | direction < 0 = [0 .. lastIndex]
-            | otherwise = [lastIndex, lastIndex - 1 .. 0]
-        lastIndex = Seq.length (frames state) - 1
+moveToEdge direction state = selectFrame (listToMaybe (timelinePositions (-direction) Nothing state)) state
 
 positionsFromCursor :: Int -> ViewState -> [Int]
 positionsFromCursor direction state
@@ -439,12 +463,11 @@ positionsFromCursor direction state
         current = cursor state
 
 wrappedPositions :: Int -> ViewState -> [Int]
-wrappedPositions direction state = positionsFromCursor direction state ++ wrapped
+wrappedPositions direction state = timelinePositions direction (Just index) state ++ wrapped
     where
-        lastIndex = Seq.length (frames state) - 1
-        wrapped
-            | direction < 0 = [lastIndex, lastIndex - 1 .. cursor state]
-            | otherwise = [0 .. cursor state]
+        index = cursor state
+        pastCursor = if direction < 0 then (>= index) else (<= index)
+        wrapped = takeWhile pastCursor (timelinePositions direction Nothing state)
 
 frameMatches :: ViewState -> (Frame -> Bool) -> Int -> Bool
 frameMatches state predicate index = maybe False predicate (Seq.lookup index (frames state))
@@ -464,22 +487,22 @@ searchFrames direction state
     | otherwise = state {keyMessage = Just "No matching event"}
     where
         needle = T.toCaseFold (query state)
-        matches frame =
-            matchesFilter state frame
-                && needle `T.isInfixOf` T.toCaseFold (eventSearchText frame)
+        matches frame = needle `T.isInfixOf` T.toCaseFold (eventSearchText (filterMode state) frame)
 
-eventSearchText :: Frame -> Text
-eventSearchText frame = eventLabel frame <> " " <> stageName frame
+eventSearchText :: Filter -> Frame -> Text
+eventSearchText mode frame = timelineLabel mode frame <> " " <> stageName frame
 
 applyFilter :: Filter -> ViewState -> ViewState
 applyFilter choice state
     | frameMatches filtered matches (cursor filtered) = filtered
-    | Just index <- find (frameMatches filtered matches) (wrappedPositions 1 filtered) =
+    | Just index <- listToMaybe nearby =
         selectFrame (Just index) filtered
     | otherwise = filtered {keyMessage = Just "No events in this filter"}
     where
         filtered = (pausePlayback state) {filterMode = choice, filterStage = stageName <$> currentFrame state}
         matches = matchesFilter filtered
+        position = Just (cursor filtered)
+        nearby = timelinePositions 1 position filtered ++ timelinePositions (-1) position filtered
 
 moveStatement :: Int -> ViewState -> ViewState
 moveStatement direction state =
@@ -494,12 +517,38 @@ followEnd state =
     state
         { following = True
         , parkOnInitial = False
-        , cursor = max 0 (Seq.length (frames state) - 1)
-        , statementCursor = 0
+        , cursor = latest
+        , statementCursor = if latest == cursor state then statementCursor state else 0
         }
+    where
+        lastIndex = max 0 (Seq.length (frames state) - 1)
+        latest
+            | filterMode state == Changes = fromMaybe lastIndex (IntSet.lookupLE lastIndex (milestones state))
+            | otherwise = lastIndex
 
 pausePlayback :: ViewState -> ViewState
 pausePlayback state = state {following = False, parkOnInitial = False}
+
+timelineLabel :: Filter -> Frame -> Text
+timelineLabel Changes frame = case traceEvent (record frame) of
+    TraceRunStarted {} -> "Run started"
+    TraceIncumbentChanged ident ->
+        let bytes =
+                maybe
+                    "—"
+                    ((<> " B") . showText . BS.length . unTraceBytes . snapshotSQL)
+                    (IntMap.lookup ident (snapshots (world frame)))
+            reason = case candidateFamily . proposal <$> candidateFor frame of
+                Just family | family /= TagUnknown -> compactFamilyLabel family
+                _ -> if stageName frame == "setup" then "Accepted shrink" else compactStage (stageName frame)
+         in T.justifyRight 7 ' ' bytes <> "  " <> if acceptedShrink frame then reason else "Initial SQL"
+    TraceStageFinished name _ before after ->
+        compactStage name <> "  ·  " <> showText before <> " → " <> showText after <> " B"
+    TraceRunFinished result ->
+        readableName (resultStatus result)
+            <> if resultValidationPassed result then "  ·  validated" else "  ·  unvalidated"
+    _ -> eventLabel frame
+timelineLabel _ frame = eventLabel frame
 
 eventLabel :: Frame -> Text
 eventLabel frame = case traceEvent (record frame) of
@@ -549,6 +598,17 @@ candidateLabel = \case
     TagStatementComplement -> "complement"
     TagSyntax category label -> editCategoryName category <> "/" <> label
     TagBundle label -> "bundle/" <> label
+
+compactFamilyLabel :: FamilyTag -> Text
+compactFamilyLabel = readableName . snd . T.breakOnEnd "/" . candidateLabel
+
+compactStage :: Text -> Text
+compactStage "slicing" = "Slice"
+compactStage "intra-statement-rewrites" = "Rewrites"
+compactStage name = readableName name
+
+readableName :: Text -> Text
+readableName = T.replace "_" " " . T.replace "-" " "
 
 exactLabel :: TraceExactDomain -> Text
 exactLabel ExactStatementDeletions = "Exact statement deletions"

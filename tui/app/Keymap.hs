@@ -23,9 +23,10 @@ shortcutHelp = [(keys, description) | Shortcut keys description _ <- shortcuts]
 
 handleEvent :: BrickEvent Panel Update -> EventM Panel ViewState ()
 handleEvent (AppEvent update) = do
-    modify (appendUpdate update)
-    state <- get
-    when (following state) revealSelection
+    previous <- get
+    let state = appendUpdate update previous
+    put state
+    when (following state && cursor state /= cursor previous) revealSelection
 handleEvent (VtyEvent (V.EvKey key modifiers)) = do
     state <- get
     let pressed = (key, modifiers)
@@ -101,11 +102,15 @@ shortcuts =
         (bind [V.KChar 'n'] (repeatSearch 1) ++ bind [V.KChar 'N'] (repeatSearch (-1)))
     , Shortcut
         "f"
-        "Choose which event types to show."
+        "Choose a timeline filter. All events shows the full trace."
         (bind [V.KChar 'f'] openFilter)
     , Shortcut
+        "Enter"
+        "Toggle details in the focused Deps or Metrics pane."
+        (bind [V.KEnter] toggleInspectorDetails)
+    , Shortcut
         "Space"
-        "Pause live following or resume at the latest event."
+        "Pause live following or resume at the latest change or event."
         (bind [V.KChar ' '] toggleFollow)
     , Shortcut
         "v"
@@ -148,9 +153,16 @@ selectStatement direction = do
 
 selectInspector :: Inspector -> Action
 selectInspector tab = do
-    modify (\state -> state {inspector = tab, focus = InspectorFocus})
+    modify (\state -> state {inspector = tab, inspectorDetails = False, focus = InspectorFocus})
     vScrollToBeginning (viewportScroll RightPane)
     makeVisible SelectedEvent
+
+toggleInspectorDetails :: Action
+toggleInspectorDetails = do
+    state <- get
+    when (focus state == InspectorFocus && inspector state /= Timeline) $ do
+        put state {inspectorDetails = not (inspectorDetails state)}
+        vScrollToBeginning (viewportScroll RightPane)
 
 focusedViewport :: ViewState -> Panel
 focusedViewport state = if focus state == SqlFocus then SQL else RightPane

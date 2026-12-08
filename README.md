@@ -186,10 +186,14 @@ You can also collect a trace on another machine with
 Trace files contain the SQL and its candidates. Tracing adds work to a run,
 so allow for that when comparing time-limited reductions.
 
-The visualizer starts with Timeline focused. Use `j`/`k` or `↓`/`↑` to move
-through events and `Tab` to focus the SQL pane, where the same keys select
-statements. In SQL, `h`/`l` or `←`/`→` pan horizontally. Use `1`–`3` to
-focus Timeline, Deps, or Metrics. `Ctrl-d`/`Ctrl-u` move by half a page,
+The visualizer starts on Timeline with the Changes filter. It shows accepted
+shrinks, stages that reduced the SQL, exact bounds, and the final status.
+Press `f` and select **All events** to inspect candidate execution and the
+rest of the trace. Use `j`/`k` or `↓`/`↑` to move through events and `Tab` to
+focus the SQL pane, where the same keys select statements. In SQL, `h`/`l`
+or `←`/`→` pan horizontally. Use `1`–`3` to focus Timeline, Deps, or Metrics.
+Press `Enter` in Deps or Metrics to toggle the detailed view.
+`Ctrl-d`/`Ctrl-u` move by half a page,
 `PageDown`/`PageUp` move by a full page, and `gg`/`G` go to the ends of the
 focused pane.
 

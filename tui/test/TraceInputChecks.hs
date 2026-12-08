@@ -12,6 +12,7 @@ import Occam.Core (Span (..), StatementId (..))
 import Occam.Trace (
     TraceBytes (..),
     TraceEvent (..),
+    TraceExactDomain (..),
     TraceRecord (..),
     TraceRun (..),
     TraceRunResult (..),
@@ -25,12 +26,14 @@ import System.IO (IOMode (ReadMode), withBinaryFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import TraceInput (streamLines)
-import ViewState (Update (..))
+import ViewState
 
 main :: IO ()
 main =
     getArgs >>= \case
-        [] -> mapM_ checkExitDrain [0, 23]
+        [] -> do
+            mapM_ checkExitDrain [0, 23]
+            checkTimelineChanges
         ["append", tracePath, suffix] -> BL.readFile suffix >>= BL.appendFile tracePath
         _ -> die "Unexpected trace-input-test arguments"
 
@@ -68,6 +71,41 @@ checkExitDrain prefixLength = withSystemTempDirectory "occam-tui-drain" $ \work 
     received <- collectRecords channel
     unless (received == started : finished) $
         die ("Lost final trace records after writer exit, with prefix length " ++ show prefixLength)
+
+checkTimelineChanges :: IO ()
+checkTimelineChanges = do
+    let snapshot ident sql = TraceAnalysisSnapshot (TraceSnapshot ident (TraceBytes sql) [] [] [] Nothing False)
+        start =
+            [ TraceRecord 0 (TraceRunStarted (TraceRun "sqlite" "full" "default" 1 18 2))
+            , TraceRecord 1 (snapshot 0 "SELECT 1;SELECT 2;")
+            , TraceRecord 2 (TraceIncumbentChanged 0)
+            , TraceRecord 3 (TraceStageStarted "slicing")
+            ]
+        finish =
+            [ TraceRecord 4 (snapshot 1 "SELECT 2;")
+            , TraceRecord 5 (TraceIncumbentChanged 1)
+            , TraceRecord 6 (TraceStageFinished "slicing" 3 18 9)
+            , TraceRecord 7 (TraceStageStarted "statement-audit")
+            , TraceRecord 8 (TraceStageFinished "statement-audit" 1 9 9)
+            , TraceRecord 9 (TraceExactBound ExactStatementDeletions 9 9)
+            , TraceRecord 10 (TraceRunFinished (TraceRunResult "completed" "none" True 9 1 2 0 0 0))
+            ]
+        liveStart = appendUpdate (TraceBatch start) (initialState True)
+        liveFinish = appendUpdate (TraceBatch finish) liveStart
+        replay = appendUpdate (TraceBatch (start ++ finish)) (initialState False)
+    unless (cursor liveStart == 2) $
+        die "Live Changes should hold the latest milestone across hidden records"
+    unless (cursor liveFinish == 10) $ die "Live Changes should follow through the final status"
+    unless (map fst (historyRows 24 replay) == [0, 2, 5, 6, 9, 10]) $
+        die "Changes should show SQL updates, reducing stages, exact bounds, and final status"
+    unless (cursor (moveFrame 1 replay) == 5) $ die "Changes should step over hidden records"
+    unless (cursor (searchFrames 1 replay {query = "9 B"}) == 5) $
+        die "Search should find the displayed change label"
+    unless (cursor (moveFrame 1 (applyFilter All replay)) == 3) $
+        die "All events should restore raw trace navigation"
+    let held = appendUpdate (TraceBatch finish) (moveToEdge 1 liveStart)
+    unless (cursor held == 2 && not (following held)) $
+        die "Timeline G should hold the visible event during live updates"
 
 collectRecords :: BChan Update -> IO [TraceRecord]
 collectRecords channel =

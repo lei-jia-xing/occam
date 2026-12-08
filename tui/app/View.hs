@@ -89,7 +89,7 @@ header state =
             , notice
             ]
     where
-        selected = currentWorld state
+        selected = displayWorld state
         info = T.intercalate "  ·  " (mode : maybe [] setupDetails (run selected))
         setupDetails setup = [runDialect setup, runStrategy setup, countLabel (runJobs setup) "job"]
         status = case finalResult selected of
@@ -100,7 +100,10 @@ header state =
                     , resultMinimality final
                     , if resultValidationPassed final then "validated" else "unvalidated"
                     ]
-            Nothing -> maybe "Waiting for trace" stageName (currentFrame state)
+            Nothing -> maybe "Waiting for trace" stageName displayedFrame
+        displayedFrame
+            | following state = Seq.lookup (Seq.length (frames state) - 1) (frames state)
+            | otherwise = currentFrame state
         mode
             | not (live state) = "Replay"
             | ended state = "Live ended"
@@ -130,6 +133,11 @@ header state =
                 | otherwise -> emptyWidget
         countLabel count label = showText count <> " " <> label <> if count == 1 then "" else "s"
 
+displayWorld :: ViewState -> World
+displayWorld state
+    | following state = tailWorld state
+    | otherwise = currentWorld state
+
 domainLabel :: TraceExactDomain -> Text
 domainLabel ExactStatementDeletions = "statement bound"
 domainLabel ExactReachableRewrites = "rewrite bound"
@@ -151,17 +159,22 @@ footer state =
         browseHints =
             T.intercalate
                 "  "
-                ([moveHint, "J/K shrink", "Tab focus", "/ find"] ++ followHint ++ ["F1 keys", "q quit"])
+                ([moveHint, "J/K shrink", "Tab focus", viewHint] ++ followHint ++ ["F1 keys", "q quit"])
         moveHint = case (focus state, inspector state) of
             (SqlFocus, _) -> "j/k stmt  h/l pan"
             (InspectorFocus, Timeline) -> "j/k events"
             (InspectorFocus, _) -> "j/k scroll"
+        viewHint
+            | focus state == InspectorFocus && inspector state /= Timeline =
+                if inspectorDetails state then "Enter summary" else "Enter details"
+            | otherwise = "/ find"
         followHint
             | live state && not (ended state) = [if following state then "Space pause" else "Space follow"]
             | otherwise = []
 
 filterLabel :: Filter -> Text
 filterLabel = \case
+    Changes -> "Changes"
     All -> "All events"
     Accepted -> "Accepted"
     CertSkips -> "Certificate skips"
@@ -331,12 +344,16 @@ timelinePane state =
         position
             | Seq.null (frames state) = "Waiting for events"
             | otherwise =
+                positionLabel
+                    <> if T.null (query state) then "" else "  /" <> query state
+        positionLabel
+            | filterMode state == Changes = "Changes  ·  f filters"
+            | otherwise =
                 showText (cursor state + 1)
                     <> " / "
                     <> showText (Seq.length (frames state))
                     <> "  ·  "
                     <> activeFilter
-                    <> if T.null (query state) then "" else "  /" <> query state
         activeFilter = case filterMode state of
             Stage -> maybe (filterLabel Stage) ("Stage · " <>) (filterStage state)
             mode -> filterLabel mode
@@ -345,7 +362,10 @@ timelinePane state =
             let active = index == cursor state
                 marker = withAttr headingAttr (txt (if active then "› " else "  "))
                 elapsedText = showText (traceMicros (record frame) `div` 1000) <> " ms"
-                timestamp = withAttr dimAttr (txt (T.justifyRight 6 ' ' elapsedText <> "  "))
+                timestamp =
+                    if filterMode state == Changes
+                        then emptyWidget
+                        else withAttr dimAttr (txt (T.justifyRight 6 ' ' elapsedText <> "  "))
                 label = highlightSearch needle (safeText (matchingLabel frame))
                 entry = marker <+> timestamp <+> if active then withAttr headingAttr label else label
              in if active
@@ -356,8 +376,8 @@ timelinePane state =
             | needle `T.isInfixOf` T.toCaseFold searchText = searchText
             | otherwise = label
             where
-                label = eventLabel frame
-                searchText = eventSearchText frame
+                label = timelineLabel (filterMode state) frame
+                searchText = eventSearchText (filterMode state) frame
 
 highlightSearch :: Text -> Text -> Widget Panel
 highlightSearch needle content
@@ -404,26 +424,26 @@ dependenciesPane state =
             let incoming = fromMaybe [] (lookup sid (snapshotEdges snapshot))
                 outgoing = [dependent | (dependent, deps) <- snapshotEdges snapshot, sid `elem` deps]
                 barriers = fromMaybe [] (lookup sid (snapshotBarriers snapshot))
-                explanation = case IntMap.lookup (snapshotId snapshot) (retention (currentWorld state)) of
-                    Nothing -> "No slice recorded for this snapshot"
-                    Just (root, origin, kept) ->
-                        origin
-                            <> " from "
-                            <> statementLabel root
-                            <> "\n"
-                            <> if sid == root
-                                then "Selected slice root"
-                                else
-                                    if sid `elem` kept
-                                        then case retentionPath snapshot root sid of
-                                            Just path -> "Dependency path  " <> T.intercalate " → " (map statementLabel path)
-                                            Nothing -> "Retained by the slice's additional roots or relaxed dependency policy"
-                                        else "Outside the recorded slice"
+                slice = do
+                    (root, origin, kept) <- IntMap.lookup (snapshotId snapshot) (retention (currentWorld state))
+                    let reason
+                            | sid == root = "Slice root"
+                            | sid `notElem` kept = "Outside the recorded slice"
+                            | Just path <- retentionPath snapshot root sid =
+                                "Kept via " <> T.intercalate " → " (map statementLabel path)
+                            | otherwise = "Kept by additional roots or relaxed dependency policy"
+                    pure (origin <> " from " <> statementLabel root, reason)
                 refinement =
                     if snapshotRuntimeRefined snapshot
                         then "Runtime-refined dependency analysis"
                         else "Static dependency analysis"
-             in vBox $
+                summary =
+                    maybe [] (\(_, reason) -> [txtWrap reason]) slice
+                        ++ [txtWrap ("Requires  " <> briefIds incoming) | not (null incoming)]
+                        ++ [txtWrap ("Used by   " <> briefIds outgoing) | not (null outgoing)]
+                        ++ map briefBarrier (take 2 barriers)
+                        ++ [txt ("+" <> showText (length barriers - 2) <> " more barriers") | length barriers > 2]
+                detail =
                     [ withAttr
                         headingAttr
                         (txt (statementLabel sid <> "  [" <> showText start <> "," <> showText end <> ")"))
@@ -433,7 +453,18 @@ dependenciesPane state =
                     , padTop (Pad 1) (withAttr dimAttr (txt "Barriers"))
                     ]
                         ++ (if null barriers then [txt "None"] else map barrierWidget barriers)
-                        ++ [padTop (Pad 1) (withAttr dimAttr (txt "Slice retention")), txtWrap explanation]
+                        ++ [ padTop (Pad 1) (withAttr dimAttr (txt "Slice retention"))
+                           , txtWrap
+                                ( safeText
+                                    (maybe "No slice recorded for this snapshot" (\(origin, reason) -> origin <> "\n" <> reason) slice)
+                                )
+                           ]
+             in vBox $
+                    if inspectorDetails state
+                        then detail
+                        else
+                            withAttr headingAttr (txt (statementLabel sid))
+                                : if null summary then [txt "No dependencies or barriers recorded"] else summary
     where
         selectedStatement (Just snapshot, _) = do
             (sid, spanValue) <- case drop (statementCursor state) (snapshotStatements snapshot) of
@@ -443,6 +474,8 @@ dependenciesPane state =
         selectedStatement _ = Nothing
         ids [] = "—"
         ids values = T.intercalate ", " (map statementLabel values)
+        briefIds values = ids (take 6 values) <> if length values > 6 then "  +" <> showText (length values - 6) else ""
+        briefBarrier (ScopedBarrier scope reason _) = txtWrap ("Barrier  " <> showText reason <> " · " <> showText scope)
         barrierWidget (ScopedBarrier scope reason details) =
             txtWrap (safeText (showText reason <> " · " <> showText scope <> maybe "" (" · " <>) details))
 
@@ -464,18 +497,42 @@ statementLabel sid = "#" <> showText (unStatementId sid)
 
 metricsPane :: ViewState -> Widget Panel
 metricsPane state =
-    vBox $
-        [ withAttr dimAttr (txt "Incumbent bytes / physical oracle calls")
-        , txtWrap (sparkline selected)
-        , txtWrap oracleTotals
-        , padTop (Pad 1) (withAttr dimAttr (txt "Per family  ·  calls / wins / bytes saved"))
-        ]
-            ++ map costRow (sortOn (Ord.Down . physicalCalls . familyTotals . snd) (Map.toList (costs selected)))
-            ++ [padTop (Pad 1) (withAttr dimAttr (txt "Speculative window"))]
-            ++ windowRows
-            ++ maybe [] policyRows (run selected)
+    vBox (if inspectorDetails state then detail else summary)
     where
-        selected = currentWorld state
+        selected = displayWorld state
+        byCalls = sortOn (Ord.Down . physicalCalls . familyTotals . snd) (Map.toList (costs selected))
+        topCosts = take 3 (filter ((> 0) . physicalCalls . familyTotals . snd) byCalls)
+        summary =
+            [txtWrap (T.intercalate "  ·  " activity) | not (null activity)]
+                ++ ( if null topCosts
+                        then [txt "No per-family calls recorded"]
+                        else withAttr dimAttr (tableRow "Top families" "Calls" "Saved") : map summaryCost topCosts
+                   )
+        activity =
+            [ showText count <> " " <> label
+            | (count, label) <- [(cacheHits counts, "cache hits"), (certificateSkips counts, "cert skips")]
+            , count > 0
+            ]
+        counts = totals selected
+        summaryCost (family, cost) =
+            tableRow (compactFamilyLabel family) (callsLabel cost) (savedLabel cost)
+        callsLabel = showText . physicalCalls . familyTotals
+        savedLabel cost = if familyBytes cost > 0 then showText (familyBytes cost) <> " B" else "—"
+        callsWidth = maximum (5 : map (T.length . callsLabel . snd) topCosts)
+        savedWidth = maximum (5 : map (T.length . savedLabel . snd) topCosts)
+        tableRow family calls saved =
+            txtWrap (safeText family)
+                <+> txt ("  " <> T.justifyRight callsWidth ' ' calls <> "  " <> T.justifyRight savedWidth ' ' saved)
+        detail =
+            [ withAttr dimAttr (txt "Incumbent bytes / physical oracle calls")
+            , txtWrap (sparkline selected)
+            , txtWrap oracleTotals
+            , padTop (Pad 1) (withAttr dimAttr (txt "Per family  ·  calls / wins / bytes saved"))
+            ]
+                ++ map costRow byCalls
+                ++ [padTop (Pad 1) (withAttr dimAttr (txt "Speculative window"))]
+                ++ windowRows
+                ++ maybe [] policyRows (run selected)
         oracleTotals =
             let Totals {..} = totals selected
              in T.intercalate
