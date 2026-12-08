@@ -25,13 +25,12 @@ Goal: build an interactive terminal visualizer (~occam-tui~) to step through eve
 - [X] Isolate all ~brick~ / ~vty~ / ~vty-crossplatform~ dependencies and TUI modules in a standalone ~tui/~ subpackage built via ~cabal.tui.project~, sharing public ~lib:occam~ types (~Occam.Trace~, ~Statement~, ~Span~, ~DependencyGraph~, ~FamilyTag~, ~BarrierReason~, ~EarlyRejectReason~) without modifying ~occam.cabal~ runtime deps, ~nix/package.nix~, or ~.github/workflows/release.yml~.
 - [X] Support unified ~occam-tui replay <trace.jsonl>~ (offline/remote post-mortem step-by-step replay) and ~occam-tui run [--save-trace FILE] -- <occam-args...>~ (spawns ~occam --trace-out~ and streams JSONL live via ~brick~ ~BChan~ with zero duplicated CLI/oracle/pool wiring, preserving full ~--result-oracle~ / ~--oracle~ / ~--reset~ / ~--config~ / ~--jobs~ parity).
 *** 3. Interactive Multi-Pane TUI (~brick~ + ~vty~)
-- [X] **Header status bar**: active stage, dialect/strategy/policy, incumbent bytes/statements & compression ratio, physical calls / cache hits & joins / certificate skips / speculative cancels, exact bounds, and live follow/pause indicator.
-- [X] **SQL Source & Diff viewport**: lossless candidate reconstruction from ~TraceSnapshot~ + ~TracePatch~ with statement-level and ~--intra-statement~ byte-span diff highlighting (retained vs deleted/rewritten spans, target ~ResultStatement~ marker, ~GlobalScope~/scoped barrier badges, and Candidate Diff vs Incumbent-only toggle).
-- [X] **Tabbed right inspector**:
-  - ~Timeline~: filterable step history (~All~ / ~Accepted~ / ~CertSkips~ / ~Window~ / stage) with generator tag, delta bytes, verdict, and timing.
-  - ~Deps & Barriers~: selected statement predecessors/successors, barrier scopes & reasons, and slice-retention explanation.
-  - ~Metrics & Window~: byte-shrink curve over oracle calls, per-~FamilyTag~ cost/yield breakdown, and ~--jobs > 1~ sliding-window slot swimlane.
-- [X] **Ergonomic navigation**: single-step forward/backward (~→~/~←~, ~n~/~p~), jump prev/next accepted shrink (~J~/~K~, ~Enter~), stage jump (~[~ / ~]~), statement cursor (~↑~/~↓~), pause/follow live stream (~Space~/~f~), filter/search (~/~), view & tab toggles (~v~, ~1~/~2~/~3~), quit (~q~).
+- [X] **Header status bar** with dialect, strategy, worker count, incumbent size, oracle calls, and live playback status.
+- [X] **SQL preview** with lossless candidate reconstruction from ~TraceSnapshot~ + ~TracePatch~, unified line diffs, and full incumbent SQL. Statement inspection shows the ~ResultStatement~ marker and scoped barrier badges.
+- [X] **Sidebar tabs**
+  - ~Timeline~ shows SQL changes, exact bounds, and the final status by default. Filters expose candidate decisions, stage transitions, timings, and speculative windows.
+  - ~Deps & Barriers~ shows statement predecessors and successors, barrier scopes and reasons, and slice retention.
+- [X] **Vim-style navigation** with ~j~/~k~ movement, ~J~/~K~ shrink jumps, ~[~ and ~]~ stage jumps, ~Enter~/~Esc~ pane focus, ~Space~ for live following, ~f~ filtering, and ~/~ search.
 *** 4. Verification
 - [X] Confirm ~make check~ and release build (~cabal build exe:occam --disable-tests --disable-benchmarks~) pass cleanly with zero TUI dependencies in ~occam.cabal~.
 - [X] Verify ~cabal build --project-file=cabal.tui.project all~ and test ~occam-tui~ live ~run~ + ~replay~ across statement search, ~--intra-statement~, ~--strategy exact~, and ~--jobs > 1~ traces.

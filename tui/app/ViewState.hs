@@ -28,6 +28,7 @@ module ViewState (
     eventLabel,
     eventSearchText,
     timelineLabel,
+    changeReason,
     stageName,
     showText,
 ) where
@@ -70,7 +71,6 @@ data World = World
     , proposals :: !(IntMap CandidateState)
     , lastProposal :: !(Maybe Int)
     , physicalCalls :: !Int
-    , bounds :: !(Maybe (TraceExactDomain, Int, Int))
     , retention :: !(IntMap (StatementId, Text, [StatementId]))
     , finalResult :: !(Maybe TraceRunResult)
     }
@@ -114,7 +114,6 @@ emptyWorld =
         , proposals = IntMap.empty
         , lastProposal = Nothing
         , physicalCalls = 0
-        , bounds = Nothing
         , retention = IntMap.empty
         , finalResult = Nothing
         }
@@ -186,7 +185,7 @@ applyEvent before = \case
                 _ : rest -> rest
                 [] -> []
             }
-    TraceExactBound domain lower upper -> before {bounds = Just (domain, lower, upper)}
+    TraceExactBound {} -> before
     TraceCandidateQueued candidate -> insertCandidate before candidate "queued" Nothing
     TraceCandidateEarlyRejected candidate reason us ->
         insertCandidate before candidate ("certificate " <> showText reason) (Just us)
@@ -299,19 +298,24 @@ matchesFilter state frame = case filterMode state of
 
 isMilestone :: TraceEvent -> Bool
 isMilestone = \case
-    TraceRunStarted {} -> True
     TraceIncumbentChanged {} -> True
-    TraceStageFinished _ _ before after -> after < before
     TraceExactBound {} -> True
     TraceRunFinished {} -> True
     _ -> False
 
 historyRows :: Int -> ViewState -> [(Int, Frame)]
-historyRows height state = mapMaybe withFrame (before ++ [index] ++ after)
+historyRows height state = mapMaybe withFrame (before ++ selected ++ after)
     where
         index = cursor state
         before = reverse (take (max 1 (height `div` 3)) (timelinePositions (-1) (Just index) state))
         after = take height (timelinePositions 1 (Just index) state)
+        selected
+            | filterMode state /= Changes || IntSet.member index (milestones state) = [index]
+            | not (following state || parkOnInitial state)
+            , Just frame <- currentFrame state
+            , TraceStageStarted {} <- traceEvent (record frame) =
+                [index]
+            | otherwise = []
         withFrame position = (position,) <$> Seq.lookup position (frames state)
 
 -- | Visit visible positions in the requested direction, optionally starting past a cursor.
@@ -420,24 +424,33 @@ pausePlayback state = state {following = False, parkOnInitial = False}
 
 timelineLabel :: Filter -> Frame -> Text
 timelineLabel Changes frame = case traceEvent (record frame) of
-    TraceRunStarted {} -> "Run started"
     TraceIncumbentChanged ident ->
         let bytes =
                 maybe
                     "—"
                     ((<> " B") . showText . BS.length . unTraceBytes . snapshotSQL)
                     (IntMap.lookup ident (snapshots (world frame)))
-            reason = case candidateFamily . proposal <$> candidateFor frame of
-                Just family | family /= TagUnknown -> compactFamilyLabel family
-                _ -> if stageName frame == "setup" then "Accepted shrink" else compactStage (stageName frame)
-         in T.justifyRight 7 ' ' bytes <> "  " <> if acceptedShrink frame then reason else "Initial SQL"
-    TraceStageFinished name _ before after ->
-        compactStage name <> "  ·  " <> showText before <> " → " <> showText after <> " B"
+         in T.justifyRight 6 ' ' bytes
+                <> "  "
+                <> if acceptedShrink frame then changeReason frame else "Initial SQL"
+    TraceExactBound domain low high ->
+        let label = case domain of
+                ExactStatementDeletions -> "Statements"
+                ExactReachableRewrites -> "Rewrites"
+         in showText low <> "–" <> showText high <> " B  " <> label
     TraceRunFinished result ->
-        readableName (resultStatus result)
-            <> if resultValidationPassed result then "  ·  validated" else "  ·  unvalidated"
+        if resultStatus result == "completed" && resultValidationPassed result
+            then "Validated"
+            else
+                readableName (resultStatus result)
+                    <> if resultValidationPassed result then " · validated" else " · unvalidated"
     _ -> eventLabel frame
 timelineLabel _ frame = eventLabel frame
+
+changeReason :: Frame -> Text
+changeReason frame = case candidateFamily . proposal <$> candidateFor frame of
+    Just family | family /= TagUnknown -> compactFamilyLabel family
+    _ -> if stageName frame == "setup" then "Accepted shrink" else compactStage (stageName frame)
 
 eventLabel :: Frame -> Text
 eventLabel frame = case traceEvent (record frame) of

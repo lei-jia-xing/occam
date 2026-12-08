@@ -10,7 +10,14 @@ import Data.Text qualified as T
 import Graphics.Vty qualified as V
 import ViewState
 
-data Panel = SQL | RightPane | HelpPane | FilterPane | SelectedStatement | SelectedEvent | SelectedFilter
+data Panel
+    = SQL
+    | InspectorPane
+    | HelpPane
+    | FilterPane
+    | SelectedStatement
+    | SelectedEvent
+    | SelectedFilter
     deriving (Eq, Ord, Show)
 
 type KeyPress = (V.Key, [V.Modifier])
@@ -52,7 +59,7 @@ shortcuts :: [Shortcut]
 shortcuts =
     [ Shortcut
         "j / k, ↓ / ↑"
-        "Select events in Timeline or statements in SQL. Scroll Deps."
+        "Select events or scroll the preview. With Deps open, moving in SQL selects statements."
         (bind [V.KChar 'j', V.KDown] (moveFocused 1) ++ bind [V.KChar 'k', V.KUp] (moveFocused (-1)))
     , Shortcut
         "h / l, ← / →"
@@ -104,21 +111,21 @@ shortcuts =
         "Choose a timeline filter. All events shows the full trace."
         (bind [V.KChar 'f'] openFilter)
     , Shortcut
-        "Enter"
-        "Toggle details in the focused Deps pane."
-        (bind [V.KEnter] toggleInspectorDetails)
+        "Enter / Esc"
+        "Focus SQL from Timeline or return to the sidebar. Enter in Deps toggles details."
+        (bind [V.KEnter] enterFocused ++ bind [V.KEsc] leaveSql)
     , Shortcut
         "Space"
         "Pause live following or resume at the latest change or event."
         (bind [V.KChar ' '] toggleFollow)
     , Shortcut
         "v"
-        "Switch between the unified candidate diff and the full incumbent SQL."
+        "Switch between the candidate diff and the full best SQL."
         (bind [V.KChar 'v'] (navigate (\s -> s {diffView = not (diffView s), statementCursor = 0})))
     , Shortcut
-        "F1"
+        "? / F1"
         "Show or close this help."
-        (bind [V.KFun 1] (setInputMode HelpView >> vScrollToBeginning (viewportScroll HelpPane)))
+        (bind [V.KChar '?', V.KFun 1] (setInputMode HelpView >> vScrollToBeginning (viewportScroll HelpPane)))
     , Shortcut
         "q / Ctrl-c"
         "Exit the visualizer."
@@ -136,7 +143,7 @@ navigate update = do
     modify update
     hScrollToBeginning (viewportScroll SQL)
     vScrollToBeginning (viewportScroll SQL)
-    vScrollToBeginning (viewportScroll RightPane)
+    vScrollToBeginning (viewportScroll InspectorPane)
     revealSelection
 
 revealSelection :: Action
@@ -147,33 +154,40 @@ revealSelection = do
 selectStatement :: Int -> Action
 selectStatement direction = do
     modify (moveStatement direction)
-    state <- get
-    when (inspector state == Dependencies) (vScrollToBeginning (viewportScroll RightPane))
+    vScrollToBeginning (viewportScroll InspectorPane)
     makeVisible SelectedStatement
 
 selectInspector :: Inspector -> Action
 selectInspector tab = do
     modify (\state -> state {inspector = tab, inspectorDetails = False, focus = InspectorFocus})
-    vScrollToBeginning (viewportScroll RightPane)
+    vScrollToBeginning (viewportScroll InspectorPane)
+    if tab == Timeline then makeVisible SelectedEvent else makeVisible SelectedStatement
+
+enterFocused :: Action
+enterFocused = do
+    state <- get
+    when (focus state == InspectorFocus) $
+        case inspector state of
+            Timeline -> put (pausePlayback state) {focus = SqlFocus}
+            Dependencies -> do
+                put state {inspectorDetails = not (inspectorDetails state)}
+                vScrollToBeginning (viewportScroll InspectorPane)
+
+leaveSql :: Action
+leaveSql = do
+    modify (\state -> state {focus = InspectorFocus})
     makeVisible SelectedEvent
 
-toggleInspectorDetails :: Action
-toggleInspectorDetails = do
-    state <- get
-    when (focus state == InspectorFocus && inspector state == Dependencies) $ do
-        put state {inspectorDetails = not (inspectorDetails state)}
-        vScrollToBeginning (viewportScroll RightPane)
-
 focusedViewport :: ViewState -> Panel
-focusedViewport state = if focus state == SqlFocus then SQL else RightPane
+focusedViewport state = if focus state == SqlFocus then SQL else InspectorPane
 
 moveFocused :: Int -> Action
 moveFocused amount = do
     state <- get
     case (focus state, inspector state) of
-        (SqlFocus, _) -> selectStatement amount
+        (SqlFocus, Dependencies) -> selectStatement amount
         (InspectorFocus, Timeline) -> navigate (moveFrame amount)
-        (InspectorFocus, Dependencies) -> modify pausePlayback >> vScrollBy (viewportScroll RightPane) amount
+        _ -> modify pausePlayback >> vScrollBy (viewportScroll (focusedViewport state)) amount
 
 panSQL :: Int -> Action
 panSQL amount = do
@@ -261,6 +275,7 @@ chooseFilter choice = \case
 helpKey :: KeyPress -> Action
 helpKey = \case
     (V.KEsc, []) -> closeHelp
+    (V.KChar '?', []) -> closeHelp
     (V.KFun 1, []) -> closeHelp
     (V.KChar 'j', []) -> vScrollBy scroll 1
     (V.KDown, []) -> vScrollBy scroll 1

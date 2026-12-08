@@ -93,18 +93,25 @@ checkTimelineChanges = do
             , TraceRecord 10 (TraceRunFinished (TraceRunResult "completed" "none" True 9 1 2 0 0 0))
             ]
         liveStart = appendUpdate (TraceBatch start) (initialState True)
+        liveSetup = appendUpdate (TraceBatch (take 1 start)) (initialState True)
         liveFinish = appendUpdate (TraceBatch finish) liveStart
         replay = appendUpdate (TraceBatch (start ++ finish)) (initialState False)
+    unless (null (historyRows 24 liveSetup) && null (historyRows 24 (pausePlayback liveSetup))) $
+        die "Changes should skip the setup record before the first incumbent"
     unless (cursor liveStart == 2) $
         die "Live Changes should hold the latest milestone across hidden records"
     unless (cursor liveFinish == 10) $ die "Live Changes should follow through the final status"
-    unless (map fst (historyRows 24 replay) == [0, 2, 5, 6, 9, 10]) $
-        die "Changes should show SQL updates, reducing stages, exact bounds, and final status"
+    unless (map fst (historyRows 24 replay) == [2, 5, 9, 10]) $
+        die "Changes should show SQL updates, exact bounds, and final status"
     unless (cursor (moveFrame 1 replay) == 5) $ die "Changes should step over hidden records"
+    unless (cursor (moveToEdge (-1) replay) == 2 && cursor (moveToEdge 1 replay) == 10) $
+        die "Changes should navigate from the initial SQL to the final status"
     unless (cursor (searchFrames 1 replay {query = "9 B"}) == 5) $
         die "Search should find the displayed change label"
     unless (cursor (moveFrame 1 (applyFilter All replay)) == 3) $
         die "All events should restore raw trace navigation"
+    unless (cursor (moveStage 1 replay) == 3) $
+        die "Stage navigation should remain available from Changes"
     let held = appendUpdate (TraceBatch finish) (moveToEdge 1 liveStart)
     unless (cursor held == 2 && not (following held)) $
         die "Timeline G should hold the visible event during live updates"

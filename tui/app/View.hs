@@ -10,7 +10,7 @@ import Data.Function (on)
 import Data.IntMap.Strict qualified as IntMap
 import Data.List (groupBy)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -56,12 +56,12 @@ draw state =
         panels = Widget Greedy Greedy $ do
             size <- getContext
             let sql = sourcePane state
-                right = inspectorPane state
+                sidebar = inspectorPane state
                 available = availWidth size
             render $
-                if available < 90
-                    then vBox [vLimit ((availHeight size - 1) `div` 2) sql, hBorder, right]
-                    else hBox [hLimit (available * 56 `div` 100) sql, vBorder, right]
+                if available < 76
+                    then vBox [vLimit (min 8 (max 3 (availHeight size `div` 3))) sidebar, hBorder, sql]
+                    else hBox [hLimit (min 38 (max 24 (available * 28 `div` 100))) sidebar, vBorder, sql]
 
 keyboardHelp :: Widget Panel
 keyboardHelp =
@@ -79,30 +79,23 @@ keyboardHelp =
                     else withAttr headingAttr (txt (T.justifyLeft 20 ' ' keys)) <+> txtWrap description
 
 header :: ViewState -> Widget Panel
-header state =
-    padLeftRight 1 $
-        vBox
-            [ withAttr headingAttr (txt "Occam") <+> padLeft (Pad 2) (txtWrap (safeText info))
-            , txtWrap progress
-            , txtWrap (safeText (status <> exact))
-            , notice
-            ]
+header state = padLeftRight 1 (statusLine <=> notice)
     where
         selected = displayWorld state
-        info = T.intercalate "  ·  " (mode : maybe [] setupDetails (run selected))
-        setupDetails setup = [runDialect setup, runStrategy setup, countLabel (runJobs setup) "job"]
-        status = case finalResult selected of
-            Just final ->
-                T.intercalate
-                    "  ·  "
-                    [ resultStatus final
-                    , resultMinimality final
-                    , if resultValidationPassed final then "validated" else "unvalidated"
-                    ]
-            Nothing -> maybe "Waiting for trace" stageName displayedFrame
-        displayedFrame
-            | following state = Seq.lookup (Seq.length (frames state) - 1) (frames state)
-            | otherwise = currentFrame state
+        info = safeText (T.intercalate " · " (mode : maybe [] setupDetails (run selected)))
+        setupDetails setup =
+            [runDialect setup, runStrategy setup] ++ [countLabel (runJobs setup) "job" | runJobs setup > 1]
+        title write = withAttr headingAttr (txt "Occam") <+> withAttr dimAttr (write ("  " <> info))
+        counts write = withAttr dimAttr (write progress)
+        statusLine = Widget Greedy Fixed $ do
+            width <- availWidth <$> getContext
+            render $
+                if T.null progress
+                    then title txtWrap
+                    else
+                        if V.safeWcswidth (T.unpack (info <> progress)) + 9 <= width
+                            then title txt <+> padLeft Max (counts txt)
+                            else title txtWrap <=> counts txtWrap
         mode
             | not (live state) = "Replay"
             | ended state = "Live ended"
@@ -115,14 +108,11 @@ header state =
                     original = maybe bytes runInitialBytes (run selected)
                     initial = if original == bytes then "" else showText original <> " → "
                  in T.intercalate
-                        "  ·  "
+                        " · "
                         [ initial <> showText bytes <> " B"
-                        , countLabel (length (snapshotStatements snapshot)) "statement"
+                        , countLabel (length (snapshotStatements snapshot)) "stmt"
                         , countLabel (physicalCalls selected) "oracle call"
                         ]
-        exact = case bounds selected of
-            Nothing -> ""
-            Just (domain, low, high) -> "  ·  " <> domainLabel domain <> " [" <> showText low <> ", " <> showText high <> "] B"
         notice = case problem state of
             Just message -> withAttr removedAttr (txtWrap (safeText message))
             Nothing
@@ -137,14 +127,10 @@ displayWorld state
     | following state = tailWorld state
     | otherwise = currentWorld state
 
-domainLabel :: TraceExactDomain -> Text
-domainLabel ExactStatementDeletions = "statement bound"
-domainLabel ExactReachableRewrites = "rewrite bound"
-
 footer :: ViewState -> Widget Panel
 footer state =
     padLeftRight 1 $ case inputMode state of
-        Browse -> hints (maybe browseHints (<> "  ·  F1 keys") (keyMessage state))
+        Browse -> hints (maybe browseHints (<> "  ·  ? keys") (keyMessage state))
         PendingG -> hints "g  ·  g first  Esc cancel"
         SearchInput draft ->
             vBox
@@ -158,15 +144,17 @@ footer state =
         browseHints =
             T.intercalate
                 "  "
-                ([moveHint, "J/K shrink", "Tab focus", viewHint] ++ followHint ++ ["F1 keys", "q quit"])
-        moveHint = case (focus state, inspector state) of
-            (SqlFocus, _) -> "j/k stmt  h/l pan"
-            (InspectorFocus, Timeline) -> "j/k events"
-            (InspectorFocus, Dependencies) -> "j/k scroll"
-        viewHint
-            | focus state == InspectorFocus && inspector state == Dependencies =
-                if inspectorDetails state then "Enter summary" else "Enter details"
-            | otherwise = "/ find"
+                (paneHints ++ followHint ++ ["? keys", "q quit"])
+        paneHints = case (focus state, inspector state) of
+            (SqlFocus, tab) ->
+                [ if tab == Dependencies then "j/k stmt" else "j/k scroll"
+                , "h/l pan"
+                , if diffView state then "v best SQL" else "v diff"
+                , "Esc back"
+                ]
+            (InspectorFocus, Timeline) -> ["j/k select", "J/K shrink", "Enter SQL", "f filter"]
+            (InspectorFocus, Dependencies) ->
+                ["j/k scroll", if inspectorDetails state then "Enter summary" else "Enter details", "Tab SQL"]
         followHint
             | live state && not (ended state) = [if following state then "Space pause" else "Space follow"]
             | otherwise = []
@@ -198,40 +186,42 @@ sourcePane :: ViewState -> Widget Panel
 sourcePane state =
     padLeftRight 1 $
         vBox
-            [ sqlHeading <+> withAttr dimAttr (txt title)
+            [ withAttr titleAttr (txt title) <+> withAttr dimAttr (oneLine detail)
             , viewport SQL Both content
             ]
     where
-        sqlHeading = case inputMode state of
-            FilterMenu _ -> txt "SQL"
-            _ | focus state == SqlFocus -> withAttr headingAttr (txt "SQL")
-            _ -> txt "SQL"
+        titleAttr
+            | FilterMenu _ <- inputMode state = headingAttr
+            | focus state == SqlFocus = focusAttr
+            | otherwise = headingAttr
         (current, candidate) = currentSource state
         title
-            | Just _ <- candidate = "  Candidate diff" <> selectedLabel
+            | isJust candidate = "SQL diff"
             | Just snapshot <- current =
                 if Just (snapshotId snapshot) == incumbent (currentWorld state)
-                    then "  Incumbent"
-                    else "  Snapshot #" <> showText (snapshotId snapshot)
+                    then if isJust (finalResult (currentWorld state)) then "Final SQL" else "Best SQL"
+                    else "Snapshot #" <> showText (snapshotId snapshot)
+            | otherwise = "SQL"
+        detail
+            | isJust candidate, Just frame <- currentFrame state = "  ·  " <> safeText (changeReason frame)
+            | Just frame <- currentFrame state
+            , TraceExactBound {} <- traceEvent (record frame) =
+                "  ·  " <> eventLabel frame
+            | Just result <- finalResult (currentWorld state) = "  ·  " <> safeText (resultMinimality result)
             | otherwise = ""
-        selectedLabel = case current >>= atStatement of
-            Just sid -> "  ·  " <> statementLabel sid
-            Nothing -> ""
-        atStatement snapshot = case drop (statementCursor state) (snapshotStatements snapshot) of
-            (sid, _) : _ -> Just sid
-            [] -> Nothing
         content = case current of
             Nothing -> txt "Waiting for SQL"
             Just snapshot ->
                 let source = unTraceBytes (snapshotSQL snapshot)
-                    attrs = statementMarkers snapshot (statementCursor state)
+                    selected = if inspector state == Dependencies then Just (statementCursor state) else Nothing
+                    attrs = statementMarkers snapshot selected
                  in case candidate of
                         Nothing -> drawSql attrs source
                         Just meta -> case unifiedDiff snapshot (candidatePatch meta) of
-                            Right hunks -> drawDiff attrs hunks
+                            Right hunks -> drawDiff (if inspector state == Dependencies then attrs else IntMap.empty) hunks
                             Left err -> withAttr removedAttr (txtWrap (safeText (T.pack err)))
 
-statementMarkers :: TraceSnapshot -> Int -> IntMap.IntMap (Bool, [Text])
+statementMarkers :: TraceSnapshot -> Maybe Int -> IntMap.IntMap (Bool, [Text])
 statementMarkers snapshot selected = go 0 0 (BS.elemIndices 10 source) (snapshotStatements snapshot)
     where
         source = unTraceBytes (snapshotSQL snapshot)
@@ -243,7 +233,7 @@ statementMarkers snapshot selected = go 0 0 (BS.elemIndices 10 source) (snapshot
         go index !line remaining ((sid, Span start _) : more) =
             let (newlines, rest) = span (< start) remaining
                 currentLine = line + length newlines
-                selectedHere = index == selected
+                selectedHere = Just index == selected
                 badges = case Map.findWithDefault [] sid barriers of
                     [] -> ""
                     scopes | any ((== GlobalScope) . barrierScope) scopes -> " global"
@@ -255,7 +245,10 @@ statementMarkers snapshot selected = go 0 0 (BS.elemIndices 10 source) (snapshot
                         <> (if target == Just index then " result" else "")
                         <> badges
                 merge (a, labels) (b, others) = (a || b, labels ++ others)
-             in IntMap.insertWith merge currentLine (selectedHere, [label]) (go (index + 1) currentLine rest more)
+                remainingMarkers = go (index + 1) currentLine rest more
+             in if isJust selected || target == Just index || not (T.null badges)
+                    then IntMap.insertWith merge currentLine (selectedHere, [label]) remainingMarkers
+                    else remainingMarkers
 
 drawSql :: IntMap.IntMap (Bool, [Text]) -> ByteString -> Widget Panel
 drawSql badges source =
@@ -283,7 +276,7 @@ drawDiff badges hunks = vBox (map drawHunk hunks)
         drawHunk hunk =
             vBox $
                 withAttr
-                    dimAttr
+                    hunkAttr
                     (txt ("@@ -" <> rangeLabel (oldRange hunk) <> " +" <> rangeLabel (newRange hunk) <> " @@"))
                     : map drawRow (hunkRows hunk)
         rangeLabel (first, count)
@@ -293,9 +286,8 @@ drawDiff badges hunks = vBox (map drawHunk hunks)
         drawRow row =
             let kind = diffKind row
                 old = if kind == Inserted then Nothing else Just (oldLineIndex row)
-                new = if kind == Removed then Nothing else Just (newLineIndex row)
-                number = T.justifyRight width ' ' . maybe "" (showText . (+ 1))
-                gutter = number old <> " " <> number new <> " "
+                lineNumber = if kind == Removed then oldLineIndex row else newLineIndex row
+                gutter = T.justifyRight width ' ' (showText (lineNumber + 1)) <> " "
                 (sign, highlight) = case kind of
                     Context -> ("  ", id)
                     Removed -> ("- ", withAttr removedAttr)
@@ -304,7 +296,7 @@ drawDiff badges hunks = vBox (map drawHunk hunks)
                 line = drawStatementLine badges old gutter contents
              in if hasNewline row
                     then line
-                    else line <=> padLeft (Pad (2 * width + 5)) (withAttr dimAttr (txt "\\ No newline at end of file"))
+                    else line <=> padLeft (Pad (width + 4)) (withAttr dimAttr (txt "\\ No newline at end of file"))
 
 drawStatementLine ::
     IntMap.IntMap (Bool, [Text]) -> Maybe Int -> Text -> Widget Panel -> Widget Panel
@@ -328,7 +320,7 @@ inspectorPane state =
                 [ tabs
                 , case inspector state of
                     Timeline -> timelinePane state
-                    Dependencies -> viewport RightPane Vertical (dependenciesPane state)
+                    Dependencies -> viewport InspectorPane Vertical (dependenciesPane state)
                 ]
     where
         tabs = tab Timeline "1 Timeline" <+> txt "  " <+> tab Dependencies "2 Deps"
@@ -342,19 +334,21 @@ inspectorPane state =
 timelinePane :: ViewState -> Widget Panel
 timelinePane state =
     vBox
-        [ withAttr dimAttr (txtWrap (safeText position))
+        [ withAttr dimAttr (oneLine (safeText position))
         , Widget Greedy Greedy $ do
             height <- availHeight <$> getContext
-            render (viewport RightPane Vertical (vBox (map row (historyRows height state))))
+            render $ case historyRows height state of
+                [] -> withAttr dimAttr (txt "Waiting for events")
+                rows -> viewport InspectorPane Vertical (vBox (map row rows))
         ]
     where
-        position
-            | Seq.null (frames state) = "Waiting for events"
-            | otherwise =
-                positionLabel
-                    <> if T.null (query state) then "" else "  /" <> query state
+        position = positionLabel <> searchLabel
+        searchLabel
+            | T.null (query state) = ""
+            | T.null positionLabel = "/" <> query state
+            | otherwise = "  /" <> query state
         positionLabel
-            | filterMode state == Changes = "Changes  ·  f filters"
+            | filterMode state == Changes = ""
             | otherwise =
                 showText (cursor state + 1)
                     <> " / "
@@ -367,13 +361,18 @@ timelinePane state =
         needle = T.toCaseFold (query state)
         row (index, frame) =
             let active = index == cursor state
-                marker = withAttr headingAttr (txt (if active then "› " else "  "))
+                markerAttr = if focus state == InspectorFocus then focusAttr else headingAttr
+                marker = withAttr markerAttr (txt (if active then "› " else "  "))
                 elapsedText = showText (traceMicros (record frame) `div` 1000) <> " ms"
                 timestamp =
                     if filterMode state == Changes
                         then emptyWidget
                         else withAttr dimAttr (txt (T.justifyRight 6 ' ' elapsedText <> "  "))
-                label = highlightSearch needle (safeText (matchingLabel frame))
+                labelText = safeText (matchingLabel frame)
+                label =
+                    if filterMode state == Changes && T.null needle
+                        then oneLine labelText
+                        else highlightSearch needle labelText
                 entry = marker <+> timestamp <+> if active then withAttr headingAttr label else label
              in if active
                     then reportExtent SelectedEvent entry
@@ -385,6 +384,16 @@ timelinePane state =
             where
                 label = timelineLabel (filterMode state) frame
                 searchText = eventSearchText (filterMode state) frame
+
+oneLine :: Text -> Widget Panel
+oneLine value
+    | T.null value = emptyWidget
+    | otherwise = Widget Greedy Fixed $ do
+        width <- availWidth <$> getContext
+        render $
+            if V.safeWcswidth (T.unpack value) > width
+                then hLimit (max 0 (width - 1)) (txt value) <+> txt "…"
+                else txt value
 
 highlightSearch :: Text -> Text -> Widget Panel
 highlightSearch needle content
@@ -510,18 +519,23 @@ palette =
         [ (borderAttr, muted)
         , (dimAttr, muted)
         , (headingAttr, heading)
+        , (focusAttr, focused)
+        , (hunkAttr, V.defAttr `V.withForeColor` V.cyan)
         , (activeTabAttr, V.defAttr `V.withStyle` V.underline)
-        , (focusedTabAttr, heading `V.withStyle` V.underline)
+        , (focusedTabAttr, focused `V.withStyle` V.underline)
         , (searchMatchAttr, V.defAttr `V.withStyle` V.reverseVideo)
         , (removedAttr, V.defAttr `V.withForeColor` V.red)
         , (insertedAttr, V.defAttr `V.withForeColor` V.green)
         ]
     where
         heading = V.defAttr `V.withStyle` V.bold
+        focused = heading `V.withForeColor` V.cyan
         muted = V.defAttr `V.withStyle` V.dim
 
 headingAttr
     , dimAttr
+    , focusAttr
+    , hunkAttr
     , activeTabAttr
     , focusedTabAttr
     , searchMatchAttr
@@ -530,6 +544,8 @@ headingAttr
         AttrName
 headingAttr = attrName "heading"
 dimAttr = attrName "dim"
+focusAttr = attrName "focus"
+hunkAttr = attrName "hunk"
 activeTabAttr = attrName "activeTab"
 focusedTabAttr = attrName "focusedTab"
 searchMatchAttr = attrName "searchMatch"

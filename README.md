@@ -186,13 +186,15 @@ You can also collect a trace on another machine with
 Trace files contain the SQL and its candidates. Tracing adds work to a run,
 so allow for that when comparing time-limited reductions.
 
-The visualizer starts on Timeline with the Changes filter. It shows accepted
-shrinks, stages that reduced the SQL, exact bounds, and the final status.
-Press `f` and select **All events** to inspect candidate execution and the
-rest of the trace. Use `j`/`k` or `↓`/`↑` to move through events and `Tab` to
-focus the SQL pane, where the same keys select statements. In SQL, `h`/`l`
-or `←`/`→` pan horizontally. Use `1` for Timeline and `2` for Deps.
-Press `Enter` in Deps to toggle the detailed view.
+Select an event in the left Timeline with `j`/`k` or `↓`/`↑` to see its SQL
+on the right. The default Changes filter shows the initial SQL, accepted
+shrinks, exact bounds, and the final status. Press `f` and select **All events**
+to inspect candidate execution and stage transitions.
+
+Press `Enter` to focus SQL and `Esc` to return to Timeline. `Tab` switches
+focus between panes. In SQL, `j`/`k` scroll and `h`/`l` pan. Use `1` for
+Timeline and `2` for Deps. With Deps open, `j`/`k` in SQL select a statement
+to inspect, and `Enter` in Deps toggles details.
 `Ctrl-d`/`Ctrl-u` move by half a page,
 `PageDown`/`PageUp` move by a full page, and `gg`/`G` go to the ends of the
 focused pane.
@@ -200,11 +202,11 @@ focused pane.
 Use `J`/`K` to jump between accepted shrinks and `[`/`]` to jump by stage.
 The candidate diff shows whole-line additions and deletions in hunks with three
 lines of context.
-Use `v` to switch between the diff and the full incumbent SQL. `/` searches
+Use `v` to switch between the diff and the full best SQL. `/` searches
 events, `n`/`N` repeat the search, and `f` opens the event filter.
-On Timeline, `G` goes to the latest visible
-event. `Space` pauses or resumes live following. Press `F1` for the keymap
-and `q` to quit. Quitting a live session interrupts a running reduction.
+On Timeline, `G` goes to the latest visible event. `Space` pauses or resumes
+live following. Press `?` for the keymap and `q` to quit. Quitting a live
+session interrupts a running reduction.
 
 ### Browse the library API with Hoogle
 
