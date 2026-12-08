@@ -6,6 +6,7 @@ module Occam.Reducer.DDMin.Ranked (
     buildRankedSchedule,
 ) where
 
+import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.HashSet qualified as HashSet
@@ -23,6 +24,7 @@ import Occam.Metrics (
 import Occam.Pool (
     poolJobCount,
     poolMetricsStore,
+    poolTrace,
     reportCandidateCount,
     testOrderedTagged,
  )
@@ -38,8 +40,10 @@ import Occam.Reducer.DDMin.Core (
  )
 import Occam.Reducer.Statement (statementIdsInt)
 
+import Occam.Trace.Runtime (TraceDraft, noteTraceCandidate)
+
 type ScheduledSeed = (StatementLane, FamilyTag, IntSet.IntSet)
-type MixedBatchItem = (StatementLane, FamilyTag, [Statement], Int, ByteString)
+type MixedBatchItem = (StatementLane, FamilyTag, [Statement], Int, ByteString, TraceDraft)
 type MixedBarrier = (StatementLane, FamilyTag, [Statement], Int)
 
 mergeWeightedLanes :: [(Int, [a])] -> [a]
@@ -134,15 +138,15 @@ tryScheduledStream env current currentInts currentLen = pull
         collect _ acc _ [] = testAndContinue (reverse acc) [] Nothing
         collect 0 acc _ rest = testAndContinue (reverse acc) rest Nothing
         collect n acc seen ((lane, tag, seedInts) : rest) = do
-            token <- classifyDDMinSeed env Nothing tag current currentInts currentLen seedInts
+            token <- classifyDDMinSeed env Nothing lane tag current currentInts currentLen seedInts
             case token of
                 Nothing -> collect n acc seen rest
                 Just (SeedAccepted kept saved) ->
                     testAndContinue (reverse acc) rest (Just (lane, tag, kept, saved))
-                Just (SeedFresh kept count sql)
+                Just (SeedFresh kept count sql draft)
                     | HashSet.member sql seen -> collect n acc seen rest
                     | otherwise ->
-                        collect (n - 1) ((lane, tag, kept, count, sql) : acc) (HashSet.insert sql seen) rest
+                        collect (n - 1) ((lane, tag, kept, count, sql, draft) : acc) (HashSet.insert sql seen) rest
         testAndContinue batch rest barrier =
             resolveMixedBatch env currentLen batch barrier (pull rest)
 
@@ -161,12 +165,14 @@ testMixedBatch :: DDMinEnv -> Int -> [MixedBatchItem] -> IO DDMinOutcome
 testMixedBatch _ _ [] = pure Nothing
 testMixedBatch env currentLen batch = do
     let pool = ddPool env
-    mapM_ (\(_, _, _, count, sql) -> reportCandidateCount pool sql count) batch
-    outcomes <- testOrderedTagged pool [(tag, sql) | (_, tag, _, _, sql) <- batch]
+    forM_ batch \(_, _, _, count, sql, draft) -> do
+        noteTraceCandidate (poolTrace pool) sql draft
+        reportCandidateCount pool sql count
+    outcomes <- testOrderedTagged pool [(tag, sql) | (_, tag, _, _, sql, _) <- batch]
     let retired = zip batch outcomes
-    mapM_ (\((_, _, _, _, sql), (outcome, _)) -> recordDDMinVerdict env sql outcome) retired
+    mapM_ (\((_, _, _, _, sql, _), (outcome, _)) -> recordDDMinVerdict env sql outcome) retired
     case listToMaybe [candidate | (candidate, (outcome, _)) <- retired, outcome == OracleAccepted] of
-        Just (lane, tag, kept, _, sql) -> do
+        Just (lane, tag, kept, _, sql, _) -> do
             let saved = currentLen - BS.length sql
             recordAcceptedBytesSaved (poolMetricsStore pool) tag saved
             pure (Just (lane, kept, saved))

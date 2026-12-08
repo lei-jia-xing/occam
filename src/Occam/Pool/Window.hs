@@ -12,6 +12,7 @@ import Control.Concurrent (
     newMVar,
     putMVar,
     readMVar,
+    tryReadMVar,
     tryTakeMVar,
  )
 import Control.Concurrent.QSem (signalQSem, waitQSem)
@@ -31,6 +32,7 @@ import Data.ByteString (ByteString)
 import Data.Foldable (toList)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Sequence qualified as Seq
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
@@ -73,7 +75,17 @@ import Occam.Pool.Types (
     wallSince,
  )
 
-type ActiveTask payload = (FamilyTag, ByteString, payload, Int, WindowTask)
+import Occam.Trace (TraceCache (..), TraceExecution (..), TraceSettlement (..))
+import Occam.Trace.Runtime (
+    TraceRuntime,
+    TraceTicket,
+    traceQueued,
+    traceRetired,
+    traceSettled,
+    traceWindow,
+ )
+
+type ActiveTask payload = (FamilyTag, ByteString, payload, Int, WindowTask, Maybe TraceTicket)
 
 {- | Bounded sliding-window ordered scheduler: keeps up to @jobs@ candidates in
 flight simultaneously while strictly retiring decisions in input order and
@@ -87,6 +99,8 @@ runSlidingWindow ::
     state ->
     IO result
 runSlidingWindow pool next retire initialResult initial = mask \restore -> do
+    let runtime = poolTrace pool
+    window <- traceWindow runtime
     activeRef <- newIORef Seq.empty
     retiredThrough <- newIORef (-1 :: Int)
     firstDecisiveRef <- newIORef (Nothing :: Maybe Int)
@@ -96,7 +110,8 @@ runSlidingWindow pool next retire initialResult initial = mask \restore -> do
             remSeq <- readIORef activeRef
             rt <- readIORef retiredThrough
             writeIORef activeRef Seq.empty
-            settleAll pool [(ord, task) | (_, _, _, ord, task) <- toList remSeq] rt
+            settleAll pool [(ord, task) | (_, _, _, ord, task, _) <- toList remSeq] rt
+            mapM_ (\(_, _, _, _, task, ticket) -> traceUnselected runtime ticket task) remSeq
         width = poolJobsCount pool
         fill !nextOrd Nothing = pure (nextOrd, Nothing)
         fill nextOrd (Just pending) = do
@@ -111,10 +126,24 @@ runSlidingWindow pool next retire initialResult initial = mask \restore -> do
                 Just ((tag, candidate, payload), rest) -> do
                     published <- readIORef firstDecisiveRef
                     if maybe False (< nextOrd) published
-                        then pure (nextOrd, Nothing)
+                        then do
+                            ticket <- traceQueued runtime window width nextOrd tag candidate
+                            traceSettled
+                                runtime
+                                ticket
+                                NotStarted
+                                (TraceExecution Nothing TraceCacheUnused False 0 Nothing Nothing)
+                            pure (nextOrd, Nothing)
                         else do
-                            task <- launchTask pool active nextOrd tag candidate markDecisive
-                            modifyIORef' activeRef (Seq.|> (tag, candidate, payload, nextOrd, task))
+                            ticket <- traceQueued runtime window width nextOrd tag candidate
+                            task <-
+                                launchTask pool active nextOrd tag candidate markDecisive
+                                    `onException` traceSettled
+                                        runtime
+                                        ticket
+                                        ExecutionFailed
+                                        (TraceExecution Nothing TraceCacheUnused False 0 Nothing Nothing)
+                            modifyIORef' activeRef (Seq.|> (tag, candidate, payload, nextOrd, task, ticket))
                             fill (nextOrd + 1) (Just rest)
         finish prefix = do
             checkReapFailure pool
@@ -124,7 +153,7 @@ runSlidingWindow pool next retire initialResult initial = mask \restore -> do
             cur <- readIORef activeRef
             case Seq.viewl cur of
                 Seq.EmptyL -> finish prefix
-                (tag, candidate, payload, ordinal, task) Seq.:< restSeq -> do
+                (tag, candidate, payload, ordinal, task, ticket) Seq.:< restSeq -> do
                     (observation, hit) <- restore (resolveSlidingTask task)
                     let outcome = observationOutcome observation
                     -- Commit retirement before invoking callback and retire this worker cleanly.
@@ -132,6 +161,11 @@ runSlidingWindow pool next retire initialResult initial = mask \restore -> do
                     writeIORef retiredThrough ordinal
                     writeIORef activeRef restSeq
                     settleOne pool ordinal (ordinal, task)
+                    case ticket of
+                        Nothing -> pure ()
+                        Just _ -> do
+                            (_, execution) <- taskTraceOutcome task
+                            traceRetired runtime ticket execution
                     index <- atomicModifyIORef' (poolIndexRef pool) (\n -> (n + 1, n))
                     restore (poolRetireFn pool index candidate outcome hit)
                     !prefix' <- restore (retire prefix payload candidate (outcome, hit))
@@ -176,7 +210,7 @@ launchTask pool active ordinal tag candidate markDecisive = do
             -- Active ordinals are contiguous. The in-flight entry belongs to
             -- an active worker, and its result remains readable after retirement.
             case Seq.lookup (owner - (ordinal - Seq.length active)) active of
-                Just (_, _, _, ownerOrdinal, TaskPending _ result _ _ _ _)
+                Just (_, _, _, ownerOrdinal, TaskPending _ result _ _ _ _, _)
                     | ownerOrdinal == owner -> pure (TaskJoined result)
                 _ -> throwIO (InvariantViolation "OraclePool join owner is not an active worker")
         LookupMiss -> launchFreshTask pool ordinal tag key candidate markDecisive
@@ -312,3 +346,43 @@ settleOne pool retiredThrough (ordinal, TaskPending tid result done spent tag _)
                 Left _ -> pure ()
             modifyMVar_ (poolRegistry pool) (pure . Map.delete tid)
 settleOne _ _ _ = pure ()
+
+traceUnselected :: Maybe TraceRuntime -> Maybe TraceTicket -> WindowTask -> IO ()
+traceUnselected _ Nothing _ = pure ()
+traceUnselected runtime ticket task = do
+    (status, execution) <- taskTraceOutcome task
+    traceSettled runtime ticket status execution
+
+taskTraceOutcome :: WindowTask -> IO (TraceSettlement, TraceExecution)
+taskTraceOutcome task = case task of
+    TaskImmediate observation _ ->
+        pure
+            (CompletedUnselected, details TraceCacheHit False (Just (observationOutcome observation)) Nothing)
+    TaskDenied ->
+        pure (NotStarted, details TraceCacheUnused False Nothing Nothing)
+    TaskJoined result -> do
+        outcome <- tryReadMVar result
+        pure (describe TraceCacheJoin False outcome)
+    TaskPending _ result _ _ _ startRef -> do
+        physical <- isJust <$> readIORef startRef
+        outcome <- tryReadMVar result
+        pure (describe TraceCacheMiss physical outcome)
+    where
+        details cache physical outcome profile =
+            TraceExecution
+                outcome
+                cache
+                physical
+                0
+                (profile >>= oracleElapsedMicros)
+                (resetElapsedMicros <$> profile)
+        describe cache physical = \case
+            Just (Right timed) ->
+                let profile = timedDetails timed
+                 in ( CompletedUnselected
+                    , details cache physical (Just (observationOutcome (detailedObservation profile))) (Just profile)
+                    )
+            Just (Left err)
+                | Just ThreadKilled <- fromException err -> (Canceled, details cache physical Nothing Nothing)
+                | otherwise -> (ExecutionFailed, details cache physical Nothing Nothing)
+            Nothing -> (NotStarted, details cache physical Nothing Nothing)

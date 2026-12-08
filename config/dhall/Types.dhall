@@ -57,6 +57,7 @@ let OccamConfig =
       , out : Optional Text
       , in_place : Optional Bool
       , stats : Optional Text
+      , trace_out : Optional Text
       , log_level : Optional LogLevel
       , log_format : Optional LogFormat
       , verbose : Optional Bool

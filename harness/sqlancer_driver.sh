@@ -414,7 +414,7 @@ fi
 # Upstream PostgresProvider connects initially to database "test" regardless of --connection-url.
 if [[ "$DBMS" == "postgres" ]] && command -v psql >/dev/null 2>&1; then
     PGPASSWORD="$PASSWORD" psql -h "$HOST" -p "$PORT" -U "$DB_USER" -d postgres -tAc \
-        "SELECT 1 FROM pg_database WHERE datname='test'" 2>/dev/null | grep -qx '1' || \
+        "SELECT 1 FROM pg_database WHERE datname='test'" 2>/dev/null | grep -x '1' >/dev/null || \
         PGPASSWORD="$PASSWORD" psql -h "$HOST" -p "$PORT" -U "$DB_USER" -d postgres -v ON_ERROR_STOP=1 -c \
             "CREATE DATABASE test;" >/dev/null 2>&1 || true
 fi

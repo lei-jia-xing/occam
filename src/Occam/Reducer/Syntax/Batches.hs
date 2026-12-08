@@ -17,7 +17,7 @@ import Data.Ord (Down (..))
 import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
 import Data.Text (Text)
-import Occam.Certificate (checkEarlyRejectionBytesTracked)
+import Occam.Certificate (checkEarlyRejectionBytesTracked, traceCertificateDecision)
 import Occam.Core.Schema (DataWrite (dataWriteTarget), NameRef)
 import Occam.Core.Semantics (CatalogOp (WriteDataOp), SemanticFacts (factOps))
 import Occam.Metrics (FamilyTag (..), recordCandidateBuildTiming)
@@ -28,11 +28,13 @@ import Occam.Parser (
     StatementFacts (..),
     StatementUnit (..),
  )
+import Occam.Pool (poolTrace)
 import Occam.Reducer.Config (LiteralDeferralMode (..))
 import Occam.Reducer.Support (earlyExit, recordEarlyRejectSkip)
 import Occam.Reducer.Syntax.Execute (
     logAcceptedSyntaxEdit,
     recordSyntaxTest,
+    syntaxDraft,
     testSyntaxWindow,
  )
 import Occam.Reducer.Syntax.Index (
@@ -201,15 +203,19 @@ probeSyntaxBatch context stats unitCount sql category label batch = evalContT do
         _ -> earlyExit Nothing
     liftIO $ recordCandidateBuildTiming (syntaxStore context) (TagSyntax category label) 0
     earlyBytes <-
-        liftIO $
-            checkEarlyRejectionBytesTracked (syntaxTracker context) (syntaxCert context) True candidateBytes
+        liftIO
+            $ traceCertificateDecision
+                (poolTrace (syntaxPool context))
+                (TagSyntax category label)
+                (syntaxDraft sql candidate)
+            $ checkEarlyRejectionBytesTracked (syntaxTracker context) (syntaxCert context) True candidateBytes
     for_ earlyBytes \reason -> do
         liftIO $ recordEarlyRejectSkip (syntaxStore context) reason
         liftIO $ modifyIORef' rejected (HashSet.insert candidateBytes)
         earlyExit Nothing
     liftIO do
         (tested, elapsed, accepted) <-
-            testSyntaxWindow context unitCount [(0, candidate, candidateBytes)]
+            testSyntaxWindow context sql unitCount [(0, candidate, candidateBytes)]
         modifyIORef' stats (recordSyntaxTest tested elapsed accepted)
         case accepted of
             Just (_, _, bytes) -> do

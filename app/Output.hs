@@ -130,12 +130,24 @@ resolveOutputTargets ::
     Maybe FilePath ->
     Bool ->
     Maybe FilePath ->
+    Maybe FilePath ->
     IO (Bool, FilePath, FilePath)
-resolveOutputTargets inputFile outputFile inPlace statsFile = do
+resolveOutputTargets inputFile outputFile inPlace statsFile traceFile = do
     let targetMinimalPath = fromMaybe (if inPlace then inputFile else "-") outputFile
         writeToStdout = targetMinimalPath == "-"
         statsPath = fromMaybe "" statsFile
     validateOutputPaths inputFile targetMinimalPath writeToStdout inPlace statsFile
+    forM_ traceFile \trace -> do
+        when (trace == "-" || null trace) $
+            failCliPath "--trace-out requires a file path"
+        path <- Just <$> canonicalizePath trace
+        let reserved = [inputFile, targetMinimalPath] ++ maybe [] pure statsFile ++ [inputFile ++ ".bak" | inPlace]
+        forM_ (filter (/= "-") reserved) \existing -> do
+            other <- Just <$> canonicalizePath existing
+            rejectPathCollision
+                path
+                other
+                "--trace-out path must differ from input, output, backup and stats paths"
     pure (writeToStdout, targetMinimalPath, statsPath)
 
 -- | Atomically write reduced SQL, optional @.bak@ backup, and optional @stats.json@ output.

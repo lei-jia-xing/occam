@@ -21,6 +21,7 @@ import Occam.Certificate (
     EarlyRejectTracker,
     checkEarlyRejectionBytesTracked,
     checkEarlyRejectionIdsTracked,
+    traceCertificateDecision,
  )
 import Occam.Core.Oracle (OracleOutcome (..))
 import Occam.Core.Types (ResultStatement, Statement (..), StatementId (..))
@@ -29,6 +30,7 @@ import Occam.Metrics (FamilyTag (..), recordAcceptedBytesSaved)
 import Occam.Pool (
     OraclePool,
     poolMetricsStore,
+    poolTrace,
     reportCandidateCount,
     testOrderedTagged,
  )
@@ -42,9 +44,11 @@ import Occam.Reducer.Statement (cutRemovedStatementInts, statementIdsInt)
 import Occam.Reducer.Support (
     SQLAnalysis (..),
     recordEarlyRejectSkip,
-    rejectIfEarly,
+    rejectTraced,
     timeTaggedStatementBuild,
  )
+
+import Occam.Trace.Runtime (deletionDraft, noteTraceCandidate, traceStage)
 
 data GroupProposalEnv = GroupProposalEnv
     { gpTracker :: !EarlyRejectTracker
@@ -74,7 +78,7 @@ proposeGroupDeletionsWithAnalysis ::
     IO ByteString
 proposeGroupDeletionsWithAnalysis tracker cert logger pool analysis observedResult extraTxBlocks sql
     | length statements < 2 = pure sql
-    | otherwise = do
+    | otherwise = traceStage (poolTrace pool) "semantic-groups" sql do
         currentIntsRef <- newIORef (statementIdsInt statements)
         currentSQLRef <- newIORef sql
         seenRef <- newIORef (HashSet.singleton sql)
@@ -103,8 +107,14 @@ tryDeleteProposalGroup env kind label removed = fmap (fromMaybe False) . runMayb
     currentSQL <- liftIO $ readIORef (gpCurrentSQL env)
     let effectiveRemoved = removed `IntSet.intersection` currentInts
         keptInts = currentInts `IntSet.difference` effectiveRemoved
+        draft = deletionDraft ("group " <> kind <> " / " <> label) (gpBaseSQL env) (gpStatements env) keptInts
     guard (not (IntSet.null effectiveRemoved) && not (IntSet.null keptInts))
-    rejectIfEarly store =<< liftIO (checkEarlyRejectionIdsTracked (gpTracker env) (gpCert env) keptInts)
+    rejectTraced
+        (poolTrace pool)
+        TagStatementComplement
+        draft
+        store
+        (checkEarlyRejectionIdsTracked (gpTracker env) (gpCert env) keptInts)
     candidateSQL <-
         liftIO $
             timeTaggedStatementBuild
@@ -114,13 +124,16 @@ tryDeleteProposalGroup env kind label removed = fmap (fromMaybe False) . runMayb
     seen <- liftIO $ readIORef (gpSeen env)
     guard (BS.length candidateSQL < BS.length currentSQL && not (HashSet.member candidateSQL seen))
     earlyBytes <-
-        liftIO $ checkEarlyRejectionBytesTracked (gpTracker env) (gpCert env) False candidateSQL
+        liftIO $
+            traceCertificateDecision (poolTrace pool) TagStatementComplement draft $
+                checkEarlyRejectionBytesTracked (gpTracker env) (gpCert env) False candidateSQL
     for_ earlyBytes \reason -> do
         liftIO do
             recordEarlyRejectSkip store reason
             modifyIORef' (gpSeen env) (HashSet.insert candidateSQL)
         empty
-    liftIO $
+    liftIO do
+        noteTraceCandidate (poolTrace pool) candidateSQL draft
         testProposalGroupCandidate
             env
             kind

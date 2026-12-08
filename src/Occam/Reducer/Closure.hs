@@ -117,6 +117,7 @@ closureDdminWithCert tracker cert policy logger pool baseSQL initialStatements g
                 }
     result <-
         searchStatementsWithCert
+            "closure"
             tracker
             cert
             policy
@@ -244,6 +245,16 @@ closureSearchWithAnalysis tracker cert policy logger pool sql analysis =
             let graph = analyzedGraph analysis
             retained <-
                 if graphEdgeCount graph == 0
-                    then searchStatementsWithCert tracker cert policy plainCandidate pool sql statements statements
+                    then
+                        searchStatementsWithCert
+                            "closure-edgeless"
+                            tracker
+                            cert
+                            policy
+                            plainCandidate
+                            pool
+                            sql
+                            statements
+                            statements
                     else closureDdminWithCert tracker cert policy logger pool sql statements graph
             pure (statementSQL sql statements retained)

@@ -24,6 +24,8 @@ module Occam.Evaluation (
     runEvaluationRequestWithObserver,
     runEvaluationRequestWithNativeObserver,
     runEvaluationRequestWithNativeValidation,
+    runEvaluationRequestWithTrace,
+    tracePreflightFailure,
     sqlDialectName,
 ) where
 
@@ -32,6 +34,7 @@ import Control.Exception.Safe (displayException, fromException, toException)
 import Control.Monad (guard, unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Either (fromRight)
 import Data.IORef (newIORef, readIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -94,8 +97,17 @@ import Occam.Pool (
     poolCacheStats,
     poolCancelled,
     withCandidateCountCleanup,
+    withPoolTrace,
  )
 import Occam.Reducer.Config (ConfigError (..), ExactDomain (..), ReductionEvidence (..))
+import Occam.Trace (
+    TraceEvent (..),
+    TraceRun (runInitialStatements),
+    TraceRunResult (..),
+    TraceSink (..),
+    nullTraceSink,
+ )
+import Occam.Trace.Runtime (emitTrace, newTraceRuntime, recordIncumbent)
 
 -- | Execute an evaluated reduction workflow.
 runEvaluatedReduction ::
@@ -152,7 +164,7 @@ runEvaluationRequest request = do
 runEvaluationRequestWithObserver ::
     Int -> EvaluationObserver -> EvaluationRequest oracle -> IO EvaluationResult
 runEvaluationRequestWithObserver micros observe =
-    runEvaluationRequestWithKey pure micros observe observe
+    runEvaluationRequestWithKey nullTraceSink Nothing pure micros observe observe
 
 -- | Run an 'EvaluationRequest' using an in-process native observer and native cache-key canonicalization.
 runEvaluationRequestWithNativeObserver ::
@@ -165,20 +177,70 @@ runEvaluationRequestWithNativeValidation ::
     Int -> EvaluationObserver -> EvaluationObserver -> EvaluationRequest oracle -> IO EvaluationResult
 runEvaluationRequestWithNativeValidation micros observe validate request =
     runEvaluationRequestWithKey
+        nullTraceSink
+        Nothing
         (nativeCandidateKey (nativeOracleCacheKey request.dialect))
         micros
         observe
         validate
         request
 
+{- | Trace a request using the same evaluation path as the CLI. A clean observer
+selects native cache canonicalization and is used for final validation.
+-}
+runEvaluationRequestWithTrace ::
+    TraceSink ->
+    TraceRun ->
+    Int ->
+    EvaluationObserver ->
+    Maybe EvaluationObserver ->
+    EvaluationRequest oracle ->
+    IO EvaluationResult
+runEvaluationRequestWithTrace TraceDisabled _ micros observe nativeValidate =
+    case nativeValidate of
+        Nothing -> runEvaluationRequestWithObserver micros observe
+        Just validate -> runEvaluationRequestWithNativeValidation micros observe validate
+runEvaluationRequestWithTrace sink run micros observe nativeValidate = \request ->
+    let key = case nativeValidate of
+            Nothing -> pure
+            Just _ -> nativeCandidateKey (nativeOracleCacheKey request.dialect)
+     in runEvaluationRequestWithKey
+            sink
+            (Just run)
+            key
+            micros
+            observe
+            (fromMaybe observe nativeValidate)
+            request
+
+-- | Close the trace for a CLI preflight that failed before the pool was started.
+tracePreflightFailure :: TraceSink -> TraceRun -> SQLDialect -> ByteString -> IO ()
+tracePreflightFailure sink run dialect sql = do
+    runtime <- newTraceRuntime sink run dialect sql
+    emitTrace runtime $
+        TraceRunFinished
+            ( TraceRunResult
+                "preflight-failed"
+                (minimalityClaimName MinimalityNotEstablished)
+                False
+                (BS.length sql)
+                (runInitialStatements run)
+                0
+                0
+                0
+                0
+            )
+
 runEvaluationRequestWithKey ::
+    TraceSink ->
+    Maybe TraceRun ->
     (ByteString -> IO ByteString) ->
     Int ->
     EvaluationObserver ->
     EvaluationObserver ->
     EvaluationRequest oracle ->
     IO EvaluationResult
-runEvaluationRequestWithKey candidateKey timeoutMicros observe validate request = do
+runEvaluationRequestWithKey sink run candidateKey timeoutMicros observe validate request = do
     let onProgress = request.onProgress
         metricsPolicy = request.metricsPolicy
         config = request.config
@@ -220,6 +282,7 @@ runEvaluationRequestWithKey candidateKey timeoutMicros observe validate request 
         reductionCallLimit = subtract validationCallReserve <$> remainingCalls
         precomputedObservations =
             maybe Map.empty (Map.singleton initialSQL) preflightObservation
+    runtime <- maybe (pure Nothing) (\summary -> newTraceRuntime sink summary dialect initialSQL) run
     reductionStart <- ticks
     metricsStore <- traverse newMetricsStore metricsPolicy
     rawPool <-
@@ -234,13 +297,15 @@ runEvaluationRequestWithKey candidateKey timeoutMicros observe validate request 
                 , poolExecute =
                     observe (modifyEvalState state (\s -> s {evalDatabase = evalDatabase s + 1}))
                 , poolBill = recordReductionObservation state
-                , poolRetire = retireCandidate onProgress reductionStart checkpoint state collectCurve
+                , poolRetire = retireCandidate onProgress reductionStart checkpoint state collectCurve runtime
                 , poolReportCount =
                     Just
                         (\bytes count -> modifyEvalState state (\s -> s {evalCounts = Map.insert bytes count (evalCounts s)}))
                 }
     let pool =
-            withCandidateCountCleanup (modifyEvalState state (\s -> s {evalCounts = seedCounts})) rawPool
+            withCandidateCountCleanup
+                (modifyEvalState state (\s -> s {evalCounts = seedCounts}))
+                (withPoolTrace runtime rawPool)
         env =
             EvalEnv
                 { envDialect = dialect
@@ -250,7 +315,7 @@ runEvaluationRequestWithKey candidateKey timeoutMicros observe validate request 
                 , envTotalDeadline = totalDeadline
                 , envValidationReserve = validationReserve
                 }
-        reporter = evalStageReporter onProgress state
+        reporter = evalStageReporter onProgress state runtime
     (reductionOutcome, reductionSeconds, costAttribution) <-
         if remainingCalls == Just 0
             then do
@@ -276,6 +341,7 @@ runEvaluationRequestWithKey candidateKey timeoutMicros observe validate request 
             _ -> Nothing
     attempts <- poolAttempts pool
     let validationCallLimit = maybe 2 (min 2 . max 0 . subtract attempts) remainingCalls
+    emitTrace runtime (TraceStageStarted "validation")
     validationPassed <- runValidationPhase env state finalSQL skipValidation validationCallLimit
     cacheStats <- poolCacheStats pool
     cancelled <- poolCancelled pool
@@ -363,6 +429,28 @@ runEvaluationRequestWithKey candidateKey timeoutMicros observe validate request 
                 , stages = stages
                 , costAttribution = costAttribution
                 }
+    case runtime of
+        Nothing -> pure ()
+        Just _ -> do
+            let size = BS.length finalSQL
+            when (finalSQL /= acceptedFinal) $ recordIncumbent runtime finalSQL
+            emitTrace runtime (TraceStageFinished "validation" (round (validationSeconds * 1000000)) size size)
+            count <- case evalAcceptedStatements st of
+                Just value | finalSQL == acceptedFinal -> pure value
+                _ -> fromRight 0 <$> countStatements dialect finalSQL
+            emitTrace runtime $
+                TraceRunFinished
+                    ( TraceRunResult
+                        (evaluationStatusName finalStatus)
+                        (minimalityClaimName claim)
+                        validationPassed
+                        size
+                        count
+                        attempts
+                        cacheStats.cacheHits
+                        cacheStats.cacheJoins
+                        cancelled
+                    )
     pure
         EvaluationResult
             { sql = finalSQL

@@ -27,7 +27,6 @@ module Occam.Frontend.Parser.Core (
     expectStatementEnd,
 
     -- * Control-flow and list combinators
-    tryP,
     earlyExit,
     exitIfJust,
     onWord,
@@ -110,7 +109,7 @@ import Control.Monad (guard, join, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (ContT (..), evalContT)
 import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
-import Control.Monad.Trans.State.Strict (StateT (..), evalStateT, get, gets, modify', put)
+import Control.Monad.Trans.State.Strict (StateT (..), evalStateT, get, gets, modify')
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable as Foldable (find, foldl', traverse_)
@@ -220,14 +219,6 @@ throwParse kind sp msg = lift (Left (ParseError kind sp msg))
 -- ---------------------------------------------------------------------------
 -- Control-flow and list combinators
 -- ---------------------------------------------------------------------------
-
--- | Try running a parser action, restoring parser state on failure.
-tryP :: P a -> P (Maybe a)
-tryP action = do
-    st <- get
-    case runStateT action st of
-        Right (a, st') -> put st' $> Just a
-        Left _ -> pure Nothing
 
 -- | Abort the current 'ContT' block with a result.
 earlyExit :: (Monad m) => r -> ContT r m a

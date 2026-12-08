@@ -28,6 +28,7 @@ module Occam.Certificate (
     prepareDeletionCertificateCheck,
     checkEarlyRejectionBytesTracked,
     checkEarlyRejectionSyntaxEditTracked,
+    traceCertificateDecision,
 ) where
 
 import Control.Monad (guard)
@@ -61,6 +62,8 @@ import Occam.Core.Types (
     StatementId (..),
  )
 import Occam.Facts (ParserEdit (..), StatementUnit (..))
+import Occam.Metrics (FamilyTag)
+import Occam.Trace.Runtime (TraceDraft, TraceRuntime, traceReject)
 
 -- | Precomputed early-rejection certificates anchored to one accepted base SQL script.
 data EarlyRejectCertifier = EarlyRejectCertifier
@@ -486,3 +489,21 @@ recordCheck ref countChecked reason !dt =
                 earlyRejectColumnArity stats + if reason == Just EarlyRejectColumnArityMismatch then 1 else 0
             , earlyRejectCheckNanos = earlyRejectCheckNanos stats + dt
             }
+
+{- | Time a certificate decision and publish its actual candidate on rejection.
+The disabled path delegates directly to the certifier's existing check.
+-}
+traceCertificateDecision ::
+    Maybe TraceRuntime ->
+    FamilyTag ->
+    TraceDraft ->
+    IO (Maybe EarlyRejectReason) ->
+    IO (Maybe EarlyRejectReason)
+traceCertificateDecision Nothing _ _ check = check
+traceCertificateDecision runtime family draft check = do
+    started <- getMonotonicTimeNSec
+    reason <- check
+    ended <- getMonotonicTimeNSec
+    Foldable.for_ reason $ \rejection ->
+        traceReject runtime family draft rejection (fromIntegral ((ended - started) `div` 1000))
+    pure reason

@@ -13,6 +13,8 @@ module Occam.Pool (
     testOrderedTagged,
     testOrderedGenerated,
     poolOracle,
+    poolTrace,
+    withPoolTrace,
     poolMetricsStore,
     mapPoolRetire,
     withCandidateCountCleanup,
@@ -52,8 +54,9 @@ import Control.Exception (
 import Control.Monad (unless, when)
 import Data.ByteString (ByteString)
 import Data.Foldable (for_)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isNothing)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Occam.Cache (
@@ -112,6 +115,18 @@ import Occam.Pool.Types (
     withPredicatePool,
  )
 import Occam.Pool.Window (runSlidingWindow)
+import Occam.Trace (TraceCache (..), TraceExecution (..), TraceSettlement (..))
+import Occam.Trace.Runtime (
+    TraceRuntime,
+    clearTraceCandidates,
+    traceQueued,
+    traceRetired,
+    traceSettled,
+    traceWindow,
+ )
+
+withPoolTrace :: Maybe TraceRuntime -> OraclePool -> OraclePool
+withPoolTrace runtime pool = pool {poolTrace = runtime}
 
 -- | Window-1 callback through the same ordered path; throws like 'testOrdered'.
 poolOracle :: OraclePool -> Oracle
@@ -149,7 +164,8 @@ testOrderedGenerated ::
     IO result
 testOrderedGenerated pool next retire initialResult initial =
     bracket_ (takeMVar (poolGate pool)) (putMVar (poolGate pool) ()) $
-        (checkReapFailure pool >> dispatch) `finally` poolCleanupCounts pool
+        (checkReapFailure pool >> dispatch)
+            `finally` (poolCleanupCounts pool >> clearTraceCandidates (poolTrace pool))
     where
         dispatch
             | poolJobsCount pool == 1 = runSerialOrdered pool next retire initialResult initial
@@ -175,17 +191,59 @@ runSerialOrdered pool next retire initialResult initial = do
             putMVar done ()
     mask \restore -> do
         modifyMVar_ (poolRegistry pool) (pure . Map.insert tid (WorkerEntry done cancelWorker))
-        restore (goSerial cancelAck stateRef initial initialResult) `finally` cleanup
+        restore
+            ( do
+                window <- traceWindow (poolTrace pool)
+                goSerial window 0 cancelAck stateRef initial initialResult
+            )
+            `finally` cleanup
     where
-        goSerial cancelAck stateRef pending acc =
+        goSerial window !ordinal cancelAck stateRef pending acc =
             next pending >>= \case
                 Nothing -> pure acc
                 Just ((tag, candidate, payload), rest) -> do
-                    (observation, hit) <- runSerialCandidate pool cancelAck stateRef tag candidate
-                    retireSerial cancelAck stateRef tag candidate payload observation hit rest acc
+                    let runtime = poolTrace pool
+                        execute = runSerialCandidate pool cancelAck stateRef tag candidate
+                    ticket <- traceQueued runtime window 1 ordinal tag candidate
+                    (observation, details) <- case ticket of
+                        Nothing -> execute
+                        Just _ -> do
+                            attempts <- readIORef (poolAttemptsRef pool)
+                            result <- try execute
+                            case result of
+                                Right completed -> pure completed
+                                Left (err :: SomeException) -> do
+                                    physical <- (> attempts) <$> readIORef (poolAttemptsRef pool)
+                                    let settlement
+                                            | Just (ExecutionBudgetReached ()) <- fromException err = NotStarted
+                                            | Just ThreadKilled <- fromException err = Canceled
+                                            | otherwise = ExecutionFailed
+                                    traceSettled
+                                        runtime
+                                        ticket
+                                        settlement
+                                        ( TraceExecution
+                                            Nothing
+                                            (if physical then TraceCacheMiss else TraceCacheUnused)
+                                            physical
+                                            0
+                                            Nothing
+                                            Nothing
+                                        )
+                                    throwIO err
+                    let hit = isNothing details
+                        outcome = observationOutcome observation
+                    traceRetired runtime ticket $
+                        TraceExecution
+                            (Just outcome)
+                            (if hit then TraceCacheHit else TraceCacheMiss)
+                            (not hit)
+                            0
+                            (details >>= oracleElapsedMicros)
+                            (resetElapsedMicros <$> details)
+                    retireSerial window ordinal cancelAck stateRef tag candidate payload outcome hit rest acc
 
-        retireSerial cancelAck stateRef tag candidate payload observation hit rest acc = do
-            let outcome = observationOutcome observation
+        retireSerial window ordinal cancelAck stateRef tag candidate payload outcome hit rest acc = do
             recordRetired (poolMetricsData pool) tag (outcomeVerdict outcome)
             index <- atomicModifyIORef' (poolIndexRef pool) (\n -> (n + 1, n))
             poolRetireFn pool index candidate outcome hit
@@ -193,19 +251,24 @@ runSerialOrdered pool next retire initialResult initial = do
             case outcome of
                 OracleAccepted -> pure acc'
                 OracleInconclusive -> throwIO OracleInconclusiveError
-                OracleRejected -> goSerial cancelAck stateRef rest acc'
+                OracleRejected -> goSerial window (ordinal + 1) cancelAck stateRef rest acc'
 
 runSerialCandidate ::
-    OraclePool -> MVar () -> IORef Int -> FamilyTag -> ByteString -> IO (OracleObservation, Bool)
+    OraclePool ->
+    MVar () ->
+    IORef Int ->
+    FamilyTag ->
+    ByteString ->
+    IO (OracleObservation, Maybe OracleObservationDetails)
 runSerialCandidate pool cancelAck stateRef tag candidate = do
     key <- poolCandidateKey pool candidate
     look <- cacheLookupKey (poolCacheData pool) (poolCacheModeData pool) key
     case look of
-        LookupHit observation -> pure (observation, True)
+        LookupHit observation -> pure (observation, Nothing)
         LookupJoin _ -> throwIO (InvariantViolation "OraclePool serial path encountered in-flight join")
         LookupMiss -> do
             profile <- executeSerialMiss pool cancelAck stateRef tag key candidate
-            pure (detailedObservation profile, False)
+            pure (detailedObservation profile, Just profile)
 
 executeSerialMiss ::
     OraclePool ->

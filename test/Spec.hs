@@ -36,6 +36,7 @@ import SyntaxAlignmentChecks qualified
 import System.Environment (getArgs)
 import System.Exit (die)
 import Test.Tasty (TestTree, defaultMain, testGroup)
+import TraceChecks qualified
 
 main :: IO ()
 main = do
@@ -61,6 +62,7 @@ tests frontendSeedTests =
         , OracleChecks.tests
         , PoolChecks.tests
         , PoolMetricsChecks.tests
+        , TraceChecks.tests
         , ReductionChecks.tests
         , ColumnChecks.tests
         , SqliteOracleChecks.tests

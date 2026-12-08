@@ -18,6 +18,7 @@ module Occam.Reducer.Support (
     columnParseOptions,
     recordEarlyRejectSkip,
     rejectIfEarly,
+    rejectTraced,
     buildCertifierTracked,
     logEarlyRejectStats,
     timeStatementBuild,
@@ -53,6 +54,7 @@ import Occam.Certificate (
     emptyEarlyRejectCertifier,
     readEarlyRejectStats,
     recordEarlyRejectBuildNanos,
+    traceCertificateDecision,
  )
 import Occam.Core.Semantics (
     BarrierReason (..),
@@ -96,6 +98,7 @@ import Occam.Reducer.Config (
     stageLogName,
  )
 import Occam.Slicer (forwardSliceMany)
+import Occam.Trace.Runtime (TraceDraft, TraceRuntime)
 
 seconds :: Word64 -> Double
 seconds ns = fromIntegral ns / 1000000000
@@ -215,6 +218,17 @@ recordEarlyRejectSkip store EarlyRejectColumnArityMismatch =
 rejectIfEarly :: Maybe MetricsStore -> Maybe EarlyRejectReason -> MaybeT IO ()
 rejectIfEarly _ Nothing = pure ()
 rejectIfEarly store (Just reason) = liftIO (recordEarlyRejectSkip store reason) >> empty
+
+-- | Attribute a certificate skip to the candidate it actually ruled out.
+rejectTraced ::
+    Maybe TraceRuntime ->
+    FamilyTag ->
+    TraceDraft ->
+    Maybe MetricsStore ->
+    IO (Maybe EarlyRejectReason) ->
+    MaybeT IO ()
+rejectTraced runtime family draft store check =
+    rejectIfEarly store =<< liftIO (traceCertificateDecision runtime family draft check)
 
 buildCertifierTracked ::
     Bool ->

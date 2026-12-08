@@ -162,6 +162,36 @@ full project gate.
 | Performance, real fuzz cases, and crash replay | [Benchmarks](benchmarks/README.md) · [Crash corpus](benchmarks/real_fuzz_corpus/README.md) · [Harness](harness/README.md) |
 | What has been formally proved | [Lean proofs](proofs/README.md) |
 
+### Inspect a reduction trace
+
+Run `make example` to build the visualizer and open a live SQLite demo.
+It saves the trace as `dist-newstyle-tui/demo.jsonl` and the reduced SQL as
+`dist-newstyle-tui/demo.min.sql`.
+
+The development visualizer builds from its own Cabal project. Use the Occam
+binary installed on `PATH`, or set `OCCAM_BIN` to the executable you want to
+inspect.
+
+```bash
+cabal build --project-file=cabal.tui.project all
+export OCCAM_BIN="$(cabal list-bin --project-file=cabal.tui.project exe:occam)"
+cabal run --project-file=cabal.tui.project occam-tui -- run --save-trace run.jsonl -- \
+  input.sql --dialect sqlite --result-oracle --intra-statement --jobs 4
+cabal run --project-file=cabal.tui.project occam-tui -- replay run.jsonl
+```
+
+You can also collect a trace on another machine with
+`occam input.sql --dialect sqlite --result-oracle --trace-out run.jsonl`.
+Trace files contain the SQL and its candidates. Tracing adds work to a run,
+so allow for that when comparing time-limited reductions.
+
+Use `←`/`→` or `p`/`n` to step, `J`/`K` to jump between accepted shrinks,
+`[`/`]` to jump by stage, and `↑`/`↓` to select a statement. `Space` pauses
+or follows the live stream, `f` follows the latest event, and `/` opens
+filter and text search. Press `Tab` in the search to cycle filters. Use `v`
+to switch SQL views, `1`–`3` to switch inspectors, and `q` to quit. Quitting
+a live session interrupts a reduction that is still running.
+
 ### Browse the library API with Hoogle
 
 Run from the repository root:

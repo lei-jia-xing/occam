@@ -28,11 +28,13 @@ import Data.HashMap.Strict qualified as HashMap
 import Data.HashSet qualified as HashSet
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.IntSet qualified as IntSet
+import Data.Text (Text)
 import Occam.Certificate (
     EarlyRejectCertifier,
     EarlyRejectTracker,
     checkEarlyRejectionBytesTracked,
     checkEarlyRejectionIdsTracked,
+    traceCertificateDecision,
  )
 import Occam.Core.Oracle (OracleOutcome (..))
 import Occam.Core.Types (Statement (..), StatementId (..))
@@ -44,6 +46,7 @@ import Occam.Metrics (
 import Occam.Pool (
     OraclePool,
     poolMetricsStore,
+    poolTrace,
  )
 import Occam.Reducer.Config (
     StatementLane (..),
@@ -55,6 +58,8 @@ import Occam.Reducer.Support (
     recordEarlyRejectSkip,
     timeTaggedStatementBuild,
  )
+
+import Occam.Trace.Runtime (TraceDraft, deletionDraft)
 
 data CandidateVerdict
     = CandidateAccepted
@@ -77,7 +82,7 @@ plainCandidate _ keptInts = pure (Just keptInts)
 -- | Classified seeds: previously accepted seeds commit; fresh seeds test in order.
 data SeedToken
     = SeedAccepted ![Statement] !Int
-    | SeedFresh [Statement] !Int !ByteString
+    | SeedFresh [Statement] !Int !ByteString TraceDraft
 
 -- | Per-pass adaptive scheduling state carried across accepted reductions.
 data LaneState = LaneState
@@ -90,7 +95,8 @@ emptyLaneState :: LaneState
 emptyLaneState = LaneState Nothing 0 Nothing
 
 data DDMinEnv = DDMinEnv
-    { ddTracker :: !EarlyRejectTracker
+    { ddOrigin :: !Text
+    , ddTracker :: !EarlyRejectTracker
     , ddCert :: !EarlyRejectCertifier
     , ddPolicy :: !StatementSearchPolicy
     , ddFeedback :: !Feedback
@@ -136,13 +142,14 @@ recordDDMinVerdict env sql = \case
 classifyDDMinSeed ::
     DDMinEnv ->
     Maybe (IORef (HashSet.HashSet IntSet.IntSet)) ->
+    StatementLane ->
     FamilyTag ->
     [Statement] ->
     IntSet.IntSet ->
     Int ->
     IntSet.IntSet ->
     IO (Maybe SeedToken)
-classifyDDMinSeed env maybeSeen tag current currentInts currentLen seedInts
+classifyDDMinSeed env maybeSeen lane tag current currentInts currentLen seedInts
     | seedInts == currentInts = pure Nothing
     | otherwise = evalContT do
         let pool = ddPool env
@@ -164,7 +171,14 @@ classifyDDMinSeed env maybeSeen tag current currentInts currentLen seedInts
                     recordGeneratedSkipped store "closure-projection-duplicate"
             earlyExit Nothing
 
-        earlyId <- liftIO $ checkEarlyRejectionIdsTracked (ddTracker env) (ddCert env) projected
+        let origin =
+                ddOrigin env <> case lane of
+                    LaneSubset -> "-subset"
+                    LaneComplement -> "-complement"
+                    LaneSingleton -> "-singleton"
+            draft = deletionDraft origin (ddBaseSQL env) (ddAllStatements env) projected
+            check = traceCertificateDecision (poolTrace pool) tag draft
+        earlyId <- liftIO $ check (checkEarlyRejectionIdsTracked (ddTracker env) (ddCert env) projected)
         for_ earlyId \reason -> do
             liftIO $ recordEarlyRejectSkip store reason
             earlyExit Nothing
@@ -195,7 +209,7 @@ classifyDDMinSeed env maybeSeen tag current currentInts currentLen seedInts
             Nothing -> pure ()
 
         earlyBytes <-
-            liftIO $ checkEarlyRejectionBytesTracked (ddTracker env) (ddCert env) False candidateSQL
+            liftIO $ check (checkEarlyRejectionBytesTracked (ddTracker env) (ddCert env) False candidateSQL)
         for_ earlyBytes \reason -> do
             liftIO do
                 recordEarlyRejectSkip store reason
@@ -203,7 +217,7 @@ classifyDDMinSeed env maybeSeen tag current currentInts currentLen seedInts
             earlyExit Nothing
 
         let count = IntSet.size (IntSet.intersection currentInts projected)
-        pure (Just (SeedFresh kept count candidateSQL))
+        pure (Just (SeedFresh kept count candidateSQL draft))
 
 -- | Atomically check and record @projected@ in a per-window seen set to avoid duplicate projection tests.
 checkAndInsertSeenProjection ::

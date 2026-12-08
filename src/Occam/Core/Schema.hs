@@ -65,9 +65,10 @@ module Occam.Core.Schema (
     DmlEvent (..),
 ) where
 
-import Data.Aeson (ToJSON (..), Value (..))
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (..))
 import Data.Text (Text)
 import Data.Text qualified as T
+import GHC.Generics (Generic)
 
 -- | Unquoted or normalized SQL identifier text.
 newtype Ident = Ident {identText :: Text}
@@ -94,7 +95,8 @@ data NameRef = NameRef
     { nameRefName :: !Name
     , nameRefTemp :: !Bool
     }
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord, Show, Generic)
+    deriving anyclass (FromJSON, ToJSON)
 
 -- | Kind of table read performed by a statement, determining whether data writes or only schema\/cardinality affect it.
 data ReadMode
@@ -286,7 +288,8 @@ data ViewDef = ViewDef
 data IndexRef
     = NamedIndex !Name
     | TableIndex !NameRef !Ident
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord, Show, Generic)
+    deriving anyclass (FromJSON, ToJSON)
 
 -- | Metadata extracted from @CREATE INDEX@ or inline index declarations.
 data IndexDef = IndexDef
@@ -305,14 +308,16 @@ data IndexDef = IndexDef
 data TriggerRef
     = NamedTrigger !Name
     | TableTrigger !NameRef !Ident
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord, Show, Generic)
+    deriving anyclass (FromJSON, ToJSON)
 
 -- | Target table and constraint name for @DROP CONSTRAINT@ or @ALTER TABLE@.
 data ConstraintRef = ConstraintRef
     { constraintTable :: !NameRef
     , constraintRefName :: !Ident
     }
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord, Show, Generic)
+    deriving anyclass (FromJSON, ToJSON)
 
 -- | Scope and conflict behavior of an @UPDATE@ statement.
 data UpdateScope
@@ -555,6 +560,12 @@ data RefreshOp = RefreshOp
     , refreshConcurrently :: !Bool
     }
     deriving (Eq, Show)
+
+instance FromJSON Ident where
+    parseJSON = fmap Ident . parseJSON
+
+instance FromJSON Name where
+    parseJSON = fmap Name . parseJSON
 
 instance ToJSON Ident where
     toJSON (Ident value) = String value
