@@ -50,7 +50,8 @@ setup_occam_dbs() {
     gosu postgres psql -h /var/run/postgresql -v ON_ERROR_STOP=0 -c "CREATE ROLE root WITH SUPERUSER LOGIN;" 2>/dev/null || true
 
     # Ensure template_occam exists
-    if ! gosu postgres psql -h /var/run/postgresql -tAc "SELECT 1 FROM pg_database WHERE datname='template_occam'" 2>/dev/null | grep -q 1; then
+    if ! gosu postgres psql -h /var/run/postgresql -tAc \
+        "SELECT 1 FROM pg_database WHERE datname='template_occam'" 2>/dev/null | grep -x '1' >/dev/null; then
         gosu postgres psql -h /var/run/postgresql -v ON_ERROR_STOP=0 <<'EOF' 2>/dev/null || true
 CREATE DATABASE template_occam;
 ALTER DATABASE template_occam WITH is_template = true;
@@ -59,7 +60,8 @@ EOF
     fi
 
     # Ensure occam_test exists
-    if ! gosu postgres psql -h /var/run/postgresql -tAc "SELECT 1 FROM pg_database WHERE datname='occam_test'" 2>/dev/null | grep -q 1; then
+    if ! gosu postgres psql -h /var/run/postgresql -tAc \
+        "SELECT 1 FROM pg_database WHERE datname='occam_test'" 2>/dev/null | grep -x '1' >/dev/null; then
         gosu postgres psql -h /var/run/postgresql -v ON_ERROR_STOP=0 <<'EOF' 2>/dev/null || true
 CREATE DATABASE occam_test TEMPLATE template_occam;
 GRANT ALL PRIVILEGES ON DATABASE occam_test TO PUBLIC;
