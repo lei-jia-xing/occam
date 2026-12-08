@@ -8,14 +8,17 @@ module Occam.Core.Oracle (
 ) where
 
 import Control.Exception (Exception, throwIO)
+import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
+import GHC.Generics (Generic)
 
 -- | Verdict of an oracle execution on a candidate.
 data OracleOutcome
     = OracleAccepted
     | OracleRejected
     | OracleInconclusive
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord, Show, Generic)
+    deriving anyclass (FromJSON, ToJSON)
 
 -- | Primitive per-candidate oracle callback.
 type Oracle = ByteString -> IO OracleOutcome

@@ -23,6 +23,7 @@ module Occam.Core.Semantics (
     SemanticFacts (..),
 ) where
 
+import Data.Aeson (FromJSON, ToJSON)
 import Data.Map.Strict (Map)
 import Data.Text (Text)
 import GHC.Generics (Generic)
@@ -246,7 +247,8 @@ data BarrierReason
     | MariaDBRowCountBarrier
     | UnmodeledRelationSourceBarrier
     | UnmodeledMergeEngineSourcesBarrier
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord, Show, Generic)
+    deriving anyclass (FromJSON, ToJSON)
 
 -- | Reference to a named catalog object protected or invalidated by a 'BarrierScope'.
 data ObjectRef
@@ -259,7 +261,8 @@ data ObjectRef
     | ObjectStatistics !Name
     | ObjectSchema !Name
     | ObjectConstraint !ConstraintRef
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord, Show, Generic)
+    deriving anyclass (FromJSON, ToJSON)
 
 -- | Granularity at which a conservative ordering barrier restricts statement deletion or reordering.
 data BarrierScope
@@ -271,7 +274,8 @@ data BarrierScope
     | SessionConfigKeyScope !Text
     | TransactionStateScope
     | UserVariableScope !Ident
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord, Show, Generic)
+    deriving anyclass (FromJSON, ToJSON)
 
 -- | Ordering barrier paired with its diagnostic 'BarrierReason' and optional detail message.
 data ScopedBarrier = ScopedBarrier
@@ -279,7 +283,8 @@ data ScopedBarrier = ScopedBarrier
     , barrierReason :: !BarrierReason
     , barrierDetail :: !(Maybe Text)
     }
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord, Show, Generic)
+    deriving anyclass (FromJSON, ToJSON)
 
 -- | Complete static dependency facts extracted for one parsed SQL statement.
 data SemanticFacts = SemanticFacts

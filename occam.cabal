@@ -110,6 +110,7 @@ library
     Occam.Reducer.Exact
     Occam.Reducer.Scoped
     Occam.Slicer
+    Occam.Trace
     Occam.UI
     Occam.Version
 

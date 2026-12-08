@@ -10,6 +10,7 @@ module Occam.Core.Types (
     EarlyRejectReason (..),
 ) where
 
+import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
 import Data.Hashable (Hashable)
 import Data.IntMap.Strict (IntMap)
@@ -21,14 +22,15 @@ import Occam.Core.Schema (NameRef)
 -- | Zero-based statement identifier assigned after splitting a SQL seed.
 newtype StatementId = StatementId {unStatementId :: Int}
     deriving stock (Eq, Ord, Show, Generic)
-    deriving newtype (Hashable)
+    deriving newtype (FromJSON, Hashable, ToJSON)
 
 -- | Half-open UTF-8 byte interval @[spanStartByte, spanEndByte)@ within the seed buffer.
 data Span = Span
     { spanStartByte :: !Int
     , spanEndByte :: !Int
     }
-    deriving (Eq, Show)
+    deriving (Eq, Show, Generic)
+    deriving anyclass (FromJSON, ToJSON)
 
 -- | Top-level statement slice paired with its assigned 'StatementId' and original raw bytes.
 data Statement = Statement
@@ -43,7 +45,8 @@ data ResultStatement = ResultStatement
     { resultStatementCount :: !Int
     , resultStatementIndex :: !Int
     }
-    deriving (Eq, Show)
+    deriving (Eq, Show, Generic)
+    deriving anyclass (FromJSON, ToJSON)
 
 -- | Native relation accesses observed during a single statement execution.
 data RelationFootprint = RelationFootprint
@@ -79,4 +82,5 @@ data EarlyRejectReason
     | EarlyRejectNoResultStatement
     | EarlyRejectFailingPrefix
     | EarlyRejectColumnArityMismatch
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord, Show, Generic)
+    deriving anyclass (FromJSON, ToJSON)
