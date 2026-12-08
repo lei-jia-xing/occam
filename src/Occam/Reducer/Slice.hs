@@ -16,6 +16,7 @@ import Data.ByteString qualified as BS
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
+import Data.Text qualified as T
 import Occam.Certificate (
     EarlyRejectCertifier (certBaseSQL, certFirstMatchingPrefixLength),
     EarlyRejectTracker,
@@ -33,8 +34,8 @@ import Occam.Core.Semantics (
 import Occam.Core.Types (ResultStatement (..), Span (..), Statement (..), StatementId (..))
 import Occam.Dependency (DependencyGraph (..))
 import Occam.Logger (Logger, logDebug', logInfo')
-import Occam.Metrics (recordGeneratedSkipped)
-import Occam.Pool (OraclePool, poolMetricsStore, poolOracle, reportCandidateCount)
+import Occam.Metrics (FamilyTag (TagUnknown), recordGeneratedSkipped)
+import Occam.Pool (OraclePool, poolMetricsStore, poolOracle, poolTrace, reportCandidateCount)
 import Occam.Proposals (buildRelaxedGraph)
 import Occam.Reducer.Statement (
     cutRemovedStatementInts,
@@ -45,10 +46,11 @@ import Occam.Reducer.Support (
     SQLAnalysis (..),
     hoistMaybe,
     lastMay,
-    rejectIfEarly,
+    rejectTraced,
     timeStatementBuild,
  )
 import Occam.Slicer (backwardSliceFast, backwardSliceManyFast)
+import Occam.Trace.Runtime (deletionDraft, noteTraceCandidate, traceSliceRetention)
 
 {- | Propose an interesting prefix by bisection. Monotone verdicts make the
 selected prefix the shortest one.
@@ -115,11 +117,15 @@ probeInterestingPrefix ::
     IO (Maybe (Bool, ByteString))
 probeInterestingPrefix tracker cert pool baseSQL statements prefix = runMaybeT do
     let store = poolMetricsStore pool
-    rejectIfEarly store =<< liftIO (checkEarlyRejectionIdsTracked tracker cert (statementIdsInt prefix))
+        kept = statementIdsInt prefix
+        draft = deletionDraft "slice-prefix" baseSQL statements kept
+        reject = rejectTraced (poolTrace pool) TagUnknown draft store
+    reject (checkEarlyRejectionIdsTracked tracker cert kept)
     candidate <- liftIO $ timeStatementBuild store (statementSQL baseSQL statements prefix)
-    rejectIfEarly store =<< liftIO (checkEarlyRejectionBytesTracked tracker cert False candidate)
+    reject (checkEarlyRejectionBytesTracked tracker cert False candidate)
     liftIO do
         reportCandidateCount pool candidate (length prefix)
+        noteTraceCandidate (poolTrace pool) candidate draft
         ok <- oracleAccepts (poolOracle pool) candidate
         pure (ok, candidate)
 
@@ -157,7 +163,7 @@ sliceWithAnalysis tracker cert logger pool analysis observedResult sql =
                 primaryStrategy
                     | useRelaxed = "result-statement-without-global-barriers"
                     | otherwise = seedStrategy
-            primaryAccepted <- trySliceSeed env primary
+            primaryAccepted <- trySliceSeed env (T.pack primaryStrategy) seedStatement primary
             (seedAccepted, (seedRetained, seedCandidate), strategy) <-
                 if useRelaxed && not primaryAccepted
                     then tryRelaxedOpaqueSeed env proposalGraph seedStatement primary
@@ -201,18 +207,21 @@ renderSliceUnits sql statements sliceInts =
     , cutRemovedStatementInts sql statements sliceInts
     )
 
-trySliceSeed :: SliceEnv -> ([Statement], ByteString) -> IO Bool
-trySliceSeed env (retained, candidateRaw) = fmap (fromMaybe False) . runMaybeT $ do
+trySliceSeed :: SliceEnv -> T.Text -> Statement -> ([Statement], ByteString) -> IO Bool
+trySliceSeed env origin root (retained, candidateRaw) = fmap (fromMaybe False) . runMaybeT $ do
     let pool = sePool env
         store = poolMetricsStore pool
         keptInts = statementIdsInt retained
-    rejectIfEarly store =<< liftIO (checkEarlyRejectionIdsTracked (seTracker env) (seCert env) keptInts)
+        draft = deletionDraft origin (seSQL env) (analyzedStatements (seAnalysis env)) keptInts
+        reject = rejectTraced (poolTrace pool) TagUnknown draft store
+    liftIO $ traceSliceRetention (poolTrace pool) (seSQL env) (stmtId root) origin retained
+    reject (checkEarlyRejectionIdsTracked (seTracker env) (seCert env) keptInts)
     candidate <- liftIO $ timeStatementBuild store candidateRaw
     guard (BS.length candidate < BS.length (seSQL env))
-    rejectIfEarly store
-        =<< liftIO (checkEarlyRejectionBytesTracked (seTracker env) (seCert env) False candidate)
+    reject (checkEarlyRejectionBytesTracked (seTracker env) (seCert env) False candidate)
     liftIO do
         reportCandidateCount pool candidate (length retained)
+        noteTraceCandidate (poolTrace pool) candidate draft
         oracleAccepts (poolOracle pool) candidate
 
 tryRelaxedOpaqueSeed ::
@@ -237,7 +246,7 @@ tryRelaxedOpaqueSeed env proposalGraph seedStatement primary = do
     accepted <-
         if snd retainingOpaque == snd primary
             then pure False
-            else trySliceSeed env retainingOpaque
+            else trySliceSeed env "result-statement-with-opaque-roots" seedStatement retainingOpaque
     pure (accepted, retainingOpaque, "result-statement-with-opaque-roots")
 
 tryPrefixSlice ::
@@ -272,12 +281,18 @@ tryPrefixSlice env prefixLimit bestCandidate
             liftIO $ recordGeneratedSkipped (poolMetricsStore pool) "prefix-slice-cannot-improve"
             empty
         let reusedPrefixResult = candidate == prefixSQL
+            origin = "first-interesting-prefix"
+        liftIO $ traceSliceRetention (poolTrace pool) (seSQL env) (stmtId targetStatement) origin retained
         ok <-
             liftIO $
                 if reusedPrefixResult
                     then pure True
                     else do
                         reportCandidateCount pool candidate (length retained)
+                        noteTraceCandidate
+                            (poolTrace pool)
+                            candidate
+                            (deletionDraft origin (seSQL env) statements (statementIdsInt retained))
                         oracleAccepts (poolOracle pool) candidate
         liftIO $
             logDebug'

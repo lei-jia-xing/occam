@@ -3,6 +3,7 @@ module Occam.Reducer.Syntax.Execute (
     exhaustSyntaxCategory,
     exhaustSyntaxStream,
     testSyntaxWindow,
+    syntaxDraft,
     recordSyntaxTest,
     testSyntaxCandidates,
     logAcceptedSyntaxEdit,
@@ -41,12 +42,13 @@ import Occam.Parser (
     StatementUnit,
  )
 import Occam.Pool (
+    poolTrace,
     reportCandidateCount,
     testOrderedGenerated,
     testOrderedTagged,
  )
 import Occam.Reducer.Config (ColumnMode (..))
-import Occam.Reducer.Support (rejectIfEarly)
+import Occam.Reducer.Support (rejectTraced)
 import Occam.Reducer.Syntax.Index (
     SyntaxCandidate (..),
     SyntaxContext (..),
@@ -62,6 +64,8 @@ import Occam.Reducer.Syntax.Snapshot (
     singleBytes,
     updateSyntaxSnapshot,
  )
+
+import Occam.Trace.Runtime (TraceDraft, bundleDraft, editDraft, noteTraceCandidate)
 
 -- | Exhaustively apply edits of one category until no further reductions succeed.
 exhaustSyntaxCategory ::
@@ -142,11 +146,15 @@ refreshAcceptedSyntaxSnapshot context _ _ _ _ _ acceptedBytes =
 -- | Run one window of candidates and return the first accepted candidate.
 testSyntaxWindow ::
     SyntaxContext ->
+    ByteString ->
     Int ->
     [(Int, SyntaxCandidate, ByteString)] ->
     IO (Int, Word64, Maybe (Int, SyntaxCandidate, ByteString))
-testSyntaxWindow context currentCount windowTasks = do
-    mapM_ (\(_, _, bytes) -> reportCandidateCount (syntaxPool context) bytes currentCount) windowTasks
+testSyntaxWindow context source currentCount windowTasks = do
+    let pool = syntaxPool context
+    for_ windowTasks \(_, candidate, bytes) -> do
+        noteTraceCandidate (poolTrace pool) bytes (syntaxDraft source candidate)
+        reportCandidateCount pool bytes currentCount
     started <- getMonotonicTimeNSec
     outcomes <-
         testOrderedTagged
@@ -210,6 +218,7 @@ testSyntaxCandidates context currentUnits currentSQL startOrdinal candidates = d
             stepCandidate candidate >>= \case
                 Nothing -> nextCandidate next
                 Just bytes -> do
+                    noteTraceCandidate (poolTrace pool) bytes (syntaxDraft currentSQL candidate)
                     reportCandidateCount pool bytes currentCount
                     pure (Just ((candidateTag candidate, bytes, (ordinal, candidate)), next))
 
@@ -218,22 +227,16 @@ testSyntaxCandidates context currentUnits currentSQL startOrdinal candidates = d
 
         stepCandidate candidate = runMaybeT do
             let store = syntaxStore context
-            for_ (singleEdit candidate) \edit ->
-                rejectIfEarly store
-                    =<< liftIO
-                        ( checkEarlyRejectionSyntaxEditTracked
-                            (syntaxTracker context)
-                            currentUnits
-                            (syntaxCert context)
-                            edit
-                        )
+                reject = rejectTraced (poolTrace pool) (candidateTag candidate) (syntaxDraft currentSQL candidate) store
+            for_ (singleEdit candidate) $
+                reject
+                    . checkEarlyRejectionSyntaxEditTracked (syntaxTracker context) currentUnits (syntaxCert context)
             (built, buildMicros) <- liftIO $ timeSyntaxCandidateBuild context currentSQL candidate
             bytes <- case built of
                 Nothing -> liftIO (recordGeneratedSkipped store "nonshrinking") >> empty
                 Just b -> pure b
             liftIO $ recordCandidateBuildTiming store (candidateTag candidate) buildMicros
-            rejectIfEarly store
-                =<< liftIO (checkEarlyRejectionBytesTracked (syntaxTracker context) (syntaxCert context) True bytes)
+            reject (checkEarlyRejectionBytesTracked (syntaxTracker context) (syntaxCert context) True bytes)
             pure bytes
 
         singleEdit (SingleCandidate edit) = Just edit
@@ -305,3 +308,9 @@ candidateTag :: SyntaxCandidate -> FamilyTag
 candidateTag (SingleCandidate edit) = TagSyntax (parserEditCategory edit) (parserEditLabel edit)
 candidateTag (BundleCandidate _) = TagBundle "remove-column-bundle"
 candidateTag (BatchCandidate category label _) = TagSyntax category label
+
+syntaxDraft :: ByteString -> SyntaxCandidate -> TraceDraft
+syntaxDraft source = \case
+    SingleCandidate edit -> editDraft "syntax-edit" source [edit]
+    BundleCandidate target -> bundleDraft "column-bundle" source target
+    BatchCandidate _ label edits -> editDraft ("syntax-batch " <> label) source edits

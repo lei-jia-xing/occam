@@ -21,10 +21,11 @@ import Control.Monad.Trans.State.Strict (State, get, put, runState)
 import Data.Aeson (toJSON)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Foldable (for_)
 import Data.Function (on)
 import Data.HashMap.Strict qualified as HashMap
 import Data.HashSet qualified as HashSet
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
@@ -32,7 +33,7 @@ import Data.IntSet qualified as IntSet
 import Data.List (find, groupBy, sortBy, sortOn, tails)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Vector (Vector)
@@ -45,6 +46,7 @@ import Occam.Certificate (
     EarlyRejectCertifier (certExactPrefixLengths),
     buildEarlyRejectCertifier,
     noResultCertificate,
+    traceCertificateDecision,
  )
 import Occam.Certificate.MissingDef (
     nativeMissingRelationRequirements,
@@ -60,9 +62,17 @@ import Occam.Certificate.PrefixCache (
 import Occam.Certificate.Signed (RejectionCertificate (..), matchesCertificate)
 import Occam.Core.Oracle (InvariantViolation (..), OracleOutcome (..))
 import Occam.Core.Semantics (SessionInit)
-import Occam.Core.Types (ResultTrace (..), Span (spanStartByte), Statement (..), StatementId (..))
+import Occam.Core.Types (
+    EarlyRejectReason (..),
+    ResultTrace (..),
+    Span (spanStartByte),
+    Statement (..),
+    StatementId (..),
+    traceResultStatement,
+ )
 import Occam.Frontend.OracleProof (CatalogEffect (..), catalogEffects)
 import Occam.Logger (Logger, logInfo')
+import Occam.Metrics (FamilyTag (TagUnknown))
 import Occam.Parser (
     ColumnTarget (..),
     ParserEdit (..),
@@ -70,7 +80,7 @@ import Occam.Parser (
     StatementFacts (..),
     StatementUnit (..),
  )
-import Occam.Pool (OraclePool, poolMetricsStore, poolOracle, reportCandidateCount)
+import Occam.Pool (OraclePool, poolMetricsStore, poolOracle, poolTrace, reportCandidateCount)
 import Occam.Reducer.Config (
     ExactDomain (..),
     ReductionConfig (..),
@@ -91,6 +101,17 @@ import Occam.Reducer.Support (
     timedReductionStage,
  )
 import Occam.Reducer.Syntax.Snapshot (applyParserEdits, bundleBytes, singleBytes)
+import Occam.Trace (TraceEvent (..), TraceExactDomain (..))
+import Occam.Trace.Runtime (
+    bundleDraft,
+    deletionDraft,
+    editDraft,
+    emitTrace,
+    noteTraceCandidate,
+    recordResultEvidence,
+    traceExactCertificate,
+    traceReject,
+ )
 
 data ExactSearchStatus
     = ExactOptimal
@@ -146,6 +167,7 @@ searchExactFromIncumbent limit weights incumbent oracle explain =
         Nothing
         (AdjacentExtents IntMap.empty)
         (const (pure ()))
+        (const (pure ()))
         oracle
         (pure . explain)
 
@@ -157,10 +179,11 @@ searchExactWithEvidence ::
     Maybe [Region] ->
     ExtentEquivalence ->
     (Natural -> IO ()) ->
+    (RejectionCertificate -> IO ()) ->
     (IntSet -> IO OracleOutcome) ->
     (IntSet -> IO (Maybe RejectionCertificate)) ->
     IO ExactSearchResult
-searchExactWithEvidence limit weights incumbent initialExclusions projected equivalence reportBound oracle explain
+searchExactWithEvidence limit weights incumbent initialExclusions projected equivalence reportBound reportCertificate oracle explain
     | incumbent `IntSet.isSubsetOf` domain = do
         reportBound (maybe incumbentCost (min incumbentCost . fst) (Map.lookupMin initialFrontier))
         search initialExclusions initialFrontier initial
@@ -210,6 +233,7 @@ searchExactWithEvidence limit weights incumbent initialExclusions projected equi
                             evidence <- explain kept
                             case evidence of
                                 Just certificate | validFor kept certificate -> do
+                                    reportCertificate certificate
                                     let width = IntSet.size (certificateKeep certificate) + IntSet.size (certificateDelete certificate)
                                         learned = tested {exactCertificateWidths = width : exactCertificateWidths tested}
                                     search (certificate : exclusions) (insertRegion cost region remaining) learned
@@ -297,6 +321,7 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
             , Just successors <- separatedExtentCopies extentBytes =
                 CanonicalSubsequences successors
             | otherwise = AdjacentExtents (repeatedExtentRuns extentBytes)
+    for_ initialExclusions (traceCertificate "initial no-result certificate")
     result <-
         searchExactWithEvidence
             limit
@@ -306,6 +331,7 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
             projected
             equivalence
             reportBytes
+            (traceCertificate "learned rejection certificate")
             (probe coverage rejectedPrefixes)
             explain
     measured <- readIORef coverage
@@ -320,7 +346,18 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
         invalid (stmt, bytes) = bytes <= 0 || spanStartByte (stmtSpan stmt) < 0
         contiguousIds = map (unStatementId . stmtId) statements == [1 .. length statements]
         preambleBytes = maybe (BS.length sql) (spanStartByte . stmtSpan) (listToMaybe statements)
-        reportBytes bound = reportBound (preambleBytes + fromIntegral bound)
+        reportBytes bound = do
+            let lower = preambleBytes + fromIntegral bound
+            reportBound lower
+            emitTrace (poolTrace pool) (TraceExactBound ExactStatementDeletions lower (BS.length sql))
+        traceCertificate origin certificate =
+            traceExactCertificate
+                (poolTrace pool)
+                sql
+                origin
+                (certificateKeep certificate)
+                (certificateDelete certificate)
+        draft = deletionDraft "exact-statement-frontier" sql statements
         render
             | contiguousIds = indexedStatementRenderer sql statements
             | otherwise = cutRemovedStatementInts sql statements
@@ -336,9 +373,11 @@ searchExactStatementsWithEvidence limit pool sql statements reportBound certific
             | isRejectedPrefix rejectedPrefixes kept = do
                 modifyIORef' coverage $ \previous ->
                     previous {preflightPrefixCoverage = preflightPrefixCoverage previous + 1}
+                traceReject (poolTrace pool) TagUnknown (draft kept) EarlyRejectExactPrefix 0
                 pure OracleRejected
             | otherwise = do
                 let candidate = render kept
+                noteTraceCandidate (poolTrace pool) candidate (draft kept)
                 reportCandidateCount pool candidate (IntSet.size kept)
                 poolOracle pool candidate
 
@@ -412,6 +451,7 @@ reduceExactStatementDomain ::
     IO ReductionResult
 reduceExactStatementDomain seed failures lookupTrace reporter dialect logger pool sql = do
     trace <- lookupTrace sql
+    recordResultEvidence (poolTrace pool) sql (traceResultStatement <$> trace)
     let parseFast = parseStatementsFast (poolMetricsStore pool) dialect
         parse = if isJust trace then parseStatements (poolMetricsStore pool) dialect else parseFast
     parseOriginal <- reuseLatestSQLWithSeed seed parse
@@ -436,6 +476,8 @@ reduceExactStatementDomain seed failures lookupTrace reporter dialect logger poo
                 statements
                 (reporter . StatementDeletionLowerBound)
                 (NativeCertificates failures (certExactPrefixLengths cert) preflight projection requirements)
+        when (exactStatus result == ExactOptimal) $
+            emitTrace (poolTrace pool) (TraceExactBound ExactStatementDeletions (BS.length out) (BS.length out))
         logInfo'
             logger
             "reducer"
@@ -477,59 +519,117 @@ reduceExactRewriteDomain ::
     IO ReductionResult
 reduceExactRewriteDomain failures reporter config logger pool sql = do
     (out, ()) <-
-        timedReductionStage reporter logger StageExactSearch sql $
-            (,()) <$> visit sql (HashSet.singleton sql) (Set.singleton (BS.length sql, sql))
+        timedReductionStage reporter logger StageExactSearch sql do
+            parents <- traverse (const (newIORef Map.empty)) runtime
+            emitTrace runtime (TraceExactBound ExactReachableRewrites 0 (BS.length sql))
+            best <- visit parents sql (HashSet.singleton sql) (Set.singleton (BS.length sql, sql))
+            emitTrace runtime (TraceExactBound ExactReachableRewrites (BS.length best) (BS.length best))
+            pure (best, ())
     pure (ReductionResult out (Just (ExactReductionEvidence out True RewriteDomain)))
     where
+        runtime = poolTrace pool
         options = columnParseOptions (reductionColumnMode config) (reductionDialect config)
-        visit best seen frontier
+        visit parents best seen frontier
             | BS.null best = pure best
             | Just ((size, current), rest) <- Set.minView frontier = do
                 (_, units, bundles) <- parseUnitsOrThrow (poolMetricsStore pool) options current
                 let statements = map unitStatement units
+                sources <- traverse readIORef parents
+                let draft = sources >>= Map.lookup current
                 improved <-
                     if size < BS.length best
-                        then testCandidate best current (length statements)
+                        then testCandidate best current (length statements) draft
                         else pure best
+                for_ runtime $ \_ ->
+                    when (BS.length improved < BS.length best) $
+                        emitTrace runtime (TraceExactBound ExactReachableRewrites 0 (BS.length improved))
                 if BS.null improved
                     then pure improved
-                    else do
-                        let domain = statementIdsInt statements
-                            deletions =
-                                [ cutRemovedStatementInts current statements (IntSet.delete sid domain)
-                                | sid <- IntSet.toList domain
-                                ]
-                            edits = concatMap (maybe [] factEdits . unitFacts) units
-                            rewrites = mapMaybe (singleBytes current) edits
-                            columns = mapMaybe (bundleBytes current) (filter (isNothing . targetBlocked) bundles)
-                            batches
-                                | reductionAstBatching config = exactBatches current edits
-                                | otherwise = []
-                            (!seen', !frontier') = foldl' (enqueue size) (seen, rest) (deletions ++ rewrites ++ columns ++ batches)
-                        visit improved seen' frontier'
+                    else case (,) <$> parents <*> sources of
+                        Nothing ->
+                            let candidates = children current statements units bundles (const id) (const id) (const id) (const id)
+                                (!seen', !frontier') = foldl' (enqueue size) (seen, rest) candidates
+                             in visit Nothing improved seen' frontier'
+                        Just (ref, prior) -> do
+                            let candidates =
+                                    children
+                                        current
+                                        statements
+                                        units
+                                        bundles
+                                        (\kept bytes -> (bytes, deletionDraft "exact-rewrite-deletion" current statements kept))
+                                        (\edit bytes -> (bytes, editDraft "exact-rewrite-edit" current [edit]))
+                                        (\target bytes -> (bytes, bundleDraft "exact-rewrite-column-bundle" current target))
+                                        (\batch bytes -> (bytes, editDraft "exact-rewrite-batch" current batch))
+                                add state@(!seenSoFar, !pending, !known) (bytes, origin)
+                                    | alreadySeen size seenSoFar bytes = state
+                                    | otherwise =
+                                        let (!seenAfter, !pendingAfter) = insertChild seenSoFar pending bytes
+                                            !updated = Map.insert bytes origin known
+                                         in (seenAfter, pendingAfter, updated)
+                                (!seen', !frontier', !origins) =
+                                    foldl' add (seen, rest, Map.delete current prior) candidates
+                            writeIORef ref origins
+                            visit parents improved seen' frontier'
             | otherwise = pure best
 
-        enqueue parentSize (!seen, !frontier) bytes
-            | BS.length bytes >= parentSize || HashSet.member bytes seen = (seen, frontier)
-            | otherwise = (HashSet.insert bytes seen, Set.insert (BS.length bytes, bytes) frontier)
+        children ::
+            ByteString ->
+            [Statement] ->
+            [StatementUnit] ->
+            [ColumnTarget] ->
+            (IntSet -> ByteString -> a) ->
+            (ParserEdit -> ByteString -> a) ->
+            (ColumnTarget -> ByteString -> a) ->
+            ([ParserEdit] -> ByteString -> a) ->
+            [a]
+        children current statements units bundles deletion rewrite column batch =
+            let domain = statementIdsInt statements
+                deletions =
+                    [ deletion kept (cutRemovedStatementInts current statements kept)
+                    | sid <- IntSet.toList domain
+                    , let kept = IntSet.delete sid domain
+                    ]
+                edits = concatMap (maybe [] factEdits . unitFacts) units
+                rewrites = [rewrite edit bytes | edit <- edits, Just bytes <- [singleBytes current edit]]
+                columns =
+                    [ column target bytes
+                    | target <- filter (isNothing . targetBlocked) bundles
+                    , Just bytes <- [bundleBytes current target]
+                    ]
+                batches
+                    | reductionAstBatching config = exactBatches batch current edits
+                    | otherwise = []
+             in deletions ++ rewrites ++ columns ++ batches
 
-        testCandidate best candidate count = do
-            certified <- maybe (pure False) (`checkFailingPrefix` candidate) failures
-            if certified
+        enqueue parentSize pending@(seen, frontier) bytes
+            | alreadySeen parentSize seen bytes = pending
+            | otherwise = insertChild seen frontier bytes
+
+        alreadySeen parentSize seen bytes = BS.length bytes >= parentSize || HashSet.member bytes seen
+        insertChild seen frontier bytes = (HashSet.insert bytes seen, Set.insert (BS.length bytes, bytes) frontier)
+
+        testCandidate best bytes count draft = do
+            let check = do
+                    rejected <- maybe (pure False) (`checkFailingPrefix` bytes) failures
+                    pure (if rejected then Just EarlyRejectFailingPrefix else Nothing)
+            reason <- maybe check (\origin -> traceCertificateDecision runtime TagUnknown origin check) draft
+            if isJust reason
                 then pure best
                 else do
-                    reportCandidateCount pool candidate count
-                    poolOracle pool candidate >>= \case
-                        OracleAccepted -> pure candidate
+                    for_ draft (noteTraceCandidate runtime bytes)
+                    reportCandidateCount pool bytes count
+                    poolOracle pool bytes >>= \case
+                        OracleAccepted -> pure bytes
                         OracleRejected -> pure best
                         OracleInconclusive -> throwIO (InvariantViolation "Exact rewrite search received an inconclusive verdict")
 
-exactBatches :: ByteString -> [ParserEdit] -> [ByteString]
-exactBatches sql edits =
-    [ bytes
+exactBatches :: ([ParserEdit] -> ByteString -> a) -> ByteString -> [ParserEdit] -> [a]
+exactBatches batchFrom sql edits =
+    [ result
     | group <- groupBy ((==) `on` parserEditCategory) (sortOn parserEditCategory edits)
     , first : rest <- tails group
-    , bytes <- extensions [first] rest
+    , result <- extensions [first] rest
     ]
     where
         extensions prefix rest =
@@ -537,7 +637,7 @@ exactBatches sql edits =
             | next : after <- tails rest
             , let combined = next : prefix
             , Just bytes <- [applyParserEdits sql combined]
-            , result <- bytes : extensions combined after
+            , result <- batchFrom combined bytes : extensions combined after
             ]
 
 {- | Reuse the fixed-domain proof when the normal audit's reparse has exactly

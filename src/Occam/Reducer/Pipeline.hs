@@ -32,7 +32,7 @@ import Occam.Core.Types (
 import Occam.Dependency (DependencyGraph (..))
 import Occam.Logger (Logger, logInfo', logWarn)
 import Occam.Parser (StatementUnit)
-import Occam.Pool (OraclePool, poolMetricsStore, poolOracle)
+import Occam.Pool (OraclePool, poolMetricsStore, poolOracle, poolTrace)
 import Occam.Proposals (projectTransactionBlocks)
 import Occam.Reducer.Audit (
     AuditStats (..),
@@ -68,6 +68,7 @@ import Occam.Reducer.Support (
     timedReductionStage,
  )
 import Occam.Reducer.Syntax (reduceSyntaxWithDialect)
+import Occam.Trace.Runtime (TraceAnalysis (..), recordAnalysis, recordResultEvidence)
 
 -- | Execution evidence obtained from the initial result-oracle run (count-only or full trace).
 data ObservedResultEvidence
@@ -209,6 +210,7 @@ runSlicingAndGroupsPhase env initialSQL priorEvidence
                 observedTrace = observed >>= evidenceResultTrace
                 analysis =
                     maybe staticAnalysis (\trace -> refineRuntimeAnalysis initialSQL trace staticAnalysis) observedTrace
+            tracePipelineAnalysis env initialSQL staticAnalysis analysis observedStmt
             sliceCert <-
                 buildCertifierTracked
                     (reductionEarlyReject config)
@@ -245,6 +247,7 @@ runSlicingAndGroupsPhase env initialSQL priorEvidence
         let observedTrace = observed >>= evidenceResultTrace
             analysis =
                 maybe staticAnalysis (\trace -> refineRuntimeAnalysis initialSQL trace staticAnalysis) observedTrace
+        tracePipelineAnalysis env initialSQL staticAnalysis analysis (fmap evidenceResultStatement observed)
         groupCert <-
             buildCertifierTracked
                 (reductionEarlyReject config)
@@ -294,6 +297,10 @@ runGroupProposalsAfterSlice env analysis observed sliceCert initialSQL afterSlic
         if afterSlice == initialSQL
             then pure observed
             else iterObserveResult env afterSlice
+    recordResultEvidence
+        (poolTrace (iterPool env))
+        afterSlice
+        (fmap evidenceResultStatement groupObserved)
     groupCert <-
         if afterSlice == initialSQL
             then pure sliceCert
@@ -331,6 +338,7 @@ runPrimaryStatementSearch env policy sliced searchInput searchAnalysis
                 _ -> iterAnalyze env searchInput
             mTrace <- lookupIterTraceForCert env searchInput
             let analysis = maybe staticAnalysis (\trace -> refineRuntimeAnalysis searchInput trace staticAnalysis) mTrace
+            tracePipelineAnalysis env searchInput staticAnalysis analysis (traceResultStatement <$> mTrace)
             cert <-
                 buildCertifierTracked
                     (reductionEarlyReject config)
@@ -470,3 +478,13 @@ runIterSyntaxStage env current =
         pure (out, ())
     where
         config = iterConfig env
+
+tracePipelineAnalysis ::
+    IterationEnv -> ByteString -> SQLAnalysis -> SQLAnalysis -> Maybe ResultStatement -> IO ()
+tracePipelineAnalysis env sql static refined result =
+    recordAnalysis (poolTrace (iterPool env)) sql $
+        TraceAnalysis
+            (analyzedStatements refined)
+            (analyzedGraph refined)
+            result
+            (analyzedGraph refined /= analyzedGraph static)

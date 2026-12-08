@@ -19,6 +19,7 @@ import Data.HashSet qualified as HashSet
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
+import Data.Text (Text)
 import Occam.Certificate (
     EarlyRejectCertifier,
     EarlyRejectTracker,
@@ -33,6 +34,7 @@ import Occam.Pool (
     OraclePool,
     poolMetricsStore,
     poolOracle,
+    poolTrace,
     reportCandidateCount,
     testOrderedGenerated,
  )
@@ -70,7 +72,10 @@ import Occam.Reducer.Support (
     parseStatementsFast,
  )
 
+import Occam.Trace.Runtime (noteTraceCandidate)
+
 searchStatementsWithCert ::
+    Text ->
     EarlyRejectTracker ->
     EarlyRejectCertifier ->
     StatementSearchPolicy ->
@@ -80,9 +85,10 @@ searchStatementsWithCert ::
     [Statement] ->
     [Statement] ->
     IO [Statement]
-searchStatementsWithCert tracker cert policy buildCandidate pool baseSQL allStatements initialStatements = do
+searchStatementsWithCert origin tracker cert policy buildCandidate pool baseSQL allStatements initialStatements = do
     feedback <- newFeedback
     searchDDMinWithCert
+        origin
         tracker
         cert
         policy
@@ -94,6 +100,7 @@ searchStatementsWithCert tracker cert policy buildCandidate pool baseSQL allStat
         initialStatements
 
 searchDDMinWithCert ::
+    Text ->
     EarlyRejectTracker ->
     EarlyRejectCertifier ->
     StatementSearchPolicy ->
@@ -104,14 +111,15 @@ searchDDMinWithCert ::
     [Statement] ->
     [Statement] ->
     IO [Statement]
-searchDDMinWithCert tracker cert policy feedback buildCandidate pool baseSQL allStatements initial =
+searchDDMinWithCert origin tracker cert policy feedback buildCandidate pool baseSQL allStatements initial =
     case policy of
         StatementBisect -> bisectComplements env initialLen initial
         _ -> ddminLoop env 2 emptyLaneState initialLen initial
     where
         env =
             DDMinEnv
-                { ddTracker = tracker
+                { ddOrigin = origin
+                , ddTracker = tracker
                 , ddCert = cert
                 , ddPolicy = policy
                 , ddFeedback = feedback
@@ -255,17 +263,18 @@ tryDDMinSeeds env lane tag current currentInts currentLen seeds = do
     let pool = ddPool env
         next [] = pure Nothing
         next (seed : rest) = do
-            token <- classifyDDMinSeed env (Just seenProjections) tag current currentInts currentLen seed
+            token <- classifyDDMinSeed env (Just seenProjections) lane tag current currentInts currentLen seed
             case token of
                 Nothing -> next rest
                 Just (SeedAccepted kept saved) ->
                     writeIORef cachedAcceptance (Just (kept, saved)) >> pure Nothing
-                Just (SeedFresh kept count bytes) -> do
+                Just (SeedFresh kept count bytes draft) -> do
                     pending <- readIORef pendingBytes
                     if HashSet.member bytes pending
                         then next rest
                         else do
                             writeIORef pendingBytes (HashSet.insert bytes pending)
+                            noteTraceCandidate (poolTrace pool) bytes draft
                             reportCandidateCount pool bytes count
                             pure (Just ((tag, bytes, kept), rest))
         retire _ kept bytes (outcome, _) = do
@@ -310,6 +319,7 @@ statementDdminWithCert earlyReject tracker mTrace policy parse pool initialSQL =
             cert <- buildCertifierTracked earlyReject tracker initialSQL units mTrace
             reduced <-
                 searchStatementsWithCert
+                    "ddmin"
                     tracker
                     cert
                     policy

@@ -23,6 +23,7 @@ import Occam.Certificate (
     checkEarlyRejectionBytesTracked,
     newEarlyRejectTracker,
     prepareDeletionCertificateCheck,
+    traceCertificateDecision,
  )
 import Occam.Core.Oracle (OracleOutcome (..), oracleAccepts)
 import Occam.Core.Types (
@@ -40,6 +41,7 @@ import Occam.Pool (
     OraclePool,
     poolMetricsStore,
     poolOracle,
+    poolTrace,
     reportCandidateCount,
     testOrderedGenerated,
  )
@@ -52,6 +54,8 @@ import Occam.Reducer.Support (
     recordEarlyRejectSkip,
     timeStatementBuild,
  )
+
+import Occam.Trace.Runtime (TraceDraft, deletionDraft, noteTraceCandidate)
 
 data AuditStats = AuditStats
     { auditPasses :: !Int
@@ -83,6 +87,7 @@ data AuditEnv = AuditEnv
     , auditFirstOffset :: !Int
     , auditExtents :: ![StatementExtent]
     , auditPriority :: !IntSet.IntSet
+    , auditDraft :: IntSet.IntSet -> TraceDraft
     }
 
 -- | Statement ID and byte length through the next statement start or EOF.
@@ -136,7 +141,16 @@ statementAuditWithPriority priority earlyReject tracker mTrace logger parse pool
                 !initialCount = length statements
             cert <- buildCertifierTracked earlyReject tracker initialSQL units mTrace
             checkDeletion <- prepareDeletionCertificateCheck tracker cert initialKept
-            let env = AuditEnv tracker cert checkDeletion pool firstOffset extents priority
+            let env =
+                    AuditEnv
+                        tracker
+                        cert
+                        checkDeletion
+                        pool
+                        firstOffset
+                        extents
+                        priority
+                        (deletionDraft "audit-singleton" initialSQL statements)
             auditLoop env initialSQL initialKept initialCount 0 0 0
 
 -- The audit preserves the extent lengths of retained statements. Each pass
@@ -238,9 +252,12 @@ evaluateAuditCandidate ::
     PrevDeletion ->
     IO (PrevDeletion, Maybe ByteString)
 evaluateAuditCandidate env sql currentKept sid offset len previous = evalContT do
-    let store = poolMetricsStore (auditPool env)
+    let pool = auditPool env
+        store = poolMetricsStore pool
         keptAfter = IntSet.delete sid currentKept
-    earlyId <- liftIO $ auditCheckDeletion env keptAfter
+        draft = auditDraft env keptAfter
+        check = traceCertificateDecision (poolTrace pool) TagStatement draft
+    earlyId <- liftIO $ check (auditCheckDeletion env keptAfter)
     for_ earlyId \reason -> do
         liftIO $ recordEarlyRejectSkip store reason
         earlyExit (previous, Nothing)
@@ -249,10 +266,11 @@ evaluateAuditCandidate env sql currentKept sid offset len previous = evalContT d
         liftIO $ recordGeneratedSkipped store "nonshrinking"
         earlyExit (nextLast, Nothing)
     earlyBytes <-
-        liftIO $ checkEarlyRejectionBytesTracked (auditTracker env) (auditCert env) False bytes
+        liftIO $ check (checkEarlyRejectionBytesTracked (auditTracker env) (auditCert env) False bytes)
     for_ earlyBytes \reason -> do
         liftIO $ recordEarlyRejectSkip store reason
         earlyExit (nextLast, Nothing)
+    liftIO $ noteTraceCandidate (poolTrace pool) bytes draft
     pure (nextLast, Just bytes)
 
 renderAuditCandidate ::
