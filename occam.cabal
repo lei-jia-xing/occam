@@ -216,6 +216,7 @@ library
     Occam.Reducer.Syntax.Execute
     Occam.Reducer.Syntax.Index
     Occam.Reducer.Syntax.Snapshot
+    Occam.Trace.Runtime
     Paths_occam
 
   build-depends:

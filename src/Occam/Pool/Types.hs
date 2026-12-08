@@ -79,6 +79,7 @@ import Occam.Oracle (
     OracleReapFailed (..),
  )
 import Occam.Reducer.Config (ConfigError (..))
+import Occam.Trace.Runtime (TraceRuntime)
 import System.Exit (ExitCode (..))
 
 -- | Exception thrown when the pool reaches @--max-oracle-executions@.
@@ -110,7 +111,8 @@ data WorkerEntry = WorkerEntry
 
 -- | Bounded worker pool executing candidate oracle checks serially or via a sliding window.
 data OraclePool = OraclePool
-    { poolJobsCount :: !Int
+    { poolTrace :: !(Maybe TraceRuntime)
+    , poolJobsCount :: !Int
     , poolGate :: !(MVar ())
     , poolSlots :: !QSem
     , poolPermitsVar :: !(MVar (Maybe Int))
@@ -175,7 +177,8 @@ newOraclePoolWithCacheKey candidateKey PoolConfig {..}
         reapFailed <- newIORef False
         pure
             OraclePool
-                { poolJobsCount = poolJobs
+                { poolTrace = Nothing
+                , poolJobsCount = poolJobs
                 , poolGate = gate
                 , poolSlots = slots
                 , poolPermitsVar = permits

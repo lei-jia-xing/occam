@@ -59,12 +59,16 @@ tests =
         [ testCase "earliest acceptance commits despite a later fast acceptance" $ do
             retiredRef <- newIORef []
             billedRef <- newIORef (0 :: Int)
+            allowB <- newEmptyMVar
             let execute candidate
                     | candidate == "A-bytes" = pure rejectDetails
+                    | candidate == "B-bytes" = readMVar allowB >> pure acceptDetails
                     | otherwise = pure acceptDetails
                 bill _ = atomicModifyIORef' billedRef (\n -> (n + 1, ()))
-                retire index candidate outcome hit =
+                retire index candidate outcome hit = do
                     modifyIORef' retiredRef ((index, candidate, outcome, hit) :)
+                    -- The scheduler pulls the initial window before retiring A.
+                    when (candidate == "A-bytes") $ putMVar allowB ()
             pool <- testPool 4 Nothing execute bill retire
             -- Pre-complete C so its acceptance is known before B even launches.
             _ <- testOrdered pool ["C-bytes"]
