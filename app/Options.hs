@@ -189,6 +189,7 @@ data RawOptions = RawOptions
     , rawResultOracle :: !(Specified Bool)
     , rawInPlace :: !(Specified Bool)
     , rawStatsFile :: !(Maybe FilePath)
+    , rawTraceFile :: !(Maybe FilePath)
     , rawResetCmd :: !(Maybe String)
     , rawConfigFile :: !(Maybe FilePath)
     , rawTimeoutSecs :: !(Specified Double)
@@ -229,6 +230,7 @@ defaultRawOptions =
         , rawOut = Nothing
         , rawInPlace = Default False
         , rawStatsFile = Nothing
+        , rawTraceFile = Nothing
         , rawResetCmd = Nothing
         , rawTimeoutSecs = Default 10.0
         , rawLogLevel = Default LevelWarn
@@ -291,6 +293,7 @@ data ConfigPatch = ConfigPatch
     , cfgOut :: !(Maybe FilePath)
     , cfgInPlace :: !(Maybe Bool)
     , cfgStats :: !(Maybe FilePath)
+    , cfgTraceOut :: !(Maybe FilePath)
     , cfgLogLevel :: !(Maybe LogLevel)
     , cfgLogLevelJson :: !(Maybe LogLevel)
     , cfgLogFormat :: !(Maybe LogFormat)
@@ -323,6 +326,7 @@ knownConfigKeys =
         , "out"
         , "in_place"
         , "stats"
+        , "trace_out"
         , "log_level"
         , "log_level_json"
         , "log_format"
@@ -378,6 +382,7 @@ instance FromJSON ConfigPatch where
             <*> obj .:? "out"
             <*> obj .:? "in_place"
             <*> obj .:? "stats"
+            <*> obj .:? "trace_out"
             <*> optEnum parseLogLevel "log_level" obj "log_level"
             <*> optEnum parseLogLevel "log_level_json" obj "log_level_json"
             <*> optEnum parseLogFormat "log_format" obj "log_format"
@@ -434,6 +439,7 @@ applyConfigPatch patch cliOpts = do
                     , rawOut = pickMaybe (cfgOut p) (rawOut opts)
                     , rawInPlace = pickSimple (cfgInPlace p) (rawInPlace opts)
                     , rawStatsFile = pickMaybe (cfgStats p) (rawStatsFile opts)
+                    , rawTraceFile = pickMaybe (cfgTraceOut p) (rawTraceFile opts)
                     , rawLogLevel = pickSimple (cfgLogLevel p) (rawLogLevel opts)
                     , rawLogFormat = pickSimple (cfgLogFormat p) (rawLogFormat opts)
                     , rawVerbose = pickSimple (cfgVerbose p) (rawVerbose opts)
@@ -454,6 +460,7 @@ data ValidatedOptions = ValidatedOptions
     , valOut :: !(Maybe FilePath)
     , valInPlace :: !Bool
     , valStatsFile :: !(Maybe FilePath)
+    , valTraceFile :: !(Maybe FilePath)
     , valResetCmd :: !(Maybe String)
     , valTimeoutSecs :: !Double
     , valLogLevel :: !(Specified LogLevel)
@@ -505,12 +512,14 @@ validateCliOptions opts@RawOptions {..} = do
                 || inPlace
                 || rawDumpFacts
                 || rawDumpFactsFkOn
-                || any isJust [rawOracleCmd, rawResetCmd, rawOut, rawStatsFile]
+                || any isJust [rawOracleCmd, rawResetCmd, rawOut, rawStatsFile, rawTraceFile]
             )
             $ Left
                 ( ConfigMutuallyExclusive
                     (reportFlag mode <> " cannot be combined with oracle, output, or fact-dump options")
                 )
+    when (rawDumpFacts && isJust rawTraceFile) $
+        Left (ConfigMutuallyExclusive "--trace-out requires a reduction run")
     when (verbose && quiet) $
         Left (ConfigMutuallyExclusive "Cannot specify both --verbose and --quiet")
     when (inPlace && isJust rawOut) $
@@ -555,6 +564,7 @@ validateCliOptions opts@RawOptions {..} = do
             , valOut = rawOut
             , valInPlace = inPlace
             , valStatsFile = rawStatsFile
+            , valTraceFile = rawTraceFile
             , valResetCmd = rawResetCmd
             , valTimeoutSecs = timeoutSecs
             , valLogLevel = rawLogLevel

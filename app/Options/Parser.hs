@@ -143,6 +143,14 @@ rawOptionsParser =
             )
         <*> optional
             ( strOption
+                ( long "trace-out"
+                    <> metavar "PATH"
+                    <> help "Write a structured JSONL reduction trace"
+                    <> action "file"
+                )
+            )
+        <*> optional
+            ( strOption
                 ( long "reset"
                     <> metavar "COMMAND"
                     <> help "Run before each oracle execution"

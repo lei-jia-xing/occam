@@ -5,13 +5,16 @@ module Runner (
     runOccam,
 ) where
 
+import Control.Exception (onException)
 import Control.Monad (forM_, when)
 import Data.Aeson (toJSON)
 import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BL
 import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import GHC.Clock (getMonotonicTimeNSec)
+import Occam.AtomicFile (writeAtomicBytes)
 import Occam.Certificate (FailingPrefixCache, newFailingPrefixCacheFor)
 import Occam.Core (ResultTrace, SessionInit)
 import Occam.Evaluation (
@@ -24,9 +27,9 @@ import Occam.Evaluation (
     ReductionActionResult (..),
     Stats (..),
     metricPolicyForReduction,
-    runEvaluationRequestWithNativeValidation,
-    runEvaluationRequestWithObserver,
+    runEvaluationRequestWithTrace,
     sqlDialectName,
+    tracePreflightFailure,
  )
 import Occam.Logger (
     LogConfig (..),
@@ -73,6 +76,7 @@ import Occam.Reducer (
     defaultReductionConfigFor,
     parseStatementsFast,
     reduceSQLWithResultTraceFull,
+    reductionSearchPolicy,
     reuseLatestSQLWithSeed,
     statementAuditWithParser,
     statementDdminWithParser,
@@ -82,6 +86,7 @@ import Occam.Reducer.Exact (
     reduceExactRewriteDomain,
     reduceExactStatementDomain,
  )
+import Occam.Trace (TraceRun (..), TraceSink (..), encodeTraceLine, nullTraceSink)
 import Occam.UI (
     FinishSummary (..),
     UI (..),
@@ -110,7 +115,7 @@ import Output (
     writeReductionOutputs,
  )
 import System.Exit (exitFailure, exitSuccess)
-import System.IO (hIsTerminalDevice, hPutStrLn, stderr)
+import System.IO (IOMode (AppendMode), hFlush, hIsTerminalDevice, hPutStrLn, stderr, withBinaryFile)
 import System.Timeout (timeout)
 
 -- | Initialized oracle callbacks, preflight timing, budget config, and optional result trace lookup.
@@ -161,7 +166,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
 
     oracleCmd <- if valResultOracle then pure Nothing else Just <$> requireOracleCommand valOracleCmd
     (writeToStdout, targetMinimalPath, statsPath) <-
-        resolveOutputTargets valInputFile valOut valInPlace valStatsFile
+        resolveOutputTargets valInputFile valOut valInPlace valStatsFile valTraceFile
     let spanOnly =
             valStrategy /= StrategyFull
                 && (valStrategy /= StrategyExact || valIntraStatement || isJust oracleCmd)
@@ -200,77 +205,93 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
         , ("strategy", toJSON (strategyName valStrategy))
         ]
 
-    prepared <-
-        prepareSessionOracle
-            opts
-            oracleCmd
-            timeoutMicros
-            reductionConfig
-            configuredBudget
-            initialSQL
+    let searchPolicy = case valStrategy of
+            StrategyExact
+                | valIntraStatement -> "exact-reachable-rewrites"
+                | otherwise -> "exact-statement-deletions"
+            StrategyAuditOnly -> "singleton-audit"
+            _ -> reductionSearchPolicy reductionConfig
+        traceRun =
+            TraceRun
+                (sqlDialectName valDialect)
+                (strategyName valStrategy)
+                searchPolicy
+                valJobs
+                initialBytes
+                initialStmts
+    withTraceOutput valTraceFile $ \sink -> do
+        prepared <-
+            prepareSessionOracle opts oracleCmd timeoutMicros reductionConfig configuredBudget initialSQL
+                `onException` tracePreflightFailure sink traceRun valDialect initialSQL
 
-    logInfo'
-        logger
-        "oracle"
-        "Initial predicate check passed"
-        [ ("initial_statements", toJSON initialStmts)
-        , ("initial_bytes", toJSON initialBytes)
-        ]
-
-    when (valJobs > 1 && isNothing valResetCmd && not valResultOracle) do
-        logWarn
+        logInfo'
             logger
-            "cli"
-            "running with --jobs > 1 without --reset may lead to shared database state contamination"
+            "oracle"
+            "Initial predicate check passed"
+            [ ("initial_statements", toJSON initialStmts)
+            , ("initial_bytes", toJSON initialBytes)
+            ]
 
-    metricsPolicy <- resolveMetricsPolicy logger valStatsFile valStrategy reductionConfig valJobs
-    let reductionAction =
-            buildReductionAction
-                valStrategy
-                initialParsed
-                (poFailPrefixCache prepared)
-                (poLookupTrace prepared)
-                reductionConfig
-                initialSQL
+        when (valJobs > 1 && isNothing valResetCmd && not valResultOracle) do
+            logWarn
+                logger
+                "cli"
+                "running with --jobs > 1 without --reset may lead to shared database state contamination"
 
-    result <-
-        withCandidateWorkdir $ \_ -> do
-            let runEvaluation
-                    | isNothing oracleCmd =
-                        runEvaluationRequestWithNativeValidation
-                            timeoutMicros
-                            (poObserver prepared)
-                            (poValidate prepared)
-                    | otherwise =
-                        runEvaluationRequestWithObserver timeoutMicros (poObserver prepared)
-            runEvaluation
-                EvaluationRequest
-                    { onProgress = uiOnProgress ui
-                    , metricsPolicy = metricsPolicy
-                    , config = poBudgetConfig prepared
-                    , dialect = valDialect
-                    , oracleConfig = ()
-                    , preflightObservation = Just (detailedObservation (poPreflightDetails prepared))
-                    , logger = logger
-                    , initialSQL = initialSQL
-                    , checkpoint = ""
-                    , action = reductionAction
-                    , collectCurve = isJust valStatsFile
-                    }
+        metricsPolicy <- resolveMetricsPolicy logger valStatsFile valStrategy reductionConfig valJobs
+        let reductionAction =
+                buildReductionAction
+                    valStrategy
+                    initialParsed
+                    (poFailPrefixCache prepared)
+                    (poLookupTrace prepared)
+                    reductionConfig
+                    initialSQL
 
-    finalizeReductionSession
-        logger
-        ui
-        opts
-        prepared
-        reductionConfig
-        initialSQL
-        initialBytes
-        initialStmts
-        writeToStdout
-        targetMinimalPath
-        statsPath
-        result
+        result <-
+            withCandidateWorkdir $ \_ -> do
+                runEvaluationRequestWithTrace
+                    sink
+                    traceRun
+                    timeoutMicros
+                    (poObserver prepared)
+                    (if isNothing oracleCmd then Just (poValidate prepared) else Nothing)
+                    EvaluationRequest
+                        { onProgress = uiOnProgress ui
+                        , metricsPolicy = metricsPolicy
+                        , config = poBudgetConfig prepared
+                        , dialect = valDialect
+                        , oracleConfig = ()
+                        , preflightObservation = Just (detailedObservation (poPreflightDetails prepared))
+                        , logger = logger
+                        , initialSQL = initialSQL
+                        , checkpoint = ""
+                        , action = reductionAction
+                        , collectCurve = isJust valStatsFile
+                        }
+
+        finalizeReductionSession
+            logger
+            ui
+            opts
+            prepared
+            reductionConfig
+            initialSQL
+            initialBytes
+            initialStmts
+            writeToStdout
+            targetMinimalPath
+            statsPath
+            result
+
+withTraceOutput :: Maybe FilePath -> (TraceSink -> IO a) -> IO a
+withTraceOutput Nothing action = action nullTraceSink
+withTraceOutput (Just path) action = do
+    -- Replace an existing destination before streaming, so an alias cannot
+    -- truncate the underlying input file.
+    writeAtomicBytes path BS.empty
+    withBinaryFile path AppendMode $ \handle ->
+        action (TraceSink (\record -> BL.hPut handle (encodeTraceLine record) >> hFlush handle))
 
 finalizeReductionSession ::
     Logger ->
@@ -474,24 +495,23 @@ buildReductionAction valStrategy initialParsed failPrefixCache lookupTrace reduc
                 reuseLatestSQLWithSeed
                     initialParsed
                     (parseStatementsFast (poolMetricsStore pool) (reductionDialect reductionConfig))
-            sql <-
-                statementDdminWithParser
-                    (reductionStatementSearch reductionConfig)
-                    parse
-                    pool
-                    initialSQL
+            (sql, ()) <-
+                timedCliStage reporter StageGraphFreeSearch initialSQL $
+                    (,())
+                        <$> statementDdminWithParser
+                            (reductionStatementSearch reductionConfig)
+                            parse
+                            pool
+                            initialSQL
             pure (ReductionActionResult sql Nothing)
         StrategyAuditOnly -> do
             parse <-
                 reuseLatestSQLWithSeed
                     initialParsed
                     (parseStatementsFast (poolMetricsStore pool) (reductionDialect reductionConfig))
-            auditStart <- toInteger <$> getMonotonicTimeNSec
-            reporter (StageStarted StageStatementAudit)
-            (sql, stats) <- statementAuditWithParser reducerLogger parse pool initialSQL
-            auditEnd <- toInteger <$> getMonotonicTimeNSec
-            let elapsed = fromIntegral (auditEnd - auditStart) / 1000000000 :: Double
-            reporter (StageFinished StageStatementAudit elapsed (BS.length initialSQL) (BS.length sql))
+            (sql, stats) <-
+                timedCliStage reporter StageStatementAudit initialSQL $
+                    statementAuditWithParser reducerLogger parse pool initialSQL
             pure (ReductionActionResult sql (Just (ReductionEvidence sql (auditMinimalityConfirmed stats))))
 
 exitEvaluationStatus :: EvaluationMetrics -> IO a
@@ -502,6 +522,21 @@ exitEvaluationStatus evaluation = case evaluation.runStatus of
     EvaluationTimeout -> exitTimeout
     EvaluationExecutionBudget -> exitTimeout
     _ -> exitFailure
+
+timedCliStage ::
+    StageReporter ->
+    ReductionStage ->
+    BS.ByteString ->
+    IO (BS.ByteString, a) ->
+    IO (BS.ByteString, a)
+timedCliStage reporter stage initialSQL action = do
+    reporter (StageStarted stage)
+    start <- getMonotonicTimeNSec
+    result@(sql, _) <- action
+    end <- getMonotonicTimeNSec
+    let elapsed = fromIntegral (end - start) / 1000000000
+    reporter (StageFinished stage elapsed (BS.length initialSQL) (BS.length sql))
+    pure result
 
 requireOracleCommand :: Maybe String -> IO String
 requireOracleCommand (Just command) = pure command

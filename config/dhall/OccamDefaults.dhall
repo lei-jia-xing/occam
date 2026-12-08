@@ -42,6 +42,7 @@ let emptyConfig
       , out = None Text
       , in_place = None Bool
       , stats = None Text
+      , trace_out = None Text
       , log_level = None T.LogLevel
       , log_format = None T.LogFormat
       , verbose = None Bool
@@ -134,6 +135,7 @@ let renderFlags
         # optTextFlag "--reset" cfg.reset
         # optTextFlag "--out" cfg.out
         # optTextFlag "--stats" cfg.stats
+        # optTextFlag "--trace-out" cfg.trace_out
 
 let mkProfile =
       \(name : Text) ->

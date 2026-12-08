@@ -59,6 +59,8 @@ import Occam.Reducer (
     reductionStageName,
     statementAuditWithLogger,
  )
+import Occam.Trace (TraceEvent (..))
+import Occam.Trace.Runtime (TraceRuntime, emitTrace, recordIncumbent)
 import System.Timeout (timeout)
 
 -- | Mutable reduction state shared across all execution phases.
@@ -382,12 +384,13 @@ retireCandidate ::
     FilePath ->
     IORef EvalState ->
     Bool ->
+    Maybe TraceRuntime ->
     Int ->
     ByteString ->
     OracleOutcome ->
     Bool ->
     IO ()
-retireCandidate onProgress reductionStart checkpoint state collectCurve callIndex candidate outcome hit = do
+retireCandidate onProgress reductionStart checkpoint state collectCurve runtime callIndex candidate outcome hit = do
     let accepted = outcome == OracleAccepted
     -- Retrieve cached statement count for accepted candidate.
     statements <-
@@ -397,7 +400,8 @@ retireCandidate onProgress reductionStart checkpoint state collectCurve callInde
     onProgress (ProgressCandidateTested (callIndex + 1) hit accepted)
     when accepted $ do
         smaller <- checkpointIfSmaller state checkpoint candidate statements
-        when smaller $
+        when smaller $ do
+            recordIncumbent runtime candidate
             onProgress (ProgressCandidateAccepted (BS.length candidate) statements)
     extendCurve <-
         if collectCurve
@@ -419,10 +423,16 @@ retireCandidate onProgress reductionStart checkpoint state collectCurve callInde
         s {evalCounts = Map.delete candidate (evalCounts s), evalCurve = extendCurve (evalCurve s)}
 
 -- | Route reducer progress to the UI and retain the latest certified bound.
-evalStageReporter :: (EvaluationProgress -> IO ()) -> IORef EvalState -> StageReporter
-evalStageReporter onProgress state = \case
-    StageStarted stage -> onProgress (ProgressStage (reductionStageName stage))
-    StageFinished stage elapsed before after ->
+evalStageReporter ::
+    (EvaluationProgress -> IO ()) -> IORef EvalState -> Maybe TraceRuntime -> StageReporter
+evalStageReporter onProgress state runtime = \case
+    StageStarted stage -> do
+        emitTrace runtime (TraceStageStarted (reductionStageName stage))
+        onProgress (ProgressStage (reductionStageName stage))
+    StageFinished stage elapsed before after -> do
+        emitTrace
+            runtime
+            (TraceStageFinished (reductionStageName stage) (round (elapsed * 1000000)) before after)
         modifyEvalState
             state
             (\s -> s {evalStages = stageSummary stage elapsed before after : evalStages s})
