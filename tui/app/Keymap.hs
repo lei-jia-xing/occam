@@ -4,7 +4,7 @@ module Keymap (Panel (..), handleEvent, shortcutHelp) where
 import Brick
 import Control.Monad (unless, when)
 import Data.Char (isControl)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Graphics.Vty qualified as V
@@ -12,10 +12,12 @@ import ViewState
 
 data Panel
     = SQL
-    | InspectorPane
+    | TimelinePane
+    | RelationsPane
+    | RelationSQL
     | HelpPane
     | FilterPane
-    | SelectedStatement
+    | SelectedRelation
     | SelectedEvent
     | SelectedFilter
     deriving (Eq, Ord, Show)
@@ -59,7 +61,7 @@ shortcuts :: [Shortcut]
 shortcuts =
     [ Shortcut
         "j / k, ↓ / ↑"
-        "Select events or scroll the preview. With Deps open, moving in SQL selects statements."
+        "Select events, scroll SQL, or preview a statement in Relations."
         (bind [V.KChar 'j', V.KDown] (moveFocused 1) ++ bind [V.KChar 'k', V.KUp] (moveFocused (-1)))
     , Shortcut
         "h / l, ← / →"
@@ -75,7 +77,7 @@ shortcuts =
         (bind [V.KPageDown] (pageFocused Down 1) ++ bind [V.KPageUp] (pageFocused Up 1))
     , Shortcut
         "gg / G"
-        "Go to the first or last item in the focused pane. In Timeline, hold that event in place."
+        "Go to the first or last item or scroll to the ends of SQL."
         (bind [V.KChar 'g'] (setInputMode PendingG) ++ bind [V.KChar 'G'] (focusEdge Down))
     , Shortcut
         "J / K"
@@ -87,17 +89,17 @@ shortcuts =
         (bind [V.KChar ']'] (navigate (moveStage 1)) ++ bind [V.KChar '['] (navigate (moveStage (-1))))
     , Shortcut
         "Tab"
-        "Switch focus between SQL and the inspector."
+        "Switch focus between Timeline and SQL."
         ( bind
             [V.KChar '\t', V.KBackTab]
-            (modify (\s -> s {focus = if focus s == SqlFocus then InspectorFocus else SqlFocus}))
+            ( modify
+                (\s -> s {relationPreview = Nothing, focus = if focus s == SqlFocus then TimelineFocus else SqlFocus})
+            )
         )
     , Shortcut
-        "1 / 2"
-        "Focus Timeline or Deps."
-        ( bind [V.KChar '1'] (selectInspector Timeline)
-            ++ bind [V.KChar '2'] (selectInspector Dependencies)
-        )
+        "p"
+        "Open or close the current step's relationship preview."
+        (bind [V.KChar 'p'] toggleRelations)
     , Shortcut
         "/"
         "Search the filtered events. Enter submits and Esc cancels."
@@ -112,8 +114,8 @@ shortcuts =
         (bind [V.KChar 'f'] openFilter)
     , Shortcut
         "Enter / Esc"
-        "Focus SQL from Timeline or return to the sidebar. Esc clears search highlights. Enter in Deps toggles details."
-        (bind [V.KEnter] enterFocused ++ bind [V.KEsc] leaveSql)
+        "Enter focuses SQL or follows a relation. Esc closes Relations or clears search highlights."
+        (bind [V.KEnter] enterFocused ++ bind [V.KEsc] leavePane)
     , Shortcut
         "Space"
         "Pause live following or resume at the latest change or event."
@@ -121,7 +123,7 @@ shortcuts =
     , Shortcut
         "v"
         "Switch between the candidate diff and the full best SQL."
-        (bind [V.KChar 'v'] (navigate (\s -> s {diffView = not (diffView s), statementCursor = 0})))
+        (bind [V.KChar 'v'] (navigate (\s -> s {diffView = not (diffView s)})))
     , Shortcut
         "? / F1"
         "Show or close this help."
@@ -140,70 +142,78 @@ setInputMode mode = modify (\state -> state {inputMode = mode})
 
 navigate :: (ViewState -> ViewState) -> Action
 navigate update = do
-    modify update
+    modify (\state -> (update state) {relationPreview = Nothing})
     hScrollToBeginning (viewportScroll SQL)
     vScrollToBeginning (viewportScroll SQL)
-    vScrollToBeginning (viewportScroll InspectorPane)
-    revealSelection
+    vScrollToBeginning (viewportScroll TimelinePane)
+    makeVisible SelectedEvent
 
 revealSelection :: Action
 revealSelection = do
-    makeVisible SelectedStatement
+    makeVisible SelectedRelation
     makeVisible SelectedEvent
 
-selectStatement :: Int -> Action
-selectStatement direction = do
-    modify (moveStatement direction)
-    vScrollToBeginning (viewportScroll InspectorPane)
-    makeVisible SelectedStatement
+previewStatement :: (ViewState -> ViewState) -> Action
+previewStatement update = do
+    modify update
+    hScrollToBeginning (viewportScroll RelationSQL)
+    vScrollToBeginning (viewportScroll RelationSQL)
+    makeVisible SelectedRelation
 
-selectInspector :: Inspector -> Action
-selectInspector tab = do
-    modify (\state -> state {inspector = tab, inspectorDetails = False, focus = InspectorFocus})
-    vScrollToBeginning (viewportScroll InspectorPane)
-    if tab == Timeline then makeVisible SelectedEvent else makeVisible SelectedStatement
+toggleRelations :: Action
+toggleRelations = do
+    state <- get
+    case relationPreview state of
+        Just _ -> put state {relationPreview = Nothing}
+        Nothing -> do
+            vScrollToBeginning (viewportScroll RelationsPane)
+            previewStatement openRelationPreview
 
 enterFocused :: Action
 enterFocused = do
     state <- get
-    when (focus state == InspectorFocus) $
-        case inspector state of
-            Timeline -> put (pausePlayback state) {focus = SqlFocus}
-            Dependencies -> do
-                put state {inspectorDetails = not (inspectorDetails state)}
-                vScrollToBeginning (viewportScroll InspectorPane)
+    if isJust (relationPreview state)
+        then do
+            vScrollToBeginning (viewportScroll RelationsPane)
+            previewStatement followRelation
+        else when (focus state == TimelineFocus) (put (pausePlayback state) {focus = SqlFocus})
 
-leaveSql :: Action
-leaveSql = do
-    modify (\state -> state {focus = InspectorFocus, searchHighlighted = False})
-    makeVisible SelectedEvent
+leavePane :: Action
+leavePane = modify $ \state -> case relationPreview state of
+    Just _ -> state {relationPreview = Nothing}
+    Nothing -> state {focus = TimelineFocus, searchHighlighted = False}
 
 focusedViewport :: ViewState -> Panel
-focusedViewport state = if focus state == SqlFocus then SQL else InspectorPane
+focusedViewport state
+    | isJust (relationPreview state) = RelationSQL
+    | focus state == SqlFocus = SQL
+    | otherwise = TimelinePane
 
 moveFocused :: Int -> Action
 moveFocused amount = do
     state <- get
-    case (focus state, inspector state) of
-        (SqlFocus, Dependencies) -> selectStatement amount
-        (InspectorFocus, Timeline) -> navigate (moveFrame amount)
-        _ -> modify pausePlayback >> vScrollBy (viewportScroll (focusedViewport state)) amount
+    case focusedViewport state of
+        RelationSQL -> previewStatement (moveRelation amount)
+        TimelinePane -> navigate (moveFrame amount)
+        panel -> modify pausePlayback >> vScrollBy (viewportScroll panel) amount
 
 panSQL :: Int -> Action
 panSQL amount = do
     state <- get
-    when (focus state == SqlFocus) $ do
+    let panel = focusedViewport state
+    when (panel /= TimelinePane) $ do
         modify pausePlayback
-        hScrollBy (viewportScroll SQL) amount
+        hScrollBy (viewportScroll panel) amount
 
 focusEdge :: Direction -> Action
 focusEdge direction = do
     state <- get
-    case (focus state, inspector state) of
-        (InspectorFocus, Timeline) -> navigate (moveToEdge (if direction == Up then -1 else 1))
-        _ -> do
+    case focusedViewport state of
+        TimelinePane -> navigate (moveToEdge (if direction == Up then -1 else 1))
+        RelationSQL -> previewStatement (moveRelation (if direction == Up then minBound else maxBound))
+        panel -> do
             modify pausePlayback
-            let scroll = viewportScroll (focusedViewport state)
+            let scroll = viewportScroll panel
             if direction == Up then vScrollToBeginning scroll else vScrollToEnd scroll
 
 pageLines :: Panel -> Direction -> Int -> EventM Panel ViewState Int
@@ -217,8 +227,8 @@ pageFocused direction divisor = do
     state <- get
     let panel = focusedViewport state
     amount <- pageLines panel direction divisor
-    case (focus state, inspector state) of
-        (InspectorFocus, Timeline) -> navigate (moveFrame amount)
+    case panel of
+        TimelinePane -> navigate (moveFrame amount)
         _ -> modify pausePlayback >> vScrollBy (viewportScroll panel) amount
 
 toggleFollow :: Action
@@ -229,6 +239,10 @@ toggleFollow = do
 
 repeatSearch :: Int -> Action
 repeatSearch direction = do
+    modify $ \state ->
+        if isJust (relationPreview state) && not (T.null (query state))
+            then state {relationPreview = Nothing, focus = TimelineFocus}
+            else state
     state <- get
     let searched = searchFrames direction state
     if cursor searched == cursor state then put searched else navigate (const searched)
@@ -239,7 +253,7 @@ editSearch draft = \case
     (V.KEnter, []) -> do
         modify (\state -> state {query = draft, inputMode = Browse, searchHighlighted = False})
         unless (T.null draft) $ do
-            selectInspector Timeline
+            modify (\state -> state {relationPreview = Nothing, focus = TimelineFocus})
             repeatSearch 1
     (V.KBS, []) -> setInputMode (SearchInput (T.dropEnd 1 draft))
     (V.KChar 'u', [V.MCtrl]) -> setInputMode (SearchInput "")
@@ -262,8 +276,7 @@ chooseFilter choice = \case
     (V.KEsc, []) -> setInputMode Browse
     (V.KEnter, []) -> do
         setInputMode Browse
-        selectInspector Timeline
-        navigate (applyFilter choice)
+        navigate (\state -> applyFilter choice state {focus = TimelineFocus})
     _ -> pure ()
     where
         adjust amount = do

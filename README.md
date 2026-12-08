@@ -192,12 +192,19 @@ shrinks, exact bounds, and the final status. Press `f` and select **All events**
 to inspect candidate execution and stage transitions.
 
 Press `Enter` to focus SQL and `Esc` to return to Timeline. `Tab` switches
-focus between panes. In SQL, `j`/`k` scroll and `h`/`l` pan. Use `1` for
-Timeline and `2` for Deps. With Deps open, `j`/`k` in SQL select a statement
-to inspect, and `Enter` in Deps toggles details.
+focus between panes. In SQL, `j`/`k` scroll and `h`/`l` pan.
 `Ctrl-d`/`Ctrl-u` move by half a page,
 `PageDown`/`PageUp` move by a full page, and `gg`/`G` go to the ends of the
 focused pane.
+
+Press `p` to preview statement relationships for the selected step while
+keeping the timeline visible. Slices open at the recorded root and offer the
+removed statements. A rewrite affecting one statement opens there. When
+several statements are affected, choose one from the list. Use `j`/`k` to
+preview a statement and `Enter` to follow its **Used by** and **Requires**
+links. In the preview, `Ctrl-d`/`Ctrl-u` scroll the statement SQL. The preview
+shows recorded slice retention and barriers. Press `Esc` or `p` to return
+to the same SQL view and scroll position.
 
 Use `J`/`K` to jump between accepted shrinks and `[`/`]` to jump by stage.
 The candidate diff shows whole-line additions and deletions in hunks with three

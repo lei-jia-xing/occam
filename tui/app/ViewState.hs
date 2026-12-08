@@ -1,12 +1,12 @@
 -- | Shared playback state for file and live traces.
 module ViewState (
     Update (..),
-    Inspector (..),
     Focus (..),
     Filter (..),
     InputMode (..),
     CandidateState (..),
     SliceRetention (..),
+    StatementRelations (..),
     World (..),
     Frame (..),
     ViewState (..),
@@ -20,7 +20,10 @@ module ViewState (
     moveToEdge,
     moveAccepted,
     moveStage,
-    moveStatement,
+    openRelationPreview,
+    moveRelation,
+    followRelation,
+    statementRelations,
     followEnd,
     pausePlayback,
     searchFrames,
@@ -38,27 +41,27 @@ module ViewState (
     showText,
 ) where
 
+import Control.Applicative ((<|>))
 import Control.Monad (guard)
 import Data.ByteString qualified as BS
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
-import Data.List (find)
+import Data.List (elemIndex, find)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Sequence (Seq)
 import Data.Sequence qualified as Seq
 import Data.Text (Text)
 import Data.Text qualified as T
-import Occam.Core (OracleOutcome (..), ResultStatement (..), StatementId (..))
+import Occam.Core (OracleOutcome (..), ResultStatement (..), Span (..), StatementId (..))
 import Occam.Facts (editCategoryName)
 import Occam.Metrics (FamilyTag (..))
 import Occam.Trace
 import System.Exit (ExitCode)
 
 data Update = TraceBatch ![TraceRecord] | InputEnded !(Maybe ExitCode) !(Maybe Text)
-data Inspector = Timeline | Dependencies deriving (Eq, Show)
-data Focus = SqlFocus | InspectorFocus deriving (Eq, Show)
+data Focus = SqlFocus | TimelineFocus deriving (Eq, Show)
 data Filter = Changes | All | Accepted | CertSkips | Window | Stage
     deriving (Eq, Show, Enum, Bounded)
 data InputMode = Browse | PendingG | SearchInput !Text | FilterMenu !Filter | HelpView
@@ -74,6 +77,24 @@ data SliceRetention = SliceRetention
     { sliceRoot :: !StatementId
     , sliceOrigin :: !Text
     , sliceKept :: !IntSet
+    }
+
+type StatementRef = (StatementId, Span)
+
+data RelationPreview = RelationPreview
+    { previewSource :: !TraceSnapshot
+    , previewSlice :: !(Maybe SliceRetention)
+    , previewChanges :: !(Text, [StatementRef])
+    , previewCenter :: !(Maybe StatementId)
+    , previewSelection :: !StatementId
+    }
+
+data StatementRelations = StatementRelations
+    { relationSource :: !TraceSnapshot
+    , relationSlice :: !(Maybe SliceRetention)
+    , relationCenter :: !(Maybe StatementId)
+    , relationSelected :: !StatementRef
+    , relationGroups :: ![(Text, [StatementRef])]
     }
 
 data World = World
@@ -99,15 +120,13 @@ data ViewState = ViewState
     , milestones :: !IntSet
     , tailWorld :: !World
     , cursor :: !Int
-    , statementCursor :: !Int
+    , relationPreview :: !(Maybe RelationPreview)
     , live :: !Bool
     , following :: !Bool
     , parkOnInitial :: !Bool
     , ended :: !Bool
     , exitCode :: !(Maybe ExitCode)
     , problem :: !(Maybe Text)
-    , inspector :: !Inspector
-    , inspectorDetails :: !Bool
     , focus :: !Focus
     , diffView :: !Bool
     , filterMode :: !Filter
@@ -139,16 +158,14 @@ initialState isLive =
         , milestones = IntSet.empty
         , tailWorld = emptyWorld
         , cursor = 0
-        , statementCursor = 0
+        , relationPreview = Nothing
         , live = isLive
         , following = isLive
         , parkOnInitial = not isLive
         , ended = False
         , exitCode = Nothing
         , problem = Nothing
-        , inspector = Timeline
-        , inspectorDetails = False
-        , focus = InspectorFocus
+        , focus = TimelineFocus
         , diffView = True
         , filterMode = Changes
         , filterStage = Nothing
@@ -313,21 +330,25 @@ frameSlice :: Frame -> Maybe (TraceSnapshot, SliceRetention)
 frameSlice frame = case traceEvent (record frame) of
     TraceSliceRetention ident _ _ _ ->
         (,) <$> source ident <*> IntMap.lookup ident (retention (world frame))
-    event -> do
+    _ -> do
         item <- candidateFor frame
         evidence <- candidateSlice item
         let candidate = proposal item
         snapshot <- source (candidateSnapshotId candidate)
-        -- An incumbent update does not carry a candidate ID. Check its bytes before using the slice.
-        case event of
-            TraceIncumbentChanged ident -> do
-                accepted <- source ident
-                guard
-                    (applyTracePatch snapshot (candidatePatch candidate) == Right (unTraceBytes (snapshotSQL accepted)))
-            _ -> pure ()
+        guard (candidateMatchesFrame frame snapshot candidate)
         pure (snapshot, evidence)
     where
         source ident = IntMap.lookup ident (snapshots (world frame))
+
+-- An incumbent update does not carry a candidate ID.
+candidateMatchesFrame :: Frame -> TraceSnapshot -> TraceCandidate -> Bool
+candidateMatchesFrame frame snapshot candidate = case traceEvent (record frame) of
+    TraceIncumbentChanged ident ->
+        case IntMap.lookup ident (snapshots (world frame)) of
+            Just accepted ->
+                applyTracePatch snapshot (candidatePatch candidate) == Right (unTraceBytes (snapshotSQL accepted))
+            Nothing -> False
+    _ -> True
 
 sliceRatio :: TraceSnapshot -> SliceRetention -> Text
 sliceRatio snapshot evidence =
@@ -435,7 +456,7 @@ frameMatches state predicate index = maybe False predicate (Seq.lookup index (fr
 
 selectFrame :: Maybe Int -> ViewState -> ViewState
 selectFrame target state = case target of
-    Just index | index /= cursor state -> paused {cursor = index, statementCursor = 0}
+    Just index | index /= cursor state -> paused {cursor = index, relationPreview = Nothing}
     _ -> paused
     where
         paused = pausePlayback state
@@ -466,13 +487,108 @@ applyFilter choice state
         position = Just (cursor filtered)
         nearby = timelinePositions 1 position filtered ++ timelinePositions (-1) position filtered
 
-moveStatement :: Int -> ViewState -> ViewState
-moveStatement direction state =
-    (pausePlayback state)
-        { statementCursor = max 0 (min lastStatement (statementCursor state + direction))
-        }
+openRelationPreview :: ViewState -> ViewState
+openRelationPreview state = case prepared of
+    Nothing -> state {keyMessage = Just "No statements at this step"}
+    Just preview -> (pausePlayback state) {relationPreview = Just preview}
     where
-        lastStatement = maybe 0 (subtract 1 . length . snapshotStatements) (fst (currentSource state))
+        prepared = do
+            frame <- currentFrame state
+            -- Use the recorded derivation even when the main pane is showing the best SQL.
+            let source = case currentSource state {diffView = True} of
+                    (Just snapshot, Just candidate)
+                        | candidateMatchesFrame frame snapshot candidate ->
+                            (Just snapshot, Just candidate)
+                    (snapshot, Nothing) -> (snapshot, Nothing)
+                    _ -> (incumbentSnapshot (world frame), Nothing)
+            snapshot <- fst source
+            let statements = snapshotStatements snapshot
+                slice = do
+                    (base, evidence) <- frameSlice frame
+                    guard (snapshotId base == snapshotId snapshot)
+                    pure evidence
+                changes@(_, affected) = case (candidatePatch <$> snd source, slice) of
+                    (Just (PatchStatementDeletions ids), _) ->
+                        ("Removed", selectStatementIds (statementIds ids) statements)
+                    (Just patch@PatchSpanEdits {}, _) ->
+                        ("Changed", either (const []) (affectedStatements statements) (tracePatchEdits snapshot patch))
+                    (_, Just evidence) ->
+                        ( "Outside slice"
+                        , filter (\(sid, _) -> IntSet.notMember (unStatementId sid) (sliceKept evidence)) statements
+                        )
+                    _ -> ("", [])
+                root = slice >>= \evidence -> find ((== sliceRoot evidence) . fst) statements
+                center =
+                    root <|> case affected of
+                        [only] -> Just only
+                        _ -> Nothing
+            selected <- center <|> listToMaybe (affected ++ statements)
+            pure (RelationPreview snapshot slice changes (fst <$> center) (fst selected))
+
+-- Both spans and validated edits are ordered by source offset.
+affectedStatements :: [StatementRef] -> [TraceEdit] -> [StatementRef]
+affectedStatements [] _ = []
+affectedStatements _ [] = []
+affectedStatements (statement@(_, Span start end) : rest) edits =
+    case dropWhile precedes edits of
+        remaining@(TraceEdit (Span from to) _ : _)
+            | from < end || (from == end && from == to) ->
+                statement : affectedStatements rest remaining
+        remaining -> affectedStatements rest remaining
+    where
+        precedes (TraceEdit (Span from to) _) = to < start || (to == start && from < to)
+
+selectStatementIds :: IntSet -> [StatementRef] -> [StatementRef]
+selectStatementIds ids = filter (\(sid, _) -> IntSet.member (unStatementId sid) ids)
+
+statementRelations :: ViewState -> Maybe StatementRelations
+statementRelations state = do
+    preview <- relationPreview state
+    let snapshot = previewSource preview
+        slice = previewSlice preview
+        statements = snapshotStatements snapshot
+        (changeLabel, affected) = previewChanges preview
+        group label = \case
+            [] -> []
+            entries -> [(label, entries)]
+        groups = case previewCenter preview >>= \sid -> find ((== sid) . fst) statements of
+            Nothing
+                | null affected -> group "Statements" statements
+                | otherwise -> group changeLabel affected
+            Just center@(sid, _) ->
+                let edges = snapshotEdges snapshot
+                    directUsers = [dependent | (dependent, deps) <- edges, sid `elem` deps]
+                    directRequirements = fromMaybe [] (lookup sid edges)
+                    changes = [entry | (sliceRoot <$> slice) == Just sid, entry <- affected, fst entry /= sid]
+                    hidden = statementIds (sid : map fst changes)
+                    adjacent ids = selectStatementIds (statementIds ids `IntSet.difference` hidden) statements
+                 in group "Used by" (adjacent directUsers)
+                        ++ [("", [center])]
+                        ++ group changeLabel changes
+                        ++ group "Requires" (adjacent directRequirements)
+        visible = concatMap snd groups
+    selected <- find ((== previewSelection preview) . fst) visible <|> listToMaybe visible
+    pure (StatementRelations snapshot slice (previewCenter preview) selected groups)
+
+moveRelation :: Int -> ViewState -> ViewState
+moveRelation amount state = fromMaybe state $ do
+    preview <- relationPreview state
+    relations <- statementRelations state
+    let visible = concatMap snd (relationGroups relations)
+        next = shiftStatement amount visible (fst (relationSelected relations))
+    pure state {relationPreview = Just preview {previewSelection = next}}
+
+followRelation :: ViewState -> ViewState
+followRelation state =
+    state {relationPreview = activate <$> relationPreview state}
+    where
+        activate preview = preview {previewCenter = Just (previewSelection preview)}
+
+shiftStatement :: Int -> [StatementRef] -> StatementId -> StatementId
+shiftStatement amount statements selected = fromMaybe selected $ do
+    index <- elemIndex selected (map fst statements)
+    let step = max (-index) (min (length statements - index - 1) amount)
+    fst <$> listToMaybe (drop (index + step) statements)
 
 followEnd :: ViewState -> ViewState
 followEnd state =
@@ -480,7 +596,7 @@ followEnd state =
         { following = True
         , parkOnInitial = False
         , cursor = latest
-        , statementCursor = if latest == cursor state then statementCursor state else 0
+        , relationPreview = Nothing
         }
     where
         lastIndex = max 0 (Seq.length (frames state) - 1)

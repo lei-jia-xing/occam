@@ -27,9 +27,9 @@ Goal: build an interactive terminal visualizer (~occam-tui~) to step through eve
 *** 3. Interactive Multi-Pane TUI (~brick~ + ~vty~)
 - [X] **Header status bar** with dialect, strategy, worker count, incumbent size, oracle calls, and live playback status.
 - [X] **SQL preview** with lossless candidate reconstruction from ~TraceSnapshot~ + ~TracePatch~, unified line diffs, and full incumbent SQL. Statement inspection shows the ~ResultStatement~ marker and scoped barrier badges.
-- [X] **Sidebar tabs**
+- [X] **Timeline and relation preview**
   - ~Timeline~ shows SQL changes, exact bounds, and the final status by default. Filters expose candidate decisions, stage transitions, timings, and speculative windows.
-  - ~Deps & Barriers~ shows statement predecessors and successors, barrier scopes and reasons, and slice retention.
+  - ~p~ previews the selected step's affected statements, dependency edges, SQL, barriers, and recorded slice retention.
 - [X] **Vim-style navigation** with ~j~/~k~ movement, ~J~/~K~ shrink jumps, ~[~ and ~]~ stage jumps, ~Enter~/~Esc~ pane focus, ~Space~ for live following, ~f~ filtering, and ~/~ search.
 *** 4. Verification
 - [X] Confirm ~make check~ and release build (~cabal build exe:occam --disable-tests --disable-benchmarks~) pass cleanly with zero TUI dependencies in ~occam.cabal~.

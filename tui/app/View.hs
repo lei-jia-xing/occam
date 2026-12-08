@@ -55,8 +55,8 @@ draw state =
     where
         panels = Widget Greedy Greedy $ do
             size <- getContext
-            let sql = sourcePane state
-                sidebar = inspectorPane state
+            let sql = maybe (sourcePane state) relationsPreview (statementRelations state)
+                sidebar = timelineSidebar state
                 available = availWidth size
             render $
                 if available < 76
@@ -144,17 +144,17 @@ footer state =
         browseHints =
             T.intercalate
                 "  "
-                (paneHints ++ followHint ++ ["? keys", "q quit"])
-        paneHints = case (focus state, inspector state) of
-            (SqlFocus, tab) ->
-                [ if tab == Dependencies then "j/k stmt" else "j/k scroll"
+                (paneHints ++ searchHint ++ followHint ++ ["? keys", "q quit"])
+        paneHints
+            | isJust (relationPreview state) = ["j/k preview", "Enter follow", "h/l pan", "Esc back"]
+            | focus state == SqlFocus =
+                [ "j/k scroll"
                 , "h/l pan"
                 , if diffView state then "v best SQL" else "v diff"
-                , "Esc back"
+                , "p relations"
                 ]
-            (InspectorFocus, Timeline) -> ["j/k select", "J/K shrink", "Enter SQL", "f filter"]
-            (InspectorFocus, Dependencies) ->
-                ["j/k scroll", if inspectorDetails state then "Enter summary" else "Enter details", "Tab SQL"]
+            | otherwise = ["j/k select", "J/K shrink", "p relations", "f filter"]
+        searchHint = ["Esc clear" | timelineFocused state && searchHighlighted state]
         followHint
             | live state && not (ended state) = [if following state then "Space pause" else "Space follow"]
             | otherwise = []
@@ -186,14 +186,10 @@ sourcePane :: ViewState -> Widget Panel
 sourcePane state =
     padLeftRight 1 $
         vBox
-            [ withAttr titleAttr (txt title) <+> withAttr dimAttr (oneLine detail)
+            [ sqlHeading state title <+> withAttr dimAttr (oneLine detail)
             , viewport SQL Both content
             ]
     where
-        titleAttr
-            | FilterMenu _ <- inputMode state = headingAttr
-            | focus state == SqlFocus = focusAttr
-            | otherwise = headingAttr
         (current, candidate) = currentSource state
         title
             | isJust candidate = "SQL diff"
@@ -216,56 +212,53 @@ sourcePane state =
         content = case current of
             Nothing -> txt "Waiting for SQL"
             Just snapshot ->
-                let source = unTraceBytes (snapshotSQL snapshot)
-                    selected = if inspector state == Dependencies then Just (statementCursor state) else Nothing
-                    attrs = statementMarkers snapshot selected
-                 in case candidate of
-                        Nothing -> drawSql attrs source
-                        Just meta -> case unifiedDiff snapshot (candidatePatch meta) of
-                            Right hunks -> drawDiff (if inspector state == Dependencies then attrs else IntMap.empty) hunks
-                            Left err -> withAttr removedAttr (txtWrap (safeText (T.pack err)))
+                case candidate of
+                    Nothing -> drawSql 0 (statementMarkers snapshot) (unTraceBytes (snapshotSQL snapshot))
+                    Just meta -> case unifiedDiff snapshot (candidatePatch meta) of
+                        Right hunks -> drawDiff hunks
+                        Left err -> withAttr removedAttr (txtWrap (safeText (T.pack err)))
 
-statementMarkers :: TraceSnapshot -> Maybe Int -> IntMap.IntMap (Bool, [Text])
-statementMarkers snapshot selected = go 0 0 (BS.elemIndices 10 source) (snapshotStatements snapshot)
+sqlHeading :: ViewState -> Text -> Widget Panel
+sqlHeading state = withAttr titleAttr . txt
+    where
+        titleAttr
+            | FilterMenu _ <- inputMode state = headingAttr
+            | focus state == SqlFocus = focusAttr
+            | otherwise = headingAttr
+
+statementMarkers :: TraceSnapshot -> IntMap.IntMap [Text]
+statementMarkers snapshot = go 0 (BS.elemIndices 10 source) (snapshotStatements snapshot)
     where
         source = unTraceBytes (snapshotSQL snapshot)
         barriers = Map.fromList (snapshotBarriers snapshot)
         target = resultStatementId snapshot
-        go _ _ _ [] = IntMap.empty
-        go index !line remaining ((sid, Span start _) : more) =
+        go _ _ [] = IntMap.empty
+        go !line remaining ((sid, Span start _) : more) =
             let (newlines, rest) = span (< start) remaining
                 currentLine = line + length newlines
-                selectedHere = Just index == selected
                 badges = case Map.findWithDefault [] sid barriers of
                     [] -> ""
                     scopes | any ((== GlobalScope) . barrierScope) scopes -> " global"
                     _ -> " scoped"
-                label =
-                    (if selectedHere then "›" else "")
-                        <> "#"
-                        <> showText (unStatementId sid)
-                        <> (if target == Just sid then " result" else "")
-                        <> badges
-                merge (a, labels) (b, others) = (a || b, labels ++ others)
-                remainingMarkers = go (index + 1) currentLine rest more
-             in if isJust selected || target == Just sid || not (T.null badges)
-                    then IntMap.insertWith merge currentLine (selectedHere, [label]) remainingMarkers
+                label = statementLabel sid <> (if target == Just sid then " result" else "") <> badges
+                remainingMarkers = go currentLine rest more
+             in if target == Just sid || not (T.null badges)
+                    then IntMap.insertWith (++) currentLine [label] remainingMarkers
                     else remainingMarkers
 
-drawSql :: IntMap.IntMap (Bool, [Text]) -> ByteString -> Widget Panel
-drawSql badges source =
+drawSql :: Int -> IntMap.IntMap [Text] -> ByteString -> Widget Panel
+drawSql firstLine badges source =
     vBox
         [ drawStatementLine
-            badges
-            (Just index)
             (T.justifyRight 3 ' ' (showText (index + 1)) <> "  ")
             (txt (safeText line))
-        | (index, line) <- zip [0 ..] (T.splitOn "\n" (decodeUtf8With lenientDecode source))
+            (IntMap.findWithDefault [] index badges)
+        | (index, line) <- zip [firstLine ..] (T.splitOn "\n" (decodeUtf8With lenientDecode source))
         ]
 
-drawDiff :: IntMap.IntMap (Bool, [Text]) -> [DiffHunk] -> Widget Panel
-drawDiff _ [] = txt "No SQL changes"
-drawDiff badges hunks = vBox (map drawHunk hunks)
+drawDiff :: [DiffHunk] -> Widget Panel
+drawDiff [] = txt "No SQL changes"
+drawDiff hunks = vBox (map drawHunk hunks)
     where
         width =
             maximum
@@ -287,7 +280,6 @@ drawDiff badges hunks = vBox (map drawHunk hunks)
             | otherwise = showText (first + 1) <> "," <> showText count
         drawRow row =
             let kind = diffKind row
-                old = if kind == Inserted then Nothing else Just (oldLineIndex row)
                 lineNumber = if kind == Removed then oldLineIndex row else newLineIndex row
                 gutter = T.justifyRight width ' ' (showText (lineNumber + 1)) <> " "
                 (sign, highlight) = case kind of
@@ -295,43 +287,27 @@ drawDiff badges hunks = vBox (map drawHunk hunks)
                     Removed -> ("- ", withAttr removedAttr)
                     Inserted -> ("+ ", withAttr insertedAttr)
                 contents = highlight (txt (sign <> safeText (decodeUtf8With lenientDecode (lineBytes row))))
-                line = drawStatementLine badges old gutter contents
+                line = drawStatementLine gutter contents []
              in if hasNewline row
                     then line
                     else line <=> padLeft (Pad (width + 4)) (withAttr dimAttr (txt "\\ No newline at end of file"))
 
-drawStatementLine ::
-    IntMap.IntMap (Bool, [Text]) -> Maybe Int -> Text -> Widget Panel -> Widget Panel
-drawStatementLine badges index numbers contents = numbered <+> contents <+> gutter
+drawStatementLine :: Text -> Widget Panel -> [Text] -> Widget Panel
+drawStatementLine numbers contents markers =
+    withAttr dimAttr (txt (" " <> numbers)) <+> contents <+> gutter
     where
-        (selected, markers) = maybe (False, []) (\line -> IntMap.findWithDefault (False, []) line badges) index
-        marker = if selected then "›" else " "
-        label = txt (marker <> numbers)
-        numbered =
-            if selected
-                then reportExtent SelectedStatement (withAttr headingAttr label)
-                else withAttr dimAttr label
         gutter = if null markers then emptyWidget else withAttr dimAttr (txt ("  " <> T.intercalate " " markers))
 
-inspectorPane :: ViewState -> Widget Panel
-inspectorPane state =
+timelineSidebar :: ViewState -> Widget Panel
+timelineSidebar state =
     padLeftRight 1 $ case inputMode state of
         FilterMenu choice -> filterPane choice state
-        _ ->
-            vBox
-                [ tabs
-                , case inspector state of
-                    Timeline -> timelinePane state
-                    Dependencies -> viewport InspectorPane Vertical (dependenciesPane state)
-                ]
+        _ -> withAttr titleAttr (txt "Timeline") <=> timelinePane state
     where
-        tabs = tab Timeline "1 Timeline" <+> txt "  " <+> tab Dependencies "2 Deps"
-        tab view label = withAttr attribute (txt label)
-            where
-                attribute
-                    | inspector state /= view = dimAttr
-                    | focus state == InspectorFocus = focusedTabAttr
-                    | otherwise = activeTabAttr
+        titleAttr = if timelineFocused state then focusAttr else headingAttr
+
+timelineFocused :: ViewState -> Bool
+timelineFocused state = focus state == TimelineFocus && isNothing (relationPreview state)
 
 timelinePane :: ViewState -> Widget Panel
 timelinePane state =
@@ -341,7 +317,7 @@ timelinePane state =
             height <- availHeight <$> getContext
             render $ case historyRows height state of
                 [] -> withAttr dimAttr (txt "Waiting for events")
-                rows -> viewport InspectorPane Vertical (vBox (map row rows))
+                rows -> viewport TimelinePane Vertical (vBox (map row rows))
         ]
     where
         position = positionLabel <> searchLabel
@@ -364,7 +340,7 @@ timelinePane state =
         needle = T.toCaseFold highlighted
         row (index, frame) =
             let active = index == cursor state
-                markerAttr = if focus state == InspectorFocus then focusAttr else headingAttr
+                markerAttr = if timelineFocused state then focusAttr else headingAttr
                 marker = withAttr markerAttr (txt (if active then "› " else "  "))
                 elapsedText = showText (traceMicros (record frame) `div` 1000) <> " ms"
                 timestamp =
@@ -435,75 +411,89 @@ markMatches needle line = mark 0 (ranges 0 (T.toCaseFold line)) (T.unpack line)
             where
                 next = offset + T.length (T.toCaseFold (T.singleton character))
 
-dependenciesPane :: ViewState -> Widget Panel
-dependenciesPane state =
-    case selectedStatement (currentSource state) of
-        Nothing -> txt "No statement at this step."
-        Just (snapshot, sid, Span start end) ->
-            let incoming = fromMaybe [] (lookup sid (snapshotEdges snapshot))
-                outgoing = [dependent | (dependent, deps) <- snapshotEdges snapshot, sid `elem` deps]
-                barriers = fromMaybe [] (lookup sid (snapshotBarriers snapshot))
-                slice = do
-                    (source, evidence) <- currentFrame state >>= frameSlice
-                    let root = sliceRoot evidence
-                    let reason
-                            | sid == root = "Slice root"
-                            | IntSet.notMember (unStatementId sid) (sliceKept evidence) = "Outside the recorded slice"
-                            | Just path <- retentionPath snapshot root sid =
-                                "Kept via " <> T.intercalate " → " (map statementLabel path)
-                            | otherwise = "Kept by additional roots or relaxed dependency policy"
-                    if snapshotId source == snapshotId snapshot
-                        then Just (sliceOrigin evidence <> " from " <> statementLabel root, reason)
-                        else Nothing
-                refinement =
-                    if snapshotRuntimeRefined snapshot
-                        then "Runtime-refined dependency analysis"
-                        else "Static dependency analysis"
-                summary =
-                    maybe [] (\(_, reason) -> [txtWrap reason]) slice
-                        ++ [txtWrap ("Requires  " <> briefIds incoming) | not (null incoming)]
-                        ++ [txtWrap ("Used by   " <> briefIds outgoing) | not (null outgoing)]
-                        ++ map briefBarrier (take 2 barriers)
-                        ++ [txt ("+" <> showText (length barriers - 2) <> " more barriers") | length barriers > 2]
-                detail =
-                    [ withAttr
-                        headingAttr
-                        (txt (statementLabel sid <> "  [" <> showText start <> "," <> showText end <> ")"))
-                    , txtWrap refinement
-                    , txtWrap ("Predecessors  " <> ids incoming)
-                    , txtWrap ("Successors    " <> ids outgoing)
-                    , padTop (Pad 1) (withAttr dimAttr (txt "Barriers"))
-                    ]
-                        ++ (if null barriers then [txt "None"] else map barrierWidget barriers)
-                        ++ [ padTop (Pad 1) (withAttr dimAttr (txt "Slice retention"))
-                           , txtWrap
-                                ( safeText
-                                    (maybe "No slice recorded for this snapshot" (\(origin, reason) -> origin <> "\n" <> reason) slice)
-                                )
-                           ]
-             in vBox $
-                    if inspectorDetails state
-                        then detail
-                        else
-                            withAttr headingAttr (txt (statementLabel sid))
-                                : if null summary then [txt "No dependencies or barriers recorded"] else summary
+relationsPreview :: StatementRelations -> Widget Panel
+relationsPreview relations =
+    padLeftRight 1 $
+        withAttr focusAttr (txt "Relations")
+            <=> Widget
+                Greedy
+                Greedy
+                ( do
+                    height <- availHeight <$> getContext
+                    let listHeight = min (length rows) (min 9 (max 2 (height `div` 2)))
+                    render $
+                        vBox
+                            [ vLimit listHeight (viewport RelationsPane Vertical (vBox rows))
+                            , hBorder
+                            , statementPreview relations
+                            ]
+                )
     where
-        selectedStatement (Just snapshot, _) = do
-            (sid, spanValue) <- case drop (statementCursor state) (snapshotStatements snapshot) of
-                item : _ -> Just item
-                [] -> Nothing
-            pure (snapshot, sid, spanValue)
-        selectedStatement _ = Nothing
-        ids [] = "—"
-        ids values = T.intercalate ", " (map statementLabel values)
-        briefIds values = ids (take 6 values) <> if length values > 6 then "  +" <> showText (length values - 6) else ""
-        briefBarrier (ScopedBarrier scope reason _) = txtWrap ("Barrier  " <> showText reason <> " · " <> showText scope)
-        barrierWidget (ScopedBarrier scope reason details) =
-            txtWrap (safeText (showText reason <> " · " <> showText scope <> maybe "" (" · " <>) details))
+        rows = relationRows relations
 
-retentionPath :: TraceSnapshot -> StatementId -> StatementId -> Maybe [StatementId]
-retentionPath snapshot root target = walk Set.empty (Seq.singleton (root, [root]))
+relationRows :: StatementRelations -> [Widget Panel]
+relationRows relations = concatMap section groups ++ [withAttr dimAttr (txt "No direct relations") | isolated]
     where
+        groups = relationGroups relations
+        isolated = isJust (relationCenter relations) && length groups == 1
+        snapshot = relationSource relations
+        result = resultStatementId snapshot
+        section (title, entries) = [withAttr dimAttr (txt title) | not (T.null title)] ++ map row entries
+        row (sid, spanValue) =
+            let selected = sid == fst (relationSelected relations)
+                center = Just sid == relationCenter relations
+                marker
+                    | selected = "› "
+                    | center = "• "
+                    | otherwise = "  "
+                snippet =
+                    T.unwords (T.words (decodeUtf8With lenientDecode (BS.take 160 (statementBytes snapshot spanValue))))
+                label = statementLabel sid <> (if result == Just sid then " result  " else "  ") <> safeText snippet
+                entry = oneLine (marker <> label)
+             in if selected
+                    then reportExtent SelectedRelation (withAttr focusAttr entry)
+                    else if center then withAttr headingAttr entry else entry
+
+statementPreview :: StatementRelations -> Widget Panel
+statementPreview relations =
+    withAttr headingAttr (txt ("SQL · " <> statementLabel sid))
+        <=> viewport RelationSQL Both (vBox (explanation ++ [sql] ++ details))
+    where
+        snapshot = relationSource relations
+        (sid, spanValue@(Span start _)) = relationSelected relations
+        line = BS.count 10 (BS.take start (unTraceBytes (snapshotSQL snapshot)))
+        sql = drawSql line IntMap.empty (statementBytes snapshot spanValue)
+        barriers = fromMaybe [] (lookup sid (snapshotBarriers snapshot))
+        explanation =
+            [ withAttr dimAttr (txt (sliceExplanation snapshot slice sid))
+            | Just slice <- [relationSlice relations]
+            ]
+        details =
+            [padTop (Pad 1) (withAttr dimAttr (txt "Barriers")) | not (null barriers)]
+                ++ map barrierWidget barriers
+        barrierWidget (ScopedBarrier scope reason note) =
+            txt (safeText (showText reason <> " · " <> showText scope <> maybe "" (" · " <>) note))
+
+statementBytes :: TraceSnapshot -> Span -> ByteString
+statementBytes snapshot (Span start end) =
+    BS.take (end - start) (BS.drop start (unTraceBytes (snapshotSQL snapshot)))
+
+sliceExplanation :: TraceSnapshot -> SliceRetention -> StatementId -> Text
+sliceExplanation snapshot slice sid
+    | sid == root = sliceSummary snapshot slice
+    | IntSet.notMember (unStatementId sid) (sliceKept slice) =
+        "Outside slice rooted at " <> statementLabel root
+    | sliceOrigin slice `elem` ["result-statement", "last-statement", "first-interesting-prefix"]
+    , Just path <- retentionPath snapshot slice sid =
+        "Kept via " <> T.intercalate " → " (map statementLabel path)
+    | otherwise = "Kept in slice rooted at " <> statementLabel root
+    where
+        root = sliceRoot slice
+
+retentionPath :: TraceSnapshot -> SliceRetention -> StatementId -> Maybe [StatementId]
+retentionPath snapshot slice target = walk Set.empty (Seq.singleton (root, [root]))
+    where
+        root = sliceRoot slice
         edges = Map.fromList (snapshotEdges snapshot)
         walk seen queue = case Seq.viewl queue of
             Seq.EmptyL -> Nothing
@@ -511,7 +501,8 @@ retentionPath snapshot root target = walk Set.empty (Seq.singleton (root, [root]
                 | sid == target -> Just (reverse path)
                 | Set.member sid seen -> walk seen rest
                 | otherwise ->
-                    let next = [(parent, parent : path) | parent <- Map.findWithDefault [] sid edges, Set.notMember parent seen]
+                    let next = [(parent, parent : path) | parent <- Map.findWithDefault [] sid edges, remaining parent]
+                        remaining parent = Set.notMember parent seen && IntSet.member (unStatementId parent) (sliceKept slice)
                      in walk (Set.insert sid seen) (rest <> Seq.fromList next)
 
 sliceSummary :: TraceSnapshot -> SliceRetention -> Text
@@ -531,8 +522,6 @@ palette =
         , (headingAttr, heading)
         , (focusAttr, focused)
         , (hunkAttr, V.defAttr `V.withForeColor` V.cyan)
-        , (activeTabAttr, V.defAttr `V.withStyle` V.underline)
-        , (focusedTabAttr, focused `V.withStyle` V.underline)
         , (searchMatchAttr, V.defAttr `V.withStyle` V.reverseVideo)
         , (removedAttr, V.defAttr `V.withForeColor` V.red)
         , (insertedAttr, V.defAttr `V.withForeColor` V.green)
@@ -546,8 +535,6 @@ headingAttr
     , dimAttr
     , focusAttr
     , hunkAttr
-    , activeTabAttr
-    , focusedTabAttr
     , searchMatchAttr
     , removedAttr
     , insertedAttr ::
@@ -556,8 +543,6 @@ headingAttr = attrName "heading"
 dimAttr = attrName "dim"
 focusAttr = attrName "focus"
 hunkAttr = attrName "hunk"
-activeTabAttr = attrName "activeTab"
-focusedTabAttr = attrName "focusedTab"
 searchMatchAttr = attrName "searchMatch"
 removedAttr = attrName "removed"
 insertedAttr = attrName "inserted"

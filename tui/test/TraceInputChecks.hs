@@ -14,6 +14,7 @@ import Occam.Metrics (FamilyTag (TagUnknown))
 import Occam.Trace (
     TraceBytes (..),
     TraceCandidate (..),
+    TraceEdit (..),
     TraceEvent (..),
     TraceExactDomain (..),
     TracePatch (..),
@@ -40,6 +41,7 @@ main =
             mapM_ checkExitDrain [0, 23]
             checkTimelineChanges
             checkSliceTimeline
+            checkRewritePreview
             checkSqlDiff
         ["append", tracePath, suffix] -> BL.readFile suffix >>= BL.appendFile tracePath
         _ -> die "Unexpected trace-input-test arguments"
@@ -131,7 +133,7 @@ checkSliceTimeline = do
                 0
                 (TraceBytes "SELECT 1;SELECT 2;SELECT 3;")
                 [(first, Span 0 9), (second, Span 9 18), (result, Span 18 27)]
-                []
+                [(first, []), (second, []), (result, [second])]
                 []
                 Nothing
                 False
@@ -168,6 +170,76 @@ checkSliceTimeline = do
         die "Timeline should summarize the accepted slice on its shrink row"
     unless (isNothing (rootAt 9)) $
         die "An incumbent with different SQL bytes should not inherit the last candidate's slice"
+    let opened = openRelationPreview state {cursor = 7, diffView = False}
+        removed = moveRelation 1 opened
+        preview = moveRelation 2 opened
+        centered = followRelation preview
+        describes f view = f <$> statementRelations view
+        group label = maybe [] (map fst) . lookup label . relationGroups
+    unless
+        ( describes (snapshotId . relationSource) opened == Just 0
+            && describes relationCenter opened == Just (Just result)
+            && describes (group "Removed") opened == Just [first]
+            && describes (group "Requires") opened == Just [second]
+            && describes (fst . relationSelected) removed == Just first
+        )
+        $ die "Slice preview should start at the root and expose removals from its actual source"
+    unless
+        ( describes relationCenter preview == Just (Just result)
+            && describes (fst . relationSelected) preview == Just second
+            && describes relationCenter centered == Just (Just second)
+            && describes (group "Used by") centered == Just [result]
+            && cursor centered == cursor opened
+        )
+        $ die "Previewing a dependency should hold the center until it is followed"
+    unless
+        (describes (snapshotId . relationSource) (openRelationPreview state {cursor = 9}) == Just 2)
+        $ die "A stale proposal should fall back to the actual incumbent in the relationship preview"
+    unless (isNothing (relationPreview (moveFrame 1 centered))) $
+        die "The relationship preview should close at the next trace step"
+
+checkRewritePreview :: IO ()
+checkRewritePreview = do
+    let first = StatementId 1
+        middle = StatementId 2
+        lastId = StatementId 3
+        source =
+            TraceSnapshot
+                0
+                (TraceBytes "SELECT 1;\nSELECT 2;\nSELECT 3;")
+                [(first, Span 0 8), (middle, Span 10 18), (lastId, Span 20 28)]
+                [(middle, [first]), (lastId, [middle])]
+                []
+                Nothing
+                False
+        edit start = TraceEdit (Span start (start + 1)) (TraceBytes "0")
+        candidate ident bytes patch = TraceCandidateQueued (TraceCandidate ident 0 TagUnknown "rewrite" patch bytes Nothing)
+        events =
+            [ TraceAnalysisSnapshot source
+            , candidate 1 29 (PatchSpanEdits [edit 17])
+            , candidate 2 29 (PatchSpanEdits [edit 27, edit 7])
+            , candidate 3 9 (PatchFullSQL (TraceBytes "SELECT 0;"))
+            ]
+        state = appendUpdate (TraceBatch (zipWith TraceRecord [0 ..] events)) (initialState False)
+        previewAt index = openRelationPreview state {cursor = index}
+        single = statementRelations (previewAt 1)
+        multiple = statementRelations (previewAt 2)
+        followed = statementRelations (followRelation (moveRelation 1 (previewAt 2)))
+        replacement = statementRelations (previewAt 3)
+        group label = maybe [] (map fst) . lookup label . relationGroups
+    unless
+        ( (relationCenter <$> single) == Just (Just middle)
+            && (group "Requires" <$> single) == Just [first]
+        )
+        $ die "A rewrite affecting one statement should open its direct relations"
+    unless
+        ( (relationCenter <$> multiple) == Just Nothing
+            && (group "Changed" <$> multiple) == Just [first, lastId]
+            && (relationCenter <$> followed) == Just (Just lastId)
+        )
+        $ die "A rewrite affecting several statements should offer the affected statements in source order"
+    unless ((group "Statements" <$> replacement) == Just [first, middle, lastId]) $
+        die "A full replacement should let the user choose a statement from the source"
 
 collectRecords :: BChan Update -> IO [TraceRecord]
 collectRecords channel =
