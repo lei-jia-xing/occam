@@ -10,11 +10,12 @@ import Data.ByteString.Char8 qualified as BSC
 import Data.Char (isSpace)
 import Data.List (isInfixOf, isPrefixOf, subsequences)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Occam.Core (
     BarrierReason (OpaqueTriggerBodyBarrier),
-    OracleOutcome (OracleAccepted),
+    OracleOutcome (OracleAccepted, OracleRejected),
     ScopedBarrier (barrierReason),
     StatementId (..),
  )
@@ -33,6 +34,7 @@ import Occam.Evaluation (
 import Occam.Oracle.Sqlite (generateSqliteContractTimeout, sqliteContractOracleTimeout)
 import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, dialectName, parseSQL)
 import Occam.Slicer (backwardSlice)
+import Occam.Trace
 import OracleChecks qualified
 import System.Directory (
     doesFileExist,
@@ -58,6 +60,7 @@ import System.Process (
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
+import TraceChecks (checkTrace)
 
 getOccamBinary :: IO FilePath
 getOccamBinary = resolveBinary "OCCAM_BIN" "occam"
@@ -420,7 +423,8 @@ tests :: TestTree
 tests =
     testGroup
         "CLI predicate contract"
-        [ testCase "CLI refuses rejected or signaled initial predicates" $
+        [ traceCliTests
+        , testCase "CLI refuses rejected or signaled initial predicates" $
             mapM_
                 ( \extra ->
                     mapM_
@@ -1422,3 +1426,108 @@ tests =
                     assertEqual "conflicting --config options must exit 2" (ExitFailure 2) confCode
                     assertBool "conflict error should mention ddmin-only" ("ddmin-only" `isInfixOf` confErr)
         ]
+
+traceCliTests :: TestTree
+traceCliTests =
+    testGroup
+        "Trace output"
+        [ testCase "config output preserves stdout and native slice analysis" $
+            withCLIInput "CREATE TABLE t(x); INSERT INTO t VALUES (5); CREATE TABLE spare(y); SELECT x FROM t;" $ \input _ ->
+                withCLIInput "" $ \tracePath _ ->
+                    withCLIInput (BSC.pack ("{\"trace_out\":" ++ show tracePath ++ "}")) $ \config _ -> do
+                        let args = [input, "-d", "sqlite", "--result-oracle", "--quiet"]
+                        (baseline, original, baselineErr) <- runOccamCLI args
+                        (code, output, err) <- runOccamCLI (args ++ ["--config", config])
+                        assertEqual baselineErr ExitSuccess baseline
+                        assertEqual err ExitSuccess code
+                        assertEqual "trace never changes reduced stdout" original output
+                        entries <- readTrace tracePath
+                        checkTrace (BSC.pack output) entries
+                        assertBool "recorded the native result statement" $
+                            or [isJust (snapshotResult snapshot) | TraceRecord _ (TraceAnalysisSnapshot snapshot) <- entries]
+                        assertBool "candidate contains original statement IDs" $
+                            or
+                                [isDeletion (candidatePatch candidate) | TraceRecord _ (TraceCandidateQueued candidate) <- entries]
+        , testCase "exact rewrite traces derive the accepted minimum from rejected SQL" $
+            withCLIInput "SELECT 12345, 67890;" $ \input outFile ->
+                withCLIInput "" $ \tracePath _ -> do
+                    let predicate = "sql=$(cat); [ \"$sql\" = 'SELECT 12345, 67890;' ] || [ \"$sql\" = 'SELECT 0, 1;' ]"
+                    (code, _, err) <-
+                        runOccamCLI
+                            [ input
+                            , "-d"
+                            , "sqlite"
+                            , "-c"
+                            , predicate
+                            , "--strategy"
+                            , "exact"
+                            , "--intra-statement"
+                            , "--out"
+                            , outFile
+                            , "--trace-out"
+                            , tracePath
+                            , "--quiet"
+                            ]
+                    assertEqual err ExitSuccess code
+                    expected <- BS.readFile outFile
+                    assertEqual "fixture optimum" "SELECT 0, 1;" expected
+                    entries <- readTrace tracePath
+                    checkTrace expected entries
+                    let snapshots =
+                            Map.fromList
+                                [(snapshotId snapshot, snapshot) | TraceRecord _ (TraceAnalysisSnapshot snapshot) <- entries]
+                        candidates =
+                            [ (candidateId proposal, (source, bytes, candidatePatch proposal))
+                            | TraceRecord _ (TraceCandidateQueued proposal) <- entries
+                            , Just source <- [Map.lookup (candidateSnapshotId proposal) snapshots]
+                            , Right bytes <- [applyTracePatch source (candidatePatch proposal)]
+                            ]
+                        rejected =
+                            Set.fromList
+                                [ bytes
+                                | TraceRecord _ (TraceCandidateRetired ident execution) <- entries
+                                , executionOutcome execution == Just OracleRejected
+                                , Just (_, bytes, _) <- [lookup ident candidates]
+                                ]
+                    assertBool "accepted local patch uses a rejected parent snapshot" $
+                        or
+                            [ Set.member (unTraceBytes (snapshotSQL source)) rejected
+                            | (_, (source, bytes, PatchSpanEdits _)) <- candidates
+                            , bytes == expected
+                            ]
+                    assertBool "rewrite bounds certify the final result" $
+                        TraceExactBound ExactReachableRewrites (BS.length expected) (BS.length expected)
+                            `elem` map traceEvent entries
+        , testCase "trace path collisions are rejected before writing files" $
+            withCLIInput "SELECT 1;" $ \input output -> do
+                let args = [input, "-d", "sqlite", "--result-oracle", "--quiet"]
+                forM_
+                    [ ["--trace-out", input]
+                    , ["--out", output, "--trace-out", output]
+                    , ["--stats", output, "--trace-out", output]
+                    , ["--trace-out", "-"]
+                    ]
+                    $ \options -> do
+                        (code, _, err) <- runOccamCLI (args ++ options)
+                        assertEqual err (ExitFailure 2) code
+                        assertEqual "input preserved" "SELECT 1;" =<< BS.readFile input
+                assertEqual "no outputs created" False =<< doesFileExist output
+        , testCase "rejected preflight writes a terminal trace status" $
+            withCLIInput "SELECT 1;" $ \input _ ->
+                withCLIInput "" $ \tracePath _ -> do
+                    (code, _, _) <-
+                        runOccamCLI [input, "-d", "sqlite", "-c", "false", "--trace-out", tracePath, "--quiet"]
+                    assertBool "preflight rejected" (code /= ExitSuccess)
+                    entries <- readTrace tracePath
+                    case reverse entries of
+                        TraceRecord _ (TraceRunFinished summary) : _ -> do
+                            assertEqual "terminal status" "preflight-failed" (resultStatus summary)
+                            assertEqual "no successful validation" False (resultValidationPassed summary)
+                        _ -> assertFailure "trace should include the failed preflight status"
+        ]
+    where
+        readTrace path = do
+            bytes <- BS.readFile path
+            either assertFailure pure (traverse decodeTraceLine (BSC.lines bytes))
+        isDeletion (PatchStatementDeletions _) = True
+        isDeletion _ = False

@@ -423,6 +423,7 @@ test-suite occam-test
     SyntaxAlignmentChecks.Differential
     SyntaxAlignmentChecks.Engine
     TestSupport
+    TraceChecks
 
   main-is: Spec.hs
   build-depends:
