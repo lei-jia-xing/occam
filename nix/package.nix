@@ -44,7 +44,7 @@ let
 in
 mkDerivation {
   pname = "occam";
-  version = "0.1.0"; # x-release-please-version
+  version = "0.1.1"; # x-release-please-version
   src = lib.fileset.toSource {
     root = ./..;
     fileset = lib.fileset.unions [

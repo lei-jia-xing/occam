@@ -6,8 +6,8 @@ The first release uses the SemVer tag `v0.1.0`. That historical commit still
 says `0.1.0.0` in Cabal, so its binary reports `Occam v0.1.0.0`. Do not retag
 it or create a four-component alias. For later releases, the version in Cabal
 and the Nix derivation matches the exact three-component tag without its
-leading `v`. The Release Please manifest records the previous release as
-`0.1.0`. The `simple` release strategy also updates the plain `version.txt`
+leading `v`. The Release Please manifest tracks the released version. The
+`simple` release strategy also updates the plain `version.txt`
 file; the executable still takes its version from Cabal.
 
 Merge the integration after the first GitHub release is published.
