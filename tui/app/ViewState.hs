@@ -5,8 +5,6 @@ module ViewState (
     Focus (..),
     Filter (..),
     InputMode (..),
-    Totals (..),
-    FamilyCost (..),
     CandidateState (..),
     World (..),
     Frame (..),
@@ -31,8 +29,6 @@ module ViewState (
     eventSearchText,
     timelineLabel,
     stageName,
-    candidateLabel,
-    compactFamilyLabel,
     showText,
 ) where
 
@@ -42,8 +38,6 @@ import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.List (find)
-import Data.Map.Strict (Map)
-import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Sequence (Seq)
 import Data.Sequence qualified as Seq
@@ -56,30 +50,11 @@ import Occam.Trace
 import System.Exit (ExitCode)
 
 data Update = TraceBatch ![TraceRecord] | InputEnded !(Maybe ExitCode) !(Maybe Text)
-data Inspector = Timeline | Dependencies | Metrics deriving (Eq, Show)
+data Inspector = Timeline | Dependencies deriving (Eq, Show)
 data Focus = SqlFocus | InspectorFocus deriving (Eq, Show)
 data Filter = Changes | All | Accepted | CertSkips | Window | Stage
     deriving (Eq, Show, Enum, Bounded)
 data InputMode = Browse | PendingG | SearchInput !Text | FilterMenu !Filter | HelpView
-
-data Totals = Totals
-    { physicalCalls :: !Int
-    , cacheHits :: !Int
-    , cacheJoins :: !Int
-    , certificateSkips :: !Int
-    , cancellations :: !Int
-    }
-    deriving (Eq, Show)
-
-data FamilyCost = FamilyCost
-    { familyTotals :: !Totals
-    , familyOracleTime :: !Int
-    , familyResetTime :: !Int
-    , familyTests :: !Int
-    , familyWins :: !Int
-    , familyBytes :: !Int
-    }
-    deriving (Eq, Show)
 
 data CandidateState = CandidateState
     { proposal :: !TraceCandidate
@@ -94,11 +69,8 @@ data World = World
     , incumbent :: !(Maybe Int)
     , proposals :: !(IntMap CandidateState)
     , lastProposal :: !(Maybe Int)
-    , totals :: !Totals
-    , costs :: !(Map FamilyTag FamilyCost)
-    , window :: !(Maybe (Int, IntMap (Seq Int)))
+    , physicalCalls :: !Int
     , bounds :: !(Maybe (TraceExactDomain, Int, Int))
-    , curve :: !(Seq (Int, Int))
     , retention :: !(IntMap (StatementId, Text, [StatementId]))
     , finalResult :: !(Maybe TraceRunResult)
     }
@@ -132,25 +104,20 @@ data ViewState = ViewState
     , keyMessage :: !(Maybe Text)
     }
 
-zeroTotals :: Totals
-zeroTotals = Totals 0 0 0 0 0
-
 emptyWorld :: World
 emptyWorld =
     World
-        Nothing
-        []
-        IntMap.empty
-        Nothing
-        IntMap.empty
-        Nothing
-        zeroTotals
-        Map.empty
-        Nothing
-        Nothing
-        Seq.empty
-        IntMap.empty
-        Nothing
+        { run = Nothing
+        , stages = []
+        , snapshots = IntMap.empty
+        , incumbent = Nothing
+        , proposals = IntMap.empty
+        , lastProposal = Nothing
+        , physicalCalls = 0
+        , bounds = Nothing
+        , retention = IntMap.empty
+        , finalResult = Nothing
+        }
 
 initialState :: Bool -> ViewState
 initialState isLive =
@@ -209,20 +176,9 @@ appendUpdate (TraceBatch batch) state
 
 applyEvent :: World -> TraceEvent -> World
 applyEvent before = \case
-    TraceRunStarted info -> before {run = Just info, curve = Seq.singleton (0, runInitialBytes info)}
+    TraceRunStarted info -> before {run = Just info}
     TraceAnalysisSnapshot snapshot -> before {snapshots = IntMap.insert (snapshotId snapshot) snapshot (snapshots before)}
-    TraceIncumbentChanged ident ->
-        let existing = incumbentSnapshot before
-            selected = IntMap.lookup ident (snapshots before)
-            next = before {incumbent = Just ident}
-            sized snapshot = BS.length (unTraceBytes (snapshotSQL snapshot))
-            saved = maybe 0 sized existing - maybe 0 sized selected
-         in case (existing, selected, lastProposal before >>= (\cid -> IntMap.lookup cid (proposals before))) of
-                (Just _, Just source, Just item)
-                    | saved > 0 ->
-                        let update cost = cost {familyWins = familyWins cost + 1, familyBytes = familyBytes cost + saved}
-                         in addCurve (sized source) (updateCost (candidateFamily (proposal item)) update next)
-                _ -> next
+    TraceIncumbentChanged ident -> before {incumbent = Just ident}
     TraceStageStarted name -> before {stages = name : stages before}
     TraceStageFinished name _ _ _ ->
         before
@@ -231,31 +187,20 @@ applyEvent before = \case
                 [] -> []
             }
     TraceExactBound domain lower upper -> before {bounds = Just (domain, lower, upper)}
-    TraceCandidateQueued candidate -> insertCandidate before candidate "queued"
+    TraceCandidateQueued candidate -> insertCandidate before candidate "queued" Nothing
     TraceCandidateEarlyRejected candidate reason us ->
-        let next = insertCandidate before candidate ("certificate " <> showText reason)
-            timed =
-                next
-                    { proposals =
-                        IntMap.adjust (\item -> item {elapsed = Just us}) (candidateId candidate) (proposals next)
-                    }
-            bump counts = counts {certificateSkips = certificateSkips counts + 1}
-         in updateCost
-                (candidateFamily candidate)
-                (\cost -> cost {familyTotals = bump (familyTotals cost)})
-                timed {totals = bump (totals timed)}
+        insertCandidate before candidate ("certificate " <> showText reason) (Just us)
     TraceCandidateRetired ident execution ->
         finishCandidate
             before
             ident
             (maybe "no verdict" verdictLabel (executionOutcome execution))
-            Nothing
             execution
     TraceSpeculationSettled ident settlement execution ->
         let detail = case executionOutcome execution of
                 Just verdict -> " / " <> verdictLabel verdict
                 Nothing -> ""
-         in finishCandidate before ident (settlementLabel settlement <> detail) (Just settlement) execution
+         in finishCandidate before ident (settlementLabel settlement <> detail) execution
     TraceExactCertificate {} -> before
     TraceSliceRetention ident root origin retained ->
         before {retention = IntMap.insert ident (root, origin, retained) (retention before)}
@@ -263,93 +208,37 @@ applyEvent before = \case
         before
             { finalResult = Just summary
             , stages = []
-            , totals =
-                (totals before)
-                    { physicalCalls = resultPhysicalCalls summary
-                    , cacheHits = resultCacheHits summary
-                    , cacheJoins = resultCacheJoins summary
-                    , cancellations = resultSpeculativeCancels summary
-                    }
+            , physicalCalls = resultPhysicalCalls summary
             }
 
-insertCandidate :: World -> TraceCandidate -> Text -> World
-insertCandidate before candidate label =
+insertCandidate :: World -> TraceCandidate -> Text -> Maybe Int -> World
+insertCandidate before candidate label elapsedMicros =
     before
-        { proposals = IntMap.insert ident (CandidateState candidate label Nothing) (proposals before)
+        { proposals = IntMap.insert ident (CandidateState candidate label elapsedMicros) (proposals before)
         , lastProposal = Just ident
-        , window = case candidatePosition candidate of
-            Nothing -> window before
-            Just (TracePosition group _ slot) ->
-                let slots = case window before of
-                        Just (oldGroup, oldSlots) | group == oldGroup -> oldSlots
-                        _ -> IntMap.empty
-                    append prior =
-                        let values = fromMaybe Seq.empty prior Seq.|> ident
-                         in Just (Seq.drop (max 0 (Seq.length values - 8)) values)
-                 in Just (group, IntMap.alter append slot slots)
         }
     where
         ident = candidateId candidate
 
-finishCandidate :: World -> Int -> Text -> Maybe TraceSettlement -> TraceExecution -> World
-finishCandidate before ident label settlement execution =
+finishCandidate :: World -> Int -> Text -> TraceExecution -> World
+finishCandidate before ident label execution =
     case IntMap.lookup ident (proposals before) of
         Nothing -> before
         Just previous ->
-            let next =
-                    before
-                        { proposals =
-                            IntMap.insert
-                                ident
-                                (previous {decision = label <> cacheLabel, elapsed = Just (executionElapsedMicros execution)})
-                                (proposals before)
-                        , lastProposal = Just ident
-                        , totals = bump (totals before)
-                        }
-                counted = updateCost (candidateFamily (proposal previous)) addExecution next
-             in if executionPhysical execution
-                    then
-                        maybe
-                            counted
-                            (\snapshot -> addCurve (BS.length (unTraceBytes (snapshotSQL snapshot))) counted)
-                            (incumbentSnapshot counted)
-                    else counted
+            before
+                { proposals =
+                    IntMap.insert
+                        ident
+                        (previous {decision = label <> cacheLabel, elapsed = Just (executionElapsedMicros execution)})
+                        (proposals before)
+                , lastProposal = Just ident
+                , physicalCalls = physicalCalls before + fromEnum (executionPhysical execution)
+                }
     where
         cacheLabel = case executionCache execution of
             TraceCacheHit -> " · hit"
             TraceCacheJoin -> " · join"
             _ -> ""
-        executionCost time
-            | executionPhysical execution = fromMaybe 0 (time execution)
-            | otherwise = 0
-        bump counts =
-            Totals
-                (physicalCalls counts + fromEnum (executionPhysical execution))
-                (cacheHits counts + fromEnum (executionCache execution == TraceCacheHit))
-                (cacheJoins counts + fromEnum (executionCache execution == TraceCacheJoin))
-                (certificateSkips counts)
-                ( cancellations counts
-                    + fromEnum (settlement == Just Canceled && executionCache execution == TraceCacheMiss)
-                )
-        addExecution cost =
-            cost
-                { familyTotals = bump (familyTotals cost)
-                , familyOracleTime = familyOracleTime cost + executionCost executionOracleMicros
-                , familyResetTime = familyResetTime cost + executionCost executionResetMicros
-                , familyTests =
-                    familyTests cost + fromEnum (isJust (executionOutcome execution) && isNothing settlement)
-                }
-
-updateCost :: FamilyTag -> (FamilyCost -> FamilyCost) -> World -> World
-updateCost family update before =
-    before
-        { costs =
-            Map.alter (Just . update . fromMaybe (FamilyCost zeroTotals 0 0 0 0 0)) family (costs before)
-        }
-
-addCurve :: Int -> World -> World
-addCurve bytes before =
-    before {curve = curve before Seq.|> (physicalCalls (totals before), bytes)}
 
 currentFrame :: ViewState -> Maybe Frame
 currentFrame state = Seq.lookup (cursor state) (frames state)

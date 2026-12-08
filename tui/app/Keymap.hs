@@ -52,7 +52,7 @@ shortcuts :: [Shortcut]
 shortcuts =
     [ Shortcut
         "j / k, ↓ / ↑"
-        "Select events in Timeline or statements in SQL. Scroll Deps and Metrics."
+        "Select events in Timeline or statements in SQL. Scroll Deps."
         (bind [V.KChar 'j', V.KDown] (moveFocused 1) ++ bind [V.KChar 'k', V.KUp] (moveFocused (-1)))
     , Shortcut
         "h / l, ← / →"
@@ -86,11 +86,10 @@ shortcuts =
             (modify (\s -> s {focus = if focus s == SqlFocus then InspectorFocus else SqlFocus}))
         )
     , Shortcut
-        "1 / 2 / 3"
-        "Focus Timeline, Deps, or Metrics."
+        "1 / 2"
+        "Focus Timeline or Deps."
         ( bind [V.KChar '1'] (selectInspector Timeline)
             ++ bind [V.KChar '2'] (selectInspector Dependencies)
-            ++ bind [V.KChar '3'] (selectInspector Metrics)
         )
     , Shortcut
         "/"
@@ -106,7 +105,7 @@ shortcuts =
         (bind [V.KChar 'f'] openFilter)
     , Shortcut
         "Enter"
-        "Toggle details in the focused Deps or Metrics pane."
+        "Toggle details in the focused Deps pane."
         (bind [V.KEnter] toggleInspectorDetails)
     , Shortcut
         "Space"
@@ -160,7 +159,7 @@ selectInspector tab = do
 toggleInspectorDetails :: Action
 toggleInspectorDetails = do
     state <- get
-    when (focus state == InspectorFocus && inspector state /= Timeline) $ do
+    when (focus state == InspectorFocus && inspector state == Dependencies) $ do
         put state {inspectorDetails = not (inspectorDetails state)}
         vScrollToBeginning (viewportScroll RightPane)
 
@@ -173,7 +172,7 @@ moveFocused amount = do
     case (focus state, inspector state) of
         (SqlFocus, _) -> selectStatement amount
         (InspectorFocus, Timeline) -> navigate (moveFrame amount)
-        (InspectorFocus, _) -> modify pausePlayback >> vScrollBy (viewportScroll RightPane) amount
+        (InspectorFocus, Dependencies) -> modify pausePlayback >> vScrollBy (viewportScroll RightPane) amount
 
 panSQL :: Int -> Action
 panSQL amount = do

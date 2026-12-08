@@ -6,13 +6,11 @@ import Brick.Widgets.Border (borderAttr, hBorder, vBorder)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isControl, isSpace)
-import Data.Foldable (toList)
 import Data.Function (on)
 import Data.IntMap.Strict qualified as IntMap
-import Data.List (groupBy, intersperse, sortOn)
+import Data.List (groupBy)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isNothing)
-import Data.Ord qualified as Ord
 import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -119,7 +117,7 @@ header state =
                         "  ·  "
                         [ initial <> showText bytes <> " B"
                         , countLabel (length (snapshotStatements snapshot)) "statement"
-                        , countLabel (physicalCalls (totals selected)) "oracle call"
+                        , countLabel (physicalCalls selected) "oracle call"
                         ]
         exact = case bounds selected of
             Nothing -> ""
@@ -163,9 +161,9 @@ footer state =
         moveHint = case (focus state, inspector state) of
             (SqlFocus, _) -> "j/k stmt  h/l pan"
             (InspectorFocus, Timeline) -> "j/k events"
-            (InspectorFocus, _) -> "j/k scroll"
+            (InspectorFocus, Dependencies) -> "j/k scroll"
         viewHint
-            | focus state == InspectorFocus && inspector state /= Timeline =
+            | focus state == InspectorFocus && inspector state == Dependencies =
                 if inspectorDetails state then "Enter summary" else "Enter details"
             | otherwise = "/ find"
         followHint
@@ -316,15 +314,9 @@ inspectorPane state =
                 , case inspector state of
                     Timeline -> timelinePane state
                     Dependencies -> viewport RightPane Vertical (dependenciesPane state)
-                    Metrics -> viewport RightPane Vertical (metricsPane state)
                 ]
     where
-        tabs =
-            hBox
-                ( intersperse
-                    (txt "  ")
-                    [tab Timeline "1 Timeline", tab Dependencies "2 Deps", tab Metrics "3 Metrics"]
-                )
+        tabs = tab Timeline "1 Timeline" <+> txt "  " <+> tab Dependencies "2 Deps"
         tab view label = withAttr attribute (txt label)
             where
                 attribute
@@ -494,112 +486,6 @@ retentionPath snapshot root target = walk Set.empty (Seq.singleton (root, [root]
 
 statementLabel :: StatementId -> Text
 statementLabel sid = "#" <> showText (unStatementId sid)
-
-metricsPane :: ViewState -> Widget Panel
-metricsPane state =
-    vBox (if inspectorDetails state then detail else summary)
-    where
-        selected = displayWorld state
-        byCalls = sortOn (Ord.Down . physicalCalls . familyTotals . snd) (Map.toList (costs selected))
-        topCosts = take 3 (filter ((> 0) . physicalCalls . familyTotals . snd) byCalls)
-        summary =
-            [txtWrap (T.intercalate "  ·  " activity) | not (null activity)]
-                ++ ( if null topCosts
-                        then [txt "No per-family calls recorded"]
-                        else withAttr dimAttr (tableRow "Top families" "Calls" "Saved") : map summaryCost topCosts
-                   )
-        activity =
-            [ showText count <> " " <> label
-            | (count, label) <- [(cacheHits counts, "cache hits"), (certificateSkips counts, "cert skips")]
-            , count > 0
-            ]
-        counts = totals selected
-        summaryCost (family, cost) =
-            tableRow (compactFamilyLabel family) (callsLabel cost) (savedLabel cost)
-        callsLabel = showText . physicalCalls . familyTotals
-        savedLabel cost = if familyBytes cost > 0 then showText (familyBytes cost) <> " B" else "—"
-        callsWidth = maximum (5 : map (T.length . callsLabel . snd) topCosts)
-        savedWidth = maximum (5 : map (T.length . savedLabel . snd) topCosts)
-        tableRow family calls saved =
-            txtWrap (safeText family)
-                <+> txt ("  " <> T.justifyRight callsWidth ' ' calls <> "  " <> T.justifyRight savedWidth ' ' saved)
-        detail =
-            [ withAttr dimAttr (txt "Incumbent bytes / physical oracle calls")
-            , txtWrap (sparkline selected)
-            , txtWrap oracleTotals
-            , padTop (Pad 1) (withAttr dimAttr (txt "Per family  ·  calls / wins / bytes saved"))
-            ]
-                ++ map costRow byCalls
-                ++ [padTop (Pad 1) (withAttr dimAttr (txt "Speculative window"))]
-                ++ windowRows
-                ++ maybe [] policyRows (run selected)
-        oracleTotals =
-            let Totals {..} = totals selected
-             in T.intercalate
-                    "  ·  "
-                    [ showText cacheHits <> " cache hits"
-                    , showText cacheJoins <> " joins"
-                    , showText certificateSkips <> " cert skips"
-                    , showText cancellations <> " cancels"
-                    ]
-        policyRows setup =
-            [ padTop (Pad 1) (withAttr dimAttr (txt "Search policy"))
-            , txtWrap (safeText (runSearchPolicy setup))
-            ]
-        costRow (family, FamilyCost {..}) =
-            let Totals {..} = familyTotals
-             in txtWrap
-                    ( safeText
-                        ( candidateLabel family
-                            <> "  "
-                            <> showText physicalCalls
-                            <> " / "
-                            <> showText familyWins
-                            <> " / "
-                            <> showText familyBytes
-                            <> " B   "
-                            <> showText familyOracleTime
-                            <> " µs oracle / "
-                            <> showText familyResetTime
-                            <> " µs reset  ·  "
-                            <> showText familyTests
-                            <> " verdicts  ·  "
-                            <> showText cacheHits
-                            <> " hit / "
-                            <> showText cacheJoins
-                            <> " join / "
-                            <> showText certificateSkips
-                            <> " cert / "
-                            <> showText cancellations
-                            <> " cancel"
-                        )
-                    )
-        windowRows
-            | maybe True ((<= 1) . runJobs) (run selected) = [txt "Set --jobs > 1 to see speculation."]
-            | Just (group, slots) <- window selected =
-                withAttr headingAttr (txt ("Window " <> showText group)) : map slotRow (IntMap.toAscList slots)
-            | otherwise = [txt "Waiting for a window."]
-        slotRow (slot, entries) =
-            txtWrap
-                ("slot " <> showText (slot + 1) <> "  ├─ " <> T.intercalate " ─ " (map segment (toList entries)))
-        segment ident = case IntMap.lookup ident (proposals selected) of
-            Nothing -> "—"
-            Just item ->
-                let ordinal = maybe "—" (showText . windowOrdinal) (candidatePosition (proposal item))
-                 in ordinal <> " " <> decision item <> maybe "" (\us -> " " <> showText us <> " µs") (elapsed item)
-
-sparkline :: World -> Text
-sparkline selected = case toList (curve selected) of
-    [] -> "—"
-    points@((_, initial) : _) ->
-        let values = reverse (take 30 (reverse points))
-            scale bytes = max 0 (min 7 (7 * bytes `div` max 1 initial))
-            glyph bytes = T.take 1 (T.drop (scale bytes) "▁▂▃▄▅▆▇█")
-            drawn = T.concat (map (glyph . snd) values)
-            summary = case Seq.viewr (curve selected) of
-                _ Seq.:> (calls, bytes) -> showText calls <> " calls / " <> showText bytes <> " B"
-                Seq.EmptyR -> ""
-         in drawn <> "  " <> summary
 
 palette :: AttrMap
 palette =
