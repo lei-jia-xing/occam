@@ -36,6 +36,12 @@ Goal: build an interactive terminal visualizer (~occam-tui~) to step through eve
 - [X] Verify ~cabal build --project-file=cabal.tui.project all~ and test ~occam-tui~ live ~run~ + ~replay~ across statement search, ~--intra-statement~, ~--strategy exact~, and ~--jobs > 1~ traces.
 - Verified with ShellCheck 0.12.0 and serial tests. All 1829 tests passed. Live and replay checks used a pseudo-terminal for statement search, syntax rewrites, both exact domains, and four-worker speculation.
 
+** DONE [#B] occam-tui SQL pane rendering performance on large inputs (Dev-Only)
+Goal: keep ~occam-tui~ responsive on multi-megabyte fuzz cases without changing what each pane shows or how its keys behave.
+- [X] **Cache the SQL panes** by source and candidate, snapshot analysis revision, or selected statement.
+- [X] **Render visible rows and columns** in ~SQL~ and ~RelationSQL~, with fixed line numbers and independent scroll positions.
+- [X] **Verify** with ~cabal build --project-file=cabal.tui.project all~, ~trace-input-test~, and terminal replay from 40×12 to 200×50. On a 4.09 MiB, 65,001-line trace at 100×24, the median of eight scrolls after warmup went from 1,687 ms to 24 ms.
+
 ** TODO [#A] Latest-grammar frontend alignment & built-in function modeling (no version axis)
 Goal: align the shared pure-Haskell frontend with the latest stable grammar of all six supported DBMSes (`postgresql`, `mysql`, `mariadb`, `sqlite`, `duckdb`, `clickhouse`), eliminate false parse and unknown-function/DDL barriers, keep inline pinned upstream doc/source anchors near dialect specs, and tie barrier scope strictly to semantic modeling coverage.
 - [X] Define `GrammarProfile` in `DialectProfile` (`src/Occam/Parser/Dialect.hs`) and derive `psGrammar` in `PState` (no runtime server-version axis), unifying `Support` (`Native` | `ParseOnly` | `Unsupported`) across statement, clause, and built-in capabilities.

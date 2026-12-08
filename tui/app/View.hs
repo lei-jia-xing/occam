@@ -3,31 +3,21 @@ module View (app) where
 
 import Brick hiding (on)
 import Brick.Widgets.Border (borderAttr, hBorder, vBorder)
-import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.Char (isControl, isSpace)
+import Data.Char (isSpace)
+import Data.Foldable (toList)
 import Data.Function (on)
-import Data.IntMap.Strict qualified as IntMap
-import Data.IntSet qualified as IntSet
 import Data.List (groupBy)
-import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.Sequence qualified as Seq
-import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8With)
 import Data.Text.Encoding.Error (lenientDecode)
 import Graphics.Vty qualified as V
 import Keymap (Panel (..), handleEvent, shortcutHelp)
-import Occam.Core (
-    BarrierScope (..),
-    ScopedBarrier (..),
-    Span (..),
-    StatementId (..),
- )
 import Occam.Trace
-import SqlDiff (DiffHunk (..), DiffKind (..), DiffRow (..), unifiedDiff)
+import SourceLines (LineKind (..), SourceLine (..), SourceView (..), safeText, sliceColumns)
 import Text.Wrap (defaultWrapSettings, wrapTextToLines)
 import ViewState
 
@@ -55,12 +45,15 @@ draw state =
     where
         panels = Widget Greedy Greedy $ do
             size <- getContext
-            let sql = maybe (sourcePane state) relationsPreview (statementRelations state)
+            let sql = maybe (sourcePane state) (relationsPreview state) (statementRelations state)
                 sidebar = timelineSidebar state
                 available = availWidth size
+                stackedHeight
+                    | availHeight size < 10 = 2
+                    | otherwise = min 8 (availHeight size `div` 3)
             render $
                 if available < 76
-                    then vBox [vLimit (min 8 (max 3 (availHeight size `div` 3))) sidebar, hBorder, sql]
+                    then vBox [vLimit stackedHeight sidebar, hBorder, sql]
                     else hBox [hLimit (min 38 (max 24 (available * 28 `div` 100))) sidebar, vBorder, sql]
 
 keyboardHelp :: Widget Panel
@@ -101,7 +94,7 @@ header state = padLeftRight 1 (statusLine <=> notice)
             | ended state = "Live ended"
             | following state = "Live"
             | otherwise = "Live paused"
-        progress = case incumbent selected >>= (\ident -> IntMap.lookup ident (snapshots selected)) of
+        progress = case incumbent selected >>= lookupSnapshot selected of
             Nothing -> ""
             Just snapshot ->
                 let bytes = BS.length (unTraceBytes (snapshotSQL snapshot))
@@ -130,7 +123,10 @@ displayWorld state
 footer :: ViewState -> Widget Panel
 footer state =
     padLeftRight 1 $ case inputMode state of
-        Browse -> hints (maybe browseHints (<> "  ·  ? keys") (keyMessage state))
+        Browse -> Widget Greedy Fixed $ do
+            width <- availWidth <$> getContext
+            let keys = if width < 58 then compactHints else browseHints
+            render (hints (maybe keys (<> "  ·  ? keys") (keyMessage state)))
         PendingG -> hints "g  ·  g first  Esc cancel"
         SearchInput draft ->
             vBox
@@ -145,6 +141,11 @@ footer state =
             T.intercalate
                 "  "
                 (paneHints ++ searchHint ++ followHint ++ ["? keys", "q quit"])
+        compactHints
+            | isJust (relationPreview state) = "j/k pick  Enter follow  Esc back"
+            | focus state == SqlFocus = "j/k scroll  p relations  Esc back"
+            | searchHighlighted state = "p relations  Esc clear  ? keys"
+            | otherwise = "j/k select  p relations  ? keys"
         paneHints
             | isJust (relationPreview state) = ["j/k preview", "Enter follow", "h/l pan", "Esc back"]
             | focus state == SqlFocus =
@@ -187,7 +188,7 @@ sourcePane state =
     padLeftRight 1 $
         vBox
             [ sqlHeading state title <+> withAttr dimAttr (oneLine detail)
-            , viewport SQL Both content
+            , content
             ]
     where
         (current, candidate) = currentSource state
@@ -209,14 +210,7 @@ sourcePane state =
                 "  ·  " <> eventLabel frame
             | Just result <- finalResult (currentWorld state) = "  ·  " <> safeText (resultMinimality result)
             | otherwise = ""
-        content = case current of
-            Nothing -> txt "Waiting for SQL"
-            Just snapshot ->
-                case candidate of
-                    Nothing -> drawSql 0 (statementMarkers snapshot) (unTraceBytes (snapshotSQL snapshot))
-                    Just meta -> case unifiedDiff snapshot (candidatePatch meta) of
-                        Right hunks -> drawDiff hunks
-                        Left err -> withAttr removedAttr (txtWrap (safeText (T.pack err)))
+        content = lineView SQL (sqlScroll state) (sqlSource state)
 
 sqlHeading :: ViewState -> Text -> Widget Panel
 sqlHeading state = withAttr titleAttr . txt
@@ -226,77 +220,44 @@ sqlHeading state = withAttr titleAttr . txt
             | focus state == SqlFocus = focusAttr
             | otherwise = headingAttr
 
-statementMarkers :: TraceSnapshot -> IntMap.IntMap [Text]
-statementMarkers snapshot = go 0 (BS.elemIndices 10 source) (snapshotStatements snapshot)
-    where
-        source = unTraceBytes (snapshotSQL snapshot)
-        barriers = Map.fromList (snapshotBarriers snapshot)
-        target = resultStatementId snapshot
-        go _ _ [] = IntMap.empty
-        go !line remaining ((sid, Span start _) : more) =
-            let (newlines, rest) = span (< start) remaining
-                currentLine = line + length newlines
-                badges = case Map.findWithDefault [] sid barriers of
-                    [] -> ""
-                    scopes | any ((== GlobalScope) . barrierScope) scopes -> " global"
-                    _ -> " scoped"
-                label = statementLabel sid <> (if target == Just sid then " result" else "") <> badges
-                remainingMarkers = go currentLine rest more
-             in if target == Just sid || not (T.null badges)
-                    then IntMap.insertWith (++) currentLine [label] remainingMarkers
-                    else remainingMarkers
+{- | Draw only the rows that fit and pan text past a fixed gutter, so a
+multi-megabyte source costs the same per frame as a screenful.
+-}
+lineView :: Panel -> (Int, Int) -> SourceView -> Widget Panel
+lineView name (top, left) view =
+    reportExtent name $ Widget Greedy Greedy $ do
+        context <- getContext
+        let height = availHeight context
+            width = availWidth context
+            rows = sourceLines view
+            firstRow = max 0 (min (Seq.length rows - height) top)
+            -- Skip measuring every row while the view is not panned.
+            firstColumn = if left <= 0 then 0 else max 0 (min (sourceWidth view - width) left)
+            onScreen = toList (Seq.take height (Seq.drop firstRow rows))
+        render (padRight Max (padBottom Max (vBox (map (sourceRow width firstColumn) onScreen))))
 
-drawSql :: Int -> IntMap.IntMap [Text] -> ByteString -> Widget Panel
-drawSql firstLine badges source =
-    vBox
-        [ drawStatementLine
-            (T.justifyRight 3 ' ' (showText (index + 1)) <> "  ")
-            (txt (safeText line))
-            (IntMap.findWithDefault [] index badges)
-        | (index, line) <- zip [firstLine ..] (T.splitOn "\n" (decodeUtf8With lenientDecode source))
-        ]
-
-drawDiff :: [DiffHunk] -> Widget Panel
-drawDiff [] = txt "No SQL changes"
-drawDiff hunks = vBox (map drawHunk hunks)
+sourceRow :: Int -> Int -> SourceLine -> Widget Panel
+sourceRow width left line
+    | T.null (lineGutter line) && T.null shown && T.null badges = txt " "
+    | otherwise =
+        withAttr dimAttr (txt (lineGutter line))
+            <+> withAttr' (txt shown)
+            <+> withAttr dimAttr (txt badges)
     where
-        width =
-            maximum
-                ( 3
-                    : [ T.length (showText (first + count))
-                      | hunk <- hunks
-                      , (first, count) <- [oldRange hunk, newRange hunk]
-                      ]
-                )
-        drawHunk hunk =
-            vBox $
-                withAttr
-                    hunkAttr
-                    (txt ("@@ -" <> rangeLabel (oldRange hunk) <> " +" <> rangeLabel (newRange hunk) <> " @@"))
-                    : map drawRow (hunkRows hunk)
-        rangeLabel (first, count)
-            | count == 0 = showText first <> ",0"
-            | count == 1 = showText (first + 1)
-            | otherwise = showText (first + 1) <> "," <> showText count
-        drawRow row =
-            let kind = diffKind row
-                lineNumber = if kind == Removed then oldLineIndex row else newLineIndex row
-                gutter = T.justifyRight width ' ' (showText (lineNumber + 1)) <> " "
-                (sign, highlight) = case kind of
-                    Context -> ("  ", id)
-                    Removed -> ("- ", withAttr removedAttr)
-                    Inserted -> ("+ ", withAttr insertedAttr)
-                contents = highlight (txt (sign <> safeText (decodeUtf8With lenientDecode (lineBytes row))))
-                line = drawStatementLine gutter contents []
-             in if hasNewline row
-                    then line
-                    else line <=> padLeft (Pad (width + 4)) (withAttr dimAttr (txt "\\ No newline at end of file"))
-
-drawStatementLine :: Text -> Widget Panel -> [Text] -> Widget Panel
-drawStatementLine numbers contents markers =
-    withAttr dimAttr (txt (" " <> numbers)) <+> contents <+> gutter
-    where
-        gutter = if null markers then emptyWidget else withAttr dimAttr (txt ("  " <> T.intercalate " " markers))
+        columns = width - textWidth (lineGutter line)
+        shown = sliceColumns left columns (lineText line)
+        badges
+            | T.null (lineBadges line) = ""
+            | otherwise =
+                let remaining = lineTextWidth line - left
+                 in sliceColumns (max 0 (-remaining)) (columns - max 0 remaining) (lineBadges line)
+        withAttr' = case lineKind line of
+            PlainLine -> id
+            NoteLine -> withAttr dimAttr
+            HunkLine -> withAttr hunkAttr
+            RemovedLine -> withAttr removedAttr
+            InsertedLine -> withAttr insertedAttr
+            ErrorLine -> withAttr removedAttr
 
 timelineSidebar :: ViewState -> Widget Panel
 timelineSidebar state =
@@ -411,8 +372,8 @@ markMatches needle line = mark 0 (ranges 0 (T.toCaseFold line)) (T.unpack line)
             where
                 next = offset + T.length (T.toCaseFold (T.singleton character))
 
-relationsPreview :: StatementRelations -> Widget Panel
-relationsPreview relations =
+relationsPreview :: ViewState -> StatementRelations -> Widget Panel
+relationsPreview state relations =
     padLeftRight 1 $
         withAttr focusAttr (txt "Relations")
             <=> Widget
@@ -420,13 +381,14 @@ relationsPreview relations =
                 Greedy
                 ( do
                     height <- availHeight <$> getContext
-                    let listHeight = min (length rows) (min 9 (max 2 (height `div` 2)))
+                    let compact = height < 6
+                        listHeight = if compact then 1 else min (length rows) (min 9 (height `div` 2))
                     render $
                         vBox
-                            [ vLimit listHeight (viewport RelationsPane Vertical (vBox rows))
-                            , hBorder
-                            , statementPreview relations
-                            ]
+                            ( [vLimit listHeight (viewport RelationsPane Vertical (vBox rows))]
+                                ++ [hBorder | not compact]
+                                ++ [statementPreview (not compact) state relations]
+                            )
                 )
     where
         rows = relationRows relations
@@ -454,63 +416,13 @@ relationRows relations = concatMap section groups ++ [withAttr dimAttr (txt "No 
                     then reportExtent SelectedRelation (withAttr focusAttr entry)
                     else if center then withAttr headingAttr entry else entry
 
-statementPreview :: StatementRelations -> Widget Panel
-statementPreview relations =
-    withAttr headingAttr (txt ("SQL · " <> statementLabel sid))
-        <=> viewport RelationSQL Both (vBox (explanation ++ [sql] ++ details))
-    where
-        snapshot = relationSource relations
-        (sid, spanValue@(Span start _)) = relationSelected relations
-        line = BS.count 10 (BS.take start (unTraceBytes (snapshotSQL snapshot)))
-        sql = drawSql line IntMap.empty (statementBytes snapshot spanValue)
-        barriers = fromMaybe [] (lookup sid (snapshotBarriers snapshot))
-        explanation =
-            [ withAttr dimAttr (txt (sliceExplanation snapshot slice sid))
-            | Just slice <- [relationSlice relations]
-            ]
-        details =
-            [padTop (Pad 1) (withAttr dimAttr (txt "Barriers")) | not (null barriers)]
-                ++ map barrierWidget barriers
-        barrierWidget (ScopedBarrier scope reason note) =
-            txt (safeText (showText reason <> " · " <> showText scope <> maybe "" (" · " <>) note))
-
-statementBytes :: TraceSnapshot -> Span -> ByteString
-statementBytes snapshot (Span start end) =
-    BS.take (end - start) (BS.drop start (unTraceBytes (snapshotSQL snapshot)))
-
-sliceExplanation :: TraceSnapshot -> SliceRetention -> StatementId -> Text
-sliceExplanation snapshot slice sid
-    | sid == root = sliceSummary snapshot slice
-    | IntSet.notMember (unStatementId sid) (sliceKept slice) =
-        "Outside slice rooted at " <> statementLabel root
-    | sliceOrigin slice `elem` ["result-statement", "last-statement", "first-interesting-prefix"]
-    , Just path <- retentionPath snapshot slice sid =
-        "Kept via " <> T.intercalate " → " (map statementLabel path)
-    | otherwise = "Kept in slice rooted at " <> statementLabel root
-    where
-        root = sliceRoot slice
-
-retentionPath :: TraceSnapshot -> SliceRetention -> StatementId -> Maybe [StatementId]
-retentionPath snapshot slice target = walk Set.empty (Seq.singleton (root, [root]))
-    where
-        root = sliceRoot slice
-        edges = Map.fromList (snapshotEdges snapshot)
-        walk seen queue = case Seq.viewl queue of
-            Seq.EmptyL -> Nothing
-            (sid, path) Seq.:< rest
-                | sid == target -> Just (reverse path)
-                | Set.member sid seen -> walk seen rest
-                | otherwise ->
-                    let next = [(parent, parent : path) | parent <- Map.findWithDefault [] sid edges, remaining parent]
-                        remaining parent = Set.notMember parent seen && IntSet.member (unStatementId parent) (sliceKept slice)
-                     in walk (Set.insert sid seen) (rest <> Seq.fromList next)
-
-sliceSummary :: TraceSnapshot -> SliceRetention -> Text
-sliceSummary snapshot slice =
-    rootLabel <> statementLabel root <> " · " <> sliceRatio snapshot slice <> " kept"
-    where
-        root = sliceRoot slice
-        rootLabel = if resultStatementId snapshot == Just root then "Result " else "Root "
+statementPreview :: Bool -> ViewState -> StatementRelations -> Widget Panel
+statementPreview showHeading state relations =
+    vBox $
+        [ withAttr headingAttr (txt ("SQL · " <> statementLabel (fst (relationSelected relations))))
+        | showHeading
+        ]
+            ++ [maybe emptyWidget (lineView RelationSQL (relationScroll state)) (relationSourceView state)]
 
 palette :: AttrMap
 palette =
@@ -546,11 +458,3 @@ hunkAttr = attrName "hunk"
 searchMatchAttr = attrName "searchMatch"
 removedAttr = attrName "removed"
 insertedAttr = attrName "inserted"
-
-safeText :: Text -> Text
-safeText = T.concatMap $ \c -> case c of
-    '\t' -> "    "
-    '\n' -> "\n"
-    _
-        | isControl c -> "�"
-        | otherwise -> T.singleton c

@@ -4,12 +4,12 @@ import Brick.BChan (BChan, newBChan, readBChan, writeBChan)
 import Control.Monad (unless, when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
-import Data.Foldable (for_)
+import Data.Foldable (for_, toList)
 import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Int (Int64)
 import Data.Maybe (isNothing)
 import Data.Text qualified as T
-import Occam.Core (Span (..), StatementId (..))
+import Occam.Core (ResultStatement (..), Span (..), StatementId (..))
 import Occam.Metrics (FamilyTag (TagUnknown))
 import Occam.Trace (
     TraceBytes (..),
@@ -24,6 +24,7 @@ import Occam.Trace (
     TraceSnapshot (..),
     encodeTraceLine,
  )
+import SourceLines (SourceLine (..), SourceView (..), sliceColumns)
 import SqlDiffChecks (checkSqlDiff)
 import System.Environment (getArgs, getExecutablePath)
 import System.Exit (die)
@@ -42,6 +43,7 @@ main =
             checkTimelineChanges
             checkSliceTimeline
             checkRewritePreview
+            checkSourceWindow
             checkSqlDiff
         ["append", tracePath, suffix] -> BL.readFile suffix >>= BL.appendFile tracePath
         _ -> die "Unexpected trace-input-test arguments"
@@ -240,6 +242,24 @@ checkRewritePreview = do
         $ die "A rewrite affecting several statements should offer the affected statements in source order"
     unless ((group "Statements" <$> replacement) == Just [first, middle, lastId]) $
         die "A full replacement should let the user choose a statement from the source"
+
+checkSourceWindow :: IO ()
+checkSourceWindow = do
+    unless (sliceColumns 3 2 "ab界c" == " c" && T.null (sliceColumns 0 1 "界c")) $
+        die "Windowed SQL should preserve column positions when clipping a wide character"
+    unless (sliceColumns 1 1 "a\x0301\&b" == "b" && sliceColumns 0 1 "a\x0301\&b" == "a\x0301") $
+        die "Windowed SQL should keep combining marks with visible characters"
+    let original =
+            TraceSnapshot 0 (TraceBytes "SELECT 1;") [(StatementId 1, Span 0 8)] [] [] Nothing False
+        refined = original {snapshotResult = Just (ResultStatement 1 0)}
+        events = [TraceAnalysisSnapshot original, TraceIncumbentChanged 0, TraceAnalysisSnapshot refined]
+        initial =
+            refreshSource (appendUpdate (TraceBatch (zipWith TraceRecord [0 ..] events)) (initialState False))
+        after = refreshSource initial {cursor = 2}
+        before = refreshSource after {cursor = 1}
+        badges = map lineBadges . toList . sourceLines . sqlSource
+    unless (badges initial == [""] && badges after == ["  #1 result"] && badges before == [""]) $
+        die "Full SQL should refresh cached badges when the trace republishes the same snapshot"
 
 collectRecords :: BChan Update -> IO [TraceRecord]
 collectRecords channel =

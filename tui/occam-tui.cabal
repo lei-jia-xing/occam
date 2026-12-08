@@ -31,6 +31,7 @@ common trace-input
     temporary,
     text,
     time,
+    vty >=6.1 && <7,
 
 executable occam-tui
   import: trace-input
@@ -38,6 +39,7 @@ executable occam-tui
   hs-source-dirs: app
   other-modules:
     Keymap
+    SourceLines
     SqlDiff
     TraceInput
     View
@@ -46,7 +48,6 @@ executable occam-tui
   build-tool-depends: occam:occam
   build-depends:
     optparse-applicative,
-    vty >=6.1 && <7,
     vty-crossplatform >=0.4 && <0.6,
     word-wrap,
 
@@ -64,6 +65,7 @@ test-suite trace-input-test
     test
 
   other-modules:
+    SourceLines
     SqlDiff
     SqlDiffChecks
     TraceInput

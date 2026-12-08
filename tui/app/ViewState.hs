@@ -14,6 +14,7 @@ module ViewState (
     appendUpdate,
     currentFrame,
     currentWorld,
+    lookupSnapshot,
     currentSource,
     historyRows,
     moveFrame,
@@ -39,25 +40,42 @@ module ViewState (
     changeReason,
     stageName,
     showText,
+    refreshSource,
+    sqlSource,
+    relationSourceView,
+    statementBytes,
+    sliceSummary,
 ) where
 
 import Control.Applicative ((<|>))
 import Control.Monad (guard)
+import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.List (elemIndex, find)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Sequence (Seq)
 import Data.Sequence qualified as Seq
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Occam.Core (OracleOutcome (..), ResultStatement (..), Span (..), StatementId (..))
+import Occam.Core (
+    BarrierScope (..),
+    OracleOutcome (..),
+    ResultStatement (..),
+    ScopedBarrier (..),
+    Span (..),
+    StatementId (..),
+ )
 import Occam.Facts (editCategoryName)
 import Occam.Metrics (FamilyTag (..))
 import Occam.Trace
+import SourceLines
+import SqlDiff (unifiedDiff)
 import System.Exit (ExitCode)
 
 data Update = TraceBatch ![TraceRecord] | InputEnded !(Maybe ExitCode) !(Maybe Text)
@@ -100,7 +118,7 @@ data StatementRelations = StatementRelations
 data World = World
     { run :: !(Maybe TraceRun)
     , stages :: ![Text]
-    , snapshots :: !(IntMap TraceSnapshot)
+    , snapshots :: !(IntMap (Int, TraceSnapshot))
     , incumbent :: !(Maybe Int)
     , proposals :: !(IntMap CandidateState)
     , lastProposal :: !(Maybe Int)
@@ -135,7 +153,17 @@ data ViewState = ViewState
     , searchHighlighted :: !Bool
     , inputMode :: !InputMode
     , keyMessage :: !(Maybe Text)
+    , sourceCache :: !(SourceKey, SourceView)
+    -- ^ SQL pane lines for the selected source snapshot and candidate.
+    , relationCache :: !(Maybe ((Int, StatementId), SourceView))
+    , sqlScroll :: !(Int, Int)
+    -- ^ First visible row and column of the SQL pane.
+    , relationScroll :: !(Int, Int)
+    -- ^ First visible row and column of the Relations SQL preview.
     }
+
+data SourceKey = WaitingForSQL | SnapshotSource !Int !(Maybe Int) | CandidateSource !Int !Int
+    deriving (Eq)
 
 emptyWorld :: World
 emptyWorld =
@@ -173,7 +201,125 @@ initialState isLive =
         , searchHighlighted = False
         , inputMode = Browse
         , keyMessage = Nothing
+        , sourceCache = (WaitingForSQL, buildSqlSource (Nothing, Nothing))
+        , relationCache = Nothing
+        , sqlScroll = (0, 0)
+        , relationScroll = (0, 0)
         }
+
+-- | Rebuild the cached lines when the selected content changes.
+refreshSource :: ViewState -> ViewState
+refreshSource state = state {sourceCache = sql, relationCache = relations}
+    where
+        source = currentSource state
+        key = case source of
+            (Just snapshot, Just candidate) -> CandidateSource (snapshotId snapshot) (candidateId candidate)
+            (Just snapshot, Nothing) ->
+                -- The same bytes can acquire new result and barrier annotations during replay.
+                let ident = snapshotId snapshot
+                 in SnapshotSource ident (fst <$> IntMap.lookup ident (snapshots (currentWorld state)))
+            _ -> WaitingForSQL
+        sql
+            | key == fst (sourceCache state) = sourceCache state
+            | otherwise = (key, buildSqlSource source)
+        relationKey = (cursor state,) . previewSelection <$> relationPreview state
+        relations
+            | relationKey == (fst <$> relationCache state) = relationCache state
+            | Just selected <- relationKey = (selected,) . buildRelationSource <$> statementRelations state
+            | otherwise = Nothing
+
+sqlSource :: ViewState -> SourceView
+sqlSource = snd . sourceCache
+
+relationSourceView :: ViewState -> Maybe SourceView
+relationSourceView = fmap snd . relationCache
+
+buildSqlSource :: (Maybe TraceSnapshot, Maybe TraceCandidate) -> SourceView
+buildSqlSource = \case
+    (Nothing, _) -> sourceView [plainLine PlainLine "Waiting for SQL"]
+    (Just snapshot, Nothing) -> sourceView (codeLines 0 (statementMarkers snapshot) (unTraceBytes (snapshotSQL snapshot)))
+    (Just snapshot, Just candidate) -> sourceView $ case unifiedDiff snapshot (candidatePatch candidate) of
+        Right hunks -> diffLines hunks
+        Left err -> map (plainLine ErrorLine . safeText) (T.lines (T.pack err))
+
+statementMarkers :: TraceSnapshot -> IntMap [Text]
+statementMarkers snapshot = go 0 (BS.elemIndices 10 source) (snapshotStatements snapshot)
+    where
+        source = unTraceBytes (snapshotSQL snapshot)
+        barriers = Map.fromList (snapshotBarriers snapshot)
+        target = resultStatementId snapshot
+        go _ _ [] = IntMap.empty
+        go !line remaining ((sid, Span start _) : more) =
+            let (newlines, rest) = span (< start) remaining
+                currentLine = line + length newlines
+                badges = case Map.findWithDefault [] sid barriers of
+                    [] -> ""
+                    scopes | any ((== GlobalScope) . barrierScope) scopes -> " global"
+                    _ -> " scoped"
+                label = statementLabel sid <> (if target == Just sid then " result" else "") <> badges
+                remainingMarkers = go currentLine rest more
+             in if target == Just sid || not (T.null badges)
+                    then IntMap.insertWith (++) currentLine [label] remainingMarkers
+                    else remainingMarkers
+
+-- | Explanation, SQL, and barriers for the statement selected in Relations.
+buildRelationSource :: StatementRelations -> SourceView
+buildRelationSource relations = sourceView (explanation ++ sql ++ details)
+    where
+        snapshot = relationSource relations
+        (sid, spanValue@(Span start _)) = relationSelected relations
+        line = BS.count 10 (BS.take start (unTraceBytes (snapshotSQL snapshot)))
+        sql = codeLines line IntMap.empty (statementBytes snapshot spanValue)
+        barriers = fromMaybe [] (lookup sid (snapshotBarriers snapshot))
+        explanation =
+            [ plainLine NoteLine (sliceExplanation snapshot slice sid)
+            | Just slice <- [relationSlice relations]
+            ]
+        details =
+            [entry | not (null barriers), entry <- [plainLine PlainLine "", plainLine NoteLine "Barriers"]]
+                ++ concatMap barrierLines barriers
+        barrierLines (ScopedBarrier scope reason note) =
+            map
+                (plainLine PlainLine)
+                (T.splitOn "\n" (safeText (showText reason <> " · " <> showText scope <> maybe "" (" · " <>) note)))
+
+statementBytes :: TraceSnapshot -> Span -> ByteString
+statementBytes snapshot (Span start end) =
+    BS.take (end - start) (BS.drop start (unTraceBytes (snapshotSQL snapshot)))
+
+sliceExplanation :: TraceSnapshot -> SliceRetention -> StatementId -> Text
+sliceExplanation snapshot slice sid
+    | sid == root = sliceSummary snapshot slice
+    | IntSet.notMember (unStatementId sid) (sliceKept slice) =
+        "Outside slice rooted at " <> statementLabel root
+    | sliceOrigin slice `elem` ["result-statement", "last-statement", "first-interesting-prefix"]
+    , Just path <- retentionPath snapshot slice sid =
+        "Kept via " <> T.intercalate " → " (map statementLabel path)
+    | otherwise = "Kept in slice rooted at " <> statementLabel root
+    where
+        root = sliceRoot slice
+
+retentionPath :: TraceSnapshot -> SliceRetention -> StatementId -> Maybe [StatementId]
+retentionPath snapshot slice target = walk (Set.singleton root) (Seq.singleton (root, [root]))
+    where
+        root = sliceRoot slice
+        edges = Map.fromList (snapshotEdges snapshot)
+        walk seen queue = case Seq.viewl queue of
+            Seq.EmptyL -> Nothing
+            (sid, path) Seq.:< rest
+                | sid == target -> Just (reverse path)
+                | otherwise ->
+                    let next = [(parent, parent : path) | parent <- Map.findWithDefault [] sid edges, remaining parent]
+                        remaining parent = Set.notMember parent seen && IntSet.member (unStatementId parent) (sliceKept slice)
+                        visited = foldl' (\known (parent, _) -> Set.insert parent known) seen next
+                     in walk visited (rest <> Seq.fromList next)
+
+sliceSummary :: TraceSnapshot -> SliceRetention -> Text
+sliceSummary snapshot slice =
+    rootLabel <> statementLabel root <> " · " <> sliceRatio snapshot slice <> " kept"
+    where
+        root = sliceRoot slice
+        rootLabel = if resultStatementId snapshot == Just root then "Result " else "Root "
 
 appendUpdate :: Update -> ViewState -> ViewState
 appendUpdate (InputEnded code message) state =
@@ -188,7 +334,7 @@ appendUpdate (TraceBatch batch) state
     where
         append current entry =
             let previous = tailWorld current
-                next = applyEvent previous (traceEvent entry)
+                next = applyEvent index previous (traceEvent entry)
                 shrink = isJust (incumbent previous) && incumbent next /= incumbent previous
                 firstIncumbent = isNothing (incumbent previous) && isJust (incumbent next)
                 index = Seq.length (frames current)
@@ -205,10 +351,11 @@ appendUpdate (TraceBatch batch) state
                     , parkOnInitial = parkOnInitial current && not firstIncumbent
                     }
 
-applyEvent :: World -> TraceEvent -> World
-applyEvent before = \case
+applyEvent :: Int -> World -> TraceEvent -> World
+applyEvent index before = \case
     TraceRunStarted info -> before {run = Just info}
-    TraceAnalysisSnapshot snapshot -> before {snapshots = IntMap.insert (snapshotId snapshot) snapshot (snapshots before)}
+    TraceAnalysisSnapshot snapshot ->
+        before {snapshots = IntMap.insert (snapshotId snapshot) (index, snapshot) (snapshots before)}
     TraceIncumbentChanged ident -> before {incumbent = Just ident}
     TraceStageStarted name -> before {stages = name : stages before}
     TraceStageFinished name _ _ _ ->
@@ -260,7 +407,7 @@ insertCandidate before candidate label elapsedMicros =
             let sourceId = candidateSnapshotId candidate
             evidence <- IntMap.lookup sourceId (retention before)
             guard (candidateOrigin candidate == sliceOrigin evidence)
-            source <- IntMap.lookup sourceId (snapshots before)
+            source <- lookupSnapshot before sourceId
             let kept = statementIds (map fst (snapshotStatements source)) `IntSet.difference` statementIds removed
             guard (kept == sliceKept evidence)
             pure evidence
@@ -295,17 +442,20 @@ currentWorld :: ViewState -> World
 currentWorld state = maybe emptyWorld world (currentFrame state)
 
 incumbentSnapshot :: World -> Maybe TraceSnapshot
-incumbentSnapshot before = incumbent before >>= (\ident -> IntMap.lookup ident (snapshots before))
+incumbentSnapshot before = incumbent before >>= lookupSnapshot before
+
+lookupSnapshot :: World -> Int -> Maybe TraceSnapshot
+lookupSnapshot at ident = snd <$> IntMap.lookup ident (snapshots at)
 
 currentSource :: ViewState -> (Maybe TraceSnapshot, Maybe TraceCandidate)
 currentSource state
     | diffView state
     , Just item <- currentFrame state >>= candidateFor =
         let candidate = proposal item
-         in (IntMap.lookup (candidateSnapshotId candidate) (snapshots selected), Just candidate)
+         in (lookupSnapshot selected (candidateSnapshotId candidate), Just candidate)
     | diffView state
     , Just sourceId <- currentFrame state >>= eventSource =
-        (IntMap.lookup sourceId (snapshots selected), Nothing)
+        (lookupSnapshot selected sourceId, Nothing)
     | otherwise = (incumbentSnapshot selected, Nothing)
     where
         selected = currentWorld state
@@ -338,13 +488,13 @@ frameSlice frame = case traceEvent (record frame) of
         guard (candidateMatchesFrame frame snapshot candidate)
         pure (snapshot, evidence)
     where
-        source ident = IntMap.lookup ident (snapshots (world frame))
+        source = lookupSnapshot (world frame)
 
 -- An incumbent update does not carry a candidate ID.
 candidateMatchesFrame :: Frame -> TraceSnapshot -> TraceCandidate -> Bool
 candidateMatchesFrame frame snapshot candidate = case traceEvent (record frame) of
     TraceIncumbentChanged ident ->
-        case IntMap.lookup ident (snapshots (world frame)) of
+        case lookupSnapshot (world frame) ident of
             Just accepted ->
                 applyTracePatch snapshot (candidatePatch candidate) == Right (unTraceBytes (snapshotSQL accepted))
             Nothing -> False
@@ -614,7 +764,7 @@ timelineLabel Changes frame = case traceEvent (record frame) of
                 maybe
                     "—"
                     ((<> " B") . showText . BS.length . unTraceBytes . snapshotSQL)
-                    (IntMap.lookup ident (snapshots (world frame)))
+                    (lookupSnapshot (world frame) ident)
          in T.justifyRight 6 ' ' bytes
                 <> "  "
                 <> if acceptedShrink frame then changeSummary else "Initial SQL"
@@ -668,7 +818,7 @@ eventLabel frame = case traceEvent (record frame) of
     where
         renderCandidate item =
             let candidate = proposal item
-                delta = case IntMap.lookup (candidateSnapshotId candidate) (snapshots (world frame)) of
+                delta = case lookupSnapshot (world frame) (candidateSnapshotId candidate) of
                     Nothing -> ""
                     Just source ->
                         "  Δ" <> showText (candidateBytes candidate - BS.length (unTraceBytes (snapshotSQL source))) <> " B"

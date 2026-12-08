@@ -5,9 +5,11 @@ import Brick
 import Control.Monad (unless, when)
 import Data.Char (isControl)
 import Data.Maybe (fromMaybe, isJust)
+import Data.Sequence qualified as Seq
 import Data.Text (Text)
 import Data.Text qualified as T
 import Graphics.Vty qualified as V
+import SourceLines (SourceView (..))
 import ViewState
 
 data Panel
@@ -31,12 +33,15 @@ shortcutHelp :: [(Text, Text)]
 shortcutHelp = [(keys, description) | Shortcut keys description _ <- shortcuts]
 
 handleEvent :: BrickEvent Panel Update -> EventM Panel ViewState ()
-handleEvent (AppEvent update) = do
+handleEvent event = dispatch event >> modify refreshSource
+
+dispatch :: BrickEvent Panel Update -> EventM Panel ViewState ()
+dispatch (AppEvent update) = do
     previous <- get
     let state = appendUpdate update previous
     put state
     when (following state && cursor state /= cursor previous) revealSelection
-handleEvent (VtyEvent (V.EvKey key modifiers)) = do
+dispatch (VtyEvent (V.EvKey key modifiers)) = do
     state <- get
     let pressed = (key, modifiers)
     case inputMode state of
@@ -49,10 +54,10 @@ handleEvent (VtyEvent (V.EvKey key modifiers)) = do
         SearchInput draft -> editSearch draft pressed
         FilterMenu choice -> chooseFilter choice pressed
         HelpView -> helpKey pressed
-handleEvent (VtyEvent (V.EvResize _ _)) = do
+dispatch (VtyEvent (V.EvResize _ _)) = do
     revealSelection
     makeVisible SelectedFilter
-handleEvent _ = pure ()
+dispatch _ = pure ()
 
 keymap :: [(KeyPress, Action)]
 keymap = concat [bindings | Shortcut _ _ bindings <- shortcuts]
@@ -142,9 +147,7 @@ setInputMode mode = modify (\state -> state {inputMode = mode})
 
 navigate :: (ViewState -> ViewState) -> Action
 navigate update = do
-    modify (\state -> (update state) {relationPreview = Nothing})
-    hScrollToBeginning (viewportScroll SQL)
-    vScrollToBeginning (viewportScroll SQL)
+    modify (\state -> (update state) {relationPreview = Nothing, sqlScroll = (0, 0)})
     vScrollToBeginning (viewportScroll TimelinePane)
     makeVisible SelectedEvent
 
@@ -155,9 +158,7 @@ revealSelection = do
 
 previewStatement :: (ViewState -> ViewState) -> Action
 previewStatement update = do
-    modify update
-    hScrollToBeginning (viewportScroll RelationSQL)
-    vScrollToBeginning (viewportScroll RelationSQL)
+    modify (\state -> (update state) {relationScroll = (0, 0)})
     makeVisible SelectedRelation
 
 toggleRelations :: Action
@@ -195,7 +196,7 @@ moveFocused amount = do
     case focusedViewport state of
         RelationSQL -> previewStatement (moveRelation amount)
         TimelinePane -> navigate (moveFrame amount)
-        panel -> modify pausePlayback >> vScrollBy (viewportScroll panel) amount
+        panel -> modify pausePlayback >> scrollPane panel amount 0
 
 panSQL :: Int -> Action
 panSQL amount = do
@@ -203,7 +204,7 @@ panSQL amount = do
     let panel = focusedViewport state
     when (panel /= TimelinePane) $ do
         modify pausePlayback
-        hScrollBy (viewportScroll panel) amount
+        scrollPane panel 0 amount
 
 focusEdge :: Direction -> Action
 focusEdge direction = do
@@ -213,12 +214,12 @@ focusEdge direction = do
         RelationSQL -> previewStatement (moveRelation (if direction == Up then minBound else maxBound))
         panel -> do
             modify pausePlayback
-            let scroll = viewportScroll panel
-            if direction == Up then vScrollToBeginning scroll else vScrollToEnd scroll
+            rows <- gets (maybe 0 (Seq.length . sourceLines) . paneSource panel)
+            scrollPane panel (if direction == Up then negate rows else rows) 0
 
 pageLines :: Panel -> Direction -> Int -> EventM Panel ViewState Int
 pageLines panel direction divisor = do
-    height <- maybe 1 (snd . _vpSize) <$> lookupViewport panel
+    height <- snd <$> paneSize panel
     let linesPerPage = max 1 (height `div` divisor)
     pure (if direction == Up then negate linesPerPage else linesPerPage)
 
@@ -229,7 +230,7 @@ pageFocused direction divisor = do
     amount <- pageLines panel direction divisor
     case panel of
         TimelinePane -> navigate (moveFrame amount)
-        _ -> modify pausePlayback >> vScrollBy (viewportScroll panel) amount
+        _ -> modify pausePlayback >> scrollPane panel amount 0
 
 toggleFollow :: Action
 toggleFollow = do
@@ -305,3 +306,37 @@ helpKey = \case
             setInputMode Browse
             state <- get
             when (following state) revealSelection
+
+-- | SQL panes draw a window of rows themselves, so their scroll offsets live in 'ViewState'.
+windowed :: Panel -> Bool
+windowed panel = panel == SQL || panel == RelationSQL
+
+paneSource :: Panel -> ViewState -> Maybe SourceView
+paneSource SQL state = Just (sqlSource state)
+paneSource RelationSQL state = relationSourceView state
+paneSource _ _ = Nothing
+
+paneSize :: Panel -> EventM Panel ViewState (Int, Int)
+paneSize panel
+    | windowed panel = maybe (1, 1) extentSize <$> lookupExtent panel
+    | otherwise = maybe (1, 1) _vpSize <$> lookupViewport panel
+
+-- | Scroll by rows and columns, keeping the last row and widest line reachable.
+scrollPane :: Panel -> Int -> Int -> Action
+scrollPane panel rows columns
+    | windowed panel = do
+        (width, height) <- paneSize panel
+        modify $ \state -> fromMaybe state $ do
+            source <- paneSource panel state
+            let (top, left) = if panel == SQL then sqlScroll state else relationScroll state
+                lastRow = max 0 (Seq.length (sourceLines source) - height)
+                lastColumn = max 0 (sourceWidth source - width)
+                adjust limit offset delta = clamp 0 limit (clamp 0 limit offset + delta)
+                moved =
+                    ( if rows == 0 then top else adjust lastRow top rows
+                    , if columns == 0 then left else adjust lastColumn left columns
+                    )
+            pure $ if panel == SQL then state {sqlScroll = moved} else state {relationScroll = moved}
+    | otherwise = do
+        vScrollBy (viewportScroll panel) rows
+        hScrollBy (viewportScroll panel) columns
