@@ -1,9 +1,8 @@
--- | Brick renderer and keyboard controls.
+-- | Brick renderer for the trace visualizer.
 module View (app) where
 
 import Brick
 import Brick.Widgets.Border (borderAttr, hBorder, vBorder)
-import Control.Monad (when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isControl)
@@ -20,6 +19,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8With)
 import Data.Text.Encoding.Error (lenientDecode)
 import Graphics.Vty qualified as V
+import Keymap (Panel (..), handleEvent, shortcutHelp)
 import Occam.Core (
     BarrierScope (..),
     ResultStatement (..),
@@ -29,8 +29,6 @@ import Occam.Core (
  )
 import Occam.Trace
 import ViewState
-
-data Panel = SQL | RightPane | SelectedStatement | SelectedEvent deriving (Eq, Ord, Show)
 
 app :: App ViewState Update Panel
 app =
@@ -42,95 +40,19 @@ app =
         , appAttrMap = const palette
         }
 
-handleEvent :: BrickEvent Panel Update -> EventM Panel ViewState ()
-handleEvent (AppEvent update) = do
-    modify (appendUpdate update)
-    state <- get
-    when (following state) revealSelection
-handleEvent (VtyEvent (V.EvKey key modifiers)) = do
-    state <- get
-    if editing state
-        then editFilter key modifiers
-        else case (key, modifiers) of
-            (V.KChar 'q', []) -> halt
-            (V.KChar 'c', [V.MCtrl]) -> halt
-            (V.KRight, []) -> navigate (moveFrame 1)
-            (V.KLeft, []) -> navigate (moveFrame (-1))
-            (V.KChar 'n', []) -> navigate (moveFrame 1)
-            (V.KChar 'p', []) -> navigate (moveFrame (-1))
-            (V.KChar 'J', []) -> navigate (moveAccepted 1)
-            (V.KChar 'K', []) -> navigate (moveAccepted (-1))
-            (V.KEnter, []) -> navigate (moveAccepted 1)
-            (V.KChar '[', []) -> navigate (moveStage (-1))
-            (V.KChar ']', []) -> navigate (moveStage 1)
-            (V.KUp, []) -> selectStatement (-1)
-            (V.KDown, []) -> selectStatement 1
-            (V.KChar ' ', []) ->
-                if following state then modify (\s -> s {following = False}) else navigate followEnd
-            (V.KChar 'f', []) -> navigate followEnd
-            (V.KChar '/', []) -> modify (\s -> s {editing = True, following = False})
-            (V.KChar 'v', []) -> navigate (\s -> s {diffView = not (diffView s), statementCursor = 0})
-            (V.KChar '1', []) -> selectInspector Timeline
-            (V.KChar '2', []) -> selectInspector Dependencies
-            (V.KChar '3', []) -> selectInspector Metrics
-            (V.KPageDown, []) -> vScrollPage (viewportScroll SQL) Down
-            (V.KPageUp, []) -> vScrollPage (viewportScroll SQL) Up
-            (V.KChar 'h', []) -> hScrollBy (viewportScroll SQL) (-12)
-            (V.KChar 'l', []) -> hScrollBy (viewportScroll SQL) 12
-            (V.KChar 'g', []) -> vScrollBy (viewportScroll RightPane) (-5)
-            (V.KChar 'G', []) -> vScrollBy (viewportScroll RightPane) 5
-            _ -> pure ()
-handleEvent (VtyEvent (V.EvResize _ _)) = revealSelection
-handleEvent _ = pure ()
-
-navigate :: (ViewState -> ViewState) -> EventM Panel ViewState ()
-navigate update = do
-    modify update
-    vScrollToBeginning (viewportScroll SQL)
-    vScrollToBeginning (viewportScroll RightPane)
-    revealSelection
-
-revealSelection :: EventM Panel ViewState ()
-revealSelection = do
-    makeVisible SelectedStatement
-    makeVisible SelectedEvent
-
-selectStatement :: Int -> EventM Panel ViewState ()
-selectStatement direction = do
-    modify (moveStatement direction)
-    makeVisible SelectedStatement
-
-selectInspector :: Inspector -> EventM Panel ViewState ()
-selectInspector tab = do
-    modify (\state -> state {inspector = tab})
-    vScrollToBeginning (viewportScroll RightPane)
-    makeVisible SelectedEvent
-
-editFilter :: V.Key -> [V.Modifier] -> EventM Panel ViewState ()
-editFilter key modifiers = case (key, modifiers) of
-    (V.KEsc, []) -> modify (\state -> state {editing = False})
-    (V.KEnter, []) -> modify (\state -> state {editing = False})
-    (V.KBS, []) -> modify (\state -> state {query = T.dropEnd 1 (query state)})
-    (V.KChar 'u', [V.MCtrl]) -> modify (\state -> state {query = ""})
-    (V.KChar '\t', []) -> modify cycleFilter
-    (V.KBackTab, []) -> modify cycleFilter
-    (V.KChar character, [])
-        | not (isControl character) ->
-            modify (\state -> state {query = T.snoc (query state) character})
-    _ -> pure ()
-    where
-        cycleFilter state =
-            state
-                { filterMode = if filterMode state == maxBound then minBound else succ (filterMode state)
-                , filterStage = stageName <$> currentFrame state
-                }
-
 draw :: ViewState -> Widget Panel
 draw state =
     vBox
         [ header state
         , hBorder
-        , Widget Greedy Greedy $ do
+        , case inputMode state of
+            HelpView -> keyboardHelp
+            _ -> panels
+        , hBorder
+        , footer state
+        ]
+    where
+        panels = Widget Greedy Greedy $ do
             size <- getContext
             let sql = sourcePane state
                 right = inspectorPane state
@@ -139,9 +61,21 @@ draw state =
                 if available < 90
                     then vBox [vLimit ((availHeight size - 1) `div` 2) sql, hBorder, right]
                     else hBox [hLimit (available * 56 `div` 100) sql, vBorder, right]
-        , hBorder
-        , footer state
-        ]
+
+keyboardHelp :: Widget Panel
+keyboardHelp =
+    padLeftRight 1 $
+        vBox
+            [ withAttr headingAttr (txt "Keyboard shortcuts")
+            , viewport HelpPane Vertical (vBox (map row shortcutHelp))
+            ]
+    where
+        row (keys, description) = Widget Greedy Fixed $ do
+            width <- availWidth <$> getContext
+            render $
+                if width < 40
+                    then txtWrap (keys <> "  ·  " <> description)
+                    else withAttr headingAttr (txt (T.justifyLeft 20 ' ' keys)) <+> txtWrap description
 
 header :: ViewState -> Widget Panel
 header state =
@@ -200,38 +134,64 @@ domainLabel ExactReachableRewrites = "rewrite bound"
 
 footer :: ViewState -> Widget Panel
 footer state =
-    padLeftRight 1 $
-        if editing state
-            then
-                vBox
-                    [ withAttr headingAttr (txt "/ ") <+> txtWrap (safeText (query state) <> "▏")
-                    , withAttr dimAttr (txtWrap ("Tab  " <> filterLabel state <> "   Enter apply   Esc close"))
-                    ]
-            else
-                withAttr
-                    dimAttr
-                    (txtWrap ("←/→ step  J/K shrink  ↑/↓ stmt  " <> followKey <> "  / filter  v view  q quit"))
+    padLeftRight 1 $ case inputMode state of
+        Browse -> hints (maybe browseHints (<> "  ·  F1 keys") (keyMessage state))
+        PendingG -> hints "g  ·  g first  Esc cancel"
+        SearchInput draft ->
+            vBox
+                [ withAttr headingAttr (txt "/ ") <+> txtWrap (safeText draft <> "▏")
+                , hints "Enter find  Esc cancel  Ctrl-u clear"
+                ]
+        FilterMenu _ -> hints "j/k select  Enter apply  Esc cancel"
+        HelpView -> hints "j/k scroll  Ctrl-d/u half page  Esc back"
     where
-        followKey
-            | live state && following state && not (ended state) = "Space pause"
-            | otherwise = "f latest"
+        hints = withAttr dimAttr . txtWrap
+        browseHints =
+            T.intercalate
+                "  "
+                ([moveHint, "J/K shrink", "Tab focus", "/ find"] ++ followHint ++ ["F1 keys", "q quit"])
+        moveHint = case (focus state, inspector state) of
+            (SqlFocus, _) -> "j/k stmt  h/l pan"
+            (InspectorFocus, Timeline) -> "j/k events"
+            (InspectorFocus, _) -> "j/k scroll"
+        followHint
+            | live state && not (ended state) = [if following state then "Space pause" else "Space follow"]
+            | otherwise = []
 
-filterLabel :: ViewState -> Text
-filterLabel state = case filterMode state of
+filterLabel :: Filter -> Text
+filterLabel = \case
     All -> "All events"
     Accepted -> "Accepted"
     CertSkips -> "Certificate skips"
     Window -> "Speculation"
-    Stage -> maybe "Stage" ("Stage · " <>) (filterStage state)
+    Stage -> "Current stage"
+
+filterPane :: Filter -> ViewState -> Widget Panel
+filterPane selected state =
+    vBox
+        [ withAttr headingAttr (txt "Filter events")
+        , viewport FilterPane Vertical (vBox (map option [minBound .. maxBound]))
+        ]
+    where
+        stage = maybe "" ((" · " <>) . stageName) (currentFrame state)
+        option choice =
+            let label = safeText (filterLabel choice <> if choice == Stage then stage else "")
+             in if choice == selected
+                    then reportExtent SelectedFilter (withAttr headingAttr (txtWrap ("› " <> label)))
+                    else txtWrap ("  " <> label)
 
 sourcePane :: ViewState -> Widget Panel
 sourcePane state =
     padLeftRight 1 $
         vBox
-            [ withAttr headingAttr (txt "SQL") <+> withAttr dimAttr (txt title)
+            [ sqlHeading <+> withAttr dimAttr (txt title)
             , viewport SQL Both content
             ]
     where
+        sqlHeading = case inputMode state of
+            FilterMenu _ -> txt "SQL"
+            _ | focus state == SqlFocus -> withAttr headingAttr (txt "SQL")
+            _ -> txt "SQL"
         (current, candidate) = currentSource state
         title
             | Just _ <- candidate = "  Candidate diff"
@@ -333,14 +293,16 @@ splitSqlRows = go []
 
 inspectorPane :: ViewState -> Widget Panel
 inspectorPane state =
-    padLeftRight 1 $
-        vBox
-            [ tabs
-            , case inspector state of
-                Timeline -> timelinePane state
-                Dependencies -> viewport RightPane Vertical (dependenciesPane state)
-                Metrics -> viewport RightPane Vertical (metricsPane state)
-            ]
+    padLeftRight 1 $ case inputMode state of
+        FilterMenu choice -> filterPane choice state
+        _ ->
+            vBox
+                [ tabs
+                , case inspector state of
+                    Timeline -> timelinePane state
+                    Dependencies -> viewport RightPane Vertical (dependenciesPane state)
+                    Metrics -> viewport RightPane Vertical (metricsPane state)
+                ]
     where
         tabs =
             hBox
@@ -348,13 +310,20 @@ inspectorPane state =
                     (txt "  ")
                     [tab Timeline "1 Timeline", tab Dependencies "2 Deps", tab Metrics "3 Metrics"]
                 )
-        tab view label = withAttr (if inspector state == view then activeTabAttr else dimAttr) (txt label)
+        tab view label = withAttr attribute (txt label)
+            where
+                attribute
+                    | inspector state /= view = dimAttr
+                    | focus state == InspectorFocus = focusedTabAttr
+                    | otherwise = activeTabAttr
 
 timelinePane :: ViewState -> Widget Panel
 timelinePane state =
     vBox
         [ withAttr dimAttr (txtWrap (safeText position))
-        , viewport RightPane Vertical (vBox (map row (historyRows 8 state)))
+        , Widget Greedy Greedy $ do
+            height <- availHeight <$> getContext
+            render (viewport RightPane Vertical (vBox (map row (historyRows height state))))
         ]
     where
         position
@@ -364,8 +333,11 @@ timelinePane state =
                     <> " / "
                     <> showText (Seq.length (frames state))
                     <> "  ·  "
-                    <> filterLabel state
+                    <> activeFilter
                     <> if T.null (query state) then "" else "  /" <> query state
+        activeFilter = case filterMode state of
+            Stage -> maybe (filterLabel Stage) ("Stage · " <>) (filterStage state)
+            mode -> filterLabel mode
         row (index, frame) =
             let active = index == cursor state
                 marker = withAttr headingAttr (txt (if active then "› " else "  "))
@@ -533,7 +505,8 @@ palette =
         [ (borderAttr, muted)
         , (dimAttr, muted)
         , (headingAttr, heading)
-        , (activeTabAttr, heading `V.withStyle` V.underline)
+        , (activeTabAttr, V.defAttr `V.withStyle` V.underline)
+        , (focusedTabAttr, heading `V.withStyle` V.underline)
         , (retainedAttr, V.defAttr)
         , (removedAttr, V.defAttr `V.withForeColor` V.red)
         , (insertedAttr, V.defAttr `V.withForeColor` V.green)
@@ -545,6 +518,7 @@ palette =
 headingAttr
     , dimAttr
     , activeTabAttr
+    , focusedTabAttr
     , retainedAttr
     , removedAttr
     , insertedAttr ::
@@ -552,6 +526,7 @@ headingAttr
 headingAttr = attrName "heading"
 dimAttr = attrName "dim"
 activeTabAttr = attrName "activeTab"
+focusedTabAttr = attrName "focusedTab"
 retainedAttr = attrName "retained"
 removedAttr = attrName "removed"
 insertedAttr = attrName "inserted"

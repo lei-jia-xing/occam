@@ -36,6 +36,7 @@ executable occam-tui
   main-is: Main.hs
   hs-source-dirs: app
   other-modules:
+    Keymap
     TraceInput
     View
     ViewState

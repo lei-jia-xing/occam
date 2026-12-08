@@ -2,7 +2,9 @@
 module ViewState (
     Update (..),
     Inspector (..),
+    Focus (..),
     Filter (..),
+    InputMode (..),
     Totals (..),
     FamilyCost (..),
     CandidateState (..),
@@ -16,11 +18,14 @@ module ViewState (
     currentSource,
     historyRows,
     moveFrame,
+    moveToEdge,
     moveAccepted,
     moveStage,
     moveStatement,
     followEnd,
-    matches,
+    pausePlayback,
+    searchFrames,
+    applyFilter,
     candidateFor,
     eventLabel,
     stageName,
@@ -48,7 +53,9 @@ import System.Exit (ExitCode)
 
 data Update = TraceBatch ![TraceRecord] | InputEnded !(Maybe ExitCode) !(Maybe Text)
 data Inspector = Timeline | Dependencies | Metrics deriving (Eq, Show)
+data Focus = SqlFocus | InspectorFocus deriving (Eq, Show)
 data Filter = All | Accepted | CertSkips | Window | Stage deriving (Eq, Show, Enum, Bounded)
+data InputMode = Browse | PendingG | SearchInput !Text | FilterMenu !Filter | HelpView
 
 data Totals = Totals
     { physicalCalls :: !Int
@@ -104,15 +111,18 @@ data ViewState = ViewState
     , statementCursor :: !Int
     , live :: !Bool
     , following :: !Bool
+    , parkOnInitial :: !Bool
     , ended :: !Bool
     , exitCode :: !(Maybe ExitCode)
     , problem :: !(Maybe Text)
     , inspector :: !Inspector
+    , focus :: !Focus
     , diffView :: !Bool
     , filterMode :: !Filter
     , filterStage :: !(Maybe Text)
     , query :: !Text
-    , editing :: !Bool
+    , inputMode :: !InputMode
+    , keyMessage :: !(Maybe Text)
     }
 
 zeroTotals :: Totals
@@ -138,21 +148,25 @@ emptyWorld =
 initialState :: Bool -> ViewState
 initialState isLive =
     ViewState
-        Seq.empty
-        emptyWorld
-        0
-        0
-        isLive
-        isLive
-        False
-        Nothing
-        Nothing
-        Timeline
-        True
-        All
-        Nothing
-        ""
-        False
+        { frames = Seq.empty
+        , tailWorld = emptyWorld
+        , cursor = 0
+        , statementCursor = 0
+        , live = isLive
+        , following = isLive
+        , parkOnInitial = not isLive
+        , ended = False
+        , exitCode = Nothing
+        , problem = Nothing
+        , inspector = Timeline
+        , focus = InspectorFocus
+        , diffView = True
+        , filterMode = All
+        , filterStage = Nothing
+        , query = ""
+        , inputMode = Browse
+        , keyMessage = Nothing
+        }
 
 appendUpdate :: Update -> ViewState -> ViewState
 appendUpdate (InputEnded code message) state =
@@ -171,8 +185,13 @@ appendUpdate (TraceBatch batch) state
                 shrink = isJust (incumbent previous) && incumbent next /= incumbent previous
                 firstIncumbent = isNothing (incumbent previous) && isJust (incumbent next)
                 history = frames current Seq.|> Frame entry next shrink
-                parked = if firstIncumbent && cursor current == 0 then Seq.length history - 1 else cursor current
-             in current {frames = history, tailWorld = next, cursor = parked}
+                parked = if firstIncumbent && parkOnInitial current then Seq.length history - 1 else cursor current
+             in current
+                    { frames = history
+                    , tailWorld = next
+                    , cursor = parked
+                    , parkOnInitial = parkOnInitial current && not firstIncumbent
+                    }
 
 applyEvent :: World -> TraceEvent -> World
 applyEvent before = \case
@@ -361,25 +380,21 @@ stageName frame = case traceEvent (record frame) of
     TraceStageFinished name _ _ _ -> name
     _ -> fromMaybe "setup" (listToMaybe (stages (world frame)))
 
-matches :: ViewState -> Frame -> Bool
-matches state frame =
-    matchesMode
-        && T.toCaseFold (query state) `T.isInfixOf` T.toCaseFold (eventLabel frame <> " " <> stageName frame)
-    where
-        matchesMode = case filterMode state of
-            All -> True
-            Accepted -> acceptedShrink frame
-            CertSkips -> case traceEvent (record frame) of
-                TraceCandidateEarlyRejected {} -> True
-                TraceExactCertificate {} -> True
-                _ -> False
-            Window ->
-                maybe False ((> 1) . runJobs) (run (world frame))
-                    && maybe False (isJust . candidatePosition . proposal) (candidateFor frame)
-            Stage -> Just (stageName frame) == filterStage state
+matchesFilter :: ViewState -> Frame -> Bool
+matchesFilter state frame = case filterMode state of
+    All -> True
+    Accepted -> acceptedShrink frame
+    CertSkips -> case traceEvent (record frame) of
+        TraceCandidateEarlyRejected {} -> True
+        TraceExactCertificate {} -> True
+        _ -> False
+    Window ->
+        maybe False ((> 1) . runJobs) (run (world frame))
+            && maybe False (isJust . candidatePosition . proposal) (candidateFor frame)
+    Stage -> Just (stageName frame) == filterStage state
 
 historyRows :: Int -> ViewState -> [(Int, Frame)]
-historyRows radius state = before ++ here ++ after
+historyRows height state = before ++ here ++ after
     where
         index = cursor state
         history = frames state
@@ -387,39 +402,100 @@ historyRows radius state = before ++ here ++ after
         later = Seq.drop (index + 1) history
         before =
             reverse $
-                take radius $
-                    filter (matches state . snd) $
+                take (max 1 (height `div` 3)) $
+                    filter (matchesFilter state . snd) $
                         zip [index - 1, index - 2 ..] (toList (Seq.reverse earlier))
-        after = take radius $ filter (matches state . snd) $ zip [index + 1 ..] (toList later)
+        after = take height $ filter (matchesFilter state . snd) $ zip [index + 1 ..] (toList later)
         here = maybe [] (pure . (index,)) (currentFrame state)
 
 moveFrame, moveAccepted, moveStage :: Int -> ViewState -> ViewState
-moveFrame direction state = jump direction (matches state) state
+moveFrame count state =
+    selectFrame target state
+    where
+        eligible = filter (frameMatches state (matchesFilter state)) (positionsFromCursor count state)
+        target = listToMaybe (reverse (take (abs count) eligible))
 moveAccepted direction = jump direction acceptedShrink
 moveStage direction = jump direction $ \frame -> case traceEvent (record frame) of
     TraceStageStarted {} -> True
     _ -> False
 
 jump :: Int -> (Frame -> Bool) -> ViewState -> ViewState
-jump direction predicate state =
-    case find (maybe False predicate . (\index -> Seq.lookup index (frames state))) positions of
-        Nothing -> state {following = False}
-        Just index -> state {cursor = index, following = False, statementCursor = 0}
+jump direction predicate state = selectFrame (find (frameMatches state predicate) (positionsFromCursor direction state)) state
+
+moveToEdge :: Int -> ViewState -> ViewState
+moveToEdge direction state = selectFrame (find (frameMatches state (matchesFilter state)) positions) state
+    where
+        positions
+            | direction < 0 = [0 .. lastIndex]
+            | otherwise = [lastIndex, lastIndex - 1 .. 0]
+        lastIndex = Seq.length (frames state) - 1
+
+positionsFromCursor :: Int -> ViewState -> [Int]
+positionsFromCursor direction state
+    | direction < 0 = [current - 1, current - 2 .. 0]
+    | otherwise = [current + 1 .. Seq.length (frames state) - 1]
     where
         current = cursor state
-        positions
-            | direction < 0 = [current - 1, current - 2 .. 0]
-            | otherwise = [current + 1 .. Seq.length (frames state) - 1]
+
+wrappedPositions :: Int -> ViewState -> [Int]
+wrappedPositions direction state = positionsFromCursor direction state ++ wrapped
+    where
+        lastIndex = Seq.length (frames state) - 1
+        wrapped
+            | direction < 0 = [lastIndex, lastIndex - 1 .. cursor state]
+            | otherwise = [0 .. cursor state]
+
+frameMatches :: ViewState -> (Frame -> Bool) -> Int -> Bool
+frameMatches state predicate index = maybe False predicate (Seq.lookup index (frames state))
+
+selectFrame :: Maybe Int -> ViewState -> ViewState
+selectFrame target state = case target of
+    Just index | index /= cursor state -> paused {cursor = index, statementCursor = 0}
+    _ -> paused
+    where
+        paused = pausePlayback state
+
+searchFrames :: Int -> ViewState -> ViewState
+searchFrames direction state
+    | T.null needle = state {keyMessage = Just "Use / to search events"}
+    | Just index <- find (frameMatches state matches) (wrappedPositions direction state) =
+        selectFrame (Just index) state
+    | otherwise = state {keyMessage = Just "No matching event"}
+    where
+        needle = T.toCaseFold (query state)
+        matches frame =
+            matchesFilter state frame
+                && needle `T.isInfixOf` T.toCaseFold (eventLabel frame <> " " <> stageName frame)
+
+applyFilter :: Filter -> ViewState -> ViewState
+applyFilter choice state
+    | frameMatches filtered matches (cursor filtered) = filtered
+    | Just index <- find (frameMatches filtered matches) (wrappedPositions 1 filtered) =
+        selectFrame (Just index) filtered
+    | otherwise = filtered {keyMessage = Just "No events in this filter"}
+    where
+        filtered = (pausePlayback state) {filterMode = choice, filterStage = stageName <$> currentFrame state}
+        matches = matchesFilter filtered
 
 moveStatement :: Int -> ViewState -> ViewState
 moveStatement direction state =
-    state {statementCursor = max 0 (min lastStatement (statementCursor state + direction))}
+    (pausePlayback state)
+        { statementCursor = max 0 (min lastStatement (statementCursor state + direction))
+        }
     where
         lastStatement = maybe 0 (subtract 1 . length . snapshotStatements) (fst (currentSource state))
 
 followEnd :: ViewState -> ViewState
 followEnd state =
-    state {following = True, cursor = max 0 (Seq.length (frames state) - 1), statementCursor = 0}
+    state
+        { following = True
+        , parkOnInitial = False
+        , cursor = max 0 (Seq.length (frames state) - 1)
+        , statementCursor = 0
+        }
+
+pausePlayback :: ViewState -> ViewState
+pausePlayback state = state {following = False, parkOnInitial = False}
 
 eventLabel :: Frame -> Text
 eventLabel frame = case traceEvent (record frame) of

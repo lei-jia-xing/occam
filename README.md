@@ -186,14 +186,18 @@ You can also collect a trace on another machine with
 Trace files contain the SQL and its candidates. Tracing adds work to a run,
 so allow for that when comparing time-limited reductions.
 
-Use `←`/`→` or `p`/`n` to step, `J`/`K` to jump between accepted shrinks,
-`[`/`]` to jump by stage, and `↑`/`↓` to select a statement. `Space` pauses
-or follows the live stream, `f` follows the latest event, and `/` opens
-filter and text search. Press `Tab` in the search to cycle filters. Use `v`
-to switch SQL views and `1`–`3` to switch inspectors. Scroll the SQL with
-`PageUp` and `PageDown` or horizontally with `h` and `l`. Use `g` and `G`
-to scroll the inspector. Press `q` to quit. Quitting a live session
-interrupts a reduction that is still running.
+The visualizer starts with Timeline focused. Use `j`/`k` or `↓`/`↑` to move
+through events and `Tab` to focus the SQL pane, where the same keys select
+statements. In SQL, `h`/`l` or `←`/`→` pan horizontally. Use `1`–`3` to
+focus Timeline, Deps, or Metrics. `Ctrl-d`/`Ctrl-u` move by half a page,
+`PageDown`/`PageUp` move by a full page, and `gg`/`G` go to the ends of the
+focused pane.
+
+Use `J`/`K` to jump between accepted shrinks, `[`/`]` to jump by stage,
+and `v` to switch SQL views. `/` searches events, `n`/`N` repeat the search,
+and `f` opens the event filter. On Timeline, `G` goes to the latest visible
+event. `Space` pauses or resumes live following. Press `F1` for the keymap
+and `q` to quit. Quitting a live session interrupts a running reduction.
 
 ### Browse the library API with Hoogle
 
