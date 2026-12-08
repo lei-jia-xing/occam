@@ -10,6 +10,7 @@ module Output (
     exitCliError,
     exitTimeout,
     readInputBytes,
+    reportCliError,
     resolveOutputTargets,
     writeReductionOutputs,
 ) where
@@ -47,7 +48,7 @@ import Occam.Evaluation (
     sqlDialectName,
  )
 import Occam.Facts (StatementUnit (unitStatement))
-import Occam.Logger (Logger, logError)
+import Occam.Logger (LogConfig (logFormat), LogFormat (..), Logger (loggerConfig), logError)
 import Occam.Parser (
     ParseOptions (..),
     ParsedSQL (..),
@@ -90,61 +91,74 @@ writeAtomicLazy "-" content = do
     hFlush stdout
 writeAtomicLazy path content = writeAtomicLazyBytes path content
 
-rejectPathCollision :: Maybe FilePath -> Maybe FilePath -> String -> IO ()
-rejectPathCollision left right message =
-    when (isJust left && left == right) (failCliPath message)
+rejectPathCollision :: Logger -> Maybe FilePath -> Maybe FilePath -> T.Text -> IO ()
+rejectPathCollision logger left right message =
+    when (isJust left && left == right) (failCliPath logger message)
 
-failCliPath :: String -> IO a
-failCliPath message = do
-    hPutStrLn stderr ("error: " ++ message)
+-- | Send a CLI error through the output format selected for this invocation.
+reportCliError :: Logger -> T.Text -> T.Text -> IO ()
+reportCliError logger component message = case logFormat (loggerConfig logger) of
+    FormatJSON -> logError logger component message
+    FormatText -> hPutStrLn stderr ("error: " ++ T.unpack message)
+
+failCliPath :: Logger -> T.Text -> IO a
+failCliPath logger message = do
+    reportCliError logger "cli" message
     exitCliError
 
 -- | Ensure stats and output file paths do not collide with inputs or backups.
-validateOutputPaths :: FilePath -> FilePath -> Bool -> Bool -> Maybe FilePath -> IO ()
-validateOutputPaths input target writesStdout inPlace statsFile = do
+validateOutputPaths :: Logger -> FilePath -> FilePath -> Bool -> Bool -> Maybe FilePath -> IO ()
+validateOutputPaths logger input target writesStdout inPlace statsFile = do
     inputPath <- traverse canonicalizePath (if input == "-" then Nothing else Just input)
     targetPath <- traverse canonicalizePath (if writesStdout then Nothing else Just target)
     unless inPlace $
         rejectPathCollision
+            logger
             inputPath
             targetPath
             "--out path must differ from the input path (use --in-place)"
-    forM_ statsFile (validateStatsPath input writesStdout inPlace inputPath targetPath)
+    forM_ statsFile (validateStatsPath logger input writesStdout inPlace inputPath targetPath)
 
 validateStatsPath ::
-    FilePath -> Bool -> Bool -> Maybe FilePath -> Maybe FilePath -> FilePath -> IO ()
-validateStatsPath _ True _ _ _ "-" =
-    failCliPath "--stats - cannot be combined with writing reduced SQL to stdout"
-validateStatsPath _ False _ _ _ "-" = pure ()
-validateStatsPath input _ inPlace inputPath targetPath stats = do
+    Logger -> FilePath -> Bool -> Bool -> Maybe FilePath -> Maybe FilePath -> FilePath -> IO ()
+validateStatsPath logger _ True _ _ _ "-" =
+    failCliPath logger "--stats - cannot be combined with writing reduced SQL to stdout"
+validateStatsPath _ _ False _ _ _ "-" = pure ()
+validateStatsPath logger input _ inPlace inputPath targetPath stats = do
     statsPath <- Just <$> canonicalizePath stats
-    rejectPathCollision statsPath inputPath "--stats path must differ from the input path"
-    rejectPathCollision statsPath targetPath "--stats path must differ from the output path"
+    rejectPathCollision logger statsPath inputPath "--stats path must differ from the input path"
+    rejectPathCollision logger statsPath targetPath "--stats path must differ from the output path"
     when inPlace $ do
         backupPath <- Just <$> canonicalizePath (input ++ ".bak")
-        rejectPathCollision statsPath backupPath "--stats path must differ from the in-place backup path"
+        rejectPathCollision
+            logger
+            statsPath
+            backupPath
+            "--stats path must differ from the in-place backup path"
 
 -- | Ensure output and @--stats@ paths do not collide with the input file, backup, or each other.
 resolveOutputTargets ::
+    Logger ->
     FilePath ->
     Maybe FilePath ->
     Bool ->
     Maybe FilePath ->
     Maybe FilePath ->
     IO (Bool, FilePath, FilePath)
-resolveOutputTargets inputFile outputFile inPlace statsFile traceFile = do
+resolveOutputTargets logger inputFile outputFile inPlace statsFile traceFile = do
     let targetMinimalPath = fromMaybe (if inPlace then inputFile else "-") outputFile
         writeToStdout = targetMinimalPath == "-"
         statsPath = fromMaybe "" statsFile
-    validateOutputPaths inputFile targetMinimalPath writeToStdout inPlace statsFile
+    validateOutputPaths logger inputFile targetMinimalPath writeToStdout inPlace statsFile
     forM_ traceFile \trace -> do
         when (trace == "-" || null trace) $
-            failCliPath "--trace-out requires a file path"
+            failCliPath logger "--trace-out requires a file path"
         path <- Just <$> canonicalizePath trace
         let reserved = [inputFile, targetMinimalPath] ++ maybe [] pure statsFile ++ [inputFile ++ ".bak" | inPlace]
         forM_ (filter (/= "-") reserved) \existing -> do
             other <- Just <$> canonicalizePath existing
             rejectPathCollision
+                logger
                 path
                 other
                 "--trace-out path must differ from input, output, backup and stats paths"
@@ -167,10 +181,11 @@ writeReductionOutputs logger inputFile inPlace writeToStdout targetMinimalPath s
     let canWriteOutput =
             evaluation.validationPassed
                 || evaluation.runStatus `elem` [EvaluationTimeout, EvaluationExecutionBudget]
-    unless canWriteOutput do
-        let msg = "refusing to write output because final candidate failed target validation"
-        logError logger "cli" (T.pack msg)
-        hPutStrLn stderr ("error: " ++ msg)
+    unless canWriteOutput $
+        reportCliError
+            logger
+            "cli"
+            "refusing to write output because final candidate failed target validation"
 
     when (not writeToStdout && canWriteOutput) do
         if inPlace
@@ -187,14 +202,12 @@ writeReductionOutputs logger inputFile inPlace writeToStdout targetMinimalPath s
         hFlush stdout
 
 -- | Read the initial SQL input from stdin (@-@) or a file, exiting with a CLI error if missing.
-readInputBytes :: Maybe Logger -> FilePath -> IO BS.ByteString
+readInputBytes :: Logger -> FilePath -> IO BS.ByteString
 readInputBytes _ "-" = BS.getContents
-readInputBytes mLogger inputFile = do
+readInputBytes logger inputFile = do
     fileExists <- doesFileExist inputFile
     unless fileExists do
-        let msg = "cannot open '" ++ inputFile ++ "': No such file or directory"
-        forM_ mLogger (\logger -> logError logger "cli" (T.pack msg))
-        hPutStrLn stderr ("error: " ++ msg)
+        reportCliError logger "cli" ("cannot open '" <> T.pack inputFile <> "': No such file or directory")
         exitFailure
     BS.readFile inputFile
 
@@ -205,8 +218,7 @@ countStatementsForCLI logger dialect sql = do
     case result of
         Left err -> do
             let message = "SQL parser failed while counting statements: " <> T.pack (show err)
-            logError logger "parser" message
-            hPutStrLn stderr ("error: " ++ T.unpack message)
+            reportCliError logger "parser" message
             exitFailure
         Right count -> pure count
 
@@ -285,9 +297,9 @@ reductionSettings cacheEnabled ReductionConfig {..} strategy =
         ]
 
 -- | Parse the input SQL and print per-statement frontend facts and edits to stdout (@--dump-facts@).
-dumpStatementFacts :: SQLDialect -> Bool -> FilePath -> IO ()
-dumpStatementFacts dialect fkOn inputFile = do
-    sql <- readInputBytes Nothing inputFile
+dumpStatementFacts :: Logger -> SQLDialect -> Bool -> FilePath -> IO ()
+dumpStatementFacts logger dialect fkOn inputFile = do
+    sql <- readInputBytes logger inputFile
     let baseOptions = defaultParseOptions dialect
         parseOptions
             | fkOn =
@@ -299,18 +311,18 @@ dumpStatementFacts dialect fkOn inputFile = do
     parsed <- parseSQL parseOptions sql
     case parsed of
         Left err -> do
-            hPutStrLn stderr ("error: failed to parse input: " ++ T.unpack (parserErrorMessage err))
+            reportCliError logger "parser" ("failed to parse input: " <> parserErrorMessage err)
             exitFailure
         Right result -> BSL.putStr (encode (factDumpJson dialect result) <> "\n")
 
 {- | Explain a witness in the conservative graph for this supplied SQL snapshot.
 No candidate is generated or executed.
 -}
-explainSliceRetention :: SQLDialect -> FilePath -> SliceRequest -> IO ()
-explainSliceRetention dialect inputFile (SliceRequest root target) = do
-    (statements, graph, barriers) <- readDependencySnapshot dialect inputFile
-    requireStatement "root" root statements
-    requireStatement "statement" target statements
+explainSliceRetention :: Logger -> SQLDialect -> FilePath -> SliceRequest -> IO ()
+explainSliceRetention logger dialect inputFile (SliceRequest root target) = do
+    (statements, graph, barriers) <- readDependencySnapshot logger dialect inputFile
+    requireStatement logger "root" root statements
+    requireStatement logger "statement" target statements
     case shortestDependencyPath (graphFastEdges graph) root target of
         Nothing ->
             putStrLn
@@ -359,10 +371,10 @@ explainSliceRetention dialect inputFile (SliceRequest root target) = do
 {- | Print the conservative input graph, or the real induced backward slice.
 Graphviz is not invoked by Occam.
 -}
-dumpDependencyGraph :: SQLDialect -> FilePath -> Maybe Int -> IO ()
-dumpDependencyGraph dialect inputFile root = do
-    (statements, graph, barriers) <- readDependencySnapshot dialect inputFile
-    forM_ root \sid -> requireStatement "root" sid statements
+dumpDependencyGraph :: Logger -> SQLDialect -> FilePath -> Maybe Int -> IO ()
+dumpDependencyGraph logger dialect inputFile root = do
+    (statements, graph, barriers) <- readDependencySnapshot logger dialect inputFile
+    forM_ root \sid -> requireStatement logger "root" sid statements
     let visible =
             maybe (IntMap.keysSet statements) (`backwardSliceFast` graph) root
                 `IntSet.intersection` IntMap.keysSet statements
@@ -392,14 +404,15 @@ dumpDependencyGraph dialect inputFile root = do
     line "}"
 
 readDependencySnapshot ::
+    Logger ->
     SQLDialect ->
     FilePath ->
     IO (IntMap.IntMap Statement, DependencyGraph, Map.Map StatementId [ScopedBarrier])
-readDependencySnapshot dialect inputFile = do
-    sql <- readInputBytes Nothing inputFile
+readDependencySnapshot logger dialect inputFile = do
+    sql <- readInputBytes logger inputFile
     parseSQL (defaultParseOptions dialect) sql >>= \case
         Left err -> do
-            hPutStrLn stderr ("error: failed to parse input: " ++ T.unpack (parserErrorMessage err))
+            reportCliError logger "parser" ("failed to parse input: " <> parserErrorMessage err)
             exitFailure
         Right parsed ->
             let units = parsedUnits parsed
@@ -407,17 +420,18 @@ readDependencySnapshot dialect inputFile = do
                 (graph, barriers) = analyzeStatementsWithBarriers (parsedInitialSession parsed) units
              in pure (statements, graph, barriers)
 
-requireStatement :: String -> Int -> IntMap.IntMap Statement -> IO ()
-requireStatement label sid statements
-    | IntMap.null statements = failCliPath "input contains no SQL statements"
+requireStatement :: Logger -> T.Text -> Int -> IntMap.IntMap Statement -> IO ()
+requireStatement logger label sid statements
+    | IntMap.null statements = failCliPath logger "input contains no SQL statements"
     | not (IntMap.member sid statements) =
         failCliPath
+            logger
             ( label
-                ++ " #"
-                ++ show sid
-                ++ " does not exist (valid statement IDs: 1.."
-                ++ show (IntMap.size statements)
-                ++ ")"
+                <> " #"
+                <> T.pack (show sid)
+                <> " does not exist (valid statement IDs: 1.."
+                <> T.pack (show (IntMap.size statements))
+                <> ")"
             )
     | otherwise = pure ()
 

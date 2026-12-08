@@ -35,8 +35,9 @@ import Occam.Logger (
     LogConfig (..),
     LogFormat (..),
     LogLevel (..),
-    Logger,
+    Logger (loggerConfig),
     logError,
+    logError',
     logInfo',
     logWarn,
     withLogger,
@@ -111,11 +112,13 @@ import Output (
     exitTimeout,
     explainSliceRetention,
     readInputBytes,
+    reportCliError,
     resolveOutputTargets,
     writeReductionOutputs,
  )
 import System.Exit (exitFailure, exitSuccess)
 import System.IO (IOMode (AppendMode), hFlush, hIsTerminalDevice, hPutStrLn, stderr, withBinaryFile)
+import System.IO.Error (catchIOError)
 import System.Timeout (timeout)
 
 -- | Initialized oracle callbacks, preflight timing, budget config, and optional result trace lookup.
@@ -151,22 +154,30 @@ runOccam opts@ValidatedOptions {..} = do
                 , logFormat = valLogFormat
                 , logUseColor = useColor
                 }
-    withLogger logCfg (\logger -> runOccamWithLogger logger useColor opts)
+    withLogger logCfg $ \logger -> do
+        let action = runOccamWithLogger logger useColor opts
+        if valLogFormat == FormatJSON
+            then
+                action `catchIOError` \err -> do
+                    logError logger "cli" (T.pack (show err))
+                    exitFailure
+            else action
 
 runOccamWithLogger :: Logger -> Bool -> ValidatedOptions -> IO ()
 runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
     forM_ valDependencyReport \report -> do
         case report of
-            ExplainSlice request -> explainSliceRetention valDialect valInputFile request
-            DumpDependencies root -> dumpDependencyGraph valDialect valInputFile root
+            ExplainSlice request -> explainSliceRetention logger valDialect valInputFile request
+            DumpDependencies root -> dumpDependencyGraph logger valDialect valInputFile root
         exitSuccess
     when valDumpFacts do
-        dumpStatementFacts valDialect valDumpFactsFkOn valInputFile
+        dumpStatementFacts logger valDialect valDumpFactsFkOn valInputFile
         exitSuccess
 
-    oracleCmd <- if valResultOracle then pure Nothing else Just <$> requireOracleCommand valOracleCmd
+    oracleCmd <-
+        if valResultOracle then pure Nothing else Just <$> requireOracleCommand logger valOracleCmd
     (writeToStdout, targetMinimalPath, statsPath) <-
-        resolveOutputTargets valInputFile valOut valInPlace valStatsFile valTraceFile
+        resolveOutputTargets logger valInputFile valOut valInPlace valStatsFile valTraceFile
     let spanOnly =
             valStrategy /= StrategyFull
                 && (valStrategy /= StrategyExact || valIntraStatement || isJust oracleCmd)
@@ -180,7 +191,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
                 , uiInitialBytes = initialBytes
                 , uiInitialStmts = initialStmts
                 , uiDialect = sqlDialectName valDialect
-                , uiQuiet = valQuiet
+                , uiQuiet = valQuiet || valLogFormat == FormatJSON
                 , uiVerbose = valVerbose || getSpecified valLogLevel == LevelDebug
                 , uiUseColor = useColor
                 }
@@ -221,7 +232,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
                 initialStmts
     withTraceOutput valTraceFile $ \sink -> do
         prepared <-
-            prepareSessionOracle opts oracleCmd timeoutMicros reductionConfig configuredBudget initialSQL
+            prepareSessionOracle logger opts oracleCmd timeoutMicros reductionConfig configuredBudget initialSQL
                 `onException` tracePreflightFailure sink traceRun valDialect initialSQL
 
         logInfo'
@@ -373,6 +384,7 @@ finalizeReductionSession logger ui ValidatedOptions {..} prepared reductionConfi
     exitEvaluationStatus evaluation
 
 prepareSessionOracle ::
+    Logger ->
     ValidatedOptions ->
     Maybe String ->
     Int ->
@@ -380,7 +392,7 @@ prepareSessionOracle ::
     EvaluationConfig ->
     BS.ByteString ->
     IO PreparedOracle
-prepareSessionOracle ValidatedOptions {..} oracleCmd timeoutMicros reductionConfig configuredBudget initialSQL = do
+prepareSessionOracle logger ValidatedOptions {..} oracleCmd timeoutMicros reductionConfig configuredBudget initialSQL = do
     let needTraces = case valStrategy of
             StrategyFull -> valSlicing || reductionEarlyReject reductionConfig
             StrategyExact ->
@@ -397,7 +409,7 @@ prepareSessionOracle ValidatedOptions {..} oracleCmd timeoutMicros reductionConf
             else pure Nothing
     let totalBudgetMicros = round . (* 1000000) <$> valBudgetSecs :: Maybe Integer
     (initialStart, initialEnd, preflightDetails, observer, validate, preflightMicros) <-
-        runPreflight totalBudgetMicros $ case oracleCmd of
+        runPreflight logger totalBudgetMicros $ case oracleCmd of
             Nothing ->
                 prepareResultOracleWithValidation
                     needTraces
@@ -538,11 +550,16 @@ timedCliStage reporter stage initialSQL action = do
     reporter (StageFinished stage elapsed (BS.length initialSQL) (BS.length sql))
     pure result
 
-requireOracleCommand :: Maybe String -> IO String
-requireOracleCommand (Just command) = pure command
-requireOracleCommand Nothing = do
-    hPutStrLn stderr "error: specify --oracle COMMAND or --result-oracle"
-    hPutStrLn stderr " note: specify predicate with -c or --oracle (e.g. -c './check.sh')"
+requireOracleCommand :: Logger -> Maybe String -> IO String
+requireOracleCommand _ (Just command) = pure command
+requireOracleCommand logger Nothing = do
+    let message = "specify --oracle COMMAND or --result-oracle"
+        hint = "specify predicate with -c or --oracle (e.g. -c './check.sh')"
+    case logFormat (loggerConfig logger) of
+        FormatJSON -> logError' logger "cli" message [("hint", toJSON (hint :: T.Text))]
+        FormatText -> do
+            reportCliError logger "cli" message
+            hPutStrLn stderr (" note: " ++ T.unpack hint)
     exitCliError
 
 loadInitialInput ::
@@ -553,7 +570,7 @@ loadInitialInput ::
     FilePath ->
     IO (BS.ByteString, Int, Int, Maybe (BS.ByteString, (SessionInit, [StatementUnit])))
 loadInitialInput logger dialect reuseInitialParse spanOnly inputFile = do
-    sql <- readInputBytes (Just logger) inputFile
+    sql <- readInputBytes logger inputFile
     if not reuseInitialParse
         then do
             statements <- countStatementsForCLI logger dialect sql
@@ -564,8 +581,7 @@ loadInitialInput logger dialect reuseInitialParse spanOnly inputFile = do
             case parsed of
                 Left err -> do
                     let message = "SQL parser failed while counting statements: " <> T.pack (show err)
-                    logError logger "parser" message
-                    hPutStrLn stderr ("error: " ++ T.unpack message)
+                    reportCliError logger "parser" message
                     exitFailure
                 Right p ->
                     pure
@@ -627,19 +643,20 @@ buildBudgetConfig cacheEnabled jobs budgetSecs maxExecutions initialStmts =
         }
 
 runPreflight ::
+    Logger ->
     Maybe Integer ->
     IO (Either T.Text (OracleObservationDetails, EvaluationObserver, EvaluationObserver)) ->
     IO (UTCTime, UTCTime, OracleObservationDetails, EvaluationObserver, EvaluationObserver, Int)
-runPreflight totalBudgetMicros prepare = do
+runPreflight logger totalBudgetMicros prepare = do
     initialStart <- getCurrentTime
     preflightStart <- toInteger <$> getMonotonicTimeNSec
     prepared <- runWithinBudget preflightStart totalBudgetMicros prepare
     (details, observer, validate) <- case prepared of
         Nothing -> do
-            hPutStrLn stderr "error: initial predicate check exceeded the total budget"
+            reportCliError logger "oracle" "initial predicate check exceeded the total budget"
             exitTimeout
         Just (Left err) -> do
-            hPutStrLn stderr ("error: initial predicate check failed: " ++ T.unpack err)
+            reportCliError logger "oracle" ("initial predicate check failed: " <> err)
             exitFailure
         Just (Right checked) -> pure checked
     preflightEnd <- toInteger <$> getMonotonicTimeNSec

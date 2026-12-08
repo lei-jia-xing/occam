@@ -13,6 +13,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Occam.Core (
     BarrierReason (OpaqueTriggerBodyBarrier),
     OracleOutcome (OracleAccepted, OracleRejected),
@@ -1309,6 +1310,24 @@ tests =
                     runOccamCLI [input, "-d", "sqlite", "-c", "grep -q INSERT", "-j", "2", "--quiet", "--out", "-"]
                 assertEqual "reduction should succeed" ExitSuccess code
                 assertBool "warning should be suppressed by --quiet" (not ("state contamination" `isInfixOf` err))
+        , testCase "--log-format json keeps reduction diagnostics parseable" $
+            withCLIInput "SELECT 42;" $ \input _ -> do
+                let args = [input, "-d", "sqlite", "--log-format", "json"]
+                    checkLines output = do
+                        assertBool "expected JSON diagnostics" (not (null output))
+                        forM_ (lines output) $ \line ->
+                            case eitherDecodeStrict' (TE.encodeUtf8 (T.pack line)) of
+                                Right Object {} -> pure ()
+                                _ -> assertFailure ("stderr line is not a JSON object: " ++ line)
+                (success, sql, logs) <- runOccamCLI (args ++ ["--result-oracle"])
+                assertEqual logs ExitSuccess success
+                assertEqual "stdout carries reduced SQL" "SELECT 42;" sql
+                checkLines logs
+                (failure, failedSql, diagnostics) <- runOccamCLI (args ++ ["--oracle", "false"])
+                assertEqual diagnostics (ExitFailure 1) failure
+                assertEqual "a rejected initial input has no result" "" failedSql
+                assertBool "expected the predicate error" ("initial predicate check failed" `isInfixOf` diagnostics)
+                checkLines diagnostics
         , testCase "CLI reads stdin only with explicit '-' and rejects omitted input" $ do
             (okCode, okOut, okErr) <-
                 runOccamCLIWithStdin
