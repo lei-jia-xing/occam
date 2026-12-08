@@ -19,6 +19,7 @@ import Occam.Trace (
     TraceSnapshot (..),
     encodeTraceLine,
  )
+import SqlDiffChecks (checkSqlDiff)
 import System.Environment (getArgs, getExecutablePath)
 import System.Exit (die)
 import System.FilePath ((</>))
@@ -34,6 +35,7 @@ main =
         [] -> do
             mapM_ checkExitDrain [0, 23]
             checkTimelineChanges
+            checkSqlDiff
         ["append", tracePath, suffix] -> BL.readFile suffix >>= BL.appendFile tracePath
         _ -> die "Unexpected trace-input-test arguments"
 

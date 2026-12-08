@@ -19,6 +19,7 @@ common trace-input
     -rtsopts
 
   build-depends:
+    Diff >=1.0.2 && <3,
     base >=4.20 && <5,
     brick >=2.10 && <3.1,
     bytestring,
@@ -37,6 +38,7 @@ executable occam-tui
   hs-source-dirs: app
   other-modules:
     Keymap
+    SqlDiff
     TraceInput
     View
     ViewState
@@ -62,5 +64,7 @@ test-suite trace-input-test
     test
 
   other-modules:
+    SqlDiff
+    SqlDiffChecks
     TraceInput
     ViewState

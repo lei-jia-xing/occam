@@ -113,7 +113,7 @@ shortcuts =
         (bind [V.KChar ' '] toggleFollow)
     , Shortcut
         "v"
-        "Switch between the candidate diff and the incumbent SQL."
+        "Switch between the unified candidate diff and the full incumbent SQL."
         (bind [V.KChar 'v'] (navigate (\s -> s {diffView = not (diffView s), statementCursor = 0})))
     , Shortcut
         "F1"
@@ -134,6 +134,7 @@ setInputMode mode = modify (\state -> state {inputMode = mode})
 navigate :: (ViewState -> ViewState) -> Action
 navigate update = do
     modify update
+    hScrollToBeginning (viewportScroll SQL)
     vScrollToBeginning (viewportScroll SQL)
     vScrollToBeginning (viewportScroll RightPane)
     revealSelection

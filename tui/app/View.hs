@@ -27,6 +27,7 @@ import Occam.Core (
     StatementId (..),
  )
 import Occam.Trace
+import SqlDiff (DiffHunk (..), DiffKind (..), DiffRow (..), unifiedDiff)
 import Text.Wrap (defaultWrapSettings, wrapTextToLines)
 import ViewState
 
@@ -207,47 +208,28 @@ sourcePane state =
             _ -> txt "SQL"
         (current, candidate) = currentSource state
         title
-            | Just _ <- candidate = "  Candidate diff"
+            | Just _ <- candidate = "  Candidate diff" <> selectedLabel
             | Just snapshot <- current =
                 if Just (snapshotId snapshot) == incumbent (currentWorld state)
                     then "  Incumbent"
                     else "  Snapshot #" <> showText (snapshotId snapshot)
             | otherwise = ""
+        selectedLabel = case current >>= atStatement of
+            Just sid -> "  ·  " <> statementLabel sid
+            Nothing -> ""
+        atStatement snapshot = case drop (statementCursor state) (snapshotStatements snapshot) of
+            (sid, _) : _ -> Just sid
+            [] -> Nothing
         content = case current of
             Nothing -> txt "Waiting for SQL"
             Just snapshot ->
                 let source = unTraceBytes (snapshotSQL snapshot)
                     attrs = statementMarkers snapshot (statementCursor state)
                  in case candidate of
-                        Nothing -> drawSql attrs [(retainedAttr, source)]
-                        Just meta -> case (tracePatchEdits snapshot (candidatePatch meta), applyTracePatch snapshot (candidatePatch meta)) of
-                            (Right edits, Right bytes) ->
-                                let (originalParts, candidateParts) = diffParts source edits
-                                 in vBox
-                                        [ diffHeading removedAttr "− Source" source
-                                        , drawSql attrs originalParts
-                                        , padTop (Pad 1) (diffHeading insertedAttr "+ Candidate" bytes)
-                                        , drawSql IntMap.empty candidateParts
-                                        ]
-                            (Left err, _) -> txt (T.pack err)
-                            (_, Left err) -> txt (T.pack err)
-        diffHeading attribute label bytes =
-            withAttr attribute (txt label)
-                <+> withAttr dimAttr (txt ("  " <> showText (BS.length bytes) <> " B"))
-
--- | Highlight source and candidate without changing byte coordinates in either buffer.
-diffParts :: ByteString -> [TraceEdit] -> ([(AttrName, ByteString)], [(AttrName, ByteString)])
-diffParts source = go 0
-    where
-        go offset [] =
-            let suffix = [(retainedAttr, BS.drop offset source)]
-             in (suffix, suffix)
-        go offset (TraceEdit (Span start end) (TraceBytes replacement) : rest) =
-            let retained = (retainedAttr, BS.take (start - offset) (BS.drop offset source))
-                removed = (removedAttr, BS.take (end - start) (BS.drop start source))
-                inserted = (insertedAttr, replacement)
-                (before, after) = go end rest
-             in (retained : removed : before, retained : inserted : after)
+                        Nothing -> drawSql attrs source
+                        Just meta -> case unifiedDiff snapshot (candidatePatch meta) of
+                            Right hunks -> drawDiff attrs hunks
+                            Left err -> withAttr removedAttr (txtWrap (safeText (T.pack err)))
 
 statementMarkers :: TraceSnapshot -> Int -> IntMap.IntMap (Bool, [Text])
 statementMarkers snapshot selected = go 0 0 (BS.elemIndices 10 source) (snapshotStatements snapshot)
@@ -275,34 +257,67 @@ statementMarkers snapshot selected = go 0 0 (BS.elemIndices 10 source) (snapshot
                 merge (a, labels) (b, others) = (a || b, labels ++ others)
              in IntMap.insertWith merge currentLine (selectedHere, [label]) (go (index + 1) currentLine rest more)
 
-drawSql :: IntMap.IntMap (Bool, [Text]) -> [(AttrName, ByteString)] -> Widget Panel
-drawSql badges parts =
+drawSql :: IntMap.IntMap (Bool, [Text]) -> ByteString -> Widget Panel
+drawSql badges source =
     vBox
-        [ let (selected, markers) = IntMap.findWithDefault (False, []) line badges
-              marker = if selected then "›" else " "
-              number = txt (marker <> T.justifyRight 3 ' ' (showText (line + 1)) <> "  ")
-              numbered =
-                if selected
-                    then reportExtent SelectedStatement (withAttr headingAttr number)
-                    else withAttr dimAttr number
-              gutter =
-                if null markers then emptyWidget else withAttr dimAttr (txt ("  " <> T.intercalate " " markers))
-              contents = hBox (map (\(attribute, value) -> withAttr attribute (txt (safeText value))) chunks)
-           in numbered <+> contents <+> gutter
-        | (line, chunks) <- zip [0 ..] (splitSqlRows parts)
+        [ drawStatementLine
+            badges
+            (Just index)
+            (T.justifyRight 3 ' ' (showText (index + 1)) <> "  ")
+            (txt (safeText line))
+        | (index, line) <- zip [0 ..] (T.splitOn "\n" (decodeUtf8With lenientDecode source))
         ]
 
-splitSqlRows :: [(AttrName, ByteString)] -> [[(AttrName, Text)]]
-splitSqlRows = go []
+drawDiff :: IntMap.IntMap (Bool, [Text]) -> [DiffHunk] -> Widget Panel
+drawDiff _ [] = txt "No SQL changes"
+drawDiff badges hunks = vBox (map drawHunk hunks)
     where
-        go stack [] = [reverse stack]
-        go stack ((attribute, bytes) : rest) =
-            case T.splitOn "\n" (decodeUtf8With lenientDecode bytes) of
-                [] -> go stack rest
-                first : more -> addLines ((attribute, first) : stack) more
-            where
-                addLines current [] = go current rest
-                addLines current (line : remaining) = reverse current : addLines [(attribute, line)] remaining
+        width =
+            maximum
+                ( 3
+                    : [ T.length (showText (first + count))
+                      | hunk <- hunks
+                      , (first, count) <- [oldRange hunk, newRange hunk]
+                      ]
+                )
+        drawHunk hunk =
+            vBox $
+                withAttr
+                    dimAttr
+                    (txt ("@@ -" <> rangeLabel (oldRange hunk) <> " +" <> rangeLabel (newRange hunk) <> " @@"))
+                    : map drawRow (hunkRows hunk)
+        rangeLabel (first, count)
+            | count == 0 = showText first <> ",0"
+            | count == 1 = showText (first + 1)
+            | otherwise = showText (first + 1) <> "," <> showText count
+        drawRow row =
+            let kind = diffKind row
+                old = if kind == Inserted then Nothing else Just (oldLineIndex row)
+                new = if kind == Removed then Nothing else Just (newLineIndex row)
+                number = T.justifyRight width ' ' . maybe "" (showText . (+ 1))
+                gutter = number old <> " " <> number new <> " "
+                (sign, highlight) = case kind of
+                    Context -> ("  ", id)
+                    Removed -> ("- ", withAttr removedAttr)
+                    Inserted -> ("+ ", withAttr insertedAttr)
+                contents = highlight (txt (sign <> safeText (decodeUtf8With lenientDecode (lineBytes row))))
+                line = drawStatementLine badges old gutter contents
+             in if hasNewline row
+                    then line
+                    else line <=> padLeft (Pad (2 * width + 5)) (withAttr dimAttr (txt "\\ No newline at end of file"))
+
+drawStatementLine ::
+    IntMap.IntMap (Bool, [Text]) -> Maybe Int -> Text -> Widget Panel -> Widget Panel
+drawStatementLine badges index numbers contents = numbered <+> contents <+> gutter
+    where
+        (selected, markers) = maybe (False, []) (\line -> IntMap.findWithDefault (False, []) line badges) index
+        marker = if selected then "›" else " "
+        label = txt (marker <> numbers)
+        numbered =
+            if selected
+                then reportExtent SelectedStatement (withAttr headingAttr label)
+                else withAttr dimAttr label
+        gutter = if null markers then emptyWidget else withAttr dimAttr (txt ("  " <> T.intercalate " " markers))
 
 inspectorPane :: ViewState -> Widget Panel
 inspectorPane state =
@@ -498,7 +513,6 @@ palette =
         , (activeTabAttr, V.defAttr `V.withStyle` V.underline)
         , (focusedTabAttr, heading `V.withStyle` V.underline)
         , (searchMatchAttr, V.defAttr `V.withStyle` V.reverseVideo)
-        , (retainedAttr, V.defAttr)
         , (removedAttr, V.defAttr `V.withForeColor` V.red)
         , (insertedAttr, V.defAttr `V.withForeColor` V.green)
         ]
@@ -511,7 +525,6 @@ headingAttr
     , activeTabAttr
     , focusedTabAttr
     , searchMatchAttr
-    , retainedAttr
     , removedAttr
     , insertedAttr ::
         AttrName
@@ -520,7 +533,6 @@ dimAttr = attrName "dim"
 activeTabAttr = attrName "activeTab"
 focusedTabAttr = attrName "focusedTab"
 searchMatchAttr = attrName "searchMatch"
-retainedAttr = attrName "retained"
 removedAttr = attrName "removed"
 insertedAttr = attrName "inserted"
 
