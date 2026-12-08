@@ -1,4 +1,4 @@
-.PHONY: all build build-check test parser-check syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder stan dhall-gen dhall-check harness-check census-check proof-check check hooks dev clean completions install-completions
+.PHONY: all build build-check test parser-check syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder stan dhall-gen dhall-check harness-check census-check proof-check check hooks dev example clean completions install-completions
 
 all: build
 
@@ -155,6 +155,9 @@ hooks:
 
 dev:
 	nix develop
+
+example:
+	bash tui/demo.sh
 
 clean:
 	cabal clean
