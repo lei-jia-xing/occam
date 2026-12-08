@@ -2,13 +2,14 @@
 module View (app) where
 
 import Brick
-import Brick.Widgets.Border (borderWithLabel)
+import Brick.Widgets.Border (borderAttr, hBorder, vBorder)
+import Control.Monad (when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isControl)
 import Data.Foldable (toList)
 import Data.IntMap.Strict qualified as IntMap
-import Data.List (sortOn)
+import Data.List (intersperse, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Ord qualified as Ord
@@ -29,7 +30,7 @@ import Occam.Core (
 import Occam.Trace
 import ViewState
 
-data Panel = SQL | RightPane deriving (Eq, Ord, Show)
+data Panel = SQL | RightPane | SelectedStatement | SelectedEvent deriving (Eq, Ord, Show)
 
 app :: App ViewState Update Panel
 app =
@@ -42,7 +43,10 @@ app =
         }
 
 handleEvent :: BrickEvent Panel Update -> EventM Panel ViewState ()
-handleEvent (AppEvent update) = modify (appendUpdate update)
+handleEvent (AppEvent update) = do
+    modify (appendUpdate update)
+    state <- get
+    when (following state) revealSelection
 handleEvent (VtyEvent (V.EvKey key modifiers)) = do
     state <- get
     if editing state
@@ -59,8 +63,8 @@ handleEvent (VtyEvent (V.EvKey key modifiers)) = do
             (V.KEnter, []) -> navigate (moveAccepted 1)
             (V.KChar '[', []) -> navigate (moveStage (-1))
             (V.KChar ']', []) -> navigate (moveStage 1)
-            (V.KUp, []) -> modify (moveStatement (-1))
-            (V.KDown, []) -> modify (moveStatement 1)
+            (V.KUp, []) -> selectStatement (-1)
+            (V.KDown, []) -> selectStatement 1
             (V.KChar ' ', []) ->
                 if following state then modify (\s -> s {following = False}) else navigate followEnd
             (V.KChar 'f', []) -> navigate followEnd
@@ -69,13 +73,14 @@ handleEvent (VtyEvent (V.EvKey key modifiers)) = do
             (V.KChar '1', []) -> selectInspector Timeline
             (V.KChar '2', []) -> selectInspector Dependencies
             (V.KChar '3', []) -> selectInspector Metrics
-            (V.KPageDown, []) -> vScrollBy (viewportScroll SQL) 8
-            (V.KPageUp, []) -> vScrollBy (viewportScroll SQL) (-8)
+            (V.KPageDown, []) -> vScrollPage (viewportScroll SQL) Down
+            (V.KPageUp, []) -> vScrollPage (viewportScroll SQL) Up
             (V.KChar 'h', []) -> hScrollBy (viewportScroll SQL) (-12)
             (V.KChar 'l', []) -> hScrollBy (viewportScroll SQL) 12
             (V.KChar 'g', []) -> vScrollBy (viewportScroll RightPane) (-5)
             (V.KChar 'G', []) -> vScrollBy (viewportScroll RightPane) 5
             _ -> pure ()
+handleEvent (VtyEvent (V.EvResize _ _)) = revealSelection
 handleEvent _ = pure ()
 
 navigate :: (ViewState -> ViewState) -> EventM Panel ViewState ()
@@ -83,11 +88,23 @@ navigate update = do
     modify update
     vScrollToBeginning (viewportScroll SQL)
     vScrollToBeginning (viewportScroll RightPane)
+    revealSelection
+
+revealSelection :: EventM Panel ViewState ()
+revealSelection = do
+    makeVisible SelectedStatement
+    makeVisible SelectedEvent
+
+selectStatement :: Int -> EventM Panel ViewState ()
+selectStatement direction = do
+    modify (moveStatement direction)
+    makeVisible SelectedStatement
 
 selectInspector :: Inspector -> EventM Panel ViewState ()
 selectInspector tab = do
     modify (\state -> state {inspector = tab})
     vScrollToBeginning (viewportScroll RightPane)
+    makeVisible SelectedEvent
 
 editFilter :: V.Key -> [V.Modifier] -> EventM Panel ViewState ()
 editFilter key modifiers = case (key, modifiers) of
@@ -112,80 +129,70 @@ draw :: ViewState -> Widget Panel
 draw state =
     vBox
         [ header state
+        , hBorder
         , Widget Greedy Greedy $ do
             size <- getContext
             let sql = sourcePane state
                 right = inspectorPane state
                 available = availWidth size
             render $
-                if available < 78
-                    then vBox [vLimit (max 5 (availHeight size `div` 2)) sql, right]
-                    else hBox [hLimit (available * 56 `div` 100) sql, right]
+                if available < 90
+                    then vBox [vLimit ((availHeight size - 1) `div` 2) sql, hBorder, right]
+                    else hBox [hLimit (available * 56 `div` 100) sql, vBorder, right]
+        , hBorder
         , footer state
         ]
 
 header :: ViewState -> Widget Panel
 header state =
-    withAttr headerAttr $
+    padLeftRight 1 $
         vBox
-            [ txtWrap (" OCCAM  " <> info <> "  │  " <> stage <> "  │  " <> mode)
-            , txtWrap (" " <> size <> "  │  " <> count <> exact)
+            [ withAttr headingAttr (txt "Occam") <+> padLeft (Pad 2) (txtWrap (safeText info))
+            , txtWrap progress
+            , txtWrap (safeText (status <> exact))
             , notice
             ]
     where
         selected = currentWorld state
-        info = case run selected of
-            Nothing -> "Waiting for trace"
-            Just setup ->
-                T.intercalate " / " [runDialect setup, runStrategy setup, runSearchPolicy setup]
-                    <> "  j"
-                    <> showText (runJobs setup)
-        stage
-            | Just final <- finalResult selected =
-                resultStatus final
-                    <> "  "
-                    <> resultMinimality final
-                    <> if resultValidationPassed final then "  validated" else "  unvalidated"
-            | otherwise = maybe "setup" stageName (currentFrame state)
+        info = T.intercalate "  ·  " (mode : maybe [] setupDetails (run selected))
+        setupDetails setup = [runDialect setup, runStrategy setup, countLabel (runJobs setup) "job"]
+        status = case finalResult selected of
+            Just final ->
+                T.intercalate
+                    "  ·  "
+                    [ resultStatus final
+                    , resultMinimality final
+                    , if resultValidationPassed final then "validated" else "unvalidated"
+                    ]
+            Nothing -> maybe "Waiting for trace" stageName (currentFrame state)
         mode
-            | live state && following state && not (ended state) = "LIVE FOLLOW"
-            | live state && not (following state) = "PAUSED"
-            | live state = "LIVE ENDED"
-            | otherwise = "REPLAY"
-        size = case incumbent selected >>= (\ident -> IntMap.lookup ident (snapshots selected)) of
-            Nothing -> "—"
+            | not (live state) = "Replay"
+            | ended state = "Live ended"
+            | following state = "Live"
+            | otherwise = "Live paused"
+        progress = case incumbent selected >>= (\ident -> IntMap.lookup ident (snapshots selected)) of
+            Nothing -> ""
             Just snapshot ->
                 let bytes = BS.length (unTraceBytes (snapshotSQL snapshot))
                     original = maybe bytes runInitialBytes (run selected)
-                    ratio = if original == 0 then 100 else 100 * bytes `div` original
-                 in showText bytes
-                        <> " B / "
-                        <> showText (length (snapshotStatements snapshot))
-                        <> " stmts  ("
-                        <> showText ratio
-                        <> "% of input)"
-        Totals {..} = totals selected
-        count =
-            "calls "
-                <> showText physicalCalls
-                <> "  hits/joins "
-                <> showText cacheHits
-                <> "/"
-                <> showText cacheJoins
-                <> "  cert "
-                <> showText certificateSkips
-                <> "  cancels "
-                <> showText cancellations
+                    initial = if original == bytes then "" else showText original <> " → "
+                 in T.intercalate
+                        "  ·  "
+                        [ initial <> showText bytes <> " B"
+                        , countLabel (length (snapshotStatements snapshot)) "statement"
+                        , countLabel (physicalCalls (totals selected)) "oracle call"
+                        ]
         exact = case bounds selected of
             Nothing -> ""
-            Just (domain, low, high) -> "  │  " <> domainLabel domain <> " [" <> showText low <> ", " <> showText high <> "] B"
+            Just (domain, low, high) -> "  ·  " <> domainLabel domain <> " [" <> showText low <> ", " <> showText high <> "] B"
         notice = case problem state of
             Just message -> withAttr removedAttr (txtWrap (safeText message))
             Nothing
                 | ended state
                 , isNothing (finalResult (tailWorld state)) ->
-                    txtWrap " Trace ended before a final status."
+                    withAttr removedAttr (txtWrap "Trace ended before a final status.")
                 | otherwise -> emptyWidget
+        countLabel count label = showText count <> " " <> label <> if count == 1 then "" else "s"
 
 domainLabel :: TraceExactDomain -> Text
 domainLabel ExactStatementDeletions = "statement bound"
@@ -193,42 +200,67 @@ domainLabel ExactReachableRewrites = "rewrite bound"
 
 footer :: ViewState -> Widget Panel
 footer state =
-    withAttr headerAttr $
-        txtWrap $
-            if editing state
-                then " / " <> query state <> "▏   Tab filter " <> filterLabel state <> "   Enter apply   Esc close"
-                else
-                    " ←/→ n/p step  J/K/Enter shrink  [/] stage  ↑/↓ stmt  Space/f follow  / filter  v view  1–3 tabs  q quit"
+    padLeftRight 1 $
+        if editing state
+            then
+                vBox
+                    [ withAttr headingAttr (txt "/ ") <+> txtWrap (safeText (query state) <> "▏")
+                    , withAttr dimAttr (txtWrap ("Tab  " <> filterLabel state <> "   Enter apply   Esc close"))
+                    ]
+            else
+                withAttr
+                    dimAttr
+                    (txtWrap ("←/→ step  J/K shrink  ↑/↓ stmt  " <> followKey <> "  / filter  v view  q quit"))
+    where
+        followKey
+            | live state && following state && not (ended state) = "Space pause"
+            | otherwise = "f latest"
 
 filterLabel :: ViewState -> Text
-filterLabel state =
-    showText (filterMode state) <> case filterMode state of
-        Stage -> maybe "" (" " <>) (filterStage state)
-        _ -> ""
+filterLabel state = case filterMode state of
+    All -> "All events"
+    Accepted -> "Accepted"
+    CertSkips -> "Certificate skips"
+    Window -> "Speculation"
+    Stage -> maybe "Stage" ("Stage · " <>) (filterStage state)
 
 sourcePane :: ViewState -> Widget Panel
 sourcePane state =
-    borderWithLabel (txt title) $
-        viewport SQL Both $
-            case currentSource state of
-                (Nothing, _) -> txt " Waiting for SQL"
-                (Just snapshot, candidate) ->
-                    let source = unTraceBytes (snapshotSQL snapshot)
-                        attrs = statementMarkers snapshot (statementCursor state)
-                     in case candidate of
-                            Nothing -> drawSql attrs [(retainedAttr, source)]
-                            Just meta -> case (tracePatchEdits snapshot (candidatePatch meta), applyTracePatch snapshot (candidatePatch meta)) of
-                                (Right edits, Right bytes) ->
-                                    let (originalParts, candidateParts) = diffParts source edits
-                                     in vBox
-                                            [ drawSql attrs originalParts
-                                            , withAttr headerAttr (txt (" Candidate  " <> showText (BS.length bytes) <> " B"))
-                                            , drawSql IntMap.empty candidateParts
-                                            ]
-                                (Left err, _) -> txt (T.pack err)
-                                (_, Left err) -> txt (T.pack err)
+    padLeftRight 1 $
+        vBox
+            [ withAttr headingAttr (txt "SQL") <+> withAttr dimAttr (txt title)
+            , viewport SQL Both content
+            ]
     where
-        title = if diffView state then " SQL · Candidate diff " else " SQL · Incumbent "
+        (current, candidate) = currentSource state
+        title
+            | Just _ <- candidate = "  Candidate diff"
+            | Just snapshot <- current =
+                if Just (snapshotId snapshot) == incumbent (currentWorld state)
+                    then "  Incumbent"
+                    else "  Snapshot #" <> showText (snapshotId snapshot)
+            | otherwise = ""
+        content = case current of
+            Nothing -> txt "Waiting for SQL"
+            Just snapshot ->
+                let source = unTraceBytes (snapshotSQL snapshot)
+                    attrs = statementMarkers snapshot (statementCursor state)
+                 in case candidate of
+                        Nothing -> drawSql attrs [(retainedAttr, source)]
+                        Just meta -> case (tracePatchEdits snapshot (candidatePatch meta), applyTracePatch snapshot (candidatePatch meta)) of
+                            (Right edits, Right bytes) ->
+                                let (originalParts, candidateParts) = diffParts source edits
+                                 in vBox
+                                        [ diffHeading removedAttr "− Source" source
+                                        , drawSql attrs originalParts
+                                        , padTop (Pad 1) (diffHeading insertedAttr "+ Candidate" bytes)
+                                        , drawSql IntMap.empty candidateParts
+                                        ]
+                            (Left err, _) -> txt (T.pack err)
+                            (_, Left err) -> txt (T.pack err)
+        diffHeading attribute label bytes =
+            withAttr attribute (txt label)
+                <+> withAttr dimAttr (txt ("  " <> showText (BS.length bytes) <> " B"))
 
 -- | Highlight source and candidate without changing byte coordinates in either buffer.
 diffParts :: ByteString -> [TraceEdit] -> ([(AttrName, ByteString)], [(AttrName, ByteString)])
@@ -273,13 +305,17 @@ statementMarkers snapshot selected = go 0 0 (BS.elemIndices 10 source) (snapshot
 drawSql :: IntMap.IntMap (Bool, [Text]) -> [(AttrName, ByteString)] -> Widget Panel
 drawSql badges parts =
     vBox
-        [ let numbered = withAttr dimAttr (padRight (Pad 1) (txt (T.justifyRight 4 ' ' (showText (line + 1)))))
-              (selected, markers) = IntMap.findWithDefault (False, []) line badges
+        [ let (selected, markers) = IntMap.findWithDefault (False, []) line badges
+              marker = if selected then "›" else " "
+              number = txt (marker <> T.justifyRight 3 ' ' (showText (line + 1)) <> "  ")
+              numbered =
+                if selected
+                    then reportExtent SelectedStatement (withAttr headingAttr number)
+                    else withAttr dimAttr number
               gutter =
-                if null markers then emptyWidget else withAttr accentAttr (txt ("  " <> T.intercalate " " markers))
+                if null markers then emptyWidget else withAttr dimAttr (txt ("  " <> T.intercalate " " markers))
               contents = hBox (map (\(attribute, value) -> withAttr attribute (txt (safeText value))) chunks)
-              row = numbered <+> contents <+> gutter
-           in if selected then visible row else row
+           in numbered <+> contents <+> gutter
         | (line, chunks) <- zip [0 ..] (splitSqlRows parts)
         ]
 
@@ -297,41 +333,49 @@ splitSqlRows = go []
 
 inspectorPane :: ViewState -> Widget Panel
 inspectorPane state =
-    borderWithLabel (txt title) $
-        viewport RightPane Vertical $
-            padLeftRight 1 $ case inspector state of
+    padLeftRight 1 $
+        vBox
+            [ tabs
+            , case inspector state of
                 Timeline -> timelinePane state
-                Dependencies -> dependenciesPane state
-                Metrics -> metricsPane state
+                Dependencies -> viewport RightPane Vertical (dependenciesPane state)
+                Metrics -> viewport RightPane Vertical (metricsPane state)
+            ]
     where
-        title = case inspector state of
-            Timeline -> " 1 Timeline "
-            Dependencies -> " 2 Deps & Barriers "
-            Metrics -> " 3 Metrics & Window "
+        tabs =
+            hBox
+                ( intersperse
+                    (txt "  ")
+                    [tab Timeline "1 Timeline", tab Dependencies "2 Deps", tab Metrics "3 Metrics"]
+                )
+        tab view label = withAttr (if inspector state == view then activeTabAttr else dimAttr) (txt label)
 
 timelinePane :: ViewState -> Widget Panel
 timelinePane state =
-    vBox $
-        withAttr
-            dimAttr
-            ( txtWrap
-                ( filterLabel state
-                    <> "   "
-                    <> showText (cursor state + 1)
+    vBox
+        [ withAttr dimAttr (txtWrap (safeText position))
+        , viewport RightPane Vertical (vBox (map row (historyRows 8 state)))
+        ]
+    where
+        position
+            | Seq.null (frames state) = "Waiting for events"
+            | otherwise =
+                showText (cursor state + 1)
                     <> " / "
                     <> showText (Seq.length (frames state))
-                )
-            )
-            : map row (historyRows 8 state)
-    where
+                    <> "  ·  "
+                    <> filterLabel state
+                    <> if T.null (query state) then "" else "  /" <> query state
         row (index, frame) =
             let active = index == cursor state
-                elapsedText = showText (traceMicros (record frame) `div` 1000) <> "ms"
-                label = (if active then "› " else "  ") <> elapsedText <> "  " <> eventLabel frame
-                entry = txtWrap (safeText label)
+                marker = withAttr headingAttr (txt (if active then "› " else "  "))
+                elapsedText = showText (traceMicros (record frame) `div` 1000) <> " ms"
+                timestamp = withAttr dimAttr (txt (T.justifyRight 6 ' ' elapsedText <> "  "))
+                label = txtWrap (safeText (eventLabel frame))
+                entry = marker <+> timestamp <+> if active then withAttr headingAttr label else label
              in if active
-                    then visible (withAttr accentAttr entry)
-                    else if acceptedShrink frame then withAttr insertedAttr entry else entry
+                    then reportExtent SelectedEvent entry
+                    else entry
 
 dependenciesPane :: ViewState -> Widget Panel
 dependenciesPane state =
@@ -362,7 +406,7 @@ dependenciesPane state =
                         else "Static dependency analysis"
              in vBox $
                     [ withAttr
-                        accentAttr
+                        headingAttr
                         (txt (statementLabel sid <> "  [" <> showText start <> "," <> showText end <> ")"))
                     , txtWrap refinement
                     , txtWrap ("Predecessors  " <> ids incoming)
@@ -403,14 +447,29 @@ metricsPane :: ViewState -> Widget Panel
 metricsPane state =
     vBox $
         [ withAttr dimAttr (txt "Incumbent bytes / physical oracle calls")
-        , txt (sparkline selected)
+        , txtWrap (sparkline selected)
+        , txtWrap oracleTotals
         , padTop (Pad 1) (withAttr dimAttr (txt "Per family  ·  calls / wins / bytes saved"))
         ]
             ++ map costRow (sortOn (Ord.Down . physicalCalls . familyTotals . snd) (Map.toList (costs selected)))
             ++ [padTop (Pad 1) (withAttr dimAttr (txt "Speculative window"))]
             ++ windowRows
+            ++ maybe [] policyRows (run selected)
     where
         selected = currentWorld state
+        oracleTotals =
+            let Totals {..} = totals selected
+             in T.intercalate
+                    "  ·  "
+                    [ showText cacheHits <> " cache hits"
+                    , showText cacheJoins <> " joins"
+                    , showText certificateSkips <> " cert skips"
+                    , showText cancellations <> " cancels"
+                    ]
+        policyRows setup =
+            [ padTop (Pad 1) (withAttr dimAttr (txt "Search policy"))
+            , txtWrap (safeText (runSearchPolicy setup))
+            ]
         costRow (family, FamilyCost {..}) =
             let Totals {..} = familyTotals
              in txtWrap
@@ -442,7 +501,7 @@ metricsPane state =
         windowRows
             | maybe True ((<= 1) . runJobs) (run selected) = [txt "Set --jobs > 1 to see speculation."]
             | Just (group, slots) <- window selected =
-                withAttr accentAttr (txt ("Window " <> showText group)) : map slotRow (IntMap.toAscList slots)
+                withAttr headingAttr (txt ("Window " <> showText group)) : map slotRow (IntMap.toAscList slots)
             | otherwise = [txt "Waiting for a window."]
         slotRow (slot, entries) =
             txtWrap
@@ -468,20 +527,31 @@ sparkline selected = case toList (curve selected) of
 
 palette :: AttrMap
 palette =
+    -- Use terminal defaults for all backgrounds, including padding and borders.
     attrMap
         V.defAttr
-        [ (headerAttr, V.defAttr `V.withBackColor` V.blue `V.withForeColor` V.white)
-        , (dimAttr, V.defAttr `V.withStyle` V.dim)
-        , (accentAttr, V.defAttr `V.withForeColor` V.brightCyan `V.withStyle` V.bold)
+        [ (borderAttr, muted)
+        , (dimAttr, muted)
+        , (headingAttr, heading)
+        , (activeTabAttr, heading `V.withStyle` V.underline)
         , (retainedAttr, V.defAttr)
-        , (removedAttr, V.defAttr `V.withForeColor` V.brightRed)
-        , (insertedAttr, V.defAttr `V.withForeColor` V.brightGreen)
+        , (removedAttr, V.defAttr `V.withForeColor` V.red)
+        , (insertedAttr, V.defAttr `V.withForeColor` V.green)
         ]
+    where
+        heading = V.defAttr `V.withStyle` V.bold
+        muted = V.defAttr `V.withStyle` V.dim
 
-headerAttr, dimAttr, accentAttr, retainedAttr, removedAttr, insertedAttr :: AttrName
-headerAttr = attrName "header"
+headingAttr
+    , dimAttr
+    , activeTabAttr
+    , retainedAttr
+    , removedAttr
+    , insertedAttr ::
+        AttrName
+headingAttr = attrName "heading"
 dimAttr = attrName "dim"
-accentAttr = attrName "accent"
+activeTabAttr = attrName "activeTab"
 retainedAttr = attrName "retained"
 removedAttr = attrName "removed"
 insertedAttr = attrName "inserted"
