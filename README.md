@@ -164,6 +164,10 @@ full project gate.
 
 ### Inspect a reduction trace
 
+Run `bash tui/demo.sh` to build the visualizer and open a live SQLite demo.
+It saves the trace as `dist-newstyle-tui/demo.jsonl` and the reduced SQL as
+`dist-newstyle-tui/demo.min.sql`.
+
 The development visualizer builds from its own Cabal project. Use the Occam
 binary installed on `PATH`, or set `OCCAM_BIN` to the executable you want to
 inspect.
