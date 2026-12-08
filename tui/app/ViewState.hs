@@ -6,6 +6,7 @@ module ViewState (
     Filter (..),
     InputMode (..),
     CandidateState (..),
+    SliceRetention (..),
     World (..),
     Frame (..),
     ViewState (..),
@@ -25,6 +26,10 @@ module ViewState (
     searchFrames,
     applyFilter,
     candidateFor,
+    frameSlice,
+    sliceRatio,
+    resultStatementId,
+    statementLabel,
     eventLabel,
     eventSearchText,
     timelineLabel,
@@ -33,6 +38,7 @@ module ViewState (
     showText,
 ) where
 
+import Control.Monad (guard)
 import Data.ByteString qualified as BS
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
@@ -44,7 +50,7 @@ import Data.Sequence (Seq)
 import Data.Sequence qualified as Seq
 import Data.Text (Text)
 import Data.Text qualified as T
-import Occam.Core (OracleOutcome (..), StatementId)
+import Occam.Core (OracleOutcome (..), ResultStatement (..), StatementId (..))
 import Occam.Facts (editCategoryName)
 import Occam.Metrics (FamilyTag (..))
 import Occam.Trace
@@ -61,6 +67,13 @@ data CandidateState = CandidateState
     { proposal :: !TraceCandidate
     , decision :: !Text
     , elapsed :: !(Maybe Int)
+    , candidateSlice :: !(Maybe SliceRetention)
+    }
+
+data SliceRetention = SliceRetention
+    { sliceRoot :: !StatementId
+    , sliceOrigin :: !Text
+    , sliceKept :: !IntSet
     }
 
 data World = World
@@ -71,7 +84,7 @@ data World = World
     , proposals :: !(IntMap CandidateState)
     , lastProposal :: !(Maybe Int)
     , physicalCalls :: !Int
-    , retention :: !(IntMap (StatementId, Text, [StatementId]))
+    , retention :: !(IntMap SliceRetention)
     , finalResult :: !(Maybe TraceRunResult)
     }
 
@@ -204,7 +217,10 @@ applyEvent before = \case
          in finishCandidate before ident (settlementLabel settlement <> detail) execution
     TraceExactCertificate {} -> before
     TraceSliceRetention ident root origin retained ->
-        before {retention = IntMap.insert ident (root, origin, retained) (retention before)}
+        before
+            { retention =
+                IntMap.insert ident (SliceRetention root origin (statementIds retained)) (retention before)
+            }
     TraceRunFinished summary ->
         before
             { finalResult = Just summary
@@ -215,11 +231,25 @@ applyEvent before = \case
 insertCandidate :: World -> TraceCandidate -> Text -> Maybe Int -> World
 insertCandidate before candidate label elapsedMicros =
     before
-        { proposals = IntMap.insert ident (CandidateState candidate label elapsedMicros) (proposals before)
+        { proposals =
+            IntMap.insert ident (CandidateState candidate label elapsedMicros slice) (proposals before)
         , lastProposal = Just ident
         }
     where
         ident = candidateId candidate
+        -- Capture the slice when the proposal arrives. A later slice can reuse this snapshot.
+        slice = do
+            PatchStatementDeletions removed <- Just (candidatePatch candidate)
+            let sourceId = candidateSnapshotId candidate
+            evidence <- IntMap.lookup sourceId (retention before)
+            guard (candidateOrigin candidate == sliceOrigin evidence)
+            source <- IntMap.lookup sourceId (snapshots before)
+            let kept = statementIds (map fst (snapshotStatements source)) `IntSet.difference` statementIds removed
+            guard (kept == sliceKept evidence)
+            pure evidence
+
+statementIds :: [StatementId] -> IntSet
+statementIds = IntSet.fromList . map unStatementId
 
 finishCandidate :: World -> Int -> Text -> TraceExecution -> World
 finishCandidate before ident label execution =
@@ -278,6 +308,42 @@ candidateFor frame = do
         TraceIncumbentChanged _ -> lastProposal (world frame)
         _ -> Nothing
     IntMap.lookup ident (proposals (world frame))
+
+frameSlice :: Frame -> Maybe (TraceSnapshot, SliceRetention)
+frameSlice frame = case traceEvent (record frame) of
+    TraceSliceRetention ident _ _ _ ->
+        (,) <$> source ident <*> IntMap.lookup ident (retention (world frame))
+    event -> do
+        item <- candidateFor frame
+        evidence <- candidateSlice item
+        let candidate = proposal item
+        snapshot <- source (candidateSnapshotId candidate)
+        -- An incumbent update does not carry a candidate ID. Check its bytes before using the slice.
+        case event of
+            TraceIncumbentChanged ident -> do
+                accepted <- source ident
+                guard
+                    (applyTracePatch snapshot (candidatePatch candidate) == Right (unTraceBytes (snapshotSQL accepted)))
+            _ -> pure ()
+        pure (snapshot, evidence)
+    where
+        source ident = IntMap.lookup ident (snapshots (world frame))
+
+sliceRatio :: TraceSnapshot -> SliceRetention -> Text
+sliceRatio snapshot evidence =
+    showText (IntSet.size (sliceKept evidence))
+        <> "/"
+        <> showText (length (snapshotStatements snapshot))
+
+resultStatementId :: TraceSnapshot -> Maybe StatementId
+resultStatementId snapshot = do
+    ResultStatement count index <- snapshotResult snapshot
+    let statements = snapshotStatements snapshot
+    guard (count == length statements && index >= 0)
+    fst <$> listToMaybe (drop index statements)
+
+statementLabel :: StatementId -> Text
+statementLabel sid = "#" <> showText (unStatementId sid)
 
 stageName :: Frame -> Text
 stageName frame = case traceEvent (record frame) of
@@ -435,7 +501,7 @@ timelineLabel Changes frame = case traceEvent (record frame) of
                     (IntMap.lookup ident (snapshots (world frame)))
          in T.justifyRight 6 ' ' bytes
                 <> "  "
-                <> if acceptedShrink frame then changeReason frame else "Initial SQL"
+                <> if acceptedShrink frame then changeSummary else "Initial SQL"
     TraceExactBound domain low high ->
         let label = case domain of
                 ExactStatementDeletions -> "Statements"
@@ -448,6 +514,10 @@ timelineLabel Changes frame = case traceEvent (record frame) of
                 readableName (resultStatus result)
                     <> if resultValidationPassed result then " · validated" else " · unvalidated"
     _ -> eventLabel frame
+    where
+        changeSummary = case frameSlice frame of
+            Just (snapshot, slice) -> "Slice " <> statementLabel (sliceRoot slice) <> " " <> sliceRatio snapshot slice
+            Nothing -> changeReason frame
 timelineLabel _ frame = eventLabel frame
 
 changeReason :: Frame -> Text

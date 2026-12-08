@@ -8,6 +8,7 @@ import Data.ByteString qualified as BS
 import Data.Char (isControl, isSpace)
 import Data.Function (on)
 import Data.IntMap.Strict qualified as IntMap
+import Data.IntSet qualified as IntSet
 import Data.List (groupBy)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -21,7 +22,6 @@ import Graphics.Vty qualified as V
 import Keymap (Panel (..), handleEvent, shortcutHelp)
 import Occam.Core (
     BarrierScope (..),
-    ResultStatement (..),
     ScopedBarrier (..),
     Span (..),
     StatementId (..),
@@ -203,6 +203,10 @@ sourcePane state =
                     else "Snapshot #" <> showText (snapshotId snapshot)
             | otherwise = "SQL"
         detail
+            | Just frame <- currentFrame state
+            , Just (snapshot, slice) <- frameSlice frame
+            , Just (snapshotId snapshot) == (snapshotId <$> current) =
+                "  ·  " <> sliceSummary snapshot slice
             | isJust candidate, Just frame <- currentFrame state = "  ·  " <> safeText (changeReason frame)
             | Just frame <- currentFrame state
             , TraceExactBound {} <- traceEvent (record frame) =
@@ -226,9 +230,7 @@ statementMarkers snapshot selected = go 0 0 (BS.elemIndices 10 source) (snapshot
     where
         source = unTraceBytes (snapshotSQL snapshot)
         barriers = Map.fromList (snapshotBarriers snapshot)
-        target = case snapshotResult snapshot of
-            Just (ResultStatement count index) | count == length (snapshotStatements snapshot) -> Just index
-            _ -> Nothing
+        target = resultStatementId snapshot
         go _ _ _ [] = IntMap.empty
         go index !line remaining ((sid, Span start _) : more) =
             let (newlines, rest) = span (< start) remaining
@@ -242,11 +244,11 @@ statementMarkers snapshot selected = go 0 0 (BS.elemIndices 10 source) (snapshot
                     (if selectedHere then "›" else "")
                         <> "#"
                         <> showText (unStatementId sid)
-                        <> (if target == Just index then " result" else "")
+                        <> (if target == Just sid then " result" else "")
                         <> badges
                 merge (a, labels) (b, others) = (a || b, labels ++ others)
                 remainingMarkers = go (index + 1) currentLine rest more
-             in if isJust selected || target == Just index || not (T.null badges)
+             in if isJust selected || target == Just sid || not (T.null badges)
                     then IntMap.insertWith merge currentLine (selectedHere, [label]) remainingMarkers
                     else remainingMarkers
 
@@ -442,14 +444,17 @@ dependenciesPane state =
                 outgoing = [dependent | (dependent, deps) <- snapshotEdges snapshot, sid `elem` deps]
                 barriers = fromMaybe [] (lookup sid (snapshotBarriers snapshot))
                 slice = do
-                    (root, origin, kept) <- IntMap.lookup (snapshotId snapshot) (retention (currentWorld state))
+                    (source, evidence) <- currentFrame state >>= frameSlice
+                    let root = sliceRoot evidence
                     let reason
                             | sid == root = "Slice root"
-                            | sid `notElem` kept = "Outside the recorded slice"
+                            | IntSet.notMember (unStatementId sid) (sliceKept evidence) = "Outside the recorded slice"
                             | Just path <- retentionPath snapshot root sid =
                                 "Kept via " <> T.intercalate " → " (map statementLabel path)
                             | otherwise = "Kept by additional roots or relaxed dependency policy"
-                    pure (origin <> " from " <> statementLabel root, reason)
+                    if snapshotId source == snapshotId snapshot
+                        then Just (sliceOrigin evidence <> " from " <> statementLabel root, reason)
+                        else Nothing
                 refinement =
                     if snapshotRuntimeRefined snapshot
                         then "Runtime-refined dependency analysis"
@@ -509,8 +514,12 @@ retentionPath snapshot root target = walk Set.empty (Seq.singleton (root, [root]
                     let next = [(parent, parent : path) | parent <- Map.findWithDefault [] sid edges, Set.notMember parent seen]
                      in walk (Set.insert sid seen) (rest <> Seq.fromList next)
 
-statementLabel :: StatementId -> Text
-statementLabel sid = "#" <> showText (unStatementId sid)
+sliceSummary :: TraceSnapshot -> SliceRetention -> Text
+sliceSummary snapshot slice =
+    rootLabel <> statementLabel root <> " · " <> sliceRatio snapshot slice <> " kept"
+    where
+        root = sliceRoot slice
+        rootLabel = if resultStatementId snapshot == Just root then "Result " else "Root "
 
 palette :: AttrMap
 palette =

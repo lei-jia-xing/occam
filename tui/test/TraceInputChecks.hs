@@ -7,12 +7,16 @@ import Data.ByteString.Lazy qualified as BL
 import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Int (Int64)
+import Data.Maybe (isNothing)
 import Data.Text qualified as T
 import Occam.Core (Span (..), StatementId (..))
+import Occam.Metrics (FamilyTag (TagUnknown))
 import Occam.Trace (
     TraceBytes (..),
+    TraceCandidate (..),
     TraceEvent (..),
     TraceExactDomain (..),
+    TracePatch (..),
     TraceRecord (..),
     TraceRun (..),
     TraceRunResult (..),
@@ -35,6 +39,7 @@ main =
         [] -> do
             mapM_ checkExitDrain [0, 23]
             checkTimelineChanges
+            checkSliceTimeline
             checkSqlDiff
         ["append", tracePath, suffix] -> BL.readFile suffix >>= BL.appendFile tracePath
         _ -> die "Unexpected trace-input-test arguments"
@@ -115,6 +120,54 @@ checkTimelineChanges = do
     let held = appendUpdate (TraceBatch finish) (moveToEdge 1 liveStart)
     unless (cursor held == 2 && not (following held)) $
         die "Timeline G should hold the visible event during live updates"
+
+checkSliceTimeline :: IO ()
+checkSliceTimeline = do
+    let first = StatementId 1
+        second = StatementId 2
+        result = StatementId 3
+        source =
+            TraceSnapshot
+                0
+                (TraceBytes "SELECT 1;SELECT 2;SELECT 3;")
+                [(first, Span 0 9), (second, Span 9 18), (result, Span 18 27)]
+                []
+                []
+                Nothing
+                False
+        events =
+            [ TraceAnalysisSnapshot source
+            , TraceIncumbentChanged 0
+            , TraceStageStarted "slicing"
+            , TraceSliceRetention 0 result "result-statement" [second, result]
+            , TraceCandidateQueued
+                (TraceCandidate 1 0 TagUnknown "result-statement" (PatchStatementDeletions [first]) 18 Nothing)
+            , TraceSliceRetention 0 first "first-interesting-prefix" [first]
+            , TraceAnalysisSnapshot
+                source
+                    { snapshotId = 1
+                    , snapshotSQL = TraceBytes "SELECT 2;SELECT 3;"
+                    , snapshotStatements = [(second, Span 0 9), (result, Span 9 18)]
+                    }
+            , TraceIncumbentChanged 1
+            , TraceAnalysisSnapshot
+                source
+                    { snapshotId = 2
+                    , snapshotSQL = TraceBytes "SELECT 1;SELECT 3;"
+                    , snapshotStatements = [(first, Span 0 9), (result, Span 9 18)]
+                    }
+            , TraceIncumbentChanged 2
+            ]
+        state = appendUpdate (TraceBatch (zipWith TraceRecord [0 ..] events)) (initialState False)
+        frameAt index = currentFrame state {cursor = index}
+        rootAt index = sliceRoot . snd <$> (frameAt index >>= frameSlice)
+    unless (rootAt 5 == Just first && rootAt 7 == Just result) $
+        die
+            "A slice candidate should keep its own retention evidence after a later slice of the same source"
+    unless (maybe False (T.isInfixOf "Slice #3 2/3" . timelineLabel Changes) (frameAt 7)) $
+        die "Timeline should summarize the accepted slice on its shrink row"
+    unless (isNothing (rootAt 9)) $
+        die "An incumbent with different SQL bytes should not inherit the last candidate's slice"
 
 collectRecords :: BChan Update -> IO [TraceRecord]
 collectRecords channel =
