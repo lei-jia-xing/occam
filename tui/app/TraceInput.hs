@@ -1,5 +1,5 @@
 -- | Stream trace records from a replay file or a child Occam process.
-module TraceInput (replayTrace, runTrace) where
+module TraceInput (replayTrace, runTrace, streamLines) where
 
 import Brick.BChan (BChan, writeBChan)
 import Control.Concurrent (forkIO, killThread, threadDelay)
@@ -44,7 +44,7 @@ import ViewState (Update (..))
 
 replayTrace :: FilePath -> BChan Update -> IO ()
 replayTrace tracePath channel = reportReadErrors channel do
-    failure <- withBinaryFile tracePath ReadMode (streamLines channel (pure False))
+    failure <- withBinaryFile tracePath ReadMode (streamLines channel Nothing)
     writeBChan channel (InputEnded Nothing failure)
 
 runTrace :: Maybe FilePath -> [String] -> BChan Update -> IO a -> IO (a, ExitCode)
@@ -81,7 +81,7 @@ runTrace save args channel openView =
             ready <- waitForTrace process tracePath baseline
             failure <-
                 if ready
-                    then withBinaryFile tracePath ReadMode (streamLines channel (running process))
+                    then withBinaryFile tracePath ReadMode (streamLines channel (Just (running process)))
                     else pure Nothing
             code <- waitForProcess process
             message <- case failure of
@@ -145,21 +145,24 @@ readErrorTail path = withBinaryFile path ReadMode $ \handle -> do
     hSeek handle AbsoluteSeek (max 0 (size - 2048))
     T.strip . decodeUtf8With lenientDecode <$> BS.hGet handle 2048
 
-{- | Buffer incomplete lines across reads. A live writer is polled at EOF and
-every complete record is sent through the same bounded channel as replay.
+{- | Buffer incomplete lines across reads. Poll a live writer at EOF, then
+drain any remaining bytes after observing its exit.
 -}
-streamLines :: BChan Update -> IO Bool -> Handle -> IO (Maybe T.Text)
-streamLines channel stillWriting handle = next 1 []
+streamLines :: BChan Update -> Maybe (IO Bool) -> Handle -> IO (Maybe T.Text)
+streamLines channel writerStatus handle = next writerStatus 1 []
     where
-        next !line fragments = do
+        next checkWriter !line fragments = do
             chunk <- BS.hGetSome handle 32768
             if BS.null chunk
-                then do
-                    more <- stillWriting
-                    if more
-                        then threadDelay 25000 >> next line fragments
-                        else finish line fragments
-                else parseChunk line fragments [] chunk
+                then case checkWriter of
+                    Nothing -> finish line fragments
+                    Just stillWriting -> do
+                        active <- stillWriting
+                        if active
+                            then threadDelay 25000 >> next checkWriter line fragments
+                            -- The writer may have appended bytes between this EOF and the exit check.
+                            else next Nothing line fragments
+                else parseChunk checkWriter line fragments [] chunk
 
         finish _ [] = pure Nothing
         finish line fragments =
@@ -167,15 +170,15 @@ streamLines channel stillWriting handle = next 1 []
                 Left err -> pure (Just (lineError line err))
                 Right entry -> publish [entry] >> pure Nothing
 
-        parseChunk !line fragments events chunk =
+        parseChunk checkWriter !line fragments events chunk =
             let (before, after) = BS.break (== 10) chunk
              in if BS.null after
                     then do
                         publish events
-                        next line (if BS.null before then fragments else before : fragments)
+                        next checkWriter line (if BS.null before then fragments else before : fragments)
                     else case decodeTraceLine (BS.concat (reverse (before : fragments))) of
                         Left err -> publish events >> pure (Just (lineError line err))
-                        Right entry -> parseChunk (line + 1) [] (entry : events) (BS.drop 1 after)
+                        Right entry -> parseChunk checkWriter (line + 1) [] (entry : events) (BS.drop 1 after)
 
         publish :: [TraceRecord] -> IO ()
         publish [] = pure ()
