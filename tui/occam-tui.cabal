@@ -46,6 +46,7 @@ executable occam-tui
     optparse-applicative,
     vty >=6.1 && <7,
     vty-crossplatform >=0.4 && <0.6,
+    word-wrap,
 
   if !os(windows)
     build-depends:

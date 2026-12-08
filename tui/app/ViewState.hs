@@ -28,6 +28,7 @@ module ViewState (
     applyFilter,
     candidateFor,
     eventLabel,
+    eventSearchText,
     stageName,
     candidateLabel,
     showText,
@@ -465,7 +466,10 @@ searchFrames direction state
         needle = T.toCaseFold (query state)
         matches frame =
             matchesFilter state frame
-                && needle `T.isInfixOf` T.toCaseFold (eventLabel frame <> " " <> stageName frame)
+                && needle `T.isInfixOf` T.toCaseFold (eventSearchText frame)
+
+eventSearchText :: Frame -> Text
+eventSearchText frame = eventLabel frame <> " " <> stageName frame
 
 applyFilter :: Filter -> ViewState -> ViewState
 applyFilter choice state

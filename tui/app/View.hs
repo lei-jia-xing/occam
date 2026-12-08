@@ -1,14 +1,15 @@
 -- | Brick renderer for the trace visualizer.
 module View (app) where
 
-import Brick
+import Brick hiding (on)
 import Brick.Widgets.Border (borderAttr, hBorder, vBorder)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.Char (isControl)
+import Data.Char (isControl, isSpace)
 import Data.Foldable (toList)
+import Data.Function (on)
 import Data.IntMap.Strict qualified as IntMap
-import Data.List (intersperse, sortOn)
+import Data.List (groupBy, intersperse, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Ord qualified as Ord
@@ -28,6 +29,7 @@ import Occam.Core (
     StatementId (..),
  )
 import Occam.Trace
+import Text.Wrap (defaultWrapSettings, wrapTextToLines)
 import ViewState
 
 app :: App ViewState Update Panel
@@ -338,16 +340,61 @@ timelinePane state =
         activeFilter = case filterMode state of
             Stage -> maybe (filterLabel Stage) ("Stage · " <>) (filterStage state)
             mode -> filterLabel mode
+        needle = T.toCaseFold (query state)
         row (index, frame) =
             let active = index == cursor state
                 marker = withAttr headingAttr (txt (if active then "› " else "  "))
                 elapsedText = showText (traceMicros (record frame) `div` 1000) <> " ms"
                 timestamp = withAttr dimAttr (txt (T.justifyRight 6 ' ' elapsedText <> "  "))
-                label = txtWrap (safeText (eventLabel frame))
+                label = highlightSearch needle (safeText (matchingLabel frame))
                 entry = marker <+> timestamp <+> if active then withAttr headingAttr label else label
              in if active
                     then reportExtent SelectedEvent entry
                     else entry
+        matchingLabel frame
+            | needle `T.isInfixOf` T.toCaseFold label = label
+            | needle `T.isInfixOf` T.toCaseFold searchText = searchText
+            | otherwise = label
+            where
+                label = eventLabel frame
+                searchText = eventSearchText frame
+
+highlightSearch :: Text -> Text -> Widget Panel
+highlightSearch needle content
+    | T.null needle || not (needle `T.isInfixOf` T.toCaseFold content) = txtWrap content
+    | otherwise = Widget Greedy Fixed $ do
+        width <- availWidth <$> getContext
+        render $ vBox $ concatMap (wrapped width) (T.lines content)
+    where
+        wrapped _ "" = [txt " "]
+        wrapped width line = drawRows (markMatches needle line) (wrapTextToLines defaultWrapSettings width line)
+        drawRows _ [] = []
+        drawRows marks (line : rest) =
+            let (lineMarks, remaining) = splitAt (T.length line) marks
+                spans = groupBy ((==) `on` fst) lineMarks
+                row = hBox [drawSpan matched (character : map snd more) | (matched, character) : more <- spans]
+             in (if T.null line then txt " " else row) : drawRows (dropWhile (isSpace . snd) remaining) rest
+        drawSpan matched chars =
+            let segment = txt (T.pack chars)
+             in if matched then withAttr searchMatchAttr segment else segment
+
+-- | Map the case-folded matches back to the original characters before wrapping.
+markMatches :: Text -> Text -> [(Bool, Char)]
+markMatches needle line = mark 0 (ranges 0 (T.toCaseFold line)) (T.unpack line)
+    where
+        size = T.length needle
+        ranges offset remaining =
+            let (before, fromMatch) = T.breakOn needle remaining
+                start = offset + T.length before
+                end = start + size
+             in if T.null fromMatch then [] else (start, end) : ranges end (T.drop size fromMatch)
+        mark _ _ [] = []
+        mark _ [] chars = map (False,) chars
+        mark offset found@((start, end) : later) chars@(character : rest)
+            | offset >= end = mark offset later chars
+            | otherwise = (next > start, character) : mark next found rest
+            where
+                next = offset + T.length (T.toCaseFold (T.singleton character))
 
 dependenciesPane :: ViewState -> Widget Panel
 dependenciesPane state =
@@ -507,6 +554,7 @@ palette =
         , (headingAttr, heading)
         , (activeTabAttr, V.defAttr `V.withStyle` V.underline)
         , (focusedTabAttr, heading `V.withStyle` V.underline)
+        , (searchMatchAttr, V.defAttr `V.withStyle` V.reverseVideo)
         , (retainedAttr, V.defAttr)
         , (removedAttr, V.defAttr `V.withForeColor` V.red)
         , (insertedAttr, V.defAttr `V.withForeColor` V.green)
@@ -519,6 +567,7 @@ headingAttr
     , dimAttr
     , activeTabAttr
     , focusedTabAttr
+    , searchMatchAttr
     , retainedAttr
     , removedAttr
     , insertedAttr ::
@@ -527,6 +576,7 @@ headingAttr = attrName "heading"
 dimAttr = attrName "dim"
 activeTabAttr = attrName "activeTab"
 focusedTabAttr = attrName "focusedTab"
+searchMatchAttr = attrName "searchMatch"
 retainedAttr = attrName "retained"
 removedAttr = attrName "removed"
 insertedAttr = attrName "inserted"
