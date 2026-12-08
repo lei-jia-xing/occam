@@ -1,0 +1,48 @@
+cabal-version: 3.0
+name: occam-tui
+version: 0.1.0.0
+synopsis: Development visualizer for Occam reduction traces
+license: MIT
+build-type: Simple
+
+executable occam-tui
+  main-is: Main.hs
+  hs-source-dirs: app
+  other-modules:
+    TraceInput
+    View
+    ViewState
+
+  default-language: GHC2024
+  default-extensions:
+    BlockArguments
+    OverloadedStrings
+    RecordWildCards
+
+  ghc-options:
+    -Wall
+    -Wcompat
+    -threaded
+    -rtsopts
+
+  build-tool-depends: occam:occam
+  build-depends:
+    base >=4.20 && <5,
+    brick >=2.10 && <3.1,
+    bytestring,
+    containers,
+    directory,
+    filepath,
+    occam,
+    optparse-applicative,
+    process,
+    temporary,
+    text,
+    time,
+    vty >=6.1 && <7,
+    vty-crossplatform >=0.4 && <0.6,
+
+  if !os(windows)
+    build-depends:
+      unix >=2.8 && <2.9,
+      vty-unix >=0.5 && <0.6,
