@@ -104,7 +104,7 @@ shortcuts =
         (bind [V.KChar '/'] (setInputMode (SearchInput "")))
     , Shortcut
         "n / N"
-        "Jump to the next or previous search match."
+        "Jump to the next or previous search match and highlight it."
         (bind [V.KChar 'n'] (repeatSearch 1) ++ bind [V.KChar 'N'] (repeatSearch (-1)))
     , Shortcut
         "f"
@@ -112,7 +112,7 @@ shortcuts =
         (bind [V.KChar 'f'] openFilter)
     , Shortcut
         "Enter / Esc"
-        "Focus SQL from Timeline or return to the sidebar. Enter in Deps toggles details."
+        "Focus SQL from Timeline or return to the sidebar. Esc clears search highlights. Enter in Deps toggles details."
         (bind [V.KEnter] enterFocused ++ bind [V.KEsc] leaveSql)
     , Shortcut
         "Space"
@@ -175,7 +175,7 @@ enterFocused = do
 
 leaveSql :: Action
 leaveSql = do
-    modify (\state -> state {focus = InspectorFocus})
+    modify (\state -> state {focus = InspectorFocus, searchHighlighted = False})
     makeVisible SelectedEvent
 
 focusedViewport :: ViewState -> Panel
@@ -235,9 +235,9 @@ repeatSearch direction = do
 
 editSearch :: Text -> KeyPress -> Action
 editSearch draft = \case
-    (V.KEsc, []) -> setInputMode Browse
+    (V.KEsc, []) -> modify (\state -> state {inputMode = Browse, searchHighlighted = False})
     (V.KEnter, []) -> do
-        modify (\state -> state {query = draft, inputMode = Browse})
+        modify (\state -> state {query = draft, inputMode = Browse, searchHighlighted = False})
         unless (T.null draft) $ do
             selectInspector Timeline
             repeatSearch 1

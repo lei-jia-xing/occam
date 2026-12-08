@@ -203,7 +203,8 @@ Use `J`/`K` to jump between accepted shrinks and `[`/`]` to jump by stage.
 The candidate diff shows whole-line additions and deletions in hunks with three
 lines of context.
 Use `v` to switch between the diff and the full best SQL. `/` searches
-events, `n`/`N` repeat the search, and `f` opens the event filter.
+events, `n`/`N` repeat the search, and `Esc` clears the highlights.
+`f` opens the event filter.
 On Timeline, `G` goes to the latest visible event. `Space` pauses or resumes
 live following. Press `?` for the keymap and `q` to quit. Quitting a live
 session interrupts a running reduction.

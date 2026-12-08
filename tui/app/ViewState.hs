@@ -100,6 +100,7 @@ data ViewState = ViewState
     , filterMode :: !Filter
     , filterStage :: !(Maybe Text)
     , query :: !Text
+    , searchHighlighted :: !Bool
     , inputMode :: !InputMode
     , keyMessage :: !(Maybe Text)
     }
@@ -139,6 +140,7 @@ initialState isLive =
         , filterMode = Changes
         , filterStage = Nothing
         , query = ""
+        , searchHighlighted = False
         , inputMode = Browse
         , keyMessage = Nothing
         }
@@ -376,11 +378,12 @@ searchFrames :: Int -> ViewState -> ViewState
 searchFrames direction state
     | T.null needle = state {keyMessage = Just "Use / to search events"}
     | Just index <- find (frameMatches state matches) (wrappedPositions direction state) =
-        selectFrame (Just index) state
-    | otherwise = state {keyMessage = Just "No matching event"}
+        selectFrame (Just index) highlighted
+    | otherwise = highlighted {keyMessage = Just "No matching event"}
     where
         needle = T.toCaseFold (query state)
         matches frame = needle `T.isInfixOf` T.toCaseFold (eventSearchText (filterMode state) frame)
+        highlighted = state {searchHighlighted = True}
 
 eventSearchText :: Filter -> Frame -> Text
 eventSearchText mode frame = timelineLabel mode frame <> " " <> stageName frame

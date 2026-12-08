@@ -344,9 +344,9 @@ timelinePane state =
     where
         position = positionLabel <> searchLabel
         searchLabel
-            | T.null (query state) = ""
-            | T.null positionLabel = "/" <> query state
-            | otherwise = "  /" <> query state
+            | T.null highlighted = ""
+            | T.null positionLabel = "/" <> highlighted
+            | otherwise = "  /" <> highlighted
         positionLabel
             | filterMode state == Changes = ""
             | otherwise =
@@ -358,7 +358,8 @@ timelinePane state =
         activeFilter = case filterMode state of
             Stage -> maybe (filterLabel Stage) ("Stage · " <>) (filterStage state)
             mode -> filterLabel mode
-        needle = T.toCaseFold (query state)
+        highlighted = if searchHighlighted state then query state else ""
+        needle = T.toCaseFold highlighted
         row (index, frame) =
             let active = index == cursor state
                 markerAttr = if focus state == InspectorFocus then focusAttr else headingAttr
