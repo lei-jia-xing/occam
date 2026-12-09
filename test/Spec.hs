@@ -40,6 +40,7 @@ import TraceChecks qualified
 
 main :: IO ()
 main = do
+    CliChecks.pinOccamBinary
     native <- getArgs >>= either die pure . NativeEngineChecks.selectNative
     if native
         then NativeEngineChecks.run

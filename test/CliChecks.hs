@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedRecordDot #-}
 
-module CliChecks (tests) where
+module CliChecks (tests, pinOccamBinary) where
 
 import Control.Exception (SomeException, bracket, finally, try)
 import Control.Monad (filterM, forM_, when)
@@ -43,7 +43,7 @@ import System.Directory (
     getTemporaryDirectory,
     removeFile,
  )
-import System.Environment (lookupEnv)
+import System.Environment (lookupEnv, setEnv)
 import System.Exit (ExitCode (..))
 import System.IO (hClose, openTempFile)
 import System.Process (
@@ -65,6 +65,18 @@ import TraceChecks (checkTrace)
 
 getOccamBinary :: IO FilePath
 getOccamBinary = resolveBinary "OCCAM_BIN" "occam"
+
+{- | Pin @OCCAM_BIN@ to the locally built executable when one exists, so CLI
+tests cannot silently exercise a stale @occam@ installed on @PATH@.
+-}
+pinOccamBinary :: IO ()
+pinOccamBinary = do
+    mEnv <- lookupEnv "OCCAM_BIN"
+    case mEnv of
+        Just _ -> pure ()
+        Nothing -> do
+            mLocal <- tryListBin "occam"
+            forM_ mLocal (setEnv "OCCAM_BIN")
 
 -- | Env override, then PATH, then `cabal list-bin`; "cabal" means `cabal run`.
 resolveBinary :: String -> String -> IO FilePath
