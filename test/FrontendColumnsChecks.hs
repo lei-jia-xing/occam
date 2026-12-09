@@ -124,7 +124,7 @@ columnEditsTests =
             edits <- hsColumnEdits SQLite True sql
             assertEqual
                 "create_def edits"
-                [ ("remove-column_create_def", "a INT,")
+                [ ("remove-column_create_def", "a INT, ")
                 , ("remove-column_create_def", ", b INT")
                 , ("remove-column_create_def", ", c INT")
                 ]
@@ -134,14 +134,14 @@ columnEditsTests =
             edits <- hsColumnEdits SQLite True sql
             assertEqual
                 "column before constraint gets trailing comma"
-                [("remove-column_create_def", "a INT,")]
+                [("remove-column_create_def", "a INT, ")]
                 edits
         , testCase "CREATE TABLE preserves inline comments before comma" do
             let sql = "CREATE TABLE t(a INT /* keep */ , b INT);"
             edits <- hsColumnEdits SQLite True sql
             assertEqual
                 "preceding whitespace only"
-                [ ("remove-column_create_def", "a INT /* keep */ ,")
+                [ ("remove-column_create_def", "a INT /* keep */ , ")
                 , ("remove-column_create_def", " , b INT")
                 ]
                 edits
@@ -197,7 +197,7 @@ columnEditsTests =
             edits <- hsColumnEdits PostgreSQL True sql
             assertEqual
                 "EXPLAIN ANALYZE unwraps"
-                [ ("remove-column_create_def", "a INT,")
+                [ ("remove-column_create_def", "a INT, ")
                 , ("remove-column_create_def", ", b INT")
                 ]
                 edits

@@ -298,7 +298,11 @@ tableBodySpans source tokens bodyStart bodyEnd = go initialIndex bodyStart Nothi
             Just start
                 | itemStart > bodyStart ->
                     (start, (precedingWhitespace source (itemStart - 1), itemEnd)) : rest
-                | itemEnd < bodyEnd -> (start, (itemStart, itemEnd + 1)) : rest
+                -- The first item has no preceding comma: consume the one that
+                -- follows it and the whitespace after it, as 'commaDeleteSpans'
+                -- does for INSERT lists.
+                | itemEnd < bodyEnd ->
+                    (start, (itemStart, followingWhitespace source (itemEnd + 1))) : rest
             _ -> rest
 
 findComma :: TokenTable -> Int -> Int -> Maybe (Int, Int)
@@ -337,5 +341,15 @@ precedingWhitespace source = go
             | pos <= 0 || pos > len = pos
             | isAsciiSpace (BSU.unsafeIndex source (pos - 1)) = go (pos - 1)
             | otherwise = pos
-        isAsciiSpace :: Word8 -> Bool
-        isAsciiSpace w = w == 32 || w == 9 || w == 13 || w == 10
+
+followingWhitespace :: ByteString -> Int -> Int
+followingWhitespace source = go
+    where
+        !len = BS.length source
+        go !pos
+            | pos >= len = pos
+            | isAsciiSpace (BSU.unsafeIndex source pos) = go (pos + 1)
+            | otherwise = pos
+
+isAsciiSpace :: Word8 -> Bool
+isAsciiSpace w = w == 32 || w == 9 || w == 13 || w == 10
