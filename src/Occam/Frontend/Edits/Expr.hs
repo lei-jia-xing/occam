@@ -9,12 +9,11 @@ module Occam.Frontend.Edits.Expr (
     visitWindowSpec,
 ) where
 
-import Control.Monad (forM_, guard, join, when)
+import Control.Monad (forM_, guard, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable (traverse_)
 import Data.Maybe (catMaybes, isJust, isNothing)
-import Data.Vector qualified as V
 import Occam.Facts (ClauseTier (..), EditTier (..), ExprTier (..), ParserEditCategory (..))
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
@@ -36,12 +35,14 @@ import Occam.Frontend.Edits.Core (
  )
 import Occam.Frontend.Edits.Label qualified as L
 import Occam.Frontend.Edits.Tokens (
-    TokenIndex (..),
+    TokenIndex,
     duplicateTreatmentRange,
     isWordCI,
     nextSignificant,
+    parenPairAt,
     partitionPoint,
     precedingSpace,
+    tiTokens,
     topLevelKeyword,
  )
 import Occam.Frontend.Lexer (LiteralKind (..), Token (..))
@@ -241,7 +242,7 @@ windowSpecEdits spec after = do
             (overIdx, overTok) <- nextSignificant ti afterIdx unitEnd
             guard (isWordCI "OVER" overTok)
             (parenIdx, L _ TokLParen) <- nextSignificant ti (overIdx + 1) unitEnd
-            join (tiParens ti V.!? parenIdx)
+            parenPairAt ti parenIdx
 
         frameUnitKw = \case
             AST.FrameRows -> "ROWS"
@@ -397,8 +398,8 @@ visitExpr visitQuery expr@(L sp node) = do
                 Just (AST.WindowRefSpec spec) ->
                     let !afterNameIdx = partitionPoint (\t -> spanStart (locSpan t) < nameEnd) (tiTokens ti)
                         argsEnd = case nextSignificant ti afterNameIdx callEnd of
-                            Just (pIdx, L _ TokLParen) -> case tiParens ti V.!? pIdx of
-                                Just (Just pair) -> spanEnd pair
+                            Just (pIdx, L _ TokLParen) -> case parenPairAt ti pIdx of
+                                Just pair -> spanEnd pair
                                 _ -> nameEnd
                             _ -> nameEnd
                         overAnchor = case topLevelKeyword ti "OVER" (argsEnd, callEnd) of

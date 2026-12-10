@@ -1,6 +1,7 @@
 -- | Indexed token and parenthesis queries over a statement unit's token stream.
 module Occam.Frontend.Edits.Tokens (
-    TokenIndex (..),
+    TokenIndex,
+    tiTokens,
     buildTokenIndex,
 
     -- * Whitespace boundary helpers
@@ -16,6 +17,7 @@ module Occam.Frontend.Edits.Tokens (
     -- * Indexed lookups
     partitionPoint,
     tokenIndexAt,
+    parenPairAt,
     nextSignificant,
     previousSignificant,
     matchingParentheses,
@@ -53,7 +55,11 @@ import Occam.Frontend.Lexer (
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 
--- | Precomputed token vector and matching parenthesis spans for a statement unit.
+{- | Precomputed token vector and matching parenthesis spans for a statement unit.
+
+@tiParens@ is parallel to @tiTokens@. It is hidden so that the vectors cannot
+get out of sync; use 'parenPairAt' for parenthesis lookups.
+-}
 data TokenIndex = TokenIndex
     { tiTokens :: !(Vector SpannedToken)
     -- ^ Unit tokens in source order (spans shifted into 'ctxSource' coordinates).
@@ -64,6 +70,18 @@ data TokenIndex = TokenIndex
 -- | Index of the first token starting at or after a source offset.
 tokenIndexAt :: TokenIndex -> Int -> Int
 tokenIndexAt ti offset = partitionPoint (\tok -> spanStart (locSpan tok) < offset) (tiTokens ti)
+
+{- | Matched parenthesis pair recorded at a token index, or 'Nothing' when the
+token is not a matched parenthesis or the index is out of range.
+-}
+{-# INLINE parenPairAt #-}
+parenPairAt :: TokenIndex -> Int -> Maybe ByteSpan
+parenPairAt ti idx
+    | idx < 0 || idx >= V.length toks = Nothing
+    | otherwise = V.unsafeIndex parens idx
+    where
+        toks = tiTokens ti
+        parens = tiParens ti
 
 -- | Build a 'TokenIndex' from a unit's token slice, shifting spans by @shift@.
 buildTokenIndex :: Int -> Vector SpannedToken -> TokenIndex
@@ -200,7 +218,6 @@ matchingParentheses ti start end after =
             | otherwise -> scanForward first
     where
         toks = tiTokens ti
-        parens = tiParens ti
         !tokenCount = V.length toks
         !before = partitionPoint (\t -> spanStart (locSpan t) <= start) toks
         !first = partitionPoint (\t -> spanStart (locSpan t) < after) toks
@@ -208,7 +225,7 @@ matchingParentheses ti start end after =
         scanBack !idx
             | idx < 0 = Nothing
             | spanStart (locSpan tok) < after = Nothing
-            | otherwise = case (locValue tok, V.unsafeIndex parens idx) of
+            | otherwise = case (locValue tok, parenPairAt ti idx) of
                 (TokLParen, Just pair) | spanEnd pair >= end -> Just pair
                 _ -> scanBack (idx - 1)
             where
@@ -217,7 +234,7 @@ matchingParentheses ti start end after =
         scanForward !idx
             | idx >= tokenCount = Nothing
             | spanStart (locSpan tok) > end = Nothing
-            | otherwise = case (locValue tok, V.unsafeIndex parens idx) of
+            | otherwise = case (locValue tok, parenPairAt ti idx) of
                 (TokLParen, Just pair) | spanEnd pair >= end -> Just pair
                 _ -> scanForward (idx + 1)
             where
@@ -228,13 +245,12 @@ enclosingParentheses :: TokenIndex -> Int -> Int -> Maybe (Int, Int)
 enclosingParentheses ti start end = go 0
     where
         toks = tiTokens ti
-        parens = tiParens ti
         !tokenCount = V.length toks
 
         go !idx
             | idx >= tokenCount = Nothing
             | tokenStart >= start = Nothing
-            | otherwise = case (locValue tok, V.unsafeIndex parens idx) of
+            | otherwise = case (locValue tok, parenPairAt ti idx) of
                 (TokLParen, Just pair)
                     | spanEnd pair >= end -> Just (tokenStart, spanEnd pair)
                 _ -> go (idx + 1)
@@ -247,7 +263,6 @@ findComma :: TokenIndex -> Int -> Int -> Maybe (Int, Int)
 findComma ti start end = go initialIndex
     where
         toks = tiTokens ti
-        parens = tiParens ti
         !tokenCount = V.length toks
         !initialIndex = partitionPoint (\tok -> spanStart (locSpan tok) < start) toks
 
@@ -264,7 +279,7 @@ findComma ti start end = go initialIndex
             where
                 ByteSpan tokenStart tokenEnd = locSpan tok
 
-        skipParenthesized idx = case V.unsafeIndex parens idx of
+        skipParenthesized idx = case parenPairAt ti idx of
             Just pair
                 | spanEnd pair <= end -> go (afterParenthesis (spanEnd pair))
             _ -> Nothing
@@ -309,7 +324,6 @@ topLevelKeyword :: TokenIndex -> ByteString -> (Int, Int) -> Maybe SpannedToken
 topLevelKeyword ti kw (scopeStart, scopeEnd) = go initialIdx Nothing
     where
         toks = tiTokens ti
-        parens = tiParens ti
         !tokenCount = V.length toks
         !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < scopeStart) toks
 
@@ -323,7 +337,7 @@ topLevelKeyword ti kw (scopeStart, scopeEnd) = go initialIdx Nothing
                 tok = V.unsafeIndex toks idx
                 tokenStart = spanStart (locSpan tok)
 
-        skipParenthesized idx found = case V.unsafeIndex parens idx of
+        skipParenthesized idx found = case parenPairAt ti idx of
             Just pair
                 | spanEnd pair <= scopeEnd ->
                     go (afterParenthesis (spanEnd pair)) found
@@ -341,7 +355,6 @@ clauseEndAfter src ti bodyEnd scopeEnd followingClauses
     | otherwise = go initialIdx
     where
         toks = tiTokens ti
-        parens = tiParens ti
         !tokenCount = V.length toks
         !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < bodyEnd) toks
 
@@ -360,7 +373,7 @@ clauseEndAfter src ti bodyEnd scopeEnd followingClauses
                 tok = V.unsafeIndex toks idx
                 tokenStart = spanStart (locSpan tok)
 
-        skipParenthesized idx = case V.unsafeIndex parens idx of
+        skipParenthesized idx = case parenPairAt ti idx of
             Just pair
                 | spanEnd pair <= scopeEnd ->
                     go (afterParenthesis (spanEnd pair))
@@ -374,7 +387,6 @@ tableBodyItem :: TokenIndex -> Int -> Int -> Int -> Maybe (Int, Int)
 tableBodyItem ti bodyStart bodyEnd target = go initialIdx bodyStart
     where
         toks = tiTokens ti
-        parens = tiParens ti
         !tokenCount = V.length toks
         !initialIdx = partitionPoint (\t -> spanEnd (locSpan t) <= bodyStart) toks
 
@@ -391,7 +403,7 @@ tableBodyItem ti bodyStart bodyEnd target = go initialIdx bodyStart
                 tok = V.unsafeIndex toks idx
                 ByteSpan tokenStart tokenEnd = locSpan tok
 
-        skipParenthesized idx itemStart = case V.unsafeIndex parens idx of
+        skipParenthesized idx itemStart = case parenPairAt ti idx of
             Just pair
                 | spanEnd pair <= bodyEnd ->
                     go
@@ -426,7 +438,6 @@ columnOptionsSpan ti typeEnd
     | otherwise = Nothing
     where
         toks = tiTokens ti
-        parens = tiParens ti
         !tokenCount = V.length toks
         !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < typeEnd) toks
         !optionsEnd = go initialIdx typeEnd
@@ -437,7 +448,7 @@ columnOptionsSpan ti typeEnd
                 TokComma -> colEnd
                 TokRParen -> colEnd
                 TokSemicolon -> colEnd
-                TokLParen -> case V.unsafeIndex parens idx of
+                TokLParen -> case parenPairAt ti idx of
                     Just pair ->
                         go
                             (partitionPoint (\t -> spanEnd (locSpan t) <= spanEnd pair) toks)
@@ -474,13 +485,12 @@ querySourceScope unitStart unitEnd ti (qStart, qEnd)
         Nothing -> scanForward before
     where
         toks = tiTokens ti
-        parens = tiParens ti
         !tokenCount = V.length toks
         !before = partitionPoint (\t -> spanStart (locSpan t) < qStart) toks
 
         scanEnclosing !idx
             | idx < 0 = Nothing
-            | otherwise = case (locValue tok, V.unsafeIndex parens idx) of
+            | otherwise = case (locValue tok, parenPairAt ti idx) of
                 (TokLParen, Just pair)
                     | spanStart pair >= unitStart
                     , spanEnd pair <= unitEnd
@@ -495,7 +505,7 @@ querySourceScope unitStart unitEnd ti (qStart, qEnd)
             | otherwise = case locValue tok of
                 TokSemicolon -> Just (qStart, spanStart (locSpan tok))
                 TokRParen -> Just (qStart, spanStart (locSpan tok))
-                TokLParen -> case V.unsafeIndex parens idx of
+                TokLParen -> case parenPairAt ti idx of
                     Just pair -> scanForward (afterParenthesis (spanEnd pair))
                     Nothing -> Nothing
                 _ -> scanForward (idx + 1)
@@ -510,7 +520,6 @@ selectScope :: Int -> TokenIndex -> Int -> Maybe (Int, Int)
 selectScope unitEnd ti selectStart = scanForward initialIdx
     where
         toks = tiTokens ti
-        parens = tiParens ti
         !tokenCount = V.length toks
         !end0 = lastSignificantEnd ti unitEnd
         !initialIdx = partitionPoint (\t -> spanStart (locSpan t) < selectStart) toks
@@ -519,7 +528,7 @@ selectScope unitEnd ti selectStart = scanForward initialIdx
             | idx >= tokenCount = Just (selectStart, end0)
             | tokenStart >= end0 = Just (selectStart, end0)
             | otherwise = case locValue tok of
-                TokLParen -> case V.unsafeIndex parens idx of
+                TokLParen -> case parenPairAt ti idx of
                     Just pair -> scanForward (afterParenthesis (spanEnd pair))
                     Nothing -> scanForward (idx + 1)
                 TokRParen -> Just (selectStart, tokenStart)
@@ -544,7 +553,6 @@ valuesRowSpans ti valuesEnd scopeEnd rowCount
     | otherwise = go (partitionPoint (\t -> spanStart (locSpan t) < valuesEnd) toks) rowCount []
     where
         toks = tiTokens ti
-        parens = tiParens ti
 
         go _ 0 acc = Just (reverse acc)
         go !idx remaining acc = do
@@ -562,13 +570,13 @@ valuesRowSpans ti valuesEnd scopeEnd rowCount
 
         rowSpan tokIdx tok = case locValue tok of
             TokLParen -> do
-                pair <- V.unsafeIndex parens tokIdx
+                pair <- parenPairAt ti tokIdx
                 pure (spanStart pair, pair)
             _
                 | isWordCI "ROW" tok -> do
                     (parenIdx, parenTok) <- nextSignificant ti (tokIdx + 1) scopeEnd
                     pair <- case locValue parenTok of
-                        TokLParen -> V.unsafeIndex parens parenIdx
+                        TokLParen -> parenPairAt ti parenIdx
                         _ -> Nothing
                     pure (spanStart (locSpan tok), pair)
                 | otherwise -> Nothing

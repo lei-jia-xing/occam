@@ -31,7 +31,7 @@ import Occam.Frontend.Edits.Expr (addScalarEdit, exprSpan, sliceExpr, visitExpr)
 import Occam.Frontend.Edits.Label qualified as L
 import Occam.Frontend.Edits.Query (visitQuery)
 import Occam.Frontend.Edits.Tokens (
-    TokenIndex (..),
+    TokenIndex,
     columnOptionsSpan,
     enclosingParentheses,
     isSignificantToken,
@@ -41,6 +41,7 @@ import Occam.Frontend.Edits.Tokens (
     precedingWhitespace,
     previousSignificant,
     tableBodyItem,
+    tiTokens,
  )
 import Occam.Frontend.Lexer (LiteralKind (..), SpannedToken, Token (..), WordToken (..), asciiEqCI)
 import Occam.Frontend.Parser.Core (parseParenList, runParser)

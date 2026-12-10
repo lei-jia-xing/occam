@@ -56,16 +56,18 @@ import Occam.Frontend.Edits.Expr (exprSpan, visitExpr, visitWindowSpec)
 import Occam.Frontend.Edits.Label (EditLabel)
 import Occam.Frontend.Edits.Label qualified as L
 import Occam.Frontend.Edits.Tokens (
-    TokenIndex (..),
+    TokenIndex,
     findKeywordBetween,
     isWordCI,
     keywordBefore,
     matchingParentheses,
     nextSignificant,
+    parenPairAt,
     partitionPoint,
     precedingSpace,
     querySourceScope,
     selectScope,
+    tiTokens,
     tokenIndexAt,
     valuesRowSpans,
  )
@@ -402,12 +404,11 @@ setExprSourceSpan ctx ti (L bodySp body)
             AST.QueryBodyParen (L innerSp _) -> absTuple ctx innerSp
             _ -> absTuple ctx bodySp
         toks = tiTokens ti
-        parens = tiParens ti
         !before = partitionPoint (\t -> spanStart (locSpan t) < start) toks
 
         scanEnclosing !idx
             | idx < 0 = (start, end)
-            | otherwise = case (locValue tok, V.unsafeIndex parens idx) of
+            | otherwise = case (locValue tok, parenPairAt ti idx) of
                 (TokLParen, Just pair) | spanEnd pair >= end -> (spanStart pair, spanEnd pair)
                 _ -> scanEnclosing (idx - 1)
             where
@@ -532,8 +533,8 @@ distinctEdits bodyStart core = do
 
         removeDistinctOnBody afterOn dTok =
             forM_ (nextSignificant ti afterOn limitPos) \(pIdx, pTok) ->
-                case (locValue pTok, tiParens ti V.!? pIdx) of
-                    (TokLParen, Just (Just pair)) ->
+                case (locValue pTok, parenPairAt ti pIdx) of
+                    (TokLParen, Just pair) ->
                         let !afterIdx = partitionPoint (\t -> spanStart (locSpan t) < spanEnd pair) (tiTokens ti)
                          in forM_ (nextSignificant ti afterIdx unitEnd) \(_, nextTok) ->
                                 addDistinctEdit dTok nextTok
