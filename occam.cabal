@@ -158,6 +158,7 @@ library
     Occam.Frontend.Edits.Tokens
     Occam.Frontend.Lexer.Keyword
     Occam.Frontend.Lexer.Scan
+    Occam.Frontend.Lexer.Scan.Internal
     Occam.Frontend.Lexer.Token
     Occam.Frontend.Parser.Core
     Occam.Frontend.Parser.DDL

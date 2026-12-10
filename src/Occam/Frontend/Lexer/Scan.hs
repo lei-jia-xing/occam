@@ -14,19 +14,38 @@ module Occam.Frontend.Lexer.Scan (
 ) where
 
 import Control.Monad.ST (ST, runST)
-import Data.Bits (unsafeShiftL, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Unsafe qualified as BSU
-import Data.Char (chr, isAlpha, isAlphaNum)
 import Data.HashMap.Strict (HashMap)
 import Data.STRef (newSTRef, readSTRef, writeSTRef)
 import Data.Text (Text)
 import Data.Vector (Vector)
 import Data.Vector qualified as V
 import Data.Vector.Mutable qualified as MV
-import Data.Word (Word8)
 import Occam.Frontend.Lexer.Keyword (Keyword (..), keywordTableFor, lookupKeyword)
+import Occam.Frontend.Lexer.Scan.Internal (
+    blocksLeadingDot,
+    isAsciiDigit,
+    isAsciiIdentStart,
+    isAsciiWhitespace,
+    isDollarTagStart,
+    isParamIdentCont,
+    isSysVarCont,
+    isUserVarCont,
+    isUserVarStart,
+    isUtf8IdentStart,
+    scanDelimited,
+    scanDollarTagCont,
+    scanLineComment,
+    scanNestedBlockComment,
+    scanNumber,
+    scanNumberFraction,
+    scanSimpleBlockComment,
+    scanWhile,
+    scanWordCont,
+    utf8CharLen,
+ )
 import Occam.Frontend.Lexer.Token (
     LexError (..),
     LexErrorKind (..),
@@ -40,7 +59,7 @@ import Occam.Frontend.Lexer.Token (
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), unsafeSliceSpan, validateUtf8)
 import Occam.Parser.Dialect (DialectProfile (..), LexicalProfile (..))
-import Occam.Parser.Types (SQLDialect (ClickHouse, PostgreSQL))
+import Occam.Parser.Types (SQLDialect (PostgreSQL))
 
 -- | Strict lexer returning 'Left' on any lexical error (including invalid UTF-8).
 lexSQLStrict :: DialectProfile -> ByteString -> Either LexError (Vector SpannedToken)
@@ -145,7 +164,7 @@ scanAll profile kwTable bs = do
         loop !i
             | i >= len = finishWith Nothing
             | isAsciiWhitespace b0 =
-                let !endPos = scanWhile isAsciiWhitespace (i + 1)
+                let !endPos = scanWhile bs len isAsciiWhitespace (i + 1)
                  in emitSpan i endPos (TokTrivia TriviaWhitespace)
             -- Line comments: -- (MySQL/MariaDB require space/control or EOF after --)
             | b0 == 45
@@ -153,13 +172,13 @@ scanAll profile kwTable bs = do
             , not (lexDashDashRequiresSpace lp)
                 || i + 2 >= len
                 || isMySQLDashDashFollow (at (i + 2)) =
-                emitSpan i (scanLineComment (i + 2)) (TokTrivia TriviaLineComment)
+                emitSpan i (scanLineComment bs len (i + 2)) (TokTrivia TriviaLineComment)
             -- Double-slash line comments: // (ClickHouse)
             | b0 == 47 && hasByteAt (i + 1) 47 && lexSlashSlashComments lp =
-                emitSpan i (scanLineComment (i + 2)) (TokTrivia TriviaLineComment)
+                emitSpan i (scanLineComment bs len (i + 2)) (TokTrivia TriviaLineComment)
             -- Hash line comments: # (MySQL / MariaDB)
             | b0 == 35 && lexHashComments lp =
-                emitSpan i (scanLineComment (i + 1)) (TokTrivia TriviaLineComment)
+                emitSpan i (scanLineComment bs len (i + 1)) (TokTrivia TriviaLineComment)
             -- Do not lex or execute the payload of vendor executable comments.
             | b0 == 47 && hasByteAt (i + 1) 42 =
                 let executableStart
@@ -175,13 +194,13 @@ scanAll profile kwTable bs = do
                                 i
                                 LexUnterminatedComment
                                 "unterminated conditional block comment"
-                                (scanSimpleBlockComment start)
+                                (scanSimpleBlockComment bs start)
                                 (const (TokTrivia TriviaConditionalComment))
                         Nothing ->
                             let mEnd =
                                     if lexNestedBlockComments lp
-                                        then scanNestedBlockComment (1 :: Int) (i + 2)
-                                        else scanSimpleBlockComment (i + 2)
+                                        then scanNestedBlockComment bs len (1 :: Int) (i + 2)
+                                        else scanSimpleBlockComment bs (i + 2)
                              in scanEmit
                                     i
                                     LexUnterminatedComment
@@ -277,58 +296,16 @@ scanAll profile kwTable bs = do
             -- Unquoted identifier or keyword (ASCII start)
             | isAsciiIdentStart b0 = scanAsciiIdentifier i
             -- Unquoted Unicode identifier (non-ASCII alphabetic lead byte)
-            | b0 >= 0x80 && isUtf8IdentStart i = scanUnicodeIdentifier i
+            | b0 >= 0x80 && isUtf8IdentStart bs i = scanUnicodeIdentifier i
             -- Operators and punctuation
             | otherwise = scanPunctuation i b0
             where
                 b0 = at i
 
-        scanWhile p !idx
-            | idx < len && p (at idx) = scanWhile p (idx + 1)
-            | otherwise = idx
-
-        scanLineComment !idx
-            | idx >= len = len
-            | at idx == 10 = idx
-            | otherwise = scanLineComment (idx + 1)
-
-        scanSimpleBlockComment !idx =
-            let !rest = BSU.unsafeDrop idx bs
-                !(before, match) = BS.breakSubstring "*/" rest
-             in if BS.null match
-                    then Nothing
-                    else Just (idx + BS.length before + 2)
-
-        scanNestedBlockComment !depth !idx
-            | idx >= len = Nothing
-            | at idx == 47 && hasByteAt (idx + 1) 42 =
-                scanNestedBlockComment (depth + 1) (idx + 2)
-            | at idx == 42 && hasByteAt (idx + 1) 47 =
-                if depth == 1
-                    then Just (idx + 2)
-                    else scanNestedBlockComment (depth - 1) (idx + 2)
-            | otherwise = scanNestedBlockComment depth (idx + 1)
-
-        scanDelimited !closeByte !allowDoubled !allowBackslash = go
-            where
-                go !idx
-                    | idx >= len = Nothing
-                    | b == closeByte =
-                        if allowDoubled && hasByteAt (idx + 1) closeByte
-                            then go (idx + 2)
-                            else Just (idx + 1)
-                    | allowBackslash && b == 92 =
-                        if idx + 1 >= len
-                            then Nothing
-                            else go (idx + 1 + utf8CharLen (at (idx + 1)))
-                    | otherwise = go (idx + utf8CharLen b)
-                    where
-                        b = at idx
-
-        scanSingleQuoted !allowBackslash = scanDelimited 39 True allowBackslash
-        scanDoubleQuoted !allowBackslash = scanDelimited 34 True allowBackslash
-        scanBacktickQuoted = scanDelimited 96 True False
-        scanBracketQuoted = scanDelimited 93 False False
+        scanSingleQuoted !allowBackslash = scanDelimited bs len 39 True allowBackslash
+        scanDoubleQuoted !allowBackslash = scanDelimited bs len 34 True allowBackslash
+        scanBacktickQuoted = scanDelimited bs len 96 True False
+        scanBracketQuoted = scanDelimited bs len 93 False False
 
         scanDollar !i
             | lexDollarQuoting lp && hasByteAt (i + 1) 36 =
@@ -336,13 +313,13 @@ scanAll profile kwTable bs = do
             | lexDollarQuoting lp
             , Just b1 <- byteAt (i + 1)
             , isAsciiDigit b1 =
-                let !endPos = scanWhile isAsciiDigit (i + 1)
+                let !endPos = scanWhile bs len isAsciiDigit (i + 1)
                  in if lexDollarParameters lp
                         then emitSpan i endPos (TokParam (slice i endPos))
                         else emitOp i 1
-            | lexDollarQuoting lp && i + 1 < len && isDollarTagStart (i + 1) =
+            | lexDollarQuoting lp && i + 1 < len && isDollarTagStart bs (i + 1) =
                 let !tagStartLen = utf8CharLen (at (i + 1))
-                    !tagEnd = scanDollarTagCont (i + 1 + tagStartLen)
+                    !tagEnd = scanDollarTagCont bs (i + 1 + tagStartLen)
                  in if hasByteAt tagEnd 36
                         then scanDollarBody i (tagEnd + 1) (slice i (tagEnd + 1))
                         else
@@ -352,7 +329,7 @@ scanAll profile kwTable bs = do
             | lexDollarParameters lp
             , Just b1 <- byteAt (i + 1)
             , isParamIdentCont b1 =
-                let !endPos = scanWhile isParamIdentCont (i + 1)
+                let !endPos = scanWhile bs len isParamIdentCont (i + 1)
                  in emitSpan i endPos (TokParam (slice i endPos))
             | otherwise = emitOp i 1
 
@@ -364,16 +341,6 @@ scanAll profile kwTable bs = do
                     else
                         let !endPos = bodyStart + BS.length before + BS.length delim
                          in emitSpan openOffset endPos (TokLiteral LitDollarString (slice openOffset endPos))
-
-        isDollarTagStart !idx =
-            let !b = at idx
-             in isAsciiIdentStart b || (b >= 0x80 && isUtf8IdentStart idx)
-
-        scanDollarTagCont !idx
-            | idx >= len = idx
-            | isAsciiIdentContNoDollar (at idx) = scanDollarTagCont (idx + 1)
-            | at idx >= 0x80 && isUtf8IdentCont idx = scanDollarTagCont (idx + utf8CharLen (at idx))
-            | otherwise = idx
 
         scanAt !i
             | lexUserVariables lp && hasByteAt (i + 1) 64 =
@@ -407,13 +374,13 @@ scanAll profile kwTable bs = do
             | lexUserVariables lp
             , Just b1 <- byteAt (i + 1)
             , isUserVarStart b1 =
-                let !endPos = scanWhile isUserVarCont (i + 2)
+                let !endPos = scanWhile bs len isUserVarCont (i + 2)
                  in emitSpan i endPos (TokUserVar (slice i endPos))
             | lexUserVariables lp = emitOp i 1
             | lexNamedParameters lp
             , Just b1 <- byteAt (i + 1)
             , isAsciiIdentStart b1 =
-                let !endPos = scanWhile isParamIdentCont (i + 1)
+                let !endPos = scanWhile bs len isParamIdentCont (i + 1)
                  in emitSpan i endPos (TokParam (slice i endPos))
             | hasByteAt (i + 1) 45 && hasByteAt (i + 2) 64 = emitOp i 3
             | hasByteAt (i + 1) 64 || hasByteAt (i + 1) 62 = emitOp i 2
@@ -426,102 +393,50 @@ scanAll profile kwTable bs = do
                     then scanSysVar (end + 1)
                     else Just end
             | otherwise =
-                let !end = scanWhile isSysVarCont idx
+                let !end = scanWhile bs len isSysVarCont idx
                  in if end > idx && hasByteAt (end - 1) 46 && lexBacktickQuotes lp && hasByteAt end 96
                         then scanSysVar end
                         else Just end
 
-        scanNumber !i
-            | at i == 48
-            , hasByteAt (i + 1) 120 || hasByteAt (i + 1) 88
-            , Just b2 <- byteAt (i + 2)
-            , isAsciiHexDigit b2 =
-                scanDigits isAsciiHexDigit (i + 2)
-            | not (lexSqliteNumberLiterals lp)
-            , at i == 48
-            , hasByteAt (i + 1) 98 || hasByteAt (i + 1) 66
-            , Just b2 <- byteAt (i + 2)
-            , isAsciiBinDigit b2 =
-                scanWhile isAsciiBinDigit (i + 2)
-            | otherwise =
-                let !intEnd = scanDigits isAsciiDigit i
-                 in if hasByteAt intEnd 46 && not (hasByteAt (intEnd + 1) 46)
-                        then scanNumberExponent (scanDigits isAsciiDigit (intEnd + 1))
-                        else scanNumberExponent intEnd
-
-        scanNumberFraction !digitStart =
-            scanNumberExponent (scanDigits isAsciiDigit digitStart)
-
-        scanNumberExponent !idx
-            | hasByteAt idx 101 || hasByteAt idx 69 =
-                let !afterExp =
-                        if hasByteAt (idx + 1) 43 || hasByteAt (idx + 1) 45
-                            then idx + 2
-                            else idx + 1
-                 in case byteAt afterExp of
-                        Just b | isAsciiDigit b -> scanDigits isAsciiDigit afterExp
-                        _ -> idx
-            | otherwise = idx
-
-        scanDigits digit !start
-            | not (lexSqliteNumberLiterals lp) = scanWhile digit start
-            | Just b <- byteAt start, digit b = more (start + 1)
-            | otherwise = start
-            where
-                more !idx = case byteAt idx of
-                    Just b | digit b -> more (idx + 1)
-                    Just 95 | Just next <- byteAt (idx + 1), digit next -> more (idx + 2)
-                    _ -> idx
-
-        scanWordCont !idx
-            | idx >= len = idx
-            | isAsciiIdentCont (at idx) = scanWordCont (idx + 1)
-            | at idx >= 0x80 && isUtf8IdentCont idx = scanWordCont (idx + utf8CharLen (at idx))
-            | otherwise = idx
         scanNumberToken !i = do
             fieldIndex <-
                 if i > 0 && hasByteAt (i - 1) 46
                     then (== TokDot) <$> previousToken
                     else pure False
-            let !endPos = if fieldIndex then scanWhile isAsciiDigit (i + 1) else scanNumber i
+            let !endPos =
+                    if fieldIndex
+                        then scanWhile bs len isAsciiDigit (i + 1)
+                        else scanNumber bs len (lexSqliteNumberLiterals lp) i
             if fieldIndex
                 then emitSpan i endPos (TokLiteral LitNumber (slice i endPos))
                 else emitNumber i endPos
 
         scanLeadingDotNumber !i = do
             prev <- previousToken
-            if blocksLeadingDot prev
+            if blocksLeadingDot (dialectId profile) prev
                 then emitSpan i (i + 1) TokDot
                 else
-                    let !endPos = scanNumberFraction (i + 1)
+                    let !endPos = scanNumberFraction bs len (lexSqliteNumberLiterals lp) (i + 1)
                      in emitNumber i endPos
 
         emitNumber !start !endPos
             | lexSqliteNumberLiterals lp
-            , let wordEnd = scanWordCont endPos
+            , let wordEnd = scanWordCont bs len endPos
             , wordEnd > endPos =
                 emitSpan start wordEnd (TokUnknown (slice start wordEnd))
             | otherwise = emitSpan start endPos (TokLiteral LitNumber (slice start endPos))
 
         scanAsciiIdentifier !i =
-            let !endPos = scanWordCont (i + 1)
+            let !endPos = scanWordCont bs len (i + 1)
                 !raw = slice i endPos
                 !mKw = lookupKeyword kwTable raw
              in emitSpan i endPos (TokWord (WordToken raw Nothing mKw))
 
         scanUnicodeIdentifier !i =
             let !charLen = utf8CharLen (at i)
-                !endPos = scanWordCont (i + charLen)
+                !endPos = scanWordCont bs len (i + charLen)
                 !raw = slice i endPos
              in emitSpan i endPos (TokWord (WordToken raw Nothing Nothing))
-
-        isUtf8IdentStart !idx =
-            let !(ch, _) = decodeUtf8Char bs idx
-             in isAlpha ch
-
-        isUtf8IdentCont !idx =
-            let !(ch, _) = decodeUtf8Char bs idx
-             in isAlphaNum ch || ch == '_'
 
         scanPunctuation !i !b0 = case b0 of
             40 -> emitSpan i (i + 1) TokLParen
@@ -546,7 +461,7 @@ scanAll profile kwTable bs = do
                 | lexNamedParameters lp
                 , Just b1 <- byteAt (i + 1)
                 , isAsciiIdentStart b1 ->
-                    let !endPos = scanWhile isParamIdentCont (i + 1)
+                    let !endPos = scanWhile bs len isParamIdentCont (i + 1)
                      in emitSpan i endPos (TokParam (slice i endPos))
                 | otherwise -> emitSpan i (i + 1) TokColon
             45
@@ -607,7 +522,7 @@ scanAll profile kwTable bs = do
                 | lexNumberedQuestionParameters lp
                 , Just b1 <- byteAt (i + 1)
                 , isAsciiDigit b1 ->
-                    let !endPos = scanWhile isAsciiDigit (i + 1)
+                    let !endPos = scanWhile bs len isAsciiDigit (i + 1)
                      in emitSpan i endPos (TokParam (slice i endPos))
                 | lexQuestionOperators lp && (hasByteAt (i + 1) 124 || hasByteAt (i + 1) 38) -> emitOp i 2
                 | otherwise -> emitSpan i (i + 1) TokQuestion
@@ -643,122 +558,4 @@ scanAll profile kwTable bs = do
                     | containsQuestion && end > start + 1 = emitOp start (end - start)
                     | otherwise = writeSTRef questionlessRunEnd end *> ordinary
 
-        blocksLeadingDot = \case
-            TokWord WordToken {wordKeyword = Just kw} ->
-                kw
-                    `notElem` [ KwSelect
-                              , KwDefault
-                              , KwDistinct
-                              , KwAll
-                              , KwWhere
-                              , KwPrewhere
-                              , KwHaving
-                              , KwQualify
-                              , KwWhen
-                              , KwThen
-                              , KwElse
-                              , KwBy
-                              , KwLimit
-                              , KwOffset
-                              , KwReturning
-                              , KwOn
-                              , KwAnd
-                              , KwOr
-                              , KwXor
-                              , KwNot
-                              , KwBetween
-                              , KwLike
-                              ]
-            TokWord _ -> True
-            TokLiteral LitNumber _ -> True
-            TokRParen -> True
-            TokRBracket -> True
-            -- ClickHouse scans }.1 as a leading-dot number after a
-            -- substitution; use (substitution).1 or substitution. 1.
-            TokRBrace -> dialectId profile /= ClickHouse
-            TokDot -> True
-            _ -> False
     loop 0
-
-{-# INLINE isAsciiWhitespace #-}
-isAsciiWhitespace :: Word8 -> Bool
-isAsciiWhitespace b = b == 32 || b == 9 || b == 10 || b == 13 || b == 12
-
-{-# INLINE isAsciiDigit #-}
-isAsciiDigit :: Word8 -> Bool
-isAsciiDigit b = b >= 48 && b <= 57
-
-{-# INLINE isAsciiHexDigit #-}
-isAsciiHexDigit :: Word8 -> Bool
-isAsciiHexDigit b =
-    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
-
-{-# INLINE isAsciiBinDigit #-}
-isAsciiBinDigit :: Word8 -> Bool
-isAsciiBinDigit b = b == 48 || b == 49
-
-{-# INLINE isAsciiAlpha #-}
-isAsciiAlpha :: Word8 -> Bool
-isAsciiAlpha b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-
-{-# INLINE isAsciiIdentStart #-}
-isAsciiIdentStart :: Word8 -> Bool
-isAsciiIdentStart b = isAsciiAlpha b || b == 95
-
-{-# INLINE isAsciiIdentContNoDollar #-}
-isAsciiIdentContNoDollar :: Word8 -> Bool
-isAsciiIdentContNoDollar b = isAsciiIdentStart b || isAsciiDigit b
-
-{-# INLINE isAsciiIdentCont #-}
-isAsciiIdentCont :: Word8 -> Bool
-isAsciiIdentCont b = isAsciiIdentContNoDollar b || b == 36
-
-{-# INLINE isParamIdentCont #-}
-isParamIdentCont :: Word8 -> Bool
-isParamIdentCont = isAsciiIdentContNoDollar
-
-{-# INLINE isUserVarStart #-}
-isUserVarStart :: Word8 -> Bool
-isUserVarStart b = isAsciiAlpha b || isAsciiDigit b || b == 95 || b == 36
-
-{-# INLINE isUserVarCont #-}
-isUserVarCont :: Word8 -> Bool
-isUserVarCont b = isUserVarStart b || b == 46
-
-{-# INLINE isSysVarCont #-}
-isSysVarCont :: Word8 -> Bool
-isSysVarCont b = isAsciiAlpha b || isAsciiDigit b || b == 95 || b == 46
-
-{-# INLINE utf8CharLen #-}
-utf8CharLen :: Word8 -> Int
-utf8CharLen b
-    | b < 0x80 = 1
-    | b < 0xe0 = 2
-    | b < 0xf0 = 3
-    | otherwise = 4
-
--- | Decode a single UTF-8 codepoint at a validated UTF-8 boundary.
-{-# INLINE decodeUtf8Char #-}
-decodeUtf8Char :: ByteString -> Int -> (Char, Int)
-decodeUtf8Char bs idx
-    | b0 < 0x80 = (chr (fromIntegral b0), 1)
-    | b0 < 0xe0 =
-        let !cp = (fromIntegral (b0 .&. 0x1f) `unsafeShiftL` 6) .|. cont 1
-         in (chr cp, 2)
-    | b0 < 0xf0 =
-        let !cp =
-                (fromIntegral (b0 .&. 0x0f) `unsafeShiftL` 12)
-                    .|. (cont 1 `unsafeShiftL` 6)
-                    .|. cont 2
-         in (chr cp, 3)
-    | otherwise =
-        let !cp =
-                (fromIntegral (b0 .&. 0x07) `unsafeShiftL` 18)
-                    .|. (cont 1 `unsafeShiftL` 12)
-                    .|. (cont 2 `unsafeShiftL` 6)
-                    .|. cont 3
-         in (chr cp, 4)
-    where
-        !b0 = BSU.unsafeIndex bs idx
-        {-# INLINE cont #-}
-        cont !off = fromIntegral (BSU.unsafeIndex bs (idx + off) .&. 0x3f)
