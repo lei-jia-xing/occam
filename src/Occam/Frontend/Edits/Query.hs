@@ -92,6 +92,40 @@ isTopLevelSelectableQuery q = case locValue (AST.queryBody q) of
             AST.ExprWildcardApply {} -> True
             _ -> False
 
+-- | Query-shape decisions shared by the clause emitters below.
+data QueryEditPolicy = QueryEditPolicy
+    { qpKeepOrdering :: !Bool
+    , qpHasLocalBindings :: !Bool
+    , qpProtectAuxiliary :: !Bool
+    , qpPromoteAll :: !Bool
+    , qpRequiresSelectTail :: !Bool
+    }
+
+queryEditPolicy :: AnalysisContext -> TokenIndex -> AST.Query -> QueryEditPolicy
+queryEditPolicy ctx ti q =
+    QueryEditPolicy
+        { qpKeepOrdering =
+            AST.queryHasOrderFill q
+                || AST.queryHasLimitWithTies q
+                || (editFetchIsBarrier edits && AST.queryHasFetchOrRowOffset q)
+        , qpHasLocalBindings =
+            editSettingsBindParameters edits
+                && any (any (bindsQueryParameter . locValue) . locValue) (AST.querySettings q)
+        , qpProtectAuxiliary = editPositionalJoinProtectsAuxiliary edits
+        , qpPromoteAll =
+            editOrderAllBlocksListEdits edits
+                && any (startsBareAll ti . absTuple ctx . locSpan) (AST.queryOrderingItems q)
+        , qpRequiresSelectTail =
+            editCompoundTailNeedsSelect edits
+                && (isJust (AST.queryOrderBy q) || isJust (AST.queryLimit q))
+        }
+    where
+        edits = dialectEdit (ctxProfile ctx)
+
+        bindsQueryParameter item = case AST.nameParts (locValue (AST.settingName item)) of
+            [L _ name] -> T.isPrefixOf "param_" (unquoteNamePart name)
+            _ -> False
+
 -- | Traverse an 'AST.Query', flagging direct 'AST.SelectCore' projections when @isTopProj@ is 'True'.
 visitQuery :: (Located AST.Statement -> EditM ()) -> Bool -> Located AST.Query -> EditM ()
 visitQuery visitStmt isTopProj (L qSp q) = do
@@ -100,25 +134,45 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     let ByteSpan unitStart unitEnd = ctxUnitSpan ctx
         qAbs = absTuple ctx qSp
         mQueryScope = querySourceScope unitStart unitEnd ti qAbs
-        edits = dialectEdit (ctxProfile ctx)
-    let keepOrdering =
-            AST.queryHasOrderFill q
-                || AST.queryHasLimitWithTies q
-                || (editFetchIsBarrier edits && AST.queryHasFetchOrRowOffset q)
-        hasLocalBindings =
-            editSettingsBindParameters edits
-                && any (any (bindsQueryParameter . locValue) . locValue) (AST.querySettings q)
-    unless (keepOrdering || hasLocalBindings) $
+        policy = queryEditPolicy ctx ti q
+    emitCtePromotions ctx qAbs policy q
+    emitWithEdits ctx policy q
+    emitOrderByEdits ctx ti unitEnd policy mQueryScope q
+    emitLimitOffsetFetchEdits mQueryScope q
+    emitValuesEdits ctx ti q
+    setOperationEdits ctx ti (qpRequiresSelectTail policy) (AST.queryBody q)
+    -- Visit children in Rust sqlparser Visit order.
+    visitQueryChildren visitStmt isTopProj q
+    emitSettingsEdits visitStmt ctx policy q
+
+{- | Promote single-CTE queries and unwrap derived queries when no clause
+depends on the wrapper.
+-}
+emitCtePromotions :: AnalysisContext -> (Int, Int) -> QueryEditPolicy -> AST.Query -> EditM ()
+emitCtePromotions ctx qAbs policy q = do
+    unless (qpKeepOrdering policy || qpHasLocalBindings policy) $
         forM_ (singleCteQuery q) (liftInnerQuery ctx qAbs L.promoteCteBody)
     forM_ (plainDerivedQuery q) (liftInnerQuery ctx qAbs L.unwrapDerivedQuery)
+
+-- | Emit WITH-clause edits and protect them from positional-join rewrites.
+emitWithEdits :: AnalysisContext -> QueryEditPolicy -> AST.Query -> EditM ()
+emitWithEdits ctx policy q =
     forM_ (AST.queryWith q) \clause -> do
-        when (editPositionalJoinProtectsAuxiliary edits) $
+        when (qpProtectAuxiliary policy) $
             protectIfPositionalJoin (absTuple ctx (locSpan clause))
         withClauseEdits clause
-    let removeWholeOrder orderSpan =
-            let (s, e) = absTuple ctx orderSpan
-             in addClauseEdit SafeClause s e "" L.removeOrderBy
-    unless keepOrdering do
+
+-- | Emit ORDER BY clause and list-item removals unless ordering is significant.
+emitOrderByEdits ::
+    AnalysisContext ->
+    TokenIndex ->
+    Int ->
+    QueryEditPolicy ->
+    Maybe (Int, Int) ->
+    AST.Query ->
+    EditM ()
+emitOrderByEdits ctx ti unitEnd policy mQueryScope q =
+    unless (qpKeepOrdering policy) do
         forM_ (AST.queryOrderBy q) \case
             L orderSpan AST.OrderByAll {} -> removeWholeOrder orderSpan
             L orderSpan AST.OrderByClickHouseAll {} ->
@@ -131,11 +185,6 @@ visitQuery visitStmt isTopProj (L qSp q) = do
                 -- A collated list is edited as whole sort terms. In particular,
                 -- removing a term to the right must leave the survivor's locale.
                 pure (if hasLocale then absTuple ctx (locSpan item) else expression)
-            -- Removing a prefix could turn a later bare ALL column into the
-            -- special leading ORDER BY ALL production. Keep this list intact.
-            promoteAll =
-                editOrderAllBlocksListEdits edits
-                    && any (startsBareAll ti . absTuple ctx . locSpan) orderBy
             keepWordBoundary = if hasLocale then mapEmittedEdits (separateDeletionTokens ti unitEnd) else id
         unless (null orderBy) $ keepWordBoundary do
             forM_ ((,) <$> itemsSpan itemSpan orderBy <*> mQueryScope) \(body, scope) ->
@@ -146,11 +195,25 @@ visitQuery visitStmt isTopProj (L qSp q) = do
                     scope
                     ["LIMIT", "OFFSET", "FETCH", "FOR", "LOCK", "SETTINGS", "FORMAT"]
                     L.removeOrderBy
-            unless promoteAll $
+            -- Removing a prefix could turn a later bare ALL column into the
+            -- special leading ORDER BY ALL production. Keep this list intact.
+            unless (qpPromoteAll policy) $
                 listEdits L.removeOrderByExpression orderBy (pure . itemSpan)
+    where
+        removeWholeOrder orderSpan =
+            let (s, e) = absTuple ctx orderSpan
+             in addClauseEdit SafeClause s e "" L.removeOrderBy
+
+-- | Emit LIMIT, OFFSET, and FETCH removals.
+emitLimitOffsetFetchEdits :: Maybe (Int, Int) -> AST.Query -> EditM ()
+emitLimitOffsetFetchEdits mQueryScope q = do
     limitAndOffsetEdits mQueryScope (AST.queryLimit q) (AST.queryOffset q)
     forM_ (AST.queryFetch q) \fetch ->
         removePaginationClause (locSpan fetch) L.removeFetch
+
+-- | Emit row removals for a multi-row VALUES body.
+emitValuesEdits :: AnalysisContext -> TokenIndex -> AST.Query -> EditM ()
+emitValuesEdits ctx ti q =
     case AST.queryBody q of
         L bodySp (AST.QueryBodyValues rows)
             | length rows > 1 ->
@@ -159,10 +222,10 @@ visitQuery visitStmt isTopProj (L qSp q) = do
                         forM_ (valuesRowSpans ti (spanEnd (locSpan valTok)) bEnd (length rows)) \spans ->
                             listEdits L.removeValuesRow (zip rows spans) (pure . Just . snd)
         _ -> pure ()
-    let requiresSelectTail =
-            editCompoundTailNeedsSelect edits && (isJust (AST.queryOrderBy q) || isJust (AST.queryLimit q))
-    setOperationEdits ctx ti requiresSelectTail (AST.queryBody q)
-    -- Visit children in Rust sqlparser Visit order.
+
+-- | Visit query children in Rust sqlparser Visit order.
+visitQueryChildren :: (Located AST.Statement -> EditM ()) -> Bool -> AST.Query -> EditM ()
+visitQueryChildren visitStmt isTopProj q = do
     forM_ (AST.queryWith q) (visitWithClause visitStmt)
     visitQueryBody visitStmt isTopProj (AST.queryBody q)
     forM_ (AST.queryOrderExpressions q) (visitExpr (visitQuery visitStmt False))
@@ -180,18 +243,23 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     traverse_ (visitExpr (visitQuery visitStmt False) . AST.offsetCount . locValue) (AST.queryOffset q)
     forM_ (AST.queryFetch q) \(L _ fc) ->
         traverse_ (visitExpr (visitQuery visitStmt False)) (AST.fetchCount fc)
+
+-- | Visit SETTINGS values and emit the clause removal when bindings allow it.
+emitSettingsEdits ::
+    (Located AST.Statement -> EditM ()) ->
+    AnalysisContext ->
+    QueryEditPolicy ->
+    AST.Query ->
+    EditM ()
+emitSettingsEdits visitStmt ctx policy q =
     forM_ (AST.querySettings q) \(L setSp items) -> do
         let (s, e) = absTuple ctx setSp
-        when (editPositionalJoinProtectsAuxiliary edits) (protectIfPositionalJoin (s, e))
+        when (qpProtectAuxiliary policy) (protectIfPositionalJoin (s, e))
         forM_ items (visitExpr (visitQuery visitStmt False) . AST.settingValue . locValue)
         -- A ClickHouse SETTINGS clause can supply bindings needed by the
         -- query and its descendants, not just tune the engine.
-        unless hasLocalBindings $
+        unless (qpHasLocalBindings policy) $
             addClauseEdit SafeClause s e "" L.removeSettings
-    where
-        bindsQueryParameter item = case AST.nameParts (locValue (AST.settingName item)) of
-            [L _ name] -> T.isPrefixOf "param_" (unquoteNamePart name)
-            _ -> False
 
 singleCteQuery :: AST.Query -> Maybe (Located AST.Query)
 singleCteQuery q
