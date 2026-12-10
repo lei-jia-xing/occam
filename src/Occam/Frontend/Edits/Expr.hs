@@ -261,6 +261,62 @@ windowSpecEdits spec after = do
             addClauseEdit SafeClause s nextS "" lbl
             emitWindowClauses src insideStart insideEnd rest
 
+-- | Emit function-call edits and visit call arguments in AST order.
+visitFunctionCall ::
+    (Located AST.Query -> EditM ()) -> Located AST.Expr -> ByteSpan -> AST.FunctionCall -> EditM ()
+visitFunctionCall visitQuery expr callSp fc = do
+    ctx <- askCtx
+    ti <- askTokens
+    src <- askSource
+    let ByteSpan _ unitEnd = ctxUnitSpan ctx
+        (_, nameEnd) = absTuple ctx (locSpan (AST.functionName fc))
+        (_, callEnd) = absTuple ctx callSp
+    forM_ (duplicateTreatmentRange ti nameEnd unitEnd) \(kwStart, nextStart) ->
+        addClauseEdit SafeClause kwStart nextStart "" L.removeDistinct
+    listEdits L.removeFunctionArgument (AST.functionArgs fc) (pure . functionArgSpan ctx ti)
+    forM_ (exprSpan ctx ti expr) \(start, end) -> do
+        forM_ (AST.functionArgs fc) \arg ->
+            let unwrapArg = case locValue arg of
+                    AST.FunctionArgVariadic inner -> exprSpan ctx ti inner
+                    AST.FunctionArgNulls inner _ -> exprSpan ctx ti inner
+                    _ -> functionArgSpan ctx ti arg
+             in forM_ (unwrapArg >>= sliceAbs src) \repl ->
+                    addExprEdit UnwrapExpr start end repl L.simplifyFunctionToArgument
+        forM_ (AST.functionParamArgs fc) \arg ->
+            forM_ (functionArgSpan ctx ti arg >>= sliceAbs src) \repl ->
+                addExprEdit UnwrapExpr start end repl L.simplifyFunctionToArgument
+    case AST.functionOver fc of
+        Just (AST.WindowRefSpec spec) ->
+            let !afterNameIdx = partitionPoint (\t -> spanStart (locSpan t) < nameEnd) (tiTokens ti)
+                argsEnd = case nextSignificant ti afterNameIdx callEnd of
+                    Just (pIdx, L _ TokLParen) -> case parenPairAt ti pIdx of
+                        Just pair -> spanEnd pair
+                        _ -> nameEnd
+                    _ -> nameEnd
+                overAnchor = case topLevelKeyword ti "OVER" (argsEnd, callEnd) of
+                    Just overTok -> spanStart (locSpan overTok)
+                    Nothing -> argsEnd
+             in windowSpecEdits spec overAnchor
+        _ -> pure ()
+    forM_ (exprSpan ctx ti expr) \(start, end) ->
+        forM_ ["0", "1"] \repl ->
+            addExprEdit AggressiveExpr start end repl L.simplifyFunctionLiteral
+    forM_ (AST.functionParamArgs fc ++ AST.functionArgs fc) \(L _ arg) -> case arg of
+        AST.FunctionArgExpr e -> visitExpr visitQuery e
+        AST.FunctionArgNamed _ e -> visitExpr visitQuery e
+        AST.FunctionArgVariadic e -> visitExpr visitQuery e
+        AST.FunctionArgNulls e _ -> visitExpr visitQuery e
+        AST.FunctionArgStar -> pure ()
+    forM_ (AST.functionOrderBy fc) (visitExpr visitQuery . AST.orderExpr . locValue)
+    forM_ (AST.functionLimit fc) \(L _ lim) -> do
+        visitExpr visitQuery (AST.funcLimitFirst lim)
+        traverse_ (visitExpr visitQuery) (AST.funcLimitSecond lim)
+    forM_ (AST.functionWithinGroup fc) (visitExpr visitQuery . AST.orderExpr . locValue)
+    traverse_ (visitExpr visitQuery) (AST.functionFilter fc)
+    forM_ (AST.functionOver fc) \case
+        AST.WindowRefSpec spec -> visitWindowSpec visitQuery spec
+        AST.WindowRefName _ -> pure ()
+
 -- | Traverse an expression in Rust @sqlparser@ AST order, emitting expression and literal edits.
 visitExpr :: (Located AST.Query -> EditM ()) -> Located AST.Expr -> EditM ()
 visitExpr visitQuery expr@(L sp node) = do
@@ -376,55 +432,7 @@ visitExpr visitQuery expr@(L sp node) = do
         AST.ExprTuple items -> do
             listEdits L.removeTupleItem items (pure . exprSpan ctx ti)
             mapM_ (visitExpr visitQuery) items
-        AST.ExprCall (L callSp fc) -> do
-            let ByteSpan _ unitEnd = ctxUnitSpan ctx
-                (_, nameEnd) = absTuple ctx (locSpan (AST.functionName fc))
-                (_, callEnd) = absTuple ctx callSp
-            forM_ (duplicateTreatmentRange ti nameEnd unitEnd) \(kwStart, nextStart) ->
-                addClauseEdit SafeClause kwStart nextStart "" L.removeDistinct
-            listEdits L.removeFunctionArgument (AST.functionArgs fc) (pure . functionArgSpan ctx ti)
-            forM_ (exprSpan ctx ti expr) \(start, end) -> do
-                forM_ (AST.functionArgs fc) \arg ->
-                    let unwrapArg = case locValue arg of
-                            AST.FunctionArgVariadic inner -> exprSpan ctx ti inner
-                            AST.FunctionArgNulls inner _ -> exprSpan ctx ti inner
-                            _ -> functionArgSpan ctx ti arg
-                     in forM_ (unwrapArg >>= sliceAbs src) \repl ->
-                            addExprEdit UnwrapExpr start end repl L.simplifyFunctionToArgument
-                forM_ (AST.functionParamArgs fc) \arg ->
-                    forM_ (functionArgSpan ctx ti arg >>= sliceAbs src) \repl ->
-                        addExprEdit UnwrapExpr start end repl L.simplifyFunctionToArgument
-            case AST.functionOver fc of
-                Just (AST.WindowRefSpec spec) ->
-                    let !afterNameIdx = partitionPoint (\t -> spanStart (locSpan t) < nameEnd) (tiTokens ti)
-                        argsEnd = case nextSignificant ti afterNameIdx callEnd of
-                            Just (pIdx, L _ TokLParen) -> case parenPairAt ti pIdx of
-                                Just pair -> spanEnd pair
-                                _ -> nameEnd
-                            _ -> nameEnd
-                        overAnchor = case topLevelKeyword ti "OVER" (argsEnd, callEnd) of
-                            Just overTok -> spanStart (locSpan overTok)
-                            Nothing -> argsEnd
-                     in windowSpecEdits spec overAnchor
-                _ -> pure ()
-            forM_ (exprSpan ctx ti expr) \(start, end) ->
-                forM_ ["0", "1"] \repl ->
-                    addExprEdit AggressiveExpr start end repl L.simplifyFunctionLiteral
-            forM_ (AST.functionParamArgs fc ++ AST.functionArgs fc) \(L _ arg) -> case arg of
-                AST.FunctionArgExpr e -> visitExpr visitQuery e
-                AST.FunctionArgNamed _ e -> visitExpr visitQuery e
-                AST.FunctionArgVariadic e -> visitExpr visitQuery e
-                AST.FunctionArgNulls e _ -> visitExpr visitQuery e
-                AST.FunctionArgStar -> pure ()
-            forM_ (AST.functionOrderBy fc) (visitExpr visitQuery . AST.orderExpr . locValue)
-            forM_ (AST.functionLimit fc) \(L _ lim) -> do
-                visitExpr visitQuery (AST.funcLimitFirst lim)
-                traverse_ (visitExpr visitQuery) (AST.funcLimitSecond lim)
-            forM_ (AST.functionWithinGroup fc) (visitExpr visitQuery . AST.orderExpr . locValue)
-            traverse_ (visitExpr visitQuery) (AST.functionFilter fc)
-            forM_ (AST.functionOver fc) \case
-                AST.WindowRefSpec spec -> visitWindowSpec visitQuery spec
-                AST.WindowRefName _ -> pure ()
+        AST.ExprCall (L callSp fc) -> visitFunctionCall visitQuery expr callSp fc
         AST.ExprIsNormalized _ _ inner -> visitExpr visitQuery inner
         AST.ExprSpecialFunc sc -> do
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
