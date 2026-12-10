@@ -18,6 +18,7 @@ module Occam.Parser.Dialect (
     TriggerScopeRule (..),
     PragmaForeignKeyPolicy (..),
     ProjectionProfile (..),
+    EditProfile (..),
     SemanticsProfile (..),
     DialectProfile (..),
     allDialectProfiles,
@@ -180,6 +181,47 @@ defaultProjectionProfile =
         , projArrayJoinKeepsNatural = False
         }
 
+-- | Dialect-specific safeguards for intra-statement edit generation.
+data EditProfile = EditProfile
+    { editFetchIsBarrier :: !Bool
+    -- ^ FETCH or ROW OFFSET makes this query unsafe to promote or unwrap.
+    , editSettingsBindParameters :: !Bool
+    -- ^ SETTINGS can supply @param_*@ bindings used by the query body.
+    , editPositionalJoinProtectsAuxiliary :: !Bool
+    -- ^ A positional join protects WITH and SETTINGS spans from edits.
+    , editOrderAllBlocksListEdits :: !Bool
+    -- ^ Keep the ORDER BY list intact when a bare @ALL@ item is present.
+    , editCompoundTailNeedsSelect :: !Bool
+    -- ^ The compound-query tail requires a SELECT, not VALUES, as last operand.
+    , editTableFunctionEqArgIsNamed :: !Bool
+    -- ^ @name = value@ arguments of table functions are named arguments.
+    , editTypedParamFieldAccessAtomic :: !Bool
+    -- ^ A parenthesized typed parameter must stay intact before @.N@ access.
+    , editDoubleQuotedNameIsString :: !Bool
+    -- ^ Double-quoted names are string literals, not identifiers.
+    , editRawTriggerBody :: !Bool
+    -- ^ Trigger bodies are opaque SQL reparsed by the SQLite trigger reader.
+    , editUpdateAssignmentTokenBoundary :: !Bool
+    -- ^ Assignment deletions need token separation at the UPDATE tail.
+    }
+    deriving (Eq, Show)
+
+-- | Edit behavior shared by dialects without special edit safeguards.
+defaultEditProfile :: EditProfile
+defaultEditProfile =
+    EditProfile
+        { editFetchIsBarrier = False
+        , editSettingsBindParameters = False
+        , editPositionalJoinProtectsAuxiliary = False
+        , editOrderAllBlocksListEdits = False
+        , editCompoundTailNeedsSelect = False
+        , editTableFunctionEqArgIsNamed = False
+        , editTypedParamFieldAccessAtomic = False
+        , editDoubleQuotedNameIsString = False
+        , editRawTriggerBody = False
+        , editUpdateAssignmentTokenBoundary = False
+        }
+
 -- | Complete capability specification for a concrete SQL dialect.
 data DialectProfile = DialectProfile
     { dialectId :: !SQLDialect
@@ -191,6 +233,7 @@ data DialectProfile = DialectProfile
     , dialectGrammar :: !GrammarProfile
     , dialectSemantics :: !SemanticsProfile
     , dialectProjection :: !ProjectionProfile
+    , dialectEdit :: !EditProfile
     }
 
 -- | Profiles in `--list-dialects` order.
@@ -312,6 +355,10 @@ postgresqlProfile =
                 { projNestedQualifiedStarComposite = True
                 , projQualifiedStarValueComposite = True
                 }
+        , dialectEdit =
+            defaultEditProfile
+                { editUpdateAssignmentTokenBoundary = True
+                }
         }
 
 {- | Shared MySQL 8.4 / MariaDB 11.4 lexical configuration.
@@ -407,6 +454,10 @@ mysqlProfile =
         , dialectGrammar = mysqlGrammar
         , dialectSemantics = mysqlSharedSemantics
         , dialectProjection = defaultProjectionProfile
+        , dialectEdit =
+            defaultEditProfile
+                { editDoubleQuotedNameIsString = True
+                }
         }
 
 {- | MariaDB 11.4 profile.
@@ -433,6 +484,10 @@ mariadbProfile =
         , dialectGrammar = mariadbGrammar
         , dialectSemantics = mysqlSharedSemantics
         , dialectProjection = defaultProjectionProfile
+        , dialectEdit =
+            defaultEditProfile
+                { editDoubleQuotedNameIsString = True
+                }
         }
 
 {- | SQLite 3.53 profile.
@@ -516,6 +571,11 @@ sqliteProfile =
                 , semViewsBoundToRelations = False
                 }
         , dialectProjection = defaultProjectionProfile
+        , dialectEdit =
+            defaultEditProfile
+                { editCompoundTailNeedsSelect = True
+                , editRawTriggerBody = True
+                }
         }
 
 {- | DuckDB 1.5 profile.
@@ -606,6 +666,10 @@ duckdbProfile =
                 , projJoinOutputKeepsNatural = True
                 , projArrayJoinKeepsNatural = True
                 }
+        , dialectEdit =
+            defaultEditProfile
+                { editTableFunctionEqArgIsNamed = True
+                }
         }
 
 {- | ClickHouse 26.8 LTS profile.
@@ -690,5 +754,13 @@ clickhouseProfile =
         , dialectProjection =
             defaultProjectionProfile
                 { projJoinOutputKeepsNatural = True
+                }
+        , dialectEdit =
+            defaultEditProfile
+                { editFetchIsBarrier = True
+                , editSettingsBindParameters = True
+                , editPositionalJoinProtectsAuxiliary = True
+                , editOrderAllBlocksListEdits = True
+                , editTypedParamFieldAccessAtomic = True
                 }
         }

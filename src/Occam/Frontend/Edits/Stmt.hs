@@ -46,7 +46,7 @@ import Occam.Frontend.Edits.Tokens (
  )
 import Occam.Frontend.Lexer (LiteralKind (..), Token (..), asciiEqCI)
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
-import Occam.Parser.Types (SQLDialect (PostgreSQL))
+import Occam.Parser.Dialect (DialectProfile (dialectEdit), EditProfile (..))
 
 -- | Traverse a top-level statement, emitting all non-column edits.
 visitStatement :: AST.Statement -> EditM ()
@@ -110,7 +110,8 @@ visitStatementAt isNested stmt = do
                 returning = AST.updateReturning upd
             forM_ (AST.updateWith upd) withClauseEdits
             let keepTokenBoundary
-                    | ctxDialect ctx == PostgreSQL = mapEmittedEdits (separateDeletionTokens ti updEnd)
+                    | editUpdateAssignmentTokenBoundary (dialectEdit (ctxProfile ctx)) =
+                        mapEmittedEdits (separateDeletionTokens ti updEnd)
                     | otherwise = id
             keepTokenBoundary $
                 listEdits L.removeUpdateAssignment (AST.updateAssignments upd) (pure . assignmentSpan ctx ti)

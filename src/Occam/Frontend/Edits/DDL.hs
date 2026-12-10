@@ -48,7 +48,7 @@ import Occam.Frontend.Parser.Expr (parseExpr)
 import Occam.Frontend.Parser.Query (parseQuery)
 import Occam.Frontend.Parser.Stmt (parseStatement)
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
-import Occam.Parser.Dialect (dialectProfile)
+import Occam.Parser.Dialect (DialectProfile (dialectEdit), EditProfile (..), dialectProfile)
 import Occam.Parser.Types (SQLDialect (..))
 
 -- | Emit column type/constraint edits for a single 'AST.ColumnDef'.
@@ -253,7 +253,7 @@ visitCreateStmt visitStmt create = do
             case AST.createTriggerAction ctr of
                 AST.TriggerInvoke _ args -> mapM_ visitE args
                 AST.TriggerRawBody body ->
-                    when (ctxDialect ctx == SQLite) $
+                    when (editRawTriggerBody (dialectEdit (ctxProfile ctx))) $
                         visitSqliteTriggerBody visitStmt body
         AST.CreateFunctionObject cr -> do
             forM_ (AST.createRoutineParams cr) (traverse_ visitE . AST.routineParamDefault . locValue)

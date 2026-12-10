@@ -71,7 +71,7 @@ import Occam.Frontend.Edits.Tokens (
  )
 import Occam.Frontend.Lexer (Token (..))
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Parser.Dialect (DialectProfile (dialectEdit), EditProfile (..))
 
 -- | True when a top-level @StatementQuery@ qualifies for @parserEditTopProjection@ marking.
 isTopLevelSelectableQuery :: AST.Query -> Bool
@@ -100,18 +100,19 @@ visitQuery visitStmt isTopProj (L qSp q) = do
     let ByteSpan unitStart unitEnd = ctxUnitSpan ctx
         qAbs = absTuple ctx qSp
         mQueryScope = querySourceScope unitStart unitEnd ti qAbs
+        edits = dialectEdit (ctxProfile ctx)
     let keepOrdering =
             AST.queryHasOrderFill q
                 || AST.queryHasLimitWithTies q
-                || (ctxDialect ctx == ClickHouse && AST.queryHasFetchOrRowOffset q)
+                || (editFetchIsBarrier edits && AST.queryHasFetchOrRowOffset q)
         hasLocalBindings =
-            ctxDialect ctx == ClickHouse
+            editSettingsBindParameters edits
                 && any (any (bindsQueryParameter . locValue) . locValue) (AST.querySettings q)
     unless (keepOrdering || hasLocalBindings) $
         forM_ (singleCteQuery q) (liftInnerQuery ctx qAbs L.promoteCteBody)
     forM_ (plainDerivedQuery q) (liftInnerQuery ctx qAbs L.unwrapDerivedQuery)
     forM_ (AST.queryWith q) \clause -> do
-        when (ctxDialect ctx == ClickHouse) $
+        when (editPositionalJoinProtectsAuxiliary edits) $
             protectIfPositionalJoin (absTuple ctx (locSpan clause))
         withClauseEdits clause
     let removeWholeOrder orderSpan =
@@ -133,7 +134,7 @@ visitQuery visitStmt isTopProj (L qSp q) = do
             -- Removing a prefix could turn a later bare ALL column into the
             -- special leading ORDER BY ALL production. Keep this list intact.
             promoteAll =
-                ctxDialect ctx == ClickHouse
+                editOrderAllBlocksListEdits edits
                     && any (startsBareAll ti . absTuple ctx . locSpan) orderBy
             keepWordBoundary = if hasLocale then mapEmittedEdits (separateDeletionTokens ti unitEnd) else id
         unless (null orderBy) $ keepWordBoundary do
@@ -159,7 +160,7 @@ visitQuery visitStmt isTopProj (L qSp q) = do
                             listEdits L.removeValuesRow (zip rows spans) (pure . Just . snd)
         _ -> pure ()
     let requiresSelectTail =
-            ctxDialect ctx == SQLite && (isJust (AST.queryOrderBy q) || isJust (AST.queryLimit q))
+            editCompoundTailNeedsSelect edits && (isJust (AST.queryOrderBy q) || isJust (AST.queryLimit q))
     setOperationEdits ctx ti requiresSelectTail (AST.queryBody q)
     -- Visit children in Rust sqlparser Visit order.
     forM_ (AST.queryWith q) (visitWithClause visitStmt)
@@ -181,7 +182,7 @@ visitQuery visitStmt isTopProj (L qSp q) = do
         traverse_ (visitExpr (visitQuery visitStmt False)) (AST.fetchCount fc)
     forM_ (AST.querySettings q) \(L setSp items) -> do
         let (s, e) = absTuple ctx setSp
-        when (ctxDialect ctx == ClickHouse) (protectIfPositionalJoin (s, e))
+        when (editPositionalJoinProtectsAuxiliary edits) (protectIfPositionalJoin (s, e))
         forM_ items (visitExpr (visitQuery visitStmt False) . AST.settingValue . locValue)
         -- A ClickHouse SETTINGS clause can supply bindings needed by the
         -- query and its descendants, not just tune the engine.
@@ -699,10 +700,11 @@ visitTableRef visitQ (L _ tr) = do
         -- from the positional ROWS FROM group or reassigns its output columns.
         visitTableFunction fc = do
             ctx <- askCtx
+            let edits = dialectEdit (ctxProfile ctx)
             forM_ (AST.functionParamArgs fc ++ AST.functionArgs fc) \(L _ arg) -> case arg of
                 AST.FunctionArgExpr
                     (L _ (AST.ExprBinary AST.OpEq (L _ (AST.ExprColumn (L _ (AST.Name [_])))) rhs))
-                        | ctxDialect ctx == DuckDB ->
+                        | editTableFunctionEqArgIsNamed edits ->
                             visitExpr visitQ rhs
                 AST.FunctionArgExpr e -> visitExpr visitQ e
                 AST.FunctionArgNamed _ e -> visitExpr visitQ e

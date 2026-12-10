@@ -47,8 +47,7 @@ import Occam.Frontend.Edits.Tokens (
 import Occam.Frontend.Lexer (LiteralKind (..), Token (..))
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Parser.Builtins (isDialectNiladicBuiltin)
-import Occam.Parser.Dialect (DialectProfile (dialectGrammar))
-import Occam.Parser.Types (SQLDialect (..))
+import Occam.Parser.Dialect (DialectProfile (dialectEdit, dialectGrammar), EditProfile (..))
 
 -- | Compute the source byte range @(start, end)@ for expressions supported by Rust's @expression_source_span@.
 exprSpan :: AnalysisContext -> TokenIndex -> Located AST.Expr -> Maybe (Int, Int)
@@ -267,6 +266,7 @@ visitExpr visitQuery expr@(L sp node) = do
     ctx <- askCtx
     ti <- askTokens
     let src = ctxSource ctx
+        edits = dialectEdit (ctxProfile ctx)
     case node of
         AST.ExprUnary AST.UnaryNot (L _ (AST.ExprExists q)) -> do
             forM_ (exprSpan ctx ti expr) \(start, end) ->
@@ -299,7 +299,7 @@ visitExpr visitQuery expr@(L sp node) = do
             visitQuery q
         AST.ExprSubquery q -> do
             let replacement
-                    | ctxDialect ctx == ClickHouse && AST.queryHasFetchOrRowOffset (locValue q) = Nothing
+                    | editFetchIsBarrier edits && AST.queryHasFetchOrRowOffset (locValue q) = Nothing
                     | otherwise = case scalarLiteralSpan (locValue q) of
                         Just litSp -> sliceAbs src (absTuple ctx litSp)
                         Nothing -> do
@@ -471,7 +471,7 @@ visitExpr visitQuery expr@(L sp node) = do
             traverse_ (visitExpr visitQuery) hi
         AST.ExprField base _ -> visitExpr visitQuery base
         AST.ExprFieldIndex base index
-            | ctxDialect ctx == ClickHouse
+            | editTypedParamFieldAccessAtomic edits
             , AST.ExprParen (L _ AST.ExprTypedQueryParam {}) <- locValue base
             , spanEnd (locSpan base) + 1 == spanStart (locSpan index) ->
                 -- Unwrapping the last pair in (parameter).1 would change
@@ -512,7 +512,7 @@ visitExpr visitQuery expr@(L sp node) = do
                  in forM_ ["0", "1"] \repl ->
                         addExprEdit AggressiveExpr start end repl L.simplifyFunctionLiteral
         AST.ExprColumn (L _ (AST.Name [L partSp (AST.NamePart _ True)]))
-            | ctxDialect ctx `elem` [MySQL, MariaDB]
+            | editDoubleQuotedNameIsString edits
             , Just rawSlice <- sliceAbs src (absTuple ctx partSp)
             , BS.isPrefixOf "\"" rawSlice ->
                 addScalarEdit sp False
