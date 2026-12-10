@@ -646,7 +646,7 @@ sqliteTriggerUpdateOfTests =
             assertEqual "original" [[Number 4]] =<< execSqliteOrFail (BSC.unlines statements)
             assertEqual "slice" [[Number 4]] =<< execSqliteOrFail sliced
             assertEqual "without matching assignment" [] =<< execSqliteOrFail (omit 6 statements)
-            let nonmatching = BSC.unlines (take 5 statements ++ ["UPDATE t SET y=y;", last statements])
+            let nonmatching = BSC.unlines (take 5 statements ++ ["UPDATE t SET y=y;"] ++ drop 6 statements)
             (_, _, notNeeded, nonmatchingSlice) <- parseAndSlice SQLite nonmatching 7
             assertBool "the unlisted assignment does not write log" (IntSet.notMember 6 notNeeded)
             assertEqual "nonmatching original" [] =<< execSqliteOrFail nonmatching

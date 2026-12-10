@@ -412,7 +412,10 @@ dumpDependenciesTests =
             assertBool
                 "stdout starts with DOT, without CLI prologue"
                 ("digraph occam_dependencies {" `isPrefixOf` dot)
-            assertEqual "stdout ends with DOT, without CLI summary" "}" (last (lines dot))
+            case reverse (lines dot) of
+                [] -> assertFailure "DOT output is empty"
+                dotLine : _ ->
+                    assertEqual "stdout ends with DOT, without CLI summary" "}" dotLine
             pure dot
         usage args sql part = do
             (code, out, err) <- runOccamCLIWithStdin args sql
@@ -638,7 +641,10 @@ tests =
                 filterM
                     (fmap (== OracleAccepted) . sqliteContractOracleTimeout micros contract)
                     (map BS.concat (subsequences extents))
-            assertEqual "weighted exhaustive optimum" (BS.length expected) (minimum (map BS.length accepted))
+            case map BS.length accepted of
+                [] -> assertFailure "no accepted candidate"
+                len : lens ->
+                    assertEqual "weighted exhaustive optimum" (BS.length expected) (foldl' min len lens)
             withCLIInput sql $ \input outFile -> do
                 (code, stdout, stderr) <- runNativeExact "sqlite" input outFile
                 assertEqual stderr ExitSuccess code
