@@ -18,6 +18,8 @@ import Occam.Facts (
     StatementFacts (..),
     StatementUnit (..),
  )
+import Occam.Frontend.Edits.Label (EditLabel, chunkLabel, editLabelText)
+import Occam.Frontend.Edits.Label qualified as L
 import Occam.Frontend.Pipeline (parseFrontend)
 import Occam.Frontend.Span (isUtf8Boundary)
 import Occam.Parser (
@@ -42,9 +44,9 @@ tests =
         , testCase "clause and scalar subquery edits cover parentheses" testParenthesesAndSubquery
         , testCase "query lifting copies the inner source and preserves surrounding syntax"
             $ forM_
-                [ ("WITH c AS (SELECT 1 AS a) SELECT * FROM c;", "promote-cte-body", "SELECT 1 AS a;")
-                , ("SELECT * FROM (SELECT 1 AS a) AS t;", "unwrap-derived-query", "SELECT 1 AS a;")
-                , ("SELECT 10 * (SELECT 1 + 2);", "simplify-scalar-subquery", "SELECT 10 * (1 + 2);")
+                [ ("WITH c AS (SELECT 1 AS a) SELECT * FROM c;", L.promoteCteBody, "SELECT 1 AS a;")
+                , ("SELECT * FROM (SELECT 1 AS a) AS t;", L.unwrapDerivedQuery, "SELECT 1 AS a;")
+                , ("SELECT 10 * (SELECT 1 + 2);", L.simplifyScalarSubquery, "SELECT 10 * (1 + 2);")
                 ]
             $ \(sql, label, expected) -> do
                 (_, edits) <- firstUnitEdits SQLite False sql
@@ -52,7 +54,7 @@ tests =
                 candidate <- applyEdit sql edit
                 assertEqual "only the wrapper is removed" expected candidate
                 assertBool "strict shrink" (BS.length candidate < BS.length sql)
-                assertReparses SQLite sql label candidate
+                assertReparses SQLite sql (editLabelText label) candidate
         , testCase
             "expression edits cover partial AST spans without malformed candidates"
             testExpressionCandidates
@@ -65,7 +67,7 @@ tests =
                 let body = "INTERVAL (2) " <> literal
                     sql = "SELECT " <> body <> ", 23;"
                 (_, edits) <- firstUnitEdits PostgreSQL False sql
-                let projections = filter ((== "remove-select_expression") . parserEditLabel) edits
+                let projections = filter ((== editLabelText L.removeSelectExpression) . parserEditLabel) edits
                 assertEqual "both items can be removed at their full boundary" 2 (length projections)
                 let start = BS.length ("SELECT " :: ByteString)
                 assertBool
@@ -75,7 +77,7 @@ tests =
         , testCase "SQLite LEFT RIGHT JOIN chain deletes either complete operator span" $ do
             let sql = "SELECT a.p FROM a LEFT /* both directions */ RIGHT JOIN b LEFT JOIN c ON a.k=c.k;"
             (_, edits) <- firstUnitEdits SQLite False sql
-            let joins = filter ((== "remove-join") . parserEditLabel) edits
+            let joins = filter ((== editLabelText L.removeJoin) . parserEditLabel) edits
             assertEqual "two distinct removable joins" 2 (length joins)
             candidates <- traverse (applyEdit sql) joins
             assertEqual
@@ -86,7 +88,7 @@ tests =
                     ]
                 )
                 (Set.fromList candidates)
-            forM_ candidates (assertReparses SQLite sql "remove-join")
+            forM_ candidates (assertReparses SQLite sql (editLabelText L.removeJoin))
         , testCase "final statement edits stop before following comments" testFinalStatementCommentBoundary
         , testCase "window function candidates do not cut off OVER" testWindowFunctionOverBoundary
         , testCase
@@ -102,7 +104,9 @@ tests =
                 ]
             $ \sql -> do
                 (_, edits) <- firstUnitEdits ClickHouse False sql
-                assertBool "no removal of a required predicate" (all ((/= "remove-where") . parserEditLabel) edits)
+                assertBool
+                    "no removal of a required predicate"
+                    (all ((/= editLabelText L.removeWhere) . parserEditLabel) edits)
                 let beforeWhere = fst (BSC.breakSubstring "WHERE" sql)
                     (_, partition) = BSC.breakSubstring "IN PARTITION" beforeWhere
                     settingsStart = BS.length (fst (BSC.breakSubstring "SETTINGS" sql))
@@ -116,14 +120,14 @@ tests =
         , testCase "PostgreSQL assignment targets retain bracket and tuple edit boundaries" $ do
             let sql = "UPDATE t SET a[(SELECT 1)]=7, (p.x,b[2:])=ROW(2,ARRAY[8]);"
             (_, edits) <- firstUnitEdits PostgreSQL False sql
-            let candidates = filter ((== "remove-update_assignment") . parserEditLabel) edits
+            let candidates = filter ((== editLabelText L.removeUpdateAssignment) . parserEditLabel) edits
             assertEqual
                 "whole assignments, not individual bounds or row targets"
                 [ "UPDATE t SET (p.x,b[2:])=ROW(2,ARRAY[8]);"
                 , "UPDATE t SET a[(SELECT 1)]=7;"
                 ]
                 =<< traverse (applyEdit sql) candidates
-            liftScalar <- requireEdit "simplify-scalar-subquery" edits
+            liftScalar <- requireEdit L.simplifyScalarSubquery edits
             assertEqual
                 "bound query edit retains the subscript"
                 "UPDATE t SET a[1]=7, (p.x,b[2:])=ROW(2,ARRAY[8]);"
@@ -136,24 +140,26 @@ tests =
                 ]
             $ \(sql, expected) -> do
                 (_, edits) <- firstUnitEdits PostgreSQL False sql
-                let candidates = filter ((== "remove-update_assignment") . parserEditLabel) edits
+                let candidates = filter ((== editLabelText L.removeUpdateAssignment) . parserEditLabel) edits
                 rewritten <- traverse (applyEdit sql) candidates
                 assertBool "the separated candidate is offered" (expected `elem` rewritten)
-                forM_ rewritten (assertReparses PostgreSQL sql "remove-update_assignment")
+                forM_ rewritten (assertReparses PostgreSQL sql (editLabelText L.removeUpdateAssignment))
         , testCase "MariaDB DELETE removes a count-only LIMIT without consuming RETURNING" $ do
             let sql = "DELETE FROM t ORDER BY id LIMIT ? RETURNING id;"
             (_, edits) <- firstUnitEdits MariaDB False sql
-            edit <- requireEdit "remove-limit" edits
+            edit <- requireEdit L.removeLimit edits
             candidate <- applyEdit sql edit
             assertEqual "only the count clause is removed" "DELETE FROM t ORDER BY id RETURNING id;" candidate
-            assertReparses MariaDB sql "remove-limit" candidate
+            assertReparses MariaDB sql (editLabelText L.removeLimit) candidate
         , testCase "set operations emit left and right simplification edits" testSetOperationEdits
         , testCase "SQLite set simplification preserves a legal terminal operand" $ do
             let sql = "SELECT 1 UNION VALUES(2) UNION SELECT 3 ORDER BY 1 LIMIT 1;"
             (_, edits) <- firstUnitEdits SQLite False sql
             let setEdits =
                     filter
-                        ((`elem` ["simplify-set_operation_left", "simplify-set_operation_right"]) . parserEditLabel)
+                        ( (`elem` [editLabelText L.simplifySetOperationLeft, editLabelText L.simplifySetOperationRight])
+                            . parserEditLabel
+                        )
                         edits
             candidates <- traverse (applyEdit sql) setEdits
             assertBool "still simplify to the final SELECT" ("SELECT 3 ORDER BY 1 LIMIT 1;" `elem` candidates)
@@ -165,34 +171,34 @@ tests =
         , testCase "MySQL DISTINCTROW edit preserves the join modifier, comments, and projection" $ do
             let sql = "SELECT STRAIGHT_JOIN DISTINCTROW/*keep*/ a, b FROM t;"
             (_, edits) <- firstUnitEdits MySQL False sql
-            edit <- requireEdit "remove-distinct" edits
+            edit <- requireEdit L.removeDistinct edits
             candidate <- applyEdit sql edit
             assertEqual
                 "only DISTINCTROW is removed"
                 "SELECT STRAIGHT_JOIN /*keep*/ a, b FROM t;"
                 candidate
-            assertReparses MySQL sql "remove-distinct" candidate
-            let projections = filter ((== "remove-select_expression") . parserEditLabel) edits
+            assertReparses MySQL sql (editLabelText L.removeDistinct) candidate
+            let projections = filter ((== editLabelText L.removeSelectExpression) . parserEditLabel) edits
             assertEqual "both projection edits" 2 (length projections)
             forM_ projections \dropItem -> do
                 projectionCandidate <- applyEdit sql dropItem
                 assertBool
                     "options survive a projection edit"
                     ("STRAIGHT_JOIN DISTINCTROW" `BS.isInfixOf` projectionCandidate)
-                assertReparses MySQL sql "remove-select_expression" projectionCandidate
+                assertReparses MySQL sql (editLabelText L.removeSelectExpression) projectionCandidate
             let repeated = "SELECT DISTINCTROW STRAIGHT_JOIN DISTINCT a FROM t;"
             (_, repeatedEdits) <- firstUnitEdits MySQL False repeated
             assertBool
                 "do not remove just one spelling of the same policy"
-                (not (any ((== "remove-distinct") . parserEditLabel) repeatedEdits))
+                (not (any ((== editLabelText L.removeDistinct) . parserEditLabel) repeatedEdits))
         , testCase "MySQL derived-table unwrap does not erase STRAIGHT_JOIN" $ do
             let sql = "SELECT STRAIGHT_JOIN * FROM (SELECT 1 AS a) q;"
             (_, edits) <- firstUnitEdits MySQL False sql
             assertBool
                 "query with a modifier is not a bare wrapper"
-                (not (any ((== "unwrap-derived-query") . parserEditLabel) edits))
+                (not (any ((== editLabelText L.unwrapDerivedQuery) . parserEditLabel) edits))
             (_, plain) <- firstUnitEdits MySQL False "SELECT * FROM (SELECT 1 AS a) q;"
-            _ <- requireEdit "unwrap-derived-query" plain
+            _ <- requireEdit L.unwrapDerivedQuery plain
             pure ()
         , testCase "MariaDB FOR SYSTEM_TIME edit keeps the temporal factor boundary" $ do
             let query =
@@ -200,18 +206,18 @@ tests =
             (_, edits) <- firstUnitEdits MariaDB False query
             assertBool
                 "do not cut a temporal factor before its suffix/alias"
-                (not (any ((== "remove-join") . parserEditLabel) edits))
-            inner <- requireEdit "simplify-scalar-subquery" edits
+                (not (any ((== editLabelText L.removeJoin) . parserEditLabel) edits))
+            inner <- requireEdit L.simplifyScalarSubquery edits
             candidate <- applyEdit query inner
             assertEqual
                 "historical expression edits do not detach the temporal clause"
                 "SELECT q.v FROM a LEFT JOIN h FOR SYSTEM_TIME AS OF '2025-01-01' q ON a.i=q.i;"
                 candidate
-            assertReparses MariaDB query "simplify-scalar-subquery" candidate
+            assertReparses MariaDB query (editLabelText L.simplifyScalarSubquery) candidate
         , testCase "MariaDB DELETE HISTORY edits never remove the cutoff clause" $ do
             let sql = "DELETE HISTORY FROM h BEFORE SYSTEM_TIME (SELECT '2025-01-01');"
             (_, historyEdits) <- firstUnitEdits MariaDB False sql
-            scalar <- requireEdit "simplify-scalar-subquery" historyEdits
+            scalar <- requireEdit L.simplifyScalarSubquery historyEdits
             assertEqual
                 "the inner expression can still be reduced"
                 "DELETE HISTORY FROM h BEFORE SYSTEM_TIME '2025-01-01';"
@@ -227,26 +233,26 @@ tests =
                 suffix = "CYCLE k RESTRICT"
                 sql = "WITH RECURSIVE " <> cte <> " " <> suffix <> ", s AS (SELECT 1) SELECT * FROM s;"
                 plain = "WITH RECURSIVE " <> cte <> ", s AS (SELECT 1) SELECT * FROM s;"
-                bodyLabels = ["remove-select_expression", "simplify-set_operation_left", "simplify-set_operation_right"]
-                insideBody = filter ((`elem` bodyLabels) . parserEditLabel)
+                bodyLabels = [L.removeSelectExpression, L.simplifySetOperationLeft, L.simplifySetOperationRight]
+                insideBody = filter ((`elem` map editLabelText bodyLabels) . parserEditLabel)
             (_, edits) <- firstUnitEdits MariaDB False sql
             assertEqual "no independent projection or set arm deletion in the keyed body" [] (insideBody edits)
             (_, comparison) <- firstUnitEdits MariaDB False plain
             assertBool "ordinary recursive CTE body edits are unaffected" (not (null (insideBody comparison)))
-            let removals = filter ((== "remove-cte") . parserEditLabel) edits
+            let removals = filter ((== editLabelText L.removeCte) . parserEditLabel) edits
             candidates <- traverse (applyEdit sql) removals
             assertBool
                 "remove the whole keyed CTE without dangling RESTRICT"
                 ("WITH RECURSIVE s AS (SELECT 1) SELECT * FROM s;" `elem` candidates)
-            forM_ candidates (assertReparses MariaDB sql "remove-cte")
+            forM_ candidates (assertReparses MariaDB sql (editLabelText L.removeCte))
         , testCase "PostgreSQL ROWS FROM keeps the group and both calls when editing arguments" $ do
             let group = "ROWS FROM (generate_series(1,1),generate_series(1,(SELECT 4)))"
                 sql = "SELECT r.a FROM t CROSS JOIN LATERAL " <> group <> " WITH ORDINALITY AS r(a,b,n);"
             (_, edits) <- firstUnitEdits PostgreSQL False sql
             assertBool
                 "the positional group is not a removable join"
-                (not (any ((== "remove-join") . parserEditLabel) edits))
-            let inside = filter ((== "simplify-scalar-subquery") . parserEditLabel) edits
+                (not (any ((== editLabelText L.removeJoin) . parserEditLabel) edits))
+            let inside = filter ((== editLabelText L.simplifyScalarSubquery) . parserEditLabel) edits
             -- Other valid nested edits may be emitted, but none may change
             -- the number of children or split the group's output alias list.
             assertBool "normal expression/subquery editing remains reachable" (not (null inside))
@@ -256,91 +262,92 @@ tests =
                 assertBool
                     "keep one ordinality/alias suffix"
                     ("WITH ORDINALITY AS r(a,b,n)" `BS.isInfixOf` candidate)
-                assertReparses PostgreSQL sql "simplify-scalar-subquery" candidate
+                assertReparses PostgreSQL sql (editLabelText L.simplifyScalarSubquery) candidate
         , testCase "MySQL-family table modifiers cannot leave a partial relation edit" $
             forM_ [MySQL, MariaDB] $ \dialect ->
                 do
                     let sql = "SELECT a.i,q.i FROM a LEFT JOIN p PARTITION(p0) AS q USE INDEX(ix) ON a.i=q.i;"
                     (_, edited) <- firstUnitEdits dialect False sql
-                    let removals = filter ((`elem` ["remove-from", "remove-from-relation", "remove-join"]) . parserEditLabel)
+                    let removals =
+                            filter ((`elem` [editLabelText L.removeFromRelation, editLabelText L.removeJoin]) . parserEditLabel)
                     assertEqual "decorated input has no partial factor removal" [] (removals edited)
                     let ordinary = "SELECT a.i FROM a LEFT JOIN p AS q ON a.i=q.i;"
                     (_, plain) <- firstUnitEdits dialect False ordinary
-                    candidate <- applyEdit ordinary =<< requireEdit "remove-join" plain
-                    assertReparses dialect ordinary "remove-join" candidate
+                    candidate <- applyEdit ordinary =<< requireEdit L.removeJoin plain
+                    assertReparses dialect ordinary (editLabelText L.removeJoin) candidate
         , testCase "MySQL remove-join ends after the STRAIGHT_JOIN constraint" $
             forM_ ["ON t.i=q.i", "USING (i)"] \condition -> do
                 let sql = "SELECT t.i FROM t STRAIGHT_JOIN (SELECT i FROM u) q " <> condition <> " WHERE t.i > 1;"
                 (_, edits) <- firstUnitEdits MySQL False sql
-                e <- requireEdit "remove-join" edits
+                e <- requireEdit L.removeJoin edits
                 candidate <- applyEdit sql e
                 assertEqual
                     "drop only the joined relation and condition"
                     "SELECT t.i FROM t WHERE t.i > 1;"
                     candidate
-                assertReparses MySQL sql "remove-join" candidate
+                assertReparses MySQL sql (editLabelText L.removeJoin) candidate
         , testCase "DuckDB cannot replace a sampled scalar SELECT with its constant" $ do
             let sql = "SELECT (SELECT 1 USING SAMPLE 0 ROWS);"
             (_, edits) <- firstUnitEdits DuckDB False sql
             assertBool
                 "sample can make the scalar subquery yield NULL"
-                (not (any ((== "simplify-scalar-subquery") . parserEditLabel) edits))
+                (not (any ((== editLabelText L.simplifyScalarSubquery) . parserEditLabel) edits))
             (_, plain) <- firstUnitEdits DuckDB False "SELECT (SELECT 1);"
-            _ <- requireEdit "simplify-scalar-subquery" plain
+            _ <- requireEdit L.simplifyScalarSubquery plain
             pure ()
         , testCase "DuckDB filtering joins are not dropped and the next edit starts after USING" $ do
             let sql = "SELECT * FROM a SEMI JOIN b USING (id) LEFT JOIN c ON a.id=c.id WHERE a.id>0;"
             (_, edits) <- firstUnitEdits DuckDB False sql
-            let joins = filter ((== "remove-join") . parserEditLabel) edits
+            let joins = filter ((== editLabelText L.removeJoin) . parserEditLabel) edits
             assertEqual
                 "only the following LEFT JOIN has a removal"
                 ["LEFT JOIN c ON a.id=c.id"]
                 (map (BSC.dropWhile (== ' ') . sliceEdit sql) joins)
-            forM_ joins (applyEdit sql >=> assertReparses DuckDB sql "remove-join")
+            forM_ joins (applyEdit sql >=> assertReparses DuckDB sql (editLabelText L.removeJoin))
         , testCase "ClickHouse strict matching cannot be removed as an ordinary join" $
             forM_ ["LEFT SEMI", "RIGHT ANTI", "ANY LEFT"] $ \op -> do
                 let sql = "SELECT a.p FROM a CROSS JOIN b " <> op <> " JOIN c USING(id);"
                 (_, edits) <- firstUnitEdits ClickHouse False sql
-                let removals = filter ((== "remove-join") . parserEditLabel) edits
+                let removals = filter ((== editLabelText L.removeJoin) . parserEditLabel) edits
                 assertEqual
                     "only the independent CROSS is removable"
                     [" CROSS JOIN b"]
                     (map (sliceEdit sql) removals)
-                forM_ removals (applyEdit sql >=> assertReparses ClickHouse sql "remove-join")
+                forM_ removals (applyEdit sql >=> assertReparses ClickHouse sql (editLabelText L.removeJoin))
         , testCase "ClickHouse typed query parameters are atomic and keep local binding clauses" $ do
             let parameter = "{x:FixedString(3)}"
                 sql = "SELECT " <> parameter <> " AS p, 7 AS n SETTINGS param_x='abc';"
             (_, edits) <- firstUnitEdits ClickHouse False sql
             assertBool
                 "local bindings cannot be removed wholesale"
-                (all ((/= "remove-settings") . parserEditLabel) edits)
+                (all ((/= editLabelText L.removeSettings) . parserEditLabel) edits)
             let byteStart = BS.length ("SELECT " :: ByteString)
                 byteEnd = byteStart + BS.length parameter
                 inside i = i > byteStart && i < byteEnd
             assertBool
                 "no edits split the parameter/type spelling"
                 (all (\e -> not (inside (parserEditStart e) || inside (parserEditEnd e))) edits)
-            let projections = filter ((== "remove-select_expression") . parserEditLabel) edits
+            let projections = filter ((== editLabelText L.removeSelectExpression) . parserEditLabel) edits
             assertEqual "both whole-projection edits remain available" 2 (length projections)
             forM_
                 projections
                 (applyEdit sql >=> assertReparses ClickHouse sql "whole projection including parameter")
             (_, tuning) <- firstUnitEdits ClickHouse False "SELECT {x:UInt8} SETTINGS max_threads=1;"
-            _ <- requireEdit "remove-settings" tuning
+            _ <- requireEdit L.removeSettings tuning
             let cte = "WITH c AS (SELECT {x:UInt8} AS n) SELECT n FROM c"
             (_, bindingCte) <- firstUnitEdits ClickHouse False (cte <> " SETTINGS param_x='7';")
             assertBool
                 "promoting the CTE would drop an outer binding"
-                (all ((/= "promote-cte-body") . parserEditLabel) bindingCte)
+                (all ((/= editLabelText L.promoteCteBody) . parserEditLabel) bindingCte)
             (_, externalCte) <- firstUnitEdits ClickHouse False (cte <> ";")
-            _ <- requireEdit "promote-cte-body" externalCte
+            _ <- requireEdit L.promoteCteBody externalCte
             pure ()
         , testCase "ClickHouse typed query parameters keep parentheses needed before compact numeric access" $ do
             (_, edits) <- firstUnitEdits ClickHouse False "SELECT ({x:Tuple(UInt8)}).1;"
-            let label = "simplify-parenthesized_expression"
+            let label = L.simplifyParenthesizedExpression
             assertBool
                 "must not rewrite the native .1 token boundary"
-                (all ((/= label) . parserEditLabel) edits)
+                (all ((/= editLabelText label) . parserEditLabel) edits)
             (_, spaced) <- firstUnitEdits ClickHouse False "SELECT ({x:Tuple(UInt8)}). 1;"
             _ <- requireEdit label spaced
             pure ()
@@ -351,22 +358,29 @@ tests =
                 settings = " SETTINGS max_threads=1;"
                 sql = base <> skip <> cap <> settings
             (_, edits) <- firstUnitEdits ClickHouse False sql
-            forM_ [("remove-offset", base <> cap <> settings), ("remove-fetch", base <> skip <> settings)] \(label, expected) -> do
+            forM_ [(L.removeOffset, base <> cap <> settings), (L.removeFetch, base <> skip <> settings)] \(label, expected) -> do
                 candidate <- requireEdit label edits >>= applyEdit sql
                 assertEqual "complete clause only" expected candidate
-                assertReparses ClickHouse sql label candidate
+                assertReparses ClickHouse sql (editLabelText label) candidate
             assertBool
                 "pagination uses its ordering"
-                (all (\e -> parserEditLabel e `notElem` ["remove-order_by", "remove-order_by_expression"]) edits)
+                ( all
+                    ( \e ->
+                        parserEditLabel e `notElem` [editLabelText L.removeOrderBy, editLabelText L.removeOrderByExpression]
+                    )
+                    edits
+                )
         , testCase "ClickHouse OFFSET FETCH does not promote away a row cap or erase scalar emptiness" $ do
             (_, capped) <-
                 firstUnitEdits ClickHouse False "WITH t AS (SELECT 1) SELECT * FROM t FETCH FIRST 0 ROWS ONLY;"
             assertBool
                 "CTE promotion would bypass FETCH"
-                (all ((/= "promote-cte-body") . parserEditLabel) capped)
+                (all ((/= editLabelText L.promoteCteBody) . parserEditLabel) capped)
             forM_ ["OFFSET 1 ROWS", "FETCH FIRST 0 ROWS ONLY"] \tailSql -> do
                 (_, scalar) <- firstUnitEdits ClickHouse False ("SELECT (SELECT 42 " <> tailSql <> ");")
-                assertBool "scalar can be empty" (all ((/= "simplify-scalar-subquery") . parserEditLabel) scalar)
+                assertBool
+                    "scalar can be empty"
+                    (all ((/= editLabelText L.simplifyScalarSubquery) . parserEditLabel) scalar)
         , testCase "ClickHouse ORDER BY COLLATE list edits retain complete surviving sort terms" $ do
             let prefix = "SELECT id FROM t "
                 first = "s DESC NULLS FIRST COLLATE 'de'"
@@ -376,10 +390,12 @@ tests =
                 withOrder keys = prefix <> "ORDER BY " <> BSC.intercalate ", " keys <> suffix
                 sql = withOrder [first, second, lastKey]
             (_, edits) <- firstUnitEdits ClickHouse False sql
-            removeOrder <- requireEdit "remove-order_by" edits >>= applyEdit sql
+            removeOrder <- requireEdit L.removeOrderBy edits >>= applyEdit sql
             assertEqual "no locale or sort suffix is left behind" ("SELECT id FROM t" <> suffix) removeOrder
             candidates <-
-                traverse (applyEdit sql) (filter ((== "remove-order_by_expression") . parserEditLabel) edits)
+                traverse
+                    (applyEdit sql)
+                    (filter ((== editLabelText L.removeOrderByExpression) . parserEditLabel) edits)
             assertEqual
                 "remove one complete term, including its own locale and direction"
                 (map withOrder [[second, lastKey], [first, lastKey], [first, second]])
@@ -388,9 +404,11 @@ tests =
         , testCase "ClickHouse ORDER BY COLLATE compact deletion never joins adjacent words" $ do
             let sql = "SELECT id FROM t ORDER BY a DESC,s COLLATE 'de'LIMIT 1;"
             (_, edits) <- firstUnitEdits ClickHouse False sql
-            removed <- requireEdit "remove-order_by" edits >>= applyEdit sql
+            removed <- requireEdit L.removeOrderBy edits >>= applyEdit sql
             members <-
-                traverse (applyEdit sql) (filter ((== "remove-order_by_expression") . parserEditLabel) edits)
+                traverse
+                    (applyEdit sql)
+                    (filter ((== editLabelText L.removeOrderByExpression) . parserEditLabel) edits)
             assertEqual
                 "a separating space remains after removing the clause"
                 "SELECT id FROM t LIMIT 1;"
@@ -406,7 +424,7 @@ tests =
                 headMembers <-
                     traverse
                         (applyEdit compactHead)
-                        (filter ((== "remove-order_by_expression") . parserEditLabel) headEdits)
+                        (filter ((== editLabelText L.removeOrderByExpression) . parserEditLabel) headEdits)
                 assertEqual
                     "deleting the first term separates BY from the remaining sort key"
                     [ "SELECT s FROM t ORDER BY " <> lastTerm <> " LIMIT 1;"
@@ -426,14 +444,16 @@ tests =
                     edits <- labels sql
                     assertBool
                         "a bare ALL must not become the leading term"
-                        (all ((/= "remove-order_by_expression") . parserEditLabel) edits)
-                    removed <- requireEdit "remove-order_by" edits >>= applyEdit sql
+                        (all ((/= editLabelText L.removeOrderByExpression) . parserEditLabel) edits)
+                    removed <- requireEdit L.removeOrderBy edits >>= applyEdit sql
                     assertReparses ClickHouse sql "whole ORDER clause" removed
             forM_ ["\"ALL\"", "(ALL)"] $ \name -> do
                 let sql = "SELECT id FROM t ORDER BY id, " <> name <> " COLLATE 'de';"
                 edits <- labels sql
                 candidates <-
-                    traverse (applyEdit sql) (filter ((== "remove-order_by_expression") . parserEditLabel) edits)
+                    traverse
+                        (applyEdit sql)
+                        (filter ((== editLabelText L.removeOrderByExpression) . parserEditLabel) edits)
                 assertEqual "quoted/parenthesized ALL can become the first explicit term" 2 (length candidates)
                 forM_ candidates (assertReparses ClickHouse sql "non-bare ALL")
         , testCase "ClickHouse ORDER BY COLLATE does not bypass TIES, FILL, or positional input guards"
@@ -447,7 +467,8 @@ tests =
                 assertBool "protected ordering stays intact" $
                     all
                         ( \edit ->
-                            parserEditLabel edit /= "remove-order_by" && parserEditLabel edit /= "remove-order_by_expression"
+                            parserEditLabel edit /= editLabelText L.removeOrderBy
+                                && parserEditLabel edit /= editLabelText L.removeOrderByExpression
                         )
                         edits
         , testCase "ClickHouse PASTE JOIN protects input order and lets the output ORDER edit stand alone" $ do
@@ -456,7 +477,7 @@ tests =
                         <> "SELECT l.p,r.z FROM (SELECT p FROM a ORDER BY lk LIMIT 3) l "
                         <> "PASTE JOIN r ORDER BY l.p SETTINGS max_threads=1;"
             (_, edits) <- firstUnitEdits ClickHouse False sql
-            let order = filter ((== "remove-order_by") . parserEditLabel) edits
+            let order = filter ((== editLabelText L.removeOrderBy) . parserEditLabel) edits
             assertEqual
                 "only the output order is editable"
                 ["ORDER BY l.p"]
@@ -466,20 +487,30 @@ tests =
                 ( not
                     ( any
                         ( ( `elem`
-                                ["remove-join", "remove-order_by_expression", "remove-limit", "remove-with", "remove-settings"]
+                                [ editLabelText L.removeJoin
+                                , editLabelText L.removeOrderByExpression
+                                , editLabelText L.removeLimit
+                                , editLabelText L.removeWith
+                                , editLabelText L.removeSettings
+                                ]
                           )
                             . parserEditLabel
                         )
                         edits
                     )
                 )
-            forM_ order (applyEdit sql >=> assertReparses ClickHouse sql "remove-order_by")
+            forM_ order (applyEdit sql >=> assertReparses ClickHouse sql (editLabelText L.removeOrderBy))
         , testCase "ClickHouse PASTE JOIN protects the preceding comma and CROSS inputs" $ do
             let sql = "SELECT a.p FROM a, b CROSS JOIN c PASTE JOIN d;"
             (_, edits) <- firstUnitEdits ClickHouse False sql
             assertBool
                 "the aligned FROM block cannot be shortened one input at a time"
-                (not (any ((`elem` ["remove-join", "remove-from-relation"]) . parserEditLabel) edits))
+                ( not
+                    ( any
+                        ((`elem` [editLabelText L.removeJoin, editLabelText L.removeFromRelation]) . parserEditLabel)
+                        edits
+                    )
+                )
         , testCase "a scalar PASTE JOIN protects its containing CTE and settings" $ do
             let sql =
                     "WITH l AS (SELECT p FROM a ORDER BY id DESC) "
@@ -489,21 +520,29 @@ tests =
                 "scalar traversal protects WITH expansion, ORDER BY, and settings"
                 ( not
                     ( any
-                        ((`elem` ["remove-with", "remove-order_by", "remove-settings", "promote-cte-body"]) . parserEditLabel)
+                        ( ( `elem`
+                                [ editLabelText L.removeWith
+                                , editLabelText L.removeOrderBy
+                                , editLabelText L.removeSettings
+                                , editLabelText L.promoteCteBody
+                                ]
+                          )
+                            . parserEditLabel
+                        )
                         edits
                     )
                 )
         , testCase "PostgreSQL JSONB existence operator edits keep complete operands" $ do
             let sql = "SELECT id FROM t WHERE doc->'outer'?key::text AND enabled ORDER BY id;"
             (_, edits) <- firstUnitEdits PostgreSQL False sql
-            removed <- requireEdit "remove-where" edits >>= applyEdit sql
+            removed <- requireEdit L.removeWhere edits >>= applyEdit sql
             assertEqual "WHERE edit stops before ORDER BY" "SELECT id FROM t ORDER BY id;" removed
-            let exprEdits = filter ((== "simplify-binary_expression") . parserEditLabel) edits
+            let exprEdits = filter ((== editLabelText L.simplifyBinaryExpression) . parserEditLabel) edits
             candidates <- traverse (applyEdit sql) exprEdits
             assertBool
                 "AND can be reduced to the full existence predicate"
                 ("SELECT id FROM t WHERE doc->'outer'?key::text ORDER BY id;" `elem` candidates)
-            forM_ candidates (assertReparses PostgreSQL sql "simplify-binary_expression")
+            forM_ candidates (assertReparses PostgreSQL sql (editLabelText L.simplifyBinaryExpression))
         , testCase "MySQL-family GROUP BY rollup edits remove complete expansions" $
             forM_
                 [ (MySQL, "ROLLUP(a,b)", " ORDER BY c")
@@ -517,14 +556,14 @@ tests =
                     (_, edits) <- firstUnitEdits dialect False sql
                     assertBool
                         "no partial removal"
-                        (not (any ((== "remove-group_by_expression") . parserEditLabel) edits))
-                    candidate <- requireEdit "remove-group_by" edits >>= applyEdit sql
+                        (not (any ((== editLabelText L.removeGroupByExpression) . parserEditLabel) edits))
+                    candidate <- requireEdit L.removeGroupBy edits >>= applyEdit sql
                     assertEqual "entire rollup clause removed; tail untouched" (prefix <> tailSql) candidate
-                    assertReparses dialect sql "remove-group_by" candidate
+                    assertReparses dialect sql (editLabelText L.removeGroupBy) candidate
         , testCase "MariaDB directed GROUP BY key edits include each direction" $ do
             let sql = "SELECT COUNT(*) FROM t GROUP BY (a+1) DESC,b ASC LIMIT 2;"
             (_, edits) <- firstUnitEdits MariaDB False sql
-            let itemEdits = filter ((== "remove-group_by_expression") . parserEditLabel) edits
+            let itemEdits = filter ((== editLabelText L.removeGroupByExpression) . parserEditLabel) edits
             candidates <- traverse (applyEdit sql) itemEdits
             assertEqual
                 "the surviving key keeps its direction"
@@ -532,7 +571,7 @@ tests =
                 , "SELECT COUNT(*) FROM t GROUP BY (a+1) DESC LIMIT 2;"
                 ]
                 candidates
-            forM_ candidates (assertReparses MariaDB sql "remove-group_by_expression")
+            forM_ candidates (assertReparses MariaDB sql (editLabelText L.removeGroupByExpression))
         , testCase "ClickHouse GROUP BY modifiers are removed only as a complete clause" $
             forM_
                 [ "a,b WITH ROLLUP WITH TOTALS"
@@ -548,11 +587,11 @@ tests =
                     (_, edits) <- firstUnitEdits ClickHouse False sql
                     assertBool
                         "do not remove individual grouping keys under a modifier"
-                        (not (any ((== "remove-group_by_expression") . parserEditLabel) edits))
-                    e <- requireEdit "remove-group_by" edits
+                        (not (any ((== editLabelText L.removeGroupByExpression) . parserEditLabel) edits))
+                    e <- requireEdit L.removeGroupBy edits
                     candidate <- applyEdit sql e
                     assertEqual "remove all grouping modifiers, keep query tail" (prefix <> tailSql) candidate
-                    assertReparses ClickHouse sql "remove-group_by" candidate
+                    assertReparses ClickHouse sql (editLabelText L.removeGroupBy) candidate
         , testCase "ClickHouse LIMIT WITH TIES keeps ordering and removes only the complete global LIMIT" $
             forM_
                 [ ("LIMIT 2 OFFSET 1 WITH TIES", "")
@@ -566,81 +605,93 @@ tests =
                     assertBool
                         "never remove peer-key ordering"
                         ( not
-                            (any (\edit -> parserEditLabel edit `elem` ["remove-order_by", "remove-order_by_expression"]) edits)
+                            ( any
+                                ( \edit ->
+                                    parserEditLabel edit `elem` [editLabelText L.removeOrderBy, editLabelText L.removeOrderByExpression]
+                                )
+                                edits
+                            )
                         )
-                    removal <- requireEdit "remove-limit" edits
+                    removal <- requireEdit L.removeLimit edits
                     candidate <- applyEdit sql removal
                     assertEqual
                         "no dangling suffix or OFFSET, unrelated clauses survive"
                         (prefix <> retained <> suffix)
                         candidate
-                    assertReparses ClickHouse sql "remove-limit" candidate
+                    assertReparses ClickHouse sql (editLabelText L.removeLimit) candidate
         , testCase "ClickHouse LIMIT 0 WITH TIES is not a bare scalar SELECT" $ do
             let sql = "SELECT (SELECT 1 ORDER BY 1 LIMIT 0 WITH TIES);"
             (_, edits) <- firstUnitEdits ClickHouse False sql
             assertBool
                 "the subquery may return no row"
-                (not (any ((== "simplify-scalar-subquery") . parserEditLabel) edits))
+                (not (any ((== editLabelText L.simplifyScalarSubquery) . parserEditLabel) edits))
         , testCase "ClickHouse ORDER BY WITH FILL is not treated as removable sorting" $ do
             let sql = "SELECT n,p FROM t ORDER BY n WITH FILL FROM 0 TO 4, p LIMIT 3;"
             (_, edits) <- firstUnitEdits ClickHouse False sql
             assertBool
                 "never remove FILL as a sort clause or list item"
                 ( not
-                    (any (\edit -> parserEditLabel edit `elem` ["remove-order_by", "remove-order_by_expression"]) edits)
+                    ( any
+                        ( \edit ->
+                            parserEditLabel edit `elem` [editLabelText L.removeOrderBy, editLabelText L.removeOrderByExpression]
+                        )
+                        edits
+                    )
                 )
-            limit <- requireEdit "remove-limit" edits
+            limit <- requireEdit L.removeLimit edits
             candidate <- applyEdit sql limit
             assertEqual
                 "LIMIT remains an independent edit"
                 "SELECT n,p FROM t ORDER BY n WITH FILL FROM 0 TO 4, p;"
                 candidate
-            assertReparses ClickHouse sql "remove-limit" candidate
+            assertReparses ClickHouse sql (editLabelText L.removeLimit) candidate
         , testCase "ClickHouse row synthesis blocks shortcuts that erase the query wrapper" $ do
             forM_
-                [ ("WITH f AS (SELECT 1 AS n) SELECT n FROM f ORDER BY n WITH FILL FROM 0 TO 3;", "promote-cte-body")
-                , ("SELECT (SELECT 1 ORDER BY 1 WITH FILL FROM 0 TO 3);", "simplify-scalar-subquery")
+                [ ("WITH f AS (SELECT 1 AS n) SELECT n FROM f ORDER BY n WITH FILL FROM 0 TO 3;", L.promoteCteBody)
+                , ("SELECT (SELECT 1 ORDER BY 1 WITH FILL FROM 0 TO 3);", L.simplifyScalarSubquery)
                 ]
                 \(sql, label) -> do
                     (_, edits) <- firstUnitEdits ClickHouse False sql
                     assertBool
                         "row synthesis is not equivalent to its input"
-                        (not (any ((== label) . parserEditLabel) edits))
+                        (not (any ((== editLabelText label) . parserEditLabel) edits))
         , testCase "JOIN contract: CROSS removal never extends across a filtering join" $ do
             let chained = Join.chainQuery "CROSS JOIN"
             (_, edits) <- firstUnitEdits DuckDB False chained
-            removal <- requireEdit "remove-join" edits
+            removal <- requireEdit L.removeJoin edits
             assertEqual "left sibling can be removed alone" " CROSS JOIN b" (sliceEdit chained removal)
-            applyEdit chained removal >>= assertReparses DuckDB chained "remove-join"
+            applyEdit chained removal >>= assertReparses DuckDB chained (editLabelText L.removeJoin)
             let grouped = "SELECT a.i FROM a CROSS JOIN (b ANTI JOIN c ON b.i=c.i);"
             (_, groupedEdits) <- firstUnitEdits DuckDB False grouped
             assertBool
                 "do not remove the containing cross join"
-                (not (any ((== "remove-join") . parserEditLabel) groupedEdits))
+                (not (any ((== editLabelText L.removeJoin) . parserEditLabel) groupedEdits))
         , testCase "JOIN contract: group alias stays attached to the filtering input" $ do
             (_, edits) <- firstUnitEdits DuckDB False Join.groupedQuery
-            assertBool "no removal at this query block" (not (any ((== "remove-join") . parserEditLabel) edits))
+            assertBool
+                "no removal at this query block"
+                (not (any ((== editLabelText L.removeJoin) . parserEditLabel) edits))
         , testCase "DuckDB cannot unwrap a TABLESAMPLE on a derived table" $ do
             let plain = "SELECT * FROM (SELECT 1 AS a) q"
             (_, edits) <- firstUnitEdits DuckDB False (plain <> " TABLESAMPLE (0 ROWS);")
             assertBool
                 "unwrap would reintroduce the discarded row"
-                (not (any ((== "unwrap-derived-query") . parserEditLabel) edits))
+                (not (any ((== editLabelText L.unwrapDerivedQuery) . parserEditLabel) edits))
             (_, plainEdits) <- firstUnitEdits DuckDB False (plain <> ";")
-            _ <- requireEdit "unwrap-derived-query" plainEdits
+            _ <- requireEdit L.unwrapDerivedQuery plainEdits
             pure ()
         , testCase "DuckDB FILTER simplification stays inside the predicate" $ do
             let sql = "SELECT sum(i) FILTER(p > 0) OVER (ORDER BY i) FROM t;"
             (_, edits) <- firstUnitEdits DuckDB False sql
-            let label = "simplify-binary_expression"
-            candidates <- traverse (applyEdit sql) (filter ((== label) . parserEditLabel) edits)
+            let label = L.simplifyBinaryExpression
+            candidates <- traverse (applyEdit sql) (filter ((== editLabelText label) . parserEditLabel) edits)
             assertBool
                 "predicate simplification is available"
                 ("SELECT sum(i) FILTER(p) OVER (ORDER BY i) FROM t;" `elem` candidates)
-            forM_ candidates (assertReparses DuckDB sql label)
+            forM_ candidates (assertReparses DuckDB sql (editLabelText label))
             assertBool
                 "never replace the entire filtered call"
-                (all ((/= "simplify-function_literal") . parserEditLabel) edits)
+                (all ((/= editLabelText L.simplifyFunctionLiteral) . parserEditLabel) edits)
         , testCase "DuckDB percentage LIMIT edits remove the unit and leave OFFSET in either order"
             $ forM_
                 [ ("SELECT 1 LIMIT 20% OFFSET 1;", "SELECT 1 OFFSET 1;", "SELECT 1 LIMIT 20%;")
@@ -655,22 +706,22 @@ tests =
                 ]
             $ \(sql, withoutLimit, withoutOffset) -> do
                 (_, edits) <- firstUnitEdits DuckDB False sql
-                forM_ [("remove-limit", withoutLimit), ("remove-offset", withoutOffset)] $ \(label, expected) -> do
+                forM_ [(L.removeLimit, withoutLimit), (L.removeOffset, withoutOffset)] $ \(label, expected) -> do
                     edit <- requireEdit label edits
                     candidate <- applyEdit sql edit
                     assertEqual "independent clause removal" expected candidate
-                    assertReparses DuckDB sql label candidate
+                    assertReparses DuckDB sql (editLabelText label) candidate
         , testCase "DuckDB list edits consume the entire prefix alias" $ do
             let sql = "SELECT a: 1, b: 2 FROM x: t, y: q;"
             (_, edits) <- firstUnitEdits DuckDB False sql
             forM_
-                [ ("remove-select_expression", ["SELECT b: 2 FROM x: t, y: q;", "SELECT a: 1 FROM x: t, y: q;"])
-                , ("remove-from-relation", ["SELECT a: 1, b: 2 FROM y: q;", "SELECT a: 1, b: 2 FROM x: t;"])
+                [ (L.removeSelectExpression, ["SELECT b: 2 FROM x: t, y: q;", "SELECT a: 1 FROM x: t, y: q;"])
+                , (L.removeFromRelation, ["SELECT a: 1, b: 2 FROM y: q;", "SELECT a: 1, b: 2 FROM x: t;"])
                 ]
                 $ \(label, expected) -> do
-                    candidates <- traverse (applyEdit sql) (filter ((== label) . parserEditLabel) edits)
+                    candidates <- traverse (applyEdit sql) (filter ((== editLabelText label) . parserEditLabel) edits)
                     assertEqual "no stranded name or colon" expected candidates
-                    forM_ candidates (assertReparses DuckDB sql label)
+                    forM_ candidates (assertReparses DuckDB sql (editLabelText label))
         , testCase "strict syntax edits leave executable-comment statements intact" $ do
             let sql = "SELECT 1 + 2 /*! + 3 */;"
             (_, edits) <- firstUnitEdits MySQL False sql
@@ -678,13 +729,13 @@ tests =
         , testCase "DuckDB ORDER BY ALL removes the entire clause, not a sort expression" $ do
             let sql = "SELECT x,y FROM t ORDER BY ALL DESC NULLS FIRST LIMIT 2;"
             (_, edits) <- firstUnitEdits DuckDB False sql
-            edit <- requireEdit "remove-order_by" edits
+            edit <- requireEdit L.removeOrderBy edits
             let start = parserEditStart edit
                 removed = BS.take (parserEditEnd edit - start) (BS.drop start sql)
             assertEqual "full clause span" "ORDER BY ALL DESC NULLS FIRST" removed
             candidate <- applyEdit sql edit
             assertBool "LIMIT stays" ("LIMIT 2" `BS.isInfixOf` candidate)
-            assertReparses DuckDB sql "remove-order_by" candidate
+            assertReparses DuckDB sql (editLabelText L.removeOrderBy) candidate
         , testCase "window specification emits empty, clause, and item edits" testWindowSpecEdits
         , testCase "CAST, ::, and TRY_CAST emit simplify-cast edits" testCastSimplificationEdits
         , testCase "window partition deletion skips nested ORDER BY" testWindowPartitionNestedOrderBy
@@ -752,10 +803,10 @@ trimAscii = BS.dropWhile isSpaceByte . BS.reverse . BS.dropWhile isSpaceByte . B
     where
         isSpaceByte w = w `elem` [0x20, 0x09, 0x0A, 0x0D]
 
-requireEdit :: Text -> [ParserEdit] -> IO ParserEdit
-requireEdit label edits = case find ((== label) . parserEditLabel) edits of
+requireEdit :: EditLabel -> [ParserEdit] -> IO ParserEdit
+requireEdit label edits = case find ((== editLabelText label) . parserEditLabel) edits of
     Just edit -> pure edit
-    Nothing -> assertFailure ("missing edit with label " <> show label)
+    Nothing -> assertFailure ("missing edit with label " <> T.unpack (editLabelText label))
 
 assertReparses :: SQLDialect -> ByteString -> Text -> ByteString -> IO ()
 assertReparses dialect sql label candidate = do
@@ -776,7 +827,7 @@ testUnicodeAndCrlf :: IO ()
 testUnicodeAndCrlf = do
     let sql = encodeUtf8 "SELECT 'é', 1 + 2;\r\nSELECT 3;"
     (_, edits) <- firstUnitEdits SQLite False sql
-    edit <- requireEdit "simplify-binary_expression" edits
+    edit <- requireEdit L.simplifyBinaryExpression edits
     assertEqual "binary expression slice" "1 + 2" (sliceEdit sql edit)
     _ <- applyEdit sql edit
     pure ()
@@ -785,7 +836,7 @@ testValuesAndTypes :: IO ()
 testValuesAndTypes = do
     let valuesSql = "INSERT INTO t(a,b) VALUES (1,2),(42,43);"
     (_, valEdits) <- firstUnitEdits SQLite False valuesSql
-    edit <- requireEdit "remove-values_row" valEdits
+    edit <- requireEdit L.removeValuesRow valEdits
     reduced <- applyEdit valuesSql edit
     assertEqual "VALUES first row deletion" "INSERT INTO t(a,b) VALUES (42,43);" reduced
 
@@ -805,7 +856,7 @@ testChunkedValuesRows :: IO ()
 testChunkedValuesRows = do
     let sql = "INSERT INTO t(a,b) VALUES (1,2),(3,4),(5,6),(42,43);"
     (_, edits) <- firstUnitEdits SQLite True sql
-    let chunks = filter ((== "remove-values_row-chunk") . parserEditLabel) edits
+    let chunks = filter ((== editLabelText (chunkLabel L.removeValuesRow)) . parserEditLabel) edits
     applied <- traverse (applyEdit sql) chunks
     assertEqual
         "contiguous row chunk deletions"
@@ -813,14 +864,16 @@ testChunkedValuesRows = do
         , "INSERT INTO t(a,b) VALUES (1,2),(3,4);"
         ]
         applied
-    mapM_ (assertReparses SQLite sql "remove-values_row-chunk") applied
-    let mFirstSingle = findIndex ((== "remove-values_row") . parserEditLabel) edits
-        mLastChunk = listToMaybe (reverse (findIndices ((== "remove-values_row-chunk") . parserEditLabel) edits))
+    mapM_ (assertReparses SQLite sql (editLabelText (chunkLabel L.removeValuesRow))) applied
+    let mFirstSingle = findIndex ((== editLabelText L.removeValuesRow) . parserEditLabel) edits
+        mLastChunk =
+            listToMaybe
+                (reverse (findIndices ((== editLabelText (chunkLabel L.removeValuesRow)) . parserEditLabel) edits))
     assertBool "chunks must precede single-item deletions" $
         case (mLastChunk, mFirstSingle) of
             (Just lc, Just fs) -> lc < fs
             _ -> False
-    single <- requireEdit "remove-values_row" edits
+    single <- requireEdit L.removeValuesRow edits
     reduced <- applyEdit sql single
     assertEqual "single row deletion" "INSERT INTO t(a,b) VALUES (3,4),(5,6),(42,43);" reduced
 
@@ -828,13 +881,13 @@ testChunkedCommentsCrlf :: IO ()
 testChunkedCommentsCrlf = do
     let sql = encodeUtf8 "-- café\nSELECT * FROM t WHERE x IN (1, /* drop */ 2, 3);\r\n"
     (_, edits) <- firstUnitEdits SQLite True sql
-    let chunks = filter ((== "remove-in_list-chunk") . parserEditLabel) edits
+    let chunks = filter ((== editLabelText (chunkLabel L.removeInList)) . parserEditLabel) edits
     applied <- traverse (applyEdit sql) chunks
     assertEqual
         "in_list chunk deletion preserves comment and CRLF"
         [encodeUtf8 "-- café\nSELECT * FROM t WHERE x IN (3);\r\n"]
         applied
-    mapM_ (assertReparses SQLite sql "remove-in_list-chunk") applied
+    mapM_ (assertReparses SQLite sql (editLabelText (chunkLabel L.removeInList))) applied
 
 testClauseBoundaries :: IO ()
 testClauseBoundaries = do
@@ -843,20 +896,20 @@ testClauseBoundaries = do
     (_, edits) <- firstUnitEdits PostgreSQL False sql
     let checkTrimmed label expected = do
             e <- requireEdit label edits
-            assertEqual (show label) expected (trimAscii (sliceEdit sql e))
-    checkTrimmed "remove-with" "WITH c AS (SELECT x FROM t)"
-    checkTrimmed "remove-join" "LEFT JOIN v ON u.id = v.id"
-    checkTrimmed "remove-group_by" "GROUP BY a, b"
-    checkTrimmed "remove-order_by" "ORDER BY b"
-    checkTrimmed "remove-limit" "LIMIT 5"
-    checkTrimmed "remove-offset" "OFFSET 2"
+            assertEqual (T.unpack (editLabelText label)) expected (trimAscii (sliceEdit sql e))
+    checkTrimmed L.removeWith "WITH c AS (SELECT x FROM t)"
+    checkTrimmed L.removeJoin "LEFT JOIN v ON u.id = v.id"
+    checkTrimmed L.removeGroupBy "GROUP BY a, b"
+    checkTrimmed L.removeOrderBy "ORDER BY b"
+    checkTrimmed L.removeLimit "LIMIT 5"
+    checkTrimmed L.removeOffset "OFFSET 2"
 
 testParenthesesAndSubquery :: IO ()
 testParenthesesAndSubquery = do
     let sql1 =
             "SELECT t_target.id, t_join.id FROM t_target JOIN t_join ON t_target.id = t_join.target_ref_id WHERE (col_timestamp_2 IS NOT NULL AND col_timestamp_1 IS NOT NULL);"
     (_, edits1) <- firstUnitEdits PostgreSQL False sql1
-    e1 <- requireEdit "remove-where" edits1
+    e1 <- requireEdit L.removeWhere edits1
     assertEqual
         "WHERE with outer parens"
         " WHERE (col_timestamp_2 IS NOT NULL AND col_timestamp_1 IS NOT NULL)"
@@ -870,7 +923,7 @@ testParenthesesAndSubquery = do
     let sql2 =
             "SELECT t_target.id, t_join.id FROM t_target JOIN t_join ON t_target.id = t_join.target_ref_id WHERE ((col_numeric_1 + 1.0) > 0.0 AND 1 = 1);"
     (_, edits2) <- firstUnitEdits PostgreSQL False sql2
-    e2 <- requireEdit "remove-where" edits2
+    e2 <- requireEdit L.removeWhere edits2
     r2 <- applyEdit sql2 e2
     assertEqual
         "reduced nested parens WHERE"
@@ -879,7 +932,7 @@ testParenthesesAndSubquery = do
 
     let sql3 = encodeUtf8 "-- café\nSELECT (SELECT 42);\r\n"
     (_, edits3) <- firstUnitEdits SQLite False sql3
-    e3 <- requireEdit "simplify-scalar-subquery" edits3
+    e3 <- requireEdit L.simplifyScalarSubquery edits3
     assertEqual "scalar subquery slice" "(SELECT 42)" (sliceEdit sql3 e3)
     r3 <- applyEdit sql3 e3
     assertEqual "simplified scalar subquery" (encodeUtf8 "-- café\nSELECT 42;\r\n") r3
@@ -889,18 +942,18 @@ testExpressionCandidates = do
     let sql =
             "SELECT id, payload FROM target_json WHERE ((((payload = '{\"trigger\": \"crash_segv\"}') OR FALSE) AND (NULLIF(1, 0) IS NOT NULL)) AND (1 = 1)) AND (1 = 1) LIMIT 9999;"
     (_, edits) <- firstUnitEdits SQLite False sql
-    whereEdit <- requireEdit "remove-where" edits
+    whereEdit <- requireEdit L.removeWhere edits
     reduced <- applyEdit sql whereEdit
     assertEqual
         "WHERE deletion stops before LIMIT"
         "SELECT id, payload FROM target_json LIMIT 9999;"
         reduced
-    forM_Labels ["simplify-binary_expression", "simplify-parenthesized_expression"] edits \matching label -> do
-        assertBool ("missing " <> show label) (not (null matching))
+    forM_Labels [L.simplifyBinaryExpression, L.simplifyParenthesizedExpression] edits \matching label -> do
+        assertBool ("missing " <> T.unpack (editLabelText label)) (not (null matching))
         candidates <- traverse (applyEdit sql) matching
-        mapM_ (assertReparses SQLite sql label) candidates
+        mapM_ (assertReparses SQLite sql (editLabelText label)) candidates
     where
-        forM_Labels labels edits f = mapM_ (\lbl -> f (filter ((== lbl) . parserEditLabel) edits) lbl) labels
+        forM_Labels labels edits f = mapM_ (\lbl -> f (filter ((== editLabelText lbl) . parserEditLabel) edits) lbl) labels
 
 testInSubqueryParentheses :: IO ()
 testInSubqueryParentheses = do
@@ -915,7 +968,8 @@ testInSubqueryParentheses = do
         "binary simplification preserves complete IN-subquery"
         ( any
             ( \e ->
-                parserEditLabel e == "simplify-binary_expression" && BS.isInfixOf subquery (parserEditReplacement e)
+                parserEditLabel e == editLabelText L.simplifyBinaryExpression
+                    && BS.isInfixOf subquery (parserEditReplacement e)
             )
             exprEdits
         )
@@ -925,9 +979,9 @@ testPgCastDollarProjection = do
     let sql = "SELECT (1 + 2)::int AS value, $$crash;marker$$::text AS marker;"
         expected = "SELECT $$crash;marker$$::text AS marker;"
     (_, edits) <- firstUnitEdits PostgreSQL False sql
-    let projEdits = filter ((== "remove-select_expression") . parserEditLabel) edits
+    let projEdits = filter ((== editLabelText L.removeSelectExpression) . parserEditLabel) edits
     candidates <- traverse (applyEdit sql) projEdits
-    mapM_ (assertReparses PostgreSQL sql "remove-select_expression") candidates
+    mapM_ (assertReparses PostgreSQL sql (editLabelText L.removeSelectExpression)) candidates
     assertBool "first projection deletion missing" (expected `elem` candidates)
 
 testFinalStatementCommentBoundary :: IO ()
@@ -937,7 +991,7 @@ testFinalStatementCommentBoundary = do
     (parsed, edits) <- firstUnitEdits SQLite False sql
     case parsedUnits parsed of
         [finalUnit] -> do
-            orderEdit <- requireEdit "remove-order_by" edits
+            orderEdit <- requireEdit L.removeOrderBy edits
             assertEqual
                 "order_by ends at semicolon"
                 ";\n/* fuzz_mutation_noise */\n"
@@ -973,8 +1027,10 @@ testConstraintAndExprCategories = do
             "CREATE TABLE t (id INT CONSTRAINT c1 NOT NULL, CONSTRAINT pk PRIMARY KEY (id), CONSTRAINT fk FOREIGN KEY (id) REFERENCES p(id), name TEXT);"
     (_, ddlEdits) <- firstUnitEdits PostgreSQL False ddlSql
     let constraintLabels = map parserEditLabel (filter ((== EditConstraint) . parserEditCategory) ddlEdits)
-    assertBool "missing remove-column_constraint" ("remove-column_constraint" `elem` constraintLabels)
-    let tableConstraints = [sliceEdit ddlSql e | e <- ddlEdits, parserEditLabel e == "remove-table_constraint"]
+    assertBool
+        "missing remove-column_constraint"
+        (editLabelText L.removeColumnConstraint `elem` constraintLabels)
+    let tableConstraints = [sliceEdit ddlSql e | e <- ddlEdits, parserEditLabel e == editLabelText L.removeTableConstraint]
     assertEqual "two table constraints" 2 (length tableConstraints)
     assertBool
         "pk constraint slice"
@@ -987,17 +1043,27 @@ testConstraintAndExprCategories = do
             "SELECT CASE WHEN a = 1 THEN 42 ELSE 0 END, COALESCE(x, y), z IS NOT NULL, b BETWEEN 1 AND 10 FROM t;"
     (_, exprEdits) <- firstUnitEdits PostgreSQL False exprSql
     let exprLabels = map parserEditLabel exprEdits
-    assertBool "simplify-case_result" ("simplify-case_result" `elem` exprLabels)
-    assertBool "simplify-function_to_argument" ("simplify-function_to_argument" `elem` exprLabels)
-    assertBool "simplify-is_null" ("simplify-is_null" `elem` exprLabels)
-    assertBool "simplify-between" ("simplify-between" `elem` exprLabels)
+    assertBool
+        (T.unpack (editLabelText L.simplifyCaseResult))
+        (editLabelText L.simplifyCaseResult `elem` exprLabels)
+    assertBool
+        (T.unpack (editLabelText L.simplifyFunctionToArgument))
+        (editLabelText L.simplifyFunctionToArgument `elem` exprLabels)
+    assertBool
+        (T.unpack (editLabelText L.simplifyIsNull))
+        (editLabelText L.simplifyIsNull `elem` exprLabels)
+    assertBool
+        (T.unpack (editLabelText L.simplifyBetween))
+        (editLabelText L.simplifyBetween `elem` exprLabels)
 
 testUpdateAndDeleteEdits :: IO ()
 testUpdateAndDeleteEdits = do
     let sql1 = "UPDATE t SET a = 1, b = 2, c = 3 WHERE id = 10;"
     (_, edits1) <- firstUnitEdits PostgreSQL False sql1
     assignments <-
-        traverse (applyEdit sql1) (filter ((== "remove-update_assignment") . parserEditLabel) edits1)
+        traverse
+            (applyEdit sql1)
+            (filter ((== editLabelText L.removeUpdateAssignment) . parserEditLabel) edits1)
     assertEqual
         "assignment deletions"
         [ "UPDATE t SET b = 2, c = 3 WHERE id = 10;"
@@ -1005,28 +1071,44 @@ testUpdateAndDeleteEdits = do
         , "UPDATE t SET a = 1, b = 2 WHERE id = 10;"
         ]
         assignments
-    whereEdit <- requireEdit "remove-where" edits1
+    whereEdit <- requireEdit L.removeWhere edits1
     reducedWhere <- applyEdit sql1 whereEdit
     assertEqual "update where deletion" "UPDATE t SET a = 1, b = 2, c = 3;" reducedWhere
 
     (_, edits2) <- firstUnitEdits MySQL False "UPDATE t SET a = 1 ORDER BY id LIMIT 5;"
-    assertBool "MySQL UPDATE remove-order_by" (any ((== "remove-order_by") . parserEditLabel) edits2)
-    assertBool "MySQL UPDATE remove-limit" (any ((== "remove-limit") . parserEditLabel) edits2)
+    assertBool
+        "MySQL UPDATE remove-order_by"
+        (any ((== editLabelText L.removeOrderBy) . parserEditLabel) edits2)
+    assertBool
+        "MySQL UPDATE remove-limit"
+        (any ((== editLabelText L.removeLimit) . parserEditLabel) edits2)
 
     (_, edits3) <- firstUnitEdits PostgreSQL False "UPDATE t SET a = 1 RETURNING a, b;"
     assertBool
         "PG UPDATE remove-returning_expression"
-        (any ((== "remove-returning_expression") . parserEditLabel) edits3)
-    assertBool "PG UPDATE remove-returning" (any ((== "remove-returning") . parserEditLabel) edits3)
+        (any ((== editLabelText L.removeReturningExpression) . parserEditLabel) edits3)
+    assertBool
+        "PG UPDATE remove-returning"
+        (any ((== editLabelText L.removeReturning) . parserEditLabel) edits3)
 
     (_, edits4) <- firstUnitEdits MySQL False "DELETE FROM t WHERE id = 10 ORDER BY id LIMIT 5;"
-    assertBool "MySQL DELETE remove-where" (any ((== "remove-where") . parserEditLabel) edits4)
-    assertBool "MySQL DELETE remove-order_by" (any ((== "remove-order_by") . parserEditLabel) edits4)
-    assertBool "MySQL DELETE remove-limit" (any ((== "remove-limit") . parserEditLabel) edits4)
+    assertBool
+        "MySQL DELETE remove-where"
+        (any ((== editLabelText L.removeWhere) . parserEditLabel) edits4)
+    assertBool
+        "MySQL DELETE remove-order_by"
+        (any ((== editLabelText L.removeOrderBy) . parserEditLabel) edits4)
+    assertBool
+        "MySQL DELETE remove-limit"
+        (any ((== editLabelText L.removeLimit) . parserEditLabel) edits4)
 
     (_, edits5) <- firstUnitEdits PostgreSQL False "DELETE FROM t WHERE id = 10 RETURNING id;"
-    assertBool "PG DELETE remove-where" (any ((== "remove-where") . parserEditLabel) edits5)
-    assertBool "PG DELETE remove-returning" (any ((== "remove-returning") . parserEditLabel) edits5)
+    assertBool
+        "PG DELETE remove-where"
+        (any ((== editLabelText L.removeWhere) . parserEditLabel) edits5)
+    assertBool
+        "PG DELETE remove-returning"
+        (any ((== editLabelText L.removeReturning) . parserEditLabel) edits5)
 
     (_, edits6) <-
         firstUnitEdits
@@ -1036,7 +1118,7 @@ testUpdateAndDeleteEdits = do
     assertEqual
         "MySQL multi-JOIN remove-join count"
         2
-        (length (filter ((== "remove-join") . parserEditLabel) edits6))
+        (length (filter ((== editLabelText L.removeJoin) . parserEditLabel) edits6))
 
 testSetOperationEdits :: IO ()
 testSetOperationEdits = do
@@ -1047,7 +1129,8 @@ testSetOperationEdits = do
                     (applyEdit sql)
                     [ e
                     | e <- edits
-                    , parserEditLabel e `elem` ["simplify-set_operation_left", "simplify-set_operation_right"]
+                    , parserEditLabel e
+                        `elem` [editLabelText L.simplifySetOperationLeft, editLabelText L.simplifySetOperationRight]
                     ]
             assertEqual (BSC.unpack sql) expected applied
     checkSetOps PostgreSQL "SELECT 1 UNION ALL SELECT 2;" ["SELECT 1;", "SELECT 2;"]
@@ -1077,12 +1160,14 @@ testDistinctGroupOrderEdits :: IO ()
 testDistinctGroupOrderEdits = do
     let sql = "SELECT DISTINCT a, b FROM t GROUP BY a, b ORDER BY a, b;"
     (_, edits) <- firstUnitEdits PostgreSQL False sql
-    dEdit <- requireEdit "remove-distinct" edits
+    dEdit <- requireEdit L.removeDistinct edits
     dApplied <- applyEdit sql dEdit
     assertEqual "remove DISTINCT" "SELECT a, b FROM t GROUP BY a, b ORDER BY a, b;" dApplied
 
     grpApplied <-
-        traverse (applyEdit sql) (filter ((== "remove-group_by_expression") . parserEditLabel) edits)
+        traverse
+            (applyEdit sql)
+            (filter ((== editLabelText L.removeGroupByExpression) . parserEditLabel) edits)
     assertEqual
         "GROUP BY expr edits"
         [ "SELECT DISTINCT a, b FROM t GROUP BY b ORDER BY a, b;"
@@ -1091,7 +1176,9 @@ testDistinctGroupOrderEdits = do
         grpApplied
 
     ordApplied <-
-        traverse (applyEdit sql) (filter ((== "remove-order_by_expression") . parserEditLabel) edits)
+        traverse
+            (applyEdit sql)
+            (filter ((== editLabelText L.removeOrderByExpression) . parserEditLabel) edits)
     assertEqual
         "ORDER BY expr edits"
         [ "SELECT DISTINCT a, b FROM t GROUP BY a, b ORDER BY b;"
@@ -1101,15 +1188,17 @@ testDistinctGroupOrderEdits = do
 
     let sqlAll = "SELECT ALL a FROM t;"
     (_, editsAll) <- firstUnitEdits PostgreSQL False sqlAll
-    allApplied <- requireEdit "remove-distinct" editsAll >>= applyEdit sqlAll
+    allApplied <- requireEdit L.removeDistinct editsAll >>= applyEdit sqlAll
     assertEqual "remove ALL" "SELECT a FROM t;" allApplied
 
     let sqlOn = "SELECT DISTINCT ON (a, b) c FROM t;"
     (_, editsOn) <- firstUnitEdits PostgreSQL False sqlOn
-    onApplied <- requireEdit "remove-distinct" editsOn >>= applyEdit sqlOn
+    onApplied <- requireEdit L.removeDistinct editsOn >>= applyEdit sqlOn
     assertEqual "remove DISTINCT ON" "SELECT c FROM t;" onApplied
     onExprs <-
-        traverse (applyEdit sqlOn) (filter ((== "remove-distinct_on_expression") . parserEditLabel) editsOn)
+        traverse
+            (applyEdit sqlOn)
+            (filter ((== editLabelText L.removeDistinctOnExpression) . parserEditLabel) editsOn)
     assertEqual
         "DISTINCT ON expr edits"
         [ "SELECT DISTINCT ON (b) c FROM t;"
@@ -1119,7 +1208,7 @@ testDistinctGroupOrderEdits = do
 
     let sqlFn = "SELECT count(DISTINCT x) FROM t;"
     (_, editsFn) <- firstUnitEdits PostgreSQL False sqlFn
-    fnApplied <- requireEdit "remove-distinct" editsFn >>= applyEdit sqlFn
+    fnApplied <- requireEdit L.removeDistinct editsFn >>= applyEdit sqlFn
     assertEqual "function DISTINCT" "SELECT count(x) FROM t;" fnApplied
 
 testWindowSpecEdits :: IO ()
@@ -1129,20 +1218,20 @@ testWindowSpecEdits = do
     (_, edits) <- firstUnitEdits PostgreSQL False sql
     let checkSingle lbl expected = do
             applied <- requireEdit lbl edits >>= applyEdit sql
-            assertEqual (show lbl) expected applied
-    checkSingle "simplify-window_spec_empty" "SELECT sum(x) OVER () FROM t;"
+            assertEqual (T.unpack (editLabelText lbl)) expected applied
+    checkSingle L.simplifyWindowSpecEmpty "SELECT sum(x) OVER () FROM t;"
     checkSingle
-        "remove-window_partition_by"
+        L.removeWindowPartitionBy
         "SELECT sum(x) OVER (ORDER BY c, d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t;"
     checkSingle
-        "remove-window_order_by"
+        L.removeWindowOrderBy
         "SELECT sum(x) OVER (PARTITION BY a, b ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t;"
-    checkSingle "remove-window_frame" "SELECT sum(x) OVER (PARTITION BY a, b ORDER BY c, d) FROM t;"
+    checkSingle L.removeWindowFrame "SELECT sum(x) OVER (PARTITION BY a, b ORDER BY c, d) FROM t;"
 
     partExprs <-
         traverse
             (applyEdit sql)
-            (filter ((== "remove-window_partition_by_expression") . parserEditLabel) edits)
+            (filter ((== editLabelText L.removeWindowPartitionByExpression) . parserEditLabel) edits)
     assertEqual
         "window PARTITION BY item edits"
         [ "SELECT sum(x) OVER (PARTITION BY b ORDER BY c, d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t;"
@@ -1151,7 +1240,9 @@ testWindowSpecEdits = do
         partExprs
 
     orderExprs <-
-        traverse (applyEdit sql) (filter ((== "remove-window_order_by_expression") . parserEditLabel) edits)
+        traverse
+            (applyEdit sql)
+            (filter ((== editLabelText L.removeWindowOrderByExpression) . parserEditLabel) edits)
     assertEqual
         "window ORDER BY item edits"
         [ "SELECT sum(x) OVER (PARTITION BY a, b ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t;"
@@ -1163,7 +1254,7 @@ testCastSimplificationEdits :: IO ()
 testCastSimplificationEdits = do
     let checkCast dialect sql expected = do
             (_, edits) <- firstUnitEdits dialect False sql
-            applied <- requireEdit "simplify-cast" edits >>= applyEdit sql
+            applied <- requireEdit L.simplifyCast edits >>= applyEdit sql
             assertEqual (BSC.unpack sql) expected applied
     checkCast PostgreSQL "SELECT CAST(col AS VARCHAR(255)) FROM t;" "SELECT col FROM t;"
     checkCast PostgreSQL "SELECT col::text FROM t;" "SELECT col FROM t;"
@@ -1173,7 +1264,7 @@ testWindowPartitionNestedOrderBy :: IO ()
 testWindowPartitionNestedOrderBy = do
     let sql = "SELECT sum(a) OVER (PARTITION BY (SELECT b FROM u ORDER BY b LIMIT 1) ORDER BY c) FROM t"
     (_, edits) <- firstUnitEdits PostgreSQL False sql
-    applied <- requireEdit "remove-window_partition_by" edits >>= applyEdit sql
+    applied <- requireEdit L.removeWindowPartitionBy edits >>= applyEdit sql
     assertEqual "skips nested ORDER BY inside subquery" "SELECT sum(a) OVER (ORDER BY c) FROM t" applied
 
 testFrontendContractFlags :: IO ()
@@ -1185,13 +1276,15 @@ testFrontendContractFlags = do
         "no EditColumn emitted by Workstream D"
         (all ((/= EditColumn) . parserEditCategory) edits)
     assertBool "top-level select_expression tagged as top projection" $
-        any (\e -> parserEditLabel e == "remove-select_expression" && parserEditTopProjection e) edits
+        any
+            (\e -> parserEditLabel e == editLabelText L.removeSelectExpression && parserEditTopProjection e)
+            edits
     assertBool "recursive predicate tagged as parserEditRecursivePredicate" $
-        any (\e -> parserEditLabel e == "remove-where" && parserEditRecursivePredicate e) edits
+        any (\e -> parserEditLabel e == editLabelText L.removeWhere && parserEditRecursivePredicate e) edits
     assertBool "inner select_expression not tagged as top projection" $
         isJust
             ( find
-                (\e -> parserEditLabel e == "remove-select_expression" && not (parserEditTopProjection e))
+                (\e -> parserEditLabel e == editLabelText L.removeSelectExpression && not (parserEditTopProjection e))
                 edits
             )
 
@@ -1211,8 +1304,8 @@ testDialectClauseEdits :: IO ()
 testDialectClauseEdits = do
     let chSql = "SELECT id FROM events PREWHERE active = 1 WHERE score > 10 SETTINGS max_threads = 2;"
     (_, chEdits) <- firstUnitEdits ClickHouse False chSql
-    preEdit <- requireEdit "remove-prewhere" chEdits
-    setEdit <- requireEdit "remove-settings" chEdits
+    preEdit <- requireEdit L.removePrewhere chEdits
+    setEdit <- requireEdit L.removeSettings chEdits
     preApplied <- applyEdit chSql preEdit
     setApplied <- applyEdit chSql setEdit
     assertEqual
@@ -1226,7 +1319,7 @@ testDialectClauseEdits = do
 
     let duckSql = "SELECT id, row_number() OVER (ORDER BY id) AS rn FROM t QUALIFY rn = 1;"
     (_, duckEdits) <- firstUnitEdits DuckDB False duckSql
-    qualEdit <- requireEdit "remove-qualify" duckEdits
+    qualEdit <- requireEdit L.removeQualify duckEdits
     qualApplied <- applyEdit duckSql qualEdit
     assertEqual
         "DuckDB remove-qualify"
@@ -1240,7 +1333,7 @@ testDialectSpecificEdgeCases = do
     (_, trgEdits) <- firstUnitEdits SQLite False trgSql
     assertBool
         "SQLite trigger body emits remove-where"
-        (any ((== "remove-where") . parserEditLabel) trgEdits)
+        (any ((== editLabelText L.removeWhere) . parserEditLabel) trgEdits)
     assertBool
         "SQLite trigger body emits literal edits"
         (any (\e -> parserEditCategory e == EditLiteral && sliceEdit trgSql e == "'a;b'") trgEdits)
@@ -1251,7 +1344,9 @@ testDialectSpecificEdgeCases = do
     assertBool
         "ClickHouse ENGINE ORDER BY emits CAST function edits"
         ( any
-            (\e -> parserEditLabel e == "simplify-function_to_argument" && parserEditReplacement e == "x")
+            ( \e ->
+                parserEditLabel e == editLabelText L.simplifyFunctionToArgument && parserEditReplacement e == "x"
+            )
             chDdlEdits
         )
 
@@ -1259,7 +1354,7 @@ testDialectSpecificEdgeCases = do
     (_, pgPartEdits) <- firstUnitEdits PostgreSQL False pgPart
     assertBool
         "PostgreSQL PARTITION BY emits function_to_argument"
-        (any ((== "simplify-function_to_argument") . parserEditLabel) pgPartEdits)
+        (any ((== editLabelText L.simplifyFunctionToArgument) . parserEditLabel) pgPartEdits)
 
     let pgSnap = "SET TRANSACTION SNAPSHOT 'snap123';"
     (_, pgSnapEdits) <- firstUnitEdits PostgreSQL False pgSnap
@@ -1275,7 +1370,7 @@ testDialectSpecificEdgeCases = do
     (_, duckCsvEdits) <- firstUnitEdits DuckDB False duckCsv
     assertBool
         "DuckDB read_csv named args do not emit binary expr edits"
-        (not (any ((== "simplify-binary_expression") . parserEditLabel) duckCsvEdits))
+        (not (any ((== editLabelText L.simplifyBinaryExpression) . parserEditLabel) duckCsvEdits))
 
     let mysqlSet = "SET optimizer_switch=\"semijoin=off\";"
     (_, mysqlSetEdits) <- firstUnitEdits MySQL False mysqlSet
@@ -1295,7 +1390,7 @@ testDialectSpecificEdgeCases = do
     assertBool
         "MariaDB niladic CURRENT_ROLE emits simplify-function_literal edit"
         ( any
-            (\e -> parserEditLabel e == "simplify-function_literal" && parserEditReplacement e == "0")
+            (\e -> parserEditLabel e == editLabelText L.simplifyFunctionLiteral && parserEditReplacement e == "0")
             mariadbRoleEdits
         )
 
@@ -1304,7 +1399,7 @@ testDialectSpecificEdgeCases = do
     assertBool
         "DuckDB niladic CURRENT_CATALOG emits simplify-function_literal edit"
         ( any
-            (\e -> parserEditLabel e == "simplify-function_literal" && parserEditReplacement e == "0")
+            (\e -> parserEditLabel e == editLabelText L.simplifyFunctionLiteral && parserEditReplacement e == "0")
             duckCatEdits
         )
 
@@ -1312,4 +1407,4 @@ testDialectSpecificEdgeCases = do
     (_, sqliteRoleEdits) <- firstUnitEdits SQLite False sqliteRole
     assertBool
         "SQLite CURRENT_ROLE is not treated as a niladic built-in"
-        (not (any ((== "simplify-function_literal") . parserEditLabel) sqliteRoleEdits))
+        (not (any ((== editLabelText L.simplifyFunctionLiteral) . parserEditLabel) sqliteRoleEdits))
