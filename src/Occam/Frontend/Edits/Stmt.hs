@@ -27,6 +27,7 @@ import Occam.Frontend.Edits.Core (
  )
 import Occam.Frontend.Edits.DDL (visitAlterStmt, visitCreateStmt)
 import Occam.Frontend.Edits.Expr (addScalarEdit, exprSpan, visitExpr)
+import Occam.Frontend.Edits.Label qualified as L
 import Occam.Frontend.Edits.Query (
     isTopLevelSelectableQuery,
     joinEnd,
@@ -83,7 +84,7 @@ visitStatementAt isNested stmt = do
                         let (_, insEnd) = absTuple ctx insSp
                             (_, keywordEnd) = absTuple ctx (locSpan keyword)
                         forM_ (valuesRowSpans ti keywordEnd insEnd (length rows)) \spans ->
-                            listEdits "remove-values_row" (zip rows spans) (pure . Just . snd)
+                            listEdits L.removeValuesRow (zip rows spans) (pure . Just . snd)
                     mapM_ (mapM_ visitE) rows
                 AST.InsertSet assigns -> mapM_ (traverse_ visitE . AST.assignmentExpressions . locValue) assigns
                 AST.InsertQuery q -> visitQ q
@@ -112,24 +113,24 @@ visitStatementAt isNested stmt = do
                     | ctxDialect ctx == PostgreSQL = mapEmittedEdits (separateDeletionTokens ti updEnd)
                     | otherwise = id
             keepTokenBoundary $
-                listEdits "remove-update_assignment" (AST.updateAssignments upd) (pure . assignmentSpan ctx ti)
+                listEdits L.removeUpdateAssignment (AST.updateAssignments upd) (pure . assignmentSpan ctx ti)
             forM_ targets \(L _ tr) ->
                 emitJoinRemovals ti ctx (snd <$> tableFactorSpan ctx ti tr) (AST.tableRefJoins tr)
             forM_ (optionalWhereEdit (AST.updateFilter upd)) \whereExpr ->
                 forM_ (exprSpan ctx ti whereExpr) \rng ->
-                    clauseEditRange FragileClause "WHERE" rng updStart "remove-where"
+                    clauseEditRange FragileClause "WHERE" rng updStart L.removeWhere
             unless (null orderBy) do
                 forM_ (orderByExprsSpan ctx ti orderBy) \body ->
-                    clauseEditComplete SafeClause "ORDER" body updAbs ["LIMIT", "RETURNING"] "remove-order_by"
+                    clauseEditComplete SafeClause "ORDER" body updAbs ["LIMIT", "RETURNING"] L.removeOrderBy
                 when (length orderBy > 1) $
-                    listEdits "remove-order_by_expression" orderBy (pure . exprSpan ctx ti . AST.orderExpr . locValue)
+                    listEdits L.removeOrderByExpression orderBy (pure . exprSpan ctx ti . AST.orderExpr . locValue)
             emitDmlLimitEdit ctx ti updStart (AST.updateLimit upd)
             unless (null returning) do
-                listEdits "remove-returning_expression" returning (pure . selectItemSpan ctx ti)
+                listEdits L.removeReturningExpression returning (pure . selectItemSpan ctx ti)
                 case (returning, reverse returning) of
                     (firstItem : _, lastItem : _) ->
                         forM_ ((,) <$> selectItemSpan ctx ti firstItem <*> selectItemSpan ctx ti lastItem) \((s, _), (_, e)) ->
-                            clauseEditComplete StructuralClause "RETURNING" (s, e) updAbs [] "remove-returning"
+                            clauseEditComplete StructuralClause "RETURNING" (s, e) updAbs [] L.removeReturning
                     _ -> pure ()
             -- Visit children in Rust sqlparser Visit order.
             forM_ (AST.updateWith upd) (visitWithClause visitNestedStmt)
@@ -153,19 +154,19 @@ visitStatementAt isNested stmt = do
             forM_ (AST.deleteWith del) withClauseEdits
             forM_ (optionalWhereEdit (AST.deleteFilter del)) \whereExpr ->
                 forM_ (exprSpan ctx ti whereExpr) \rng ->
-                    clauseEditRange FragileClause "WHERE" rng delStart "remove-where"
+                    clauseEditRange FragileClause "WHERE" rng delStart L.removeWhere
             unless (null orderBy) do
                 forM_ (orderByExprsSpan ctx ti orderBy) \body ->
-                    clauseEditComplete SafeClause "ORDER" body delAbs ["LIMIT", "RETURNING"] "remove-order_by"
+                    clauseEditComplete SafeClause "ORDER" body delAbs ["LIMIT", "RETURNING"] L.removeOrderBy
                 when (length orderBy > 1) $
-                    listEdits "remove-order_by_expression" orderBy (pure . exprSpan ctx ti . AST.orderExpr . locValue)
+                    listEdits L.removeOrderByExpression orderBy (pure . exprSpan ctx ti . AST.orderExpr . locValue)
             emitDmlLimitEdit ctx ti delStart (AST.deleteLimit del)
             unless (null returning) do
-                listEdits "remove-returning_expression" returning (pure . selectItemSpan ctx ti)
+                listEdits L.removeReturningExpression returning (pure . selectItemSpan ctx ti)
                 case (returning, reverse returning) of
                     (firstItem : _, lastItem : _) ->
                         forM_ ((,) <$> selectItemSpan ctx ti firstItem <*> selectItemSpan ctx ti lastItem) \((s, _), (_, e)) ->
-                            clauseEditComplete StructuralClause "RETURNING" (s, e) delAbs [] "remove-returning"
+                            clauseEditComplete StructuralClause "RETURNING" (s, e) delAbs [] L.removeReturning
                     _ -> pure ()
             -- Visit children in Rust sqlparser Visit order.
             forM_ (AST.deleteWith del) (visitWithClause visitNestedStmt)
@@ -285,7 +286,7 @@ emitJoinRemovals _ _ _ [] = pure ()
 emitJoinRemovals ti ctx prevEnd (j : js) = case (prevEnd, joinEnd ctx ti j) of
     (Just s, Just e) | s < e -> do
         unless (AST.joinContainsSpecialMatch (locValue j)) $
-            addEditBytes s e "" EditList "remove-join"
+            addEditBytes s e "" EditList L.removeJoin
         emitJoinRemovals ti ctx (Just e) js
     _ -> pure ()
 
@@ -295,7 +296,7 @@ emitDmlLimitEdit _ _ _ Nothing = pure ()
 emitDmlLimitEdit ctx ti scopeStart (Just (L _ (AST.LimitClause firstExpr mSecond _ _))) = case mSecond of
     Nothing ->
         forM_ (exprSpan ctx ti firstExpr) \rng ->
-            clauseEditRange SafeClause "LIMIT" rng scopeStart "remove-limit"
+            clauseEditRange SafeClause "LIMIT" rng scopeStart L.removeLimit
     Just secondExpr ->
         forM_ ((,) <$> exprSpan ctx ti firstExpr <*> exprSpan ctx ti secondExpr) \((s1, _), (_, e2)) ->
-            clauseEditRange SafeClause "LIMIT" (s1, e2) scopeStart "remove-limit"
+            clauseEditRange SafeClause "LIMIT" (s1, e2) scopeStart L.removeLimit

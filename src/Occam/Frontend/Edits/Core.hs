@@ -29,7 +29,6 @@ module Occam.Frontend.Edits.Core (
     listEdits,
     listEditRanges,
     listChunkRanges,
-    chunkLabel,
     clauseEditComplete,
     clauseEditRange,
     addTypeEdits,
@@ -40,7 +39,6 @@ import Control.Monad.Trans.State.Strict (State, execState, get, gets, modify', p
 import Data.Bits (shiftL)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.Text (Text)
 import Data.Vector.Unboxed qualified as VU
 import Occam.Facts (
     ClauseTier (..),
@@ -51,6 +49,8 @@ import Occam.Facts (
  )
 import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.Context (AnalysisContext (..), toAbsoluteSpan)
+import Occam.Frontend.Edits.Label (EditLabel)
+import Occam.Frontend.Edits.Label qualified as L
 import Occam.Frontend.Edits.Tokens (
     TokenIndex,
     buildTokenIndex,
@@ -189,22 +189,22 @@ plainSelect _ = Nothing
 -- ---------------------------------------------------------------------------
 
 -- | Emit a standard (default-tier, non-string-literal, non-low-yield) edit.
-addEditBytes :: Int -> Int -> ByteString -> ParserEditCategory -> Text -> EditM ()
+addEditBytes :: Int -> Int -> ByteString -> ParserEditCategory -> EditLabel -> EditM ()
 addEditBytes start end replacement category label =
     addEditBytesWithFlags start end replacement category TierDefault label False False
 
 -- | Emit a typed clause-removal edit.
-addClauseEdit :: ClauseTier -> Int -> Int -> ByteString -> Text -> EditM ()
+addClauseEdit :: ClauseTier -> Int -> Int -> ByteString -> EditLabel -> EditM ()
 addClauseEdit tier start end replacement label =
     addEditBytesWithFlags start end replacement EditClause (TierClause tier) label False False
 
 -- | Emit a typed expression-simplification edit.
-addExprEdit :: ExprTier -> Int -> Int -> ByteString -> Text -> EditM ()
+addExprEdit :: ExprTier -> Int -> Int -> ByteString -> EditLabel -> EditM ()
 addExprEdit tier start end replacement label =
     addEditBytesWithFlags start end replacement EditExpression (TierExpr tier) label False False
 
 -- | Emit a low-yield aggressive expression-simplification edit.
-addLowYieldExprEdit :: Int -> Int -> ByteString -> Text -> EditM ()
+addLowYieldExprEdit :: Int -> Int -> ByteString -> EditLabel -> EditM ()
 addLowYieldExprEdit start end replacement label =
     addEditBytesWithFlags
         start
@@ -228,7 +228,7 @@ addEditBytesWithFlags ::
     ByteString ->
     ParserEditCategory ->
     EditTier ->
-    Text ->
+    EditLabel ->
     Bool ->
     Bool ->
     EditM ()
@@ -256,7 +256,7 @@ addEditBytesWithFlags start end replacement category tier label isString lowYiel
                         , parserEditReplacement = replacement
                         , parserEditCategory = category
                         , parserEditTier = tier
-                        , parserEditLabel = label
+                        , parserEditLabel = L.editLabelText label
                         , parserEditTopProjection = False
                         , parserEditStringLiteral = isString
                         , parserEditRecursivePredicate = isRec
@@ -328,7 +328,7 @@ markLastEditRecursiveIf cond action = do
 -- ---------------------------------------------------------------------------
 
 -- | Emit comma-separated list item deletions (and chunks when enabled) when every item resolves to a span.
-listEdits :: Text -> [a] -> (a -> EditM (Maybe (Int, Int))) -> EditM ()
+listEdits :: EditLabel -> [a] -> (a -> EditM (Maybe (Int, Int))) -> EditM ()
 listEdits label items getSpan
     | length items < 2 = pure ()
     | otherwise = do
@@ -336,7 +336,7 @@ listEdits label items getSpan
         forM_ mSpans (listEditRanges label)
 
 -- | Emit hierarchical chunk deletions (if enabled) followed by single-item deletions.
-listEditRanges :: Text -> [(Int, Int)] -> EditM ()
+listEditRanges :: EditLabel -> [(Int, Int)] -> EditM ()
 listEditRanges label spans
     | length spans < 2 = pure ()
     | otherwise = do
@@ -365,13 +365,13 @@ listEditRanges label spans
 {- | Emit coarse-to-fine hierarchical chunk deletions for a comma-separated list,
 preserving at least one survivor. Exact port of Rust @list_chunk_ranges@.
 -}
-listChunkRanges :: Text -> [(Int, Int)] -> EditM ()
+listChunkRanges :: EditLabel -> [(Int, Int)] -> EditM ()
 listChunkRanges label spans = do
     ctx <- askCtx
     when (ctxChunkEdits ctx && total >= 3 && spansOrdered spans) do
         ti <- askTokens
         let !indexedSpans = VU.fromListN total spans
-        loopLevels ti (chunkLabel label) (indexedSpans VU.!) 1
+        loopLevels ti (L.chunkLabel label) (indexedSpans VU.!) 1
     where
         !total = length spans
 
@@ -422,18 +422,6 @@ spansOrdered [_] = True
 spansOrdered ((s1, e1) : rest@((s2, e2) : _)) =
     s1 < e1 && e1 <= s2 && s2 < e2 && spansOrdered rest
 
--- | Chunk label matching Rust's static @chunk_label@ mapping.
-chunkLabel :: Text -> Text
-chunkLabel = \case
-    "remove-cte" -> "remove-cte-chunk"
-    "remove-values_row" -> "remove-values_row-chunk"
-    "remove-select_expression" -> "remove-select_expression-chunk"
-    "remove-from-relation" -> "remove-from-relation-chunk"
-    "remove-in_list" -> "remove-in_list-chunk"
-    "remove-tuple_item" -> "remove-tuple_item-chunk"
-    "remove-function_argument" -> "remove-function_argument-chunk"
-    _ -> "remove-list-chunk"
-
 -- ---------------------------------------------------------------------------
 -- Clause & data-type edits
 -- ---------------------------------------------------------------------------
@@ -445,7 +433,7 @@ clauseEditComplete ::
     (Int, Int) ->
     (Int, Int) ->
     [ByteString] ->
-    Text ->
+    EditLabel ->
     EditM ()
 clauseEditComplete tier kw (bodyStart, bodyEnd) (scopeStart, scopeEnd) followingClauses label = do
     src <- askSource
@@ -464,7 +452,7 @@ clauseEditComplete tier kw (bodyStart, bodyEnd) (scopeStart, scopeEnd) following
                         label
 
 -- | Emit a clause removal from @precedingSpace(kw)@ through @bodyEnd@.
-clauseEditRange :: ClauseTier -> ByteString -> (Int, Int) -> Int -> Text -> EditM ()
+clauseEditRange :: ClauseTier -> ByteString -> (Int, Int) -> Int -> EditLabel -> EditM ()
 clauseEditRange tier kw (bodyStart, bodyEnd) scopeStart label = do
     src <- askSource
     ti <- askTokens
@@ -486,7 +474,7 @@ addTypeEdits (start, end)
         let !len = end - start
         forM_ ["INT", "TEXT", "REAL", "BOOLEAN"] \repl ->
             when (BS.length repl < len) $
-                addEditBytes start end repl EditType "simplify-data_type"
+                addEditBytes start end repl EditType L.simplifyDataType
         src <- askSource
         ti <- askTokens
         case firstWordInRange ti start end of
@@ -494,6 +482,6 @@ addTypeEdits (start, end)
                 case sliceAbs src (ws, we) of
                     Just repl
                         | BS.length repl < len ->
-                            addEditBytes start end repl EditType "simplify-data_type"
+                            addEditBytes start end repl EditType L.simplifyDataType
                     _ -> pure ()
             Nothing -> pure ()

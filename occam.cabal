@@ -153,6 +153,7 @@ library
     Occam.Frontend.Edits.Core
     Occam.Frontend.Edits.DDL
     Occam.Frontend.Edits.Expr
+    Occam.Frontend.Edits.Label
     Occam.Frontend.Edits.Query
     Occam.Frontend.Edits.Stmt
     Occam.Frontend.Edits.Tokens

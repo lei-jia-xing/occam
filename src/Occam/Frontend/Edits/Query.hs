@@ -53,6 +53,8 @@ import Occam.Frontend.Edits.Core (
     sliceAbs,
  )
 import Occam.Frontend.Edits.Expr (exprSpan, visitExpr, visitWindowSpec)
+import Occam.Frontend.Edits.Label (EditLabel)
+import Occam.Frontend.Edits.Label qualified as L
 import Occam.Frontend.Edits.Tokens (
     TokenIndex (..),
     findKeywordBetween,
@@ -106,15 +108,15 @@ visitQuery visitStmt isTopProj (L qSp q) = do
             ctxDialect ctx == ClickHouse
                 && any (any (bindsQueryParameter . locValue) . locValue) (AST.querySettings q)
     unless (keepOrdering || hasLocalBindings) $
-        forM_ (singleCteQuery q) (liftInnerQuery ctx qAbs "promote-cte-body")
-    forM_ (plainDerivedQuery q) (liftInnerQuery ctx qAbs "unwrap-derived-query")
+        forM_ (singleCteQuery q) (liftInnerQuery ctx qAbs L.promoteCteBody)
+    forM_ (plainDerivedQuery q) (liftInnerQuery ctx qAbs L.unwrapDerivedQuery)
     forM_ (AST.queryWith q) \clause -> do
         when (ctxDialect ctx == ClickHouse) $
             protectIfPositionalJoin (absTuple ctx (locSpan clause))
         withClauseEdits clause
     let removeWholeOrder orderSpan =
             let (s, e) = absTuple ctx orderSpan
-             in addClauseEdit SafeClause s e "" "remove-order_by"
+             in addClauseEdit SafeClause s e "" L.removeOrderBy
     unless keepOrdering do
         forM_ (AST.queryOrderBy q) \case
             L orderSpan AST.OrderByAll {} -> removeWholeOrder orderSpan
@@ -142,19 +144,19 @@ visitQuery visitStmt isTopProj (L qSp q) = do
                     body
                     scope
                     ["LIMIT", "OFFSET", "FETCH", "FOR", "LOCK", "SETTINGS", "FORMAT"]
-                    "remove-order_by"
+                    L.removeOrderBy
             unless promoteAll $
-                listEdits "remove-order_by_expression" orderBy (pure . itemSpan)
+                listEdits L.removeOrderByExpression orderBy (pure . itemSpan)
     limitAndOffsetEdits mQueryScope (AST.queryLimit q) (AST.queryOffset q)
     forM_ (AST.queryFetch q) \fetch ->
-        removePaginationClause (locSpan fetch) "remove-fetch"
+        removePaginationClause (locSpan fetch) L.removeFetch
     case AST.queryBody q of
         L bodySp (AST.QueryBodyValues rows)
             | length rows > 1 ->
                 let (bStart, bEnd) = absTuple ctx bodySp
                  in forM_ (findKeywordBetween ti "VALUES" bStart bEnd) \(_, valTok) ->
                         forM_ (valuesRowSpans ti (spanEnd (locSpan valTok)) bEnd (length rows)) \spans ->
-                            listEdits "remove-values_row" (zip rows spans) (pure . Just . snd)
+                            listEdits L.removeValuesRow (zip rows spans) (pure . Just . snd)
         _ -> pure ()
     let requiresSelectTail =
             ctxDialect ctx == SQLite && (isJust (AST.queryOrderBy q) || isJust (AST.queryLimit q))
@@ -184,7 +186,7 @@ visitQuery visitStmt isTopProj (L qSp q) = do
         -- A ClickHouse SETTINGS clause can supply bindings needed by the
         -- query and its descendants, not just tune the engine.
         unless hasLocalBindings $
-            addClauseEdit SafeClause s e "" "remove-settings"
+            addClauseEdit SafeClause s e "" L.removeSettings
     where
         bindsQueryParameter item = case AST.nameParts (locValue (AST.settingName item)) of
             [L _ name] -> T.isPrefixOf "param_" (unquoteNamePart name)
@@ -213,7 +215,7 @@ plainDerivedQuery q
         Just inner
     | otherwise = Nothing
 
-liftInnerQuery :: AnalysisContext -> (Int, Int) -> Text -> Located AST.Query -> EditM ()
+liftInnerQuery :: AnalysisContext -> (Int, Int) -> EditLabel -> Located AST.Query -> EditM ()
 liftInnerQuery ctx (start, end) label inner = do
     let absolute@(innerStart, innerEnd) = absTuple ctx (locSpan inner)
     when (start <= innerStart && innerEnd <= end) $
@@ -230,14 +232,14 @@ withClauseEdits (L withSp withClause) = do
         ctes = AST.withCtes withClause
     when (AST.withRecursive withClause) $
         addRecursivePredicateSpans (collectRecursivePredicateSpans ctx ti ctes)
-    listEdits "remove-cte" ctes (pure . Just . absTuple ctx . locSpan)
+    listEdits L.removeCte ctes (pure . Just . absTuple ctx . locSpan)
     case reverse ctes of
         lastCte : _ ->
             let (_, lastEnd) = absTuple ctx (locSpan lastCte)
                 !afterIdx = partitionPoint (\t -> spanEnd (locSpan t) <= lastEnd) (tiTokens ti)
                 (withStart, _) = absTuple ctx withSp
              in forM_ (nextSignificant ti afterIdx srcLen) \(_, nextTok) ->
-                    addEditBytes withStart (spanStart (locSpan nextTok)) "" EditList "remove-with"
+                    addEditBytes withStart (spanStart (locSpan nextTok)) "" EditList L.removeWith
         [] -> pure ()
 
 -- | Traverse CTE bodies inside a WITH clause.
@@ -273,7 +275,7 @@ limitAndOffsetEdits (Just (scopeStart, scopeEnd)) mLimit mOffset = do
                         (precedingSpace src (spanStart (locSpan kwTok)))
                         (snd (absTuple ctx clauseSpan))
                         ""
-                        "remove-limit"
+                        L.removeLimit
         Just (L _ (AST.LimitClause firstExpr (Just secondExpr) True _)) ->
             forM_ ((,) <$> exprSpan ctx ti firstExpr <*> exprSpan ctx ti secondExpr) \((offStart, offEnd), (_, limEnd)) ->
                 forM_ (keywordBefore ti "LIMIT" scopeStart offStart) \kwTok ->
@@ -282,7 +284,7 @@ limitAndOffsetEdits (Just (scopeStart, scopeEnd)) mLimit mOffset = do
                         (precedingSpace src (spanStart (locSpan kwTok)))
                         (max offEnd limEnd)
                         ""
-                        "remove-limit"
+                        L.removeLimit
         _ -> do
             let isPercent = maybe False ((== AST.LimitPercent) . AST.limitMode . locValue) mLimit
                 limitRange =
@@ -305,13 +307,13 @@ limitAndOffsetEdits (Just (scopeStart, scopeEnd)) mLimit mOffset = do
                     endPos = case offsetStart of
                         Just off | not isPercent, off > spanStart (locSpan tok) -> precedingSpace src off
                         _ -> end0
-                addClauseEdit SafeClause (deletionStart tok endPos) endPos "" "remove-limit"
-            forM_ mOffset \off -> removePaginationClause (locSpan off) "remove-offset"
+                addClauseEdit SafeClause (deletionStart tok endPos) endPos "" L.removeLimit
+            forM_ mOffset \off -> removePaginationClause (locSpan off) L.removeOffset
 
 {- | Whole OFFSET/FETCH productions own their suffixes. Use their source
 spans rather than looking past a count for optional keywords.
 -}
-removePaginationClause :: ByteSpan -> Text -> EditM ()
+removePaginationClause :: ByteSpan -> EditLabel -> EditM ()
 removePaginationClause sp label = do
     ctx <- askCtx
     ti <- askTokens
@@ -347,9 +349,9 @@ setOperationEdits ctx ti requiresSelectTail (L _ (AST.QueryBodySet _ _ left righ
     let canKeep operand = not (requiresSelectTail && AST.queryBodyEndsInValues (locValue operand))
     forM_ ((,) <$> setExprSourceSpan ctx ti left <*> setExprSourceSpan ctx ti right) \((lStart, lEnd), (rStart, rEnd)) -> do
         when (lEnd < rEnd && canKeep left) $
-            addClauseEdit StructuralClause lEnd rEnd "" "simplify-set_operation_left"
+            addClauseEdit StructuralClause lEnd rEnd "" L.simplifySetOperationLeft
         when (lStart < rStart && canKeep right) $
-            addClauseEdit StructuralClause lStart rStart "" "simplify-set_operation_right"
+            addClauseEdit StructuralClause lStart rStart "" L.simplifySetOperationRight
     setOperationEdits ctx ti False left
     setOperationEdits ctx ti requiresSelectTail right
 setOperationEdits _ _ _ _ = pure ()
@@ -379,8 +381,8 @@ visitSelectCore visitStmt isTopProj bodySp core = do
     if isTopProj
         then
             markEditsTopProjection
-                (listEdits "remove-select_expression" (AST.selectItems core) (pure . selectItemSpan ctx ti))
-        else listEdits "remove-select_expression" (AST.selectItems core) (pure . selectItemSpan ctx ti)
+                (listEdits L.removeSelectExpression (AST.selectItems core) (pure . selectItemSpan ctx ti))
+        else listEdits L.removeSelectExpression (AST.selectItems core) (pure . selectItemSpan ctx ti)
     case AST.selectMySQLModifiers core of
         [] -> distinctEdits bodyStart core
         modifiers ->
@@ -389,27 +391,27 @@ visitSelectCore visitStmt isTopProj bodySp core = do
             case filter ((/= AST.MySQLSelectStraightJoin) . locValue) modifiers of
                 [L sp _] ->
                     let (s, e) = absTuple ctx sp
-                     in addClauseEdit SafeClause s e "" "remove-distinct"
+                     in addClauseEdit SafeClause s e "" L.removeDistinct
                 _ -> pure ()
     unless positionalInputs do
-        listEdits "remove-from-relation" fromItems (pure . tableRefSpan ctx ti)
+        listEdits L.removeFromRelation fromItems (pure . tableRefSpan ctx ti)
         forM_ fromItems \(L _ tr) -> do
             let goJoins _ [] = pure ()
                 goJoins prevEnd (j : js) = case (prevEnd, joinEnd ctx ti j) of
                     (Just s, Just e) | s < e -> do
                         unless (AST.joinContainsSpecialMatch (locValue j)) $
-                            addEditBytes s e "" EditList "remove-join"
+                            addEditBytes s e "" EditList L.removeJoin
                         goJoins (Just e) js
                     _ -> pure ()
             goJoins (snd <$> tableFactorSpan ctx ti tr) (AST.tableRefJoins tr)
     forM_ (AST.selectWhere core) \sel ->
         markLastEditRecursiveIf
             (\preds -> maybe False (`elem` preds) (exprSpan ctx ti sel))
-            ( forM_ (exprSpan ctx ti sel) \rng -> clauseEditRange FragileClause "WHERE" rng bodyStart "remove-where"
+            ( forM_ (exprSpan ctx ti sel) \rng -> clauseEditRange FragileClause "WHERE" rng bodyStart L.removeWhere
             )
     forM_ (AST.selectHaving core) \hav ->
         forM_ (exprSpan ctx ti hav) \rng ->
-            clauseEditRange StructuralClause "HAVING" rng bodyStart "remove-having"
+            clauseEditRange StructuralClause "HAVING" rng bodyStart L.removeHaving
     groupByEdits bodyStart unitEnd (AST.selectGrouping core)
     -- Visit children in Rust sqlparser Visit order.
     case AST.selectQuantifier core of
@@ -427,10 +429,10 @@ visitSelectCore visitStmt isTopProj bodySp core = do
     forM_ (AST.selectQualify core) (visitExpr visitQ . locValue)
     forM_ (AST.selectPrewhere core) \(L preSp _) ->
         let (s, e) = absTuple ctx preSp
-         in addClauseEdit FragileClause s e "" "remove-prewhere"
+         in addClauseEdit FragileClause s e "" L.removePrewhere
     forM_ (AST.selectQualify core) \(L qSp _) ->
         let (s, e) = absTuple ctx qSp
-         in addClauseEdit FragileClause s e "" "remove-qualify"
+         in addClauseEdit FragileClause s e "" L.removeQualify
 
 distinctEdits :: Int -> AST.SelectCore -> EditM ()
 distinctEdits bodyStart core = do
@@ -447,7 +449,7 @@ distinctEdits bodyStart core = do
                 (spanStart (locSpan tok))
                 (spanStart (locSpan nextTok))
                 ""
-                "remove-distinct"
+                L.removeDistinct
 
         removeKeyword keyword from nextEnd =
             forM_ (findKeywordBetween ti keyword from limitPos) \(idx, tok) ->
@@ -476,7 +478,7 @@ distinctEdits bodyStart core = do
                     AST.SelectDistinctOn exprs -> do
                         forM_ (findKeywordBetween ti "DISTINCT" selEnd limitPos) (uncurry removeDistinctOn)
                         when (length exprs > 1) $
-                            listEdits "remove-distinct_on_expression" exprs (pure . exprSpan ctx ti)
+                            listEdits L.removeDistinctOnExpression exprs (pure . exprSpan ctx ti)
 
 groupByEdits :: Int -> Int -> Maybe (Located AST.GroupByClause) -> EditM ()
 groupByEdits _ _ Nothing = pure ()
@@ -485,13 +487,13 @@ groupByEdits bodyStart unitEnd (Just (L groupSpan groupClause)) = do
     ti <- askTokens
     let removeGroup body =
             forM_ (selectScope unitEnd ti bodyStart) \scope ->
-                clauseEditComplete StructuralClause "GROUP" body scope followingGroupByClauses "remove-group_by"
+                clauseEditComplete StructuralClause "GROUP" body scope followingGroupByClauses L.removeGroupBy
     case AST.groupByKeys groupClause of
         _ | AST.groupByHasModifiers groupClause -> removeGroup (absTuple ctx groupSpan)
         AST.GroupByAllProjection -> removeGroup (absTuple ctx groupSpan)
         AST.GroupByExpressions _ items -> do
             when (length items > 1) $
-                listEdits "remove-group_by_expression" items (pure . groupByItemSpan ctx ti)
+                listEdits L.removeGroupByExpression items (pure . groupByItemSpan ctx ti)
             forM_ (groupBySpan ctx ti items) removeGroup
     where
         followingGroupByClauses :: [ByteString]
@@ -558,19 +560,19 @@ visitGroupingSetItem visitE (L sp item) = case item of
             ti <- askTokens
             let src = ctxSource ctx
                 (start, end) = absTuple ctx callSp
-            listEdits "remove-function_argument" items (pure . groupByItemSpan ctx ti)
+            listEdits L.removeFunctionArgument items (pure . groupByItemSpan ctx ti)
             when (start < end) do
                 forM_ items \arg ->
                     forM_ (groupByItemSpan ctx ti arg) \aSpan ->
                         forM_ (sliceAbs src aSpan) \repl ->
-                            addExprEdit UnwrapExpr start end repl "simplify-function_to_argument"
+                            addExprEdit UnwrapExpr start end repl L.simplifyFunctionToArgument
                 forM_ ["0", "1"] \repl ->
-                    addExprEdit AggressiveExpr start end repl "simplify-function_literal"
+                    addExprEdit AggressiveExpr start end repl L.simplifyFunctionLiteral
             forM_ items \sub -> case sub of
                 L pSp (AST.GroupByParens [L _ (AST.GroupByExpr e)]) -> do
                     let (ps, pe) = absTuple ctx pSp
                     forM_ (exprSpan ctx ti e >>= sliceAbs src) \repl ->
-                        addExprEdit UnwrapExpr ps pe repl "simplify-parenthesized_expression"
+                        addExprEdit UnwrapExpr ps pe repl L.simplifyParenthesizedExpression
                     visitE e
                 _ -> visitGroupingSetItem visitE sub
 

@@ -34,6 +34,7 @@ import Occam.Frontend.Edits.Core (
     plainSelect,
     sliceAbs,
  )
+import Occam.Frontend.Edits.Label qualified as L
 import Occam.Frontend.Edits.Tokens (
     TokenIndex (..),
     duplicateTreatmentRange,
@@ -177,7 +178,7 @@ addScalarEdit sp isString = do
                 [("0", False), ("1", False), ("NULL", True), ("FALSE", True), ("TRUE", True), ("''", True)]
     forM_ replacements \(repl, lowYield) ->
         when (BS.length repl < len) $
-            addEditBytesWithFlags start end repl EditLiteral TierDefault "simplify-literal" isString lowYield
+            addEditBytesWithFlags start end repl EditLiteral TierDefault L.simplifyLiteral isString lowYield
 
 isStringLiteral :: AST.Literal -> Bool
 isStringLiteral lit =
@@ -202,15 +203,15 @@ windowSpecEdits spec after = do
                 || isJust (AST.windowFrame spec)
                 || isJust (AST.windowBaseName spec)
             )
-            (addClauseEdit SafeClause insideStart insideEnd "" "simplify-window_spec_empty")
+            (addClauseEdit SafeClause insideStart insideEnd "" L.simplifyWindowSpecEmpty)
         let frameKw = fmap (frameUnitKw . AST.windowFrameUnit) (AST.windowFrame spec)
             rawClauses =
                 [
                     ( if null (AST.windowPartitionBy spec) then Nothing else Just "PARTITION"
-                    , "remove-window_partition_by"
+                    , L.removeWindowPartitionBy
                     )
-                , (if null (AST.windowOrderBy spec) then Nothing else Just "ORDER", "remove-window_order_by")
-                , (frameKw, "remove-window_frame")
+                , (if null (AST.windowOrderBy spec) then Nothing else Just "ORDER", L.removeWindowOrderBy)
+                , (frameKw, L.removeWindowFrame)
                 ]
             resolveClause (Nothing, _) = Just Nothing
             resolveClause (Just kw, lbl) = case topLevelKeyword ti kw scope of
@@ -224,12 +225,12 @@ windowSpecEdits spec after = do
                         emitWindowClauses src insideStart insideEnd clauses
         when (length (AST.windowPartitionBy spec) > 1) $
             listEdits
-                "remove-window_partition_by_expression"
+                L.removeWindowPartitionByExpression
                 (AST.windowPartitionBy spec)
                 (pure . exprSpan ctx ti)
         when (length (AST.windowOrderBy spec) > 1) $
             listEdits
-                "remove-window_order_by_expression"
+                L.removeWindowOrderByExpression
                 (AST.windowOrderBy spec)
                 \(L _ item) ->
                     pure $
@@ -269,32 +270,32 @@ visitExpr visitQuery expr@(L sp node) = do
     case node of
         AST.ExprUnary AST.UnaryNot (L _ (AST.ExprExists q)) -> do
             forM_ (exprSpan ctx ti expr) \(start, end) ->
-                addExprEdit AggressiveExpr start end "0" "simplify-exists"
+                addExprEdit AggressiveExpr start end "0" L.simplifyExists
             visitQuery q
         AST.ExprBinary _ left right -> do
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ [left, right] \cand ->
                     forM_ (sliceExpr ctx ti cand) \repl ->
-                        addExprEdit UnwrapExpr start end repl "simplify-binary_expression"
+                        addExprEdit UnwrapExpr start end repl L.simplifyBinaryExpression
                 forM_ ["0", "1", "'0'"] \repl ->
-                    addLowYieldExprEdit start end repl "simplify-binary_expression"
+                    addLowYieldExprEdit start end repl L.simplifyBinaryExpression
             visitExpr visitQuery left
             visitExpr visitQuery right
         AST.ExprUnary _ operand -> do
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ (sliceExpr ctx ti operand) \repl ->
-                    addExprEdit UnwrapExpr start end repl "simplify-unary_expression"
+                    addExprEdit UnwrapExpr start end repl L.simplifyUnaryExpression
                 forM_ ["0", "1", "'0'"] \repl ->
-                    addLowYieldExprEdit start end repl "simplify-unary_expression"
+                    addLowYieldExprEdit start end repl L.simplifyUnaryExpression
             visitExpr visitQuery operand
         AST.ExprParen inner -> do
             forM_ (exprSpan ctx ti expr) \(start, end) ->
                 forM_ (sliceExpr ctx ti inner) \repl ->
-                    addExprEdit UnwrapExpr start end repl "simplify-parenthesized_expression"
+                    addExprEdit UnwrapExpr start end repl L.simplifyParenthesizedExpression
             visitExpr visitQuery inner
         AST.ExprExists q -> do
             forM_ (exprSpan ctx ti expr) \(start, end) ->
-                addExprEdit AggressiveExpr start end "0" "simplify-exists"
+                addExprEdit AggressiveExpr start end "0" L.simplifyExists
             visitQuery q
         AST.ExprSubquery q -> do
             let replacement
@@ -310,32 +311,32 @@ visitExpr visitQuery expr@(L sp node) = do
             forM_ (exprSpan ctx ti expr) \(start, end) ->
                 forM_ replacement \repl ->
                     when (BS.length repl < end - start) $
-                        addExprEdit UnwrapExpr start end repl "simplify-scalar-subquery"
+                        addExprEdit UnwrapExpr start end repl L.simplifyScalarSubquery
             visitQuery q
         AST.ExprInList _ lhs items -> do
-            listEdits "remove-in_list" items (pure . exprSpan ctx ti)
+            listEdits L.removeInList items (pure . exprSpan ctx ti)
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ (sliceExpr ctx ti lhs) \repl ->
-                    addExprEdit UnwrapExpr start end repl "simplify-in_list"
+                    addExprEdit UnwrapExpr start end repl L.simplifyInList
                 forM_ ["1", "0"] \repl ->
-                    addLowYieldExprEdit start end repl "simplify-in_list"
+                    addLowYieldExprEdit start end repl L.simplifyInList
             visitExpr visitQuery lhs
             mapM_ (visitExpr visitQuery) items
         AST.ExprInSubquery _ lhs q -> do
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ (sliceExpr ctx ti lhs) \repl ->
-                    addExprEdit UnwrapExpr start end repl "simplify-in_subquery"
+                    addExprEdit UnwrapExpr start end repl L.simplifyInSubquery
                 forM_ ["1", "0"] \repl ->
-                    addLowYieldExprEdit start end repl "simplify-in_subquery"
+                    addLowYieldExprEdit start end repl L.simplifyInSubquery
             visitExpr visitQuery lhs
             visitQuery q
         AST.ExprBetween _ inner low high -> do
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ [inner, low, high] \cand ->
                     forM_ (sliceExpr ctx ti cand) \repl ->
-                        addExprEdit UnwrapExpr start end repl "simplify-between"
+                        addExprEdit UnwrapExpr start end repl L.simplifyBetween
                 forM_ ["1", "0"] \repl ->
-                    addLowYieldExprEdit start end repl "simplify-between"
+                    addLowYieldExprEdit start end repl L.simplifyBetween
             visitExpr visitQuery inner
             visitExpr visitQuery low
             visitExpr visitQuery high
@@ -343,44 +344,44 @@ visitExpr visitQuery expr@(L sp node) = do
             when (likeOp == AST.LikeLike || likeOp == AST.LikeILike) $
                 forM_ (exprSpan ctx ti expr) \(start, end) -> do
                     forM_ (sliceExpr ctx ti inner) \repl ->
-                        addExprEdit UnwrapExpr start end repl "simplify-like"
+                        addExprEdit UnwrapExpr start end repl L.simplifyLike
                     forM_ ["1", "0"] \repl ->
-                        addLowYieldExprEdit start end repl "simplify-like"
+                        addLowYieldExprEdit start end repl L.simplifyLike
             visitExpr visitQuery inner
             visitExpr visitQuery pat
             traverse_ (visitExpr visitQuery) mEsc
         AST.ExprIsNull _ inner -> do
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ (sliceExpr ctx ti inner) \repl ->
-                    addExprEdit UnwrapExpr start end repl "simplify-is_null"
+                    addExprEdit UnwrapExpr start end repl L.simplifyIsNull
                 forM_ ["0", "1"] \repl ->
-                    addLowYieldExprEdit start end repl "simplify-is_null"
+                    addLowYieldExprEdit start end repl L.simplifyIsNull
             visitExpr visitQuery inner
         AST.ExprCase (AST.CaseExpr mOp whens mElse) -> do
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ whens \(_, res) ->
                     forM_ (sliceExpr ctx ti res) \repl ->
-                        addExprEdit UnwrapExpr start end repl "simplify-case_result"
+                        addExprEdit UnwrapExpr start end repl L.simplifyCaseResult
                 forM_ mElse \elseExpr ->
                     forM_ (sliceExpr ctx ti elseExpr) \repl ->
-                        addExprEdit UnwrapExpr start end repl "simplify-case_else"
+                        addExprEdit UnwrapExpr start end repl L.simplifyCaseElse
                 forM_ ["0", "1"] \repl ->
-                    addExprEdit AggressiveExpr start end repl "simplify-case_literal"
+                    addExprEdit AggressiveExpr start end repl L.simplifyCaseLiteral
             traverse_ (visitExpr visitQuery) mOp
             forM_ whens \(cond, res) -> do
                 visitExpr visitQuery cond
                 visitExpr visitQuery res
             traverse_ (visitExpr visitQuery) mElse
         AST.ExprTuple items -> do
-            listEdits "remove-tuple_item" items (pure . exprSpan ctx ti)
+            listEdits L.removeTupleItem items (pure . exprSpan ctx ti)
             mapM_ (visitExpr visitQuery) items
         AST.ExprCall (L callSp fc) -> do
             let ByteSpan _ unitEnd = ctxUnitSpan ctx
                 (_, nameEnd) = absTuple ctx (locSpan (AST.functionName fc))
                 (_, callEnd) = absTuple ctx callSp
             forM_ (duplicateTreatmentRange ti nameEnd unitEnd) \(kwStart, nextStart) ->
-                addClauseEdit SafeClause kwStart nextStart "" "remove-distinct"
-            listEdits "remove-function_argument" (AST.functionArgs fc) (pure . functionArgSpan ctx ti)
+                addClauseEdit SafeClause kwStart nextStart "" L.removeDistinct
+            listEdits L.removeFunctionArgument (AST.functionArgs fc) (pure . functionArgSpan ctx ti)
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ (AST.functionArgs fc) \arg ->
                     let unwrapArg = case locValue arg of
@@ -388,10 +389,10 @@ visitExpr visitQuery expr@(L sp node) = do
                             AST.FunctionArgNulls inner _ -> exprSpan ctx ti inner
                             _ -> functionArgSpan ctx ti arg
                      in forM_ (unwrapArg >>= sliceAbs src) \repl ->
-                            addExprEdit UnwrapExpr start end repl "simplify-function_to_argument"
+                            addExprEdit UnwrapExpr start end repl L.simplifyFunctionToArgument
                 forM_ (AST.functionParamArgs fc) \arg ->
                     forM_ (functionArgSpan ctx ti arg >>= sliceAbs src) \repl ->
-                        addExprEdit UnwrapExpr start end repl "simplify-function_to_argument"
+                        addExprEdit UnwrapExpr start end repl L.simplifyFunctionToArgument
             case AST.functionOver fc of
                 Just (AST.WindowRefSpec spec) ->
                     let !afterNameIdx = partitionPoint (\t -> spanStart (locSpan t) < nameEnd) (tiTokens ti)
@@ -407,7 +408,7 @@ visitExpr visitQuery expr@(L sp node) = do
                 _ -> pure ()
             forM_ (exprSpan ctx ti expr) \(start, end) ->
                 forM_ ["0", "1"] \repl ->
-                    addExprEdit AggressiveExpr start end repl "simplify-function_literal"
+                    addExprEdit AggressiveExpr start end repl L.simplifyFunctionLiteral
             forM_ (AST.functionParamArgs fc ++ AST.functionArgs fc) \(L _ arg) -> case arg of
                 AST.FunctionArgExpr e -> visitExpr visitQuery e
                 AST.FunctionArgNamed _ e -> visitExpr visitQuery e
@@ -428,9 +429,9 @@ visitExpr visitQuery expr@(L sp node) = do
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ (AST.specialFuncExprs sc) \inner ->
                     forM_ (sliceExpr ctx ti inner) \repl ->
-                        addExprEdit UnwrapExpr start end repl "simplify-function_to_argument"
+                        addExprEdit UnwrapExpr start end repl L.simplifyFunctionToArgument
                 forM_ ["0", "1"] \repl ->
-                    addExprEdit AggressiveExpr start end repl "simplify-function_literal"
+                    addExprEdit AggressiveExpr start end repl L.simplifyFunctionLiteral
             mapM_ (visitExpr visitQuery) (AST.specialFuncExprs sc)
             forM_ (AST.specialFuncOrderBy sc) (visitExpr visitQuery . AST.orderExpr . locValue)
             traverse_ (visitExpr visitQuery) (AST.specialFuncFilter sc)
@@ -442,18 +443,18 @@ visitExpr visitQuery expr@(L sp node) = do
                 forM_ (exprSpan ctx ti expr) \(start, end) -> do
                     addTypeEdits (absTuple ctx (locSpan ty))
                     forM_ (sliceExpr ctx ti inner) \repl -> do
-                        addExprEdit UnwrapExpr start end repl "simplify-cast"
+                        addExprEdit UnwrapExpr start end repl L.simplifyCast
                         forM_ ["0", "1"] \lit ->
-                            addExprEdit AggressiveExpr start end lit "simplify-cast_literal"
+                            addExprEdit AggressiveExpr start end lit L.simplifyCastLiteral
             visitExpr visitQuery inner
         AST.ExprCastExpr inner tyExpr -> do
-            listEdits "remove-function_argument" [inner, tyExpr] (pure . exprSpan ctx ti)
+            listEdits L.removeFunctionArgument [inner, tyExpr] (pure . exprSpan ctx ti)
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ [inner, tyExpr] \arg ->
                     forM_ (sliceExpr ctx ti arg) \repl ->
-                        addExprEdit UnwrapExpr start end repl "simplify-function_to_argument"
+                        addExprEdit UnwrapExpr start end repl L.simplifyFunctionToArgument
                 forM_ ["0", "1"] \repl ->
-                    addExprEdit AggressiveExpr start end repl "simplify-function_literal"
+                    addExprEdit AggressiveExpr start end repl L.simplifyFunctionLiteral
             visitExpr visitQuery inner
             visitExpr visitQuery tyExpr
         AST.ExprLiteral lit -> addScalarEdit sp (isStringLiteral lit)
@@ -509,7 +510,7 @@ visitExpr visitQuery expr@(L sp node) = do
             | isDialectNiladicBuiltin (dialectGrammar (ctxProfile ctx)) raw ->
                 let (start, end) = absTuple ctx sp
                  in forM_ ["0", "1"] \repl ->
-                        addExprEdit AggressiveExpr start end repl "simplify-function_literal"
+                        addExprEdit AggressiveExpr start end repl L.simplifyFunctionLiteral
         AST.ExprColumn (L _ (AST.Name [L partSp (AST.NamePart _ True)]))
             | ctxDialect ctx `elem` [MySQL, MariaDB]
             , Just rawSlice <- sliceAbs src (absTuple ctx partSp)

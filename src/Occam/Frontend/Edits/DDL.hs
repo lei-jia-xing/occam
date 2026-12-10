@@ -28,6 +28,7 @@ import Occam.Frontend.Edits.Core (
     listEdits,
  )
 import Occam.Frontend.Edits.Expr (addScalarEdit, exprSpan, sliceExpr, visitExpr)
+import Occam.Frontend.Edits.Label qualified as L
 import Occam.Frontend.Edits.Query (visitQuery)
 import Occam.Frontend.Edits.Tokens (
     TokenIndex (..),
@@ -66,14 +67,14 @@ addColumnDefEdits col = do
             (_, typeEnd) = effTypeSpan
         addTypeEdits effTypeSpan
         forM_ (columnOptionsSpan ti typeEnd) \(optStart, optEnd) ->
-            addEditBytes optStart optEnd "" EditConstraint "remove-column_constraint"
+            addEditBytes optStart optEnd "" EditConstraint L.removeColumnConstraint
     forM_ extraConstraints \(s, e) ->
         let !editStart = precedingWhitespace src s
-         in addEditBytes editStart e "" EditConstraint "remove-column_constraint"
+         in addEditBytes editStart e "" EditConstraint L.removeColumnConstraint
     forM_ (AST.columnConstraints col) \(L _ opt) ->
         forM_ (colConstraintSpan ctx opt) \(s, e) ->
             let !editStart = precedingWhitespace src s
-             in addEditBytes editStart e "" EditConstraint "remove-column_constraint"
+             in addEditBytes editStart e "" EditConstraint L.removeColumnConstraint
 
 {- | Split trailing @COLLATE <name>@ or @CHARACTER SET <name>@ suffixes out of a
 column's 'AST.TypeName' so type edits match Rust @DataType@ and the detached
@@ -196,7 +197,7 @@ visitCreateStmt visitStmt create = do
             forM_ (AST.createTableElements ct) \case
                 L _ (AST.TableElementConstraint (L tcSp _)) ->
                     forM_ (tableConstraintSpan ctx ti tcSp) \(s, e) ->
-                        addEditBytes s e "" EditConstraint "remove-table_constraint"
+                        addEditBytes s e "" EditConstraint L.removeTableConstraint
                 _ -> pure ()
             forM_ (AST.createTableElements ct) \case
                 L _ (AST.TableElementColumn (L _ col)) -> visitColumnExprs visitE col
@@ -215,13 +216,13 @@ visitCreateStmt visitStmt create = do
                 let (stratStart, _) = absTuple ctx (locSpan (AST.partitionByStrategy pb))
                     (_, pbEnd) = absTuple ctx pbSp
                     exprs = AST.partitionByExprs pb
-                listEdits "remove-function_argument" exprs (pure . exprSpan ctx ti)
+                listEdits L.removeFunctionArgument exprs (pure . exprSpan ctx ti)
                 when (stratStart < pbEnd) do
                     forM_ exprs \arg ->
                         forM_ (sliceExpr ctx ti arg) \repl ->
-                            addExprEdit UnwrapExpr stratStart pbEnd repl "simplify-function_to_argument"
+                            addExprEdit UnwrapExpr stratStart pbEnd repl L.simplifyFunctionToArgument
                     forM_ ["0", "1"] \repl ->
-                        addExprEdit AggressiveExpr stratStart pbEnd repl "simplify-function_literal"
+                        addExprEdit AggressiveExpr stratStart pbEnd repl L.simplifyFunctionLiteral
                 mapM_ visitE exprs
             traverse_ visitQ (AST.createTableAs ct)
         AST.CreateIndexObject ci -> do
@@ -289,7 +290,7 @@ visitTableOption visitE opt = do
                 let (ns, _) = absTuple ctx nameSp
                     (_, ve) = absTuple ctx valSp
                 forM_ ["0", "1"] \repl ->
-                    addExprEdit AggressiveExpr ns ve repl "simplify-function_literal"
+                    addExprEdit AggressiveExpr ns ve repl L.simplifyFunctionLiteral
         _ -> traverse_ visitE (AST.tableOptionValue opt)
 
 visitOpaqueEngine :: (Located AST.Expr -> EditM ()) -> AST.OpaqueBody -> EditM ()
@@ -351,7 +352,7 @@ visitOpaqueEngineTuple engineSp = do
                         Just (lpIdx, L _ TokLParen) -> case nextSignificant ti (lpIdx + 1) eEnd of
                             Just (rpIdx, L rpSp TokRParen) -> do
                                 forM_ ["0", "1"] \repl ->
-                                    addExprEdit AggressiveExpr (spanStart wSp) (spanEnd rpSp) repl "simplify-function_literal"
+                                    addExprEdit AggressiveExpr (spanStart wSp) (spanEnd rpSp) repl L.simplifyFunctionLiteral
                                 go (rpIdx + 1)
                             _ -> go (tIdx + 1)
                         _ -> go (tIdx + 1)
