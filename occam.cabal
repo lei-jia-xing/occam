@@ -442,6 +442,7 @@ test-suite occam-test
     TraceChecks
 
   main-is: Spec.hs
+  build-tool-depends: occam:occam
   build-depends:
     QuickCheck,
     direct-sqlite >=2.3 && <2.4,
