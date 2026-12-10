@@ -199,6 +199,13 @@ library
     Occam.Frontend.Splitter.Delimiter
     Occam.Json
     Occam.Oracle.Process
+    Occam.Parser.Builtins.ClickHouse
+    Occam.Parser.Builtins.Core
+    Occam.Parser.Builtins.DuckDB
+    Occam.Parser.Builtins.MySQL
+    Occam.Parser.Builtins.PostgreSQL
+    Occam.Parser.Builtins.SQLite
+    Occam.Parser.Builtins.Shared
     Occam.Parser.Facts
     Occam.Parser.Types
     Occam.Parser.Validate
