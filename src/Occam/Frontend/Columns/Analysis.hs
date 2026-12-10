@@ -75,6 +75,7 @@ import Occam.Frontend.Span (ByteSpan (..), Located (..), sliceSpan)
 import Occam.Frontend.Splitter (SplitUnit (..), splitSQL)
 import Occam.Parser.Dialect (
     DialectProfile (..),
+    ProjectionProfile (..),
     clickhouseProfile,
     duckdbProfile,
     mariadbProfile,
@@ -82,7 +83,7 @@ import Occam.Parser.Dialect (
     postgresqlProfile,
     sqliteProfile,
  )
-import Occam.Parser.Types (SQLDialect (ClickHouse, DuckDB, PostgreSQL), defaultServerConfig)
+import Occam.Parser.Types (defaultServerConfig)
 
 -- | One @CREATE TABLE@ column list in definition order with optional deletion spans.
 newtype CreateColumns = CreateColumns
@@ -615,7 +616,7 @@ recoverStars readsList = \case
     Nothing -> ([], False)
     Just (profile, rules, _tokens, rawStmt, _, _) ->
         let stmt = unwrapExplainAnalyze rawStmt
-            (starredRefs, unknownSource) = collectStmtStars (dialectId profile) rules stmt
+            (starredRefs, unknownSource) = collectStmtStars profile rules stmt
             matched =
                 ordNub
                     [ nr
@@ -648,9 +649,11 @@ type StarAcc = ([Core.NameRef], Bool)
 combineStar :: [StarAcc] -> StarAcc
 combineStar xs = (concatMap fst xs, any snd xs)
 
-collectStmtStars :: SQLDialect -> IdentifierRules -> AST.Statement -> StarAcc
-collectStmtStars dialect rules = walkStmt Set.empty
+collectStmtStars :: DialectProfile -> IdentifierRules -> AST.Statement -> StarAcc
+collectStmtStars profile rules = walkStmt Set.empty
     where
+        dialect = dialectId profile
+        projection = dialectProjection profile
         foldRel = canonicalIdentWith rules IdentRelation
 
         walkStmt ctes = \case
@@ -812,7 +815,7 @@ collectStmtStars dialect rules = walkStmt Set.empty
                 fetchAcc = maybe ([], False) (walkExpr ctes' . locValue) (AST.queryFetch q >>= AST.fetchCount . locValue)
                 -- Composite values can appear in grouping, windows, or nested
                 -- scopes. Do not infer a deformable column list from them.
-                compositeAcc = ([], dialect == PostgreSQL && queryHasNestedQualifiedStar q)
+                compositeAcc = ([], projNestedQualifiedStarComposite projection && queryHasNestedQualifiedStar q)
              in combineStar [withAcc, bodyAcc, orderAcc, limAcc, limByAcc, offAcc, fetchAcc, compositeAcc]
 
         walkLimit ctes lim =
@@ -911,7 +914,9 @@ collectStmtStars dialect rules = walkStmt Set.empty
         collectTableSource ctes mAlias = \case
             AST.TableSourceName (L _ name) ->
                 let (entries, acc) = namedSource ctes mAlias name
-                    renamedColumns = dialect == DuckDB && maybe False (not . null . AST.aliasColumns . locValue) mAlias
+                    renamedColumns =
+                        projAliasedSourceRenamesStar projection
+                            && maybe False (not . null . AST.aliasColumns . locValue) mAlias
                  in ( entries
                     , if renamedColumns then combineStar [acc, ([nr | BaseFrom nr _ <- entries], False)] else acc
                     )
@@ -919,7 +924,7 @@ collectStmtStars dialect rules = walkStmt Set.empty
             AST.TableSourceLateral (L _ inner) -> collectTableSource ctes mAlias inner
             AST.TableSourceParens fc ->
                 let (entries, acc) = collectFrom ctes fc
-                 in (entries, combineStar [acc, ([], dialect == DuckDB && isJust mAlias)])
+                 in (entries, combineStar [acc, ([], projParenAliasedSourceComposite projection && isJust mAlias)])
             AST.TableSourceValues rows ->
                 (aliasedEntries mAlias, combineStar (concatMap (map (walkExpr ctes . locValue)) rows))
             AST.TableSourceFunction (L _ fc) ->
@@ -946,12 +951,12 @@ collectStmtStars dialect rules = walkStmt Set.empty
 
         collectJoin ctes rowsFrom jc = case AST.joinRightInput jc of
             AST.JoinOutputTable (L _ ref) ->
-                withConstraint (rowsFrom || dialect `elem` [DuckDB, ClickHouse]) (collectTableRef ctes ref)
+                withConstraint (rowsFrom || projJoinOutputKeepsNatural projection) (collectTableRef ctes ref)
             AST.JoinMatchOnlyTable (L _ ref) ->
                 withConstraint True ([], snd (collectTableRef ctes ref))
             AST.JoinArrayExpressions items ->
                 withConstraint
-                    (dialect == DuckDB)
+                    (projArrayJoinKeepsNatural projection)
                     ([], combineStar [walkExpr ctes (locValue (AST.arrayJoinExpr it)) | L _ it <- items])
             where
                 withConstraint keepNatural (entries, targetAcc) =
@@ -973,7 +978,7 @@ collectStmtStars dialect rules = walkStmt Set.empty
                     AST.FunctionArgStar -> ([], False)
 
         walkExpr ctes = \case
-            AST.ExprQualifiedStar _ | dialect == PostgreSQL -> ([], True)
+            AST.ExprQualifiedStar _ | projQualifiedStarValueComposite projection -> ([], True)
             AST.ExprUnary _ (L _ e) -> walkExpr ctes e
             AST.ExprBinary _ (L _ l) (L _ r) -> combineStar [walkExpr ctes l, walkExpr ctes r]
             AST.ExprCast _ (L _ e) _ -> walkExpr ctes e

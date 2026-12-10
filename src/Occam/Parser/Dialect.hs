@@ -17,6 +17,7 @@ module Occam.Parser.Dialect (
     IndexScopeRule (..),
     TriggerScopeRule (..),
     PragmaForeignKeyPolicy (..),
+    ProjectionProfile (..),
     SemanticsProfile (..),
     DialectProfile (..),
     allDialectProfiles,
@@ -150,6 +151,35 @@ data SemanticsProfile = SemanticsProfile
     , semViewsBoundToRelations :: !Bool
     }
 
+-- | How @*@, qualified stars, and join sources are expanded into output columns.
+data ProjectionProfile = ProjectionProfile
+    { projNestedQualifiedStarComposite :: !Bool
+    -- ^ A qualified star nested in an expression makes the projection composite.
+    , projQualifiedStarValueComposite :: !Bool
+    -- ^ A qualified star used as a value is composite, not a plain projection star.
+    , projAliasedSourceRenamesStar :: !Bool
+    -- ^ An alias with a column list renames the star's output columns.
+    , projParenAliasedSourceComposite :: !Bool
+    -- ^ A parenthesized source with an alias is composite.
+    , projJoinOutputKeepsNatural :: !Bool
+    -- ^ A join output table keeps the natural-join constraint.
+    , projArrayJoinKeepsNatural :: !Bool
+    -- ^ An array join keeps the natural-join constraint.
+    }
+    deriving (Eq, Show)
+
+-- | Projection behavior shared by dialects with no special star or join rules.
+defaultProjectionProfile :: ProjectionProfile
+defaultProjectionProfile =
+    ProjectionProfile
+        { projNestedQualifiedStarComposite = False
+        , projQualifiedStarValueComposite = False
+        , projAliasedSourceRenamesStar = False
+        , projParenAliasedSourceComposite = False
+        , projJoinOutputKeepsNatural = False
+        , projArrayJoinKeepsNatural = False
+        }
+
 -- | Complete capability specification for a concrete SQL dialect.
 data DialectProfile = DialectProfile
     { dialectId :: !SQLDialect
@@ -160,6 +190,7 @@ data DialectProfile = DialectProfile
     , dialectKeywords :: !(Set Text)
     , dialectGrammar :: !GrammarProfile
     , dialectSemantics :: !SemanticsProfile
+    , dialectProjection :: !ProjectionProfile
     }
 
 -- | Profiles in `--list-dialects` order.
@@ -276,6 +307,11 @@ postgresqlProfile =
                 , semPermViewIgnoresTemp = False
                 , semViewsBoundToRelations = True
                 }
+        , dialectProjection =
+            defaultProjectionProfile
+                { projNestedQualifiedStarComposite = True
+                , projQualifiedStarValueComposite = True
+                }
         }
 
 {- | Shared MySQL 8.4 / MariaDB 11.4 lexical configuration.
@@ -370,6 +406,7 @@ mysqlProfile =
                 ]
         , dialectGrammar = mysqlGrammar
         , dialectSemantics = mysqlSharedSemantics
+        , dialectProjection = defaultProjectionProfile
         }
 
 {- | MariaDB 11.4 profile.
@@ -395,6 +432,7 @@ mariadbProfile =
                 (Set.fromList ["RETURNING", "SEQUENCE"])
         , dialectGrammar = mariadbGrammar
         , dialectSemantics = mysqlSharedSemantics
+        , dialectProjection = defaultProjectionProfile
         }
 
 {- | SQLite 3.53 profile.
@@ -477,6 +515,7 @@ sqliteProfile =
                 , semPermViewIgnoresTemp = True
                 , semViewsBoundToRelations = False
                 }
+        , dialectProjection = defaultProjectionProfile
         }
 
 {- | DuckDB 1.5 profile.
@@ -560,6 +599,13 @@ duckdbProfile =
                 , semPermViewIgnoresTemp = False
                 , semViewsBoundToRelations = False
                 }
+        , dialectProjection =
+            defaultProjectionProfile
+                { projAliasedSourceRenamesStar = True
+                , projParenAliasedSourceComposite = True
+                , projJoinOutputKeepsNatural = True
+                , projArrayJoinKeepsNatural = True
+                }
         }
 
 {- | ClickHouse 26.8 LTS profile.
@@ -640,5 +686,9 @@ clickhouseProfile =
                 , semTempInNamespace = False
                 , semPermViewIgnoresTemp = False
                 , semViewsBoundToRelations = False
+                }
+        , dialectProjection =
+            defaultProjectionProfile
+                { projJoinOutputKeepsNatural = True
                 }
         }
