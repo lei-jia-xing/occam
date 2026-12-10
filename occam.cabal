@@ -194,6 +194,11 @@ library
     Occam.Frontend.Semantics.Nested
     Occam.Frontend.Semantics.Pure
     Occam.Frontend.Semantics.Query
+    Occam.Frontend.Semantics.Query.Columns
+    Occam.Frontend.Semantics.Query.Lineage
+    Occam.Frontend.Semantics.Query.Relations
+    Occam.Frontend.Semantics.Query.State
+    Occam.Frontend.Semantics.Query.Types
     Occam.Frontend.Semantics.Sequence
     Occam.Frontend.Semantics.Session
     Occam.Frontend.Splitter.Delimiter

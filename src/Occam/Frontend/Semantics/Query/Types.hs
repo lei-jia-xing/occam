@@ -1,0 +1,134 @@
+-- | Shared state, scope, and relation types for query semantic analysis.
+module Occam.Frontend.Semantics.Query.Types (
+    AliasScope (..),
+    AliasTarget (..),
+    CteScope (..),
+    RelationBinding (..),
+    RelationUse (..),
+    TableSource (..),
+    VisitM,
+    VisitorState (..),
+    WholeRowUse (..),
+) where
+
+import Control.Monad.Trans.State.Strict (
+    State,
+ )
+
+import Data.Sequence (Seq)
+
+import Data.Text (Text)
+
+import Occam.Core.Schema qualified as Core
+
+import Occam.Frontend.AST.Expr qualified as AST
+
+import Occam.Frontend.Context (
+    AnalysisContext (..),
+ )
+
+import Occam.Frontend.Semantics.Sequence (
+    SequenceState,
+ )
+import Occam.Frontend.Span (
+    ByteSpan (..),
+ )
+
+-- | Lexical CTE scope introduced by a @WITH@ clause.
+data CteScope = CteScope
+    { cteScopeRecursive :: !Bool
+    , cteScopeNames :: ![Text]
+    , cteScopeBodySpans :: ![Maybe ByteSpan]
+    }
+    deriving (Eq, Show)
+
+{- | A named relation, the output of a grouped FROM item, or an alias whose
+source is visited independently (for example, a derived query).
+-}
+data AliasTarget
+    = AliasRelation ![Text]
+    | AliasGroup !ByteSpan
+    | AliasOpaque
+    deriving (Eq, Show)
+
+-- | One lexical query scope for table aliases and @LATERAL@ sibling limits.
+data AliasScope = AliasScope
+    { asParent :: !(Maybe Int)
+    , asAliases :: ![(Text, AliasTarget)]
+    , asParentAliasLimit :: !(Maybe Int)
+    , asParentFactorLimit :: !(Maybe Int)
+    , asFactors :: !Int
+    }
+    deriving (Eq, Show)
+
+{- | PostgreSQL DML targets name physical relations even when an equally
+named CTE is visible to ordinary query sources.
+-}
+data RelationBinding = LookupRelation | CteRelation | PostgreSQLWriteTarget
+    deriving (Eq, Show)
+
+-- | A relation reference recorded during statement traversal.
+data RelationUse = RelationUse
+    { relName :: !(Maybe Core.NameRef)
+    , relSpan :: !ByteSpan
+    , relBinding :: !RelationBinding
+    , relScope :: !Int
+    , relAlias :: !(Maybe Text)
+    , relFactor :: !Int
+    , relOnly :: !Bool
+    , relJoinKeys :: ![Core.Ident]
+    }
+    deriving (Eq, Show)
+
+-- | A whole-row read from a source, projection, or PostgreSQL composite value.
+data WholeRowUse
+    = WholeRowSource !ByteSpan
+    | WholeRowProjection ![Text] !Int
+    | WholeRowComposite ![Text] !Int
+    deriving (Eq, Show)
+
+-- | One physical table factor named by a DML statement.
+data TableSource = TableSource
+    { tsName :: !AST.Name
+    , tsSpan :: !ByteSpan
+    , tsAlias :: !(Maybe Text)
+    , tsParts :: ![Text]
+    , tsOnly :: !Bool
+    }
+    deriving (Eq, Show)
+
+-- | Accumulated traversal state mirroring Rust @AnalysisVisitor@.
+data VisitorState = VisitorState
+    { vsContext :: !AnalysisContext
+    , vsGateNestedDml :: !Bool
+    , vsStatementDepth :: !Int
+    , vsNestedDmlDepth :: !Int
+    , vsCteScopes :: ![CteScope]
+    , vsRelations :: ![RelationUse]
+    , vsUnmodeledRelationSpans :: ![ByteSpan]
+    , vsUnmodeledTableSource :: !Bool
+    , vsDuckDBTableSample :: !Bool
+    , vsPositionalInputs :: ![ByteSpan]
+    , vsMySQLTableAccess :: ![ByteSpan]
+    , vsMariaDBSystemTime :: ![ByteSpan]
+    , vsHasFunction :: !Bool
+    , vsMariaDBRowCount :: !Bool
+    , vsIgnoredFunctionRoots :: ![ByteSpan]
+    , vsIgnoredRelationSpans :: ![ByteSpan]
+    , vsIgnoredUserVarSpans :: ![ByteSpan]
+    , vsSelectIntoCount :: !Int
+    , vsColumns :: ![([Text], Int)]
+    , vsJoinInputColumnAliases :: ![ByteSpan]
+    , vsInsideAssignmentTarget :: !Bool
+    , vsWholeRows :: ![WholeRowUse]
+    , vsAliases :: !(Seq AliasScope)
+    , vsAliasScopeStack :: ![Int]
+    , vsSelectScopes :: ![Maybe Int]
+    , vsPendingDerivedLimits :: !(Maybe (ByteSpan, Int, Int))
+    , vsSequences :: !(Maybe SequenceState)
+    , vsUserVars :: ![Core.Ident]
+    , vsTypeNames :: ![Core.Name]
+    , vsIndexHints :: ![Core.NameRef]
+    }
+
+type VisitM = State VisitorState
