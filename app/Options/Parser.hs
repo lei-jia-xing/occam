@@ -14,6 +14,7 @@ import Occam.Parser (dialectName)
 import Occam.Reducer (ColumnMode, ConfigError (..), StatementSearchPolicy, configErrorMessage)
 import Options (
     Action (..),
+    DumpDepsMode (..),
     RawOptions (..),
     ReductionStrategy (..),
     Specified (..),
@@ -21,6 +22,7 @@ import Options (
     getSpecified,
     parseColorMode,
     parseColumnMode,
+    parseDumpDepsMode,
     parseLogFormat,
     parseLogLevel,
     parseSQLDialectConfig,
@@ -286,10 +288,7 @@ rawOptionsParser =
                     <> help "Explain static backward-slice retention using one-based statement IDs; run no oracle"
                 )
             )
-        <*> switch
-            ( long "dump-deps"
-                <> help "Write the static dependency graph to stdout as Graphviz DOT; run no oracle"
-            )
+        <*> dumpDepsParser
         <*> optional
             ( strOption
                 ( long "root"
@@ -297,6 +296,25 @@ rawOptionsParser =
                     <> help "With --dump-deps, restrict the graph to this one-based backward-slice root"
                 )
             )
+
+{- | @--dump-deps@ bare means the reduced graph; @--dump-deps=full@ or
+@--dump-deps=reduced@ selects the edge fidelity explicitly.
+-}
+dumpDepsParser :: Parser (Maybe DumpDepsMode)
+dumpDepsParser =
+    (Just <$> flag' DumpReduced flagMods)
+        <|> (Just <$> option (eitherReader (configReader parseDumpDepsMode)) optionMods)
+        <|> pure Nothing
+    where
+        optionMods =
+            long "dump-deps"
+                <> metavar "reduced|full"
+                <> help
+                    "Write the static dependency graph to stdout as Graphviz DOT (reduced edges by default, full for every edge); run no oracle"
+        flagMods =
+            long "dump-deps"
+                <> help
+                    "Write the static dependency graph to stdout as Graphviz DOT (reduced edges by default, full for every edge); run no oracle"
 
 optionSpecified :: ReadM a -> Mod OptionFields (Specified a) -> Specified a -> Parser (Specified a)
 optionSpecified reader mods def = option (Explicit <$> reader) mods <|> pure def

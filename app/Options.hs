@@ -4,6 +4,7 @@ module Options (
     ColorMode (..),
     ConfigPatch (..),
     DependencyReport (..),
+    DumpDepsMode (..),
     RawOptions (..),
     SliceRequest (..),
     ReductionStrategy (..),
@@ -19,6 +20,7 @@ module Options (
     parseColorMode,
     parseColumnMode,
     parseConfigPatch,
+    parseDumpDepsMode,
     parseLogFormat,
     parseLogLevel,
     parseSQLDialectConfig,
@@ -214,7 +216,7 @@ data RawOptions = RawOptions
     , rawDumpFacts :: !Bool
     , rawDumpFactsFkOn :: !Bool
     , rawExplainSlice :: !(Maybe String)
-    , rawDumpDeps :: !Bool
+    , rawDumpDepsMode :: !(Maybe DumpDepsMode)
     , rawGraphRoot :: !(Maybe String)
     }
     deriving (Eq, Show)
@@ -254,7 +256,7 @@ defaultRawOptions =
         , rawDumpFacts = False
         , rawDumpFactsFkOn = False
         , rawExplainSlice = Nothing
-        , rawDumpDeps = False
+        , rawDumpDepsMode = Nothing
         , rawGraphRoot = Nothing
         }
 
@@ -265,10 +267,21 @@ data SliceRequest = SliceRequest
     }
     deriving (Eq, Show)
 
+{- | Edge fidelity for @--dump-deps@: the transitive reduction (default,
+readable drawing) or every graph edge.
+-}
+data DumpDepsMode = DumpReduced | DumpFull
+    deriving (Eq, Show)
+
+parseDumpDepsMode :: String -> Either ConfigError DumpDepsMode
+parseDumpDepsMode "reduced" = Right DumpReduced
+parseDumpDepsMode "full" = Right DumpFull
+parseDumpDepsMode _ = Left (ConfigOther "--dump-deps expects reduced or full")
+
 -- | Read-only reports of the supplied static dependency graph.
 data DependencyReport
     = ExplainSlice !SliceRequest
-    | DumpDependencies !(Maybe Int)
+    | DumpDependencies !(Maybe Int) !DumpDepsMode
     deriving (Eq, Show)
 
 -- | Partial JSON configuration decoded from @--config@ (e.g. compiled from Dhall).
@@ -593,14 +606,14 @@ validateCliOptions opts@RawOptions {..} = do
 reportFlag :: DependencyReport -> Text
 reportFlag = \case
     ExplainSlice _ -> "--explain-slice"
-    DumpDependencies _ -> "--dump-deps"
+    DumpDependencies _ _ -> "--dump-deps"
 
 dependencyReport :: RawOptions -> Either ConfigError (Maybe DependencyReport)
 dependencyReport RawOptions {..}
-    | rawDumpDeps && isJust rawExplainSlice =
+    | isJust rawDumpDepsMode && isJust rawExplainSlice =
         Left (ConfigMutuallyExclusive "--dump-deps cannot be combined with --explain-slice")
-    | rawDumpDeps =
-        Just . DumpDependencies <$> traverse parseRoot rawGraphRoot
+    | Just mode <- rawDumpDepsMode =
+        (\root -> Just (DumpDependencies root mode)) <$> traverse parseRoot rawGraphRoot
     | isJust rawGraphRoot =
         Left (ConfigMutuallyExclusive "--root requires --dump-deps")
     | otherwise =

@@ -296,6 +296,7 @@ dumpDependenciesTests =
         [ testCase "full graph and rooted subgraph emit the original nodes and edges in stable order" $
             withCLIInput dependencyJoinSQL $ \input _ -> do
                 let args = [input, "-d", "sqlite", "--dump-deps"]
+                    fullArgs = [input, "-d", "sqlite", "--dump-deps=full"]
                 parsedResult <- parseSQL (defaultParseOptions SQLite) dependencyJoinSQL
                 parsed <- either (assertFailure . show) pure parsedResult
                 let graph = analyzeStatements (parsedInitialSession parsed) (parsedUnits parsed)
@@ -308,13 +309,19 @@ dumpDependenciesTests =
                         , target <- Set.toAscList (Set.intersection visible deps)
                         ]
                 whole <- success args ""
+                wholeFull <- success fullArgs ""
                 restricted <- success (args ++ ["--root", "7"]) ""
+                restrictedFull <- success (fullArgs ++ ["--root", "7"]) ""
                 assertEqual "repeatable bytes" whole =<< success args ""
                 assertEqual
                     "every node including the isolated table"
                     (map nodeId (Set.toAscList allNodes))
                     (nodes whole)
-                assertEqual "exact graph adjacency" (expectedEdges allNodes) (edges whole)
+                assertEqual "exact graph adjacency in full mode" (expectedEdges allNodes) (edges wholeFull)
+                assertEqual
+                    "default mode preserves reachability of the full graph"
+                    (reachablePairs (expectedEdges allNodes))
+                    (reachablePairs (edges whole))
                 assertEqual
                     "actual backward-slice IDs"
                     [1, 2, 3, 4, 5, 7]
@@ -324,9 +331,13 @@ dumpDependenciesTests =
                     (map nodeId (Set.toAscList sliced))
                     (nodes restricted)
                 assertEqual
-                    "induced slice keeps every original edge internal to the slice"
+                    "induced slice keeps every original edge internal to the slice in full mode"
                     (expectedEdges sliced)
-                    (edges restricted)
+                    (edges restrictedFull)
+                assertEqual
+                    "restricted default mode preserves slice reachability"
+                    (reachablePairs (expectedEdges sliced))
+                    (reachablePairs (edges restricted))
                 assertContains "real USING key dependency" "s7 -> s5;" restricted
                 assertContains "root is marked without changing edges" "peripheries=2" restricted
                 assertContains "byte range and preview" "#5 [118,134)\\nUPDATE b SET k=1" restricted
@@ -342,6 +353,24 @@ dumpDependenciesTests =
                     assertContains "observed reason and scope" "Barrier: OpaqueTriggerBodyBarrier (global)" node
                 other -> assertFailure (show other)
             assertContains "actual edge through the firing UPDATE" "s7 -> s6;" dot
+        , testCase "default edges are the transitive reduction with wrapped previews" $ do
+            reduced <-
+                success ["-d", "sqlite", "--dump-deps", "--root", "7", "-"] (BSC.unpack dependencyTriggerSQL)
+            assertBool "transitive edge s6 -> s1 is omitted by default" ("  s6 -> s1;" `notElem` lines reduced)
+            assertBool "transitive edge s7 -> s3 is omitted by default" ("  s7 -> s3;" `notElem` lines reduced)
+            assertContains "direct edge s7 -> s6 is kept" "s7 -> s6;" reduced
+            assertContains "length-two witness s6 -> s5 is kept" "s6 -> s5;" reduced
+            assertContains "length-two witness s5 -> s2 is kept" "s5 -> s2;" reduced
+            assertContains
+                "long previews wrap onto short lines"
+                "CREATE TRIGGER tr AFTER UPDATE ON t\\nBEGIN INSERT INTO log VALUES(NEW.x);\\nUPDATE OR FAIL log SET …"
+                reduced
+            full <-
+                success
+                    ["-d", "sqlite", "--dump-deps=full", "--root", "7", "-"]
+                    (BSC.unpack dependencyTriggerSQL)
+            assertContains "full mode restores the transitive edge" "s6 -> s1;" full
+            assertContains "full mode restores s7 -> s3" "s7 -> s3;" full
         , testCase "quoted labels preserve Unicode and protect both DOT and escString syntax" $ do
             let sql =
                     "SELECT '\" ]; pwn [URL=\"https://e.invalid/\"]; <b>前</b> \\N \\G \\L \\E \\T \\H \\l \\n \\r "
@@ -350,7 +379,11 @@ dumpDependenciesTests =
             dot <- success ["-d", "sqlite", "--dump-deps", "-"] sql
             assertEqual "input cannot supply a node or edge" ["s1", "s2"] (nodes dot)
             assertEqual "both statements are independent" [] (edges dot)
-            assertContains "escaped attribute-looking text" "\\\" ]; pwn [URL=\\\"https://e.invalid/\\\"]" dot
+            assertContains "escaped attribute-looking text before the wrap" "\\\" ]; pwn" dot
+            assertContains
+                "escaped attribute-looking text after the wrap"
+                "[URL=\\\"https://e.invalid/\\\"]"
+                dot
             assertContains "literal markup and UTF-8 inside a quoted label" "<b>前</b>" dot
             forM_ ("NGLETHlnr" :: String) \letter ->
                 assertContains "literal Graphviz control spelling" ("\\\\" ++ [letter]) dot
@@ -372,6 +405,11 @@ dumpDependenciesTests =
             usage (args ++ ["--root", "2"]) "SELECT 1;" "root #2 does not exist"
             usage (args ++ ["--root", "1"]) "-- comment" "input contains no SQL statements"
             usage ["-d", "sqlite", "--root", "1", "-"] "SELECT 1;" "--root requires --dump-deps"
+            do
+                (code, out, err) <- runOccamCLIWithStdin ["-d", "sqlite", "--dump-deps=bogus", "-"] "SELECT 1;"
+                assertBool "bogus --dump-deps value fails" (code /= ExitSuccess)
+                assertEqual "bogus --dump-deps value writes no graph" "" out
+                assertContains "bogus --dump-deps value diagnostic" "--dump-deps expects reduced or full" err
             usage
                 (args ++ ["--explain-slice", "1:1"])
                 "SELECT 1;"
@@ -404,6 +442,23 @@ dumpDependenciesTests =
                 [_, "->", _] -> True
                 _ -> False
             ]
+        edgePairs :: [String] -> [(Int, Int)]
+        edgePairs rows =
+            [ (read (drop 1 src), read (drop 1 (init dst)))
+            | row <- rows
+            , [src, _, dst] <- [words row]
+            ]
+        reachablePairs :: [String] -> Set.Set (Int, Int)
+        reachablePairs rows = expand (Set.fromList (edgePairs rows))
+            where
+                expand pairs
+                    | pairs == composed = pairs
+                    | otherwise = expand composed
+                    where
+                        composed =
+                            pairs
+                                <> Set.fromList
+                                    [(a, c) | (a, b) <- Set.toList pairs, (b', c) <- Set.toList pairs, b == b']
         assertContains label needle actual = assertBool (label ++ ": " ++ actual) (needle `isInfixOf` actual)
         success args sql = do
             (code, dot, err) <- runOccamCLIWithStdin args sql
@@ -867,7 +922,7 @@ tests =
             assertEqual "help must exit zero" ExitSuccess helpCode
             assertEqual
                 "usage and options should appear before any explanatory text"
-                [ "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle | --explain-slice ROOT:STATEMENT | --dump-deps [--root STATEMENT]) [OPTIONS]"
+                [ "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle | --explain-slice ROOT:STATEMENT | --dump-deps[=reduced|full] [--root STATEMENT]) [OPTIONS]"
                 , ""
                 , "Available options:"
                 ]

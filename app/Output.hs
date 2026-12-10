@@ -369,21 +369,30 @@ explainSliceRetention logger dialect inputFile (SliceRequest root target) = do
     putStrLn "No oracle was run. This does not decide whether deletion would be accepted."
 
 {- | Print the conservative input graph, or the real induced backward slice.
-Graphviz is not invoked by Occam.
+Graphviz is not invoked by Occam. Unless @fullEdges@ holds, the emitted
+edges are the transitive reduction of the visible graph: reachability (and
+therefore every backward slice) is preserved, while edges already implied
+by a longer dependency path are omitted so the drawing stays readable.
 -}
-dumpDependencyGraph :: Logger -> SQLDialect -> FilePath -> Maybe Int -> IO ()
-dumpDependencyGraph logger dialect inputFile root = do
+dumpDependencyGraph :: Logger -> SQLDialect -> FilePath -> Maybe Int -> Bool -> IO ()
+dumpDependencyGraph logger dialect inputFile root fullEdges = do
     (statements, graph, barriers) <- readDependencySnapshot logger dialect inputFile
     forM_ root \sid -> requireStatement logger "root" sid statements
     let visible =
             maybe (IntMap.keysSet statements) (`backwardSliceFast` graph) root
                 `IntSet.intersection` IntMap.keysSet statements
+        visibleEdges =
+            IntMap.map
+                (`IntSet.intersection` visible)
+                (IntMap.restrictKeys (graphFastEdges graph) visible)
+        drawnEdges =
+            if fullEdges then visibleEdges else transitiveReduction visibleEdges
         -- Numeric statement IDs never contain any input text.
         nodeId sid = "s" <> T.pack (show sid)
         line row = BS.putStr (TE.encodeUtf8 (row <> "\n"))
     line "digraph occam_dependencies {"
-    line "  graph [rankdir=LR, charset=\"UTF-8\"];"
-    line "  node [shape=box];"
+    line "  graph [rankdir=LR, charset=\"UTF-8\", nodesep=0.35, ranksep=0.75];"
+    line "  node [shape=box, fontsize=10];"
     forM_ (IntMap.toAscList (IntMap.restrictKeys statements visible)) \(sid, stmt) -> do
         let observed = Map.findWithDefault [] (StatementId sid) barriers
             barrierLines =
@@ -394,14 +403,50 @@ dumpDependencyGraph logger dialect inputFile root = do
                     <> ")"
                 | barrier <- observed
                 ]
-            label = dotLabel (statementLabel stmt : statementPreview stmt : barrierLines)
+            label = dotLabel (statementLabel stmt : dotPreviewLines stmt ++ barrierLines)
             barrierAttrs = if null observed then "" else ", style=filled, fillcolor=\"#fff3cd\""
             rootAttrs = if root == Just sid then ", peripheries=2" else ""
         line ("  " <> nodeId sid <> " [label=" <> label <> barrierAttrs <> rootAttrs <> "];")
-    forM_ (IntMap.toAscList (IntMap.restrictKeys (graphFastEdges graph) visible)) \(sid, dependencies) ->
-        forM_ (IntSet.toAscList (IntSet.intersection dependencies visible)) \dep ->
+    forM_ (IntMap.toAscList drawnEdges) \(sid, dependencies) ->
+        forM_ (IntSet.toAscList dependencies) \dep ->
             line ("  " <> nodeId sid <> " -> " <> nodeId dep <> ";")
     line "}"
+
+{- | Drop edges that another path of length at least two already implies.
+
+Reachability is computed per node over the (small) visible graph. Edges
+inside a cycle are always kept: mutual reachability marks a strongly
+connected component, where the usual reduction is ambiguous.
+-}
+transitiveReduction :: IntMap.IntMap IntSet.IntSet -> IntMap.IntMap IntSet.IntSet
+transitiveReduction edges =
+    IntMap.mapWithKey keep edges
+    where
+        nodes = IntMap.keysSet edges `IntSet.union` IntMap.foldr IntSet.union IntSet.empty edges
+        reach = IntMap.fromList [(node, reachableFrom edges node) | node <- IntSet.toAscList nodes]
+        reachesFrom src dst = IntSet.member dst (IntMap.findWithDefault IntSet.empty src reach)
+        sameComponent a b = reachesFrom a b && reachesFrom b a
+        keep src deps =
+            IntSet.filter
+                ( \dst ->
+                    src == dst
+                        || sameComponent src dst
+                        || not (any (\via -> via /= dst && reachesFrom via dst) (IntSet.toAscList deps))
+                )
+                deps
+
+reachableFrom :: IntMap.IntMap IntSet.IntSet -> Int -> IntSet.IntSet
+reachableFrom edges start = go (IntSet.singleton start) IntSet.empty
+    where
+        go pending seen
+            | IntSet.null pending = seen
+            | otherwise =
+                let node = IntSet.findMin pending
+                    fresh =
+                        IntSet.difference
+                            (IntMap.findWithDefault IntSet.empty node edges)
+                            (IntSet.insert node seen)
+                 in go (IntSet.union (IntSet.deleteMin pending) fresh) (IntSet.insert node seen)
 
 readDependencySnapshot ::
     Logger ->
@@ -451,6 +496,21 @@ statementPreview stmt =
     let preview = T.unwords (T.words (TE.decodeUtf8With lenientDecode (stmtRaw stmt)))
         (prefix, suffix) = T.splitAt 96 preview
      in displayText (prefix <> if T.null suffix then "" else "…")
+
+{- | The DOT preview, wrapped to short lines so nodes stay compact. The
+total content matches 'statementPreview'; only line breaks differ.
+-}
+dotPreviewLines :: Statement -> [T.Text]
+dotPreviewLines = map displayText . wrapPreviewLines 40 . T.words . statementPreview
+
+wrapPreviewLines :: Int -> [T.Text] -> [T.Text]
+wrapPreviewLines _ [] = [""]
+wrapPreviewLines width (word : rest) = go word rest
+    where
+        go cur [] = [cur]
+        go cur (next : more)
+            | T.length cur + 1 + T.length next <= width = go (cur <> " " <> next) more
+            | otherwise = cur : go next more
 
 displayText :: T.Text -> T.Text
 displayText = T.map (\c -> if isControl c || generalCategory c == Format then '�' else c)

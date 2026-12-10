@@ -96,6 +96,7 @@ import Occam.UI (
  )
 import Options (
     DependencyReport (..),
+    DumpDepsMode (..),
     ReductionStrategy (..),
     Specified (..),
     ValidatedOptions (..),
@@ -168,7 +169,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
     forM_ valDependencyReport \report -> do
         case report of
             ExplainSlice request -> explainSliceRetention logger valDialect valInputFile request
-            DumpDependencies root -> dumpDependencyGraph logger valDialect valInputFile root
+            DumpDependencies root mode -> dumpDependencyGraph logger valDialect valInputFile root (mode == DumpFull)
         exitSuccess
     when valDumpFacts do
         dumpStatementFacts logger valDialect valDumpFactsFkOn valInputFile

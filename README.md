@@ -62,8 +62,11 @@ dot -Tsvg deps.dot -o deps.svg
 `--explain-slice 7:5` shows one shortest dependency path from statement 7 to
 statement 5, if there is one. `--dump-deps` emits the whole graph, including
 isolated statements; add `--root 7` to show only that root's backward slice.
-Graphviz is an optional external renderer. Statement IDs are one-based in
-the supplied script; both commands accept stdin.
+By default its edges are the transitive reduction of the dependency graph
+(reachability preserved, implied edges omitted) so Graphviz drawings stay
+readable; add `--dump-deps=full` for every graph edge. Graphviz is an
+optional external renderer. Statement IDs are one-based in the supplied
+script; both commands accept stdin.
 
 Arrows run from dependent to prerequisite. A barrier label is an observed
 effect at a statement, not the cause assigned to an edge. Neither command
