@@ -74,7 +74,8 @@ path does not mean deletion will pass.
 
 | If you want to… | Use |
 | :--- | :--- |
-| Reduce statements with graph-guided proposals and a final deletion audit | `--strategy full` (default) |
+| Reduce statements with graph-guided proposals and a final deletion audit | `--strategy full` (default, balanced tier) |
+| No barrier-ignoring bulk proposals (graph-free fallback + relaxed slicing off) | `--no-unrestricted`, or `--config config/generated/profiles/stable.json` |
 | Use only statement search or only its singleton audit | `--strategy ddmin-only` or `--strategy audit-only` |
 | Look for a global byte minimum in a defined search domain | `--strategy exact`; see [what exact proves](docs/ARCHITECTURE.md#exact-search-and-its-claims) |
 | Try syntax edits or joint column removal | `--intra-statement`; add `--column-mode atomic` for column bundles |

@@ -2,5 +2,6 @@
   "column_mode": "off",
   "intra_statement": true,
   "statement_order": "bisect",
-  "strategy": "full"
+  "strategy": "full",
+  "unrestricted": true
 }

@@ -256,7 +256,7 @@ rawOptionsParser =
         <*> toggleSpecified
             "unrestricted"
             "no-unrestricted"
-            "unrestricted fallback search"
+            "unrestricted fallback search and relaxed (barrier-ignoring) slicing"
             (getSpecified (rawUnrestricted defaultRawOptions))
         <*> toggleSpecified "cache" "no-cache" "candidate caching" (getSpecified (rawCache defaultRawOptions))
         <*> optional

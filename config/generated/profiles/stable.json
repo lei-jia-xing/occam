@@ -1,0 +1,5 @@
+{
+  "statement_order": "bisect",
+  "strategy": "full",
+  "unrestricted": false
+}

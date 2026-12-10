@@ -823,6 +823,7 @@ checks =
         let config =
                 (defaultReductionConfigFor SQLite)
                     { reductionUnrestricted = False
+                    , reductionAudit = False
                     , reductionIntraStatement = False
                     }
         reduced <- reduceSQLWithConfig config nullLogger pool sql
@@ -906,6 +907,7 @@ checks =
         let config =
                 (defaultReductionConfigFor MySQL)
                     { reductionUnrestricted = False
+                    , reductionAudit = False
                     , reductionIntraStatement = False
                     }
         reduced <- reduceSQLWithConfig config nullLogger pool sql

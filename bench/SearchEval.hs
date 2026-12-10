@@ -275,7 +275,9 @@ buildArms wl =
         ++ [("quickxplain", MonotoneQuickXplain) | wlUpwardClosed wl]
         ++ wlExactArms wl
     where
-        defaults = defaultReductionConfigFor (wlDialect wl)
+        -- Pin the historical balanced tier so policy arms stay comparable
+        -- with the numbers recorded in benchmarks/README.md.
+        defaults = (defaultReductionConfigFor (wlDialect wl)) {reductionUnrestricted = True}
         bisect = defaults {reductionStatementSearch = StatementBisect}
 
 exactNodeBudget :: Natural

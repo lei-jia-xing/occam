@@ -189,14 +189,48 @@
       "cli_flags": [
         "--strategy",
         "full",
+        "--statement-order",
+        "bisect",
+        "--no-unrestricted"
+      ],
+      "config": {
+        "statement_order": "bisect",
+        "strategy": "full",
+        "unrestricted": false
+      },
+      "key": "stable",
+      "name": "stable"
+    },
+    {
+      "cli_flags": [
+        "--strategy",
+        "full",
+        "--statement-order",
+        "bisect",
+        "--unrestricted"
+      ],
+      "config": {
+        "statement_order": "bisect",
+        "strategy": "full",
+        "unrestricted": true
+      },
+      "key": "balanced",
+      "name": "balanced"
+    },
+    {
+      "cli_flags": [
+        "--strategy",
+        "full",
         "--no-intra-statement",
         "--statement-order",
-        "bisect"
+        "bisect",
+        "--unrestricted"
       ],
       "config": {
         "intra_statement": false,
         "statement_order": "bisect",
-        "strategy": "full"
+        "strategy": "full",
+        "unrestricted": true
       },
       "key": "ours-s",
       "name": "Ours-S"
@@ -209,13 +243,15 @@
         "--statement-order",
         "bisect",
         "--column-mode",
-        "off"
+        "off",
+        "--unrestricted"
       ],
       "config": {
         "column_mode": "off",
         "intra_statement": true,
         "statement_order": "bisect",
-        "strategy": "full"
+        "strategy": "full",
+        "unrestricted": true
       },
       "key": "ours-si",
       "name": "Ours-SI"
@@ -228,13 +264,15 @@
         "--statement-order",
         "bisect",
         "--column-mode",
-        "atomic"
+        "atomic",
+        "--unrestricted"
       ],
       "config": {
         "column_mode": "atomic",
         "intra_statement": true,
         "statement_order": "bisect",
-        "strategy": "full"
+        "strategy": "full",
+        "unrestricted": true
       },
       "key": "ours-full",
       "name": "Ours-Full"
@@ -246,13 +284,15 @@
         "--no-slicing",
         "--no-closure",
         "--statement-order",
-        "bisect"
+        "bisect",
+        "--unrestricted"
       ],
       "config": {
         "closure": false,
         "slicing": false,
         "statement_order": "bisect",
-        "strategy": "full"
+        "strategy": "full",
+        "unrestricted": true
       },
       "key": "ours-nodep",
       "name": "Ours-NoDep"

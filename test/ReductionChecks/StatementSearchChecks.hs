@@ -100,6 +100,7 @@ checks =
                     , reductionClosure = True
                     , reductionIntraStatement = False
                     , reductionUnrestricted = False
+                    , reductionAudit = False
                     }
         postgres <- reduceSQLWithConfig (config PostgreSQL) nullLogger pool sql
         sqlite <- reduceSQLWithConfig (config SQLite) nullLogger pool sql
@@ -115,6 +116,7 @@ checks =
                 (defaultReductionConfigFor SQLite)
                     { reductionSlicing = False
                     , reductionGroupProposals = False
+                    , reductionUnrestricted = True
                     }
             run accepts expected expectedFallbacks = do
                 pool <- predicatePool accepts
@@ -130,9 +132,30 @@ checks =
                 assertBool "audit evidence remains available" (maybe False evidenceAuditMinimal evidence)
         run (== sql) sql 0
         run (\candidate -> candidate == sql || candidate == smaller) smaller 1
+    , testCase "Disabling unrestricted search does not disable the statement audit" $ do
+        let sql = "SELECT 1;\nSELECT 2;\nSELECT 3;\nSELECT 4;\n"
+            smaller = "SELECT 3;\nSELECT 4;\n"
+            config =
+                (defaultReductionConfigFor SQLite)
+                    { reductionSlicing = False
+                    , reductionGroupProposals = False
+                    , reductionUnrestricted = False
+                    }
+        pool <- predicatePool (\candidate -> candidate == sql || candidate == smaller)
+        stages <- newIORef []
+        let report (StageStarted stage) = modifyIORef' stages (stage :)
+            report _ = pure ()
+        ReductionResult reduced evidence <- reduceSQLWithEvidence report config nullLogger pool sql
+        started <- readIORef stages
+        assertEqual "reduced bytes" smaller reduced
+        assertBool
+            "statement audit still runs without unrestricted search"
+            (StageStatementAudit `elem` started)
+        assertBool "no unrestricted fallback stage runs" (StageUnrestrictedFallback `notElem` started)
+        assertBool "audit evidence remains available" (maybe False evidenceAuditMinimal evidence)
     , testCase "An unchanged globally fenced slice tries unrestricted deletion before closure" $ do
         let sql = "CREATE TABLE noise (id INT); SELECT frobnicate(1);"
-            config = defaultReductionConfigFor SQLite
+            config = (defaultReductionConfigFor SQLite) {reductionUnrestricted = True}
         pool <- predicatePool (BSC.isInfixOf "SELECT frobnicate(1)")
         stages <- newIORef []
         let report (StageStarted stage) = modifyIORef' stages (stage :)
@@ -161,7 +184,7 @@ checks =
     , testCase "A relaxed global slice requires oracle acceptance" $ do
         let sql = "CREATE TABLE noise (x INT);SELECT frobnicate(1);"
             proposal = "SELECT frobnicate(1);"
-            config = defaultReductionConfigFor SQLite
+            config = (defaultReductionConfigFor SQLite) {reductionUnrestricted = True}
             locate bytes = pure (if bytes == sql then Just (ResultStatement 2 1) else Nothing)
             run acceptsProposal = do
                 candidates <- newIORef []
@@ -182,7 +205,7 @@ checks =
         let primary = "SELECT frobnicate(1);"
             retry = "SELECT frobnicate(2);" <> primary
             sql = "CREATE TABLE noise (x INT);" <> retry
-            config = defaultReductionConfigFor SQLite
+            config = (defaultReductionConfigFor SQLite) {reductionUnrestricted = True}
             locate bytes = pure (if bytes == sql then Just (ResultStatement 3 2) else Nothing)
         attempts <- newIORef []
         pool <- outcomePool $ \candidate -> do
@@ -193,6 +216,27 @@ checks =
         tested <- reverse <$> readIORef attempts
         assertEqual "the retry retains the opaque producer" retry reduced
         assertEqual "both proposals are independently checked" [sql, primary, retry] (take 3 tested)
+    , testCase "Stable config does not relax global barriers during slicing" $ do
+        let sql = "CREATE TABLE noise (x INT);SELECT frobnicate(1);"
+            proposal = "SELECT frobnicate(1);"
+            locate bytes = pure (if bytes == sql then Just (ResultStatement 2 1) else Nothing)
+            -- Isolate slicing: no group proposals, no audit, closure on the
+            -- fenced graph cannot shrink either, so only relaxed slicing
+            -- (unrestricted=True) can accept the cross-barrier proposal.
+            baseConfig =
+                (defaultReductionConfigFor SQLite)
+                    { reductionGroupProposals = False
+                    , reductionAudit = False
+                    }
+            run cfg = do
+                pool <- predicatePool (\candidate -> candidate == sql || candidate == proposal)
+                ReductionResult reduced _ <-
+                    reduceSQLWithResultSlicing locate (const (pure ())) cfg nullLogger pool sql
+                pure reduced
+        stable <- run baseConfig {reductionUnrestricted = False}
+        assertEqual "stable config keeps the fenced slice intact" sql stable
+        balanced <- run baseConfig {reductionUnrestricted = True}
+        assertEqual "unrestricted config accepts the relaxed slice" proposal balanced
     , testCase "Prefix slice cannot displace a smaller accepted seed" $ do
         let create = "CREATE TABLE t(x INT);"
             noise = "CREATE TABLE noise(x INT);"
@@ -263,7 +307,11 @@ checks =
                     , "DROP TABLE t;"
                     , "SELECT x FROM b.t;"
                     ]
-            config = (defaultReductionConfigFor PostgreSQL) {reductionSlicing = False}
+            config =
+                (defaultReductionConfigFor PostgreSQL)
+                    { reductionSlicing = False
+                    , reductionUnrestricted = True
+                    }
         parsed <- parseSQL (defaultParseOptions PostgreSQL) sql
         case parsed of
             Left err -> assertFailure (show err)
@@ -325,6 +373,7 @@ checks =
                 (defaultReductionConfigFor SQLite)
                     { reductionIntraStatement = False
                     , reductionUnrestricted = False
+                    , reductionAudit = False
                     }
         reduced <- reduceSQLWithConfig config nullLogger pool sql
         assertBool "keeps target vt1 drop" (BSC.isInfixOf "DROP TABLE vt1" reduced)
@@ -648,6 +697,7 @@ checks =
         let cfg =
                 (defaultReductionConfigFor SQLite)
                     { reductionGroupProposals = True
+                    , reductionUnrestricted = True
                     }
         ReductionResult out _ <-
             reduceSQLWithResultTrace lookupTrace (const (pure ())) cfg nullLogger pool sql

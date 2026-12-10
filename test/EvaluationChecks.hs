@@ -165,6 +165,7 @@ tests =
                         , reductionClosure = False
                         , reductionIntraStatement = True
                         , reductionUnrestricted = False
+                        , reductionAudit = False
                         }
                 action _ _ pool =
                     ReductionActionResult <$> reduceSQLWithConfig reducerConfig nullLogger pool initial <*> pure Nothing
@@ -199,6 +200,7 @@ tests =
                         , reductionClosure = False
                         , reductionIntraStatement = True
                         , reductionUnrestricted = False
+                        , reductionAudit = False
                         }
                 action _ _ pool =
                     ReductionActionResult <$> reduceSQLWithConfig reducerConfig nullLogger pool initial <*> pure Nothing
@@ -243,6 +245,7 @@ tests =
                         , reductionClosure = False
                         , reductionIntraStatement = True
                         , reductionUnrestricted = False
+                        , reductionAudit = False
                         }
                 action _ _ pool =
                     ReductionActionResult <$> reduceSQLWithConfig reducerConfig nullLogger pool initial <*> pure Nothing

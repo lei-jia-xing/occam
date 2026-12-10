@@ -1,5 +1,6 @@
 {
   "intra_statement": false,
   "statement_order": "bisect",
-  "strategy": "full"
+  "strategy": "full",
+  "unrestricted": true
 }

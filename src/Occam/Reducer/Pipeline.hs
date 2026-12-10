@@ -220,6 +220,7 @@ runSlicingAndGroupsPhase env initialSQL priorEvidence
                     observedTrace
             (afterSlice, sliceAnalysis, sliceRetained) <-
                 sliceWithAnalysis
+                    (reductionUnrestricted config)
                     (iterTracker env)
                     sliceCert
                     (iterLogger env)
@@ -398,7 +399,7 @@ runInterleaveStages env priorEvidence base
     | sameEvidenceBytes base priorEvidence =
         -- Prior evidence already confirms fixed point on these bytes.
         pure (base, priorEvidence)
-    | otherwise = case (reductionUnrestricted config, reductionIntraStatement config) of
+    | otherwise = case (reductionAudit config, reductionIntraStatement config) of
         (True, True) -> do
             (out, minimal) <- runInterleaveFixedPoint env 1 IntSet.empty base
             pure (out, Just (ReductionEvidence out minimal))

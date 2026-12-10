@@ -74,10 +74,15 @@ read-only graph.
 
 With a global fence and closure/unrestricted search enabled, `full` can try
 graph-free deletions first. If closure on an edgeless graph did not shrink
-the script, a duplicate unrestricted pass is skipped. `--no-unrestricted`
-also disables the `full` strategy's singleton audit; use `--strategy
-audit-only` for a standalone audit. `--strategy ddmin-only` defaults to
-`ranked`; `full` defaults to balanced deletion complements (`bisect`).
+the script, a duplicate unrestricted pass is skipped. `--unrestricted`
+(balanced tier, the default) also enables relaxed slicing: when the
+conservative slice cannot shrink under a global fence, the proposal graph
+drops global barriers and the oracle arbitrates. The singleton audit is
+independent of `--unrestricted` and runs in `full` either way; use
+`--strategy audit-only` for a standalone audit. `--strategy ddmin-only`
+defaults to `ranked`; `full` defaults to balanced deletion complements
+(`bisect`). Checked-in profiles mirror the tiers: `balanced` (the defaults)
+and `stable` (unrestricted fallback and relaxed slicing disabled).
 
 Syntax edits are off by default. When enabled, they visit clauses, lists,
 constraints, types, expressions and literals in that order. Committed

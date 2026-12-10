@@ -138,8 +138,13 @@ data SliceEnv = SliceEnv
     , seSQL :: !ByteString
     }
 
--- | Slice SQL statements using a precomputed dependency analysis.
+{- | Slice SQL statements using a precomputed dependency analysis. The
+relaxed graph (global barriers removed) is used only when
+@allowRelaxedBarriers@ holds; the caller ties it to the unrestricted
+fallback so disabling unrestricted also disables bulk barrier crossings.
+-}
 sliceWithAnalysis ::
+    Bool ->
     EarlyRejectTracker ->
     EarlyRejectCertifier ->
     Logger ->
@@ -148,13 +153,14 @@ sliceWithAnalysis ::
     Maybe ResultStatement ->
     ByteString ->
     IO (ByteString, Maybe SQLAnalysis, Maybe [Statement])
-sliceWithAnalysis tracker cert logger pool analysis observedResult sql =
+sliceWithAnalysis allowRelaxedBarriers tracker cert logger pool analysis observedResult sql =
     case seedTarget of
         Nothing -> keepSlice sql Nothing
         Just seedStatement -> do
             let (conservativeRetained, conservativeBytes) = sliceFor graph seedStatement
                 useRelaxed =
-                    BS.length conservativeBytes >= BS.length sql
+                    allowRelaxedBarriers
+                        && BS.length conservativeBytes >= BS.length sql
                         && graphHasGlobalBarrier graph
                         && isJust resultTarget
                 primary

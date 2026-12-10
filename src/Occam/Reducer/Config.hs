@@ -169,6 +169,7 @@ data ReductionConfig = ReductionConfig
     , reductionDeferRecursivePredicates :: !Bool
     , reductionAstBatching :: !Bool
     , reductionUnrestricted :: !Bool
+    , reductionAudit :: !Bool
     , reductionDialect :: !SQLDialect
     , reductionColumnMode :: !ColumnMode
     }
@@ -189,6 +190,7 @@ defaultReductionConfigFor dialect =
         , reductionDeferRecursivePredicates = True
         , reductionAstBatching = False
         , reductionUnrestricted = True
+        , reductionAudit = True
         , reductionDialect = dialect
         , reductionColumnMode = ColumnOff
         }

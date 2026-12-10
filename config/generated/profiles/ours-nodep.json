@@ -2,5 +2,6 @@
   "closure": false,
   "slicing": false,
   "statement_order": "bisect",
-  "strategy": "full"
+  "strategy": "full",
+  "unrestricted": true
 }

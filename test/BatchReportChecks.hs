@@ -577,7 +577,7 @@ tests =
                 ((\spec -> spec.occamDialect) <$> lookupDbmsSpec config "mariadb")
             assertEqual
                 "built-in profile names"
-                ["audit-only", "ddmin-only", "ours-s", "ours-si", "ours-full", "ours-nodep"]
+                ["audit-only", "ddmin-only", "stable", "balanced", "ours-s", "ours-si", "ours-full", "ours-nodep"]
                 (map (\profile -> profile.key) config.profiles)
             forM_ config.profiles \profile -> do
                 let key = T.unpack profile.key
