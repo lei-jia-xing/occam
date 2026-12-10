@@ -90,6 +90,7 @@ import Occam.Frontend.Semantics.Builtin (
 import Occam.Frontend.Semantics.Nested (isDmlStatement)
 import Occam.Frontend.Semantics.Pure (
     extractPathsFromFunctionArgs,
+    hasPostgreSQLPartialConflict,
     isEmptyClickHouseTuple,
     typeNameCoreRefs,
  )
@@ -186,9 +187,7 @@ visitInsert ins = do
     when (isJust (AST.insertWith ins)) (pushCteScope (AST.insertWith ins))
     traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.insertWith ins))
     let target@(L tblSpan tblName) = AST.insertTable ins
-        partialConflict =
-            ctxDialect ctx == PostgreSQL
-                && not (all (null . AST.assignmentPartialRoots . locValue) (AST.insertConflictAssignments ins))
+        partialConflict = hasPostgreSQLPartialConflict ctx (AST.insertConflictAssignments ins)
     unless partialConflict $
         recordRelationWith (relationRef ctx tblName) tblSpan 0 Nothing False
     traverse_ (visitLocatedExpr . AST.settingValue . locValue) (AST.insertSettings ins)

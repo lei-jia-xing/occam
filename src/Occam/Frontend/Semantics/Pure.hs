@@ -16,6 +16,7 @@ module Occam.Frontend.Semantics.Pure (
     collectAstTypeNames,
     typeNameCoreRefs,
     createViewPopulation,
+    hasPostgreSQLPartialConflict,
 ) where
 
 import Control.Monad (guard)
@@ -30,6 +31,7 @@ import Data.Text.Encoding qualified as TE
 import Occam.Core.Schema qualified as Core
 import Occam.Core.Semantics qualified as Core
 import Occam.Frontend.AST.DDL qualified as AST
+import Occam.Frontend.AST.DML qualified as AST
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
 import Occam.Frontend.Context (
@@ -60,6 +62,14 @@ createViewPopulation ctx cv
     | ctxDialect ctx == PostgreSQL && AST.createViewMaterialized cv =
         Just (if AST.createViewWithData cv == Just False then Core.ViewUnpopulated else Core.ViewPopulated)
     | otherwise = Nothing
+
+{- | True when PostgreSQL @ON CONFLICT ... DO UPDATE@ assignments use partial
+row targets, which make the INSERT target relation itself unsafe to record.
+-}
+hasPostgreSQLPartialConflict :: AnalysisContext -> [Located AST.Assignment] -> Bool
+hasPostgreSQLPartialConflict ctx assignments =
+    ctxDialect ctx == PostgreSQL
+        && not (all (null . AST.assignmentPartialRoots . locValue) assignments)
 
 -- | Classification of a table-valued function in @FROM@.
 data TableFunctionKind

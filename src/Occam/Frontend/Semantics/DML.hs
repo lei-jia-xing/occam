@@ -39,7 +39,7 @@ import Occam.Frontend.Context (
 import Occam.Frontend.Semantics.Expr (conflictExprColumns, duplicateExprColumns)
 import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps)
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
-import Occam.Frontend.Semantics.Pure (dedupPreserve, isValuesMarker)
+import Occam.Frontend.Semantics.Pure (dedupPreserve, hasPostgreSQLPartialConflict, isValuesMarker)
 import Occam.Frontend.Semantics.Query (
     RelationUse (..),
     TableSource (..),
@@ -239,9 +239,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
             Nothing -> appendFactBarriers [unknownDmlBarrier ctx tblSpan] baseFacts
             Just target ->
                 let conflictAssignments = AST.insertConflictAssignments ins
-                    partialConflict =
-                        ctxDialect ctx == PostgreSQL
-                            && not (all (null . AST.assignmentPartialRoots . locValue) conflictAssignments)
+                    partialConflict = hasPostgreSQLPartialConflict ctx conflictAssignments
                     -- Omit an unreferenced write target, but retain columns
                     -- and a composite old-row reference used in SET bounds.
                     reads0 =
