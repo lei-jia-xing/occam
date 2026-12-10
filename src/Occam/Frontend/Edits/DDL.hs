@@ -4,7 +4,7 @@ module Occam.Frontend.Edits.DDL (
     visitAlterStmt,
 ) where
 
-import Control.Monad (forM_, guard, unless, when)
+import Control.Monad (forM_, guard, when)
 import Data.ByteString qualified as BS
 import Data.Foldable (traverse_)
 import Data.Vector (Vector)
@@ -302,10 +302,11 @@ visitOpaqueEngine visitE (AST.OpaqueBody engineSp AST.OpaqueEngineExpression) = 
                 (ctxUnitTokens ctx)
     case findOrderByTail sigToks of
         Just tailToks
-            | not (V.null tailToks) ->
+            | Just (firstTok, _) <- V.uncons tailToks
+            , Just (_, lastTok) <- V.unsnoc tailToks ->
                 let profile = dialectProfile (ctxDialect ctx)
-                    !endOff = spanEnd (locSpan (V.last tailToks))
-                    parser = case locValue (V.head tailToks) of
+                    !endOff = spanEnd (locSpan lastTok)
+                    parser = case locValue firstTok of
                         TokLParen -> parseParenList parseExpr
                         _ -> (: []) <$> parseExpr
                  in case runParser profile tailToks endOff parseQuery parseStatement parser of
@@ -366,15 +367,22 @@ visitSqliteTriggerBody visitStmt (AST.OpaqueBody bodySp AST.OpaqueTriggerBody) =
                 (\t -> isSignificantToken t && spanStart (locSpan t) >= bStart && spanEnd (locSpan t) <= bEnd)
                 (ctxUnitTokens ctx)
         !n = V.length sigToks
-    when (n >= 2 && isWordCI "BEGIN" (V.head sigToks) && isWordCI "END" (V.last sigToks)) do
-        let innerToks = V.slice 1 (n - 2) sigToks
-            profile = dialectProfile SQLite
-        forM_ (splitTopLevelSemicolons innerToks) \stmtToks ->
-            unless (V.null stmtToks) do
-                let !endOff = spanEnd (locSpan (V.last stmtToks))
-                case runParser profile stmtToks endOff parseQuery parseStatement parseStatement of
-                    Right stmt -> visitStmt stmt
-                    Left _ -> pure ()
+    case (V.uncons sigToks, V.unsnoc sigToks) of
+        (Just (firstTok, _), Just (_, lastTok))
+            | n >= 2
+            , isWordCI "BEGIN" firstTok
+            , isWordCI "END" lastTok -> do
+                let innerToks = V.slice 1 (n - 2) sigToks
+                    profile = dialectProfile SQLite
+                forM_ (splitTopLevelSemicolons innerToks) \stmtToks ->
+                    case V.unsnoc stmtToks of
+                        Nothing -> pure ()
+                        Just (_, lastStmtTok) -> do
+                            let !endOff = spanEnd (locSpan lastStmtTok)
+                            case runParser profile stmtToks endOff parseQuery parseStatement parseStatement of
+                                Right stmt -> visitStmt stmt
+                                Left _ -> pure ()
+        _ -> pure ()
     where
         splitTopLevelSemicolons :: Vector SpannedToken -> [Vector SpannedToken]
         splitTopLevelSemicolons toks = go 0 0 (0 :: Int) []

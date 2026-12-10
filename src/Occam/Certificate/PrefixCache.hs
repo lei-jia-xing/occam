@@ -54,17 +54,18 @@ matchTrie = match 0
             match (consumed + 1) child rest
 
 insertTrie :: ByteString -> Maybe NativeFailure -> ByteTrie -> ByteTrie
-insertTrie bs evidence trie
-    | BS.null bs = TrieTerminal evidence
-    | otherwise = case trie of
-        TrieEmpty -> TrieEdge bs (TrieTerminal evidence)
-        terminal@TrieTerminal {} -> terminal
-        TrieEdge edge child -> insertEdge bs evidence edge child
-        TrieBranch children ->
-            TrieBranch (IntMap.alter (Just . insertChild) (fromIntegral (BS.head bs)) children)
+insertTrie bs evidence trie =
+    case BS.uncons bs of
+        Nothing -> TrieTerminal evidence
+        Just (byte, rest) -> case trie of
+            TrieEmpty -> TrieEdge bs (TrieTerminal evidence)
+            terminal@TrieTerminal {} -> terminal
+            TrieEdge edge child -> insertEdge bs evidence edge child
+            TrieBranch children ->
+                TrieBranch (IntMap.alter (Just . insertChild rest) (fromIntegral byte) children)
     where
-        insertChild Nothing = makeEdge (BS.tail bs) (TrieTerminal evidence)
-        insertChild (Just child) = insertTrie (BS.tail bs) evidence child
+        insertChild rest Nothing = makeEdge rest (TrieTerminal evidence)
+        insertChild rest (Just child) = insertTrie rest evidence child
 
 insertEdge :: ByteString -> Maybe NativeFailure -> ByteString -> ByteTrie -> ByteTrie
 insertEdge bs evidence edge child
@@ -77,12 +78,15 @@ insertEdge bs evidence edge child
         common = BS.take commonLen edge
         newRest = BS.drop commonLen bs
         oldRest = BS.drop commonLen edge
-        branch =
-            TrieBranch $
-                IntMap.fromList
-                    [ (fromIntegral (BS.head newRest), makeEdge (BS.tail newRest) (TrieTerminal evidence))
-                    , (fromIntegral (BS.head oldRest), makeEdge (BS.tail oldRest) child)
-                    ]
+        branch = case (BS.uncons newRest, BS.uncons oldRest) of
+            (Just (newByte, newRest'), Just (oldByte, oldRest')) ->
+                TrieBranch $
+                    IntMap.fromList
+                        [ (fromIntegral newByte, makeEdge newRest' (TrieTerminal evidence))
+                        , (fromIntegral oldByte, makeEdge oldRest' child)
+                        ]
+            -- The guards above ensure both remainders are non-empty.
+            _ -> TrieEdge common (TrieTerminal evidence)
 
 makeEdge :: ByteString -> ByteTrie -> ByteTrie
 makeEdge rest child

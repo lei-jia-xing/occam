@@ -1322,10 +1322,11 @@ parseClickHouseParameterType = withLocated do
             , "INFINITY"
             , "NAN"
             ]
-        plainTypeWord raw =
-            not (BS.null raw)
-                && not (isDigit (BS.head raw))
-                && BS.all (\b -> isDigit b || b == 36 || b == 95 || b >= 65 && b <= 90 || b >= 97 && b <= 122) raw
+        plainTypeWord raw = case BS.uncons raw of
+            Nothing -> False
+            Just (firstB, _) ->
+                not (isDigit firstB)
+                    && BS.all (\b -> isDigit b || b == 36 || b == 95 || b >= 65 && b <= 90 || b >= 97 && b <= 122) raw
         isDigit b = b >= 48 && b <= 57
 
 parseClickHouseParameterTypeArg :: Bool -> P (Located TypeArg)

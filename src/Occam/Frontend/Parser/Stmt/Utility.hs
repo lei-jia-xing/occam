@@ -360,13 +360,13 @@ parseVacuumOptions = do
                     Just (Right _) -> True
             pure (nameU, valEnabled)
         unquoteStringLiteral :: ByteString -> ByteString
-        unquoteStringLiteral raw
-            | BS.length raw >= 2
-            , let firstB = BS.head raw
-                  lastB = BS.last raw
-            , (firstB == 39 && lastB == 39) || (firstB == 34 && lastB == 34) =
-                BS.take (BS.length raw - 2) (BS.drop 1 raw)
-            | otherwise = raw
+        unquoteStringLiteral raw =
+            case (BS.uncons raw, BS.unsnoc raw) of
+                (Just (firstB, _), Just (_, lastB))
+                    | BS.length raw >= 2
+                    , (firstB == 39 && lastB == 39) || (firstB == 34 && lastB == 34) ->
+                        BS.take (BS.length raw - 2) (BS.drop 1 raw)
+                _ -> raw
         mergeOpt (full, freeze, verbose, analyzeOpt) (optName, enabled)
             | asciiEqCI "FULL" optName = (enabled, freeze, verbose, analyzeOpt)
             | asciiEqCI "FREEZE" optName = (full, enabled, verbose, analyzeOpt)
