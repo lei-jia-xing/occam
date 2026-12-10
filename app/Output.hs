@@ -449,7 +449,8 @@ statementLabel stmt =
 statementPreview :: Statement -> T.Text
 statementPreview stmt =
     let preview = T.unwords (T.words (TE.decodeUtf8With lenientDecode (stmtRaw stmt)))
-     in displayText (T.take 96 preview <> if T.length preview > 96 then "…" else "")
+        (prefix, suffix) = T.splitAt 96 preview
+     in displayText (prefix <> if T.null suffix then "" else "…")
 
 displayText :: T.Text -> T.Text
 displayText = T.map (\c -> if isControl c || generalCategory c == Format then '�' else c)
