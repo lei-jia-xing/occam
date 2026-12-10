@@ -15,8 +15,6 @@ import Control.Applicative ((<|>))
 import Control.Monad (guard)
 import Control.Monad.ST (runST)
 import Data.ByteString (ByteString)
-import Data.ByteString qualified as BS
-import Data.ByteString.Unsafe qualified as BSU
 import Data.IntMap.Strict qualified as IntMap
 import Data.Map.Lazy qualified as Map
 import Data.Maybe (catMaybes, isJust, listToMaybe, mapMaybe)
@@ -24,7 +22,6 @@ import Data.Text (Text)
 import Data.Vector (Vector)
 import Data.Vector qualified as V
 import Data.Vector.Mutable qualified as MV
-import Data.Word (Word8)
 import Occam.Facts (EditTier (..), ParserEdit (..), ParserEditCategory (..))
 import Occam.Frontend.AST.DDL qualified as AST
 import Occam.Frontend.AST.DML qualified as AST
@@ -35,7 +32,13 @@ import Occam.Frontend.Context (
     unwrapExplainAnalyze,
  )
 import Occam.Frontend.Lexer (SpannedToken, Token (..), isTriviaToken)
-import Occam.Frontend.Span (ByteSpan (..), Located (..))
+import Occam.Frontend.Span (
+    ByteSpan (..),
+    Located (..),
+    followingWhitespace,
+    partitionPoint,
+    precedingWhitespace,
+ )
 
 -- | Token and delimiter-navigation metadata for one lexer token.
 data TokenEntry = TokenEntry
@@ -226,16 +229,6 @@ commaDeleteSpans tokens spans =
 -- Token navigation helpers
 -- ---------------------------------------------------------------------------
 
-partitionPoint :: (TokenEntry -> Bool) -> TokenTable -> Int
-partitionPoint predicate vec = go 0 (V.length vec)
-    where
-        go !lo !hi
-            | lo >= hi = lo
-            | predicate (V.unsafeIndex vec mid) = go (mid + 1) hi
-            | otherwise = go lo mid
-            where
-                !mid = lo + ((hi - lo) `div` 2)
-
 enclosingParentheses :: TokenTable -> Int -> Int -> Maybe (Int, Int)
 enclosingParentheses tokens start end =
     foldl' (\_ bounds -> Just bounds) Nothing (containingParentheses tokens start end)
@@ -332,24 +325,3 @@ findComma tokens start end = go initialIndex
 
         afterParenthesis parenEnd =
             partitionPoint (\entry -> spanEnd (teSpan entry) <= parenEnd) tokens
-
-precedingWhitespace :: ByteString -> Int -> Int
-precedingWhitespace source = go
-    where
-        !len = BS.length source
-        go !pos
-            | pos <= 0 || pos > len = pos
-            | isAsciiSpace (BSU.unsafeIndex source (pos - 1)) = go (pos - 1)
-            | otherwise = pos
-
-followingWhitespace :: ByteString -> Int -> Int
-followingWhitespace source = go
-    where
-        !len = BS.length source
-        go !pos
-            | pos >= len = pos
-            | isAsciiSpace (BSU.unsafeIndex source pos) = go (pos + 1)
-            | otherwise = pos
-
-isAsciiSpace :: Word8 -> Bool
-isAsciiSpace w = w == 32 || w == 9 || w == 13 || w == 10

@@ -45,7 +45,6 @@ import Data.Maybe (isNothing)
 import Data.Vector (Vector)
 import Data.Vector qualified as V
 import Data.Vector.Mutable qualified as MV
-import Data.Word (Word8)
 import Occam.Frontend.Lexer (
     SpannedToken,
     Token (..),
@@ -53,7 +52,13 @@ import Occam.Frontend.Lexer (
     asciiEqCI,
     isTriviaToken,
  )
-import Occam.Frontend.Span (ByteSpan (..), Located (..))
+import Occam.Frontend.Span (
+    ByteSpan (..),
+    Located (..),
+    isAsciiSpace,
+    partitionPoint,
+    precedingWhitespace,
+ )
 
 {- | Precomputed token vector and matching parenthesis spans for a statement unit.
 
@@ -120,25 +125,12 @@ buildTokenIndex shift rawTokens =
 -- Whitespace boundary helpers
 -- ---------------------------------------------------------------------------
 
--- | True for ASCII space, tab, carriage return, or line feed.
-{-# INLINE isAsciiSpace #-}
-isAsciiSpace :: Word8 -> Bool
-isAsciiSpace b = b == 32 || b == 9 || b == 13 || b == 10
-
 -- | Step back over a single preceding ASCII whitespace character (or @\\r\\n@ pair).
 precedingSpace :: ByteString -> Int -> Int
 precedingSpace src start
     | start >= 2 && BS.index src (start - 2) == 13 && BS.index src (start - 1) == 10 = start - 2
     | start > 0 && isAsciiSpace (BS.index src (start - 1)) = start - 1
     | otherwise = start
-
--- | Step back over all immediately preceding ASCII whitespace characters.
-precedingWhitespace :: ByteString -> Int -> Int
-precedingWhitespace src = go
-    where
-        go !pos
-            | pos > 0 && isAsciiSpace (BS.index src (pos - 1)) = go (pos - 1)
-            | otherwise = pos
 
 -- ---------------------------------------------------------------------------
 -- Token predicates
@@ -164,19 +156,6 @@ isCommaToken _ = False
 -- ---------------------------------------------------------------------------
 -- Binary search & scanning primitives
 -- ---------------------------------------------------------------------------
-
-{- | First index @i@ in @[0, V.length vec]@ where @predicate (vec ! i)@ is 'False'.
-Requires @predicate@ to be monotone (@True@ prefix followed by @False@ suffix).
--}
-partitionPoint :: (SpannedToken -> Bool) -> Vector SpannedToken -> Int
-partitionPoint p vec = go 0 (V.length vec)
-    where
-        go !lo !hi
-            | lo >= hi = lo
-            | p (V.unsafeIndex vec mid) = go (mid + 1) hi
-            | otherwise = go lo mid
-            where
-                !mid = lo + ((hi - lo) `div` 2)
 
 -- | Next non-trivia token at or after @startIdx@ whose start offset is strictly below @scopeEnd@.
 nextSignificant :: TokenIndex -> Int -> Int -> Maybe (Int, SpannedToken)

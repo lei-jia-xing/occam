@@ -15,6 +15,10 @@ module Occam.Frontend.Span (
     sliceSpan,
     unsafeSliceSpan,
     validateUtf8,
+    isAsciiSpace,
+    precedingWhitespace,
+    followingWhitespace,
+    partitionPoint,
 ) where
 
 import Control.Monad (guard)
@@ -23,6 +27,9 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Unsafe qualified as BSU
 import Data.Data (Data)
+import Data.Vector (Vector)
+import Data.Vector qualified as V
+import Data.Word (Word8)
 import Occam.Core.Types (Span (..))
 
 -- | Half-open 0-based UTF-8 byte range @[spanStart, spanEnd)@.
@@ -143,3 +150,47 @@ validateUtf8 bs = go 0
                 need !width cond
                     | i + width <= len && cond = go (i + width)
                     | otherwise = Left i
+
+-- ---------------------------------------------------------------------------
+-- ASCII whitespace scanning over source bytes
+-- ---------------------------------------------------------------------------
+
+-- | True for ASCII space, tab, carriage return, or line feed.
+{-# INLINE isAsciiSpace #-}
+isAsciiSpace :: Word8 -> Bool
+isAsciiSpace b = b == 32 || b == 9 || b == 13 || b == 10
+
+{- | Step back over all immediately preceding ASCII whitespace characters.
+Out-of-range positions are returned unchanged.
+-}
+precedingWhitespace :: ByteString -> Int -> Int
+precedingWhitespace source = go
+    where
+        !len = BS.length source
+        go !pos
+            | pos <= 0 || pos > len = pos
+            | isAsciiSpace (BSU.unsafeIndex source (pos - 1)) = go (pos - 1)
+            | otherwise = pos
+
+-- | Step forward over all immediately following ASCII whitespace characters.
+followingWhitespace :: ByteString -> Int -> Int
+followingWhitespace source = go
+    where
+        !len = BS.length source
+        go !pos
+            | pos >= len = pos
+            | isAsciiSpace (BSU.unsafeIndex source pos) = go (pos + 1)
+            | otherwise = pos
+
+{- | First index @i@ in @[0, V.length vec]@ where @predicate (vec ! i)@ is 'False'.
+Requires @predicate@ to be monotone (@True@ prefix followed by @False@ suffix).
+-}
+partitionPoint :: (a -> Bool) -> Vector a -> Int
+partitionPoint p vec = go 0 (V.length vec)
+    where
+        go !lo !hi
+            | lo >= hi = lo
+            | p (V.unsafeIndex vec mid) = go (mid + 1) hi
+            | otherwise = go lo mid
+            where
+                !mid = lo + ((hi - lo) `div` 2)
