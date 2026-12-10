@@ -125,15 +125,19 @@ rawOptionsParser =
                     <> action "file"
                 )
             )
-        <*> switchSpecified
+        <*> switchSpecifiedBoth
             "result-oracle"
+            "no-result-oracle"
             Nothing
             "Preserve query results with SQLite or DuckDB"
+            "Disable the result oracle"
             (getSpecified (rawResultOracle defaultRawOptions))
-        <*> switchSpecified
+        <*> switchSpecifiedBoth
             "in-place"
+            "no-in-place"
             (Just 'i')
             "Replace input after validation. Keep a .bak backup."
+            "Disable in-place replacement"
             (getSpecified (rawInPlace defaultRawOptions))
         <*> optional
             ( strOption
@@ -189,15 +193,19 @@ rawOptionsParser =
                 <> completeWith ["text", "json"]
             )
             (rawLogFormat defaultRawOptions)
-        <*> switchSpecified
+        <*> switchSpecifiedBoth
             "verbose"
+            "no-verbose"
             Nothing
-            "Show debug logs and progress"
+            "Show debug logs and progress (implies --log-level debug)"
+            "Disable verbose logging"
             (getSpecified (rawVerbose defaultRawOptions))
-        <*> switchSpecified
+        <*> switchSpecifiedBoth
             "quiet"
+            "no-quiet"
             (Just 'q')
-            "Show errors only"
+            "Show errors only (implies --log-level error)"
+            "Disable quiet mode"
             (getSpecified (rawQuiet defaultRawOptions))
         <*> optionSpecified
             (eitherReader (configReader parseColorMode))
@@ -211,7 +219,6 @@ rawOptionsParser =
             ( option
                 auto
                 ( long "budget"
-                    <> long "time-limit"
                     <> metavar "SECONDS"
                     <> help "Total time limit, including oracle checks"
                 )
@@ -220,7 +227,6 @@ rawOptionsParser =
             ( option
                 auto
                 ( long "max-oracle-executions"
-                    <> long "max-evals"
                     <> metavar "N"
                     <> help "Maximum uncached oracle attempts"
                 )
@@ -236,31 +242,35 @@ rawOptionsParser =
         <*> toggleSpecified
             "slicing"
             "no-slicing"
-            "dependency slicing"
+            "dependency slicing (default: on; full strategy only)"
             (getSpecified (rawSlicing defaultRawOptions))
         <*> toggleSpecified
             "closure"
             "no-closure"
-            "dependency closure"
+            "dependency closure (default: on; full strategy only)"
             (getSpecified (rawClosure defaultRawOptions))
         <*> toggleSpecified
             "intra-statement"
             "no-intra-statement"
-            "intra-statement reductions"
+            "intra-statement reductions (default: off)"
             (getSpecified (rawIntraStatement defaultRawOptions))
         <*> statementOrderParser
         <*> toggleSpecified
             "ast-batching"
             "no-ast-batching"
-            "independent AST edit batching (requires --intra-statement)"
+            "independent AST edit batching (default: off; requires --intra-statement)"
             (getSpecified (rawAstBatching defaultRawOptions))
         <*> columnModeParser
         <*> toggleSpecified
             "unrestricted"
             "no-unrestricted"
-            "unrestricted fallback search and relaxed (barrier-ignoring) slicing"
+            "unrestricted fallback search and relaxed (barrier-ignoring) slicing (default: on; full strategy only)"
             (getSpecified (rawUnrestricted defaultRawOptions))
-        <*> toggleSpecified "cache" "no-cache" "candidate caching" (getSpecified (rawCache defaultRawOptions))
+        <*> toggleSpecified
+            "cache"
+            "no-cache"
+            "candidate caching (default: on)"
+            (getSpecified (rawCache defaultRawOptions))
         <*> optional
             ( option
                 (eitherReader (configReader parseSQLDialectConfig))
@@ -311,17 +321,23 @@ dumpDepsParser =
                 <> metavar "reduced|full"
                 <> help
                     "Write the static dependency graph to stdout as Graphviz DOT (reduced edges by default, full for every edge); run no oracle"
+                <> completeWith ["reduced", "full"]
         flagMods =
             long "dump-deps"
-                <> help
-                    "Write the static dependency graph to stdout as Graphviz DOT (reduced edges by default, full for every edge); run no oracle"
+                <> internal
 
 optionSpecified :: ReadM a -> Mod OptionFields (Specified a) -> Specified a -> Parser (Specified a)
 optionSpecified reader mods def = option (Explicit <$> reader) mods <|> pure def
 
-switchSpecified :: String -> Maybe Char -> String -> Bool -> Parser (Specified Bool)
-switchSpecified flagName mShort desc def =
-    flag' (Explicit True) (long flagName <> maybe mempty short mShort <> help desc)
+{- | Boolean switch accepting both the positive form and its symmetric
+@--no-...@ form,
+so a config-file @true@ can be turned off from the CLI.
+-}
+switchSpecifiedBoth ::
+    String -> String -> Maybe Char -> String -> String -> Bool -> Parser (Specified Bool)
+switchSpecifiedBoth enableName disableName mShort desc disableDesc def =
+    flag' (Explicit True) (long enableName <> maybe mempty short mShort <> help desc)
+        <|> flag' (Explicit False) (long disableName <> help disableDesc)
         <|> pure (Default def)
 
 toggleSpecified :: String -> String -> String -> Bool -> Parser (Specified Bool)
@@ -337,7 +353,7 @@ statementOrderParser =
         ( long "statement-order"
             <> metavar "ORDER"
             <> help
-                "Statement search order: bisect (default for full), ranked, byte-weighted, complement-first, or subset-first"
+                "Statement search order: bisect (default for full), ranked (default otherwise), byte-weighted, complement-first, or subset-first"
             <> completeWith
                 ["ranked", "byte-weighted", "complement-first", "subset-first", "bisect"]
         )

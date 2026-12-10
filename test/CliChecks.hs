@@ -932,6 +932,16 @@ tests =
                 ["INPUT.sql", "-c,--oracle", "-o,--out"]
                 (map (takeWhile (/= ' ') . dropWhile (== ' ')) (take 3 (drop 3 (lines helpOut))))
             assertBool "missing dialect list pointer" ("See --list-dialects" `isInfixOf` helpOut)
+            assertBool "removed --time-limit alias leaked into help" (not ("time-limit" `isInfixOf` helpOut))
+            assertBool "removed --max-evals alias leaked into help" (not ("max-evals" `isInfixOf` helpOut))
+            assertBool
+                "symmetric --no-result-oracle switch missing from help"
+                ("--no-result-oracle" `isInfixOf` helpOut)
+            assertBool "symmetric --no-verbose switch missing from help" ("--no-verbose" `isInfixOf` helpOut)
+            assertEqual
+                "--dump-deps appears once in help"
+                1
+                (length [() | row <- lines helpOut, "--dump-deps" `isPrefixOf` dropWhile (== ' ') row])
             (listCode, dialects, _) <- runOccamCLI ["--list-dialects"]
             assertEqual "dialect list must exit zero" ExitSuccess listCode
             mapM_
@@ -1487,6 +1497,27 @@ tests =
                 case eitherDecodeStrict' encoded :: Either String CliStats of
                     Left err -> assertFailure ("stats decode failed: " ++ err)
                     Right stats -> assertEqual "CLI --strategy must override config" "ddmin-only" (cliStrategy stats)
+        , testCase "--no-result-oracle overrides a config-file true" $
+            withCLIInput "SELECT 1;\nSELECT 2;\n" $ \input outFile -> do
+                withCLIInput "{\"result_oracle\": true}" $ \cfg _ -> do
+                    (code, _, err) <-
+                        runOccamCLI
+                            [ input
+                            , "-d"
+                            , "sqlite"
+                            , "--config"
+                            , cfg
+                            , "--no-result-oracle"
+                            , "-c"
+                            , "exit 0"
+                            , "--out"
+                            , outFile
+                            , "--quiet"
+                            , "--no-verbose"
+                            ]
+                    assertEqual ("--no-result-oracle override failed: " ++ err) ExitSuccess code
+                    exists <- doesFileExist outFile
+                    assertBool "external oracle ran after override" exists
         , testCase "--config rejects unknown keys, internal conflicts, and missing files" $
             withCLIInput "SELECT 1;" $ \input outFile -> do
                 (badFileCode, _, badFileErr) <-
