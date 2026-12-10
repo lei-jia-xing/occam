@@ -64,7 +64,6 @@ foreign import ccall "windows.h GetProcAddress"
 import System.Posix.DynamicLinker (
     DL,
     RTLDFlags (..),
-    dlclose,
     dlopen,
     dlsym,
  )
@@ -263,6 +262,16 @@ findDuckDBLibPath =
             <|> MaybeT (lookupEnv "DUCKDB_LIB_PATH")
             <|> MaybeT findSystemDuckDBLib
 
+#if !defined(mingw32_HOST_OS)
+-- | Handle from the bare-name availability probe, kept mapped for the whole
+-- process. Unloading libduckdb runs its C++ static destructors; a later
+-- 'dlopen' re-initialises already-destroyed globals, and the destructors run
+-- a second time at process exit, crashing inside libduckdb.
+{-# NOINLINE duckdbProbeHandle #-}
+duckdbProbeHandle :: IORef (Maybe DL)
+duckdbProbeHandle = unsafePerformIO (newIORef Nothing)
+#endif
+
 findSystemDuckDBLib :: IO (Maybe FilePath)
 #if defined(mingw32_HOST_OS)
 findSystemDuckDBLib = do
@@ -272,7 +281,7 @@ findSystemDuckDBLib = do
     mBare <- try (dlopen "libduckdb.dylib" [RTLD_LAZY]) :: IO (Either SomeException DL)
     case mBare of
         Right dl -> do
-            dlclose dl
+            writeIORef duckdbProbeHandle (Just dl)
             pure (Just "libduckdb.dylib")
         Left _ -> pure Nothing
 #else
@@ -285,7 +294,7 @@ findSystemDuckDBLib =
     tryBareLib = MaybeT do
         mBare <- try (dlopen "libduckdb.so" [RTLD_LAZY]) :: IO (Either SomeException DL)
         case mBare of
-            Right dl -> dlclose dl >> pure (Just "libduckdb.so")
+            Right dl -> writeIORef duckdbProbeHandle (Just dl) >> pure (Just "libduckdb.so")
             Left _ -> pure Nothing
     findInNixStore = do
         let nixStore = "/nix/store"
