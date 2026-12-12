@@ -15,6 +15,7 @@ module Occam.Frontend.Parser.Core (
     ParsedScript (..),
 
     -- * Parser monad and hooks
+    QueryContext (..),
     StatementContext (..),
     PState (..),
     P,
@@ -107,7 +108,7 @@ module Occam.Frontend.Parser.Core (
     parseOpaqueUntil,
 ) where
 
-import Control.Monad (guard, join, when)
+import Control.Monad (guard, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (ContT (..), evalContT)
 import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
@@ -170,6 +171,12 @@ newtype ParsedScript = ParsedScript
 -- Parser monad and hooks
 -- ---------------------------------------------------------------------------
 
+{- | Extra parentheses can belong to a scalar expression or FROM source
+even when the dialect disallows a parenthesized query on its own.
+-}
+data QueryContext = RequiredQuery | WrappedOperand
+    deriving (Eq)
+
 -- | A CTE can narrow the available statements, even after an inner WITH.
 data StatementContext = GeneralStatement | InCteBody
     deriving (Eq)
@@ -182,7 +189,7 @@ data PState = PState
     , psPos :: !Int
     , psEndOffset :: !Int
     , psSubqueryDepth :: !Int
-    , psParseQuery :: P (Located Query)
+    , psParseQuery :: QueryContext -> P (Located Query)
     , psParseStatement :: StatementContext -> P (Located Statement)
     }
 
@@ -194,7 +201,7 @@ runParser ::
     DialectProfile ->
     Vector SpannedToken ->
     Int ->
-    P (Located Query) ->
+    (QueryContext -> P (Located Query)) ->
     (StatementContext -> P (Located Statement)) ->
     P a ->
     Either ParseError a
@@ -210,9 +217,9 @@ inSubqueryP action = do
     modify' (\s -> s {psSubqueryDepth = prevDepth})
     pure result
 
--- | Re-enter the query parser (used for subqueries and CTE hooks).
-parseQueryHook :: P (Located Query)
-parseQueryHook = inSubqueryP (join (gets psParseQuery))
+-- | Re-enter the query parser at a subquery boundary.
+parseQueryHook :: QueryContext -> P (Located Query)
+parseQueryHook context = inSubqueryP (gets psParseQuery >>= ($ context))
 
 -- | Re-enter the general statement parser, e.g. for EXPLAIN.
 parseStatementHook :: P (Located Statement)

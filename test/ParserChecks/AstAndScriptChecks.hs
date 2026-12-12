@@ -4426,6 +4426,37 @@ expressionAndSetRegressions =
                         assertSlice sql rightSp "SELECT 2"
                     other -> assertFailure ("expected INTERSECT with a left UNION, got " <> show other)
                 other -> assertFailure ("expected SELECT, got " <> show other)
+        , testCase "a grouped first arm keeps the WITH list on the outer query" $ do
+            let sql = "WITH q AS (SELECT 3 AS a) (SELECT a FROM q) UNION ALL SELECT 2;"
+            forM_ [postgresqlProfile, duckdbProfile, mysqlProfile, mariadbProfile] $ \profile -> do
+                parseSingle profile sql >>= \case
+                    L _ (StatementQuery (L _ q))
+                        | Just clause <- queryWith q
+                        , QueryBodySet SetUnion SetAll (L arm (QueryBodyParen (L _ first))) _ <- locValue (queryBody q) -> do
+                            assertSlice sql (locSpan clause) "WITH q AS (SELECT 3 AS a)"
+                            assertSlice sql arm "(SELECT a FROM q)"
+                            assertEqual "no duplicated WITH" Nothing (queryWith first)
+                    other -> assertFailure (show other)
+                _ <- parseSingle profile "WITH p AS (WITH q AS (SELECT 3 AS a) (SELECT a FROM q)) SELECT * FROM p;"
+                pure ()
+            forM_ [sqliteProfile, clickhouseProfile] $ \profile ->
+                case parseScript profile sql of
+                    Left err -> assertSlice sql (parseErrorSpan err) "("
+                    Right parsed -> assertFailure (show parsed)
+        , testCase "SQLite rejects parentheses in query-only positions" $ do
+            forM_
+                [ "(SELECT 1);"
+                , "WITH p AS ((SELECT 1)) SELECT * FROM p;"
+                , "WITH p AS ((VALUES (1))) SELECT * FROM p;"
+                , "CREATE TABLE t AS (SELECT 1);"
+                , "CREATE VIEW v AS (SELECT 1);"
+                , "INSERT INTO t (SELECT 1);"
+                , "SELECT EXISTS((SELECT 1));"
+                , "SELECT (WITH q AS (SELECT 3 AS a) (SELECT a FROM q));"
+                ]
+                $ \sql -> case parseScript sqliteProfile sql of
+                    Left err -> assertSlice sql (parseErrorSpan err) "("
+                    Right parsed -> assertFailure (show parsed)
         , testCase "SQLite rejects parenthesized compound operands and tails after VALUES" $ do
             forM_
                 [ ("SELECT 1 UNION (SELECT 2);", "(")
@@ -4457,6 +4488,8 @@ expressionAndSetRegressions =
                 , "SELECT 1 UNION SELECT * FROM (SELECT 2);"
                 , "SELECT * FROM ((SELECT 1));"
                 , "SELECT ((SELECT 1));"
+                , "SELECT 2 IN ((SELECT 1 UNION ALL SELECT 2));"
+                , "WITH q AS (SELECT 1) SELECT ((SELECT * FROM q));"
                 ]
                 $ \query -> do
                     _ <- parseSingle sqliteProfile query

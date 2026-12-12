@@ -10,6 +10,7 @@ Upstream docs & tag-pinned sources:
 -}
 module Occam.Frontend.Parser.Query (
     parseQuery,
+    parseQueryIn,
     parseQueryRest,
     parseOptionalWith,
     parseFromClause,
@@ -160,14 +161,27 @@ parseMaterializedHint = evalContT do
 
 -- | Parse a complete query, including an optional WITH clause.
 parseQuery :: P (Located Query)
-parseQuery = do
+parseQuery = parseQueryIn RequiredQuery
+
+-- | Parse a query in the position supplied by the enclosing production.
+parseQueryIn :: QueryContext -> P (Located Query)
+parseQueryIn context = do
     start <- currentSpan
     mWith <- parseOptionalWith
-    parseQueryRest start mWith
+    parseQueryRest context start mWith
 
--- | Parse a query body and tail after an already-parsed optional WITH clause.
-parseQueryRest :: ByteSpan -> Maybe (Located WithClause) -> P (Located Query)
-parseQueryRest start mWith = do
+-- | Parse the body and tail after an already-parsed optional WITH clause.
+parseQueryRest :: QueryContext -> ByteSpan -> Maybe (Located WithClause) -> P (Located Query)
+parseQueryRest context start mWith = do
+    peekTok >>= \case
+        Just (L sp TokLParen)
+            | isJust mWith ->
+                void (requireSupport (qryGroupedAfterWith . gramQuery) sp "a parenthesized query after WITH")
+            | context == RequiredQuery -> do
+                style <- asksGrammar (qrySetOperationStyle . gramQuery)
+                when (style == SetOperationsSQLite) $
+                    unexpectedHere "SQLite requires SELECT or VALUES at the start of a query"
+        _ -> pure ()
     body <- parseQueryBody
     tailInfo <- parseQueryTail (locValue body)
     bodyWithInto <- case queryTailInto tailInfo of
@@ -259,7 +273,7 @@ parseQueryPrimary = evalContT do
         locatedSpanning (locSpan tok) (QueryBodyFrom core)
     lift do
         peekToken >>= \case
-            Just TokLParen -> withLocated (QueryBodyParen <$> inParens parseQuery)
+            Just TokLParen -> withLocated (QueryBodyParen <$> inParens (parseQueryIn WrappedOperand))
             _ -> unexpectedHere "expected SELECT, VALUES, TABLE, or a parenthesized query"
 
 -- | Parse @VALUES@ rows; MySQL requires @ROW(...)@, other dialects use parentheses.
@@ -570,7 +584,7 @@ parseTableSourceBase context mode =
         Just (L _ TokLParen) -> withLocated $ inParens do
             isQuery <- queryStartsAt 0
             if isQuery
-                then TableSourceSubquery <$> inSubqueryP parseQuery
+                then TableSourceSubquery <$> inSubqueryP (parseQueryIn WrappedOperand)
                 else do
                     when requiresQueryOrFunction $
                         unexpectedHere "expected a query inside parentheses after LATERAL"

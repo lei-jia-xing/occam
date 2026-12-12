@@ -128,6 +128,7 @@ postgresqlGrammar =
         , gramQuery =
             (gramQuery defaultBaseGrammar)
                 { qryStandaloneTable = Native
+                , qryGroupedAfterWith = Native
                 , qryDistinctOn = Native
                 , qryGroupingSetsCubeRollup = Native
                 , qryGroupByQuantifier = Native

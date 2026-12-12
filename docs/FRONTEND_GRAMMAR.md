@@ -67,6 +67,11 @@ span-annotated AST; it does not execute SQL or model catalog state.
   expression, and preserves a unit containing `||` as opaque if its mode is
   unknown (for example, after a dynamic SET or executable comment). This
   does not change lexing or model other mode-dependent grammar.
+- PostgreSQL, DuckDB, MySQL and MariaDB allow a grouped first query after
+  `WITH`: `WITH q AS (SELECT 1) (SELECT * FROM q) UNION ALL SELECT 2`.
+  The CTE belongs to the whole query, not just the first arm.
+  SQLite rejects a bare `(SELECT 1)` or `AS ((SELECT 1))` in a CTE, but
+  accepts outer parentheses in `SELECT ((SELECT 1))` and `FROM ((SELECT 1))`.
 - A write **inside** a CTE is distinct from one **after** the WITH list.
   [PostgreSQL](https://www.postgresql.org/docs/18/queries-with.html#QUERIES-WITH-MODIFYING)
   and [DuckDB 2.0](https://duckdb.org/docs/2.0/sql/query_syntax/with) accept

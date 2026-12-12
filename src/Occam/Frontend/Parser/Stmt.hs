@@ -15,7 +15,7 @@ module Occam.Frontend.Parser.Stmt (
 import Control.Monad (unless, when)
 import Data.ByteString (ByteString)
 import Data.Foldable (find)
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Occam.Frontend.AST.Query (WithClause)
 import Occam.Frontend.AST.Statement
@@ -87,9 +87,8 @@ parseStatement context = do
     case mt of
         Nothing -> unexpectedHere "expected a statement"
         Just (L sp tok)
-            | Just w <- headWordOf tok
-            , wordIn ["SELECT", "VALUES", "TABLE", "FROM"] w ->
-                rewrap StatementQuery <$> parseQueryRest start mWith
+            | tok == TokLParen || maybe False (wordIn ["SELECT", "VALUES", "TABLE", "FROM"]) (headWordOf tok) ->
+                rewrap StatementQuery <$> parseQueryRest RequiredQuery start mWith
             | Just w <- headWordOf tok
             , asciiEqCI "INSERT" w ->
                 withDml context mWith WithInsert sp "INSERT" $
@@ -106,9 +105,6 @@ parseStatement context = do
             , asciiEqCI "MERGE" w ->
                 withDml context mWith WithMerge sp "MERGE" $
                     rewrap StatementMerge <$> parseMergeFrom start mWith
-            | TokLParen <- tok
-            , isNothing mWith ->
-                rewrap StatementQuery <$> parseQueryRest start Nothing
             | Just w <- headWordOf tok
             , asciiEqCI "REPLACE" w -> do
                 _ <- requireSupport (dmlReplace . gramDml) sp "REPLACE"
