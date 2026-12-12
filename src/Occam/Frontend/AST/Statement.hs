@@ -172,6 +172,7 @@ data SetTarget
     | SetTargetUserVar !(Located ByteString)
     | SetTargetSysVar !(Located ByteString)
     | SetTargetSpecial !(Located ByteString)
+    | SetTargetDuckVariable !(Located NamePart)
     deriving (Eq, Ord, Show)
 
 -- | RESET configuration parameter, ROLE, SESSION AUTHORIZATION, or ALL.
