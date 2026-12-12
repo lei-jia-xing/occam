@@ -11,7 +11,7 @@ module Occam.Frontend.Semantics.Nested (
 import Control.Applicative ((<|>))
 import Data.Foldable qualified as Foldable
 import Data.Function ((&))
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, maybeToList)
 import Data.Text (Text)
 import Occam.Core.Semantics qualified as Core
 import Occam.Frontend.AST.DDL qualified as AST
@@ -51,7 +51,9 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
     reverse (foldNested analyze const skipRoot [] rootStmt)
     where
         childCtx = ctx {ctxColumnIR = False, ctxSyntaxEdits = False}
-        analyze acc stmt = analyzeStmt childCtx stmt : acc
+        analyze acc owner stmt =
+            let inherited = maybeToList owner ++ ctxEnclosingWith ctx
+             in analyzeStmt childCtx {ctxEnclosingWith = inherited} stmt : acc
 
 checkPostgreSQLCteOwners :: AST.Statement -> Either ParseError AST.Statement
 checkPostgreSQLCteOwners =
@@ -87,7 +89,7 @@ cteCommand stmt = stmt
 
 -- Syntax-only reduction skips semantic facts, but must not edit an export.
 hasCopyCte :: AST.Statement -> Bool
-hasCopyCte = foldNested const check True False . cteCommand
+hasCopyCte = foldNested ignoreDml check True False . cteCommand
     where
         check found clause = found || any (cteMatches isCopy) (AST.withCtes (locValue clause))
 
@@ -97,7 +99,7 @@ Compare the WITH nodes' own spans, not CTE names or span containment.
 -}
 checkCteOwners ::
     (AST.Statement -> Bool) -> Text -> AST.Statement -> Either ParseError AST.Statement
-checkCteOwners restricted message raw = case foldNested const check True Nothing root of
+checkCteOwners restricted message raw = case foldNested ignoreDml check True Nothing root of
     Nothing -> Right raw
     Just err -> Left err
     where
@@ -123,8 +125,8 @@ checkCteOwners restricted message raw = case foldNested const check True Nothing
         violation clause = case Foldable.find (cteMatches restricted) ctes of
             Just found
                 | Just (locSpan clause) /= owner -> unsupported found message
-                -- Nested DML is analyzed independently, without its siblings'
-                -- bindings. Do not report an export's result as a table.
+                -- Binding a name does not model the interaction between
+                -- a file export and a sibling table write.
                 | any (cteMatches isCopy) ctes && any (cteMatches isDmlStatement) ctes ->
                     unsupported found "COPY alongside a data-modifying CTE is not modeled"
             _ -> Nothing
@@ -132,12 +134,20 @@ checkCteOwners restricted message raw = case foldNested const check True Nothing
                 ctes = AST.withCtes (locValue clause)
                 unsupported found = Just . ParseError ParseUnsupported (locSpan (AST.cteName (locValue found)))
 
+ignoreDml :: a -> Maybe AST.WithClause -> AST.Statement -> a
+ignoreDml acc _ _ = acc
+
 -- Visit each WITH, including those inside a write, but emit only outermost
 -- nested writes. Their own analysis handles deeper writes exactly once.
 foldNested ::
     forall a.
-    (a -> AST.Statement -> a) -> (a -> Located AST.WithClause -> a) -> Bool -> a -> AST.Statement -> a
-foldNested onDml onWith skipRoot = collectStmt skipRoot (0 :: Int)
+    (a -> Maybe AST.WithClause -> AST.Statement -> a) ->
+    (a -> Located AST.WithClause -> a) ->
+    Bool ->
+    a ->
+    AST.Statement ->
+    a
+foldNested onDml onWith skipRoot = collectStmt skipRoot Nothing (0 :: Int)
     where
         collectInsert :: Int -> a -> AST.InsertStmt -> a
         collectUpdate :: Int -> a -> AST.UpdateStmt -> a
@@ -148,9 +158,9 @@ foldNested onDml onWith skipRoot = collectStmt skipRoot (0 :: Int)
         collectFrom :: Int -> AST.FromClause -> a -> a
         collectExpr :: Int -> AST.Expr -> a -> a
 
-        collectStmt skip depth acc stmt
+        collectStmt skip owner depth acc stmt
             | not skip && isDmlStatement stmt =
-                collectStmtBody (depth + 1) (if depth == 0 then onDml acc stmt else acc) stmt
+                collectStmtBody (depth + 1) (if depth == 0 then onDml acc owner stmt else acc) stmt
             | otherwise = collectStmtBody depth acc stmt
 
         collectStmtBody depth acc = \case
@@ -277,13 +287,13 @@ foldNested onDml onWith skipRoot = collectStmt skipRoot (0 :: Int)
 
         collectWith depth withClause acc =
             Foldable.foldl'
-                (\state (L _ cte) -> collectCteBody depth state (locValue (AST.cteBody cte)))
+                (\state (L _ cte) -> collectCteBody depth withClause state (locValue (AST.cteBody cte)))
                 acc
                 (AST.withCtes withClause)
 
-        collectCteBody depth acc = \case
+        collectCteBody depth owner acc = \case
             AST.CteQuery (L _ q) -> collectQuery depth q acc
-            AST.CteStatement (L _ s) -> collectStmt False depth acc s
+            AST.CteStatement (L _ s) -> collectStmt False (Just owner) depth acc s
 
         collectQuery depth q acc =
             collectOptionalWith depth acc (AST.queryWith q)

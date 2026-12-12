@@ -144,6 +144,13 @@ cteBodyTests =
                                 assertEqual "dialect gate" ParseUnsupported (parseErrorKind err)
                                 assertSlice sql (parseErrorSpan err) verb
                             Right stmt -> assertFailure (show (dialectId profile, stmt))
+        , testCase "only PostgreSQL allows a modifying CTE alongside recursive bindings" do
+            let sql =
+                    "WITH RECURSIVE i AS (INSERT INTO u SELECT x FROM q RETURNING x), q AS (SELECT 7 AS x) SELECT * FROM i;"
+            validateStatementInvariants sql =<< parseSingle postgresqlProfile sql
+            case parseScript duckdbProfile sql of
+                Left err -> assertEqual "recursive DML is unsupported" ParseUnsupported (parseErrorKind err)
+                Right parsed -> assertFailure (show parsed)
         , testCase "MERGE can follow a CTE list even where it cannot be a CTE body" $
             forM_ [postgresqlProfile, duckdbProfile] $ \profile -> do
                 let sql = "WITH p AS (SELECT 3 AS a) MERGE INTO t USING p ON t.a=p.a WHEN MATCHED THEN DELETE;"

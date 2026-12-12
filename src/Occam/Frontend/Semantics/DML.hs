@@ -56,7 +56,7 @@ import Occam.Frontend.Semantics.Query (
     visitorReads,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
-import Occam.Parser.Types (SQLDialect (PostgreSQL, SQLite))
+import Occam.Parser.Types (SQLDialect (DuckDB, PostgreSQL, SQLite))
 
 -- | Collect spans of MySQL @VALUES(col)@ proposed-row markers in @ON DUPLICATE KEY UPDATE@ assignments.
 valuesMarkerSpans :: [Located AST.Assignment] -> [ByteSpan]
@@ -306,6 +306,11 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                             (appendFactBarriers partitionBarriers (appendUnmodeledBarriers visitor excluded baseFacts))
                  in mergeNested facts1 nested
 
+-- Look up the target's actual binding, not just its spelling. DuckDB
+-- requires a base table for UPDATE and DELETE, but not a CTE of that name.
+isCteAt :: VisitorState -> ByteSpan -> Bool
+isCteAt visitor sp = any (\use -> relSpan use == sp && relIsCte use) (vsRelations visitor)
+
 -- | Extract UPDATE writes per resolved target and attach source/read dependencies.
 updateFacts ::
     (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
@@ -350,6 +355,11 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
         nested = analyzeNested analyzeStmt ctx True (AST.StatementUpdate (L stmtSpan upd))
         excluded = mapMaybe (\(_, mD, _, _) -> mD) attributed
      in case attributed of
+            _
+                | ctxDialect ctx == DuckDB
+                , Just p <- mPrimary
+                , isCteAt visitor (tsSpan p) ->
+                    appendFactBarriers [unknownDmlBarrier ctx (tsSpan p)] baseFacts
             [] ->
                 appendFactBarriers
                     [Core.ScopedBarrier Core.GlobalScope Core.UnknownDMLBarrier (Just (TE.decodeUtf8 (unitSource ctx)))]
@@ -451,6 +461,10 @@ deleteFacts analyzeStmt ctx visitor stmtSpan del baseFacts =
         nested = analyzeNested analyzeStmt ctx True (AST.StatementDelete (L stmtSpan del))
         excluded = mapMaybe snd targets
      in case resolved of
+            _
+                | ctxDialect ctx == DuckDB
+                , isCteAt visitor (locSpan (AST.deleteTable del)) ->
+                    appendFactBarriers [unknownDmlBarrier ctx (locSpan (AST.deleteTable del))] baseFacts
             [] ->
                 appendFactBarriers
                     [Core.ScopedBarrier Core.GlobalScope Core.UnknownDMLBarrier (Just (TE.decodeUtf8 (unitSource ctx)))]
@@ -487,9 +501,10 @@ deleteHistoryFacts ctx visitor del baseFacts =
     let L tableSpan table = AST.deleteHistoryTable del
         cutoffReads = visitorReads visitor [tableSpan] Core.ReadData
         facts = appendUnmodeledBarriers visitor [tableSpan] baseFacts
-        cteTarget = any (\use -> relSpan use == tableSpan && relIsCte use) (vsRelations visitor)
      in case relationRef ctx table of
-            Just target | not cteTarget -> appendFactOps [Core.PurgeMariaDBHistoryOp target cutoffReads] facts
+            Just target
+                | not (isCteAt visitor tableSpan) ->
+                    appendFactOps [Core.PurgeMariaDBHistoryOp target cutoffReads] facts
             _ ->
                 appendFactBarriers
                     [ Core.ScopedBarrier

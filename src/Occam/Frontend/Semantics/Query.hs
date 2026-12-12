@@ -299,7 +299,8 @@ visitDelete del = do
                     aliasTxt =
                         canonicalIdentText ctx IdentRelation . locValue . AST.aliasName . locValue <$> AST.deleteAlias del
                     targetParts = map Core.identText . Core.nameParts . Core.nameRefName <$> mRef
-                recordRelationWith mRef tblSpan factorIdx aliasTxt (AST.deleteOnly del)
+                    binding = if ctxDialect ctx == PostgreSQL then PostgreSQLWriteTarget else LookupRelation
+                recordRelationUse binding mRef tblSpan factorIdx aliasTxt (AST.deleteOnly del)
                 recordAliasOpt (AST.deleteAlias del) targetParts
         else forM_ (AST.deleteTargets del) \(L _ dt) -> do
             let L sp name = AST.deleteTargetName dt

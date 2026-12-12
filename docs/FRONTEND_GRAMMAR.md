@@ -86,6 +86,14 @@ span-annotated AST; it does not execute SQL or model catalog state.
   SELECT, so the unit is opaque with an `unsupported` diagnostic at `d`.
   Extra parentheses around a whole query do not create a new owner; a
   set-operation arm or subquery does. The raw grammar remains syntax-only.
+- An INSERT, UPDATE or DELETE inside a CTE sees preceding CTEs in the same
+  WITH. For example, in `WITH q AS (SELECT 7 AS x), i AS (INSERT INTO u
+  SELECT x FROM q RETURNING x) SELECT * FROM i`, the writer reads the CTE,
+  not a physical table named `q`. A schema-qualified source remains a
+  physical read. PostgreSQL WITH RECURSIVE also permits forward references;
+  DuckDB 2.0.1 rejects modifying CTEs in WITH RECURSIVE. For UPDATE and
+  DELETE, PostgreSQL targets the physical table even under an identically
+  named CTE; DuckDB rejects that CTE as a target, so Occam fences it.
 - In `CREATE TABLE y AS WITH … SELECT … WITH NO DATA`, neither DuckDB nor
   PostgreSQL populates `y`. DuckDB still executes top-level INSERT, UPDATE
   and DELETE CTEs, even if unused. PostgreSQL skips them. A read-only
