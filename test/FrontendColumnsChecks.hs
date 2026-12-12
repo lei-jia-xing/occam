@@ -1,9 +1,10 @@
 module FrontendColumnsChecks (tests) where
 
-import Control.Monad (forM_, (<=<))
+import Control.Monad (forM_, zipWithM, (<=<))
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.List (find)
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import JoinContractFixtures qualified as Join
@@ -22,7 +23,7 @@ import Occam.Facts (
     StatementFacts (..),
     StatementUnit (..),
  )
-import Occam.Frontend.Columns (PreParsedUnit (..), assembleColumnsWith)
+import Occam.Frontend.Columns (ColumnInput (..), PreParsedUnit (..), assembleColumnsWith)
 import Occam.Frontend.Context (identifierRulesFor)
 import Occam.Frontend.Parser (parseScriptUnits)
 import Occam.Frontend.Span (Located (..))
@@ -31,6 +32,7 @@ import Occam.Parser (
     ParseOptions (..),
     ParsedSQL (..),
     SQLDialect (..),
+    ServerConfig (..),
     defaultParseOptions,
     defaultServerConfig,
     dialectProfile,
@@ -222,7 +224,37 @@ assembleColumnsTests :: TestTree
 assembleColumnsTests =
     testGroup
         "assembleColumns"
-        [ testCase "PostgreSQL assignment targets retain a bound query's star columns" $ do
+        [ testCase "parse failure keeps its slot and fences subsequent table edits" $ do
+            let sql =
+                    "SELECT 1 + ;"
+                        <> "CREATE TABLE t(a INT, b INT); INSERT INTO t VALUES (1,2); SELECT a FROM t;"
+            (units, targets) <- parseAndAssemble SQLite sql
+            assertEqual
+                "the bad unit is retained"
+                [True, False, False, False]
+                (map (isJust . unitParseError) units)
+            b <- findTarget targets "b"
+            assertEqual "no speculative edits" (Just "column-unknown-source") (targetBlocked b)
+            assertEqual "absolute CREATE position" [2] (map siteStmt (targetSites b))
+            assertEqual "exact CREATE bytes" [", b INT"] (siteSlices sql b)
+        , testCase "inferred CTAS names do not manufacture declaration spans" $ do
+            let sql = "CREATE TABLE t AS SELECT 1 AS a, 2 AS b; INSERT INTO t VALUES (3,4); SELECT a FROM t;"
+            (_, targets) <- parseAndAssemble SQLite sql
+            b <- findTarget targets "b"
+            assertEqual "no declaration" [] (targetSites b)
+            assertEqual "not editable" (Just "column-span-incomplete") (targetBlocked b)
+        , testCase "output-list geometry uses the configured identifier rules" $ do
+            let sql = "SELECT 0; WITH v(Keep, Spare) AS (SELECT 1, 2) SELECT Keep FROM v;"
+                opts =
+                    (defaultParseOptions PostgreSQL)
+                        { parseColumnBundles = True
+                        , parseServerConfig = defaultServerConfig {serverColumnNamesCaseSensitive = Just True}
+                        }
+            parsed <- either (assertFailure . show) pure =<< parseSQL opts sql
+            spare <- findTarget (parsedColumns parsed) "Spare"
+            assertEqual "source offsets stay absolute" [2, 2] (map siteStmt (targetSites spare))
+            assertEqual "alias and value" [", Spare", ", 2"] (siteSlices sql spare)
+        , testCase "PostgreSQL assignment targets retain a bound query's star columns" $ do
             let sql =
                     "CREATE TABLE t(a INT[]); INSERT INTO t VALUES (ARRAY[1,2]); "
                         <> "CREATE TABLE cfg(p INT,spare INT); INSERT INTO cfg VALUES(1,99); "
@@ -658,13 +690,12 @@ mariaDBHistoryCutoffColumnsTests =
                     pure [h, cfg {unitFacts = omitImplicitCommit <$> unitFacts cfg}, ins, purge]
                 other -> assertFailure (show other)
             script <- either (assertFailure . show) pure (parseScriptUnits profile sql)
-            asts <-
-                traverse
-                    ( \(unit, stmt) -> do
-                        L _ ast <- either (assertFailure . show) pure stmt
-                        pure (Just (PreParsedUnit profile rules (splitUnitTokens unit) False ast))
-                    )
-                    script
-            pure (assembleColumnsWith sql (zip isolated asts))
+            let input unit (split, stmt) = do
+                    L _ ast <- either (assertFailure . show) pure stmt
+                    facts <- maybe (assertFailure "missing semantic facts") pure (unitFacts unit)
+                    let parsed = PreParsedUnit profile rules (splitUnitTokens split) False ast
+                    pure (AnalyzedUnit (unitStatement unit) (factSemantics facts) parsed)
+            assertEqual "one parse per unit" (length isolated) (length script)
+            assembleColumnsWith sql <$> zipWithM input isolated script
         omitImplicitCommit facts =
             facts {factSemantics = (factSemantics facts) {factPreTx = [], factPostTx = []}}

@@ -1,5 +1,5 @@
 {- | Per-unit intermediate column geometry, whole-row star projection, and
-unknown-source recovery from 'StatementUnit' and source bytes.
+unknown-source recovery from the selected dialect's original parse.
 -}
 module Occam.Frontend.Columns.Analysis (
     PreParsedUnit (..),
@@ -11,7 +11,7 @@ module Occam.Frontend.Columns.Analysis (
     ColumnUnit (..),
     emptyColumnUnit,
     collectReads,
-    analyzeColumnUnitWith,
+    analyzeColumnUnit,
 ) where
 
 import Control.Monad (guard)
@@ -30,13 +30,6 @@ import Data.Vector (Vector)
 import Data.Vector qualified as V
 import Occam.Core.Schema qualified as Core
 import Occam.Core.Semantics qualified as Core
-import Occam.Core.Types qualified as Core
-import Occam.Facts (
-    ParserEdit (..),
-    ParserEditCategory (..),
-    StatementFacts (..),
-    StatementUnit (..),
- )
 import Occam.Frontend.AST.DDL qualified as AST
 import Occam.Frontend.AST.DML qualified as AST
 import Occam.Frontend.AST.Expr qualified as AST
@@ -55,35 +48,15 @@ import Occam.Frontend.Context (
     IdentifierClass (..),
     IdentifierRules,
     canonicalIdentWith,
-    identifierRulesFor,
     namePartsWith,
     relationFromParts,
     unquoteNamePart,
     unwrapExplainAnalyze,
  )
-import Occam.Frontend.Lexer (
-    SpannedToken,
-    Token (..),
-    WordToken (..),
-    asciiEqCI,
-    isTriviaToken,
-    lexSQLStrict,
- )
-import Occam.Frontend.Parser (parseUnit)
+import Occam.Frontend.Lexer (SpannedToken, asciiEqCI)
 import Occam.Frontend.Semantics.Expr (queryHasNestedQualifiedStar)
-import Occam.Frontend.Span (ByteSpan (..), Located (..), sliceSpan)
-import Occam.Frontend.Splitter (SplitUnit (..), splitSQL)
-import Occam.Parser.Dialect (
-    DialectProfile (..),
-    ProjectionProfile (..),
-    clickhouseProfile,
-    duckdbProfile,
-    mariadbProfile,
-    mysqlProfile,
-    postgresqlProfile,
-    sqliteProfile,
- )
-import Occam.Parser.Types (defaultServerConfig)
+import Occam.Frontend.Span (ByteSpan (..), Located (..))
+import Occam.Parser.Dialect (DialectProfile (..), ProjectionProfile (..))
 
 -- | One @CREATE TABLE@ column list in definition order with optional deletion spans.
 newtype CreateColumns = CreateColumns
@@ -173,7 +146,7 @@ collectReads facts = concatMap opReads (Core.factOps facts)
                     _ -> []
             _ -> []
 
--- | Pre-parsed AST and token stream supplied by the pipeline to avoid re-parsing.
+-- | The original parse, with AST and token byte offsets in the full script.
 data PreParsedUnit = PreParsedUnit
     { ppProfile :: !DialectProfile
     -- ^ Dialect profile used to parse the statement.
@@ -187,98 +160,41 @@ data PreParsedUnit = PreParsedUnit
     -- ^ Parsed AST reused by column recovery.
     }
 
--- | Reconstruct 'ColumnUnit', reusing a pre-parsed AST/token stream when available.
-analyzeColumnUnitWith :: Maybe PreParsedUnit -> ByteString -> StatementUnit -> ColumnUnit
-analyzeColumnUnitWith mPreParsed source unit =
-    maybe emptyColumnUnit (analyzeFacts mPreParsed source unit) (unitFacts unit)
-
-analyzeFacts :: Maybe PreParsedUnit -> ByteString -> StatementUnit -> StatementFacts -> ColumnUnit
-analyzeFacts mPreParsed source unit facts =
+-- | Use the same token geometry as single-column edits, not their labels or order.
+analyzeColumnUnit :: ByteString -> ByteString -> Core.SemanticFacts -> PreParsedUnit -> ColumnUnit
+analyzeColumnUnit source raw sem pp =
     ColumnUnit
-        { cuCreates = recoverCreates source tableDefs createDefEdits parsed
+        { cuCreates = recoverCreates tokens stmt tableDefs
         , cuInserts = inserts
         , cuStars = stars
         , cuUnknownSource = unknownSource
-        , cuProjections = case mPreParsed of
-            Just pp
-                | not (ppHasPositionalJoin pp) ->
-                    localProjections (ppRules pp) (buildTokenTable source (ppTokens pp)) (ppAst pp)
-            _ -> []
+        , cuProjections =
+            if ppHasPositionalJoin pp
+                then []
+                else localProjections (ppRules pp) tokens (ppAst pp)
         }
     where
-        sem = factSemantics facts
-        edits = factEdits facts
-        raw = Core.stmtRaw (unitStatement unit)
-        Core.Span uStart _ = Core.stmtSpan (unitStatement unit)
+        stmt = unwrapExplainAnalyze (ppAst pp)
+        tokens = buildTokenTable source (ppTokens pp)
         readsList = collectReads sem
         tableDefs = [td | Core.DefineTableOp td <- Core.factOps sem]
-        createDefEdits =
-            [ (parserEditStart e, parserEditEnd e)
-            | e <- edits
-            , parserEditCategory e == EditColumn
-            , parserEditLabel e == "remove-column_create_def"
-            ]
         hasUnknownDml = any ((== Core.UnknownDMLBarrier) . Core.barrierReason) (Core.factBarriers sem)
-        needsCreateParse = any needsColumnParse tableDefs
-        needsInsert = any isInsertWriteOp (Core.factOps sem) || hasUnknownDml
-        needsStar =
-            any (null . Core.readColumns) readsList
-                && (BS.elem 42 raw || any (`hasAsciiWord` raw) ["TABLE", "NATURAL", "SEMI", "ANTI"])
-        parsed
-            | not (needsCreateParse || needsInsert || needsStar) = Nothing
-            | Just pp <- mPreParsed = Just (ppProfile pp, ppRules pp, ppTokens pp, ppAst pp, source, 0)
-            | otherwise =
-                fmap
-                    ( \(prof, toks, stmt) ->
-                        (prof, identifierRulesFor (dialectId prof) defaultServerConfig, toks, stmt, raw, uStart)
-                    )
-                    (parseBestDialect raw)
         inserts
-            | needsInsert = recoverInserts sem edits raw parsed
+            | AST.StatementInsert (L _ ins) <- stmt
+            , any isInsertWriteOp (Core.factOps sem) || hasUnknownDml =
+                [recoverInsert sem (ppProfile pp) (ppRules pp) tokens ins]
             | otherwise = []
         (stars, unknownSource)
-            | needsStar = recoverStars readsList parsed
+            | any (null . Core.readColumns) readsList
+            , BS.elem 42 raw || any (`hasAsciiWord` raw) ["TABLE", "NATURAL", "SEMI", "ANTI"] =
+                recoverStars readsList (collectStmtStars (ppProfile pp) (ppRules pp) stmt)
             | otherwise = ([], False)
-
-        needsColumnParse td =
-            let nCols = length (Core.tableColumns td)
-             in nCols > 0 && not (null createDefEdits) && length createDefEdits /= nCols
 
 isInsertWriteOp :: Core.CatalogOp -> Bool
 isInsertWriteOp (Core.WriteDataOp dw) = case Core.dataWriteKind dw of
     Core.InsertWrite _ -> True
     _ -> False
 isInsertWriteOp _ = False
-
--- ---------------------------------------------------------------------------
--- Multi-dialect statement parsing for unit geometry
--- ---------------------------------------------------------------------------
-
-parseBestDialect :: ByteString -> Maybe (DialectProfile, Vector SpannedToken, AST.Statement)
-parseBestDialect raw = go (candidateProfiles raw)
-    where
-        go [] = Nothing
-        go (prof : rest) = case splitSQL prof raw of
-            Right [su]
-                | isNothing (splitUnitDelimiterDirective su)
-                , Right (L _ stmt) <- parseUnit prof su ->
-                    Just (prof, splitUnitTokens su, stmt)
-            _ -> go rest
-
-candidateProfiles :: ByteString -> [DialectProfile]
-candidateProfiles raw
-    | BS.elem 96 raw =
-        [mysqlProfile, mariadbProfile, sqliteProfile, duckdbProfile, clickhouseProfile, postgresqlProfile]
-    | BS.elem 91 raw =
-        [sqliteProfile, postgresqlProfile, duckdbProfile, clickhouseProfile, mysqlProfile, mariadbProfile]
-    | hasAsciiWord "ROW" raw =
-        [mysqlProfile, mariadbProfile, sqliteProfile, postgresqlProfile, duckdbProfile, clickhouseProfile]
-    | hasAsciiWord "RETURNING" raw =
-        [postgresqlProfile, sqliteProfile, mariadbProfile, duckdbProfile, mysqlProfile, clickhouseProfile]
-    | hasAsciiWord "CONFLICT" raw =
-        [postgresqlProfile, sqliteProfile, duckdbProfile, mysqlProfile, mariadbProfile, clickhouseProfile]
-    | otherwise =
-        [sqliteProfile, postgresqlProfile, mysqlProfile, mariadbProfile, duckdbProfile, clickhouseProfile]
 
 hasAsciiWord :: ByteString -> ByteString -> Bool
 hasAsciiWord needle haystack = go 0
@@ -300,92 +216,42 @@ hasAsciiWord needle haystack = go 0
 -- CREATE TABLE recovery
 -- ---------------------------------------------------------------------------
 
-type ResolvedParse =
-    (DialectProfile, IdentifierRules, Vector SpannedToken, AST.Statement, ByteString, Int)
-
-recoverCreates ::
-    ByteString ->
-    [Core.TableDef] ->
-    [(Int, Int)] ->
-    Maybe ResolvedParse ->
-    [CreateColumns]
-recoverCreates source tableDefs createDefEdits parsed =
-    mapMaybe (buildCreate astCreateCols) tableDefs
+-- Definition order comes from the same CREATE TABLE as the semantic facts.
+-- Inferred columns (e.g. CTAS) have no declaration site to delete.
+recoverCreates :: TokenTable -> AST.Statement -> [Core.TableDef] -> [CreateColumns]
+recoverCreates tokens stmt = mapMaybe buildCreate
     where
-        astCreateCols = do
-            (_, _, tokens, rawStmt, astSrc, spanShift) <- parsed
-            createTable <- createTableObject rawStmt
-            let tokTable = buildTokenTable astSrc tokens
-            pure (map (fmap (shiftPair spanShift)) (columnDefSpans 0 tokTable createTable))
-
-        buildCreate astSpans td
-            | null cols = Nothing
-            | length createDefEdits == length cols =
-                Just (CreateColumns (zipWith (\c sp -> (Core.columnName c, Just sp)) cols createDefEdits))
-            | null createDefEdits =
-                Just (CreateColumns [(Core.columnName c, Nothing) | c <- cols])
-            | Just spans <- astSpans
-            , length spans == length cols =
-                Just (CreateColumns (zipWith (\c sp -> (Core.columnName c, sp)) cols spans))
-            | otherwise =
-                Just (CreateColumns (matchEditsToCols source cols createDefEdits))
+        spans = case stmt of
+            AST.StatementCreate (L _ create)
+                | AST.CreateTableObject ct <- locValue (AST.createObject create) ->
+                    columnDefSpans 0 tokens ct
+            _ -> []
+        buildCreate td
+            | null names = Nothing
+            | length names == length spans = Just (CreateColumns (zip names spans))
+            | otherwise = Just (CreateColumns [(name, Nothing) | name <- names])
             where
-                cols = Core.tableColumns td
-
-createTableObject :: AST.Statement -> Maybe AST.CreateTable
-createTableObject rawStmt = case unwrapExplainAnalyze rawStmt of
-    AST.StatementCreate (L _ cs) -> case locValue (AST.createObject cs) of
-        AST.CreateTableObject createTable -> Just createTable
-        _ -> Nothing
-    _ -> Nothing
-
-matchEditsToCols ::
-    ByteString -> [Core.ColumnDef] -> [(Int, Int)] -> [(Core.Ident, Maybe (Int, Int))]
-matchEditsToCols source = go
-    where
-        go [] _ = []
-        go (c : cs) [] = (Core.columnName c, Nothing) : go cs []
-        go (c : cs) (sp@(s, e) : rest)
-            | editMatchesCol c s e = (Core.columnName c, Just sp) : go cs rest
-            | otherwise = (Core.columnName c, Nothing) : go cs (sp : rest)
-
-        editMatchesCol col s e = case sliceSpan (ByteSpan s e) source of
-            Just bs
-                | Right toks <- lexSQLStrict sqliteProfile bs ->
-                    columnNameMatches col (dropLeadingCommaAndTrivia (V.toList toks))
-            _ -> False
-
-        columnNameMatches col = \case
-            (L _ (TokWord wt) : _) ->
-                asciiEqText
-                    (Core.identText (Core.columnName col))
-                    (unquoteNamePart (AST.NamePart (wordRaw wt) (isJust (wordQuote wt))))
-            _ -> False
-
-        dropLeadingCommaAndTrivia = \case
-            (L _ TokComma : rest) -> dropLeadingCommaAndTrivia rest
-            (L _ tok : rest) | isTriviaToken tok -> dropLeadingCommaAndTrivia rest
-            xs -> xs
+                names = map Core.columnName (Core.tableColumns td)
 
 -- ---------------------------------------------------------------------------
 -- INSERT recovery
 -- ---------------------------------------------------------------------------
 
-recoverInserts ::
+recoverInsert ::
     Core.SemanticFacts ->
-    [ParserEdit] ->
-    ByteString ->
-    Maybe ResolvedParse ->
-    [InsertColumns]
-recoverInserts sem edits raw parsed =
-    case parsed of
-        Just (profile, rules, tokens, rawStmt, astSrc, spanShift) ->
-            [ fromAstInsert profile rules astSrc tokens spanShift ins
-            | AST.StatementInsert (L _ ins) <- [unwrapExplainAnalyze rawStmt]
-            ]
-        Nothing
-            | startsAsInsertOrReplace raw -> [fallbackExoticInsert]
-            | otherwise -> []
+    DialectProfile ->
+    IdentifierRules ->
+    TokenTable ->
+    AST.InsertStmt ->
+    InsertColumns
+recoverInsert sem profile rules tokens ins =
+    InsertColumns
+        { insertTarget = target
+        , insertExplicit = explicit
+        , insertRows = rows
+        , insertRowWidth = commonWidth rows
+        , insertShape = shape
+        }
     where
         insertWrites =
             [ dw
@@ -402,123 +268,55 @@ recoverInserts sem edits raw parsed =
                             == Just "unmodeled overwrite, partition, or multi-table INSERT"
                 )
                 (Core.factBarriers sem)
-        insertItemEdits =
-            [ (parserEditStart e, parserEditEnd e)
-            | e <- edits
-            , parserEditCategory e == EditColumn
-            , parserEditLabel e == "remove-column_insert_item"
-            ]
-        valuesItemEdits =
-            [ (parserEditStart e, parserEditEnd e)
-            | e <- edits
-            , parserEditCategory e == EditColumn
-            , parserEditLabel e == "remove-column_values_item"
-            ]
+        target = case insertWrites of
+            dw : _ -> Just (Core.dataWriteTarget dw)
+            []
+                | unmodeledInsertBarrier ->
+                    fmap (relationFromParts (dialectId profile))
+                        . namePartsWith rules IdentRelation
+                        . locValue
+                        $ AST.insertTable ins
+                | otherwise -> Nothing
 
-        fromAstInsert profile rules astSrc tokens spanShift ins =
-            InsertColumns
-                { insertTarget = insertTargetFor profile rules ins
-                , insertExplicit = explicit
-                , insertRows = rows
-                , insertRowWidth = commonWidth rows
-                , insertShape = shape
-                }
-            where
-                tokTable = buildTokenTable astSrc tokens
-                dwCols = maybe [] Core.dataWriteColumns (listToMaybe insertWrites)
-                astCols = AST.insertColumns ins
-                mExplicitSpans = insertListItemSpans 0 tokTable astCols
-                explicitDels = maybe [] (map (fmap (shiftPair spanShift)) . commaDeleteSpans tokTable) mExplicitSpans
-                tainted =
-                    isInsertTainted ins
-                        || unmodeledInsertBarrier
-                        || (not (null astCols) && length explicitDels /= length astCols)
-                idents = resolveInsertColIdents rules dwCols tainted astCols
-                delSpans
-                    | length astCols == 1 = [Nothing]
-                    | length insertItemEdits == length astCols = map Just insertItemEdits
-                    | length explicitDels == length astCols = explicitDels
-                    | otherwise = replicate (length astCols) Nothing
-                positions =
-                    Map.fromListWith
-                        (\_ _ -> Nothing)
-                        [ (name, Just (pos, geometry))
-                        | (pos, name, geometry) <- zip3 [0 ..] idents delSpans
-                        ]
-                explicit
-                    | null astCols = Nothing
-                    | otherwise = Just (InsertList (length idents) positions)
-                (shape, rows) = insertShapeAndRows tainted spanShift tokTable ins
-
-                insertTargetFor prof rls insert = case insertWrites of
-                    dw : _ -> Just (Core.dataWriteTarget dw)
-                    []
-                        | unmodeledInsertBarrier ->
-                            fmap (relationFromParts (dialectId prof))
-                                . namePartsWith rls IdentRelation
-                                . locValue
-                                $ AST.insertTable insert
-                        | otherwise -> Nothing
-
-                insertShapeAndRows isTainted sh table insert
-                    | isTainted = (ShapeExotic, [])
-                    | otherwise = case AST.insertSource insert of
-                        AST.InsertDefaultValues -> (ShapeNeutral, [])
-                        AST.InsertQuery (L _ query) ->
-                            (ShapeSelectSource, fromMaybe [] (queryProjectionRows sh table query))
-                        AST.InsertFormat _ _ -> (ShapeExotic, [])
-                        AST.InsertSet _ -> (ShapeExotic, [])
-                        AST.InsertValues _ astRows ->
-                            (ShapePlainValues, map V.fromList (recoverRows sh table astRows))
-
-        recoverRows spanShift tokTable astRows
-            | not (null astRows)
-                && not (any null astRows)
-                && expectedFromEdits == length valuesItemEdits =
-                splitRowEdits astRows valuesItemEdits
-            | otherwise =
-                [ maybe
-                    []
-                    (map (fmap (shiftPair spanShift)) . commaDeleteSpans tokTable)
-                    (valuesItemSpans 0 tokTable row)
-                | row <- astRows
-                ]
-            where
-                expectedFromEdits = sum [length r | r <- astRows, length r >= 2]
-
-        splitRowEdits [] _ = []
-        splitRowEdits (r : rs) eds
-            | length r == 1 = [Nothing] : splitRowEdits rs eds
-            | otherwise =
-                let (here, rest) = splitAt (length r) eds
-                 in map Just here : splitRowEdits rs rest
-
-        resolveInsertColIdents rules dwCols tainted astCols
+        astCols = AST.insertColumns ins
+        explicitDels = maybe [] (commaDeleteSpans tokens) (insertListItemSpans 0 tokens astCols)
+        tainted = isInsertTainted ins || unmodeledInsertBarrier || length explicitDels /= length astCols
+        dwCols = maybe [] Core.dataWriteColumns (listToMaybe insertWrites)
+        idents
             | not tainted && length dwCols == length astCols = dwCols
-            | otherwise = map (foldColPart rules dwCols) astCols
-
-        foldColPart rules dwCols (L _ part) =
-            let fallback = canonicalIdentWith rules IdentColumn part
-             in case filter (asciiEqText (Core.identText fallback) . Core.identText) dwCols of
+            | otherwise = map foldColPart astCols
+        foldColPart (L _ part) =
+            let ident = canonicalIdentWith rules IdentColumn part
+             in case filter (asciiEqText (Core.identText ident) . Core.identText) dwCols of
                     (exact : _) -> exact
-                    [] -> fallback
+                    [] -> ident
+        positions =
+            Map.fromListWith
+                (\_ _ -> Nothing)
+                [ (name, Just (pos, geometry))
+                | (pos, name, geometry) <- zip3 [0 ..] idents (explicitDels ++ repeat Nothing)
+                ]
+        explicit
+            | null astCols = Nothing
+            | otherwise = Just (InsertList (length idents) positions)
+        (shape, rows)
+            | tainted = (ShapeExotic, [])
+            | otherwise = case AST.insertSource ins of
+                AST.InsertDefaultValues -> (ShapeNeutral, [])
+                AST.InsertQuery (L _ query) ->
+                    (ShapeSelectSource, fromMaybe [] (queryProjectionRows tokens query))
+                AST.InsertFormat _ _ -> (ShapeExotic, [])
+                AST.InsertSet _ -> (ShapeExotic, [])
+                AST.InsertValues _ astRows -> (ShapePlainValues, map rowSpans astRows)
+        rowSpans = V.fromList . maybe [] (commaDeleteSpans tokens) . valuesItemSpans 0 tokens
 
-        fallbackExoticInsert =
-            InsertColumns
-                { insertTarget = fmap Core.dataWriteTarget (listToMaybe insertWrites)
-                , insertExplicit = Nothing
-                , insertRows = []
-                , insertRowWidth = Nothing
-                , insertShape = ShapeExotic
-                }
-
-queryProjectionRows :: Int -> TokenTable -> AST.Query -> Maybe [ProjectionRow]
-queryProjectionRows shift table = bodyRows . locValue . AST.queryBody
+queryProjectionRows :: TokenTable -> AST.Query -> Maybe [ProjectionRow]
+queryProjectionRows table = bodyRows . locValue . AST.queryBody
     where
         bodyRows = \case
             AST.QueryBodySet AST.SetUnionByName _ _ _ -> Nothing
             AST.QueryBodySet _ _ left right -> (++) <$> bodyRows (locValue left) <*> bodyRows (locValue right)
-            AST.QueryBodyParen inner -> queryProjectionRows shift table (locValue inner)
+            AST.QueryBodyParen inner -> queryProjectionRows table (locValue inner)
             AST.QueryBodySelect core -> selectRow core
             AST.QueryBodyFrom core -> selectRow core
             _ -> Nothing
@@ -527,7 +325,7 @@ queryProjectionRows shift table = bodyRows . locValue . AST.queryBody
             let items = AST.selectItems core
             guard (isNothing (AST.selectInto core) && not (null items) && all explicitItem items)
             let spans = [(spanStart sp, spanEnd sp) | L sp _ <- items]
-            pure [V.fromList (map (fmap (shiftPair shift)) (commaDeleteSpans table spans))]
+            pure [V.fromList (commaDeleteSpans table spans)]
 
         explicitItem = explicitExpr . locValue . AST.selectItemExpr . locValue
         explicitExpr = \case
@@ -553,14 +351,14 @@ localProjections rules tokens stmt = case stmt of
              in maybe [] (\relation -> named relation (AST.createViewColumns view) query) name ++ ctes query
     _ -> []
     where
-        positional query = case queryProjectionRows 0 tokens query of
+        positional query = case queryProjectionRows tokens query of
             Just rows@(_ : _ : _) -> [ProjectionColumns (Core.Name []) Nothing rows]
             _ -> []
 
         named relation columns query = maybe [] pure do
             spans <- insertListItemSpans 0 tokens columns
             guard (length spans >= 2)
-            rows <- queryProjectionRows 0 tokens query
+            rows <- queryProjectionRows tokens query
             let names = map (canonicalIdentWith rules IdentColumn . locValue) columns
                 aliases = V.fromList (zip names (commaDeleteSpans tokens spans))
             pure (ProjectionColumns relation (Just aliases) rows)
@@ -587,43 +385,13 @@ commonWidth (first : rest)
     where
         width = V.length first
 
-startsAsInsertOrReplace :: ByteString -> Bool
-startsAsInsertOrReplace raw = case lexSQLStrict sqliteProfile raw of
-    Left _ -> False
-    Right toks -> go 0 (dropTrivia (V.toList toks))
-    where
-        dropTrivia = filter (not . isTriviaToken . locValue)
-        go :: Int -> [SpannedToken] -> Bool
-        go !depth = \case
-            [] -> False
-            (L _ TokLParen : rest) -> go (depth + 1) rest
-            (L _ TokRParen : rest) -> go (max 0 (depth - 1)) rest
-            (L _ (TokWord wt) : rest)
-                | depth == 0 && isNothing (wordQuote wt) ->
-                    let w = wordRaw wt
-                     in asciiEqCI "INSERT" w || asciiEqCI "REPLACE" w || go depth rest
-            (_ : rest) -> go depth rest
-
 -- ---------------------------------------------------------------------------
 -- Star projection and unknown-source recovery
 -- ---------------------------------------------------------------------------
 
-recoverStars ::
-    [Core.ReadFact] ->
-    Maybe ResolvedParse ->
-    ([Core.NameRef], Bool)
-recoverStars readsList = \case
-    Nothing -> ([], False)
-    Just (profile, rules, _tokens, rawStmt, _, _) ->
-        let stmt = unwrapExplainAnalyze rawStmt
-            (starredRefs, unknownSource) = collectStmtStars profile rules stmt
-            matched =
-                ordNub
-                    [ nr
-                    | nr <- emptyColReads
-                    , any (starMatchesRead nr) starredRefs
-                    ]
-         in (matched, unknownSource)
+recoverStars :: [Core.ReadFact] -> StarAcc -> StarAcc
+recoverStars readsList (starredRefs, unknownSource) =
+    (ordNub [nr | nr <- emptyColReads, any (starMatchesRead nr) starredRefs], unknownSource)
     where
         ordNub = go Set.empty
             where
@@ -1054,9 +822,6 @@ collectStmtStars profile rules = walkStmt Set.empty
 
 asciiLowerText :: Text -> Text
 asciiLowerText = T.map (\c -> if isAsciiUpper c then toLower c else c)
-
-shiftPair :: Int -> (Int, Int) -> (Int, Int)
-shiftPair !offset (!s, !e) = (offset + s, offset + e)
 
 asciiEqText :: Text -> Text -> Bool
 asciiEqText a b = asciiLowerText a == asciiLowerText b

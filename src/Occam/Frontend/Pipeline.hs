@@ -23,7 +23,12 @@ import Occam.Facts (
 import Occam.Frontend.AST.DDL qualified as AST
 import Occam.Frontend.AST.DML qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
-import Occam.Frontend.Columns (PreParsedUnit (..), assembleColumnsWith, columnEdits)
+import Occam.Frontend.Columns (
+    ColumnInput (..),
+    PreParsedUnit (..),
+    assembleColumnsWith,
+    columnEdits,
+ )
 import Occam.Frontend.Context (
     AnalysisContext (..),
     IdentifierClass (..),
@@ -83,7 +88,7 @@ and analysis passes.
 * Sets 'unitFacts' to 'Nothing' when the unit has a parse error or
   'parseSpanOnly' is 'True'; respects 'parseSyntaxOnly' (ignored when
   @parseColumnIR || parseColumnBundles@).
-* Runs 'assembleColumns' only when 'parseColumnBundles' is 'True' and
+* Runs 'assembleColumnsWith' only when 'parseColumnBundles' is 'True' and
   'parseSpanOnly' is 'False'.
 * Validates all unit, edit, and column byte spans against UTF-8 boundaries.
 -}
@@ -99,26 +104,11 @@ parseFrontend options sql = do
             needsSemantics
                 && not hasLexError
                 && all (either (const False) (not . mayChangeRoutineDefinitions) . pendingResult) pending
-    built <- buildUnits options sql hasLexError pureTableEnabled pending
+    built <- buildUnits options profile sql hasLexError pureTableEnabled pending
     let units = map fst built
-        rules = identifierRulesFor (parseDialect options) (parseServerConfig options)
         rawColumns =
             if parseColumnBundles options && not (parseSpanOnly options)
-                then
-                    assembleColumnsWith
-                        sql
-                        ( zipWith
-                            ( \(unit, positionalJoin) p ->
-                                ( unit
-                                , either
-                                    (const Nothing)
-                                    (Just . PreParsedUnit profile rules (pendingTokens p) positionalJoin)
-                                    (pendingResult p)
-                                )
-                            )
-                            built
-                            pending
-                        )
+                then assembleColumnsWith sql (map snd built)
                 else []
     columns <- validateColumns sql units rawColumns
     pure (ParsedSQL (sessionInit options) units columns)
@@ -206,12 +196,13 @@ opaqueRegions _ = []
 
 buildUnits ::
     ParseOptions ->
+    DialectProfile ->
     ByteString ->
     Bool ->
     Bool ->
     [PendingUnit] ->
-    Either ParserError [(StatementUnit, Bool)]
-buildUnits options sql hasLexError pureTableEnabled = go 0 1 []
+    Either ParserError [(StatementUnit, ColumnInput)]
+buildUnits options profile sql hasLexError pureTableEnabled = go 0 1 []
     where
         !sqlLen = BS.length sql
 
@@ -222,7 +213,7 @@ buildUnits options sql hasLexError pureTableEnabled = go 0 1 []
             | not (isUtf8Boundary sql start && isUtf8Boundary sql end) =
                 Left (ParserError ParserInvalidSourceRange "frontend returned a source range splitting UTF-8")
             | otherwise = do
-                (mFacts, positionalJoin) <- analyzeUnit unit
+                analysis <- analyzeUnit unit
                 let !statement =
                         Core.Statement
                             (Core.StatementId idx)
@@ -235,19 +226,22 @@ buildUnits options sql hasLexError pureTableEnabled = go 0 1 []
                     !built =
                         StatementUnit
                             { unitStatement = statement
-                            , unitFacts = mFacts
+                            , unitFacts = fst <$> analysis
                             , unitParseError = parseErr
                             , unitOpaqueRegions = either (const []) opaqueRegions (pendingResult unit)
                             , unitCannotProduceResult = cannotProduceResult
                             }
-                go end (idx + 1) ((built, positionalJoin) : acc) rest
+                    columnInput = case analysis of
+                        Nothing -> OpaqueUnit statement
+                        Just (facts, parsed) -> AnalyzedUnit statement (factSemantics facts) parsed
+                go end (idx + 1) ((built, columnInput) : acc) rest
             where
                 !start = pendingStart unit
                 !end = pendingEnd unit
 
         analyzeUnit unit
-            | parseSpanOnly options = Right (Nothing, False)
-            | Left _ <- pendingResult unit = Right (Nothing, False)
+            | parseSpanOnly options = Right Nothing
+            | Left _ <- pendingResult unit = Right Nothing
             | Right rawStmt <- pendingResult unit =
                 let !start = pendingStart unit
                     !end = pendingEnd unit
@@ -267,8 +261,15 @@ buildUnits options sql hasLexError pureTableEnabled = go 0 1 []
                     edits =
                         statementEditCandidates plan
                             ++ (if ctxColumnIR ctx then columnEdits ctx stmt else [])
+                    parsed =
+                        PreParsedUnit
+                            profile
+                            (ctxIdentRules ctx)
+                            (pendingTokens unit)
+                            (statementHasPositionalJoin plan)
+                            rawStmt
                  in if all (validEdit start end) edits
-                        then Right (Just (StatementFacts sem edits), statementHasPositionalJoin plan)
+                        then Right (Just (StatementFacts sem edits, parsed))
                         else Left (ParserError ParserInvalidEditRange "frontend returned an invalid edit range")
 
         validEdit !unitStart !unitEnd edit =
