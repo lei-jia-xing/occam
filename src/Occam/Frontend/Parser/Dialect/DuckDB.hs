@@ -85,7 +85,7 @@ duckdbGrammar =
                 , qryJoinOuterNeedsCondition = True
                 , qryJoinAsof = Native
                 , -- DuckDB 2.0 adds writable CTEs, but not MERGE in a CTE.
-                  qryCteDmlBodies = Set.fromList [WithInsert, WithUpdate, WithDelete]
+                  qryCteDmlBodies = Set.fromList [WithInsert, WithUpdate, WithDelete, WithCopyTo]
                 , qryCteMaterialized = Native
                 , qryCteNotMaterialized = Native
                 }

@@ -2,6 +2,8 @@
 module Occam.Frontend.Semantics.Nested (
     analyzeNested,
     checkPostgreSQLCteOwners,
+    checkDuckDBCopyOwners,
+    hasCopyCte,
     mergeNested,
     isDmlStatement,
 ) where
@@ -9,6 +11,7 @@ module Occam.Frontend.Semantics.Nested (
 import Control.Applicative ((<|>))
 import Data.Foldable qualified as Foldable
 import Data.Function ((&))
+import Data.Text (Text)
 import Occam.Core.Semantics qualified as Core
 import Occam.Frontend.AST.DDL qualified as AST
 import Occam.Frontend.AST.DML qualified as AST
@@ -49,22 +52,45 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
         childCtx = ctx {ctxColumnIR = False, ctxSyntaxEdits = False}
         analyze acc stmt = analyzeStmt childCtx stmt : acc
 
-{- | PostgreSQL checks this after parsing. A grouped top-level query retains
+checkPostgreSQLCteOwners :: AST.Statement -> Either ParseError AST.Statement
+checkPostgreSQLCteOwners =
+    checkCteOwners isDmlStatement "PostgreSQL requires a data-modifying CTE on the top-level statement"
+
+checkDuckDBCopyOwners :: AST.Statement -> Either ParseError AST.Statement
+checkDuckDBCopyOwners = checkCteOwners isCopy "DuckDB requires a COPY CTE on the top-level statement"
+
+isCopy :: AST.Statement -> Bool
+isCopy (AST.StatementCopy _) = True
+isCopy _ = False
+
+cteMatches :: (AST.Statement -> Bool) -> Located AST.Cte -> Bool
+cteMatches predicate (L _ cte) = case locValue (AST.cteBody cte) of
+    AST.CteQuery _ -> False
+    AST.CteStatement (L _ stmt) -> predicate stmt
+
+cteCommand :: AST.Statement -> AST.Statement
+cteCommand (AST.StatementExplain (L _ ex)) = cteCommand (locValue (AST.explainStatement ex))
+cteCommand (AST.StatementPrepare (L _ prep))
+    | AST.PrepareStatement (L _ stmt) <- AST.prepareSource prep = cteCommand stmt
+cteCommand stmt = stmt
+
+-- Syntax-only reduction skips semantic facts, but must not edit an export.
+hasCopyCte :: AST.Statement -> Bool
+hasCopyCte = foldNested const check True False . cteCommand
+    where
+        check found clause = found || any (cteMatches isCopy) (AST.withCtes (locValue clause))
+
+{- | Check ownership after parsing. A grouped top-level query retains
 its owner; neither a set-operation arm nor an INSERT source inherits it.
 Compare the WITH nodes' own spans, not CTE names or span containment.
 -}
-checkPostgreSQLCteOwners :: AST.Statement -> Either ParseError AST.Statement
-checkPostgreSQLCteOwners raw = case foldNested const check True Nothing root of
+checkCteOwners ::
+    (AST.Statement -> Bool) -> Text -> AST.Statement -> Either ParseError AST.Statement
+checkCteOwners restricted message raw = case foldNested const check True Nothing root of
     Nothing -> Right raw
-    Just sp ->
-        Left
-            (ParseError ParseUnsupported sp "PostgreSQL requires a data-modifying CTE on the top-level statement")
+    Just err -> Left err
     where
-        root = command raw
-        command (AST.StatementExplain (L _ ex)) = command (locValue (AST.explainStatement ex))
-        command (AST.StatementPrepare (L _ prep))
-            | AST.PrepareStatement (L _ stmt) <- AST.prepareSource prep = command stmt
-        command stmt = stmt
+        root = cteCommand raw
         owner =
             locSpan <$> case root of
                 AST.StatementQuery q -> queryOwner q
@@ -82,14 +108,18 @@ checkPostgreSQLCteOwners raw = case foldNested const check True Nothing root of
             AST.queryWith q <|> case locValue (AST.queryBody q) of
                 AST.QueryBodyParen inner -> queryOwner inner
                 _ -> Nothing
-        check previous clause
-            | Just (locSpan clause) == owner = previous
-            | otherwise =
-                previous
-                    <|> (locSpan . AST.cteName . locValue <$> Foldable.find writes (AST.withCtes (locValue clause)))
-        writes (L _ cte) = case locValue (AST.cteBody cte) of
-            AST.CteQuery _ -> False
-            AST.CteStatement (L _ stmt) -> isDmlStatement stmt
+        check previous clause = previous <|> violation clause
+        violation clause = case Foldable.find (cteMatches restricted) ctes of
+            Just found
+                | Just (locSpan clause) /= owner -> unsupported found message
+                -- Nested DML is analyzed independently, without its siblings'
+                -- bindings. Do not report an export's result as a table.
+                | cteMatches isCopy found && any (cteMatches isDmlStatement) ctes ->
+                    unsupported found "COPY alongside a data-modifying CTE is not modeled"
+            _ -> Nothing
+            where
+                ctes = AST.withCtes (locValue clause)
+                unsupported found = Just . ParseError ParseUnsupported (locSpan (AST.cteName (locValue found)))
 
 -- Visit each WITH, including those inside a write, but emit only outermost
 -- nested writes. Their own analysis handles deeper writes exactly once.

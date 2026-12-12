@@ -552,6 +552,25 @@ visitWithCteBody cte = case locValue (AST.cteBody cte) of
     -- Visit every output position of every arm: CYCLE keys can affect
     -- the result even when the CTE's consumer does not project them.
     AST.CteQuery (L _ q) -> visitQuery q
+    AST.CteStatement (L _ (AST.StatementCopy (L _ cp))) -> do
+        modify' (\s -> s {vsCteCopyTo = True})
+        case AST.copySource cp of
+            AST.CopySourceQuery (L _ q) -> visitQuery q
+            AST.CopySourceTable (L sp name) cols -> do
+                -- COPY sees preceding CTEs but shares no columns with the
+                -- consuming SELECT (whose star projects COPY's result).
+                ctx <- gets vsContext
+                aliases <- gets vsAliases
+                let scope = Seq.length aliases
+                    names = [([canonicalIdentText ctx IdentColumn c], scope) | L _ c <- cols]
+                modify' \s ->
+                    s
+                        { vsAliases = aliases Seq.|> AliasScope Nothing [] Nothing Nothing 0
+                        , vsAliasScopeStack = scope : vsAliasScopeStack s
+                        , vsColumns = reverse names ++ vsColumns s
+                        }
+                recordRelationWith (relationRef ctx name) sp 0 Nothing False
+                modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
     AST.CteStatement (L _ s) -> visitStatement s
 
 visitQuery :: AST.Query -> VisitM ()

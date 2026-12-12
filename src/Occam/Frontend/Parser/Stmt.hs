@@ -110,6 +110,11 @@ parseStatement context = do
                 _ <- requireSupport (dmlReplace . gramDml) sp "REPLACE"
                 withDml context mWith WithReplace sp "REPLACE" $
                     rewrap StatementInsert <$> parseInsertFrom True start mWith
+            | context == InCteBody
+            , Just w <- headWordOf tok
+            , asciiEqCI "COPY" w ->
+                withDml context mWith WithCopyTo sp "COPY" $
+                    rewrap StatementCopy <$> parseCopy context
             | context == InCteBody -> unexpectedHere "expected a query or data-modifying CTE body"
             | isJust mWith ->
                 throwParse
@@ -163,7 +168,7 @@ parseNoWithStatement = do
             , ("REVOKE", rewrap StatementGrant <$> parseGrant True)
             , ("USE", rewrap StatementUse <$> parseUse)
             , ("EXPLAIN", rewrap StatementExplain <$> parseExplain)
-            , ("COPY", rewrap StatementCopy <$> parseCopy)
+            , ("COPY", rewrap StatementCopy <$> parseCopy GeneralStatement)
             , ("ANALYZE", rewrap StatementAnalyze <$> parseAnalyze)
             , ("VACUUM", rewrap StatementVacuum <$> parseVacuum)
             , ("ATTACH", rewrap StatementAttach <$> parseAttach)

@@ -558,6 +558,7 @@ data WithDml
     | WithUpdate
     | WithDelete
     | WithMerge
+    | WithCopyTo
     deriving (Eq, Ord, Show)
 
 {- | Whether a dotted assignment target names a qualified column or a

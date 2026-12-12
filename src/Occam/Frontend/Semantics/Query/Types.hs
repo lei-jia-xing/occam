@@ -108,6 +108,7 @@ data VisitorState = VisitorState
     , vsUnmodeledRelationSpans :: ![ByteSpan]
     , vsUnmodeledTableSource :: !Bool
     , vsDuckDBTableSample :: !Bool
+    , vsCteCopyTo :: !Bool
     , vsPositionalInputs :: ![ByteSpan]
     , vsMySQLTableAccess :: ![ByteSpan]
     , vsMariaDBSystemTime :: ![ByteSpan]

@@ -99,9 +99,12 @@ parseCte recursive = withLocated do
     materialized <- parseMaterializedHint
     body <- inParens $ inSubqueryP $ withLocated do
         stmt <- parseCteBodyHook
-        pure $ case locValue stmt of
-            StatementQuery q -> CteQuery q
-            _ -> CteStatement stmt
+        case locValue stmt of
+            StatementQuery q -> pure (CteQuery q)
+            StatementCopy _
+                | recursive ->
+                    throwParse ParseUnsupported (locSpan stmt) "COPY is not supported in WITH RECURSIVE"
+            _ -> pure (CteStatement stmt)
     traversal <- asksGrammar (qryCteTraversal . gramQuery)
     search <- whenWordTok "SEARCH" \tok -> do
         unless (traversal == CteTraversalPostgreSQL) $
