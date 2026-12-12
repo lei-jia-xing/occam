@@ -202,7 +202,7 @@ analyzeFacts mPreParsed source unit facts =
         , cuProjections = case mPreParsed of
             Just pp
                 | not (ppHasPositionalJoin pp) ->
-                    localProjections (ppRules pp) (buildTokenTable (ppTokens pp)) (ppAst pp)
+                    localProjections (ppRules pp) (buildTokenTable source (ppTokens pp)) (ppAst pp)
             _ -> []
         }
     where
@@ -315,8 +315,8 @@ recoverCreates source tableDefs createDefEdits parsed =
         astCreateCols = do
             (_, _, tokens, rawStmt, astSrc, spanShift) <- parsed
             createTable <- createTableObject rawStmt
-            let tokTable = buildTokenTable tokens
-            pure (map (fmap (shiftPair spanShift)) (columnDefSpans astSrc 0 tokTable createTable))
+            let tokTable = buildTokenTable astSrc tokens
+            pure (map (fmap (shiftPair spanShift)) (columnDefSpans 0 tokTable createTable))
 
         buildCreate astSpans td
             | null cols = Nothing
@@ -379,8 +379,8 @@ recoverInserts ::
     [InsertColumns]
 recoverInserts sem edits raw parsed =
     case parsed of
-        Just (profile, rules, tokens, rawStmt, _, spanShift) ->
-            [ fromAstInsert profile rules tokens spanShift ins
+        Just (profile, rules, tokens, rawStmt, astSrc, spanShift) ->
+            [ fromAstInsert profile rules astSrc tokens spanShift ins
             | AST.StatementInsert (L _ ins) <- [unwrapExplainAnalyze rawStmt]
             ]
         Nothing
@@ -415,7 +415,7 @@ recoverInserts sem edits raw parsed =
             , parserEditLabel e == "remove-column_values_item"
             ]
 
-        fromAstInsert profile rules tokens spanShift ins =
+        fromAstInsert profile rules astSrc tokens spanShift ins =
             InsertColumns
                 { insertTarget = insertTargetFor profile rules ins
                 , insertExplicit = explicit
@@ -424,7 +424,7 @@ recoverInserts sem edits raw parsed =
                 , insertShape = shape
                 }
             where
-                tokTable = buildTokenTable tokens
+                tokTable = buildTokenTable astSrc tokens
                 dwCols = maybe [] Core.dataWriteColumns (listToMaybe insertWrites)
                 astCols = AST.insertColumns ins
                 mExplicitSpans = insertListItemSpans 0 tokTable astCols
