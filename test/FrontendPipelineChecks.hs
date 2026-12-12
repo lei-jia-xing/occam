@@ -21,8 +21,10 @@ import Occam.Core (
     Statement (..),
     StatementId (..),
  )
+import Occam.Core qualified as Core
 import Occam.Dependency (analyzeStatements, graphHasGlobalBarrier)
 import Occam.Facts (
+    ColumnTarget (..),
     ParserEdit (..),
     ParserEditCategory (..),
     StatementFacts (..),
@@ -587,6 +589,86 @@ pipelineBehaviorTests =
                 "absolute CTE name"
                 [Just (encodeUtf8 "\"移出\"")]
                 [sliceSpan (parseErrorSpan e) sql | u <- units, Just e <- [unitParseError u]]
+        , testCase "DuckDB COPY CTEs read their own inputs and fence file writes even without a consumer" do
+            let opts = (defaultParseOptions DuckDB) {parseColumnBundles = True, parseSyntaxEdits = True}
+                copy = "WITH e AS (COPY t(a) TO 'out.csv') SELECT 1"
+                prefix =
+                    "CREATE TABLE t(a INT,b INT); INSERT INTO t VALUES (7,42); CREATE TABLE u(x INT,y INT); INSERT INTO u VALUES (1,2);"
+                readsOf sem =
+                    [ (Core.nameRefName (Core.readSource r), Core.readMode r, Core.readColumns r)
+                    | Core.ReadOp r <- factOps sem
+                    ]
+            forM_
+                [ copy
+                , "WITH e AS (COPY (SELECT a FROM t) TO 'out.csv' (FORMAT CSV)) SELECT * FROM e"
+                , "WITH q AS (SELECT a FROM t), e AS (COPY q TO 'out.csv') SELECT * FROM e"
+                , "WITH q AS (SELECT a FROM t), e AS (COPY (SELECT * FROM q) TO 'out.csv') SELECT * FROM e"
+                , "EXPLAIN ANALYZE " <> copy
+                ]
+                \sql -> do
+                    parsed <- expectRight (parseFrontend opts sql)
+                    case parsedUnits parsed of
+                        [u] | Just facts <- unitFacts u -> do
+                            let sem = factSemantics facts
+                            assertEqual (show sql) [(Name [Ident "t"], Core.ReadData, [Ident "a"])] (readsOf sem)
+                            assertEqual
+                                "may write outside the catalog"
+                                [Core.ScopedBarrier Core.GlobalScope Core.ExternalCopyToBarrier Nothing]
+                                (factBarriers sem)
+                            assertEqual "no edit drops the export" [] (factEdits facts)
+                        other -> assertFailure (show (sql, other))
+            forM_ [copy, "EXPLAIN " <> copy, "PREPARE s AS " <> copy] \sql -> do
+                syntax <- expectRight (parseFrontend opts {parseSyntaxOnly = True, parseColumnBundles = False} sql)
+                assertEqual (show sql) [Just []] (map (fmap factEdits . unitFacts) (parsedUnits syntax))
+            ctas <- expectRight (parseFrontend opts ("CREATE TABLE y AS " <> copy <> " WITH NO DATA"))
+            assertEqual
+                "WITH NO DATA still reads for COPY"
+                [Core.ReadData]
+                [ Core.readMode r
+                | u <- parsedUnits ctas
+                , Just f <- [unitFacts u]
+                , Core.DefineTableOp def <- factOps (factSemantics f)
+                , r <- Core.tableSources def
+                ]
+            explained <- expectRight (parseFrontend opts ("EXPLAIN " <> copy))
+            assertEqual
+                "plain EXPLAIN does not execute"
+                [([], [(Name [Ident "t"], Core.ReadSchema, [Ident "a"])])]
+                [ (factBarriers sem, readsOf sem)
+                | u <- parsedUnits explained
+                , Just f <- [unitFacts u]
+                , let sem = factSemantics f
+                ]
+            script <- expectRight (parseFrontend opts (prefix <> copy <> "; SELECT x FROM u;"))
+            let graph = analyzeStatements (parsedInitialSession script) (parsedUnits script)
+                droppable =
+                    [(targetTable col, targetColumn col) | col <- parsedColumns script, isNothing (targetBlocked col)]
+            assertBool "global ordering barrier" (graphHasGlobalBarrier graph)
+            assertBool
+                "slice retains producer and file write"
+                (Set.fromList (map StatementId [1, 2, 5]) `Set.isSubsetOf` backwardSlice (StatementId 6) graph)
+            assertBool "exported table fenced" (all ((/= Name [Ident "t"]) . fst) droppable)
+            assertBool "unrelated column still removable" ((Name [Ident "u"], Ident "y") `elem` droppable)
+        , testCase "DuckDB COPY CTEs require a top-level nonrecursive owner and literal file destination" do
+            let copy = "WITH e AS (COPY t TO 'out.csv') SELECT * FROM e"
+                opaque dialect sql = do
+                    parsed <- expectRight (parseFrontend (defaultParseOptions dialect) sql)
+                    assertEqual
+                        (show (dialect, sql))
+                        [(True, Nothing)]
+                        [(isJust (unitParseError u), unitFacts u) | u <- parsedUnits parsed]
+            forM_ [PostgreSQL, SQLite, MySQL, MariaDB, ClickHouse] (`opaque` copy)
+            forM_
+                [ "WITH e AS (COPY t FROM 'in.csv') SELECT * FROM e"
+                , "WITH e AS (COPY t TO (getvariable('path'))) SELECT * FROM e"
+                , "WITH e AS (COPY t TO STDOUT) SELECT * FROM e"
+                , "WITH RECURSIVE e AS (COPY t TO 'out.csv') SELECT * FROM e"
+                , "WITH e AS (COPY t TO 'out.csv'), i AS (INSERT INTO u SELECT * FROM e RETURNING x) SELECT * FROM i"
+                , "SELECT * FROM (" <> copy <> ") q"
+                , "INSERT INTO u " <> copy
+                , "CREATE VIEW v AS " <> copy
+                ]
+                (opaque DuckDB)
         , testCase "respects spanOnly, syntaxOnly, and syntaxEdits flags" do
             let sql = encodeUtf8 "PRAGMA foreign_keys = ON; BEGIN; SELECT 1;"
             spanParsed <- expectRight (parseFrontend (spanOnlyOptions SQLite) sql)

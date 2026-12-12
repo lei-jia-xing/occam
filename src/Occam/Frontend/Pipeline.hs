@@ -43,7 +43,7 @@ import Occam.Frontend.Edits (StatementEditPlan (..), statementEditPlan)
 import Occam.Frontend.Lexer (LexError (..), SpannedToken)
 import Occam.Frontend.Parser (ParseError, configureSqlMode, parseSplitUnits)
 import Occam.Frontend.Semantics (statementSemantics)
-import Occam.Frontend.Semantics.Nested (checkPostgreSQLCteOwners)
+import Occam.Frontend.Semantics.Nested (checkDuckDBCopyOwners, checkPostgreSQLCteOwners, hasCopyCte)
 import Occam.Frontend.Span (
     ByteSpan (..),
     Located (..),
@@ -61,7 +61,7 @@ import Occam.Parser.Types (
     ParsedSQL (..),
     ParserError (..),
     ParserErrorKind (..),
-    SQLDialect (ClickHouse, PostgreSQL, SQLite),
+    SQLDialect (ClickHouse, DuckDB, PostgreSQL, SQLite),
     ServerConfig (..),
  )
 import Occam.Parser.Validate (validateColumns)
@@ -117,6 +117,7 @@ parseFrontend options sql = do
         profile = configureSqlMode (parseServerConfig options) (dialectProfile (parseDialect options))
         checkBindings
             | needsSemantics && parseDialect options == PostgreSQL = checkPostgreSQLCteOwners
+            | needsSemantics && parseDialect options == DuckDB = checkDuckDBCopyOwners
             | otherwise = Right
         needsSemantics =
             not (parseSpanOnly options)
@@ -266,9 +267,11 @@ buildUnits options profile sql hasLexError pureTableEnabled = go 0 1 []
                         | ctxSyntaxEdits ctx || (ctxDialect ctx == ClickHouse && parseColumnBundles options) =
                             statementEditPlan ctx stmt
                         | otherwise = StatementEditPlan [] False
-                    edits =
-                        statementEditCandidates plan
-                            ++ (if ctxColumnIR ctx then columnEdits ctx stmt else [])
+                    edits
+                        | ctxDialect ctx == DuckDB && (ctxSyntaxEdits ctx || ctxColumnIR ctx) && hasCopyCte stmt = []
+                        | otherwise =
+                            statementEditCandidates plan
+                                ++ (if ctxColumnIR ctx then columnEdits ctx stmt else [])
                     parsed =
                         PreParsedUnit
                             profile

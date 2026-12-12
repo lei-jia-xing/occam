@@ -480,7 +480,8 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
                 then maybe [] (analyzeNested analyzeStmt ctx False . AST.StatementQuery) (AST.createTableAs ct)
                 else []
         excluded = [locSpan (AST.createTableName ct)]
-        sourceMode = if withData then Core.ReadData else Core.ReadSchema
+        -- DuckDB still executes a COPY CTE under CREATE TABLE AS ... WITH NO DATA.
+        sourceMode = if withData || vsCteCopyTo visitor then Core.ReadData else Core.ReadSchema
         sources0 = visitorReads visitor excluded sourceMode
         likeClauses =
             [ (relationRef ctx likeName, likeOptions)

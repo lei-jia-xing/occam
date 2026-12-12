@@ -217,6 +217,7 @@ data TxEffect
 data BarrierReason
     = SyntaxErrorBarrier
     | UnknownStatementBarrier
+    | ExternalCopyToBarrier
     | UnknownRelationBarrier
     | UnknownDDLBarrier
     | UnknownDMLBarrier

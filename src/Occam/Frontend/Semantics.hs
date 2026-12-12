@@ -219,6 +219,10 @@ analyzeStatement ctx stmt =
                 (Just "SELECT INTO outside a standalone query")
             | selectIntoOutsideQuery
             ]
+        copyBarriers =
+            [ Core.ScopedBarrier Core.GlobalScope Core.ExternalCopyToBarrier Nothing
+            | vsCteCopyTo visitor && not isPlainExplain
+            ]
         indexHintBarriers =
             [ Core.ScopedBarrier (Core.RelationScope target) Core.UnknownIndexBarrier (Just "INDEXED BY")
             | target <- dedupPreserve (reverse (vsIndexHints visitor))
@@ -244,6 +248,7 @@ analyzeStatement ctx stmt =
                         ++ selectIntoOutsideBarriers
                         ++ indexHintBarriers
                         ++ cteModifierBarriers
+                        ++ copyBarriers
                 , Core.factReadsSessionConfig = readsSessionConfig stmt || vsHasFunction visitor
                 }
         deferredSequences = schemaOnlyMatView && not (null (seqReads seqState) && null (seqWrites seqState))

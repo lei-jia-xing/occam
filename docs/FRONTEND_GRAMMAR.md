@@ -76,8 +76,8 @@ span-annotated AST; it does not execute SQL or model catalog state.
   [PostgreSQL](https://www.postgresql.org/docs/18/queries-with.html#QUERIES-WITH-MODIFYING)
   and [DuckDB 2.0](https://duckdb.org/docs/2.0/sql/query_syntax/with) accept
   INSERT, UPDATE and DELETE inside a CTE; only PostgreSQL accepts MERGE
-  there. DuckDB also has COPY TO bodies, which remain unmodeled. The other
-  four profiles require a query, even after an inner WITH. For example,
+  there. The other four profiles require a query, even after an inner
+  WITH. For example,
   SQLite permits `WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c`, not
   [an INSERT with RETURNING as the body](https://www.sqlite.org/lang_returning.html#limitations_and_caveats).
   In PostgreSQL, semantic analysis also checks which statement owns the WITH.
@@ -86,6 +86,16 @@ span-annotated AST; it does not execute SQL or model catalog state.
   SELECT, so the unit is opaque with an `unsupported` diagnostic at `d`.
   Extra parentheses around a whole query do not create a new owner; a
   set-operation arm or subquery does. The raw grammar remains syntax-only.
+- DuckDB 2.0 also accepts [COPY TO](https://duckdb.org/docs/2.0/sql/statements/copy)
+  in a nonrecursive top-level WITH. Occam models table and query sources,
+  literal file destinations and optional parenthesized options. Even an
+  unused export can write a file: `WITH e AS (COPY t TO 'out.csv') SELECT 1`
+  reads `t` and sets a global `ExternalCopyToBarrier`, not a table write.
+  Plain EXPLAIN does not run the export; EXPLAIN ANALYZE and even
+  CREATE TABLE AS ... WITH NO DATA can. COPY FROM bodies, dynamic paths,
+  streams and COPY alongside a DML CTE stay opaque. `--dump-facts` does
+  not execute SQL; the DuckDB result oracle disables external access
+  and cannot verify files.
 - CTE `AS MATERIALIZED` and `AS NOT MATERIALIZED` are explicit dialect
   features. PostgreSQL, SQLite and DuckDB allow both. ClickHouse allows only
   `AS MATERIALIZED` in its grammar; whether the engine materializes the

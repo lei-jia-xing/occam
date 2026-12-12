@@ -149,8 +149,8 @@ optionValueRaw tok = case locValue tok of
     _ -> tokenRaw tok
 
 -- | Parse @COPY@ source, direction, endpoint, and supported option spellings.
-parseCopy :: P (Located CopyStmt)
-parseCopy = withLocated do
+parseCopy :: StatementContext -> P (Located CopyStmt)
+parseCopy context = withLocated do
     tok <- expectWordCI "COPY"
     _ <- requireSupport (utilCopy . gramUtility) (locSpan tok) "COPY"
     source <- evalContT do
@@ -163,7 +163,10 @@ parseCopy = withLocated do
             table <- parseName
             CopySourceTable table <$> parseOptionalColumnNames
     direction <- evalContT do
-        onWord "FROM" (pure CopyFrom)
+        onWordTok "FROM" \from -> do
+            when (context == InCteBody) $
+                throwParse ParseUnsupported (locSpan from) "COPY FROM is not a CTE body"
+            pure CopyFrom
         lift (expectWordCI "TO" $> CopyTo)
     when (isQueryCopy source && direction == CopyFrom) $
         throwParse
@@ -171,14 +174,19 @@ parseCopy = withLocated do
             (locSpan tok)
             "COPY (query) only supports TO"
     target <- peekTok >>= parseTarget
-    CopyStmt source direction target <$> parseCopyOptions
+    CopyStmt source direction target <$> parseCopyOptions context
     where
         isQueryCopy = \case
             CopySourceQuery _ -> True
             CopySourceTable _ _ -> False
 
         parseTarget = \case
-            Just (L sp (TokLiteral kind raw)) -> advanceTok $> CopyFile (L sp (Literal kind raw))
+            Just (L sp (TokLiteral kind raw))
+                | context == GeneralStatement || kind == LitString ->
+                    advanceTok $> CopyFile (L sp (Literal kind raw))
+            Just (L sp _)
+                | context == InCteBody ->
+                    throwParse ParseUnsupported sp "COPY TO in a CTE requires a literal file destination"
             Just (L _ (TokWord wt))
                 | Just uw <- unquotedWord wt -> parseWordTarget (wordRaw uw)
             _ -> unexpectedHere "expected a COPY target"
@@ -194,8 +202,14 @@ parseCopy = withLocated do
                     _ -> unexpectedHere "expected a program string"
             | otherwise = unexpectedHere "expected a COPY target"
 
-parseCopyOptions :: P [Located CopyOption]
-parseCopyOptions = do
+parseCopyOptions :: StatementContext -> P [Located CopyOption]
+parseCopyOptions InCteBody = do
+    mWith <- matchWordCI "WITH"
+    peekTok >>= \case
+        Just (L _ TokLParen) -> parseParenList parseCopyOption
+        _ | isJust mWith -> unexpectedHere "expected parenthesized COPY options"
+        _ -> pure []
+parseCopyOptions GeneralStatement = do
     _ <- matchWordCI "WITH"
     peekTok >>= \case
         Just (L _ TokLParen) -> parseOptionalParenList parseCopyOption

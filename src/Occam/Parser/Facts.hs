@@ -314,6 +314,7 @@ barrierReasonName :: BarrierReason -> Text
 barrierReasonName reason = case reason of
     SyntaxErrorBarrier -> "SyntaxErrorBarrier"
     UnknownStatementBarrier -> "UnknownStatementBarrier"
+    ExternalCopyToBarrier -> "ExternalCopyToBarrier"
     UnknownRelationBarrier -> "UnknownRelationBarrier"
     UnknownDDLBarrier -> "UnknownDDLBarrier"
     UnknownDMLBarrier -> "UnknownDMLBarrier"
