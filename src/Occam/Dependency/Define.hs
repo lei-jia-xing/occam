@@ -81,7 +81,6 @@ import Occam.Dependency.Barrier (
     typeTouchKeys,
  )
 import Occam.Dependency.Query (
-    domainStateAllDeps,
     domainStateDeps,
     hasUnresolvedForeignKeyDefinition,
     installConstraints,
@@ -89,7 +88,7 @@ import Occam.Dependency.Query (
     relationReadDeps,
     schemaPrefixDeps,
     statsStateDeps,
-    typeStateAllDeps,
+    typeDomainDeps,
     typeStateDeps,
     viewSourcesBound,
  )
@@ -690,29 +689,23 @@ processDefineSequence sid definition =
 
 resolveTypeOrDomainDeps ::
     SessionState -> Catalog -> [Name] -> (Set StatementId, Set Name, Set Name)
-resolveTypeOrDomainDeps session catalog =
-    foldl' collect (Set.empty, Set.empty, Set.empty)
+resolveTypeOrDomainDeps session catalog names =
+    (typeDomainDeps catalog types domains, types, domains)
     where
-        collect (depsAcc, typesAcc, domainsAcc) name =
-            let matchedTypes =
-                    [ k
-                    | k <- resolveTypeKeys session catalog name
-                    , Map.member k (catalogTypes catalog)
-                    ]
-                matchedDomains =
-                    [ k
-                    | k <- resolveDomainKeys session catalog name
-                    , Map.member k (catalogDomains catalog)
-                    ]
-                deps =
-                    Set.unions
-                        ( [typeStateAllDeps catalog k | k <- matchedTypes]
-                            ++ [domainStateAllDeps catalog k | k <- matchedDomains]
-                        )
-             in ( depsAcc `Set.union` deps
-                , typesAcc `Set.union` Set.fromList matchedTypes
-                , domainsAcc `Set.union` Set.fromList matchedDomains
-                )
+        types =
+            Set.fromList
+                [ key
+                | name <- names
+                , key <- resolveTypeKeys session catalog name
+                , Map.member key (catalogTypes catalog)
+                ]
+        domains =
+            Set.fromList
+                [ key
+                | name <- names
+                , key <- resolveDomainKeys session catalog name
+                , Map.member key (catalogDomains catalog)
+                ]
 
 -- | Install a type definition into the catalog with dependency and touch tracking.
 processDefineType :: StatementId -> TypeDef -> State Eval ()
