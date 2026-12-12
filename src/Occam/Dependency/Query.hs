@@ -12,6 +12,7 @@ module Occam.Dependency.Query (
     typeStateDeps,
     domainStateDeps,
     statsStateDeps,
+    typeDomainDeps,
     typeStateAllDeps,
     domainStateAllDeps,
     relationTriggerDeps,
@@ -211,7 +212,7 @@ relationIndexDeps catalog relation =
         , Just index <- [Map.lookup key (catalogIndexes catalog)]
         ]
 
--- | Dependency edges for all triggers currently attached to @relation@.
+-- | Definition, restoration and mutation edges for one type, excluding referenced objects.
 typeStateDeps :: TypeState -> Set StatementId
 typeStateDeps st =
     Set.fromList (catMaybes [typeStateDef st, typeStateRestoredBy st])
@@ -227,45 +228,38 @@ statsStateDeps st =
     Set.fromList (catMaybes [statsStateDef st, statsStateRestoredBy st])
         `Set.union` statsStateMutations st
 
-typeStateAllDeps :: Catalog -> Name -> Set StatementId
-typeStateAllDeps catalog = goType Set.empty
+data TypeNode = CatalogType !Name | CatalogDomain !Name
+    deriving (Eq, Ord)
+
+{- | Walk all roots against this catalog snapshot. A shared ancestor contributes
+the same statement IDs on every path, so expand each tagged name only once.
+-}
+typeDomainDeps :: Catalog -> Set Name -> Set Name -> Set StatementId
+typeDomainDeps catalog types domains = go Set.empty Set.empty (nodes types domains)
     where
-        goType seen name
-            | Set.member (Left name) seen = Set.empty
-            | Just st <- Map.lookup name (catalogTypes catalog) =
-                let seen' = Set.insert (Left name) seen
-                 in typeStateDeps st
-                        `Set.union` Set.unions [goType seen' dep | dep <- Set.toList (typeStateDepTypes st)]
-                        `Set.union` Set.unions [goDomain seen' dep | dep <- Set.toList (typeStateDepDomains st)]
-            | otherwise = Set.empty
-        goDomain seen name
-            | Set.member (Right name) seen = Set.empty
-            | Just st <- Map.lookup name (catalogDomains catalog) =
-                let seen' = Set.insert (Right name) seen
-                 in domainStateDeps st
-                        `Set.union` Set.unions [goType seen' dep | dep <- Set.toList (domainStateDepTypes st)]
-                        `Set.union` Set.unions [goDomain seen' dep | dep <- Set.toList (domainStateDepDomains st)]
-            | otherwise = Set.empty
+        nodes ts ds = map CatalogType (Set.toList ts) ++ map CatalogDomain (Set.toList ds)
+
+        go _ deps [] = deps
+        go seen !deps (node : pending)
+            | Set.member node seen = go seen deps pending
+            | otherwise =
+                let seen' = Set.insert node seen
+                 in case lookupNode node of
+                        Nothing -> go seen' deps pending
+                        Just (direct, children) -> go seen' (Set.union deps direct) (children ++ pending)
+
+        lookupNode (CatalogType name) = do
+            st <- Map.lookup name (catalogTypes catalog)
+            pure (typeStateDeps st, nodes (typeStateDepTypes st) (typeStateDepDomains st))
+        lookupNode (CatalogDomain name) = do
+            st <- Map.lookup name (catalogDomains catalog)
+            pure (domainStateDeps st, nodes (domainStateDepTypes st) (domainStateDepDomains st))
+
+typeStateAllDeps :: Catalog -> Name -> Set StatementId
+typeStateAllDeps catalog name = typeDomainDeps catalog (Set.singleton name) Set.empty
 
 domainStateAllDeps :: Catalog -> Name -> Set StatementId
-domainStateAllDeps catalog = goDomain Set.empty
-    where
-        goType seen name
-            | Set.member (Left name) seen = Set.empty
-            | Just st <- Map.lookup name (catalogTypes catalog) =
-                let seen' = Set.insert (Left name) seen
-                 in typeStateDeps st
-                        `Set.union` Set.unions [goType seen' dep | dep <- Set.toList (typeStateDepTypes st)]
-                        `Set.union` Set.unions [goDomain seen' dep | dep <- Set.toList (typeStateDepDomains st)]
-            | otherwise = Set.empty
-        goDomain seen name
-            | Set.member (Right name) seen = Set.empty
-            | Just st <- Map.lookup name (catalogDomains catalog) =
-                let seen' = Set.insert (Right name) seen
-                 in domainStateDeps st
-                        `Set.union` Set.unions [goType seen' dep | dep <- Set.toList (domainStateDepTypes st)]
-                        `Set.union` Set.unions [goDomain seen' dep | dep <- Set.toList (domainStateDepDomains st)]
-            | otherwise = Set.empty
+domainStateAllDeps catalog name = typeDomainDeps catalog Set.empty (Set.singleton name)
 
 relationStatisticsDeps :: Catalog -> RelationState -> Set StatementId
 relationStatisticsDeps catalog relation =
@@ -276,15 +270,12 @@ relationStatisticsDeps catalog relation =
         ]
 
 relationTypeDomainDeps :: Catalog -> RelationState -> Set StatementId
-relationTypeDomainDeps catalog relation =
-    Set.unions
-        ( [typeStateAllDeps catalog name | name <- Set.toList typeNames]
-            ++ [domainStateAllDeps catalog name | name <- Set.toList domainNames]
-        )
+relationTypeDomainDeps catalog relation = typeDomainDeps catalog typeNames domainNames
     where
         typeNames = relTableTypes relation `Set.union` Set.unions (Map.elems (relColumnTypes relation))
         domainNames = relTableDomains relation `Set.union` Set.unions (Map.elems (relColumnDomains relation))
 
+-- | Dependency edges for all triggers currently attached to @relation@.
 relationTriggerDeps :: Catalog -> RelationState -> Set StatementId
 relationTriggerDeps catalog relation =
     Set.unions

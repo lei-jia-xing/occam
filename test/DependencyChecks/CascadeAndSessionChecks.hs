@@ -2,6 +2,7 @@ module DependencyChecks.CascadeAndSessionChecks (checks) where
 
 import Data.ByteString.Char8 qualified as BSC
 import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import DependencyChecks.Support (
     analyze,
     analyzeParsed,
@@ -800,6 +801,42 @@ checks =
         assertBool
             "COPY TO reads from INSERT"
             (has (StatementId 2) toDeps)
+    , testCase "Shared type and domain paths retain late mutations but not unrelated objects" $ do
+        let sql =
+                BSC.unlines
+                    [ "CREATE TYPE mood AS ENUM ('a', 'b');"
+                    , "CREATE DOMAIN measured AS mood;"
+                    , "CREATE TYPE first_t AS (m measured);"
+                    , "CREATE TYPE second_t AS (m measured);"
+                    , "CREATE TYPE pair_t AS (a first_t, b second_t);"
+                    , "CREATE DOMAIN bundle AS pair_t;"
+                    , "CREATE TABLE demo (x bundle, y pair_t);"
+                    , "ALTER TYPE mood ADD VALUE 'c';"
+                    , "CREATE TYPE isolated AS (x INT);"
+                    , "SELECT * FROM demo;"
+                    , "SELECT NULL::bundle;"
+                    , "SELECT NULL::pair_t;"
+                    ]
+        graph <- analyzeParsed PostgreSQL sql
+        let deps i = dependenciesFor (StatementId i) graph
+            ids = Set.fromList . map StatementId
+        assertEqual "table roots" (ids [1 .. 8]) (deps 10)
+        assertEqual "domain root" (ids ([1 .. 6] ++ [8])) (deps 11)
+        assertEqual "type root" (ids ([1 .. 5] ++ [8])) (deps 12)
+    , testCase "A cycle in a fuzz input terminates from either catalog root" $ do
+        -- The analyzer also handles statements that the engine would reject.
+        let sql =
+                BSC.unlines
+                    [ "CREATE TYPE node_t AS (x INT);"
+                    , "CREATE DOMAIN wrapped AS node_t;"
+                    , "ALTER TYPE node_t ADD ATTRIBUTE parent wrapped;"
+                    , "SELECT NULL::wrapped;"
+                    , "SELECT NULL::node_t;"
+                    ]
+            expected = Set.fromList (map StatementId [1 .. 3])
+        graph <- analyzeParsed PostgreSQL sql
+        assertEqual "domain root" expected (dependenciesFor (StatementId 4) graph)
+        assertEqual "type root" expected (dependenciesFor (StatementId 5) graph)
     , testCase
         "Type, Domain, and Statistics model dependencies, ALTER/DROP cascade, and isolate unrelated tables"
         $ do
