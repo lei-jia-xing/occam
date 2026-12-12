@@ -164,7 +164,9 @@ resolveOutputTargets logger inputFile outputFile inPlace statsFile traceFile = d
                 "--trace-out path must differ from input, output, backup and stats paths"
     pure (writeToStdout, targetMinimalPath, statsPath)
 
--- | Atomically write reduced SQL, optional @.bak@ backup, and optional @stats.json@ output.
+{- | Write outputs and return the SQL destination only if the write succeeded.
+Stats are independent: they are useful even when validation prevents writing SQL.
+-}
 writeReductionOutputs ::
     Logger ->
     FilePath ->
@@ -175,10 +177,10 @@ writeReductionOutputs ::
     BS.ByteString ->
     BS.ByteString ->
     Stats ->
-    EvaluationMetrics ->
-    IO ()
-writeReductionOutputs logger inputFile inPlace writeToStdout targetMinimalPath statsPath initialSQL reducedSQL stats evaluation = do
-    let canWriteOutput =
+    IO (Maybe FilePath)
+writeReductionOutputs logger inputFile inPlace writeToStdout targetMinimalPath statsPath initialSQL reducedSQL stats = do
+    let evaluation = stats.evaluation_metrics
+        canWriteOutput =
             evaluation.validationPassed
                 || evaluation.runStatus `elem` [EvaluationTimeout, EvaluationExecutionBudget]
     unless canWriteOutput $
@@ -200,6 +202,8 @@ writeReductionOutputs logger inputFile inPlace writeToStdout targetMinimalPath s
     when (writeToStdout && canWriteOutput) do
         BS.putStr reducedSQL
         hFlush stdout
+
+    pure (if canWriteOutput then Just targetMinimalPath else Nothing)
 
 -- | Read the initial SQL input from stdin (@-@) or a file, exiting with a CLI error if missing.
 readInputBytes :: Logger -> FilePath -> IO BS.ByteString

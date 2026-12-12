@@ -145,6 +145,7 @@ data CliStats = CliStats
     , cliBudget :: !EvaluationConfig
     , cliMetrics :: !EvaluationMetrics
     , cliStrategy :: !T.Text
+    , cliAttempts :: !Int
     }
 
 instance FromJSON CliStats where
@@ -156,6 +157,7 @@ instance FromJSON CliStats where
             <*> stats .: "evaluation_budget"
             <*> stats .: "evaluation_metrics"
             <*> pure strategy
+            <*> stats .: "oracle_attempts"
 
 dependencyJoinSQL :: BS.ByteString
 dependencyJoinSQL =
@@ -805,6 +807,37 @@ tests =
                 assertBool
                     "the catalog fallback remained in the projected domain"
                     ("\"result_projection_regions\":2" `isInfixOf` (stdout ++ stderr))
+        , testCase "text summary reports actual deltas and the whole session's oracle attempts" $
+            withCLIInput "" $ \statsFile _ -> do
+                let run flags input expected label = do
+                        (code, sql, err) <-
+                            runOccamCLIWithStdin (["-", "-d", "sqlite", "--result-oracle", "--stats", statsFile] ++ flags) input
+                        assertEqual err (ExitSuccess, expected) (code, sql)
+                        assertBool
+                            err
+                            (label `isInfixOf` err && "→ stdout" `isInfixOf` err && not ("-0.0%" `isInfixOf` err))
+                        encoded <- BS.readFile statsFile
+                        case eitherDecodeStrict' encoded of
+                            Left failure -> assertFailure failure
+                            Right stats -> assertBool err ((" (" ++ show (cliAttempts stats) ++ " oracle attempts") `isInfixOf` err)
+                run [] "SELECT 1;" "SELECT 1;" "Unchanged 1 stmt · 9 B"
+                run ["--scope", "syntax"] "SELECT 1 WHERE 1 = 1;" "SELECT 1;" "Reduced 1 stmt · 21 B → 9 B"
+        , testCase "budget exit distinguishes saved checkpoints from failed reductions" $ do
+            let sql = "CREATE TABLE t(a); INSERT INTO t VALUES(1); SELECT a FROM t;"
+            forM_ [("1", "validation not run"), ("3", "validation incomplete"), ("4", "validation passed")] $ \(limit, result) -> do
+                (code, out, err) <-
+                    runOccamCLIWithStdin ["-", "-d", "sqlite", "--result-oracle", "--max-oracle-executions", limit] sql
+                assertEqual err (ExitFailure 124, sql) (code, out)
+                forM_ ["Stopped oracle budget exhausted", result, "Checkpoint", "→ stdout"] $ \part ->
+                    assertBool err (part `isInfixOf` err)
+        , testCase "a rejected validation never advertises an unwritten destination" $
+            withCLIInput "" $ \calls output -> do
+                let acceptOnce = "cat >/dev/null; test ! -s " ++ show calls ++ " && printf x >> " ++ show calls
+                (code, out, err) <-
+                    runOccamCLIWithStdin ["-", "-d", "sqlite", "-c", acceptOnce, "-o", output] "SELECT 1;"
+                assertEqual err (ExitFailure 1, "") (code, out)
+                assertBool err ("Failed final validation" `isInfixOf` err && not (output `isInfixOf` err))
+                assertEqual "rejected output not written" False =<< doesFileExist output
         , testCase "selected strategies own their preflight and execution budget" $
             withCLIInput "SELECT 1; SELECT 2;" $ \input outRoot ->
                 withCLIInput "" $ \calls _ -> do

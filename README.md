@@ -49,7 +49,10 @@ Both modes take a file or `-` for stdin. Reduced SQL goes to stdout unless
 you set `--out PATH`. With `--in-place`, Occam replaces the input and keeps a
 `.bak` copy; both files retain the original permissions. If the budget runs
 out, replacement can write the last accepted checkpoint even when fresh
-validation did not finish.
+validation did not finish. On exit 124, check stderr for the checkpoint
+destination and validation status. A validated checkpoint still means the
+search stopped early. The final oracle attempt count includes the initial
+check and fresh validation, matching `oracle_attempts` in `--stats`.
 
 ## Inspect dependencies without running SQL
 

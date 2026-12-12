@@ -14,6 +14,7 @@ module Occam.UI (
 import Control.Monad (when)
 import Data.Char (toUpper)
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -24,7 +25,9 @@ import Occam.Evaluation (
     EvaluationMetrics (..),
     EvaluationProgress (..),
     EvaluationStatus (..),
+    Stats (..),
  )
+import Occam.Oracle (OracleStatus (Rejected))
 import System.Console.ANSI (
     Color (..),
     ColorIntensity (..),
@@ -76,12 +79,8 @@ data NonTTYState = NonTTYState
 
 -- | Parameters required to render the final reduction summary.
 data FinishSummary = FinishSummary
-    { finishMetrics :: !EvaluationMetrics
-    , finishInitialBytes :: !Int
-    , finishReducedBytes :: !Int
-    , finishInitialStmts :: !Int
-    , finishReducedStmts :: !Int
-    , finishMinimalPath :: !FilePath
+    { finishStats :: !Stats
+    , finishMinimalPath :: !(Maybe FilePath)
     , finishStatsPath :: !FilePath
     }
 
@@ -238,7 +237,7 @@ ttyProgressStyle useColor =
                         ++ metaColor
                         ++ " · "
                         ++ formatInt runs
-                        ++ " runs · "
+                        ++ " candidates · "
                         ++ hitStr
                         ++ " · "
                         ++ elapsedStr
@@ -339,97 +338,75 @@ newNonTTYUI config@UIConfig {..} = do
 
     pure UI {uiOnProgress = handleProgress, uiFinish = finish}
 
+-- | Show actual deltas, even when both sizes round to the same KB or MB.
+resultSize :: Stats -> String
+resultSize stats =
+    statements ++ " · " ++ bytes
+    where
+        before = formatSize stats.initial_bytes
+        after = formatSize stats.reduced_bytes
+        saved = stats.initial_bytes - stats.reduced_bytes
+        pct = formatRatio stats.reduction_ratio
+        statements
+            | stats.initial_statements /= stats.reduced_statements =
+                formatInt stats.initial_statements ++ " → " ++ formatInt stats.reduced_statements ++ " stmts"
+            | stats.reduced_statements == 1 = "1 stmt"
+            | otherwise = formatInt stats.reduced_statements ++ " stmts"
+        bytes
+            | saved == 0 = after
+            | before == after || pct == "0.0%" = after ++ " (-" ++ formatInt saved ++ " B)"
+            | otherwise = before ++ " → " ++ after ++ " (-" ++ pct ++ ")"
+
+-- | Budget status alone does not say whether the saved candidate passed validation.
+validationLabel :: EvaluationMetrics -> String
+validationLabel metrics
+    | metrics.validationPassed = "validation passed"
+    | metrics.validationObservations == 0 = "validation not run"
+    | Map.member Rejected metrics.validationOutcomes = "validation rejected"
+    | otherwise = "validation incomplete"
+
 printSummary :: Bool -> FinishSummary -> IO ()
-printSummary useColor summary = do
-    let metrics = finishMetrics summary
-        initBytes = finishInitialBytes summary
-        redBytes = finishReducedBytes summary
-        initStmts = finishInitialStmts summary
-        redStmts = finishReducedStmts summary
-        minimalPath = finishMinimalPath summary
-        statsPath = finishStatsPath summary
-        stmtPct =
-            if initStmts > 0
-                then (1.0 - (fromIntegral redStmts / fromIntegral initStmts :: Double)) * 100.0
-                else 0.0
-        bytePct =
-            if initBytes > 0
-                then (1.0 - (fromIntegral redBytes / fromIntegral initBytes :: Double)) * 100.0
-                else 0.0
-        totHits = metrics.cacheHits
-        totMisses = metrics.cacheMisses
-        totLookups = totHits + totMisses
-        hitRate =
-            if totLookups > 0
-                then (fromIntegral totHits / fromIntegral totLookups :: Double) * 100.0
-                else 0.0
-        totalRuns = metrics.oracleAttempts
-        elapsed = metrics.totalSeconds
-        isSuccess = metrics.runStatus == EvaluationCompleted && metrics.validationPassed
-        statusTag = case metrics.runStatus of
-            EvaluationCompleted
-                | metrics.validationPassed -> ""
-                | otherwise -> " (validation failed)"
-            EvaluationTimeout -> " (timeout)"
-            EvaluationExecutionBudget -> " (budget exceeded)"
-            EvaluationError -> " (runtime error)"
-            EvaluationValidationFailed -> " (validation failed)"
-            EvaluationValidationIncomplete -> " (validation incomplete)"
-
-    let greenBold =
-            if useColor
-                then setSGRCode [SetConsoleIntensity BoldIntensity, SetColor Foreground Vivid Green]
-                else ""
-        dullWhite = if useColor then setSGRCode [SetColor Foreground Dull White] else ""
-        resetCode = if useColor then setSGRCode [Reset] else ""
-
-    if isSuccess
-        then do
-            -- Line 1: Results
-            hPutStrLn
-                stderr
-                ( renderAction useColor Green "Reduced"
-                    ++ formatInt initStmts
-                    ++ " → "
-                    ++ formatInt redStmts
-                    ++ " stmts ("
-                    ++ greenBold
-                    ++ "-"
-                    ++ formatRatio stmtPct
-                    ++ resetCode
-                    ++ ") · "
-                    ++ formatSize initBytes
-                    ++ " → "
-                    ++ formatSize redBytes
-                    ++ " ("
-                    ++ greenBold
-                    ++ "-"
-                    ++ formatRatio bytePct
-                    ++ resetCode
-                    ++ ")"
-                )
-            -- Line 2: Details and output target
-            let statsInfo = if null statsPath then "" else dullWhite ++ " (stats: " ++ statsPath ++ ")" ++ resetCode
-                destInfo = if null minimalPath then "" else " → " ++ minimalPath ++ statsInfo
-            hPutStrLn
-                stderr
-                ( renderAction useColor Green "Finished"
-                    ++ "in "
-                    ++ showFFloat (Just 1) elapsed "s ("
-                    ++ formatInt totalRuns
-                    ++ " runs · "
-                    ++ formatRatio hitRate
-                    ++ " cache hit)"
-                    ++ destInfo
-                )
-        else do
-            hPutStrLn
-                stderr
-                ( renderAction useColor Red "Failed"
-                    ++ formatInt initStmts
-                    ++ " stmts ("
-                    ++ formatSize initBytes
-                    ++ ")"
-                    ++ statusTag
-                )
+printSummary useColor FinishSummary {..} = do
+    let stats = finishStats
+        metrics = stats.evaluation_metrics
+        destination "-" = "stdout"
+        destination path = path
+        output = maybe "" ((" → " ++) . destination) finishMinimalPath
+        statsInfo = if null finishStatsPath then "" else " (stats: " ++ destination finishStatsPath ++ ")"
+        line color label text = hPutStrLn stderr (renderAction useColor color label ++ text)
+        attempts =
+            formatInt stats.oracle_attempts
+                ++ if stats.oracle_attempts == 1 then " oracle attempt" else " oracle attempts"
+        elapsed = if stats.elapsed_seconds < 0.1 then "<0.1s" else showFFloat (Just 1) stats.elapsed_seconds "s"
+        cache
+            | metrics.cacheUsed && stats.cache_hits + stats.cache_misses > 0 =
+                " · " ++ formatRatio (100 * stats.cache_hit_ratio) ++ " cache hit"
+            | otherwise = ""
+        stopped reason = do
+            line Yellow "Stopped" (reason ++ " · " ++ validationLabel metrics)
+            line Yellow "Checkpoint" (resultSize stats ++ output ++ statsInfo)
+        failed reason = line Red "Failed" (reason ++ output ++ statsInfo)
+    case stats.status of
+        EvaluationCompleted
+            | metrics.validationPassed -> do
+                let label = if stats.initial_bytes == stats.reduced_bytes then "Unchanged" else "Reduced"
+                line Green label (resultSize stats)
+                line
+                    Green
+                    "Finished"
+                    ( "in "
+                        ++ elapsed
+                        ++ " ("
+                        ++ attempts
+                        ++ cache
+                        ++ ")"
+                        ++ output
+                        ++ statsInfo
+                    )
+            | otherwise -> failed "final validation"
+        EvaluationTimeout -> stopped "time budget exhausted"
+        EvaluationExecutionBudget -> stopped "oracle budget exhausted"
+        EvaluationError -> failed "runtime error"
+        EvaluationValidationFailed -> failed "final validation"
+        EvaluationValidationIncomplete -> failed "validation incomplete"
     hFlush stderr

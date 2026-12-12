@@ -343,19 +343,18 @@ finalizeReductionSession logger ui ValidatedOptions {..} prepared reductionConfi
                 (poBudgetConfig prepared)
                 evaluation
 
-    writeReductionOutputs
-        logger
-        valInputFile
-        valInPlace
-        writeToStdout
-        targetMinimalPath
-        statsPath
-        initialSQL
-        reducedSQL
-        stats
-        evaluation
+    writtenPath <-
+        writeReductionOutputs
+            logger
+            valInputFile
+            valInPlace
+            writeToStdout
+            targetMinimalPath
+            statsPath
+            initialSQL
+            reducedSQL
+            stats
 
-    let reducedBytes = BS.length reducedSQL
     logInfo'
         logger
         "cli"
@@ -364,7 +363,7 @@ finalizeReductionSession logger ui ValidatedOptions {..} prepared reductionConfi
         , ("initial_statements", toJSON initialStmts)
         , ("reduced_statements", toJSON reducedStmts)
         , ("initial_bytes", toJSON initialBytes)
-        , ("reduced_bytes", toJSON reducedBytes)
+        , ("reduced_bytes", toJSON stats.reduced_bytes)
         , ("database_observations", toJSON stats.oracle_executions)
         , ("cache_hits", toJSON stats.cache_hits)
         , ("cache_misses", toJSON stats.cache_misses)
@@ -374,12 +373,8 @@ finalizeReductionSession logger ui ValidatedOptions {..} prepared reductionConfi
     uiFinish
         ui
         FinishSummary
-            { finishMetrics = evaluation
-            , finishInitialBytes = initialBytes
-            , finishReducedBytes = reducedBytes
-            , finishInitialStmts = initialStmts
-            , finishReducedStmts = reducedStmts
-            , finishMinimalPath = targetMinimalPath
+            { finishStats = stats
+            , finishMinimalPath = writtenPath
             , finishStatsPath = statsPath
             }
     exitEvaluationStatus evaluation
