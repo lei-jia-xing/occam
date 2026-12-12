@@ -269,15 +269,12 @@ columnTarget asm source tbl (unitIdx, tblDef) createArity createDupNames scope (
             where
                 activeName = activeGenerationName scope (uvIndex v)
                 stepViewInserts acc [] rest = collectInserts acc rest
-                stepViewInserts acc (ins : inss) rest = case insertTarget ins of
-                    Just tgt
-                        | Core.nameRefName tgt == activeName ->
-                            if uvIndex v < unitIdx
-                                then (acc, Just blockGeneration)
-                                else case insertContribution ins col ordinal createArity (uvIndex v + 1) of
-                                    Left cause -> (acc, Just cause)
-                                    Right newSites -> stepViewInserts (acc ++ newSites) inss rest
-                    _ -> stepViewInserts acc inss rest
+                stepViewInserts acc (ins : inss) rest
+                    | Core.nameRefName (insertTarget ins) /= activeName = stepViewInserts acc inss rest
+                    | uvIndex v < unitIdx = (acc, Just blockGeneration)
+                    | otherwise = case insertContribution ins col ordinal createArity (uvIndex v + 1) of
+                        Left cause -> (acc, Just cause)
+                        Right newSites -> stepViewInserts (acc ++ newSites) inss rest
 
         guardMaybe True = Just ()
         guardMaybe False = Nothing

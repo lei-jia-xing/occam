@@ -190,7 +190,7 @@ buildScope asm define defineUnit = case buildChain asm define defineUnit of
         hasImplicitForChain chain view =
             isJust (uvFacts view) && any (isImplicitIns chain) (cuInserts (uvColumn view))
         isImplicitIns chain ins =
-            maybe False ((`elem` chain) . Core.nameRefName) (insertTarget ins)
+            Core.nameRefName (insertTarget ins) `elem` chain
                 && insertShape ins == ShapePlainValues
                 && isNothing (insertExplicit ins)
         stepView chain implicit acc view = case uvFacts view of
@@ -250,13 +250,13 @@ buildSiblingScope asm chain
         stepViewInserts amb view = case uvFacts view of
             Nothing -> amb
             Just _ -> Foldable.foldl' stepIns amb (cuInserts (uvColumn view))
-        stepIns amb ins = case insertTarget ins of
-            Just tgt | isSibling (Core.nameRefName tgt) -> case insertShape ins of
+        stepIns amb ins
+            | not (isSibling (Core.nameRefName (insertTarget ins))) = amb
+            | otherwise = case insertShape ins of
                 ShapeExotic -> amb {fsAll = True}
                 ShapeNeutral -> amb
                 ShapeSelectSource -> touchExplicit amb (insertExplicit ins)
                 ShapePlainValues -> touchExplicit amb (insertExplicit ins)
-            _ -> amb
         touchExplicit amb = \case
             Just list -> amb {fsTouched = Set.union (fsTouched amb) (Map.keysSet (insertListColumns list))}
             Nothing -> amb {fsAll = True}
