@@ -330,7 +330,9 @@ visitMerge m = do
         let binding = if ctxDialect ctx == PostgreSQL then PostgreSQLWriteTarget else LookupRelation
         recordNamedRelation binding factorIdx (AST.mergeOnly m) (AST.mergeTargetAlias m) (AST.mergeTarget m)
     visitTableRef (locValue (AST.mergeSource m))
-    visitLocatedExpr (AST.mergeOn m)
+    case AST.mergeMatch m of
+        AST.MergeOn predicate -> visitLocatedExpr predicate
+        AST.MergeUsing cols -> when (nested == 0) (recordUnqualifiedMatchKeys cols)
     forM_ (AST.mergeClauses m) \(L _ cl) -> do
         traverse_ visitLocatedExpr (AST.mergeClauseCondition cl)
         case AST.mergeClauseAction cl of
@@ -816,11 +818,7 @@ visitJoin dialect nested leftStart leftRowsFrom (L sp j) = do
                 ctx <- gets vsContext
                 markJoinInputs (map (canonicalIdent ctx IdentColumn . locValue) cols)
             Just (AST.JoinUsing cols) | nested == 0 -> do
-                ctx <- gets vsContext
-                scope <- currentAliasScope
-                -- A USING key is read on both sides, even if neither is projected.
-                let keys = [([canonicalIdentText ctx IdentColumn p], scope) | L _ p <- cols]
-                modify' (\s -> s {vsColumns = keys ++ vsColumns s})
+                recordUnqualifiedMatchKeys cols
             Nothing | AST.joinNatural j && nested == 0 && scopedKeys -> markJoinInputs []
             Nothing | AST.joinNatural j && nested == 0 -> do
                 -- Without catalog column binding the NATURAL match can use any column.
@@ -847,6 +845,14 @@ visitJoin dialect nested leftStart leftRowsFrom (L sp j) = do
                         , vsWholeRows = [WholeRowSource (relSpan u) | u <- uses, belongs u, whole u] ++ vsWholeRows s
                         }
         containsSpan (ByteSpan a b) (ByteSpan start end) = a <= start && end <= b
+
+-- | Match keys are read from both sides even when neither is projected.
+recordUnqualifiedMatchKeys :: [Located AST.NamePart] -> VisitM ()
+recordUnqualifiedMatchKeys cols = do
+    ctx <- gets vsContext
+    scope <- currentAliasScope
+    let keys = [([canonicalIdentText ctx IdentColumn p], scope) | L _ p <- cols]
+    modify' (\s -> s {vsColumns = keys ++ vsColumns s})
 
 {- | Bind the right input and predicate without leaking right-side aliases into
 the surrounding query. Capture only the left-side bindings already in scope.

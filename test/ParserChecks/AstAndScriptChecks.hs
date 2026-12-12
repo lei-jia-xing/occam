@@ -155,6 +155,29 @@ cteBodyTests =
             forM_ [postgresqlProfile, duckdbProfile] $ \profile -> do
                 let sql = "WITH p AS (SELECT 3 AS a) MERGE INTO t USING p ON t.a=p.a WHEN MATCHED THEN DELETE;"
                 validateStatementInvariants sql =<< parseSingle profile sql
+        , testCase "DuckDB MERGE USING keys have their own syntax and spans" $ do
+            let prefix = "MERGE INTO t USING s AS src "
+                suffix = " WHEN MATCHED THEN DELETE;"
+                sql = prefix <> "USING (id,\"key\",'tag',)" <> suffix
+            stmt <- parseSingle duckdbProfile sql
+            validateStatementInvariants sql stmt
+            case stmt of
+                L _ (StatementMerge (L _ m)) -> case mergeMatch m of
+                    MergeUsing keys -> do
+                        assertEqual "three written keys" 3 (length keys)
+                        mapM_ (uncurry (assertSlice sql)) (zip (map locSpan keys) ["id", "\"key\"", "'tag'"])
+                    other -> assertFailure (show other)
+                other -> assertFailure (show other)
+            forM_
+                [ (postgresqlProfile, "USING (id)")
+                , (duckdbProfile, "USING ()")
+                , (duckdbProfile, "USING (t.id)")
+                , (duckdbProfile, "USING id")
+                , (duckdbProfile, "USING (id) ON t.id=src.id")
+                ]
+                $ \(profile, condition) -> case parseScript profile (prefix <> condition <> suffix) of
+                    Left _ -> pure ()
+                    Right parsed -> assertFailure (show parsed)
         , testCase "a nested query is still a query in all profiles" $
             forM_ (postgresqlProfile : duckdbProfile : queryOnly) $ \profile -> do
                 let sql = "WITH p AS (WITH q AS (SELECT 3 AS a) SELECT a FROM q) SELECT a FROM p;"

@@ -98,6 +98,7 @@ duckdbGrammar =
                 , dmlUpdateReturning = Native
                 , dmlLeadingWith = Set.insert WithMerge (dmlLeadingWith (gramDml defaultBaseGrammar))
                 , dmlMerge = Native
+                , dmlMergeUsingKeys = True
                 , dmlUpdateFrom = Native
                 , dmlDeleteUsing = Native
                 , dmlUseNamespace = Native
