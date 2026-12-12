@@ -57,7 +57,14 @@ checkPostgreSQLCteOwners =
     checkCteOwners isDmlStatement "PostgreSQL requires a data-modifying CTE on the top-level statement"
 
 checkDuckDBCopyOwners :: AST.Statement -> Either ParseError AST.Statement
-checkDuckDBCopyOwners = checkCteOwners isCopy "DuckDB requires a COPY CTE on the top-level statement"
+checkDuckDBCopyOwners stmt
+    -- A COPY nested in a CTE cannot itself own a further write. Check
+    -- every writer in that command against the same outer WITH.
+    | hasCopyCte stmt =
+        checkCteOwners isWrite "DuckDB requires a data-modifying CTE on the top-level statement" stmt
+    | otherwise = Right stmt
+    where
+        isWrite s = isCopy s || isDmlStatement s
 
 isCopy :: AST.Statement -> Bool
 isCopy (AST.StatementCopy _) = True
@@ -114,7 +121,7 @@ checkCteOwners restricted message raw = case foldNested const check True Nothing
                 | Just (locSpan clause) /= owner -> unsupported found message
                 -- Nested DML is analyzed independently, without its siblings'
                 -- bindings. Do not report an export's result as a table.
-                | cteMatches isCopy found && any (cteMatches isDmlStatement) ctes ->
+                | any (cteMatches isCopy) ctes && any (cteMatches isDmlStatement) ctes ->
                     unsupported found "COPY alongside a data-modifying CTE is not modeled"
             _ -> Nothing
             where

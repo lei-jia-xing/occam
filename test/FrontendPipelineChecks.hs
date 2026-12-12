@@ -601,6 +601,7 @@ pipelineBehaviorTests =
             forM_
                 [ copy
                 , "WITH e AS (COPY (SELECT a FROM t) TO 'out.csv' (FORMAT CSV)) SELECT * FROM e"
+                , "WITH e AS (COPY (WITH q AS (SELECT a FROM t) SELECT * FROM q) TO 'out.csv') SELECT * FROM e"
                 , "WITH q AS (SELECT a FROM t), e AS (COPY q TO 'out.csv') SELECT * FROM e"
                 , "WITH q AS (SELECT a FROM t), e AS (COPY (SELECT * FROM q) TO 'out.csv') SELECT * FROM e"
                 , "EXPLAIN ANALYZE " <> copy
@@ -664,6 +665,10 @@ pipelineBehaviorTests =
                 , "WITH e AS (COPY t TO STDOUT) SELECT * FROM e"
                 , "WITH RECURSIVE e AS (COPY t TO 'out.csv') SELECT * FROM e"
                 , "WITH e AS (COPY t TO 'out.csv'), i AS (INSERT INTO u SELECT * FROM e RETURNING x) SELECT * FROM i"
+                , "WITH i AS (INSERT INTO t VALUES (7) RETURNING a), e AS (COPY i TO 'out.csv') SELECT 1"
+                , "WITH e AS (COPY (WITH i AS (INSERT INTO t VALUES (7) RETURNING a) SELECT * FROM i) TO 'out.csv') SELECT 1"
+                , "WITH e AS (COPY (WITH i AS (UPDATE t SET a=7 RETURNING a) SELECT * FROM i) TO 'out.csv') SELECT 1"
+                , "WITH e AS (COPY (WITH i AS (DELETE FROM t RETURNING a) SELECT * FROM i) TO 'out.csv') SELECT 1"
                 , "SELECT * FROM (" <> copy <> ") q"
                 , "INSERT INTO u " <> copy
                 , "CREATE VIEW v AS " <> copy
