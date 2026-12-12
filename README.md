@@ -202,13 +202,17 @@ focus between panes. In SQL, `j`/`k` scroll and `h`/`l` pan.
 focused pane.
 
 Press `p` to preview statement relationships for the selected step while
-keeping the timeline visible. Slices open at the recorded root and offer the
+keeping the timeline visible. On taller terminals the current SQL or diff stays
+above the preview. The heading identifies the source: candidate relationships
+come from **before** the edit, even when viewing the best SQL. This is why a
+removed statement can still be inspected. Slices open at the recorded root and offer the
 removed statements. A rewrite affecting one statement opens there. When
 several statements are affected, choose one from the list. Use `j`/`k` to
 preview a statement and `Enter` to follow its **Used by** and **Requires**
 links. In the preview, `Ctrl-d`/`Ctrl-u` scroll the statement SQL. The preview
-shows recorded slice retention and barriers. Press `Esc` or `p` to return
-to the same SQL view and scroll position.
+shows recorded slice retention and barriers. Press `Esc` to retrace one jump
+or close the initial preview. Press `p` at any depth to return directly to the
+same SQL view and scroll position.
 
 Use `J`/`K` to jump between accepted shrinks and `[`/`]` to jump by stage.
 The candidate diff shows whole-line additions and deletions in hunks with three

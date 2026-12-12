@@ -9,14 +9,21 @@ import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Int (Int64)
 import Data.Maybe (isNothing)
 import Data.Text qualified as T
-import Occam.Core (ResultStatement (..), Span (..), StatementId (..))
+import Occam.Core (
+    OracleOutcome (OracleRejected),
+    ResultStatement (..),
+    Span (..),
+    StatementId (..),
+ )
 import Occam.Metrics (FamilyTag (TagUnknown))
 import Occam.Trace (
     TraceBytes (..),
+    TraceCache (TraceCacheMiss),
     TraceCandidate (..),
     TraceEdit (..),
     TraceEvent (..),
     TraceExactDomain (..),
+    TraceExecution (..),
     TracePatch (..),
     TraceRecord (..),
     TraceRun (..),
@@ -181,7 +188,7 @@ checkSliceTimeline = do
     unless
         ( describes (snapshotId . relationSource) opened == Just 0
             && describes relationCenter opened == Just (Just result)
-            && describes (group "Removed") opened == Just [first]
+            && describes (group "Deletion targets") opened == Just [first]
             && describes (group "Requires") opened == Just [second]
             && describes (fst . relationSelected) removed == Just first
         )
@@ -197,6 +204,22 @@ checkSliceTimeline = do
     unless
         (describes (snapshotId . relationSource) (openRelationPreview state {cursor = 9}) == Just 2)
         $ die "A stale proposal should fall back to the actual incumbent in the relationship preview"
+    unless
+        ( describes relationContext opened == Just "before candidate #1 · accepted"
+            && describes relationContext (openRelationPreview state {cursor = 9}) == Just "best SQL"
+        )
+        $ die "A preview must distinguish pre-edit SQL from the current best, even in best view"
+    let firstHop = followRelation preview {relationScroll = (5, 12)}
+        secondHop = followRelation (moveRelation (-1) firstHop)
+        returned = backRelation (backRelation secondHop)
+    unless
+        ( describes relationCenter returned == Just (Just result)
+            && describes (fst . relationSelected) returned == Just second
+            && relationScroll returned == (5, 12)
+            && isNothing (relationPreview (backRelation returned))
+            && isNothing (relationPreview (backRelation (followRelation opened)))
+        )
+        $ die "Back must retrace edges and SQL offsets without pushing no-op hops"
     unless (isNothing (relationPreview (moveFrame 1 centered))) $
         die "The relationship preview should close at the next trace step"
 
@@ -221,6 +244,7 @@ checkRewritePreview = do
             , candidate 1 29 (PatchSpanEdits [edit 17])
             , candidate 2 29 (PatchSpanEdits [edit 27, edit 7])
             , candidate 3 9 (PatchFullSQL (TraceBytes "SELECT 0;"))
+            , TraceCandidateRetired 2 (TraceExecution (Just OracleRejected) TraceCacheMiss True 1 Nothing Nothing)
             ]
         state = appendUpdate (TraceBatch (zipWith TraceRecord [0 ..] events)) (initialState False)
         previewAt index = openRelationPreview state {cursor = index}
@@ -236,10 +260,21 @@ checkRewritePreview = do
         $ die "A rewrite affecting one statement should open its direct relations"
     unless
         ( (relationCenter <$> multiple) == Just Nothing
-            && (group "Changed" <$> multiple) == Just [first, lastId]
+            && (group "Edit targets" <$> multiple) == Just [first, lastId]
             && (relationCenter <$> followed) == Just (Just lastId)
         )
         $ die "A rewrite affecting several statements should offer the affected statements in source order"
+    unless
+        ((relationContext <$> statementRelations (previewAt 4)) == Just "before candidate #2 · rejected")
+        $ die "A rejected proposal should never look like an applied change"
+    let fromList = moveRelation 1 (previewAt 2)
+        returned = statementRelations (backRelation (followRelation fromList))
+    unless
+        ( (relationCenter <$> returned) == Just Nothing
+            && (fst . relationSelected <$> returned) == Just lastId
+            && (relationContext <$> returned) == Just "before candidate #2 · queued"
+        )
+        $ die "Back should restore the highlighted row of an uncentered list"
     unless ((group "Statements" <$> replacement) == Just [first, middle, lastId]) $
         die "A full replacement should let the user choose a statement from the source"
 

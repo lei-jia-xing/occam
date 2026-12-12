@@ -119,7 +119,7 @@ shortcuts =
         (bind [V.KChar 'f'] openFilter)
     , Shortcut
         "Enter / Esc"
-        "Enter focuses SQL or follows a relation. Esc closes Relations or clears search highlights."
+        "Enter focuses SQL or follows a relation. Esc steps back, closes Relations or clears search highlights."
         (bind [V.KEnter] enterFocused ++ bind [V.KEsc] leavePane)
     , Shortcut
         "Space"
@@ -175,14 +175,16 @@ enterFocused = do
     state <- get
     if isJust (relationPreview state)
         then do
-            vScrollToBeginning (viewportScroll RelationsPane)
-            previewStatement followRelation
+            modify followRelation
+            makeVisible SelectedRelation
         else when (focus state == TimelineFocus) (put (pausePlayback state) {focus = SqlFocus})
 
 leavePane :: Action
-leavePane = modify $ \state -> case relationPreview state of
-    Just _ -> state {relationPreview = Nothing}
-    Nothing -> state {focus = TimelineFocus, searchHighlighted = False}
+leavePane = do
+    state <- get
+    case relationPreview state of
+        Just _ -> modify backRelation >> makeVisible SelectedRelation
+        Nothing -> put state {focus = TimelineFocus, searchHighlighted = False}
 
 focusedViewport :: ViewState -> Panel
 focusedViewport state

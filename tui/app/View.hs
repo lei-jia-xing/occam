@@ -147,7 +147,7 @@ footer state =
             | searchHighlighted state = "p relations  Esc clear  ? keys"
             | otherwise = "j/k select  p relations  ? keys"
         paneHints
-            | isJust (relationPreview state) = ["j/k preview", "Enter follow", "h/l pan", "Esc back"]
+            | isJust (relationPreview state) = ["j/k preview", "Enter follow", "Esc back", "p close"]
             | focus state == SqlFocus =
                 [ "j/k scroll"
                 , "h/l pan"
@@ -373,25 +373,24 @@ markMatches needle line = mark 0 (ranges 0 (T.toCaseFold line)) (T.unpack line)
                 next = offset + T.length (T.toCaseFold (T.singleton character))
 
 relationsPreview :: ViewState -> StatementRelations -> Widget Panel
-relationsPreview state relations =
-    padLeftRight 1 $
-        withAttr focusAttr (txt "Relations")
-            <=> Widget
-                Greedy
-                Greedy
-                ( do
-                    height <- availHeight <$> getContext
-                    let compact = height < 6
-                        listHeight = if compact then 1 else min (length rows) (min 9 (height `div` 2))
-                    render $
-                        vBox
-                            ( [vLimit listHeight (viewport RelationsPane Vertical (vBox rows))]
-                                ++ [hBorder | not compact]
-                                ++ [statementPreview (not compact) state relations]
-                            )
-                )
+relationsPreview state relations = Widget Greedy Greedy $ do
+    height <- availHeight <$> getContext
+    -- Keep the current diff or best SQL in sight without starving the preview on short terminals.
+    let pinned = [vLimit (min 8 (height `div` 3)) (sourcePane state) <=> hBorder | height >= 15]
+    render $ vBox (pinned ++ [padLeftRight 1 (heading <=> browser)])
     where
+        heading = withAttr focusAttr (oneLine ("Relations · " <> safeText (relationContext relations)))
         rows = relationRows relations
+        browser = Widget Greedy Greedy $ do
+            height <- availHeight <$> getContext
+            let compact = height < 6
+                listHeight = if compact then 1 else min (length rows) (min 9 (height `div` 2))
+            render $
+                vBox
+                    ( [vLimit listHeight (viewport RelationsPane Vertical (vBox rows))]
+                        ++ [hBorder | not compact]
+                        ++ [statementPreview (not compact) state relations]
+                    )
 
 relationRows :: StatementRelations -> [Widget Panel]
 relationRows relations = concatMap section groups ++ [withAttr dimAttr (txt "No direct relations") | isolated]
@@ -419,10 +418,20 @@ relationRows relations = concatMap section groups ++ [withAttr dimAttr (txt "No 
 statementPreview :: Bool -> ViewState -> StatementRelations -> Widget Panel
 statementPreview showHeading state relations =
     vBox $
-        [ withAttr headingAttr (txt ("SQL · " <> statementLabel (fst (relationSelected relations))))
-        | showHeading
-        ]
+        [withAttr headingAttr (oneLine ("SQL · " <> description)) | showHeading]
             ++ [maybe emptyWidget (lineView RelationSQL (relationScroll state)) (relationSourceView state)]
+    where
+        selected = fst (relationSelected relations)
+        description = case relationCenter relations of
+            Just center
+                | center /= selected
+                , requires center selected ->
+                    statementLabel selected <> " · required by " <> statementLabel center
+                | center /= selected
+                , requires selected center ->
+                    statementLabel selected <> " · requires " <> statementLabel center
+            _ -> statementLabel selected
+        requires sid dep = maybe False (elem dep) (lookup sid (snapshotEdges (relationSource relations)))
 
 palette :: AttrMap
 palette =
