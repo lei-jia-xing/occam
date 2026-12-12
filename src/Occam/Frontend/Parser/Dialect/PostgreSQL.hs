@@ -154,7 +154,7 @@ postgresqlGrammar =
                 , qryJoinInnerNeedsCondition = True
                 , qryJoinOuterNeedsCondition = True
                 , qryEmptySelectList = Native
-                , qryCteDmlBody = Native
+                , qryCteDmlBodies = Set.fromList [WithInsert, WithUpdate, WithDelete, WithMerge]
                 , qryCteMaterialized = Native
                 , qryCteNotMaterialized = Native
                 }
@@ -169,6 +169,7 @@ postgresqlGrammar =
                 , dmlOnConflictOnConstraint = Native
                 , dmlReturning = Native
                 , dmlUpdateReturning = Native
+                , dmlLeadingWith = Set.insert WithMerge (dmlLeadingWith (gramDml defaultBaseGrammar))
                 , dmlMerge = Native
                 , dmlMergeRestrictActions = True
                 , dmlUpdateOnly = Native

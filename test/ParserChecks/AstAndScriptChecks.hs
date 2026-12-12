@@ -124,7 +124,7 @@ cteBodyTests :: TestTree
 cteBodyTests =
     testGroup
         "CTE body dialect gates"
-        [ testCase "only PostgreSQL accepts writes, with or without a local WITH" $
+        [ testCase "check each write verb, with or without a local WITH" $
             forM_ ["", "WITH q AS (SELECT 1) "] $ \prefix ->
                 forM_
                     [ ("INSERT", "INSERT INTO t VALUES (1) RETURNING a")
@@ -134,16 +134,34 @@ cteBodyTests =
                     ]
                     $ \(verb, body) -> do
                         let sql = "WITH p AS (" <> prefix <> body <> ") SELECT 3;"
-                        validateStatementInvariants sql =<< parseSingle postgresqlProfile sql
-                        forM_ queryOnly $ \profile -> case parseScript profile sql of
+                            (accept, reject) =
+                                if verb == "MERGE"
+                                    then ([postgresqlProfile], duckdbProfile : queryOnly)
+                                    else ([postgresqlProfile, duckdbProfile], queryOnly)
+                        forM_ accept $ \profile -> validateStatementInvariants sql =<< parseSingle profile sql
+                        forM_ reject $ \profile -> case parseScript profile sql of
                             Left err -> do
                                 assertEqual "dialect gate" ParseUnsupported (parseErrorKind err)
                                 assertSlice sql (parseErrorSpan err) verb
                             Right stmt -> assertFailure (show (dialectId profile, stmt))
+        , testCase "MERGE can follow a CTE list even where it cannot be a CTE body" $
+            forM_ [postgresqlProfile, duckdbProfile] $ \profile -> do
+                let sql = "WITH p AS (SELECT 3 AS a) MERGE INTO t USING p ON t.a=p.a WHEN MATCHED THEN DELETE;"
+                validateStatementInvariants sql =<< parseSingle profile sql
         , testCase "a nested query is still a query in all profiles" $
-            forM_ (postgresqlProfile : queryOnly) $ \profile -> do
+            forM_ (postgresqlProfile : duckdbProfile : queryOnly) $ \profile -> do
                 let sql = "WITH p AS (WITH q AS (SELECT 3 AS a) SELECT a FROM q) SELECT a FROM p;"
                 validateStatementInvariants sql =<< parseSingle profile sql
+        , testCase "the statement dispatcher retains query forms other than SELECT"
+            $ forM_
+                [ (sqliteProfile, ["VALUES (3)"])
+                , (duckdbProfile, ["FROM t", "TABLE t", "(SELECT 3)", "VALUES (3)"])
+                , (postgresqlProfile, ["TABLE t", "(SELECT 3)", "VALUES (3)"])
+                ]
+            $ \(profile, bodies) ->
+                forM_ bodies $ \body -> do
+                    let sql = "WITH p AS (" <> body <> ") SELECT * FROM p;"
+                    validateStatementInvariants sql =<< parseSingle profile sql
         , testCase "a CTE cannot contain a utility statement or SQLite REPLACE"
             $ forM_
                 [ (postgresqlProfile, "CREATE TABLE t(a INT)")
@@ -154,7 +172,7 @@ cteBodyTests =
                 Right stmt -> assertFailure (show stmt)
         ]
     where
-        queryOnly = [sqliteProfile, duckdbProfile, mysqlProfile, mariadbProfile, clickhouseProfile]
+        queryOnly = [sqliteProfile, mysqlProfile, mariadbProfile, clickhouseProfile]
 
 cteMaterializationTests :: TestTree
 cteMaterializationTests =

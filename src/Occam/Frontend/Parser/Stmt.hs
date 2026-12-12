@@ -70,8 +70,8 @@ import Occam.Frontend.Span (ByteSpan, Located (..))
 import Occam.Parser.Grammar (
     DmlGrammar (..),
     GrammarProfile (..),
-    LeadingWithDml (..),
     QueryGrammar (..),
+    WithDml (..),
  )
 
 -- ---------------------------------------------------------------------------
@@ -92,48 +92,45 @@ parseStatement context = do
                 rewrap StatementQuery <$> parseQueryRest start mWith
             | Just w <- headWordOf tok
             , asciiEqCI "INSERT" w ->
-                withDml sp $
-                    afterWith mWith WithInsert sp "INSERT" $
-                        rewrap StatementInsert <$> parseInsertFrom False start mWith
+                withDml context mWith WithInsert sp "INSERT" $
+                    rewrap StatementInsert <$> parseInsertFrom False start mWith
             | Just w <- headWordOf tok
             , asciiEqCI "UPDATE" w ->
-                withDml sp $
-                    afterWith mWith WithUpdate sp "UPDATE" $
-                        rewrap StatementUpdate <$> parseUpdateFrom start mWith
+                withDml context mWith WithUpdate sp "UPDATE" $
+                    rewrap StatementUpdate <$> parseUpdateFrom start mWith
             | Just w <- headWordOf tok
             , asciiEqCI "DELETE" w ->
-                withDml sp $
-                    afterWith mWith WithDelete sp "DELETE" $
-                        parseDeleteFrom start mWith
+                withDml context mWith WithDelete sp "DELETE" $
+                    parseDeleteFrom start mWith
             | Just w <- headWordOf tok
             , asciiEqCI "MERGE" w ->
-                withDml sp $
+                withDml context mWith WithMerge sp "MERGE" $
                     rewrap StatementMerge <$> parseMergeFrom start mWith
             | TokLParen <- tok
             , isNothing mWith ->
                 rewrap StatementQuery <$> parseQueryRest start Nothing
-            | context == InCteBody -> unexpectedHere "expected a query or data-modifying CTE body"
             | Just w <- headWordOf tok
             , asciiEqCI "REPLACE" w -> do
                 _ <- requireSupport (dmlReplace . gramDml) sp "REPLACE"
-                afterWith mWith WithReplace sp "REPLACE" $
+                withDml context mWith WithReplace sp "REPLACE" $
                     rewrap StatementInsert <$> parseInsertFrom True start mWith
+            | context == InCteBody -> unexpectedHere "expected a query or data-modifying CTE body"
             | isJust mWith ->
                 throwParse
                     ParseUnsupported
                     sp
                     "WITH is only supported before a query, INSERT, REPLACE, UPDATE, DELETE, or MERGE statement"
             | otherwise -> parseNoWithStatement
-    where
-        withDml sp action
-            | context == InCteBody =
-                requireSupport (qryCteDmlBody . gramQuery) sp "data-modifying CTE body" *> action
-            | otherwise = action
 
--- The CTE list has been parsed. Reject at the statement head before
--- parsing its body; INSERT/REPLACE source queries can still have their own WITH.
-afterWith :: Maybe (Located WithClause) -> LeadingWithDml -> ByteSpan -> ByteString -> P a -> P a
-afterWith mWith headKind sp keyword action = do
+-- Check both positions at the actual verb, even in AS (WITH ... DELETE ...).
+-- A WITH belonging to an INSERT source query has a separate parser.
+withDml ::
+    StatementContext -> Maybe (Located WithClause) -> WithDml -> ByteSpan -> ByteString -> P a -> P a
+withDml context mWith headKind sp keyword action = do
+    when (context == InCteBody) do
+        allowed <- asksGrammar (Set.member headKind . qryCteDmlBodies . gramQuery)
+        unless allowed $
+            throwParse ParseUnsupported sp (decodeBS keyword <> " is not supported in a CTE body")
     when (isJust mWith) do
         allowed <- asksGrammar (Set.member headKind . dmlLeadingWith . gramDml)
         unless allowed $

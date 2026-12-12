@@ -42,7 +42,7 @@ module Occam.Parser.Grammar (
     SetOperationStyle (..),
     DmlLimitStyle (..),
     AssignmentTargetStyle (..),
-    LeadingWithDml (..),
+    WithDml (..),
     UpdateDeleteStyle (..),
     DmlGrammar (..),
     NamedArgStyle (..),
@@ -499,7 +499,7 @@ data QueryGrammar = QueryGrammar
     , qryTailStyle :: !QueryTailStyle
     , qrySetOperationStyle :: !SetOperationStyle
     , qryEmptySelectList :: !Support
-    , qryCteDmlBody :: !Support
+    , qryCteDmlBodies :: !(Set WithDml)
     , qryCteMaterialized :: !Support
     , qryCteNotMaterialized :: !Support
     , qryCteTraversal :: !CteTraversalStyle
@@ -548,14 +548,15 @@ data DmlLimitStyle
 data UpdateDeleteStyle = UpdateDeleteGeneral | UpdateDeleteClickHouseLightweight
     deriving (Eq, Ord, Show)
 
-{- | Statement heads allowed after a leading CTE list. A @WITH@ belonging
-to a DML source query is governed by the query parser, not this policy.
+{- | A write verb can be allowed after a WITH list, inside a CTE body,
+or both. The two positions have separate allowlists.
 -}
-data LeadingWithDml
+data WithDml
     = WithInsert
     | WithReplace
     | WithUpdate
     | WithDelete
+    | WithMerge
     deriving (Eq, Ord, Show)
 
 {- | Whether a dotted assignment target names a qualified column or a
@@ -570,7 +571,7 @@ Upstream source: REL_18_0 gram.y#L12239,#L12427,#L12497,#L12573; mysql-8.4.11 sq
 -}
 data DmlGrammar = DmlGrammar
     { dmlReplace :: !Support
-    , dmlLeadingWith :: !(Set LeadingWithDml)
+    , dmlLeadingWith :: !(Set WithDml)
     , dmlInsertOrAction :: !Support
     , dmlInsertDefaultValues :: !Support
     , dmlInsertEmptyLists :: !Support
@@ -1171,7 +1172,7 @@ defaultBaseGrammar =
                 , qryTailStyle = TailMySQL
                 , qrySetOperationStyle = SetOperationsStandard
                 , qryEmptySelectList = Unsupported
-                , qryCteDmlBody = Unsupported
+                , qryCteDmlBodies = Set.empty
                 , qryCteMaterialized = Unsupported
                 , qryCteNotMaterialized = Unsupported
                 , qryCteTraversal = CteTraversalNone

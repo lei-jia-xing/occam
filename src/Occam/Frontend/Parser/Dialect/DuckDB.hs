@@ -1,6 +1,6 @@
-{- | Declarative grammar profile for DuckDB 1.5.
+{- | Declarative grammar profile for DuckDB.
 
-Upstream doc: https://duckdb.org/docs/1.5/sql/statements/overview
+Upstream docs: https://duckdb.org/docs/1.5/sql/statements/overview, https://duckdb.org/docs/2.0/sql/query_syntax/with
 Upstream source tag: v1.5.5 (src/parser/parser.cpp#L31,#L46,#L221, third_party/libpg_query/grammar/grammar.y#L178)
 -}
 module Occam.Frontend.Parser.Dialect.DuckDB (
@@ -12,7 +12,7 @@ import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Occam.Parser.Grammar
 
--- | Declarative grammar profile for DuckDB 1.5.5 (@v1.5.5@).
+-- | DuckDB grammar, including data-modifying CTEs from 2.0.
 duckdbGrammar :: GrammarProfile
 duckdbGrammar =
     defaultBaseGrammar
@@ -83,6 +83,8 @@ duckdbGrammar =
                 , qryJoinInnerNeedsCondition = True
                 , qryJoinOuterNeedsCondition = True
                 , qryJoinAsof = Native
+                , -- DuckDB 2.0 adds writable CTEs, but not MERGE in a CTE.
+                  qryCteDmlBodies = Set.fromList [WithInsert, WithUpdate, WithDelete]
                 , qryCteMaterialized = Native
                 , qryCteNotMaterialized = Native
                 }
@@ -93,6 +95,7 @@ duckdbGrammar =
                 , dmlTupleAssignment = Native
                 , dmlReturning = Native
                 , dmlUpdateReturning = Native
+                , dmlLeadingWith = Set.insert WithMerge (dmlLeadingWith (gramDml defaultBaseGrammar))
                 , dmlMerge = Native
                 , dmlUpdateFrom = Native
                 , dmlDeleteUsing = Native
