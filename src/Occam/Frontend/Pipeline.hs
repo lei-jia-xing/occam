@@ -43,6 +43,7 @@ import Occam.Frontend.Edits (StatementEditPlan (..), statementEditPlan)
 import Occam.Frontend.Lexer (LexError (..), SpannedToken)
 import Occam.Frontend.Parser (ParseError, configureSqlMode, parseSplitUnits)
 import Occam.Frontend.Semantics (statementSemantics)
+import Occam.Frontend.Semantics.Nested (checkPostgreSQLCteOwners)
 import Occam.Frontend.Span (
     ByteSpan (..),
     Located (..),
@@ -60,7 +61,7 @@ import Occam.Parser.Types (
     ParsedSQL (..),
     ParserError (..),
     ParserErrorKind (..),
-    SQLDialect (ClickHouse, SQLite),
+    SQLDialect (ClickHouse, PostgreSQL, SQLite),
     ServerConfig (..),
  )
 import Occam.Parser.Validate (validateColumns)
@@ -99,7 +100,7 @@ parseFrontend options sql = do
         Right units -> Right (filter (isNothing . splitUnitDelimiterDirective) units)
     let !hasLexError = any (isJust . splitUnitLexError) splitUnits
         !sqlLen = BS.length sql
-        pending = parsePending sqlLen hasLexError (parseSplitUnits profile splitUnits)
+        pending = parsePending checkBindings sqlLen hasLexError (parseSplitUnits profile splitUnits)
         !pureTableEnabled =
             needsSemantics
                 && not hasLexError
@@ -114,6 +115,9 @@ parseFrontend options sql = do
     pure (ParsedSQL (sessionInit options) units columns)
     where
         profile = configureSqlMode (parseServerConfig options) (dialectProfile (parseDialect options))
+        checkBindings
+            | needsSemantics && parseDialect options == PostgreSQL = checkPostgreSQLCteOwners
+            | otherwise = Right
         needsSemantics =
             not (parseSpanOnly options)
                 && (not (parseSyntaxOnly options) || parseColumnIR options || parseColumnBundles options)
@@ -165,8 +169,12 @@ sessionSearchPathEntry rules raw =
             else Core.SearchPathName (Core.Name [sessionConfigIdent rules trimmed])
 
 parsePending ::
-    Int -> Bool -> [(SplitUnit, Either ParseError (Located AST.Statement))] -> [PendingUnit]
-parsePending sqlLen hasLexError = go
+    (AST.Statement -> Either ParseError AST.Statement) ->
+    Int ->
+    Bool ->
+    [(SplitUnit, Either ParseError (Located AST.Statement))] ->
+    [PendingUnit]
+parsePending checkBindings sqlLen hasLexError = go
     where
         go [] = []
         go ((su, parsed) : rest) = parseOne su parsed (null rest) : go rest
@@ -179,7 +187,7 @@ parsePending sqlLen hasLexError = go
                         | isLast && isNothing (splitUnitDelimiterSpan su) && not hasLexError -> sqlLen
                     _ -> end
                 , pendingTokens = splitUnitTokens su
-                , pendingResult = fmap locValue parsed
+                , pendingResult = parsed >>= checkBindings . locValue
                 }
             where
                 ByteSpan start end = splitUnitSpan su

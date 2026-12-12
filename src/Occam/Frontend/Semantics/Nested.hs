@@ -1,10 +1,12 @@
 -- | Traversal of nested statements and ordered merging of their facts.
 module Occam.Frontend.Semantics.Nested (
     analyzeNested,
+    checkPostgreSQLCteOwners,
     mergeNested,
     isDmlStatement,
 ) where
 
+import Control.Applicative ((<|>))
 import Data.Foldable qualified as Foldable
 import Data.Function ((&))
 import Occam.Core.Semantics qualified as Core
@@ -14,6 +16,7 @@ import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
 import Occam.Frontend.Context (AnalysisContext (..))
+import Occam.Frontend.Diagnostic (ParseError (..), ParseErrorKind (..))
 import Occam.Frontend.Semantics.Facts (
     appendFactBarriers,
     appendFactOps,
@@ -41,27 +44,72 @@ analyzeNested ::
     AST.Statement ->
     [Core.SemanticFacts]
 analyzeNested analyzeStmt ctx skipRoot rootStmt =
-    collectStmt skipRoot (0 :: Int) [] rootStmt
-        & reverse
+    reverse (foldNested analyze const skipRoot [] rootStmt)
     where
         childCtx = ctx {ctxColumnIR = False, ctxSyntaxEdits = False}
+        analyze acc stmt = analyzeStmt childCtx stmt : acc
 
-        collectInsert :: Int -> [Core.SemanticFacts] -> AST.InsertStmt -> [Core.SemanticFacts]
-        collectUpdate :: Int -> [Core.SemanticFacts] -> AST.UpdateStmt -> [Core.SemanticFacts]
-        collectDelete :: Int -> [Core.SemanticFacts] -> AST.DeleteStmt -> [Core.SemanticFacts]
-        collectMerge :: Int -> [Core.SemanticFacts] -> AST.MergeStmt -> [Core.SemanticFacts]
-        collectQuery :: Int -> AST.Query -> [Core.SemanticFacts] -> [Core.SemanticFacts]
-        collectFetch ::
-            Int -> Maybe (Located AST.FetchClause) -> [Core.SemanticFacts] -> [Core.SemanticFacts]
-        collectFrom :: Int -> AST.FromClause -> [Core.SemanticFacts] -> [Core.SemanticFacts]
-        collectExpr :: Int -> AST.Expr -> [Core.SemanticFacts] -> [Core.SemanticFacts]
+{- | PostgreSQL checks this after parsing. A grouped top-level query retains
+its owner; neither a set-operation arm nor an INSERT source inherits it.
+Compare the WITH nodes' own spans, not CTE names or span containment.
+-}
+checkPostgreSQLCteOwners :: AST.Statement -> Either ParseError AST.Statement
+checkPostgreSQLCteOwners raw = case foldNested const check True Nothing root of
+    Nothing -> Right raw
+    Just sp ->
+        Left
+            (ParseError ParseUnsupported sp "PostgreSQL requires a data-modifying CTE on the top-level statement")
+    where
+        root = command raw
+        command (AST.StatementExplain (L _ ex)) = command (locValue (AST.explainStatement ex))
+        command (AST.StatementPrepare (L _ prep))
+            | AST.PrepareStatement (L _ stmt) <- AST.prepareSource prep = command stmt
+        command stmt = stmt
+        owner =
+            locSpan <$> case root of
+                AST.StatementQuery q -> queryOwner q
+                AST.StatementInsert (L _ ins) -> AST.insertWith ins
+                AST.StatementUpdate (L _ upd) -> AST.updateWith upd
+                AST.StatementDelete (L _ del) -> AST.deleteWith del
+                AST.StatementMerge (L _ m) -> AST.mergeWith m
+                AST.StatementCreate (L _ cr)
+                    | AST.CreateTableObject ct <- locValue (AST.createObject cr) ->
+                        AST.createTableAs ct >>= queryOwner
+                AST.StatementCopy (L _ cp)
+                    | AST.CopySourceQuery q <- AST.copySource cp -> queryOwner q
+                _ -> Nothing
+        queryOwner (L _ q) =
+            AST.queryWith q <|> case locValue (AST.queryBody q) of
+                AST.QueryBodyParen inner -> queryOwner inner
+                _ -> Nothing
+        check previous clause
+            | Just (locSpan clause) == owner = previous
+            | otherwise =
+                previous
+                    <|> (locSpan . AST.cteName . locValue <$> Foldable.find writes (AST.withCtes (locValue clause)))
+        writes (L _ cte) = case locValue (AST.cteBody cte) of
+            AST.CteQuery _ -> False
+            AST.CteStatement (L _ stmt) -> isDmlStatement stmt
+
+-- Visit each WITH, including those inside a write, but emit only outermost
+-- nested writes. Their own analysis handles deeper writes exactly once.
+foldNested ::
+    forall a.
+    (a -> AST.Statement -> a) -> (a -> Located AST.WithClause -> a) -> Bool -> a -> AST.Statement -> a
+foldNested onDml onWith skipRoot = collectStmt skipRoot (0 :: Int)
+    where
+        collectInsert :: Int -> a -> AST.InsertStmt -> a
+        collectUpdate :: Int -> a -> AST.UpdateStmt -> a
+        collectDelete :: Int -> a -> AST.DeleteStmt -> a
+        collectMerge :: Int -> a -> AST.MergeStmt -> a
+        collectQuery :: Int -> AST.Query -> a -> a
+        collectFetch :: Int -> Maybe (Located AST.FetchClause) -> a -> a
+        collectFrom :: Int -> AST.FromClause -> a -> a
+        collectExpr :: Int -> AST.Expr -> a -> a
 
         collectStmt skip depth acc stmt
             | not skip && isDmlStatement stmt =
-                collectStmtBody
-                    (depth + 1)
-                    (if depth == 0 then analyzeStmt childCtx stmt : acc else acc)
-                    stmt
+                collectStmtBody (depth + 1) (if depth == 0 then onDml acc stmt else acc) stmt
             | otherwise = collectStmtBody depth acc stmt
 
         collectStmtBody depth acc = \case
@@ -184,7 +232,7 @@ analyzeNested analyzeStmt ctx skipRoot rootStmt =
             _ -> acc
 
         collectOptionalWith depth acc =
-            maybe acc (\withClause -> collectWith depth (locValue withClause) acc)
+            maybe acc (\withClause -> collectWith depth (locValue withClause) (onWith acc withClause))
 
         collectWith depth withClause acc =
             Foldable.foldl'
