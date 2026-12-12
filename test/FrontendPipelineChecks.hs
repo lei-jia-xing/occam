@@ -536,6 +536,57 @@ pipelineBehaviorTests =
                 "explicit unsupported followed by a valid statement"
                 [Just ParseUnsupported, Nothing]
                 (map (fmap parseErrorKind . unitParseError) units)
+        , testCase "PostgreSQL binds writable CTEs to the command, not every nested WITH" do
+            let opts = (defaultParseOptions PostgreSQL) {parseColumnBundles = True, parseSyntaxEdits = True}
+                cte = "WITH moved AS (DELETE FROM t RETURNING id) "
+                query = cte <> "SELECT * FROM moved"
+            forM_
+                [ query
+                , "((" <> query <> ")) ORDER BY 1"
+                , cte <> "(SELECT * FROM moved) UNION ALL SELECT 2"
+                , cte <> "INSERT INTO u SELECT * FROM (SELECT * FROM moved) q"
+                , cte <> "SELECT * FROM (WITH moved AS (SELECT 1) SELECT * FROM moved) q"
+                , "WITH p AS (WITH r AS (SELECT 1) DELETE FROM t RETURNING id) SELECT * FROM p"
+                , "CREATE TABLE v AS " <> query
+                , "EXPLAIN " <> query
+                , "PREPARE p AS " <> query
+                ]
+                \sql -> do
+                    units <- parsedUnits <$> expectRight (parseFrontend opts sql)
+                    assertEqual (show sql) [Nothing] (map unitParseError units)
+                    assertBool "analyzed" (all (isJust . unitFacts) units)
+            forM_
+                [ "INSERT INTO u " <> query
+                , "SELECT * FROM (" <> query <> ") q"
+                , "(" <> query <> ") UNION ALL SELECT 2"
+                , "SELECT 2 UNION ALL (" <> query <> ")"
+                , "WITH p AS (" <> query <> ") SELECT * FROM p"
+                , "WITH p AS (" <> cte <> "INSERT INTO u SELECT * FROM moved) SELECT 1"
+                , "CREATE VIEW v AS " <> query
+                , "CREATE MATERIALIZED VIEW v AS " <> query
+                , "SELECT (WITH r AS (SELECT 1), moved AS (UPDATE t SET id=2 RETURNING id) SELECT id FROM moved)"
+                ]
+                \sql -> do
+                    units <- parsedUnits <$> expectRight (parseFrontend opts sql)
+                    case units of
+                        [unit] | Just err <- unitParseError unit -> do
+                            assertEqual "binding restriction" ParseUnsupported (parseErrorKind err)
+                            assertEqual "offending CTE" (Just "moved") (sliceSpan (parseErrorSpan err) sql)
+                            assertEqual "no invented facts or edits" Nothing (unitFacts unit)
+                        other -> assertFailure (show (sql, other))
+        , testCase "PostgreSQL binding is distinct from syntax and preserves UTF-8 unit spans" do
+            let sql =
+                    encodeUtf8
+                        "SELECT '前'; SELECT (WITH \"移出\" AS (DELETE FROM t RETURNING id) SELECT * FROM \"移出\"); SELECT 1;"
+                syntax = (defaultParseOptions PostgreSQL) {parseSyntaxOnly = True}
+            syntaxUnits <- parsedUnits <$> expectRight (parseFrontend syntax sql)
+            assertEqual "the grammar still parses" (replicate 3 Nothing) (map unitParseError syntaxUnits)
+            units <- parsedUnits <$> expectRight (parseFrontend syntax {parseColumnIR = True} sql)
+            assertEqual "only the invalid unit is opaque" [True, False, True] (map (isJust . unitFacts) units)
+            assertEqual
+                "absolute CTE name"
+                [Just (encodeUtf8 "\"移出\"")]
+                [sliceSpan (parseErrorSpan e) sql | u <- units, Just e <- [unitParseError u]]
         , testCase "respects spanOnly, syntaxOnly, and syntaxEdits flags" do
             let sql = encodeUtf8 "PRAGMA foreign_keys = ON; BEGIN; SELECT 1;"
             spanParsed <- expectRight (parseFrontend (spanOnlyOptions SQLite) sql)

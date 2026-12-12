@@ -80,7 +80,12 @@ span-annotated AST; it does not execute SQL or model catalog state.
   four profiles require a query, even after an inner WITH. For example,
   SQLite permits `WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c`, not
   [an INSERT with RETURNING as the body](https://www.sqlite.org/lang_returning.html#limitations_and_caveats).
-  This is a grammar check, not a check of PostgreSQL's top-level placement rule.
+  In PostgreSQL, semantic analysis also checks which statement owns the WITH.
+  `WITH d AS (DELETE FROM t RETURNING id) INSERT INTO u SELECT * FROM d`
+  is valid. Moving WITH after `INSERT INTO u` attaches it to the source
+  SELECT, so the unit is opaque with an `unsupported` diagnostic at `d`.
+  Extra parentheses around a whole query do not create a new owner; a
+  set-operation arm or subquery does. The raw grammar remains syntax-only.
 - CTE `AS MATERIALIZED` and `AS NOT MATERIALIZED` are explicit dialect
   features. PostgreSQL, SQLite and DuckDB allow both. ClickHouse allows only
   `AS MATERIALIZED` in its grammar; whether the engine materializes the
