@@ -309,8 +309,8 @@ parseOffsetAfterLimit style = \case
 
 parseOffset :: QueryTailStyle -> P (Maybe (Located OffsetClause))
 parseOffset style = parseOffsetWith \expr -> do
-    let atom = style `elem` [TailPostgreSQL, TailDuckDB]
-    if atom || style == TailClickHouse
+    let atom = style == TailPostgreSQL
+    if atom || style `elem` [TailDuckDB, TailClickHouse]
         then do
             rows <- matchAnyWordCI ["ROW", "ROWS"]
             when atom $ traverse_ (const (requireRowCountAtom expr)) rows
@@ -385,17 +385,17 @@ parseFetchClause tok =
         FetchNone -> do
             dialect <- gets (dialectCanonicalName . psProfile)
             throwParse ParseUnsupported (locSpan tok) ("FETCH clause is not supported by " <> dialect)
-        FetchOnly -> parseFetchSyntax tok parseAnsiCount (expectWordCI "ONLY" $> Nothing)
-        FetchOnlyOrWithTies -> parseFetchSyntax tok parseAnsiCount parseOnlyOrWithTies
+        FetchOnly -> parseFetchSyntax tok (parseAnsiCount False) (expectWordCI "ONLY" $> Nothing)
+        FetchOnlyOrWithTies -> parseFetchSyntax tok (parseAnsiCount True) parseOnlyOrWithTies
     where
-        parseAnsiCount _ = do
+        parseAnsiCount requireAtom _ = do
             rowKeyword <- maybe False (wordIn ["ROW", "ROWS"]) <$> currentHeadWord
             endKeyword <- (||) <$> wordIsAt 1 "ONLY" <*> wordIsAt 1 "WITH"
             if rowKeyword && endKeyword
                 then pure Nothing
                 else do
                     expr <- parseExpr
-                    requireRowCountAtom expr
+                    when requireAtom (requireRowCountAtom expr)
                     pure (Just expr)
 
 parseClickHouseFetch :: SpannedToken -> P (Located FetchClause)

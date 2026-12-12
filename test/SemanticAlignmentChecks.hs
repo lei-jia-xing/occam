@@ -3,7 +3,7 @@
 -- | Six-engine live semantic alignment & backward-slice equivalence checks.
 module SemanticAlignmentChecks (tests, engineTests) where
 
-import Control.Monad (forM_, when, (<=<))
+import Control.Monad (forM_, when, (<=<), (>=>))
 import Data.Aeson (Value (..))
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
@@ -1369,24 +1369,25 @@ sqliteSemanticTests =
         ]
 
 -- ---------------------------------------------------------------------------
--- 2. DuckDB 1.5.5 in-process live semantic alignment
+-- 2. DuckDB 2.0.1 in-process live semantic alignment
 -- ---------------------------------------------------------------------------
 
 duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
-        "DuckDB 1.5.5 live semantic alignment"
+        "DuckDB 2.0.1 live semantic alignment"
         [ testCase "DuckDB native SELECT INTO is rejected, not mistaken for a table definition" $ do
             forM_
-                [ ("SELECT 1 INTO dst;", "SELECT INTO not supported")
-                , ("SELECT * FROM (SELECT 1 INTO dst) q;", "SELECT INTO not supported")
-                , ("SELECT * FROM range(1) INTO dst;", "at or near \"INTO\"")
-                , ("FROM range(1) SELECT 1 INTO dst;", "SELECT INTO not supported")
+                [ "SELECT 1 INTO dst;"
+                , "SELECT * FROM (SELECT 1 INTO dst) q;"
+                , "SELECT * FROM range(1) INTO dst;"
+                , "FROM range(1) SELECT 1 INTO dst;"
                 ]
-                \(sql, expected) ->
-                    executeDuckDBCandidate sql >>= \case
-                        Left err -> assertBool (show err) (expected `T.isInfixOf` err)
-                        Right rows -> assertFailure ("unexpected native SELECT INTO result: " <> show rows)
+                ( executeDuckDBCandidate >=> \case
+                    Left err ->
+                        assertBool (show err) ("Parser Error" `T.isInfixOf` err && "INTO" `T.isInfixOf` err)
+                    Right rows -> assertFailure ("unexpected native SELECT INTO result: " <> show rows)
+                )
             forM_
                 [ "SELECT 1 AS \"into\";"
                 , "SELECT 1 \"into\";"
@@ -1394,6 +1395,50 @@ duckdbSemanticTests =
                 , "CREATE TABLE dst AS SELECT 1 AS into; SELECT \"into\" FROM dst;"
                 ]
                 (assertEqual "native alias or CTAS" [[Number 1]] <=< execDuckOrFail)
+        , testCase
+            "DuckDB 2.0 expression semantics use partial regex matching and tighter factorial precedence"
+            $ do
+                let sql = "SELECT 'abc' ~ 'b', 2 * 3!, -3!, (2 * 3)!;"
+                assertEqual "regex and factorial" [[Bool True, Number 12, Number (-6), Number 720]]
+                    =<< execDuckOrFail sql
+        , testCase "DuckDB lambda keyword form binds while legacy arrow form is disabled by default" $ do
+            let sql = "SELECT list_transform([1, 2], lambda x, i: x + i) = [2, 4];"
+            assertEqual "lambda binds list item and index" [[Bool True]] =<< execDuckOrFail sql
+            executeDuckDBCandidate "SELECT list_transform([1, 2], x -> x + 1);" >>= \case
+                Left err -> assertBool (show err) ("lambda arrow" `T.isInfixOf` err)
+                Right rows -> assertFailure ("unexpected legacy lambda result: " <> show rows)
+        , testCase "DuckDB temporary schemas parse but are rejected before catalog mutation" $ do
+            executeDuckDBCandidate "CREATE TEMP SCHEMA s_new;" >>= \case
+                Left err ->
+                    assertBool (show err) ("Binder Error" `T.isInfixOf` err && "Temporary schemas" `T.isInfixOf` err)
+                Right rows -> assertFailure ("unexpected temporary schema: " <> show rows)
+        , testCase "DuckDB OR REPLACE INDEX accepts a fresh name but does not replace an existing index" $ do
+            let prefix = "CREATE TABLE t(a INT, b INT); "
+                definition = "CREATE OR REPLACE INDEX ix ON t(b); "
+            assertEqual "fresh index exists" [[String "ix"]]
+                =<< execDuckOrFail (prefix <> definition <> "SELECT index_name FROM duckdb_indexes();")
+            executeDuckDBCandidate (prefix <> "CREATE INDEX ix ON t(a); " <> definition) >>= \case
+                Left err -> assertBool (show err) ("Catalog Error" `T.isInfixOf` err && "already exists" `T.isInfixOf` err)
+                Right rows -> assertFailure ("unexpected successful replacement: " <> show rows)
+        , testCase "DuckDB OVERLAY positional and keyword arguments return the same value" $ do
+            let sql = "SELECT OVERLAY('abc', 'z', 2), OVERLAY('abc' PLACING 'z' FROM 2);"
+            assertEqual "both forms" [[String "azc", String "azc"]] =<< execDuckOrFail sql
+        , testCase "DuckDB qualified star exclusion keeps the other table's same-named column" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE a(x INT, y INT);"
+                        , "INSERT INTO a VALUES (1, 2);"
+                        , "CREATE TABLE b(x INT, z INT);"
+                        , "INSERT INTO b VALUES (3, 4);"
+                        , "CREATE TABLE noise(n INT);"
+                        , "SELECT * EXCEPT (a.x) FROM a CROSS JOIN b;"
+                        ]
+            (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 6
+            assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+            assertBool "irrelevant table excluded" (not (IntSet.member 5 deps))
+            let expected = [[Number 2, Number 3, Number 4]]
+            assertEqual "original" expected =<< execDuckOrFail sql
+            assertEqual "dependency slice" expected =<< execDuckOrFail sliceSql
         , testCase "DuckDB FILTER without WHERE retains predicate-only writes in aggregates and windows" $ do
             let prefix =
                     BSC.unlines

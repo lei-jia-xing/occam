@@ -1,6 +1,6 @@
 module FrontendChecks (tests) where
 
-import Control.Monad ((>=>))
+import Control.Monad (when, (>=>))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
@@ -98,13 +98,13 @@ round2AuditParserTests =
                         Left err -> assertFailure (show d <> " unexpectedly rejected: " <> sql <> " -> " <> show err)
                         Right script -> for_ (parsedScriptStatements script) (validateStatementInvariants bs)
             for_ [PostgreSQL, DuckDB] \d -> do
-                acceptValid d "SELECT SUBSTRING(s FOR 2 FROM 1) FROM t;"
                 acceptValid d "SELECT SUBSTRING(a = b FROM 1) FROM t;"
                 acceptValid d "SELECT SUBSTRING(a = b FOR 2) FROM t;"
-                acceptValid d "SELECT SUBSTRING() FROM t;"
                 acceptValid d "SELECT TRIM(LEADING 'x' FROM s, 'y') FROM t;"
                 acceptValid d "SELECT EXTRACT(\"TIME\" FROM d), EXTRACT('YEAR' FROM d), EXTRACT(FOO FROM d) FROM t;"
-            for_ [PostgreSQL, DuckDB, ClickHouse] (`acceptValid` "SELECT POSITION(a = 1 IN s) FROM t;")
+            acceptValid PostgreSQL "SELECT SUBSTRING(s FOR 2 FROM 1), SUBSTRING() FROM t;"
+            for_ [PostgreSQL, ClickHouse] (`acceptValid` "SELECT POSITION(a = 1 IN s) FROM t;")
+            acceptValid DuckDB "SELECT POSITION((a = 1) IN s), SUBSTRING(s FOR 2) FROM t;"
             acceptValid
                 PostgreSQL
                 ( "SELECT JSON_VALUE(doc, '$.a' NULL ON EMPTY ERROR ON ERROR), "
@@ -298,12 +298,12 @@ round2AuditParserTests =
                         (show d <> " unexpectedly accepted: " <> sql)
                         (isLeft (parseScript (dialectProfile d) (BSC.pack sql)))
             for_ [PostgreSQL, DuckDB, MySQL, MariaDB, ClickHouse] \d -> do
-                rejectInvalid d "SELECT EXTRACT(TIME FROM d) FROM t;"
+                when (d /= DuckDB) (rejectInvalid d "SELECT EXTRACT(TIME FROM d) FROM t;")
                 rejectInvalid d "SELECT SUBSTRING(s, 1 ORDER BY s) FROM t;"
                 rejectInvalid d "SELECT TRIM(s ORDER BY s) FROM t;"
                 rejectInvalid d "SELECT OVERLAY(s, 'y', 2 ORDER BY s) FROM t;"
             for_ [PostgreSQL, DuckDB] \d -> do
-                rejectInvalid d "SELECT EXTRACT(INTERVAL FROM d) FROM t;"
+                when (d /= DuckDB) (rejectInvalid d "SELECT EXTRACT(INTERVAL FROM d) FROM t;")
                 rejectInvalid d "SELECT EXTRACT(SELECT FROM d) FROM t;"
                 rejectInvalid d "SELECT SUBSTRING(DISTINCT s, 1) FROM t;"
                 rejectInvalid d "SELECT SUBSTRING(s, 1) FILTER (WHERE true) FROM t;"
@@ -1316,7 +1316,6 @@ builtinFunctionParserTests =
                         rejectInvalid PostgreSQL sql
                 for_
                     [ "SELECT TREAT(x, INT) FROM t;"
-                    , "SELECT OVERLAY(s, 'y', 2) FROM t;"
                     , "SELECT OVERLAY() FROM t;"
                     , "SELECT SUBSTRING(s SIMILAR 'a%' ESCAPE '#') FROM t;"
                     , "SELECT POSITION('a', s) FROM t;"
@@ -1368,7 +1367,12 @@ phase4GrammarParserTests =
 
                 acceptValid DuckDB "SELECT * EXCLUDE (a), t.* EXCLUDE b REPLACE (a + 1 AS a) FROM t;"
                 acceptValid DuckDB "SELECT [x + 1 FOR x IN [1, 2, 3] IF x > 1];"
-                rejectInvalid DuckDB "SELECT * EXCEPT (a) FROM t;"
+                acceptValid DuckDB "SELECT * EXCEPT (t.a, 'b',) REPLACE (c + 1 AS c) FROM t;"
+                acceptValid DuckDB "SELECT * FROM t EXCEPT (TABLE u);"
+                acceptValid DuckDB "SELECT * EXCLUDE (t.a,) FROM t;"
+                rejectInvalid DuckDB "SELECT * EXCEPT () FROM t;"
+                rejectInvalid DuckDB "SELECT * EXCEPT (WHERE) FROM t;"
+                rejectInvalid DuckDB "SELECT * EXCLUDE (a) EXCEPT (b) FROM t;"
                 rejectInvalid DuckDB "SELECT * REPLACE (a + 1 AS a) EXCLUDE (b) FROM t;"
                 rejectInvalid DuckDB "SELECT ARRAY[x FOR x IN [1, 2]];"
 

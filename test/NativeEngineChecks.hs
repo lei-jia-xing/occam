@@ -117,10 +117,14 @@ probe oracles dialect = do
                 versionRows "SQLite"
                     =<< mustSucceed "SQLite query"
                     =<< executeSqliteCandidate "SELECT sqlite_version(), 4242;"
-            DuckDB ->
-                versionRows "DuckDB"
-                    =<< mustSucceed "DuckDB query"
-                    =<< executeDuckDBCandidate "SELECT version(), 4242;"
+            DuckDB -> do
+                version <-
+                    versionRows "DuckDB"
+                        =<< mustSucceed "DuckDB query"
+                        =<< executeDuckDBCandidate "SELECT version(), 4242;"
+                unless (version == "v2.0.1") $
+                    fail ("expected DuckDB v2.0.1 for strict conformance, loaded " <> T.unpack version)
+                pure version
             ClickHouse -> do
                 unless (oracleClickHouse oracles) (fail "ClickHouse binary not found; set OCCAM_CLICKHOUSE_BIN")
                 _ <- mustSucceed "clickhouse format" =<< clickhouseSyntaxCheck "SELECT 1;"

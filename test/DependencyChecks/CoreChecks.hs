@@ -444,6 +444,20 @@ checks =
             "the restored table and index, not the rename, reach the read directly"
             (Set.fromList [StatementId 1, StatementId 2, StatementId 5])
             (dependenciesFor (StatementId 6) graph)
+    , testCase "DuckDB duplicate OR REPLACE INDEX retains the original catalog definition" $ do
+        graph <-
+            analyze
+                DuckDB
+                "CREATE TABLE a(x INT); CREATE TABLE b(x INT); CREATE INDEX ix ON a(x); CREATE OR REPLACE INDEX ix ON b(x); INSERT INTO a VALUES (1);"
+        assertBool
+            "duplicate depends on the existing index"
+            (has (StatementId 3) (dependenciesFor (StatementId 4) graph))
+        assertBool
+            "write still sees the original index"
+            (has (StatementId 3) (dependenciesFor (StatementId 5) graph))
+        assertBool
+            "duplicate did not replace the index"
+            (not (has (StatementId 4) (dependenciesFor (StatementId 5) graph)))
     , testCase "table writes retain related indexes, triggers, and column definitions" $ do
         let table =
                 TableDef
@@ -461,14 +475,16 @@ checks =
                     False
             index =
                 IndexDef
-                    (NamedIndex (objectName ["ix_t_id"]))
-                    (ref ["t"])
-                    [Ident "id"]
-                    False
-                    False
-                    False
-                    False
-                    IndexTableSchema
+                    { indexRef = NamedIndex (objectName ["ix_t_id"])
+                    , indexTable = ref ["t"]
+                    , indexColumns = [Ident "id"]
+                    , indexUnique = False
+                    , indexPredicate = False
+                    , indexExpression = False
+                    , indexIfNotExists = False
+                    , indexPreserveOnDuplicate = False
+                    , indexSchemaPlacement = IndexTableSchema
+                    }
             trigger =
                 TriggerDef
                     (NamedTrigger (objectName ["tr_t"]))

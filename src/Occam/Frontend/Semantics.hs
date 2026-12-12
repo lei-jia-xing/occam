@@ -97,7 +97,7 @@ import Occam.Parser.Grammar (
     UtilityGrammar (..),
     isSupported,
  )
-import Occam.Parser.Types (SQLDialect (MariaDB, SQLite))
+import Occam.Parser.Types (SQLDialect (DuckDB, MariaDB, SQLite))
 
 -- | Empty 'Core.SemanticFacts' with no catalog ops, session effects, tx effects, or barriers.
 emptySemanticFacts :: Core.SemanticFacts
@@ -824,7 +824,18 @@ createFacts ctx visitor deferredSequences cr baseFacts = case locValue (AST.crea
     AST.CreateIndexObject ci -> createIndexFacts ctx visitor cr ci baseFacts
     AST.CreateTriggerObject tr -> createTriggerFacts analyzeStatement ctx cr tr baseFacts
     AST.CreateSequenceObject cs -> createSequenceFacts ctx cr cs baseFacts
-    AST.CreateSchemaObject cs -> createSchemaFacts ctx cs baseFacts
+    AST.CreateSchemaObject cs
+        | ctxDialect ctx == DuckDB && AST.createTemp cr ->
+            -- DuckDB accepts this grammar but rejects temporary schemas
+            -- while binding. Do not install a catalog definition.
+            appendFactBarriers
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownDDLBarrier
+                    (Just "DuckDB temporary schemas are not supported")
+                ]
+                baseFacts
+        | otherwise -> createSchemaFacts ctx cs baseFacts
     AST.CreateDatabaseObject db -> createDatabaseFacts ctx cr db baseFacts
     AST.CreateMacroObject cm -> createMacroFacts ctx visitor cm baseFacts
     AST.CreateVirtualTableObject cvt -> createVirtualTableFacts ctx visitor cvt baseFacts

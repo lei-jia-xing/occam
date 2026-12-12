@@ -554,6 +554,9 @@ tryPostfix minPrec lhs = runMaybeT do
     guard (precCast >= minPrec)
     L _ tok <- MaybeT peekTok
     case tok of
+        TokOperator "!" -> do
+            guard =<< lift (allowSupport (exprFactorialPostfix . gramExpr))
+            lift (advanceTok *> locatedSpanning (locSpan lhs) (ExprUnary UnaryFactorial lhs))
         TokDoubleColon -> lift do
             t <- expectTok TokDoubleColon
             _ <- requireSupport (exprColonCast . gramExpr) (locSpan t) ":: cast"
@@ -696,6 +699,8 @@ parseWordExpr endsHere minPrec sp raw
         case mOpen of
             Just (L _ TokLParen) -> withLocated parsePositionExpr
             _ -> parseName >>= nameSuffix
+    | asciiEqCI "LAMBDA" raw =
+        asksGrammar (exprLambdaKeyword . gramExpr) >>= maybe parseNameOrLambda parseKeywordLambda
     | asciiEqCI "EXISTS" raw = withLocated parseExistsExpr
     | asciiEqCI "ARRAY" raw = do
         mNext <- peekTokAt 1
@@ -734,6 +739,26 @@ parseWordExpr endsHere minPrec sp raw
                     body <- parseExprPrecWithin endsHere 0
                     pure (L (mergeSpan (locSpan param) (locSpan body)) (ExprLambda [param] body))
                 _ -> parseName >>= nameSuffix
+
+        parseKeywordLambda nonColumnIds = do
+            _ <- advanceTok
+            first <- parseLambdaParam
+            rest <- manyPrefix commaStartsParam parseLambdaParam
+            _ <- matchTok TokComma
+            _ <- expectTok TokColon
+            body <- parseExprPrecWithin endsHere 0
+            pure (L (mergeSpan sp (locSpan body)) (ExprLambda (first : rest) body))
+            where
+                parseLambdaParam = do
+                    mWord <- currentWord
+                    for_ mWord \(tok, name) ->
+                        when (Set.member (asciiUpperBS name) nonColumnIds) $
+                            throwParse ParseUnexpectedToken (locSpan tok) "expected a lambda parameter"
+                    parseNamePart
+                commaStartsParam = do
+                    comma <- (== Just TokComma) <$> peekToken
+                    next <- fmap locValue <$> peekTokAt 1
+                    if comma && next /= Just TokColon then matchTok TokComma else pure Nothing
 
         parseIntervalExpr = do
             style <- asksGrammar (exprIntervalStyle . gramExpr)
@@ -1091,8 +1116,17 @@ parseOptionalWildcardModifier baseExpr = do
     style <- asksGrammar (exprStarModifiers . gramExpr)
     case style of
         StarModifierNone -> pure baseExpr
-        StarModifierDuckExclude -> do
-            excluded <- fromMaybe [] <$> whenWord "EXCLUDE" parseExcludeCols
+        StarModifierDuckDB nonColumnIds -> do
+            exclude <- wordIsCurrent "EXCLUDE"
+            except <- wordIsCurrent "EXCEPT"
+            setOperand <-
+                if except
+                    then (||) <$> queryStartsAt 1 <*> ((||) <$> wordIsAt 1 "ALL" <*> wordIsAt 1 "DISTINCT")
+                    else pure False
+            excluded <-
+                if exclude || (except && not setOperand)
+                    then advanceTok *> parseDuckExcludeCols nonColumnIds
+                    else pure []
             replaced <- fromMaybe [] <$> whenWord "REPLACE" parseReplaceItems
             finishWildcardMod baseExpr excluded replaced
         StarModifierClickHouseExcept -> parseClickHouseWildcardMods baseExpr
@@ -1101,10 +1135,29 @@ parseOptionalWildcardModifier baseExpr = do
         finishWildcardMod base excluded replaced =
             locatedSpanning (locSpan base) (ExprWildcardModifier base excluded replaced)
 
-        parseExcludeCols =
+        parseDuckExcludeCols nonColumnIds =
             peekToken >>= \case
-                Just TokLParen -> parseParenList parseNamePart
-                _ -> (: []) <$> parseNamePart
+                Just TokLParen -> inParens do
+                    first <- parseDuckExcludeItem nonColumnIds
+                    rest <- manyPrefix commaStartsItem (parseDuckExcludeItem nonColumnIds)
+                    _ <- matchTok TokComma
+                    pure (first : rest)
+                _ -> (: []) <$> parseDuckExcludeItem nonColumnIds
+
+        commaStartsItem = do
+            comma <- (== Just TokComma) <$> peekToken
+            next <- fmap locValue <$> peekTokAt 1
+            if comma && next /= Just TokRParen then matchTok TokComma else pure Nothing
+
+        parseDuckExcludeItem nonColumnIds = do
+            mWord <- currentWord
+            for_ mWord \(tok, raw) ->
+                when (Set.member (asciiUpperBS raw) nonColumnIds) $
+                    throwParse ParseUnexpectedToken (locSpan tok) "expected a column name in DuckDB star exclusion"
+            peekTok >>= \case
+                Just (L sp (TokLiteral LitString raw)) ->
+                    advanceTok $> L sp (Name [L sp (NamePart raw True)])
+                _ -> parseName
 
         parseClickHouseExceptCols =
             peekToken >>= \case
@@ -1114,8 +1167,10 @@ parseOptionalWildcardModifier baseExpr = do
         parseClickHouseExceptItem =
             peekTok >>= \case
                 Just (L sp (TokLiteral LitString raw)) ->
-                    advanceTok $> L sp (NamePart raw True)
-                _ -> parseNamePart
+                    advanceTok $> L sp (Name [L sp (NamePart raw True)])
+                _ -> do
+                    part <- parseNamePart
+                    pure (L (locSpan part) (Name [part]))
 
         parseReplaceItems = parseParenList parseReplaceItem
         parseReplaceItem = do

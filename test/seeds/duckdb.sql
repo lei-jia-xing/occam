@@ -154,3 +154,8 @@ CREATE OR REPLACE TEMP TYPE seed_duck_enum AS ENUM (SELECT a FROM t);
 CREATE TYPE IF NOT EXISTS seed_duck_struct AS STRUCT(a INT, b UNION(k TEXT));
 -- @unit
 DROP TYPE IF EXISTS seed_duck_struct CASCADE;
+
+-- @case: duckdb_2_extract_column_keyword
+-- @dialects: duckdb
+-- @units: sql=;
+SELECT EXTRACT(TIME FROM d) FROM t;

@@ -93,8 +93,8 @@ SELECT t.a FROM t CROSS JOIN u ON t.a = u.a;
 -- @units: sql=;
 SELECT * EXCLUDE (a) FROM t;
 
--- @case: invalid_star_except_non_clickhouse
--- @dialects: postgresql,mysql,mariadb,sqlite,duckdb
+-- @case: invalid_star_except_non_duckdb_clickhouse
+-- @dialects: postgresql,mysql,mariadb,sqlite
 -- @units: sql=;
 SELECT * EXCEPT (a) FROM t;
 
@@ -168,11 +168,6 @@ SELECT TRIM() FROM t;
 -- @dialects: mysql,mariadb,sqlite,clickhouse
 -- @units: sql=;
 SELECT TRIM(LEADING FROM s, 'x') FROM t;
-
--- @case: invalid_overlay_no_placing_duckdb
--- @dialects: duckdb
--- @units: sql=;
-SELECT OVERLAY(s, 'y', 2) FROM t;
 
 -- @case: invalid_position_comma_pg_dk_my_ma
 -- @dialects: postgresql,mysql,mariadb,duckdb
@@ -250,8 +245,8 @@ START TRANSACTION;
 COMMIT AND CHAIN;
 
 
--- @case: invalid_pg_duck_extract_reserved_time
--- @dialects: postgresql,duckdb,mysql,mariadb,clickhouse
+-- @case: invalid_pg_extract_reserved_time
+-- @dialects: postgresql,mysql,mariadb,clickhouse
 -- @units: sql=;
 SELECT EXTRACT(TIME FROM d) FROM t;
 

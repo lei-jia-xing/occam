@@ -634,9 +634,9 @@ data OverFuncRestriction
 -- | Dialect syntax for wildcard column exclusion/replacement modifiers.
 data StarModifierStyle
     = StarModifierNone
-    | StarModifierDuckExclude
+    | StarModifierDuckDB !(Set ByteString)
     | StarModifierClickHouseExcept
-    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+    deriving (Eq, Ord, Show, Read)
 
 -- | Syntax of SQL @INTERVAL@ expressions.
 data IntervalStyle
@@ -684,6 +684,8 @@ data ExprGrammar = ExprGrammar
     , exprEmptyInList :: !Support
     , exprCharsetStringIntroducer :: !Support
     , exprLambdaArrow :: !Support
+    , exprLambdaKeyword :: !(Maybe (Set ByteString))
+    , exprFactorialPostfix :: !Support
     , exprBraceStyle :: !BraceExprStyle
     , exprClickHouseTwoArgCast :: !Support
     , exprTryCast :: !Support
@@ -889,6 +891,7 @@ data TransactionGrammar = TransactionGrammar
 -- | Accepted token form for the field argument inside @EXTRACT(field FROM expr)@.
 data ExtractFieldStyle
     = ExtractFieldIdentOrString
+    | ExtractFieldIdentOrStringExcept !(Set ByteString)
     | ExtractFieldAllowed !(Set ByteString)
     deriving (Eq, Ord, Show)
 
@@ -930,9 +933,9 @@ data BuiltinGrammar = BuiltinGrammar
     , builtinTrimMaxPlainArgs :: !(Maybe Int)
     , builtinOverlay :: !Support
     , builtinOverlayAllowEmpty :: !Bool
-    , builtinOverlayRequirePlacing :: !Bool
     , builtinNormalize :: !Support
     , builtinTreat :: !Support
+    , builtinTreatRejectUnqualified :: !Bool
     , builtinXml :: !Support
     , builtinXmlTable :: !Support
     , builtinSqlJsonClauses :: !Support
@@ -1276,6 +1279,8 @@ defaultBaseGrammar =
                 , exprEmptyInList = Unsupported
                 , exprCharsetStringIntroducer = Unsupported
                 , exprLambdaArrow = Unsupported
+                , exprLambdaKeyword = Nothing
+                , exprFactorialPostfix = Unsupported
                 , exprBraceStyle = BraceExprNone
                 , exprClickHouseTwoArgCast = Unsupported
                 , exprTryCast = Unsupported
@@ -1404,9 +1409,9 @@ defaultBaseGrammar =
                 , builtinTrimMaxPlainArgs = Nothing
                 , builtinOverlay = Unsupported
                 , builtinOverlayAllowEmpty = False
-                , builtinOverlayRequirePlacing = False
                 , builtinNormalize = Unsupported
                 , builtinTreat = Unsupported
+                , builtinTreatRejectUnqualified = False
                 , builtinXml = Unsupported
                 , builtinXmlTable = Unsupported
                 , builtinSqlJsonClauses = Unsupported
