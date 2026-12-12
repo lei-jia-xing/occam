@@ -511,7 +511,7 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                     )
                     catalog1
                     tableKeys
-         in if indexIfNotExists definition && isJust existing
+         in if (indexIfNotExists definition || indexPreserveOnDuplicate definition) && isJust existing
                 then current1
                 else current1 {evalCatalog = catalog2}
 

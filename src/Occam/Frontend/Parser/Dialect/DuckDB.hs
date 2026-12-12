@@ -32,10 +32,10 @@ duckdbGrammar =
                 { objSpecs =
                     Map.fromList
                         [ (ObjTable, CreateObjectSpec Native Native Native Unsupported)
-                        , (ObjIndex, CreateObjectSpec Native Unsupported Unsupported Unsupported)
+                        , (ObjIndex, CreateObjectSpec Native Native Unsupported Unsupported)
                         , (ObjView, CreateObjectSpec Native Native Native Unsupported)
                         , (ObjSequence, CreateObjectSpec Native Native Native Unsupported)
-                        , (ObjSchema, CreateObjectSpec Native Native Unsupported Unsupported)
+                        , (ObjSchema, CreateObjectSpec Native Native ParseOnly Unsupported)
                         , (ObjMacro, CreateObjectSpec Native Native Native Unsupported)
                         , (ObjType, CreateObjectSpec Native Native Native Unsupported)
                         , (ObjSecret, CreateObjectSpec ParseOnly Native Native Unsupported)
@@ -77,7 +77,7 @@ duckdbGrammar =
                 , qryTrailingComma = TrailingCommaAlways
                 , qryTableSampleStyle = TableSampleDuckDB
                 , qryUsingSample = Native
-                , qryPrefixAliasReserved = Just duckdbPrefixAliasReserved
+                , qryPrefixAliasReserved = Just duckdbNonColumnIdentifiers
                 , qryTableFunctionOrdinality = Native
                 , qryLateral = LateralOrdinarySource
                 , qryJoinSemiAnti = Native
@@ -109,7 +109,6 @@ duckdbGrammar =
                 , exprBraceStyle = BraceExprDuckStruct
                 , exprTryCast = Native
                 , exprPositionIn = Native
-                , exprPositionInAllowCompare = True
                 , exprWithinGroup = Native
                 , exprAggregateFilter = Native
                 , exprAggregateFilterWithoutWhere = True
@@ -120,9 +119,11 @@ duckdbGrammar =
                 , exprNamedArgStyle = NamedArgColonEqOrArrow
                 , exprBitwiseGenericPrec = True
                 , exprPowerRightAssociative = False
-                , exprPatternKeywords = Set.fromList ["GLOB", "ILIKE", "NOT ILIKE"]
-                , exprStarModifiers = StarModifierDuckExclude
+                , exprPatternKeywords = Set.fromList ["GLOB", "NOT GLOB", "ILIKE", "NOT ILIKE"]
+                , exprStarModifiers = StarModifierDuckDB duckdbNonColumnIdentifiers
                 , exprListComprehension = Native
+                , exprLambdaKeyword = Just duckdbNonColumnIdentifiers
+                , exprFactorialPostfix = Native
                 , exprIntervalStyle = IntervalDuckDB
                 , exprStructTypeArgs = Native
                 }
@@ -164,17 +165,15 @@ duckdbGrammar =
         , gramBuiltins =
             (gramBuiltins defaultBaseGrammar)
                 { builtinExtract = Native
-                , builtinExtractFieldStyle = ExtractFieldIdentOrString
-                , builtinExtractAllowEmpty = True
+                , builtinExtractFieldStyle = ExtractFieldIdentOrStringExcept duckdbNonColumnIdentifiers
                 , builtinSubstringFrom = Native
                 , builtinSubstringForOnly = Native
-                , builtinSubstringForBeforeFrom = Native
+                , builtinSubstringCommaRange = Just (1, Nothing)
                 , builtinTrimFrom = Native
                 , builtinTrimAllowEmptyCharsFrom = Native
                 , builtinTrimMultiAfterFrom = Native
                 , builtinOverlay = Native
-                , builtinOverlayRequirePlacing = True
-                , builtinTreat = Native
+                , builtinTreatRejectUnqualified = True
                 , builtinJsonArrayAggDistinct = Native
                 , builtinJsonArrayAggAll = Native
                 , builtinVariadicArg = Native
@@ -195,19 +194,19 @@ duckdbGrammar =
                 }
         }
 
--- DuckDB 1.5.5: the names rejected before a prefix colon in both projection
--- and table positions. Verified against duckdb_keywords() and both productions.
--- Quoted names bypass this restriction; regular aliases keep their own grammar.
-duckdbPrefixAliasReserved :: Set.Set BSC.ByteString
-duckdbPrefixAliasReserved =
+{- | DuckDB 2.0.1's non-ColId keywords. Verified against all entries from
+duckdb_keywords() in prefix aliases, EXTRACT fields, and star exclusions.
+This is raw grammar; the binder independently validates fields and names.
+-}
+duckdbNonColumnIdentifiers :: Set.Set BSC.ByteString
+duckdbNonColumnIdentifiers =
     Set.fromList $
         BSC.words
-            "ALL ANALYSE ANALYZE AND ANTI ANY ARRAY AS ASC ASOF ASYMMETRIC AT AUTHORIZATION BINARY \
-            \BOTH BY CASE CAST CHECK COLLATE COLLATION COLUMN CONCURRENTLY CONSTRAINT CREATE CROSS \
-            \DEFAULT DEFERRABLE DESC DESCRIBE DISTINCT DO ELSE END EXCEPT FALSE FETCH FOR FOREIGN \
-            \FREEZE FROM FULL GLOB GROUP HAVING ILIKE IN INITIALLY INNER INTERSECT INTO IS ISNULL JOIN \
-            \LAMBDA LATERAL LEADING LEFT LIKE LIMIT NATURAL NOT NOTNULL NULL OFFSET ON ONLY OR ORDER \
-            \OUTER OVERLAPS PIVOT PIVOT_LONGER PIVOT_WIDER PLACING POSITIONAL PRIMARY QUALIFY \
-            \REFERENCES RETURNING RIGHT SELECT SEMI SHOW SIMILAR SOME SUMMARIZE SYMMETRIC TABLE \
-            \TABLESAMPLE THEN TO TRAILING TRUE UNION UNIQUE UNPACK UNPIVOT USING VARIADIC VERBOSE \
-            \WHEN WHERE WINDOW WITH"
+            "ALL ANALYSE ANALYZE AND ANTI ANY ARRAY AS ASC ASOF ASYMMETRIC AT AUTHORIZATION BINARY BOTH \
+            \BY CASE CAST CHECK COLLATE COLLATION COLUMN CONCURRENTLY CONSTRAINT CREATE CROSS DEFAULT \
+            \DEFERRABLE DESC DESCRIBE DISTINCT DO ELSE END EXCEPT FALSE FETCH FOR FOREIGN FREEZE FROM \
+            \FULL GLOB GROUP HAVING ILIKE IN INITIALLY INNER INTERSECT INTO IS ISNULL JOIN LAMBDA LATERAL \
+            \LEADING LEFT LIKE LIMIT NATURAL NOT NOTNULL NULL OFFSET ON ONLY OR ORDER OUTER OVERLAPS \
+            \PIVOT PIVOT_LONGER PIVOT_WIDER PLACING POSITIONAL PRIMARY QUALIFY REFERENCES RETURNING RIGHT \
+            \SELECT SEMI SHOW SIMILAR SOME SUMMARIZE SYMMETRIC TABLE TABLESAMPLE THEN TO TRAILING TRUE \
+            \UNION UNIQUE UNPACK UNPIVOT USING VARIADIC VERBOSE WHEN WHERE WINDOW WITH"

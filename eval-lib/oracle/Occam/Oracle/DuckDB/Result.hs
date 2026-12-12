@@ -44,7 +44,7 @@ import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Array (withArrayLen)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (Storable, peek, peekByteOff, peekElemOff, poke)
-import GHC.Float (castDoubleToWord64)
+import GHC.Float (castDoubleToWord64, float2Double)
 import Occam.Oracle.DuckDB.FFI (
     DuckDBAPI (..),
     DuckDBDecimalAPI (..),
@@ -122,7 +122,8 @@ convertCell api (colType, values, validity) row = do
             7 -> integral @Word16
             8 -> integral @Word32
             9 -> integral @Word64
-            10 -> floatBits . realToFrac <$> item @Float
+            -- Match the C row matcher’s IEEE widening even at -O0.
+            10 -> floatBits . float2Double <$> item @Float
             11 -> floatBits <$> item @Double
             16 -> Number . fromInteger <$> wide signedHigh
             17 -> do

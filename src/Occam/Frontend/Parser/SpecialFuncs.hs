@@ -135,14 +135,19 @@ parseExtract cb name startSp = evalContT do
         isValidExtractField fieldStyle = \case
             Just (TokWord w) -> case fieldStyle of
                 ExtractFieldIdentOrString ->
-                    ( isNothing (wordQuote w)
-                        && not (Set.member (Lex.asciiUpperBS (wordRaw w)) pgExtractReservedNonIdentWords)
-                    )
-                        || wordQuote w == Just Lex.QuoteDouble
+                    isExtractIdentifier pgExtractReservedNonIdentWords w
+                ExtractFieldIdentOrStringExcept reserved ->
+                    isExtractIdentifier reserved w
                 ExtractFieldAllowed allowed ->
                     isNothing (wordQuote w) && Set.member (Lex.asciiUpperBS (wordRaw w)) allowed
-            Just (TokLiteral Lex.LitString _) -> fieldStyle == ExtractFieldIdentOrString
+            Just (TokLiteral Lex.LitString _) -> case fieldStyle of
+                ExtractFieldAllowed _ -> False
+                _ -> True
             _ -> False
+
+        isExtractIdentifier reserved w =
+            (isNothing (wordQuote w) && not (Set.member (Lex.asciiUpperBS (wordRaw w)) reserved))
+                || wordQuote w == Just Lex.QuoteDouble
 
 pgExtractReservedNonIdentWords :: Set.Set ByteString
 pgExtractReservedNonIdentWords =
@@ -408,7 +413,6 @@ parseOverlay cb name startSp = evalContT do
     ovSup <- lift (asksGrammar (builtinOverlay . gramBuiltins))
     when (ovSup == Unsupported) (earlyExit Nothing)
     allowEmpty <- lift (asksGrammar (builtinOverlayAllowEmpty . gramBuiltins))
-    requirePlacing <- lift (asksGrammar (builtinOverlayRequirePlacing . gramBuiltins))
     allowDistinct <- lift (asksGrammar (builtinSpecialCommaAllowDistinct . gramBuiltins))
     saved <- lift savePos
     _ <- lift (expectTok TokLParen)
@@ -420,17 +424,12 @@ parseOverlay cb name startSp = evalContT do
                 else unexpectedHere "OVERLAY requires arguments"
             )
             >>= earlyExit
-    startsDistAll <-
-        if requirePlacing
-            then pure False
-            else lift (startsSpecialCommaDistinctOrAll allowDistinct)
+    startsDistAll <- lift (startsSpecialCommaDistinctOrAll allowDistinct)
     when startsDistAll (lift (fallbackCommaCall cb name allowDistinct allowEmpty saved) >>= earlyExit)
     lift do
         e1 <- ecExpr cb
         matchWordCI "PLACING" >>= \case
-            Nothing
-                | requirePlacing -> unexpectedHere "expected PLACING in OVERLAY(...)"
-                | otherwise -> fallbackCommaCall cb name allowDistinct allowEmpty saved
+            Nothing -> fallbackCommaCall cb name allowDistinct allowEmpty saved
             Just _ -> do
                 requireBuiltinP builtinOverlay startSp "OVERLAY(... PLACING ...)"
                 repExpr <- ecExpr cb
@@ -451,6 +450,9 @@ parseOverlay cb name startSp = evalContT do
 
 parseTreat :: ExprCallbacks -> ByteSpan -> P (Maybe (Located Expr))
 parseTreat cb startSp = evalContT do
+    rejectUnqualified <- lift (asksGrammar (builtinTreatRejectUnqualified . gramBuiltins))
+    when rejectUnqualified $
+        lift (throwParse ParseUnsupported startSp "unqualified TREAT(...) is not supported")
     treatSup <- lift (asksGrammar (builtinTreat . gramBuiltins))
     when (treatSup == Unsupported) (earlyExit Nothing)
     lift do

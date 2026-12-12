@@ -196,6 +196,7 @@ tests =
                         <> "'340282366920938463463374607431768211455'::UHUGEINT AS uh, "
                         <> "'18446744073709551615'::UBIGINT AS u, "
                         <> "'NaN'::FLOAT AS f, CAST('-0.0' AS DOUBLE) AS d, "
+                        <> "'Infinity'::FLOAT AS pos_inf, '-Infinity'::FLOAT AS neg_inf, '-0.0'::FLOAT AS neg_zero, "
                         <> "from_hex('00FF') AS b, 'a long string' || chr(0) || i AS str, "
                         <> "CASE WHEN i % 65 = 0 THEN NULL ELSE i END AS nullable "
                         <> "FROM range(2100) t(i) "

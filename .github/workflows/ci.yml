@@ -32,6 +32,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      - uses: cachix/install-nix-action@v32
+
+      - name: Provision the pinned DuckDB test engine
+        run: |
+          duckdb=$(nix build .#duckdb-test-engine --no-link --print-out-paths)
+          printf 'OCCAM_DUCKDB_LIB=%s/lib/libduckdb.so\n' "$duckdb" >> "$GITHUB_ENV"
+          printf '%s/bin\n' "$duckdb" >> "$GITHUB_PATH"
+          if ! command -v sqlite3 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y sqlite3
+          fi
+
       - name: Set up GHC and Cabal
         uses: haskell-actions/setup@v2
         with:

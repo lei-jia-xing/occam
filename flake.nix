@@ -51,7 +51,9 @@
       devShells = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          duckdb = self.packages.${system}.duckdb-test-engine;
           baseHook = ''
+            export OCCAM_DUCKDB_LIB="${duckdb}/lib/libduckdb${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
             export OCCAM_PG_QUERY_LIB="${pkgs.libpg_query}/lib/libpg_query${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
             if [ -d .githooks ]; then
               git config core.hooksPath .githooks
@@ -70,10 +72,9 @@
             haskellPackages.stan
             elan
             dhall-yaml
-            duckdb
             libpg_query
             bashInteractive
-          ] ++ dhallInputs;
+          ] ++ [ duckdb ] ++ dhallInputs;
         in
         {
           dhall = pkgs.mkShell {
@@ -116,21 +117,6 @@
               echo "Syntax conformance tools ready (MySQL ${pkgs.mysql84.version}, MariaDB ${pkgs.mariadb.version}${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ", ClickHouse ${pkgs.clickhouse.version}"})"
             '';
           };
-
-          # Temporary migration check. Keep CI and the normal shells unchanged.
-          syntax-duckdb-next = self.devShells.${system}.syntax.overrideAttrs (old:
-            let
-              engine = self.packages.${system}.duckdb-test-engine;
-            in
-            {
-              name = "occam-syntax-duckdb-next";
-              nativeBuildInputs = [ engine ] ++ pkgs.lib.remove pkgs.duckdb old.nativeBuildInputs;
-              shellHook = old.shellHook + ''
-                export OCCAM_DUCKDB_LIB="${engine}/lib/libduckdb${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
-                echo "DuckDB ${engine.version} migration check (CLI and C API)"
-              '';
-            }
-          );
         }
       );
     };

@@ -150,7 +150,7 @@ data Expr
     | ExprCollate !(Located Expr) !(Located Name)
     | ExprIsNormalized !Bool !(Maybe NormalizationForm) !(Located Expr)
     | ExprSpecialFunc !SpecialFuncCall
-    | ExprWildcardModifier !(Located Expr) ![Located NamePart] ![(Located Expr, Located NamePart)]
+    | ExprWildcardModifier !(Located Expr) ![Located Name] ![(Located Expr, Located NamePart)]
     | ExprWildcardApply !(Located Expr) !(Located Expr) !(Maybe (Located Literal))
     | ExprListComprehension !(Located Expr) !(Located NamePart) !(Located Expr) !(Maybe (Located Expr))
     | ExprInterval !(Located Expr) !IntervalModifier
@@ -165,12 +165,13 @@ data IntervalModifier
     | IntervalPrefixPrecision !(Located Int)
     deriving (Eq, Show)
 
--- | Prefix operator applied to one operand.
+-- | Prefix or postfix operator applied to one operand.
 data UnaryOp
     = UnaryNot
     | UnaryNegate
     | UnaryPositive
     | UnaryBitNot
+    | UnaryFactorial
     deriving (Eq, Ord, Show)
 
 -- | Binary operator; 'OpCustom' retains the original bytes of other operators.

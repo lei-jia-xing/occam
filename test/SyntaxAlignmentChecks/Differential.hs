@@ -294,7 +294,7 @@ grammarRegressionTests oracles =
             , ([PostgreSQL, DuckDB, MySQL, MariaDB], "SELECT 1 ^ 2")
             , ([SQLite], "SELECT 1 IS 1")
             , ([SQLite, DuckDB], "SELECT 'a' GLOB 'a'")
-            , ([SQLite], "SELECT 'a' NOT GLOB 'a'")
+            , ([SQLite, DuckDB], "SELECT 'a' NOT GLOB 'a'")
             , ([PostgreSQL, DuckDB, ClickHouse], "SELECT 'a' NOT ILIKE 'A'")
             , ([SQLite, MySQL, MariaDB, ClickHouse], "SELECT 'a' REGEXP 'a'")
             , ([SQLite, MySQL, MariaDB], "SELECT 'a' NOT REGEXP 'a'")
@@ -309,7 +309,7 @@ grammarRegressionTests oracles =
             , "SELECT 1 OFFSET (1 + 2) ROWS"
             , "SELECT 1 OFFSET 1 + 2"
             ]
-        malformedRowCounts =
+        compoundRowCounts =
             [ "SELECT 1 FETCH FIRST 1 + 2 ROWS ONLY"
             , "SELECT 1 FETCH FIRST 1::INT ROWS ONLY"
             , "SELECT 1 FETCH FIRST -(1) ROWS ONLY"
@@ -366,9 +366,26 @@ grammarRegressionTests oracles =
             , "SELECT 1 LIMIT 3 FETCH FIRST ROW ONLY"
             , "SELECT * FROM t FOR UPDATE NOWAIT SKIP LOCKED"
             ]
-                ++ malformedRowCounts
+                ++ compoundRowCounts
         duckAccepted =
             [ "SELECT 20 // 3 * 2"
+            , "SELECT OVERLAY('abc', 'z', 2)"
+            , "SELECT * EXCEPT (t.a, 'b',) REPLACE (1 AS c) FROM t"
+            , "SELECT * EXCLUDE (t.a,) FROM t"
+            , "SELECT * FROM t EXCEPT ALL (TABLE u)"
+            , "CREATE OR REPLACE INDEX idx_new ON t (a)"
+            , "CREATE TEMP SCHEMA s_new"
+            , "CREATE TEMPORARY SCHEMA s_new"
+            , "SELECT list_transform([1, 2], lambda x, i,: x + i)"
+            , "SELECT 2 * 3!, -3!, (2 * 3)!"
+            , "SELECT OVERLAY(s PLACING 'y' FROM 2) FROM t"
+            , "SELECT EXTRACT(TIME FROM d) FROM t"
+            , "SELECT EXTRACT(STRUCT FROM d) FROM t"
+            , "SELECT POSITION((a = 1) IN s) FROM t"
+            , "SELECT SUBSTRING(s FOR 2) FROM t"
+            , "SELECT treat FROM (SELECT 1 AS treat)"
+            , "SELECT main.treat(1)"
+            , "SELECT \"TREAT\"(1)"
             , "SELECT 1 AS a UNION BY NAME SELECT 2 AS b"
             , "INSERT INTO t BY NAME SELECT 1 AS a"
             , "INSERT INTO t BY POSITION (a,b) VALUES (1,2)"
@@ -376,12 +393,29 @@ grammarRegressionTests oracles =
             , "UPDATE t SET (a,b) = (2,3)"
             ]
                 ++ parenthesizedRowCounts
+                ++ compoundRowCounts
         duckRejected =
             [ "SELECT 1 AS a UNION BY NAME ALL SELECT 2 AS b"
             , "SELECT 1 AS a EXCEPT BY NAME SELECT 2 AS b"
             , "SELECT * FROM (SELECT 1 AS a) x POSITIONAL JOIN (SELECT 2 AS b) y ON true"
+            , "SELECT TREAT(x AS INT) FROM t"
+            , "SELECT EXTRACT()"
+            , "SELECT list_transform([1, 2], lambda (x, i): x + i)"
+            , "SELECT list_transform([1, 2], lambda : 2)"
+            , "SELECT 3!!"
+            , "SELECT SUBSTRING()"
+            , "SELECT SUBSTRING(s FOR 2 FROM 1) FROM t"
+            , "SELECT POSITION(a = 1 IN s) FROM t"
+            , "SELECT * EXCEPT () FROM t"
+            , "SELECT * EXCEPT (WHERE) FROM t"
+            , "SELECT * REPLACE (1 AS a) EXCEPT (b) FROM t"
+            , "CREATE OR REPLACE INDEX IF NOT EXISTS idx_new ON t (a)"
+            , "SELECT EXTRACT(CASE FROM d) FROM t"
+            , "SELECT OVERLAY()"
+            , "SELECT OVERLAY(s PLACING 'y', 2) FROM t"
+            , "SELECT TREAT(x, INT) FROM t"
+            , "SELECT 1 FETCH FIRST 1 + ROWS ONLY"
             ]
-                ++ malformedRowCounts
         clickHouseAccepted =
             [ "SELECT * APPLY(sum) FROM t"
             , "SELECT t.* APPLY(sum,'prefix') EXCEPT(a) APPLY(x -> x+1) FROM t"

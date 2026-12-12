@@ -300,6 +300,7 @@ data IndexDef = IndexDef
     , indexPredicate :: !Bool
     , indexExpression :: !Bool
     , indexIfNotExists :: !Bool
+    , indexPreserveOnDuplicate :: !Bool
     , indexSchemaPlacement :: !IndexSchemaPlacement
     }
     deriving (Eq, Show)

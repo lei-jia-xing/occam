@@ -803,6 +803,10 @@ indexDefinition ctx createStmt ci idxName tbl =
         , Core.indexPredicate = isJust (AST.createIndexWhere ci)
         , Core.indexExpression = any (isNothing . indexColumnIdent ctx . locValue) (AST.createIndexKeys ci)
         , Core.indexIfNotExists = False
+        , -- DuckDB 2.0.1 accepts OR REPLACE INDEX, but duplicate names still
+          -- raise a catalog error. Keep the existing definition on that path.
+          Core.indexPreserveOnDuplicate =
+            dialectId (ctxProfile ctx) == DuckDB && AST.createOrReplace createStmt
         , Core.indexSchemaPlacement = indexSchemaPlacement ctx
         }
 
