@@ -3,10 +3,11 @@ module Occam.Reducer.Slice (
     findInterestingPrefix,
     findInterestingPrefixThrough,
     findInterestingPrefixThroughWithCert,
+    SliceResult (..),
     sliceWithAnalysis,
 ) where
 
-import Control.Applicative (empty, (<|>))
+import Control.Applicative (empty)
 import Control.Monad (guard, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Maybe (runMaybeT)
@@ -138,6 +139,11 @@ data SliceEnv = SliceEnv
     , seSQL :: !ByteString
     }
 
+{- | A successful slice keeps the original statement IDs for transaction projection.
+Only an unchanged slice can reuse the input analysis and certificate.
+-}
+data SliceResult = SliceUnchanged | SliceReduced !ByteString ![Statement]
+
 {- | Slice SQL statements using a precomputed dependency analysis. The
 relaxed graph (global barriers removed) is used only when
 @allowRelaxedBarriers@ holds; the caller ties it to the unrestricted
@@ -152,10 +158,10 @@ sliceWithAnalysis ::
     SQLAnalysis ->
     Maybe ResultStatement ->
     ByteString ->
-    IO (ByteString, Maybe SQLAnalysis, Maybe [Statement])
+    IO SliceResult
 sliceWithAnalysis allowRelaxedBarriers tracker cert logger pool analysis observedResult sql =
     case seedTarget of
-        Nothing -> keepSlice sql Nothing
+        Nothing -> pure SliceUnchanged
         Just seedStatement -> do
             let (conservativeRetained, conservativeBytes) = sliceFor graph seedStatement
                 useRelaxed =
@@ -177,16 +183,12 @@ sliceWithAnalysis allowRelaxedBarriers tracker cert logger pool analysis observe
             let prefixLimit = case (seedAccepted, resultTarget) of
                     (True, Just (index, _)) -> index
                     _ -> length statements
-                initialBest = if seedAccepted then Just (seedCandidate, seedRetained) else Nothing
-            better <- tryPrefixSlice env prefixLimit initialBest
-            case better of
-                Just (result, retained)
-                    | Just result /= fmap fst initialBest -> keepSlice result (Just retained)
-                _
-                    | seedAccepted -> do
-                        accepted <- acceptBackwardSlice env strategy seedStatement seedRetained seedCandidate
-                        keepSlice accepted (Just seedRetained)
-                    | otherwise -> keepSlice sql Nothing
+                incumbent = if seedAccepted then Just seedCandidate else Nothing
+            tryPrefixSlice env prefixLimit incumbent >>= \case
+                SliceUnchanged
+                    | seedAccepted ->
+                        acceptBackwardSlice env strategy seedStatement seedRetained seedCandidate
+                result -> pure result
     where
         env = SliceEnv tracker cert logger pool analysis sql
         statements = analyzedStatements analysis
@@ -199,8 +201,6 @@ sliceWithAnalysis allowRelaxedBarriers tracker cert logger pool analysis observe
         (seedTarget, seedStrategy) = case resultTarget of
             Just (_, stmt) -> (Just stmt, "result-statement")
             Nothing -> (lastMay statements, "last-statement")
-        keepSlice result retained =
-            pure (result, if result == sql then Just analysis else Nothing, retained)
         -- Use the relaxed graph only to propose candidate bytes. A global
         -- barrier can carry real effects, so the oracle still decides.
         proposalGraph = buildRelaxedGraph (analyzedSession analysis) statements graph
@@ -255,17 +255,14 @@ tryRelaxedOpaqueSeed env proposalGraph seedStatement primary = do
             else trySliceSeed env "result-statement-with-opaque-roots" seedStatement retainingOpaque
     pure (accepted, retainingOpaque, "result-statement-with-opaque-roots")
 
-tryPrefixSlice ::
-    SliceEnv ->
-    Int ->
-    Maybe (ByteString, [Statement]) ->
-    IO (Maybe (ByteString, [Statement]))
-tryPrefixSlice env prefixLimit bestCandidate
-    | Just (best, _) <- bestCandidate
+-- A prefix must strictly beat any accepted seed; the caller retains the seed otherwise.
+tryPrefixSlice :: SliceEnv -> Int -> Maybe ByteString -> IO SliceResult
+tryPrefixSlice env prefixLimit incumbent
+    | Just best <- incumbent
     , prefixSlicesCannotImprove (seSQL env) statements prefixLimit (BS.length best) = do
         recordGeneratedSkipped (poolMetricsStore pool) "prefix-search-cannot-improve"
-        pure bestCandidate
-    | otherwise = fmap (<|> bestCandidate) . runMaybeT $ do
+        pure SliceUnchanged
+    | otherwise = fmap (fromMaybe SliceUnchanged) . runMaybeT $ do
         (maybeTarget, prefixTests) <-
             liftIO $
                 findInterestingPrefixThroughWithCert
@@ -282,7 +279,7 @@ tryPrefixSlice env prefixLimit bestCandidate
                     statements
                     (backwardSliceFast (unStatementId (stmtId targetStatement)) (analyzedGraph (seAnalysis env)))
         candidate <- liftIO $ timeStatementBuild (poolMetricsStore pool) candidateRaw
-        let bestLen = maybe (BS.length (seSQL env)) (BS.length . fst) bestCandidate
+        let bestLen = BS.length (fromMaybe (seSQL env) incumbent)
         when (BS.length candidate >= bestLen) do
             liftIO $ recordGeneratedSkipped (poolMetricsStore pool) "prefix-slice-cannot-improve"
             empty
@@ -310,9 +307,7 @@ tryPrefixSlice env prefixLimit bestCandidate
                 , ("prefix_result_reused", toJSON reusedPrefixResult)
                 ]
         guard ok
-        accepted <-
-            liftIO $ acceptBackwardSlice env "first-interesting-prefix" targetStatement retained candidate
-        pure (accepted, retained)
+        liftIO $ acceptBackwardSlice env "first-interesting-prefix" targetStatement retained candidate
     where
         pool = sePool env
         statements = analyzedStatements (seAnalysis env)
@@ -328,7 +323,8 @@ prefixSlicesCannotImprove sql statements limit incumbent =
         starts = map (spanStartByte . stmtSpan) statements
         ends = drop 1 starts ++ [BS.length sql]
 
-acceptBackwardSlice :: SliceEnv -> String -> Statement -> [Statement] -> ByteString -> IO ByteString
+acceptBackwardSlice ::
+    SliceEnv -> String -> Statement -> [Statement] -> ByteString -> IO SliceResult
 acceptBackwardSlice env strategy target retained candidate = do
     let StatementId targetId = stmtId target
     logInfo'
@@ -342,4 +338,4 @@ acceptBackwardSlice env strategy target retained candidate = do
         , ("bytes_before", toJSON (BS.length (seSQL env)))
         , ("bytes_after", toJSON (BS.length candidate))
         ]
-    pure candidate
+    pure (SliceReduced candidate retained)
