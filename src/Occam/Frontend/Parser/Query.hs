@@ -101,10 +101,11 @@ parseCte recursive = withLocated do
         stmt <- parseCteBodyHook
         case locValue stmt of
             StatementQuery q -> pure (CteQuery q)
-            StatementCopy _
-                | recursive ->
-                    throwParse ParseUnsupported (locSpan stmt) "COPY is not supported in WITH RECURSIVE"
-            _ -> pure (CteStatement stmt)
+            _ -> do
+                when recursive $
+                    void
+                        (requireSupport (qryRecursiveCteDml . gramQuery) (locSpan stmt) "a modifying CTE in WITH RECURSIVE")
+                pure (CteStatement stmt)
     traversal <- asksGrammar (qryCteTraversal . gramQuery)
     search <- whenWordTok "SEARCH" \tok -> do
         unless (traversal == CteTraversalPostgreSQL) $

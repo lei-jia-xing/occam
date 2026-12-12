@@ -1,5 +1,6 @@
 module DependencyChecks.ViewAndBarrierChecks (checks) where
 
+import Control.Monad (forM_)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Maybe (isJust)
 import DependencyChecks.Support (
@@ -9,13 +10,16 @@ import DependencyChecks.Support (
     dependenciesFor,
     factsFor,
     has,
+    hasStatementRead,
     isNamedIndex,
     opsFor,
     readsFor,
     ref,
     tableDefinition,
+    writesFor,
  )
 import Occam.Core (
+    BarrierReason (..),
     BarrierScope (..),
     Ident (..),
     ReadFact (..),
@@ -54,6 +58,64 @@ checks =
             , ("WITH u AS (TABLE t) TABLE u;", [3])
             , ("CREATE TABLE copied AS TABLE t;", [3])
             ]
+    , testCase "a nested writer binds siblings, not an identically named table" do
+        let scriptWith table dialect statement =
+                analyzeParsed dialect $
+                    BSC.unlines
+                        [ "CREATE TABLE u(x INT);"
+                        , "CREATE TABLE " <> table <> "(x INT);"
+                        , "INSERT INTO " <> table <> " VALUES (12);"
+                        , "CREATE TABLE src(x INT);"
+                        , "INSERT INTO src VALUES (7);"
+                        , statement
+                        ]
+            script = scriptWith "q"
+            writer = "i AS (INSERT INTO u SELECT x FROM q RETURNING x)"
+            root = StatementId 6
+            check dialect sql physical = do
+                graph <- script dialect sql
+                let label = show (dialect, sql)
+                assertEqual label physical (hasStatementRead ["q"] root graph)
+                assertEqual label physical (has (StatementId 3) (backwardSlice root graph))
+        forM_ [DuckDB, PostgreSQL] \dialect -> do
+            let source = "WITH q AS (SELECT x FROM src), " <> writer <> " SELECT * FROM i;"
+            check dialect source False
+            graph <- script dialect source
+            assertBool "keep the sibling's own source" (has (StatementId 5) (backwardSlice root graph))
+            check dialect ("WITH " <> writer <> ", q AS (SELECT 7 AS x) SELECT * FROM i;") True
+            check dialect "WITH q AS (INSERT INTO u SELECT x FROM q RETURNING x) SELECT * FROM q;" True
+            check
+                dialect
+                ("WITH \"Q\" AS (SELECT 7 AS x), " <> writer <> " SELECT * FROM i;")
+                (dialect == PostgreSQL)
+            check
+                dialect
+                "WITH q AS (SELECT 7 AS x), i AS (UPDATE u SET x=q.x FROM q RETURNING u.x) SELECT * FROM i;"
+                False
+            check
+                dialect
+                "WITH q AS (SELECT 7 AS x), i AS (DELETE FROM u USING q WHERE q.x=7 RETURNING u.x) SELECT * FROM i;"
+                False
+            let schema = if dialect == DuckDB then "main" else "public"
+            qualifiedGraph <-
+                scriptWith
+                    (schema <> ".q")
+                    dialect
+                    ( "WITH q AS (SELECT 7 AS x), i AS (INSERT INTO u SELECT x FROM "
+                        <> schema
+                        <> ".q RETURNING x) SELECT * FROM i;"
+                    )
+            assertBool "qualified physical read" (has (StatementId 3) (backwardSlice root qualifiedGraph))
+        check PostgreSQL ("WITH RECURSIVE " <> writer <> ", q AS (SELECT 7 AS x) SELECT * FROM i;") False
+        forM_ ["DELETE FROM q WHERE x>0", "UPDATE q SET x=x+1"] \verb -> do
+            let sql = "WITH q AS (SELECT 7 AS x), i AS (" <> verb <> " RETURNING x) SELECT * FROM i;"
+            check PostgreSQL sql True
+            rejected <- script DuckDB sql
+            assertEqual "no fabricated table write" [] (writesFor root rejected)
+            assertEqual
+                "CTE is not an updatable base table"
+                [UnknownDMLBarrier]
+                (map barrierReason (factBarriers (factsFor root rejected)))
     , testCase "whole-row projections retain nonpredicate columns without broadening other sources" $
         mapM_
             ( \(query, readsWholeRow) -> do

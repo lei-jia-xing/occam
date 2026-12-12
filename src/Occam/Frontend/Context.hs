@@ -55,6 +55,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Vector (Vector)
 import Occam.Core.Schema qualified as Core
 import Occam.Frontend.AST.Expr qualified as AST
+import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
 import Occam.Frontend.Lexer (SpannedToken)
 import Occam.Frontend.Span (
@@ -181,6 +182,8 @@ data AnalysisContext = AnalysisContext
     -- ^ Offset added by 'toAbsoluteSpan' to convert AST spans into 'ctxSource' offsets (@0@ in full-script parses).
     , ctxUnitTokens :: !(Vector SpannedToken)
     -- ^ Token slice (including trivia) covering this statement unit.
+    , ctxEnclosingWith :: ![AST.WithClause]
+    -- ^ Lexical WITH owners for a separately analyzed CTE body, innermost first.
     , ctxChunkEdits :: !Bool
     -- ^ Emit coarse-to-fine list-chunk deletions alongside single-item edits.
     , ctxColumnIR :: !Bool
@@ -211,6 +214,7 @@ makeAnalysisContext options source unitSpan tokens pureTableEnabled =
         , ctxUnitOffset = spanStart unitSpan
         , ctxAstSpanShift = 0
         , ctxUnitTokens = tokens
+        , ctxEnclosingWith = []
         , ctxChunkEdits = parseChunkEdits options
         , ctxColumnIR = parseColumnIR options || parseColumnBundles options
         , ctxSyntaxEdits = parseSyntaxEdits options

@@ -156,6 +156,7 @@ postgresqlGrammar =
                 , qryJoinOuterNeedsCondition = True
                 , qryEmptySelectList = Native
                 , qryCteDmlBodies = Set.fromList [WithInsert, WithUpdate, WithDelete, WithMerge]
+                , qryRecursiveCteDml = Native
                 , qryCteMaterialized = Native
                 , qryCteNotMaterialized = Native
                 }

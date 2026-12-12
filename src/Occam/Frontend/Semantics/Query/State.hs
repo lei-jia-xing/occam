@@ -69,7 +69,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsGateNestedDml = gateNestedDml
         , vsStatementDepth = 0
         , vsNestedDmlDepth = 0
-        , vsCteScopes = []
+        , vsCteScopes = map (cteScope ctx) (ctxEnclosingWith ctx)
         , vsRelations = []
         , vsUnmodeledRelationSpans = []
         , vsUnmodeledTableSource = False
@@ -208,13 +208,18 @@ pushCteScope Nothing =
     modify' (\s -> s {vsCteScopes = CteScope False [] [] : vsCteScopes s})
 pushCteScope (Just (L _ withClause)) = do
     ctx <- gets vsContext
+    modify' (\s -> s {vsCteScopes = cteScope ctx withClause : vsCteScopes s})
+
+-- Both the outer traversal and a CTE writer's separate visitor must resolve
+-- names using the same folding, recursive flag and body positions.
+cteScope :: AnalysisContext -> AST.WithClause -> CteScope
+cteScope ctx withClause =
     let names =
             map
                 (canonicalIdentText ctx IdentRelation . locValue . AST.cteName . locValue)
                 (AST.withCtes withClause)
         spans = map (Just . locSpan . AST.cteBody . locValue) (AST.withCtes withClause)
-    modify'
-        (\s -> s {vsCteScopes = CteScope (AST.withRecursive withClause) names spans : vsCteScopes s})
+     in CteScope (AST.withRecursive withClause) names spans
 
 popCteScope :: VisitM ()
 popCteScope = modify' (\s -> s {vsCteScopes = drop 1 (vsCteScopes s)})

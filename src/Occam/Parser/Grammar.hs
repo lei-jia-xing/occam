@@ -501,6 +501,7 @@ data QueryGrammar = QueryGrammar
     , qryEmptySelectList :: !Support
     , qryGroupedAfterWith :: !Support
     , qryCteDmlBodies :: !(Set WithDml)
+    , qryRecursiveCteDml :: !Support
     , qryCteMaterialized :: !Support
     , qryCteNotMaterialized :: !Support
     , qryCteTraversal :: !CteTraversalStyle
@@ -1176,6 +1177,7 @@ defaultBaseGrammar =
                 , qryEmptySelectList = Unsupported
                 , qryGroupedAfterWith = Unsupported
                 , qryCteDmlBodies = Set.empty
+                , qryRecursiveCteDml = Unsupported
                 , qryCteMaterialized = Unsupported
                 , qryCteNotMaterialized = Unsupported
                 , qryCteTraversal = CteTraversalNone
