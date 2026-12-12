@@ -139,6 +139,21 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   - Any script containing routine DDL or a parse error stays fenced.
 - **Live multi-engine verification**: [SemanticAlignmentChecks.hs](../test/SemanticAlignmentChecks.hs) verifies dependency-slicing and semantic facts against in-process SQLite 3 and DuckDB 2.0.1 LTS, PostgreSQL 18 policy checks, live `mysqld` 8.4.11, live `mariadbd` 11.4.13, and live `clickhouse local` 26.8.7.19-lts inside `nix develop .#syntax`.
 
+### PostgreSQL conformance baseline
+
+PostgreSQL 18 is the verification baseline. Strict syntax checks use the
+PostgreSQL 18 parser through `libpg_query`; dependency checks exercise
+Occam's model, not execution on a PostgreSQL server. Passing them does not
+establish PostgreSQL 19 conformance.
+
+[PostgreSQL 19](https://www.postgresql.org/docs/19/release-19.html) adds
+`REPACK`, no longer permits `standard_conforming_strings = off`, and makes
+`JSON_ARRAY(SELECT ...)` return `[]` rather than SQL `NULL` when the
+subquery returns no rows. Do not assume Occam models `REPACK` effects or
+that a reduction preserving a result on one major version preserves it on
+the other. To validate behavior on PostgreSQL 19, use an external check
+against the target server.
+
 ### DuckDB native baseline
 
 Both the default development shell and `nix develop .#syntax` use the pinned
