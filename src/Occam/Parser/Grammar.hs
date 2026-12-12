@@ -836,6 +836,7 @@ data SessionGrammar = SessionGrammar
     , sessSetGlobalTransaction :: !Support
     , sessSetSessionCharacteristics :: !Support
     , sessSetTxSnapshot :: !Support
+    , sessVariableStatements :: !Support
     , sessSetNames :: !Support
     , sessSetCharset :: !Support
     , sessSetRole :: !Support
@@ -1365,6 +1366,7 @@ defaultBaseGrammar =
                 , sessSetGlobalTransaction = Unsupported
                 , sessSetSessionCharacteristics = Unsupported
                 , sessSetTxSnapshot = Unsupported
+                , sessVariableStatements = Unsupported
                 , sessSetNames = Unsupported
                 , sessSetCharset = Unsupported
                 , sessSetRole = Unsupported

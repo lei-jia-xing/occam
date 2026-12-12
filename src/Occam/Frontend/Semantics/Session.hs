@@ -322,6 +322,7 @@ resetTargetFacts ctx target baseFacts = case target of
     AST.SetTargetUserVar _ -> unmodeledSpelling
     AST.SetTargetSysVar _ -> unmodeledSpelling
     AST.SetTargetSpecial _ -> unmodeledSpelling
+    AST.SetTargetDuckVariable _ -> unmodeledSpelling
     AST.SetTargetName (L sp astName) ->
         case nameFromAST ctx IdentOther astName of
             Nothing ->
@@ -459,6 +460,7 @@ barrierEffects barriers = ([], barriers)
 setItemEffects :: AnalysisContext -> AST.SetScope -> AST.SetItem -> SetEffects
 setItemEffects ctx setScope item = case AST.setItemTarget item of
     AST.SetTargetSpecial (L _ raw) -> setSpecialEffects ctx setScope values raw
+    AST.SetTargetDuckVariable _ -> barrierEffects [unknownSessionBarrier (Just "SET VARIABLE")]
     AST.SetTargetUserVar (L _ raw) -> setUserVariableEffects ctx setScope raw
     AST.SetTargetSysVar (L _ raw) -> setSystemVariableEffects ctx setScope values raw
     AST.SetTargetName (L sp astName) -> setNamedTargetEffects ctx setScope values sp astName

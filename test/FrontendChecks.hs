@@ -292,6 +292,31 @@ round2AuditParserTests =
                 , "DROP TYPE IF EXISTS st_t CASCADE;"
                 ]
                 (acceptValid DuckDB)
+        , testCase "DuckDB SQL variables preserve their separate syntax" $ do
+            let expectSyntax d expected sql =
+                    assertEqual (show d <> ": " <> sql) expected $
+                        not (isLeft (parseScript (dialectProfile d) (BSC.pack sql)))
+            for_
+                [ "SET VARIABLE mode = 31;"
+                , "SET VARIABLE mode TO (SELECT 4);"
+                , "SET VARIABLE \"x-y\" = [1, 2];"
+                , "SET VARIABLE mode = DEFAULT;"
+                , "RESET VARIABLE mode;"
+                , "RESET VARIABLE \"x-y\";"
+                , "SET VARIABLE = 3;"
+                , "RESET VARIABLE;"
+                ]
+                (expectSyntax DuckDB True)
+            for_
+                [ "SET VARIABLE mode.name = 3;"
+                , "SET VARIABLE mode = 4, y = 5;"
+                , "SET GLOBAL VARIABLE mode = 3;"
+                , "RESET VARIABLE ALL;"
+                , "RESET VARIABLE mode.name;"
+                ]
+                (expectSyntax DuckDB False)
+            expectSyntax PostgreSQL False "SET VARIABLE mode = 31;"
+            expectSyntax PostgreSQL False "RESET VARIABLE mode;"
         , testCase "rejects newly hardened invalid built-in, modifier, SQL/JSON, XMLTABLE, and tx forms" $ do
             let rejectInvalid d sql =
                     assertBool

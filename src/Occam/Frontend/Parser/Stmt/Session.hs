@@ -37,12 +37,14 @@ import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Span (ByteSpan, Located (..), mergeSpan)
 import Occam.Parser.Grammar (
     GrammarProfile (..),
+    QueryGrammar (..),
     SessionGrammar (..),
     SetValueRule (..),
     TransactionGrammar (..),
     TxBeginStyle (..),
     TxCompletionStyle (..),
     TxModeStyle (..),
+    isSupported,
  )
 
 -- | Parse a dialect-supported @PRAGMA@ assignment with its raw or expression value.
@@ -163,7 +165,47 @@ parseSet = withLocated do
         Just modes -> do
             when (null modes) (unexpectedHere "expected a transaction mode after SET TRANSACTION")
             pure (SetStmt scope [] modes)
-        Nothing -> SetStmt scope <$> parseSetItems (scope /= SetScopeNone) <*> pure []
+        Nothing -> do
+            variable <- variableStatementAhead
+            genericTo <- wordIsAt 1 "TO"
+            items <-
+                if variable && not genericTo
+                    then do
+                        when (scope /= SetScopeNone) (unexpectedHere "SET VARIABLE cannot take a scope prefix")
+                        item <- withLocated do
+                            varName <- parseDuckVariableTarget
+                            isTo <- evalContT do
+                                onTok TokEq (pure False)
+                                onWord "TO" (pure True)
+                                lift (unexpectedHere "expected '=' or TO in SET VARIABLE")
+                            value <- parseSetValue
+                            pure (SetItem varName [value] isTo)
+                        pure [item]
+                    else parseSetItems (scope /= SetScopeNone)
+            pure (SetStmt scope items [])
+
+-- Upstream: https://duckdb.org/docs/stable/sql/statements/set_variable
+-- Bare VARIABLE remains an ordinary setting target without a following name.
+variableStatementAhead :: P Bool
+variableStatementAhead = do
+    allowed <- asksGrammar (isSupported . sessVariableStatements . gramSession)
+    keyword <- wordIsCurrent "VARIABLE"
+    next <- peekTokAt 1
+    pure $
+        allowed && keyword && case next of
+            Just (L _ TokWord {}) -> True
+            _ -> False
+
+parseDuckVariableTarget :: P SetTarget
+parseDuckVariableTarget = do
+    _ <- expectWordCI "VARIABLE"
+    reserved <- asksGrammar (qryPrefixAliasReserved . gramQuery)
+    unquoted <- currentHeadWord
+    case (reserved, unquoted) of
+        (Just words', Just raw)
+            | Set.member (asciiUpperBS raw) words' ->
+                unexpectedHere "expected a variable name"
+        _ -> SetTargetDuckVariable <$> parseNamePart
 
 parseSetTransactionModes :: [Located ByteString] -> P [Located ByteString]
 parseSetTransactionModes acc = do
@@ -400,8 +442,10 @@ parseReset = withLocated do
                     requireSupport (sessResetSessionAuth . gramSession) (locSpan sessTok) "RESET SESSION AUTHORIZATION"
                 expectWordCI "AUTHORIZATION" $> ResetSessionAuthorization
         lift do
+            variable <- variableStatementAhead
             mt <- peekTok
             target <- case mt of
+                _ | variable -> parseDuckVariableTarget
                 Just (L sp (TokUserVar raw)) -> advanceTok $> SetTargetUserVar (L sp raw)
                 Just (L sp (TokSysVar raw)) -> advanceTok $> SetTargetSysVar (L sp raw)
                 _ -> SetTargetName <$> parseName

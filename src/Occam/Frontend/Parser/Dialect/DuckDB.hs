@@ -154,6 +154,7 @@ duckdbGrammar =
                 , sessSetAllowTo = Native
                 , sessSetBareKeywords = Set.fromList ["OFF", "YES", "NO", "MEMORY", "NONE"]
                 , sessSetValueRule = SetValueExprRejectBare (Set.fromList ["ON", "ALL"])
+                , sessVariableStatements = ParseOnly
                 , sessReset = Native
                 , sessResetAll = Native
                 }
