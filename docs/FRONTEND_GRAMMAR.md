@@ -67,6 +67,15 @@ span-annotated AST; it does not execute SQL or model catalog state.
   expression, and preserves a unit containing `||` as opaque if its mode is
   unknown (for example, after a dynamic SET or executable comment). This
   does not change lexing or model other mode-dependent grammar.
+- A write **inside** a CTE is distinct from one **after** the WITH list.
+  [PostgreSQL](https://www.postgresql.org/docs/18/queries-with.html#QUERIES-WITH-MODIFYING)
+  and [DuckDB 2.0](https://duckdb.org/docs/2.0/sql/query_syntax/with) accept
+  INSERT, UPDATE and DELETE inside a CTE; only PostgreSQL accepts MERGE
+  there. DuckDB also has COPY TO bodies, which remain unmodeled. The other
+  four profiles require a query, even after an inner WITH. For example,
+  SQLite permits `WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c`, not
+  [an INSERT with RETURNING as the body](https://www.sqlite.org/lang_returning.html#limitations_and_caveats).
+  This is a grammar check, not a check of PostgreSQL's top-level placement rule.
 - CTE `AS MATERIALIZED` and `AS NOT MATERIALIZED` are explicit dialect
   features. PostgreSQL, SQLite and DuckDB allow both. ClickHouse allows only
   `AS MATERIALIZED` in its grammar; whether the engine materializes the
@@ -150,7 +159,7 @@ from these releases:
 | MySQL 8.4 | `mysql-8.4.11` | <https://dev.mysql.com/doc/refman/8.4/en/sql-statements.html> |
 | MariaDB 13.1 GA | `mariadb-13.1.2` | <https://mariadb.com/kb/en/sql-statements/> |
 | SQLite 3.53 | `version-3.53.3` | <https://www.sqlite.org/lang.html> |
-| DuckDB 1.5 | `v1.5.5` | <https://duckdb.org/docs/1.5/sql/statements/overview> |
+| DuckDB 2.0 | `v2.0.1` | <https://duckdb.org/docs/2.0/sql/statements/overview> |
 | ClickHouse 26.8 LTS | `v26.8.7.19-lts` | <https://clickhouse.com/docs/reference/syntax.md> |
 
 ## Module map

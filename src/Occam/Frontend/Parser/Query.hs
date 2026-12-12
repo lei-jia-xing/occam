@@ -97,17 +97,10 @@ parseCte recursive = withLocated do
     _ <- expectWordCI "AS"
     materialized <- parseMaterializedHint
     body <- inParens $ inSubqueryP $ withLocated do
-        mHead <- currentHeadWord
-        if maybe False (wordIn ["INSERT", "UPDATE", "DELETE", "MERGE"]) mHead
-            then CteStatement <$> parseStatementHook
-            else
-                if maybe False (asciiEqCI "WITH") mHead
-                    then do
-                        stmt <- parseStatementHook
-                        case locValue stmt of
-                            StatementQuery q -> pure (CteQuery q)
-                            _ -> pure (CteStatement stmt)
-                    else CteQuery <$> parseQuery
+        stmt <- parseCteBodyHook
+        pure $ case locValue stmt of
+            StatementQuery q -> CteQuery q
+            _ -> CteStatement stmt
     traversal <- asksGrammar (qryCteTraversal . gramQuery)
     search <- whenWordTok "SEARCH" \tok -> do
         unless (traversal == CteTraversalPostgreSQL) $
@@ -131,10 +124,6 @@ parseCte recursive = withLocated do
         CteTraversalMariaDB -> do
             unless recursive $
                 throwParse ParseUnexpectedToken (locSpan tok) "CYCLE ... RESTRICT requires WITH RECURSIVE"
-            case locValue body of
-                CteStatement _ ->
-                    throwParse ParseUnexpectedToken (locSpan tok) "CYCLE ... RESTRICT requires a CTE query body"
-                CteQuery _ -> pure ()
             keys <- nonEmptyList parseRestrictKey
             _ <- expectWordCI "RESTRICT"
             locatedSpanning (locSpan tok) (MariaDBCteCycleRestrict keys)
