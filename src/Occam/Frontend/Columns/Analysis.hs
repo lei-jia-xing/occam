@@ -464,7 +464,7 @@ collectStmtStars profile rules = walkStmt Set.empty
             let ctes' = maybe ctes ((`withCteNames` ctes) . locValue) (AST.mergeWith mrg)
                 withAcc = maybe ([], False) (walkWith ctes . locValue) (AST.mergeWith mrg)
                 srcAcc = walkTableRefSubqueries ctes' (locValue (AST.mergeSource mrg))
-                onAcc = walkExpr ctes' (locValue (AST.mergeOn mrg))
+                matchAcc = maybe ([], False) (walkExpr ctes' . locValue) (AST.mergeMatchExpression (AST.mergeMatch mrg))
                 assignmentTargetAcc =
                     combineStar
                         [ walkExpr ctes' (locValue e)
@@ -473,7 +473,7 @@ collectStmtStars profile rules = walkStmt Set.empty
                         , L _ a <- assigns
                         , e <- AST.assignmentTargetExpressions a
                         ]
-             in combineStar [withAcc, srcAcc, onAcc, assignmentTargetAcc]
+             in combineStar [withAcc, srcAcc, matchAcc, assignmentTargetAcc]
 
         walkCreate ctes cr = case locValue (AST.createObject cr) of
             AST.CreateTableObject ct ->

@@ -1608,6 +1608,35 @@ duckdbSemanticTests =
             assertBool "implicit key write retained" (IntSet.member 5 deps)
             assertEqual "native result" [[Number 10]] =<< execDuckOrFail sql
             assertEqual "slice preserves result" [[Number 10]] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB MERGE USING keeps both matching inputs in native slices" $ do
+            let setup =
+                    [ "CREATE TABLE dst(id INT, k INT, val INT);"
+                    , "INSERT INTO dst VALUES (1,7,100),(1,8,200);"
+                    , "CREATE TABLE src(raw_id INT, raw_key INT, payload INT);"
+                    , "INSERT INTO src VALUES (2,5,9);"
+                    , "UPDATE src SET raw_id=1;"
+                    , "UPDATE src SET raw_key=7;"
+                    , "CREATE TABLE unrelated(z INT);"
+                    , "INSERT INTO unrelated VALUES (666);"
+                    ]
+                sourceVariants =
+                    [ "src AS s(id,k,payload)"
+                    , "(SELECT raw_id AS id, raw_key AS k, payload FROM src) AS s"
+                    ]
+                query = "SELECT val FROM dst ORDER BY id,k;"
+            forM_ sourceVariants $ \source -> do
+                let merge =
+                        "MERGE INTO dst AS d USING "
+                            <> source
+                            <> " USING (id,k) WHEN MATCHED THEN UPDATE SET val=s.payload;"
+                    sql = BSC.unlines (setup ++ [merge, query])
+                    expected = [[Number 9], [Number 200]]
+                (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 10
+                _ <- singleUnitFacts parsed 9
+                assertBool "retain both match-changing updates" (all (`IntSet.member` deps) [5, 6, 9])
+                assertBool "drop the unrelated history" (all (`IntSet.notMember` deps) [7, 8])
+                assertEqual "native result" expected =<< execDuckOrFail sql
+                assertEqual "native slice" expected =<< execDuckOrFail sliceSql
         , testCase "DuckDB filtering joins retain other USING keys and conservatively read renamed columns" $ do
             let setup =
                     [ "CREATE TABLE a(id INT, bridge INT, payload INT);"

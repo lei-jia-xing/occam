@@ -4,6 +4,7 @@ import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.IntSet qualified as IntSet
+import Data.List (sort)
 import Occam.Core (
     AlterChange (..),
     AlterDomainAction (..),
@@ -1131,6 +1132,21 @@ duckdbSemanticsTests =
             f3 <- parseSingleFacts DuckDB "SELECT * FROM read_csv('data.csv', delim = '|', nullstr = 'NA');"
             assertEqual "no barriers" [] (factBarriers f3)
             assertEqual "named options file" [plainRef [Ident "data.csv"]] (map readSource (readFacts f3))
+        , testCase "DuckDB MERGE USING reads the written keys on both inputs" do
+            facts <-
+                parseSingleFacts
+                    DuckDB
+                    "MERGE INTO dst d USING src s USING (id, k) WHEN MATCHED THEN UPDATE SET val=s.payload;"
+            assertEqual "no barriers" [] (factBarriers facts)
+            case writeFacts facts of
+                [dw] ->
+                    assertEqual
+                        "target keys, source keys and payload"
+                        [ ReadFact (plainRef [Ident "dst"]) ReadData [Ident "id", Ident "k"] False
+                        , ReadFact (plainRef [Ident "src"]) ReadData [Ident "id", Ident "k", Ident "payload"] False
+                        ]
+                        [r {readColumns = sort (readColumns r)} | r <- dataWriteReads dw]
+                other -> assertFailure (show other)
         , testCase "GROUP BY ALL does not emit a phantom column named all" do
             facts <- parseSingleFacts DuckDB "SELECT a FROM t GROUP BY ALL;"
             assertEqual "no barriers" [] (factBarriers facts)

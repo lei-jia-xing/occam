@@ -762,8 +762,11 @@ parseMergeFrom start mWith = do
     targetAlias <- parseOptionalAlias False
     _ <- expectWordCI "USING"
     source <- parseTableRef
-    _ <- expectWordCI "ON"
-    onExpr <- parseExpr
+    usingKeys <- asksGrammar (dmlMergeUsingKeys . gramDml)
+    match <-
+        if usingKeys
+            then whenWord "USING" (MergeUsing <$> parseMergeKeys) >>= maybe parseOn pure
+            else parseOn
     clauses <- parseMergeClauses
     (returningAliases, returning) <- parseOptionalReturning
     locatedSpanning
@@ -774,11 +777,27 @@ parseMergeFrom start mWith = do
             , mergeTarget = target
             , mergeTargetAlias = targetAlias
             , mergeSource = source
-            , mergeOn = onExpr
+            , mergeMatch = match
             , mergeClauses = clauses
             , mergeReturningAliases = returningAliases
             , mergeReturning = returning
             }
+    where
+        parseOn = expectWordCI "ON" *> (MergeOn <$> parseExpr)
+        parseMergeKeys = inParens do
+            first <- parseKey
+            rest <- manyPrefix commaBeforeKey parseKey
+            _ <- matchTok TokComma
+            pure (first : rest)
+        commaBeforeKey = do
+            comma <- (== Just TokComma) <$> peekToken
+            close <- (== Just TokRParen) . fmap locValue <$> peekTokAt 1
+            if comma && not close then matchTok TokComma else pure Nothing
+        parseKey =
+            peekTok >>= \case
+                Just (L sp (TokLiteral LitString raw)) ->
+                    advanceTok $> L sp (NamePart raw True)
+                _ -> parseNamePart
 
 parseMergeClauses :: P [Located MergeClause]
 parseMergeClauses = (:) <$> parseMergeClause <*> manyWhile (wordIsCurrent "WHEN") parseMergeClause

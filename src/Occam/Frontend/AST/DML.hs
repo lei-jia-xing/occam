@@ -28,6 +28,8 @@ module Occam.Frontend.AST.DML (
     dmlFilterWhere,
     dmlFilterExpressions,
     MergeStmt (..),
+    MergeMatch (..),
+    mergeMatchExpression,
     MergeClause (..),
     MergeAction (..),
 ) where
@@ -258,19 +260,30 @@ data DeleteTarget = DeleteTarget
     }
     deriving (Eq, Ord, Show)
 
--- | MERGE source, ON condition, WHEN clauses, and RETURNING.
+-- | MERGE source, match condition, WHEN clauses, and RETURNING.
 data MergeStmt = MergeStmt
     { mergeWith :: !(Maybe (Located WithClause))
     , mergeOnly :: !Bool
     , mergeTarget :: !(Located Name)
     , mergeTargetAlias :: !(Maybe (Located Alias))
     , mergeSource :: !(Located TableRef)
-    , mergeOn :: !(Located Expr)
+    , mergeMatch :: !MergeMatch
     , mergeClauses :: ![Located MergeClause]
     , mergeReturningAliases :: ![Located ReturningAlias]
     , mergeReturning :: ![Located SelectItem]
     }
     deriving (Eq, Show)
+
+-- | Match rows with a predicate or by equality on named columns of both inputs.
+data MergeMatch
+    = MergeOn !(Located Expr)
+    | MergeUsing ![Located NamePart]
+    deriving (Eq, Show)
+
+mergeMatchExpression :: MergeMatch -> Maybe (Located Expr)
+mergeMatchExpression = \case
+    MergeOn expr -> Just expr
+    MergeUsing _ -> Nothing
 
 -- | One MERGE WHEN condition and action, with matched/source classification.
 data MergeClause = MergeClause

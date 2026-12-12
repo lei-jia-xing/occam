@@ -223,7 +223,7 @@ foldNested onDml onWith skipRoot = collectStmt skipRoot Nothing (0 :: Int)
         collectMerge depth acc m =
             collectOptionalWith depth acc (AST.mergeWith m)
                 & collectTableRef depth (locValue (AST.mergeSource m))
-                & collectLocatedExpr depth (AST.mergeOn m)
+                & maybe id (collectLocatedExpr depth) (AST.mergeMatchExpression (AST.mergeMatch m))
                 & collectMergeClauses depth (AST.mergeClauses m)
                 & collectReturning depth (AST.mergeReturning m)
 

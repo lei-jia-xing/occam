@@ -183,7 +183,7 @@ visitStatementAt isNested stmt = do
             forM_ (AST.mergeWith merge) withClauseEdits
             forM_ (AST.mergeWith merge) (visitWithClause visitNestedStmt)
             visitTableRef visitQ (AST.mergeSource merge)
-            visitE (AST.mergeOn merge)
+            traverse_ visitE (AST.mergeMatchExpression (AST.mergeMatch merge))
             forM_ (AST.mergeClauses merge) \(L _ mc) -> do
                 traverse_ visitE (AST.mergeClauseCondition mc)
                 case AST.mergeClauseAction mc of

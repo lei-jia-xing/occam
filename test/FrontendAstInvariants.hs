@@ -158,6 +158,7 @@ deriving instance Data DmlFilter
 deriving instance Data PartitionSelection
 deriving instance Data DeleteTarget
 deriving instance Data MergeStmt
+deriving instance Data MergeMatch
 deriving instance Data MergeClause
 deriving instance Data MergeAction
 deriving instance Data CreateStmt
