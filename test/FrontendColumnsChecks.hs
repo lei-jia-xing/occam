@@ -604,6 +604,23 @@ assembleColumnsTests =
             (_, targets) <- parseAndAssemble SQLite sql
             assertEqual "a span" (Just "column-span-incomplete") . targetBlocked =<< findTarget targets "a"
             assertEqual "b span" (Just "column-span-incomplete") . targetBlocked =<< findTarget targets "b"
+        , testCase "writes without their own row geometry fence only their target" $ do
+            let setup =
+                    "CREATE TABLE t(a INT,b INT); INSERT INTO t VALUES (1,2); "
+                        <> "CREATE TABLE u(x INT,y INT); INSERT INTO u VALUES (5,6); "
+                cte = "WITH p AS (INSERT INTO t VALUES (3,4) RETURNING a) "
+                check query positions = do
+                    (units, targets) <- parseAndAssemble PostgreSQL (setup <> query)
+                    assertEqual "all statements parse" (replicate 5 Nothing) (map unitParseError units)
+                    b <- findTarget targets "b"
+                    assertEqual "unpaired write protects t" (Just "column-insert-shape") (targetBlocked b)
+                    y <- findTarget targets "y"
+                    assertEqual "u is still editable" Nothing (targetBlocked y)
+                    assertEqual "only u spans" positions (map siteStmt (targetSites y))
+            check (cte <> "SELECT a FROM p;") [3, 4]
+            check (cte <> "INSERT INTO u VALUES (7,8);") [3, 4, 5]
+            check (cte <> "INSERT INTO t VALUES (7,8);") [3, 4]
+            check "COPY t FROM STDIN;" [3, 4]
         , testCase "returning blocks as insert-shape" do
             let sql = "CREATE TABLE t(a INT, b INT);\nINSERT INTO t(a, b) VALUES (1, 2) RETURNING a;"
             (_, targets) <- parseAndAssemble SQLite sql

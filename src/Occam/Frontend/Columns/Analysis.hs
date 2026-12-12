@@ -18,7 +18,7 @@ import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import Data.Char (isAsciiUpper, toLower)
 import Data.Foldable (toList)
-import Data.List (mapAccumL)
+import Data.List (mapAccumL, partition)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
@@ -97,8 +97,8 @@ data ProjectionColumns = ProjectionColumns
 
 -- | One @INSERT@ statement's column geometry.
 data InsertColumns = InsertColumns
-    { insertTarget :: !(Maybe Core.NameRef)
-    -- ^ Semantically resolved target relation, when available.
+    { insertTarget :: !Core.NameRef
+    -- ^ Semantically resolved target of this write.
     , insertExplicit :: !(Maybe InsertList)
     -- ^ Explicit target list and source spans, if written.
     , insertRows :: ![ProjectionRow]
@@ -115,7 +115,7 @@ data ColumnUnit = ColumnUnit
     { cuCreates :: ![CreateColumns]
     -- ^ Recovered CREATE TABLE definitions in statement order.
     , cuInserts :: ![InsertColumns]
-    -- ^ Recovered INSERT target and row geometry.
+    -- ^ All insert effects, including writes without editable row geometry.
     , cuStars :: ![Core.NameRef]
     -- ^ Resolved relations whose columns are projected by a star.
     , cuUnknownSource :: !Bool
@@ -177,24 +177,27 @@ analyzeColumnUnit source sem pp =
         tokens = buildTokenTable source (ppTokens pp)
         readsList = collectReads sem
         tableDefs = [td | Core.DefineTableOp td <- Core.factOps sem]
-        hasUnknownDml = any ((== Core.UnknownDMLBarrier) . Core.barrierReason) (Core.factBarriers sem)
+        insertTargets =
+            [ Core.dataWriteTarget dw
+            | Core.WriteDataOp dw <- Core.factOps sem
+            , Core.InsertWrite _ <- [Core.dataWriteKind dw]
+            ]
+        -- Only a unique outer write owns this statement's VALUES or SELECT
+        -- spans. CTE writes and COPY FROM also consume the target's shape.
         inserts
             | AST.StatementInsert (L _ ins) <- stmt
-            , any isInsertWriteOp (Core.factOps sem) || hasUnknownDml =
-                [recoverInsert sem (ppProfile pp) (ppRules pp) tokens ins]
-            | otherwise = []
+            , Just parts <- namePartsWith (ppRules pp) IdentRelation (locValue (AST.insertTable ins))
+            , let target = relationFromParts (dialectId (ppProfile pp)) parts
+            , ([matched], others) <- partition (== target) insertTargets =
+                recoverInsert matched (ppRules pp) tokens ins : map unaligned others
+            | otherwise = map unaligned insertTargets
+        unaligned target = InsertColumns target Nothing [] Nothing ShapeExotic
         -- A whole-row dependency need not spell a wildcard: DuckDB's
         -- positional table aliases also depend on the input shape.
         (stars, unknownSource)
             | any (null . Core.readColumns) readsList =
                 recoverStars readsList (collectStmtStars (ppProfile pp) (ppRules pp) stmt)
             | otherwise = ([], False)
-
-isInsertWriteOp :: Core.CatalogOp -> Bool
-isInsertWriteOp (Core.WriteDataOp dw) = case Core.dataWriteKind dw of
-    Core.InsertWrite _ -> True
-    _ -> False
-isInsertWriteOp _ = False
 
 -- ---------------------------------------------------------------------------
 -- CREATE TABLE recovery
@@ -221,14 +224,8 @@ recoverCreates tokens stmt = mapMaybe buildCreate
 -- INSERT recovery
 -- ---------------------------------------------------------------------------
 
-recoverInsert ::
-    Core.SemanticFacts ->
-    DialectProfile ->
-    IdentifierRules ->
-    TokenTable ->
-    AST.InsertStmt ->
-    InsertColumns
-recoverInsert sem profile rules tokens ins =
+recoverInsert :: Core.NameRef -> IdentifierRules -> TokenTable -> AST.InsertStmt -> InsertColumns
+recoverInsert target rules tokens ins =
     InsertColumns
         { insertTarget = target
         , insertExplicit = explicit
@@ -237,43 +234,12 @@ recoverInsert sem profile rules tokens ins =
         , insertShape = shape
         }
     where
-        insertWrites =
-            [ dw
-            | Core.WriteDataOp dw <- Core.factOps sem
-            , case Core.dataWriteKind dw of
-                Core.InsertWrite _ -> True
-                _ -> False
-            ]
-        unmodeledInsertBarrier =
-            any
-                ( \b ->
-                    Core.barrierReason b == Core.UnknownDMLBarrier
-                        && Core.barrierDetail b
-                            == Just "unmodeled overwrite, partition, or multi-table INSERT"
-                )
-                (Core.factBarriers sem)
-        target = case insertWrites of
-            dw : _ -> Just (Core.dataWriteTarget dw)
-            []
-                | unmodeledInsertBarrier ->
-                    fmap (relationFromParts (dialectId profile))
-                        . namePartsWith rules IdentRelation
-                        . locValue
-                        $ AST.insertTable ins
-                | otherwise -> Nothing
-
         astCols = AST.insertColumns ins
         explicitDels = maybe [] (commaDeleteSpans tokens) (insertListItemSpans 0 tokens astCols)
-        tainted = isInsertTainted ins || unmodeledInsertBarrier || length explicitDels /= length astCols
-        dwCols = maybe [] Core.dataWriteColumns (listToMaybe insertWrites)
-        idents
-            | not tainted && length dwCols == length astCols = dwCols
-            | otherwise = map foldColPart astCols
-        foldColPart (L _ part) =
-            let ident = canonicalIdentWith rules IdentColumn part
-             in case filter (asciiEqText (Core.identText ident) . Core.identText) dwCols of
-                    (exact : _) -> exact
-                    [] -> ident
+        tainted = isInsertTainted ins || length explicitDels /= length astCols
+        -- Semantic writes deduplicate names and may include conflict targets.
+        -- The source list alone determines positions and duplicate ambiguity.
+        idents = map (canonicalIdentWith rules IdentColumn . locValue) astCols
         positions =
             Map.fromListWith
                 (\_ _ -> Nothing)

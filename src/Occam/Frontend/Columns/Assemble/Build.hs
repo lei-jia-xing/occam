@@ -116,7 +116,7 @@ stepUnit acc view = case uvFacts view of
                 Set.unions
                     [ Set.fromList [Core.nameRefName (Core.readSource r) | r <- urReads unitRefs]
                     , Set.fromList [t | (t, _) <- urWrites unitRefs]
-                    , Set.fromList [Core.nameRefName nr | ins <- cuInserts (uvColumn view), Just nr <- [insertTarget ins]]
+                    , Set.fromList [Core.nameRefName (insertTarget ins) | ins <- cuInserts (uvColumn view)]
                     ]
             (depF, relF, schF) = collectTableFences facts (baDependent acc, baRelation acc, baSchema acc)
             accWithFences =
@@ -261,12 +261,11 @@ collectWrites facts = concatMap opWrites (Core.factOps facts)
             Core.DmlDelete t _ -> (Core.nameRefName t, [])
             Core.DmlTruncate t _ -> (Core.nameRefName t, [])
 
-collectTouched :: Core.SemanticFacts -> ColumnUnit -> [Core.ReadFact] -> Set Core.Name
-collectTouched facts colUnit readsList =
+collectTouched :: Core.SemanticFacts -> [Core.ReadFact] -> Set Core.Name
+collectTouched facts readsList =
     Set.unions
         [ Set.fromList [Core.nameRefName (Core.readSource r) | r <- readsList]
         , Set.fromList (concatMap opNames (Core.factOps facts))
-        , Set.fromList [Core.nameRefName nr | ins <- cuInserts colUnit, Just nr <- [insertTarget ins]]
         , Set.fromList (mapMaybe (barrierName . Core.barrierScope) (Core.factBarriers facts))
         ]
     where
@@ -297,7 +296,7 @@ collectRefs facts colUnit =
     UnitRefs
         { urReads = readsList
         , urWrites = writesList
-        , urTouched = collectTouched facts colUnit readsList
+        , urTouched = collectTouched facts readsList
         , urStars = cuStars colUnit
         , urUnknownSource = cuUnknownSource colUnit
         , urOpaque = opaque
