@@ -62,6 +62,7 @@ duckdbGrammar =
         , gramQuery =
             (gramQuery defaultBaseGrammar)
                 { qryStandaloneTable = Native
+                , qryGroupedAfterWith = Native
                 , qryFromFirst = Native
                 , qryFromValues = Native
                 , qryDistinctOn = Native

@@ -46,7 +46,7 @@ import Occam.Frontend.Edits.Tokens (
 import Occam.Frontend.Lexer (LiteralKind (..), SpannedToken, Token (..), WordToken (..), asciiEqCI)
 import Occam.Frontend.Parser.Core (StatementContext (GeneralStatement), parseParenList, runParser)
 import Occam.Frontend.Parser.Expr (parseExpr)
-import Occam.Frontend.Parser.Query (parseQuery)
+import Occam.Frontend.Parser.Query (parseQueryIn)
 import Occam.Frontend.Parser.Stmt (parseStatement)
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Parser.Dialect (DialectProfile (dialectEdit), EditProfile (..), dialectProfile)
@@ -311,7 +311,7 @@ visitOpaqueEngine visitE (AST.OpaqueBody engineSp AST.OpaqueEngineExpression) = 
                     parser = case locValue firstTok of
                         TokLParen -> parseParenList parseExpr
                         _ -> (: []) <$> parseExpr
-                 in case runParser profile tailToks endOff parseQuery parseStatement parser of
+                 in case runParser profile tailToks endOff parseQueryIn parseStatement parser of
                         Right exprs -> mapM_ visitE exprs
                         Left _ -> visitOpaqueEngineTuple engineSp
         _ -> visitOpaqueEngineTuple engineSp
@@ -381,7 +381,7 @@ visitSqliteTriggerBody visitStmt (AST.OpaqueBody bodySp AST.OpaqueTriggerBody) =
                         Nothing -> pure ()
                         Just (_, lastStmtTok) -> do
                             let !endOff = spanEnd (locSpan lastStmtTok)
-                            case runParser profile stmtToks endOff parseQuery parseStatement (parseStatement GeneralStatement) of
+                            case runParser profile stmtToks endOff parseQueryIn parseStatement (parseStatement GeneralStatement) of
                                 Right stmt -> visitStmt stmt
                                 Left _ -> pure ()
         _ -> pure ()

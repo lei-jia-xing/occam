@@ -161,7 +161,7 @@ parseJsonArray cb name startSp = evalContT do
     where
         parseSubqueryArray = do
             requireBuiltinP builtinSqlJsonClauses startSp "JSON_ARRAY(SELECT ...)"
-            sub <- withLocated (ExprSubquery <$> parseQueryHook)
+            sub <- withLocated (ExprSubquery <$> parseQueryHook RequiredQuery)
             _ <- parseOptionalFormatJson
             mRet <- parseOptionalReturning cb
             _ <- expectTok TokRParen

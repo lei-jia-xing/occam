@@ -510,7 +510,7 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
         predicate <- inParens do
             isQuery <- queryStartsAt 0
             if isQuery
-                then ExprInSubquery negated lhs <$> parseQueryHook
+                then ExprInSubquery negated lhs <$> parseQueryHook WrappedOperand
                 else do
                     mClose <- peekToken
                     items <- case mClose of
@@ -546,7 +546,7 @@ parseAnyAllOperand :: P (Located Expr)
 parseAnyAllOperand = withLocated $ inParens do
     isQuery <- queryStartsAt 0
     if isQuery
-        then ExprSubquery <$> parseQueryHook
+        then ExprSubquery <$> parseQueryHook WrappedOperand
         else ExprParen <$> parseExpr
 
 tryPostfix :: Int -> Located Expr -> P (Maybe (Located Expr))
@@ -1176,7 +1176,7 @@ parseParenExpr endsHere trailingComma = do
     parenExpr <- withLocated $ inParens do
         isQuery <- queryStartsAt 0
         if isQuery
-            then ExprSubquery <$> parseQueryHook
+            then ExprSubquery <$> parseQueryHook WrappedOperand
             else do
                 mClose <- peekToken
                 case mClose of
@@ -1480,7 +1480,7 @@ parsePositionExpr = do
                 _ -> pure lhs
 
 parseExistsExpr :: P Expr
-parseExistsExpr = expectWordCI "EXISTS" *> (ExprExists <$> inParens parseQueryHook)
+parseExistsExpr = expectWordCI "EXISTS" *> (ExprExists <$> inParens (parseQueryHook RequiredQuery))
 
 -- | Parse arguments, ordering, SEPARATOR, LIMIT, FILTER, NULL treatment, and OVER after the name.
 parseFunctionCallTail :: Located Name -> P (Located FunctionCall)

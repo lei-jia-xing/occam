@@ -31,7 +31,7 @@ import Occam.Frontend.Lexer (
     isTriviaToken,
  )
 import Occam.Frontend.Parser.Core
-import Occam.Frontend.Parser.Query (parseQuery)
+import Occam.Frontend.Parser.Query (parseQueryIn)
 import Occam.Frontend.Parser.Stmt (parseStatement)
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanStart)
 import Occam.Frontend.Splitter (SplitUnit (..), splitSQL)
@@ -180,7 +180,7 @@ setsSessionMode scope target = case target of
 runUnitParser ::
     DialectProfile -> Vector SpannedToken -> Int -> Either ParseError (Located Statement)
 runUnitParser profile tokens endOffset =
-    runParser profile tokens endOffset parseQuery parseStatement parsedStatement
+    runParser profile tokens endOffset parseQueryIn parseStatement parsedStatement
 
 parsedStatement :: P (Located Statement)
 parsedStatement = parseStatement GeneralStatement <* expectStatementEnd
