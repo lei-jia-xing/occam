@@ -57,21 +57,23 @@ createSites unitIdx = \case
 validateSites :: [UnitView] -> ByteString -> [ColumnSite] -> Maybe [ColumnSite]
 validateSites views source rawSites =
     let sorted = sortOn (\s -> (siteStmt s, siteStart s)) rawSites
-     in if checkSites Nothing sorted then Just sorted else Nothing
+     in if checkSites views Nothing sorted then Just sorted else Nothing
     where
-        checkSites _ [] = True
-        checkSites prev (s : rest)
-            | siteStart s >= siteEnd s = False
-            | siteStmt s < 1 = False
-            | otherwise = case drop (siteStmt s - 1) views of
-                (v : _)
-                    | siteStart s >= uvStart v
-                    , siteEnd s <= uvEnd v
-                    , isUtf8Boundary source (siteStart s)
-                    , isUtf8Boundary source (siteEnd s)
-                    , maybe True (\(pStmt, pEnd) -> pStmt /= siteStmt s || pEnd <= siteStart s) prev ->
-                        checkSites (Just (siteStmt s, siteEnd s)) rest
-                _ -> False
+        -- Both lists are in statement order. Keep the current view for
+        -- further sites in the same statement instead of restarting at #1.
+        checkSites _ _ [] = True
+        checkSites [] _ _ = False
+        checkSites current@(v : vs) prev sites@(s : rest)
+            | uvIndex v + 1 < siteStmt s = checkSites vs prev sites
+            | otherwise =
+                uvIndex v + 1 == siteStmt s
+                    && uvStart v <= siteStart s
+                    && siteStart s < siteEnd s
+                    && siteEnd s <= uvEnd v
+                    && isUtf8Boundary source (siteStart s)
+                    && isUtf8Boundary source (siteEnd s)
+                    && maybe True (\(pStmt, pEnd) -> pStmt /= siteStmt s || pEnd <= siteStart s) prev
+                    && checkSites current (Just (siteStmt s, siteEnd s)) rest
 
 referenceFence :: Assembly -> [Core.Name] -> Core.Ident -> Maybe Text
 referenceFence asm chain col = Foldable.foldl' (<|>) Nothing (map checkRefs (catMaybes (asmRefs asm)))
@@ -140,8 +142,8 @@ insertContribution ins col ordinal createArity stmtId = case insertShape ins of
             _ -> Left blockSpan
 
 -- | Delete the same projection position from every branch and any output list.
-projectionTargets :: [UnitView] -> ByteString -> UnitView -> [ColumnTarget]
-projectionTargets views source view = concatMap targets (cuProjections (uvColumn view))
+projectionTargets :: ByteString -> UnitView -> [ColumnTarget]
+projectionTargets source view = concatMap targets (cuProjections (uvColumn view))
     where
         targets ProjectionColumns {..}
             | first : rest <- projectionRows
@@ -160,7 +162,7 @@ projectionTargets views source view = concatMap targets (cuProjections (uvColumn
                             let (ident, spanAt) = aliases V.! ordinal
                             geometry <- spanAt
                             pure (ident, [site OutputAliasSite geometry])
-                    sites <- validateSites views source (aliasSites ++ map (site ProjectionItemSite) items)
+                    sites <- validateSites [view] source (aliasSites ++ map (site ProjectionItemSite) items)
                     pure (ColumnTarget projectionName name ordinal sites Nothing)
 
         site kind (start, end) = ColumnSite (uvIndex view + 1) start end kind
@@ -260,21 +262,26 @@ columnTarget asm source tbl (unitIdx, tblDef) createArity createDupNames scope (
 
         (finalSites, blockedAfterInserts) = case blockedWithRefs of
             Just cause -> (initSites, Just cause)
-            Nothing -> collectInserts initSites (asmViews asm)
+            Nothing -> collectInserts [initSites] contributions
 
-        collectInserts accSites [] = (accSites, Nothing)
-        collectInserts accSites (v : vs) = case uvFacts v of
-            Nothing -> collectInserts accSites vs
-            Just _ -> stepViewInserts accSites (cuInserts (uvColumn v)) vs
-            where
-                activeName = activeGenerationName scope (uvIndex v)
-                stepViewInserts acc [] rest = collectInserts acc rest
-                stepViewInserts acc (ins : inss) rest
-                    | Core.nameRefName (insertTarget ins) /= activeName = stepViewInserts acc inss rest
-                    | uvIndex v < unitIdx = (acc, Just blockGeneration)
-                    | otherwise = case insertContribution ins col ordinal createArity (uvIndex v + 1) of
-                        Left cause -> (acc, Just cause)
-                        Right newSites -> stepViewInserts (acc ++ newSites) inss rest
+        contributions =
+            [ if uvIndex v < unitIdx
+                then Left blockGeneration
+                else insertContribution ins col ordinal createArity (uvIndex v + 1)
+            | v <- asmViews asm
+            , isJust (uvFacts v)
+            , let activeName = activeGenerationName scope (uvIndex v)
+            , ins <- cuInserts (uvColumn v)
+            , Core.nameRefName (insertTarget ins) == activeName
+            ]
+
+        -- Keep the ordered prefix even when a later insert blocks the target.
+        -- Prepending whole chunks never copies previously collected sites.
+        collectInserts chunks = \case
+            [] -> finish chunks Nothing
+            Left cause : _ -> finish chunks (Just cause)
+            Right sites : rest -> collectInserts (sites : chunks) rest
+        finish chunks reason = (concat (reverse chunks), reason)
 
         guardMaybe True = Just ()
         guardMaybe False = Nothing

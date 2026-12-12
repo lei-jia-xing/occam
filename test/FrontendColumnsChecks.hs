@@ -621,6 +621,19 @@ assembleColumnsTests =
             check (cte <> "INSERT INTO u VALUES (7,8);") [3, 4, 5]
             check (cte <> "INSERT INTO t VALUES (7,8);") [3, 4]
             check "COPY t FROM STDIN;" [3, 4]
+        , testCase "a late shape fence retains only the ordered prefix of edit sites" $ do
+            let prefix =
+                    "CREATE TABLE t(a INT,b INT); INSERT INTO t(a,b) VALUES (1,2),(3,4); "
+                        <> "SELECT 1; INSERT INTO t VALUES (5,6); "
+                sql = prefix <> "INSERT INTO t VALUES (7,8) RETURNING a; INSERT INTO t VALUES (9,10);"
+            (_, before) <- parseAndAssemble SQLite prefix
+            (_, after) <- parseAndAssemble SQLite sql
+            editable <- findTarget before "b"
+            blocked <- findTarget after "b"
+            assertEqual "earlier writes are editable" Nothing (targetBlocked editable)
+            assertEqual "ordered sites across gaps" [1, 2, 2, 2, 4] (map siteStmt (targetSites editable))
+            assertEqual "first uneditable write" (Just "column-insert-shape") (targetBlocked blocked)
+            assertEqual "keep the same sites in the same order" (targetSites editable) (targetSites blocked)
         , testCase "returning blocks as insert-shape" do
             let sql = "CREATE TABLE t(a INT, b INT);\nINSERT INTO t(a, b) VALUES (1, 2) RETURNING a;"
             (_, targets) <- parseAndAssemble SQLite sql
