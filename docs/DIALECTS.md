@@ -137,7 +137,23 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   - Declarative built-in function modeling (`Occam.Parser.Builtins`) classifies built-ins per dialect (`FnPureDeterministic`, `FnVolatileReadOnly`, `FnSequence`, `FnTableGenerator`, `FnExternalIO`, `FnSessionEffect`), eliminating spurious `UnknownStatementBarrier` fences for modeled built-ins while conservatively fencing external I/O, session mutators, and user-defined routines.
   - **Semantic invariant & scoped barriers**: `Native` constructs emit exact catalog/relation/schema effects with zero global fence; modeled `ParseOnly` / metadata statements (`CREATE`/`DROP POLICY`, `DROP RULE`, `COMMENT ON` table/view/column/trigger/policy/rule/constraint/schema, table `VACUUM` without `INTO`, `REINDEX TABLE`, `EXCHANGE TABLES`, `DESCRIBE`/`SUMMARIZE`, `EXISTS`, `DO expr`) emit `ReadSchema`/relation ops and the narrowest sound barrier scope (`RelationScope` or `SchemaScope`), while `Unsupported` constructs reject at parse time and unmodeled `SET`/`RESET` retain `UnknownSessionEffectBarrier`.
   - Any script containing routine DDL or a parse error stays fenced.
-- **Live multi-engine verification**: [SemanticAlignmentChecks.hs](../test/SemanticAlignmentChecks.hs) verifies dependency-slicing and semantic facts against in-process SQLite 3 and DuckDB, PostgreSQL 18 policy checks, live `mysqld` 8.4.11, live `mariadbd` 11.4.13, and live `clickhouse local` 26.8.7.19-lts inside `nix develop .#syntax`. That shell pins DuckDB 2.0.1 LTS for both its CLI and the in-process C API; the default dev shell still uses the Nixpkgs package.
+- **Live multi-engine verification**: [SemanticAlignmentChecks.hs](../test/SemanticAlignmentChecks.hs) verifies dependency-slicing and semantic facts against in-process SQLite 3 and DuckDB 1.5.5, PostgreSQL 18 policy checks, live `mysqld` 8.4.11, live `mariadbd` 11.4.13, and live `clickhouse local` 26.8.7.19-lts inside `nix develop .#syntax`.
+
+### DuckDB 2.0.1 migration check
+
+Run `nix develop .#syntax-duckdb-next --command make syntax-check` on Linux to
+exercise the **same unfiltered suite** against DuckDB 2.0.1 LTS. This temporary
+shell replaces the CLI and sets `OCCAM_DUCKDB_LIB` to the matching shared library.
+Check the native preflight's `DuckDB: v2.0.1`, not just the CLI version. To build
+and check those two binaries alone, run `nix build .#duckdb-test-engine`.
+
+The migration run is **not green yet**. DuckDB now parses `* EXCEPT`,
+`NOT GLOB`, compound row counts and some previously rejected DDL and function
+forms. Other functions have become stricter; `SELECT INTO` diagnostics also
+changed. Separately, unoptimized builds can reject an unchanged
+`SELECT 'NaN'::FLOAT;` on both versions. Do not skip these checks.
+CI and `.#syntax` stay on the existing baseline. Remove the temporary shell
+when the suite agrees with 2.0.1 and it becomes the sole native target.
 
 ---
 

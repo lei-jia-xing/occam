@@ -51,7 +51,6 @@
       devShells = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          duckdbTest = self.packages.${system}.duckdb-test-engine;
           baseHook = ''
             export OCCAM_PG_QUERY_LIB="${pkgs.libpg_query}/lib/libpg_query${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
             if [ -d .githooks ]; then
@@ -71,6 +70,7 @@
             haskellPackages.stan
             elan
             dhall-yaml
+            duckdb
             libpg_query
             bashInteractive
           ] ++ dhallInputs;
@@ -88,24 +88,23 @@
 
           default = pkgs.mkShell {
             name = "occam-dev";
-            nativeBuildInputs = baseInputs ++ [ pkgs.duckdb ];
+            nativeBuildInputs = baseInputs;
             shellHook = baseHook;
           };
 
-          # Full multi-engine syntax checks, using explicitly selected engines.
+          # Full multi-engine syntax conformance shell (zero Dockerfiles; uses
+          # prebuilt Nix binaries for ClickHouse 26.8, MySQL 8.4, and MariaDB 11.4).
           syntax = pkgs.mkShell {
             name = "occam-syntax";
             nativeBuildInputs =
               baseInputs
               ++ [
-                duckdbTest
                 pkgs.mysql84
                 pkgs.mariadb
               ]
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.clickhouse ];
             shellHook = ''
               ${baseHook}
-              export OCCAM_DUCKDB_LIB="${duckdbTest}/lib/libduckdb${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
               export OCCAM_MYSQLD_BIN="${pkgs.mysql84}/bin/mysqld"
               export OCCAM_MYSQL_CLIENT_BIN="${pkgs.mysql84}/bin/mysql"
               export OCCAM_MARIADBD_BIN="${pkgs.mariadb}/bin/mariadbd"
@@ -114,9 +113,24 @@
               ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                 export OCCAM_CLICKHOUSE_BIN="${pkgs.clickhouse}/bin/clickhouse"
               ''}
-              echo "Syntax conformance tools ready (DuckDB ${duckdbTest.version}, MySQL ${pkgs.mysql84.version}, MariaDB ${pkgs.mariadb.version}${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ", ClickHouse ${pkgs.clickhouse.version}"})"
+              echo "Syntax conformance tools ready (MySQL ${pkgs.mysql84.version}, MariaDB ${pkgs.mariadb.version}${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ", ClickHouse ${pkgs.clickhouse.version}"})"
             '';
           };
+
+          # Temporary migration check. Keep CI and the normal shells unchanged.
+          syntax-duckdb-next = self.devShells.${system}.syntax.overrideAttrs (old:
+            let
+              engine = self.packages.${system}.duckdb-test-engine;
+            in
+            {
+              name = "occam-syntax-duckdb-next";
+              nativeBuildInputs = [ engine ] ++ pkgs.lib.remove pkgs.duckdb old.nativeBuildInputs;
+              shellHook = old.shellHook + ''
+                export OCCAM_DUCKDB_LIB="${engine}/lib/libduckdb${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
+                echo "DuckDB ${engine.version} migration check (CLI and C API)"
+              '';
+            }
+          );
         }
       );
     };
