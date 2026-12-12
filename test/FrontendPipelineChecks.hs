@@ -589,6 +589,48 @@ pipelineBehaviorTests =
                 "absolute CTE name"
                 [Just (encodeUtf8 "\"移出\"")]
                 [sliceSpan (parseErrorSpan e) sql | u <- units, Just e <- [unitParseError u]]
+        , testCase "CTAS population and execution of modifying CTEs are separate decisions" do
+            let script dialect source population = do
+                    let sql =
+                            "CREATE TABLE u(x INT); INSERT INTO u VALUES (9); CREATE TABLE y AS "
+                                <> source
+                                <> population
+                                <> "; SELECT sum(x) FROM u;"
+                    parsed <- expectRight (parseFrontend (defaultParseOptions dialect) sql)
+                    let graph = analyzeStatements (parsedInitialSession parsed) (parsedUnits parsed)
+                    case parsedUnits parsed of
+                        [_, _, unit, _] -> pure (unit, backwardSlice (StatementId 4) graph)
+                        other -> assertFailure (show other)
+            forM_ ["INSERT INTO u VALUES (7)", "UPDATE u SET x=7", "DELETE FROM u"] \verb ->
+                forM_ [DuckDB, PostgreSQL] \dialect ->
+                    forM_ [" WITH NO DATA", " WITH DATA"] \population -> do
+                        let source = "WITH i AS (" <> verb <> " RETURNING x) SELECT 1 AS unused"
+                            executes = dialect == DuckDB || population == " WITH DATA"
+                        (unit, kept) <- script dialect source population
+                        case unitFacts unit of
+                            Nothing -> assertFailure (show (unitParseError unit))
+                            Just f -> do
+                                let writes = [Core.nameRefName (Core.dataWriteTarget w) | Core.WriteDataOp w <- factOps (factSemantics f)]
+                                assertEqual (show (source, dialect, population)) [Name [Ident "u"] | executes] writes
+                                assertEqual "keep the write for the later read" executes (Set.member (StatementId 3) kept)
+            (readOnly, _) <- script DuckDB "WITH r AS (SELECT x FROM u) SELECT * FROM r" " WITH NO DATA"
+            assertEqual
+                "a read-only source only binds schema"
+                [Core.ReadSchema]
+                [ Core.readMode r
+                | Just f <- [unitFacts readOnly]
+                , Core.DefineTableOp def <- factOps (factSemantics f)
+                , r <- Core.tableSources def
+                ]
+            (invalid, _) <-
+                script
+                    DuckDB
+                    "SELECT * FROM (WITH i AS (DELETE FROM u RETURNING x) SELECT * FROM i) q"
+                    " WITH NO DATA"
+            assertEqual
+                "a nested WITH does not own the write"
+                (Just ParseUnsupported)
+                (parseErrorKind <$> unitParseError invalid)
         , testCase "DuckDB COPY CTEs read their own inputs and fence file writes even without a consumer" do
             let opts = (defaultParseOptions DuckDB) {parseColumnBundles = True, parseSyntaxEdits = True}
                 copy = "WITH e AS (COPY t(a) TO 'out.csv') SELECT 1"

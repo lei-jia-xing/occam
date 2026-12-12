@@ -86,6 +86,10 @@ span-annotated AST; it does not execute SQL or model catalog state.
   SELECT, so the unit is opaque with an `unsupported` diagnostic at `d`.
   Extra parentheses around a whole query do not create a new owner; a
   set-operation arm or subquery does. The raw grammar remains syntax-only.
+- In `CREATE TABLE y AS WITH … SELECT … WITH NO DATA`, neither DuckDB nor
+  PostgreSQL populates `y`. DuckDB still executes top-level INSERT, UPDATE
+  and DELETE CTEs, even if unused. PostgreSQL skips them. A read-only
+  source binds schema without a data dependency in both cases.
 - DuckDB 2.0 also accepts [COPY TO](https://duckdb.org/docs/2.0/sql/statements/copy)
   in a nonrecursive top-level WITH. Occam models table and query sources,
   literal file destinations and optional parenthesized options. Even an
