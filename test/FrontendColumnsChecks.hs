@@ -247,6 +247,26 @@ assembleColumnsTests =
                 =<< findTarget targets "pad"
             assertEqual "unrelated table is still editable" Nothing . targetBlocked
                 =<< findTarget targets "free"
+        , testCase "middle column deletion owns only inline padding before the surviving comma" do
+            let sql =
+                    "CREATE TABLE t(a INT, b INT, c TEXT);\n"
+                        <> "INSERT INTO t(a, b  , c) VALUES (1, 2\t , 'x  , y'), (4, 5  , 'z');\n"
+                        <> "SELECT a,c FROM t;"
+                expected =
+                    "CREATE TABLE t(a INT, c TEXT);\n"
+                        <> "INSERT INTO t(a, c) VALUES (1, 'x  , y'), (4, 'z');\n"
+                        <> "SELECT a,c FROM t;"
+            forM_ [True, False] \syntax -> do
+                (_, targets) <- parseAndAssembleWithSyntaxEdits syntax SQLite sql
+                target <- findTarget targets "b"
+                assertEqual "joint edit" expected (applySites sql target)
+        , testCase "column deletion does not swallow adjacent comments or comma-first layout" do
+            let sql = "INSERT INTO t(a /* keep */, b  , c) VALUES (1, 2\r\n  , 3), (4, 5 /* keep */, 6);"
+            edits <- hsColumnEdits SQLite True sql
+            assertEqual
+                "exact deletion spans"
+                ["a /* keep */, ", ", b  ", "  , c", "1, ", ", 2", "\r\n  , 3", "4, ", ", 5", ", 6"]
+                (map snd edits)
         , testCase "explicit bundle forms exact joint sites" do
             let sql =
                     "CREATE TABLE t(a INT, b INT);\nINSERT INTO t(a, b) VALUES (1, 10), (3, 20);\nSELECT a FROM t ORDER BY a;"

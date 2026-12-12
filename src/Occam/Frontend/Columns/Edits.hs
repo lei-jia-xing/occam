@@ -15,6 +15,7 @@ import Control.Applicative ((<|>))
 import Control.Monad (guard)
 import Control.Monad.ST (runST)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.IntMap.Strict qualified as IntMap
 import Data.Map.Lazy qualified as Map
 import Data.Maybe (catMaybes, isJust, listToMaybe, mapMaybe)
@@ -53,12 +54,12 @@ data TokenEntry = TokenEntry
     }
     deriving (Eq, Show)
 
--- | Unit token vector annotated with matching parenthesis endpoints.
-type TokenTable = Vector TokenEntry
+-- | Keep bytes and token offsets in the same coordinate system, including reparsed units.
+data TokenTable = TokenTable !ByteString !(Vector TokenEntry)
 
 -- | Build a 'TokenTable' from a statement's spanned token vector.
-buildTokenTable :: Vector SpannedToken -> TokenTable
-buildTokenTable tokens = runST do
+buildTokenTable :: ByteString -> Vector SpannedToken -> TokenTable
+buildTokenTable source tokens = TokenTable source $ runST do
     let !n = V.length tokens
     mv <- MV.new n
     let go !i stack
@@ -95,12 +96,12 @@ columnEdits ctx rawStmt
         AST.StatementInsert (L _ ins) -> insertColumnEdits ctx tokens ins
         _ -> []
     where
-        tokens = buildTokenTable (ctxUnitTokens ctx)
+        tokens = buildTokenTable (ctxSource ctx) (ctxUnitTokens ctx)
 
 createTableColumnEdits :: AnalysisContext -> TokenTable -> AST.CreateTable -> [ParserEdit]
 createTableColumnEdits ctx tokens ct =
     mapMaybe (\(s, e) -> mkColumnEdit ctx s e "remove-column_create_def") $
-        catMaybes (columnDefSpans (ctxSource ctx) (ctxAstSpanShift ctx) tokens ct)
+        catMaybes (columnDefSpans (ctxAstSpanShift ctx) tokens ct)
 
 insertColumnEdits :: AnalysisContext -> TokenTable -> AST.InsertStmt -> [ParserEdit]
 insertColumnEdits ctx tokens ins =
@@ -164,8 +165,8 @@ mkColumnEdit ctx start end label
         ByteSpan unitStart unitEnd = ctxUnitSpan ctx
 
 -- | Index each table body once, then resolve column names to their deletion spans.
-columnDefSpans :: ByteString -> Int -> TokenTable -> AST.CreateTable -> [Maybe (Int, Int)]
-columnDefSpans source shift tokens ct =
+columnDefSpans :: Int -> TokenTable -> AST.CreateTable -> [Maybe (Int, Int)]
+columnDefSpans shift tokens ct =
     [ do
         bounds <- body
         spans <- Map.lookup bounds bodies
@@ -181,7 +182,7 @@ columnDefSpans source shift tokens ct =
             ]
         bodies =
             Map.fromList
-                [ (bounds, IntMap.fromDistinctAscList (tableBodySpans source tokens (open + 1) (close - 1)))
+                [ (bounds, IntMap.fromDistinctAscList (tableBodySpans tokens (open + 1) (close - 1)))
                 | (_, Just bounds@(open, close)) <- columns
                 ]
 
@@ -212,18 +213,29 @@ valuesItemSpans shift tokens items@(firstItem : _) = do
 commaDeleteSpans :: TokenTable -> [(Int, Int)] -> [Maybe (Int, Int)]
 commaDeleteSpans _ [] = []
 commaDeleteSpans _ [_] = [Nothing]
-commaDeleteSpans tokens spans =
-    zipWith itemRange [0 :: Int ..] spans
+commaDeleteSpans table@(TokenTable source _) spans@(first : second : _) =
+    firstRange : zipWith3 itemRange spans (drop 1 spans) (map Just (drop 2 spans) ++ [Nothing])
     where
-        vec = V.fromList spans
-        itemRange !i (s, e) = do
-            let range =
-                    if i == 0
-                        then (s, fst (V.unsafeIndex vec 1))
-                        else (snd (V.unsafeIndex vec (i - 1)), e)
-            guard (uncurry (<) range)
-            _ <- uncurry (findComma tokens) range
-            pure range
+        firstRange = do
+            (_, afterComma) <- findComma table (snd first) (fst second)
+            pure (fst first, followingWhitespace source afterComma)
+
+        -- A middle deletion keeps the comma on the right. Padding before
+        -- that comma belongs to the deleted item, not its new left neighbor.
+        -- Never extend through a comment or a line break.
+        itemRange (_, previousEnd) (start, end) next = do
+            (comma, _) <- findComma table previousEnd start
+            let from = if followingWhitespace source previousEnd == comma then previousEnd else comma
+                to = case next of
+                    Just (nextStart, _)
+                        | Just (right, _) <- findComma table end nextStart
+                        , padding end right ->
+                            right
+                    _ -> end
+            guard (from < to)
+            pure (from, to)
+
+        padding start end = BS.all (\c -> c == 32 || c == 9) (BS.take (end - start) (BS.drop start source))
 
 -- ---------------------------------------------------------------------------
 -- Token navigation helpers
@@ -238,7 +250,7 @@ innermostParentheses tokens start end =
     listToMaybe (containingParentheses tokens start end)
 
 containingParentheses :: TokenTable -> Int -> Int -> [(Int, Int)]
-containingParentheses tokens start end =
+containingParentheses (TokenTable _ tokens) start end =
     case tokens V.!? initialIndex of
         Just entry -> go (teParent entry)
         Nothing -> []
@@ -256,8 +268,8 @@ containingParentheses tokens start end =
                 !open = spanStart (teSpan entry)
                 !close = teParenEnd entry
 
-tableBodySpans :: ByteString -> TokenTable -> Int -> Int -> [(Int, (Int, Int))]
-tableBodySpans source tokens bodyStart bodyEnd = go initialIndex bodyStart Nothing
+tableBodySpans :: TokenTable -> Int -> Int -> [(Int, (Int, Int))]
+tableBodySpans (TokenTable source tokens) bodyStart bodyEnd = go initialIndex bodyStart Nothing
     where
         !tokenCount = V.length tokens
         !initialIndex = partitionPoint (\entry -> spanEnd (teSpan entry) <= bodyStart) tokens
@@ -299,7 +311,7 @@ tableBodySpans source tokens bodyStart bodyEnd = go initialIndex bodyStart Nothi
             _ -> rest
 
 findComma :: TokenTable -> Int -> Int -> Maybe (Int, Int)
-findComma tokens start end = go initialIndex
+findComma (TokenTable _ tokens) start end = go initialIndex
     where
         !tokenCount = V.length tokens
         !initialIndex = partitionPoint (\entry -> spanStart (teSpan entry) < start) tokens
