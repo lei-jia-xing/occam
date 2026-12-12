@@ -70,7 +70,7 @@ semantic facts together, or mark the entire unit opaque. Never omit a unit.
 assembleColumnsWith :: ByteString -> [ColumnInput] -> [ColumnTarget]
 assembleColumnsWith source inputs =
     concatMap planTargets (planTables (asmViews assembly))
-        ++ concatMap (projectionTargets views source) views
+        ++ concatMap (projectionTargets source) views
     where
         views = zipWith toView [0 ..] inputs
         toView idx input = case input of
