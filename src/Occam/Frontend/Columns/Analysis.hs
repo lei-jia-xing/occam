@@ -16,8 +16,7 @@ module Occam.Frontend.Columns.Analysis (
 
 import Control.Monad (guard)
 import Data.ByteString (ByteString)
-import Data.ByteString qualified as BS
-import Data.Char (isAlphaNum, isAsciiUpper, toLower)
+import Data.Char (isAsciiUpper, toLower)
 import Data.Foldable (toList)
 import Data.List (mapAccumL)
 import Data.Map.Strict (Map)
@@ -53,7 +52,7 @@ import Occam.Frontend.Context (
     unquoteNamePart,
     unwrapExplainAnalyze,
  )
-import Occam.Frontend.Lexer (SpannedToken, asciiEqCI)
+import Occam.Frontend.Lexer (SpannedToken)
 import Occam.Frontend.Semantics.Expr (queryHasNestedQualifiedStar)
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Parser.Dialect (DialectProfile (..), ProjectionProfile (..))
@@ -161,8 +160,8 @@ data PreParsedUnit = PreParsedUnit
     }
 
 -- | Use the same token geometry as single-column edits, not their labels or order.
-analyzeColumnUnit :: ByteString -> ByteString -> Core.SemanticFacts -> PreParsedUnit -> ColumnUnit
-analyzeColumnUnit source raw sem pp =
+analyzeColumnUnit :: ByteString -> Core.SemanticFacts -> PreParsedUnit -> ColumnUnit
+analyzeColumnUnit source sem pp =
     ColumnUnit
         { cuCreates = recoverCreates tokens stmt tableDefs
         , cuInserts = inserts
@@ -184,9 +183,10 @@ analyzeColumnUnit source raw sem pp =
             , any isInsertWriteOp (Core.factOps sem) || hasUnknownDml =
                 [recoverInsert sem (ppProfile pp) (ppRules pp) tokens ins]
             | otherwise = []
+        -- A whole-row dependency need not spell a wildcard: DuckDB's
+        -- positional table aliases also depend on the input shape.
         (stars, unknownSource)
-            | any (null . Core.readColumns) readsList
-            , BS.elem 42 raw || any (`hasAsciiWord` raw) ["TABLE", "NATURAL", "SEMI", "ANTI"] =
+            | any (null . Core.readColumns) readsList =
                 recoverStars readsList (collectStmtStars (ppProfile pp) (ppRules pp) stmt)
             | otherwise = ([], False)
 
@@ -195,22 +195,6 @@ isInsertWriteOp (Core.WriteDataOp dw) = case Core.dataWriteKind dw of
     Core.InsertWrite _ -> True
     _ -> False
 isInsertWriteOp _ = False
-
-hasAsciiWord :: ByteString -> ByteString -> Bool
-hasAsciiWord needle haystack = go 0
-    where
-        !nLen = BS.length needle
-        !hLen = BS.length haystack
-        go !i
-            | i + nLen > hLen = False
-            | asciiEqCI needle (BS.take nLen (BS.drop i haystack))
-            , i == 0 || not (isIdentByte (BS.index haystack (i - 1)))
-            , i + nLen == hLen || not (isIdentByte (BS.index haystack (i + nLen))) =
-                True
-            | otherwise = go (i + 1)
-        isIdentByte w =
-            let c = toEnum (fromIntegral w)
-             in isAlphaNum c || c == '_'
 
 -- ---------------------------------------------------------------------------
 -- CREATE TABLE recovery

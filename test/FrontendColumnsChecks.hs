@@ -342,6 +342,27 @@ assembleColumnsTests =
             tgtB <- findTarget targets "b"
             assertEqual "a star" (Just "column-star-projection") (targetBlocked tgtA)
             assertEqual "b star" (Just "column-star-projection") (targetBlocked tgtB)
+        , testCase "DuckDB alias lists depend on row shape, not on comment bytes" $ do
+            let setup = "CREATE TABLE t(a INT,b INT); INSERT INTO t VALUES (1,2); "
+                check suffix expected = do
+                    (units, targets) <- parseAndAssemble DuckDB (setup <> suffix)
+                    assertEqual "all statements parse" (replicate 3 Nothing) (map unitParseError units)
+                    forM_ ["a", "b"] (assertEqual (BSC.unpack suffix) expected . targetBlocked <=< findTarget targets)
+            forM_ ["", "/* ordinary comment */", "-- TABLE\n"] $ \comment -> do
+                check ("SELECT q.x " <> comment <> " FROM t AS q(x,y);") (Just "column-star-projection")
+                check ("SELECT 1 " <> comment <> " FROM t AS q;") Nothing
+        , testCase "DuckDB grouped aliases keep the join's output shape" $ do
+            let sql =
+                    "CREATE TABLE a(x INT,y INT); CREATE TABLE b(i INT,j INT); "
+                        <> "INSERT INTO a VALUES (1,2); INSERT INTO b VALUES (3,4); "
+                        <> "SELECT z.x FROM (a JOIN b ON true) AS z;"
+            (units, targets) <- parseAndAssemble DuckDB sql
+            assertEqual "all statements parse" (replicate 5 Nothing) (map unitParseError units)
+            forM_
+                ["x", "y", "i", "j"]
+                ( assertEqual "unresolved join output" (Just "column-unknown-source") . targetBlocked
+                    <=< findTarget targets
+                )
         , testCase "JOIN contract: wildcard exposes only the left input" do
             let sql =
                     Join.script Join.filteringSetup (Join.filteringQuery "SEMI")

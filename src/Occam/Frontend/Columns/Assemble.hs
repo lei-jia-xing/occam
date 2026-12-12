@@ -76,7 +76,7 @@ assembleColumnsWith source inputs =
         toView idx input = case input of
             OpaqueUnit stmt -> view stmt Nothing emptyColumnUnit
             AnalyzedUnit stmt sem parsed ->
-                view stmt (Just sem) (analyzeColumnUnit source (Core.stmtRaw stmt) sem parsed)
+                view stmt (Just sem) (analyzeColumnUnit source sem parsed)
             where
                 view stmt = case Core.stmtSpan stmt of
                     Core.Span start end -> UnitView idx start end
