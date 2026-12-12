@@ -1,18 +1,17 @@
 -- | Dialect-aware semantic classification for built-in function calls and niladic built-ins.
 module Occam.Frontend.Semantics.Builtin (
-    classifyBuiltinCall,
-    isPureQuerySafeBuiltin,
+    isUnmodifiedCall,
+    isQuerySafeCallInCtx,
+    isQuerySafeBuiltinName,
     isSpecialFuncQuerySafe,
     isPureDeterministicCallInCtx,
     isSpecialFuncPureDeterministic,
-    isAggregateBuiltinInCtx,
-    isWindowBuiltinInCtx,
     isNiladicBuiltinName,
     isTableGeneratorNameInCtx,
     isExternalIOTableFuncInCtx,
 ) where
 
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.Context (AnalysisContext (..), unquoteNamePart)
 import Occam.Frontend.Span (Located (..))
@@ -30,8 +29,8 @@ import Occam.Parser.Dialect (DialectProfile (..))
 import Occam.Parser.Types (SQLDialect (..))
 
 -- | Classify a parsed AST function name under the current analysis context and @pureTableEnabled@ gate.
-classifyBuiltinCall :: AnalysisContext -> AST.Name -> Maybe BuiltinSemanticClass
-classifyBuiltinCall ctx (AST.Name parts) = case parts of
+classifyBuiltinName :: AnalysisContext -> AST.Name -> Maybe BuiltinSemanticClass
+classifyBuiltinName ctx (AST.Name parts) = case parts of
     [L _ part]
         | ctxPureTableEnabled ctx ->
             lookupBuiltinClass (ctxDialect ctx) Nothing (AST.namePartQuoted part, unquoteNamePart part)
@@ -50,8 +49,8 @@ classifyBuiltinCall ctx (AST.Name parts) = case parts of
     _ -> Nothing
 
 -- | True when a function call is a non-sequence, non-external-IO, non-session-mutating built-in.
-isPureQuerySafeBuiltin :: AnalysisContext -> AST.Name -> Bool
-isPureQuerySafeBuiltin ctx name = case classifyBuiltinCall ctx name of
+isQuerySafeBuiltinName :: AnalysisContext -> AST.Name -> Bool
+isQuerySafeBuiltinName ctx name = case classifyBuiltinName ctx name of
     Just FnPureDeterministic -> True
     Just FnVolatileReadOnly -> True
     Just FnTableGenerator -> True
@@ -59,58 +58,59 @@ isPureQuerySafeBuiltin ctx name = case classifyBuiltinCall ctx name of
 
 -- | True when a special keyword-syntax built-in call introduces no unknown barrier on its own.
 isSpecialFuncQuerySafe :: AnalysisContext -> AST.SpecialFuncCall -> Bool
-isSpecialFuncQuerySafe ctx sc = isPureQuerySafeBuiltin ctx (locValue (AST.specialFuncName sc))
+isSpecialFuncQuerySafe ctx sc = isQuerySafeBuiltinName ctx (locValue (AST.specialFuncName sc))
 
--- | True when a function call is strictly pure-deterministic with valid aggregate/window modifiers (safe in DDL expressions).
+-- | Modifiers that require an aggregate, independently of any OVER clause.
+hasAggregateModifiers :: AST.FunctionCall -> Bool
+hasAggregateModifiers fn =
+    AST.functionDistinct fn
+        || not (null (AST.functionParamArgs fn))
+        || not (null (AST.functionOrderBy fn))
+        || isJust (AST.functionSeparator fn)
+        || isJust (AST.functionLimit fn)
+        || not (null (AST.functionWithinGroup fn))
+        || isJust (AST.functionFilter fn)
+
+{- | Sequence effects and special markers require a plain call, not merely a
+valid aggregate or window. Their name and arity checks stay dialect-specific.
+-}
+isUnmodifiedCall :: AST.FunctionCall -> Bool
+isUnmodifiedCall fn =
+    not (hasAggregateModifiers fn)
+        && isNothing (AST.functionNullTreatment fn)
+        && isNothing (AST.functionOver fn)
+
+validBuiltinModifiers :: AnalysisContext -> AST.FunctionCall -> Bool
+validBuiltinModifiers ctx fn
+    | not needsAggregate && not needsWindow = True
+    | not (ctxPureTableEnabled ctx) = False
+    | otherwise = case AST.nameParts (locValue (AST.functionName fn)) of
+        [L _ name] -> supports Nothing (part name)
+        [L _ schema, L _ name] -> supports (Just (part schema)) (part name)
+        _ -> False
+    where
+        needsAggregate = hasAggregateModifiers fn
+        needsWindow = isJust (AST.functionOver fn)
+        part p = (AST.namePartQuoted p, unquoteNamePart p)
+        supports schema name =
+            (not needsAggregate || isAggregateBuiltin (ctxDialect ctx) schema name)
+                && (not needsWindow || isWindowBuiltin (ctxDialect ctx) schema name)
+
+-- | Query-safe calls may include volatile reads, unlike deterministic DDL expressions.
+isQuerySafeCallInCtx :: AnalysisContext -> AST.FunctionCall -> Bool
+isQuerySafeCallInCtx ctx fn =
+    validBuiltinModifiers ctx fn && isQuerySafeBuiltinName ctx (locValue (AST.functionName fn))
+
+-- | True for a deterministic built-in with compatible aggregate and window modifiers.
 isPureDeterministicCallInCtx :: AnalysisContext -> AST.FunctionCall -> Bool
 isPureDeterministicCallInCtx ctx fn =
-    let fnName = locValue (AST.functionName fn)
-        needsAgg =
-            AST.functionDistinct fn
-                || not (null (AST.functionParamArgs fn))
-                || not (null (AST.functionOrderBy fn))
-                || isJust (AST.functionSeparator fn)
-                || isJust (AST.functionLimit fn)
-                || not (null (AST.functionWithinGroup fn))
-                || isJust (AST.functionFilter fn)
-        needsWin = isJust (AST.functionOver fn)
-        validMods =
-            (not needsAgg || isAggregateBuiltinInCtx ctx fnName)
-                && (not needsWin || isWindowBuiltinInCtx ctx fnName)
-     in validMods && classifyBuiltinCall ctx fnName == Just FnPureDeterministic
+    validBuiltinModifiers ctx fn
+        && classifyBuiltinName ctx (locValue (AST.functionName fn)) == Just FnPureDeterministic
 
 -- | True when a special keyword-syntax built-in is strictly pure-deterministic.
 isSpecialFuncPureDeterministic :: AnalysisContext -> AST.SpecialFuncCall -> Bool
 isSpecialFuncPureDeterministic ctx sc =
-    classifyBuiltinCall ctx (locValue (AST.specialFuncName sc)) == Just FnPureDeterministic
-
--- | True when an unquoted/system-qualified AST name is a built-in aggregate valid with @FILTER@/@WITHIN GROUP@.
-isAggregateBuiltinInCtx :: AnalysisContext -> AST.Name -> Bool
-isAggregateBuiltinInCtx ctx (AST.Name parts)
-    | not (ctxPureTableEnabled ctx) = False
-    | otherwise = case parts of
-        [L _ part] ->
-            isAggregateBuiltin (ctxDialect ctx) Nothing (AST.namePartQuoted part, unquoteNamePart part)
-        [L _ schema, L _ part] ->
-            isAggregateBuiltin
-                (ctxDialect ctx)
-                (Just (AST.namePartQuoted schema, unquoteNamePart schema))
-                (AST.namePartQuoted part, unquoteNamePart part)
-        _ -> False
-
--- | True when an unquoted/system-qualified AST name is an aggregate or window built-in valid with @OVER@.
-isWindowBuiltinInCtx :: AnalysisContext -> AST.Name -> Bool
-isWindowBuiltinInCtx ctx (AST.Name parts)
-    | not (ctxPureTableEnabled ctx) = False
-    | otherwise = case parts of
-        [L _ part] ->
-            isWindowBuiltin (ctxDialect ctx) Nothing (AST.namePartQuoted part, unquoteNamePart part)
-        [L _ schema, L _ part] ->
-            isWindowBuiltin
-                (ctxDialect ctx)
-                (Just (AST.namePartQuoted schema, unquoteNamePart schema))
-                (AST.namePartQuoted part, unquoteNamePart part)
-        _ -> False
+    classifyBuiltinName ctx (locValue (AST.specialFuncName sc)) == Just FnPureDeterministic
 
 -- | True when an unquoted single-part identifier is a dialect-scoped niladic SQL built-in keyword.
 isNiladicBuiltinName :: AnalysisContext -> AST.NamePart -> Bool

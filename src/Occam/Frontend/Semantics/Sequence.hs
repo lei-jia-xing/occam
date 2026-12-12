@@ -12,7 +12,6 @@ module Occam.Frontend.Semantics.Sequence (
 ) where
 
 import Data.List (unsnoc)
-import Data.Maybe (isJust)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -30,11 +29,11 @@ import Occam.Frontend.Context (
     unquoteNamePart,
  )
 import Occam.Frontend.Semantics.Builtin (
-    isAggregateBuiltinInCtx,
     isNiladicBuiltinName,
-    isPureQuerySafeBuiltin,
+    isQuerySafeBuiltinName,
+    isQuerySafeCallInCtx,
     isSpecialFuncQuerySafe,
-    isWindowBuiltinInCtx,
+    isUnmodifiedCall,
  )
 import Occam.Frontend.Semantics.Pure (
     decodeStringLiteral,
@@ -134,17 +133,7 @@ sequenceFunctionEffect dialect pureEnabled rules fn = do
             "currval" -> length args == 1
             "setval" -> length args `elem` [2, 3]
             _ -> False
-        hasDisallowedModifiers =
-            AST.functionDistinct fn
-                || not (null (AST.functionParamArgs fn))
-                || not (null (AST.functionOrderBy fn))
-                || isJust (AST.functionSeparator fn)
-                || isJust (AST.functionLimit fn)
-                || not (null (AST.functionWithinGroup fn))
-                || isJust (AST.functionFilter fn)
-                || isJust (AST.functionNullTreatment fn)
-                || isJust (AST.functionOver fn)
-    if not isBuiltin || hasDisallowedModifiers || not validArity
+    if not isBuiltin || not (isUnmodifiedCall fn) || not validArity
         then Just SeqUnknown
         else case args of
             L _ (AST.FunctionArgExpr (L _ argExpr)) : _ ->
@@ -175,21 +164,7 @@ recordSequenceExpr ctx sp expr st = case sequenceExprEffect ctx expr of
     Nothing -> case expr of
         AST.ExprCall (L _ fn) ->
             let isCount = isUnconditionalCountExpr ctx expr (ctxPureTableEnabled ctx)
-                fnName = locValue (AST.functionName fn)
-                needsAgg =
-                    AST.functionDistinct fn
-                        || not (null (AST.functionParamArgs fn))
-                        || not (null (AST.functionOrderBy fn))
-                        || isJust (AST.functionSeparator fn)
-                        || isJust (AST.functionLimit fn)
-                        || not (null (AST.functionWithinGroup fn))
-                        || isJust (AST.functionFilter fn)
-                needsWin = isJust (AST.functionOver fn)
-                validMods =
-                    (not needsAgg || isAggregateBuiltinInCtx ctx fnName)
-                        && (not needsWin || isWindowBuiltinInCtx ctx fnName)
-                isSafeBuiltin = validMods && isPureQuerySafeBuiltin ctx fnName
-                ignored = isCount || isSafeBuiltin || inIgnoredFunctionRoot (seqIgnoredRoots st) sp
+                ignored = isCount || isQuerySafeCallInCtx ctx fn || inIgnoredFunctionRoot (seqIgnoredRoots st) sp
              in if ignored then st else st {seqUnknown = True}
         AST.ExprSpecialFunc sc ->
             let ignored =
@@ -197,7 +172,7 @@ recordSequenceExpr ctx sp expr st = case sequenceExprEffect ctx expr of
              in if ignored then st else st {seqUnknown = True}
         AST.ExprColumn (L _ (AST.Name [L _ part]))
             | isNiladicBuiltinName ctx part
-            , not (isPureQuerySafeBuiltin ctx (AST.Name [L sp part]))
+            , not (isQuerySafeBuiltinName ctx (AST.Name [L sp part]))
             , not (inIgnoredFunctionRoot (seqIgnoredRoots st) sp) ->
                 st {seqUnknown = True}
         _ -> st

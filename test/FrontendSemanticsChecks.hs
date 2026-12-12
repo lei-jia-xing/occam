@@ -368,6 +368,28 @@ sequenceAndPureTableTests =
             fSet <- parseSingleFacts PostgreSQL "SELECT pg_catalog.setval('s', 42, true);"
             assertEqual "setval no barriers" [] (factBarriers fSet)
             assertEqual "setval write" [SequenceWrite (plainRef [Ident "s"]) False] (seqWrites fSet)
+        , testCase "Aggregate and window modifiers require the matching built-in" do
+            aggregate <-
+                parseSingleFacts PostgreSQL "SELECT pg_catalog.sum(a) FILTER (WHERE b > 0) OVER () FROM t;"
+            assertEqual "qualified filtered window" [] (factBarriers aggregate)
+            assertEqual "argument and filter" [[Ident "a", Ident "b"]] (map readColumns (readFacts aggregate))
+            window <- parseSingleFacts PostgreSQL "SELECT row_number() OVER () FROM t;"
+            assertEqual "non-aggregate window" [] (factBarriers window)
+            forM_
+                [ "SELECT pg_catalog.abs(a) OVER () FROM t;"
+                , "SELECT pg_catalog.nextval('s') OVER ();"
+                , "SELECT pg_catalog.nextval(DISTINCT 's');"
+                , "SELECT pg_catalog.nextval('s') FILTER (WHERE true);"
+                ]
+                \sql -> do
+                    facts <- parseSingleFacts PostgreSQL sql
+                    assertEqual "not a plain sequence write" [] (seqWrites facts)
+                    assertBool
+                        ("expected global barrier: " <> BSC.unpack sql)
+                        ( any
+                            (\b -> barrierScope b == GlobalScope && barrierReason b == UnknownStatementBarrier)
+                            (factBarriers facts)
+                        )
         , testCase "unqualified nextval fences conservatively on PostgreSQL" do
             facts <- parseSingleFacts PostgreSQL "SELECT nextval('s');"
             assertEqual "no sequence writes" [] (seqWrites facts)
