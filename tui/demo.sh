@@ -12,5 +12,5 @@ export OCCAM_BIN
 tui_bin="$(cabal list-bin "${cabal_options[@]}" exe:occam-tui)"
 
 exec "$tui_bin" run --save-trace "$build_dir/demo.jsonl" -- \
-  tui/demo.sql --dialect sqlite --result-oracle --intra-statement --jobs 4 \
+  tui/demo.sql --dialect sqlite --result-oracle --scope syntax --jobs 4 \
   --quiet --out "$build_dir/demo.min.sql"

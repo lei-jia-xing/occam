@@ -32,7 +32,7 @@ FLAMEGRAPH_SQL ?= benchmarks/corpus/06_views_and_aggregates.sql
 flamegraph:
 	cabal build exe:occam --builddir="$(FLAMEGRAPH_DIR)" --enable-profiling --profiling-detail=none --library-profiling-detail=toplevel-functions
 	@bin=$$(cabal list-bin exe:occam --builddir="$(FLAMEGRAPH_DIR)" --enable-profiling) && \
-		"$$bin" "$(FLAMEGRAPH_SQL)" --dialect sqlite --result-oracle --jobs 1 --intra-statement --quiet \
+		"$$bin" "$(FLAMEGRAPH_SQL)" --dialect sqlite --result-oracle --jobs 1 --scope syntax --quiet \
 			--out /dev/null --stats "$(FLAMEGRAPH_DIR)/stats.json" \
 			+RTS -N1 -pj "-po$(abspath $(FLAMEGRAPH_DIR))/occam" -RTS
 	@printf 'Open %s in https://www.speedscope.app/ (Left Heavy view).\n' "$(FLAMEGRAPH_DIR)/occam.prof"

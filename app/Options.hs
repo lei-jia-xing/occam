@@ -18,7 +18,6 @@ module Options (
     isExplicit,
     logFormatName,
     parseColorMode,
-    parseColumnMode,
     parseConfigPatch,
     parseDumpDepsMode,
     parseLogFormat,
@@ -123,7 +122,6 @@ logFormatName FormatJSON = "json"
 data Action
     = ActionCompletion !ShellType
     | ActionListDialects
-    | ActionListColumnModes
     | ActionListStrategies
     | ActionPrintDefaults
     | ActionNormal !RawOptions
@@ -167,7 +165,7 @@ parseStatementOrder s = case map toLower s of
     _ ->
         Left (ConfigParseError "Expected ranked, byte-weighted, complement-first, subset-first, or bisect")
 
--- | Parse a CLI @--column-mode@ string (@off@ or @atomic@).
+-- | Parse the JSON @column_mode@ string (@off@ or @atomic@).
 parseColumnMode :: String -> Either ConfigError ColumnMode
 parseColumnMode s = case map toLower s of
     "off" -> Right ColumnOff
@@ -661,7 +659,7 @@ validateStrategyConflicts RawOptions {..} = case rawStrategy of
                 )
             ,
                 ( enabled rawIntraStatement
-                , "--intra-statement conflicts with --strategy ddmin-only (intra-statement rewrites are disabled in ddmin-only mode)"
+                , "--scope conflicts with --strategy ddmin-only (use --scope statements)"
                 )
             ,
                 ( enabled rawAstBatching
@@ -685,7 +683,7 @@ validateStrategyConflicts RawOptions {..} = case rawStrategy of
         when (strategy == StrategyAuditOnly) $
             mapM_
                 (\(flag, spec) -> when (enabled spec) $ Left (conflict flag))
-                [("--intra-statement", rawIntraStatement), ("--ast-batching", rawAstBatching)]
+                [("--scope", rawIntraStatement), ("--ast-batching", rawAstBatching)]
         when (isExplicit rawStatementOrder) $
             Left (conflict "--statement-order")
     _ -> pure ()
@@ -697,7 +695,7 @@ requireIntraFlag intra flag spec =
     when (isExplicit spec && getSpecified spec && not intra) $
         Left
             ( ConfigRequiresIntra
-                (T.pack (flag ++ " requires --intra-statement to be enabled (add '--intra-statement')"))
+                (T.pack (flag ++ " requires --scope syntax or --scope syntax+columns"))
             )
 
 validateNumericBounds :: Double -> Int -> Maybe Double -> Maybe Int -> Either ConfigError ()

@@ -13,7 +13,7 @@ import Data.Text qualified as T
 import Occam qualified
 
 import Occam.Parser (dialectName)
-import Occam.Reducer (ColumnMode, ConfigError (..), StatementSearchPolicy, configErrorMessage)
+import Occam.Reducer (ColumnMode (..), ConfigError (..), StatementSearchPolicy, configErrorMessage)
 import Options (
     Action (..),
     DumpDepsMode,
@@ -23,7 +23,6 @@ import Options (
     defaultRawOptions,
     getSpecified,
     parseColorMode,
-    parseColumnMode,
     parseDumpDepsMode,
     parseLogFormat,
     parseLogLevel,
@@ -77,11 +76,6 @@ actionParser =
                 <> help "List SQL dialects"
             )
         <|> flag'
-            ActionListColumnModes
-            ( long "list-column-modes"
-                <> help "List column reduction modes"
-            )
-        <|> flag'
             ActionListStrategies
             ( long "list-strategies"
                 <> help "List reduction strategies"
@@ -101,9 +95,12 @@ actionParser =
                     )
             )
 
--- | Top-level @optparse-applicative@ parser for @--completion@ or normal reduction options.
+-- | One explicit scope overrides both JSON settings; omission leaves the profile intact.
 rawOptionsParser :: Parser RawOptions
-rawOptionsParser =
+rawOptionsParser = baseOptionsParser <**> scopeParser
+
+baseOptionsParser :: Parser RawOptions
+baseOptionsParser =
     RawOptions
         <$> strArgument
             ( metavar "INPUT.sql"
@@ -251,18 +248,14 @@ rawOptionsParser =
             "no-closure"
             "dependency closure (default: on; full strategy only)"
             (getSpecified (rawClosure defaultRawOptions))
-        <*> toggleSpecified
-            "intra-statement"
-            "no-intra-statement"
-            "intra-statement reductions (default: off)"
-            (getSpecified (rawIntraStatement defaultRawOptions))
+        <*> pure (rawIntraStatement defaultRawOptions)
         <*> statementOrderParser
         <*> toggleSpecified
             "ast-batching"
             "no-ast-batching"
-            "independent AST edit batching (default: off; requires --intra-statement)"
+            "independent AST edit batching (default: off; requires syntax or syntax+columns scope)"
             (getSpecified (rawAstBatching defaultRawOptions))
-        <*> columnModeParser
+        <*> pure (rawColumnMode defaultRawOptions)
         <*> toggleSpecified
             "unrestricted"
             "no-unrestricted"
@@ -365,16 +358,26 @@ strategyParser =
         )
         <|> pure (rawStrategy defaultRawOptions)
 
-columnModeParser :: Parser (Specified ColumnMode)
-columnModeParser =
+-- | These are cumulative permissions, not separate reduction strategies.
+scopeParser :: Parser (RawOptions -> RawOptions)
+scopeParser =
     option
-        (Explicit <$> eitherReader (configReader parseColumnMode))
-        ( long "column-mode"
-            <> metavar "MODE"
-            <> help "off (default). Atomic bundles need --intra-statement."
-            <> completeWith ["off", "atomic"]
+        (eitherReader readScope)
+        ( long "scope"
+            <> metavar "LEVEL"
+            <> help
+                "statements (default), syntax (also rewrite statements), syntax+columns (also drop linked columns)"
+            <> completeWith (map fst levels)
         )
-        <|> pure (rawColumnMode defaultRawOptions)
+        <|> pure id
+    where
+        levels =
+            [ ("statements", set False ColumnOff)
+            , ("syntax", set True ColumnOff)
+            , ("syntax+columns", set True ColumnAtomic)
+            ]
+        set syntax columns opts = opts {rawIntraStatement = Explicit syntax, rawColumnMode = Explicit columns}
+        readScope name = maybe (Left "Expected statements, syntax, or syntax+columns") Right (lookup name levels)
 
 parseJobs :: String -> Either String Int
 parseJobs s = case reads s of
@@ -417,7 +420,8 @@ quickHelp =
         , "  -j, --jobs N          Concurrent oracle runs (default: 1)"
         , "  --timeout SECONDS     Per oracle run (default: 10)"
         , "  --budget SECONDS      Total time; exit 124 keeps the last checkpoint"
-        , "  --intra-statement     Also simplify SQL within statements"
+        , "  --scope LEVEL         statements (default), syntax or syntax+columns"
+        , "                        Each level includes the previous one."
         , ""
         , "Example: occam case.sql -d sqlite --result-oracle -o small.sql"
         , "See --list-dialects for dialects or --help-all for every option."

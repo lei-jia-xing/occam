@@ -151,7 +151,7 @@ configErrorMessage = \case
     ConfigMutuallyExclusive msg -> msg
     ConfigStrategyConflict msg -> msg
     ConfigRequiresIntra msg -> msg
-    ConfigColumnModeRequiresIntra -> "column-mode requires --intra-statement"
+    ConfigColumnModeRequiresIntra -> "column_mode atomic requires intra_statement: true"
     ConfigNumericBounds msg -> msg
     ConfigParseError msg -> msg
     ConfigOther msg -> msg

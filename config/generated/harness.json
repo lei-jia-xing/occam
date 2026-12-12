@@ -221,7 +221,8 @@
       "cli_flags": [
         "--strategy",
         "full",
-        "--no-intra-statement",
+        "--scope",
+        "statements",
         "--statement-order",
         "bisect",
         "--unrestricted"
@@ -239,11 +240,10 @@
       "cli_flags": [
         "--strategy",
         "full",
-        "--intra-statement",
+        "--scope",
+        "syntax",
         "--statement-order",
         "bisect",
-        "--column-mode",
-        "off",
         "--unrestricted"
       ],
       "config": {
@@ -260,11 +260,10 @@
       "cli_flags": [
         "--strategy",
         "full",
-        "--intra-statement",
+        "--scope",
+        "syntax+columns",
         "--statement-order",
         "bisect",
-        "--column-mode",
-        "atomic",
         "--unrestricted"
       ],
       "config": {
