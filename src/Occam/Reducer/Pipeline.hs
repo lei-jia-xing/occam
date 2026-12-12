@@ -26,7 +26,6 @@ import Occam.Core.Semantics (SessionInit)
 import Occam.Core.Types (
     ResultStatement,
     ResultTrace,
-    Statement,
     traceResultStatement,
  )
 import Occam.Dependency (DependencyGraph (..))
@@ -52,7 +51,7 @@ import Occam.Reducer.Config (
  )
 import Occam.Reducer.DDMin (statementDdminWithCert)
 import Occam.Reducer.Groups (proposeGroupDeletionsWithAnalysis)
-import Occam.Reducer.Slice (sliceWithAnalysis)
+import Occam.Reducer.Slice (SliceResult (..), sliceWithAnalysis)
 import Occam.Reducer.Support (
     SQLAnalysis (..),
     StatementParser,
@@ -199,130 +198,97 @@ reduceIterationWithEvidence env initialSQL priorEvidence priorFullFixedPoint = d
             (out, ev) <- runInterleaveStages env priorEvidence fallback
             pure (out, ev, out == sliced)
 
+-- Keep every proposal's graph, observed result and certificate with the bytes
+-- they describe. Only the transaction projection crosses a successful slice.
+data ProposalInput = ProposalInput
+    { proposalSQL :: !ByteString
+    , proposalAnalysis :: !SQLAnalysis
+    , proposalResult :: !(Maybe ResultStatement)
+    , proposalCert :: !EarlyRejectCertifier
+    }
+
+data ProposalPhase = InitialInput | AcceptedSlice
+
+prepareProposalInput :: IterationEnv -> ProposalPhase -> ByteString -> IO ProposalInput
+prepareProposalInput env phase sql = do
+    static <- iterAnalyze env sql
+    observed <- iterObserveResult env sql
+    let result = evidenceResultStatement <$> observed
+        trace = observed >>= evidenceResultTrace
+    analysis <- case phase of
+        InitialInput -> do
+            let refined = maybe static (\tr -> refineRuntimeAnalysis sql tr static) trace
+            tracePipelineAnalysis env sql static refined result
+            pure refined
+        AcceptedSlice -> do
+            -- Post-slice groups use the newly parsed graph. Closure performs
+            -- its own runtime refinement if these bytes survive the groups.
+            recordResultEvidence (poolTrace (iterPool env)) sql result
+            pure static
+    cert <-
+        buildCertifierTracked
+            (reductionEarlyReject (iterConfig env))
+            (iterTracker env)
+            sql
+            (analyzedUnits analysis)
+            trace
+    pure (ProposalInput sql analysis result cert)
+
 runSlicingAndGroupsPhase ::
     IterationEnv -> ByteString -> Maybe ReductionEvidence -> IO (ByteString, Maybe SQLAnalysis)
 runSlicingAndGroupsPhase env initialSQL priorEvidence
     | reductionSlicing config =
         timedReductionStage (iterReporter env) (iterLogger env) StageSlicing initialSQL do
-            staticAnalysis <- iterAnalyze env initialSQL
-            observed <- iterObserveResult env initialSQL
-            let observedStmt = fmap evidenceResultStatement observed
-                observedTrace = observed >>= evidenceResultTrace
-                analysis =
-                    maybe staticAnalysis (\trace -> refineRuntimeAnalysis initialSQL trace staticAnalysis) observedTrace
-            tracePipelineAnalysis env initialSQL staticAnalysis analysis observedStmt
-            sliceCert <-
-                buildCertifierTracked
-                    (reductionEarlyReject config)
-                    (iterTracker env)
-                    initialSQL
-                    (analyzedUnits analysis)
-                    observedTrace
-            (afterSlice, sliceAnalysis, sliceRetained) <-
+            original <- prepareProposalInput env InitialInput initialSQL
+            let analysis = proposalAnalysis original
+            slice <-
                 sliceWithAnalysis
                     (reductionUnrestricted config)
                     (iterTracker env)
-                    sliceCert
+                    (proposalCert original)
                     (iterLogger env)
                     (iterPool env)
                     analysis
-                    observedStmt
+                    (proposalResult original)
                     initialSQL
-            if reductionGroupProposals config && not (sameEvidenceBytes afterSlice priorEvidence)
-                then
-                    runGroupProposalsAfterSlice
-                        env
-                        analysis
-                        observed
-                        sliceCert
-                        initialSQL
-                        afterSlice
-                        sliceAnalysis
-                        sliceRetained
-                else pure (afterSlice, sliceAnalysis)
-    | reductionGroupProposals config
-    , reductionClosure config
-    , not (sameEvidenceBytes initialSQL priorEvidence) = do
-        staticAnalysis <- iterAnalyze env initialSQL
-        observed <- iterObserveResult env initialSQL
-        let observedTrace = observed >>= evidenceResultTrace
-            analysis =
-                maybe staticAnalysis (\trace -> refineRuntimeAnalysis initialSQL trace staticAnalysis) observedTrace
-        tracePipelineAnalysis env initialSQL staticAnalysis analysis (fmap evidenceResultStatement observed)
-        groupCert <-
-            buildCertifierTracked
-                (reductionEarlyReject config)
-                (iterTracker env)
-                initialSQL
-                (analyzedUnits analysis)
-                observedTrace
-        afterGroups <-
-            proposeGroupDeletionsWithAnalysis
-                (iterTracker env)
-                groupCert
-                (iterLogger env)
-                (iterPool env)
-                analysis
-                (fmap evidenceResultStatement observed)
-                []
-                initialSQL
-        pure (afterGroups, if afterGroups == initialSQL then Just analysis else Nothing)
+            case slice of
+                SliceUnchanged
+                    | shouldGroup initialSQL -> do
+                        recordResultEvidence (poolTrace (iterPool env)) initialSQL (proposalResult original)
+                        runGroups original []
+                    | otherwise -> pure (initialSQL, Just analysis)
+                SliceReduced sql retained
+                    | shouldGroup sql -> do
+                        current <- prepareProposalInput env AcceptedSlice sql
+                        let blocks =
+                                projectTransactionBlocks
+                                    (analyzedStatements analysis)
+                                    (analyzedGraph analysis)
+                                    (proposalResult original)
+                                    retained
+                                    (analyzedStatements (proposalAnalysis current))
+                        runGroups current blocks
+                    | otherwise -> pure (sql, Nothing)
+    | reductionClosure config && shouldGroup initialSQL = do
+        original <- prepareProposalInput env InitialInput initialSQL
+        runGroups original []
     | otherwise = pure (initialSQL, Nothing)
     where
         config = iterConfig env
+        shouldGroup sql = reductionGroupProposals config && not (sameEvidenceBytes sql priorEvidence)
 
-runGroupProposalsAfterSlice ::
-    IterationEnv ->
-    SQLAnalysis ->
-    Maybe ObservedResultEvidence ->
-    EarlyRejectCertifier ->
-    ByteString ->
-    ByteString ->
-    Maybe SQLAnalysis ->
-    Maybe [Statement] ->
-    IO (ByteString, Maybe SQLAnalysis)
-runGroupProposalsAfterSlice env analysis observed sliceCert initialSQL afterSlice sliceAnalysis sliceRetained = do
-    groupAnalysis <- maybe (iterAnalyze env afterSlice) pure sliceAnalysis
-    let observedStmt = fmap evidenceResultStatement observed
-        extraTxBlocks = case sliceRetained of
-            Just retained
-                | afterSlice /= initialSQL ->
-                    projectTransactionBlocks
-                        (analyzedStatements analysis)
-                        (analyzedGraph analysis)
-                        observedStmt
-                        retained
-                        (analyzedStatements groupAnalysis)
-            _ -> []
-    groupObserved <-
-        if afterSlice == initialSQL
-            then pure observed
-            else iterObserveResult env afterSlice
-    recordResultEvidence
-        (poolTrace (iterPool env))
-        afterSlice
-        (fmap evidenceResultStatement groupObserved)
-    groupCert <-
-        if afterSlice == initialSQL
-            then pure sliceCert
-            else
-                buildCertifierTracked
-                    (reductionEarlyReject (iterConfig env))
+        runGroups ProposalInput {..} blocks = do
+            out <-
+                proposeGroupDeletionsWithAnalysis
                     (iterTracker env)
-                    afterSlice
-                    (analyzedUnits groupAnalysis)
-                    (groupObserved >>= evidenceResultTrace)
-    afterGroups <-
-        proposeGroupDeletionsWithAnalysis
-            (iterTracker env)
-            groupCert
-            (iterLogger env)
-            (iterPool env)
-            groupAnalysis
-            (fmap evidenceResultStatement groupObserved)
-            extraTxBlocks
-            afterSlice
-    pure (afterGroups, if afterGroups == afterSlice then Just groupAnalysis else Nothing)
+                    proposalCert
+                    (iterLogger env)
+                    (iterPool env)
+                    proposalAnalysis
+                    proposalResult
+                    blocks
+                    proposalSQL
+            pure (out, if out == proposalSQL then Just proposalAnalysis else Nothing)
 
 runPrimaryStatementSearch ::
     IterationEnv ->

@@ -181,6 +181,29 @@ checks =
             "the first candidate is the backward slice of the result statement"
             [sql, expected]
             (take 2 attempted)
+    , testCase "Group proposals reuse result evidence only for the same SQL" $ do
+        let original = "CREATE TABLE noise (x INT);SELECT 42;"
+            sliced = "SELECT 42;"
+            run slicing expected lookups = do
+                observed <- newIORef []
+                let locate bytes = do
+                        modifyIORef' observed (bytes :)
+                        pure (Just (if bytes == original then ResultStatement 2 1 else ResultStatement 1 0))
+                    config =
+                        (defaultReductionConfigFor SQLite)
+                            { reductionSlicing = slicing
+                            , reductionEarlyReject = False
+                            , reductionAudit = False
+                            }
+                pool <- predicatePool (\bytes -> bytes == original || bytes == expected)
+                ReductionResult reduced _ <-
+                    reduceSQLWithResultSlicing locate (const (pure ())) config nullLogger pool original
+                assertEqual "reduced SQL" expected reduced
+                assertEqual "result lookups in order" lookups . reverse =<< readIORef observed
+        run False original [original]
+        run True original [original]
+        -- Reobserve the accepted slice for groups, then start a fresh iteration.
+        run True sliced [original, sliced, sliced]
     , testCase "A relaxed global slice requires oracle acceptance" $ do
         let sql = "CREATE TABLE noise (x INT);SELECT frobnicate(1);"
             proposal = "SELECT frobnicate(1);"
