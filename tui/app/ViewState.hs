@@ -24,6 +24,7 @@ module ViewState (
     openRelationPreview,
     moveRelation,
     followRelation,
+    backRelation,
     statementRelations,
     followEnd,
     pausePlayback,
@@ -105,11 +106,15 @@ data RelationPreview = RelationPreview
     , previewChanges :: !(Text, [StatementRef])
     , previewCenter :: !(Maybe StatementId)
     , previewSelection :: !StatementId
+    , previewContext :: !Text
+    , previewTrail :: ![(Maybe StatementId, StatementId, (Int, Int))]
+    -- ^ Previous center, highlighted statement and SQL scroll.
     }
 
 data StatementRelations = StatementRelations
     { relationSource :: !TraceSnapshot
     , relationSlice :: !(Maybe SliceRetention)
+    , relationContext :: !Text
     , relationCenter :: !(Maybe StatementId)
     , relationSelected :: !StatementRef
     , relationGroups :: ![(Text, [StatementRef])]
@@ -659,9 +664,9 @@ openRelationPreview state = case prepared of
                     pure evidence
                 changes@(_, affected) = case (candidatePatch <$> snd source, slice) of
                     (Just (PatchStatementDeletions ids), _) ->
-                        ("Removed", selectStatementIds (statementIds ids) statements)
+                        ("Deletion targets", selectStatementIds (statementIds ids) statements)
                     (Just patch@PatchSpanEdits {}, _) ->
-                        ("Changed", either (const []) (affectedStatements statements) (tracePatchEdits snapshot patch))
+                        ("Edit targets", either (const []) (affectedStatements statements) (tracePatchEdits snapshot patch))
                     (_, Just evidence) ->
                         ( "Outside slice"
                         , filter (\(sid, _) -> IntSet.notMember (unStatementId sid) (sliceKept evidence)) statements
@@ -673,7 +678,16 @@ openRelationPreview state = case prepared of
                         [only] -> Just only
                         _ -> Nothing
             selected <- center <|> listToMaybe (affected ++ statements)
-            pure (RelationPreview snapshot slice changes (fst <$> center) (fst selected))
+            let context = case snd source of
+                    Just candidate ->
+                        let status = case traceEvent (record frame) of
+                                TraceIncumbentChanged {} -> "accepted"
+                                _ -> maybe "" decision (candidateFor frame)
+                         in "before candidate #" <> showText (candidateId candidate) <> " · " <> status
+                    Nothing
+                        | Just (snapshotId snapshot) == incumbent (world frame) -> "best SQL"
+                        | otherwise -> "snapshot #" <> showText (snapshotId snapshot)
+            pure (RelationPreview snapshot slice changes (fst <$> center) (fst selected) context [])
 
 -- Both spans and validated edits are ordered by source offset.
 affectedStatements :: [StatementRef] -> [TraceEdit] -> [StatementRef]
@@ -713,12 +727,13 @@ statementRelations state = do
                     hidden = statementIds (sid : map fst changes)
                     adjacent ids = selectStatementIds (statementIds ids `IntSet.difference` hidden) statements
                  in group "Used by" (adjacent directUsers)
-                        ++ [("", [center])]
+                        ++ [("Focus", [center])]
                         ++ group changeLabel changes
                         ++ group "Requires" (adjacent directRequirements)
         visible = concatMap snd groups
     selected <- find ((== previewSelection preview) . fst) visible <|> listToMaybe visible
-    pure (StatementRelations snapshot slice (previewCenter preview) selected groups)
+    pure
+        (StatementRelations snapshot slice (previewContext preview) (previewCenter preview) selected groups)
 
 moveRelation :: Int -> ViewState -> ViewState
 moveRelation amount state = fromMaybe state $ do
@@ -729,10 +744,23 @@ moveRelation amount state = fromMaybe state $ do
     pure state {relationPreview = Just preview {previewSelection = next}}
 
 followRelation :: ViewState -> ViewState
-followRelation state =
-    state {relationPreview = activate <$> relationPreview state}
-    where
-        activate preview = preview {previewCenter = Just (previewSelection preview)}
+followRelation state = case relationPreview state of
+    Just preview
+        | let selected = previewSelection preview
+        , previewCenter preview /= Just selected ->
+            let entry = (previewCenter preview, selected, relationScroll state)
+                next = preview {previewCenter = Just selected, previewTrail = entry : previewTrail preview}
+             in state {relationPreview = Just next, relationScroll = (0, 0)}
+    _ -> state
+
+-- | Retrace one edge, including a jump from a multi-statement list. At the root, exit.
+backRelation :: ViewState -> ViewState
+backRelation state = case relationPreview state of
+    Just preview
+        | (center, selected, offset) : rest <- previewTrail preview ->
+            let previous = preview {previewCenter = center, previewSelection = selected, previewTrail = rest}
+             in state {relationPreview = Just previous, relationScroll = offset}
+    _ -> state {relationPreview = Nothing}
 
 shiftStatement :: Int -> [StatementRef] -> StatementId -> StatementId
 shiftStatement amount statements selected = fromMaybe selected $ do
