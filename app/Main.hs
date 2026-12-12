@@ -2,7 +2,7 @@
 module Main (main) where
 
 import Completion (generateCompletion)
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Data.Aeson (encode, object, (.=))
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BSL
@@ -30,7 +30,7 @@ import Options.Applicative (
     overFailure,
  )
 import Options.Applicative.Help (ParserHelp (helpUsage), isEmpty, stringChunk)
-import Options.Parser (optsInfo)
+import Options.Parser (optsInfo, quickHelp, usage)
 import Runner (runOccam)
 import System.Environment (getArgs)
 import System.Exit (ExitCode (..), exitSuccess, exitWith)
@@ -41,6 +41,9 @@ import System.IO.Error (tryIOError)
 main :: IO ()
 main = do
     args <- getArgs
+    when (null args) $ do
+        hPutStrLn stderr quickHelp
+        exitWith (ExitFailure 2)
     action' <- handleParseResult (overFailure compactUsage (execParserPure defaultPrefs optsInfo args))
     runAction action'
     where
@@ -48,9 +51,7 @@ main = do
             | isEmpty (helpUsage helpText) = helpText
             | otherwise =
                 helpText
-                    { helpUsage =
-                        stringChunk
-                            "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle | --explain-slice ROOT:STATEMENT | --dump-deps[=reduced|full] [--root STATEMENT]) [OPTIONS]"
+                    { helpUsage = stringChunk (usage ++ "\nRun occam --help for a quick guide.")
                     }
 
 runAction :: Action -> IO ()

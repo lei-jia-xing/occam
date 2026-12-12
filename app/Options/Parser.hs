@@ -2,6 +2,8 @@
 module Options.Parser (
     actionParser,
     optsInfo,
+    usage,
+    quickHelp,
     rawOptionsParser,
 ) where
 
@@ -14,7 +16,7 @@ import Occam.Parser (dialectName)
 import Occam.Reducer (ColumnMode, ConfigError (..), StatementSearchPolicy, configErrorMessage)
 import Options (
     Action (..),
-    DumpDepsMode (..),
+    DumpDepsMode,
     RawOptions (..),
     ReductionStrategy (..),
     Specified (..),
@@ -32,17 +34,19 @@ import Options (
 import Options.Applicative (
     Mod,
     OptionFields,
+    ParseError (ShowHelpText),
     Parser,
     ParserInfo,
     ReadM,
+    abortOption,
     action,
     auto,
     completeWith,
     eitherReader,
+    failureCode,
     flag',
     fullDesc,
     help,
-    helper,
     info,
     infoOption,
     internal,
@@ -57,9 +61,7 @@ import Options.Applicative (
     (<**>),
  )
 
-{- | Top-level parser choosing between info subcommands (@--list-*@) and normal reduction options.
-| Adapt a 'ConfigError'-returning parser to optparse-applicative's 'String'-based reader.
--}
+-- | Adapt a 'ConfigError'-returning parser to optparse-applicative's 'String'-based reader.
 configReader :: (String -> Either ConfigError a) -> String -> Either String a
 configReader f s =
     case f s of
@@ -136,7 +138,7 @@ rawOptionsParser =
             "in-place"
             "no-in-place"
             (Just 'i')
-            "Replace input after validation. Keep a .bak backup."
+            "Replace input and keep a .bak backup. On budget exhaustion this can write an unvalidated checkpoint."
             "Disable in-place replacement"
             (getSpecified (rawInPlace defaultRawOptions))
         <*> optional
@@ -307,24 +309,17 @@ rawOptionsParser =
                 )
             )
 
-{- | @--dump-deps@ bare means the reduced graph; @--dump-deps=full@ or
-@--dump-deps=reduced@ selects the edge fidelity explicitly.
--}
+-- | An explicit mode keeps the next word unambiguous, including before INPUT.sql.
 dumpDepsParser :: Parser (Maybe DumpDepsMode)
 dumpDepsParser =
-    (Just <$> flag' DumpReduced flagMods)
-        <|> (Just <$> option (eitherReader (configReader parseDumpDepsMode)) optionMods)
-        <|> pure Nothing
-    where
-        optionMods =
-            long "dump-deps"
+    optional $
+        option
+            (eitherReader (configReader parseDumpDepsMode))
+            ( long "dump-deps"
                 <> metavar "reduced|full"
-                <> help
-                    "Write the static dependency graph to stdout as Graphviz DOT (reduced edges by default, full for every edge); run no oracle"
+                <> help "Write Graphviz DOT without running SQL. Use reduced for reachability or full for every edge."
                 <> completeWith ["reduced", "full"]
-        flagMods =
-            long "dump-deps"
-                <> internal
+            )
 
 optionSpecified :: ReadM a -> Mod OptionFields (Specified a) -> Specified a -> Parser (Specified a)
 optionSpecified reader mods def = option (Explicit <$> reader) mods <|> pure def
@@ -398,7 +393,41 @@ versionOption =
             <> help "Show version information"
         )
 
--- | Top-level CLI 'ParserInfo' including help banner, version flag, and action parser.
+-- | Keep the same invocation on the first line of the guide and on parse errors.
+usage :: String
+usage = "Usage: occam INPUT.sql -d DIALECT ACTION [OPTIONS]"
+
+-- | A first run should fit on one screen. The parser owns the full reference.
+quickHelp :: String
+quickHelp =
+    unlines
+        [ usage
+        , "Use - for stdin. Reduced SQL goes to stdout unless you choose a file."
+        , ""
+        , "Reduce (choose one):"
+        , "  --result-oracle       Keep the last result set (SQLite or DuckDB)"
+        , "  -c, --oracle COMMAND  Feed SQL to COMMAND on stdin; exit 0 keeps it"
+        , ""
+        , "Inspect instead (no SQL execution):"
+        , "  --explain-slice 7:5   Why does statement 7 depend on 5? IDs start at 1"
+        , "  --dump-deps reduced   Graphviz DOT; full keeps all edges, --root ID to slice"
+        , ""
+        , "Common options:"
+        , "  -o, --out FILE        Write reduced SQL to FILE"
+        , "  -j, --jobs N          Concurrent oracle runs (default: 1)"
+        , "  --timeout SECONDS     Per oracle run (default: 10)"
+        , "  --budget SECONDS      Total time; exit 124 keeps the last checkpoint"
+        , "  --intra-statement     Also simplify SQL within statements"
+        , ""
+        , "Example: occam case.sql -d sqlite --result-oracle -o small.sql"
+        , "See --list-dialects for dialects or --help-all for every option."
+        ]
+
 optsInfo :: ParserInfo Action
 optsInfo =
-    info (actionParser <**> versionOption <**> helper) fullDesc
+    info
+        (actionParser <**> versionOption <**> guide <**> reference)
+        (fullDesc <> failureCode 2)
+    where
+        guide = infoOption quickHelp (short 'h' <> long "help" <> help "Show the quick guide")
+        reference = abortOption (ShowHelpText Nothing) (long "help-all" <> help "Show all options")
