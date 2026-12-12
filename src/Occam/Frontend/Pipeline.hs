@@ -43,7 +43,7 @@ import Occam.Frontend.Edits (StatementEditPlan (..), statementEditPlan)
 import Occam.Frontend.Lexer (LexError (..), SpannedToken)
 import Occam.Frontend.Parser (ParseError, configureSqlMode, parseSplitUnits)
 import Occam.Frontend.Semantics (statementSemantics)
-import Occam.Frontend.Semantics.Nested (checkDuckDBCopyOwners, checkPostgreSQLCteOwners, hasCopyCte)
+import Occam.Frontend.Semantics.Nested (checkDuckDBCteOwners, checkPostgreSQLCteOwners, hasCopyCte)
 import Occam.Frontend.Span (
     ByteSpan (..),
     Located (..),
@@ -117,7 +117,7 @@ parseFrontend options sql = do
         profile = configureSqlMode (parseServerConfig options) (dialectProfile (parseDialect options))
         checkBindings
             | needsSemantics && parseDialect options == PostgreSQL = checkPostgreSQLCteOwners
-            | needsSemantics && parseDialect options == DuckDB = checkDuckDBCopyOwners
+            | needsSemantics && parseDialect options == DuckDB = checkDuckDBCteOwners
             | otherwise = Right
         needsSemantics =
             not (parseSpanOnly options)

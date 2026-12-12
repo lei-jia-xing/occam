@@ -474,14 +474,19 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
                 (Just "unmodeled row rollback behavior for explicit storage engine")
             | Just UnknownEngine <- [mysqlEngineRollback ctx ct]
             ]
-        withData = AST.createTableWithData ct /= Just False
-        nested =
-            if withData
-                then maybe [] (analyzeNested analyzeStmt ctx False . AST.StatementQuery) (AST.createTableAs ct)
-                else []
+        populate = AST.createTableWithData ct /= Just False
+        -- In DuckDB, WITH NO DATA suppresses the result rows, not the
+        -- modifying CTEs. PostgreSQL skips both. Keep the outer projection
+        -- unevaluated: only the writers contribute nested effects.
+        nested
+            | populate || ctxDialect ctx == DuckDB =
+                maybe [] (analyzeNested analyzeStmt ctx False . AST.StatementQuery) (AST.createTableAs ct)
+            | otherwise = []
         excluded = [locSpan (AST.createTableName ct)]
-        -- DuckDB still executes a COPY CTE under CREATE TABLE AS ... WITH NO DATA.
-        sourceMode = if withData || vsCteCopyTo visitor then Core.ReadData else Core.ReadSchema
+        -- A writer can consume an earlier CTE. Conservatively retain its
+        -- input data as well as the writer's own direct relation reads.
+        readsData = populate || vsCteCopyTo visitor || not (null nested)
+        sourceMode = if readsData then Core.ReadData else Core.ReadSchema
         sources0 = visitorReads visitor excluded sourceMode
         likeClauses =
             [ (relationRef ctx likeName, likeOptions)
@@ -510,7 +515,7 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             tableCatalogEffects ctx createStmt ct sources likes partParent inheritParents
         barriers' =
             addUnmodeledBarriers
-                (visitor {vsDuckDBTableSample = withData && vsDuckDBTableSample visitor})
+                (visitor {vsDuckDBTableSample = readsData && vsDuckDBTableSample visitor})
                 excluded
                 ( Core.factBarriers baseFacts
                     ++ parentBarriers

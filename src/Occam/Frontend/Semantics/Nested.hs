@@ -2,7 +2,7 @@
 module Occam.Frontend.Semantics.Nested (
     analyzeNested,
     checkPostgreSQLCteOwners,
-    checkDuckDBCopyOwners,
+    checkDuckDBCteOwners,
     hasCopyCte,
     mergeNested,
     isDmlStatement,
@@ -11,6 +11,7 @@ module Occam.Frontend.Semantics.Nested (
 import Control.Applicative ((<|>))
 import Data.Foldable qualified as Foldable
 import Data.Function ((&))
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import Occam.Core.Semantics qualified as Core
 import Occam.Frontend.AST.DDL qualified as AST
@@ -56,15 +57,18 @@ checkPostgreSQLCteOwners :: AST.Statement -> Either ParseError AST.Statement
 checkPostgreSQLCteOwners =
     checkCteOwners isDmlStatement "PostgreSQL requires a data-modifying CTE on the top-level statement"
 
-checkDuckDBCopyOwners :: AST.Statement -> Either ParseError AST.Statement
-checkDuckDBCopyOwners stmt
-    -- A COPY nested in a CTE cannot itself own a further write. Check
-    -- every writer in that command against the same outer WITH.
-    | hasCopyCte stmt =
+checkDuckDBCteOwners :: AST.Statement -> Either ParseError AST.Statement
+checkDuckDBCteOwners stmt
+    -- Only the owning WITH can execute writers. Neither a subquery of
+    -- the CTAS source nor a COPY CTE source is a new command.
+    | isCtas (cteCommand stmt) || hasCopyCte stmt =
         checkCteOwners isWrite "DuckDB requires a data-modifying CTE on the top-level statement" stmt
     | otherwise = Right stmt
     where
         isWrite s = isCopy s || isDmlStatement s
+        isCtas (AST.StatementCreate (L _ cr))
+            | AST.CreateTableObject ct <- locValue (AST.createObject cr) = isJust (AST.createTableAs ct)
+        isCtas _ = False
 
 isCopy :: AST.Statement -> Bool
 isCopy (AST.StatementCopy _) = True
