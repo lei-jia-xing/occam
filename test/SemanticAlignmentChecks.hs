@@ -1369,23 +1369,36 @@ sqliteSemanticTests =
         ]
 
 -- ---------------------------------------------------------------------------
--- 2. DuckDB 1.5.5 in-process live semantic alignment
+-- 2. DuckDB in-process live semantic alignment
 -- ---------------------------------------------------------------------------
 
 duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
-        "DuckDB 1.5.5 live semantic alignment"
-        [ testCase "DuckDB native SELECT INTO is rejected, not mistaken for a table definition" $ do
+        "DuckDB live semantic alignment"
+        [ testCase "DuckDB writable CTE reads a sibling, not the shadowed table" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE u(x INT);"
+                        , "CREATE TABLE q(x INT);"
+                        , "INSERT INTO q VALUES(12);"
+                        , "WITH q AS (SELECT 7 AS x), i AS (INSERT INTO u SELECT x FROM q RETURNING x) SELECT * FROM i;"
+                        ]
+            (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 4
+            _ <- singleUnitFacts parsed 4
+            assertEqual "only the write target and statement" (IntSet.fromList [1, 4]) deps
+            assertEqual "sibling value" [[Number 7]] =<< execDuckOrFail sql
+            assertEqual "slice replays" [[Number 7]] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB native SELECT INTO is rejected, not mistaken for a table definition" $ do
             forM_
-                [ ("SELECT 1 INTO dst;", "SELECT INTO not supported")
-                , ("SELECT * FROM (SELECT 1 INTO dst) q;", "SELECT INTO not supported")
-                , ("SELECT * FROM range(1) INTO dst;", "at or near \"INTO\"")
-                , ("FROM range(1) SELECT 1 INTO dst;", "SELECT INTO not supported")
+                [ "SELECT 1 INTO dst;"
+                , "SELECT * FROM (SELECT 1 INTO dst) q;"
+                , "SELECT * FROM range(1) INTO dst;"
+                , "FROM range(1) SELECT 1 INTO dst;"
                 ]
-                \(sql, expected) ->
+                \sql ->
                     executeDuckDBCandidate sql >>= \case
-                        Left err -> assertBool (show err) (expected `T.isInfixOf` err)
+                        Left err -> assertBool (show (sql, err)) ("at or near \"INTO\"" `T.isInfixOf` err)
                         Right rows -> assertFailure ("unexpected native SELECT INTO result: " <> show rows)
             forM_
                 [ "SELECT 1 AS \"into\";"
