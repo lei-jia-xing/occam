@@ -9,12 +9,10 @@ import Control.Exception (onException)
 import Control.Monad (forM_, when)
 import Data.Aeson (toJSON)
 import Data.ByteString qualified as BS
-import Data.ByteString.Lazy qualified as BL
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text qualified as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import GHC.Clock (getMonotonicTimeNSec)
-import Occam.AtomicFile (writeAtomicBytes)
 import Occam.Certificate (FailingPrefixCache, newFailingPrefixCacheFor)
 import Occam.Core (ResultTrace, SessionInit)
 import Occam.Evaluation (
@@ -87,7 +85,7 @@ import Occam.Reducer.Exact (
     reduceExactRewriteDomain,
     reduceExactStatementDomain,
  )
-import Occam.Trace (TraceRun (..), TraceSink (..), encodeTraceLine, nullTraceSink)
+import Occam.Trace (TraceRun (..))
 import Occam.UI (
     FinishSummary (..),
     UI (..),
@@ -105,6 +103,7 @@ import Options (
     strategyName,
  )
 import Output (
+    OutputPlan,
     computeSessionStats,
     countStatementsForCLI,
     dumpDependencyGraph,
@@ -115,10 +114,12 @@ import Output (
     readInputBytes,
     reportCliError,
     resolveOutputTargets,
+    statsDestination,
+    withTraceOutput,
     writeReductionOutputs,
  )
 import System.Exit (exitFailure, exitSuccess)
-import System.IO (IOMode (AppendMode), hFlush, hIsTerminalDevice, hPutStrLn, stderr, withBinaryFile)
+import System.IO (hIsTerminalDevice, hPutStrLn, stderr)
 import System.IO.Error (catchIOError)
 import System.Timeout (timeout)
 
@@ -177,8 +178,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
 
     oracleCmd <-
         if valResultOracle then pure Nothing else Just <$> requireOracleCommand logger valOracleCmd
-    (writeToStdout, targetMinimalPath, statsPath) <-
-        resolveOutputTargets logger valInputFile valOut valInPlace valStatsFile valTraceFile
+    outputs <- resolveOutputTargets logger opts
     let spanOnly =
             valStrategy /= StrategyFull
                 && (valStrategy /= StrategyExact || valIntraStatement || isJust oracleCmd)
@@ -231,7 +231,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
                 valJobs
                 initialBytes
                 initialStmts
-    withTraceOutput valTraceFile $ \sink -> do
+    withTraceOutput outputs $ \sink -> do
         prepared <-
             prepareSessionOracle logger opts oracleCmd timeoutMicros reductionConfig configuredBudget initialSQL
                 `onException` tracePreflightFailure sink traceRun valDialect initialSQL
@@ -250,7 +250,8 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
                 "cli"
                 "running with --jobs > 1 without --reset may lead to shared database state contamination"
 
-        metricsPolicy <- resolveMetricsPolicy logger valStatsFile valStrategy reductionConfig valJobs
+        metricsPolicy <-
+            resolveMetricsPolicy logger (statsDestination outputs) valStrategy reductionConfig valJobs
         let reductionAction =
                 buildReductionAction
                     valStrategy
@@ -279,7 +280,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
                         , initialSQL = initialSQL
                         , checkpoint = ""
                         , action = reductionAction
-                        , collectCurve = isJust valStatsFile
+                        , collectCurve = isJust (statsDestination outputs)
                         }
 
         finalizeReductionSession
@@ -291,19 +292,8 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
             initialSQL
             initialBytes
             initialStmts
-            writeToStdout
-            targetMinimalPath
-            statsPath
+            outputs
             result
-
-withTraceOutput :: Maybe FilePath -> (TraceSink -> IO a) -> IO a
-withTraceOutput Nothing action = action nullTraceSink
-withTraceOutput (Just path) action = do
-    -- Replace an existing destination before streaming, so an alias cannot
-    -- truncate the underlying input file.
-    writeAtomicBytes path BS.empty
-    withBinaryFile path AppendMode $ \handle ->
-        action (TraceSink (\record -> BL.hPut handle (encodeTraceLine record) >> hFlush handle))
 
 finalizeReductionSession ::
     Logger ->
@@ -314,12 +304,10 @@ finalizeReductionSession ::
     BS.ByteString ->
     Int ->
     Int ->
-    Bool ->
-    FilePath ->
-    FilePath ->
+    OutputPlan ->
     EvaluationResult ->
     IO ()
-finalizeReductionSession logger ui ValidatedOptions {..} prepared reductionConfig initialSQL initialBytes initialStmts writeToStdout targetMinimalPath statsPath result = do
+finalizeReductionSession logger ui ValidatedOptions {..} prepared reductionConfig initialSQL initialBytes initialStmts outputs result = do
     let reducedSQL = result.sql
         evaluation = result.metrics
     reducedStmts <-
@@ -343,17 +331,7 @@ finalizeReductionSession logger ui ValidatedOptions {..} prepared reductionConfi
                 (poBudgetConfig prepared)
                 evaluation
 
-    writtenPath <-
-        writeReductionOutputs
-            logger
-            valInputFile
-            valInPlace
-            writeToStdout
-            targetMinimalPath
-            statsPath
-            initialSQL
-            reducedSQL
-            stats
+    writtenPath <- writeReductionOutputs logger outputs initialSQL reducedSQL stats
 
     logInfo'
         logger
@@ -375,7 +353,7 @@ finalizeReductionSession logger ui ValidatedOptions {..} prepared reductionConfi
         FinishSummary
             { finishStats = stats
             , finishMinimalPath = writtenPath
-            , finishStatsPath = statsPath
+            , finishStatsPath = fromMaybe "" (statsDestination outputs)
             }
     exitEvaluationStatus evaluation
 

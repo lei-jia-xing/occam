@@ -2,6 +2,7 @@
 
 -- | Atomic output writers, path collision validation, statement counting, and CLI stats summaries.
 module Output (
+    OutputPlan,
     computeSessionStats,
     countStatementsForCLI,
     dumpDependencyGraph,
@@ -12,6 +13,8 @@ module Output (
     readInputBytes,
     reportCliError,
     resolveOutputTargets,
+    statsDestination,
+    withTraceOutput,
     writeReductionOutputs,
 ) where
 
@@ -23,7 +26,7 @@ import Data.Char (GeneralCategory (Format), generalCategory, isControl)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (isJust)
 import Data.Sequence qualified as Seq
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -66,10 +69,11 @@ import Occam.Reducer (
     statementSearchPolicyName,
  )
 import Occam.Slicer (backwardSliceFast)
-import Options (ReductionStrategy, SliceRequest (..), strategyName)
+import Occam.Trace (TraceSink (..), encodeTraceLine, nullTraceSink)
+import Options (ReductionStrategy, SliceRequest (..), ValidatedOptions (..), strategyName)
 import System.Directory (canonicalizePath, doesFileExist)
 import System.Exit (ExitCode (..), exitFailure, exitWith)
-import System.IO (hFlush, hPutStrLn, stderr, stdout)
+import System.IO (IOMode (AppendMode), hFlush, hPutStrLn, stderr, stdout, withBinaryFile)
 
 -- | Terminate immediately with exit status @2@ for CLI usage\/validation failures.
 exitCliError :: IO a
@@ -78,12 +82,6 @@ exitCliError = exitWith (ExitFailure 2)
 -- | Terminate immediately with exit status @124@ when reduction hits timeout\/budget limits.
 exitTimeout :: IO a
 exitTimeout = exitWith (ExitFailure 124)
-
-writeAtomicFile :: FilePath -> BS.ByteString -> IO ()
-writeAtomicFile "-" content = do
-    BS.putStr content
-    hFlush stdout
-writeAtomicFile path content = writeAtomicBytes path content
 
 writeAtomicLazy :: FilePath -> BSL.ByteString -> IO ()
 writeAtomicLazy "-" content = do
@@ -106,104 +104,100 @@ failCliPath logger message = do
     reportCliError logger "cli" message
     exitCliError
 
--- | Ensure stats and output file paths do not collide with inputs or backups.
-validateOutputPaths :: Logger -> FilePath -> FilePath -> Bool -> Bool -> Maybe FilePath -> IO ()
-validateOutputPaths logger input target writesStdout inPlace statsFile = do
-    inputPath <- traverse canonicalizePath (if input == "-" then Nothing else Just input)
-    targetPath <- traverse canonicalizePath (if writesStdout then Nothing else Just target)
-    unless inPlace $
-        rejectPathCollision
-            logger
-            inputPath
-            targetPath
-            "--out path must differ from the input path (use --in-place)"
-    forM_ statsFile (validateStatsPath logger input writesStdout inPlace inputPath targetPath)
+data SQLTarget = ToStdout | ToFile !FilePath | ReplaceInput !FilePath !FilePath
 
-validateStatsPath ::
-    Logger -> FilePath -> Bool -> Bool -> Maybe FilePath -> Maybe FilePath -> FilePath -> IO ()
-validateStatsPath logger _ True _ _ _ "-" =
-    failCliPath logger "--stats - cannot be combined with writing reduced SQL to stdout"
-validateStatsPath _ _ False _ _ _ "-" = pure ()
-validateStatsPath logger input _ inPlace inputPath targetPath stats = do
-    statsPath <- Just <$> canonicalizePath stats
-    rejectPathCollision logger statsPath inputPath "--stats path must differ from the input path"
-    rejectPathCollision logger statsPath targetPath "--stats path must differ from the output path"
-    when inPlace $ do
-        backupPath <- Just <$> canonicalizePath (input ++ ".bak")
-        rejectPathCollision
-            logger
-            statsPath
-            backupPath
-            "--stats path must differ from the in-place backup path"
+-- | Only a checked plan can reach the trace and reduction writers.
+data OutputPlan = OutputPlan
+    { planSQL :: !SQLTarget
+    , planStats :: !(Maybe FilePath)
+    , planTrace :: !(Maybe FilePath)
+    }
 
--- | Ensure output and @--stats@ paths do not collide with the input file, backup, or each other.
-resolveOutputTargets ::
-    Logger ->
-    FilePath ->
-    Maybe FilePath ->
-    Bool ->
-    Maybe FilePath ->
-    Maybe FilePath ->
-    IO (Bool, FilePath, FilePath)
-resolveOutputTargets logger inputFile outputFile inPlace statsFile traceFile = do
-    let targetMinimalPath = fromMaybe (if inPlace then inputFile else "-") outputFile
-        writeToStdout = targetMinimalPath == "-"
-        statsPath = fromMaybe "" statsFile
-    validateOutputPaths logger inputFile targetMinimalPath writeToStdout inPlace statsFile
-    forM_ traceFile \trace -> do
+statsDestination :: OutputPlan -> Maybe FilePath
+statsDestination = planStats
+
+-- | Compare canonical paths, but keep the user's paths for atomic writes and diagnostics.
+resolveOutputTargets :: Logger -> ValidatedOptions -> IO OutputPlan
+resolveOutputTargets logger ValidatedOptions {..} = do
+    let sql
+            | valInPlace = ReplaceInput valInputFile (valInputFile ++ ".bak")
+            | Just file <- valOut, file /= "-" = ToFile file
+            | otherwise = ToStdout
+        canonical file = Just <$> canonicalizePath file
+        reject = rejectPathCollision logger
+    input <- if valInputFile == "-" then pure Nothing else canonical valInputFile
+    output <- case sql of
+        ToStdout -> pure Nothing
+        ToFile file -> do
+            path <- canonical file
+            reject input path "--out path must differ from the input path (use --in-place)"
+            pure path
+        ReplaceInput {} -> pure input
+
+    backup <- case sql of
+        ReplaceInput _ file | isJust valStatsFile || isJust valTraceFile -> canonical file
+        _ -> pure Nothing
+    stats <- case valStatsFile of
+        Nothing -> pure Nothing
+        Just "-" -> case sql of
+            ToStdout -> failCliPath logger "--stats - cannot be combined with writing reduced SQL to stdout"
+            _ -> pure Nothing
+        Just file -> do
+            path <- canonical file
+            reject path input "--stats path must differ from the input path"
+            reject path output "--stats path must differ from the output path"
+            reject path backup "--stats path must differ from the in-place backup path"
+            pure path
+    forM_ valTraceFile \trace -> do
         when (trace == "-" || null trace) $
             failCliPath logger "--trace-out requires a file path"
-        path <- Just <$> canonicalizePath trace
-        let reserved = [inputFile, targetMinimalPath] ++ maybe [] pure statsFile ++ [inputFile ++ ".bak" | inPlace]
-        forM_ (filter (/= "-") reserved) \existing -> do
-            other <- Just <$> canonicalizePath existing
-            rejectPathCollision
-                logger
-                path
-                other
-                "--trace-out path must differ from input, output, backup and stats paths"
-    pure (writeToStdout, targetMinimalPath, statsPath)
+        path <- canonical trace
+        forM_ [input, output, backup, stats] \other ->
+            reject path other "--trace-out path must differ from input, output, backup and stats paths"
+    pure OutputPlan {planSQL = sql, planStats = valStatsFile, planTrace = valTraceFile}
 
-{- | Write outputs and return the SQL destination only if the write succeeded.
-Stats are independent: they are useful even when validation prevents writing SQL.
+withTraceOutput :: OutputPlan -> (TraceSink -> IO a) -> IO a
+withTraceOutput OutputPlan {planTrace = Nothing} action = action nullTraceSink
+withTraceOutput OutputPlan {planTrace = Just path} action = do
+    -- Replace an existing destination before streaming, so an alias cannot
+    -- truncate the underlying input file.
+    writeAtomicBytes path BS.empty
+    withBinaryFile path AppendMode $ \handle ->
+        action (TraceSink (\record -> BSL.hPut handle (encodeTraceLine record) >> hFlush handle))
+
+{- | Commit file output before stats, but flush stdout SQL only after stats.
+Failed validation can still produce statistics without advertising a SQL path.
 -}
 writeReductionOutputs ::
-    Logger ->
-    FilePath ->
-    Bool ->
-    Bool ->
-    FilePath ->
-    FilePath ->
-    BS.ByteString ->
-    BS.ByteString ->
-    Stats ->
-    IO (Maybe FilePath)
-writeReductionOutputs logger inputFile inPlace writeToStdout targetMinimalPath statsPath initialSQL reducedSQL stats = do
+    Logger -> OutputPlan -> BS.ByteString -> BS.ByteString -> Stats -> IO (Maybe FilePath)
+writeReductionOutputs logger OutputPlan {planSQL, planStats} initialSQL reducedSQL stats = do
     let evaluation = stats.evaluation_metrics
         canWriteOutput =
             evaluation.validationPassed
                 || evaluation.runStatus `elem` [EvaluationTimeout, EvaluationExecutionBudget]
-    unless canWriteOutput $
-        reportCliError
-            logger
-            "cli"
-            "refusing to write output because final candidate failed target validation"
-
-    when (not writeToStdout && canWriteOutput) do
-        if inPlace
-            then do
-                writeAtomicBytesWithPermissionsOf inputFile (inputFile ++ ".bak") initialSQL
-                writeAtomicBytesWithPermissionsOf inputFile targetMinimalPath reducedSQL
-            else writeAtomicFile targetMinimalPath reducedSQL
-
-    unless (null statsPath) do
-        writeAtomicLazy statsPath (encode stats)
-
-    when (writeToStdout && canWriteOutput) do
-        BS.putStr reducedSQL
-        hFlush stdout
-
-    pure (if canWriteOutput then Just targetMinimalPath else Nothing)
+        writeStats = forM_ planStats \path -> unless (null path) $ writeAtomicLazy path (encode stats)
+    case (canWriteOutput, planSQL) of
+        (False, _) -> do
+            reportCliError
+                logger
+                "cli"
+                "refusing to write output because final candidate failed target validation"
+            writeStats
+            pure Nothing
+        (True, ToStdout) -> do
+            writeStats
+            BS.putStr reducedSQL
+            hFlush stdout
+            pure (Just "-")
+        (True, ToFile path) -> do
+            writeAtomicBytes path reducedSQL
+            writeStats
+            pure (Just path)
+        (True, ReplaceInput input backup) -> do
+            writeAtomicBytesWithPermissionsOf input backup initialSQL
+            writeAtomicBytesWithPermissionsOf input input reducedSQL
+            writeStats
+            pure (Just input)
 
 -- | Read the initial SQL input from stdin (@-@) or a file, exiting with a CLI error if missing.
 readInputBytes :: Logger -> FilePath -> IO BS.ByteString
