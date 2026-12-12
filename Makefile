@@ -1,4 +1,4 @@
-.PHONY: all build build-check test parser-check syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder stan dhall-gen dhall-check harness-check census-check proof-check check hooks dev example clean completions install-completions
+.PHONY: all build build-check cabal-check test parser-check syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder stan dhall-gen dhall-check harness-check census-check proof-check check hooks dev example clean completions install-completions
 
 all: build
 
@@ -7,6 +7,11 @@ build:
 
 build-check:
 	cabal build all --enable-tests --enable-benchmarks
+
+# The test suite intentionally uses -O0 for fast iteration; ignore Cabal's
+# suggestion to move that flag to the configure command.
+cabal-check:
+	cabal check --ignore=option-optimize
 
 test:
 	cabal test all
@@ -147,7 +152,7 @@ dhall-check:
 census-check:
 	cabal run -v0 occam-harness -- barrier-census benchmarks/real_fuzz_corpus --check > /dev/null
 
-check: fmt-check lint build-check weeder stan dhall-check test harness-check census-check proof-check
+check: cabal-check fmt-check lint build-check weeder stan dhall-check test harness-check census-check proof-check
 
 
 hooks:

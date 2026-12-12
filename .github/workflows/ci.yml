@@ -70,6 +70,10 @@ jobs:
           mkdir -p /tmp/cabal-gild-bin && tar -xzf /tmp/cabal-gild.tar.gz -C /tmp/cabal-gild-bin
           /tmp/cabal-gild-bin/cabal-gild --mode=check --input=occam.cabal
 
+      - name: Check Cabal package metadata
+        # The test suite intentionally uses -O0 for fast iteration.
+        run: cabal check --ignore=option-optimize
+
       # Manual install: haskell-actions/hlint-setup@v2 is node20-based (removed from
       # runners in fall 2026) with no newer release; 3.10 is the latest HLint.
       - name: Set up HLint
