@@ -183,7 +183,7 @@ runUnitParser profile tokens endOffset =
     runParser profile tokens endOffset parseQuery parseStatement parsedStatement
 
 parsedStatement :: P (Located Statement)
-parsedStatement = parseStatement <* expectStatementEnd
+parsedStatement = parseStatement GeneralStatement <* expectStatementEnd
 
 statementTokens :: Vector SpannedToken -> Vector SpannedToken
 statementTokens toks = V.unsafeSlice 0 (endIndex (V.length withoutTrivia)) withoutTrivia

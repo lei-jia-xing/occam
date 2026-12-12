@@ -67,6 +67,12 @@ span-annotated AST; it does not execute SQL or model catalog state.
   expression, and preserves a unit containing `||` as opaque if its mode is
   unknown (for example, after a dynamic SET or executable comment). This
   does not change lexing or model other mode-dependent grammar.
+- Only [PostgreSQL](https://www.postgresql.org/docs/18/queries-with.html#QUERIES-WITH-MODIFYING)
+  permits INSERT, UPDATE, DELETE or MERGE **inside** a CTE body among our
+  profiles. The other five require a query, even after an inner WITH. This
+  is independent of which statements a leading WITH can precede: for example,
+  SQLite permits `WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c`, not
+  [an INSERT with RETURNING as the body](https://www.sqlite.org/lang_returning.html#limitations_and_caveats).
 - CTE `AS MATERIALIZED` and `AS NOT MATERIALIZED` are explicit dialect
   features. PostgreSQL, SQLite and DuckDB allow both. ClickHouse allows only
   `AS MATERIALIZED` in its grammar; whether the engine materializes the

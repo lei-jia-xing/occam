@@ -44,7 +44,7 @@ import Occam.Frontend.Edits.Tokens (
     tiTokens,
  )
 import Occam.Frontend.Lexer (LiteralKind (..), SpannedToken, Token (..), WordToken (..), asciiEqCI)
-import Occam.Frontend.Parser.Core (parseParenList, runParser)
+import Occam.Frontend.Parser.Core (StatementContext (GeneralStatement), parseParenList, runParser)
 import Occam.Frontend.Parser.Expr (parseExpr)
 import Occam.Frontend.Parser.Query (parseQuery)
 import Occam.Frontend.Parser.Stmt (parseStatement)
@@ -381,7 +381,7 @@ visitSqliteTriggerBody visitStmt (AST.OpaqueBody bodySp AST.OpaqueTriggerBody) =
                         Nothing -> pure ()
                         Just (_, lastStmtTok) -> do
                             let !endOff = spanEnd (locSpan lastStmtTok)
-                            case runParser profile stmtToks endOff parseQuery parseStatement parseStatement of
+                            case runParser profile stmtToks endOff parseQuery parseStatement (parseStatement GeneralStatement) of
                                 Right stmt -> visitStmt stmt
                                 Left _ -> pure ()
         _ -> pure ()

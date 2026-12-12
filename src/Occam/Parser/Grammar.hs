@@ -499,6 +499,7 @@ data QueryGrammar = QueryGrammar
     , qryTailStyle :: !QueryTailStyle
     , qrySetOperationStyle :: !SetOperationStyle
     , qryEmptySelectList :: !Support
+    , qryCteDmlBody :: !Support
     , qryCteMaterialized :: !Support
     , qryCteNotMaterialized :: !Support
     , qryCteTraversal :: !CteTraversalStyle
@@ -1170,6 +1171,7 @@ defaultBaseGrammar =
                 , qryTailStyle = TailMySQL
                 , qrySetOperationStyle = SetOperationsStandard
                 , qryEmptySelectList = Unsupported
+                , qryCteDmlBody = Unsupported
                 , qryCteMaterialized = Unsupported
                 , qryCteNotMaterialized = Unsupported
                 , qryCteTraversal = CteTraversalNone

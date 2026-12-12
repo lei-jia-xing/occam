@@ -120,6 +120,42 @@ mysqlSymbolicOperators =
                 ExprBinary actual _ _ -> assertEqual "binary operator" wanted actual
                 other -> assertFailure (show other)
 
+cteBodyTests :: TestTree
+cteBodyTests =
+    testGroup
+        "CTE body dialect gates"
+        [ testCase "only PostgreSQL accepts writes, with or without a local WITH" $
+            forM_ ["", "WITH q AS (SELECT 1) "] $ \prefix ->
+                forM_
+                    [ ("INSERT", "INSERT INTO t VALUES (1) RETURNING a")
+                    , ("UPDATE", "UPDATE t SET a=1")
+                    , ("DELETE", "DELETE FROM t")
+                    , ("MERGE", "MERGE INTO t USING u ON t.a=u.a WHEN MATCHED THEN DELETE")
+                    ]
+                    $ \(verb, body) -> do
+                        let sql = "WITH p AS (" <> prefix <> body <> ") SELECT 3;"
+                        validateStatementInvariants sql =<< parseSingle postgresqlProfile sql
+                        forM_ queryOnly $ \profile -> case parseScript profile sql of
+                            Left err -> do
+                                assertEqual "dialect gate" ParseUnsupported (parseErrorKind err)
+                                assertSlice sql (parseErrorSpan err) verb
+                            Right stmt -> assertFailure (show (dialectId profile, stmt))
+        , testCase "a nested query is still a query in all profiles" $
+            forM_ (postgresqlProfile : queryOnly) $ \profile -> do
+                let sql = "WITH p AS (WITH q AS (SELECT 3 AS a) SELECT a FROM q) SELECT a FROM p;"
+                validateStatementInvariants sql =<< parseSingle profile sql
+        , testCase "a CTE cannot contain a utility statement or SQLite REPLACE"
+            $ forM_
+                [ (postgresqlProfile, "CREATE TABLE t(a INT)")
+                , (sqliteProfile, "WITH q AS (SELECT 1) REPLACE INTO t VALUES (1)")
+                ]
+            $ \(profile, body) -> case parseScript profile ("WITH p AS (" <> body <> ") SELECT 3;") of
+                Left _ -> pure ()
+                Right stmt -> assertFailure (show stmt)
+        ]
+    where
+        queryOnly = [sqliteProfile, duckdbProfile, mysqlProfile, mariadbProfile, clickhouseProfile]
+
 cteMaterializationTests :: TestTree
 cteMaterializationTests =
     testGroup
@@ -3725,6 +3761,7 @@ dialectAstTests =
         , zeroColumnSelectTests
         , windowFrameExclusionTests
         , windowFrameGroupsTests
+        , cteBodyTests
         , cteMaterializationTests
         , mysqlSymbolicOperators
         , expressionAndSetRegressions

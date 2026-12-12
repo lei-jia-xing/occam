@@ -15,12 +15,14 @@ module Occam.Frontend.Parser.Core (
     ParsedScript (..),
 
     -- * Parser monad and hooks
+    StatementContext (..),
     PState (..),
     P,
     runParser,
     inSubqueryP,
     parseQueryHook,
     parseStatementHook,
+    parseCteBodyHook,
     throwParse,
     unexpectedHere,
     unexpectedUnsupported,
@@ -168,6 +170,10 @@ newtype ParsedScript = ParsedScript
 -- Parser monad and hooks
 -- ---------------------------------------------------------------------------
 
+-- | A CTE can narrow the available statements, even after an inner WITH.
+data StatementContext = GeneralStatement | InCteBody
+    deriving (Eq)
+
 -- | Dialect, active grammar profile, remaining tokens, end offset, and recursion hooks.
 data PState = PState
     { psProfile :: !DialectProfile
@@ -177,7 +183,7 @@ data PState = PState
     , psEndOffset :: !Int
     , psSubqueryDepth :: !Int
     , psParseQuery :: P (Located Query)
-    , psParseStatement :: P (Located Statement)
+    , psParseStatement :: StatementContext -> P (Located Statement)
     }
 
 -- | Stateful parser over 'PState' with first-error short-circuiting.
@@ -189,7 +195,7 @@ runParser ::
     Vector SpannedToken ->
     Int ->
     P (Located Query) ->
-    P (Located Statement) ->
+    (StatementContext -> P (Located Statement)) ->
     P a ->
     Either ParseError a
 runParser profile tokens endOffset parseQ parseS action =
@@ -208,9 +214,13 @@ inSubqueryP action = do
 parseQueryHook :: P (Located Query)
 parseQueryHook = inSubqueryP (join (gets psParseQuery))
 
--- | Re-enter the statement parser (used for CTE bodies and nested statements).
+-- | Re-enter the general statement parser, e.g. for EXPLAIN.
 parseStatementHook :: P (Located Statement)
-parseStatementHook = join (gets psParseStatement)
+parseStatementHook = gets psParseStatement >>= ($ GeneralStatement)
+
+-- | Parse the statement inside AS (...), not the one following the CTE list.
+parseCteBodyHook :: P (Located Statement)
+parseCteBodyHook = gets psParseStatement >>= ($ InCteBody)
 
 -- | Abort with a classified, spanned error.
 throwParse :: ParseErrorKind -> ByteSpan -> Text -> P a
