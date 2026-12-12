@@ -1644,6 +1644,40 @@ traceCliTests =
                     assertBool "rewrite bounds certify the final result" $
                         TraceExactBound ExactReachableRewrites (BS.length expected) (BS.length expected)
                             `elem` map traceEvent entries
+        , testCase "SQL file, stats stdout and trace stay separate" $
+            withCLIInput "CREATE TABLE spare(y);SELECT 2;" $ \input output ->
+                withCLIInput "" $ \tracePath _ -> do
+                    (code, json, err) <-
+                        runOccamCLI
+                            [ input
+                            , "-d"
+                            , "sqlite"
+                            , "--result-oracle"
+                            , "-o"
+                            , output
+                            , "--stats"
+                            , "-"
+                            , "--trace-out"
+                            , tracePath
+                            , "-q"
+                            ]
+                    assertEqual err ExitSuccess code
+                    case eitherDecodeStrict' (TE.encodeUtf8 (T.pack json)) of
+                        Left failure -> assertFailure failure
+                        Right stats -> assertEqual "stdout contains CLI stats" EvaluationCompleted (cliStatus stats)
+                    sql <- BS.readFile output
+                    assertEqual "only SQL in the output file" "SELECT 2;" sql
+                    checkTrace sql =<< readTrace tracePath
+        , testCase "trace cannot overwrite an existing in-place backup" $
+            withCLIInput "SELECT 1;" $ \input _ -> do
+                let backup = input ++ ".bak"
+                BS.writeFile backup "earlier backup"
+                flip finally (removeFile backup) $ do
+                    (code, out, err) <-
+                        runOccamCLI [input, "-d", "sqlite", "--result-oracle", "-i", "--trace-out", backup]
+                    assertEqual err (ExitFailure 2, "") (code, out)
+                    assertEqual "backup preserved" "earlier backup" =<< BS.readFile backup
+                    assertEqual "input preserved" "SELECT 1;" =<< BS.readFile input
         , testCase "trace path collisions are rejected before writing files" $
             withCLIInput "SELECT 1;" $ \input output -> do
                 let args = [input, "-d", "sqlite", "--result-oracle", "--quiet"]
