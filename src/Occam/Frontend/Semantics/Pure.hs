@@ -23,7 +23,7 @@ import Control.Monad (guard)
 import Data.ByteString qualified as BS
 import Data.Char (isDigit)
 import Data.Foldable qualified as Foldable
-import Data.Maybe (isNothing, mapMaybe)
+import Data.Maybe (mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -45,6 +45,7 @@ import Occam.Frontend.Context (
     unsafeSliceSource,
  )
 import Occam.Frontend.Lexer (LiteralKind (..))
+import Occam.Frontend.Semantics.Builtin (isUnmodifiedCall)
 import Occam.Frontend.Span (Located (..))
 import Occam.Parser.Dialect (DialectProfile (dialectGrammar))
 import Occam.Parser.Grammar (
@@ -186,15 +187,7 @@ isUnconditionalCountExpr ctx expr pureTableEnabled
 isEmptyClickHouseTuple :: AST.Expr -> Bool
 isEmptyClickHouseTuple = \case
     AST.ExprCall (L _ fn)
-        | null (AST.functionParamArgs fn)
-        , Nothing <- AST.functionOver fn
-        , Nothing <- AST.functionFilter fn
-        , Nothing <- AST.functionSeparator fn
-        , Nothing <- AST.functionLimit fn
-        , null (AST.functionWithinGroup fn)
-        , Nothing <- AST.functionNullTreatment fn
-        , null (AST.functionOrderBy fn)
-        , not (AST.functionDistinct fn)
+        | isUnmodifiedCall fn
         , null (AST.functionArgs fn)
         , AST.Name [L _ (AST.NamePart raw False)] <- locValue (AST.functionName fn) ->
             T.toLower (TE.decodeUtf8 raw) == "tuple"
@@ -203,15 +196,7 @@ isEmptyClickHouseTuple = \case
 -- | True when @fn@ is the MySQL/MariaDB @VALUES(col)@ proposed-row marker in @ON DUPLICATE KEY UPDATE@.
 isValuesMarker :: AST.FunctionCall -> Bool
 isValuesMarker fn =
-    null (AST.functionParamArgs fn)
-        && isNothing (AST.functionOver fn)
-        && isNothing (AST.functionFilter fn)
-        && isNothing (AST.functionSeparator fn)
-        && isNothing (AST.functionLimit fn)
-        && null (AST.functionWithinGroup fn)
-        && isNothing (AST.functionNullTreatment fn)
-        && null (AST.functionOrderBy fn)
-        && not (AST.functionDistinct fn)
+    isUnmodifiedCall fn
         && case locValue (AST.functionName fn) of
             AST.Name [L _ (AST.NamePart raw False)] -> T.toLower (TE.decodeUtf8 raw) == "values"
             _ -> False
