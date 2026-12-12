@@ -55,7 +55,7 @@ statements, not individual edges.
    missing-definition guess cannot. Removing a definition can expose another
    object of the same name.
 3. **Refine accepted bytes.** The default statement audit retries singleton
-   deletions after an accepted shrink. With `--intra-statement`, the audit and
+   deletions after an accepted shrink. With syntax edits enabled, the audit and
    exact-span syntax edits interleave until no further shrink is found.
    Successful changes can restart analysis and expose new candidates. A
    completed audit establishes statement-deletion 1-minimality: no one
@@ -84,12 +84,15 @@ defaults to `ranked`; `full` defaults to balanced deletion complements
 (`bisect`). Checked-in profiles mirror the tiers: `balanced` (the defaults)
 and `stable` (unrestricted fallback and relaxed slicing disabled).
 
-Syntax edits are off by default. When enabled, they visit clauses, lists,
+`--scope` controls the edits allowed, not how the search is scheduled.
+The default `statements` only deletes statements. The `ddmin-only` and
+`audit-only` strategies require this scope. With `full` and `exact`,
+`syntax` also enables edits within statements. These visit clauses, lists,
 constraints, types, expressions and literals in that order. Committed
 edits shrink the input, and affected statements and dependents can be
-prioritized before a global fixed-point check. `--column-mode atomic`
-requires `--intra-statement`: per-column candidates and joint bundles
-depend on unambiguous table scopes. The reducer can skip an unsafe bundle
+prioritized before a global fixed-point check. `syntax+columns` additionally
+enables per-column candidates and joint bundles. Both require unambiguous
+table scopes. The reducer can skip an unsafe bundle
 without applying a partial edit.
 
 ## Exact search and its claims
@@ -116,10 +119,10 @@ On a completed search with fresh validation, `--stats` can report
 `lower_bytes` and `upper_bytes` once a bound is known. The interval covers
 the minimum in that deletion domain, not all possible rewrites.
 
-With `--intra-statement`, exact search instead includes reachable, shrinking
+With either syntax scope, exact search instead includes reachable, shrinking
 frontend rewrites and can step through rejected intermediate snapshots.
 `--ast-batching` extends that domain with compatible simultaneous edits of
-one category, and `--column-mode atomic` adds enabled column bundles.
+one category, and `--scope syntax+columns` adds enabled column bundles.
 After completion with validation, the claim is
 `reachable-rewrite-optimal`, not equivalence to arbitrary minimum-size SQL.
 

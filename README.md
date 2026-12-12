@@ -81,13 +81,13 @@ path does not mean deletion will pass.
 | No barrier-ignoring bulk proposals (graph-free fallback + relaxed slicing off) | `--no-unrestricted`, or `--config config/generated/profiles/stable.json` |
 | Use only statement search or only its singleton audit | `--strategy ddmin-only` or `--strategy audit-only` |
 | Look for a global byte minimum in a defined search domain | `--strategy exact`; see [what exact proves](docs/ARCHITECTURE.md#exact-search-and-its-claims) |
-| Try syntax edits or joint column removal | `--intra-statement`; add `--column-mode atomic` for column bundles |
+| Choose what can change | `--scope statements` (default) deletes statements; `--scope syntax` also simplifies them; `--scope syntax+columns` also removes linked columns and values |
 | Change the statement search order | `--statement-order ranked` also tries subset candidates; `full` defaults to `bisect` |
 | Bound work and record what happened | `--timeout` per check (default 10 s), `--budget` total wall time, `--max-oracle-executions` physical calls, `--stats FILE` JSON |
 | Use a checked-in configuration | `--config FILE` (JSON; e.g. `config/generated/profiles/`); CLI overrides it |
 
 Check `occam --help` for a one-screen guide, `--help-all` for all flags, `--list-dialects` for script dialects,
-`--list-strategies` and `--list-column-modes` for search options, or
+`--list-strategies` for search options, or
 `--print-defaults` for the effective defaults before overrides.
 The reducer exits `0` on a validated completion, `1` on an initial predicate
 failure or runtime error, `2` for option validation errors, and `124` on
@@ -95,6 +95,12 @@ time/execution budget exhaustion (keeps the last accepted checkpoint).
 
 ### Migrating from v0.1.1
 
+- Use `--scope syntax` instead of `--intra-statement`, or `--scope syntax+columns`
+  instead of `--intra-statement --column-mode atomic`. Use `--scope statements`
+  instead of `--no-intra-statement`. Levels are cumulative, not columns-only.
+  Existing JSON configs still work: omit `--scope` to use their settings, or
+  specify it to override both `intra_statement` and `column_mode`. See `--help`
+  for the levels rather than `--list-column-modes`.
 - Replace bare `--dump-deps` with `--dump-deps full` to retain every edge.
   If you used the reduced graph on development builds, choose `--dump-deps reduced`.
 - Use `--budget` for `--time-limit` and `--max-oracle-executions` for `--max-evals`.
@@ -189,7 +195,7 @@ inspect.
 cabal build --project-file=cabal.tui.project all
 export OCCAM_BIN="$(cabal list-bin --project-file=cabal.tui.project exe:occam)"
 cabal run --project-file=cabal.tui.project occam-tui -- run --save-trace run.jsonl -- \
-  input.sql --dialect sqlite --result-oracle --intra-statement --jobs 4
+  input.sql --dialect sqlite --result-oracle --scope syntax --jobs 4
 cabal run --project-file=cabal.tui.project occam-tui -- replay run.jsonl
 ```
 

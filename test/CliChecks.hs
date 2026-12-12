@@ -628,7 +628,8 @@ tests =
                             , predicate
                             , "--strategy"
                             , "exact"
-                            , "--intra-statement"
+                            , "--scope"
+                            , "syntax"
                             , "--out"
                             , outFile
                             , "--stats"
@@ -880,58 +881,35 @@ tests =
                         ["0", "-1", "abc"]
                 )
                 [[], ["--strategy", "ddmin-only"]]
-        , testCase "CLI rejects bad column modes before any oracle call" $
-            withCLIInput "SELECT 1;" $ \input outFile -> do
-                (helpCode, helpOut, _) <- runOccamCLI ["--help-all"]
-                assertEqual "help must exit zero" ExitSuccess helpCode
-                assertBool "help hides --column-mode" ("--column-mode" `elem` words helpOut)
-                mapM_
-                    ( \mode -> do
-                        (code, _, _) <-
-                            runOccamCLI
-                                [ input
-                                , "--dialect"
-                                , "sqlite"
-                                , "--oracle"
-                                , "exit 0"
-                                , "--out"
-                                , outFile
-                                , "--column-mode"
-                                , mode
-                                , "--quiet"
-                                ]
-                        assertBool ("bad --column-mode was accepted: " ++ mode) (code /= ExitSuccess)
-                        exists <- doesFileExist outFile
-                        assertBool "reduction started with bad --column-mode" (not exists)
-                    )
-                    ["bogus", "single"]
-        , testCase "CLI requires --intra-statement for column modes and starts no oracle" $
-            withCLIInput "SELECT 1;" $ \input outFile ->
-                withCLIInput "" $ \calls _ -> do
-                    let oracle = "cat >/dev/null; printf x >> " ++ show calls
-                    mapM_
-                        ( \mode -> do
-                            (code, _, err) <-
-                                runOccamCLI
-                                    [ input
-                                    , "--dialect"
-                                    , "sqlite"
-                                    , "--oracle"
-                                    , oracle
-                                    , "--out"
-                                    , outFile
-                                    , "--column-mode"
-                                    , mode
-                                    , "--quiet"
-                                    ]
-                            assertBool ("column mode without intra-statement was accepted: " ++ mode) (code /= ExitSuccess)
-                            assertBool "wrong rejection reason" ("--intra-statement" `elem` words err)
-                            exists <- doesFileExist outFile
-                            assertBool "reduction started without --intra-statement" (not exists)
-                        )
-                        ["atomic"]
-                    observed <- BSC.readFile calls
-                    assertEqual "oracle ran before validation" "" observed
+        , testCase "scope is cumulative and overrides both settings of a profile" $ do
+            let original = "CREATE TABLE t(a INT, b INT); INSERT INTO t VALUES(1, 7); SELECT a FROM t WHERE 1 = 1;"
+                syntax = "CREATE TABLE t(a INT, b INT); INSERT INTO t VALUES(1, 7); SELECT a FROM t;"
+                columns = "CREATE TABLE t(a INT); INSERT INTO t VALUES(1); SELECT a FROM t;"
+                check flags expected = do
+                    (code, out, err) <-
+                        runOccamCLIWithStdin (["-", "-d", "sqlite", "--result-oracle", "--quiet"] ++ flags) original
+                    assertEqual (show flags ++ err) (ExitSuccess, expected) (code, out)
+                profile = ["--config", "config/generated/profiles/ours-full.json"]
+            check [] original
+            check profile columns
+            check (profile ++ ["--scope", "statements"]) original
+            check (profile ++ ["--scope", "syntax"]) syntax
+            check ["--scope", "syntax+columns"] columns
+        , testCase "invalid scopes and retired switches never start the oracle" $
+            withCLIInput "" $ \calls _ -> do
+                let oracle = "cat >/dev/null; printf x >> " ++ show calls
+                forM_
+                    [ ["--scope", "bogus"]
+                    , ["--scope", "syntax", "--scope", "statements"]
+                    , ["--column-mode", "atomic"]
+                    , ["--intra-statement"]
+                    , ["--no-intra-statement"]
+                    , ["--list-column-modes"]
+                    ]
+                    $ \flags -> do
+                        (code, out, _) <- runOccamCLIWithStdin (["-", "-d", "sqlite", "-c", oracle] ++ flags) "SELECT 1;"
+                        assertEqual (show flags) (ExitFailure 2, "") (code, out)
+                assertEqual "oracle ran before validation" "" =<< BSC.readFile calls
         , testCase "quick guide fits a terminal; full help lists every public option" $ do
             let assertContains label needle actual = assertBool (label ++ ": " ++ actual) (needle `isInfixOf` actual)
             (code, guide, diagnostics) <- runOccamCLI ["--help"]
@@ -947,6 +925,8 @@ tests =
                 , "--explain-slice"
                 , "--list-dialects"
                 , "--help-all"
+                , "--scope"
+                , "syntax+columns"
                 ]
                 $ \part ->
                     assertContains "guide" part guide
@@ -1020,12 +1000,6 @@ tests =
             assertBool "missing sqlite in --list-dialects" ("sqlite" `isInfixOf` dOut)
             assertBool "missing postgresql in --list-dialects" ("postgresql" `isInfixOf` dOut)
             assertBool "missing mariadb in --list-dialects" ("mariadb" `isInfixOf` dOut)
-
-            (mCode, mOut, _) <- runOccamCLI ["--list-column-modes"]
-            assertEqual "--list-column-modes exit code" ExitSuccess mCode
-            assertBool "missing off in --list-column-modes" ("off" `isInfixOf` mOut)
-            assertBool "missing atomic in --list-column-modes" ("atomic" `isInfixOf` mOut)
-            assertBool "retired single remains in --list-column-modes" (not ("single" `isInfixOf` mOut))
 
             (sCode, sOut, _) <- runOccamCLI ["--list-strategies"]
             assertEqual "--list-strategies exit code" ExitSuccess sCode
@@ -1184,14 +1158,12 @@ tests =
                     , "--bash-completion-word"
                     , "occam"
                     , "--bash-completion-word"
-                    , "--column-mode"
+                    , "--scope"
                     , "--bash-completion-word"
                     , ""
                     ]
-            assertEqual "column-mode completion exit code" ExitSuccess cmCode
-            assertBool "completion includes off" ("off" `isInfixOf` cmOut)
-            assertBool "completion retains retired single" (not ("single" `isInfixOf` cmOut))
-            assertBool "completion includes atomic" ("atomic" `isInfixOf` cmOut)
+            assertEqual "scope completion" ExitSuccess cmCode
+            assertEqual "cumulative levels" ["statements", "syntax", "syntax+columns"] (lines cmOut)
 
             -- Shell completion case-insensitivity and invalid shell rejection
             (upperCode, upperOut, _) <- runOccamCLI ["--completion", "BASH"]
@@ -1263,19 +1235,19 @@ tests =
 
             (code5, _, err5) <-
                 runOccamCLI
-                    ["input.sql", "-d", "sqlite", "--strategy", "audit-only", "--intra-statement", "-c", "exit 0"]
+                    ["input.sql", "-d", "sqlite", "--strategy", "audit-only", "--scope", "syntax", "-c", "exit 0"]
             assertEqual "audit-only + intra-statement must exit 2" (ExitFailure 2) code5
             assertBool
                 "wrong error for audit-only + intra-statement"
-                ("--intra-statement conflicts with --strategy audit-only" `isInfixOf` err5)
+                ("--scope conflicts with --strategy audit-only" `isInfixOf` err5)
 
             (code6, _, err6) <-
                 runOccamCLI
-                    ["input.sql", "-d", "sqlite", "--strategy", "ddmin-only", "--intra-statement", "-c", "exit 0"]
+                    ["input.sql", "-d", "sqlite", "--strategy", "ddmin-only", "--scope", "syntax", "-c", "exit 0"]
             assertEqual "ddmin-only + intra-statement must exit 2" (ExitFailure 2) code6
             assertBool
                 "wrong error for ddmin-only + intra-statement"
-                ("--intra-statement conflicts with --strategy ddmin-only" `isInfixOf` err6)
+                ("--scope conflicts with --strategy ddmin-only" `isInfixOf` err6)
 
             (code7, _, err7) <-
                 runOccamCLI
@@ -1307,7 +1279,7 @@ tests =
             assertEqual "ast-batching without intra-statement must exit 2" (ExitFailure 2) code11
             assertBool
                 "wrong error for ast-batching without intra-statement"
-                ("--ast-batching requires --intra-statement" `isInfixOf` err11)
+                ("--ast-batching requires --scope syntax" `isInfixOf` err11)
         , testCase "CLI exposes search policy flags in completion and stats" $
             withCLIInput "SELECT 1234, 1234, 9999, 9999;" $ \input outFile -> do
                 let statsFile = outFile ++ ".stats.json"
@@ -1337,7 +1309,8 @@ tests =
                         , "sql=$(cat); [ \"$sql\" = 'SELECT 1234, 1234, 9999, 9999;' ] || [ \"$sql\" = 'SELECT 0, 0, 9999, 9999;' ]"
                         , "--dialect"
                         , "sqlite"
-                        , "--intra-statement"
+                        , "--scope"
+                        , "syntax"
                         , "--ast-batching"
                         , "--out"
                         , outFile
@@ -1600,7 +1573,8 @@ traceCliTests =
                             , predicate
                             , "--strategy"
                             , "exact"
-                            , "--intra-statement"
+                            , "--scope"
+                            , "syntax"
                             , "--out"
                             , outFile
                             , "--trace-out"

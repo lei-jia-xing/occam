@@ -63,11 +63,6 @@ runAction ActionListDialects = do
     forM_ ([minBound .. maxBound] :: [SQLDialect]) $ \d ->
         putStrLn ("  " ++ T.unpack (dialectName d))
     exitSuccess
-runAction ActionListColumnModes = do
-    putStrLn "Supported column co-reduction modes:"
-    putStrLn "  off       Disable column co-reduction (default)"
-    putStrLn "  atomic    List per-column sites and joint bundles (requires --intra-statement)"
-    exitSuccess
 runAction ActionListStrategies = do
     putStrLn "Supported reduction strategies:"
     putStrLn
@@ -75,7 +70,7 @@ runAction ActionListStrategies = do
     putStrLn "  ddmin-only    Fast statement ddmin and audit only"
     putStrLn "  audit-only    Statement deletion audit only"
     putStrLn
-        "  exact         Minimize retained bytes, including reachable rewrites with --intra-statement"
+        "  exact         Minimize retained bytes, including reachable rewrites in syntax scopes"
     exitSuccess
 runAction ActionPrintDefaults = do
     let opts = defaultRawOptions

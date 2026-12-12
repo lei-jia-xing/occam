@@ -83,9 +83,25 @@ let statementOrderText =
           }
           o
 
-let columnModeText =
-      \(m : T.ColumnMode) ->
-        merge { off = "off", atomic = "atomic" } m
+-- Project the harness profiles' paired settings onto one cumulative CLI scope.
+let scopeFlags =
+      \(cfg : T.OccamConfig) ->
+        let syntaxScope =
+              merge
+                { None = "syntax"
+                , Some =
+                    \(m : T.ColumnMode) ->
+                      merge { off = "syntax", atomic = "syntax+columns" } m
+                }
+                cfg.column_mode
+
+        in  merge
+              { None = [] : List Text
+              , Some =
+                  \(syntax : Bool) ->
+                    [ "--scope", if syntax then syntaxScope else "statements" ]
+              }
+              cfg.intra_statement
 
 let optTextFlag =
       \(flag : Text) ->
@@ -118,17 +134,13 @@ let renderFlags
         # optEnumFlag T.Strategy "--strategy" strategyText cfg.strategy
         # optBoolFlag "--slicing" "--no-slicing" cfg.slicing
         # optBoolFlag "--closure" "--no-closure" cfg.closure
-        # optBoolFlag
-            "--intra-statement"
-            "--no-intra-statement"
-            cfg.intra_statement
+        # scopeFlags cfg
         # optEnumFlag
             T.StatementOrder
             "--statement-order"
             statementOrderText
             cfg.statement_order
         # optBoolFlag "--ast-batching" "--no-ast-batching" cfg.ast_batching
-        # optEnumFlag T.ColumnMode "--column-mode" columnModeText cfg.column_mode
         # optBoolFlag "--unrestricted" "--no-unrestricted" cfg.unrestricted
         # optBoolFlag "--cache" "--no-cache" cfg.cache
         # optTextFlag "--oracle" cfg.oracle
