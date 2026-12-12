@@ -26,6 +26,7 @@
         in
         {
           inherit occam;
+          duckdb-test-engine = pkgs.callPackage ./nix/duckdb-test-engine.nix { };
           default = occam;
         }
       );
@@ -115,6 +116,21 @@
               echo "Syntax conformance tools ready (MySQL ${pkgs.mysql84.version}, MariaDB ${pkgs.mariadb.version}${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ", ClickHouse ${pkgs.clickhouse.version}"})"
             '';
           };
+
+          # Temporary migration check. Keep CI and the normal shells unchanged.
+          syntax-duckdb-next = self.devShells.${system}.syntax.overrideAttrs (old:
+            let
+              engine = self.packages.${system}.duckdb-test-engine;
+            in
+            {
+              name = "occam-syntax-duckdb-next";
+              nativeBuildInputs = [ engine ] ++ pkgs.lib.remove pkgs.duckdb old.nativeBuildInputs;
+              shellHook = old.shellHook + ''
+                export OCCAM_DUCKDB_LIB="${engine}/lib/libduckdb${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
+                echo "DuckDB ${engine.version} migration check (CLI and C API)"
+              '';
+            }
+          );
         }
       );
     };
