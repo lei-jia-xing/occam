@@ -206,6 +206,20 @@ from these releases:
 - Names keep `namePartRaw` (quotes included when quoted) and
   `namePartQuoted`; case folding is a consumer decision.
 
+## Column assembly (Haskell API)
+
+Use `parseFrontend` or `parseSQL` with `parseColumnBundles = True` and read
+`parsedColumns`. The parser supplies the original tokens, AST, identifier
+rules and semantic facts from one analysis. Column sites use absolute byte
+offsets; missing declaration spans (e.g. inferred CTAS names) are not edits.
+
+For low-level callers, `assembleColumnsWith sql` now takes `[ColumnInput]`
+instead of `[(StatementUnit, Maybe PreParsedUnit)]`. Pass `AnalyzedUnit stmt
+semantics parsed` for a matched parse, or `OpaqueUnit stmt` when unavailable.
+Keep every statement in script order: opaque units retain their position
+and fence table-column edits. Assembly no longer guesses a dialect, reparses
+a fragment, or reconstructs geometry from edit labels.
+
 ## Dialect dispatch
 
 `Occam.Parser.Dialect` supplies each dialect's `LexicalProfile`,

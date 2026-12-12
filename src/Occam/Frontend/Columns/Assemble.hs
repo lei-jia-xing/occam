@@ -5,6 +5,7 @@ schema/relation/dependent fences, transaction opacity, constraint and reference
 fences, positional @INSERT@/@VALUES@ binding, and site validation.
 -}
 module Occam.Frontend.Columns.Assemble (
+    ColumnInput (..),
     assembleColumnsWith,
     blockConstraint,
     blockRead,
@@ -20,16 +21,14 @@ module Occam.Frontend.Columns.Assemble (
 import Data.ByteString (ByteString)
 import Data.Maybe (catMaybes)
 import Occam.Core.Schema qualified as Core
+import Occam.Core.Semantics qualified as Core
 import Occam.Core.Types qualified as Core
-import Occam.Facts (
-    ColumnTarget (..),
-    StatementFacts (..),
-    StatementUnit (..),
- )
+import Occam.Facts (ColumnTarget (..))
 import Occam.Frontend.Columns.Analysis (
-    PreParsedUnit (..),
-    analyzeColumnUnitWith,
+    PreParsedUnit,
+    analyzeColumnUnit,
     createColumns,
+    emptyColumnUnit,
  )
 import Occam.Frontend.Columns.Assemble.Build (buildAssembly)
 import Occam.Frontend.Columns.Assemble.Scope (
@@ -58,22 +57,29 @@ import Occam.Frontend.Columns.Assemble.Types (
     blockUnknown,
  )
 
--- | Assemble script-wide 'ColumnTarget' bundles reusing pre-parsed ASTs and token streams.
-assembleColumnsWith :: ByteString -> [(StatementUnit, Maybe PreParsedUnit)] -> [ColumnTarget]
-assembleColumnsWith source unitsWithAst =
+{- | One entry per statement in source order. Opaque entries retain their
+position and fence table edits; a semantic analysis always requires its AST.
+-}
+data ColumnInput
+    = OpaqueUnit !Core.Statement
+    | AnalyzedUnit !Core.Statement !Core.SemanticFacts !PreParsedUnit
+
+{- | Assemble bundles from a single script. Supply the original parse and
+semantic facts together, or mark the entire unit opaque. Never omit a unit.
+-}
+assembleColumnsWith :: ByteString -> [ColumnInput] -> [ColumnTarget]
+assembleColumnsWith source inputs =
     concatMap planTargets (planTables (asmViews assembly))
         ++ concatMap (projectionTargets views source) views
     where
-        views =
-            [ UnitView
-                { uvIndex = idx
-                , uvStart = Core.spanStartByte (Core.stmtSpan (unitStatement unit))
-                , uvEnd = Core.spanEndByte (Core.stmtSpan (unitStatement unit))
-                , uvFacts = fmap factSemantics (unitFacts unit)
-                , uvColumn = analyzeColumnUnitWith mPreParsed source unit
-                }
-            | (idx, (unit, mPreParsed)) <- zip [0 :: Int ..] unitsWithAst
-            ]
+        views = zipWith toView [0 ..] inputs
+        toView idx input = case input of
+            OpaqueUnit stmt -> view stmt Nothing emptyColumnUnit
+            AnalyzedUnit stmt sem parsed ->
+                view stmt (Just sem) (analyzeColumnUnit source (Core.stmtRaw stmt) sem parsed)
+            where
+                view stmt = case Core.stmtSpan stmt of
+                    Core.Span start end -> UnitView idx start end
         assembly = buildAssembly views
 
         defineTargets plan mScope (unitIdx, tblDef, mGeom) =
