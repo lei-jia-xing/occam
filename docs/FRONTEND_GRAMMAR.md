@@ -92,7 +92,8 @@ span-annotated AST; it does not execute SQL or model catalog state.
   unused export can write a file: `WITH e AS (COPY t TO 'out.csv') SELECT 1`
   reads `t` and sets a global `ExternalCopyToBarrier`, not a table write.
   Plain EXPLAIN does not run the export; EXPLAIN ANALYZE and even
-  CREATE TABLE AS ... WITH NO DATA can. COPY FROM bodies, dynamic paths,
+  CREATE TABLE AS ... WITH NO DATA can. A COPY CTE source can own a
+  read-only WITH, not another write. COPY FROM bodies, dynamic paths,
   streams and COPY alongside a DML CTE stay opaque. `--dump-facts` does
   not execute SQL; the DuckDB result oracle disables external access
   and cannot verify files.
