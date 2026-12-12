@@ -55,16 +55,16 @@ validation did not finish.
 
 ```bash
 occam case.sql -d sqlite --explain-slice 7:5
-occam case.sql -d sqlite --dump-deps > deps.dot
+occam case.sql -d sqlite --dump-deps reduced > deps.dot
 dot -Tsvg deps.dot -o deps.svg
 ```
 
 `--explain-slice 7:5` shows one shortest dependency path from statement 7 to
 statement 5, if there is one. `--dump-deps` emits the whole graph, including
 isolated statements; add `--root 7` to show only that root's backward slice.
-By default its edges are the transitive reduction of the dependency graph
+Use `reduced` for the transitive reduction of the dependency graph
 (reachability preserved, implied edges omitted) so Graphviz drawings stay
-readable; add `--dump-deps=full` for every graph edge. Graphviz is an
+readable; use `--dump-deps full` for every graph edge. Graphviz is an
 optional external renderer. Statement IDs are one-based in the supplied
 script; both commands accept stdin.
 
@@ -86,12 +86,20 @@ path does not mean deletion will pass.
 | Bound work and record what happened | `--timeout` per check (default 10 s), `--budget` total wall time, `--max-oracle-executions` physical calls, `--stats FILE` JSON |
 | Use a checked-in configuration | `--config FILE` (JSON; e.g. `config/generated/profiles/`); CLI overrides it |
 
-Check `occam --help` for all flags, `--list-dialects` for script dialects,
+Check `occam --help` for a one-screen guide, `--help-all` for all flags, `--list-dialects` for script dialects,
 `--list-strategies` and `--list-column-modes` for search options, or
 `--print-defaults` for the effective defaults before overrides.
 The reducer exits `0` on a validated completion, `1` on an initial predicate
 failure or runtime error, `2` for option validation errors, and `124` on
 time/execution budget exhaustion (keeps the last accepted checkpoint).
+
+### Migrating from v0.1.1
+
+- Replace bare `--dump-deps` with `--dump-deps full` to retain every edge.
+  If you used the reduced graph on development builds, choose `--dump-deps reduced`.
+- Use `--budget` for `--time-limit` and `--max-oracle-executions` for `--max-evals`.
+- Invalid arguments now exit 2 consistently, including parser errors. Runtime
+  failures still exit 1. Use `--help-all` for the full option reference.
 
 ## Install
 

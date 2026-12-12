@@ -295,7 +295,7 @@ dumpDependenciesTests =
         "CLI dump-deps"
         [ testCase "full graph and rooted subgraph emit the original nodes and edges in stable order" $
             withCLIInput dependencyJoinSQL $ \input _ -> do
-                let args = [input, "-d", "sqlite", "--dump-deps"]
+                let args = [input, "-d", "sqlite", "--dump-deps", "reduced"]
                     fullArgs = [input, "-d", "sqlite", "--dump-deps=full"]
                 parsedResult <- parseSQL (defaultParseOptions SQLite) dependencyJoinSQL
                 parsed <- either (assertFailure . show) pure parsedResult
@@ -310,6 +310,8 @@ dumpDependenciesTests =
                         ]
                 whole <- success args ""
                 wholeFull <- success fullArgs ""
+                spaced <- success ["--dump-deps", "full", "-d", "sqlite", input] ""
+                assertEqual "documented space-separated mode before the input" wholeFull spaced
                 restricted <- success (args ++ ["--root", "7"]) ""
                 restrictedFull <- success (fullArgs ++ ["--root", "7"]) ""
                 assertEqual "repeatable bytes" whole =<< success args ""
@@ -319,7 +321,7 @@ dumpDependenciesTests =
                     (nodes whole)
                 assertEqual "exact graph adjacency in full mode" (expectedEdges allNodes) (edges wholeFull)
                 assertEqual
-                    "default mode preserves reachability of the full graph"
+                    "reduced mode preserves reachability of the full graph"
                     (reachablePairs (expectedEdges allNodes))
                     (reachablePairs (edges whole))
                 assertEqual
@@ -335,14 +337,17 @@ dumpDependenciesTests =
                     (expectedEdges sliced)
                     (edges restrictedFull)
                 assertEqual
-                    "restricted default mode preserves slice reachability"
+                    "restricted reduced mode preserves slice reachability"
                     (reachablePairs (expectedEdges sliced))
                     (reachablePairs (edges restricted))
                 assertContains "real USING key dependency" "s7 -> s5;" restricted
                 assertContains "root is marked without changing edges" "peripheries=2" restricted
                 assertContains "byte range and preview" "#5 [118,134)\\nUPDATE b SET k=1" restricted
         , testCase "effective barrier labels the firing statement and never the edges" $ do
-            dot <- success ["-d", "sqlite", "--dump-deps", "--root", "7", "-"] (BSC.unpack dependencyTriggerSQL)
+            dot <-
+                success
+                    ["-d", "sqlite", "--dump-deps", "reduced", "--root", "7", "-"]
+                    (BSC.unpack dependencyTriggerSQL)
             assertEqual
                 "the global barrier keeps the preceding isolated table"
                 (map (nodeId . StatementId) [1 .. 7])
@@ -353,11 +358,17 @@ dumpDependenciesTests =
                     assertContains "observed reason and scope" "Barrier: OpaqueTriggerBodyBarrier (global)" node
                 other -> assertFailure (show other)
             assertContains "actual edge through the firing UPDATE" "s7 -> s6;" dot
-        , testCase "default edges are the transitive reduction with wrapped previews" $ do
+        , testCase "reduced edges are the transitive reduction with wrapped previews" $ do
             reduced <-
-                success ["-d", "sqlite", "--dump-deps", "--root", "7", "-"] (BSC.unpack dependencyTriggerSQL)
-            assertBool "transitive edge s6 -> s1 is omitted by default" ("  s6 -> s1;" `notElem` lines reduced)
-            assertBool "transitive edge s7 -> s3 is omitted by default" ("  s7 -> s3;" `notElem` lines reduced)
+                success
+                    ["-d", "sqlite", "--dump-deps", "reduced", "--root", "7", "-"]
+                    (BSC.unpack dependencyTriggerSQL)
+            assertBool
+                "transitive edge s6 -> s1 is omitted in reduced mode"
+                ("  s6 -> s1;" `notElem` lines reduced)
+            assertBool
+                "transitive edge s7 -> s3 is omitted in reduced mode"
+                ("  s7 -> s3;" `notElem` lines reduced)
             assertContains "direct edge s7 -> s6 is kept" "s7 -> s6;" reduced
             assertContains "length-two witness s6 -> s5 is kept" "s6 -> s5;" reduced
             assertContains "length-two witness s5 -> s2 is kept" "s5 -> s2;" reduced
@@ -376,7 +387,7 @@ dumpDependenciesTests =
                     "SELECT '\" ]; pwn [URL=\"https://e.invalid/\"]; <b>前</b> \\N \\G \\L \\E \\T \\H \\l \\n \\r "
                         ++ ['\x1b', '\x202e']
                         ++ "';\nSELECT 2;"
-            dot <- success ["-d", "sqlite", "--dump-deps", "-"] sql
+            dot <- success ["-d", "sqlite", "--dump-deps", "reduced", "-"] sql
             assertEqual "input cannot supply a node or edge" ["s1", "s2"] (nodes dot)
             assertEqual "both statements are independent" [] (edges dot)
             assertContains "escaped attribute-looking text before the wrap" "\\\" ]; pwn" dot
@@ -390,16 +401,20 @@ dumpDependenciesTests =
             assertBool "format and control characters never reach DOT" (all (`notElem` dot) ['\x1b', '\x202e'])
             assertContains "sanitized controls" "��" dot
         , testCase "stdin supports empty graphs, isolated roots and parse error barrier nodes" $ do
-            empty <- success ["-d", "sqlite", "--dump-deps", "-"] "-- comment only"
+            empty <- success ["-d", "sqlite", "--dump-deps", "reduced", "-"] "-- comment only"
             assertEqual "valid empty DOT graph" [] (nodes empty)
-            root <- success ["-d", "sqlite", "--dump-deps", "--root", "2", "-"] "SELECT 1; SELECT 2;"
+            root <- success ["-d", "sqlite", "--dump-deps", "reduced", "--root", "2", "-"] "SELECT 1; SELECT 2;"
             assertEqual "isolated chosen root" ["s2"] (nodes root)
             assertEqual "no synthetic self-edge" [] (edges root)
-            bad <- success ["-d", "postgresql", "--dump-deps", "-"] "SELECT '前'; SELECT INTERVAL '1' DAY TO 7;"
+            bad <-
+                success
+                    ["-d", "postgresql", "--dump-deps", "reduced", "-"]
+                    "SELECT '前'; SELECT INTERVAL '1' DAY TO 7;"
             assertContains "real conservative parse error barrier" "Barrier: SyntaxErrorBarrier (global)" bad
             assertContains "UTF-8 byte range independent of character count" "#1 [0,12)" bad
         , testCase "root validation and mutually exclusive modes fail before writing any output" $ do
-            let args = ["-d", "sqlite", "--dump-deps", "-"]
+            let args = ["-d", "sqlite", "--dump-deps", "reduced", "-"]
+            usage ["-", "-d", "sqlite", "--dump-deps"] "SELECT 1;" "--dump-deps"
             forM_ ["0", "-1", "a", "9999999999999999999999"] \raw ->
                 usage (args ++ ["--root", raw]) "SELECT 1;" "--root expects a positive one-based statement ID"
             usage (args ++ ["--root", "2"]) "SELECT 1;" "root #2 does not exist"
@@ -867,7 +882,7 @@ tests =
                 [[], ["--strategy", "ddmin-only"]]
         , testCase "CLI rejects bad column modes before any oracle call" $
             withCLIInput "SELECT 1;" $ \input outFile -> do
-                (helpCode, helpOut, _) <- runOccamCLI ["--help"]
+                (helpCode, helpOut, _) <- runOccamCLI ["--help-all"]
                 assertEqual "help must exit zero" ExitSuccess helpCode
                 assertBool "help hides --column-mode" ("--column-mode" `elem` words helpOut)
                 mapM_
@@ -917,21 +932,34 @@ tests =
                         ["atomic"]
                     observed <- BSC.readFile calls
                     assertEqual "oracle ran before validation" "" observed
-        , testCase "help starts with a compact usage line and points to the dialect list" $ do
-            (helpCode, helpOut, _) <- runOccamCLI ["--help"]
-            assertEqual "help must exit zero" ExitSuccess helpCode
-            assertEqual
-                "usage and options should appear before any explanatory text"
-                [ "Usage: occam INPUT.sql -d DIALECT (--oracle COMMAND | --result-oracle | --explain-slice ROOT:STATEMENT | --dump-deps[=reduced|full] [--root STATEMENT]) [OPTIONS]"
-                , ""
-                , "Available options:"
+        , testCase "quick guide fits a terminal; full help lists every public option" $ do
+            let assertContains label needle actual = assertBool (label ++ ": " ++ actual) (needle `isInfixOf` actual)
+            (code, guide, diagnostics) <- runOccamCLI ["--help"]
+            assertEqual "help" (ExitSuccess, "") (code, diagnostics)
+            assertBool
+                "quick guide should fit 80x24"
+                (length (lines guide) <= 24 && all ((<= 80) . length) (lines guide))
+            forM_
+                [ "-d DIALECT"
+                , "--result-oracle"
+                , "--oracle"
+                , "--dump-deps"
+                , "--explain-slice"
+                , "--list-dialects"
+                , "--help-all"
                 ]
-                (take 3 (lines helpOut))
-            assertEqual
-                "input, oracle, and output should be listed first"
-                ["INPUT.sql", "-c,--oracle", "-o,--out"]
-                (map (takeWhile (/= ' ') . dropWhile (== ' ')) (take 3 (drop 3 (lines helpOut))))
-            assertBool "missing dialect list pointer" ("See --list-dialects" `isInfixOf` helpOut)
+                $ \part ->
+                    assertContains "guide" part guide
+            (emptyCode, emptyOut, emptyErr) <- runOccamCLI []
+            assertEqual "nothing executable: guide on stderr" (ExitFailure 2, "") (emptyCode, emptyOut)
+            assertContains "empty invocation" "Usage: occam" emptyErr
+            (badCode, badOut, badErr) <- runOccamCLI ["--bogus"]
+            assertEqual "parse error does not pollute stdout" (ExitFailure 2, "") (badCode, badOut)
+            assertContains "error points to help" "--help" badErr
+            (helpCode, helpOut, _) <- runOccamCLI ["--help-all"]
+            assertEqual "full help" ExitSuccess helpCode
+            assertContains "in-place budget caveat" "unvalidated checkpoint" (unwords (words helpOut))
+            assertBool "Internal options are not public" (not ("--dump-facts" `isInfixOf` helpOut))
             assertBool "removed --time-limit alias leaked into help" (not ("time-limit" `isInfixOf` helpOut))
             assertBool "removed --max-evals alias leaked into help" (not ("max-evals" `isInfixOf` helpOut))
             assertBool
@@ -1171,7 +1199,7 @@ tests =
             assertBool "case-insensitive completion missing function" ("_occam()" `isInfixOf` upperOut)
 
             (invCode, _, invErr) <- runOccamCLI ["--completion", "powershell"]
-            assertEqual "--completion powershell exit failure" (ExitFailure 1) invCode
+            assertEqual "--completion powershell exit failure" (ExitFailure 2) invCode
             assertBool "invalid shell error message" ("Expected 'bash', 'zsh', or 'fish'" `isInfixOf` invErr)
         , testCase "CLI requires in-place mode to overwrite the input" $
             withCLIInput "SELECT 1; SELECT 2;" $ \input _ -> do

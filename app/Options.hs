@@ -267,8 +267,8 @@ data SliceRequest = SliceRequest
     }
     deriving (Eq, Show)
 
-{- | Edge fidelity for @--dump-deps@: the transitive reduction (default,
-readable drawing) or every graph edge.
+{- | Edge fidelity for @--dump-deps@: the transitive reduction for a readable drawing,
+or every graph edge.
 -}
 data DumpDepsMode = DumpReduced | DumpFull
     deriving (Eq, Show)
