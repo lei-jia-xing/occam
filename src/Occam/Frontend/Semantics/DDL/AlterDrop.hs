@@ -7,7 +7,7 @@ module Occam.Frontend.Semantics.DDL.AlterDrop (
 ) where
 
 import Data.Foldable qualified as Foldable
-import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -37,6 +37,7 @@ import Occam.Frontend.Semantics.DDL.Create (
     constraintFromTable,
     indexRef,
     indexSchemaPlacement,
+    nonUniqueIndexConstraint,
     qualifyRename,
     triggerRef,
  )
@@ -47,7 +48,7 @@ import Occam.Frontend.Semantics.Facts (
     defineOrBarrier,
     replaceFactBarriers,
  )
-import Occam.Frontend.Semantics.Pure (dedupPreserve, indexColumnIdent, typeNameCoreRefs)
+import Occam.Frontend.Semantics.Pure (dedupPreserve, typeNameCoreRefs)
 import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
@@ -380,12 +381,7 @@ alterChange ctx visitor table actionSpan action =
                     (\constraint -> ([Core.AddConstraint constraint], checkTypeOps, []))
                     (constraintFromTable ctx tc)
         AST.AlterAddIndex mName keys ->
-            let idxConstraint =
-                    Core.IndexConstraint
-                        (fmap (canonicalIdent ctx IdentOther . locValue) mName)
-                        (mapMaybe (indexColumnIdent ctx . locValue) keys)
-                        Core.IndexNonUnique
-             in ([Core.AddConstraint idxConstraint], [], [])
+            ([Core.AddConstraint (nonUniqueIndexConstraint ctx mName keys)], [], [])
         AST.AlterDropConstraint _ (L _ part) mBehavior ->
             ( [Core.DropConstraint (canonicalIdent ctx IdentOther part) (mBehavior == Just AST.DropCascade)]
             , []

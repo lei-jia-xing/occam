@@ -562,6 +562,7 @@ tests =
                         assertBool "no global fence" (not (graphHasGlobalBarrier graph))
                         assertEqual (show (dialect, prefix)) (IntSet.fromList [1, 2, 3, 5, 6]) deps
         , mysqlFunctionalIndexTests Nothing
+        , mysqlRecomputedIndexTests Nothing
         , mysqlLikeTests MySQL Nothing
         , mysqlLikeTests MariaDB Nothing
         , testCase "LIKE takes index releases only from the current owner generation" $
@@ -5785,11 +5786,44 @@ mysqlFunctionalIndexTests server =
                             [sql, cut]
                             (assertEqual "one matching row" expected <=< execMysqlOrFail "functional unique key" srv [])
 
+mysqlRecomputedIndexTests :: Maybe MysqlServer -> TestTree
+mysqlRecomputedIndexTests server =
+    testCase "MySQL inline nonunique expressions can reject an update" $
+        forM_ [False, True] $ \alter ->
+            forM_ [False, True] $ \dropIndex ->
+                forM_ [False, True] $ \computed -> do
+                    let table = "CREATE TABLE t(x INT,y INT,p INT,spare INT"
+                        index = if computed then "KEY ix ((100 DIV (y-x)))" else "KEY ix (x,y)"
+                        setup =
+                            if alter
+                                then [table <> ");", "ALTER TABLE t ADD " <> index <> ";"]
+                                else [table <> "," <> index <> ");"]
+                        script =
+                            setup
+                                ++ [ "INSERT INTO t VALUES(1,2,3,4);"
+                                   , if dropIndex then "DROP INDEX ix ON t;" else "UPDATE t SET y=42;"
+                                   , "UPDATE t SET spare=99;"
+                                   , "UPDATE t SET x=2,p=7;"
+                                   , "SELECT p FROM t;"
+                                   ]
+                        sql = BSC.unlines script
+                        root = length script
+                    (_, graph, deps, cut) <- parseAndSlice MySQL sql root
+                    assertBool
+                        "no fence or spare"
+                        (not (graphHasGlobalBarrier graph) && IntSet.notMember (root - 2) deps)
+                    assertEqual
+                        "only a computed index needs the old input or release"
+                        computed
+                        (IntSet.member (root - 3) deps)
+                    forM_ server $ \srv -> forM_ [sql, cut] (assertEqual "valid row" "7" <=< execMysqlOrFail "computed index" srv [])
+
 mysqlSemanticTests :: MysqlServer -> TestTree
 mysqlSemanticTests srv =
     testGroup
         "MySQL 8.4 vs mysqld live semantic alignment"
         [ mysqlFunctionalIndexTests (Just srv)
+        , mysqlRecomputedIndexTests (Just srv)
         , mysqlFamilyRollupLiveTest MySQL srv
         , mysqlFamilyGeneratedLiveTest MySQL srv
         , mysqlLikeTests MySQL (Just srv)

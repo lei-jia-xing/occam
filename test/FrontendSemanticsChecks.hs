@@ -28,7 +28,8 @@ import Occam.Core (
     DropObject (..),
     DropOp (..),
     Ident (..),
-    IndexUniqueness (..),
+    IndexShape (PlainIndex),
+    InlineIndexKind (..),
     MaterializedViewPopulation (..),
     Name (..),
     NameRef (..),
@@ -702,7 +703,7 @@ mysqlAndMariaDbTests =
                     assertEqual
                         "constraints include PK and named index"
                         [ PrimaryKeyConstraint Nothing [Ident "id"]
-                        , IndexConstraint (Just (Ident "sk")) [Ident "a"] IndexNonUnique
+                        , IndexConstraint (Just (Ident "sk")) [Ident "a"] (IndexNonUnique PlainIndex)
                         ]
                         (tableConstraints t)
                 other -> assertFailure ("expected 1 table def, got " <> show other)

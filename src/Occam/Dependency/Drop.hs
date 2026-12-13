@@ -31,7 +31,7 @@ import Occam.Core.Schema (
     Ident,
     IndexRef (..),
     IndexShape (PlainIndex),
-    IndexUniqueness (IndexUnique),
+    InlineIndexKind (..),
     Name (..),
     NameRef,
     ReadFact (readSource),
@@ -327,14 +327,15 @@ dropIndex sid reference = do
             , Just relation <- lookupRelation prior owner -> do
                 let session = evalSession eval
                     deps = relationTargetDeps session prior owner table `Set.union` relationAllDeps session prior owner
-                    inlineUnique constraint = case constraintValue <$> Map.lookup constraint (catalogConstraints prior) of
+                    inlineChecksRows constraint = case constraintValue <$> Map.lookup constraint (catalogConstraints prior) of
                         Just UniqueConstraint {} -> True
                         Just (IndexConstraint _ _ IndexUnique) -> True
+                        Just (IndexConstraint _ _ (IndexNonUnique shape)) -> shape /= PlainIndex
                         _ -> False
                     detach =
                         rememberIndexDrop
                             sid
-                            (any inlineUnique (relConstraints relation))
+                            (any inlineChecksRows (relConstraints relation))
                 modify' $ \current ->
                     current
                         & addTouches (indexTouchKeys key (Just owner))

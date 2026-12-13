@@ -8,6 +8,7 @@ module Occam.Frontend.Semantics.DDL.Create (
     referentialAction,
     foreignKey,
     constraintFromTable,
+    nonUniqueIndexConstraint,
     columnDefinition,
     columnDefinitionTypeRefs,
     tableDefinition,
@@ -215,14 +216,7 @@ constraintFromTable ctx = \case
                 (exprColumns ctx expr)
                 Core.ConstraintValid
     AST.TableConstraintIndex opts keys ->
-        Just $
-            Core.IndexConstraint
-                ( fmap
-                    (canonicalIdent ctx IdentOther . locValue)
-                    (AST.constraintName opts <|> AST.constraintIndexName opts)
-                )
-                (mapMaybe (indexColumnIdent ctx . locValue) keys)
-                Core.IndexNonUnique
+        Just (nonUniqueIndexConstraint ctx (AST.constraintName opts <|> AST.constraintIndexName opts) keys)
     AST.TableConstraintUsingIndex mName isPrimary (L _ idxPart) ->
         Just $
             Core.UsingIndexConstraint
@@ -849,15 +843,35 @@ indexDefinition ctx createStmt ci idxName tbl =
         , Core.indexSchemaPlacement = indexSchemaPlacement ctx
         }
     where
-        keys = map locValue (AST.createIndexKeys ci)
+        (shape, columns) = indexInputs ctx (AST.createIndexKeys ci) (AST.createIndexWhere ci)
+
+{- | Inline KEY / INDEX and ALTER ADD INDEX use the same expression
+inputs as a standalone CREATE INDEX.
+-}
+nonUniqueIndexConstraint ::
+    AnalysisContext -> Maybe (Located AST.NamePart) -> [Located AST.IndexKeyPart] -> Core.Constraint
+nonUniqueIndexConstraint ctx name keys =
+    Core.IndexConstraint
+        (fmap (canonicalIdent ctx IdentOther . locValue) name)
+        columns
+        (Core.IndexNonUnique shape)
+    where
+        (shape, columns) = indexInputs ctx keys Nothing
+
+indexInputs ::
+    AnalysisContext ->
+    [Located AST.IndexKeyPart] ->
+    Maybe (Located AST.Expr) ->
+    (Core.IndexShape, [Core.Ident])
+indexInputs ctx parts predicate
+    | null expressions = (Core.PlainIndex, direct)
+    | Just inputs <- traverse (indexExprColumns ctx . locValue) expressions =
+        (Core.ComputedIndex, dedupPreserve (direct ++ concat inputs))
+    | otherwise = (Core.OpaqueIndex, direct)
+    where
+        keys = map locValue parts
         direct = mapMaybe (indexColumnIdent ctx) keys
-        predicate = maybeToList (AST.createIndexWhere ci)
-        expressions = [AST.indexKeyExpr k | k <- keys, isNothing (indexColumnIdent ctx k)] ++ predicate
-        (shape, columns)
-            | null expressions = (Core.PlainIndex, direct)
-            | Just inputs <- traverse (indexExprColumns ctx . locValue) expressions =
-                (Core.ComputedIndex, dedupPreserve (direct ++ concat inputs))
-            | otherwise = (Core.OpaqueIndex, direct)
+        expressions = [AST.indexKeyExpr k | k <- keys, isNothing (indexColumnIdent ctx k)] ++ maybeToList predicate
 
 -- | Extract trigger definition dependencies from its table, condition, and body.
 createTriggerFacts ::

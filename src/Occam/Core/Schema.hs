@@ -10,7 +10,7 @@ module Occam.Core.Schema (
     ReadFact (..),
     RelationKind (..),
     ConstraintValidity (..),
-    IndexUniqueness (..),
+    InlineIndexKind (..),
     IndexRole (..),
     IndexSchemaPlacement (..),
     Constraint (..),
@@ -142,9 +142,11 @@ data RelationKind = TableRelation | ViewRelation | MaterializedViewRelation
 data ConstraintValidity = ConstraintValid | ConstraintNotValid
     deriving (Eq, Ord, Show)
 
--- | Uniqueness mode of an index definition.
-data IndexUniqueness = IndexNonUnique | IndexUnique
-    deriving (Eq, Ord, Show)
+{- | Unique keys probe old rows. A nonunique index can still reject a
+write while computing an expression, unlike a plain column index.
+-}
+data InlineIndexKind = IndexNonUnique !IndexShape | IndexUnique
+    deriving (Eq, Show)
 
 -- | Role distinguishing primary-key backing indexes from secondary indexes.
 data IndexRole = SecondaryIndex | PrimaryIndex
@@ -160,7 +162,7 @@ data Constraint
     | UniqueConstraint !(Maybe Ident) ![Ident]
     | ForeignKeyConstraint !ForeignKey
     | CheckConstraint !(Maybe Ident) ![Ident] !ConstraintValidity
-    | IndexConstraint !(Maybe Ident) ![Ident] !IndexUniqueness
+    | IndexConstraint !(Maybe Ident) ![Ident] !InlineIndexKind
     | UsingIndexConstraint !(Maybe Ident) !Ident !IndexRole !IndexSchemaPlacement
     | -- | An independent non-error effect of a SQLite column constraint.
       ColumnConflictConstraint !Ident !ColumnConflictEffect

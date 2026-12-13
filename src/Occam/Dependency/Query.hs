@@ -55,7 +55,7 @@ import Occam.Core.Schema (
     IndexRole (..),
     IndexSchemaPlacement (..),
     IndexShape (..),
-    IndexUniqueness (IndexUnique),
+    InlineIndexKind (..),
     Name (..),
     NameRef (..),
     ReadFact (..),
@@ -180,9 +180,15 @@ coupledWriteColumns session catalog key columns = expand (Set.fromList columns)
     where
         relation = fromMaybe (newRelation TableRelation) (lookupRelation catalog key)
         localSets =
-            [ constraintColumnsOf (constraintValue state)
+            [ constraintColumnsOf constraint
             | constraintKey <- Set.toList (relConstraints relation)
             , Just state <- [Map.lookup constraintKey (catalogConstraints catalog)]
+            , let constraint = constraintValue state
+            , -- Computing an index entry on a write does not couple
+            -- those columns on an unrelated SELECT.
+            case constraint of
+                IndexConstraint _ _ (IndexNonUnique ComputedIndex) -> False
+                _ -> True
             ]
         candidates =
             [aliases | not (Set.null aliases)]
@@ -644,7 +650,7 @@ constraintInputWriteDeps ::
     SessionState -> Catalog -> RelationKey -> RelationState -> ConstraintProbe -> Set StatementId
 constraintInputWriteDeps session catalog key relation probe
     | Map.null (relColumnWrites relation) = Set.empty
-    | any opaqueInput indexes =
+    | any opaqueUnique indexes || opaqueComputation =
         Set.unions (Map.elems (relColumnWrites relation))
     | otherwise = columnWritesFor relation inputs
     where
@@ -659,20 +665,19 @@ constraintInputWriteDeps session catalog key relation probe
             , Just st <- [Map.lookup constraint (catalogConstraints catalog)]
             ]
         constraintKeys = [cols | c <- constraints, Just cols <- [uniqueColumns c]]
-        opaqueInput st =
-            indexStateShape st == OpaqueIndex && case probe of
-                CheckAllKeys _ -> indexStateUnique st
-                CheckUpdatedRow _ -> True
+        nonUnique =
+            [(indexStateShape st, indexStateColumns st) | st <- indexes, not (indexStateUnique st)]
+                ++ [(shape, cols) | IndexConstraint _ cols (IndexNonUnique shape) <- constraints]
+        opaqueUnique st = indexStateUnique st && indexStateShape st == OpaqueIndex
+        opaqueComputation = case probe of
+            CheckAllKeys _ -> False
+            CheckUpdatedRow _ -> any ((== OpaqueIndex) . fst) nonUnique
         -- Recomputing a generated column, index expression or predicate
         -- can itself fail, even with no UNIQUE or CHECK on the result.
         -- Retain unchanged inputs only for outputs an update can affect.
         rowChecks =
             map (: []) (Map.keys (relGeneratedInputs relation))
-                ++ [ indexStateColumns st
-                   | st <- indexes
-                   , not (indexStateUnique st)
-                   , indexStateShape st == ComputedIndex
-                   ]
+                ++ [cols | (ComputedIndex, cols) <- nonUnique]
                 ++ [cols | CheckConstraint _ cols _ <- constraints]
                 ++ [ foreignKeyChildColumns fk
                    | sessForeignKeyChecks session
