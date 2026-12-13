@@ -150,7 +150,22 @@ isTruncateKind TruncateWrite {} = True
 isTruncateKind _ = False
 
 defaultSessionInit :: SessionInit
-defaultSessionInit = SessionInit [] [] Nothing Nothing True True Map.empty Nothing False False BindViewRelations True
+defaultSessionInit =
+    SessionInit
+        { sessionNamespacePrefix = []
+        , sessionSearchPath = []
+        , sessionDefaultRelationSchema = Nothing
+        , sessionCurrentUser = Nothing
+        , sessionAutocommit = True
+        , sessionForeignKeyChecks = True
+        , sessionVariables = Map.empty
+        , sessionTempSchema = Nothing
+        , sessionTempInNamespace = False
+        , sessionSequenceTables = False
+        , sessionPermViewIgnoresTemp = False
+        , sessionViewSourceBinding = BindViewRelations
+        , sessionForeignKeyActionsFireTriggers = True
+        }
 
 analyzeParsed :: SQLDialect -> ByteString -> IO DependencyGraph
 analyzeParsed dialect sql = do

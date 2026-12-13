@@ -61,7 +61,7 @@ import Occam.Parser.Types (
     ParsedSQL (..),
     ParserError (..),
     ParserErrorKind (..),
-    SQLDialect (ClickHouse, DuckDB, PostgreSQL, SQLite),
+    SQLDialect (ClickHouse, DuckDB, MariaDB, PostgreSQL, SQLite),
     ServerConfig (..),
  )
 import Occam.Parser.Validate (validateColumns)
@@ -148,6 +148,7 @@ sessionInit options =
                 (serverForeignKeyChecks server)
         , Core.sessionVariables = serverVariables server
         , Core.sessionTempSchema = Core.Ident <$> semTempSchema (dialectSemantics profile)
+        , Core.sessionSequenceTables = dialect == MariaDB
         , Core.sessionTempInNamespace = semTempInNamespace (dialectSemantics profile)
         , Core.sessionPermViewIgnoresTemp = semPermViewIgnoresTemp (dialectSemantics profile)
         , Core.sessionViewSourceBinding = semViewSourceBinding (dialectSemantics profile)

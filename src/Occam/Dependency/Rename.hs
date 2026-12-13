@@ -27,6 +27,7 @@ import Occam.Core.Schema (
     Name (..),
     NameRef (..),
     ReadFact (..),
+    ReadMode (ReadData),
     RelationKind (..),
     RenameOp (..),
     SourceColumn (..),
@@ -44,7 +45,7 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Alter (renameTypeReferences)
-import Occam.Dependency.Barrier (relationTouchKeys)
+import Occam.Dependency.Barrier (relationTouchKeys, sequenceTouchKeys)
 import Occam.Dependency.Drop (markViewSourceRelease)
 import Occam.Dependency.Query (
     foreignKeyParentKeys,
@@ -52,10 +53,12 @@ import Occam.Dependency.Query (
     relationConstraintDeps,
     relationNameDeps,
     relationTargetDeps,
+    releaseNamedObject,
     releaseRowType,
     renameReleaseDeps,
     rowTypeDeps,
     schemaPrefixDeps,
+    sequenceAccessDeps,
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
@@ -64,6 +67,7 @@ import Occam.Dependency.Resolve (
     qualifyRenameName,
     resolvePermanentRelationKeys,
     resolveRelationKeys,
+    tableSequenceOwner,
  )
 import Occam.Dependency.State (
     Catalog (..),
@@ -72,9 +76,12 @@ import Occam.Dependency.State (
     Eval (..),
     IndexKey (..),
     IndexState (..),
+    OwnedKey (..),
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
+    SequenceKey (..),
+    SequenceState (sequenceDefinition),
     SessionState (sessDefaultRelationSchema, sessViewSourceBinding),
     StatisticsState (..),
     TriggerKey (..),
@@ -121,8 +128,25 @@ renameConstraintChildColumns rename constraint =
 
 -- | Apply a 'RenameOp' (@RENAME TABLE@, @RENAME PERMANENT TABLE@, or @RENAME COLUMN@) to the catalog and graph.
 processRename :: StatementId -> Eval -> RenameOp -> Eval
-processRename sid eval (RenameRelation from to placement) =
-    renameRelationWith sid resolveRelationKeys eval from to placement
+processRename sid eval (RenameRelation from to placement)
+    | Just old <- tableSequenceOwner session catalog from
+    , Just state <- Map.lookup old (catalogSequences catalog) =
+        let name = qualifyRenameName (sequenceKeyName old) to
+            new = SequenceKey (sequenceKeyTemp old) name
+            slot = RelationKey (sequenceKeyTemp old) name
+            deps =
+                sequenceAccessDeps session catalog from old ReadData
+                    `Set.union` renameReleaseDeps catalog slot
+                    `Set.union` schemaPrefixDeps catalog name
+            moved =
+                Map.insert new (state {sequenceDefinition = Just sid}) (Map.delete old (catalogSequences catalog))
+            released = releaseNamedObject session sid (OwnedSequence old) (catalog {catalogSequences = moved})
+            touched = sequenceTouchKeys old ++ sequenceTouchKeys new
+         in (addTouches touched (addDeps deps eval)) {evalCatalog = released}
+    | otherwise = renameRelationWith sid resolveRelationKeys eval from to placement
+    where
+        session = evalSession eval
+        catalog = evalCatalog eval
 processRename sid eval (RenamePermanentRelation from to placement) =
     renameRelationWith sid resolvePermanentRelationKeys eval from to placement
 processRename sid eval (RenameColumnOp table from to) =

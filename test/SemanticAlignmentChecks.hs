@@ -470,6 +470,85 @@ tests =
             (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
             assertEqual "temporary s survives; public.q becomes visible" [1 .. 8] (IntSet.toList deps)
+        , testCase "MariaDB sequence tables share table slots and release histories" $ do
+            let check sql expected = do
+                    (_, graph, deps, _) <- parseAndSlice MariaDB (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "the shared slot, not the spare" expected (IntSet.toList deps)
+            forM_ ["DROP TABLE q;", "DROP SEQUENCE q;"] $ \release ->
+                check
+                    [ "CREATE SEQUENCE q START WITH 7;"
+                    , "CREATE TABLE obs(k BIGINT);"
+                    , "INSERT INTO obs SELECT next_not_cached_value FROM q;"
+                    , release
+                    , "CREATE TABLE q(x INT);"
+                    , "CREATE TABLE spare(y INT);"
+                    , "SELECT k,x FROM obs,q;"
+                    ]
+                    [1, 2, 3, 4, 5, 7]
+            check
+                [ "CREATE TABLE q(x INT);"
+                , "CREATE TABLE obs(k INT);"
+                , "INSERT INTO obs SELECT x FROM q;"
+                , "DROP TABLE q;"
+                , "CREATE SEQUENCE q START WITH 7;"
+                , "SELECT k,next_not_cached_value FROM obs,q;"
+                ]
+                [1, 2, 3, 4, 5, 6]
+        , testCase "MariaDB sequence tables obey temporary ownership in DROP and RENAME" $ do
+            let check sql expected = do
+                    (_, graph, deps, _) <- parseAndSlice MariaDB (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "only the first table slot" expected (IntSet.toList deps)
+            forM_ ["ALTER TABLE q RENAME TO r;", "RENAME TABLE q TO r;"] $ \ren ->
+                check
+                    [ "CREATE TABLE q(x INT);"
+                    , "CREATE TEMPORARY SEQUENCE q START WITH 7;"
+                    , ren
+                    , "SELECT next_not_cached_value FROM r;"
+                    ]
+                    [2, 3, 4]
+            check
+                [ "CREATE TABLE q(x INT);"
+                , "INSERT INTO q VALUES (5);"
+                , "CREATE TEMPORARY SEQUENCE q START WITH 7;"
+                , "DROP TABLE q;"
+                , "SELECT x FROM q;"
+                ]
+                [1, 2, 3, 4, 5]
+        , testCase "MariaDB sequence tables survive DROP DATABASE when temporary" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE DATABASE s;"
+                        , "CREATE TEMPORARY SEQUENCE s.q START WITH 7;"
+                        , "CREATE TABLE spare(k INT);"
+                        , "DROP DATABASE s;"
+                        , "SELECT next_not_cached_value FROM s.q;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice MariaDB sql 5
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual "session-owned sequence survives" [1, 2, 5] (IntSet.toList deps)
+        , testCase "MariaDB sequence tables retain state-row writes through rename and rollback" $ do
+            forM_ ["INSERT INTO", "REPLACE INTO"] $ \verb -> do
+                let write = verb <> " q VALUES(50,1,9223372036854775806,7,1,1000,0,0);"
+                    prefix = ["CREATE SEQUENCE q START WITH 7;", "CREATE TABLE spare(i INT);"]
+                    check writeId suffix = do
+                        let sql = prefix ++ suffix
+                        (_, graph, deps, _) <- parseAndSlice MariaDB (BSC.unlines sql) (length sql)
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                        assertBool "sequence owner and write" (all (`IntSet.member` deps) [1, writeId])
+                        assertBool "unrelated table" (IntSet.notMember 2 deps)
+                check 3 [write, "RENAME TABLE q TO z;", "SELECT next_not_cached_value FROM z;"]
+                check 4 ["START TRANSACTION;", write, "ROLLBACK;", "SELECT next_not_cached_value FROM q;"]
+        , testCase "MariaDB sequence tables fence cross-kind replacement but not a skipped definition" $ do
+            let check create replace shouldFence = do
+                    let sql = BSC.unlines [create, replace, "DROP TABLE q;", "CREATE TABLE q(x INT);", "SELECT * FROM q;"]
+                    (_, graph, _, _) <- parseAndSlice MariaDB sql 5
+                    assertEqual "only conflicting installs fence" shouldFence (graphHasGlobalBarrier graph)
+            check "CREATE SEQUENCE q;" "CREATE OR REPLACE TABLE q(y INT);" True
+            check "CREATE TABLE q(y INT);" "CREATE OR REPLACE SEQUENCE q;" True
+            check "CREATE SEQUENCE q;" "CREATE TABLE IF NOT EXISTS q(y INT);" False
+            check "CREATE TABLE q(y INT);" "CREATE SEQUENCE IF NOT EXISTS q;" False
         , testCase "PostgreSQL pg_class names are shared across object kinds, not schemas" $ do
             let check prefix suffix release expected = do
                     let sql = prefix ++ [release, "CREATE TABLE noise(i int);"] ++ suffix

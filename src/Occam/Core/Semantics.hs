@@ -106,6 +106,8 @@ data SessionInit = SessionInit
     , sessionTempSchema :: !(Maybe Ident)
     -- ^ Name of the temporary namespace for schema-scoped objects.
     , sessionTempInNamespace :: !Bool
+    , sessionSequenceTables :: !Bool
+    -- ^ A sequence occupies a table slot and accepts table DROP / RENAME.
     , sessionPermViewIgnoresTemp :: !Bool
     , sessionViewSourceBinding :: !ViewSourceBinding
     , sessionForeignKeyActionsFireTriggers :: !Bool
