@@ -1098,12 +1098,12 @@ foreignKeyParentKeys session catalog (RelationKey temporary name) fk
 -- Another owner (e.g. a CTAS snapshot) can keep a child declaration
 -- alive. Removing that child or one of its keys can then be needed to
 -- drop the parent, even though the snapshot predates the removal.
--- SQLite does not require incoming key declarations to disappear.
+-- The same release can be needed before a later key update or delete,
+-- even on SQLite where the parent table itself can be dropped.
 recordForeignKeyRemovals ::
     SessionState -> StatementId -> RelationKey -> Catalog -> Catalog -> Catalog
 recordForeignKeyRemovals session sid child before after
-    | sessDefaultRelationSchema session /= Just SQLiteMain
-    , Just old <- lookupRelation before child
+    | Just old <- lookupRelation before child
     , Just generation <- relDefinition old
     , Set.member generation (catalogCopiedDeps before) =
         foldl' mark after (parents before old `Set.difference` remaining)

@@ -84,6 +84,7 @@ import Occam.Dependency.Query (
     allForeignKeys,
     childrenOf,
     coupledWriteColumns,
+    detachedKeyDeps,
     foreignKeyParentKeys,
     partitionChildrenOf,
     possibleRowidAliases,
@@ -1001,8 +1002,11 @@ processSequenceWrite sid write = do
 applyForeignKeys :: StatementId -> RelationKey -> WriteKind -> [Ident] -> State Eval ()
 applyForeignKeys sid key kind columns = do
     eval <- get
-    if not (sessForeignKeyChecks (evalSession eval))
-        || Map.null (catalogForeignKeys (evalCatalog eval))
+    let catalog = evalCatalog eval
+        noReferences =
+            Map.null (catalogForeignKeys catalog)
+                && maybe True (Map.null . relDetachedForeignKeys) (lookupRelation catalog key)
+    if not (sessForeignKeyChecks (evalSession eval)) || noReferences
         then pure ()
         else do
             modify' (\current -> applyChildChecks current key kind columns)
@@ -1041,14 +1045,18 @@ applyParentActions sid key kind columns = do
         fks = allForeignKeys catalog
         parentMatches state foreignKey =
             key `elem` foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey
-        changed = case lookupRelation catalog key of
+        parent = lookupRelation catalog key
+        changed = case parent of
             Nothing -> Set.fromList columns
             Just relation -> storedWriteColumns session catalog relation columns
+        affectsKey relevant = Set.null changed || Set.null relevant || not (Set.disjoint changed relevant)
+        -- The snapshot that retained a former child can also keep its
+        -- FK checks alive. Keep the release, not a cascade into that child.
+        release matches = forM_ parent $ \relation ->
+            modify' (addDeps (detachedKeyDeps relation matches))
         foreignKeyEventMatches (DeleteWrite _) _ = True
         foreignKeyEventMatches (UpdateWrite _) foreignKey =
-            Set.null changed || Set.null relevant || not (Set.disjoint changed relevant)
-            where
-                relevant = Set.fromList (referencedParentColumns catalog key foreignKey)
+            affectsKey (Set.fromList (referencedParentColumns catalog key foreignKey))
         foreignKeyEventMatches _ _ = False
         referentialAction (DeleteWrite _) = foreignKeyOnDelete
         referentialAction (UpdateWrite _) = foreignKeyOnUpdate
@@ -1103,10 +1111,10 @@ applyParentActions sid key kind columns = do
         foldActions = Foldable.traverse_ parentAction fks
         foldForeignKeyDeps = Foldable.traverse_ addForeignKeyDep fks
     case kind of
-        DeleteWrite _ -> foldActions
-        UpdateWrite _ -> foldActions
+        DeleteWrite _ -> release (const True) >> foldActions
+        UpdateWrite _ -> release affectsKey >> foldActions
         TruncateWrite TruncateCascade _ -> Foldable.traverse_ cascadeTruncate fks
-        TruncateWrite {} -> foldForeignKeyDeps
+        TruncateWrite {} -> release (const True) >> foldForeignKeyDeps
         _ -> pure ()
 
 -- Refresh

@@ -417,7 +417,12 @@ dropSqliteTable sid reference = do
                         relationAllDeps session catalog key
                             `Set.union` relationTargetDeps session catalog key reference
                             `Set.union` relationConstraintDeps catalog relation
-                    finishDrop = modifyCatalog (clearRelationObjects key . markResolutionChange session sid key)
+                    finishDrop =
+                        modifyCatalog
+                            ( recordForeignKeyRemovals session sid key catalog
+                                . clearRelationObjects key
+                                . markResolutionChange session sid key
+                            )
                 modify' (addTouches (relationTouchKeys key) . addDeps deps)
                 if not (sessForeignKeyChecks session)
                     then modify' finishDrop
