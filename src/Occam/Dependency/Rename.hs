@@ -22,7 +22,7 @@ import Occam.Core.Schema (
     DmlEvent (..),
     ForeignKey (..),
     ForeignKeyParentBinding (..),
-    Ident,
+    Ident (..),
     IndexSchemaPlacement (..),
     Name (..),
     NameRef (..),
@@ -33,10 +33,14 @@ import Occam.Core.Schema (
     ViewColumnLineage (..),
  )
 import Occam.Core.Semantics (
+    DefaultRelationSchema (SQLiteMain),
     TriggerBody (..),
     TriggerEffect (..),
     TriggerEvent (..),
     ViewSourceBinding (KeepViewNames),
+    dmlEventTarget,
+    mapDmlTarget,
+    mapTriggerBody,
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (relationTouchKeys)
@@ -67,16 +71,18 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
-    SessionState (sessViewSourceBinding),
+    SessionState (sessDefaultRelationSchema, sessViewSourceBinding),
     StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
     addDeps,
     addTouches,
+    ambiguousMutation,
     deleteRelation,
     insertRelation,
     lookupRelation,
     mutateResolved,
+    nameLast,
     newRelation,
     rebuildForeignKeys,
     recordRelationNameEvent,
@@ -170,15 +176,33 @@ renameRelationWith sid resolveFn eval from to placement =
                 relation2 = relation1 {relSchemaWrites = Set.insert sid (relSchemaWrites relation1)}
                 catalog2 =
                     insertRelation newKey relation2 (deleteRelation oldKey catalog1)
-                        & updateTriggerRelations session currentCatalog oldKey newKey
+                        & updateTriggerRelations sid session currentCatalog oldKey newKey
                         & updateViewSources sid session currentCatalog oldKey newKey
                         & updateForeignKeyParents session currentCatalog oldKey newKey
                         & updatePartitionParents session currentCatalog oldKey newKey
                         & recordRelationNameEvent oldKey (CoupledName sid)
                         & recordRelationNameEvent newKey (CoupledName sid)
-             in (addTouches (relationTouchKeys newKey ++ relationTouchKeys oldKey) (addDeps deps current))
-                    { evalCatalog = catalog2
-                    }
+                result =
+                    (addTouches (relationTouchKeys newKey ++ relationTouchKeys oldKey) (addDeps deps current))
+                        { evalCatalog = catalog2
+                        }
+             in if shadowsTriggerOwner session currentCatalog oldKey
+                    then ambiguousMutation result
+                    else result
+
+-- SQLite can rewrite the ON clause of a TEMP trigger installed on
+-- main.x when a later temp.x is renamed. We cannot assume that the
+-- trigger is still attached to the original table after that DDL.
+shadowsTriggerOwner :: SessionState -> Catalog -> RelationKey -> Bool
+shadowsTriggerOwner session catalog oldKey =
+    sessDefaultRelationSchema session == Just SQLiteMain
+        && relationKeyTemp oldKey
+        && any shadows (Map.toList (catalogTriggers catalog))
+    where
+        shadows (NamedTriggerKey (Name [Ident "temp", _]), state)
+            | Just (RelationKey False owner) <- triggerStateTable state =
+                nameLast owner == nameLast (relationKeyName oldKey)
+        shadows _ = False
 
 renameRelationColumns :: Ident -> Ident -> StatementId -> RelationState -> RelationState
 renameRelationColumns from to sid relation =
@@ -503,18 +527,8 @@ renameTriggerReadsAndBody ::
 renameTriggerReadsAndBody renameRead renameEvent state =
     state
         { triggerStateWhenReads = map renameRead (triggerStateWhenReads state)
-        , triggerStateBody = renameBody (triggerStateBody state)
+        , triggerStateBody = mapTriggerBody renameRead renameEvent (triggerStateBody state)
         }
-    where
-        renameEffect effect =
-            case effect of
-                TriggerDml event -> TriggerDml (renameEvent event)
-                TriggerRead readFact -> TriggerRead (renameRead readFact)
-                other -> other
-        renameBody body =
-            case body of
-                TriggerInline effects -> TriggerInline (map renameEffect effects)
-                other -> other
 
 renameTriggerColumns ::
     SessionState ->
@@ -555,43 +569,49 @@ renameTriggerRelations ::
     RelationKey ->
     TriggerState ->
     TriggerState
-renameTriggerRelations session resolutionCatalog oldKey newKey =
-    renameTriggerReadsAndBody renameRead renameEvent
+renameTriggerRelations session resolutionCatalog oldKey newKey state
+    -- A TEMP trigger can read a shadow while SQLite rewrites its bare
+    -- DML target by spelling. The flattened read facts cannot distinguish
+    -- target columns from a separate subquery. Fence only if it fires.
+    | sqlite
+    , TriggerInline effects <- triggerStateBody state
+    , any shadowedTarget effects =
+        state {triggerStateBody = TriggerOpaque}
+    | otherwise = renameTriggerReadsAndBody renameRead (mapDmlTarget renameTarget) state
     where
-        newReference = NameRef (relationKeyName newKey) (relationKeyTemp newKey)
-        resolvesToOld reference =
-            resolveRelationKeys session resolutionCatalog reference == [oldKey]
-        renameRead readFact
-            | resolvesToOld (readSource readFact) = readFact {readSource = newReference}
-            | otherwise = readFact
-        renameEvent event =
-            case event of
-                DmlInsert target columns
-                    | resolvesToOld target -> DmlInsert newReference columns
-                DmlUpdate target columns
-                    | resolvesToOld target -> DmlUpdate newReference columns
-                DmlMerge target columns
-                    | resolvesToOld target -> DmlMerge newReference columns
-                DmlDelete target allRows
-                    | resolvesToOld target -> DmlDelete newReference allRows
-                DmlTruncate target cascade
-                    | resolvesToOld target -> DmlTruncate newReference cascade
-                other -> other
+        sqlite = sessDefaultRelationSchema session == Just SQLiteMain
+        resolvesToOld ref = resolveRelationKeys session resolutionCatalog ref == [oldKey]
+        shadowedTarget (TriggerDml event)
+            | ref@(NameRef (Name [part]) False) <- dmlEventTarget event
+            , Just part == nameLast (relationKeyName oldKey) =
+                not (resolvesToOld ref)
+        shadowedTarget _ = False
+        renameTarget reference
+            | not (resolvesToOld reference) = reference
+            -- Keep a TEMP trigger's unqualified spelling dynamic.
+            | sqlite
+            , NameRef (Name [_]) False <- reference
+            , Just part <- nameLast (relationKeyName newKey) =
+                NameRef (Name [part]) False
+            | otherwise = NameRef (relationKeyName newKey) (relationKeyTemp newKey)
+        renameRead readFact = readFact {readSource = renameTarget (readSource readFact)}
 
 updateTriggerRelations ::
+    StatementId ->
     SessionState ->
     Catalog ->
     RelationKey ->
     RelationKey ->
     Catalog ->
     Catalog
-updateTriggerRelations session resolutionCatalog oldKey newKey catalog =
-    catalog
-        { catalogTriggers =
-            Map.map
-                (renameTriggerRelations session resolutionCatalog oldKey newKey)
-                (catalogTriggers catalog)
-        }
+updateTriggerRelations sid session resolutionCatalog oldKey newKey catalog =
+    catalog {catalogTriggers = Map.map rewrite (catalogTriggers catalog)}
+    where
+        rewrite state =
+            let updated = renameTriggerRelations session resolutionCatalog oldKey newKey state
+             in if updated == state
+                    then state
+                    else updated {triggerRewrites = Set.insert sid (triggerRewrites state)}
 
 renameForeignKeyParentColumn ::
     SessionState ->

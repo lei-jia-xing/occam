@@ -339,7 +339,8 @@ relationTriggerDeps :: Catalog -> RelationState -> Set StatementId
 relationTriggerDeps catalog relation =
     maybe Set.empty Set.singleton (relLastTriggerDrop relation)
         `Set.union` Set.unions
-            [ Set.fromList (catMaybes [triggerDefinition trigger, triggerRestoredBy trigger])
+            [ triggerRewrites trigger
+                `Set.union` Set.fromList (catMaybes [triggerDefinition trigger, triggerRestoredBy trigger])
             | key <- Set.toList (relTriggers relation)
             , Just trigger <- [Map.lookup key (catalogTriggers catalog)]
             ]

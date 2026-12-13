@@ -44,7 +44,7 @@ sqliteGrammar =
                         [ (ObjTable, CreateObjectSpec Native Unsupported Native Unsupported)
                         , (ObjIndex, CreateObjectSpec Native Unsupported Unsupported Unsupported)
                         , (ObjView, CreateObjectSpec Native Unsupported Native Unsupported)
-                        , (ObjTrigger, CreateObjectSpec Native Unsupported Unsupported Unsupported)
+                        , (ObjTrigger, CreateObjectSpec Native Unsupported Native Unsupported)
                         ]
                 , objTriggerInsteadOf = Native
                 , objTriggerWhen = Native

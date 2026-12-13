@@ -21,6 +21,9 @@ module Occam.Core.Semantics (
     TriggerBody (..),
     TriggerEffect (..),
     TriggerDef (..),
+    mapTriggerBody,
+    dmlEventTarget,
+    mapDmlTarget,
     CatalogOp (..),
     SemanticFacts (..),
 ) where
@@ -36,7 +39,7 @@ import Occam.Core.Schema (
     AlterTypeDef,
     ConstraintRef,
     DataWrite,
-    DmlEvent,
+    DmlEvent (..),
     DomainDef,
     DropOp,
     Ident,
@@ -132,6 +135,32 @@ data TriggerEffect
     | TriggerSession !SessionEffect
     | TriggerBarrier !ScopedBarrier
     deriving (Eq, Show)
+
+-- | Use the same traversal for initial binding and subsequent renames.
+mapTriggerBody :: (ReadFact -> ReadFact) -> (DmlEvent -> DmlEvent) -> TriggerBody -> TriggerBody
+mapTriggerBody onRead onDml (TriggerInline effects) = TriggerInline (map rewrite effects)
+    where
+        rewrite (TriggerRead fact) = TriggerRead (onRead fact)
+        rewrite (TriggerDml event) = TriggerDml (onDml event)
+        rewrite other = other
+mapTriggerBody _ _ body = body
+
+-- | Return the target relation for any supported DML event.
+dmlEventTarget :: DmlEvent -> NameRef
+dmlEventTarget = \case
+    DmlInsert target _ -> target
+    DmlUpdate target _ -> target
+    DmlMerge target _ -> target
+    DmlDelete target _ -> target
+    DmlTruncate target _ -> target
+
+mapDmlTarget :: (NameRef -> NameRef) -> DmlEvent -> DmlEvent
+mapDmlTarget f = \case
+    DmlInsert target columns -> DmlInsert (f target) columns
+    DmlUpdate target columns -> DmlUpdate (f target) columns
+    DmlMerge target columns -> DmlMerge (f target) columns
+    DmlDelete target scope -> DmlDelete (f target) scope
+    DmlTruncate target behavior -> DmlTruncate (f target) behavior
 
 -- | Full metadata for a trigger definition extracted from @CREATE TRIGGER@.
 data TriggerDef = TriggerDef
