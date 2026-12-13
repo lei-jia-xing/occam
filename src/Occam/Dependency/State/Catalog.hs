@@ -203,6 +203,7 @@ data RelationState = RelationState
     , -- The reads that defined a view or table source, retaining the columns
       -- used so column drops can distinguish dependent from unaffected views.
       relSourceReads :: ![ReadFact]
+    , relFromQuery :: !Bool
     , relPartitionParents :: !(Set NameRef)
     -- ^ Partition parent references (`PARTITION OF`, `ATTACH PARTITION`).
     , relInheritParents :: !(Set NameRef)
@@ -397,6 +398,7 @@ newRelation kind =
         , relSources = Set.empty
         , relUnresolvedSources = Set.empty
         , relSourceReads = []
+        , relFromQuery = False
         , relPartitionParents = Set.empty
         , relInheritParents = Set.empty
         , relOnCommit = Nothing

@@ -142,6 +142,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **PostgreSQL type lookup**: Enums, domains and implicit table and view row types compete in the same search order. A row-type reference depends on the live shape and nested column types, not the owner's data. Dropping the owner can remove dependent columns and domains; a cascade into an explicit composite type fences because individual attributes are not tracked. Removing the first match can expose a different type or domain; a schema-qualified reference skips that search. Generic DROP TYPE, ALTER TYPE RENAME and ALTER TYPE SET SCHEMA also work on domains.
 - **Type release**: Retain the drop or rename that freed a reused type or domain name, including table or column removals needed by a restrictive drop. PostgreSQL tables and views also own row types, but sequences and indexes do not. In DuckDB a temporary type can shadow both `q` and `main.q`; an explicit `memory` catalog bypasses that shadow.
 - **Schema release**: cascading schema drops release the tracked schema and its member names. A later creation of the same schema retains the drop, and a previously shadowed name can become visible again. An unqualified temporary object is not a member just because its name matches the schema. MySQL and MariaDB temporary tables belong to the session even when their names are database-qualified.
+- **SQLite conditional indexes**: CREATE INDEX IF NOT EXISTS checks the
+  table before skipping an existing index in its database. An existing
+  index keeps its original owner, keys and uniqueness. For a new index,
+  unknown inputs, CTAS targets, expression or partial keys and uniqueness checks on
+  existing rows keep a conservative fence.
 - **SQLite shared names**: tables, views and indexes share names within
   one database. A surviving snapshot may retain an old definition, so
   keep the drop or rename that freed a reused name. Main and temporary

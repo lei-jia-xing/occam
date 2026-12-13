@@ -267,6 +267,7 @@ Upstream source: REL_18_0 gram.y#L4707; version-3.53.3 parse.y#L211
 -}
 data IndexGrammar = IndexGrammar
     { idxUnnamed :: !Support
+    , idxIfNotExists :: !Support
     , idxFulltext :: !Support
     , idxUsingMethod :: !Support
     , idxInclude :: !Support
@@ -1082,6 +1083,7 @@ defaultBaseGrammar =
         , gramIndex =
             IndexGrammar
                 { idxUnnamed = Unsupported
+                , idxIfNotExists = Unsupported
                 , idxFulltext = Unsupported
                 , idxUsingMethod = Unsupported
                 , idxInclude = Unsupported

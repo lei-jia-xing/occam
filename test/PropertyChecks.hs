@@ -68,6 +68,7 @@ factOp fact =
                     , tableColumns = [ColumnDef (Ident "id") False NoColumnDefault False [] []]
                     , tableConstraints = []
                     , tableSources = []
+                    , tableFromQuery = False
                     , tableLike = []
                     , tablePartitionParent = Nothing
                     , tableInheritParents = []

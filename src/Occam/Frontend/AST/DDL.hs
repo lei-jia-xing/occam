@@ -353,6 +353,7 @@ data ForeignKeyActionKind
 -- | CREATE INDEX definition.
 data CreateIndex = CreateIndex
     { createIndexName :: !(Maybe (Located Name))
+    , createIndexIfNotExists :: !Bool
     , createIndexTable :: !(Located Name)
     , createIndexMethod :: !(Maybe (Located Name))
     , createIndexKeys :: ![Located IndexKeyPart]

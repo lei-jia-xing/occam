@@ -303,6 +303,8 @@ validateCreateFlags flags objRaw = do
 
 parseCreateIndex :: P CreateIndex
 parseCreateIndex = do
+    conditional <- allowSupport (idxIfNotExists . gramIndex)
+    ifNotExists <- if conditional then parseIfNotExists else pure False
     noName <- wordIsCurrent "ON"
     when noName $ do
         sp <- currentSpan
@@ -319,6 +321,7 @@ parseCreateIndex = do
         parseRelationExprIfSupported (qryFromOnly . gramQuery) (qryFromDescendantStar . gramQuery)
     mMethod <- parseIndexUsing
     keys <- parseIndexKeyList
+    when ifNotExists (validateSqliteConditionalIndex name table keys)
     includes <-
         fromMaybe [] <$> whenWordTok "INCLUDE" \tok -> do
             _ <- requireSupport (idxInclude . gramIndex) (locSpan tok) "CREATE INDEX ... INCLUDE"
@@ -334,12 +337,42 @@ parseCreateIndex = do
     pure
         CreateIndex
             { createIndexName = name
+            , createIndexIfNotExists = ifNotExists
             , createIndexTable = table
             , createIndexMethod = mMethodBefore <|> mMethod <|> mMethodAfter
             , createIndexKeys = keys
             , createIndexIncludes = includes
             , createIndexWhere = whereExpr
             }
+
+-- SQLite still parses an IF NOT EXISTS declaration before skipping it.
+-- Only the index can be qualified. SQLite also stores its definition
+-- without the conditional clause, so a bare index named IF would start
+-- another clause when the schema is read back.
+validateSqliteConditionalIndex ::
+    Maybe (Located Name) -> Located Name -> [Located IndexKeyPart] -> P ()
+validateSqliteConditionalIndex index table keys = do
+    forM_ index $ \name -> do
+        checkName name
+        forM_ (nameParts (locValue name)) $ \(L sp (NamePart raw quoted)) ->
+            when (not quoted && asciiEqCI "IF" raw) $
+                throwParse ParseUnsupported sp "quote IF as an SQLite index name"
+    when (length (nameParts (locValue table)) /= 1) $
+        throwParse ParseUnexpectedToken (locSpan table) "expected an unqualified SQLite index owner"
+    checkName table
+    forM_ keys $ \(L sp key) -> do
+        when (isJust (indexKeyNulls key)) $
+            throwParse ParseUnexpectedToken sp "NULLS FIRST/LAST is not valid on SQLite index keys"
+        checkKey (locValue (indexKeyExpr key))
+    where
+        checkName (L _ (Name parts)) =
+            forM_ parts $ \(L sp (NamePart raw quoted)) ->
+                when (not quoted && Set.member (asciiUpperBS raw) sqliteReservedNameWords) $
+                    throwParse ParseUnexpectedToken sp "expected an SQLite identifier"
+        checkKey (ExprParen (L _ inner)) = checkKey inner
+        checkKey (ExprCollate (L _ inner) collation) = checkName collation *> checkKey inner
+        checkKey (ExprColumn name) = checkName name
+        checkKey _ = pure ()
 
 data ViewOptAcc = ViewOptAcc
     { voTo :: !(Maybe (Located Name))
