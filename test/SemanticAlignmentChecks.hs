@@ -134,6 +134,18 @@ tests =
                         (_, graph, deps, _) <- parseAndSlice dialect sql 6
                         assertBool "no global fence" (not (graphHasGlobalBarrier graph))
                         assertEqual (show (dialect, prefix)) (IntSet.fromList [1, 2, 3, 5, 6]) deps
+        , mysqlFunctionalIndexTests Nothing
+        , testCase "Dropping an inline unique index affects later inserts" $
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT,p INT,UNIQUE KEY ix(k));"
+                            , "INSERT INTO t VALUES(1,2); DROP INDEX ix ON t;"
+                            , "INSERT IGNORE INTO t VALUES(1,3); SELECT p FROM t ORDER BY p;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice dialect sql 5
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertBool "keep the DROP" (IntSet.member 3 deps)
         , testCase "An omitted defaulted unique key still decides ON DUPLICATE KEY UPDATE" $
             forM_ [MySQL, MariaDB] $ \dialect -> do
                 let sql =
@@ -4991,11 +5003,50 @@ mysqlFamilyRollupLiveTest dialect srv =
         assertEqual "original detail and grand total" "11\n11" =<< execute sql
         assertEqual "sliced detail and grand total" "11\n11" =<< execute sliceSql
 
+mysqlFunctionalIndexTests :: Maybe MysqlServer -> TestTree
+mysqlFunctionalIndexTests server =
+    testCase "MySQL functional UNIQUE inputs survive conflict checks without retaining spare columns" $
+        forM_ [False, True] $ \alter ->
+            forM_
+                [ ("INSERT IGNORE INTO t VALUES(-42,9,7,1);", "2")
+                , ("INSERT INTO t VALUES(-42,9,7,1) ON DUPLICATE KEY UPDATE p=8;", "8")
+                ]
+                $ \(insert, expected) -> do
+                    let table = "CREATE TABLE t(k INT,g INT,p INT,spare INT"
+                        index = "UNIQUE KEY ix (g,(abs(k)))"
+                        setup =
+                            if alter
+                                then [table <> ");", "ALTER TABLE t ADD " <> index <> ";"]
+                                else [table <> "," <> index <> ");"]
+                        sql =
+                            BSC.unlines
+                                ( setup
+                                    ++ [ "INSERT INTO t VALUES(1,1,2,0);"
+                                       , "UPDATE t SET k=42;"
+                                       , "UPDATE t SET g=9;"
+                                       , "UPDATE t SET spare=99;"
+                                       , insert
+                                       , "SELECT p FROM t ORDER BY p;"
+                                       ]
+                                )
+                        root = length setup + 6
+                    (_, graph, deps, cut) <- parseAndSlice MySQL sql root
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual
+                        "plain and functional inputs only"
+                        (IntSet.delete (root - 2) (IntSet.fromList [1 .. root]))
+                        deps
+                    forM_ server $ \srv ->
+                        forM_
+                            [sql, cut]
+                            (assertEqual "one matching row" expected <=< execMysqlOrFail "functional unique key" srv [])
+
 mysqlSemanticTests :: MysqlServer -> TestTree
 mysqlSemanticTests srv =
     testGroup
         "MySQL 8.4 vs mysqld live semantic alignment"
-        [ mysqlFamilyRollupLiveTest MySQL srv
+        [ mysqlFunctionalIndexTests (Just srv)
+        , mysqlFamilyRollupLiveTest MySQL srv
         , mysqlFamilyGeneratedLiveTest MySQL srv
         , mysqlMutationModifierTests MySQL (Just srv)
         , mysqlFamilyNativeCascadeTriggerTests MySQL srv

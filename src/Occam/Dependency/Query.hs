@@ -53,6 +53,7 @@ import Occam.Core.Schema (
     IndexRef (..),
     IndexRole (..),
     IndexSchemaPlacement (..),
+    IndexUniqueness (IndexUnique),
     Name (..),
     NameRef (..),
     ReadFact (..),
@@ -609,6 +610,7 @@ conflictKeyWriteDeps session catalog key relation implicitKeys =
             , col <- case constraintValue st of
                 PrimaryKeyConstraint _ cols -> cols
                 UniqueConstraint _ cols -> cols
+                IndexConstraint _ inputs IndexUnique -> inputs
                 _ -> []
             ]
         indexKeys =
