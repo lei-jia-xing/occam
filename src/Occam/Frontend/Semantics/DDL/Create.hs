@@ -248,21 +248,22 @@ columnDefinition ctx col =
             , Core.columnNotNull = notNull
             , Core.columnHasDefault = hasDefault
             , Core.columnGenerated = generated
-            , Core.columnGeneratedInputs = generatedInputs
+            , Core.columnValueInputs = valueInputs
             , Core.columnReferences = reverse refs
             }
         , reverse cons
         )
     where
-        -- The expression-bearing GENERATED AS node reads the current
-        -- row. Identity, row-period and other generation forms are distinct
-        -- nodes and do not acquire expression inputs here.
-        generatedInputs =
+        -- Only expression-bearing GENERATED AS nodes and row-dependent
+        -- defaults read local columns. Identity and row-period forms do not.
+        valueInputs =
             dedupPreserve (concatMap (inputColumns . locValue) (AST.columnConstraints col))
         inputColumns = \case
             AST.ColumnConstraintNamed _ inner -> inputColumns inner
             AST.ColumnConstraintOnConflict inner _ -> inputColumns inner
             AST.ColumnConstraintGenerated _ (L _ expr) -> exprColumns ctx expr
+            AST.ColumnConstraintDefault (L _ expr)
+                | ctxDialect ctx `elem` [MySQL, MariaDB] -> exprColumns ctx expr
             _ -> []
         step colName mConstraintName acc@(nn, hd, gen, refs, cons) (L _ cc) = case cc of
             AST.ColumnConstraintNamed (L _ namePart) inner ->

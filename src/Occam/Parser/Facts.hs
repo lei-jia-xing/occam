@@ -221,6 +221,7 @@ readFactJson r =
             ReadMariaDBSystemTime -> "mariadb_system_time"
             ReadUniqueConflictKeys -> "unique_conflict_keys"
             ReadSQLiteConflictKeys -> "sqlite_conflict_keys"
+            ReadColumnDefaults -> "column_defaults"
         ]
 
 dataWriteJson :: DataWrite -> Value

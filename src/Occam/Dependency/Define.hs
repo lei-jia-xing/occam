@@ -3,6 +3,7 @@
 -- | Catalog definitions: tables, views, indexes, triggers, sequences, types, schemas.
 module Occam.Dependency.Define (
     tableConstraintValues,
+    installColumnInputs,
     foreignKeyParentDeps,
     resolvedSourceKeys,
     unresolvedSourceRefs,
@@ -233,6 +234,21 @@ tableDefinitionDeps session catalog key definition existing =
         existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing
         parentDeps = foreignKeyParentDeps session catalog (tableConstraintValues definition)
 
+{- | A generated column follows its inputs on every change. A DEFAULT
+expression reads them only when the assignment asks for the default.
+-}
+installColumnInputs :: RelationState -> ColumnDef -> RelationState
+installColumnInputs relation column =
+    relation
+        { relGeneratedInputs = install (columnGenerated column) (relGeneratedInputs relation)
+        , relDefaultInputs = install (not (columnGenerated column)) (relDefaultInputs relation)
+        }
+    where
+        inputs = columnValueInputs column
+        install active
+            | active && not (null inputs) = Map.insert (columnName column) (Set.fromList inputs)
+            | otherwise = Map.delete (columnName column)
+
 -- | Build relation metadata before attaching normalized constraint keys.
 definedTableRelation ::
     StatementId ->
@@ -245,20 +261,13 @@ definedTableRelation ::
     Bool ->
     RelationState
 definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike =
-    (newRelation TableRelation)
+    (foldl' installColumnInputs (newRelation TableRelation) (tableColumns definition))
         { relDefinition = Just sid
         , relColumns =
             Set.fromList (map columnName (tableColumns definition)) `Set.union` foldMap relColumns copies
         , relColumnTypes = Map.unionsWith Set.union (map relColumnTypes copies)
         , relColumnDomains = Map.unionsWith Set.union (map relColumnDomains copies)
         , relOpaqueLike = opaqueLike
-        , relGeneratedInputs =
-            Map.fromList
-                [ (columnName column, Set.fromList inputs)
-                | column <- tableColumns definition
-                , let inputs = columnGeneratedInputs column
-                , not (null inputs)
-                ]
         , relSources = resolvedSourceKeys session catalog (tableSources definition)
         , relUnresolvedSources = unresolved
         , relSourceReads = tableSources definition
@@ -306,7 +315,11 @@ mysqlLikeSnapshot ::
     RelationState ->
     (RelationState, [Constraint], Map.Map IndexKey IndexState)
 mysqlLikeSnapshot sid target catalog source initial =
-    ( initial {relGeneratedInputs = relGeneratedInputs source, relRollbackPolicy = policy}
+    ( initial
+        { relGeneratedInputs = relGeneratedInputs source
+        , relDefaultInputs = relDefaultInputs source
+        , relRollbackPolicy = policy
+        }
     , [ value
       | key <- Set.toList (relConstraints source)
       , Just state <- [Map.lookup key (catalogConstraints catalog)]

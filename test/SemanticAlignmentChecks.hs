@@ -669,6 +669,69 @@ tests =
                 (parsed, _, deps, _) <- parseAndSlice dialect sql 6
                 assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
                 assertBool "rowid belongs only to u" (IntSet.notMember 5 deps)
+        , testCase "MySQL-family DEFAULT assignments read only the current default's inputs" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_
+                    [ ("UPDATE t SET y=DEFAULT;", True)
+                    , ("UPDATE t SET y=DEFAULT WHERE k=1;", True)
+                    , ("UPDATE t SET y=DEFAULT,x=12;", True)
+                    , ("INSERT INTO t(k) VALUES(1) ON DUPLICATE KEY UPDATE y=DEFAULT;", True)
+                    , ("UPDATE t SET y=8;", False)
+                    ]
+                    $ \(assignment, usesDefault) ->
+                        forM_ [("(x+1)", True), ("7", False)] $ \(expr, needsInput) -> do
+                            let sql =
+                                    BSC.unlines
+                                        [ "CREATE TABLE t(k INT PRIMARY KEY,x INT,y INT DEFAULT " <> expr <> ",spare INT);"
+                                        , "INSERT INTO t VALUES(1,1,2,3);"
+                                        , "UPDATE t SET x=41;"
+                                        , "UPDATE t SET spare=99;"
+                                        , assignment
+                                        , "SELECT y FROM t;"
+                                        ]
+                            (_, graph, deps, _) <- parseAndSlice dialect sql 6
+                            assertBool "no fence or spare" (not (graphHasGlobalBarrier graph) && IntSet.notMember 4 deps)
+                            assertEqual "y can see the old x" (usesDefault && needsInput) (IntSet.member 3 deps)
+        , testCase "MySQL-family defaults follow LIKE, ADD and replacement" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_
+                    [ ("CREATE TABLE src(x INT,y INT DEFAULT (x+1));", "CREATE TABLE t LIKE src;", True)
+                    , ("CREATE TABLE t(x INT);", "ALTER TABLE t ADD y INT DEFAULT (x+1);", True)
+                    , ("CREATE TABLE t(x INT,y INT);", "ALTER TABLE t ALTER COLUMN y SET DEFAULT (x+1);", True)
+                    , ("CREATE TABLE t(x INT,z INT DEFAULT (x+1));", "ALTER TABLE t CHANGE z y INT DEFAULT 7;", False)
+                    , ("CREATE TABLE t(x INT,y INT DEFAULT (x+1));", "ALTER TABLE t ALTER COLUMN y SET DEFAULT 7;", False)
+                    , ("CREATE TABLE t(x INT,y INT DEFAULT (x+1));", "ALTER TABLE t MODIFY y INT DEFAULT 7;", False)
+                    ]
+                    $ \(ddl, change, usesInput) -> do
+                        let sql =
+                                BSC.unlines
+                                    [ ddl
+                                    , change
+                                    , "INSERT INTO t VALUES(1,2);"
+                                    , "UPDATE t SET x=41;"
+                                    , "UPDATE t SET y=DEFAULT;"
+                                    , "SELECT y FROM t;"
+                                    ]
+                        (_, graph, deps, _) <- parseAndSlice dialect sql 6
+                        assertBool (show sql) (not (graphHasGlobalBarrier graph))
+                        assertEqual (show sql) usesInput (IntSet.member 4 deps)
+        , testCase "qualified DEFAULT in a joined UPDATE reads only its own target's inputs" $
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,x INT,y INT DEFAULT (x+1));"
+                            , "CREATE TABLE u LIKE t;"
+                            , "INSERT INTO t VALUES(1,1,2);"
+                            , "INSERT INTO u VALUES(1,1,2);"
+                            , "UPDATE t SET x=41;"
+                            , "UPDATE u SET x=99;"
+                            , "UPDATE t JOIN u ON t.k=u.k SET t.y=DEFAULT,u.y=3;"
+                            , "SELECT y FROM t;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice dialect sql 8
+                assertBool
+                    "only t.x supplies the default"
+                    (not (graphHasGlobalBarrier graph) && IntSet.member 5 deps && IntSet.notMember 6 deps)
         , mysqlFamilyRollupModelTests
         , mysqlTableModifierModelTests
         , clickhouseMergeModelTests

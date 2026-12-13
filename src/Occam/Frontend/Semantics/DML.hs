@@ -226,6 +226,18 @@ readPartialAssignmentRoots ctx target only assignments priorReads =
         [] -> priorReads
         columns -> Core.ReadFact target Core.ReadData columns only : priorReads
 
+-- A MySQL-family SET c = DEFAULT reads the inputs declared for c on
+-- the target. A later assignment can still leave an old input visible.
+defaultAssignments :: AnalysisContext -> [Located AST.Assignment] -> [Located AST.Assignment]
+defaultAssignments ctx assignments
+    | ctxDialect ctx `elem` [MySQL, MariaDB] =
+        [a | a <- assignments, AST.ExprDefault <- [locValue (AST.assignValue (locValue a))]]
+    | otherwise = []
+
+defaultReads :: Core.NameRef -> [Core.Ident] -> [Core.ReadFact]
+defaultReads target columns =
+    [Core.ReadFact target Core.ReadColumnDefaults (dedupPreserve columns) False | not (null columns)]
+
 -- | Merge nested facts and outer writes in their CTE-sensitive execution order.
 mergeNestedWithWrites ::
     Bool -> [Core.SemanticFacts] -> [Core.CatalogOp] -> Core.SemanticFacts -> Core.SemanticFacts
@@ -278,7 +290,10 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                             , Core.dataWriteColumns = insertedColumns
                             , Core.dataWriteUnqualifiedColumns = []
                             , Core.dataWriteReads =
-                                keyReads ++ returningReads ++ readPartialAssignmentRoots ctx target False conflictAssignments reads1
+                                keyReads
+                                    ++ returningReads
+                                    ++ defaultReads target (assignmentColumns ctx (defaultAssignments ctx updateAssignments))
+                                    ++ readPartialAssignmentRoots ctx target False conflictAssignments reads1
                             , Core.dataWriteOnly = False
                             }
                     -- INSERT input columns and possible UPDATE assignments
@@ -359,22 +374,15 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                 , Just src <- findSource ctx (tsName p) fromList ->
                     [(src, Just (tsSpan p))]
             _ -> [(src, Nothing) | L _ tr <- targetItems, src <- tableWithJoinsSources ctx tr]
-        assignments =
-            concatMap
-                (mapMaybe (assignmentColumnTarget . locValue) . AST.assignmentTargetNames . locValue)
-                (AST.updateAssignments upd)
+        targetsOf = concatMap (mapMaybe (assignmentColumnTarget . locValue) . AST.assignmentTargetNames . locValue)
+        assignments = targetsOf (AST.updateAssignments upd)
+        defaults = targetsOf (defaultAssignments ctx (AST.updateAssignments upd))
         attributed =
             [ (src, mDesig, cols, unqualCols)
             | (src, mDesig) <- initialTargets
             , let (cols, unqualCols) = splitCols src assignments
             , not (null cols && null unqualCols)
             ]
-        resolved =
-            mapMaybe
-                ( \(src, _, cols, unqualCols) ->
-                    (,cols,unqualCols,tsOnly src) <$> relationRef ctx (tsName src)
-                )
-                attributed
         nested = analyzeNested analyzeStmt ctx True (AST.StatementUpdate (L stmtSpan upd))
         excluded = mapMaybe (\(_, mD, _, _) -> mD) attributed
      in case attributed of
@@ -417,10 +425,13 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                                 , Core.dataWriteUnqualifiedColumns = unqualCols
                                 , Core.dataWriteReads =
                                     ignoreReads ref onlyFlag
+                                        ++ defaultReads ref (uncurry (++) (splitCols src defaults))
                                         ++ readPartialAssignmentRoots ctx ref onlyFlag (AST.updateAssignments upd) readFacts
                                 , Core.dataWriteOnly = onlyFlag
                                 }
-                        | (ref, cols, unqualCols, onlyFlag) <- resolved
+                        | (src, _, cols, unqualCols) <- attributed
+                        , let onlyFlag = tsOnly src
+                        , Just ref <- [relationRef ctx (tsName src)]
                         ]
                  in mergeNestedWithWrites
                         (isJust (AST.updateWith upd))
