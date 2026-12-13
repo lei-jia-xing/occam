@@ -69,6 +69,7 @@ import Occam.Dependency.Query (
     relationDefinitionDeps,
     relationReadDeps,
     relationTargetDeps,
+    releaseNamedObject,
     schemaPrefixDeps,
     statsStateDeps,
     typeStateAllDeps,
@@ -109,7 +110,6 @@ import Occam.Dependency.State (
     modifyRelation,
     nameLast,
     newRelation,
-    recordOwnedRelease,
  )
 
 -- Constraint columns
@@ -244,7 +244,8 @@ alterRelationKey session sid changes foreignKeyDeps key =
             relation2 = relation1 {relSchemaWrites = Set.insert sid (relSchemaWrites relation1)}
             -- ALTER can also free a name by dropping an indexed column.
             released = relIndexes relation `Set.difference` relIndexes relation1
-            catalog2 = Foldable.foldl' (\cat idx -> recordOwnedRelease sid (OwnedIndex idx) cat) catalog1 released
+            catalog2 =
+                Foldable.foldl' (\cat idx -> releaseNamedObject session sid (OwnedIndex idx) cat) catalog1 released
             installed = current1 {evalCatalog = insertRelation key relation2 catalog2}
          in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
                 then

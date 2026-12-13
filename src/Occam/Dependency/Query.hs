@@ -6,6 +6,9 @@ module Occam.Dependency.Query (
     sequenceAccessDeps,
     createReleaseDeps,
     renameReleaseDeps,
+    ownedReleaseDeps,
+    postgresOccupantDeps,
+    releaseNamedObject,
     relationColumnWriteDeps,
     coupledWriteColumns,
     storedWriteColumns,
@@ -68,7 +71,7 @@ import Occam.Core.Schema (
     WriteKind (..),
  )
 import Occam.Core.Semantics (
-    DefaultRelationSchema (DuckDBMain, SQLiteMain),
+    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ViewSourceBinding (BindViewRelations),
  )
 import Occam.Core.Types (StatementId)
@@ -88,6 +91,7 @@ import Occam.Dependency.State (
     ConstraintState (..),
     DefinitionState (..),
     DomainState (..),
+    IndexKey (..),
     IndexState (..),
     OwnedKey (..),
     RelationKey (..),
@@ -95,7 +99,12 @@ import Occam.Dependency.State (
     RelationState (..),
     SequenceKey (..),
     SequenceState (..),
-    SessionState (sessDefaultRelationSchema, sessForeignKeyChecks, sessViewSourceBinding),
+    SessionState (
+        sessDefaultRelationSchema,
+        sessForeignKeyChecks,
+        sessTempSchema,
+        sessViewSourceBinding
+    ),
     StatisticsState (..),
     TriggerState (..),
     TypeState (..),
@@ -103,6 +112,8 @@ import Occam.Dependency.State (
     lookupRelation,
     nameLast,
     newRelation,
+    recordOwnedRelease,
+    recordRelationNameEvent,
  )
 
 -- Relation dependency queries
@@ -140,8 +151,7 @@ sequenceAccessDeps session catalog ref key mode = case Map.lookup key entries of
             , if mode == ReadSchema then Set.empty else sequenceWrites state
             , Set.fromList
                 [ sid
-                | (OwnedSequence old, sid) <- Map.toList (catalogOwnedReleases catalog)
-                , nameLast (sequenceKeyName old) == nameLast (nameRefName ref)
+                | (old, sid) <- releases
                 , Map.notMember old entries
                 , let restored = catalog {catalogSequences = Map.insert old state entries}
                 , resolveSequenceKeys session restored ref == [old]
@@ -149,6 +159,19 @@ sequenceAccessDeps session catalog ref key mode = case Map.lookup key entries of
             ]
     where
         entries = catalogSequences catalog
+        ident = nameLast (nameRefName ref)
+        releases
+            | Just PostgreSQLPublic <- sessDefaultRelationSchema session =
+                [ (SequenceKey temporary name, nameEventStatement event)
+                | Just part <- [ident]
+                , (RelationKey temporary name, event) <-
+                    Map.toList (Map.findWithDefault Map.empty part (catalogNameHistory catalog))
+                ]
+            | otherwise =
+                [ (old, sid)
+                | (OwnedSequence old, sid) <- Map.toList (catalogOwnedReleases catalog)
+                , nameLast (sequenceKeyName old) == ident
+                ]
 
 -- | DML and DDL targets use ordinary relation resolution.
 relationTargetDeps :: SessionState -> Catalog -> RelationKey -> NameRef -> Set StatementId
@@ -176,6 +199,53 @@ createReleaseDeps catalog key = case lastRelease catalog key of
 
 renameReleaseDeps :: Catalog -> RelationKey -> Set StatementId
 renameReleaseDeps catalog key = maybe Set.empty (Set.singleton . nameEventStatement) (lastRelease catalog key)
+
+-- PostgreSQL sequences, tables, views and named indexes occupy the
+-- same pg_class namespace. Use the resolved schema, never a suffix.
+postgresClassKey :: SessionState -> OwnedKey -> Maybe RelationKey
+postgresClassKey session owner
+    | Just PostgreSQLPublic <- sessDefaultRelationSchema session = case owner of
+        OwnedSequence (SequenceKey temporary name) -> Just (RelationKey temporary name)
+        OwnedIndex (NamedIndexKey (Name [schema, part]))
+            | Just schema == sessTempSchema session -> Just (RelationKey True (Name [part]))
+        OwnedIndex (NamedIndexKey name) -> Just (RelationKey False name)
+        _ -> Nothing
+    | otherwise = Nothing
+
+-- IF NOT EXISTS also skips installation when a different pg_class
+-- object occupies the slot. Placeholder states do not prove existence.
+postgresOccupantDeps :: SessionState -> Catalog -> RelationKey -> Set StatementId
+postgresOccupantDeps session catalog key@(RelationKey temporary name)
+    | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+    , Just part <- nameLast name =
+        case lookupRelation catalog key of
+            Just relation | Just _ <- relDefinition relation -> relationDefinitionDeps catalog key
+            _
+                | Just index <- Map.lookup (tableSchemaIndexKey session key part) (catalogIndexes catalog)
+                , Just sid <- indexDefinition index ->
+                    deps sid (indexRestoredBy index)
+                | Just sequenceState <- Map.lookup (SequenceKey temporary name) (catalogSequences catalog)
+                , Just sid <- sequenceDefinition sequenceState ->
+                    deps sid (sequenceRestoredBy sequenceState)
+                | otherwise -> Set.empty
+    | otherwise = Set.empty
+    where
+        deps sid restored = Set.insert sid (foldMap Set.singleton restored)
+
+-- Index and sequence releases can expose a previously shadowed name,
+-- even when the subsequent use refers to a different kind of object.
+releaseNamedObject :: SessionState -> StatementId -> OwnedKey -> Catalog -> Catalog
+releaseNamedObject session sid owner =
+    case postgresClassKey session owner of
+        Just key -> recordRelationNameEvent key (CoupledName sid) . release
+        Nothing -> release
+    where
+        release = recordOwnedRelease sid owner
+
+ownedReleaseDeps :: SessionState -> Catalog -> OwnedKey -> Set StatementId
+ownedReleaseDeps session catalog owner = case postgresClassKey session owner of
+    Just key -> renameReleaseDeps catalog key
+    Nothing -> maybe Set.empty Set.singleton (Map.lookup owner (catalogOwnedReleases catalog))
 
 -- | Statement IDs that defined, schema-wrote, or restored @key@.
 relationDefinitionDeps :: Catalog -> RelationKey -> Set StatementId

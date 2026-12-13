@@ -63,9 +63,11 @@ import Occam.Dependency.Query (
     domainStateAllDeps,
     domainStateDeps,
     foreignKeyParentKeys,
+    ownedReleaseDeps,
     relationAllDeps,
     relationConstraintDeps,
     relationTargetDeps,
+    releaseNamedObject,
     sequenceAccessDeps,
     statsStateDeps,
     typeStateAllDeps,
@@ -188,7 +190,7 @@ markResolutionChange session sid dropped catalog =
         released = case lookupRelation catalog dropped of
             Just relation ->
                 Foldable.foldl'
-                    (flip (recordOwnedRelease sid))
+                    (flip (releaseNamedObject session sid))
                     catalog
                     ( map OwnedTrigger (Set.toList (relTriggers relation))
                         ++ map OwnedIndex (Set.toList (relIndexes relation))
@@ -314,11 +316,10 @@ dropIndex sid reference = do
     let prior = evalCatalog eval
         path = indexLookupPath (evalSession eval) reference
         releases =
-            [ release
-            | key <- takeWhile (`Map.notMember` catalogIndexes prior) path
-            , Just release <- [Map.lookup (OwnedIndex key) (catalogOwnedReleases prior)]
-            ]
-    modify' (addDeps (Set.fromList releases))
+            foldMap
+                (ownedReleaseDeps (evalSession eval) prior . OwnedIndex)
+                (takeWhile (`Map.notMember` catalogIndexes prior) path)
+    modify' (addDeps releases)
     -- Inline MySQL/MariaDB keys live in the table constraints, not in
     -- catalogIndexes. Their generated index names need not be the constraint
     -- names. Record a possible release without guessing which key to erase.
@@ -348,7 +349,7 @@ dropIndex sid reference = do
         TableOwnedDropSpec
             { ownedResolve = \session catalog -> resolveIndexKeys session catalog reference
             , ownedLookup = \key -> Map.lookup key . catalogIndexes
-            , ownedDelete = \key -> recordOwnedRelease sid (OwnedIndex key) . deleteIndex key
+            , ownedDelete = \key -> releaseNamedObject (evalSession eval) sid (OwnedIndex key) . deleteIndex key
             , ownedTouches = indexTouchKeys
             , ownedTable = indexStateTable
             , ownedDeps = \state -> definitionDeps (indexDefinition state) (indexRestoredBy state)
@@ -422,7 +423,7 @@ dropSequence sid reference =
                         eval
                             & addTouches (sequenceTouchKeys key)
                             & addDeps (sequenceAccessDeps (evalSession eval) catalog reference key ReadData)
-                            & modifyCatalog (recordOwnedRelease sid (OwnedSequence key) . deleteSequence key)
+                            & modifyCatalog (releaseNamedObject (evalSession eval) sid (OwnedSequence key) . deleteSequence key)
                 _ -> eval
 
 dropType :: StatementId -> DropMode -> Name -> State Eval ()
