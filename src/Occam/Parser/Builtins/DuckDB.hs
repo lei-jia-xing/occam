@@ -1,4 +1,4 @@
--- | DuckDB 1.5 builtin catalog.
+-- | DuckDB builtin catalog.
 module Occam.Parser.Builtins.DuckDB (duckdbBuiltins) where
 
 import Data.Set qualified as Set
@@ -6,7 +6,9 @@ import Occam.Parser.Builtins.Core (BuiltinCatalog (..), wordsSet)
 import Occam.Parser.Builtins.Shared (sharedAnsiAggFuncs, sharedAnsiWindowFuncs)
 
 -- ---------------------------------------------------------------------------
--- DuckDB 1.5.5 Built-ins (duckdb_functions())
+-- DuckDB 2.0.1 (duckdb_functions()). Macro bodies matter: pg_get_viewdef,
+-- pg_get_constraintdef, format_type and get_block_size query catalog or
+-- database state. Leave them unclassified, not query-safe.
 -- ---------------------------------------------------------------------------
 
 duckdbBuiltins :: BuiltinCatalog
@@ -40,10 +42,10 @@ duckdbBuiltins =
                 \encode ends_with entropy enum_code enum_first enum_last enum_range \
                 \enum_range_boundary epoch epoch_ms epoch_ns epoch_us equi_width_bins era even \
                 \exp factorial favg fdiv fill filter finalize first first_value flatten floor \
-                \fmod format format_bytes format_pg_type format_type formatreadabledecimalsize \
+                \fmod format format_bytes format_pg_type formatreadabledecimalsize \
                 \formatreadablesize from_base64 from_binary from_hex from_json from_json_strict \
                 \fsum gamma gcd generate_series generate_subscripts geomean geometric_mean \
-                \get_bit get_block_size get_type getvariable grade_up greatest \
+                \get_bit get_type getvariable grade_up greatest \
                 \greatest_common_divisor group_concat hamming hash hex histogram histogram_exact \
                 \hour icu_sort_key ilike_escape instr is_histogram_other_bin isfinite isinf \
                 \isnan isodow isoyear jaccard jaro_similarity jaro_winkler_similarity json \
@@ -76,8 +78,8 @@ duckdbBuiltins =
                 \multiply nanosecond nextafter nfc_normalize normalized_interval not_ilike_escape \
                 \not_like_escape nth_value ntile nullif obj_description octet_length ord \
                 \parse_dirname parse_dirpath parse_duckdb_log_message parse_filename \
-                \parse_formatted_bytes parse_path percent_rank pg_get_constraintdef pg_get_expr \
-                \pg_get_viewdef pg_size_pretty pg_typeof pi position pow power prefix printf \
+                \parse_formatted_bytes parse_path percent_rank pg_get_expr \
+                \pg_size_pretty pg_typeof pi position pow power prefix printf \
                 \product quantile quantile_cont quantile_disc quarter radians range rank \
                 \rank_dense reduce regexp_escape regexp_extract regexp_extract_all \
                 \regexp_full_match regexp_matches regexp_replace regexp_split_to_array \
