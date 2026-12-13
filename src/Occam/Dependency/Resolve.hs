@@ -340,9 +340,16 @@ resolveViewSourceKeys :: RelationKey -> SessionState -> Catalog -> NameRef -> [R
 resolveViewSourceKeys key session catalog ref
     | not (relationKeyTemp key) && sessPermViewIgnoresTemp session =
         resolvePermanentRelationKeys session catalog ref
-    -- DuckDB stores a permanent view relative to its own catalog and
-    -- schema: memory.main.t becomes main.t (which a temp can shadow),
-    -- and memory.t becomes t. A temporary view keeps the qualification.
+    -- DuckDB removes the view's own catalog qualifier. For a temp
+    -- view the frontend has already stripped "temp" into the flag:
+    -- temp.t becomes t, temp.main.t becomes main.t, but memory.t
+    -- still bypasses temporary tables. Direct reads keep the flag.
+    | inMemoryCatalog session
+    , relationKeyTemp key
+    , nameRefTemp ref =
+        resolveRelationKeys session catalog ref {nameRefTemp = False}
+    -- A permanent view is relative to its own schema and catalog:
+    -- memory.main.t becomes main.t, and memory.t becomes t.
     | inMemoryCatalog session
     , RelationKey False (Name [schema, _]) <- key =
         let source = case ref of

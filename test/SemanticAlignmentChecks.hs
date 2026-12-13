@@ -3931,6 +3931,23 @@ duckdbSemanticTests =
                     , 6
                     , 1
                     )
+                , (shadow <> "CREATE TEMP VIEW v AS SELECT a FROM temp.t; DROP TABLE temp.t; SELECT a FROM v;", 8, 1)
+                ,
+                    ( shadow
+                        <> "CREATE TEMP VIEW v AS SELECT a FROM temp.main.t; ALTER TABLE temp.t RENAME TO u; SELECT a FROM v;"
+                    , 8
+                    , 1
+                    )
+                ,
+                    ( "CREATE SCHEMA s; CREATE TABLE s.t(a INT); INSERT INTO s.t VALUES(7); CREATE TEMP VIEW v AS SELECT a FROM temp.t; USE memory.s; SELECT a FROM v;"
+                    , 9
+                    , 7
+                    )
+                ,
+                    ( "CREATE SCHEMA s; CREATE TABLE s.t(a INT); INSERT INTO s.t VALUES(7); CREATE TEMP VIEW v AS SELECT a FROM temp.main.t; USE memory.s; SELECT a FROM v;"
+                    , 9
+                    , 1
+                    )
                 , (shadow <> "UPDATE main.t SET a=42; SELECT a FROM temp.main.t;", 7, 42)
                 , (shadow <> "ALTER TABLE main.t RENAME TO u; SELECT a FROM u;", 7, 2)
                 , (shadow <> "ALTER TABLE memory.main.t RENAME TO u; SELECT a FROM memory.main.u;", 7, 1)
