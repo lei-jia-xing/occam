@@ -670,11 +670,24 @@ columnDefinitionTypeRefs :: AnalysisContext -> Core.NameRef -> AST.ColumnDef -> 
 columnDefinitionTypeRefs ctx tableRef cdef =
     let colIdent = canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef))
         tyNames = maybe [] (typeNameCoreRefs ctx . locValue) (AST.columnType cdef)
-        conNames = concatMap (columnConstraintTypes . locValue) (AST.columnConstraints cdef)
-     in [ Core.ReadTypeOp (Core.TypeRefOp nm (Just tableRef) (Just colIdent))
-        | nm <- dedupPreserve (tyNames ++ conNames)
+        declared = [(Just colIdent, nm) | nm <- tyNames]
+        constraintRefs =
+            [ (constraintOwner colIdent con, nm)
+            | L _ con <- AST.columnConstraints cdef
+            , nm <- columnConstraintTypes con
+            ]
+     in [ Core.ReadTypeOp (Core.TypeRefOp nm (Just tableRef) owner)
+        | (owner, nm) <- dedupPreserve (declared ++ constraintRefs)
         ]
     where
+        -- PostgreSQL CASCADE drops a DEFAULT or CHECK, not the column.
+        -- Use the same relation-level ownership as a table CHECK.
+        constraintOwner col = \case
+            AST.ColumnConstraintNamed _ inner -> constraintOwner col inner
+            AST.ColumnConstraintOnConflict inner _ -> constraintOwner col inner
+            AST.ColumnConstraintDefault {} | ctxDialect ctx == PostgreSQL -> Nothing
+            AST.ColumnConstraintCheck {} | ctxDialect ctx == PostgreSQL -> Nothing
+            _ -> Just col
         columnConstraintTypes = \case
             AST.ColumnConstraintNamed _ inner -> columnConstraintTypes inner
             AST.ColumnConstraintOnConflict inner _ -> columnConstraintTypes inner

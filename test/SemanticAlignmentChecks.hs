@@ -223,6 +223,42 @@ tests =
                 , "SELECT k, 'a'::q FROM obs;"
                 ]
                 [1, 2, 3, 4, 5, 6, 7]
+        , testCase "PostgreSQL row type cascade drops a DEFAULT or CHECK without erasing the column type" $ do
+            forM_
+                [ ["CREATE TABLE sink(k e DEFAULT ((NULL::q)::text)::e);"]
+                , ["CREATE TABLE sink(k e CHECK ((NULL::q) IS NULL));"]
+                , ["CREATE TABLE sink(k e);", "ALTER TABLE sink ALTER COLUMN k SET DEFAULT ((NULL::q)::text)::e;"]
+                ]
+                $ \definition -> do
+                    let sql =
+                            ["CREATE TYPE e AS ENUM('a');", "CREATE TABLE q(i INT);"]
+                                ++ definition
+                                ++ [ "DROP TABLE q CASCADE;"
+                                   , "ALTER TYPE e ADD VALUE 'b';"
+                                   , "INSERT INTO sink(k) VALUES('b');"
+                                   , "SELECT k FROM sink;"
+                                   ]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "the surviving column still uses e" [1 .. length sql] (IntSet.toList deps)
+        , testCase "PostgreSQL row type in USING binds once, not as the new column type" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TYPE e AS ENUM('a');"
+                        , "CREATE TABLE q(i INT);"
+                        , "CREATE TABLE sink(k e);"
+                        , "ALTER TABLE sink ALTER COLUMN k TYPE e USING ((NULL::q)::text)::e;"
+                        , "DROP TABLE q CASCADE;"
+                        , "ALTER TYPE e ADD VALUE 'b';"
+                        , "INSERT INTO sink(k) VALUES('b');"
+                        , "SELECT k FROM sink;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual
+                "keep the cast owner and the live enum, not the unrelated drop"
+                [1, 2, 3, 4, 6, 7, 8]
+                (IntSet.toList deps)
         , testCase "PostgreSQL row type cascade into an explicit composite fences" $ do
             let sql =
                     BSC.unlines
