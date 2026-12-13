@@ -121,6 +121,7 @@ data VisitorState = VisitorState
     , vsIgnoredUserVarSpans :: ![ByteSpan]
     , vsSelectIntoCount :: !Int
     , vsColumns :: ![([Text], Int)]
+    , vsNiladicColumns :: ![(Text, Int)]
     , vsJoinInputColumnAliases :: ![ByteSpan]
     , vsInsideAssignmentTarget :: !Bool
     , vsWholeRows :: ![WholeRowUse]
