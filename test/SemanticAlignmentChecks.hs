@@ -470,6 +470,78 @@ tests =
             (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
             assertEqual "temporary s survives; public.q becomes visible" [1 .. 8] (IntSet.toList deps)
+        , testCase "Foreign key checks ignore an unrelated temp shadow of the parent" $
+            forM_ [DuckDB, MySQL, MariaDB] $ \dialect ->
+                forM_ [True, False] $ \before -> do
+                    let parent = ["CREATE TABLE p(k INT PRIMARY KEY);", "INSERT INTO p VALUES(1);"]
+                        shadow = ["CREATE TEMPORARY TABLE p(k INT PRIMARY KEY);", "INSERT INTO p VALUES(2);"]
+                        child = ["CREATE TABLE c(k INT, v INT, FOREIGN KEY(k) REFERENCES p(k));"]
+                        sql =
+                            BSC.unlines $
+                                parent
+                                    ++ (if before then shadow ++ child else child ++ shadow)
+                                    ++ ["INSERT INTO c VALUES(1,7);", "SELECT v FROM c;"]
+                    (_, graph, deps, _) <- parseAndSlice dialect sql 7
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    -- The raw REFERENCES schema read can keep an earlier
+                    -- namesake declaration, but not its unrelated rows.
+                    assertBool "persistent parent and its row" (IntSet.member 1 deps && IntSet.member 2 deps)
+                    assertBool "no temporary rows" (IntSet.notMember (if before then 4 else 5) deps)
+        , testCase "InnoDB cascades select the parent database of the child" $
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE DATABASE aux;"
+                            , "CREATE TABLE p(k INT PRIMARY KEY); INSERT INTO p VALUES(2);"
+                            , "CREATE TABLE aux.p(k INT PRIMARY KEY); INSERT INTO aux.p VALUES(1);"
+                            , "CREATE TABLE aux.c(k INT, FOREIGN KEY(k) REFERENCES p(k) ON DELETE CASCADE);"
+                            , "INSERT INTO aux.c VALUES(1);"
+                            , "DELETE FROM p WHERE k=2;"
+                            , "DELETE FROM aux.p WHERE k=1;"
+                            , "SELECT k FROM aux.c;"
+                            ]
+                (parsed, graph, deps, _) <- parseAndSlice dialect sql 10
+                let effects = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertBool "only aux.p affects the result" (IntSet.notMember 8 deps && IntSet.member 9 deps)
+                assertEqual "unrelated parent" [] (Map.findWithDefault [] (StatementId 8) effects)
+                assertEqual
+                    "cascade census"
+                    ["aux.c"]
+                    (map (nameText . nameRefName . dataWriteTarget) (Map.findWithDefault [] (StatementId 9) effects))
+        , testCase "InnoDB cascade census follows a moved parent but not a moved child's database" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_ [True, False] $ \moveChild -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE DATABASE a;"
+                                , "CREATE DATABASE b;"
+                                , "CREATE TABLE a.p(k INT PRIMARY KEY);"
+                                , "CREATE TABLE a.c(k INT, FOREIGN KEY(k) REFERENCES p(k) ON DELETE CASCADE);"
+                                , if moveChild then "RENAME TABLE a.c TO b.c;" else "RENAME TABLE a.p TO b.p;"
+                                , if moveChild then "CREATE TABLE b.p(k INT PRIMARY KEY);" else "CREATE TABLE a.p(k INT PRIMARY KEY);"
+                                , "DELETE FROM a.p;"
+                                , "DELETE FROM b.p;"
+                                ]
+                    (parsed, graph, _, _) <- parseAndSlice dialect sql 8
+                    let effects = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+                        targets i = map (nameText . nameRefName . dataWriteTarget) (Map.findWithDefault [] (StatementId i) effects)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "original database" ["b.c" | moveChild] (targets 7)
+                    assertEqual "new database" ["a.c" | not moveChild] (targets 8)
+        , testCase "DuckDB unqualified REFERENCES follows the child schema" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA s;"
+                        , "CREATE TABLE s.p(k INT PRIMARY KEY); INSERT INTO s.p VALUES(1);"
+                        , "CREATE TABLE p(k INT PRIMARY KEY); INSERT INTO p VALUES(2);"
+                        , "CREATE TABLE s.c(k INT REFERENCES p(k),v INT);"
+                        , "INSERT INTO s.c VALUES(1,7); SELECT v FROM s.c;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice DuckDB sql 8
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "s.p supplies the parent row" (IntSet.member 2 deps && IntSet.member 3 deps)
+            assertBool "no main.p rows" (IntSet.notMember 5 deps)
         , testCase "MariaDB table replacement releases a trigger name, not unrelated triggers" $
             forM_ ["tr", "other"] $ \name -> do
                 let sql =

@@ -198,7 +198,7 @@ processAlterTable sid alter = do
         keys = resolveRelationKeys session catalog (alterTableTarget alter)
         changes = alterTableChanges alter
         introducedForeignKeys = concatMap introducedForeignKeysOf changes
-        foreignKeyDeps =
+        foreignKeyDeps child =
             Set.unions
                 [ relationReadDeps
                     session
@@ -208,7 +208,7 @@ processAlterTable sid alter = do
                     []
                     False
                 | foreignKey <- introducedForeignKeys
-                , parentKey <- resolveRelationKeys session catalog (foreignKeyParent foreignKey)
+                , parentKey <- foreignKeyParentKeys session catalog child foreignKey
                 ]
     case keys of
         _ : _ : _ -> modify' ambiguousMutation
@@ -216,7 +216,7 @@ processAlterTable sid alter = do
         [key] -> do
             modify'
                 (addDeps (relationTargetDeps session catalog key (alterTableTarget alter)))
-            alterRelationKey session sid changes foreignKeyDeps key
+            alterRelationKey session sid changes (foreignKeyDeps key) key
             when (any cascades changes) $ modify' (recordDroppedForeignKeys sid catalog)
     where
         cascades (DropColumn _ cascade) = cascade

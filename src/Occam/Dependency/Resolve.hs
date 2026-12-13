@@ -10,6 +10,7 @@ module Occam.Dependency.Resolve (
     sequenceFallbackKey,
     resolveRelationKeys,
     resolvePostgresRelationAtDefinition,
+    childSchemaParent,
     resolvePermanentRelationKeys,
     resolveViewSourceKeys,
     resolveSequenceKeys,
@@ -39,6 +40,8 @@ import Data.Maybe (fromMaybe, isJust, maybeToList)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
     ConstraintRef (..),
+    ForeignKey (..),
+    ForeignKeyParentBinding (..),
     Ident (..),
     IndexRef (..),
     Name (..),
@@ -145,6 +148,27 @@ qualifyRenameName (Name oldParts) newName@(Name newParts)
     , [_] <- newParts =
         Name (prefixParts ++ newParts)
     | otherwise = newName
+
+{- | An unqualified REFERENCES in SQLite, DuckDB and InnoDB belongs
+to the child's namespace, not a temp-first lookup at a later write.
+PostgreSQL instead binds the first live relation in its search path.
+-}
+childSchemaParent :: SessionState -> NameRef -> ForeignKey -> Maybe NameRef
+childSchemaParent session (NameRef owner temporary) fk =
+    case foreignKeyParentBinding fk of
+        BindParentAtDefinition
+            | sessDefaultRelationSchema session /= Just Core.PostgreSQLPublic -> Just parent
+        ParentByName
+            | Just Core.SQLiteMain <- sessDefaultRelationSchema session
+            , NameRef (Name [_]) False <- foreignKeyParent fk ->
+                Just parent
+        _ -> Nothing
+    where
+        name = nameRefName (foreignKeyParent fk)
+        parent = NameRef qualified temporary
+        qualified = case name of
+            Name [_] -> qualifyRenameName owner name
+            _ -> qualifyRelationDefinitionName session name temporary
 
 -- | Fallback 'RelationKey' derived solely from session rules when no matching catalog entry exists.
 relationFallbackKey :: SessionState -> NameRef -> RelationKey

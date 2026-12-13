@@ -173,7 +173,9 @@ foreignKey ctx fk childCols = do
             , Core.foreignKeyChildColumns = childCols
             , Core.foreignKeyParent = parent
             , Core.foreignKeyParentBinding =
-                if ctxDialect ctx == PostgreSQL then Core.BindParentAtDefinition else Core.ParentByName
+                if ctxDialect ctx `elem` [PostgreSQL, DuckDB, MySQL, MariaDB]
+                    then Core.BindParentAtDefinition
+                    else Core.ParentByName
             , Core.foreignKeyParentColumns = parentCols
             , Core.foreignKeyOnDelete = referentialAction (AST.foreignKeyOnDelete fk)
             , Core.foreignKeyOnUpdate = referentialAction (AST.foreignKeyOnUpdate fk)
