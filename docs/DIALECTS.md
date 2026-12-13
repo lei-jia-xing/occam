@@ -25,6 +25,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.
   Other nonstandard modifier permutations are not added by this rule.
+- **PostgreSQL system columns**: explicit reads of `xmin`, `xmax`,
+  `cmin`, `cmax` or `tableoid` can observe prior commands, row locks,
+  aborted updates and allocations on other tables. Use a global fence,
+  including for RETURNING. A plain `*` does not request hidden attributes.
 - **Physical row locators**: a PostgreSQL `ctid` or unshadowed DuckDB
   `rowid` can change even if no requested value changed. Keep the table's
   history, including updates hidden by later writes or rollback, rather

@@ -49,6 +49,7 @@ import Occam.Frontend.Semantics.Query (
     fromSources,
     queryOutputColumns,
     relIsCte,
+    relationColumns,
     sourceFromName,
     tableFactorSource,
     tableWithJoinsSources,
@@ -282,6 +283,18 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         | isJust updateColumns
                         , not (null (AST.insertReturning ins))
                         ]
+                    -- RETURNING can observe tuple history even on a plain
+                    -- insert. A whole-row read alone excludes system columns.
+                    historyReads =
+                        [ Core.ReadFact target Core.ReadData hidden False
+                        | ctxDialect ctx == PostgreSQL
+                        , not (null (AST.insertReturning ins))
+                        , usage <- vsRelations visitor
+                        , relSpan usage == tblSpan
+                        , let columns = relationColumns target usage (vsColumns visitor) [] (vsAliases visitor)
+                              hidden = filter (`elem` columns) (Core.Ident "ctid" : Core.postgresHistoryColumns)
+                        , not (null hidden)
+                        ]
                     insertedColumns = insertColumns ctx ins
                     dw =
                         Core.DataWrite
@@ -292,6 +305,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                             , Core.dataWriteReads =
                                 keyReads
                                     ++ returningReads
+                                    ++ historyReads
                                     ++ defaultReads target (assignmentColumns ctx (defaultAssignments ctx updateAssignments))
                                     ++ readPartialAssignmentRoots ctx target False conflictAssignments reads1
                             , Core.dataWriteOnly = False

@@ -228,6 +228,72 @@ checks =
             check [view, "SELECT p FROM v;"] True
             check [view, "SELECT a FROM v;"] False
             check ["SELECT a FROM t;"] False
+    , testCase "PostgreSQL row versions and command IDs depend on more than table contents" $ do
+        let check suffix observe = do
+                let stmts =
+                        [ "CREATE TABLE noise(a INT);"
+                        , "CREATE TABLE t(k INT, v INT);"
+                        , "INSERT INTO noise VALUES(1);"
+                        , "INSERT INTO t VALUES(1,2);"
+                        ]
+                            ++ suffix
+                graph <- analyzeParsed PostgreSQL (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show suffix) observe (graphHasGlobalBarrier graph)
+                assertEqual "earlier commands" observe (has (StatementId 3) deps)
+        forM_ ["cmin", "cmax", "xmin", "xmax", "tableoid"] $ \col -> do
+            let view = "CREATE VIEW v AS SELECT k," <> col <> " AS n FROM t;"
+            check ["SELECT *," <> col <> " FROM t;"] True
+            check [view, "SELECT n FROM v;"] True
+            check [view, "SELECT k FROM v;"] False
+            check ["INSERT INTO t VALUES(2,4) RETURNING " <> col <> ";"] True
+            check ["SELECT k AS " <> col <> " FROM t;"] False
+            check ["INSERT INTO t AS q VALUES(2,4) RETURNING q." <> col <> ";"] True
+            check
+                ["INSERT INTO t SELECT 2,d." <> col <> " FROM (SELECT 3 AS " <> col <> ") d RETURNING k;"]
+                False
+        check ["SELECT * FROM t;"] False
+        check ["SELECT t.\"XMIN\" FROM (SELECT k AS \"XMIN\" FROM t) t;"] False
+    , testCase "INSERT target alias cannot hide a same-named table in the source query" $ do
+        let sql =
+                BSC.unlines
+                    [ "CREATE TABLE q(k INT,v INT);"
+                    , "INSERT INTO q VALUES(1,0);"
+                    , "UPDATE q SET v=42;"
+                    , "CREATE TABLE t(x INT,y INT);"
+                    , "INSERT INTO t AS q SELECT k,q.v FROM q RETURNING q.y;"
+                    ]
+        graph <- analyzeParsed PostgreSQL sql
+        assertBool "ordinary RETURNING stays precise" (not (graphHasGlobalBarrier graph))
+        assertBool "qualified source input" (has (StatementId 3) (backwardSlice (StatementId 5) graph))
+    , testCase "PostgreSQL xmax can observe a rolled-back update or a row lock" $ do
+        forM_ [["SAVEPOINT s;", "UPDATE t SET v=2;", "ROLLBACK TO s;"], ["SELECT k FROM t FOR UPDATE;"]] $ \history -> do
+            let stmts =
+                    ["CREATE TABLE t(k INT,v INT);", "INSERT INTO t VALUES(1,0);", "BEGIN;"]
+                        ++ history
+                        ++ ["SELECT k FROM t WHERE xmax=0;"]
+            graph <- analyzeParsed PostgreSQL (BSC.unlines stmts)
+            let deps = backwardSlice (StatementId (length stmts)) graph
+            assertBool
+                "all prior row-version changes"
+                (all (\n -> has (StatementId n) deps) [1 .. length stmts])
+    , testCase "PostgreSQL INSERT RETURNING ctid observes aborted inserts on the target only" $ do
+        graph <-
+            analyzeParsed
+                PostgreSQL
+                ( BSC.unlines
+                    [ "CREATE TABLE noise(k INT);"
+                    , "CREATE TABLE t(k INT);"
+                    , "BEGIN;"
+                    , "SAVEPOINT s;"
+                    , "INSERT INTO t VALUES(1);"
+                    , "ROLLBACK TO s;"
+                    , "INSERT INTO t VALUES(2) RETURNING NEW.ctid;"
+                    ]
+                )
+        let deps = backwardSlice (StatementId 7) graph
+        assertBool "target history" (has (StatementId 5) deps)
+        assertBool "table-local only" (not (graphHasGlobalBarrier graph || has (StatementId 1) deps))
     , testCase "a rolled-back PostgreSQL update can change a later ctid even with a wildcard" $ do
         forM_
             [ ["SELECT *,ctid FROM t;"]

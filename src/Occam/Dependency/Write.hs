@@ -71,6 +71,7 @@ import Occam.Core.Semantics (
     TriggerEvent (..),
     TriggerTiming (..),
     ViewSourceBinding (BindViewRelations),
+    postgresHistoryColumns,
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
@@ -306,6 +307,18 @@ historySensitiveInputBarriers session catalog fact keys
                 Just PhysicalRowHistory
             | otherwise = Nothing
 
+        -- A plain star does not include hidden attributes. Follow actual
+        -- projection requirements through views, including predicates.
+        systemHistory rel columns =
+            [ ScopedBarrier GlobalScope PostgreSQLSystemColumnBarrier Nothing
+            | sessDefaultRelationSchema session == Just PostgreSQLPublic
+            , relKind rel /= ViewRelation
+            , requested <- maybeToList columns
+            , any
+                (\column -> Set.member column requested && Set.notMember column (relColumns rel))
+                postgresHistoryColumns
+            ]
+
         go _ [] = []
         go seen (entry@(uncertain, reason, key, columns) : rest)
             | Set.member entry seen = go seen rest
@@ -346,7 +359,7 @@ historySensitiveInputBarriers session catalog fact keys
                                     , relKind rel == ViewRelation
                                     , k <- Set.toList (relSources rel)
                                     ]
-                             in own ++ go seen' (present ++ prior ++ rest)
+                             in systemHistory rel columns ++ own ++ go seen' (present ++ prior ++ rest)
 
         historyReason = \case
             ReadPositionalInput -> Just PositionalHistory

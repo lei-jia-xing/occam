@@ -201,7 +201,8 @@ visitInsert ins = do
     traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.insertWith ins))
     let target@(L tblSpan tblName) = AST.insertTable ins
         partialConflict = hasPostgreSQLPartialConflict ctx (AST.insertConflictAssignments ins)
-    unless partialConflict $
+        bindTarget = partialConflict || (ctxDialect ctx == PostgreSQL && not (null (AST.insertReturning ins)))
+    unless bindTarget $
         recordRelationWith (relationRef ctx tblName) tblSpan 0 Nothing False
     traverse_ (visitLocatedExpr . AST.settingValue . locValue) (AST.insertSettings ins)
     case AST.insertSource ins of
@@ -210,23 +211,31 @@ visitInsert ins = do
         AST.InsertQuery (L _ q) -> visitQuery q
         AST.InsertDefaultValues -> pure ()
         AST.InsertFormat _ _ -> pure ()
-    -- In a partial conflict update the old target row is available to
-    -- the SET bounds, but not to the INSERT's source query.
-    when partialConflict $ do
-        nested <- gets vsNestedDmlDepth
-        when (nested == 0) $
-            recordNamedRelation PostgreSQLWriteTarget 0 False (AST.insertAlias ins) target
-    forM_ (AST.insertOnConflict ins) \(L _ occ) -> do
-        traverse_ visitIndexKey (AST.onConflictKeys occ)
-        traverse_ visitIndexExpr (AST.onConflictWhere occ)
-        case AST.onConflictAction occ of
-            AST.OnConflictDoNothing -> pure ()
-            AST.OnConflictDoUpdate assigns mWhere -> do
-                traverse_ visitAssignment assigns
-                traverse_ visitLocatedExpr mWhere
-    forM_ (AST.insertOnDuplicate ins) $
-        traverse_ visitAssignment
-    visitReturning (Just target) (AST.insertReturningAliases ins) (AST.insertReturning ins)
+    -- Keep the target alias in a sibling scope, not the parent of
+    -- the source query. Alias lookup happens after the entire visit:
+    -- INSERT INTO t AS q SELECT k,q.v FROM q RETURNING q.y must bind
+    -- the first q to the source and the second to the inserted row.
+    let withTarget body
+            | not bindTarget = body
+            | otherwise = do
+                parent <- currentAliasScope
+                withLocalBindings parent \_ -> do
+                    nested <- gets vsNestedDmlDepth
+                    when (nested == 0) $
+                        recordNamedRelation PostgreSQLWriteTarget 0 False (AST.insertAlias ins) target
+                    body
+    withTarget do
+        forM_ (AST.insertOnConflict ins) \(L _ occ) -> do
+            traverse_ visitIndexKey (AST.onConflictKeys occ)
+            traverse_ visitIndexExpr (AST.onConflictWhere occ)
+            case AST.onConflictAction occ of
+                AST.OnConflictDoNothing -> pure ()
+                AST.OnConflictDoUpdate assigns mWhere -> do
+                    traverse_ visitAssignment assigns
+                    traverse_ visitLocatedExpr mWhere
+        forM_ (AST.insertOnDuplicate ins) $
+            traverse_ visitAssignment
+        visitReturning (Just target) (AST.insertReturningAliases ins) (AST.insertReturning ins)
     when (isJust (AST.insertWith ins)) popCteScope
 
 -- The old-row interpretation discussed in visitLocatedExpr applies only
@@ -852,7 +861,7 @@ visitJoin dialect nested leftStart leftRowsFrom (L sp j) = do
         AST.JoinOutputTable (L _ rhs) ->
             visitTableRef rhs >> visitConstraint [scope]
         AST.JoinMatchOnlyTable (L _ rhs) ->
-            withJoinMatchScope scope \rightScope ->
+            withLocalBindings scope \rightScope ->
                 visitTableRef rhs >> visitConstraint [scope, rightScope]
         AST.JoinArrayExpressions items ->
             traverse_ (visitLocatedExpr . AST.arrayJoinExpr . locValue) items >> visitConstraint [scope]
@@ -907,11 +916,11 @@ recordUnqualifiedMatchKeys cols = do
     let keys = [([canonicalIdentText ctx IdentColumn p], scope) | L _ p <- cols]
     modify' (\s -> s {vsColumns = keys ++ vsColumns s})
 
-{- | Bind the right input and predicate without leaking right-side aliases into
-the surrounding query. Capture only the left-side bindings already in scope.
+{- | Capture only existing parent bindings; do not leak the child's aliases.
+Used by join predicates and the write side of a PostgreSQL INSERT.
 -}
-withJoinMatchScope :: Int -> (Int -> VisitM ()) -> VisitM ()
-withJoinMatchScope parent action = do
+withLocalBindings :: Int -> (Int -> VisitM ()) -> VisitM ()
+withLocalBindings parent action = do
     aliases <- gets vsAliases
     let scope = Seq.length aliases
         parentState = Seq.lookup parent aliases

@@ -357,8 +357,9 @@ visitorReads st excluded mode =
             : [ [col]
               | readMode == Core.ReadData
               , null inputs
+              , let explicit = relationColumns ref usage columns [] (vsAliases st)
               , col <- locators
-              , col `elem` relationColumns ref usage columns [] (vsAliases st)
+              , col `elem` explicit
               ]
     ]
     where
@@ -366,7 +367,7 @@ visitorReads st excluded mode =
         columns = visitorColumnReads st
         readModeFor = inputReadMode st mode
         locators = case ctxDialect (vsContext st) of
-            PostgreSQL -> [Core.Ident "ctid"]
+            PostgreSQL -> Core.Ident "ctid" : Core.postgresHistoryColumns
             DuckDB -> [Core.Ident "rowid"]
             _ -> []
 
