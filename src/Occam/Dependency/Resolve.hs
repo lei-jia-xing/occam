@@ -20,7 +20,8 @@ module Occam.Dependency.Resolve (
     resolveSchemaObjectName,
     resolveTypeKeys,
     qualifyTypeName,
-    duckTypePath,
+    typeLookupPath,
+    postgresDomainTarget,
     resolveDomainKeys,
     resolveStatisticsKeys,
     schemaIndexNames,
@@ -499,10 +500,17 @@ resolveObjectKeys session catalog objectRef =
         Core.ObjectConstraint constraintRef ->
             map BarrierConstraintKey (resolveConstraintKeys session catalog constraintRef)
 
--- Type keys do not have a separate temporary bit. For DuckDB, leave
--- only temporary types bare and store permanent types fully qualified.
+-- Type keys do not have a separate temporary bit. Restore PostgreSQL's
+-- schema prefix; for DuckDB leave only temporary types bare.
 qualifyTypeName :: SessionState -> Name -> Bool -> Name
 qualifyTypeName session name temporary
+    -- The frontend splits an explicit pg_temp prefix into a temporary
+    -- flag. Restore it for the type catalog, which keys by name alone.
+    | temporary
+    , Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , Just schema <- sessTempSchema session
+    , Name [part] <- name =
+        Name [schema, part]
     | Just Core.DuckDBMain <- sessDefaultRelationSchema session =
         case nameParts name of
             [Ident "temp", part] -> Name [part]
@@ -512,10 +520,15 @@ qualifyTypeName session name temporary
                 | otherwise -> qualifyRelationDefinitionName session name False
     | otherwise = qualifyDefinitionName session name temporary
 
--- Explicit memory references bypass temporary types. Bare references
--- also search main after the currently selected schema.
-duckTypePath :: SessionState -> Name -> [Name]
-duckTypePath session name
+-- PostgreSQL shares one search order between types and domains.
+-- Do not claim a known path if a symbolic entry is unresolved.
+-- DuckDB bypasses temporary types with an explicit memory catalog.
+typeLookupPath :: SessionState -> Name -> [Name]
+typeLookupPath session name
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , Name [part] <- name
+    , path@(_ : _) <- postgresPath =
+        [Name (parts ++ [part]) | Name parts <- withTemporarySchema session path] ++ [name]
     | Just Core.DuckDBMain <- sessDefaultRelationSchema session =
         case nameParts name of
             [part] ->
@@ -526,13 +539,16 @@ duckTypePath session name
     | otherwise = []
     where
         current = qualifyTypeName session name False
+        postgresPath = case effectiveNamespacePrefix session of
+            [] -> defaultObjectPath session
+            prefix -> [Name prefix]
 
 resolveTypeKeys :: SessionState -> Catalog -> Name -> [Name]
 resolveTypeKeys session catalog name
-    | path@(_ : _) <- duckTypePath session name =
+    | path@(_ : _) <- typeLookupPath session name =
         [ fromMaybe
             (qualifyTypeName session name False)
-            (find (\key -> Map.member key (catalogTypes catalog)) path)
+            (find (\key -> Map.member key (catalogTypes catalog) || Map.member key (catalogDomains catalog)) path)
         ]
 resolveTypeKeys session catalog name@(Name parts) =
     case parts of
@@ -543,8 +559,20 @@ resolveTypeKeys session catalog name@(Name parts) =
         _ -> resolveSchemaObjectName session (Map.keys (catalogTypes catalog)) name
 
 resolveDomainKeys :: SessionState -> Catalog -> Name -> [Name]
-resolveDomainKeys session catalog =
-    resolveSchemaObjectName session (Map.keys (catalogDomains catalog))
+resolveDomainKeys session catalog name
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , not (null (typeLookupPath session name)) =
+        resolveTypeKeys session catalog name
+    | otherwise = resolveSchemaObjectName session (Map.keys (catalogDomains catalog)) name
+
+-- PostgreSQL accepts generic DROP TYPE and ALTER TYPE name changes
+-- on a domain, but a domain-specific command never targets an enum.
+postgresDomainTarget :: SessionState -> Catalog -> Name -> Bool
+postgresDomainTarget session catalog name
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , [key] <- resolveTypeKeys session catalog name =
+        Map.member key (catalogDomains catalog)
+    | otherwise = False
 
 resolveStatisticsKeys :: SessionState -> Catalog -> Name -> [Name]
 resolveStatisticsKeys session catalog =

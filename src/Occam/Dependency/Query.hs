@@ -80,7 +80,6 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Resolve (
-    duckTypePath,
     qualifyRenameName,
     resolveIndexKeys,
     resolvePostgresRelationAtDefinition,
@@ -88,6 +87,7 @@ import Occam.Dependency.Resolve (
     resolveSequenceKeys,
     resolveViewSourceKeys,
     tableSchemaIndexKey,
+    typeLookupPath,
  )
 import Occam.Dependency.State (
     Catalog (..),
@@ -278,9 +278,7 @@ typeNameDeps session catalog name =
 -- priority definition alive. Keep the release that exposed the key.
 typeShadowDeps :: SessionState -> Catalog -> Name -> Name -> Set StatementId
 typeShadowDeps session catalog spelling key =
-    foldMap
-        (ownedReleaseDeps session catalog . OwnedType)
-        (takeWhile (/= key) (duckTypePath session spelling))
+    foldMap (typeNameDeps session catalog) (takeWhile (/= key) (typeLookupPath session spelling))
 
 -- | Statement IDs that defined, schema-wrote, or restored @key@.
 relationDefinitionDeps :: Catalog -> RelationKey -> Set StatementId

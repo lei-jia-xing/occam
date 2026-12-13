@@ -152,6 +152,61 @@ tests =
                     ]
             check PostgreSQL (oldRow ++ later) [1 .. 9]
             check DuckDB (oldRow ++ later) ([1 .. 4] ++ [6 .. 9])
+        , testCase "PostgreSQL type path looks up enums and domains together" $ do
+            let check sql expected = do
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "search path and qualified references differ" expected (IntSet.toList deps)
+            forM_
+                [ ("CREATE TYPE s.q AS ENUM('abc');", "CREATE DOMAIN public.q AS VARCHAR;")
+                , ("CREATE DOMAIN s.q AS VARCHAR;", "CREATE TYPE public.q AS ENUM('xyz');")
+                ]
+                $ \(first, second) -> do
+                    let prefix = ["CREATE SCHEMA s;", first, second, "SET search_path=s,public;"]
+                    check (prefix ++ ["SELECT CAST('abc' AS q);"]) [1, 2, 4, 5]
+                    let copied =
+                            prefix
+                                ++ [ "CREATE TABLE public.observed(k VARCHAR);"
+                                   , "INSERT INTO public.observed VALUES(CAST(CAST('abc' AS q) AS VARCHAR));"
+                                   , "DROP TYPE s.q;"
+                                   ]
+                    check (copied ++ ["SELECT k, CAST('xyz' AS q) FROM public.observed;"]) [1 .. 8]
+                    check (copied ++ ["SELECT k, CAST('xyz' AS public.q) FROM public.observed;"]) ([1 .. 6] ++ [8])
+        , testCase "PostgreSQL type path restores the pg_temp owner" $ do
+            let check path spelling expected = do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TYPE public.q AS ENUM('p');"
+                                , "CREATE TYPE pg_temp.q AS ENUM('t');"
+                                , "SET search_path=" <> path <> ";"
+                                , "SELECT NULL::" <> spelling <> ";"
+                                ]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "only the selected owner" [expected, 3, 4] (IntSet.toList deps)
+            check "pg_temp,public" "q" 2
+            check "public,pg_temp" "q" 1
+            check "public" "q" 2
+            check "public,pg_temp" "pg_temp.q" 2
+            check "pg_temp,public" "public.q" 1
+        , testCase "PostgreSQL generic type DDL releases the selected domain" $ do
+            forM_ ["DROP TYPE q;", "ALTER TYPE q RENAME TO saved;", "ALTER TYPE q SET SCHEMA s;"] $ \release -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE SCHEMA s;"
+                            , "CREATE DOMAIN q AS VARCHAR;"
+                            , "CREATE TABLE observed(k VARCHAR);"
+                            , "INSERT INTO observed VALUES(CAST('abc' AS q));"
+                            , release
+                            , "CREATE TYPE q AS ENUM('xyz');"
+                            , "SELECT k, CAST('xyz' AS q) FROM observed;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 7
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual
+                    "only a schema move needs the destination"
+                    (if release == "ALTER TYPE q SET SCHEMA s;" then [1 .. 7] else [2 .. 7])
+                    (IntSet.toList deps)
         , testCase "domain release shares the type namespace, not every pg_class name" $ do
             let readDeps sql = do
                     (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)

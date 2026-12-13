@@ -902,21 +902,17 @@ resolveTypeOrDomainDeps ::
 resolveTypeOrDomainDeps session catalog names =
     (Set.union released (typeDomainDeps catalog types domains), types, domains)
     where
-        matched =
+        matched resolve present =
             [ (name, key)
             | name <- names
-            , key <- resolveTypeKeys session catalog name
-            , Map.member key (catalogTypes catalog)
+            , key <- resolve session catalog name
+            , present key
             ]
-        types = Set.fromList (map snd matched)
-        released = foldMap (uncurry (typeShadowDeps session catalog)) matched
-        domains =
-            Set.fromList
-                [ key
-                | name <- names
-                , key <- resolveDomainKeys session catalog name
-                , Map.member key (catalogDomains catalog)
-                ]
+        matchedTypes = matched resolveTypeKeys (\key -> Map.member key (catalogTypes catalog))
+        matchedDomains = matched resolveDomainKeys (\key -> Map.member key (catalogDomains catalog))
+        types = Set.fromList (map snd matchedTypes)
+        domains = Set.fromList (map snd matchedDomains)
+        released = foldMap (uncurry (typeShadowDeps session catalog)) (matchedTypes ++ matchedDomains)
 
 -- | Install a type definition into the catalog with dependency and touch tracking.
 processDefineType :: StatementId -> TypeDef -> State Eval ()
