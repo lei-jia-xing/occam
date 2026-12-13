@@ -206,8 +206,8 @@ data RelationState = RelationState
     , relOnCommitFrameId :: !(Maybe Int)
     , relRollbackPolicy :: !TableRollbackPolicy
     , relIndexes :: !(Set IndexKey)
-    , relDroppedViews :: !(Set StatementId)
-    -- ^ Releases needed by DROP RESTRICT when a copied result retains a bound view.
+    , relDetachedDependents :: !(Set StatementId)
+    -- ^ DROP RESTRICT must keep the removal of bound views and row-type users.
     , relDroppedCheckingIndexes :: !(Set StatementId)
     -- ^ A surviving index can reject duplicates or fail computing a key or predicate.
     , relDroppedOtherIndexes :: !(Set StatementId)
@@ -394,7 +394,7 @@ newRelation kind =
         , relOnCommitFrameId = Nothing
         , relRollbackPolicy = RollbackDefinitionAndRows
         , relIndexes = Set.empty
-        , relDroppedViews = Set.empty
+        , relDetachedDependents = Set.empty
         , relDroppedCheckingIndexes = Set.empty
         , relDroppedOtherIndexes = Set.empty
         , relTriggers = Set.empty

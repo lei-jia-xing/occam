@@ -14,6 +14,7 @@ module Occam.Dependency.Alter (
     validateConstraintValue,
     indexKeyName,
     processAlterType,
+    renameTypeReferences,
     processAlterDomain,
     processAlterStatistics,
 ) where
@@ -249,7 +250,7 @@ alterRelationKey session sid changes foreignKeyDeps key =
             released = relIndexes relation `Set.difference` relIndexes relation1
             catalog2 =
                 Foldable.foldl' (\cat idx -> releaseNamedObject session sid (OwnedIndex idx) cat) catalog1 released
-            catalog3 = detachRelationTypes sid relation (Just relation2) catalog2
+            catalog3 = detachRelationTypes session sid relation (Just relation2) catalog2
             installed = current1 {evalCatalog = insertRelation key relation2 catalog3}
          in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
                 then
@@ -749,12 +750,15 @@ replaceNameInSet oldKey newKey s
 
 renameTypeKeyInCatalog :: Name -> Name -> TypeState -> Catalog -> Catalog
 renameTypeKeyInCatalog oldKey newKey newState catalog =
+    let renamed = renameTypeReferences oldKey newKey catalog
+     in renamed {catalogTypes = Map.insert newKey newState (Map.delete oldKey (catalogTypes renamed))}
+
+-- Relations and explicit types both own names in PostgreSQL's type
+-- namespace. Stored column and nested-type references follow renames.
+renameTypeReferences :: Name -> Name -> Catalog -> Catalog
+renameTypeReferences oldKey newKey catalog =
     catalog
-        { catalogTypes =
-            Map.insert
-                newKey
-                newState
-                (Map.map fixType (Map.delete oldKey (catalogTypes catalog)))
+        { catalogTypes = Map.map fixType (catalogTypes catalog)
         , catalogDomains = Map.map fixDomain (catalogDomains catalog)
         , catalogRelations = Map.map fixRel (catalogRelations catalog)
         }
@@ -806,7 +810,9 @@ processAlterType sid op = do
         (refDeps, depTypes, depDomains) = resolveTypeOrDomainDeps session catalog refTypeNames
         targetDeps =
             Set.unions
-                [ Set.union (typeStateAllDeps catalog k) (typeShadowDeps session catalog (alterTypeTarget op) k)
+                [ Set.union
+                    (typeStateAllDeps session catalog k)
+                    (typeShadowDeps session catalog (alterTypeTarget op) k)
                 | (k, _) <- matched
                 ]
         targetTouches =
@@ -870,7 +876,9 @@ processAlterDomain sid op = do
             ]
         targetDeps =
             Set.unions
-                [ Set.union (domainStateAllDeps catalog k) (typeShadowDeps session catalog (alterDomainTarget op) k)
+                [ Set.union
+                    (domainStateAllDeps session catalog k)
+                    (typeShadowDeps session catalog (alterDomainTarget op) k)
                 | (k, _) <- matched
                 ]
         targetTouches = concatMap domainTouchKeys candidateKeys

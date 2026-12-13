@@ -521,17 +521,25 @@ alterOpColumns ctx = \case
 alterOpTypeOps ::
     AnalysisContext -> Core.NameRef -> Core.Ident -> AST.AlterColumnAction -> [Core.CatalogOp]
 alterOpTypeOps ctx table col act =
-    [ Core.ReadTypeOp (Core.TypeRefOp nm (Just table) (Just col))
-    | nm <- dedupPreserve refs
-    ]
+    case act of
+        AST.AlterType (L _ tn) mUsing ->
+            let declared = typeNameCoreRefs ctx tn
+                inputs = maybe [] (exprTypeNames ctx . locValue) mUsing
+             in if ctxDialect ctx == PostgreSQL
+                    -- USING is evaluated once. Its casts do not become
+                    -- part of the surviving column definition.
+                    then column declared ++ refs Nothing Nothing inputs
+                    else column (declared ++ inputs)
+        AST.AlterSetDefault (L _ e)
+            | ctxDialect ctx == PostgreSQL -> refs (Just table) Nothing (exprTypeNames ctx e)
+            | otherwise -> column (exprTypeNames ctx e)
+        AST.AlterAddIdentity _ opts ->
+            column [nm | L _ opt <- opts, Just (L _ e) <- [AST.tableOptionValue opt], nm <- exprTypeNames ctx e]
+        _ -> []
     where
-        refs = case act of
-            AST.AlterType (L _ tn) mUsing ->
-                typeNameCoreRefs ctx tn ++ maybe [] (exprTypeNames ctx . locValue) mUsing
-            AST.AlterSetDefault (L _ e) -> exprTypeNames ctx e
-            AST.AlterAddIdentity _ opts ->
-                [nm | L _ opt <- opts, Just (L _ e) <- [AST.tableOptionValue opt], nm <- exprTypeNames ctx e]
-            _ -> []
+        column = refs (Just table) (Just col)
+        refs owner attr names =
+            [Core.ReadTypeOp (Core.TypeRefOp nm owner attr) | nm <- dedupPreserve names]
 
 partitionBoundTypeOps :: AnalysisContext -> AST.PartitionBound -> [Core.Name]
 partitionBoundTypeOps ctx = \case
