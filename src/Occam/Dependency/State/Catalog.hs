@@ -212,7 +212,7 @@ data RelationState = RelationState
     , relRollbackPolicy :: !TableRollbackPolicy
     , relIndexes :: !(Set IndexKey)
     , relDetachedDependents :: !(Set StatementId)
-    -- ^ DROP RESTRICT must keep the removal of bound views and row-type users.
+    -- ^ Restrictive drops can need the removal of bound views, row-type users or foreign keys.
     , relDroppedCheckingIndexes :: !(Set StatementId)
     -- ^ A surviving index can reject duplicates or fail computing a key or predicate.
     , relDroppedOtherIndexes :: !(Set StatementId)

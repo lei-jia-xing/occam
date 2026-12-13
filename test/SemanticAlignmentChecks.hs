@@ -470,6 +470,64 @@ tests =
             (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
             assertEqual "temporary s survives; public.q becomes visible" [1 .. 8] (IntSet.toList deps)
+        , testCase "Restrictive parent DROP keeps foreign key removals after a child snapshot" $
+            forM_ [PostgreSQL, DuckDB, MySQL, MariaDB] $ \dialect -> do
+                let variants = case dialect of
+                        PostgreSQL ->
+                            [ ("ALTER TABLE c DROP CONSTRAINT fk;", " RESTRICT", True)
+                            , ("ALTER TABLE c DROP COLUMN k;", "", True)
+                            , ("DROP TABLE c;", " CASCADE", False)
+                            ]
+                        DuckDB -> [("CREATE OR REPLACE TABLE c(x INT);", " CASCADE", True)]
+                        _ -> []
+                forM_ (("DROP TABLE c;", "", True) : variants) $ \(detach, mode, needed) -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                                , "CREATE TABLE c(k INT,v INT,CONSTRAINT fk FOREIGN KEY(k) REFERENCES p(k));"
+                                , "INSERT INTO p VALUES(1);"
+                                , "INSERT INTO c VALUES(1,7);"
+                                , "CREATE TABLE snap AS SELECT v FROM c;"
+                                , detach
+                                , "DROP TABLE p" <> mode <> ";"
+                                , "CREATE TABLE p(n INT);"
+                                , "SELECT v,n FROM snap,p;"
+                                ]
+                    (_, graph, deps, _) <- parseAndSlice dialect sql 9
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual (show (dialect, detach, mode)) needed (IntSet.member 6 deps)
+        , testCase "InnoDB parent DROP keeps a later DROP FOREIGN KEY" $
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                            , "CREATE TABLE c(k INT);"
+                            , "ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY(k) REFERENCES p(k);"
+                            , "CREATE TABLE snap AS SELECT k FROM c;"
+                            , "ALTER TABLE c DROP FOREIGN KEY fk;"
+                            , "DROP TABLE p CASCADE;"
+                            , "CREATE TABLE p(n INT);"
+                            , "SELECT k,n FROM snap,p;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice dialect sql 8
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertBool "released the parent" (IntSet.member 5 deps)
+        , testCase "DuckDB parent replacement needs only the detached child that escaped" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                        , "CREATE TABLE c(k INT REFERENCES p(k));"
+                        , "CREATE TABLE other(k INT REFERENCES p(k));"
+                        , "CREATE TABLE snap AS SELECT k FROM c;"
+                        , "DROP TABLE c;"
+                        , "DROP TABLE other;"
+                        , "CREATE OR REPLACE TABLE p AS SELECT 3 AS n;"
+                        , "SELECT k,n FROM snap,p;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice DuckDB sql 8
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "referencing child released" (IntSet.member 5 deps)
+            assertBool "independent child pruned" (IntSet.notMember 6 deps)
         , testCase "Foreign key checks ignore an unrelated temp shadow of the parent" $
             forM_ [DuckDB, MySQL, MariaDB] $ \dialect ->
                 forM_ [True, False] $ \before -> do

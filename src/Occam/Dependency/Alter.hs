@@ -67,6 +67,7 @@ import Occam.Dependency.Query (
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
     installConstraints,
+    recordForeignKeyRemovals,
     referencedParentColumns,
     relationAllDeps,
     relationConstraintDeps,
@@ -304,7 +305,7 @@ alterRelationKey session sid changes foreignKeyDeps key =
             catalog2 =
                 Foldable.foldl' (\cat idx -> releaseNamedObject session sid (OwnedIndex idx) cat) catalog1 released
             catalog3 = detachRelationTypes session sid relation (Just relation2) catalog2
-            updated = insertRelation key relation2 catalog3
+            updated = recordForeignKeyRemovals session sid key currentCatalog (insertRelation key relation2 catalog3)
             (releasedCatalog, prior) = releaseGeneratedObjects session sid key currentCatalog updated
             -- An ALTER that adds a reference can retain the old parent
             -- through the child even after the constraint is removed.
