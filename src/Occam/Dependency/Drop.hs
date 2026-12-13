@@ -23,12 +23,14 @@ import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
+    Constraint (..),
     DeleteScope (..),
     DropMode (..),
     DropObject (..),
     DropOp (..),
     Ident,
-    IndexRef,
+    IndexRef (..),
+    IndexUniqueness (IndexUnique),
     Name (..),
     NameRef,
     ReadFact (readSource),
@@ -310,6 +312,30 @@ dropIndex sid reference = do
             , Just release <- [Map.lookup (OwnedIndex key) (catalogOwnedReleases prior)]
             ]
     modify' (addDeps (Set.fromList releases))
+    -- Inline MySQL/MariaDB keys live in the table constraints, not in
+    -- catalogIndexes. Their generated index names need not be the constraint
+    -- names. Record a possible release without guessing which key to erase.
+    case reference of
+        TableIndex table _
+            | [key@(TableIndexKey owner _)] <- resolveIndexKeys (evalSession eval) prior reference
+            , Map.notMember key (catalogIndexes prior)
+            , Just relation <- lookupRelation prior owner -> do
+                let session = evalSession eval
+                    deps = relationTargetDeps session prior owner table `Set.union` relationAllDeps session prior owner
+                    inlineUnique constraint = case constraintValue <$> Map.lookup constraint (catalogConstraints prior) of
+                        Just UniqueConstraint {} -> True
+                        Just (IndexConstraint _ _ IndexUnique) -> True
+                        _ -> False
+                    detach rel
+                        | any inlineUnique (relConstraints relation) =
+                            rel {relDroppedUniqueIndexes = Set.insert sid (relDroppedUniqueIndexes rel)}
+                        | otherwise = rel
+                modify' $ \current ->
+                    current
+                        & addTouches (indexTouchKeys key (Just owner))
+                        & addDeps deps
+                        & modifyCatalog (recordOwnedRelease sid (OwnedIndex key) . modifyRelation owner detach)
+        _ -> pure ()
     dropTableOwned
         TableOwnedDropSpec
             { ownedResolve = \session catalog -> resolveIndexKeys session catalog reference

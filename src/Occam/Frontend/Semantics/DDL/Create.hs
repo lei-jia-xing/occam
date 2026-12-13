@@ -188,11 +188,21 @@ constraintFromTable ctx = \case
             Core.PrimaryKeyConstraint
                 (optName opts)
                 (mapMaybe (indexColumnIdent ctx . locValue) keys)
-    AST.TableConstraintUnique opts keys ->
-        Just $
-            Core.UniqueConstraint
-                (optName opts)
-                (mapMaybe (indexColumnIdent ctx . locValue) keys)
+    AST.TableConstraintUnique opts keys
+        -- MySQL allows functional parts in inline unique indexes. Their
+        -- inputs arbitrate conflicts but are not themselves a UNIQUE tuple.
+        | ctxDialect ctx == MySQL
+        , any (isNothing . indexColumnIdent ctx . locValue) keys ->
+            Just $
+                Core.IndexConstraint
+                    (optName opts)
+                    (dedupPreserve (concatMap (keyInputs . locValue) keys))
+                    Core.IndexUnique
+        | otherwise ->
+            Just $
+                Core.UniqueConstraint
+                    (optName opts)
+                    (mapMaybe (indexColumnIdent ctx . locValue) keys)
     AST.TableConstraintForeignKey opts cols (L _ fkRef) -> do
         let childCols = map (canonicalIdent ctx IdentColumn . locValue) cols
         fk <- foreignKey ctx fkRef childCols
@@ -223,6 +233,9 @@ constraintFromTable ctx = \case
     AST.TableConstraintLike _ _ -> Nothing
     where
         optName opts = fmap (canonicalIdent ctx IdentOther . locValue) (AST.constraintName opts)
+        keyInputs part = case indexColumnIdent ctx part of
+            Just col -> [col]
+            Nothing -> exprColumns ctx (locValue (AST.indexKeyExpr part))
 
 -- | Normalize a column and its inline constraints into catalog schema metadata.
 columnDefinition :: AnalysisContext -> AST.ColumnDef -> (Core.ColumnDef, [Core.Constraint])
