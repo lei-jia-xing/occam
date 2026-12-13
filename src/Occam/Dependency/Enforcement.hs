@@ -33,6 +33,7 @@ import Occam.Core.Schema (
  )
 import Occam.Core.Semantics (
     CatalogOp (..),
+    DefaultRelationSchema (SQLiteMain),
     SearchPathEntry (..),
     SemanticFacts (..),
     SessionEffect (..),
@@ -55,7 +56,7 @@ tableKeyOf (NameRef (Name parts) temporary) =
     where
         lowerPart = T.toLower . identText
 
--- Keep the cascade census on the same SQLite main key as the dependency graph.
+-- Keep the cascade census on the same default relation key as the dependency graph.
 catalogTableKey :: SessionInit -> NameRef -> TableKey
 catalogTableKey initial ref
     | Just _ <- sessionDefaultRelationSchema initial =
@@ -339,7 +340,7 @@ cascadeChildren initial catalog parentKey isDelete columns =
     ]
     where
         parentFor (TableKey temporary childParts) ref
-            | Just _ <- sessionDefaultRelationSchema initial
+            | Just SQLiteMain <- sessionDefaultRelationSchema initial
             , Name [parent] <- nameRefName ref
             , not (nameRefTemp ref) =
                 Just (TableKey temporary (take (length childParts - 1) childParts ++ [lowerIdent parent]))

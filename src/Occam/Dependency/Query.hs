@@ -59,6 +59,7 @@ import Occam.Core.Schema (
     ViewColumnLineage (..),
     WriteKind (..),
  )
+import Occam.Core.Semantics (DefaultRelationSchema (SQLiteMain))
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Resolve (
     qualifyRenameName,
@@ -593,7 +594,7 @@ foreignKeyParentKeys session catalog child foreignKey =
         BindParentAtDefinition -> resolvePostgresRelationAtDefinition session catalog (foreignKeyParent foreignKey)
         ParentByName -> case foreignKeyParent foreignKey of
             NameRef name@(Name [_]) False
-                | Just _ <- sessDefaultRelationSchema session ->
+                | Just SQLiteMain <- sessDefaultRelationSchema session ->
                     [RelationKey (relationKeyTemp child) (qualifyRenameName (relationKeyName child) name)]
             ref -> resolveRelationKeys session catalog ref
 

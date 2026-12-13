@@ -76,17 +76,17 @@ qualifyObjectName session name = qualifyDefinitionName session name False
 qualifyReferenceName :: SessionState -> Name -> Name
 qualifyReferenceName = qualifyObjectName
 
-{- | Qualify a relation definition. SQLite places ordinary permanent tables
-and views in @main@ even when the statement has no database qualifier.
-Upstream doc: https://www.sqlite.org/lang_naming.html
+{- | Resolve the default permanent schema after explicit session rules.
+DuckDB also accepts @CREATE TEMP TABLE main.t@ and @temp.main.t@;
+both describe the same temporary relation as @temp.t@.
 -}
 qualifyRelationDefinitionName :: SessionState -> Name -> Bool -> Name
 qualifyRelationDefinitionName session name temporary =
     case qualifyDefinitionName session name temporary of
         Name [part]
-            | not temporary
-            , Just schema <- sessDefaultRelationSchema session ->
-                Name [schema, part]
+            | Just schema <- sessDefaultRelationSchema session
+            , not temporary || schema == Core.DuckDBMain ->
+                Name [Ident "main", part]
         qualified -> qualified
 
 -- | Qualify the target name of a @RENAME@ operation, preserving the old schema when unqualified.
@@ -99,9 +99,8 @@ qualifyRenameName (Name oldParts) newName@(Name newParts)
 
 -- | Fallback 'RelationKey' derived solely from session rules when no matching catalog entry exists.
 relationFallbackKey :: SessionState -> NameRef -> RelationKey
-relationFallbackKey session (NameRef name temporary)
-    | length (nameParts name) > 1 = RelationKey temporary name
-    | otherwise = RelationKey temporary (qualifyRelationDefinitionName session name temporary)
+relationFallbackKey session (NameRef name temporary) =
+    RelationKey temporary (qualifyRelationDefinitionName session name temporary)
 
 -- | Fallback 'SequenceKey' derived solely from session rules when no matching sequence exists.
 sequenceFallbackKey :: SessionState -> NameRef -> SequenceKey
@@ -209,7 +208,16 @@ resolveRelationWildcard catalog name =
 
 -- | Resolve all matching permanent and temporary relation keys in the catalog.
 resolveRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationKey]
-resolveRelationKeys = resolveNamespacedKeys True catalogRelations resolveRelationWildcard relationFallbackKey
+resolveRelationKeys session catalog ref
+    -- In DuckDB, main is a schema, not a catalog. A temporary table
+    -- shadows the permanent one for both @t@ and @main.t@.
+    | Just Core.DuckDBMain <- sessDefaultRelationSchema session
+    , let temp = relationFallbackKey session ref {nameRefTemp = True}
+    , nameRefTemp ref || Map.member temp (catalogRelations catalog) =
+        [temp]
+    | otherwise = resolve session catalog ref
+    where
+        resolve = resolveNamespacedKeys True catalogRelations resolveRelationWildcard relationFallbackKey
 
 {- | PostgreSQL stored definitions bind an existing relation in the active path;
 suffix matches in unrelated schemas are not evidence of a binding.

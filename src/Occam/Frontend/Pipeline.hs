@@ -132,9 +132,11 @@ sessionInit options =
         , Core.sessionSearchPath =
             map (sessionSearchPathEntry rules) (serverSearchPath server)
         , Core.sessionDefaultRelationSchema =
-            -- Upstream doc: https://www.sqlite.org/lang_naming.html
             case dialect of
-                SQLite -> Just (sessionConfigIdent rules "main")
+                -- https://www.sqlite.org/lang_naming.html
+                SQLite -> Just Core.SQLiteMain
+                -- https://duckdb.org/docs/stable/sql/statements/create_table
+                DuckDB -> Just Core.DuckDBMain
                 _ -> Nothing
         , Core.sessionCurrentUser =
             fmap (sessionConfigIdent rules) (serverCurrentUser server)

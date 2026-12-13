@@ -122,6 +122,27 @@ checks =
         check ["CREATE VIEW v AS SELECT a,s.b AS p FROM t;", "SELECT p FROM v;"] True
         check ["CREATE VIEW v AS SELECT a,s.b AS p FROM t;", "SELECT a FROM v;"] False
         check ["SELECT t.a FROM t;"] False
+    , testCase "main.t sees a DuckDB temporary shadow but a SQLite permanent table" do
+        let check dialect suffix expected = do
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE t(a INT);"
+                            , "INSERT INTO t VALUES(1);"
+                            , "CREATE TEMP TABLE t(a INT);"
+                            , "INSERT INTO temp.t VALUES(2);"
+                            , "CREATE TABLE noise(z INT);"
+                            , suffix
+                            ]
+                let deps = backwardSlice (StatementId 6) graph
+                assertEqual
+                    (show dialect ++ ": " ++ BSC.unpack suffix)
+                    expected
+                    [i | i <- [2, 4, 5], has (StatementId i) deps]
+        check SQLite "SELECT a FROM main.t;" [2]
+        check DuckDB "SELECT a FROM main.t;" [4]
+        check DuckDB "SELECT a FROM temp.main.t;" [4]
+        check DuckDB "SELECT a FROM t;" [4]
     , testCase "a nested writer binds siblings, not an identically named table" do
         let scriptWith table dialect statement =
                 analyzeParsed dialect $

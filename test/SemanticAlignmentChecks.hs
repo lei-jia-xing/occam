@@ -1495,6 +1495,24 @@ duckdbSemanticTests =
                     assertBool "writer kept, noise removed" (IntSet.member 3 deps && IntSet.notMember 4 deps)
                     assertEqual "original" expected =<< execDuckOrFail sql
                     assertEqual "dependency slice" expected =<< execDuckOrFail sliceSql
+        , testCase "DuckDB binds main.t and t through writes, temp shadows and renames" $ do
+            let prefix = "CREATE TABLE t(a INT); INSERT INTO main.t VALUES (1); CREATE TABLE noise(z INT); "
+                shadow = "CREATE TEMP TABLE main.t(a INT); INSERT INTO temp.t VALUES(2); "
+            forM_
+                [ ("SELECT a FROM t;", 4, 1)
+                , ("CREATE VIEW v AS SELECT a FROM main.t; SELECT a FROM main.v;", 5, 1)
+                , (shadow <> "SELECT a FROM main.t;", 6, 2)
+                , (shadow <> "UPDATE main.t SET a=42; SELECT a FROM temp.main.t;", 7, 42)
+                , (shadow <> "ALTER TABLE main.t RENAME TO u; SELECT a FROM u;", 7, 2)
+                , (shadow <> "DROP TABLE main.t; SELECT a FROM t;", 7, 1)
+                ]
+                $ \(suffix, root, expected) -> do
+                    let sql = prefix <> suffix
+                    (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql root
+                    assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "no global fence" (IntSet.notMember 3 deps)
+                    assertEqual "original" [[Number expected]] =<< execDuckOrFail sql
+                    assertEqual "dependency slice" [[Number expected]] =<< execDuckOrFail sliceSql
         , testCase "DuckDB dotted STRUCT fields retain source writes in queries, views and CTAS" $ do
             let prefix =
                     BSC.unlines
