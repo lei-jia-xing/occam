@@ -115,6 +115,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import GHC.Generics (Generic)
 import Occam.Core.Schema (
+    ConflictAction,
     DataWrite,
     Ident,
     Name (..),
@@ -320,7 +321,7 @@ data Eval = Eval
     , evalCatalog :: !Catalog
     , evalSession :: !SessionState
     , evalSessionTouched :: !Bool
-    , evalVisitedTriggers :: !(Set TriggerKey)
+    , evalVisitedTriggers :: !(Set (TriggerKey, Maybe ConflictAction))
     , evalVisitedWrites :: !(Set (RelationKey, WriteSignature))
     , evalCapturedCascades :: !(Maybe [DataWrite])
     -- ^ Enabled only for diagnostics; writes are accumulated in reverse order.

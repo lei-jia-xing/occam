@@ -590,10 +590,10 @@ renameTriggerColumns session catalog key rename state =
             | otherwise = readFact
         renameEvent event =
             case event of
-                DmlInsert target columns
-                    | resolvesToKey target -> DmlInsert target (map rename columns)
-                DmlUpdate target columns
-                    | resolvesToKey target -> DmlUpdate target (map rename columns)
+                DmlInsert target columns action
+                    | resolvesToKey target -> DmlInsert target (map rename columns) action
+                DmlUpdate target columns scope
+                    | resolvesToKey target -> DmlUpdate target (map rename columns) scope
                 DmlMerge target arms
                     | resolvesToKey target -> DmlMerge target (map (fmap rename) arms)
                 other -> other

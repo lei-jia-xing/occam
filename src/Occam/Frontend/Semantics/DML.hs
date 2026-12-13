@@ -102,7 +102,7 @@ insertConflict ctx ins
         AST.InsertOrAbort -> Core.ConflictExplicitError
         AST.InsertOrFail -> Core.ConflictExplicitError
     | ctxDialect ctx == SQLite && hasImplicitArbiter ins =
-        if hasConflictUpdate ins then Core.ConflictExplicitUpdate else Core.ConflictExplicitIgnore
+        if hasConflictUpdate ins then Core.ConflictExplicitUpdate else Core.ConflictTargetlessIgnore
     | hasConflictUpdate ins = Core.ConflictUpdate
     | not (null (AST.insertOnConflict ins)) = Core.ConflictIgnore
     | otherwise = Core.ConflictError

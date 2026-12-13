@@ -3159,6 +3159,97 @@ sqliteSemanticTests =
                 assertBool "unrelated table remains removable" (not (IntSet.member 6 deps))
                 assertEqual "nullable child row survives" [[Null]] =<< execSqliteOrFail sql
                 assertEqual "slice preserves the cascade" [[Null]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite inherited INSERT OR REPLACE can cascade through a trigger" $ do
+            forM_ ["INSERT OR REPLACE", "REPLACE"] $ \outer ->
+                forM_ ["INSERT", "INSERT OR IGNORE"] $ \inner -> do
+                    let sql =
+                            BSC.unlines
+                                [ "PRAGMA foreign_keys=ON;"
+                                , "CREATE TABLE p(k INTEGER PRIMARY KEY);"
+                                , "CREATE TABLE c(k INT REFERENCES p(k) ON DELETE CASCADE);"
+                                , "INSERT INTO p VALUES(1);"
+                                , "INSERT INTO c VALUES(1);"
+                                , "CREATE TABLE src(k INT);"
+                                , "CREATE TRIGGER tr AFTER INSERT ON src BEGIN " <> inner <> " INTO p VALUES(1); END;"
+                                , outer <> " INTO src VALUES(1);"
+                                , "SELECT count(*) FROM c;"
+                                ]
+                    (parsed, graph, deps, cut) <- parseAndSlice SQLite sql 9
+                    assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "implicit delete without global fallback" (not (graphHasGlobalBarrier graph))
+                    assertBool "keep trigger invocation" (IntSet.member 8 deps)
+                    assertEqual "original cascade" [[Number 0]] =<< execSqliteOrFail sql
+                    assertEqual "slice cascade" [[Number 0]] =<< execSqliteOrFail cut
+        , testCase "SQLite INSERT OR policy distinguishes two paths to one trigger" $ do
+            let sql =
+                    BSC.unlines
+                        [ "PRAGMA foreign_keys=ON;"
+                        , "CREATE TABLE p(k INTEGER PRIMARY KEY);"
+                        , "CREATE TABLE c(k INT REFERENCES p(k) ON DELETE CASCADE);"
+                        , "INSERT INTO p VALUES(1);"
+                        , "INSERT INTO c VALUES(1);"
+                        , "CREATE TABLE src(k INT);"
+                        , "CREATE TABLE bridge(k INT);"
+                        , "CREATE TRIGGER tr AFTER INSERT ON bridge BEGIN INSERT INTO p VALUES(NEW.k); END;"
+                        , "CREATE TRIGGER step AFTER INSERT ON src BEGIN "
+                            <> "INSERT INTO bridge VALUES(2); INSERT OR REPLACE INTO bridge VALUES(1); END;"
+                        , "INSERT INTO src VALUES(1);"
+                        , "SELECT count(*) FROM c;"
+                        ]
+            (_, graph, deps, cut) <- parseAndSlice SQLite sql 11
+            assertBool "nested REPLACE needs no global fallback" (not (graphHasGlobalBarrier graph))
+            assertBool "keep outer invocation" (IntSet.member 10 deps)
+            assertEqual "original cascade" [[Number 0]] =<< execSqliteOrFail sql
+            assertEqual "slice cascade" [[Number 0]] =<< execSqliteOrFail cut
+        , testCase "SQLite INSERT conflict inheritance is not UPSERT or an unmatched trigger" $ do
+            let check event body invocation fenced expected = do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE src(k INT UNIQUE);"
+                                , "CREATE TABLE log(k INT UNIQUE,v INT);"
+                                , "INSERT INTO log VALUES(1,10);"
+                                , "CREATE TRIGGER tr AFTER " <> event <> " ON src BEGIN " <> body <> "; END;"
+                                , invocation
+                                , "SELECT v FROM log;"
+                                ]
+                    (parsed, graph, _, cut) <- parseAndSlice SQLite sql 6
+                    assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertEqual "only an inherited policy fences" fenced (graphHasGlobalBarrier graph)
+                    assertEqual "native original" [[Number expected]] =<< execSqliteOrFail sql
+                    assertEqual "slice" [[Number expected]] =<< execSqliteOrFail cut
+                replace = "INSERT OR REPLACE INTO log VALUES(1,20)"
+                ignore = "INSERT OR IGNORE INTO src VALUES(1);"
+            check "INSERT" replace ignore True 10
+            check "INSERT" replace "INSERT INTO src VALUES(1) ON CONFLICT DO NOTHING;" False 20
+            check "INSERT" replace "INSERT INTO src VALUES(1) ON CONFLICT(k) DO NOTHING;" False 20
+            check "UPDATE" replace ignore False 10
+            check "INSERT" "SELECT 1" ignore False 10
+        , testCase "SQLite INSERT UPSERT forces ABORT in an UPDATE trigger" $ do
+            let upsert = "INSERT INTO src VALUES(1,0) ON CONFLICT(k) DO UPDATE SET v=2;"
+                nested =
+                    [ "CREATE TABLE other(v INT);"
+                    , "CREATE TRIGGER step AFTER INSERT ON other BEGIN " <> upsert <> " END;"
+                    , "INSERT INTO other VALUES(1);"
+                    ]
+            forM_ [[upsert], nested] $ \invocation -> do
+                let statements =
+                        [ "CREATE TABLE box(k INTEGER PRIMARY KEY);"
+                        , "INSERT INTO box VALUES(1);"
+                        , "CREATE TABLE src(k INT UNIQUE,v INT);"
+                        , "INSERT INTO src VALUES(1,0);"
+                        , "CREATE TRIGGER tr AFTER UPDATE ON src BEGIN INSERT OR IGNORE INTO box VALUES(1); END;"
+                        ]
+                            ++ invocation
+                            ++ ["SELECT 42;"]
+                    sql = BSC.unlines statements
+                (parsed, graph, _, cut) <- parseAndSlice SQLite sql (length statements)
+                assertBool "all units parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertBool "DO UPDATE overrides the trigger's OR IGNORE" (graphHasGlobalBarrier graph)
+                forM_ [sql, cut] $ \script -> do
+                    result <- executeSqliteCandidate script
+                    case result of
+                        Left _ -> pure ()
+                        Right rows -> assertFailure ("lost uniqueness error: " <> show rows)
         , testCase "SQLite REPLACE foreign keys and recursive triggers are independent" $ do
             forM_ [False, True] \recursive -> do
                 let setup =

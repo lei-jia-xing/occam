@@ -396,8 +396,8 @@ data TruncateIdentity = ContinueIdentity | RestartIdentity
 
 -- | Normalized DML operation referenced inside trigger bodies and write facts.
 data DmlEvent
-    = DmlInsert !NameRef ![Ident]
-    | DmlUpdate !NameRef ![Ident]
+    = DmlInsert !NameRef ![Ident] !ConflictAction
+    | DmlUpdate !NameRef ![Ident] !UpdateScope
     | DmlMerge !NameRef ![MergeArm Ident]
     | DmlDelete !NameRef !DeleteScope
     | DmlTruncate !NameRef !TruncateBehavior
@@ -517,8 +517,11 @@ data ConflictAction
     | ConflictIgnore
     | ConflictReplace
     | ConflictUpdate
-    | -- | SQLite OR IGNORE or a targetless DO NOTHING catches all duplicate keys.
+    | {- | SQLite OR IGNORE inherits into trigger bodies; a targetless
+      DO NOTHING also catches all duplicate keys but does not inherit.
+      -}
       ConflictExplicitIgnore
+    | ConflictTargetlessIgnore
     | ConflictExplicitUpdate
     | ConflictExplicitError
     deriving (Eq, Ord, Show)

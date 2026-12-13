@@ -237,6 +237,7 @@ writeKindName :: WriteKind -> T.Text
 writeKindName (InsertWrite ConflictError) = "insert"
 writeKindName (InsertWrite ConflictExplicitError) = "insert"
 writeKindName (InsertWrite ConflictExplicitIgnore) = "insert-or-ignore"
+writeKindName (InsertWrite ConflictTargetlessIgnore) = "insert-or-ignore"
 writeKindName (InsertWrite ConflictExplicitUpdate) = "insert-or-update"
 writeKindName (InsertWrite ConflictIgnore) = "insert-or-ignore"
 writeKindName (InsertWrite ConflictReplace) = "insert-or-replace"
@@ -427,8 +428,8 @@ triggerBodyEffects _ = []
 
 dmlEventJson :: DmlEvent -> Value
 dmlEventJson event = case event of
-    DmlInsert t cols -> trigWrite "insert" t cols
-    DmlUpdate t cols -> trigWrite "update" t cols
+    DmlInsert t cols _ -> trigWrite "insert" t cols
+    DmlUpdate t cols _ -> trigWrite "update" t cols
     DmlMerge t arms -> trigWrite "merge" t (mergeArmColumns arms)
     DmlDelete t scope -> trigWrite (writeKindName (DeleteWrite scope)) t []
     DmlTruncate t _ -> trigWrite "truncate" t []

@@ -255,8 +255,8 @@ collectWrites facts = concatMap opWrites (Core.factOps facts)
                 _ -> []
             _ -> []
         eventPair = \case
-            Core.DmlInsert t cols -> (Core.nameRefName t, cols)
-            Core.DmlUpdate t cols -> (Core.nameRefName t, cols)
+            Core.DmlInsert t cols _ -> (Core.nameRefName t, cols)
+            Core.DmlUpdate t cols _ -> (Core.nameRefName t, cols)
             Core.DmlMerge t arms -> (Core.nameRefName t, Core.mergeArmColumns arms)
             Core.DmlDelete t _ -> (Core.nameRefName t, [])
             Core.DmlTruncate t _ -> (Core.nameRefName t, [])

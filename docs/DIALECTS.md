@@ -33,6 +33,15 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   list. Potentially firing filtered triggers conservatively retain the prior
   target row for OLD/NEW, and the existing trigger-owner column-edit fence
   remains in effect.
+- **SQLite trigger conflict policies**: An explicit `INSERT OR ...` or
+  `REPLACE` can override the conflict policy inside a matching trigger.
+  In particular, an ordinary insert there may delete a conflicting row and
+  cascade into another table. Propagate this possible delete through nested
+  inserts. Plain log inserts carry ABORT through nested calls; inherited
+  policies that could change how a key conflict is handled fence conservatively.
+  UPSERT's `ON CONFLICT DO NOTHING` is
+  not an inherited `OR IGNORE`, even without a conflict target. The
+  `DO UPDATE` arm does force `ABORT` in an UPDATE trigger.
 - **SQLite UPDATE OR IGNORE**: a constraint violation may skip one row without
   skipping the remaining updates. The graph keeps prior values of skipped rows,
   complete current target-row inputs (including inputs to CHECKs and generated
