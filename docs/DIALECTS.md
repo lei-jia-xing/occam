@@ -126,6 +126,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **PostgreSQL materialized views**: refresh reads the sources bound by the stored definition, including after an underlying rename or a change to `search_path`. Reads use the stored snapshot. `CREATE` or `REFRESH ... WITH NO DATA` binds source schema without scanning rows and leaves the view unpopulated. Scans of an unpopulated view, including through ordinary views, receive a relation-scoped barrier. Refresh with data makes the snapshot scannable even if it has zero rows; transaction rollback restores the prior population state.
 - **Conditional sequence definitions**: `CREATE SEQUENCE IF NOT EXISTS` on a known sequence preserves its prior advances. A missing or dropped sequence starts a new history. Reusing a released name or exposing a previously shadowed sequence keeps the relevant DROP, even if an earlier allocation survives in a table.
 - **Literal sequence references**: PostgreSQL `pg_temp.q` and DuckDB `temp.q` use the same temporary owner as the corresponding DDL. DuckDB also accepts `temp.main.q`; `main.q` can be shadowed by a temporary sequence, while `memory.main.q` bypasses it.
+- **PostgreSQL foreign keys**: removing a parent schema, table, column
+  or key with `CASCADE` can alter a surviving child. Keep the release
+  in that child's schema history. References added through `ALTER TABLE`
+  can also retain the original parent when its name is reused.
 - **PostgreSQL generated names**: A copied table generation can retain its
   implicit serial/identity sequences and primary/unique indexes. When a table,
   column or key is removed, later table, view, sequence and index names in the

@@ -19,6 +19,7 @@ module Occam.Dependency.Alter (
     processAlterStatistics,
 ) where
 
+import Control.Monad (when)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
@@ -57,7 +58,7 @@ import Occam.Core.Semantics (
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchKeys, typeTouchKeys)
 import Occam.Dependency.Define (installColumnInputs, resolveTypeOrDomainDeps)
-import Occam.Dependency.Drop (detachRelationTypes, removeRelationCascade)
+import Occam.Dependency.Drop (detachRelationTypes, recordDroppedForeignKeys, removeRelationCascade)
 import Occam.Dependency.Query (
     allForeignKeys,
     constraintColumnsOf,
@@ -117,6 +118,7 @@ import Occam.Dependency.State (
     modifyRelation,
     nameLast,
     newRelation,
+    recordExternalInputs,
  )
 
 -- Constraint columns
@@ -215,6 +217,11 @@ processAlterTable sid alter = do
             modify'
                 (addDeps (relationTargetDeps session catalog key (alterTableTarget alter)))
             alterRelationKey session sid changes foreignKeyDeps key
+            when (any cascades changes) $ modify' (recordDroppedForeignKeys sid catalog)
+    where
+        cascades (DropColumn _ cascade) = cascade
+        cascades (DropConstraint _ cascade) = cascade
+        cascades _ = False
 
 alterRelationKey ::
     SessionState -> StatementId -> [AlterChange] -> Set StatementId -> RelationKey -> State Eval ()
@@ -262,7 +269,11 @@ alterRelationKey session sid changes foreignKeyDeps key =
             catalog3 = detachRelationTypes session sid relation (Just relation2) catalog2
             updated = insertRelation key relation2 catalog3
             (releasedCatalog, prior) = releaseGeneratedObjects session sid key currentCatalog updated
-            releasedState = (addDeps prior current1) {evalCatalog = releasedCatalog}
+            -- An ALTER that adds a reference can retain the old parent
+            -- through the child even after the constraint is removed.
+            releasedState =
+                recordExternalInputs key (foreignKeyDeps `Set.union` validationDeps) $
+                    (addDeps prior current1) {evalCatalog = releasedCatalog}
             -- A generated constraint name can depend on an otherwise
             -- unrelated relation claiming its first spelling. The name
             -- in DROP alone cannot identify or reconstruct that history.
