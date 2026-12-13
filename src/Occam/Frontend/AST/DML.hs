@@ -19,6 +19,7 @@ module Occam.Frontend.AST.DML (
     assignmentPartialRoots,
     assignmentTargetExpressions,
     assignmentExpressions,
+    MutationModifier (..),
     UpdateStmt (..),
     UpdateOrAction (..),
     DeleteStmt (..),
@@ -186,9 +187,14 @@ resolved separately against the write's target).
 assignmentExpressions :: Assignment -> [Located Expr]
 assignmentExpressions assignment = assignmentTargetExpressions assignment ++ [assignValue assignment]
 
+-- | Leading MySQL-family UPDATE and DELETE modifiers, in source order.
+data MutationModifier = MutationLowPriority | DeleteQuick | MutationIgnore
+    deriving (Eq, Show)
+
 -- | UPDATE target, assignments, FROM, WHERE, ORDER BY, LIMIT, and RETURNING.
 data UpdateStmt = UpdateStmt
     { updateWith :: !(Maybe (Located WithClause))
+    , updateModifiers :: ![Located MutationModifier]
     , updateOrAction :: !(Maybe (Located UpdateOrAction))
     , updateOnly :: !Bool
     , updateTargets :: !FromClause
@@ -209,6 +215,7 @@ data UpdateOrAction = UpdateOrIgnore
 -- | DELETE target, USING, WHERE, ORDER BY, LIMIT, and RETURNING, including multi-table forms.
 data DeleteStmt = DeleteStmt
     { deleteWith :: !(Maybe (Located WithClause))
+    , deleteModifiers :: ![Located MutationModifier]
     , deleteOnly :: !Bool
     , deleteIncludeDescendants :: !Bool
     , deleteTargets :: ![Located DeleteTarget]

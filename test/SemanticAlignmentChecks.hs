@@ -155,6 +155,8 @@ tests =
                 (_, graph, deps, _) <- parseAndSlice dialect sql 7
                 assertBool "modeled without a global fence" (not (graphHasGlobalBarrier graph))
                 assertBool "keep the value observed as OLD.id" (IntSet.member 4 deps)
+        , mysqlMutationModifierTests MySQL Nothing
+        , mysqlMutationModifierTests MariaDB Nothing
         , mysqlFamilyCascadeTriggerTests
         , mysqlFamilyInsertSourceTests
         , mysqlStraightJoinDependencyTests
@@ -3315,6 +3317,40 @@ mysqlFamilyNativeCascadeTriggerTests dialect srv =
         | (label, setup, childQuery, childResult, fires) <- mysqlFamilyCascadeTriggerFixtures
         ]
 
+mysqlMutationModifierTests :: SQLDialect -> Maybe MysqlServer -> TestTree
+mysqlMutationModifierTests dialect server =
+    testGroup
+        (show dialect <> " mutation modifiers and skipped rows")
+        [ testCase (BSC.unpack mutation) $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE noise(x INT);"
+                        , "CREATE TABLE t(k INT PRIMARY KEY,p INT);"
+                        , "INSERT INTO t VALUES(1,9),(2,3);"
+                        , "CREATE TABLE ch(id INT,FOREIGN KEY(id) REFERENCES t(k));"
+                        , "INSERT INTO ch VALUES(2);"
+                        , "UPDATE t SET p=77 WHERE k=2;"
+                        , mutation
+                        , "SELECT p FROM t ORDER BY p;"
+                        ]
+            (_, graph, deps, sliced) <- parseAndSlice dialect sql 8
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph) && IntSet.notMember 1 deps)
+            assertBool
+                "mutation reaches t and retains the surviving payload"
+                (all (`IntSet.member` deps) [6, 7])
+            forM_ server $ \srv ->
+                forM_ [sql, sliced] (assertEqual "native rows" expected <=< execMysqlOrFail (show dialect) srv [])
+        | (mutation, expected) <-
+            [ ("UPDATE LOW_PRIORITY t SET p=7 WHERE k=1;", "7\n77")
+            , ("UPDATE IGNORE t SET k=1,p=7 WHERE k=2;", "9\n77")
+            , ("DELETE QUICK FROM t WHERE k=1;", "77")
+            , ("DELETE LOW_PRIORITY t FROM t JOIN ch ON ch.id=t.k+1;", "77")
+            , ("DELETE QUICK FROM t USING t JOIN ch ON ch.id=t.k+1;", "77")
+            , ("DELETE IGNORE FROM t;", "77")
+            , ("DELETE LOW_PRIORITY QUICK IGNORE FROM t;", "77")
+            ]
+        ]
+
 mysqlFamilyInsertSourceTests :: TestTree
 mysqlFamilyInsertSourceTests =
     testGroup
@@ -4048,6 +4084,7 @@ mysqlSemanticTests srv =
         "MySQL 8.4 vs mysqld live semantic alignment"
         [ mysqlFamilyRollupLiveTest MySQL srv
         , mysqlFamilyGeneratedLiveTest MySQL srv
+        , mysqlMutationModifierTests MySQL (Just srv)
         , mysqlFamilyNativeCascadeTriggerTests MySQL srv
         , testCase "DROP TEMPORARY TABLE does not implicitly commit whereas DROP TABLE commits" $ do
             let sqlNoCommit =
@@ -4178,6 +4215,7 @@ mariadbSemanticTests srv =
         "MariaDB 11.4 vs mariadbd live semantic alignment"
         [ mysqlFamilyRollupLiveTest MariaDB srv
         , mysqlFamilyGeneratedLiveTest MariaDB srv
+        , mysqlMutationModifierTests MariaDB (Just srv)
         , mysqlFamilyNativeCascadeTriggerTests MariaDB srv
         , testCase "DROP TEMPORARY TABLE/SEQUENCE do not commit; CREATE TEMPORARY SEQUENCE commits" $ do
             let sqlDropTemp =

@@ -153,6 +153,8 @@ deriving instance Data AssignmentTarget
 deriving instance Data AssignmentColumn
 deriving instance Data AssignmentIndirection
 deriving instance Data UpdateStmt
+deriving instance Data MutationModifier
+
 deriving instance Data UpdateOrAction
 deriving instance Data DeleteStmt
 deriving instance Data DeleteHistoryStmt
