@@ -21,6 +21,7 @@ module Occam.Core.Schema (
     ReferentialAction (..),
     OnCommitAction (..),
     ColumnDef (..),
+    ColumnDefault (..),
     TableDef (..),
     TableRollbackPolicy (..),
     tableRollbackFromTransactional,
@@ -203,12 +204,18 @@ data ReferentialAction = NoAction | Restrict | Cascade | SetNull | SetDefault
 data OnCommitAction = OnCommitDeleteRows | OnCommitDrop
     deriving (Eq, Ord, Show)
 
+{- | Unlike a value expression, a sequence-backed default can change
+later allocations even when the affected rows no longer exist.
+-}
+data ColumnDefault = NoColumnDefault | ValueDefault | OwnedSequenceDefault
+    deriving (Eq, Show)
+
 -- | Normalized column metadata tracked inside the catalog.
 data ColumnDef = ColumnDef
     { columnName :: !Ident
     , columnNotNull :: !Bool
     -- ^ Known non-null stored values, not necessarily a syntactic NOT NULL clause.
-    , columnHasDefault :: !Bool
+    , columnDefault :: !ColumnDefault
     , columnGenerated :: !Bool
     , columnValueInputs :: ![Ident]
     {- ^ Local references in a generated expression or, on a nongenerated
@@ -565,6 +572,7 @@ data SequenceWrite = SequenceWrite
 data ColumnAlteration
     = ReplaceColumnType
     | ReplaceColumnDefault
+    | AddColumnIdentity
     | ReplaceColumnDefinition !ColumnDef
     | OtherColumnAlteration
     deriving (Eq, Show)

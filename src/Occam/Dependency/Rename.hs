@@ -210,6 +210,7 @@ renameRelationColumns from to sid relation =
     relation
         { relColumns = Set.insert to (Set.delete from (relColumns relation))
         , relColumnWrites = renameColMap Set.union (relColumnWrites relation)
+        , relSequenceDefaults = renameColMap const (relSequenceDefaults relation)
         , relGeneratedInputs =
             renameColMap Set.union (Map.map (Set.map renameIdent) (relGeneratedInputs relation))
         , relDefaultInputs =

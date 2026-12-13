@@ -29,7 +29,7 @@ import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -421,13 +421,31 @@ populationBarrier key detail =
 addReadBarriers :: [ScopedBarrier] -> Eval -> Eval
 addReadBarriers barriers eval = Foldable.foldl' (flip addBarrier) eval barriers
 
+-- An unbound name can be a generated sequence, or an unbound write
+-- can allocate through an owner we failed to resolve. Never synthesize
+-- a sequence name from table/column spellings: PostgreSQL may truncate,
+-- disambiguate or explicitly override it.
+protectUnboundOwner :: Eval -> Eval
+protectUnboundOwner eval
+    | not (Map.null (catalogOwnedSequenceWrites catalog)) =
+        addBarrier
+            ( ScopedBarrier
+                GlobalScope
+                UnmodeledSequenceOwnershipBarrier
+                (Just "unresolved access may observe a PostgreSQL owned sequence")
+            )
+            eval
+    | otherwise = eval
+    where
+        catalog = evalCatalog eval
+
 -- | Fence a read whose relation and sequence references resolve to nothing.
 finishRead :: SessionState -> [RelationKey] -> [SequenceKey] -> ReadFact -> Eval -> Eval
 finishRead session relationKeys sequenceKeys readFact eval
     | null relationKeys && null sequenceKeys =
         addTouch
             (RelationBarrierKey (relationFallbackKey session (readSource readFact)))
-            eval
+            (protectUnboundOwner eval)
     | otherwise = eval
 
 -- | Variant of 'processRead' parameterized by custom relation-key resolution (used by views).
@@ -529,11 +547,22 @@ matchingTriggers catalog key tag =
 
 processDataWrite :: StatementId -> DataWrite -> State Eval ()
 processDataWrite sid write = do
-    modify' $ \eval -> Foldable.foldl' processRead eval (dataWriteReads write)
-    evalReads <- get
-    let session = evalSession evalReads
-        catalog = evalCatalog evalReads
+    initial <- get
+    let session = evalSession initial
+        catalog = evalCatalog initial
         targetKeys = resolveRelationKeys session catalog (dataWriteTarget write)
+        -- For INSERT ... SELECT the order of the source can decide
+        -- which row receives each allocated value. Reuse the positional
+        -- read path so this also follows an ordinary view to its inputs.
+        orderedSource = case dataWriteKind write of
+            InsertWrite _ -> any hasOwner targetKeys
+            MergeWrite _ -> any hasOwner targetKeys
+            _ -> False
+        hasOwner key = maybe False (not . Map.null . relSequenceDefaults) (lookupRelation catalog key)
+        readInput current input
+            | orderedSource && readMode input == ReadData =
+                processRead current input {readMode = ReadPositionalInput}
+            | otherwise = processRead current input
         unqualified = dataWriteUnqualifiedColumns write
         writeColumns key =
             let relation = lookupRelation catalog key
@@ -555,6 +584,7 @@ processDataWrite sid write = do
                             (addDeps (relationTargetDeps session catalog key (dataWriteTarget write)))
                         unless (null (dataWriteReads write)) $ modify' (recordCopiedInputs key)
                         writeRelation sid key (dataWriteKind write) columns (dataWriteOnly write)
+    modify' $ \eval -> Foldable.foldl' readInput eval (dataWriteReads write)
     case targetKeys of
         _ : _ : _ -> modify' ambiguousMutation
         _ -> Foldable.traverse_ applyTarget targetKeys
@@ -651,6 +681,7 @@ applyRelationWrite origin sid key kind columns only = do
                     (Just "SQLite UPDATE OR IGNORE inherits into triggers")
                 )
             )
+    when (Map.notMember key (catalogRelations catalog)) $ modify' protectUnboundOwner
     when (relOpaqueLike relation) $
         modify'
             ( addBarrier
@@ -669,13 +700,14 @@ applyRelationWrite origin sid key kind columns only = do
          in if suppressOriginal
                 then evalDeps
                 else
-                    evalDeps
-                        { evalCatalog =
-                            insertRelation
-                                key
-                                (applyWriteState sid kind columns relation)
-                                (evalCatalog evalDeps)
-                        }
+                    advanceOwnedSequences sid key kind columns relation $
+                        evalDeps
+                            { evalCatalog =
+                                insertRelation
+                                    key
+                                    (applyWriteState sid kind columns relation)
+                                    (evalCatalog evalDeps)
+                            }
     Foldable.traverse_ (\(triggerKey, _) -> expandTrigger sid triggerKey) matching
     applyForeignKeys sid key kind columns
     -- Fan out parent write to partition/inheritance children unless ONLY is specified.
@@ -690,6 +722,48 @@ applyRelationWrite origin sid key kind columns only = do
                 )
     when (isView && null insteadOf) $
         modify' (`addViewWriteBarriers` key)
+
+{- | A default can allocate before conflict handling, even for a row that
+is subsequently skipped. Chain potential allocations by owner, not by row
+lifetime: TRUNCATE CONTINUE IDENTITY, DELETE and rollback do not rewind them.
+-}
+advanceOwnedSequences ::
+    StatementId -> RelationKey -> WriteKind -> [Ident] -> RelationState -> Eval -> Eval
+advanceOwnedSequences sid key kind columns relation eval
+    | Map.null owners = eval
+    | otherwise = Foldable.foldl' advance ordered allocations
+    where
+        owners = relSequenceDefaults relation
+        allocations = case kind of
+            InsertWrite _ -> owners
+            MergeWrite arms | any inserts arms -> owners
+            _ -> reassigned
+        inserts MergeAdds {} = True
+        inserts _ = False
+        reassigned = case kind of
+            UpdateWrite _ -> targets columns
+            MergeWrite arms -> Map.unions [targets names | MergeSets names <- arms]
+            _ -> Map.empty
+        targets [] = owners
+        targets names = Map.restrictKeys owners (Set.fromList names)
+        -- An UPDATE of any column can move a heap tuple and change
+        -- which row receives which value on the next default assignment.
+        ordered
+            | Map.null reassigned = eval
+            | otherwise =
+                addBarrier
+                    ( ScopedBarrier
+                        (RelationScope (NameRef (relationKeyName key) (relationKeyTemp key)))
+                        PositionalInputOrderBarrier
+                        (Just "PostgreSQL owned default assignment follows scan order")
+                    )
+                    eval
+        advance current owner =
+            let history = catalogOwnedSequenceWrites (evalCatalog current)
+                previous = maybe Set.empty Set.singleton (Map.lookup owner history)
+             in current
+                    & addDeps (Set.delete sid previous)
+                    & modifyCatalog (#catalogOwnedSequenceWrites %~ Map.insert owner sid)
 
 writePartitionChild ::
     WriteOrigin -> StatementId -> WriteKind -> [Ident] -> RelationKey -> State Eval ()
@@ -827,6 +901,9 @@ processSequenceWrite sid write = do
                         & addTouches (sequenceTouchKeys key)
                         & addDeps deps
                         & modifyCatalog (#catalogSequences %~ Map.insert key nextState)
+    when
+        (all (\key -> isNothing (Map.lookup key (catalogSequences catalog) >>= sequenceDefinition)) keys)
+        $ modify' protectUnboundOwner
     case keys of
         _ : _ : _ -> modify' ambiguousMutation
         _ -> Foldable.traverse_ step keys

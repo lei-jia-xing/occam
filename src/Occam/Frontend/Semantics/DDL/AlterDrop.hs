@@ -395,8 +395,9 @@ alterChange ctx visitor table actionSpan action =
                 typeOps = alterOpTypeOps ctx table col colAct
                 effect = case colAct of
                     AST.AlterType _ _ -> Core.ReplaceColumnType
-                    AST.AlterSetDefault {} | ctxDialect ctx `elem` [MySQL, MariaDB] -> Core.ReplaceColumnDefault
-                    AST.AlterDropDefault | ctxDialect ctx `elem` [MySQL, MariaDB] -> Core.ReplaceColumnDefault
+                    AST.AlterAddIdentity {} | ctxDialect ctx == PostgreSQL -> Core.AddColumnIdentity
+                    AST.AlterSetDefault {} | ctxDialect ctx `elem` [MySQL, MariaDB, PostgreSQL] -> Core.ReplaceColumnDefault
+                    AST.AlterDropDefault | ctxDialect ctx `elem` [MySQL, MariaDB, PostgreSQL] -> Core.ReplaceColumnDefault
                     _ -> Core.OtherColumnAlteration
                 opDetail =
                     let sliced = T.strip (TE.decodeUtf8 (unsafeSliceSource ctx (ByteSpan (spanEnd colSp) (spanEnd actionSpan))))

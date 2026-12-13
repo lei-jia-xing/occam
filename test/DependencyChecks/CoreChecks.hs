@@ -31,6 +31,7 @@ import Occam.Core (
     BeginPolicy (..),
     CatalogOp (..),
     ColumnDef (..),
+    ColumnDefault (NoColumnDefault),
     ConflictAction (..),
     DataWrite (..),
     Ident (..),
@@ -498,7 +499,7 @@ checks =
                     (objectName ["t"])
                     False
                     RollbackDefinitionAndRows
-                    [ColumnDef (Ident "id") False False False [] []]
+                    [ColumnDef (Ident "id") False NoColumnDefault False [] []]
                     []
                     []
                     []

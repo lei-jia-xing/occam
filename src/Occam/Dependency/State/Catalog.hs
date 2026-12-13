@@ -166,6 +166,10 @@ data RelationState = RelationState
     -- ^ LIKE copied metadata not represented by the catalog model.
     , relGeneratedInputs :: !(Map Ident (Set Ident))
     , relDefaultInputs :: !(Map Ident (Set Ident))
+    , relSequenceDefaults :: !(Map Ident (StatementId, Ident))
+    {- ^ Current column to declaring statement and original column. No
+    dependence on guessed sequence names or on later renames.
+    -}
     , relDataWrites :: !(Set StatementId)
     , relCardinalityWrites :: !(Set StatementId)
     , relColumnWrites :: !(Map Ident (Set StatementId))
@@ -304,6 +308,8 @@ data Catalog = Catalog
     , catalogOwnedReleases :: !(Map OwnedKey StatementId)
     -- ^ A name can be reused on a different owner after a drop.
     , catalogSequences :: !(Map SequenceKey SequenceState)
+    , catalogOwnedSequenceWrites :: !(Map (StatementId, Ident) StatementId)
+    -- ^ Declaration or most recent possible allocation for each implicit sequence.
     , catalogConstraints :: !(Map ConstraintKey ConstraintState)
     , catalogForeignKeys :: !(Map ConstraintKey (ConstraintState, ForeignKey))
     , catalogChildRelations :: !(Set RelationKey)
@@ -328,6 +334,7 @@ emptyCatalog =
         , catalogTriggers = Map.empty
         , catalogOwnedReleases = Map.empty
         , catalogSequences = Map.empty
+        , catalogOwnedSequenceWrites = Map.empty
         , catalogConstraints = Map.empty
         , catalogForeignKeys = Map.empty
         , catalogChildRelations = Set.empty
@@ -350,6 +357,7 @@ newRelation kind =
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty
         , relDefaultInputs = Map.empty
+        , relSequenceDefaults = Map.empty
         , relDataWrites = Set.empty
         , relCardinalityWrites = Set.empty
         , relColumnWrites = Map.empty
@@ -418,6 +426,11 @@ insertRelation key relation catalog =
             , catalogMayHaveOnCommit = catalogMayHaveOnCommit catalog || isJust (relOnCommit relation)
             , catalogRelationsByLast = byLast'
             , catalogChildRelations = children'
+            , catalogOwnedSequenceWrites =
+                Map.foldl'
+                    (\history owner -> Map.insertWith (\_ old -> old) owner (fst owner) history)
+                    (catalogOwnedSequenceWrites catalog)
+                    (relSequenceDefaults relation)
             }
 
 deleteRelation :: RelationKey -> Catalog -> Catalog

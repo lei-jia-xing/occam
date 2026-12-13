@@ -246,7 +246,7 @@ selectIntoDefinition ctx sc
         let declaredTemp = scope == AST.SelectIntoTemporary
         (name, temporary) <- definitionName ctx declaredTemp targetName
         let cols = fromMaybe [] (selectOutputColumns ctx sc)
-            colDefs = [Core.ColumnDef col False False False [] [] | col <- cols]
+            colDefs = [Core.ColumnDef col False Core.NoColumnDefault False [] [] | col <- cols]
             transactional = semTableTransactional (dialectSemantics (ctxProfile ctx)) temporary
         pure
             Core.TableDef

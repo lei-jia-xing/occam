@@ -246,7 +246,7 @@ columnTarget asm source tbl (unitIdx, tblDef) createArity createDupNames scope (
                 , blockConstraint <$ guardMaybe (any constraintIsOpaque (Core.tableConstraints tblDef))
                 , blockConstraint
                     <$ guardMaybe
-                        ( Core.columnHasDefault defined
+                        ( Core.columnDefault defined /= Core.NoColumnDefault
                             || Core.columnGenerated defined
                             || any ((col `elem`) . Core.columnValueInputs) (Core.tableColumns tblDef)
                             || not (null (Core.columnReferences defined))
