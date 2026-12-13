@@ -379,6 +379,12 @@ processDefineView sid definition =
             sourceReads
                 | bindSources = mapMaybe bindRead (viewSources definition)
                 | otherwise = viewSources definition
+            -- A field candidate is not a schema read at CREATE time:
+            -- re-evaluate it only when a consumer needs the whole view.
+            fallbackFields =
+                [ ReadFact (sourceColumnRelation c) ReadSchema [sourceColumnName c] False
+                | c <- viewFieldCandidates definition
+                ]
             columnLineage
                 | not bindSources = viewColumnLineage definition
                 | isJust boundConditions = map bindLineage (viewColumnLineage definition)
@@ -414,7 +420,7 @@ processDefineView sid definition =
                     , relColumns = Set.fromList (viewColumns definition)
                     , relSources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
                     , relUnresolvedSources = unresolved
-                    , relSourceReads = sourceReads
+                    , relSourceReads = sourceReads ++ fallbackFields
                     , relColumnLineage = columnLineage
                     , relConditionColumns = conditionColumns
                     }

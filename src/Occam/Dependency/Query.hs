@@ -19,6 +19,7 @@ module Occam.Dependency.Query (
     childrenOf,
     partitionChildrenOf,
     viewSourceRequirements,
+    fieldReadDeps,
     viewSourcesBound,
     storedViewSourceKeys,
     relationReadDeps,
@@ -385,6 +386,24 @@ conservativeViewReqs session catalog viewIsTemp relation =
             | Map.member k m = m
             | otherwise = Map.insert k Nothing m
 
+fieldReadDeps :: SessionState -> Catalog -> SourceColumn -> Set StatementId
+fieldReadDeps session catalog field =
+    Set.unions
+        [ relationReadDeps session catalog key ReadData [sourceColumnName field] False
+        | key <- resolveRelationKeys session catalog (sourceColumnRelation field)
+        , sourceColumnAvailable catalog key field
+        ]
+
+-- A possible STRUCT name must not widen a fully known view to all
+-- columns just because the qualifier is absent from that view.
+sourceColumnAvailable :: Catalog -> RelationKey -> SourceColumn -> Bool
+sourceColumnAvailable catalog key (FieldCandidate _ column)
+    | Just rel <- lookupRelation catalog key
+    , not (relOpaqueLike rel)
+    , not (Set.null (relColumns rel)) =
+        Set.member column (relColumns rel)
+sourceColumnAvailable _ _ _ = True
+
 buildLineageReqs ::
     SessionState ->
     Catalog ->
@@ -403,7 +422,10 @@ buildLineageReqs session catalog viewIsTemp relation collectedSCs =
                 ]
         initMap = baseMap `Map.union` unresolvedBase
         addSourceCol m sc =
-            let keys = storedViewSourceKeys session catalog viewIsTemp relation (sourceColumnRelation sc)
+            let keys =
+                    filter
+                        (\k -> sourceColumnAvailable catalog k sc)
+                        (storedViewSourceKeys session catalog viewIsTemp relation (sourceColumnRelation sc))
                 col = sourceColumnName sc
              in foldl' (\acc k -> Map.insertWith combineViewReq k (Just (Set.singleton col)) acc) m keys
 

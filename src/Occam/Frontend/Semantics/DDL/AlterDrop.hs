@@ -53,6 +53,7 @@ import Occam.Frontend.Semantics.Query (
     addUnmodeledBarriers,
     extractViewLineage,
     queryOutputColumns,
+    visitorFieldCandidates,
     visitorReads,
     visitorTypeNames,
     visitorViewSources,
@@ -279,6 +280,7 @@ alterViewQueryFacts ctx visitor stmt query baseFacts =
                         , Core.viewDuckDBTableSample = vsDuckDBTableSample visitor
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
+                        , Core.viewFieldCandidates = visitorFieldCandidates visitor excluded
                         , Core.viewIfNotExists = False
                         , Core.viewOrReplace = True
                         , Core.viewColumnLineage = lineage

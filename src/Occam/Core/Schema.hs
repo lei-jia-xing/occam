@@ -245,10 +245,16 @@ tableLikeReads :: TableDef -> [ReadFact]
 tableLikeReads = map (\clause -> ReadFact (likeSource clause) ReadSchema [] True) . tableLike
 
 -- | Single qualified source column referenced in a view output expression.
-data SourceColumn = SourceColumn
-    { sourceColumnRelation :: !NameRef
-    , sourceColumnName :: !Ident
-    }
+data SourceColumn
+    = SourceColumn
+        { sourceColumnRelation :: !NameRef
+        , sourceColumnName :: !Ident
+        }
+    | -- | A possible STRUCT root, not a definite column on this input.
+      FieldCandidate
+        { sourceColumnRelation :: !NameRef
+        , sourceColumnName :: !Ident
+        }
     deriving (Eq, Ord, Show)
 
 -- | Column-level lineage mapping an output view column to its upstream source columns.
@@ -279,6 +285,8 @@ data ViewDef = ViewDef
     -- ^ Evaluating this DuckDB view can sample physical input order.
     , viewColumns :: ![Ident]
     , viewSources :: ![ReadFact]
+    , viewFieldCandidates :: ![SourceColumn]
+    -- ^ Deferred alternatives for reads that cannot use output lineage.
     , viewIfNotExists :: !Bool
     , viewOrReplace :: !Bool
     , viewColumnLineage :: ![ViewColumnLineage]

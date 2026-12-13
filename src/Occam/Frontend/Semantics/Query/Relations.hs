@@ -2,6 +2,7 @@
 module Occam.Frontend.Semantics.Query.Relations (
     addUnmodeledBarriers,
     compositeValueRows,
+    duckFieldCandidates,
     hasColumnAliases,
     hasUnmodeledRelation,
     inputReadMode,
@@ -15,6 +16,7 @@ module Occam.Frontend.Semantics.Query.Relations (
     relationWholeRow,
     resolveAlias,
     visitorColumnReads,
+    visitorFieldCandidates,
     visitorReads,
     visitorRelations,
     visitorTypeNames,
@@ -155,35 +157,71 @@ relationWholeRow relation usage wholeRows aliases = any matches wholeRows
                                     && relationVisible (relScope usage) (relFactor usage) scope aliases
                                     && (qualifier `isSuffixOf` parts || parts `isSuffixOf` qualifier)
 
-{- | DuckDB can dereference a STRUCT where no input binds the entire
-qualifier. In @t.s.x@, for example, @s@ can be the column of @t@.
-Expand only the read candidates: adding @t@ to the visited expressions
-would incorrectly make it a whole-row projection in 'compositeValueRows'.
+{- | A DuckDB qualifier can be a relation /or/ a STRUCT column. Even
+when @s@ is a visible alias, @s.x@ may read a column named @s@ in
+another input if the alias has no column @x@. Keep both possible
+bindings without adding a bare @s@ to 'compositeValueRows'.
 -}
+duckFieldCandidates ::
+    VisitorState -> [(Core.NameRef, RelationUse)] -> Int -> [Text] -> [Core.SourceColumn]
+duckFieldCandidates st relations scope qualifier =
+    [ Core.FieldCandidate ref column
+    | (prefix, column) <- duckColumnPaths st relations scope qualifier
+    , (ref, usage) <- relations
+    , relationQualifierMatches ref usage prefix scope (vsAliases st)
+    ]
+
+visitorFieldCandidates :: VisitorState -> [ByteSpan] -> [Core.SourceColumn]
+visitorFieldCandidates st excluded
+    | ctxDialect (vsContext st) /= DuckDB = []
+    | otherwise =
+        dedupPreserve
+            [ candidate
+            | (parts, scope) <- vsColumns st
+            , Just qualifier <- [boundQualifier st relations scope parts]
+            , candidate <- duckFieldCandidates st relations scope qualifier
+            ]
+    where
+        relations = visitorRelations st excluded
+
+boundQualifier :: VisitorState -> [(Core.NameRef, RelationUse)] -> Int -> [Text] -> Maybe [Text]
+boundQualifier st relations scope parts = case reverse parts of
+    _ : rev@(_ : _)
+        | let qualifier = reverse rev
+        , any (\(ref, usage) -> relationQualifierMatches ref usage qualifier scope (vsAliases st)) relations ->
+            Just qualifier
+    _ -> Nothing
+
+duckColumnPaths ::
+    VisitorState -> [(Core.NameRef, RelationUse)] -> Int -> [Text] -> [([Text], Core.Ident)]
+duckColumnPaths st relations scope parts =
+    [ (qualifier, Core.Ident column)
+    | (prefix, column) <- zip (inits parts) parts
+    , qualifier <- maybeToList (candidate prefix)
+    ]
+    where
+        aliases = vsAliases st
+        candidate prefix
+            | null prefix || any (binds prefix) relations = Just prefix
+            -- A catalog or schema may be omitted from FROM. Keep the
+            -- possible column in scope rather than dropping that read.
+            | any (composite prefix) relations = Just []
+            | otherwise = Nothing
+        binds qual (ref, usage) = relationQualifierMatches ref usage qual scope aliases
+        composite qual (ref, usage) = relationWholeRow ref usage [WholeRowComposite qual scope] aliases
+
 visitorColumnReads :: VisitorState -> [([Text], Int)]
 visitorColumnReads st
     | ctxDialect (vsContext st) == DuckDB = concatMap expand (vsColumns st)
     | otherwise = vsColumns st
     where
         relations = visitorRelations st []
-        aliases = vsAliases st
-        expand entry@(parts, scope) = case reverse parts of
-            _ : revQual@(_ : _)
-                | let qual = reverse revQual
-                , not (any (binds scope qual) relations) ->
-                    [ (qualifier ++ [column], scope)
-                    | (prefix, column) <- zip (inits parts) parts
-                    , qualifier <- maybeToList (candidate scope prefix)
-                    ]
-            _ -> [entry]
-        candidate scope prefix
-            | null prefix || any (binds scope prefix) relations = Just prefix
-            -- A catalog or schema may be omitted from FROM. Keep the
-            -- possible column in scope rather than dropping that read.
-            | any (composite scope prefix) relations = Just []
-            | otherwise = Nothing
-        binds scope qual (ref, usage) = relationQualifierMatches ref usage qual scope aliases
-        composite scope qual (ref, usage) = relationWholeRow ref usage [WholeRowComposite qual scope] aliases
+        expand (parts@(_ : _ : _), scope)
+            | isNothing (boundQualifier st relations scope parts) =
+                [ (prefix ++ [column], scope)
+                | (prefix, Core.Ident column) <- duckColumnPaths st relations scope parts
+                ]
+        expand entry = [entry]
 
 -- | Unshadowed column references attributed to @relation@ at @usage@.
 relationColumns ::
