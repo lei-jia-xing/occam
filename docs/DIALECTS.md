@@ -88,6 +88,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   not infer result widths or cardinalities. A directly joined group keeps
   `USING` keys and conservatively retains the rows used for `NATURAL`
   matching. The editor does not delete individual functions from the group.
+- **PostgreSQL composite rows**: a bare relation or alias can read the entire row. Keep the same-named column candidate too. Within `RETURNING`, `OLD` and `NEW` (or their `WITH` aliases) refer to row images of the write target; a conflicting source binding hides a default name.
 - **PostgreSQL partial assignments**: the root column is read and written for
   field, subscript or slice assignments. Bound expressions contribute their
   ordinary dependencies, including nested queries. Occam does not infer
