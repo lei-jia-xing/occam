@@ -132,6 +132,7 @@ data VisitorState = VisitorState
     , vsUserVars :: ![Core.Ident]
     , vsTypeNames :: ![Core.Name]
     , vsIndexHints :: ![Core.NameRef]
+    , vsUnknownIndexCollation :: !Bool
     }
 
 type VisitM = State VisitorState

@@ -92,6 +92,7 @@ import Occam.Frontend.Semantics.Builtin (
 import Occam.Frontend.Semantics.Expr (
     ProjectionStar (..),
     duckDBSelector,
+    hasUnknownSQLiteKeyCollation,
     orderStars,
     projectionStar,
     selectStars,
@@ -214,8 +215,8 @@ visitInsert ins = do
         when (nested == 0) $
             recordNamedRelation PostgreSQLWriteTarget 0 False (AST.insertAlias ins) target
     forM_ (AST.insertOnConflict ins) \(L _ occ) -> do
-        traverse_ (visitLocatedExpr . AST.indexKeyExpr . locValue) (AST.onConflictKeys occ)
-        traverse_ visitLocatedExpr (AST.onConflictWhere occ)
+        traverse_ visitIndexKey (AST.onConflictKeys occ)
+        traverse_ visitIndexExpr (AST.onConflictWhere occ)
         case AST.onConflictAction occ of
             AST.OnConflictDoNothing -> pure ()
             AST.OnConflictDoUpdate assigns mWhere -> do
@@ -461,8 +462,8 @@ visitCreate cr = case locValue (AST.createObject cr) of
     AST.CreateIndexObject ci -> do
         ctx <- gets vsContext
         recordRelationWith (indexOwnerRef ctx ci) (locSpan (AST.createIndexTable ci)) 0 Nothing False
-        traverse_ (visitLocatedExpr . AST.indexKeyExpr . locValue) (AST.createIndexKeys ci)
-        traverse_ visitLocatedExpr (AST.createIndexWhere ci)
+        traverse_ visitIndexKey (AST.createIndexKeys ci)
+        traverse_ visitIndexExpr (AST.createIndexWhere ci)
     AST.CreateVirtualTableObject cvt -> do
         ctx <- gets vsContext
         let L tSpan tName = AST.createVirtualTableName cvt
@@ -518,12 +519,23 @@ visitColumnDef col = do
             AST.ColumnConstraintCodec _ -> pure ()
             _ -> pure ()
 
+visitIndexKey :: Located AST.IndexKeyPart -> VisitM ()
+visitIndexKey = visitIndexExpr . AST.indexKeyExpr . locValue
+
+-- Partial index predicates can require the same collation lookup.
+visitIndexExpr :: Located AST.Expr -> VisitM ()
+visitIndexExpr expr = do
+    dialect <- gets (ctxDialect . vsContext)
+    when (dialect == SQLite && hasUnknownSQLiteKeyCollation (locValue expr)) $
+        modify' (\s -> s {vsUnknownIndexCollation = True})
+    visitLocatedExpr expr
+
 visitTableConstraint :: AST.TableConstraint -> VisitM ()
 visitTableConstraint = \case
     AST.TableConstraintCheck _ e -> visitLocatedExpr e
-    AST.TableConstraintPrimaryKey _ keys -> traverse_ (visitLocatedExpr . AST.indexKeyExpr . locValue) keys
-    AST.TableConstraintUnique _ keys -> traverse_ (visitLocatedExpr . AST.indexKeyExpr . locValue) keys
-    AST.TableConstraintIndex _ keys -> traverse_ (visitLocatedExpr . AST.indexKeyExpr . locValue) keys
+    AST.TableConstraintPrimaryKey _ keys -> traverse_ visitIndexKey keys
+    AST.TableConstraintUnique _ keys -> traverse_ visitIndexKey keys
+    AST.TableConstraintIndex _ keys -> traverse_ visitIndexKey keys
     _ -> pure ()
 
 visitAlter :: AST.AlterStmt -> VisitM ()
@@ -559,7 +571,7 @@ visitAlter alt = case AST.alterObject alt of
         forM_ (AST.alterActions alt) \(L _ action) -> case action of
             AST.AlterAddColumn _ cols _ -> traverse_ (visitColumnDef . locValue) cols
             AST.AlterAddConstraint (L _ tc) -> visitTableConstraint tc
-            AST.AlterAddIndex _ keys -> traverse_ (visitLocatedExpr . AST.indexKeyExpr . locValue) keys
+            AST.AlterAddIndex _ keys -> traverse_ visitIndexKey keys
             AST.AlterModifyColumn cols _ -> traverse_ (visitColumnDef . locValue) cols
             AST.AlterChangeColumn _ (L _ col) _ -> visitColumnDef col
             AST.AlterAlterColumn _ colAct -> case colAct of

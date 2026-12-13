@@ -97,6 +97,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsUserVars = []
         , vsTypeNames = []
         , vsIndexHints = []
+        , vsUnknownIndexCollation = False
         }
 
 currentAliasScope :: VisitM Int

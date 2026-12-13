@@ -741,6 +741,40 @@ sqliteIgnoreConflictKeyTests =
                 ]
                 3
                 []
+          , testCase "SQLite does not assume application-defined index collations are available" $
+                forM_
+                    [
+                        ( ["CREATE TABLE t(k TEXT);", "CREATE UNIQUE INDEX ix ON t(k COLLATE unknown_collation);"]
+                        , "no such collation sequence"
+                        )
+                    , (["CREATE TABLE t(k TEXT, UNIQUE((k COLLATE unknown_collation)));"], "no such collation sequence")
+                    ,
+                        (
+                            [ "CREATE TABLE t(k TEXT,p TEXT);"
+                            , "CREATE INDEX ix ON t(k COLLATE NOCASE) WHERE p COLLATE missing='yes';"
+                            ]
+                        , "no such collation sequence"
+                        )
+                    ,
+                        (
+                            [ "CREATE TABLE t(k TEXT UNIQUE);"
+                            , "INSERT INTO t VALUES('A') ON CONFLICT(k COLLATE unknown_collation) DO NOTHING;"
+                            ]
+                        , "ON CONFLICT clause does not match"
+                        )
+                    ]
+                    \(setup, reason) -> do
+                        let sql = BSC.unlines (setup ++ ["SELECT 42;"])
+                        (parsed, graph, deps, cut) <- parseAndSlice SQLite sql (length setup + 1)
+                        assertBool "valid syntax" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                        assertBool
+                            "semantic barrier keeps the failing statement"
+                            (graphHasGlobalBarrier graph && IntSet.member (length setup) deps)
+                        forM_ [sql, cut] $ \script -> do
+                            result <- executeSqliteCandidate script
+                            case result of
+                                Left err -> assertBool (show err) (reason `T.isInfixOf` T.pack (show err))
+                                Right rows -> assertFailure ("missing SQLite collation error: " <> show rows)
           , check
                 "grouping preserves the first part of a composite SQLite key"
                 [ "CREATE TABLE t(id INT,v INT,b INT,spare INT,UNIQUE(((id)),b));"
