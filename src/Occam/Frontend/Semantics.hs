@@ -202,6 +202,13 @@ analyzeStatement ctx stmt =
                 (Just "unmodeled routine or deferred expression effects")
             | seqUnknown seqState || deferredFn
             ]
+        objectBarriers =
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnsupportedExpressionBarrier
+                (Just "PostgreSQL object name cast")
+            | vsObjectAliasCast visitor
+            ]
         diagnosticsBarriers =
             [ Core.ScopedBarrier Core.GlobalScope Core.MariaDBRowCountBarrier Nothing
             | not isPlainExplain && vsMariaDBRowCount visitor
@@ -244,6 +251,7 @@ analyzeStatement ctx stmt =
                 , Core.factPostTx = txCommitEffs
                 , Core.factBarriers =
                     fnBarriers
+                        ++ objectBarriers
                         ++ diagnosticsBarriers
                         ++ selectIntoOutsideBarriers
                         ++ indexHintBarriers

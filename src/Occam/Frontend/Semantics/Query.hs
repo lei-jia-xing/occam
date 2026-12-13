@@ -102,8 +102,9 @@ import Occam.Frontend.Semantics.Pure (
     typeNameCoreRefs,
  )
 import Occam.Frontend.Semantics.Sequence (
-    SequenceState,
+    SequenceState (seqIgnoredRoots),
     inIgnoredFunctionRoot,
+    isPostgresObjectCast,
     recordSequenceExpr,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
@@ -1061,6 +1062,11 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprColumn (L _ (AST.Name [L _ part]))
             | not ignoredFn && isNiladicBuiltinName ctx part ->
                 modify' (\s -> s {vsHasFunction = True})
+        AST.ExprCast _ _ (L _ ty)
+            | isPostgresObjectCast ctx ty
+            , not (maybe False (\st -> inIgnoredFunctionRoot (seqIgnoredRoots st) sp) mSeq) ->
+                -- Even plain EXPLAIN can resolve a literal during binding.
+                modify' (\s -> s {vsObjectAliasCast = True})
         AST.ExprLike _ AST.LikeMatch _ _ _
             | not ignoredFn ->
                 -- SQLite lowers MATCH to the application-overridable match() function.
