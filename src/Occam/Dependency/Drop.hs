@@ -80,6 +80,7 @@ import Occam.Dependency.Query (
 import Occam.Dependency.Resolve (
     canonicalSchemaName,
     indexLookupPath,
+    postgresDomainTarget,
     relationFallbackKey,
     resolveDomainKeys,
     resolveIndexKeys,
@@ -456,7 +457,14 @@ detachTypeRefs sid types domains catalog =
             }
 
 dropType :: StatementId -> DropMode -> Name -> State Eval ()
-dropType sid mode name =
+dropType sid mode name = do
+    initial <- get
+    if postgresDomainTarget (evalSession initial) (evalCatalog initial) name
+        then dropDomain sid mode name
+        else dropNamedType sid mode name
+
+dropNamedType :: StatementId -> DropMode -> Name -> State Eval ()
+dropNamedType sid mode name =
     dropTypeLike
         sid
         mode
@@ -477,7 +485,7 @@ dropDomain sid mode name =
         TypeLikeDropSpec
             { typeLikeResolve = \session catalog -> resolveDomainKeys session catalog name
             , typeLikeMember = \key -> Map.member key . catalogDomains
-            , typeLikeDeps = const domainStateAllDeps
+            , typeLikeDeps = \session catalog key -> Set.union (domainStateAllDeps catalog key) (typeShadowDeps session catalog name key)
             , typeLikeBlocked = hasDomainDependents
             , typeLikeTouches = domainTouchKeys
             , typeLikeTag = Right

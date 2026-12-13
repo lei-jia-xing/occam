@@ -73,10 +73,12 @@ import Occam.Dependency.Query (
     schemaPrefixDeps,
     statsStateDeps,
     typeNameDeps,
+    typeShadowDeps,
     typeStateAllDeps,
     viewSourceRequirements,
  )
 import Occam.Dependency.Resolve (
+    postgresDomainTarget,
     resolveDomainKeys,
     resolveRelationKeys,
     resolveStatisticsKeys,
@@ -802,13 +804,21 @@ processAlterType sid op = do
             AlterTypeAlterAttribute _ (Just ty) -> [ty]
             _ -> []
         (refDeps, depTypes, depDomains) = resolveTypeOrDomainDeps session catalog refTypeNames
-        targetDeps = Set.unions [typeStateAllDeps catalog k | (k, _) <- matched]
+        targetDeps =
+            Set.unions
+                [ Set.union (typeStateAllDeps catalog k) (typeShadowDeps session catalog (alterTypeTarget op) k)
+                | (k, _) <- matched
+                ]
         targetTouches =
             concatMap typeTouchKeys candidateKeys
                 ++ concatMap typeTouchKeys (Set.toList depTypes)
                 ++ concatMap domainTouchKeys (Set.toList depDomains)
     case matched of
         _ : _ : _ -> modify' ambiguousMutation
+        []
+            | postgresDomainTarget session catalog (alterTypeTarget op)
+            , Just change <- domainNameChange (alterTypeAction op) ->
+                processAlterDomain sid (AlterDomainDef (alterTypeTarget op) change)
         [] -> modify' (addTouches targetTouches . addDeps (targetDeps `Set.union` refDeps))
         [(oldKey, st)] -> do
             let (mNewKey, extraDeps, extraTouches) = case alterTypeAction op of
@@ -841,6 +851,11 @@ processAlterType sid op = do
                     . addDeps (targetDeps `Set.union` refDeps `Set.union` extraDeps)
                     . modifyCatalog updateCatalog
 
+domainNameChange :: AlterTypeAction -> Maybe AlterDomainAction
+domainNameChange (AlterTypeRename ident) = Just (AlterDomainRename ident)
+domainNameChange (AlterTypeSetSchema name) = Just (AlterDomainSetSchema name)
+domainNameChange _ = Nothing
+
 -- | Apply metadata updates and dependency tracking for @ALTER DOMAIN@.
 processAlterDomain :: StatementId -> AlterDomainDef -> State Eval ()
 processAlterDomain sid op = do
@@ -853,7 +868,11 @@ processAlterDomain sid op = do
             | key <- candidateKeys
             , Just st <- [Map.lookup key (catalogDomains catalog)]
             ]
-        targetDeps = Set.unions [domainStateAllDeps catalog k | (k, _) <- matched]
+        targetDeps =
+            Set.unions
+                [ Set.union (domainStateAllDeps catalog k) (typeShadowDeps session catalog (alterDomainTarget op) k)
+                | (k, _) <- matched
+                ]
         targetTouches = concatMap domainTouchKeys candidateKeys
     case matched of
         _ : _ : _ -> modify' ambiguousMutation
