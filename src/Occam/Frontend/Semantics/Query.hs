@@ -96,6 +96,7 @@ import Occam.Frontend.Semantics.Expr (
     orderStars,
     projectionStar,
     selectStars,
+    sqliteBooleanInput,
  )
 import Occam.Frontend.Semantics.Nested (isDmlStatement)
 import Occam.Frontend.Semantics.Pure (
@@ -1108,6 +1109,9 @@ visitLocatedExpr (L sp expr) = do
                             canonicalIdentText ctx (if idx + 1 < n then IdentRelation else IdentColumn) p
                         folded = zipWith foldPart [0 ..] parts
                     modify' (\s -> s {vsColumns = (folded, scopeIdx) : vsColumns s})
+            _ | Just part <- sqliteBooleanInput ctx expr -> do
+                let column = canonicalIdentText ctx IdentColumn part
+                modify' (\s -> s {vsColumns = ([column], scopeIdx) : vsColumns s})
             -- Selectors can read more than the adjacent explicit columns.
             -- Record the expansion here, then visit all operands below.
             _

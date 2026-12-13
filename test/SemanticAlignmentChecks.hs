@@ -190,6 +190,83 @@ tests =
                     assertBool "secondary release" (IntSet.member 4 deps && IntSet.notMember 5 deps)
                     when (dialect == SQLite) $
                         forM_ [sql, cut] (assertEqual "both inserts succeed" [[Number 2], [Number 7]] <=< execSqliteOrFail)
+        , testCase "SQLite boolean tokens can read a stored column, including the operand of IS" $
+            forM_ ["TrUe", "FaLsE"] $ \name -> do
+                let setup =
+                        [ "CREATE TABLE t(k INT PRIMARY KEY,x INT,"
+                            <> name
+                            <> " INT,p INT,spare INT,g INT AS(x+"
+                            <> name
+                            <> ") STORED,CHECK(x<"
+                            <> name
+                            <> "));"
+                        , "INSERT INTO t(k,x," <> name <> ",p,spare) VALUES(1,1,2,3,4);"
+                        , "UPDATE t SET " <> name <> "=42;"
+                        , "UPDATE t SET spare=99;"
+                        ]
+                forM_
+                    [ (["SELECT p," <> name <> " FROM t;"], [[Number 3, Number 42]])
+                    , (["SELECT p FROM t WHERE 42 IS " <> name <> ";"], [[Number 3]])
+                    , (["SELECT g FROM t;"], [[Number 43]])
+                    , (["UPDATE t SET x=10,p=7;", "SELECT p FROM t;"], [[Number 7]])
+                    , (["UPDATE t SET p=" <> name <> ";", "SELECT p FROM t;"], [[Number 42]])
+                    ,
+                        ( ["INSERT INTO t(k) VALUES(1) ON CONFLICT(k) DO UPDATE SET p=" <> name <> ";", "SELECT p FROM t;"]
+                        , [[Number 42]]
+                        )
+                    , (["CREATE VIEW v AS SELECT x," <> name <> " AS a FROM t;", "SELECT a FROM v;"], [[Number 42]])
+                    ]
+                    $ \(suffix, expected) -> do
+                        let sql = BSC.unlines (setup ++ suffix)
+                        (_, graph, deps, cut) <- parseAndSlice SQLite sql (length setup + length suffix)
+                        assertBool
+                            "preserve only the boolean-named write"
+                            (not (graphHasGlobalBarrier graph) && IntSet.member 3 deps && IntSet.notMember 4 deps)
+                        forM_ [sql, cut] (assertEqual "read stored value" expected <=< execSqliteOrFail)
+        , testCase "SQLite TRUE and FALSE stay constants when a known view has no such columns"
+            $ forM_
+                [ "SELECT p, TRUE, FALSE FROM v;"
+                , "CREATE VIEW w AS SELECT p, TRUE AS b, FALSE AS c FROM v; SELECT p,b,c FROM w;"
+                ]
+            $ \query -> do
+                let setup =
+                        [ "CREATE TABLE t(p INT,spare INT);"
+                        , "INSERT INTO t VALUES(3,4);"
+                        , "UPDATE t SET p=42;"
+                        , "UPDATE t SET spare=99;"
+                        , "CREATE VIEW v AS SELECT p,spare FROM t;"
+                        ]
+                    sql = BSC.unlines (setup ++ [query])
+                (_, graph, deps, cut) <- parseAndSlice SQLite sql (BSC.count ';' sql)
+                assertBool
+                    "do not widen the known view"
+                    (not (graphHasGlobalBarrier graph) && IntSet.member 3 deps && IntSet.notMember 4 deps)
+                forM_
+                    [sql, cut]
+                    (assertEqual "read boolean constants" [[Number 42, Number 1, Number 0]] <=< execSqliteOrFail)
+        , testCase "SQLite boolean view names become positional before collision handling" $
+            forM_ ["TRUE", "false"] $ \name ->
+                forM_
+                    [ ("CREATE VIEW v AS SELECT p,x AS " <> name <> ",spare AS column2 FROM t;", True)
+                    , ("CREATE VIEW v(p," <> name <> ",column2) AS SELECT p,x,spare FROM t;", True)
+                    , ("CREATE VIEW v AS SELECT p,x AS " <> name <> ",spare FROM t;", False)
+                    ]
+                    $ \(definition, collision) -> do
+                        let sql =
+                                BSC.unlines
+                                    [ "CREATE TABLE t(p INT,x INT,spare INT);"
+                                    , "INSERT INTO t VALUES(1,2,3);"
+                                    , "UPDATE t SET x=42;"
+                                    , "UPDATE t SET spare=99;"
+                                    , definition
+                                    , "SELECT column2 FROM v;"
+                                    ]
+                        (_, graph, deps, cut) <- parseAndSlice SQLite sql 6
+                        assertBool
+                            "preserve the first output named column2"
+                            (not (graphHasGlobalBarrier graph) && IntSet.member 3 deps)
+                        assertEqual "fallback only on collision" collision (IntSet.member 4 deps)
+                        forM_ [sql, cut] (assertEqual "first output" [[Number 42]] <=< execSqliteOrFail)
         , testCase "a SQLite predicate can bind TRUE and FALSE to owner columns" $
             forM_ ["true", "false"] $ \name -> do
                 let sql =
