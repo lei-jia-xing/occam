@@ -60,6 +60,7 @@ module Occam.Core.Schema (
     WriteKind (..),
     DataWrite (..),
     SequenceWrite (..),
+    ColumnAlteration (..),
     AlterChange (..),
     AlterTable (..),
     PartitionLink (..),
@@ -119,6 +120,8 @@ data ReadMode
       ReadUniqueConflictKeys
     | -- | SQLite also checks implicit rowid keys.
       ReadSQLiteConflictKeys
+    | -- | Read the row inputs of explicit SET column = DEFAULT assignments.
+      ReadColumnDefaults
     deriving (Eq, Ord, Show)
 
 -- | Relation read observation produced during statement semantic analysis.
@@ -205,8 +208,10 @@ data ColumnDef = ColumnDef
     -- ^ Known non-null stored values, not necessarily a syntactic NOT NULL clause.
     , columnHasDefault :: !Bool
     , columnGenerated :: !Bool
-    , columnGeneratedInputs :: ![Ident]
-    -- ^ Known local column reads of the generating expression.
+    , columnValueInputs :: ![Ident]
+    {- ^ Local references in a generated expression or, on a nongenerated
+    column, a row-dependent DEFAULT expression.
+    -}
     , columnReferences :: ![ForeignKey]
     }
     deriving (Eq, Show)
@@ -554,6 +559,14 @@ data SequenceWrite = SequenceWrite
     }
     deriving (Eq, Show)
 
+-- | Which parts of the column definition an ALTER replaces.
+data ColumnAlteration
+    = ReplaceColumnType
+    | ReplaceColumnDefault
+    | ReplaceColumnDefinition !ColumnDef
+    | OtherColumnAlteration
+    deriving (Eq, Show)
+
 -- | Individual catalog mutation inside an @ALTER TABLE@ statement.
 data AlterChange
     = AddColumn !ColumnDef ![Constraint]
@@ -563,8 +576,8 @@ data AlterChange
     | RenameConstraint !Ident !Ident
     | ValidateConstraint !Ident
     | DropIndexChange !Ident
-    | -- | Column name, action detail, referenced columns, repositions column order, replaces declared type/domain.
-      AlterColumn !Ident !Text ![Ident] !Bool !Bool
+    | -- | Column name, action detail, referenced columns, repositions column order, catalog effect.
+      AlterColumn !Ident !Text ![Ident] !Bool !ColumnAlteration
     | OtherChange !Text
     deriving (Eq, Show)
 

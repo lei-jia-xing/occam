@@ -33,6 +33,7 @@ import Occam.Core.Schema (
     AlterTable (..),
     AlterTypeAction (..),
     AlterTypeDef (..),
+    ColumnAlteration (..),
     ColumnDef (..),
     Constraint (..),
     ConstraintValidity (..),
@@ -53,7 +54,7 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchKeys, typeTouchKeys)
-import Occam.Dependency.Define (resolveTypeOrDomainDeps)
+import Occam.Dependency.Define (installColumnInputs, resolveTypeOrDomainDeps)
 import Occam.Dependency.Drop (removeRelationCascade)
 import Occam.Dependency.Query (
     allForeignKeys,
@@ -347,8 +348,8 @@ applyAlterChange session sid key current change =
             applyValidateConstraint current name
         DropIndexChange name ->
             applyDropIndexChange current name
-        AlterColumn column _ _ _ replacesType ->
-            applyAlterColumn current column replacesType
+        AlterColumn column _ refs _ effect ->
+            applyAlterColumn current column refs effect
         OtherChange _ -> current
 
 applyAddColumn ::
@@ -365,11 +366,8 @@ applyAddColumn session sid key (catalog, relation) column constraints =
                 ++ [ForeignKeyConstraint foreignKey | foreignKey <- columnReferences column]
         (catalog1, keys) = installConstraints session sid key allConstraints catalog
      in ( catalog1
-        , relation
+        , (installColumnInputs relation column)
             { relColumns = Set.insert (columnName column) (relColumns relation)
-            , relGeneratedInputs = case columnGeneratedInputs column of
-                [] -> relGeneratedInputs relation
-                inputs -> Map.insert (columnName column) (Set.fromList inputs) (relGeneratedInputs relation)
             , relConstraints = Set.union keys (relConstraints relation)
             }
         )
@@ -482,15 +480,18 @@ applyDropColumn session key (catalog, relation) column cascade =
                 { relColumns = Set.delete column (relColumns relation)
                 , relColumnWrites = Map.delete column (relColumnWrites relation)
                 , relGeneratedInputs = Map.delete column (relGeneratedInputs relation)
+                , relDefaultInputs = Map.delete column (relDefaultInputs relation)
                 , relConstraints = relConstraints relation `Set.difference` Set.fromList removedConstraints
                 , relIndexes = relIndexes relation `Set.difference` Set.fromList removedIndexes
                 , relStatistics = relStatistics relation `Set.difference` Set.fromList removedStats
                 , relColumnTypes = withoutCol (relColumnTypes relation)
                 , relColumnDomains = withoutCol (relColumnDomains relation)
                 }
-        -- SQLite refuses to drop a column used by another generated expression.
-        usedByGenerated = any (Set.member column) (Map.delete column (relGeneratedInputs relation))
-     in if usedByGenerated || (not cascade && dceHasExternalDependents effects)
+        usedByExpression =
+            any
+                (any (Set.member column) . Map.delete column)
+                [relGeneratedInputs relation, relDefaultInputs relation]
+     in if usedByExpression || (not cascade && dceHasExternalDependents effects)
             then (catalog, relation)
             else (catalog2, relation1)
 
@@ -653,20 +654,29 @@ applyDropIndexChange (catalog, relation) name =
             }
         )
 
-applyAlterColumn :: (Catalog, RelationState) -> Ident -> Bool -> (Catalog, RelationState)
-applyAlterColumn (catalog, relation) column replacesType =
-    ( catalog
-    , relation
-        { relColumns = Set.insert column (relColumns relation)
-        , relColumnTypes =
-            if replacesType then removeCol column (relColumnTypes relation) else relColumnTypes relation
-        , relColumnDomains =
-            if replacesType then removeCol column (relColumnDomains relation) else relColumnDomains relation
-        }
-    )
+applyAlterColumn ::
+    (Catalog, RelationState) -> Ident -> [Ident] -> ColumnAlteration -> (Catalog, RelationState)
+applyAlterColumn (catalog, relation) column refs effect =
+    (catalog, updated {relColumns = Set.insert column (relColumns relation)})
     where
-        colLower = lowerIdent column
-        removeCol _ = Map.filterWithKey (\k _ -> lowerIdent k /= colLower)
+        updated = case effect of
+            ReplaceColumnType -> withoutType
+            ReplaceColumnDefinition definition -> installColumnInputs withoutType definition
+            ReplaceColumnDefault ->
+                relation
+                    { relDefaultInputs =
+                        if null refs
+                            then Map.delete column (relDefaultInputs relation)
+                            else Map.insert column (Set.fromList refs) (relDefaultInputs relation)
+                    }
+            OtherColumnAlteration -> relation
+        withoutType =
+            relation
+                { relColumnTypes = removeCol (relColumnTypes relation)
+                , relColumnDomains = removeCol (relColumnDomains relation)
+                }
+        removeCol :: Map.Map Ident a -> Map.Map Ident a
+        removeCol = Map.filterWithKey (\k _ -> lowerIdent k /= lowerIdent column)
 
 -- | Replace a constraint's name while preserving its normalized definition.
 renameConstraintName :: Ident -> Constraint -> Constraint

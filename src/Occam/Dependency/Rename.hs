@@ -212,6 +212,8 @@ renameRelationColumns from to sid relation =
         , relColumnWrites = renameColMap Set.union (relColumnWrites relation)
         , relGeneratedInputs =
             renameColMap Set.union (Map.map (Set.map renameIdent) (relGeneratedInputs relation))
+        , relDefaultInputs =
+            renameColMap Set.union (Map.map (Set.map renameIdent) (relDefaultInputs relation))
         , relColumnTypes = renameColMap Set.union (relColumnTypes relation)
         , relColumnDomains = renameColMap Set.union (relColumnDomains relation)
         , relSchemaWrites = Set.insert sid (relSchemaWrites relation)

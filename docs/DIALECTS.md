@@ -83,6 +83,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **Distinct views**: an outer projection cannot discard inputs that affect duplicate elimination. `DISTINCT` (including MySQL/MariaDB `DISTINCTROW`) and `DISTINCT ON` retain the recorded reads of the view, including keys not projected by the consumer.
 - **Whole-row & `TABLE` queries**: `TABLE t`, `(TABLE t)`, nested/CTE/set-operation `TABLE` bodies, `CREATE TABLE copied AS TABLE t`, and `SELECT *` / `t.*` retain whole-row dependencies even alongside explicit predicates or ordering, without over-expanding unrelated qualified sources.
 - **Generated columns**: SQLite, DuckDB, PostgreSQL, MySQL and MariaDB reads follow local `GENERATED AS (expression)` inputs transitively. This tracks reads, not every constraint or trigger effect; identity and system-time columns have no generating expression here.
+- **MySQL/MariaDB expression defaults**: `SET y = DEFAULT` in an `UPDATE` or `ON DUPLICATE KEY UPDATE` reads the local inputs of the current default for `y`. For example, `y INT DEFAULT (x+1)` can observe an earlier write to `x`, even when `x` is assigned later in the same list. Unlike a generated column, a stored `y` does not track later changes to `x`.
 - **Snapshots & materialized views**:
   - Direct standalone `SELECT a INTO copied FROM src` creates a snapshot on PostgreSQL (procedural variables, nested/set-operation `INTO`, and other dialects remain opaque).
   - `CREATE TABLE ... AS ... WITH NO DATA` binds source schema without consuming source rows.

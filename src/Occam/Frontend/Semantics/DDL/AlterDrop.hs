@@ -397,13 +397,15 @@ alterChange ctx visitor table actionSpan action =
             let col = canonicalIdent ctx IdentColumn colPart
                 refs = alterOpColumns ctx colAct
                 typeOps = alterOpTypeOps ctx table col colAct
-                replacesType = case colAct of
-                    AST.AlterType _ _ -> True
-                    _ -> False
+                effect = case colAct of
+                    AST.AlterType _ _ -> Core.ReplaceColumnType
+                    AST.AlterSetDefault {} | ctxDialect ctx `elem` [MySQL, MariaDB] -> Core.ReplaceColumnDefault
+                    AST.AlterDropDefault | ctxDialect ctx `elem` [MySQL, MariaDB] -> Core.ReplaceColumnDefault
+                    _ -> Core.OtherColumnAlteration
                 opDetail =
                     let sliced = T.strip (TE.decodeUtf8 (unsafeSliceSource ctx (ByteSpan (spanEnd colSp) (spanEnd actionSpan))))
                      in if T.null sliced then detail else sliced
-             in ([Core.AlterColumn col opDetail refs False replacesType], typeOps, [])
+             in ([Core.AlterColumn col opDetail refs False effect], typeOps, [])
         AST.AlterChangeColumn (L _ oldPart) (L _ cdef) mPos ->
             let oldName = canonicalIdent ctx IdentColumn oldPart
                 newName = canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef))
@@ -412,7 +414,8 @@ alterChange ctx visitor table actionSpan action =
                     | oldName /= newName
                     ]
                 typeOps = columnDefinitionTypeRefs ctx table cdef
-             in ([changeModifyChange ctx newName cdef mPos detail table], renameOps ++ typeOps, [])
+             in -- The definition changes before the separate rename operation.
+                ([changeModifyChange ctx oldName cdef mPos detail table], renameOps ++ typeOps, [])
         AST.AlterModifyColumn cols mPos ->
             let chs =
                     [ let colName = canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef))
@@ -550,7 +553,13 @@ changeModifyChange ::
     Core.AlterChange
 changeModifyChange ctx colName cdef mPos detail table =
     case changeModifyRefs ctx cdef table of
-        Just refs -> Core.AlterColumn colName detail refs (isJust mPos) True
+        Just refs ->
+            Core.AlterColumn
+                colName
+                detail
+                refs
+                (isJust mPos)
+                (Core.ReplaceColumnDefinition ((fst (columnDefinition ctx cdef)) {Core.columnName = colName}))
         Nothing -> Core.OtherChange detail
 
 changeModifyRefs :: AnalysisContext -> AST.ColumnDef -> Core.NameRef -> Maybe [Core.Ident]

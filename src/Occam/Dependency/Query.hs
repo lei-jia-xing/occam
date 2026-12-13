@@ -607,6 +607,11 @@ readModeDataDeps session catalog current relation mode cols = case mode of
     ReadMariaDBSystemTime -> allData
     ReadUniqueConflictKeys -> conflictKeyWriteDeps session catalog current relation Set.empty
     ReadSQLiteConflictKeys -> conflictKeyWriteDeps session catalog current relation (sqliteRowidNames relation)
+    ReadColumnDefaults ->
+        let inputs = maybe (relDefaultInputs relation) (Map.restrictKeys (relDefaultInputs relation)) cols
+         in columnWritesFor
+                relation
+                (coupledWriteColumns session catalog current (Set.toList (Set.unions (Map.elems inputs))))
     ReadData -> case cols of
         Nothing -> allData
         Just cs

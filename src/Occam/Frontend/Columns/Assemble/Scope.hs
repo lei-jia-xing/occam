@@ -124,7 +124,8 @@ foldGenerationChange chain implicit change gen = case change of
     Core.AddColumn col constraints ->
         let gen1 =
                 gen
-                    { fsTouched = Set.insert (Core.columnName col) (fsTouched gen)
+                    { fsTouched =
+                        Set.union (fsTouched gen) (Set.fromList (Core.columnName col : Core.columnValueInputs col))
                     , fsAll = fsAll gen || Core.columnGenerated col || implicit
                     }
             gen2 = Foldable.foldl' (flip (foldConstraint chain)) gen1 constraints
