@@ -7,6 +7,7 @@ module Occam.Dependency.Drop (
     markViewSourceRelease,
     dropOne,
     removeRelationCascade,
+    detachRelationTypes,
     SchemaContents (..),
     schemaContents,
     schemaContentsEmpty,
@@ -68,8 +69,10 @@ import Occam.Dependency.Query (
     relationConstraintDeps,
     relationTargetDeps,
     releaseNamedObject,
+    releaseRowType,
     sequenceAccessDeps,
     statsStateDeps,
+    typeShadowDeps,
     typeStateAllDeps,
     typeStateDeps,
     viewSourcesBound,
@@ -254,11 +257,7 @@ dropRelation sid mode reference = do
                     catalog1
                         | Map.member key (catalogRelations removed) = removed
                         | otherwise =
-                            detachTypeRefs
-                                sid
-                                (Set.union (relTableTypes relation) (Foldable.fold (relColumnTypes relation)))
-                                (Set.union (relTableDomains relation) (Foldable.fold (relColumnDomains relation)))
-                                removed
+                            releaseRowType session sid key (detachRelationTypes sid relation Nothing removed)
                  in (addTouches (relationTouchKeys key) (addDeps deps current))
                         { evalCatalog = catalog1
                         }
@@ -434,6 +433,15 @@ dropSequence sid reference =
                             & modifyCatalog (releaseNamedObject (evalSession eval) sid (OwnedSequence key) . deleteSequence key)
                 _ -> eval
 
+-- Only an actual detachment can free the type for DROP RESTRICT.
+-- A table drop removes all references; an ALTER may leave others.
+detachRelationTypes :: StatementId -> RelationState -> Maybe RelationState -> Catalog -> Catalog
+detachRelationTypes sid before after =
+    let removed refs = Set.difference (refs before) (foldMap refs after)
+        types rel = Set.union (relTableTypes rel) (Foldable.fold (relColumnTypes rel))
+        domains rel = Set.union (relTableDomains rel) (Foldable.fold (relColumnDomains rel))
+     in detachTypeRefs sid (removed types) (removed domains)
+
 -- A table outside the schema may have used one of its types. Its
 -- removal makes the later DROP TYPE (and then DROP SCHEMA) legal.
 detachTypeRefs :: StatementId -> Set Name -> Set Name -> Catalog -> Catalog
@@ -455,7 +463,7 @@ dropType sid mode name =
         TypeLikeDropSpec
             { typeLikeResolve = \session catalog -> resolveTypeKeys session catalog name
             , typeLikeMember = \key -> Map.member key . catalogTypes
-            , typeLikeDeps = typeStateAllDeps
+            , typeLikeDeps = \session catalog key -> Set.union (typeStateAllDeps catalog key) (typeShadowDeps session catalog name key)
             , typeLikeBlocked = hasTypeDependents
             , typeLikeTouches = typeTouchKeys
             , typeLikeTag = Left
@@ -469,7 +477,7 @@ dropDomain sid mode name =
         TypeLikeDropSpec
             { typeLikeResolve = \session catalog -> resolveDomainKeys session catalog name
             , typeLikeMember = \key -> Map.member key . catalogDomains
-            , typeLikeDeps = domainStateAllDeps
+            , typeLikeDeps = const domainStateAllDeps
             , typeLikeBlocked = hasDomainDependents
             , typeLikeTouches = domainTouchKeys
             , typeLikeTag = Right
@@ -478,7 +486,7 @@ dropDomain sid mode name =
 data TypeLikeDropSpec = TypeLikeDropSpec
     { typeLikeResolve :: SessionState -> Catalog -> [Name]
     , typeLikeMember :: Name -> Catalog -> Bool
-    , typeLikeDeps :: Catalog -> Name -> Set StatementId
+    , typeLikeDeps :: SessionState -> Catalog -> Name -> Set StatementId
     , typeLikeBlocked :: Name -> Catalog -> Bool
     , typeLikeTouches :: Name -> [BarrierKey]
     , typeLikeTag :: Name -> Either Name Name
@@ -496,7 +504,7 @@ dropTypeLike sid mode spec = do
             let catalog = evalCatalog eval
                 deps0 =
                     if typeLikeMember spec key catalog
-                        then typeLikeDeps spec catalog key
+                        then typeLikeDeps spec (evalSession eval) catalog key
                         else Set.empty
                 blocked = typeLikeBlocked spec key catalog
                 detached = case (mode, typeLikeTag spec key) of
@@ -766,6 +774,7 @@ schemaVacancyDeps catalog schema =
                , case owner of
                     OwnedSequence key -> schemaContains schema (sequenceKeyName key)
                     OwnedType key -> schemaContains schema key
+                    OwnedRowType key -> schemaContains schema key
                     OwnedSchema key -> schemaContains schema key
                     OwnedIndex key -> indexKeyInSchema schema key
                     OwnedTrigger key -> triggerKeyInSchema schema key

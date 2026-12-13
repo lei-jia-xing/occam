@@ -110,6 +110,7 @@ data OwnedKey
     | OwnedSequence !SequenceKey
     | OwnedSchema !Name
     | OwnedType !Name
+    | OwnedRowType !Name
     deriving (Eq, Ord, Show)
 
 recordOwnedRelease :: StatementId -> OwnedKey -> Catalog -> Catalog
