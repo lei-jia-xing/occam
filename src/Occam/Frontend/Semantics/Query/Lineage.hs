@@ -101,6 +101,10 @@ extractViewLineage ctx query mExplicitCols visitor excluded
          in fromMaybe ([], []) do
                 (_, firstRel) <- listToMaybe relations
                 guard (length outputNames == length (AST.selectItems sc))
+                -- SQLite and DuckDB uniquify duplicate names. Even an
+                -- apparently unique alias can be claimed by an earlier
+                -- generated suffix. Do not key lineage by the written names.
+                guard (Set.size (Set.fromList outputNames) == length outputNames)
                 let aliases =
                         Set.fromList
                             [ canonicalIdent ctx IdentColumn (locValue (AST.aliasName alias))

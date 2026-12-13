@@ -93,7 +93,8 @@ tests :: TestTree
 tests =
     testGroup
         "Multi-engine semantic alignment"
-        [ viewOperandTests
+        [ viewNameTests
+        , viewOperandTests
         , viewBoundTests
         , viewKeyTests
         , sqliteSemanticTests
@@ -340,6 +341,37 @@ windowFrameExclusionNativeTest dialect execute =
     where
         rules = [("CURRENT ROW", [2, 2, 2]), ("GROUP", [1, 1, 2]), ("TIES", [2, 2, 3]), ("NO OTHERS", [3, 3, 3])]
         rows = map (pure . Number)
+
+viewNameTests :: TestTree
+viewNameTests =
+    testCase "repeated view output names can displace even a unique alias" $
+        forM_ [SQLite, DuckDB] $ \dialect -> do
+            let suffix = if dialect == SQLite then "\"z:1\"" else "z_1"
+                cases =
+                    [ ("v AS SELECT a AS z,b AS z", "z", 42, True)
+                    , ("v(z,Z) AS SELECT a,b", "z", 42, True)
+                    , ("v AS SELECT a AS z,b AS z,c AS " <> suffix, suffix, 88, True)
+                    , ("v(z,q) AS SELECT a AS z,b AS z", "z", 42, False)
+                    ]
+            forM_ cases $ \(view, col, expected, needsB) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(a INT,b INT,c INT,spare INT);"
+                            , "INSERT INTO t VALUES(1,2,3,0);"
+                            , "CREATE VIEW " <> view <> " FROM t;"
+                            , "UPDATE t SET a=42;"
+                            , "UPDATE t SET b=88;"
+                            , "UPDATE t SET spare=9;"
+                            , "SELECT " <> col <> " FROM v;"
+                            ]
+                (_, graph, deps, sliced) <- parseAndSlice dialect sql 7
+                assertBool (show dialect ++ ": " ++ BSC.unpack view) (IntSet.member 4 deps)
+                assertEqual "an explicit unique list can still narrow" needsB (IntSet.member 5 deps)
+                assertBool
+                    "no unrelated update or global fence"
+                    (not (graphHasGlobalBarrier graph) && IntSet.notMember 6 deps)
+                when (dialect == SQLite) $
+                    forM_ [sql, sliced] (assertEqual "returned value" [[Number expected]] <=< execSqliteOrFail)
 
 viewOperandTests :: TestTree
 viewOperandTests =
