@@ -149,7 +149,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   them before skipping. A new index also fences on unknown inputs,
   CTAS targets or uniqueness checks on existing rows.
 - **SQLite shared names**: tables, views and indexes share names within
-  one database. A surviving snapshot may retain an old definition, so
+  one database. A live index blocks even CREATE TABLE or VIEW IF NOT
+  EXISTS. Tables and views can skip each other with IF NOT EXISTS, and
+  duplicate index declarations can skip an index. Other known conflicts
+  fence rather than replacing the occupant. A snapshot can retain an old definition, so
   keep the drop or rename that freed a reused name. Main and temporary
   databases are independent; triggers do not occupy these slots.
 - **PostgreSQL shared names**: tables, views, sequences and named indexes compete for the same name within a schema. Reusing a name across those kinds retains the corresponding release, including in the temporary schema. Conditional table, view and sequence definitions do not install a second owner over a known object.

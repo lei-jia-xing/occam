@@ -2691,6 +2691,48 @@ sqliteSemanticTests =
                         case result of
                             Left _ -> pure ()
                             Right rows -> assertFailure ("expected SQLite rejection: " <> show rows)
+        , testCase "SQLite occupied table, view and index slots retain the native error" $ do
+            forM_
+                [ ("CREATE INDEX ix ON t(k);", "CREATE TABLE IF NOT EXISTS ix(k INT);")
+                , ("CREATE INDEX ix ON t(k);", "CREATE VIEW IF NOT EXISTS ix AS SELECT 1;")
+                , ("CREATE INDEX ix ON t(k);", "ALTER TABLE t RENAME TO ix;")
+                , ("CREATE INDEX ix ON t(k);", "CREATE UNIQUE INDEX ix ON t(k);")
+                , ("CREATE TABLE ix(k INT);", "CREATE INDEX ix ON t(k);")
+                , ("CREATE VIEW ix AS SELECT 1;", "CREATE INDEX ix ON t(k);")
+                , ("CREATE VIEW ix AS SELECT 1;", "CREATE TABLE ix(k INT);")
+                , ("CREATE TABLE ix(k INT);", "CREATE VIEW ix AS SELECT 1;")
+                , ("CREATE TEMP TABLE ix(k INT);", "CREATE TEMP TABLE ix(k INT);")
+                ]
+                $ \(existing, attempted) -> do
+                    let sql = BSC.unlines ["CREATE TABLE t(k INT);", existing, attempted, "SELECT 42;"]
+                    (parsed, graph, deps, cut) <- parseAndSlice SQLite sql 4
+                    assertBool "native syntax" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "name collision retained" (graphHasGlobalBarrier graph && IntSet.member 3 deps)
+                    forM_ [sql, cut] $ \script -> do
+                        result <- executeSqliteCandidate script
+                        case result of
+                            Left err -> assertBool ("native error: " <> show err) (T.isInfixOf "already" (T.pack (show err)))
+                            Right rows -> assertFailure ("expected a name collision: " <> show rows)
+        , testCase "SQLite legal skips and cross-database names remain independent" $ do
+            forM_
+                [ "CREATE TABLE IF NOT EXISTS ix(k INT);"
+                , "CREATE VIEW IF NOT EXISTS ix AS SELECT 11 AS k;"
+                , "CREATE INDEX temp.ix ON t(k);"
+                , "CREATE TEMP VIEW ix AS SELECT 11 AS k;"
+                , "ALTER TABLE temp.t RENAME TO ix;"
+                ]
+                $ \attempted -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE ix(k INT);"
+                                , "INSERT INTO ix VALUES(7);"
+                                , "CREATE TEMP TABLE t(k INT);"
+                                , attempted
+                                , "SELECT k FROM main.ix;"
+                                ]
+                    (_, graph, deps, cut) <- parseAndSlice SQLite sql 5
+                    assertBool "no collision" (not (graphHasGlobalBarrier graph || IntSet.member 4 deps))
+                    forM_ [sql, cut] (assertEqual "original table" [[Number 7]] <=< execSqliteOrFail)
         , testCase "SQLite tables and indexes share names within but not across databases" $ do
             forM_ [("", "main.ix"), ("TEMP ", "temp.ix")] $ \(origin, oldIndex) -> do
                 forM_ [("", "main.ix"), ("TEMP ", "temp.ix")] $ \(target, newIndex) -> do

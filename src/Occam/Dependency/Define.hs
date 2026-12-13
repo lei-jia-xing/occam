@@ -7,6 +7,7 @@ module Occam.Dependency.Define (
     foreignKeyParentDeps,
     resolvedSourceKeys,
     unresolvedSourceRefs,
+    installInFreeSqliteSlot,
     processDefineTable,
     processDefineView,
     processDefineIndex,
@@ -161,6 +162,7 @@ import Occam.Dependency.State (
     lookupRelation,
     modifyCatalog,
     modifyRelation,
+    nameLast,
     newRelation,
     recordCopiedInputs,
     recordExternalInputs,
@@ -414,6 +416,25 @@ incompleteLikeSnapshot (LikeColumnSnapshot, [source]) =
            )
 incompleteLikeSnapshot _ = True
 
+{- | SQLite checks a database-local slot shared by tables, views and
+indexes. Call this after handling legal IF NOT EXISTS skips, and
+check the pre-DDL catalog: a rejected install cannot replace its owner.
+-}
+installInFreeSqliteSlot :: RelationKey -> Eval -> Eval -> Eval
+installInFreeSqliteSlot key before installed
+    | sessDefaultRelationSchema session == Just SQLiteMain
+    , Just part <- nameLast (relationKeyName key)
+    , let index = tableSchemaIndexKey session key part
+    , isJust (lookupRelation catalog key >>= relDefinition)
+        || isJust (Map.lookup index (catalogIndexes catalog) >>= indexDefinition) =
+        addBarrier
+            (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "occupied SQLite table, view or index name"))
+            before
+    | otherwise = installed
+    where
+        session = evalSession before
+        catalog = evalCatalog before
+
 -- | Install a table definition, its constraints, source links, and dependencies.
 processDefineTable :: StatementId -> TableDef -> State Eval ()
 processDefineTable sid definition =
@@ -487,7 +508,7 @@ processDefineTable sid definition =
                                 addBarrier
                                     (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "unresolved PostgreSQL foreign-key parent"))
                                     installed
-                            else protectSequenceSlot key installed
+                            else installInFreeSqliteSlot key eval (protectSequenceSlot key installed)
 
 -- | Install a view definition and its source/lineage metadata.
 processDefineView :: StatementId -> ViewDef -> State Eval ()
@@ -568,9 +589,10 @@ processDefineView sid definition =
          in if viewIfNotExists definition && (isJust existing || not (Set.null occupant))
                 then addDeps occupant eval2
                 else
-                    protectSequenceSlot
-                        key
-                        (eval2 {evalCatalog = insertRelation key relation (clearRelationObjects key catalog)})
+                    installInFreeSqliteSlot key eval $
+                        protectSequenceSlot
+                            key
+                            (eval2 {evalCatalog = insertRelation key relation (clearRelationObjects key catalog)})
 
 -- | Collect view-source barriers after the definition's read dependencies.
 addUnresolvedSourceBarriers :: Text -> Name -> Set NameRef -> Eval -> Eval
@@ -720,7 +742,13 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                     tableKeys
          in if (indexIfNotExists definition || indexPreserveOnDuplicate definition) && isJust existing
                 then current1
-                else current1 {evalCatalog = catalog2}
+                else case indexKey of
+                    NamedIndexKey name ->
+                        installInFreeSqliteSlot
+                            (indexRelationKey (evalSession current) name)
+                            current
+                            (current1 {evalCatalog = catalog2})
+                    TableIndexKey {} -> current1 {evalCatalog = catalog2}
 
 -- Trigger body dependencies
 
