@@ -338,6 +338,56 @@ windowFrameExclusionNativeTest dialect execute =
         rules = [("CURRENT ROW", [2, 2, 2]), ("GROUP", [1, 1, 2]), ("TIES", [2, 2, 3]), ("NO OTHERS", [3, 3, 3])]
         rows = map (pure . Number)
 
+updateReturningTests :: SQLDialect -> Maybe (ByteString -> IO [[Value]]) -> TestTree
+updateReturningTests dialect execute =
+    testCase "RETURNING stars observe target and dialect-specific joined rows" $
+        forM_ cases $ \(stmt, keepsQ, keepsW, expected) -> do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE noise(x INT);"
+                        , "CREATE TABLE t(k INT,p INT,q INT);"
+                        , "INSERT INTO t VALUES(1,9,5);"
+                        , "UPDATE t SET q=88;"
+                        , "CREATE TABLE s(j INT,w INT);"
+                        , "INSERT INTO s VALUES(1,0);"
+                        , "UPDATE s SET w=66;"
+                        , stmt
+                        ]
+            (_, graph, deps, sliced) <- parseAndSlice dialect sql 8
+            assertBool "not a global fence" (not (graphHasGlobalBarrier graph) && IntSet.notMember 1 deps)
+            assertEqual (BSC.unpack stmt) keepsQ (IntSet.member 4 deps)
+            assertEqual (BSC.unpack stmt) keepsW (IntSet.member 7 deps)
+            forM_ execute $ \run ->
+                forM_ [sql, sliced] (assertEqual (BSC.unpack stmt) [map Number expected] <=< run)
+    where
+        joined = dialect == PostgreSQL
+        row = [1, 7, 88]
+        cases =
+            [ ("UPDATE t SET p=7 RETURNING *;", True, False, row)
+            ,
+                ( "UPDATE t SET p=7 FROM s WHERE k=j RETURNING *;"
+                , True
+                , joined
+                , if joined then row ++ [1, 66] else row
+                )
+            , ("UPDATE t SET p=7 WHERE k=1 RETURNING p;", False, False, [7])
+            ]
+                ++ [("UPDATE t AS a SET p=7 RETURNING a.* EXCLUDE(k);", True, False, [7, 88]) | dialect == DuckDB]
+                ++ [ ( "MERGE INTO t USING s ON k=j WHEN MATCHED THEN UPDATE SET p=7 RETURNING *;"
+                     , True
+                     , joined
+                     , if joined then [1, 66] ++ row else row
+                     )
+                   | dialect /= SQLite
+                   ]
+                ++ if joined
+                    then
+                        [ ("DELETE FROM t USING s WHERE k=j RETURNING WITH (OLD AS o) *;", True, True, [1, 9, 88, 1, 66])
+                        , ("UPDATE t SET p=7 FROM s WHERE k=j RETURNING t.*;", True, False, row)
+                        , ("UPDATE t SET p=7 FROM s WHERE k=j RETURNING s.*;", False, True, [1, 66])
+                        ]
+                    else []
+
 conflictReturningTests :: SQLDialect -> Maybe (ByteString -> IO [[Value]]) -> TestTree
 conflictReturningTests dialect execute =
     testCase "conflict UPDATE RETURNING can observe stored columns outside the assignment list" $
@@ -840,6 +890,7 @@ sqliteSemanticTests =
     testGroup
         "SQLite 3 live semantic alignment"
         [ windowFrameExclusionNativeTest SQLite execSqliteOrFail
+        , updateReturningTests SQLite (Just execSqliteOrFail)
         , conflictReturningTests SQLite (Just execSqliteOrFail)
         , sqliteIgnoreConflictKeyTests
         , sqliteUpdateIgnoreTests
@@ -1492,7 +1543,8 @@ duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
         "DuckDB 2.0.1 live semantic alignment"
-        [ conflictReturningTests DuckDB (Just execDuckOrFail)
+        [ updateReturningTests DuckDB (Just execDuckOrFail)
+        , conflictReturningTests DuckDB (Just execDuckOrFail)
         , testCase "DuckDB INSERT OR keeps the key update and omitted stored values" $
             forM_ [("IGNORE", 9), ("REPLACE", 7)] $ \(action, expected) -> do
                 let sql =
@@ -2250,7 +2302,8 @@ postgresSemanticTests :: TestTree
 postgresSemanticTests =
     testGroup
         "PostgreSQL 18 semantic alignment"
-        [ conflictReturningTests PostgreSQL Nothing
+        [ updateReturningTests PostgreSQL Nothing
+        , conflictReturningTests PostgreSQL Nothing
         , testCase "PostgreSQL targetless, named and expression arbiters retain key writes"
             $ forM_
                 [ ("", "CREATE TABLE noise(x INT);")
