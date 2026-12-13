@@ -70,6 +70,7 @@ import Occam.Core.Semantics (
     BarrierScope (..),
     DefaultRelationSchema (SQLiteMain),
     ScopedBarrier (..),
+    SearchPathEntry (SearchPathCurrentUser),
     TriggerBody (..),
     TriggerCreateMode (..),
     TriggerDef (..),
@@ -142,6 +143,8 @@ import Occam.Dependency.State (
     addTouches,
     ambiguousMutation,
     clearRelationObjects,
+    configuredSearchPath,
+    effectiveCurrentUser,
     insertRelation,
     lookupRelation,
     modifyCatalog,
@@ -217,6 +220,18 @@ unresolvedSourceRefs = unresolvedSourceRefsWith resolveRelationKeys
 
 -- Tables, views, indexes
 
+-- A bare definition under an unresolved $user path can depend on any live
+-- schema. Check at definition time: the schema may postdate SET search_path.
+objectSchemaDeps :: SessionState -> Catalog -> Name -> Set StatementId
+objectSchemaDeps session catalog name
+    | Name [_] <- name
+    , isNothing (effectiveCurrentUser session)
+    , SearchPathCurrentUser `elem` configuredSearchPath session =
+        foldMap
+            (\d -> definitionDeps (definitionStatement d) (definitionRestoredBy d))
+            (catalogSchemas catalog)
+    | otherwise = schemaPrefixDeps catalog name
+
 -- | Canonical relation key for a table definition.
 definedTableKey :: SessionState -> TableDef -> RelationKey
 definedTableKey session definition =
@@ -231,7 +246,7 @@ tableDefinitionDeps session catalog key definition existing =
     existingDeps
         `Set.union` createReleaseDeps catalog key
         `Set.union` parentDeps
-        `Set.union` schemaPrefixDeps catalog (relationKeyName key)
+        `Set.union` objectSchemaDeps session catalog (relationKeyName key)
     where
         existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing
         parentDeps = foreignKeyParentDeps session catalog (tableConstraintValues definition)
@@ -495,7 +510,7 @@ processDefineView sid definition =
                     ( addDeps
                         ( existingDeps
                             `Set.union` createReleaseDeps catalog key
-                            `Set.union` schemaPrefixDeps catalog (relationKeyName key)
+                            `Set.union` objectSchemaDeps session catalog (relationKeyName key)
                         )
                         evalReads
                     )
@@ -606,7 +621,7 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                             [ tableDeps
                             , existingDeps
                             , ownedReleaseDeps catalog (OwnedIndex indexKey)
-                            , schemaPrefixDeps catalog ownerName
+                            , objectSchemaDeps (evalSession current) catalog ownerName
                             ]
                         )
                         current
@@ -790,7 +805,10 @@ installDefinedTrigger sid definition catalog tableKeys triggerKey =
                 NamedTriggerKey name -> name
                 TableTriggerKey table _ -> relationKeyName table
             release = ownedReleaseDeps catalog (OwnedTrigger triggerKey)
-            current1 = addDeps (Set.unions [existingDeps, release, schemaPrefixDeps catalog ownerName]) current
+            current1 =
+                addDeps
+                    (Set.unions [existingDeps, release, objectSchemaDeps (evalSession current) catalog ownerName])
+                    current
             catalog0 =
                 maybe
                     (evalCatalog current1)
@@ -864,7 +882,7 @@ processDefineSequence sid definition =
                     (sequenceTransactional definition)
          in eval
                 & addTouches (sequenceTouchKeys key)
-                & addDeps (existingDeps `Set.union` schemaPrefixDeps catalog (sequenceKeyName key))
+                & addDeps (existingDeps `Set.union` objectSchemaDeps session catalog (sequenceKeyName key))
                 & modifyCatalog (#catalogSequences %~ Map.insert key state)
 
 resolveTypeOrDomainDeps ::
@@ -905,7 +923,7 @@ processDefineType sid definition = do
         deps =
             maybe Set.empty typeStateDeps existing
                 `Set.union` refDeps
-                `Set.union` schemaPrefixDeps catalog name
+                `Set.union` objectSchemaDeps session catalog name
     modify' $ \eval ->
         let eval1 = addTouches (typeTouchKeys name ++ depTouches) (addDeps deps eval)
          in if typeIfNotExists definition && isJust existing
@@ -936,7 +954,7 @@ processDefineDomain sid definition =
             deps =
                 maybe Set.empty domainStateDeps existing
                     `Set.union` refDeps
-                    `Set.union` schemaPrefixDeps catalog name
+                    `Set.union` objectSchemaDeps session catalog name
          in eval
                 & addDeps deps
                 & addTouches (domainTouchKeys name ++ depTouches)
@@ -963,7 +981,7 @@ processDefineStatistics sid definition = do
                         | tableKey <- tableKeys
                         ]
                 existingDeps = maybe Set.empty statsStateDeps existing
-                deps = tableDeps `Set.union` existingDeps `Set.union` schemaPrefixDeps catalog name
+                deps = tableDeps `Set.union` existingDeps `Set.union` objectSchemaDeps session catalog name
                 touches = statsTouchKeys name (listToMaybe tableKeys)
             modify' (addTouches touches . addDeps deps)
             unless (statsIfNotExists definition && isJust existing) $

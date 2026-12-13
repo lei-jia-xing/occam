@@ -4053,6 +4053,77 @@ postgresSemanticTests =
                         (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
                         assertBool "no global fence" (not (graphHasGlobalBarrier graph))
                         assertEqual (show sql) [1, 2, 4, 5] (IntSet.toList deps)
+        , testCase "PostgreSQL public owns bare sequence, enum and domain definitions" $ do
+            forM_ ["q", "public.q"] $ \created ->
+                forM_ ["q", "public.q"] $ \modified ->
+                    forM_ ["q", "public.q"] $ \observed ->
+                        forM_
+                            [
+                                [ "CREATE SEQUENCE " <> created <> ";"
+                                , "SELECT pg_catalog.nextval('" <> modified <> "');"
+                                , "SELECT pg_catalog.nextval('" <> observed <> "');"
+                                ]
+                            ,
+                                [ "CREATE TYPE " <> created <> " AS ENUM ('a');"
+                                , "ALTER TYPE " <> modified <> " RENAME VALUE 'a' TO 'b';"
+                                , "SELECT 'b'::" <> observed <> ";"
+                                ]
+                            ,
+                                [ "CREATE DOMAIN " <> created <> " AS INT;"
+                                , "ALTER DOMAIN " <> modified <> " SET DEFAULT 42;"
+                                , "CREATE TABLE t(x " <> observed <> ");"
+                                , "INSERT INTO t DEFAULT VALUES;"
+                                , "SELECT x FROM t;"
+                                ]
+                            ]
+                            $ \script -> do
+                                let root = length script + 1
+                                (_, graph, deps, _) <-
+                                    parseAndSlice PostgreSQL (BSC.unlines ("CREATE SEQUENCE spare;" : script)) root
+                                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                                assertEqual (show script) [2 .. root] (IntSet.toList deps)
+        , testCase "PostgreSQL public sequence and the temporary counter remain independent" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SEQUENCE q;"
+                        , "CREATE TEMP SEQUENCE q;"
+                        , "SELECT pg_catalog.nextval('q');"
+                        , "SELECT pg_catalog.nextval('public.q');"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual "only the permanent sequence" [1, 4] (IntSet.toList deps)
+        , testCase "PostgreSQL public implicit sequence is not resolved by a suffix outside the path" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA s;"
+                        , "CREATE TABLE t(id SERIAL);"
+                        , "INSERT INTO t DEFAULT VALUES;"
+                        , "CREATE SEQUENCE s.t_id_seq;"
+                        , "SELECT pg_catalog.nextval('t_id_seq');"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+            assertBool
+                "do not guess an unrelated sequence"
+                (graphHasGlobalBarrier graph && IntSet.member 3 deps)
+        , testCase "PostgreSQL unresolved $user may need a schema created before or after SET" $ do
+            let schema = "CREATE SCHEMA postgres;"
+                path = "SET search_path=\"$user\",public;"
+            forM_ [[schema, path], [path, schema]] $ \prefix -> do
+                let sql =
+                        BSC.unlines
+                            ( prefix
+                                ++ [ "CREATE DOMAIN q AS INT DEFAULT 7;"
+                                   , "CREATE DOMAIN public.q AS INT DEFAULT 21;"
+                                   , "CREATE TABLE public.t(x q);"
+                                   , "INSERT INTO public.t DEFAULT VALUES;"
+                                   , "SELECT x FROM public.t;"
+                                   ]
+                            )
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 7
+                assertBool
+                    "retain possible schema without a global fence"
+                    (not (graphHasGlobalBarrier graph) && all (`IntSet.member` deps) [1, 2, 3])
         , testCase "PostgreSQL public bypasses temporary shadowing and an explicit path" $ do
             forM_
                 [ ["CREATE TEMP TABLE t(k int);"]
