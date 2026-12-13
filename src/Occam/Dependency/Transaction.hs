@@ -8,6 +8,7 @@ module Occam.Dependency.Transaction (
     finishStatement,
     settleAutocommit,
     applyTxEffects,
+    preservePostgresBoundaries,
     applyTxEffect,
     savepoint,
     rollbackTo,
@@ -47,7 +48,7 @@ import Control.Applicative ((<|>))
 import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (listToMaybe)
+import Data.Maybe (isJust, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
@@ -58,18 +59,24 @@ import Occam.Core.Schema (
     TableRollbackPolicy (..),
  )
 import Occam.Core.Semantics (
+    BarrierReason (PostgreSQLTransactionBoundaryBarrier),
+    BarrierScope (GlobalScope, TransactionStateScope),
     BeginPolicy (..),
+    DefaultRelationSchema (PostgreSQLPublic),
+    ScopedBarrier (..),
     SessionValue (..),
     TxEffect (..),
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Drop (removeRelationCascade)
 import Occam.Dependency.State (
+    BarrierKey (RelationBarrierKey),
     Catalog (..),
     ConstraintKey,
     ConstraintState (..),
     DefinitionState (..),
     DomainState (..),
+    Eval (..),
     IndexKey,
     IndexState (..),
     RelationKey (..),
@@ -84,6 +91,8 @@ import Occam.Dependency.State (
     TriggerState (..),
     TxFrame (..),
     TypeState (..),
+    addBarrier,
+    addDeps,
     clearTransactionSession,
     lookupRelation,
     rebuildChildRelations,
@@ -163,7 +172,8 @@ applyTxEffects sid effects state = foldl' step (state, Set.empty) effects
         step (current, deps) effect =
             let next = applyTxEffect sid current effect
                 tracked
-                    | transactionActive current && not (transactionActive next) =
+                    | (transactionActive current && not (transactionActive next))
+                        || (sessDefaultRelationSchema (scanSession current) == Just PostgreSQLPublic && endsBlock effect) =
                         next {scanLastTransactionExit = Just sid}
                     | otherwise = next
              in (tracked, maybe deps (`Set.insert` deps) (prerequisite current effect))
@@ -178,6 +188,13 @@ applyTxEffects sid effects state = foldl' step (state, Set.empty) effects
                 TxReleaseSavepoint name -> saved name
                 TxSavepoint _ -> opener
                 _ -> Nothing
+
+-- An explicit close also splits a PostgreSQL simple-query batch
+-- when the transaction immediately before it had no BEGIN.
+endsBlock :: TxEffect -> Bool
+endsBlock (TxCommit _) = True
+endsBlock TxRollbackAll = True
+endsBlock _ = False
 
 -- | Apply one transaction effect to scan state.
 applyTxEffect :: StatementId -> ScanState -> TxEffect -> ScanState
@@ -271,13 +288,54 @@ releaseSavepoint sid name state =
                             then commitFrame sid state1
                             else state1
 
+{- | An ON COMMIT table must stay within its transaction even if a
+different statement (e.g. CTAS) is the only consumer of its old rows.
+An explicit COMMIT orders later statements, not the discarded data.
+Without an explicit opener, the client may send several statements
+as a single query; a dropped name can then resolve differently.
+-}
+preservePostgresBoundaries :: ScanState -> [TxEffect] -> Eval -> Eval
+preservePostgresBoundaries scan effects eval
+    | sessDefaultRelationSchema (evalSession eval) /= Just PostgreSQLPublic = eval
+    -- A later ROLLBACK can consume all statements in its batch since
+    -- the last close, even ones preceding BEGIN. Keep only the two
+    -- boundaries; rolled-back writes need not be retained.
+    | TxRollbackAll : rest <- effects =
+        let order = addDeps (maybe Set.empty Set.singleton (scanLastTransactionExit scan)) eval
+         in if not (null rest) && not (evalTransactionActive eval) then boundary order else order
+    | [TxCommit True] <- effects, not (evalTransactionActive eval) = boundary eval
+    | not (catalogMayHaveOnCommit catalog) = eval
+    | any endsBlock effects && any (isJust . relOnCommit) (catalogRelations catalog) = boundary eval
+    | not (evalTransactionActive eval)
+    , OnCommitDrop `elem` touched =
+        addBarrier
+            ( ScopedBarrier
+                GlobalScope
+                PostgreSQLTransactionBoundaryBarrier
+                (Just "implicit ON COMMIT DROP lifetime")
+            )
+            eval
+    -- Inside a transaction keep its opener. Outside, keep the preceding
+    -- close: a copied table may have kept an earlier BEGIN even though
+    -- the source was explicitly dropped before COMMIT.
+    | not (null touched)
+    , Just prerequisite <- evalTransactionBoundary eval =
+        addDeps (Set.singleton prerequisite) eval
+    | otherwise = eval
+    where
+        catalog = evalCatalog eval
+        boundary = addBarrier (ScopedBarrier TransactionStateScope PostgreSQLTransactionBoundaryBarrier Nothing)
+        touched = mapMaybe action (Set.toList (evalTouches eval))
+        action (RelationBarrierKey key) = lookupRelation catalog key >>= relOnCommit
+        action _ = Nothing
+
 -- | Commit the top frame, applying its ON COMMIT actions and clearing tx overrides.
 commitFrame :: StatementId -> ScanState -> ScanState
 commitFrame _sid state =
     case scanTransactions state of
         [] -> state
         frame : rest ->
-            let catalog1 = applyOnCommit (frameId frame) (scanSession state) (scanCatalog state)
+            let catalog1 = applyOnCommit (frameExplicit frame) (frameId frame) (scanSession state) (scanCatalog state)
                 session1 = clearTransactionSession (scanSession state)
              in state
                     { scanCatalog = catalog1
@@ -291,7 +349,8 @@ rollbackFrame sid state =
     case scanTransactions state of
         [] -> state
         frame : rest ->
-            let catalog1 = restoreCatalog sid (frameCatalog frame) (scanCatalog state)
+            let restored = restoreCatalog sid (frameCatalog frame) (scanCatalog state)
+                catalog1 = markImplicitRollback sid state restored
                 session1 = frameSession frame
              in state
                     { scanCatalog = catalog1
@@ -299,9 +358,28 @@ rollbackFrame sid state =
                     , scanTransactions = rest
                     }
 
+{- | The snapshot already contains the autocommitted prefix preceding
+BEGIN. For a single PostgreSQL query message that prefix belongs to
+the aborted transaction too. Keep its rollback on affected relations
+only; a definition in this interval may not exist in batch mode.
+-}
+markImplicitRollback :: StatementId -> ScanState -> Catalog -> Catalog
+markImplicitRollback sid state catalog
+    | sessDefaultRelationSchema (scanSession state) /= Just PostgreSQLPublic = catalog
+    | otherwise = catalog {catalogRelations = Map.map mark (catalogRelations catalog)}
+    where
+        inPrefix statement = statement > scanLastTransactionExit state
+        mark relation
+            | inPrefix (relDefinition relation) =
+                relation {relRestoredBy = Just sid, relImplicitRollback = True}
+            | inPrefix (Set.lookupMax (relSchemaWrites relation))
+                || inPrefix (Set.lookupMax (relDataWrites relation)) =
+                relation {relRestoredBy = Just sid}
+            | otherwise = relation
+
 -- | Apply matching ON COMMIT DELETE ROWS and DROP actions to catalog relations.
-applyOnCommit :: Int -> SessionState -> Catalog -> Catalog
-applyOnCommit transactionId session catalog
+applyOnCommit :: Bool -> Int -> SessionState -> Catalog -> Catalog
+applyOnCommit explicit transactionId session catalog
     | not (catalogMayHaveOnCommit catalog) = catalog
     | otherwise =
         foldl'
@@ -317,7 +395,10 @@ applyOnCommit transactionId session catalog
             , relOnCommitFrameId relation == Just transactionId
             ]
         clearRowsOnCommit relation
-            | relOnCommit relation == Just OnCommitDeleteRows =
+            -- A statement boundary alone is not proof of a commit:
+            -- PostgreSQL can run the whole input as one implicit block.
+            | relOnCommit relation == Just OnCommitDeleteRows
+            , explicit || sessDefaultRelationSchema session /= Just PostgreSQLPublic =
                 relation
                     { relDataWrites = Set.empty
                     , relCardinalityWrites = Set.empty

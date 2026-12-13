@@ -194,6 +194,8 @@ data RelationState = RelationState
     , relColumnWrites :: !(Map Ident (Set StatementId))
     , relSchemaWrites :: !(Set StatementId)
     , relRestoredBy :: !(Maybe StatementId)
+    , relImplicitRollback :: !Bool
+    -- ^ PostgreSQL: the creating statement may belong to an aborted batch.
     , relCreationRowsRestoredBy :: !(Maybe StatementId)
     -- ^ Rollback that cleared rows written by a surviving CREATE TEMPORARY TABLE.
     , relSources :: !(Set RelationKey)
@@ -390,6 +392,7 @@ newRelation kind =
         , relColumnWrites = Map.empty
         , relSchemaWrites = Set.empty
         , relRestoredBy = Nothing
+        , relImplicitRollback = False
         , relCreationRowsRestoredBy = Nothing
         , relSources = Set.empty
         , relUnresolvedSources = Set.empty

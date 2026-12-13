@@ -307,6 +307,7 @@ data BarrierReason
     | UnsupportedConflictClauseBarrier
     | UnsupportedTriggerBodyBarrier
     | UnsupportedTransactionBarrier
+    | PostgreSQLTransactionBoundaryBarrier
     | ExecutableCommentBarrier
     | UnknownMySQLPipesModeBarrier
     | UnmodeledStorageEngineRollbackBarrier
