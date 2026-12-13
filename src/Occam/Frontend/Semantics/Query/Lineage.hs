@@ -37,7 +37,7 @@ import Occam.Frontend.Context (
     nameParts,
  )
 
-import Occam.Frontend.Semantics.Expr (collectExprColParts)
+import Occam.Frontend.Semantics.Expr (collectExprColParts, queryHasColumnsSelector)
 
 import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
@@ -69,6 +69,9 @@ extractViewLineage ctx query mExplicitCols visitor excluded
         || AST.queryHasOrderLocale query
         || AST.queryHasLimitWithTies query
         || (ctxDialect ctx == ClickHouse && AST.queryHasFetchOrRowOffset query)
+        -- Even an explicit view column list can label just a prefix of a
+        -- COLUMNS expansion. Zipping it to syntactic items is not sound.
+        || (ctxDialect ctx == DuckDB && queryHasColumnsSelector query)
         || not (null (vsPositionalInputs visitor))
         || not (null (vsMySQLTableAccess visitor))
         || not (null (vsMariaDBSystemTime visitor)) =

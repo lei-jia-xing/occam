@@ -342,6 +342,15 @@ assembleColumnsTests =
             tgtB <- findTarget targets "b"
             assertEqual "a star" (Just "column-star-projection") (targetBlocked tgtA)
             assertEqual "b star" (Just "column-star-projection") (targetBlocked tgtB)
+        , testCase "DuckDB COLUMNS selectors protect the input shape even inside expressions" $ do
+            let prefix = "CREATE TABLE t(a INT,b INT); INSERT INTO t VALUES (1,2); "
+                check query expected = do
+                    (units, targets) <- parseAndAssemble DuckDB (prefix <> query)
+                    assertEqual "fully parsed" (replicate 3 Nothing) (map unitParseError units)
+                    assertEqual (BSC.unpack query) expected . targetBlocked =<< findTarget targets "b"
+            check "SELECT a, COLUMNS(* RENAME (b AS z)) FROM t;" (Just "column-unknown-source")
+            check "SELECT a, max(COLUMNS('^b$')) FROM t GROUP BY a;" (Just "column-unknown-source")
+            check "SELECT a, count(*) FROM t GROUP BY a;" Nothing
         , testCase "DuckDB alias lists depend on row shape, not on comment bytes" $ do
             let setup = "CREATE TABLE t(a INT,b INT); INSERT INTO t VALUES (1,2); "
                 check suffix expected = do

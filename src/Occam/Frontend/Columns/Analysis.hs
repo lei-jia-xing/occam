@@ -53,9 +53,14 @@ import Occam.Frontend.Context (
     unwrapExplainAnalyze,
  )
 import Occam.Frontend.Lexer (SpannedToken)
-import Occam.Frontend.Semantics.Expr (queryHasNestedQualifiedStar)
+import Occam.Frontend.Semantics.Expr (
+    exprHasColumnsSelector,
+    queryHasColumnsSelector,
+    queryHasNestedQualifiedStar,
+ )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Parser.Dialect (DialectProfile (..), ProjectionProfile (..))
+import Occam.Parser.Types (SQLDialect (DuckDB))
 
 -- | One @CREATE TABLE@ column list in definition order with optional deletion spans.
 newtype CreateColumns = CreateColumns
@@ -170,7 +175,7 @@ analyzeColumnUnit source sem pp =
         , cuProjections =
             if ppHasPositionalJoin pp
                 then []
-                else localProjections (ppRules pp) tokens (ppAst pp)
+                else localProjections pp tokens
         }
     where
         stmt = unwrapExplainAnalyze (ppAst pp)
@@ -189,7 +194,7 @@ analyzeColumnUnit source sem pp =
             , Just parts <- namePartsWith (ppRules pp) IdentRelation (locValue (AST.insertTable ins))
             , let target = relationFromParts (dialectId (ppProfile pp)) parts
             , ([matched], others) <- partition (== target) insertTargets =
-                recoverInsert matched (ppRules pp) tokens ins : map unaligned others
+                recoverInsert matched pp tokens ins : map unaligned others
             | otherwise = map unaligned insertTargets
         unaligned target = InsertColumns target Nothing [] Nothing ShapeExotic
         -- A whole-row dependency need not spell a wildcard: DuckDB's
@@ -224,8 +229,8 @@ recoverCreates tokens stmt = mapMaybe buildCreate
 -- INSERT recovery
 -- ---------------------------------------------------------------------------
 
-recoverInsert :: Core.NameRef -> IdentifierRules -> TokenTable -> AST.InsertStmt -> InsertColumns
-recoverInsert target rules tokens ins =
+recoverInsert :: Core.NameRef -> PreParsedUnit -> TokenTable -> AST.InsertStmt -> InsertColumns
+recoverInsert target pp tokens ins =
     InsertColumns
         { insertTarget = target
         , insertExplicit = explicit
@@ -234,6 +239,7 @@ recoverInsert target rules tokens ins =
         , insertShape = shape
         }
     where
+        rules = ppRules pp
         astCols = AST.insertColumns ins
         explicitDels = maybe [] (commaDeleteSpans tokens) (insertListItemSpans 0 tokens astCols)
         tainted = isInsertTainted ins || length explicitDels /= length astCols
@@ -254,19 +260,19 @@ recoverInsert target rules tokens ins =
             | otherwise = case AST.insertSource ins of
                 AST.InsertDefaultValues -> (ShapeNeutral, [])
                 AST.InsertQuery (L _ query) ->
-                    (ShapeSelectSource, fromMaybe [] (queryProjectionRows tokens query))
+                    (ShapeSelectSource, fromMaybe [] (queryProjectionRows pp tokens query))
                 AST.InsertFormat _ _ -> (ShapeExotic, [])
                 AST.InsertSet _ -> (ShapeExotic, [])
                 AST.InsertValues _ astRows -> (ShapePlainValues, map rowSpans astRows)
         rowSpans = V.fromList . maybe [] (commaDeleteSpans tokens) . valuesItemSpans 0 tokens
 
-queryProjectionRows :: TokenTable -> AST.Query -> Maybe [ProjectionRow]
-queryProjectionRows table = bodyRows . locValue . AST.queryBody
+queryProjectionRows :: PreParsedUnit -> TokenTable -> AST.Query -> Maybe [ProjectionRow]
+queryProjectionRows pp table = bodyRows . locValue . AST.queryBody
     where
         bodyRows = \case
             AST.QueryBodySet AST.SetUnionByName _ _ _ -> Nothing
             AST.QueryBodySet _ _ left right -> (++) <$> bodyRows (locValue left) <*> bodyRows (locValue right)
-            AST.QueryBodyParen inner -> queryProjectionRows table (locValue inner)
+            AST.QueryBodyParen inner -> queryProjectionRows pp table (locValue inner)
             AST.QueryBodySelect core -> selectRow core
             AST.QueryBodyFrom core -> selectRow core
             _ -> Nothing
@@ -277,7 +283,9 @@ queryProjectionRows table = bodyRows . locValue . AST.queryBody
             let spans = [(spanStart sp, spanEnd sp) | L sp _ <- items]
             pure [V.fromList (commaDeleteSpans table spans)]
 
-        explicitItem = explicitExpr . locValue . AST.selectItemExpr . locValue
+        explicitItem (L _ item) =
+            let e = locValue (AST.selectItemExpr item)
+             in explicitExpr e && not (dialectId (ppProfile pp) == DuckDB && exprHasColumnsSelector e)
         explicitExpr = \case
             AST.ExprStar -> False
             AST.ExprQualifiedStar _ -> False
@@ -290,8 +298,8 @@ queryProjectionRows table = bodyRows . locValue . AST.queryBody
                     AST.nameParts (locValue (AST.functionName call))
             _ -> True
 
-localProjections :: IdentifierRules -> TokenTable -> AST.Statement -> [ProjectionColumns]
-localProjections rules tokens stmt = case stmt of
+localProjections :: PreParsedUnit -> TokenTable -> [ProjectionColumns]
+localProjections pp tokens = case ppAst pp of
     AST.StatementQuery (L _ query) -> positional query ++ ctes query
     AST.StatementInsert (L _ ins) | AST.InsertQuery (L _ query) <- AST.insertSource ins -> ctes query
     AST.StatementCreate (L _ create)
@@ -301,14 +309,15 @@ localProjections rules tokens stmt = case stmt of
              in maybe [] (\relation -> named relation (AST.createViewColumns view) query) name ++ ctes query
     _ -> []
     where
-        positional query = case queryProjectionRows tokens query of
+        rules = ppRules pp
+        positional query = case queryProjectionRows pp tokens query of
             Just rows@(_ : _ : _) -> [ProjectionColumns (Core.Name []) Nothing rows]
             _ -> []
 
         named relation columns query = maybe [] pure do
             spans <- insertListItemSpans 0 tokens columns
             guard (length spans >= 2)
-            rows <- queryProjectionRows tokens query
+            rows <- queryProjectionRows pp tokens query
             let names = map (canonicalIdentWith rules IdentColumn . locValue) columns
                 aliases = V.fromList (zip names (commaDeleteSpans tokens spans))
             pure (ProjectionColumns relation (Just aliases) rows)
@@ -533,7 +542,11 @@ collectStmtStars profile rules = walkStmt Set.empty
                 fetchAcc = maybe ([], False) (walkExpr ctes' . locValue) (AST.queryFetch q >>= AST.fetchCount . locValue)
                 -- Composite values can appear in grouping, windows, or nested
                 -- scopes. Do not infer a deformable column list from them.
-                compositeAcc = ([], projNestedQualifiedStarComposite projection && queryHasNestedQualifiedStar q)
+                compositeAcc =
+                    ( []
+                    , (projNestedQualifiedStarComposite projection && queryHasNestedQualifiedStar q)
+                        || (dialect == DuckDB && queryHasColumnsSelector q)
+                    )
              in combineStar [withAcc, bodyAcc, orderAcc, limAcc, limByAcc, offAcc, fetchAcc, compositeAcc]
 
         walkLimit ctes lim =

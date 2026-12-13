@@ -56,7 +56,7 @@ import Data.Vector qualified as V
 import Data.Word (Word8)
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
-import Occam.Frontend.Context (unquoteNamePart)
+import Occam.Frontend.Context (isColumnsSelectorName, unquoteNamePart)
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.SpecialFuncs (
@@ -1633,7 +1633,7 @@ parseCallBody name = do
                     _ -> matchWordCI "ALL"
     for_ mAll \tok ->
         requireCallModifier builtinCallAllFuncs (locSpan tok) "ALL in function call"
-    args <- parseFunctionArgList
+    args <- parseFunctionArgList (locValue name)
     (mOrdTok, orderBy) <- do
         mTok <- matchWordCI "ORDER"
         case mTok of
@@ -1683,15 +1683,25 @@ parseCallBody name = do
                             in asciiEqCI "0x" pfx || asciiEqCI "0b" pfx
                    )
 
-parseFunctionArgList :: P [Located FunctionArg]
-parseFunctionArgList = do
-    args <- parseOptionalCommaList parseFunctionArg
+parseFunctionArgList :: Name -> P [Located FunctionArg]
+parseFunctionArgList name = do
+    -- DuckDB COLUMNS takes a selector expression. Parse its star through
+    -- the projection grammar instead of consuming it like COUNT(*).
+    style <- asksGrammar (exprStarModifiers . gramExpr)
+    let arg = case style of
+            StarModifierDuckDB {} | isColumnsSelectorName name -> selectorArg
+            _ -> parseFunctionArg
+    args <- parseOptionalCommaList arg
     case reverse args of
         _ : earlier
             | Just (L badSp _) <- find (isVariadicArg . locValue) earlier ->
                 throwParse ParseUnexpectedToken badSp "VARIADIC argument must be the last argument"
         _ -> pure args
     where
+        selectorArg =
+            peekToken >>= \case
+                Just TokStar -> rewrap FunctionArgExpr <$> parseExpr
+                _ -> parseFunctionArg
         isVariadicArg (FunctionArgVariadic _) = True
         isVariadicArg _ = False
 

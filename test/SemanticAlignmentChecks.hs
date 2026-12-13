@@ -1458,6 +1458,22 @@ duckdbSemanticTests =
                 assertBool "unrelated schema and insert removed" (all (`IntSet.notMember` deps) [4, 5])
                 assertEqual "original" [[Number 42]] =<< execDuckOrFail sql
                 assertEqual "dependency slice" [[Number 42]] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB COLUMNS expansion preserves a writer not read by the adjacent explicit projection" $ do
+            let prefix =
+                    "CREATE TABLE t(a INT,b INT); INSERT INTO t VALUES (1,2); UPDATE t SET b=42; CREATE TABLE noise(n INT); "
+            forM_
+                [ "CREATE VIEW dst AS SELECT a, COLUMNS(* EXCLUDE a RENAME (b AS z)) FROM t; SELECT z FROM dst;"
+                , "CREATE TABLE dst AS SELECT a, COLUMNS(*)+1 AS x FROM t; SELECT x_1-1 FROM dst;"
+                , "CREATE VIEW dst(x,y) AS SELECT COLUMNS(*), a FROM t; SELECT y FROM dst;"
+                , "CREATE VIEW dst AS SELECT a, COLUMNS('^b$') AS z FROM t; SELECT z FROM dst;"
+                ]
+                $ \query -> do
+                    let sql = prefix <> query
+                    (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 6
+                    assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "writer kept, noise removed" (IntSet.member 3 deps && IntSet.notMember 4 deps)
+                    assertEqual "original" [[Number 42]] =<< execDuckOrFail sql
+                    assertEqual "dependency slice" [[Number 42]] =<< execDuckOrFail sliceSql
         , testCase "DuckDB FILTER without WHERE retains predicate-only writes in aggregates and windows" $ do
             let prefix =
                     BSC.unlines

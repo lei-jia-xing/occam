@@ -41,6 +41,7 @@ import Occam.Frontend.Context (
     definitionName,
  )
 
+import Occam.Frontend.Semantics.Expr (exprHasColumnsSelector)
 import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
     isNonNullScalarLiteral,
@@ -86,6 +87,7 @@ selectOutputColumns ctx sc = do
         hasPrefix = maybe False (isJust . AST.aliasPrefixColon . locValue) . AST.selectItemAlias . locValue
         itemIdent (L _ si) = case AST.selectItemAlias si of
             Just (L _ al)
+                | ctxDialect ctx == DuckDB, exprHasColumnsSelector (locValue (AST.selectItemExpr si)) -> Nothing
                 | isJust (AST.aliasPrefixColon al), not (knownScalar (locValue (AST.selectItemExpr si))) -> Nothing
                 | otherwise -> Just (canonicalIdent ctx IdentColumn (locValue (AST.aliasName al)))
             Nothing -> case locValue (AST.selectItemExpr si) of
