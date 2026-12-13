@@ -188,6 +188,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **MySQL/MariaDB temporary InnoDB tables**: `CREATE TEMPORARY TABLE ... ENGINE=InnoDB` keeps the definition across rollback while transactional row changes are restored, including rollback to a savepoint. Drops are not undone; a replacement table does not inherit the old table's rows. This rule requires an explicit InnoDB engine; the analyzer does not infer the temporary engine from the session default.
 - **MySQL/MariaDB storage engines**: explicit `ENGINE=MyISAM` and `ENGINE=MEMORY` writes survive transaction and savepoint rollback, without changing permanent DDL's implicit-commit behavior. Explicit unmodeled engines get a global ordering barrier. Omitted engines keep the existing default-policy path; the analyzer does not assign them a storage-engine name.
 - **MySQL/MariaDB foreign keys**: engine-driven referential actions retain child writes, including transitive cascades, without firing child SQL triggers. Direct SQL writes, including statements inside a trigger body, still use the normal trigger path.
+- **PostgreSQL constraint validation**: `ALTER TABLE ... ADD ... NOT VALID`
+  records a pending CHECK or foreign key. It skips validation of
+  existing rows, but PostgreSQL still checks expressions, key compatibility
+  and later writes, so installation keeps a semantic fence.
+  A standalone `VALIDATE CONSTRAINT` on a known valid CHECK or foreign
+  key is a no-op. Pending, unresolved or compound validation retains a
+  semantic fence. Table-level NOT NULL is outside this production.
 - **PostgreSQL foreign keys**: the parent binds when the constraint is installed, not when its name is later used under a changed `search_path`. An unresolved parent stays unbound and fences that definition. Cascades and checks use the bound relation; the PostgreSQL facts dump uses the same tracking as the dependency graph.
 - **PostgreSQL CREATE TABLE LIKE**: every source contributes a schema-only dependency. The catalog snapshots known column names and per-column type/domain references at creation without copying rows or establishing a live source link. Optional copied metadata is not synthesized: effective `INCLUDING` options and incomplete sources (such as tables whose inherited columns are not stored locally) fence creation and writes to the copy. `EXCLUDING` cancels the corresponding option in clause order.
 - **SQLite primary keys**: column nullability reflects stored values. An ordinary rowid-table primary key is nullable unless its column declares `NOT NULL` or aliases the rowid (a single exact `INTEGER` key, except inline `PRIMARY KEY DESC`). All primary-key columns in `STRICT` or `WITHOUT ROWID` tables are non-nullable.

@@ -616,6 +616,8 @@ data AlterObject
 data AlterAction
     = AlterAddColumn !Bool ![Located ColumnDef] !(Maybe (Located ColumnPosition))
     | AlterAddConstraint !(Located TableConstraint)
+    | AlterAddNotValid !(Located TableConstraint)
+    | AlterValidateConstraint !(Located NamePart)
     | AlterAddIndex !(Maybe (Located NamePart)) ![Located IndexKeyPart]
     | AlterDropColumn !Bool !(Located NamePart) !(Maybe DropBehavior)
     | AlterRenameColumn !(Located NamePart) !(Located NamePart)

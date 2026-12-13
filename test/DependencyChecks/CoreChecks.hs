@@ -27,13 +27,18 @@ import DependencyChecks.Support (
     writesFor,
  )
 import Occam.Core (
+    AlterChange (..),
+    AlterTable (..),
     BarrierScope (..),
     BeginPolicy (..),
     CatalogOp (..),
     ColumnDef (..),
     ColumnDefault (NoColumnDefault),
     ConflictAction (..),
+    Constraint (..),
+    ConstraintValidity (..),
     DataWrite (..),
+    ForeignKey (..),
     Ident (..),
     IndexDef (..),
     IndexRef (..),
@@ -378,6 +383,56 @@ checks =
         check "src" "SELECT k FROM src;" True
         check "src" "" False
         check "t" "" False
+    , testCase "PostgreSQL NOT VALID installs the constraint without checking old data" $ do
+        let check = "CHECK (k > 0)"
+            reference = "FOREIGN KEY (k) REFERENCES p(k)"
+        forM_ [check, reference] $ \declaration -> do
+            let setup =
+                    [ "CREATE TABLE noise(a INT);"
+                    , "CREATE TABLE p(k INT PRIMARY KEY);"
+                    , "INSERT INTO p VALUES(1);"
+                    , "CREATE TABLE t(k INT);"
+                    , "INSERT INTO t VALUES(-1);"
+                    , "ALTER TABLE t ADD CONSTRAINT c " <> declaration <> " NOT VALID;"
+                    ]
+            graph <- analyzeParsed PostgreSQL (BSC.unlines (setup ++ ["SELECT k FROM t;"]))
+            let changes sid g = concat [alterTableChanges op | AlterTableOp op <- opsFor (StatementId sid) g]
+            assertBool
+                "installation still checks key compatibility and expression types"
+                (graphHasGlobalBarrier graph)
+            case changes 6 graph of
+                [AddConstraint (CheckConstraint _ _ ConstraintNotValid)] -> assertEqual "check" check declaration
+                [AddConstraint (ForeignKeyConstraint fk)] -> do
+                    assertBool "pending foreign key" (foreignKeyNotValid fk)
+                bad -> assertFailure (show bad)
+            checked <-
+                analyzeParsed PostgreSQL (BSC.unlines (setup ++ ["INSERT INTO t VALUES(-2);", "SELECT 42;"]))
+            assertBool "new rows can still fail enforcement" (graphHasGlobalBarrier checked)
+            validation <-
+                analyzeParsed
+                    PostgreSQL
+                    (BSC.unlines (setup ++ ["ALTER TABLE t VALIDATE CONSTRAINT c;", "SELECT 42;"]))
+            assertEqual "validation fact" [ValidateConstraint (Ident "c")] (changes 7 validation)
+            assertBool "validation can fail on old rows" (graphHasGlobalBarrier validation)
+    , testCase "PostgreSQL VALIDATE checks the kind and identity of the named constraint" $ do
+        forM_ [("c", False), ("pk", True), ("missing", True), ("c, DROP CONSTRAINT c", True)] $ \(name, fenced) -> do
+            let script =
+                    "CREATE TABLE t(k INT,CONSTRAINT c CHECK (k>0), CONSTRAINT pk PRIMARY KEY(k)); ALTER TABLE t VALIDATE CONSTRAINT "
+                        <> name
+                        <> "; SELECT 42;"
+            graph <- analyzeParsed PostgreSQL script
+            assertEqual (show name) fenced (graphHasGlobalBarrier graph)
+    , testCase "PostgreSQL table validation syntax stays dialect and constraint specific" $ do
+        let rejected dialect sql = do
+                parsed <- parseSQL (defaultParseOptions dialect) sql
+                case parsed of
+                    Right result | [unit] <- parsedUnits result -> assertBool (show (dialect, sql)) (isJust (unitParseError unit))
+                    _ -> assertFailure (show sql)
+        forM_ [DuckDB, SQLite, MySQL, MariaDB, ClickHouse] $ \dialect -> do
+            rejected dialect "ALTER TABLE t ADD CONSTRAINT c CHECK (a>0) NOT VALID;"
+            rejected dialect "ALTER TABLE t VALIDATE CONSTRAINT c;"
+        rejected PostgreSQL "ALTER TABLE t ADD CONSTRAINT c UNIQUE (a) NOT VALID;"
+        rejected PostgreSQL "ALTER TABLE t ADD CONSTRAINT c PRIMARY KEY (a) NOT VALID;"
     , testCase "PostgreSQL parent cascades are schema writes to surviving children" $ do
         forM_
             [ "DROP TABLE s.p CASCADE;"

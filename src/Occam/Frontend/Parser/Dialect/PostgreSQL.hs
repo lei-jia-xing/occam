@@ -91,6 +91,8 @@ postgresqlGrammar =
                 , alterDomain = Native
                 , alterStatistics = Native
                 , alterTablePartitionInherit = Native
+                , -- https://www.postgresql.org/docs/18/sql-altertable.html
+                  alterTableConstraintValidation = Native
                 , alterTableOwnerTo = ParseOnly
                 , alterTableSetLogged = ParseOnly
                 , alterTableRls = ParseOnly
