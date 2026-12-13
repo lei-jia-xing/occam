@@ -87,7 +87,13 @@ import Occam.Frontend.Semantics.Builtin (
     isTableGeneratorNameInCtx,
  )
 
-import Occam.Frontend.Semantics.Expr (ProjectionStar (..), duckDBSelector, orderStars, selectStars)
+import Occam.Frontend.Semantics.Expr (
+    ProjectionStar (..),
+    duckDBSelector,
+    orderStars,
+    projectionStar,
+    selectStars,
+ )
 import Occam.Frontend.Semantics.Nested (isDmlStatement)
 import Occam.Frontend.Semantics.Pure (
     extractPathsFromFunctionArgs,
@@ -214,7 +220,7 @@ visitInsert ins = do
                 traverse_ visitLocatedExpr mWhere
     forM_ (AST.insertOnDuplicate ins) $
         traverse_ visitAssignment
-    visitReturning (Just tblName) (AST.insertReturningAliases ins) (AST.insertReturning ins)
+    visitReturning (Just target) (AST.insertReturningAliases ins) (AST.insertReturning ins)
     when (isJust (AST.insertWith ins)) popCteScope
 
 -- The old-row interpretation discussed in visitLocatedExpr applies only
@@ -250,7 +256,7 @@ visitUpdate upd = do
     let target = do
             L _ table <- listToMaybe (AST.fromItems (AST.updateTargets upd))
             case locValue (AST.tableRefSource table) of
-                AST.TableSourceName name -> Just (locValue name)
+                AST.TableSourceName name -> Just name
                 _ -> Nothing
     visitReturning target (AST.updateReturningAliases upd) (AST.updateReturning upd)
     when (isJust (AST.updateWith upd)) popCteScope
@@ -315,7 +321,7 @@ visitDelete del = do
         visitLocatedExpr (AST.limitFirst lim)
         traverse_ visitLocatedExpr (AST.limitSecond lim)
     visitReturning
-        (Just (locValue (AST.deleteTable del)))
+        (Just (AST.deleteTable del))
         (AST.deleteReturningAliases del)
         (AST.deleteReturning del)
     when (isJust (AST.deleteWith del)) popCteScope
@@ -343,32 +349,47 @@ visitMerge m = do
             AST.MergeDelete -> pure ()
             AST.MergeDoNothing -> pure ()
     visitReturning
-        (Just (locValue (AST.mergeTarget m)))
+        (Just (AST.mergeTarget m))
         (AST.mergeReturningAliases m)
         (AST.mergeReturning m)
     when (isJust (AST.mergeWith m)) popCteScope
 
 visitReturning ::
-    Maybe AST.Name -> [Located AST.ReturningAlias] -> [Located AST.SelectItem] -> VisitM ()
-visitReturning target aliases items
-    | null aliases = visitItems
-    | otherwise = do
-        ctx <- gets vsContext
-        parent <- currentAliasScope
-        existing <- gets vsAliases
-        let scope = Seq.length existing
-            entry = AliasScope (Just parent) [] Nothing Nothing 0
-            targetParts = nameParts ctx IdentRelation =<< target
-        modify'
-            (\s -> s {vsAliases = existing Seq.|> entry, vsAliasScopeStack = scope : vsAliasScopeStack s})
-        forM_ aliases \(L _ alias) -> do
-            let name = case alias of
-                    AST.ReturningOld n -> n
-                    AST.ReturningNew n -> n
-            recordAlias (AST.Alias name [] Nothing) (map Core.identText <$> targetParts)
-        visitItems
-        modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
+    Maybe (Located AST.Name) -> [Located AST.ReturningAlias] -> [Located AST.SelectItem] -> VisitM ()
+visitReturning _ _ [] = pure ()
+visitReturning target aliases items = do
+    ctx <- gets vsContext
+    nested <- gets vsNestedDmlDepth
+    -- PostgreSQL's bare star includes FROM/USING rows. Record it in
+    -- the statement scope, before entering a RETURNING WITH alias scope.
+    -- DuckDB and SQLite project only the target, even on joined writes.
+    when (nested == 0) $ forM_ items \(L _ item) ->
+        case projectionStar (ctxDialect ctx) (locValue (AST.selectItemExpr item)) of
+            Just StarAll | ctxDialect ctx == PostgreSQL -> recordStars ctx [StarAll]
+            Just StarAll -> recordTarget
+            Just (StarQualified _) | ctxDialect ctx == DuckDB -> recordTarget
+            -- PostgreSQL qualified stars are visited as expressions below.
+            _ -> pure ()
+    if null aliases
+        then visitItems
+        else do
+            parent <- currentAliasScope
+            existing <- gets vsAliases
+            let scope = Seq.length existing
+                entry = AliasScope (Just parent) [] Nothing Nothing 0
+                targetParts = nameParts ctx IdentRelation . locValue =<< target
+            modify'
+                (\s -> s {vsAliases = existing Seq.|> entry, vsAliasScopeStack = scope : vsAliasScopeStack s})
+            forM_ aliases \(L _ alias) -> do
+                let name = case alias of
+                        AST.ReturningOld n -> n
+                        AST.ReturningNew n -> n
+                recordAlias (AST.Alias name [] Nothing) (map Core.identText <$> targetParts)
+            visitItems
+            modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
     where
+        recordTarget = forM_ target \(L sp _) ->
+            modify' (\s -> s {vsWholeRows = WholeRowSource sp : vsWholeRows s})
         visitItems = traverse_ (visitLocatedExpr . AST.selectItemExpr . locValue) items
 
 visitCreate :: AST.CreateStmt -> VisitM ()
