@@ -107,7 +107,9 @@ data ReadMode
     | ReadPositionalInput
     | ReadMySQLTableAccess
     | ReadMariaDBSystemTime
-    | -- | Existing row keys consulted by SQLite INSERT OR IGNORE.
+    | -- | All declared primary and unique keys can arbitrate a conflict.
+      ReadUniqueConflictKeys
+    | -- | SQLite also checks implicit rowid keys.
       ReadSQLiteConflictKeys
     deriving (Eq, Ord, Show)
 

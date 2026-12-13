@@ -474,7 +474,8 @@ readModeDataDeps session catalog current relation mode cols = case mode of
     ReadPositionalInput -> allData
     ReadMySQLTableAccess -> allData
     ReadMariaDBSystemTime -> allData
-    ReadSQLiteConflictKeys -> sqliteConflictKeyWriteDeps session catalog current relation
+    ReadUniqueConflictKeys -> conflictKeyWriteDeps session catalog current relation Set.empty
+    ReadSQLiteConflictKeys -> conflictKeyWriteDeps session catalog current relation (sqliteRowidNames relation)
     ReadData -> case cols of
         Nothing -> allData
         Just cs
@@ -485,14 +486,14 @@ readModeDataDeps session catalog current relation mode cols = case mode of
     where
         allData = relDataWrites relation `Set.union` Set.unions (Map.elems (relColumnWrites relation))
 
-{- | SQLite OR IGNORE and targetless UPSERT observe existing unique entries
-when choosing the insert or conflict arm.
+{- | An implicit conflict arbiter can observe any existing unique entry,
+including a key omitted from the list of inserted columns.
 An unmodeled uniqueness expression or membership predicate requires all
 target-row writes. For named keys, reuse generated-column dependency closure.
 -}
-sqliteConflictKeyWriteDeps ::
-    SessionState -> Catalog -> RelationKey -> RelationState -> Set StatementId
-sqliteConflictKeyWriteDeps session catalog key relation =
+conflictKeyWriteDeps ::
+    SessionState -> Catalog -> RelationKey -> RelationState -> Set Ident -> Set StatementId
+conflictKeyWriteDeps session catalog key relation implicitKeys =
     relDroppedUniqueIndexes relation `Set.union` relDataWrites relation `Set.union` keyWrites
     where
         indexes =
@@ -515,7 +516,7 @@ sqliteConflictKeyWriteDeps session catalog key relation =
             , indexStateUniqueKeys st == IndexUniqueColumns
             , col <- indexStateColumns st
             ]
-        keys = Set.fromList (constraintKeys ++ indexKeys) `Set.union` sqliteRowidNames relation
+        keys = Set.fromList (constraintKeys ++ indexKeys) `Set.union` implicitKeys
         keyWrites
             | any ((== IndexUniqueOpaque) . indexStateUniqueKeys) indexes =
                 Set.unions (Map.elems (relColumnWrites relation))

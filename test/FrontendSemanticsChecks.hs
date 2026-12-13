@@ -636,15 +636,19 @@ mysqlAndMariaDbTests =
                     "INSERT INTO t (id, v) VALUES (1, 2) ON DUPLICATE KEY UPDATE v = VALUES(v) + old_v;"
             assertEqual "no barriers" [] (factBarriers facts)
             case writeFacts facts of
-                [w] -> do
+                [w, update] -> do
                     assertEqual "target" (plainRef [Ident "t"]) (dataWriteTarget w)
+                    assertEqual "insert list" [Ident "id", Ident "v"] (dataWriteColumns w)
+                    assertEqual "possible duplicate update" (UpdateWrite UpdateFilteredRows) (dataWriteKind update)
+                    assertEqual "only the assignment" [Ident "v"] (dataWriteColumns update)
+                    assertEqual "no duplicated reads" [] (dataWriteReads update)
                     assertBool
                         "reads stored column old_v"
                         ( any
                             (\r -> readSource r == plainRef [Ident "t"] && Ident "old_v" `elem` readColumns r)
                             (dataWriteReads w)
                         )
-                other -> assertFailure ("expected 1 write, got " <> show other)
+                other -> assertFailure ("expected insert and possible duplicate update, got " <> show other)
         , testCase
             "MySQL and MariaDB multi-table UPDATE writes all assigned targets and records qualified column reads"
             do

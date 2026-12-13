@@ -105,6 +105,35 @@ tests =
         , mysqlFamilyExecutableCommentTests
         , mysqlFamilyTriggerHeaderTests
         , mysqlFamilyPipesModeTests
+        , testCase "An omitted defaulted unique key still decides ON DUPLICATE KEY UPDATE" $
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT UNIQUE DEFAULT 42,p INT,spare INT);"
+                            , "INSERT INTO t VALUES(1,9,3);"
+                            , "UPDATE t SET k=42;"
+                            , "UPDATE t SET spare=777;"
+                            , "INSERT INTO t(p) VALUES(7) ON DUPLICATE KEY UPDATE p=7;"
+                            , "SELECT p FROM t ORDER BY p;"
+                            ]
+                (parsed, _, deps, _) <- parseAndSlice dialect sql 6
+                assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertEqual (show dialect) (IntSet.fromList [1, 2, 3, 5, 6]) deps
+        , testCase "A duplicate-key trigger can read a previously updated non-key column" $
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE c(id INT,k INT UNIQUE DEFAULT 42,p INT);"
+                            , "CREATE TABLE log_t(id INT);"
+                            , "INSERT INTO c VALUES(0,42,7);"
+                            , "UPDATE c SET id=1;"
+                            , "CREATE TRIGGER c_log AFTER UPDATE ON c FOR EACH ROW INSERT INTO log_t VALUES(OLD.id);"
+                            , "INSERT INTO c(p) VALUES(8) ON DUPLICATE KEY UPDATE p=8;"
+                            , "SELECT id FROM log_t;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice dialect sql 7
+                assertBool "modeled without a global fence" (not (graphHasGlobalBarrier graph))
+                assertBool "keep the value observed as OLD.id" (IntSet.member 4 deps)
         , mysqlFamilyCascadeTriggerTests
         , mysqlFamilyInsertSourceTests
         , mysqlStraightJoinDependencyTests
@@ -3039,6 +3068,26 @@ mysqlFamilyCascadeTriggerFixtures =
         , "SELECT id IS NULL FROM c;"
         , "1"
         , False
+        )
+    ,
+        ( "duplicate-key update cascades without firing the child trigger"
+        , fixture "ON UPDATE CASCADE" "UPDATE" "INSERT INTO p VALUES(1) ON DUPLICATE KEY UPDATE id=2;"
+        , "SELECT id FROM c;"
+        , "2"
+        , False
+        )
+    ,
+        ( "duplicate-key UPDATE triggers can observe OLD values"
+        ,
+            [ "CREATE TABLE c(id INT, k INT UNIQUE DEFAULT 42, p INT);"
+            , "CREATE TABLE log_t(id INT);"
+            , "INSERT INTO c VALUES(1,42,7);"
+            , "CREATE TRIGGER c_log AFTER UPDATE ON c FOR EACH ROW INSERT INTO log_t VALUES(OLD.id);"
+            , "INSERT INTO c(p) VALUES(8) ON DUPLICATE KEY UPDATE p=VALUES(p);"
+            ]
+        , "SELECT p FROM c;"
+        , "8"
+        , True
         )
     ,
         ( "REPLACE cascades without firing the child trigger"

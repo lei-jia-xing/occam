@@ -101,11 +101,10 @@ insertColumns ctx ins =
         namedSource = case (locValue <$> AST.insertColumnOrder ins, AST.insertSource ins) of
             (Just AST.InsertByName, AST.InsertQuery (L _ query)) -> fromMaybe [] (queryOutputColumns ctx query)
             _ -> []
-        onDuplicate = maybe [] (assignmentColumns ctx) (AST.insertOnDuplicate ins)
         onConflict
             | ctxDialect ctx == SQLite = [] -- Emitted as a separate possible write.
             | otherwise = conflictUpdateColumns ctx ins
-     in dedupPreserve (explicit ++ namedSource ++ onDuplicate ++ onConflict)
+     in dedupPreserve (explicit ++ namedSource ++ onConflict)
 
 insertInputColumns :: AnalysisContext -> AST.InsertStmt -> [Core.Ident]
 insertInputColumns ctx ins = case AST.insertSource ins of
@@ -249,14 +248,16 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                     conflictReads = concatMap (conflictReadColumns ctx . locValue) (AST.insertOnConflict ins)
                     duplicateReads = maybe [] (duplicateReadColumns ctx ins) (AST.insertOnDuplicate ins)
                     reads1 = mergeTargetReads reads0 target (dedupPreserve (conflictReads ++ duplicateReads))
-                    -- A targetless UPSERT can arbitrate any unique key,
-                    -- including one not named by an earlier targeted clause.
-                    sqliteConflictKeys =
-                        [ Core.ReadFact target Core.ReadSQLiteConflictKeys [] False
+                    -- The conflict key need not occur in the input list:
+                    -- it can have a default or be generated from other columns.
+                    keyReads
+                        | isJust (AST.insertOnDuplicate ins) =
+                            [Core.ReadFact target Core.ReadUniqueConflictKeys [] False]
                         | ctxDialect ctx == SQLite
                         , (locValue <$> AST.insertOrAction ins) == Just AST.InsertOrIgnore
-                            || any (isTargetlessConflict . locValue) (AST.insertOnConflict ins)
-                        ]
+                            || any (isTargetlessConflict . locValue) (AST.insertOnConflict ins) =
+                            [Core.ReadFact target Core.ReadSQLiteConflictKeys [] False]
+                        | otherwise = []
                     dw =
                         Core.DataWrite
                             { Core.dataWriteTarget = target
@@ -264,21 +265,24 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                             , Core.dataWriteColumns = insertColumns ctx ins
                             , Core.dataWriteUnqualifiedColumns = []
                             , Core.dataWriteReads =
-                                sqliteConflictKeys ++ readPartialAssignmentRoots ctx target False conflictAssignments reads1
+                                keyReads ++ readPartialAssignmentRoots ctx target False conflictAssignments reads1
                             , Core.dataWriteOnly = False
                             }
-                    -- SQLite chooses INSERT or DO UPDATE for each proposed row.
-                    -- Record both possible effects under the same statement ID.
-                    -- INSERT input columns are not UPDATE OF trigger columns.
+                    -- INSERT input columns and possible UPDATE assignments
+                    -- differ. Only the assignments can drive UPDATE triggers
+                    -- and ON UPDATE foreign-key actions.
+                    updateAssignments
+                        | Just assigns <- AST.insertOnDuplicate ins = assigns
+                        | ctxDialect ctx == SQLite = conflictAssignments
+                        | otherwise = []
                     updates =
                         [ Core.WriteDataOp
                             dw
                                 { Core.dataWriteKind = Core.UpdateWrite Core.UpdateFilteredRows
-                                , Core.dataWriteColumns = dedupPreserve (conflictUpdateColumns ctx ins)
+                                , Core.dataWriteColumns = dedupPreserve (assignmentColumns ctx updateAssignments)
                                 , Core.dataWriteReads = []
                                 }
-                        | ctxDialect ctx == SQLite
-                        , hasConflictUpdate ins
+                        | not (null updateAssignments)
                         ]
                     -- REPLACE can delete conflicting rows before inserting. Keep
                     -- source and conflict reads before either possible mutation.
