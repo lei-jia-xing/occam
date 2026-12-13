@@ -66,7 +66,7 @@ import Occam.Frontend.Lexer (
     lexSQL,
  )
 import Occam.Frontend.Parser (ParsedScript (parsedScriptStatements), parseScript)
-import Occam.Frontend.Semantics.Expr (collectExprColParts, exprColumns, exprTypeNames)
+import Occam.Frontend.Semantics.Expr (exprColumns, exprTypeNames, indexExprColumns)
 import Occam.Frontend.Semantics.Facts (
     appendFactBarriers,
     appendFactOps,
@@ -841,14 +841,9 @@ indexDefinition ctx createStmt ci idxName tbl =
         expressions = [AST.indexKeyExpr k | k <- keys, isNothing (indexColumnIdent ctx k)] ++ predicate
         (shape, columns)
             | null expressions = (Core.PlainIndex, direct)
-            | Just inputs <- traverse localColumns expressions =
+            | Just inputs <- traverse (indexExprColumns ctx . locValue) expressions =
                 (Core.ComputedIndex, dedupPreserve (direct ++ concat inputs))
             | otherwise = (Core.OpaqueIndex, direct)
-        -- Only use local, unqualified inputs from the supported expression
-        -- walk. Qualified paths and unknown scopes keep the opaque fallback.
-        localColumns e = collectExprColParts ctx (locValue e) >>= traverse localColumn
-        localColumn [part] = Just (canonicalIdent ctx IdentColumn part)
-        localColumn _ = Nothing
 
 -- | Extract trigger definition dependencies from its table, condition, and body.
 createTriggerFacts ::

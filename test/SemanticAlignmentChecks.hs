@@ -206,6 +206,34 @@ tests =
                     "preserve the membership change"
                     (not (graphHasGlobalBarrier graph) && IntSet.member 4 deps)
                 forM_ [sql, cut] (assertEqual "both inserts succeed" [[Number 2], [Number 7]] <=< execSqliteOrFail)
+        , testCase "a SQLite partial index can acquire a TRUE binding after creation"
+            $ forM_
+                [ ("", ["ALTER TABLE t ADD COLUMN true INT DEFAULT 1;"], "true")
+                , (",later INT DEFAULT 1", ["ALTER TABLE t RENAME COLUMN later TO true;"], "true")
+                ,
+                    ( ""
+                    , ["ALTER TABLE t ADD COLUMN true INT DEFAULT 1;", "ALTER TABLE t RENAME COLUMN true TO renamed;"]
+                    , "renamed"
+                    )
+                ]
+            $ \(extra, changes, name) -> do
+                let sql =
+                        BSC.unlines $
+                            [ "CREATE TABLE t(a INT UNIQUE,k INT,p INT,flag INT" <> extra <> ");"
+                            , "CREATE UNIQUE INDEX ix ON t(k) WHERE flag IS TRUE;"
+                            , "INSERT INTO t(a,k,p,flag) VALUES(0,1,2,1);"
+                            ]
+                                ++ changes
+                                ++ [ "UPDATE t SET " <> name <> "=0;"
+                                   , "INSERT INTO t(a,k,p,flag) VALUES(1,1,7,1);"
+                                   , "SELECT p FROM t ORDER BY p;"
+                                   ]
+                    release = 4 + length changes
+                (_, graph, deps, cut) <- parseAndSlice SQLite sql (release + 2)
+                assertBool
+                    "retain the newly bound column update"
+                    (not (graphHasGlobalBarrier graph) && IntSet.member release deps)
+                forM_ [sql, cut] (assertEqual "both inserts succeed" [[Number 2], [Number 7]] <=< execSqliteOrFail)
         , testCase "INSERT IGNORE binds the target with or without INTO and consults unique keys" $
             forM_ [MySQL, MariaDB] $ \dialect ->
                 forM_
