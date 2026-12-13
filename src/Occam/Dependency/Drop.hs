@@ -4,6 +4,7 @@
 module Occam.Dependency.Drop (
     processDrop,
     markResolutionChange,
+    markViewSourceRelease,
     dropOne,
     removeRelationCascade,
     SchemaContents (..),
@@ -30,6 +31,7 @@ import Occam.Core.Schema (
     IndexRef,
     Name (..),
     NameRef,
+    ReadFact (readSource),
     RelationKind (..),
     TriggerRef,
     WriteKind (..),
@@ -39,6 +41,7 @@ import Occam.Core.Semantics (
     BarrierReason (UnknownDropBarrier),
     BarrierScope (GlobalScope),
     ScopedBarrier (..),
+    ViewSourceBinding (BindViewRelations),
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
@@ -73,6 +76,7 @@ import Occam.Dependency.Resolve (
     resolveStatisticsKeys,
     resolveTriggerKeys,
     resolveTypeKeys,
+    resolveViewSourceKeys,
  )
 import Occam.Dependency.State (
     BarrierKey (..),
@@ -88,7 +92,7 @@ import Occam.Dependency.State (
     RelationState (..),
     SequenceKey (..),
     SequenceState (..),
-    SessionState (sessForeignKeyChecks, sessViewsBoundToRelations),
+    SessionState (sessForeignKeyChecks, sessViewSourceBinding),
     StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
@@ -139,9 +143,31 @@ definitionStateDeps state =
 deleteDefinitions :: [Name] -> Map.Map Name a -> Map.Map Name a
 deleteDefinitions names definitions = Foldable.foldl' (flip Map.delete) definitions names
 
--- | Record a schema write on relations whose unqualified resolution might be affected by the drop.
-markResolutionChange :: StatementId -> RelationKey -> Catalog -> Catalog
-markResolutionChange sid dropped catalog =
+{- | A surviving view can keep both the original source DDL and a later
+replacement. The old name must be freed between those definitions.
+-}
+markViewSourceRelease ::
+    StatementId ->
+    SessionState ->
+    Catalog ->
+    RelationKey ->
+    RelationKey ->
+    RelationState ->
+    RelationState
+markViewSourceRelease sid session before source viewKey relation
+    | relKind relation == ViewRelation
+    , not (viewSourcesBound session ViewRelation)
+    , Set.member source (relSources relation) || any readsSource (relSourceReads relation) =
+        relation {relSchemaWrites = Set.insert sid (relSchemaWrites relation)}
+    | otherwise = relation
+    where
+        -- A nested reader may have retained a temporary shadow that
+        -- was not present when this view was created.
+        readsSource fact = source `elem` resolveViewSourceKeys viewKey session before (readSource fact)
+
+-- | Record a schema write on relations whose resolution might be affected by the drop.
+markResolutionChange :: SessionState -> StatementId -> RelationKey -> Catalog -> Catalog
+markResolutionChange session sid dropped catalog =
     catalog
         { catalogRelations = Map.mapWithKey adjust (catalogRelations catalog)
         }
@@ -153,7 +179,7 @@ markResolutionChange sid dropped catalog =
                 || nameSuffix droppedName (relationKeyName key)
                 || nameSuffix (relationKeyName key) droppedName =
                 relation {relSchemaWrites = Set.insert sid (relSchemaWrites relation)}
-            | otherwise = relation
+            | otherwise = markViewSourceRelease sid session catalog dropped key relation
 
 -- | Apply one resolved DROP object, respecting its dependency mode.
 dropOne :: StatementId -> DropMode -> DropObject -> State Eval ()
@@ -185,7 +211,7 @@ dropRelation sid mode reference = do
                     deps =
                         relationAllDeps session currentCatalog key
                             `Set.union` relationConstraintDeps currentCatalog relation
-                    catalog1 = removeRelationCascade session mode key (markResolutionChange sid key currentCatalog)
+                    catalog1 = removeRelationCascade session mode key (markResolutionChange session sid key currentCatalog)
                  in (addTouches (relationTouchKeys key) (addDeps deps current))
                         { evalCatalog = catalog1
                         }
@@ -207,7 +233,7 @@ dropSqliteTable sid reference = do
             | Just relation <- lookupRelation catalog key
             , relKind relation == TableRelation -> do
                 let deps = relationAllDeps session catalog key `Set.union` relationConstraintDeps catalog relation
-                    finishDrop = modifyCatalog (clearRelationObjects key . markResolutionChange sid key)
+                    finishDrop = modifyCatalog (clearRelationObjects key . markResolutionChange session sid key)
                 modify' (addTouches (relationTouchKeys key) . addDeps deps)
                 if not (sessForeignKeyChecks session)
                     then modify' finishDrop
@@ -578,7 +604,7 @@ dropSchema sid mode name =
             catalog1 = case mode of
                 DropCascade ->
                     Foldable.foldl'
-                        (flip (markResolutionChange sid))
+                        (flip (markResolutionChange session sid))
                         (removeSchemaCascadeWith (Just sid) session key catalog)
                         (contentsRelations contents)
                 DropRestrict
@@ -608,7 +634,7 @@ removeRelationCascade session mode = go Set.empty
             where
                 seen' = Set.insert currentKey seen
                 dependentViews
-                    | sessViewsBoundToRelations session = dependentViewKeys session catalog currentKey
+                    | sessViewSourceBinding session == BindViewRelations = dependentViewKeys session catalog currentKey
                     | otherwise = []
                 foreignKeys = dependentForeignKeys session catalog currentKey
 

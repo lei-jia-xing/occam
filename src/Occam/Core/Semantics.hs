@@ -5,6 +5,7 @@ module Occam.Core.Semantics (
     SearchPathEntry (..),
     SearchPathValue (..),
     DefaultRelationSchema (..),
+    ViewSourceBinding (..),
     SessionInit (..),
     SessionScope (..),
     SessionValue (..),
@@ -77,6 +78,16 @@ temporary relations through an explicit @main.t@ reference.
 data DefaultRelationSchema = SQLiteMain | DuckDBMain
     deriving (Eq, Show)
 
+-- | How an ordinary view tracks a source across renames and replacement.
+data ViewSourceBinding
+    = -- | PostgreSQL binds relation identities.
+      BindViewRelations
+    | -- | SQLite rewrites names on rename but can rebind after a drop.
+      RewriteViewNames
+    | -- | The stored SQL keeps the original names.
+      KeepViewNames
+    deriving (Eq, Show)
+
 -- | Initial session configuration captured before analyzing statements in a SQL seed.
 data SessionInit = SessionInit
     { sessionNamespacePrefix :: ![Ident]
@@ -89,7 +100,7 @@ data SessionInit = SessionInit
     , sessionVariables :: !(Map Text Text)
     , sessionTempInNamespace :: !Bool
     , sessionPermViewIgnoresTemp :: !Bool
-    , sessionViewsBoundToRelations :: !Bool
+    , sessionViewSourceBinding :: !ViewSourceBinding
     , sessionForeignKeyActionsFireTriggers :: !Bool
     }
     deriving (Eq, Show)

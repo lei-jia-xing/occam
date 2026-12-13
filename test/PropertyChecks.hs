@@ -21,6 +21,7 @@ import Occam.Core (
     StatementId (..),
     TableDef (..),
     TableRollbackPolicy (RollbackDefinitionAndRows),
+    ViewSourceBinding (BindViewRelations),
     WriteKind (..),
  )
 import Occam.Dependency (DependencyGraph (..), buildGraph)
@@ -114,7 +115,7 @@ buildFactGraph rawFacts =
         ]
 
 defaultSessionInit :: SessionInit
-defaultSessionInit = SessionInit [] [] Nothing Nothing True True Map.empty False False True True
+defaultSessionInit = SessionInit [] [] Nothing Nothing True True Map.empty False False BindViewRelations True
 
 -- Data.Graph independently computes reachability along each statement's predecessors.
 backwardReachabilityOracle ::

@@ -60,7 +60,10 @@ import Occam.Core.Schema (
     ViewColumnLineage (..),
     WriteKind (..),
  )
-import Occam.Core.Semantics (DefaultRelationSchema (SQLiteMain))
+import Occam.Core.Semantics (
+    DefaultRelationSchema (SQLiteMain),
+    ViewSourceBinding (BindViewRelations),
+ )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Resolve (
     qualifyRenameName,
@@ -79,7 +82,7 @@ import Occam.Dependency.State (
     IndexState (..),
     RelationKey (..),
     RelationState (..),
-    SessionState (sessDefaultRelationSchema, sessViewsBoundToRelations),
+    SessionState (sessDefaultRelationSchema, sessViewSourceBinding),
     StatisticsState (..),
     TriggerState (..),
     TypeState (..),
@@ -320,7 +323,8 @@ childrenWith session catalog key parents
 -- | PostgreSQL stores the definition of both ordinary and materialized views.
 viewSourcesBound :: SessionState -> RelationKind -> Bool
 viewSourcesBound session kind =
-    sessViewsBoundToRelations session && kind `elem` [ViewRelation, MaterializedViewRelation]
+    sessViewSourceBinding session == BindViewRelations
+        && kind `elem` [ViewRelation, MaterializedViewRelation]
 
 {- | Stored references of bound views are canonical relation keys, not names
 to look up again under the querying statement's search path.
