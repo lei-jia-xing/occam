@@ -174,8 +174,8 @@ renameRelationWith sid resolveFn eval from to placement =
                         & updateViewSources sid session currentCatalog oldKey newKey
                         & updateForeignKeyParents session currentCatalog oldKey newKey
                         & updatePartitionParents session currentCatalog oldKey newKey
-                        & recordRelationNameEvent oldKey (RenameChain sid)
-                        & recordRelationNameEvent newKey (RenameChain sid)
+                        & recordRelationNameEvent oldKey (CoupledName sid)
+                        & recordRelationNameEvent newKey (CoupledName sid)
              in (addTouches (relationTouchKeys newKey ++ relationTouchKeys oldKey) (addDeps deps current))
                     { evalCatalog = catalog2
                     }

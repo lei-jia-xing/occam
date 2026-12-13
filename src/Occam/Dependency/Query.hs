@@ -125,7 +125,7 @@ relationTargetDeps session = relationNameDeps (resolveRelationKeys session)
 
 nameEventStatement :: RelationNameEvent -> StatementId
 nameEventStatement (DropOnly sid) = sid
-nameEventStatement (RenameChain sid) = sid
+nameEventStatement (CoupledName sid) = sid
 
 lastRelease :: Catalog -> RelationKey -> Maybe RelationNameEvent
 lastRelease catalog key
@@ -135,12 +135,12 @@ lastRelease catalog key
         releases <- Map.lookup ident (catalogNameHistory catalog)
         Map.lookup key releases
 
-{- | A retained move can occupy either endpoint. Reuse must keep the
-last release even when the destination was freed by an ordinary DROP.
+{- | Reuse must keep an earlier release if another relation can retain
+the old generation, even when the release itself was an ordinary DROP.
 -}
 createReleaseDeps :: Catalog -> RelationKey -> Set StatementId
 createReleaseDeps catalog key = case lastRelease catalog key of
-    Just (RenameChain sid) -> Set.singleton sid
+    Just (CoupledName sid) -> Set.singleton sid
     _ -> Set.empty
 
 renameReleaseDeps :: Catalog -> RelationKey -> Set StatementId

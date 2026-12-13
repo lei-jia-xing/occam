@@ -173,13 +173,26 @@ markResolutionChange :: SessionState -> StatementId -> RelationKey -> Catalog ->
 markResolutionChange session sid dropped catalog =
     recordRelationNameEvent
         dropped
-        (DropOnly sid)
+        release
         catalog
             { catalogRelations = Map.mapWithKey adjust (catalogRelations catalog)
             }
     where
         droppedName = relationKeyName dropped
+        release
+            | Just generation <- lookupRelation catalog dropped >>= relDefinition
+            , Set.member generation (catalogCopiedDeps catalog) =
+                CoupledName sid
+            | otherwise = DropOnly sid
+        boundSources
+            | CoupledName _ <- release
+            , Just view <- lookupRelation catalog dropped
+            , viewSourcesBound session (relKind view) =
+                relSources view
+            | otherwise = Set.empty
         adjust key relation
+            | Set.member key boundSources =
+                relation {relDroppedViews = Set.insert sid (relDroppedViews relation)}
             | key /= dropped
             , nameLast droppedName == nameLast (relationKeyName key)
                 || nameSuffix droppedName (relationKeyName key)
@@ -218,6 +231,7 @@ dropRelation sid mode reference = do
                         relationAllDeps session currentCatalog key
                             `Set.union` relationTargetDeps session currentCatalog key reference
                             `Set.union` relationConstraintDeps currentCatalog relation
+                            `Set.union` (if mode == DropRestrict then relDroppedViews relation else Set.empty)
                     catalog1 = removeRelationCascade session mode key (markResolutionChange session sid key currentCatalog)
                  in (addTouches (relationTouchKeys key) (addDeps deps current))
                         { evalCatalog = catalog1

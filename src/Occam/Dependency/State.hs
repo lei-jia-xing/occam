@@ -53,6 +53,7 @@ module Occam.Dependency.State (
     Eval (..),
     initialEval,
     addDeps,
+    recordCopiedInputs,
     addTouch,
     addTouches,
     addBarrier,
@@ -362,6 +363,24 @@ addDeps deps eval
     | Set.null deps = eval
     | Set.null (evalDeps eval) = eval {evalDeps = deps}
     | otherwise = eval {evalDeps = Set.union deps (evalDeps eval)}
+
+{- | A write can hold on to a source generation after the source is
+dropped. Use the resolved read edges (including those through views),
+not the spelling of the source or the identity of a future replacement.
+A self-read alone cannot escape into another relation.
+-}
+recordCopiedInputs :: RelationKey -> Eval -> Eval
+recordCopiedInputs target eval
+    | any otherRelation (evalTouches eval) =
+        let catalog = evalCatalog eval
+            inputs = case lookupRelation catalog target >>= relDefinition of
+                Just own -> Set.delete own (evalDeps eval)
+                Nothing -> evalDeps eval
+         in eval {evalCatalog = catalog {catalogCopiedDeps = Set.union inputs (catalogCopiedDeps catalog)}}
+    | otherwise = eval
+    where
+        otherRelation (RelationBarrierKey key) = key /= target
+        otherRelation _ = False
 
 -- | Record one barrier key touched by the current statement.
 addTouch :: BarrierKey -> Eval -> Eval

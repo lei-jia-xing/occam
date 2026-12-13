@@ -1,5 +1,6 @@
 module DependencyChecks.CoreChecks (checks) where
 
+import Control.Monad (forM_)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
@@ -211,6 +212,36 @@ checks =
         assertBool
             "old column definitions do not leak into the new generation"
             (not (has (StatementId 1) deps))
+    , testCase "only a copied generation needs its DROP before name reuse" $ do
+        let check dialect copy expected = do
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT); INSERT INTO t VALUES(1);"
+                            , "CREATE TABLE snap(k INT);"
+                            , copy
+                            , "DROP TABLE t; CREATE TABLE IF NOT EXISTS t(k INT); INSERT INTO t VALUES(2);"
+                            , "SELECT snap.k,t.k FROM snap,t;"
+                            ]
+                let deps = backwardSlice (StatementId 8) graph
+                assertEqual (show (dialect, copy)) expected (has (StatementId 5) deps)
+        forM_ [DuckDB, SQLite, PostgreSQL, MySQL, MariaDB] $ \dialect -> do
+            check dialect "INSERT INTO snap SELECT k FROM t;" True
+            check dialect "INSERT INTO snap VALUES(1);" False
+            check dialect "UPDATE t SET k=k+1;" False
+    , testCase "a copied PostgreSQL view must be released before DROP RESTRICT" $ do
+        graph <-
+            analyzeParsed PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE t(k INT); INSERT INTO t VALUES(1);"
+                    , "CREATE VIEW v AS SELECT k FROM t; CREATE VIEW w AS SELECT k FROM v;"
+                    , "CREATE TABLE snap AS SELECT k FROM w;"
+                    , "DROP VIEW w; DROP VIEW v; DROP TABLE t;"
+                    , "CREATE TABLE IF NOT EXISTS t(k INT); INSERT INTO t VALUES(2);"
+                    , "SELECT snap.k,t.k FROM snap,t;"
+                    ]
+        let deps = backwardSlice (StatementId 11) graph
+        forM_ [6, 7, 8] $ \i -> assertBool ("keep release " ++ show i) (has (StatementId i) deps)
     , testCase "table rename preserves its schema and generation" $ do
         let sql =
                 BSC.unlines

@@ -172,6 +172,8 @@ data RelationState = RelationState
     , relOnCommitFrameId :: !(Maybe Int)
     , relRollbackPolicy :: !TableRollbackPolicy
     , relIndexes :: !(Set IndexKey)
+    , relDroppedViews :: !(Set StatementId)
+    -- ^ Releases needed by DROP RESTRICT when a copied result retains a bound view.
     , relDroppedUniqueIndexes :: !(Set StatementId)
     -- ^ Removing an arbiter matters if its CREATE survives through an earlier write.
     , relTriggers :: !(Set TriggerKey)
@@ -266,10 +268,10 @@ data StatisticsState = StatisticsState
     }
     deriving (Eq, Show)
 
-{- | Plain DROP/CREATE starts a fresh generation. A rename also leaves
-another name occupied, so later reuse may need the entire move chain.
+{- | A fresh generation needs the release if a rename or a snapshot
+in another relation can keep the previous definition alive.
 -}
-data RelationNameEvent = DropOnly !StatementId | RenameChain !StatementId
+data RelationNameEvent = DropOnly !StatementId | CoupledName !StatementId
     deriving (Eq, Show)
 
 data Catalog = Catalog
@@ -277,6 +279,8 @@ data Catalog = Catalog
     , -- True if this catalog or a restored snapshot may contain ON COMMIT actions.
       catalogMayHaveOnCommit :: !Bool
     , catalogRelationsByLast :: !(Map Ident (Set RelationKey))
+    , catalogCopiedDeps :: !(Set StatementId)
+    -- ^ Dependencies of writes fed by other relations. Only probed by definition ID.
     , catalogNameHistory :: !(Map Ident (Map RelationKey RelationNameEvent))
     -- ^ Latest move or release of either endpoint, indexed by final identifier.
     , catalogIndexes :: !(Map IndexKey IndexState)
@@ -300,6 +304,7 @@ emptyCatalog =
         { catalogRelations = Map.empty
         , catalogMayHaveOnCommit = False
         , catalogRelationsByLast = Map.empty
+        , catalogCopiedDeps = Set.empty
         , catalogNameHistory = Map.empty
         , catalogIndexes = Map.empty
         , catalogTriggers = Map.empty
@@ -340,6 +345,7 @@ newRelation kind =
         , relOnCommitFrameId = Nothing
         , relRollbackPolicy = RollbackDefinitionAndRows
         , relIndexes = Set.empty
+        , relDroppedViews = Set.empty
         , relDroppedUniqueIndexes = Set.empty
         , relTriggers = Set.empty
         , relConstraints = Set.empty
@@ -363,7 +369,7 @@ recordRelationNameEvent key event catalog
                 }
     | otherwise = catalog
     where
-        latest (DropOnly sid) (RenameChain _) = RenameChain sid
+        latest (DropOnly sid) (CoupledName _) = CoupledName sid
         latest new _ = new
 
 lookupRelation :: Catalog -> RelationKey -> Maybe RelationState
