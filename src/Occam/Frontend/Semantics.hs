@@ -97,7 +97,7 @@ import Occam.Parser.Grammar (
     UtilityGrammar (..),
     isSupported,
  )
-import Occam.Parser.Types (SQLDialect (DuckDB, MariaDB, SQLite))
+import Occam.Parser.Types (SQLDialect (..))
 
 -- | Empty 'Core.SemanticFacts' with no catalog ops, session effects, tx effects, or barriers.
 emptySemanticFacts :: Core.SemanticFacts
@@ -293,14 +293,68 @@ analyzeStatement ctx stmt =
             , nm <- visitorTypeNames visitor
             ]
         dedupedOps = dedupSequenceWrites (Core.factOps factsWithBody) ++ visitorTypeOps
+        -- A view or trigger may read the catalog after later statements
+        -- have changed it. The one-way edge for a direct query is not
+        -- enough for these deferred reads.
+        catalogBarriers = case stmt of
+            AST.StatementQuery _ -> []
+            _ ->
+                [ Core.ScopedBarrier Core.GlobalScope Core.UnknownRelationBarrier (Just "system catalog")
+                | any
+                    (\use -> not (relIsCte use) && maybe False (catalogSource (ctxDialect ctx)) (relName use))
+                    (vsRelations visitor)
+                ]
         sqliteSequenceBarriers =
             [ Core.ScopedBarrier Core.GlobalScope Core.UnknownRelationBarrier (Just "sqlite_sequence")
             | ctxDialect ctx == SQLite
             , any sqliteSequenceUse (vsRelations visitor) || any sqliteSequenceWrite dedupedOps
             ]
      in appendFactBarriers
-            (sessionBarriers ++ userVarBarriers ++ sqliteSequenceBarriers)
+            (sessionBarriers ++ userVarBarriers ++ catalogBarriers ++ sqliteSequenceBarriers)
             factsWithBody {Core.factOps = dedupedOps}
+
+-- A catalog row can represent an unrelated definition or mutation. A
+-- normal read of the spelling "sqlite_schema" has no edge to that DDL.
+-- Check the source, not an alias, and only after lexical CTE resolution.
+catalogSource :: SQLDialect -> Core.NameRef -> Bool
+catalogSource dialect ref =
+    case reverse (Core.namePartsText (Core.nameRefName ref)) of
+        table : schema : _ -> case dialect of
+            SQLite -> sqliteCatalog table
+            PostgreSQL -> schema `elem` ["pg_catalog", "information_schema"]
+            DuckDB -> schema `elem` ["pg_catalog", "information_schema"] || (schema == "main" && duckCatalog table)
+            MySQL -> T.toLower schema == "information_schema"
+            MariaDB -> T.toLower schema == "information_schema"
+            ClickHouse -> schema `elem` ["system", "information_schema", "INFORMATION_SCHEMA"]
+        [table] -> case dialect of
+            SQLite -> sqliteCatalog table
+            PostgreSQL -> not (Core.nameRefTemp ref) && pgCatalog table
+            DuckDB -> pgCatalog table || duckCatalog table
+            _ -> False
+        [] -> False
+    where
+        sqliteNames t = t `elem` ["sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema"]
+        sqliteCatalog t =
+            sqliteNames t
+                || t
+                    `elem` ["pragma_table_list", "pragma_database_list", "sqlite_stat1", "sqlite_stat4"]
+        duckCatalog t = sqliteNames t || Set.member t duckViews
+        pgCatalog t = Set.member t pgRelations
+
+duckViews :: Set.Set T.Text
+duckViews =
+    Set.fromList $
+        T.words
+            "duckdb_columns duckdb_constraints duckdb_databases duckdb_indexes \
+            \duckdb_logs duckdb_schemas duckdb_tables duckdb_types duckdb_views"
+
+pgRelations :: Set.Set T.Text
+pgRelations =
+    Set.fromList $
+        T.words
+            "pg_class pg_attribute pg_attrdef pg_constraint pg_index pg_indexes \
+            \pg_namespace pg_type pg_views pg_tables pg_matviews pg_sequence \
+            \pg_sequences pg_proc pg_trigger pg_inherits pg_enum pg_depend pg_rewrite pg_description"
 
 -- SQLite maintains this relation implicitly for AUTOINCREMENT tables.
 -- https://www.sqlite.org/autoinc.html
@@ -776,6 +830,8 @@ queryFacts ctx visitor query baseFacts =
                 then classifyQueryReadMode ctx query visitor
                 else Core.ReadData
         readFacts = visitorReads visitor [] readMode
+        -- Retain ordinary binding too: a user relation may shadow a catalog name.
+        catalogReads = [Core.ReadCatalogOp | any (catalogSource (ctxDialect ctx) . Core.readSource) readFacts]
         mIntoTable = case locValue (AST.queryBody query) of
             AST.QueryBodySelect sc | vsSelectIntoCount visitor == 1 -> selectIntoDefinition ctx sc
             _ -> Nothing
@@ -796,7 +852,7 @@ queryFacts ctx visitor query baseFacts =
         barriers' = addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts ++ intoBarriers)
         facts1 =
             baseFacts
-                { Core.factOps = Core.factOps baseFacts ++ ops'
+                { Core.factOps = Core.factOps baseFacts ++ catalogReads ++ ops'
                 , Core.factBarriers = barriers'
                 }
      in mergeNested facts1 nested

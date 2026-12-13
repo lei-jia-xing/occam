@@ -232,7 +232,21 @@ step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActi
                 }
         (deps, state7, newBarrierEdges, hasBarrier, barrierActions) =
             finalizeStatement sid eval3 sessionTouched (factReadsSessionConfig facts) priorState state6
-        state8 = finishStatement sid state7
+        state8 = finishStatement sid state7 {scanCatalogChanges = changes}
+        -- Catalogs can expose data (row counts, sequence state), not
+        -- just definitions. Include rollback and session visibility
+        -- changes, but do not chain ordinary reads to one another.
+        changes
+            | hasBarrier
+                || any mutates (factOps facts)
+                || not (null (factPreTx facts) && null (factPostTx facts) && null (factSession facts)) =
+                Set.insert sid (scanCatalogChanges priorState)
+            | otherwise = scanCatalogChanges priorState
+        mutates = \case
+            ReadOp _ -> False
+            ReadTypeOp _ -> False
+            ReadCatalogOp -> False
+            _ -> True
         !fastDeps = IntSet.fromDistinctAscList (map unStatementId (Set.toAscList deps))
         edges' = IntMap.insert (unStatementId sid) fastDeps edges
         !details'
@@ -278,6 +292,7 @@ processOp scan sid op =
         DefineStatisticsOp definition -> processDefineStatistics sid definition
         DefineSchemaOp definition -> processDefineSchema sid definition
         ReadOp readFact -> modify' (`processRead` readFact)
+        ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
         ReadTypeOp typeRef -> processReadType sid typeRef
         WriteDataOp write -> processDataWrite sid write
         PurgeMariaDBHistoryOp target cutoffReads -> modify' (processHistoryPurge scan target cutoffReads)
