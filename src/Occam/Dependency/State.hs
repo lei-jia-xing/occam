@@ -120,6 +120,7 @@ import Occam.Core.Semantics (
     SearchPathEntry (..),
     SessionInit (..),
     SessionValue (..),
+    ViewSourceBinding,
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.State.Catalog
@@ -155,7 +156,7 @@ data SessionState = SessionState
     -- ^ Transaction-local setting overrides.
     , sessTempInNamespace :: !Bool
     , sessPermViewIgnoresTemp :: !Bool
-    , sessViewsBoundToRelations :: !Bool
+    , sessViewSourceBinding :: !ViewSourceBinding
     , sessForeignKeyActionsFireTriggers :: !Bool
     }
     deriving (Eq, Show)
@@ -182,7 +183,7 @@ sessionFromInit SessionInit {..} =
         , sessTxVariables = Map.empty
         , sessTempInNamespace = sessionTempInNamespace
         , sessPermViewIgnoresTemp = sessionPermViewIgnoresTemp
-        , sessViewsBoundToRelations = sessionViewsBoundToRelations
+        , sessViewSourceBinding = sessionViewSourceBinding
         , sessForeignKeyActionsFireTriggers = sessionForeignKeyActionsFireTriggers
         }
 

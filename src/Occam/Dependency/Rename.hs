@@ -32,9 +32,15 @@ import Occam.Core.Schema (
     SourceColumn (..),
     ViewColumnLineage (..),
  )
-import Occam.Core.Semantics (TriggerBody (..), TriggerEffect (..), TriggerEvent (..))
+import Occam.Core.Semantics (
+    TriggerBody (..),
+    TriggerEffect (..),
+    TriggerEvent (..),
+    ViewSourceBinding (KeepViewNames),
+ )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (relationTouchKeys)
+import Occam.Dependency.Drop (markViewSourceRelease)
 import Occam.Dependency.Query (
     foreignKeyParentKeys,
     relationAllDeps,
@@ -57,7 +63,7 @@ import Occam.Dependency.State (
     IndexState (..),
     RelationKey (..),
     RelationState (..),
-    SessionState,
+    SessionState (sessViewSourceBinding),
     StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
@@ -157,7 +163,7 @@ renameRelationWith sid resolveFn eval from to placement =
                 catalog2 =
                     insertRelation newKey relation2 (deleteRelation oldKey catalog1)
                         & updateTriggerRelations session currentCatalog oldKey newKey
-                        & updateViewSources session currentCatalog oldKey newKey
+                        & updateViewSources sid session currentCatalog oldKey newKey
                         & updateForeignKeyParents session currentCatalog oldKey newKey
                         & updatePartitionParents session currentCatalog oldKey newKey
              in (addTouches (relationTouchKeys newKey ++ relationTouchKeys oldKey) (addDeps deps current))
@@ -345,9 +351,14 @@ moveRelationConstraint new (current, keys) constraintKey
          in (catalog', Set.insert newConstraintKey keys)
     | otherwise = (current, keys)
 
-updateViewSources :: SessionState -> Catalog -> RelationKey -> RelationKey -> Catalog -> Catalog
-updateViewSources session resolutionCatalog oldKey newKey catalog =
-    catalog {catalogRelations = Map.map updateRelation (catalogRelations catalog)}
+keepsViewNames :: SessionState -> RelationState -> Bool
+keepsViewNames session relation =
+    sessViewSourceBinding session == KeepViewNames && relKind relation == ViewRelation
+
+updateViewSources ::
+    StatementId -> SessionState -> Catalog -> RelationKey -> RelationKey -> Catalog -> Catalog
+updateViewSources sid session resolutionCatalog oldKey newKey catalog =
+    catalog {catalogRelations = Map.mapWithKey updateRelation (catalogRelations catalog)}
     where
         newReference = NameRef (relationKeyName newKey) (relationKeyTemp newKey)
         resolvesToOldKey relation ref
@@ -357,15 +368,18 @@ updateViewSources session resolutionCatalog oldKey newKey catalog =
         updateSources srcs
             | Set.member oldKey srcs = Set.insert newKey (Set.delete oldKey srcs)
             | otherwise = srcs
-        updateRelation relation =
-            relation
-                { relSources = updateSources (relSources relation)
-                , relUnresolvedSources = Set.map (updateUnresolved relation) (relUnresolvedSources relation)
-                , relSourceReads = map (updateRead relation) (relSourceReads relation)
-                , relColumnLineage = map (updateLineage relation) (relColumnLineage relation)
-                , relConditionColumns = map (updateSourceCol relation) (relConditionColumns relation)
-                , relFieldCandidates = map (updateSourceCol relation) (relFieldCandidates relation)
-                }
+        updateRelation viewKey relation
+            | keepsViewNames session relation =
+                markViewSourceRelease sid session resolutionCatalog oldKey viewKey relation
+            | otherwise =
+                relation
+                    { relSources = updateSources (relSources relation)
+                    , relUnresolvedSources = Set.map (updateUnresolved relation) (relUnresolvedSources relation)
+                    , relSourceReads = map (updateRead relation) (relSourceReads relation)
+                    , relColumnLineage = map (updateLineage relation) (relColumnLineage relation)
+                    , relConditionColumns = map (updateSourceCol relation) (relConditionColumns relation)
+                    , relFieldCandidates = map (updateSourceCol relation) (relFieldCandidates relation)
+                    }
         updateSourceCol relation sc
             | resolvesToOldKey relation (sourceColumnRelation sc) = sc {sourceColumnRelation = newReference}
             | otherwise = sc
@@ -443,6 +457,8 @@ renameSourceReadColumns ::
     (Ident -> Ident) ->
     RelationState ->
     RelationState
+renameSourceReadColumns session _ _ _ relation
+    | keepsViewNames session relation = relation
 renameSourceReadColumns session catalog key rename relation =
     relation
         { relSourceReads = map renameRead (relSourceReads relation)

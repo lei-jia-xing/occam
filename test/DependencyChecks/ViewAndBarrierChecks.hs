@@ -1,6 +1,6 @@
 module DependencyChecks.ViewAndBarrierChecks (checks) where
 
-import Control.Monad (forM_)
+import Control.Monad (forM_, unless)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Maybe (isJust)
 import DependencyChecks.Support (
@@ -191,6 +191,41 @@ checks =
         check "CREATE VIEW s.v AS SELECT k FROM t;" 5
         check "CREATE VIEW s.v AS SELECT k FROM memory.t;" 5
         check "CREATE VIEW s.v AS SELECT k FROM memory.main.t;" 2
+    , testCase "view sources follow relation identities, rewritten names or replacement names" do
+        forM_ [DuckDB, SQLite, PostgreSQL, MySQL, MariaDB, ClickHouse] $ \dialect -> do
+            let create
+                    | dialect == ClickHouse = "CREATE TABLE t(k Int32) ENGINE=Memory;"
+                    | otherwise = "CREATE TABLE t(k INT);"
+                rename
+                    | dialect `elem` [MySQL, MariaDB, ClickHouse] = "RENAME TABLE t TO u;"
+                    | otherwise = "ALTER TABLE t RENAME TO u;"
+                check followsName changes = do
+                    graph <-
+                        analyzeParsed dialect $
+                            BSC.unlines $
+                                [create, "INSERT INTO t VALUES(1);", "CREATE VIEW v AS SELECT k AS y FROM t;"]
+                                    ++ changes
+                                    ++ ["SELECT y FROM v;"]
+                    let deps = backwardSlice (StatementId 7) graph
+                    assertBool (show dialect ++ ": preserve name release") (has (StatementId 4) deps)
+                    assertEqual
+                        (show (dialect, changes))
+                        followsName
+                        (has (StatementId 6) deps)
+                keepsName = dialect /= SQLite && dialect /= PostgreSQL
+            check keepsName [rename, create, "INSERT INTO t VALUES(2);"]
+            unless (dialect == PostgreSQL) $
+                check True ["DROP TABLE t;", create, "INSERT INTO t VALUES(2);"]
+            check
+                keepsName
+                [ "ALTER TABLE t RENAME COLUMN k TO j;"
+                , if dialect == ClickHouse
+                    then "ALTER TABLE t ADD COLUMN k Int32;"
+                    else "ALTER TABLE t ADD COLUMN k INT;"
+                , if dialect == ClickHouse
+                    then "ALTER TABLE t UPDATE k=42 WHERE 1 SETTINGS mutations_sync=2;"
+                    else "UPDATE t SET k=9;"
+                ]
     , testCase "a nested writer binds siblings, not an identically named table" do
         let scriptWith table dialect statement =
                 analyzeParsed dialect $

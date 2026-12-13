@@ -2012,6 +2012,30 @@ duckdbSemanticTests =
                     assertBool "no global fence" (IntSet.notMember 3 deps)
                     assertEqual "original" [[Number expected]] =<< execDuckOrFail sql
                     assertEqual "dependency slice" [[Number expected]] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB views retain the source spelling across renames and replacement" $ do
+            let prefix = "CREATE TABLE t(k INT); INSERT INTO t VALUES(1); CREATE VIEW v AS SELECT k AS y FROM t; "
+            forM_
+                [ ("ALTER TABLE t RENAME TO u; CREATE TABLE t(k INT); INSERT INTO t VALUES(2);", 2)
+                , ("DROP TABLE t; CREATE TABLE t(k INT); INSERT INTO t VALUES(2);", 2)
+                , ("ALTER TABLE t RENAME COLUMN k TO j; ALTER TABLE t ADD COLUMN k INT; UPDATE t SET k=9;", 9)
+                ]
+                $ \(changes, expected) -> do
+                    let sql = prefix <> changes <> " CREATE TABLE noise(z INT); SELECT y FROM v;"
+                    (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql 8
+                    assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool
+                        "keep the replacement, not unrelated DDL"
+                        (IntSet.member 6 deps && IntSet.notMember 7 deps)
+                    assertEqual "original" [[Number expected]] =<< execDuckOrFail sql
+                    assertEqual "dependency slice" [[Number expected]] =<< execDuckOrFail sliceSql
+            let shadow =
+                    prefix
+                        <> "CREATE TEMP TABLE t(k INT); INSERT INTO temp.t VALUES(2); CREATE VIEW w AS SELECT y FROM v; "
+                        <> "ALTER TABLE temp.t RENAME TO u; CREATE TABLE noise(z INT); SELECT y FROM w;"
+            (_, _, deps, sliceSql) <- parseAndSlice DuckDB shadow 9
+            assertBool "release a later temp shadow" (IntSet.member 7 deps && IntSet.notMember 8 deps)
+            assertEqual "original" [[Number 1]] =<< execDuckOrFail shadow
+            assertEqual "dependency slice" [[Number 1]] =<< execDuckOrFail sliceSql
         , testCase "DuckDB dotted STRUCT fields retain source writes in queries, views and CTAS" $ do
             let prefix =
                     BSC.unlines

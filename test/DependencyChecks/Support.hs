@@ -47,6 +47,7 @@ import Occam.Core (
     SessionInit (..),
     StatementId (..),
     TableDef (..),
+    ViewSourceBinding (BindViewRelations),
     WriteKind (..),
     nameText,
  )
@@ -149,7 +150,7 @@ isTruncateKind TruncateWrite {} = True
 isTruncateKind _ = False
 
 defaultSessionInit :: SessionInit
-defaultSessionInit = SessionInit [] [] Nothing Nothing True True Map.empty False False True True
+defaultSessionInit = SessionInit [] [] Nothing Nothing True True Map.empty False False BindViewRelations True
 
 analyzeParsed :: SQLDialect -> ByteString -> IO DependencyGraph
 analyzeParsed dialect sql = do

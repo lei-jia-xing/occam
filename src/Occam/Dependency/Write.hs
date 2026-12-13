@@ -64,6 +64,7 @@ import Occam.Core.Semantics (
     TriggerEffect (..),
     TriggerEvent (..),
     TriggerTiming (..),
+    ViewSourceBinding (BindViewRelations),
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
@@ -432,7 +433,7 @@ processReadWith resolveRelKeys eval readFact =
             & addReadBarriers (unresolvedReadBarriers session catalog readFact relationKeys)
             & addReadBarriers
                 [ populationBarrier key "scan of an unpopulated materialized view"
-                | sessViewsBoundToRelations session
+                | sessViewSourceBinding session == BindViewRelations
                 , key <- Set.toList (unpopulatedReadSources catalog (readMode readFact) relationKeys)
                 ]
             & finishRead session relationKeys sequenceKeys readFact

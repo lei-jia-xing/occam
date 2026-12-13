@@ -39,7 +39,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Occam.Core.Semantics (BeginPolicy (..))
+import Occam.Core.Semantics (BeginPolicy (..), ViewSourceBinding (..))
 import Occam.Frontend.Parser.Dialect.ClickHouse (clickhouseGrammar)
 import Occam.Frontend.Parser.Dialect.DuckDB (duckdbGrammar)
 import Occam.Frontend.Parser.Dialect.MariaDB (mariadbGrammar)
@@ -149,7 +149,7 @@ data SemanticsProfile = SemanticsProfile
     , semTempSchemas :: ![Text]
     , semTempInNamespace :: !Bool
     , semPermViewIgnoresTemp :: !Bool
-    , semViewsBoundToRelations :: !Bool
+    , semViewSourceBinding :: !ViewSourceBinding
     }
 
 -- | How @*@, qualified stars, and join sources are expanded into output columns.
@@ -348,7 +348,7 @@ postgresqlProfile =
                 , semTempSchemas = ["pg_temp"]
                 , semTempInNamespace = False
                 , semPermViewIgnoresTemp = False
-                , semViewsBoundToRelations = True
+                , semViewSourceBinding = BindViewRelations
                 }
         , dialectProjection =
             defaultProjectionProfile
@@ -416,7 +416,7 @@ mysqlSharedSemantics =
         , semTempSchemas = []
         , semTempInNamespace = True
         , semPermViewIgnoresTemp = False
-        , semViewsBoundToRelations = False
+        , semViewSourceBinding = KeepViewNames
         }
 
 {- | MySQL 8.4 profile.
@@ -568,7 +568,7 @@ sqliteProfile =
                 , semTempSchemas = ["temp"]
                 , semTempInNamespace = False
                 , semPermViewIgnoresTemp = True
-                , semViewsBoundToRelations = False
+                , semViewSourceBinding = RewriteViewNames
                 }
         , dialectProjection = defaultProjectionProfile
         , dialectEdit =
@@ -657,7 +657,7 @@ duckdbProfile =
                 , semTempSchemas = ["temp"]
                 , semTempInNamespace = False
                 , semPermViewIgnoresTemp = False
-                , semViewsBoundToRelations = False
+                , semViewSourceBinding = KeepViewNames
                 }
         , dialectProjection =
             defaultProjectionProfile
@@ -749,7 +749,7 @@ clickhouseProfile =
                 , semTempSchemas = []
                 , semTempInNamespace = False
                 , semPermViewIgnoresTemp = False
-                , semViewsBoundToRelations = False
+                , semViewSourceBinding = KeepViewNames
                 }
         , dialectProjection =
             defaultProjectionProfile
