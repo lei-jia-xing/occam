@@ -77,6 +77,9 @@ extractViewLineage ctx query mExplicitCols visitor excluded
         || not (null (vsMariaDBSystemTime visitor)) =
         ([], [])
     | AST.QueryBodySelect sc <- locValue (AST.queryBody query)
+    , -- DISTINCT uses even unrequested outputs to decide multiplicity.
+      -- DISTINCT ON can also use keys absent from the projection.
+      AST.selectQuantifier sc `elem` [AST.SelectDefault, AST.SelectAll]
     , Just (AST.FromClause fromRefs) <- AST.selectFrom sc
     , not (null fromRefs)
     , all isPlainFromItem fromRefs
