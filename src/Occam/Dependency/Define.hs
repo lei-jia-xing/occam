@@ -263,7 +263,6 @@ tableDefinitionDeps session catalog key definition existing =
         `Set.union` createReleaseDeps catalog key
         `Set.union` constraintIndexDeps session catalog key (tableConstraintValues definition)
         `Set.union` relationObjectDeps session catalog key
-        `Set.union` parentDeps
         `Set.union` objectSchemaDeps session catalog (relationKeyName key)
     where
         existingDeps = case existing of
@@ -272,7 +271,6 @@ tableDefinitionDeps session catalog key definition existing =
                 | tableOrReplace definition ->
                     relationAllDeps session catalog key `Set.union` detachedRelationDeps old
                 | otherwise -> relationAllDeps session catalog key
-        parentDeps = foreignKeyParentDeps session catalog key (tableConstraintValues definition)
 
 {- | A generated column follows its inputs on every change. A DEFAULT
 expression reads them only when the assignment asks for the default.
@@ -479,7 +477,13 @@ processDefineTable sid definition =
                     [ relDroppedCheckingIndexes source `Set.union` relDroppedOtherIndexes source
                     | (LikeKeySnapshot _, [source]) <- snapshots
                     ]
-            deps = tableDefinitionDeps session catalog key definition existing `Set.union` droppedKeys
+            -- REFERENCES can keep an old parent generation alive even
+            -- without a data read, just as ALTER TABLE ADD FOREIGN KEY can.
+            parentDeps = foreignKeyParentDeps session catalog key (tableConstraintValues definition)
+            deps =
+                tableDefinitionDeps session catalog key definition existing
+                    `Set.union` droppedKeys
+                    `Set.union` parentDeps
             eval1 =
                 addTouches
                     (relationTouchKeys key)
@@ -517,7 +521,7 @@ processDefineTable sid definition =
                     let installed =
                             modifyCatalog
                                 (installDefinedTable sid (evalFrameId eval) session key definition unresolved copies opaqueLike)
-                                (recordCopiedInputs key eval3)
+                                (recordExternalInputs key parentDeps (recordCopiedInputs key eval3))
                      in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
                             then
                                 addBarrier

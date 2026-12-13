@@ -1,6 +1,7 @@
 module DependencyChecks.CascadeAndSessionChecks (checks) where
 
 import Data.ByteString.Char8 qualified as BSC
+import Data.IntSet qualified as IntSet
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import DependencyChecks.Support (
@@ -33,6 +34,7 @@ import Occam.Parser (
     defaultParseOptions,
     parseSQL,
  )
+import Occam.Slicer (backwardSliceFast)
 import Test.Tasty (TestTree)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
@@ -597,6 +599,46 @@ checks =
         assertBool
             "SET @@foreign_key_checks = 1 enables cascade dependency"
             (has (StatementId 4) enabledDeps)
+    , testCase "InnoDB empty child REFERENCES can retain the first parent declaration" $ do
+        let check dialect = do
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                            , "CREATE TABLE c(k INT, FOREIGN KEY(k) REFERENCES p(k));"
+                            , "SET SESSION FOREIGN_KEY_CHECKS=0;"
+                            , "DROP TABLE p;"
+                            , "CREATE TABLE p(k INT PRIMARY KEY);"
+                            , "SET SESSION FOREIGN_KEY_CHECKS=1;"
+                            , "SELECT (SELECT COUNT(*) FROM p), COUNT(*) FROM c;"
+                            ]
+                assertBool (show dialect) (IntSet.member 4 (backwardSliceFast 7 graph))
+        mapM_ check [MySQL, MariaDB]
+    , testCase "InnoDB unchecked DROP releases the parent name but leaves the child key intact" $ do
+        let check (dialect, suffix) = do
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                            , "CREATE TABLE c(k INT, FOREIGN KEY(k) REFERENCES p(k) ON DELETE CASCADE);"
+                            , "INSERT INTO p VALUES(1);"
+                            , "INSERT INTO c VALUES(1);"
+                            , "SET FOREIGN_KEY_CHECKS=0;"
+                            , "DROP TABLE p" <> suffix <> ";"
+                            , "CREATE TABLE p(k INT PRIMARY KEY);"
+                            , "INSERT INTO p VALUES(1);"
+                            , "SET FOREIGN_KEY_CHECKS=1;"
+                            , "CREATE TABLE spare(x INT);"
+                            , "DELETE FROM p;"
+                            , "SELECT COUNT(*) FROM c;"
+                            ]
+                let kept = backwardSliceFast 12 graph
+                assertBool
+                    (show (dialect, suffix, kept))
+                    (all (`IntSet.member` kept) [6, 7, 11] && IntSet.notMember 10 kept)
+        mapM_
+            check
+            [(dialect, suffix) | dialect <- [MySQL, MariaDB], suffix <- ["", " RESTRICT", " CASCADE"]]
     , testCase "MySQL SET @@global.foreign_key_checks leaves the session cascade intact" $ do
         let sql =
                 BSC.unlines
