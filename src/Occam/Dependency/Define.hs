@@ -100,17 +100,20 @@ import Occam.Dependency.Query (
     relationAllDeps,
     relationReadDeps,
     relationTargetDeps,
+    rowTypeDeps,
     schemaPrefixDeps,
     sequenceAccessDeps,
     statsStateDeps,
     typeDomainDeps,
+    typeNameDeps,
+    typeShadowDeps,
     typeStateDeps,
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
     canonicalSchemaName,
-    qualifyDefinitionName,
     qualifyObjectName,
+    qualifyTypeName,
     relationFallbackKey,
     resolveDomainKeys,
     resolveIndexKeys,
@@ -247,6 +250,7 @@ tableDefinitionDeps ::
 tableDefinitionDeps session catalog key definition existing =
     existingDeps
         `Set.union` createReleaseDeps catalog key
+        `Set.union` rowTypeDeps session catalog key
         `Set.union` parentDeps
         `Set.union` objectSchemaDeps session catalog (relationKeyName key)
     where
@@ -510,6 +514,7 @@ processDefineView sid definition =
                     ( addDeps
                         ( existingDeps
                             `Set.union` createReleaseDeps catalog key
+                            `Set.union` rowTypeDeps session catalog key
                             `Set.union` objectSchemaDeps session catalog (relationKeyName key)
                         )
                         evalReads
@@ -895,15 +900,16 @@ processDefineSequence sid definition =
 resolveTypeOrDomainDeps ::
     SessionState -> Catalog -> [Name] -> (Set StatementId, Set Name, Set Name)
 resolveTypeOrDomainDeps session catalog names =
-    (typeDomainDeps catalog types domains, types, domains)
+    (Set.union released (typeDomainDeps catalog types domains), types, domains)
     where
-        types =
-            Set.fromList
-                [ key
-                | name <- names
-                , key <- resolveTypeKeys session catalog name
-                , Map.member key (catalogTypes catalog)
-                ]
+        matched =
+            [ (name, key)
+            | name <- names
+            , key <- resolveTypeKeys session catalog name
+            , Map.member key (catalogTypes catalog)
+            ]
+        types = Set.fromList (map snd matched)
+        released = foldMap (uncurry (typeShadowDeps session catalog)) matched
         domains =
             Set.fromList
                 [ key
@@ -920,7 +926,7 @@ processDefineType sid definition = do
     initial <- get
     let session = evalSession initial
         catalog = evalCatalog initial
-        name = qualifyDefinitionName session (typeName definition) (typeTemporary definition)
+        name = qualifyTypeName session (typeName definition) (typeTemporary definition)
         existing = Map.lookup name (catalogTypes catalog)
         (refDeps, depTypes, depDomains) =
             resolveTypeOrDomainDeps session catalog (typeReferencedTypes definition)
@@ -929,6 +935,7 @@ processDefineType sid definition = do
                 ++ concatMap domainTouchKeys (Set.toList depDomains)
         deps =
             maybe Set.empty typeStateDeps existing
+                `Set.union` typeNameDeps session catalog name
                 `Set.union` refDeps
                 `Set.union` objectSchemaDeps session catalog name
     modify' $ \eval ->
@@ -960,6 +967,7 @@ processDefineDomain sid definition =
                     ++ concatMap domainTouchKeys (Set.toList depDomains)
             deps =
                 maybe Set.empty domainStateDeps existing
+                    `Set.union` typeNameDeps session catalog name
                     `Set.union` refDeps
                     `Set.union` objectSchemaDeps session catalog name
          in eval

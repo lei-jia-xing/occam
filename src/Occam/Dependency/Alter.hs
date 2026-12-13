@@ -55,7 +55,7 @@ import Occam.Core.Semantics (
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchKeys, typeTouchKeys)
 import Occam.Dependency.Define (installColumnInputs, resolveTypeOrDomainDeps)
-import Occam.Dependency.Drop (removeRelationCascade)
+import Occam.Dependency.Drop (detachRelationTypes, removeRelationCascade)
 import Occam.Dependency.Query (
     allForeignKeys,
     constraintColumnsOf,
@@ -72,6 +72,7 @@ import Occam.Dependency.Query (
     releaseNamedObject,
     schemaPrefixDeps,
     statsStateDeps,
+    typeNameDeps,
     typeStateAllDeps,
     viewSourceRequirements,
  )
@@ -246,7 +247,8 @@ alterRelationKey session sid changes foreignKeyDeps key =
             released = relIndexes relation `Set.difference` relIndexes relation1
             catalog2 =
                 Foldable.foldl' (\cat idx -> releaseNamedObject session sid (OwnedIndex idx) cat) catalog1 released
-            installed = current1 {evalCatalog = insertRelation key relation2 catalog2}
+            catalog3 = detachRelationTypes sid relation (Just relation2) catalog2
+            installed = current1 {evalCatalog = insertRelation key relation2 catalog3}
          in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
                 then
                     addBarrier
@@ -812,10 +814,13 @@ processAlterType sid op = do
             let (mNewKey, extraDeps, extraTouches) = case alterTypeAction op of
                     AlterTypeRename newIdent ->
                         let newKey = renameObjectBase oldKey newIdent
-                         in (Just newKey, Set.empty, typeTouchKeys newKey)
+                         in (Just newKey, typeNameDeps session catalog newKey, typeTouchKeys newKey)
                     AlterTypeSetSchema newSchema ->
                         let newKey = moveObjectSchema oldKey newSchema
-                         in (Just newKey, schemaPrefixDeps catalog newKey, typeTouchKeys newKey)
+                         in ( Just newKey
+                            , Set.union (typeNameDeps session catalog newKey) (schemaPrefixDeps catalog newKey)
+                            , typeTouchKeys newKey
+                            )
                     _ -> (Nothing, Set.empty, [])
                 updatedState =
                     st
@@ -824,7 +829,12 @@ processAlterType sid op = do
                         , typeStateDepDomains = Set.union depDomains (typeStateDepDomains st)
                         }
                 updateCatalog cat = case mNewKey of
-                    Just newKey -> renameTypeKeyInCatalog oldKey newKey updatedState cat
+                    Just newKey ->
+                        releaseNamedObject
+                            session
+                            sid
+                            (OwnedType oldKey)
+                            (renameTypeKeyInCatalog oldKey newKey updatedState cat)
                     Nothing -> cat {catalogTypes = Map.insert oldKey updatedState (catalogTypes cat)}
             modify' $
                 addTouches (targetTouches ++ extraTouches)
@@ -852,14 +862,22 @@ processAlterDomain sid op = do
             let (mNewKey, extraDeps, extraTouches) = case alterDomainAction op of
                     AlterDomainRename newIdent ->
                         let newKey = renameObjectBase oldKey newIdent
-                         in (Just newKey, Set.empty, domainTouchKeys newKey)
+                         in (Just newKey, typeNameDeps session catalog newKey, domainTouchKeys newKey)
                     AlterDomainSetSchema newSchema ->
                         let newKey = moveObjectSchema oldKey newSchema
-                         in (Just newKey, schemaPrefixDeps catalog newKey, domainTouchKeys newKey)
+                         in ( Just newKey
+                            , Set.union (typeNameDeps session catalog newKey) (schemaPrefixDeps catalog newKey)
+                            , domainTouchKeys newKey
+                            )
                     _ -> (Nothing, Set.empty, [])
                 updatedState = st {domainStateMutations = Set.insert sid (domainStateMutations st)}
                 updateCatalog cat = case mNewKey of
-                    Just newKey -> renameDomainKeyInCatalog oldKey newKey updatedState cat
+                    Just newKey ->
+                        releaseNamedObject
+                            session
+                            sid
+                            (OwnedType oldKey)
+                            (renameDomainKeyInCatalog oldKey newKey updatedState cat)
                     Nothing -> cat {catalogDomains = Map.insert oldKey updatedState (catalogDomains cat)}
             modify' $
                 addTouches (targetTouches ++ extraTouches)

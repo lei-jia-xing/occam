@@ -9,6 +9,10 @@ module Occam.Dependency.Query (
     ownedReleaseDeps,
     postgresOccupantDeps,
     releaseNamedObject,
+    releaseRowType,
+    rowTypeDeps,
+    typeNameDeps,
+    typeShadowDeps,
     relationColumnWriteDeps,
     coupledWriteColumns,
     storedWriteColumns,
@@ -76,6 +80,7 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Resolve (
+    duckTypePath,
     qualifyRenameName,
     resolveIndexKeys,
     resolvePostgresRelationAtDefinition,
@@ -246,6 +251,36 @@ ownedReleaseDeps :: SessionState -> Catalog -> OwnedKey -> Set StatementId
 ownedReleaseDeps session catalog owner = case postgresClassKey session owner of
     Just key -> renameReleaseDeps catalog key
     Nothing -> maybe Set.empty Set.singleton (Map.lookup owner (catalogOwnedReleases catalog))
+
+-- PostgreSQL tables and views own a row type. Their names can
+-- conflict with explicit types and domains, but an index or sequence
+-- in pg_class is not a row type. Keep the two release histories
+-- distinct: ordinary relation reuse still uses createReleaseDeps.
+releaseRowType :: SessionState -> StatementId -> RelationKey -> Catalog -> Catalog
+releaseRowType session sid (RelationKey False name)
+    | Just PostgreSQLPublic <- sessDefaultRelationSchema session =
+        recordOwnedRelease sid (OwnedRowType name)
+releaseRowType _ _ _ = id
+
+rowTypeDeps :: SessionState -> Catalog -> RelationKey -> Set StatementId
+rowTypeDeps session catalog (RelationKey False name)
+    | Just PostgreSQLPublic <- sessDefaultRelationSchema session =
+        ownedReleaseDeps session catalog (OwnedType name)
+rowTypeDeps _ _ _ = Set.empty
+
+typeNameDeps :: SessionState -> Catalog -> Name -> Set StatementId
+typeNameDeps session catalog name =
+    Set.union
+        (ownedReleaseDeps session catalog (OwnedType name))
+        (ownedReleaseDeps session catalog (OwnedRowType name))
+
+-- A retained use of a previously shadowed type can keep a higher
+-- priority definition alive. Keep the release that exposed the key.
+typeShadowDeps :: SessionState -> Catalog -> Name -> Name -> Set StatementId
+typeShadowDeps session catalog spelling key =
+    foldMap
+        (ownedReleaseDeps session catalog . OwnedType)
+        (takeWhile (/= key) (duckTypePath session spelling))
 
 -- | Statement IDs that defined, schema-wrote, or restored @key@.
 relationDefinitionDeps :: Catalog -> RelationKey -> Set StatementId

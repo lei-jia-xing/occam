@@ -19,6 +19,8 @@ module Occam.Dependency.Resolve (
     resolveTriggerKeys,
     resolveSchemaObjectName,
     resolveTypeKeys,
+    qualifyTypeName,
+    duckTypePath,
     resolveDomainKeys,
     resolveStatisticsKeys,
     schemaIndexNames,
@@ -29,7 +31,7 @@ module Occam.Dependency.Resolve (
 
 import Data.List (find, unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (maybeToList)
+import Data.Maybe (fromMaybe, maybeToList)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
     ConstraintRef (..),
@@ -497,7 +499,41 @@ resolveObjectKeys session catalog objectRef =
         Core.ObjectConstraint constraintRef ->
             map BarrierConstraintKey (resolveConstraintKeys session catalog constraintRef)
 
+-- Type keys do not have a separate temporary bit. For DuckDB, leave
+-- only temporary types bare and store permanent types fully qualified.
+qualifyTypeName :: SessionState -> Name -> Bool -> Name
+qualifyTypeName session name temporary
+    | Just Core.DuckDBMain <- sessDefaultRelationSchema session =
+        case nameParts name of
+            [Ident "temp", part] -> Name [part]
+            [Ident "temp", Ident "main", part] -> Name [part]
+            _
+                | temporary, Just part <- nameLast name -> Name [part]
+                | otherwise -> qualifyRelationDefinitionName session name False
+    | otherwise = qualifyDefinitionName session name temporary
+
+-- Explicit memory references bypass temporary types. Bare references
+-- also search main after the currently selected schema.
+duckTypePath :: SessionState -> Name -> [Name]
+duckTypePath session name
+    | Just Core.DuckDBMain <- sessDefaultRelationSchema session =
+        case nameParts name of
+            [part] ->
+                let mainKey = Name [Ident "main", part]
+                 in name : current : [mainKey | inMemoryCatalog session, mainKey /= current]
+            [Ident "main", part] -> [Name [part], current]
+            _ -> [current]
+    | otherwise = []
+    where
+        current = qualifyTypeName session name False
+
 resolveTypeKeys :: SessionState -> Catalog -> Name -> [Name]
+resolveTypeKeys session catalog name
+    | path@(_ : _) <- duckTypePath session name =
+        [ fromMaybe
+            (qualifyTypeName session name False)
+            (find (\key -> Map.member key (catalogTypes catalog)) path)
+        ]
 resolveTypeKeys session catalog name@(Name parts) =
     case parts of
         [_]

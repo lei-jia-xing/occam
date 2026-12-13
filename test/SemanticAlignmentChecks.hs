@@ -113,6 +113,88 @@ tests =
         , mysqlFamilyExecutableCommentTests
         , mysqlFamilyTriggerHeaderTests
         , mysqlFamilyPipesModeTests
+        , testCase "type release retains the definition that made DROP legal" $ do
+            let check dialect sql expected = do
+                    (_, graph, deps, _) <- parseAndSlice dialect (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "only matching type releases participate" expected (IntSet.toList deps)
+                first =
+                    [ "CREATE TYPE q AS ENUM('abc');"
+                    , "CREATE TABLE observed(k VARCHAR);"
+                    , "CREATE TABLE a(i q);"
+                    , "INSERT INTO a VALUES ('abc');"
+                    , "INSERT INTO observed SELECT CAST(i AS VARCHAR) FROM a;"
+                    ]
+                later =
+                    [ "CREATE TYPE q AS ENUM('xyz');"
+                    , "CREATE TABLE b(y q);"
+                    , "INSERT INTO b VALUES ('xyz');"
+                    , "SELECT k,y FROM observed,b;"
+                    ]
+                row =
+                    [ "CREATE TABLE q(y VARCHAR);"
+                    , "INSERT INTO q VALUES ('xyz');"
+                    , "SELECT k,y FROM observed,q;"
+                    ]
+            forM_ [PostgreSQL, DuckDB] $ \dialect -> do
+                check dialect (first ++ ["DROP TABLE a;", "DROP TYPE q;"] ++ later) [1 .. 11]
+                check dialect (first ++ ["DROP TYPE q CASCADE;"] ++ later) [1 .. 10]
+                check
+                    dialect
+                    (first ++ ["DROP TYPE q CASCADE;"] ++ row)
+                    (if dialect == PostgreSQL then [1 .. 9] else [1 .. 5] ++ [7 .. 9])
+            let oldRow =
+                    [ "CREATE TABLE q(i INT);"
+                    , "INSERT INTO q VALUES (3);"
+                    , "CREATE TABLE observed(k INT);"
+                    , "INSERT INTO observed SELECT i FROM q;"
+                    , "DROP TABLE q;"
+                    ]
+            check PostgreSQL (oldRow ++ later) [1 .. 9]
+            check DuckDB (oldRow ++ later) ([1 .. 4] ++ [6 .. 9])
+        , testCase "domain release shares the type namespace, not every pg_class name" $ do
+            let readDeps sql = do
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    pure (IntSet.toList deps)
+                later =
+                    [ "CREATE TYPE q AS ENUM('xyz');"
+                    , "CREATE TABLE b(y q);"
+                    , "INSERT INTO b VALUES ('xyz');"
+                    , "SELECT k,y FROM observed,b;"
+                    ]
+                prior =
+                    [ "CREATE DOMAIN q AS VARCHAR;"
+                    , "CREATE TABLE observed(k VARCHAR);"
+                    , "INSERT INTO observed VALUES(CAST('abc' AS q));"
+                    ]
+            forM_ ["DROP DOMAIN q;", "ALTER DOMAIN q RENAME TO saved;"] $ \statement ->
+                readDeps (prior ++ [statement] ++ later) >>= assertEqual "old domain name released" [1 .. 8]
+            readDeps
+                ( [ "CREATE SEQUENCE q;"
+                  , "CREATE TABLE observed(k INT);"
+                  , "INSERT INTO observed VALUES(pg_catalog.nextval('q'));"
+                  , "DROP SEQUENCE q;"
+                  ]
+                    ++ later
+                )
+                >>= assertEqual "a sequence is not a row type" ([1 .. 3] ++ [5 .. 8])
+        , testCase "DuckDB type release distinguishes main from an explicit catalog" $ do
+            let check spelling expected = do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TYPE memory.main.q AS ENUM('perm');"
+                                , "CREATE TEMP TYPE q AS ENUM('tmp');"
+                                , "CREATE TABLE observed(k VARCHAR);"
+                                , "INSERT INTO observed VALUES(CAST(CAST('tmp' AS q) AS VARCHAR));"
+                                , "DROP TYPE temp.q;"
+                                , "SELECT k, CAST('perm' AS " <> spelling <> ") FROM observed;"
+                                ]
+                    (_, graph, deps, _) <- parseAndSlice DuckDB sql 6
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "only the shadowed spelling requires DROP" expected (IntSet.toList deps)
+            forM_ ["q", "main.q"] $ \name -> check name [1 .. 6]
+            forM_ ["memory.q", "memory.main.q"] $ \name -> check name ([1 .. 4] ++ [6])
         , testCase "RESTRICT schema release excludes the owner but not its children" $ do
             forM_ [PostgreSQL, DuckDB] $ \dialect -> do
                 let check sql expected = do
