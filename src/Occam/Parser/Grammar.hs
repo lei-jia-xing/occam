@@ -274,6 +274,7 @@ data IndexGrammar = IndexGrammar
     , idxWherePredicate :: !Support
     , idxPrefixLength :: !Support
     , idxExpressionKeys :: !Support
+    , idxKeyCollation :: !Support
     , idxClickHouseTypeGranularity :: !Support
     }
     deriving (Eq, Ord, Show)
@@ -1086,6 +1087,7 @@ defaultBaseGrammar =
                 , idxWherePredicate = Unsupported
                 , idxPrefixLength = Unsupported
                 , idxExpressionKeys = Native
+                , idxKeyCollation = Unsupported
                 , idxClickHouseTypeGranularity = Unsupported
                 }
         , gramObjects =

@@ -2147,4 +2147,19 @@ parseIndexKeyPart = withLocated do
                     pure (L (locSpan call) (ExprCall call), Nothing)
                 _ -> pure (L (locSpan name) (ExprColumn name), Nothing)
         _ -> (,Nothing) <$> parseExpr
-    IndexKeyPart expr prefix <$> parseSortDirection <*> parseNullsOrder
+    -- The direct name/call paths above do not go through the Pratt loop.
+    -- Keep COLLATE inside the indexed expression, before ASC/DESC.
+    allowCollation <- allowSupport (idxKeyCollation . gramIndex)
+    key <- if allowCollation then collated expr else pure expr
+    IndexKeyPart key prefix <$> parseSortDirection <*> parseNullsOrder
+    where
+        collated lhs =
+            whenWord "COLLATE" collationName >>= \case
+                Nothing -> pure lhs
+                Just name -> collated (L (mergeSpan (locSpan lhs) (locSpan name)) (ExprCollate lhs name))
+        collationName = withLocated do
+            part <-
+                peekTok >>= \case
+                    Just (L sp (TokLiteral LitString raw)) -> advanceTok $> L sp (NamePart raw True)
+                    _ -> parseNamePart
+            pure (Name [part])

@@ -231,10 +231,16 @@ analyzeStatement ctx stmt =
             [ Core.ScopedBarrier Core.GlobalScope Core.ExternalCopyToBarrier Nothing
             | vsCteCopyTo visitor && not isPlainExplain
             ]
-        indexHintBarriers =
-            [ Core.ScopedBarrier (Core.RelationScope target) Core.UnknownIndexBarrier (Just "INDEXED BY")
-            | target <- dedupPreserve (reverse (vsIndexHints visitor))
+        indexBarriers =
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnknownIndexBarrier
+                (Just "unmodeled SQLite index collation")
+            | vsUnknownIndexCollation visitor
             ]
+                ++ [ Core.ScopedBarrier (Core.RelationScope target) Core.UnknownIndexBarrier (Just "INDEXED BY")
+                   | target <- dedupPreserve (reverse (vsIndexHints visitor))
+                   ]
         cteModifierBarriers =
             [ Core.ScopedBarrier
                 Core.GlobalScope
@@ -255,7 +261,7 @@ analyzeStatement ctx stmt =
                         ++ objectBarriers
                         ++ diagnosticsBarriers
                         ++ selectIntoOutsideBarriers
-                        ++ indexHintBarriers
+                        ++ indexBarriers
                         ++ cteModifierBarriers
                         ++ copyBarriers
                 , Core.factReadsSessionConfig = readsSessionConfig stmt || vsHasFunction visitor

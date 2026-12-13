@@ -1,6 +1,7 @@
 -- | Column-reference extraction helpers for expressions, upserts, and view lineage.
 module Occam.Frontend.Semantics.Expr (
     exprColumns,
+    hasUnknownSQLiteKeyCollation,
     exprTypeNames,
     conflictExprColumns,
     duplicateExprColumns,
@@ -211,6 +212,19 @@ duckDBSelector (AST.ExprCall (L _ fn))
     | isColumnsSelectorName (locValue (AST.functionName fn)) = Just StarAll
 duckDBSelector (AST.ExprLike _ _ (L _ lhs) _ _) = projectionStar DuckDB lhs
 duckDBSelector _ = Nothing
+
+{- | A SQLite key can require an application-provided collation even
+inside a grouped term. Do not assume one is registered.
+-}
+hasUnknownSQLiteKeyCollation :: AST.Expr -> Bool
+hasUnknownSQLiteKeyCollation expr =
+    unknown expr
+        || foldExprChildren (\child found -> found || hasUnknownSQLiteKeyCollation child) expr False
+    where
+        unknown (AST.ExprCollate _ (L _ (AST.Name [L _ part]))) =
+            T.toLower (unquoteNamePart part) `notElem` ["binary", "nocase", "rtrim"]
+        unknown AST.ExprCollate {} = True
+        unknown _ = False
 
 exprHasColumnsSelector :: AST.Expr -> Bool
 exprHasColumnsSelector e =

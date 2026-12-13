@@ -36,6 +36,7 @@ sqliteGrammar =
         , gramIndex =
             (gramIndex defaultBaseGrammar)
                 { idxWherePredicate = Native
+                , idxKeyCollation = Native
                 }
         , gramObjects =
             (gramObjects defaultBaseGrammar)
