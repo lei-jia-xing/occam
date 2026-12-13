@@ -1952,6 +1952,42 @@ sqliteSemanticTests =
             assertBool "no global fence" (not (graphHasGlobalBarrier graph) && IntSet.notMember 1 deps)
             assertBool "parent update retained" (IntSet.member 7 deps)
             forM_ [sql, sliced] (assertEqual "cascaded key" [[Number 42]] <=< execSqliteOrFail)
+        , testCase "a generated parent key propagates UPDATE effects, not unrelated assignments" $
+            forM_ ["VIRTUAL", "STORED"] $ \storage ->
+                forM_ [("CASCADE", 7), ("SET NULL", 0)] $ \(action, expected) -> do
+                    let sql =
+                            BSC.unlines
+                                [ "PRAGMA foreign_keys=ON;"
+                                , "CREATE TABLE p(a INT,spare INT,g INT AS (a+1) " <> storage <> " UNIQUE);"
+                                , "CREATE TABLE c(k INT REFERENCES p(g) ON UPDATE " <> action <> ");"
+                                , "INSERT INTO p(a,spare) VALUES(1,2);"
+                                , "INSERT INTO c VALUES(2);"
+                                , "UPDATE p SET a=6;"
+                                , "UPDATE p SET spare=99;"
+                                , "SELECT coalesce(k,0) FROM c;"
+                                ]
+                    (_, graph, deps, cut) <- parseAndSlice SQLite sql 8
+                    assertBool
+                        "only the generated-key write"
+                        (not (graphHasGlobalBarrier graph) && IntSet.member 6 deps && IntSet.notMember 7 deps)
+                    forM_ [sql, cut] (assertEqual "foreign key action" [[Number expected]] <=< execSqliteOrFail)
+        , testCase "stored writes follow rowid aliases and generated chains without changing UPDATE OF" $ do
+            let setup =
+                    [ "PRAGMA foreign_keys=ON;"
+                    , "CREATE TABLE p(a INTEGER PRIMARY KEY,b INT AS (a+1),g INT AS (b+1) STORED UNIQUE);"
+                    , "CREATE TABLE c(k INT REFERENCES p(g) ON UPDATE CASCADE);"
+                    , "CREATE TABLE log(k INT);"
+                    , "CREATE TRIGGER tr AFTER UPDATE OF g ON p BEGIN INSERT INTO log VALUES(9); END;"
+                    , "INSERT INTO p(a) VALUES(1);"
+                    , "INSERT INTO c VALUES(3);"
+                    , "UPDATE p SET rowid=6;"
+                    ]
+            forM_ [("SELECT k FROM c;", [[Number 8]], True), ("SELECT k FROM log;", [], False)] $ \(query, expected, keep) -> do
+                let sql = BSC.unlines (setup ++ [query])
+                (_, graph, deps, cut) <- parseAndSlice SQLite sql 9
+                assertBool "no barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual "literal trigger targets" keep (IntSet.member 8 deps)
+                forM_ [sql, cut] (assertEqual "native result" expected <=< execSqliteOrFail)
         , testCase "SQLite generated column sourced from INTEGER PRIMARY KEY keeps rowid writes" $ do
             let sql =
                     BSC.unlines

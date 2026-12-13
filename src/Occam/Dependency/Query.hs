@@ -7,6 +7,7 @@ module Occam.Dependency.Query (
     renameReleaseDeps,
     relationColumnWriteDeps,
     coupledWriteColumns,
+    storedWriteColumns,
     possibleRowidAliases,
     constraintColumnsOf,
     referencedParentColumns,
@@ -202,6 +203,25 @@ coupledWriteColumns session catalog key columns = expand (Set.fromList columns)
                     | Map.null inputs = Set.empty
                     | otherwise = foldMap (\col -> Map.findWithDefault Set.empty col inputs) current
                 expanded = Set.unions [current, next, generatedSources]
+
+{- | Stored values affected by an assignment. Unlike a read dependency,
+this goes from inputs to generated columns, never across independent
+values merely sharing a constraint. Keep the original SET list for
+syntactic tests such as SQLite UPDATE OF triggers.
+-}
+storedWriteColumns :: SessionState -> Catalog -> RelationState -> [Ident] -> Set Ident
+storedWriteColumns session catalog relation columns = expand (Set.fromList columns)
+    where
+        aliases = possibleRowidAliases session catalog relation
+        expand current
+            | next == current = current
+            | otherwise = expand next
+            where
+                withAliases
+                    | Set.disjoint aliases current = current
+                    | otherwise = Set.union aliases current
+                generated = Map.keysSet (Map.filter (not . Set.disjoint withAliases) (relGeneratedInputs relation))
+                next = Set.union withAliases generated
 
 {- | Unshadowed SQLite rowid names denote the same storage, with or without
 generated columns. The catalog does not retain the declared type, so keep a
@@ -640,17 +660,8 @@ uniqueColumnWriteDeps session catalog key relation probe
             -- index membership. Do not couple independent keys on reads.
             CheckChangedKeys columns ->
                 let aliases = possibleRowidAliases session catalog relation
-                    written = Set.fromList columns
-                    changed
-                        | Set.disjoint aliases written = written
-                        | otherwise = Set.union aliases written
-                    -- Scan ordinary groups once. Only a generated input
-                    -- can hide an affected source outside its key list.
-                    affected cols
-                        | null columns || any (`Set.member` changed) cols = True
-                        | any (`Map.member` relGeneratedInputs relation) cols =
-                            not (Set.disjoint changed (expand cols))
-                        | otherwise = False
+                    changed = storedWriteColumns session catalog relation columns
+                    affected cols = null columns || any (`Set.member` changed) cols
                  in expand (concat (filter affected (Set.toList aliases : groups)))
 
 -- | Transitive dependency edges required to perform a DML write on @key@.
