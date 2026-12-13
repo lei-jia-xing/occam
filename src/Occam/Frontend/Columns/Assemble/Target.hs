@@ -105,6 +105,7 @@ constraintTouches c col = case c of
 
 constraintIsOpaque :: Core.Constraint -> Bool
 constraintIsOpaque constraint = case constraint of
+    Core.IndexConstraint _ _ (Core.IndexNonUnique Core.OpaqueIndex) -> True
     Core.UsingIndexConstraint {} -> True
     Core.OtherConstraint _ -> True
     _ -> False
