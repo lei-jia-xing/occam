@@ -25,7 +25,7 @@ import Data.Char (isDigit)
 import Data.Functor (void, ($>))
 import Data.HashSet qualified as HashSet
 import Data.List.NonEmpty (NonEmpty (..))
-import Data.Maybe (fromMaybe, isJust, isNothing, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, maybeToList)
 import Occam.Frontend.AST.DML
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
@@ -369,6 +369,28 @@ parseUpdateFrom start mWith = do
         UpdateDeleteGeneral -> parseGeneralUpdate start mWith
         UpdateDeleteClickHouseLightweight -> parseClickHouseUpdate start mWith
 
+-- Without this prefix the modifier can become the table name and the
+-- actual target its alias. UPDATE takes at most one of each, in order.
+parseMySQLUpdateModifiers :: P [Located MutationModifier]
+parseMySQLUpdateModifiers = do
+    low <- whenWordTok "LOW_PRIORITY" \tok -> pure (L (locSpan tok) MutationLowPriority)
+    ignore <- whenWordTok "IGNORE" \tok -> pure (L (locSpan tok) MutationIgnore)
+    next <- currentHeadWord
+    when (maybe False (wordIn ["LOW_PRIORITY", "IGNORE"]) next) $
+        unexpectedHere "unexpected UPDATE modifier"
+    pure (catMaybes [low, ignore])
+
+-- Both MySQL and MariaDB accept repeated DELETE options in any order,
+-- before either FROM or a multi-table target list.
+parseMySQLDeleteModifiers :: P [Located MutationModifier]
+parseMySQLDeleteModifiers = evalContT do
+    onWordTok "LOW_PRIORITY" (cons MutationLowPriority)
+    onWordTok "QUICK" (cons DeleteQuick)
+    onWordTok "IGNORE" (cons MutationIgnore)
+    lift (pure [])
+    where
+        cons flag tok = (L (locSpan tok) flag :) <$> parseMySQLDeleteModifiers
+
 parseGeneralUpdate :: ByteSpan -> Maybe (Located WithClause) -> P (Located UpdateStmt)
 parseGeneralUpdate start mWith = do
     orAction <- whenWordTok "OR" \orTok -> do
@@ -380,6 +402,7 @@ parseGeneralUpdate start mWith = do
                     throwParse ParseUnsupported (locSpan tok) "only UPDATE OR IGNORE is modeled"
             lift (unexpectedHere "expected a SQLite UPDATE conflict action")
     multiTableUpdate <- allowSupport (dmlMultiTableUpdate . gramDml)
+    modifiers <- if multiTableUpdate then parseMySQLUpdateModifiers else pure []
     (only, targets) <-
         if multiTableUpdate
             then (False,) <$> parseFromClause
@@ -407,6 +430,7 @@ parseGeneralUpdate start mWith = do
         start
         UpdateStmt
             { updateWith = mWith
+            , updateModifiers = modifiers
             , updateOrAction = orAction
             , updateOnly = only
             , updateTargets = targets
@@ -500,6 +524,7 @@ parseDeleteHistory start mWith = do
 parseGeneralDelete :: ByteSpan -> Maybe (Located WithClause) -> P (Located DeleteStmt)
 parseGeneralDelete start mWith = do
     multiTableDelete <- allowSupport (dmlMultiTableDelete . gramDml)
+    modifiers <- if multiTableDelete then parseMySQLDeleteModifiers else pure []
     (only, includeDescendants, table, alias, targets, fromTables, usingClause) <-
         matchWordCI "FROM" >>= \case
             Just _ ->
@@ -563,6 +588,7 @@ parseGeneralDelete start mWith = do
         start
         DeleteStmt
             { deleteWith = mWith
+            , deleteModifiers = modifiers
             , deleteOnly = only
             , deleteIncludeDescendants = includeDescendants
             , deleteTargets = targets
@@ -613,6 +639,7 @@ parseClickHouseUpdate start mWith = do
     locatedSpanning start $
         UpdateStmt
             { updateWith = Nothing
+            , updateModifiers = []
             , updateOrAction = Nothing
             , updateOnly = False
             , updateTargets = FromClause [L (locSpan table) tr]
@@ -633,6 +660,7 @@ parseClickHouseDelete start mWith = do
     locatedSpanning start $
         DeleteStmt
             { deleteWith = Nothing
+            , deleteModifiers = []
             , deleteOnly = False
             , deleteIncludeDescendants = False
             , deleteTargets = []

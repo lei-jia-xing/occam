@@ -333,6 +333,8 @@ updateFacts ::
     Core.SemanticFacts
 updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
     let sqliteIgnore = Just AST.UpdateOrIgnore == (locValue <$> AST.updateOrAction upd)
+        mysqlIgnore = any ((== AST.MutationIgnore) . locValue) (AST.updateModifiers upd)
+        maySkip = sqliteIgnore || mysqlIgnore
         fromList = maybe [] (fromSources ctx) (AST.updateFrom upd)
         targetItems = AST.fromItems (AST.updateTargets upd)
         mPrimary = listToMaybe targetItems >>= tableFactorSource ctx . locValue
@@ -378,7 +380,7 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
             _ ->
                 let targetSpans = [tsSpan src | (src, _, _, _) <- attributed]
                     isAll =
-                        not sqliteIgnore
+                        not maySkip
                             && isNothing (AST.dmlFilterWhere (AST.updateFilter upd))
                             && isNothing (AST.updateFrom upd)
                             && length targetItems == 1
@@ -394,7 +396,8 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                     -- and partial indexes can therefore observe non-key writes.
                     ignoreReads ref onlyFlag =
                         let targetRow = Core.ReadFact ref Core.ReadData [] onlyFlag
-                         in [targetRow | sqliteIgnore, targetRow `notElem` readFacts]
+                         in [targetRow | maySkip, targetRow `notElem` readFacts]
+                                ++ [Core.ReadFact ref Core.ReadUniqueConflictKeys [] onlyFlag | mysqlIgnore]
                     writes =
                         [ Core.WriteDataOp
                             Core.DataWrite
@@ -482,9 +485,14 @@ deleteFacts analyzeStmt ctx visitor stmtSpan del baseFacts =
                     baseFacts
             _ ->
                 let readFacts = visitorReads visitor excluded Core.ReadData
-                    -- A row limit can leave earlier column writes observable.
+                    -- Even without WHERE, a join can have unmatched rows
+                    -- and DELETE IGNORE can leave protected parent rows.
                     delScope
-                        | isNothing (AST.dmlFilterWhere (AST.deleteFilter del)) && isNothing (AST.deleteLimit del) =
+                        | not (any ((== AST.MutationIgnore) . locValue) (AST.deleteModifiers del))
+                        , isNothing (AST.deleteFromTables del)
+                        , isNothing (AST.deleteUsing del)
+                        , isNothing (AST.dmlFilterWhere (AST.deleteFilter del))
+                        , isNothing (AST.deleteLimit del) =
                             Core.DeleteAllRows
                         | otherwise = Core.DeleteFilteredRows
                     writes =

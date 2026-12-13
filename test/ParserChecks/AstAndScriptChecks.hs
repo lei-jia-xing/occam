@@ -4653,6 +4653,27 @@ grammarGapTests =
                     ]
                     $ \prefix ->
                         assertRejected profile (prefix <> " t VALUES(7)")
+        , testCase "MySQL-family UPDATE and DELETE modifiers bind before the target list" $
+            forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                L _ (StatementUpdate (L _ upd)) <- parseSingleChecked profile "UPDATE LOW_PRIORITY IGNORE t SET p=7"
+                L _ (StatementDelete (L _ del)) <-
+                    parseSingleChecked profile "DELETE LOW_PRIORITY QUICK IGNORE FROM t"
+                assertEqual
+                    "UPDATE flags"
+                    [MutationLowPriority, MutationIgnore]
+                    (map locValue (updateModifiers upd))
+                assertEqual
+                    "DELETE flags"
+                    [MutationLowPriority, DeleteQuick, MutationIgnore]
+                    (map locValue (deleteModifiers del))
+                assertRejected profile "UPDATE IGNORE LOW_PRIORITY t SET p=7"
+                assertRejected profile "UPDATE IGNORE IGNORE t SET p=7"
+                L _ (StatementDelete (L _ repeated)) <-
+                    parseSingleChecked profile "DELETE QUICK IGNORE QUICK LOW_PRIORITY FROM t"
+                assertEqual
+                    "preserve repeated DELETE options in order"
+                    [DeleteQuick, MutationIgnore, DeleteQuick, MutationLowPriority]
+                    (map locValue (deleteModifiers repeated))
         , testCase "MySQL 8.0 INSERT ... VALUES (...) AS alias [(cols)] ON DUPLICATE KEY UPDATE" $ do
             stmt <-
                 parseSingleChecked
