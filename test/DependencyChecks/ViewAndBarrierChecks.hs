@@ -122,6 +122,30 @@ checks =
         check ["CREATE VIEW v AS SELECT a,s.b AS p FROM t;", "SELECT p FROM v;"] True
         check ["CREATE VIEW v AS SELECT a,s.b AS p FROM t;", "SELECT a FROM v;"] False
         check ["SELECT t.a FROM t;"] False
+        check ["SELECT s.b FROM t AS s;"] True
+        check ["CREATE VIEW v AS SELECT a,s,spare FROM t;", "SELECT q.a FROM v AS q;"] False
+        check
+            [ "CREATE VIEW v AS SELECT a,s,spare FROM t;"
+            , "CREATE VIEW w AS SELECT q.a FROM v AS q;"
+            , "SELECT a FROM w;"
+            ]
+            False
+        check ["UPDATE t AS s SET a=s.b;", "SELECT a FROM t;"] True
+        check
+            [ "CREATE VIEW v AS SELECT a,spare FROM t;"
+            , "CREATE VIEW w AS SELECT DISTINCT q.a FROM v AS q;"
+            , "SELECT a FROM w;"
+            ]
+            False
+        check ["CREATE VIEW w AS SELECT DISTINCT s.b AS x FROM t AS s;", "SELECT x FROM w;"] True
+        check ["CREATE VIEW v AS SELECT a,s.b AS p FROM t AS s;", "SELECT p FROM v;"] True
+        check ["CREATE VIEW v AS SELECT a,s.b AS p FROM t AS s;", "SELECT a FROM v;"] False
+        check
+            [ "CREATE TABLE u(k INT);"
+            , "INSERT INTO u VALUES(1);"
+            , "SELECT t.a FROM u AS s CROSS JOIN t WHERE s.b=42;"
+            ]
+            True
     , testCase "main.t sees a DuckDB temporary shadow but a SQLite permanent table" do
         let check dialect suffix expected = do
                 graph <-

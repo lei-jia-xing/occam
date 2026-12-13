@@ -1995,6 +1995,7 @@ duckdbSemanticTests =
                         ]
             forM_
                 [ ("SELECT a,s.n.b FROM t;", 5, [[Number 1, Number 42]])
+                , ("SELECT a FROM t AS s WHERE s.n.b=42;", 5, [[Number 1]])
                 , ("CREATE VIEW v AS SELECT a FROM t AS q WHERE q.s.n.b=42; SELECT a FROM v;", 6, [[Number 1]])
                 , ("CREATE TABLE v AS SELECT a,main.t.s.n.b AS p FROM t; SELECT p FROM v;", 6, [[Number 42]])
                 ]
@@ -2005,6 +2006,24 @@ duckdbSemanticTests =
                     assertBool "only the relevant writer" (IntSet.member 3 deps && IntSet.notMember 4 deps)
                     assertEqual "original" expected =<< execDuckOrFail sql
                     assertEqual "dependency slice" expected =<< execDuckOrFail sliceSql
+        , testCase "DuckDB can bind a STRUCT column even when its name is a relation alias" $ do
+            let prefix =
+                    "CREATE TABLE t(a INT,s STRUCT(b INT),spare INT); INSERT INTO t VALUES (1,{'b':2},3); UPDATE t SET s={'b':42}; UPDATE t SET spare=4;"
+            forM_
+                [ ("SELECT s.b FROM t AS s;", 5, 42)
+                , ("CREATE VIEW w AS SELECT DISTINCT s.b AS x FROM t AS s; SELECT x FROM w;", 6, 42)
+                , ("CREATE VIEW v AS SELECT a,s.b AS p FROM t AS s;SELECT p FROM v;", 6, 42)
+                ,
+                    ( "CREATE TABLE u(k INT);INSERT INTO u VALUES(1);CREATE VIEW v AS SELECT t.a FROM u AS s CROSS JOIN t WHERE s.b=42;SELECT a FROM v;"
+                    , 8
+                    , 1
+                    )
+                ]
+                \(suffix, root, expected) -> do
+                    let sql = prefix <> suffix
+                    (_, _, deps, sliced) <- parseAndSlice DuckDB sql root
+                    assertBool "only the relevant writer" (IntSet.member 3 deps && IntSet.notMember 4 deps)
+                    forM_ [sql, sliced] (assertEqual "STRUCT field" [[Number expected]] <=< execDuckOrFail)
         , testCase "DuckDB FILTER without WHERE retains predicate-only writes in aggregates and windows" $ do
             let prefix =
                     BSC.unlines

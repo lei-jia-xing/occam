@@ -154,7 +154,12 @@ extractViewLineage ctx query mExplicitCols visitor excluded
                         | (ref, usage) <- relations
                         , relationQualifierMatches ref usage qual colScope (vsAliases visitor)
                         ]
-                 in if (null qual && Set.member colIdent aliases) || null matches then Nothing else Just matches
+                    fields
+                        | ctxDialect ctx == DuckDB = duckFieldCandidates visitor relations colScope qual
+                        | otherwise = []
+                 in if (null qual && Set.member colIdent aliases) || null matches
+                        then Nothing
+                        else Just (matches ++ fields)
             [] -> Nothing
 
         collectCondParts sc = do

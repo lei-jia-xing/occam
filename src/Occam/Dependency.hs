@@ -54,6 +54,7 @@ import Occam.Dependency.Define (
  )
 import Occam.Dependency.Drop (processDrop)
 import Occam.Dependency.Enforcement (cascadeWrites)
+import Occam.Dependency.Query (fieldReadDeps)
 import Occam.Dependency.Rename (processRename)
 import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
@@ -246,6 +247,7 @@ step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActi
             ReadOp _ -> False
             ReadTypeOp _ -> False
             ReadCatalogOp -> False
+            ReadFieldOp _ -> False
             _ -> True
         !fastDeps = IntSet.fromDistinctAscList (map unStatementId (Set.toAscList deps))
         edges' = IntMap.insert (unStatementId sid) fastDeps edges
@@ -292,6 +294,7 @@ processOp scan sid op =
         DefineStatisticsOp definition -> processDefineStatistics sid definition
         DefineSchemaOp definition -> processDefineSchema sid definition
         ReadOp readFact -> modify' (`processRead` readFact)
+        ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
         ReadTypeOp typeRef -> processReadType sid typeRef
         WriteDataOp write -> processDataWrite sid write

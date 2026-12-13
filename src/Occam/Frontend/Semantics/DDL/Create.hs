@@ -86,6 +86,7 @@ import Occam.Frontend.Semantics.Query (
     extractViewLineage,
     queryOutputColumns,
     runAnalysisVisitor,
+    visitorFieldCandidates,
     visitorReads,
     visitorTypeNames,
     visitorViewSources,
@@ -710,6 +711,7 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                         , Core.viewDuckDBTableSample = vsDuckDBTableSample visitor
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
+                        , Core.viewFieldCandidates = visitorFieldCandidates visitor excluded
                         , Core.viewIfNotExists = AST.createViewIfNotExists cv
                         , Core.viewOrReplace = AST.createOrReplace createStmt
                         , Core.viewColumnLineage = lineage

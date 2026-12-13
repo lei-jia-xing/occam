@@ -19,6 +19,7 @@ module Occam.Dependency.Query (
     childrenOf,
     partitionChildrenOf,
     viewSourceRequirements,
+    fieldReadDeps,
     viewSourcesBound,
     storedViewSourceKeys,
     relationReadDeps,
@@ -366,8 +367,11 @@ resolvedViewUnresolvedSources session catalog viewIsTemp relation
 conservativeViewReqs ::
     SessionState -> Catalog -> Bool -> RelationState -> Map.Map RelationKey (Maybe (Set Ident))
 conservativeViewReqs session catalog viewIsTemp relation =
-    Set.foldl' insertWildcard fromReads allSourceKeys
+    -- Preserve wildcard inputs. A field candidate can add a column
+    -- only when the current binding does not rule it out.
+    addViewColumns session catalog viewIsTemp relation wholeReads (relFieldCandidates relation)
     where
+        wholeReads = Set.foldl' insertWildcard fromReads allSourceKeys
         colsOf readFact
             | null (readColumns readFact) = Nothing
             | otherwise = Just (Set.fromList (readColumns readFact))
@@ -385,6 +389,24 @@ conservativeViewReqs session catalog viewIsTemp relation =
             | Map.member k m = m
             | otherwise = Map.insert k Nothing m
 
+fieldReadDeps :: SessionState -> Catalog -> SourceColumn -> Set StatementId
+fieldReadDeps session catalog field =
+    Set.unions
+        [ relationReadDeps session catalog key ReadData [sourceColumnName field] False
+        | key <- resolveRelationKeys session catalog (sourceColumnRelation field)
+        , sourceColumnAvailable catalog key field
+        ]
+
+-- A possible STRUCT name must not widen a fully known view to all
+-- columns just because the qualifier is absent from that view.
+sourceColumnAvailable :: Catalog -> RelationKey -> SourceColumn -> Bool
+sourceColumnAvailable catalog key (FieldCandidate _ column)
+    | Just rel <- lookupRelation catalog key
+    , not (relOpaqueLike rel)
+    , not (Set.null (relColumns rel)) =
+        Set.member column (relColumns rel)
+sourceColumnAvailable _ _ _ = True
+
 buildLineageReqs ::
     SessionState ->
     Catalog ->
@@ -393,7 +415,13 @@ buildLineageReqs ::
     [SourceColumn] ->
     Map.Map RelationKey (Maybe (Set Ident))
 buildLineageReqs session catalog viewIsTemp relation collectedSCs =
-    foldl' addSourceCol initMap (collectedSCs ++ relConditionColumns relation)
+    addViewColumns
+        session
+        catalog
+        viewIsTemp
+        relation
+        initMap
+        (collectedSCs ++ relConditionColumns relation)
     where
         baseMap = Map.fromList [(sourceKey, Just Set.empty) | sourceKey <- Set.toList (relSources relation)]
         unresolvedBase =
@@ -402,8 +430,22 @@ buildLineageReqs session catalog viewIsTemp relation collectedSCs =
                 | sourceKey <- resolvedViewUnresolvedSources session catalog viewIsTemp relation
                 ]
         initMap = baseMap `Map.union` unresolvedBase
+
+addViewColumns ::
+    SessionState ->
+    Catalog ->
+    Bool ->
+    RelationState ->
+    Map.Map RelationKey (Maybe (Set Ident)) ->
+    [SourceColumn] ->
+    Map.Map RelationKey (Maybe (Set Ident))
+addViewColumns session catalog viewIsTemp relation = foldl' addSourceCol
+    where
         addSourceCol m sc =
-            let keys = storedViewSourceKeys session catalog viewIsTemp relation (sourceColumnRelation sc)
+            let keys =
+                    filter
+                        (\k -> sourceColumnAvailable catalog k sc)
+                        (storedViewSourceKeys session catalog viewIsTemp relation (sourceColumnRelation sc))
                 col = sourceColumnName sc
              in foldl' (\acc k -> Map.insertWith combineViewReq k (Just (Set.singleton col)) acc) m keys
 

@@ -50,6 +50,7 @@ import Occam.Core.Schema (
     SchemaDef,
     SequenceDef,
     SequenceWrite,
+    SourceColumn,
     StatisticsDef,
     TableDef,
     TriggerRef,
@@ -150,6 +151,7 @@ data CatalogOp
     | DefineSchemaOp !SchemaDef
     | ReadOp !ReadFact
     | ReadCatalogOp
+    | ReadFieldOp !SourceColumn
     | ReadTypeOp !TypeRefOp
     | WriteDataOp !DataWrite
     | PurgeMariaDBHistoryOp !NameRef ![ReadFact]

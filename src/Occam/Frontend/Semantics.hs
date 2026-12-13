@@ -72,6 +72,7 @@ import Occam.Frontend.Semantics.Query (
     relIsCte,
     runAnalysisVisitor,
     selectIntoDefinition,
+    visitorFieldCandidates,
     visitorReads,
     visitorTypeNames,
  )
@@ -292,7 +293,11 @@ analyzeStatement ctx stmt =
             | shouldEmitVisitorTypeOps stmt
             , nm <- visitorTypeNames visitor
             ]
-        dedupedOps = dedupSequenceWrites (Core.factOps factsWithBody) ++ visitorTypeOps
+        -- Views carry these candidates in their deferred source reads.
+        fieldReads = case stmt of
+            AST.StatementCreate (L _ create) | AST.CreateViewObject _ <- locValue (AST.createObject create) -> []
+            _ -> map Core.ReadFieldOp (visitorFieldCandidates visitor [])
+        dedupedOps = fieldReads ++ dedupSequenceWrites (Core.factOps factsWithBody) ++ visitorTypeOps
         -- A view or trigger may read the catalog after later statements
         -- have changed it. The one-way edge for a direct query is not
         -- enough for these deferred reads.

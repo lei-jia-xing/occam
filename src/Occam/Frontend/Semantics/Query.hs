@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.Query (
     TableSource (..),
     runAnalysisVisitor,
     visitorRelations,
+    visitorFieldCandidates,
     visitorReads,
     visitorViewSources,
     visitorTypeNames,

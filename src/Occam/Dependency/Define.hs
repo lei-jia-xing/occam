@@ -415,6 +415,7 @@ processDefineView sid definition =
                     , relSources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
                     , relUnresolvedSources = unresolved
                     , relSourceReads = sourceReads
+                    , relFieldCandidates = viewFieldCandidates definition
                     , relColumnLineage = columnLineage
                     , relConditionColumns = conditionColumns
                     }
