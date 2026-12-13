@@ -93,7 +93,9 @@ tests :: TestTree
 tests =
     testGroup
         "Multi-engine semantic alignment"
-        [ viewNameTests
+        [ catalogSourceTests
+        , catalogHistoryTests
+        , viewNameTests
         , viewOperandTests
         , viewBoundTests
         , viewKeyTests
@@ -341,6 +343,64 @@ windowFrameExclusionNativeTest dialect execute =
     where
         rules = [("CURRENT ROW", [2, 2, 2]), ("GROUP", [1, 1, 2]), ("TIES", [2, 2, 3]), ("NO OTHERS", [3, 3, 3])]
         rows = map (pure . Number)
+
+catalogSourceTests :: TestTree
+catalogSourceTests =
+    testCase "system catalogs can read DDL through unrelated relation names" $
+        forM_
+            [ (SQLite, "main.sqlite_schema", "name")
+            , (DuckDB, "duckdb_tables", "table_name")
+            , (PostgreSQL, "pg_class", "relname")
+            , (PostgreSQL, "pg_catalog.pg_class", "relname")
+            , (MySQL, "INFORMATION_SCHEMA.TABLES", "TABLE_NAME")
+            , (MariaDB, "information_schema.tables", "table_name")
+            , (ClickHouse, "system.tables", "name")
+            ]
+            \(dialect, source, col) -> do
+                let setup =
+                        if dialect == ClickHouse
+                            then "CREATE TABLE occ_probe(k Int32) ENGINE=Memory;"
+                            else "CREATE TABLE occ_probe(k INT);"
+                    query = "SELECT count(*) FROM " <> source <> " WHERE " <> col <> "='occ_probe';"
+                    sql = setup <> query
+                (parsed, graph, deps, sliced) <- parseAndSlice dialect sql 2
+                assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertBool (BSC.unpack query) (not (graphHasGlobalBarrier graph) && IntSet.member 1 deps)
+                when (dialect == SQLite) $
+                    forM_ [sql, sliced] (assertEqual "catalog result" [[Number 1]] <=< execSqliteOrFail)
+                (_, _, observed, _) <- parseAndSlice dialect ("SELECT 9;" <> sql) 3
+                assertEqual "catalog reads do not pin ordinary SELECT" (IntSet.fromList [2, 3]) observed
+                (_, _, later, _) <- parseAndSlice dialect (sql <> "SELECT 8;") 3
+                assertEqual "later ordinary SELECT stays independent" (IntSet.singleton 3) later
+                let alias = BSC.takeWhileEnd (/= '.') source
+                    shadow = "WITH " <> alias <> " AS (SELECT 7 AS k) SELECT k FROM " <> alias <> ";"
+                (_, shadowGraph, shadowDeps, _) <- parseAndSlice dialect (setup <> shadow) 2
+                assertBool
+                    "a CTE is not a catalog scan"
+                    (not (graphHasGlobalBarrier shadowGraph) && IntSet.notMember 1 shadowDeps)
+
+catalogHistoryTests :: TestTree
+catalogHistoryTests =
+    testCase "catalog visibility includes rollback, writes and deferred view reads" $ do
+        let setup = "CREATE TABLE occ_probe(k INT);"
+            observation = "SELECT count(*) FROM sqlite_schema WHERE name='occ_probe';"
+            sql = setup <> "BEGIN;DROP TABLE occ_probe;ROLLBACK;" <> observation
+            deferred =
+                "CREATE VIEW v AS SELECT name FROM sqlite_schema;"
+                    <> setup
+                    <> "SELECT count(*) FROM v WHERE name='occ_probe';"
+        forM_ [(sql, 5), (deferred, 3)] \(script, root) -> do
+            (_, _, deps, sliced) <- parseAndSlice SQLite script root
+            assertEqual "visibility history" (IntSet.fromList [1 .. root]) deps
+            forM_ [script, sliced] (assertEqual "catalog result" [[Number 1]] <=< execSqliteOrFail)
+        (_, _, writes, _) <-
+            parseAndSlice
+                DuckDB
+                ( setup
+                    <> "INSERT INTO occ_probe VALUES(42);SELECT estimated_size FROM duckdb_tables WHERE table_name='occ_probe';"
+                )
+                3
+        assertBool "catalog row counts depend on writes" (IntSet.member 2 writes)
 
 viewNameTests :: TestTree
 viewNameTests =

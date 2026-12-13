@@ -256,6 +256,7 @@ data ScanState = ScanState
     , scanTouchers :: !(Map BarrierKey (Set StatementId))
     , scanSchemaTouchersByLast :: !(Map Ident (Map Name (Set StatementId)))
     , scanSchemaTouchersEmpty :: !(Set StatementId)
+    , scanCatalogChanges :: !(Set StatementId)
     , scanPriorStatements :: !(Set StatementId)
     }
 
@@ -274,6 +275,7 @@ initialScanState initSession =
                 , scanTouchers = Map.empty
                 , scanSchemaTouchersByLast = Map.empty
                 , scanSchemaTouchersEmpty = Set.empty
+                , scanCatalogChanges = Set.empty
                 , scanPriorStatements = Set.empty
                 }
      in if sessAutocommit session

@@ -149,6 +149,7 @@ data CatalogOp
     | DefineStatisticsOp !StatisticsDef
     | DefineSchemaOp !SchemaDef
     | ReadOp !ReadFact
+    | ReadCatalogOp
     | ReadTypeOp !TypeRefOp
     | WriteDataOp !DataWrite
     | PurgeMariaDBHistoryOp !NameRef ![ReadFact]
