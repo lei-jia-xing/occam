@@ -15,7 +15,6 @@ module Occam.Frontend.Semantics.Expr (
     queryHasColumnsSelector,
 ) where
 
-import Control.Monad (foldM)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, mapMaybe)
 import Data.Set qualified as Set
@@ -127,7 +126,7 @@ duplicateExprColumns ctx root mRowAlias =
 collectExprColParts :: AnalysisContext -> AST.Expr -> Maybe [[AST.NamePart]]
 collectExprColParts ctx = fmap reverse . go []
     where
-        go acc = \case
+        go acc expr = case expr of
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
                 [L _ part] | isNiladicBuiltinName ctx part -> Just acc
                 L _ first : _ | isVariableIdent first -> Nothing
@@ -139,45 +138,39 @@ collectExprColParts ctx = fmap reverse . go []
             AST.ExprCharsetString {} -> Just acc
             AST.ExprNull -> Just acc
             AST.ExprBoolean _ -> Just acc
-            AST.ExprUnary _ (L _ e) -> go acc e
-            AST.ExprBinary _ (L _ l) (L _ r) -> go acc l >>= (`go` r)
-            AST.ExprParen (L _ e) -> go acc e
-            AST.ExprCast style (L _ e) _
+            AST.ExprUnary {} -> descend
+            AST.ExprBinary {} -> descend
+            AST.ExprParen {} -> descend
+            AST.ExprCast style _ _
                 | style `elem` [AST.CastFunction, AST.CastDoubleColon, AST.CastTryFunction, AST.CastTreat] ->
-                    go acc e
-            AST.ExprCollate (L _ e) _ -> go acc e
-            AST.ExprInterval (L _ e) _ -> go acc e
-            AST.ExprIsNormalized _ _ (L _ e) -> go acc e
-            AST.ExprIsNull _ (L _ e) -> go acc e
-            AST.ExprIsTrue _ (L _ e) -> go acc e
-            AST.ExprIsFalse _ (L _ e) -> go acc e
-            AST.ExprIsUnknown _ (L _ e) -> go acc e
-            AST.ExprBetween _ (L _ e) (L _ l) (L _ h) -> go acc e >>= (`go` l) >>= (`go` h)
-            AST.ExprInList _ (L _ e) xs -> go acc e >>= \a1 -> foldM (\a (L _ x) -> go a x) a1 xs
-            AST.ExprCase (AST.CaseExpr mOp whens mElse) -> do
-                a1 <- maybe (Just acc) (go acc . locValue) mOp
-                a2 <- foldM (\a (L _ c, L _ r) -> go a c >>= (`go` r)) a1 whens
-                maybe (Just a2) (go a2 . locValue) mElse
+                    descend
+            AST.ExprCollate {} -> descend
+            AST.ExprInterval {} -> descend
+            AST.ExprIsNormalized {} -> descend
+            AST.ExprIsNull {} -> descend
+            AST.ExprIsTrue {} -> descend
+            AST.ExprIsFalse {} -> descend
+            AST.ExprIsUnknown {} -> descend
+            AST.ExprBetween {} -> descend
+            AST.ExprInList {} -> descend
+            AST.ExprCase {} -> descend
             AST.ExprCall (L _ fn)
                 | Nothing <- AST.functionOver fn
-                , Nothing <- AST.functionFilter fn ->
-                    foldM visitArg acc (AST.functionParamArgs fn ++ AST.functionArgs fn)
-                where
-                    visitArg a (L _ arg) = case arg of
-                        AST.FunctionArgExpr (L _ e) -> go a e
-                        AST.FunctionArgNamed _ (L _ e) -> go a e
-                        AST.FunctionArgVariadic (L _ e) -> go a e
-                        AST.FunctionArgNulls (L _ e) _ -> go a e
-                        AST.FunctionArgStar -> Nothing
+                , Nothing <- AST.functionFilter fn
+                , all ((/= AST.FunctionArgStar) . locValue) (AST.functionParamArgs fn ++ AST.functionArgs fn) ->
+                    descend
             AST.ExprSpecialFunc sc
                 | Nothing <- AST.specialFuncOver sc
                 , Nothing <- AST.specialFuncFilter sc ->
-                    foldM (\a (L _ e) -> go a e) acc (AST.specialFuncExprs sc)
-                        >>= \a1 -> foldM (\a (L _ oi) -> go a (locValue (AST.orderExpr oi))) a1 (AST.specialFuncOrderBy sc)
-            AST.ExprLike _ likeOp (L _ e) (L _ pat) _
-                | likeOp `elem` [AST.LikeLike, AST.LikeILike] ->
-                    go acc e >>= (`go` pat)
+                    descend
+            AST.ExprLike _ likeOp _ _ _
+                | likeOp `elem` [AST.LikeLike, AST.LikeILike] -> descend
             _ -> Nothing
+            where
+                -- Share the operand walk, including aggregate ORDER BY,
+                -- WITHIN GROUP and LIKE ESCAPE. Only descend through the
+                -- supported shapes above, never through another query scope.
+                descend = foldExprChildren (\child cols -> cols >>= (`go` child)) expr (Just acc)
 
 -- | The source of a projection star, not an arbitrary star inside a call.
 data ProjectionStar = StarAll | StarQualified AST.Name | StarComposite
