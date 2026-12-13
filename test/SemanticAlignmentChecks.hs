@@ -315,6 +315,33 @@ windowFrameExclusionNativeTest dialect execute =
         rules = [("CURRENT ROW", [2, 2, 2]), ("GROUP", [1, 1, 2]), ("TIES", [2, 2, 3]), ("NO OTHERS", [3, 3, 3])]
         rows = map (pure . Number)
 
+conflictReturningTests :: SQLDialect -> Maybe (ByteString -> IO [[Value]]) -> TestTree
+conflictReturningTests dialect execute =
+    testCase "conflict UPDATE RETURNING can observe stored columns outside the assignment list" $
+        forM_ cases $ \(stmt, returnsStored, expected) -> do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE noise(x INT);"
+                        , "CREATE TABLE t(k INT PRIMARY KEY DEFAULT 4,p INT DEFAULT 9,q INT DEFAULT 0);"
+                        , "INSERT INTO t VALUES(1,11,5);"
+                        , "UPDATE t SET k=4;"
+                        , "UPDATE t SET q=88;"
+                        , stmt <> " RETURNING p,q;"
+                        ]
+            (_, graph, deps, sliced) <- parseAndSlice dialect sql 6
+            assertBool "not a global fence" (not (graphHasGlobalBarrier graph) && IntSet.notMember 1 deps)
+            assertEqual (BSC.unpack stmt) returnsStored (IntSet.member 5 deps)
+            forM_ execute $ \run ->
+                forM_ [sql, sliced] (assertEqual (BSC.unpack stmt) expected <=< run)
+    where
+        updated = [[Number 7, Number 88]]
+        cases =
+            [ ("INSERT INTO t(p) VALUES(7) ON CONFLICT(k) DO UPDATE SET p=excluded.p", True, updated)
+            , ("INSERT INTO t(p) VALUES(7) ON CONFLICT DO NOTHING", False, [])
+            , ("INSERT INTO t(k,p) VALUES(8,7)", False, [[Number 7, Number 0]])
+            ]
+                ++ [("INSERT OR REPLACE INTO t(p) VALUES(7)", True, updated) | dialect == DuckDB]
+
 sqliteIgnoreConflictKeyTests :: TestTree
 sqliteIgnoreConflictKeyTests =
     testGroup
@@ -790,6 +817,7 @@ sqliteSemanticTests =
     testGroup
         "SQLite 3 live semantic alignment"
         [ windowFrameExclusionNativeTest SQLite execSqliteOrFail
+        , conflictReturningTests SQLite (Just execSqliteOrFail)
         , sqliteIgnoreConflictKeyTests
         , sqliteUpdateIgnoreTests
         , sqliteLeftRightJoinTests
@@ -1441,7 +1469,8 @@ duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
         "DuckDB 2.0.1 live semantic alignment"
-        [ testCase "DuckDB INSERT OR keeps the key update and omitted stored values" $
+        [ conflictReturningTests DuckDB (Just execDuckOrFail)
+        , testCase "DuckDB INSERT OR keeps the key update and omitted stored values" $
             forM_ [("IGNORE", 9), ("REPLACE", 7)] $ \(action, expected) -> do
                 let sql =
                         BSC.unlines
@@ -2198,7 +2227,8 @@ postgresSemanticTests :: TestTree
 postgresSemanticTests =
     testGroup
         "PostgreSQL 18 semantic alignment"
-        [ testCase "PostgreSQL targetless, named and expression arbiters retain key writes"
+        [ conflictReturningTests PostgreSQL Nothing
+        , testCase "PostgreSQL targetless, named and expression arbiters retain key writes"
             $ forM_
                 [ ("", "CREATE TABLE noise(x INT);")
                 , (" ON CONSTRAINT pk", "CREATE TABLE noise(x INT);")
