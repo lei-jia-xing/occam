@@ -24,6 +24,7 @@ module Occam.Frontend.Context (
     canonicalIdentWith,
     canonicalIdentText,
     isVariableIdent,
+    isColumnsSelectorName,
     isUserVariableIdent,
     nameParts,
     namePartsWith,
@@ -57,7 +58,7 @@ import Occam.Core.Schema qualified as Core
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
-import Occam.Frontend.Lexer (SpannedToken)
+import Occam.Frontend.Lexer (SpannedToken, asciiEqCI)
 import Occam.Frontend.Span (
     ByteSpan (..),
     Located (..),
@@ -305,6 +306,11 @@ canonicalIdentText ctx cls part =
 isVariableIdent :: AST.NamePart -> Bool
 isVariableIdent (AST.NamePart raw quoted) =
     not quoted && BS.isPrefixOf "@" raw
+
+-- | DuckDB's COLUMNS syntax is not a quoted or schema-qualified function.
+isColumnsSelectorName :: AST.Name -> Bool
+isColumnsSelectorName (AST.Name [L _ (AST.NamePart raw False)]) = asciiEqCI "COLUMNS" raw
+isColumnsSelectorName _ = False
 
 -- | True if @part@ is an unquoted user-defined variable (@@\@name@@, not @\@\@sys@ or bare @\@@).
 isUserVariableIdent :: AST.NamePart -> Bool

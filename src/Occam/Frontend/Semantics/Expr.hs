@@ -6,6 +6,8 @@ module Occam.Frontend.Semantics.Expr (
     duplicateExprColumns,
     collectExprColParts,
     queryHasNestedQualifiedStar,
+    exprHasColumnsSelector,
+    queryHasColumnsSelector,
 ) where
 
 import Control.Monad (foldM)
@@ -20,6 +22,7 @@ import Occam.Frontend.Context (
     AnalysisContext (..),
     IdentifierClass (..),
     canonicalIdent,
+    isColumnsSelectorName,
     isVariableIdent,
     unquoteNamePart,
  )
@@ -168,6 +171,15 @@ collectExprColParts ctx = fmap reverse . go []
                 | likeOp `elem` [AST.LikeLike, AST.LikeILike] ->
                     go acc e >>= (`go` pat)
             _ -> Nothing
+
+-- | A selector can expand even when nested in a scalar expression or aggregate.
+exprHasColumnsSelector :: AST.Expr -> Bool
+exprHasColumnsSelector (AST.ExprCall (L _ fn))
+    | isColumnsSelectorName (locValue (AST.functionName fn)) = True
+exprHasColumnsSelector e = foldExprChildren (\child found -> found || exprHasColumnsSelector child) e False
+
+queryHasColumnsSelector :: AST.Query -> Bool
+queryHasColumnsSelector q = foldQueryExprs (\e found -> found || exprHasColumnsSelector e) q False
 
 {- | Does a query use @t.*@ as part of a value expression, not merely as the
 root of a projection item? Such uses are not ordinary projection stars.

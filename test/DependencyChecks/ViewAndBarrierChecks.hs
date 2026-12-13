@@ -58,6 +58,26 @@ checks =
             , ("WITH u AS (TABLE t) TABLE u;", [3])
             , ("CREATE TABLE copied AS TABLE t;", [3])
             ]
+    , testCase "DuckDB COLUMNS reads are not narrowed to explicit columns or zipped to view aliases" do
+        let check statements expected = do
+                graph <-
+                    analyzeParsed DuckDB $
+                        BSC.unlines $
+                            [ "CREATE TABLE t(a INT, b INT);"
+                            , "INSERT INTO t VALUES (1, 2);"
+                            , "UPDATE t SET b=42;"
+                            , "CREATE TABLE noise(n INT);"
+                            ]
+                                ++ statements
+                let deps = backwardSlice (StatementId (4 + length statements)) graph
+                assertEqual (show statements) expected (has (StatementId 3) deps)
+                assertBool "no global barrier" (not (has (StatementId 4) deps))
+        check ["SELECT a, COLUMNS(*) FROM t;"] True
+        check ["SELECT a, COLUMNS(['b']) FROM t;"] True
+        check ["SELECT a, COLUMNS(t.* RENAME (b AS renamed)) FROM t;"] True
+        check ["CREATE VIEW v(x,y) AS SELECT COLUMNS(*),a FROM t;", "SELECT y FROM v;"] True
+        check ["CREATE VIEW v AS SELECT a FROM t WHERE COLUMNS(*)<10;", "SELECT a FROM v;"] True
+        check ["SELECT a, count(*) FROM t GROUP BY a;"] False
     , testCase "a nested writer binds siblings, not an identically named table" do
         let scriptWith table dialect statement =
                 analyzeParsed dialect $

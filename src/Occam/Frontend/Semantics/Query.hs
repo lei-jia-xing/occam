@@ -73,6 +73,7 @@ import Occam.Frontend.Context (
     IdentifierClass (..),
     canonicalIdent,
     canonicalIdentText,
+    isColumnsSelectorName,
     isVariableIdent,
     nameParts,
     relationFromParts,
@@ -1053,6 +1054,13 @@ visitLocatedExpr (L sp expr) = do
                             canonicalIdentText ctx (if idx + 1 < n then IdentRelation else IdentColumn) p
                         folded = zipWith foldPart [0 ..] parts
                     modify' (\s -> s {vsColumns = (folded, scopeIdx) : vsColumns s})
+            -- Even list and regex selectors can read columns not mentioned
+            -- by any ordinary expression. Do not narrow this scope to those
+            -- explicit reads; still visit selector arguments below.
+            AST.ExprCall (L _ fn)
+                | ctxDialect ctx == DuckDB
+                , isColumnsSelectorName (locValue (AST.functionName fn)) ->
+                    modify' (\s -> s {vsWholeRows = WholeRowProjection [] scopeIdx : vsWholeRows s})
             AST.ExprQualifiedStar (L _ name)
                 | ctxDialect ctx == PostgreSQL ->
                     recordQualifiedWholeRow WholeRowComposite ctx scopeIdx name
