@@ -635,8 +635,9 @@ processDefineIndex sid raw = do
             _ -> modify' ambiguousMutation
 
 -- SQLite resolves the owner before testing the name, but a known
--- duplicate need not bind its replacement key expressions. A fresh
--- unique index may fail on existing rows. Do not infer uniqueness.
+-- duplicate need not bind replacement columns. SQLite still parses
+-- the entire declaration before skipping: only direct keys have had
+-- their syntax checked. A fresh unique build can fail on existing rows.
 knownConditionalIndex :: SessionState -> Catalog -> IndexDef -> [RelationKey] -> IndexKey -> Bool
 knownConditionalIndex session catalog def [table] key@(NamedIndexKey name@(Name [db, part]))
     | db `elem` [Ident "main", Ident "temp"]
@@ -645,11 +646,11 @@ knownConditionalIndex session catalog def [table] key@(NamedIndexKey name@(Name 
     , isJust (relDefinition owner)
     , relKind owner == TableRelation
     , not (Set.null (relColumns owner))
+    , indexShape def == PlainIndex
+    , not (null (indexColumns def))
     , Map.notMember (indexRelationKey session name) (catalogRelations catalog) =
         isJust (Map.lookup key (catalogIndexes catalog) >>= indexDefinition)
-            || ( indexShape def == PlainIndex
-                    && not (null (indexColumns def))
-                    && all (`Set.member` relColumns owner) (indexColumns def)
+            || ( all (`Set.member` relColumns owner) (indexColumns def)
                     && not (relFromQuery owner)
                     && (not (indexUnique def) || Set.null (relDataWrites owner))
                )

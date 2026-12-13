@@ -2629,6 +2629,8 @@ sqliteSemanticTests =
         , testCase "SQLite conditional indexes preserve invalid owners, collisions, keys and duplicate data" $ do
             forM_
                 [ ("CREATE INDEX ix ON t(k);", "ix ON missing(k)")
+                , ("CREATE INDEX ix ON t(k);", "ix ON t((k + TABLE))")
+                , ("CREATE INDEX ix ON t(k);", "ix ON t(k) WHERE k > TABLE")
                 , ("CREATE INDEX ix ON t(k); CREATE VIEW v AS SELECT k FROM t;", "ix ON v(k)")
                 , ("CREATE TABLE ix(a INT);", "ix ON t(k)")
                 , ("CREATE VIEW ix AS SELECT 1;", "ix ON t(k)")

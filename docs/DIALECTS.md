@@ -144,9 +144,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **Schema release**: cascading schema drops release the tracked schema and its member names. A later creation of the same schema retains the drop, and a previously shadowed name can become visible again. An unqualified temporary object is not a member just because its name matches the schema. MySQL and MariaDB temporary tables belong to the session even when their names are database-qualified.
 - **SQLite conditional indexes**: CREATE INDEX IF NOT EXISTS checks the
   table before skipping an existing index in its database. An existing
-  index keeps its original owner, keys and uniqueness. For a new index,
-  unknown inputs, CTAS targets, expression or partial keys and uniqueness checks on
-  existing rows keep a conservative fence.
+  index keeps its original owner, keys and uniqueness. Expression keys
+  and partial predicates stay fenced even for a duplicate: SQLite parses
+  them before skipping. A new index also fences on unknown inputs,
+  CTAS targets or uniqueness checks on existing rows.
 - **SQLite shared names**: tables, views and indexes share names within
   one database. A surviving snapshot may retain an old definition, so
   keep the drop or rename that freed a reused name. Main and temporary
