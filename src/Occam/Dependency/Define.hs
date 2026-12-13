@@ -95,6 +95,8 @@ import Occam.Dependency.Query (
     domainStateDeps,
     hasUnresolvedForeignKeyDefinition,
     installConstraints,
+    ownedReleaseDeps,
+    postgresOccupantDeps,
     relationAllDeps,
     relationReadDeps,
     relationTargetDeps,
@@ -442,8 +444,9 @@ processDefineTable sid definition =
                         eval2
                 | otherwise = eval2
             checkBeforeSkip = any ((== LikeKeySnapshot CheckLikeSourceFirst) . likePolicy) (tableLike definition)
-         in if tableIfNotExists definition && isJust existing
-                then if checkBeforeSkip then eval3 else eval2
+            occupant = postgresOccupantDeps session catalog key
+         in if tableIfNotExists definition && (isJust existing || not (Set.null occupant))
+                then addDeps occupant (if checkBeforeSkip then eval3 else eval2)
                 else
                     let installed =
                             modifyCatalog
@@ -530,8 +533,9 @@ processDefineView sid definition =
                     , relColumnLineage = columnLineage
                     , relConditionColumns = conditionColumns
                     }
-         in if viewIfNotExists definition && isJust existing
-                then eval2
+            occupant = postgresOccupantDeps session catalog key
+         in if viewIfNotExists definition && (isJust existing || not (Set.null occupant))
+                then addDeps occupant eval2
                 else eval2 {evalCatalog = insertRelation key relation (clearRelationObjects key catalog)}
 
 -- | Collect view-source barriers after the definition's read dependencies.
@@ -594,9 +598,6 @@ unresolvedSqliteOwner session catalog keys =
     sessDefaultRelationSchema session == Just SQLiteMain
         && all (`Map.notMember` catalogRelations catalog) keys
 
-ownedReleaseDeps :: Catalog -> OwnedKey -> Set StatementId
-ownedReleaseDeps catalog key = maybe Set.empty Set.singleton (Map.lookup key (catalogOwnedReleases catalog))
-
 installDefinedIndex ::
     StatementId -> IndexDef -> Catalog -> [RelationKey] -> Set StatementId -> IndexKey -> State Eval ()
 installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
@@ -617,7 +618,7 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                         ( Set.unions
                             [ tableDeps
                             , existingDeps
-                            , ownedReleaseDeps catalog (OwnedIndex indexKey)
+                            , ownedReleaseDeps (evalSession current) catalog (OwnedIndex indexKey)
                             , objectSchemaDeps (evalSession current) catalog ownerName
                             ]
                         )
@@ -799,7 +800,7 @@ installDefinedTrigger sid definition catalog tableKeys triggerKey =
             ownerName = case triggerKey of
                 NamedTriggerKey name -> name
                 TableTriggerKey table _ -> relationKeyName table
-            release = ownedReleaseDeps catalog (OwnedTrigger triggerKey)
+            release = ownedReleaseDeps (evalSession current) catalog (OwnedTrigger triggerKey)
             current1 =
                 addDeps
                     (Set.unions [existingDeps, release, objectSchemaDeps (evalSession current) catalog ownerName])
@@ -874,10 +875,11 @@ processDefineSequence sid definition =
                     (sequenceTransactional definition)
             -- A skipped definition does not restart the sequence. Unbound
             -- calls can also create a placeholder, not proof of existence.
+            occupant = postgresOccupantDeps session catalog (RelationKey (sequenceKeyTemp key) (sequenceKeyName key))
             install
                 | sequenceIfNotExists definition
-                , Just _ <- existing >>= sequenceDefinition =
-                    id
+                , isJust (existing >>= sequenceDefinition) || not (Set.null occupant) =
+                    addDeps occupant
                 | otherwise = modifyCatalog (#catalogSequences %~ Map.insert key state)
          in eval
                 & addTouches (sequenceTouchKeys key)
@@ -885,7 +887,7 @@ processDefineSequence sid definition =
                     ( Set.unions
                         [ existingDeps
                         , objectSchemaDeps session catalog (sequenceKeyName key)
-                        , ownedReleaseDeps catalog (OwnedSequence key)
+                        , ownedReleaseDeps session catalog (OwnedSequence key)
                         ]
                     )
                 & install

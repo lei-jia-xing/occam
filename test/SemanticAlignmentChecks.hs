@@ -113,6 +113,76 @@ tests =
         , mysqlFamilyExecutableCommentTests
         , mysqlFamilyTriggerHeaderTests
         , mysqlFamilyPipesModeTests
+        , testCase "PostgreSQL pg_class names are shared across object kinds, not schemas" $ do
+            let check prefix suffix release expected = do
+                    let sql = prefix ++ [release, "CREATE TABLE noise(i int);"] ++ suffix
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual
+                        "only a competing or shadowing name requires its release"
+                        expected
+                        (IntSet.member (length prefix + 1) deps)
+                    assertBool "unrelated DDL remains removable" (IntSet.notMember (length prefix + 2) deps)
+                readOld kind =
+                    [ "CREATE " <> kind <> "TABLE q(i INT);"
+                    , "INSERT INTO q VALUES (3);"
+                    , "CREATE TABLE observed(k INT);"
+                    , "INSERT INTO observed SELECT i FROM q;"
+                    ]
+                newSeq kind =
+                    [ "CREATE " <> kind <> "SEQUENCE IF NOT EXISTS q START 11;"
+                    , "SELECT k,pg_catalog.nextval('q') FROM observed;"
+                    ]
+                oldSeq kind =
+                    [ "CREATE " <> kind <> "SEQUENCE q START 3;"
+                    , "CREATE TABLE observed(k INT);"
+                    , "INSERT INTO observed VALUES(pg_catalog.nextval('q'));"
+                    ]
+                newTable kind =
+                    [ "CREATE " <> kind <> "TABLE q(i INT);"
+                    , "INSERT INTO q VALUES(11);"
+                    , "SELECT k,i FROM observed,q;"
+                    ]
+            forM_ ["", "TEMP "] $ \kind -> do
+                forM_ ["DROP TABLE q;", "ALTER TABLE q RENAME TO backup;"] $ \release ->
+                    check (readOld kind) (newSeq kind) release True
+                check (oldSeq kind) (newTable kind) "DROP SEQUENCE q;" True
+                check
+                    (readOld kind ++ ["CREATE " <> kind <> "SEQUENCE IF NOT EXISTS q START 9;"])
+                    (newSeq kind)
+                    "DROP TABLE q;"
+                    True
+                check
+                    (oldSeq kind ++ ["CREATE " <> kind <> "TABLE IF NOT EXISTS q(x INT);"])
+                    (newTable kind)
+                    "DROP SEQUENCE q;"
+                    True
+                check
+                    (oldSeq kind)
+                    [ "CREATE " <> kind <> "TABLE t(i INT);"
+                    , "CREATE UNIQUE INDEX q ON t(i);"
+                    , "INSERT INTO t VALUES(11),(11) ON CONFLICT DO NOTHING;"
+                    , "SELECT k,i FROM observed,t;"
+                    ]
+                    "DROP SEQUENCE q;"
+                    True
+            check (readOld "TEMP ") (newSeq "") "DROP TABLE q;" True
+            check
+                (readOld "TEMP ")
+                [ "CREATE SEQUENCE public.q START 11;"
+                , "SELECT k,pg_catalog.nextval('public.q') FROM observed;"
+                ]
+                "DROP TABLE q;"
+                False
+            check (oldSeq "TEMP ") (newTable "") "DROP SEQUENCE q;" True
+            check
+                (oldSeq "TEMP ")
+                [ "CREATE TABLE public.q(i INT);"
+                , "INSERT INTO public.q VALUES(11);"
+                , "SELECT k,i FROM observed,public.q;"
+                ]
+                "DROP SEQUENCE q;"
+                False
         , testCase "a skipped conditional sequence definition preserves the next value" $ do
             forM_ [(PostgreSQL, "pg_catalog.nextval('q')"), (DuckDB, "nextval('q')")] $ \(dialect, call) ->
                 forM_ ["", "TEMP "] $ \temp -> do
