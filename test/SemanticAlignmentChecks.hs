@@ -2304,6 +2304,48 @@ postgresSemanticTests =
         "PostgreSQL 18 semantic alignment"
         [ updateReturningTests PostgreSQL Nothing
         , conflictReturningTests PostgreSQL Nothing
+        , testCase "PostgreSQL row values and RETURNING aliases retain the right stored fields"
+            $ forM_
+                [ ("SELECT t FROM t WHERE k=1;", True, False)
+                , ("SELECT (r).q FROM t AS r WHERE k=1;", True, False)
+                , ("UPDATE t SET p=7 RETURNING OLD.q,NEW.q;", True, False)
+                , ("UPDATE t SET p=7 RETURNING WITH (OLD AS before) before, NEW;", True, False)
+                , ("UPDATE t SET p=7 RETURNING WITH (NEW AS n) n.p, OLD.p;", False, False)
+                , ("UPDATE t SET p=7 FROM s AS old WHERE k=j RETURNING old.q;", False, True)
+                , ("UPDATE t SET p=7 FROM s WHERE k=j RETURNING WITH (OLD AS o) o.q;", True, False)
+                , ("UPDATE t SET p=7 RETURNING (SELECT old.q FROM s AS old WHERE j=1);", False, True)
+                ]
+            $ \(stmt, keepsTarget, keepsSource) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE noise(x INT);"
+                            , "CREATE TABLE t(k INT,p INT,q INT);"
+                            , "INSERT INTO t VALUES(1,9,5);"
+                            , "UPDATE t SET q=88;"
+                            , "CREATE TABLE s(j INT,q INT);"
+                            , "INSERT INTO s VALUES(1,0);"
+                            , "UPDATE s SET q=66;"
+                            , stmt
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph) && IntSet.notMember 1 deps)
+                assertEqual
+                    (BSC.unpack stmt)
+                    (keepsTarget, keepsSource)
+                    (IntSet.member 4 deps, IntSet.member 7 deps)
+        , testCase "PostgreSQL views keep composite fields beyond a scalar predicate" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(k INT, q INT);"
+                        , "INSERT INTO t VALUES(1,5);"
+                        , "UPDATE t SET q=88;"
+                        , "CREATE VIEW v AS SELECT r AS rec FROM t AS r WHERE k=1;"
+                        , "SELECT (rec).q FROM v;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+            assertBool
+                "retain stored q without a global fence"
+                (not (graphHasGlobalBarrier graph) && IntSet.member 3 deps)
         , testCase "PostgreSQL targetless, named and expression arbiters retain key writes"
             $ forM_
                 [ ("", "CREATE TABLE noise(x INT);")

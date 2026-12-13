@@ -84,7 +84,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
     , -- Subtotals can synthesize keys. Aliases and ordinal keys can also hide
       -- reads from the plain view-lineage extractor; keep all recorded reads.
       not (maybe False (AST.groupByHasModifiers . locValue) (AST.selectGrouping sc))
-    , null (duckdbStructRows visitor)
+    , null (compositeValueRows visitor)
     , not (null (AST.selectItems sc))
     , all (isJust . selectItemNonStarExpr ctx . locValue) (AST.selectItems sc) =
         let outputNames = case mExplicitCols of

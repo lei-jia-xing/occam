@@ -1,7 +1,7 @@
 -- | Relation resolution and visitor-state accessors for query analysis.
 module Occam.Frontend.Semantics.Query.Relations (
     addUnmodeledBarriers,
-    duckdbStructRows,
+    compositeValueRows,
     hasColumnAliases,
     hasUnmodeledRelation,
     inputReadMode,
@@ -105,19 +105,22 @@ relationQualifierMatches relation usage qualifier colScope aliases = case qualif
         Just (aliasScope, AliasRelation target) ->
             aliasScope == relScope usage
                 && target == map Core.identText (Core.nameParts (Core.nameRefName relation))
+        -- A nested subquery may also introduce a physical table named
+        -- old or new without an explicit alias. Keep that read too.
+        Just (_, AliasReturning target) -> relSpan usage == target || unaliased single
         Just (aliasScope, AliasGroup groupSpan) -> relationInGroup aliasScope groupSpan usage
         Just (_, AliasOpaque) -> False
-        Nothing ->
-            isNothing (relAlias usage)
-                && relationVisible (relScope usage) (relFactor usage) colScope aliases
-                && (Core.identText <$> listToMaybe (reverse (Core.nameParts (Core.nameRefName relation))))
-                    == Just single
+        Nothing -> unaliased single
     _ ->
         isNothing (relAlias usage)
             && relationVisible (relScope usage) (relFactor usage) colScope aliases
             && (qualifier == parts || writeTargetMayMatch)
     where
         parts = map Core.identText (Core.nameParts (Core.nameRefName relation))
+        unaliased single =
+            isNothing (relAlias usage)
+                && relationVisible (relScope usage) (relFactor usage) colScope aliases
+                && listToMaybe (reverse parts) == Just single
         -- A qualified column can name the physical target reached through
         -- search_path. Keep that possible read without retargeting the write.
         writeTargetMayMatch = relBinding usage == PostgreSQLWriteTarget && parts `isSuffixOf` qualifier
@@ -143,10 +146,6 @@ relationWholeRow relation usage wholeRows aliases = any matches wholeRows
                             -- Without a bound source, keep the existing
                             -- conservative composite read of this scope.
                             Just (aliasScope, AliasOpaque) -> relScope usage == aliasScope
-                            -- RETURNING aliases name a target in a parent scope.
-                            Just (_, AliasRelation target) ->
-                                target == map Core.identText (Core.nameParts (Core.nameRefName relation))
-                                    && relationVisible (relScope usage) (relFactor usage) scope aliases
                             _ -> False
                         _ ->
                             -- Search-path binding can resolve FROM t to
@@ -159,7 +158,7 @@ relationWholeRow relation usage wholeRows aliases = any matches wholeRows
 {- | DuckDB can dereference a STRUCT where no input binds the entire
 qualifier. In @t.s.x@, for example, @s@ can be the column of @t@.
 Expand only the read candidates: adding @t@ to the visited expressions
-would incorrectly make it a whole-row projection in 'duckdbStructRows'.
+would incorrectly make it a whole-row projection in 'compositeValueRows'.
 -}
 visitorColumnReads :: VisitorState -> [([Text], Int)]
 visitorColumnReads st
@@ -234,18 +233,23 @@ addUnmodeledBarriers st excluded barriers =
            ]
         ++ [Core.ScopedBarrier Core.GlobalScope Core.DuckDBSampleOrderBarrier Nothing | vsDuckDBTableSample st]
 
-{- | DuckDB can project a whole-row struct using a relation name or alias.
-Keep the potential whole-row read as well as any same-named column read.
+{- | DuckDB structs and PostgreSQL composite rows can be referenced by
+relation name or alias. Keep a possible same-named column read too.
 -}
-duckdbStructRows :: VisitorState -> [WholeRowUse]
-duckdbStructRows st
-    | ctxDialect (vsContext st) /= DuckDB = []
+compositeValueRows :: VisitorState -> [WholeRowUse]
+compositeValueRows st
+    | dialect `notElem` [DuckDB, PostgreSQL] = []
     | otherwise = aliasRows ++ relationRows
     where
+        dialect = ctxDialect (vsContext st)
         aliasRows =
             [ WholeRowProjection [name] scope
             | ([name], scope) <- vsColumns st
-            , Just (_, AliasRelation _) <- [resolveAlias name scope (vsAliases st)]
+            , Just (_, target) <- [resolveAlias name scope (vsAliases st)]
+            , case target of
+                AliasRelation _ -> True
+                AliasReturning _ -> True
+                _ -> False
             ]
         relationRows =
             [ WholeRowSource (relSpan usage)
@@ -253,13 +257,14 @@ duckdbStructRows st
             , isNothing (relAlias usage)
             , let tableName = map Core.identText (Core.nameParts (Core.nameRefName ref))
             , (parts, scope) <- vsColumns st
+            , dialect == DuckDB || length parts == 1
             , lastPart parts == lastPart tableName
             , relationVisible (relScope usage) (relFactor usage) scope (vsAliases st)
             ]
         lastPart = listToMaybe . reverse
 
 visitorWholeRows :: VisitorState -> [WholeRowUse]
-visitorWholeRows st = recorded ++ duckdbStructRows st ++ grouped ++ unresolved
+visitorWholeRows st = recorded ++ compositeValueRows st ++ grouped ++ unresolved
     where
         recorded = vsWholeRows st
         relations = visitorRelations st []

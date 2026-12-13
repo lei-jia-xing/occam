@@ -370,27 +370,43 @@ visitReturning target aliases items = do
             Just (StarQualified _) | ctxDialect ctx == DuckDB -> recordTarget
             -- PostgreSQL qualified stars are visited as expressions below.
             _ -> pure ()
-    if null aliases
-        then visitItems
-        else do
-            parent <- currentAliasScope
-            existing <- gets vsAliases
-            let scope = Seq.length existing
-                entry = AliasScope (Just parent) [] Nothing Nothing 0
-                targetParts = nameParts ctx IdentRelation . locValue =<< target
-            modify'
-                (\s -> s {vsAliases = existing Seq.|> entry, vsAliasScopeStack = scope : vsAliasScopeStack s})
-            forM_ aliases \(L _ alias) -> do
-                let name = case alias of
-                        AST.ReturningOld n -> n
-                        AST.ReturningNew n -> n
-                recordAlias (AST.Alias name [] Nothing) (map Core.identText <$> targetParts)
-            visitItems
-            modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
+    case (ctxDialect ctx, target) of
+        (PostgreSQL, Just (L sp _))
+            | nested == 0 ->
+                withReturningImages ctx sp aliases visitItems
+        _ -> visitItems
     where
         recordTarget = forM_ target \(L sp _) ->
             modify' (\s -> s {vsWholeRows = WholeRowSource sp : vsWholeRows s})
         visitItems = traverse_ (visitLocatedExpr . AST.selectItemExpr . locValue) items
+
+-- PostgreSQL only exposes row images within RETURNING. Explicit names
+-- replace the corresponding default. Existing bindings hide defaults.
+withReturningImages ::
+    AnalysisContext -> ByteSpan -> [Located AST.ReturningAlias] -> VisitM () -> VisitM ()
+withReturningImages ctx sp aliases action = do
+    parent <- currentAliasScope
+    existing <- gets vsAliases
+    relations <- gets vsRelations
+    let bound name =
+            isJust (resolveAlias name parent existing)
+                || or
+                    [ relationQualifierMatches ref u [name] parent existing
+                    | u <- relations
+                    , relScope u == parent
+                    , Just ref <- [relName u]
+                    ]
+        image name [] = [name | not (bound name)]
+        image _ (n : _) = [canonicalIdentText ctx IdentRelation (locValue n)]
+        old = image "old" [n | L _ (AST.ReturningOld n) <- aliases]
+        new = image "new" [n | L _ (AST.ReturningNew n) <- aliases]
+        scope = Seq.length existing
+        bindings = [(name, AliasReturning sp) | name <- old ++ new]
+        entry = AliasScope (Just parent) bindings Nothing Nothing 0
+    modify'
+        (\s -> s {vsAliases = existing Seq.|> entry, vsAliasScopeStack = scope : vsAliasScopeStack s})
+    action
+    modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
 
 visitCreate :: AST.CreateStmt -> VisitM ()
 visitCreate cr = case locValue (AST.createObject cr) of

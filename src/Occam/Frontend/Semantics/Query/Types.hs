@@ -42,11 +42,12 @@ data CteScope = CteScope
     }
     deriving (Eq, Show)
 
-{- | A named relation, the output of a grouped FROM item, or an alias whose
-source is visited independently (for example, a derived query).
+{- | A named relation, a RETURNING row image tied to its target span, a
+grouped FROM item, or an independently visited source (e.g. a derived query).
 -}
 data AliasTarget
     = AliasRelation ![Text]
+    | AliasReturning !ByteSpan
     | AliasGroup !ByteSpan
     | AliasOpaque
     deriving (Eq, Show)
