@@ -1026,6 +1026,56 @@ sqliteSemanticTests =
             assertBool "old source update excluded" (not (IntSet.member 5 deps))
             assertEqual "original result" [[Number 8]] =<< execSqliteOrFail sql
             assertEqual "slice result" [[Number 8]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite rowid storage aliases work both ways without generated columns"
+            $ forM_
+                [ ("id INTEGER PRIMARY KEY,p INT", "rowid", "id", True, 42)
+                , ("id INTEGER PRIMARY KEY,p INT", "id", "_rowid_", True, 42)
+                , ("id INT,p INT", "_rowid_", "oid", True, 42)
+                , ("id INTEGER PRIMARY KEY,rowid INT", "rowid", "oid", False, 1)
+                , ("id INTEGER PRIMARY KEY,rowid INT", "_rowid_", "rowid", False, 7)
+                ]
+            $ \(cols, written, projected, kept, value) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE noise(x INT);"
+                            , "CREATE TABLE t(" <> cols <> ");"
+                            , "INSERT INTO t VALUES(1,7);"
+                            , "UPDATE t SET " <> written <> "=42;"
+                            , "SELECT " <> projected <> " FROM t;"
+                            ]
+                (_, graph, deps, sliced) <- parseAndSlice SQLite sql 5
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph) && IntSet.notMember 1 deps)
+                assertEqual (BSC.unpack sql) kept (IntSet.member 4 deps)
+                forM_ [sql, sliced] (assertEqual (BSC.unpack sql) [[Number value]] <=< execSqliteOrFail)
+        , testCase "SQLite INSERT RETURNING can observe a prior change of maximum rowid" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(p INT);"
+                        , "INSERT INTO t VALUES(1);"
+                        , "UPDATE t SET rowid=42;"
+                        , "UPDATE t SET p=19;"
+                        , "INSERT INTO t VALUES(3) RETURNING rowid;"
+                        ]
+            (_, graph, deps, sliced) <- parseAndSlice SQLite sql 5
+            assertBool "retain the changed rowid" (IntSet.member 3 deps)
+            assertBool "not a whole-row read" (not (graphHasGlobalBarrier graph) && IntSet.notMember 4 deps)
+            forM_ [sql, sliced] (assertEqual "next rowid" [[Number 43]] <=< execSqliteOrFail)
+        , testCase "SQLite ON UPDATE CASCADE follows rowid storage, not SET spelling" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE noise(x INT);"
+                        , "PRAGMA foreign_keys=ON;"
+                        , "CREATE TABLE t(id INTEGER PRIMARY KEY);"
+                        , "CREATE TABLE ch(pid INT REFERENCES t(id) ON UPDATE CASCADE);"
+                        , "INSERT INTO t VALUES(1);"
+                        , "INSERT INTO ch VALUES(1);"
+                        , "UPDATE t SET oid=42;"
+                        , "SELECT pid FROM ch;"
+                        ]
+            (_, graph, deps, sliced) <- parseAndSlice SQLite sql 8
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph) && IntSet.notMember 1 deps)
+            assertBool "parent update retained" (IntSet.member 7 deps)
+            forM_ [sql, sliced] (assertEqual "cascaded key" [[Number 42]] <=< execSqliteOrFail)
         , testCase "SQLite generated column sourced from INTEGER PRIMARY KEY keeps rowid writes" $ do
             let sql =
                     BSC.unlines

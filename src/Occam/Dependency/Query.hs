@@ -3,7 +3,7 @@ module Occam.Dependency.Query (
     relationDefinitionDeps,
     relationColumnWriteDeps,
     coupledWriteColumns,
-    generatedRowidNames,
+    possibleRowidAliases,
     constraintColumnsOf,
     referencedParentColumns,
     relationIndexDeps,
@@ -109,11 +109,10 @@ relationColumnWriteDeps ::
     SessionState -> Catalog -> RelationKey -> RelationState -> [Ident] -> Set StatementId
 relationColumnWriteDeps session catalog key relation columns
     | null columns = Set.unions (Map.elems (relColumnWrites relation))
-    | otherwise =
-        Set.unions
-            [ Map.findWithDefault Set.empty column (relColumnWrites relation)
-            | column <- Set.toList (coupledWriteColumns session catalog key columns)
-            ]
+    | otherwise = columnWritesFor relation (coupledWriteColumns session catalog key columns)
+
+columnWritesFor :: RelationState -> Set Ident -> Set StatementId
+columnWritesFor relation = foldMap (\column -> Map.findWithDefault Set.empty column (relColumnWrites relation))
 
 -- | Expand column dependencies through constraints and directed generated inputs.
 coupledWriteColumns :: SessionState -> Catalog -> RelationKey -> [Ident] -> Set Ident
@@ -126,15 +125,11 @@ coupledWriteColumns session catalog key columns = expand (Set.fromList columns)
             | constraintKey <- Set.toList (relConstraints relation)
             , Just state <- [Map.lookup constraintKey (catalogConstraints catalog)]
             ]
-        candidates = map Set.fromList (localSets ++ coupledForeignKeyColumnSets session catalog key)
+        candidates =
+            [aliases | not (Set.null aliases)]
+                ++ map Set.fromList (localSets ++ coupledForeignKeyColumnSets session catalog key)
+        aliases = possibleRowidAliases session catalog relation
         inputs = relGeneratedInputs relation
-        primaryColumns =
-            Set.fromList
-                [ col
-                | constraintKey <- Set.toList (relConstraints relation)
-                , Just state <- [Map.lookup constraintKey (catalogConstraints catalog)]
-                , PrimaryKeyConstraint _ [col] <- [constraintValue state]
-                ]
         expand current
             | expanded == current = current
             | otherwise = expand expanded
@@ -148,22 +143,26 @@ coupledWriteColumns session catalog key columns = expand (Set.fromList columns)
                 generatedSources
                     | Map.null inputs = Set.empty
                     | otherwise = foldMap (\col -> Map.findWithDefault Set.empty col inputs) current
-                rowidSources
-                    | Map.null inputs || Set.disjoint current primaryColumns = Set.empty
-                    | otherwise = generatedRowidNames session relation
-                expanded = Set.unions [current, next, generatedSources, rowidSources]
+                expanded = Set.unions [current, next, generatedSources]
 
-{- | Potential SQLite rowid spellings for tables with tracked generated inputs.
-An ordinary declared column shadows each corresponding spelling. A single
-declared primary key can alias the rowid, so retain such writes for reads
-depending on that key without attributing UPDATE OF to a different column.
+{- | Unshadowed SQLite rowid names denote the same storage, with or without
+generated columns. The catalog does not retain the declared type, so keep a
+single-column primary key as a possible INTEGER alias. This is a dependency
+group, not a rewrite of the SET names seen by UPDATE OF triggers.
 -}
-generatedRowidNames :: SessionState -> RelationState -> Set Ident
-generatedRowidNames session relation
-    | Just SQLiteMain <- sessDefaultRelationSchema session
-    , not (Map.null (relGeneratedInputs relation)) =
-        sqliteRowidNames relation
+possibleRowidAliases :: SessionState -> Catalog -> RelationState -> Set Ident
+possibleRowidAliases session catalog relation
+    | Just SQLiteMain <- sessDefaultRelationSchema session =
+        sqliteRowidNames relation `Set.union` primaryColumns
     | otherwise = Set.empty
+    where
+        primaryColumns =
+            Set.fromList
+                [ col
+                | constraintKey <- Set.toList (relConstraints relation)
+                , Just state <- [Map.lookup constraintKey (catalogConstraints catalog)]
+                , PrimaryKeyConstraint _ [col] <- [constraintValue state]
+                ]
 
 -- Declared columns hide the corresponding implicit SQLite rowid names.
 sqliteRowidNames :: RelationState -> Set Ident
@@ -543,7 +542,12 @@ writeKindDataDeps ::
     SessionState -> Catalog -> RelationKey -> RelationState -> WriteKind -> [Ident] -> Set StatementId
 writeKindDataDeps session catalog key relation kind columns = case kind of
     TruncateWrite {} -> Set.empty
-    InsertWrite _ -> relCardinalityWrites relation
+    -- SQLite can allocate the next rowid from the existing maximum,
+    -- including when the input supplies NULL. RETURNING, later inserts
+    -- and triggers can observe it before any SELECT reads the table.
+    InsertWrite _ ->
+        relCardinalityWrites relation
+            `Set.union` columnWritesFor relation (possibleRowidAliases session catalog relation)
     DeleteWrite DeleteAllRows -> relCardinalityWrites relation
     DeleteWrite _ ->
         relCardinalityWrites relation
