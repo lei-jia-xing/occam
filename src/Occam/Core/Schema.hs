@@ -577,6 +577,7 @@ data ColumnAlteration
     = ReplaceColumnType
     | ReplaceColumnDefault
     | AddColumnIdentity
+    | SetColumnStatistics !(Maybe Int)
     | ReplaceColumnDefinition !ColumnDef
     | OtherColumnAlteration
     deriving (Eq, Show)

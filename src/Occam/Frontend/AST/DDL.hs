@@ -681,6 +681,7 @@ data AlterColumnAction
     = AlterSetDefault !(Located Expr)
     | AlterDropDefault
     | AlterSetNotNull
+    | AlterSetStatistics !(Maybe Int)
     | AlterDropNotNull
     | AlterType !(Located TypeName) !(Maybe (Located Expr))
     | AlterAddIdentity !Bool ![Located TableOption]

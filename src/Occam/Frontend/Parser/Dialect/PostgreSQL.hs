@@ -96,6 +96,7 @@ postgresqlGrammar =
                 , alterTableOwnerTo = ParseOnly
                 , alterTableSetLogged = ParseOnly
                 , alterTableRls = ParseOnly
+                , alterColumnStatistics = Native
                 , alterColumnGeneratedIdentity = Native
                 , alterColumnOptions = ParseOnly
                 , alterColumnTypeUsing = Native

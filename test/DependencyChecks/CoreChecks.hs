@@ -32,6 +32,7 @@ import Occam.Core (
     BarrierScope (..),
     BeginPolicy (..),
     CatalogOp (..),
+    ColumnAlteration (SetColumnStatistics),
     ColumnDef (..),
     ColumnDefault (NoColumnDefault),
     ConflictAction (..),
@@ -383,6 +384,65 @@ checks =
         check "src" "SELECT k FROM src;" True
         check "src" "" False
         check "t" "" False
+    , testCase "PostgreSQL column statistics are targeted schema changes" $ do
+        forM_
+            [("DEFAULT", Nothing), ("-1", Just (-1)), ("+42", Just 42), ("0", Just 0), ("10001", Just 10001)]
+            $ \(token, target) -> do
+                graph <-
+                    analyzeParsed
+                        PostgreSQL
+                        ( BSC.unlines
+                            [ "CREATE TABLE noise(k INT);"
+                            , "CREATE TABLE t(k INT, v INT);"
+                            , "ALTER TABLE t ALTER COLUMN k SET STATISTICS " <> token <> ";"
+                            , "SELECT v FROM t;"
+                            ]
+                        )
+                let deps = backwardSlice (StatementId 4) graph
+                assertBool "known column" (not (graphHasGlobalBarrier graph))
+                assertBool
+                    "prune noise but keep targeted metadata"
+                    (not (has (StatementId 1) deps) && has (StatementId 3) deps)
+                assertEqual
+                    "statistics target"
+                    [SetColumnStatistics target]
+                    [ effect
+                    | AlterTableOp op <- opsFor (StatementId 3) graph
+                    , AlterColumn (Ident "k") _ [] False effect <- alterTableChanges op
+                    ]
+    , testCase "PostgreSQL invalid column statistics retain the failing ALTER" $ do
+        forM_
+            [ "t ALTER k SET STATISTICS -2"
+            , "t ALTER missing SET STATISTICS 1"
+            , "v ALTER k SET STATISTICS DEFAULT"
+            ]
+            $ \action -> do
+                graph <-
+                    analyzeParsed
+                        PostgreSQL
+                        ("CREATE TABLE t(k INT); CREATE VIEW v AS SELECT k FROM t; ALTER TABLE " <> action <> "; SELECT 42;")
+                assertBool (show action) (graphHasGlobalBarrier graph)
+    , testCase "PostgreSQL virtual column statistics can fail even for constant expressions" $ do
+        forM_ ["1", "v+1"] $ \expression -> do
+            graph <-
+                analyzeParsed
+                    PostgreSQL
+                    ( BSC.unlines
+                        [ "CREATE TABLE t(v INT,k INT GENERATED ALWAYS AS (" <> expression <> ") VIRTUAL);"
+                        , "ALTER TABLE t ALTER k SET STATISTICS DEFAULT;"
+                        , "SELECT 42;"
+                        ]
+                    )
+            assertBool "do not erase the failing ALTER" (graphHasGlobalBarrier graph)
+    , testCase "PostgreSQL column statistics use a dialect-specific integer production" $ do
+        let rejected dialect value = do
+                parsed <-
+                    parseSQL (defaultParseOptions dialect) ("ALTER TABLE t ALTER k SET STATISTICS " <> value <> ";")
+                case parsed of
+                    Right result | [unit] <- parsedUnits result -> assertBool (show (dialect, value)) (isJust (unitParseError unit))
+                    _ -> assertFailure (show value)
+        forM_ [DuckDB, SQLite, MySQL, MariaDB, ClickHouse] $ \dialect -> rejected dialect "12"
+        forM_ ["1.0", "1+1", "2147483648", "(1)", "NULL", "'1'", ""] (rejected PostgreSQL)
     , testCase "PostgreSQL NOT VALID installs the constraint without checking old data" $ do
         let check = "CHECK (k > 0)"
             reference = "FOREIGN KEY (k) REFERENCES p(k)"

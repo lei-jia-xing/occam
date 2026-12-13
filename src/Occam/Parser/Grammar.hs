@@ -367,6 +367,7 @@ data AlterGrammar = AlterGrammar
     , alterTableAddIndex :: !Support
     , alterTableSqliteSyntax :: !Bool
     , alterTableOptionWords :: !(Set ByteString)
+    , alterColumnStatistics :: !Support
     , alterColumnGeneratedIdentity :: !Support
     , alterColumnOptions :: !Support
     , alterColumnTypeUsing :: !Support
@@ -1146,6 +1147,7 @@ defaultBaseGrammar =
                 , alterTableAddIndex = Unsupported
                 , alterTableSqliteSyntax = False
                 , alterTableOptionWords = Set.empty
+                , alterColumnStatistics = Unsupported
                 , alterColumnGeneratedIdentity = Unsupported
                 , alterColumnOptions = Unsupported
                 , alterColumnTypeUsing = Unsupported

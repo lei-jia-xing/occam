@@ -188,6 +188,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **MySQL/MariaDB temporary InnoDB tables**: `CREATE TEMPORARY TABLE ... ENGINE=InnoDB` keeps the definition across rollback while transactional row changes are restored, including rollback to a savepoint. Drops are not undone; a replacement table does not inherit the old table's rows. This rule requires an explicit InnoDB engine; the analyzer does not infer the temporary engine from the session default.
 - **MySQL/MariaDB storage engines**: explicit `ENGINE=MyISAM` and `ENGINE=MEMORY` writes survive transaction and savepoint rollback, without changing permanent DDL's implicit-commit behavior. Explicit unmodeled engines get a global ordering barrier. Omitted engines keep the existing default-policy path; the analyzer does not assign them a storage-engine name.
 - **MySQL/MariaDB foreign keys**: engine-driven referential actions retain child writes, including transitive cascades, without firing child SQL triggers. Direct SQL writes, including statements inside a trigger body, still use the normal trigger path.
+- **PostgreSQL column statistics**: `ALTER TABLE ... ALTER [COLUMN] ...
+  SET STATISTICS` accepts `DEFAULT` or a signed decimal integer and
+  records a metadata change without replacing column inputs. Unresolved
+  or generated columns, targets below -1, or mixed ALTER actions keep a
+  semantic fence. The catalog does not distinguish virtual columns (which
+  reject this operation) from stored ones. PostgreSQL applies the effective
+  target, including its upper limit.
 - **PostgreSQL constraint validation**: `ALTER TABLE ... ADD ... NOT VALID`
   records a pending CHECK or foreign key. It skips validation of
   existing rows, but PostgreSQL still checks expressions, key compatibility
