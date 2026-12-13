@@ -154,16 +154,16 @@ mapTriggerBody _ _ body = body
 -- | Return the target relation for any supported DML event.
 dmlEventTarget :: DmlEvent -> NameRef
 dmlEventTarget = \case
-    DmlInsert target _ -> target
-    DmlUpdate target _ -> target
+    DmlInsert target _ _ -> target
+    DmlUpdate target _ _ -> target
     DmlMerge target _ -> target
     DmlDelete target _ -> target
     DmlTruncate target _ -> target
 
 mapDmlTarget :: (NameRef -> NameRef) -> DmlEvent -> DmlEvent
 mapDmlTarget f = \case
-    DmlInsert target columns -> DmlInsert (f target) columns
-    DmlUpdate target columns -> DmlUpdate (f target) columns
+    DmlInsert target columns action -> DmlInsert (f target) columns action
+    DmlUpdate target columns scope -> DmlUpdate (f target) columns scope
     DmlMerge target columns -> DmlMerge (f target) columns
     DmlDelete target scope -> DmlDelete (f target) scope
     DmlTruncate target behavior -> DmlTruncate (f target) behavior

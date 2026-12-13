@@ -668,17 +668,14 @@ applyRelationWrite origin sid key kind columns only = do
             | null matching = Set.empty
             | otherwise = relationReadDeps session catalog key ReadData [] only
         signature = writeSignature kind columns
-    -- The outer OR action overrides conflict policies in SQLite trigger
-    -- bodies. The inline event model does not carry that inherited policy.
-    when (kind == UpdateWrite UpdateSqliteIgnoreRows && not (null matching)) $
-        modify'
-            ( addBarrier
-                ( ScopedBarrier
-                    GlobalScope
-                    UnsupportedTriggerBodyBarrier
-                    (Just "SQLite UPDATE OR IGNORE inherits into triggers")
-                )
-            )
+        policy
+            | sessDefaultRelationSchema session /= Just SQLiteMain = Nothing
+            | otherwise = case kind of
+                UpdateWrite UpdateSqliteIgnoreRows -> Just ConflictExplicitIgnore
+                UpdateWrite UpdateSqliteUpsertRows -> Just ConflictExplicitError
+                InsertWrite action
+                    | action `elem` [ConflictReplace, ConflictExplicitIgnore, ConflictExplicitError] -> Just action
+                _ -> Nothing
     when (Map.notMember key (catalogRelations catalog)) $ modify' protectUnboundOwner
     when (relOpaqueLike relation) $
         modify'
@@ -706,7 +703,7 @@ applyRelationWrite origin sid key kind columns only = do
                                     (applyWriteState sid kind columns relation)
                                     (evalCatalog evalDeps)
                             }
-    Foldable.traverse_ (\(triggerKey, _) -> expandTrigger sid triggerKey) matching
+    Foldable.traverse_ (\(triggerKey, _) -> expandTrigger sid policy triggerKey) matching
     applyForeignKeys sid key kind columns
     -- Fan out parent write to partition/inheritance children unless ONLY is specified.
     if only
@@ -799,30 +796,64 @@ transitiveSources catalog = go Set.empty
             | otherwise = Set.singleton current
 
 -- Triggers and sequences
-expandTrigger :: StatementId -> TriggerKey -> State Eval ()
-expandTrigger sid triggerKey = do
+-- The same trigger can be reached with different inherited policies in
+-- one statement. Close recursion on the invocation, not just the name.
+expandTrigger :: StatementId -> Maybe ConflictAction -> TriggerKey -> State Eval ()
+expandTrigger sid policy triggerKey = do
     eval <- get
     case Map.lookup triggerKey (catalogTriggers (evalCatalog eval)) of
         Just trigger
-            | not (Set.member triggerKey (evalVisitedTriggers eval)) -> do
+            | not (Set.member (triggerKey, policy) (evalVisitedTriggers eval)) -> do
                 let tableKey = triggerStateTable trigger
                 modify' $ \current ->
                     let eval1 =
                             current
                                 { evalVisitedTriggers =
-                                    Set.insert triggerKey (evalVisitedTriggers current)
+                                    Set.insert (triggerKey, policy) (evalVisitedTriggers current)
                                 }
                      in addTouches
                             (triggerTouchKeys triggerKey tableKey)
                             (addDeps (Set.fromList (catMaybes [triggerDefinition trigger, triggerRestoredBy trigger])) eval1)
                 modify' $ \current -> Foldable.foldl' processRead current (triggerStateWhenReads trigger)
-                applyTriggerBody sid (triggerStateBody trigger)
+                applyTriggerBody sid policy (triggerStateBody trigger)
         _ -> pure ()
 
-applyTriggerBody :: StatementId -> TriggerBody -> State Eval ()
-applyTriggerBody sid = \case
-    TriggerInline effects ->
-        Foldable.traverse_ (processTriggerEffect sid) effects
+-- SQLite's outer OR action overrides the trigger program's own policy.
+-- Reuse the possible delete + insert model for inherited REPLACE. An
+-- explicit inner REPLACE already carries the delete. Other inherited
+-- policies can skip or abort writes and are not modeled row by row.
+inheritConflict :: Eval -> Maybe ConflictAction -> TriggerEffect -> [TriggerEffect]
+-- A plain logging insert need not fence an UPSERT just because it
+-- fires an UPDATE trigger. Carry ABORT into any deeper calls, but
+-- keep protection if a key, index or declared policy can intervene.
+inheritConflict eval (Just ConflictExplicitError) (TriggerDml (DmlInsert target columns ConflictError))
+    | let session = evalSession eval
+          catalog = evalCatalog eval
+    , [key] <- resolveRelationKeys session catalog target
+    , Just relation <- lookupRelation catalog key
+    , Just _ <- relDefinition relation
+    , relKind relation == TableRelation
+    , not (relOpaqueLike relation)
+    , Set.null (relConstraints relation)
+    , Set.null (relIndexes relation)
+    , Set.disjoint (Set.fromList columns) (possibleRowidAliases session catalog relation) =
+        [TriggerDml (DmlInsert target columns ConflictExplicitError)]
+inheritConflict _ (Just ConflictReplace) (TriggerDml (DmlInsert target columns action)) =
+    [TriggerDml (DmlDelete target DeleteReplaceConflictRows) | action /= ConflictReplace]
+        ++ [TriggerDml (DmlInsert target columns ConflictReplace)]
+inheritConflict _ (Just ConflictReplace) effect@(TriggerDml (DmlDelete _ DeleteReplaceConflictRows)) = [effect]
+inheritConflict _ (Just _) effect@TriggerDml {} =
+    [ TriggerBarrier
+        (ScopedBarrier GlobalScope UnsupportedTriggerBodyBarrier (Just "SQLite inherited conflict policy"))
+    , effect
+    ]
+inheritConflict _ _ effect = [effect]
+
+applyTriggerBody :: StatementId -> Maybe ConflictAction -> TriggerBody -> State Eval ()
+applyTriggerBody sid policy = \case
+    TriggerInline effects -> do
+        eval <- get
+        Foldable.traverse_ (processTriggerEffect sid) (concatMap (inheritConflict eval policy) effects)
     TriggerFunction name _ ->
         modify'
             ( addBarrier
@@ -854,10 +885,10 @@ processDmlEvent sid event = do
         catalog = evalCatalog eval
         (target, kind, columns) =
             case event of
-                DmlInsert target' columns' ->
-                    (target', InsertWrite ConflictError, columns')
-                DmlUpdate target' columns' ->
-                    (target', UpdateWrite UpdateFilteredRows, columns')
+                DmlInsert target' columns' action ->
+                    (target', InsertWrite action, columns')
+                DmlUpdate target' columns' scope ->
+                    (target', UpdateWrite scope, columns')
                 DmlMerge target' arms ->
                     (target', MergeWrite arms, mergeArmColumns arms)
                 DmlDelete target' scope ->

@@ -1147,8 +1147,13 @@ triggerEffectsFromFacts facts =
 
 dmlEventFromWrite :: Core.DataWrite -> Core.DmlEvent
 dmlEventFromWrite write = case Core.dataWriteKind write of
-    Core.InsertWrite _ -> Core.DmlInsert (Core.dataWriteTarget write) (Core.dataWriteColumns write)
-    Core.UpdateWrite _ -> Core.DmlUpdate (Core.dataWriteTarget write) (Core.dataWriteColumns write)
+    Core.InsertWrite action -> Core.DmlInsert (Core.dataWriteTarget write) (Core.dataWriteColumns write) action
+    Core.UpdateWrite scope ->
+        -- Trigger execution is conditional, but UPSERT's UPDATE arm
+        -- still forces ABORT in any trigger it in turn invokes.
+        let conditional Core.UpdateAllRows = Core.UpdateFilteredRows
+            conditional other = other
+         in Core.DmlUpdate (Core.dataWriteTarget write) (Core.dataWriteColumns write) (conditional scope)
     Core.MergeWrite arms -> Core.DmlMerge (Core.dataWriteTarget write) arms
     Core.DeleteWrite scope -> Core.DmlDelete (Core.dataWriteTarget write) scope
     Core.TruncateWrite behavior _ -> Core.DmlTruncate (Core.dataWriteTarget write) behavior
