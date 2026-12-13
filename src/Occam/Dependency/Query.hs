@@ -89,7 +89,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
-    SessionState (sessDefaultRelationSchema, sessViewSourceBinding),
+    SessionState (sessDefaultRelationSchema, sessForeignKeyChecks, sessViewSourceBinding),
     StatisticsState (..),
     TriggerState (..),
     TypeState (..),
@@ -619,16 +619,17 @@ conflictKeyWriteDeps ::
 conflictKeyWriteDeps session catalog key relation implicitKeys =
     relDroppedUniqueIndexes relation
         `Set.union` relDataWrites relation
-        `Set.union` uniqueColumnWriteDeps session catalog key relation (CheckAllKeys implicitKeys)
+        `Set.union` constraintInputWriteDeps session catalog key relation (CheckAllKeys implicitKeys)
 
-data UniqueProbe = CheckAllKeys !(Set Ident) | CheckChangedKeys ![Ident]
+data ConstraintProbe = CheckAllKeys !(Set Ident) | CheckUpdatedRow ![Ident]
 
--- Even a targeted ON CONFLICT can insert a row, so it must satisfy
--- uniqueness outside its arbiter. Share only the key-column frontier: the
--- INSERT chain already reaches prior rows, without a quadratic read clique.
-uniqueColumnWriteDeps ::
-    SessionState -> Catalog -> RelationKey -> RelationState -> UniqueProbe -> Set StatementId
-uniqueColumnWriteDeps session catalog key relation probe
+-- Even a targeted ON CONFLICT can insert a row and must satisfy
+-- uniqueness outside its arbiter. INSERT already reaches prior rows via
+-- the cardinality chain. UPDATE can additionally reuse unchanged values
+-- for the constraints on its resulting row.
+constraintInputWriteDeps ::
+    SessionState -> Catalog -> RelationKey -> RelationState -> ConstraintProbe -> Set StatementId
+constraintInputWriteDeps session catalog key relation probe
     | Map.null (relColumnWrites relation) = Set.empty
     | any ((== IndexUniqueOpaque) . indexStateUniqueKeys) indexes =
         Set.unions (Map.elems (relColumnWrites relation))
@@ -639,12 +640,18 @@ uniqueColumnWriteDeps session catalog key relation probe
             | idx <- Set.toList (relIndexes relation)
             , Just st <- [Map.lookup idx (catalogIndexes catalog)]
             ]
-        constraintKeys =
-            [ cols
+        constraints =
+            [ constraintValue st
             | constraint <- Set.toList (relConstraints relation)
             , Just st <- [Map.lookup constraint (catalogConstraints catalog)]
-            , Just cols <- [uniqueColumns (constraintValue st)]
             ]
+        constraintKeys = [cols | c <- constraints, Just cols <- [uniqueColumns c]]
+        rowChecks =
+            [cols | CheckConstraint _ cols _ <- constraints]
+                ++ [ foreignKeyChildColumns fk
+                   | sessForeignKeyChecks session
+                   , ForeignKeyConstraint fk <- constraints
+                   ]
         uniqueColumns = \case
             PrimaryKeyConstraint _ cols -> Just cols
             UniqueConstraint _ cols -> Just cols
@@ -658,11 +665,16 @@ uniqueColumnWriteDeps session catalog key relation probe
             -- A change to one input can collide with an old entry built
             -- from the other inputs, including generated keys and partial
             -- index membership. Do not couple independent keys on reads.
-            CheckChangedKeys columns ->
+            CheckUpdatedRow columns ->
                 let aliases = possibleRowidAliases session catalog relation
                     changed = storedWriteColumns session catalog relation columns
                     affected cols = null columns || any (`Set.member` changed) cols
-                 in expand (concat (filter affected (Set.toList aliases : groups)))
+                    uniqueInputs = expand (concat (filter affected (Set.toList aliases : groups)))
+                    -- CHECK and child-side foreign keys inspect the new row,
+                    -- not the previous values of overwritten inputs. Expand
+                    -- generated columns before subtracting the written set.
+                    existingInputs = expand (concat (filter affected rowChecks)) `Set.difference` changed
+                 in Set.union uniqueInputs existingInputs
 
 -- | Transitive dependency edges required to perform a DML write on @key@.
 relationWriteDeps ::
@@ -704,7 +716,7 @@ writeKindDataDeps session catalog key relation kind columns = case kind of
     -- and triggers can observe it before any SELECT reads the table.
     InsertWrite _ ->
         relCardinalityWrites relation
-            `Set.union` uniqueColumnWriteDeps
+            `Set.union` constraintInputWriteDeps
                 session
                 catalog
                 key
@@ -723,13 +735,13 @@ writeKindDataDeps session catalog key relation kind columns = case kind of
                 _ ->
                     relCardinalityWrites relation
                         `Set.union` relationColumnWriteDeps session catalog key relation columns
-         in previous `Set.union` changedKeyWrites
+         in previous `Set.union` updatedRowDeps
     MergeWrite {} ->
         relDataWrites relation
             `Set.union` relationColumnWriteDeps session catalog key relation columns
-            `Set.union` changedKeyWrites
+            `Set.union` updatedRowDeps
     where
-        changedKeyWrites = uniqueColumnWriteDeps session catalog key relation (CheckChangedKeys columns)
+        updatedRowDeps = constraintInputWriteDeps session catalog key relation (CheckUpdatedRow columns)
 
 viewWriteSourceDeps :: SessionState -> Catalog -> RelationState -> Set StatementId
 viewWriteSourceDeps session catalog relation
