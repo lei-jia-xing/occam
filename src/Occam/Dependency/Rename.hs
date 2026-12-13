@@ -43,6 +43,7 @@ import Occam.Core.Semantics (
     mapTriggerBody,
  )
 import Occam.Core.Types (StatementId)
+import Occam.Dependency.Alter (renameTypeReferences)
 import Occam.Dependency.Barrier (relationTouchKeys)
 import Occam.Dependency.Drop (markViewSourceRelease)
 import Occam.Dependency.Query (
@@ -58,6 +59,7 @@ import Occam.Dependency.Query (
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
+    postgresRowTypeName,
     qualifyRelationDefinitionName,
     qualifyRenameName,
     resolvePermanentRelationKeys,
@@ -178,6 +180,9 @@ renameRelationWith sid resolveFn eval from to placement =
                 (catalog1, relation1) =
                     moveRelationObjects placement sid oldKey newKey relation currentCatalog
                 relation2 = relation1 {relSchemaWrites = Set.insert sid (relSchemaWrites relation1)}
+                moveRowType = case (postgresRowTypeName session oldKey, postgresRowTypeName session newKey) of
+                    (Just oldName, Just newName) -> renameTypeReferences oldName newName
+                    _ -> id
                 catalog2 =
                     insertRelation newKey relation2 (deleteRelation oldKey catalog1)
                         & updateTriggerRelations sid session currentCatalog oldKey newKey
@@ -186,6 +191,7 @@ renameRelationWith sid resolveFn eval from to placement =
                         & updatePartitionParents session currentCatalog oldKey newKey
                         & recordRelationNameEvent oldKey (CoupledName sid)
                         & releaseRowType session sid oldKey
+                        & moveRowType
                         & recordRelationNameEvent newKey (CoupledName sid)
                 result =
                     (addTouches (relationTouchKeys newKey ++ relationTouchKeys oldKey) (addDeps deps current))

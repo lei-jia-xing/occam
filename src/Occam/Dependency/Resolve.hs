@@ -22,6 +22,8 @@ module Occam.Dependency.Resolve (
     qualifyTypeName,
     typeLookupPath,
     postgresDomainTarget,
+    postgresRowTypeName,
+    postgresRowOwner,
     resolveDomainKeys,
     resolveStatisticsKeys,
     schemaIndexNames,
@@ -32,7 +34,7 @@ module Occam.Dependency.Resolve (
 
 import Data.List (find, unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, maybeToList)
+import Data.Maybe (fromMaybe, isJust, maybeToList)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
     ConstraintRef (..),
@@ -50,6 +52,7 @@ import Occam.Dependency.State (
     IndexKey (..),
     ObjectKey (..),
     RelationKey (..),
+    RelationState (relDefinition),
     SequenceKey (..),
     SessionState (..),
     TriggerKey (..),
@@ -543,12 +546,40 @@ typeLookupPath session name
             [] -> defaultObjectPath session
             prefix -> [Name prefix]
 
+-- Relations carry a temporary bit; the type namespace spells the
+-- temporary schema explicitly. Only a real PostgreSQL definition owns
+-- an implicit row type, never a placeholder from an unresolved write.
+postgresRowTypeName :: SessionState -> RelationKey -> Maybe Name
+postgresRowTypeName session key
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session =
+        case key of
+            RelationKey False name -> Just name
+            RelationKey True (Name [part]) | Just schema <- sessTempSchema session -> Just (Name [schema, part])
+            _ -> Nothing
+    | otherwise = Nothing
+
+postgresRowOwner :: SessionState -> Catalog -> Name -> Maybe RelationKey
+postgresRowOwner session catalog name
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , let key = qualifiedKey session False name
+    , Just relation <- Map.lookup key (catalogRelations catalog)
+    , Just _ <- relDefinition relation =
+        Just key
+    | otherwise = Nothing
+
 resolveTypeKeys :: SessionState -> Catalog -> Name -> [Name]
 resolveTypeKeys session catalog name
     | path@(_ : _) <- typeLookupPath session name =
         [ fromMaybe
             (qualifyTypeName session name False)
-            (find (\key -> Map.member key (catalogTypes catalog) || Map.member key (catalogDomains catalog)) path)
+            ( find
+                ( \key ->
+                    Map.member key (catalogTypes catalog)
+                        || Map.member key (catalogDomains catalog)
+                        || isJust (postgresRowOwner session catalog key)
+                )
+                path
+            )
         ]
 resolveTypeKeys session catalog name@(Name parts) =
     case parts of

@@ -112,6 +112,7 @@ import Occam.Dependency.Query (
  )
 import Occam.Dependency.Resolve (
     canonicalSchemaName,
+    postgresRowOwner,
     qualifyObjectName,
     qualifyTypeName,
     relationFallbackKey,
@@ -900,7 +901,7 @@ processDefineSequence sid definition =
 resolveTypeOrDomainDeps ::
     SessionState -> Catalog -> [Name] -> (Set StatementId, Set Name, Set Name)
 resolveTypeOrDomainDeps session catalog names =
-    (Set.union released (typeDomainDeps catalog types domains), types, domains)
+    (Set.union released (typeDomainDeps session catalog types domains), types, domains)
     where
         matched resolve present =
             [ (name, key)
@@ -908,7 +909,10 @@ resolveTypeOrDomainDeps session catalog names =
             , key <- resolve session catalog name
             , present key
             ]
-        matchedTypes = matched resolveTypeKeys (\key -> Map.member key (catalogTypes catalog))
+        matchedTypes =
+            matched
+                resolveTypeKeys
+                (\key -> Map.member key (catalogTypes catalog) || isJust (postgresRowOwner session catalog key))
         matchedDomains = matched resolveDomainKeys (\key -> Map.member key (catalogDomains catalog))
         types = Set.fromList (map snd matchedTypes)
         domains = Set.fromList (map snd matchedDomains)

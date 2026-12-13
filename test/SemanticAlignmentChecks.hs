@@ -152,6 +152,87 @@ tests =
                     ]
             check PostgreSQL (oldRow ++ later) [1 .. 9]
             check DuckDB (oldRow ++ later) ([1 .. 4] ++ [6 .. 9])
+        , testCase "PostgreSQL row types read the relation shape without its rows" $ do
+            let check sql expected = do
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "only the bound row shape" expected (IntSet.toList deps)
+            check ["CREATE TABLE q(k INT);", "INSERT INTO q VALUES(3);", "SELECT '(17)'::q;"] [1, 3]
+            check
+                [ "CREATE TABLE t(k INT);"
+                , "INSERT INTO t VALUES(3);"
+                , "CREATE VIEW q AS SELECT k FROM t;"
+                , "SELECT CAST('(17)' AS public.q);"
+                ]
+                [1, 3, 4]
+            check ["CREATE DOMAIN q AS TEXT;", "CREATE TEMP TABLE q(k INT);", "SELECT '(17)'::q;"] [2, 3]
+            check
+                ["CREATE DOMAIN q AS TEXT;", "CREATE TEMP TABLE q(k INT);", "SELECT 'hello'::public.q;"]
+                [1, 3]
+        , testCase "PostgreSQL nested row types follow ALTER and rename" $ do
+            let check sql expected = do
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "live type, not the old spelling" expected (IntSet.toList deps)
+            check
+                [ "CREATE TABLE q(k INT);"
+                , "CREATE TABLE sink(x q);"
+                , "ALTER TABLE q RENAME TO r;"
+                , "CREATE TABLE q(spare INT);"
+                , "ALTER TABLE r ADD COLUMN b INT;"
+                , "INSERT INTO sink VALUES('(17,4)');"
+                , "SELECT x FROM sink;"
+                ]
+                [1, 2, 3, 5, 6, 7]
+            check
+                [ "CREATE TABLE q(k INT);"
+                , "CREATE DOMAIN wrapper AS q;"
+                , "ALTER TABLE q ADD COLUMN b INT;"
+                , "SELECT CAST('(17,4)' AS wrapper);"
+                ]
+                [1, 2, 3, 4]
+        , testCase "PostgreSQL row type drops reach dependent columns and domains" $ do
+            let check sql expected = do
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "only dependent objects" expected (IntSet.toList deps)
+            check
+                [ "CREATE TABLE q(i INT);"
+                , "CREATE TABLE sink(k INT,x q);"
+                , "CREATE TABLE spare(k INT);"
+                , "DROP TABLE q CASCADE;"
+                , "SELECT * FROM sink;"
+                ]
+                [1, 2, 4, 5]
+            check
+                [ "CREATE SCHEMA s;"
+                , "CREATE TABLE s.q(i INT);"
+                , "CREATE DOMAIN wrapper AS s.q;"
+                , "CREATE TABLE sink(k INT,x wrapper);"
+                , "DROP SCHEMA s CASCADE;"
+                , "SELECT * FROM sink;"
+                ]
+                [1, 2, 3, 4, 5, 6]
+            check
+                [ "CREATE TABLE q(i INT);"
+                , "CREATE TABLE sink(k INT,x q);"
+                , "CREATE TABLE obs AS SELECT k FROM sink;"
+                , "ALTER TABLE sink DROP COLUMN x;"
+                , "DROP TABLE q RESTRICT;"
+                , "CREATE TYPE q AS ENUM('a');"
+                , "SELECT k, 'a'::q FROM obs;"
+                ]
+                [1, 2, 3, 4, 5, 6, 7]
+        , testCase "PostgreSQL row type cascade into an explicit composite fences" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE q(i INT);"
+                        , "CREATE TYPE wrapper AS (x q);"
+                        , "DROP TABLE q CASCADE;"
+                        , "SELECT NULL::wrapper;"
+                        ]
+            (_, graph, _, _) <- parseAndSlice PostgreSQL sql 4
+            assertBool "an attribute can disappear without dropping its owner" (graphHasGlobalBarrier graph)
         , testCase "PostgreSQL type path looks up enums and domains together" $ do
             let check sql expected = do
                     (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)

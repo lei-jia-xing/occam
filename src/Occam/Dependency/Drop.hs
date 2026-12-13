@@ -81,6 +81,8 @@ import Occam.Dependency.Resolve (
     canonicalSchemaName,
     indexLookupPath,
     postgresDomainTarget,
+    postgresRowOwner,
+    postgresRowTypeName,
     relationFallbackKey,
     resolveDomainKeys,
     resolveIndexKeys,
@@ -214,7 +216,7 @@ markResolutionChange session sid dropped catalog =
             | otherwise = Set.empty
         adjust key relation
             | Set.member key boundSources =
-                relation {relDroppedViews = Set.insert sid (relDroppedViews relation)}
+                relation {relDetachedDependents = Set.insert sid (relDetachedDependents relation)}
             | key /= dropped
             , nameLast droppedName == nameLast (relationKeyName key)
                 || nameSuffix droppedName (relationKeyName key)
@@ -224,7 +226,8 @@ markResolutionChange session sid dropped catalog =
 
 -- | Apply one resolved DROP object, respecting its dependency mode.
 dropOne :: StatementId -> DropMode -> DropObject -> State Eval ()
-dropOne sid mode object =
+dropOne sid mode object = do
+    before <- get
     case object of
         DropRelation reference _kind -> dropRelation sid mode reference
         DropIndex reference -> dropIndex sid reference
@@ -234,6 +237,42 @@ dropOne sid mode object =
         DropDomain name -> dropDomain sid mode name
         DropStatistics name -> dropStatistics name
         DropSchema name -> dropSchema sid mode name
+    modify' (finishRemovedRelations sid mode (evalCatalog before))
+
+-- A DROP can remove more than the named owner (bound views or schema
+-- members). Process only actual disappearances, after the ordinary DROP.
+finishRemovedRelations :: StatementId -> DropMode -> Catalog -> Eval -> Eval
+finishRemovedRelations sid mode before after
+    | Map.size previous <= Map.size remaining = after
+    | otherwise = Map.foldlWithKey' finish after (Map.difference previous remaining)
+    where
+        previous = catalogRelations before
+        remaining = catalogRelations (evalCatalog after)
+        session = evalSession after
+        finish current key relation =
+            let catalog =
+                    releaseRowType
+                        session
+                        sid
+                        key
+                        (detachRelationTypes session sid relation Nothing (evalCatalog current))
+                done = current {evalCatalog = catalog}
+             in case postgresRowTypeName session key of
+                    Just name
+                        | hasTypeDependents name catalog ->
+                            cascadeRowType name catalog done
+                    _ -> done
+
+        -- A composite type can lose just one attribute, not its whole
+        -- definition. The catalog does not track attribute ownership.
+        cascadeRowType name catalog current
+            | mode == DropRestrict = unknown "dependent PostgreSQL row type" current
+            | Map.size (catalogTypes stripped) < Map.size (catalogTypes catalog) =
+                unknown "PostgreSQL row type cascade into a composite type" current
+            | otherwise = (addTouches touches (addDeps deps current)) {evalCatalog = stripped}
+            where
+                (stripped, touches, deps) = cascadeDropItemWithTouches session (Just sid) (Left name) catalog
+        unknown reason = addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just reason))
 
 dropRelation :: StatementId -> DropMode -> NameRef -> State Eval ()
 dropRelation sid mode reference = do
@@ -253,14 +292,10 @@ dropRelation sid mode reference = do
                         relationAllDeps session currentCatalog key
                             `Set.union` relationTargetDeps session currentCatalog key reference
                             `Set.union` relationConstraintDeps currentCatalog relation
-                            `Set.union` (if mode == DropRestrict then relDroppedViews relation else Set.empty)
+                            `Set.union` (if mode == DropRestrict then relDetachedDependents relation else Set.empty)
                     removed = removeRelationCascade session mode key (markResolutionChange session sid key currentCatalog)
-                    catalog1
-                        | Map.member key (catalogRelations removed) = removed
-                        | otherwise =
-                            releaseRowType session sid key (detachRelationTypes sid relation Nothing removed)
                  in (addTouches (relationTouchKeys key) (addDeps deps current))
-                        { evalCatalog = catalog1
+                        { evalCatalog = removed
                         }
 
 -- SQLite performs an implicit delete with FK checks enabled. The dropped
@@ -436,23 +471,28 @@ dropSequence sid reference =
 
 -- Only an actual detachment can free the type for DROP RESTRICT.
 -- A table drop removes all references; an ALTER may leave others.
-detachRelationTypes :: StatementId -> RelationState -> Maybe RelationState -> Catalog -> Catalog
-detachRelationTypes sid before after =
+detachRelationTypes ::
+    SessionState -> StatementId -> RelationState -> Maybe RelationState -> Catalog -> Catalog
+detachRelationTypes session sid before after =
     let removed refs = Set.difference (refs before) (foldMap refs after)
         types rel = Set.union (relTableTypes rel) (Foldable.fold (relColumnTypes rel))
         domains rel = Set.union (relTableDomains rel) (Foldable.fold (relColumnDomains rel))
-     in detachTypeRefs sid (removed types) (removed domains)
+     in detachTypeRefs session sid (removed types) (removed domains)
 
 -- A table outside the schema may have used one of its types. Its
 -- removal makes the later DROP TYPE (and then DROP SCHEMA) legal.
-detachTypeRefs :: StatementId -> Set Name -> Set Name -> Catalog -> Catalog
-detachTypeRefs sid types domains catalog =
+detachTypeRefs :: SessionState -> StatementId -> Set Name -> Set Name -> Catalog -> Catalog
+detachTypeRefs session sid types domains catalog =
     let markType t = t {typeStateDetached = Set.insert sid (typeStateDetached t)}
         markDomain d = d {domainStateDetached = Set.insert sid (domainStateDetached d)}
-        mark :: (a -> a) -> Map.Map Name a -> Set Name -> Map.Map Name a
+        markOwner rel = rel {relDetachedDependents = Set.insert sid (relDetachedDependents rel)}
+        owners =
+            Set.fromList [key | name <- Set.toList types, Just key <- [postgresRowOwner session catalog name]]
+        mark :: (Ord k) => (a -> a) -> Map.Map k a -> Set k -> Map.Map k a
         mark f = Foldable.foldl' (flip (Map.adjust f))
      in catalog
-            { catalogTypes = mark markType (catalogTypes catalog) types
+            { catalogRelations = mark markOwner (catalogRelations catalog) owners
+            , catalogTypes = mark markType (catalogTypes catalog) types
             , catalogDomains = mark markDomain (catalogDomains catalog) domains
             }
 
@@ -471,7 +511,7 @@ dropNamedType sid mode name =
         TypeLikeDropSpec
             { typeLikeResolve = \session catalog -> resolveTypeKeys session catalog name
             , typeLikeMember = \key -> Map.member key . catalogTypes
-            , typeLikeDeps = \session catalog key -> Set.union (typeStateAllDeps catalog key) (typeShadowDeps session catalog name key)
+            , typeLikeDeps = \session catalog key -> Set.union (typeStateAllDeps session catalog key) (typeShadowDeps session catalog name key)
             , typeLikeBlocked = hasTypeDependents
             , typeLikeTouches = typeTouchKeys
             , typeLikeTag = Left
@@ -485,7 +525,7 @@ dropDomain sid mode name =
         TypeLikeDropSpec
             { typeLikeResolve = \session catalog -> resolveDomainKeys session catalog name
             , typeLikeMember = \key -> Map.member key . catalogDomains
-            , typeLikeDeps = \session catalog key -> Set.union (domainStateAllDeps catalog key) (typeShadowDeps session catalog name key)
+            , typeLikeDeps = \session catalog key -> Set.union (domainStateAllDeps session catalog key) (typeShadowDeps session catalog name key)
             , typeLikeBlocked = hasDomainDependents
             , typeLikeTouches = domainTouchKeys
             , typeLikeTag = Right
@@ -524,7 +564,7 @@ dropTypeLike sid mode spec = do
                     then eval1
                     else
                         let (catalog1, extraTouches, extraDeps) =
-                                cascadeDropItemWithTouches (Just sid) (typeLikeTag spec key) catalog
+                                cascadeDropItemWithTouches (evalSession eval) (Just sid) (typeLikeTag spec key) catalog
                          in (addTouches extraTouches (addDeps extraDeps eval1)) {evalCatalog = catalog1}
 
 dropStatistics :: Name -> State Eval ()
@@ -568,17 +608,21 @@ hasDomainDependents key catalog =
             Set.member key (relTableDomains rel)
                 || any (Set.member key) (Map.elems (relColumnDomains rel))
 
-cascadeDropItem :: Maybe StatementId -> Either Name Name -> Catalog -> Catalog
-cascadeDropItem mSid root cat = let (c1, _, _) = cascadeDropItemWithTouches mSid root cat in c1
+cascadeDropItem :: SessionState -> Maybe StatementId -> Either Name Name -> Catalog -> Catalog
+cascadeDropItem session mSid root cat = let (c1, _, _) = cascadeDropItemWithTouches session mSid root cat in c1
 
 cascadeDropItemWithTouches ::
-    Maybe StatementId -> Either Name Name -> Catalog -> (Catalog, [BarrierKey], Set StatementId)
-cascadeDropItemWithTouches mSid root initialCatalog = go Set.empty root (initialCatalog, [], Set.empty)
+    SessionState ->
+    Maybe StatementId ->
+    Either Name Name ->
+    Catalog ->
+    (Catalog, [BarrierKey], Set StatementId)
+cascadeDropItemWithTouches session mSid root initialCatalog = go Set.empty root (initialCatalog, [], Set.empty)
     where
         released key members catalog
             | Just sid <- mSid
             , Just (types, domains) <- members =
-                detachTypeRefs sid types domains (recordOwnedRelease sid (OwnedType key) catalog)
+                detachTypeRefs session sid types domains (recordOwnedRelease sid (OwnedType key) catalog)
             | otherwise = catalog
 
         go seen item (catalog, touches, depsAcc)
@@ -598,7 +642,7 @@ cascadeDropItemWithTouches mSid root initialCatalog = go Set.empty root (initial
                                     | (dKey, st) <- Map.toList (catalogDomains catalog)
                                     , Set.member typeKey (domainStateDepTypes st)
                                     ]
-                                selfDeps = typeStateAllDeps catalog typeKey
+                                selfDeps = typeStateAllDeps session catalog typeKey
                                 refs =
                                     (\st -> (typeStateDepTypes st, typeStateDepDomains st))
                                         <$> Map.lookup typeKey (catalogTypes catalog)
@@ -617,7 +661,7 @@ cascadeDropItemWithTouches mSid root initialCatalog = go Set.empty root (initial
                                     , dKey /= domainKey
                                     , Set.member domainKey (domainStateDepDomains st)
                                     ]
-                                selfDeps = domainStateAllDeps catalog domainKey
+                                selfDeps = domainStateAllDeps session catalog domainKey
                                 refs =
                                     (\st -> (domainStateDepTypes st, domainStateDepDomains st))
                                         <$> Map.lookup domainKey (catalogDomains catalog)
@@ -972,12 +1016,12 @@ removeSchemaCascadeWith mSid session contents catalog =
         catalog5 = Foldable.foldl' (flip deleteStatistics) catalog4 (contentsStatistics contents)
         catalog6 =
             Foldable.foldl'
-                (\cat typeName -> cascadeDropItem mSid (Left typeName) cat)
+                (\cat typeName -> cascadeDropItem session mSid (Left typeName) cat)
                 catalog5
                 (contentsTypes contents)
         catalog7 =
             Foldable.foldl'
-                (\cat domainName -> cascadeDropItem mSid (Right domainName) cat)
+                (\cat domainName -> cascadeDropItem session mSid (Right domainName) cat)
                 catalog6
                 (contentsDomains contents)
      in catalog7

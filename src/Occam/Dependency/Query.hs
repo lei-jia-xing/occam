@@ -80,6 +80,8 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Resolve (
+    postgresRowOwner,
+    postgresRowTypeName,
     qualifyRenameName,
     resolveIndexKeys,
     resolvePostgresRelationAtDefinition,
@@ -257,16 +259,14 @@ ownedReleaseDeps session catalog owner = case postgresClassKey session owner of
 -- in pg_class is not a row type. Keep the two release histories
 -- distinct: ordinary relation reuse still uses createReleaseDeps.
 releaseRowType :: SessionState -> StatementId -> RelationKey -> Catalog -> Catalog
-releaseRowType session sid (RelationKey False name)
-    | Just PostgreSQLPublic <- sessDefaultRelationSchema session =
-        recordOwnedRelease sid (OwnedRowType name)
-releaseRowType _ _ _ = id
+releaseRowType session sid key = case postgresRowTypeName session key of
+    Just name -> recordOwnedRelease sid (OwnedRowType name)
+    Nothing -> id
 
 rowTypeDeps :: SessionState -> Catalog -> RelationKey -> Set StatementId
-rowTypeDeps session catalog (RelationKey False name)
-    | Just PostgreSQLPublic <- sessDefaultRelationSchema session =
-        ownedReleaseDeps session catalog (OwnedType name)
-rowTypeDeps _ _ _ = Set.empty
+rowTypeDeps session catalog key = case postgresRowTypeName session key of
+    Just name -> ownedReleaseDeps session catalog (OwnedType name)
+    Nothing -> Set.empty
 
 typeNameDeps :: SessionState -> Catalog -> Name -> Set StatementId
 typeNameDeps session catalog name =
@@ -453,8 +453,8 @@ data TypeNode = CatalogType !Name | CatalogDomain !Name
 {- | Walk all roots against this catalog snapshot. A shared ancestor contributes
 the same statement IDs on every path, so expand each tagged name only once.
 -}
-typeDomainDeps :: Catalog -> Set Name -> Set Name -> Set StatementId
-typeDomainDeps catalog types domains = go Set.empty Set.empty (nodes types domains)
+typeDomainDeps :: SessionState -> Catalog -> Set Name -> Set Name -> Set StatementId
+typeDomainDeps session catalog types domains = go Set.empty Set.empty (nodes types domains)
     where
         nodes ts ds = map CatalogType (Set.toList ts) ++ map CatalogDomain (Set.toList ds)
 
@@ -467,18 +467,23 @@ typeDomainDeps catalog types domains = go Set.empty Set.empty (nodes types domai
                         Nothing -> go seen' deps pending
                         Just (direct, children) -> go seen' (Set.union deps direct) (children ++ pending)
 
-        lookupNode (CatalogType name) = do
-            st <- Map.lookup name (catalogTypes catalog)
-            pure (typeStateDeps st, nodes (typeStateDepTypes st) (typeStateDepDomains st))
+        lookupNode (CatalogType name) = case Map.lookup name (catalogTypes catalog) of
+            Just st -> Just (typeStateDeps st, nodes (typeStateDepTypes st) (typeStateDepDomains st))
+            Nothing -> do
+                -- A row type reads the live shape and nested column
+                -- types, not the owner's rows or indexes.
+                key <- postgresRowOwner session catalog name
+                relation <- lookupRelation catalog key
+                pure (relationDefinitionDeps catalog key, uncurry nodes (relationTypeNames relation))
         lookupNode (CatalogDomain name) = do
             st <- Map.lookup name (catalogDomains catalog)
             pure (domainStateDeps st, nodes (domainStateDepTypes st) (domainStateDepDomains st))
 
-typeStateAllDeps :: Catalog -> Name -> Set StatementId
-typeStateAllDeps catalog name = typeDomainDeps catalog (Set.singleton name) Set.empty
+typeStateAllDeps :: SessionState -> Catalog -> Name -> Set StatementId
+typeStateAllDeps session catalog name = typeDomainDeps session catalog (Set.singleton name) Set.empty
 
-domainStateAllDeps :: Catalog -> Name -> Set StatementId
-domainStateAllDeps catalog name = typeDomainDeps catalog Set.empty (Set.singleton name)
+domainStateAllDeps :: SessionState -> Catalog -> Name -> Set StatementId
+domainStateAllDeps session catalog name = typeDomainDeps session catalog Set.empty (Set.singleton name)
 
 relationStatisticsDeps :: Catalog -> RelationState -> Set StatementId
 relationStatisticsDeps catalog relation =
@@ -488,8 +493,11 @@ relationStatisticsDeps catalog relation =
         , Just st <- [Map.lookup name (catalogStatistics catalog)]
         ]
 
-relationTypeDomainDeps :: Catalog -> RelationState -> Set StatementId
-relationTypeDomainDeps catalog relation = typeDomainDeps catalog typeNames domainNames
+relationTypeDomainDeps :: SessionState -> Catalog -> RelationState -> Set StatementId
+relationTypeDomainDeps session catalog relation = uncurry (typeDomainDeps session catalog) (relationTypeNames relation)
+
+relationTypeNames :: RelationState -> (Set Name, Set Name)
+relationTypeNames relation = (typeNames, domainNames)
     where
         typeNames = relTableTypes relation `Set.union` Set.unions (Map.elems (relColumnTypes relation))
         domainNames = relTableDomains relation `Set.union` Set.unions (Map.elems (relColumnDomains relation))
@@ -698,7 +706,7 @@ relationReadDeps session catalog key mode columns only =
                         relationDefinitionDeps catalog current
                             `Set.union` relationIndexDeps catalog relation
                             `Set.union` statsDeps
-                            `Set.union` relationTypeDomainDeps catalog relation
+                            `Set.union` relationTypeDomainDeps session catalog relation
                     dataDeps = readModeDataDeps session catalog current relation currentMode currentCols
                     sourceDeps = viewReadDeps seen' current relation currentMode currentCols
                     childDeps = childReadDeps seen' current currentMode currentCols
@@ -848,7 +856,7 @@ relationWriteDeps session catalog key kind columns
                 relationDefinitionDeps catalog key
                     `Set.union` relationIndexDeps catalog relation
                     `Set.union` relationStatisticsDeps catalog relation
-                    `Set.union` relationTypeDomainDeps catalog relation
+                    `Set.union` relationTypeDomainDeps session catalog relation
                     `Set.union` relationTriggerDeps catalog relation
             -- An index kept by an earlier write may reject a duplicate or
             -- fail while evaluating even a nonunique expression or predicate.
