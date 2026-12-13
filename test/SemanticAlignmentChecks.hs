@@ -93,7 +93,8 @@ tests :: TestTree
 tests =
     testGroup
         "Multi-engine semantic alignment"
-        [ viewBoundTests
+        [ viewOperandTests
+        , viewBoundTests
         , viewKeyTests
         , sqliteSemanticTests
         , postgresSemanticTests
@@ -339,6 +340,38 @@ windowFrameExclusionNativeTest dialect execute =
     where
         rules = [("CURRENT ROW", [2, 2, 2]), ("GROUP", [1, 1, 2]), ("TIES", [2, 2, 3]), ("NO OTHERS", [3, 3, 3])]
         rows = map (pure . Number)
+
+viewOperandTests :: TestTree
+viewOperandTests =
+    testCase "view value lineage includes aggregate ordering and LIKE escape operands" $
+        forM_ [SQLite, DuckDB, PostgreSQL, MySQL, MariaDB] $ \dialect -> do
+            let mysqlFamily = dialect `elem` [MySQL, MariaDB]
+                ordered = if mysqlFamily then "group_concat(a ORDER BY b)" else "string_agg(a,',' ORDER BY b)"
+                cases =
+                    [("min(a)", ordered, "b=3")]
+                        ++ [("min(a)", "percentile_disc(0.5) WITHIN GROUP (ORDER BY b)", "b=3") | dialect == PostgreSQL]
+                        ++ [("a", "a LIKE '!_%' ESCAPE esc", "esc='?'") | not mysqlFamily]
+            forM_ cases $ \(key, expr, change) -> do
+                let query projection =
+                        BSC.unlines
+                            [ "CREATE TABLE t(a VARCHAR(8),b INT,esc VARCHAR(1),spare INT);"
+                            , "INSERT INTO t VALUES('_a',1,'!',0),('zz',2,'!',0);"
+                            , "CREATE VIEW v AS SELECT " <> key <> " AS k," <> expr <> " AS p FROM t;"
+                            , "UPDATE t SET " <> change <> " WHERE b=1;"
+                            , "UPDATE t SET spare=9;"
+                            , "SELECT " <> projection <> " FROM v ORDER BY k;"
+                            ]
+                    sql = query "k,p"
+                (_, graph, deps, sliced) <- parseAndSlice dialect sql 6
+                assertBool (show dialect ++ ": " ++ BSC.unpack expr) (IntSet.member 4 deps)
+                assertBool
+                    "no unrelated update or global fence"
+                    (not (graphHasGlobalBarrier graph) && IntSet.notMember 5 deps)
+                (_, _, keyOnly, _) <- parseAndSlice dialect (query "k") 6
+                assertBool "unused view output can still narrow" (IntSet.notMember 4 keyOnly)
+                when (dialect == SQLite) $ do
+                    expected <- execSqliteOrFail sql
+                    assertEqual "returned rows" expected =<< execSqliteOrFail sliced
 
 viewBoundTests :: TestTree
 viewBoundTests =
