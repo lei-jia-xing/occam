@@ -1162,6 +1162,29 @@ sqliteSemanticTests =
             assertBool "rewrite retained" (IntSet.member 4 deps)
             assertEqual "original" [[Number 7]] =<< execSqliteOrFail sql
             assertEqual "slice" [[Number 7]] =<< execSqliteOrFail cut
+        , testCase "SQLite TEMP trigger keeps column rewrites before a shadow supplies the table" $ do
+            let check action query expected = do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE x(k INT); CREATE TABLE t(k INT);"
+                                , "CREATE TEMP TRIGGER tr AFTER INSERT ON x " <> action <> " END;"
+                                , "ALTER TABLE t RENAME COLUMN k TO v;"
+                                , "CREATE TEMP TABLE t(v INT); INSERT INTO t VALUES(2);"
+                                , "INSERT INTO x VALUES(8);"
+                                , query
+                                ]
+                    (parsed, graph, deps, cut) <- parseAndSlice SQLite sql 8
+                    validateSqliteTrigger parsed graph
+                    assertBool "column rewrite retained" (IntSet.member 4 deps)
+                    assertEqual "original" expected =<< execSqliteOrFail sql
+                    assertEqual "slice" expected =<< execSqliteOrFail cut
+            check "BEGIN UPDATE t SET k=7;" "SELECT v FROM temp.t;" [[Number 7]]
+            check
+                "BEGIN INSERT INTO t(k) VALUES(NEW.k);"
+                "SELECT v FROM temp.t ORDER BY v;"
+                [[Number 2], [Number 8]]
+            check "BEGIN UPDATE x SET k=(SELECT k FROM t);" "SELECT k FROM x;" [[Number 2]]
+            check "WHEN (SELECT k FROM t)=2 BEGIN UPDATE x SET k=7;" "SELECT k FROM x;" [[Number 7]]
         , testCase "SQLite TEMP trigger cannot have a qualified name" $ do
             forM_ ["main.tr", "temp.tr"] $ \name -> do
                 let sql = "CREATE TEMP TRIGGER " <> name <> " AFTER INSERT ON x BEGIN UPDATE t SET k=7; END;"

@@ -137,7 +137,7 @@ processRename sid eval (RenameColumnOp table from to) =
                         `Set.union` relationTargetDeps session currentCatalog key table
                         `Set.union` relationConstraintDeps currentCatalog relation
                 relation1 = renameRelationColumns from to sid relation
-                catalog1 = renameCatalogColumns session currentCatalog key renameColumn
+                catalog1 = renameCatalogColumns sid session currentCatalog key renameColumn
              in (addTouches (relationTouchKeys key) (addDeps deps current))
                     { evalCatalog = insertRelation key relation1 catalog1
                     }
@@ -231,8 +231,8 @@ renameRelationColumns from to sid relation =
             | otherwise = lineage
 
 renameCatalogColumns ::
-    SessionState -> Catalog -> RelationKey -> (Ident -> Ident) -> Catalog
-renameCatalogColumns session currentCatalog key renameColumn
+    StatementId -> SessionState -> Catalog -> RelationKey -> (Ident -> Ident) -> Catalog
+renameCatalogColumns sid session currentCatalog key renameColumn
     | Map.null (catalogForeignKeys catalog1) = catalog1
     | otherwise = catalog1 {catalogForeignKeys = rebuildForeignKeys (catalogConstraints catalog1)}
     where
@@ -242,9 +242,7 @@ renameCatalogColumns session currentCatalog key renameColumn
                 , catalogIndexes = Map.map renameIndex (catalogIndexes currentCatalog)
                 , catalogStatistics = Map.map renameStatistics (catalogStatistics currentCatalog)
                 , catalogTriggers =
-                    Map.map
-                        (renameTriggerColumns session currentCatalog key renameColumn)
-                        (catalogTriggers currentCatalog)
+                    rewriteTriggers sid (renameTriggerColumns session currentCatalog key renameColumn) currentCatalog
                 , catalogRelations =
                     Map.map
                         (renameSourceReadColumns session currentCatalog key renameColumn)
@@ -605,10 +603,21 @@ updateTriggerRelations ::
     Catalog ->
     Catalog
 updateTriggerRelations sid session resolutionCatalog oldKey newKey catalog =
-    catalog {catalogTriggers = Map.map rewrite (catalogTriggers catalog)}
+    catalog
+        { catalogTriggers =
+            rewriteTriggers sid (renameTriggerRelations session resolutionCatalog oldKey newKey) catalog
+        }
+
+-- A later TEMP shadow can supply the actual table, leaving no edge from
+-- that table back to the rename that changed the stored SQL. Track both
+-- table and column rewrites on the changed trigger itself.
+rewriteTriggers ::
+    StatementId -> (TriggerState -> TriggerState) -> Catalog -> Map.Map TriggerKey TriggerState
+rewriteTriggers sid apply catalog =
+    Map.map rewrite (catalogTriggers catalog)
     where
         rewrite state =
-            let updated = renameTriggerRelations session resolutionCatalog oldKey newKey state
+            let updated = apply state
              in if updated == state
                     then state
                     else updated {triggerRewrites = Set.insert sid (triggerRewrites state)}
