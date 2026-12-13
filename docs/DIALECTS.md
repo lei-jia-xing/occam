@@ -129,7 +129,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **PostgreSQL foreign keys**: removing a parent schema, table, column
   or key with `CASCADE` can alter a surviving child. Keep the release
   in that child's schema history. References added through `ALTER TABLE`
-  can also retain the original parent when its name is reused.
+  can also retain the original parent when its name is reused. An explicit
+  column list may bind to a standalone unique index; dropping the sole
+  matching plain index with `CASCADE` removes the FK. Competing or opaque
+  key support and potentially rejected restricted drops fence instead of
+  inferring PostgreSQL's physical choice.
 - **PostgreSQL generated names**: A copied table generation can retain its
   implicit serial/identity sequences and primary/unique indexes. When a table,
   column or key is removed, later table, view, sequence and index names in the

@@ -30,9 +30,10 @@ import Occam.Core.Schema (
     DropMode (..),
     DropObject (..),
     DropOp (..),
+    ForeignKey (foreignKeyParentColumns),
     Ident,
     IndexRef (..),
-    IndexShape (PlainIndex),
+    IndexShape (..),
     InlineIndexKind (..),
     Name (..),
     NameRef,
@@ -239,7 +240,9 @@ dropOne sid mode object = do
             | Just _ <- tableSequenceOwner (evalSession before) (evalCatalog before) reference ->
                 dropSequence sid reference
         DropRelation reference _kind -> dropRelation sid mode reference
-        DropIndex reference -> dropIndex sid reference
+        DropIndex reference -> do
+            dropIndex sid reference
+            modify' (detachIndexForeignKeys mode (evalCatalog before))
         DropTrigger reference -> dropTrigger sid reference
         DropSequence reference -> dropSequence sid reference
         DropType name -> dropType sid mode name
@@ -259,17 +262,78 @@ recordDroppedForeignKeys :: StatementId -> Catalog -> Eval -> Eval
 recordDroppedForeignKeys sid before eval
     | Just PostgreSQLPublic <- sessDefaultRelationSchema (evalSession eval)
     , not (Map.null previous) =
-        eval {evalCatalog = Foldable.foldl' mark current removed}
+        if any disputed removed
+            then unknownKeyDrop eval
+            else eval {evalCatalog = Foldable.foldl' mark current removed}
     | otherwise = eval
     where
         previous = catalogForeignKeys before
         current = evalCatalog eval
         removed = Map.difference previous (catalogForeignKeys current)
+        -- If another unique key could still satisfy the same explicit
+        -- reference, matching column sets cannot establish which physical
+        -- object PostgreSQL bound. Do not erase a potentially live FK.
+        -- An explicit ALTER on the child already wrote its schema.
+        disputed (state, fk)
+            | Just child <- lookupRelation current (constraintStateTable state)
+            , Set.notMember sid (relSchemaWrites child)
+            , not (null (foreignKeyParentColumns fk)) =
+                any (hasSupport current (Set.fromList (foreignKeyParentColumns fk))) $
+                    foreignKeyParentKeys (evalSession eval) before (constraintStateTable state) fk
+            | otherwise = False
         mark catalog (state, _) =
             modifyRelation
                 (constraintStateTable state)
                 (\relation -> relation {relSchemaWrites = Set.insert sid (relSchemaWrites relation)})
                 catalog
+
+-- PostgreSQL allows an explicit column list to reference a standalone
+-- unique index. An omitted column list always targets the primary key.
+-- Work from the resolved index that was actually removed, not its name.
+detachIndexForeignKeys :: DropMode -> Catalog -> Eval -> Eval
+detachIndexForeignKeys mode before eval
+    | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+    , not (Map.null (catalogForeignKeys before))
+    , [index] <- Map.elems (Map.difference (catalogIndexes before) (catalogIndexes current))
+    , indexStateUnique index
+    , Just owner <- indexStateTable index
+    , let affected =
+            [ key
+            | (key, state, fk) <- allForeignKeys before
+            , owner `elem` foreignKeyParentKeys session before (constraintStateTable state) fk
+            , not (null (foreignKeyParentColumns fk))
+            , indexStateShape index == OpaqueIndex
+                || Set.fromList (indexStateColumns index) == Set.fromList (foreignKeyParentColumns fk)
+            ]
+    , not (null affected) =
+        if mode == DropRestrict || indexStateShape index /= PlainIndex
+            then unknownKeyDrop eval
+            else eval {evalCatalog = Foldable.foldl' (flip deleteConstraint) current affected}
+    | otherwise = eval
+    where
+        current = evalCatalog eval
+        session = evalSession eval
+
+unknownKeyDrop :: Eval -> Eval
+unknownKeyDrop =
+    addBarrier
+        (ScopedBarrier GlobalScope UnknownDropBarrier (Just "unresolved PostgreSQL foreign-key support"))
+
+hasSupport :: Catalog -> Set Ident -> RelationKey -> Bool
+hasSupport catalog columns owner
+    | Just relation <- lookupRelation catalog owner =
+        any keyMatches (relConstraints relation) || any indexMatches (relIndexes relation)
+    | otherwise = False
+    where
+        keyMatches key = case constraintValue <$> Map.lookup key (catalogConstraints catalog) of
+            Just (PrimaryKeyConstraint _ xs) -> Set.fromList xs == columns
+            Just (UniqueConstraint _ xs) -> Set.fromList xs == columns
+            _ -> False
+        indexMatches key
+            | Just index <- Map.lookup key (catalogIndexes catalog)
+            , indexStateUnique index =
+                indexStateShape index == OpaqueIndex || Set.fromList (indexStateColumns index) == columns
+            | otherwise = False
 
 -- A DROP can remove more than the named owner (bound views or schema
 -- members). Process only actual disappearances, after the ordinary DROP.
