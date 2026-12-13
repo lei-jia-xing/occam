@@ -32,6 +32,7 @@ module Occam.Frontend.Context (
     nameFromASTWith,
     stripTempSchema,
     relationFromParts,
+    indexOwnerRef,
     relationRef,
     definitionName,
 
@@ -55,6 +56,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Vector (Vector)
 import Occam.Core.Schema qualified as Core
+import Occam.Frontend.AST.DDL qualified as AST
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
@@ -372,6 +374,17 @@ relationFromParts dialect parts =
 relationRef :: AnalysisContext -> AST.Name -> Maybe Core.NameRef
 relationRef ctx name =
     relationFromParts (ctxDialect ctx) <$> nameParts ctx IdentRelation name
+
+{- | SQLite qualifies the index, not the ON table. Both the expression
+visitor and the catalog must resolve that table in the named database.
+-}
+indexOwnerRef :: AnalysisContext -> AST.CreateIndex -> Maybe Core.NameRef
+indexOwnerRef ctx index = do
+    parts <- nameParts ctx IdentRelation (locValue (AST.createIndexTable index))
+    let indexName = AST.createIndexName index >>= nameParts ctx IdentOther . locValue
+    pure $ case (ctxDialect ctx, indexName, parts) of
+        (SQLite, Just [schema, _], [table]) -> relationFromParts SQLite [schema, table]
+        _ -> relationFromParts (ctxDialect ctx) parts
 
 {- | Resolve an object definition name into @(canonicalName, isTemporary)@,
 combining explicit @TEMPORARY@/@TEMP@ declaration with temp-schema qualifiers.

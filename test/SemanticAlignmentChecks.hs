@@ -1265,6 +1265,56 @@ sqliteSemanticTests =
             assertBool "attachment is ambiguous" (graphHasGlobalBarrier graph)
             original <- execSqliteOrFail sql
             assertEqual "protected slice" original =<< execSqliteOrFail sliced
+        , testCase "SQLite explicit index database selects the ON table despite a temporary shadow" $ do
+            let check name owner value expected = do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE x(k INT); INSERT INTO x VALUES(1);"
+                                , "CREATE TEMP TABLE x(k INT); INSERT INTO x VALUES(2);"
+                                , "CREATE UNIQUE INDEX " <> name <> " ON x(k);"
+                                , "INSERT OR IGNORE INTO " <> owner <> " VALUES(" <> value <> ");"
+                                , "SELECT k FROM " <> owner <> ";"
+                                ]
+                    (parsed, graph, _, cut) <- parseAndSlice SQLite sql 7
+                    assertBool "all statements parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "original" expected =<< execSqliteOrFail sql
+                    assertEqual "slice" expected =<< execSqliteOrFail cut
+            check "main.ix" "main.x" "1" [[Number 1]]
+            check "main.ix" "temp.x" "2" [[Number 2], [Number 2]]
+            forM_ ["ix", "temp.ix"] $ \name -> do
+                check name "main.x" "1" [[Number 1], [Number 1]]
+                check name "temp.x" "2" [[Number 2]]
+        , testCase "SQLite cannot create an index on a namesake from the wrong database" $ do
+            forM_ [("TEMP ", "main.ix"), ("", "temp.ix")] $ \(kind, name) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE " <> kind <> "TABLE x(k INT);"
+                            , "CREATE UNIQUE INDEX " <> name <> " ON x(k);"
+                            , "INSERT INTO x VALUES(2); SELECT k FROM x;"
+                            ]
+                (parsed, graph, deps, cut) <- parseAndSlice SQLite sql 4
+                assertBool "parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertBool "missing owner" (graphHasGlobalBarrier graph)
+                assertBool "rejection retained" (IntSet.member 2 deps)
+                forM_ [sql, cut] $ \script -> do
+                    result <- executeSqliteCandidate script
+                    case result of
+                        Left _ -> pure ()
+                        Right rows -> assertFailure ("wrong database unexpectedly succeeded: " <> show rows)
+        , testCase "SQLite DROP INDEX temp.ix finds an implicit temporary index beside main.ix" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE x(k INT); INSERT INTO x VALUES(1); CREATE UNIQUE INDEX ix ON x(k);"
+                        , "CREATE TEMP TABLE x(k INT); INSERT INTO x VALUES(2); CREATE UNIQUE INDEX ix ON x(k);"
+                        , "DROP INDEX temp.ix;"
+                        , "INSERT OR IGNORE INTO main.x VALUES(1); INSERT OR IGNORE INTO temp.x VALUES(2);"
+                        , "SELECT m.k,t.k FROM main.x m,temp.x t;"
+                        ]
+            (_, graph, deps, cut) <- parseAndSlice SQLite sql 10
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "temporary index release" (IntSet.member 7 deps)
+            assertEqual "slice" [[Number 1, Number 2], [Number 1, Number 2]] =<< execSqliteOrFail cut
         , testCase "SQLite plain writes can create duplicates after DROP INDEX" $ do
             let check action expected = do
                     let sql =
