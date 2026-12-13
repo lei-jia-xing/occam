@@ -1495,6 +1495,26 @@ duckdbSemanticTests =
                     assertBool "writer kept, noise removed" (IntSet.member 3 deps && IntSet.notMember 4 deps)
                     assertEqual "original" expected =<< execDuckOrFail sql
                     assertEqual "dependency slice" expected =<< execDuckOrFail sliceSql
+        , testCase "DuckDB dotted STRUCT fields retain source writes in queries, views and CTAS" $ do
+            let prefix =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a INT,s STRUCT(n STRUCT(b INT)),spare INT);"
+                        , "INSERT INTO t VALUES (1,{'n':{'b':2}},3);"
+                        , "UPDATE t SET s={'n':{'b':42}};"
+                        , "UPDATE t SET spare=4;"
+                        ]
+            forM_
+                [ ("SELECT a,s.n.b FROM t;", 5, [[Number 1, Number 42]])
+                , ("CREATE VIEW v AS SELECT a FROM t AS q WHERE q.s.n.b=42; SELECT a FROM v;", 6, [[Number 1]])
+                , ("CREATE TABLE v AS SELECT a,main.t.s.n.b AS p FROM t; SELECT p FROM v;", 6, [[Number 42]])
+                ]
+                $ \(query, root, expected) -> do
+                    let sql = prefix <> query
+                    (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql root
+                    assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "only the relevant writer" (IntSet.member 3 deps && IntSet.notMember 4 deps)
+                    assertEqual "original" expected =<< execDuckOrFail sql
+                    assertEqual "dependency slice" expected =<< execDuckOrFail sliceSql
         , testCase "DuckDB FILTER without WHERE retains predicate-only writes in aggregates and windows" $ do
             let prefix =
                     BSC.unlines

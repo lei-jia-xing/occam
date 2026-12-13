@@ -14,6 +14,7 @@ module Occam.Frontend.Semantics.Query.Relations (
     relationVisible,
     relationWholeRow,
     resolveAlias,
+    visitorColumnReads,
     visitorReads,
     visitorRelations,
     visitorTypeNames,
@@ -27,7 +28,7 @@ import Data.Foldable as Foldable (
     foldl',
  )
 
-import Data.List (isSuffixOf)
+import Data.List (inits, isSuffixOf)
 
 import Data.Maybe (
     isNothing,
@@ -155,6 +156,36 @@ relationWholeRow relation usage wholeRows aliases = any matches wholeRows
                                     && relationVisible (relScope usage) (relFactor usage) scope aliases
                                     && (qualifier `isSuffixOf` parts || parts `isSuffixOf` qualifier)
 
+{- | DuckDB can dereference a STRUCT where no input binds the entire
+qualifier. In @t.s.x@, for example, @s@ can be the column of @t@.
+Expand only the read candidates: adding @t@ to the visited expressions
+would incorrectly make it a whole-row projection in 'duckdbStructRows'.
+-}
+visitorColumnReads :: VisitorState -> [([Text], Int)]
+visitorColumnReads st
+    | ctxDialect (vsContext st) == DuckDB = concatMap expand (vsColumns st)
+    | otherwise = vsColumns st
+    where
+        relations = visitorRelations st []
+        aliases = vsAliases st
+        expand entry@(parts, scope) = case reverse parts of
+            _ : revQual@(_ : _)
+                | let qual = reverse revQual
+                , not (any (binds scope qual) relations) ->
+                    [ (qualifier ++ [column], scope)
+                    | (prefix, column) <- zip (inits parts) parts
+                    , qualifier <- maybeToList (candidate scope prefix)
+                    ]
+            _ -> [entry]
+        candidate scope prefix
+            | null prefix || any (binds scope prefix) relations = Just prefix
+            -- A catalog or schema may be omitted from FROM. Keep the
+            -- possible column in scope rather than dropping that read.
+            | any (composite scope prefix) relations = Just []
+            | otherwise = Nothing
+        binds scope qual (ref, usage) = relationQualifierMatches ref usage qual scope aliases
+        composite scope qual (ref, usage) = relationWholeRow ref usage [WholeRowComposite qual scope] aliases
+
 -- | Unshadowed column references attributed to @relation@ at @usage@.
 relationColumns ::
     Core.NameRef -> RelationUse -> [([Text], Int)] -> [WholeRowUse] -> Seq AliasScope -> [Core.Ident]
@@ -265,13 +296,14 @@ visitorReads st excluded mode =
     [ let cols =
             if mode `elem` [Core.ReadRowCount, Core.ReadRowExistence] || readsWholeHistory readMode
                 then []
-                else relationColumns ref usage (vsColumns st) wholeRows (vsAliases st)
+                else relationColumns ref usage columns wholeRows (vsAliases st)
           readMode = readModeFor usage
        in Core.ReadFact ref readMode cols (relOnly usage)
     | (ref, usage) <- visitorRelations st excluded
     ]
     where
         wholeRows = visitorWholeRows st
+        columns = visitorColumnReads st
         readModeFor = inputReadMode st mode
 
 {- | Keep history-sensitive source reads for evaluation of ordinary views.

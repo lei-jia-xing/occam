@@ -62,11 +62,12 @@ updateVisitorReads st excluded targetSpans isAll mode =
     mapMaybe build (visitorRelations st excluded)
     where
         wholeRows = visitorWholeRows st
+        columns = visitorColumnReads st
         readModeFor = inputReadMode st mode
         build (ref, usage) =
             let readMode = readModeFor usage
                 isWholeRow = readsWholeHistory readMode || relationWholeRow ref usage wholeRows (vsAliases st)
-                cols = if isWholeRow then [] else relationColumns ref usage (vsColumns st) wholeRows (vsAliases st)
+                cols = if isWholeRow then [] else relationColumns ref usage columns wholeRows (vsAliases st)
              in if isAll && relSpan usage `elem` targetSpans && null cols && not isWholeRow
                     then Nothing
                     else Just (Core.ReadFact ref readMode cols (relOnly usage))
