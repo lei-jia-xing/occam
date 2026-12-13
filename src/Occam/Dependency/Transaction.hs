@@ -356,6 +356,9 @@ restoreCatalog sid snapshot current =
                 restoreTriggerMap sid snapshot current
             , catalogSequences =
                 restoreSequenceMap sid (catalogSequences snapshot) (catalogSequences current)
+            , -- Roll back ownership with the table, not nextval allocations.
+              -- Tokens for discarded definitions cannot bind a new column.
+              catalogOwnedSequenceWrites = catalogOwnedSequenceWrites current
             , catalogConstraints = constraints
             , catalogForeignKeys = fks
             , catalogChildRelations = children

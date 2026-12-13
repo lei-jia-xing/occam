@@ -349,7 +349,7 @@ applyAlterChange session sid key current change =
         DropIndexChange name ->
             applyDropIndexChange current name
         AlterColumn column _ refs _ effect ->
-            applyAlterColumn current column refs effect
+            applyAlterColumn sid current column refs effect
         OtherChange _ -> current
 
 applyAddColumn ::
@@ -366,7 +366,7 @@ applyAddColumn session sid key (catalog, relation) column constraints =
                 ++ [ForeignKeyConstraint foreignKey | foreignKey <- columnReferences column]
         (catalog1, keys) = installConstraints session sid key allConstraints catalog
      in ( catalog1
-        , (installColumnInputs relation column)
+        , (installColumnInputs sid relation column)
             { relColumns = Set.insert (columnName column) (relColumns relation)
             , relConstraints = Set.union keys (relConstraints relation)
             }
@@ -481,6 +481,7 @@ applyDropColumn session key (catalog, relation) column cascade =
                 , relColumnWrites = Map.delete column (relColumnWrites relation)
                 , relGeneratedInputs = Map.delete column (relGeneratedInputs relation)
                 , relDefaultInputs = Map.delete column (relDefaultInputs relation)
+                , relSequenceDefaults = Map.delete column (relSequenceDefaults relation)
                 , relConstraints = relConstraints relation `Set.difference` Set.fromList removedConstraints
                 , relIndexes = relIndexes relation `Set.difference` Set.fromList removedIndexes
                 , relStatistics = relStatistics relation `Set.difference` Set.fromList removedStats
@@ -655,16 +656,24 @@ applyDropIndexChange (catalog, relation) name =
         )
 
 applyAlterColumn ::
-    (Catalog, RelationState) -> Ident -> [Ident] -> ColumnAlteration -> (Catalog, RelationState)
-applyAlterColumn (catalog, relation) column refs effect =
+    StatementId ->
+    (Catalog, RelationState) ->
+    Ident ->
+    [Ident] ->
+    ColumnAlteration ->
+    (Catalog, RelationState)
+applyAlterColumn sid (catalog, relation) column refs effect =
     (catalog, updated {relColumns = Set.insert column (relColumns relation)})
     where
         updated = case effect of
             ReplaceColumnType -> withoutType
-            ReplaceColumnDefinition definition -> installColumnInputs withoutType definition
+            ReplaceColumnDefinition definition -> installColumnInputs sid withoutType definition
+            AddColumnIdentity ->
+                relation {relSequenceDefaults = Map.insert column (sid, column) (relSequenceDefaults relation)}
             ReplaceColumnDefault ->
                 relation
-                    { relDefaultInputs =
+                    { relSequenceDefaults = Map.delete column (relSequenceDefaults relation)
+                    , relDefaultInputs =
                         if null refs
                             then Map.delete column (relDefaultInputs relation)
                             else Map.insert column (Set.fromList refs) (relDefaultInputs relation)

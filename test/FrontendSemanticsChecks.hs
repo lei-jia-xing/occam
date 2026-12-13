@@ -19,6 +19,7 @@ import Occam.Core (
     BeginPolicy (..),
     CatalogOp (..),
     ColumnDef (..),
+    ColumnDefault (NoColumnDefault),
     ConflictAction (..),
     Constraint (..),
     DataWrite (..),
@@ -1464,9 +1465,9 @@ phase4And5ScopedBarrierTests =
             case tableDefs fChDdl of
                 [td] ->
                     assertEqual
-                        "MATERIALIZED and ALIAS mark columnHasDefault and columnGenerated"
+                        "MATERIALIZED and ALIAS supply a default and mark columnGenerated"
                         [(Ident "a", False, False), (Ident "b", True, True), (Ident "c", True, True)]
-                        [(columnName c, columnHasDefault c, columnGenerated c) | c <- tableColumns td]
+                        [(columnName c, columnDefault c /= NoColumnDefault, columnGenerated c) | c <- tableColumns td]
                 other -> assertFailure ("expected 1 TableDef, got " <> show other)
         , testCase
             "optimizer metadata, COMMENT ON, POLICY/RULE, VACUUM, REINDEX, DESCRIBE, EXISTS, EXCHANGE, DO, and CALL obey invariant scopes"

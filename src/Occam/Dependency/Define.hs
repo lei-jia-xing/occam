@@ -32,6 +32,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (
     ColumnDef (..),
+    ColumnDefault (OwnedSequenceDefault),
     Constraint (..),
     DomainDef (..),
     ForeignKey (..),
@@ -237,11 +238,15 @@ tableDefinitionDeps session catalog key definition existing =
 {- | A generated column follows its inputs on every change. A DEFAULT
 expression reads them only when the assignment asks for the default.
 -}
-installColumnInputs :: RelationState -> ColumnDef -> RelationState
-installColumnInputs relation column =
+installColumnInputs :: StatementId -> RelationState -> ColumnDef -> RelationState
+installColumnInputs sid relation column =
     relation
         { relGeneratedInputs = install (columnGenerated column) (relGeneratedInputs relation)
         , relDefaultInputs = install (not (columnGenerated column)) (relDefaultInputs relation)
+        , relSequenceDefaults =
+            if columnDefault column == OwnedSequenceDefault
+                then Map.insert (columnName column) (sid, columnName column) (relSequenceDefaults relation)
+                else Map.delete (columnName column) (relSequenceDefaults relation)
         }
     where
         inputs = columnValueInputs column
@@ -261,7 +266,7 @@ definedTableRelation ::
     Bool ->
     RelationState
 definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike =
-    (foldl' installColumnInputs (newRelation TableRelation) (tableColumns definition))
+    (foldl' (installColumnInputs sid) (newRelation TableRelation) (tableColumns definition))
         { relDefinition = Just sid
         , relColumns =
             Set.fromList (map columnName (tableColumns definition)) `Set.union` foldMap relColumns copies

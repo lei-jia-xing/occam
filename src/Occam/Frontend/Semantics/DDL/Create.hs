@@ -235,12 +235,15 @@ constraintFromTable ctx = \case
 columnDefinition :: AnalysisContext -> AST.ColumnDef -> (Core.ColumnDef, [Core.Constraint])
 columnDefinition ctx col =
     let colName = canonicalIdent ctx IdentColumn (locValue (AST.columnName col))
-        (notNull, hasDefault, generated, refs, cons) =
-            Foldable.foldl' (step colName Nothing) (False, False, False, [], []) (AST.columnConstraints col)
+        (notNull, defaultKind, generated, refs, cons) =
+            Foldable.foldl'
+                (step colName Nothing)
+                (False, typeDefault, False, [], [])
+                (AST.columnConstraints col)
      in ( Core.ColumnDef
             { Core.columnName = colName
             , Core.columnNotNull = notNull
-            , Core.columnHasDefault = hasDefault
+            , Core.columnDefault = defaultKind
             , Core.columnGenerated = generated
             , Core.columnValueInputs = valueInputs
             , Core.columnReferences = reverse refs
@@ -248,6 +251,17 @@ columnDefinition ctx col =
         , reverse cons
         )
     where
+        -- Only the unqualified PostgreSQL shorthands create sequences.
+        typeDefault = case locValue <$> AST.columnType col of
+            Just (AST.TypeName [L _ part] [] [] 0)
+                | ctxDialect ctx == PostgreSQL
+                , canonicalIdent ctx IdentOther part
+                    `elem` map Core.Ident ["smallserial", "serial2", "serial", "serial4", "bigserial", "serial8"] ->
+                    Core.OwnedSequenceDefault
+            _ -> Core.NoColumnDefault
+        identityDefault
+            | ctxDialect ctx == PostgreSQL = Core.OwnedSequenceDefault
+            | otherwise = Core.ValueDefault
         -- Only expression-bearing GENERATED AS nodes and row-dependent
         -- defaults read local columns. Identity and row-period forms do not.
         valueInputs =
@@ -275,13 +289,13 @@ columnDefinition ctx col =
                     rules = map (Core.ColumnConflictConstraint colName) effects
                  in step colName mConstraintName (nn, hd, gen, refs, rules ++ cons) (L (ByteSpan 0 0) inner)
             AST.ColumnConstraintNotNull -> (True, hd, gen, refs, cons)
-            AST.ColumnConstraintDefault _ -> (nn, True, gen, refs, cons)
-            AST.ColumnConstraintGenerated _ _ -> (nn, True, True, refs, cons)
-            AST.ColumnConstraintGeneratedRow _ -> (nn, True, True, refs, cons)
-            AST.ColumnConstraintIdentity _ _ -> (nn, True, True, refs, cons)
-            AST.ColumnConstraintEphemeral mDef -> (nn, hd || isJust mDef, gen, refs, cons)
-            AST.ColumnConstraintMaterialized _ -> (nn, True, True, refs, cons)
-            AST.ColumnConstraintAlias _ -> (nn, True, True, refs, cons)
+            AST.ColumnConstraintDefault _ -> (nn, Core.ValueDefault, gen, refs, cons)
+            AST.ColumnConstraintGenerated _ _ -> (nn, Core.ValueDefault, True, refs, cons)
+            AST.ColumnConstraintGeneratedRow _ -> (nn, Core.ValueDefault, True, refs, cons)
+            AST.ColumnConstraintIdentity _ _ -> (nn, identityDefault, True, refs, cons)
+            AST.ColumnConstraintEphemeral mDef -> (nn, if isJust mDef then Core.ValueDefault else hd, gen, refs, cons)
+            AST.ColumnConstraintMaterialized _ -> (nn, Core.ValueDefault, True, refs, cons)
+            AST.ColumnConstraintAlias _ -> (nn, Core.ValueDefault, True, refs, cons)
             AST.ColumnConstraintPrimaryKey _ ->
                 ( nn || ctxDialect ctx /= SQLite
                 , hd
@@ -345,7 +359,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
                 then
                     maybe
                         []
-                        (map (\c -> Core.ColumnDef c False False False [] []) . catalogResultNames ctx)
+                        (map (\c -> Core.ColumnDef c False Core.NoColumnDefault False [] []) . catalogResultNames ctx)
                         (AST.createTableAs ct >>= queryOutputColumns ctx . locValue)
                 else cols0
         rollbackPolicy = case mysqlEngineRollback ctx ct of

@@ -9,6 +9,7 @@ import Data.Text qualified as T
 import Occam.Core (
     CatalogOp (..),
     ColumnDef (..),
+    ColumnDefault (NoColumnDefault),
     ConflictAction (..),
     DataWrite (..),
     Ident (..),
@@ -65,7 +66,7 @@ factOp fact =
                     { tableName = Name [Ident name]
                     , tableTemporary = False
                     , tableRollbackPolicy = RollbackDefinitionAndRows
-                    , tableColumns = [ColumnDef (Ident "id") False False False [] []]
+                    , tableColumns = [ColumnDef (Ident "id") False NoColumnDefault False [] []]
                     , tableConstraints = []
                     , tableSources = []
                     , tableLike = []
