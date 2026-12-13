@@ -136,6 +136,9 @@ foldGenerationChange chain implicit change gen = case change of
             , fsAll = fsAll gen || implicit
             }
     Core.AddConstraint c -> foldConstraint chain c gen
+    -- Tracking the counter on MODIFY/CHANGE does not make column edits safe.
+    Core.AlterColumn _ _ _ _ (Core.ReplaceColumnDefinition def)
+        | Core.columnDefault def == Core.AutoIncrementDefault -> gen {fsAll = True}
     Core.AlterColumn col _ referenced repositions _ ->
         gen
             { fsTouched = Set.union (fsTouched gen) (Set.fromList (col : referenced))

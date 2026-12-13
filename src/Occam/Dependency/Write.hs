@@ -123,6 +123,7 @@ import Occam.Dependency.State (
     addTouches,
     ambiguousMutation,
     insertRelation,
+    isTableCounter,
     lookupRelation,
     modifyCatalog,
     newRelation,
@@ -427,7 +428,7 @@ addReadBarriers barriers eval = Foldable.foldl' (flip addBarrier) eval barriers
 -- disambiguate or explicitly override it.
 protectUnboundOwner :: Eval -> Eval
 protectUnboundOwner eval
-    | not (Map.null (catalogOwnedSequenceWrites catalog)) =
+    | not (all isTableCounter (Map.keys (catalogOwnedSequenceWrites catalog))) =
         addBarrier
             ( ScopedBarrier
                 GlobalScope
@@ -725,7 +726,8 @@ applyRelationWrite origin sid key kind columns only = do
 
 {- | A default can allocate before conflict handling, even for a row that
 is subsequently skipped. Chain potential allocations by owner, not by row
-lifetime: TRUNCATE CONTINUE IDENTITY, DELETE and rollback do not rewind them.
+lifetime: DELETE and rollback do not rewind them. TRUNCATE resets
+a MySQL-family counter but leaves a PostgreSQL sequence alone by default.
 -}
 advanceOwnedSequences ::
     StatementId -> RelationKey -> WriteKind -> [Ident] -> RelationState -> Eval -> Eval
@@ -737,6 +739,7 @@ advanceOwnedSequences sid key kind columns relation eval
         allocations = case kind of
             InsertWrite _ -> owners
             MergeWrite arms | any inserts arms -> owners
+            TruncateWrite {} -> Map.filter isTableCounter owners
             _ -> reassigned
         inserts MergeAdds {} = True
         inserts _ = False
@@ -749,7 +752,7 @@ advanceOwnedSequences sid key kind columns relation eval
         -- An UPDATE of any column can move a heap tuple and change
         -- which row receives which value on the next default assignment.
         ordered
-            | Map.null reassigned = eval
+            | all isTableCounter reassigned = eval
             | otherwise =
                 addBarrier
                     ( ScopedBarrier
@@ -760,7 +763,9 @@ advanceOwnedSequences sid key kind columns relation eval
                     eval
         advance current owner =
             let history = catalogOwnedSequenceWrites (evalCatalog current)
-                previous = maybe Set.empty Set.singleton (Map.lookup owner history)
+                previous = case kind of
+                    TruncateWrite {} -> Set.empty
+                    _ -> maybe Set.empty Set.singleton (Map.lookup owner history)
              in current
                     & addDeps (Set.delete sid previous)
                     & modifyCatalog (#catalogOwnedSequenceWrites %~ Map.insert owner sid)

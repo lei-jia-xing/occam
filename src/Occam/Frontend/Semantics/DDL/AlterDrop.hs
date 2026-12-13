@@ -585,7 +585,9 @@ changeModifyRefs ctx cdef table =
                         st
                         [c | L _ opt <- opts, Just (L _ e) <- [AST.tableOptionValue opt], c <- exprColumns ctx e]
                     )
-            AST.ColumnConstraintAutoIncrement -> Nothing
+            AST.ColumnConstraintAutoIncrement
+                | ctxDialect ctx `elem` [MySQL, MariaDB] -> Just st
+                | otherwise -> Nothing
             AST.ColumnConstraintReferences (L _ fk)
                 | not (alterParentMayBeSelf ctx (locValue (AST.foreignKeyTable fk)) table) -> Just st
                 | null (AST.foreignKeyColumns fk) -> Nothing

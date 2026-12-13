@@ -18,8 +18,9 @@ import Occam.Core (
     BarrierScope (..),
     BeginPolicy (..),
     CatalogOp (..),
+    ColumnAlteration (ReplaceColumnDefinition),
     ColumnDef (..),
-    ColumnDefault (NoColumnDefault),
+    ColumnDefault (AutoIncrementDefault, NoColumnDefault),
     ConflictAction (..),
     Constraint (..),
     DataWrite (..),
@@ -708,14 +709,13 @@ mysqlAndMariaDbTests =
                         ]
                         (tableConstraints t)
                 other -> assertFailure ("expected 1 table def, got " <> show other)
-        , testCase "MySQL MODIFY COLUMN AUTO_INCREMENT emits OtherChange to keep column fence" do
+        , testCase "MySQL MODIFY COLUMN AUTO_INCREMENT installs a counter" do
             facts <- parseSingleFacts MySQL "ALTER TABLE t MODIFY COLUMN a INT AUTO_INCREMENT;"
             assertEqual "no barriers" [] (factBarriers facts)
-            assertEqual
-                "OtherChange"
-                [ AlterTableOp (AlterTable (plainRef [Ident "t"]) [OtherChange "MODIFY COLUMN a INT AUTO_INCREMENT"])
-                ]
-                (factOps facts)
+            case factOps facts of
+                [AlterTableOp (AlterTable _ [AlterColumn (Ident "a") _ [] False (ReplaceColumnDefinition def)])] ->
+                    assertEqual "counter" AutoIncrementDefault (columnDefault def)
+                other -> assertFailure (show other)
         , testCase "MariaDB and MySQL ALTER TABLE ALGORITHM=INPLACE scopes barrier to target relation" do
             mapM_
                 ( \dialect -> do
