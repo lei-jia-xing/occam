@@ -369,17 +369,10 @@ alterChange ctx visitor table actionSpan action =
                 ]
             , []
             )
-        AST.AlterAddConstraint (L _ tc) ->
-            let checkTypeOps = case tc of
-                    AST.TableConstraintCheck _ (L _ expr) ->
-                        [ Core.ReadTypeOp (Core.TypeRefOp nm (Just table) Nothing)
-                        | nm <- exprTypeNames ctx expr
-                        ]
-                    _ -> []
-             in maybe
-                    unknownAlter
-                    (\constraint -> ([Core.AddConstraint constraint], checkTypeOps, []))
-                    (constraintFromTable ctx tc)
+        AST.AlterAddConstraint (L _ tc) -> addConstraint tc (constraintFromTable ctx tc)
+        AST.AlterAddNotValid (L _ tc) -> addConstraint tc (constraintFromTable ctx tc >>= notValid)
+        AST.AlterValidateConstraint (L _ name) ->
+            ([Core.ValidateConstraint (canonicalIdent ctx IdentOther name)], [], [])
         AST.AlterAddIndex mName keys ->
             ([Core.AddConstraint (nonUniqueIndexConstraint ctx mName keys)], [], [])
         AST.AlterDropConstraint _ (L _ part) mBehavior ->
@@ -496,6 +489,20 @@ alterChange ctx visitor table actionSpan action =
              in ([], Core.WriteDataOp dw : typeOps, [])
         _ -> unknownAlter
     where
+        addConstraint tc value =
+            let checkTypeOps = case tc of
+                    AST.TableConstraintCheck _ (L _ expr) ->
+                        [ Core.ReadTypeOp (Core.TypeRefOp nm (Just table) Nothing)
+                        | nm <- exprTypeNames ctx expr
+                        ]
+                    _ -> []
+             in maybe
+                    unknownAlter
+                    (\constraint -> ([Core.AddConstraint constraint], checkTypeOps, []))
+                    value
+        notValid (Core.CheckConstraint name columns _) = Just (Core.CheckConstraint name columns Core.ConstraintNotValid)
+        notValid (Core.ForeignKeyConstraint fk) = Just (Core.ForeignKeyConstraint fk {Core.foreignKeyNotValid = True})
+        notValid _ = Nothing
         detail = TE.decodeUtf8 (unsafeSliceSource ctx actionSpan)
         unknownAlter =
             ( []

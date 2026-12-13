@@ -359,6 +359,7 @@ data AlterGrammar = AlterGrammar
     , alterTableChangeColumn :: !Support
     , alterTableMaterializeTtl :: !Support
     , alterTablePartitionInherit :: !Support
+    , alterTableConstraintValidation :: !Support
     , alterTableOwnerTo :: !Support
     , alterTableSetLogged :: !Support
     , alterTableUpdateDelete :: !Support
@@ -1137,6 +1138,7 @@ defaultBaseGrammar =
                 , alterTableChangeColumn = Unsupported
                 , alterTableMaterializeTtl = Unsupported
                 , alterTablePartitionInherit = Unsupported
+                , alterTableConstraintValidation = Unsupported
                 , alterTableOwnerTo = Unsupported
                 , alterTableSetLogged = Unsupported
                 , alterTableUpdateDelete = Unsupported

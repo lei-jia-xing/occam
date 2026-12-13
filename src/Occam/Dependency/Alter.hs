@@ -223,6 +223,23 @@ processAlterTable sid alter = do
         cascades (DropConstraint _ cascade) = cascade
         cascades _ = False
 
+-- Installing NOT VALID skips old rows, not type/operator checks or
+-- enforcement on later writes. Only a standalone validation of a
+-- known valid CHECK or foreign key is a proven no-op.
+uncertainValidation :: Catalog -> RelationKey -> [AlterChange] -> Bool
+uncertainValidation catalog key [ValidateConstraint name] =
+    case constraintValue
+        <$> Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog) of
+        Just (CheckConstraint _ _ validity) -> validity == ConstraintNotValid
+        Just (ForeignKeyConstraint fk) -> foreignKeyNotValid fk
+        _ -> True
+uncertainValidation _ _ changes = any pending changes
+    where
+        pending (ValidateConstraint _) = True
+        pending (AddConstraint (CheckConstraint _ _ ConstraintNotValid)) = True
+        pending (AddConstraint (ForeignKeyConstraint fk)) = foreignKeyNotValid fk
+        pending _ = False
+
 alterRelationKey ::
     SessionState -> StatementId -> [AlterChange] -> Set StatementId -> RelationKey -> State Eval ()
 alterRelationKey session sid changes foreignKeyDeps key =
@@ -278,6 +295,14 @@ alterRelationKey session sid changes foreignKeyDeps key =
             -- unrelated relation claiming its first spelling. The name
             -- in DROP alone cannot identify or reconstruct that history.
             installed
+                | uncertainValidation currentCatalog key changes =
+                    addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownAlterBarrier
+                            (Just "unresolved constraint validation or deferred checks")
+                        )
+                        releasedState
                 | Just PostgreSQLPublic <- sessDefaultRelationSchema session
                 , any
                     (\name -> Set.notMember (ConstraintKey key (NamedConstraint name)) (relConstraints relation))

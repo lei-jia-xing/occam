@@ -573,6 +573,7 @@ visitAlter alt = case AST.alterObject alt of
         forM_ (AST.alterActions alt) \(L _ action) -> case action of
             AST.AlterAddColumn _ cols _ -> traverse_ (visitColumnDef . locValue) cols
             AST.AlterAddConstraint (L _ tc) -> visitTableConstraint tc
+            AST.AlterAddNotValid (L _ tc) -> visitTableConstraint tc
             AST.AlterAddIndex _ keys -> traverse_ visitIndexKey keys
             AST.AlterModifyColumn cols _ -> traverse_ (visitColumnDef . locValue) cols
             AST.AlterChangeColumn _ (L _ col) _ -> visitColumnDef col

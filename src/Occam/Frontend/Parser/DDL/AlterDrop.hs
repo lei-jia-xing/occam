@@ -568,6 +568,9 @@ parseAlterViewAction = withLocated $ evalContT do
 parseAlterAction :: P (Located AlterAction)
 parseAlterAction = withLocated $ evalContT do
     onWord "ADD" parseAlterAdd
+    onWordTok "VALIDATE" \tok -> do
+        _ <- requireSupport (alterTableConstraintValidation . gramAlter) (locSpan tok) "VALIDATE CONSTRAINT"
+        expectWordCI "CONSTRAINT" *> (AlterValidateConstraint <$> parseNamePart)
     onWord "DROP" parseAlterDrop
     onWord "RENAME" parseAlterRename
     onWord "ALTER" parseAlterColumn
@@ -687,7 +690,15 @@ parseAlterAdd = evalContT do
                 currentHeadWord >>= \case
                     Just w
                         | wordIn ["CONSTRAINT", "PRIMARY", "FOREIGN", "CHECK", "UNIQUE", "FULLTEXT", "LIKE"] w -> do
-                            AlterAddConstraint <$> parseTableConstraint
+                            constraint <- parseTableConstraint
+                            deferred <- whenWordTok "NOT" \tok -> do
+                                _ <- requireSupport (alterTableConstraintValidation . gramAlter) (locSpan tok) "NOT VALID"
+                                _ <- expectWordCI "VALID"
+                                case locValue constraint of
+                                    TableConstraintCheck {} -> pure ()
+                                    TableConstraintForeignKey {} -> pure ()
+                                    _ -> unexpectedUnsupported tok "NOT VALID on this constraint"
+                            pure (if isJust deferred then AlterAddNotValid constraint else AlterAddConstraint constraint)
                         | wordIn ["INDEX", "KEY"] w -> do
                             sp <- currentSpan
                             _ <- requireSupport (alterTableAddIndex . gramAlter) sp "ALTER TABLE ... ADD INDEX"
