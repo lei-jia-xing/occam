@@ -230,6 +230,7 @@ data TableGrammar = TableGrammar
     { tblVirtualTable :: !Support
     , tblTempKeywordAllowed :: !Support
     , tblEmptyColumnList :: !Support
+    , tblStandaloneLike :: !Support
     , tblPartitionOf :: !Support
     , tblCtasColumnList :: !Support
     , tblCtasWithData :: !Support
@@ -1032,6 +1033,7 @@ defaultBaseGrammar =
                 { tblVirtualTable = Unsupported
                 , tblTempKeywordAllowed = Native
                 , tblEmptyColumnList = Unsupported
+                , tblStandaloneLike = Unsupported
                 , tblPartitionOf = Unsupported
                 , tblCtasColumnList = Native
                 , tblCtasWithData = Unsupported

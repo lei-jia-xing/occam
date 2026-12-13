@@ -299,6 +299,12 @@ dropSqliteTable sid reference = do
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "SQLite DROP TABLE target kind")))
 
+rememberIndexDrop :: StatementId -> UniqueIndexKeys -> RelationState -> RelationState
+rememberIndexDrop sid IndexNotUnique rel =
+    rel {relDroppedOtherIndexes = Set.insert sid (relDroppedOtherIndexes rel)}
+rememberIndexDrop sid _ rel =
+    rel {relDroppedUniqueIndexes = Set.insert sid (relDroppedUniqueIndexes rel)}
+
 dropIndex :: StatementId -> IndexRef -> State Eval ()
 dropIndex sid reference = do
     -- A prior release can be what exposed this index to DROP. The
@@ -326,10 +332,10 @@ dropIndex sid reference = do
                         Just UniqueConstraint {} -> True
                         Just (IndexConstraint _ _ IndexUnique) -> True
                         _ -> False
-                    detach rel
-                        | any inlineUnique (relConstraints relation) =
-                            rel {relDroppedUniqueIndexes = Set.insert sid (relDroppedUniqueIndexes rel)}
-                        | otherwise = rel
+                    detach =
+                        rememberIndexDrop
+                            sid
+                            (if any inlineUnique (relConstraints relation) then IndexUniqueOpaque else IndexNotUnique)
                 modify' $ \current ->
                     current
                         & addTouches (indexTouchKeys key (Just owner))
@@ -345,13 +351,10 @@ dropIndex sid reference = do
             , ownedTable = indexStateTable
             , ownedDeps = \state -> definitionDeps (indexDefinition state) (indexRestoredBy state)
             , ownedDetach = \key state rel ->
-                rel
-                    { relIndexes = Set.delete key (relIndexes rel)
-                    , relDroppedUniqueIndexes =
-                        if indexStateUniqueKeys state == IndexNotUnique
-                            then relDroppedUniqueIndexes rel
-                            else Set.insert sid (relDroppedUniqueIndexes rel)
-                    }
+                rememberIndexDrop
+                    sid
+                    (indexStateUniqueKeys state)
+                    rel {relIndexes = Set.delete key (relIndexes rel)}
             }
 
 dropTrigger :: StatementId -> TriggerRef -> State Eval ()

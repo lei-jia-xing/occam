@@ -188,6 +188,8 @@ data RelationState = RelationState
     -- ^ Releases needed by DROP RESTRICT when a copied result retains a bound view.
     , relDroppedUniqueIndexes :: !(Set StatementId)
     -- ^ Removing an arbiter matters if its CREATE survives through an earlier write.
+    , relDroppedOtherIndexes :: !(Set StatementId)
+    -- ^ LIKE copies nonunique names, but ordinary writes do not consult them.
     , relTriggers :: !(Set TriggerKey)
     , relLastTriggerDrop :: !(Maybe StatementId)
     {- ^ Each DROP depends on prior owner writes and the previous DROP.
@@ -368,6 +370,7 @@ newRelation kind =
         , relIndexes = Set.empty
         , relDroppedViews = Set.empty
         , relDroppedUniqueIndexes = Set.empty
+        , relDroppedOtherIndexes = Set.empty
         , relTriggers = Set.empty
         , relLastTriggerDrop = Nothing
         , relConstraints = Set.empty

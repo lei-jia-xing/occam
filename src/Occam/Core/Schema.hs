@@ -24,6 +24,7 @@ module Occam.Core.Schema (
     tableRollbackFromTransactional,
     TableLike (..),
     TableLikePolicy (..),
+    LikeSourceCheck (..),
     tableLikeReads,
     SourceColumn (..),
     ViewColumnLineage (..),
@@ -238,7 +239,12 @@ data TableLike = TableLike
 data TableLikePolicy
     = LikeDependencyOnly
     | LikeColumnSnapshot
+    | LikeKeySnapshot !LikeSourceCheck
     | LikeOpaqueSnapshot
+    deriving (Eq, Show)
+
+-- | Whether an existing IF NOT EXISTS target bypasses source validation.
+data LikeSourceCheck = CheckLikeSourceFirst | CheckLikeSourceOnCreate
     deriving (Eq, Show)
 
 tableLikeReads :: TableDef -> [ReadFact]
