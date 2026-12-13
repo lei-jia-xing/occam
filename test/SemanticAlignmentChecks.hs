@@ -3041,6 +3041,28 @@ mysqlFamilyCascadeTriggerFixtures =
         , False
         )
     ,
+        ( "REPLACE cascades without firing the child trigger"
+        , fixture "ON DELETE CASCADE" "DELETE" "REPLACE INTO p VALUES(1);"
+        , "SELECT id FROM c;"
+        , ""
+        , False
+        )
+    ,
+        ( "REPLACE observes an updated unique key and fires the target DELETE trigger"
+        ,
+            [ "CREATE TABLE c(id INT PRIMARY KEY, k INT UNIQUE);"
+            , "CREATE TABLE noise(z INT);"
+            , "CREATE TABLE log_t(id INT);"
+            , "CREATE TRIGGER c_log AFTER DELETE ON c FOR EACH ROW INSERT INTO log_t VALUES(OLD.id);"
+            , "INSERT INTO c VALUES(1,2);"
+            , "UPDATE c SET k=42;"
+            , "REPLACE INTO c VALUES(3,42);"
+            ]
+        , "SELECT id FROM c ORDER BY id;"
+        , "3"
+        , True
+        )
+    ,
         ( "explicit child DELETE"
         , fixture "ON DELETE CASCADE" "DELETE" "DELETE FROM c WHERE id=1;"
         , "SELECT id FROM c;"

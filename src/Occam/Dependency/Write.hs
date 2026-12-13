@@ -542,13 +542,13 @@ data WriteOrigin = SqlWrite | ForeignKeyAction deriving (Eq)
 writeRelationFrom ::
     WriteOrigin -> StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
 writeRelationFrom origin sid key kind columns only
-    | kind == DeleteWrite DeleteSqliteConflictRows = do
+    | kind == DeleteWrite DeleteReplaceConflictRows = do
         eval <- get
         let isView =
                 maybe False ((`elem` [ViewRelation, MaterializedViewRelation]) . relKind) $
                     lookupRelation (evalCatalog eval) key
-        -- A view can dispatch an INSTEAD OF INSERT; it has no stored row
-        -- to delete. Writes in the trigger body are independent.
+        -- A view has no stored rows of its own. Its INSERT will handle
+        -- INSTEAD OF triggers or fence writes through the view.
         unless isView $
             applyRelationWrite origin sid key kind columns only
     | otherwise = applyRelationWrite origin sid key kind columns only
@@ -565,7 +565,7 @@ applyRelationWrite origin sid key kind columns only = do
             | origin == ForeignKeyAction
             , not (sessForeignKeyActionsFireTriggers session) =
                 []
-            | kind == DeleteWrite DeleteSqliteConflictRows
+            | kind == DeleteWrite DeleteReplaceConflictRows
             , sessSqliteRecursiveTriggers session == Just False =
                 []
             | otherwise = matchingTriggers catalog key tag
