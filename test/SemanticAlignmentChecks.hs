@@ -2011,6 +2011,7 @@ duckdbSemanticTests =
                     "CREATE TABLE t(a INT,s STRUCT(b INT),spare INT); INSERT INTO t VALUES (1,{'b':2},3); UPDATE t SET s={'b':42}; UPDATE t SET spare=4;"
             forM_
                 [ ("SELECT s.b FROM t AS s;", 5, 42)
+                , ("CREATE VIEW w AS SELECT DISTINCT s.b AS x FROM t AS s; SELECT x FROM w;", 6, 42)
                 , ("CREATE VIEW v AS SELECT a,s.b AS p FROM t AS s;SELECT p FROM v;", 6, 42)
                 ,
                     ( "CREATE TABLE u(k INT);INSERT INTO u VALUES(1);CREATE VIEW v AS SELECT t.a FROM u AS s CROSS JOIN t WHERE s.b=42;SELECT a FROM v;"

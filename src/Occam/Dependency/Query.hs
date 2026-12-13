@@ -367,8 +367,11 @@ resolvedViewUnresolvedSources session catalog viewIsTemp relation
 conservativeViewReqs ::
     SessionState -> Catalog -> Bool -> RelationState -> Map.Map RelationKey (Maybe (Set Ident))
 conservativeViewReqs session catalog viewIsTemp relation =
-    Set.foldl' insertWildcard fromReads allSourceKeys
+    -- Preserve wildcard inputs. A field candidate can add a column
+    -- only when the current binding does not rule it out.
+    addViewColumns session catalog viewIsTemp relation wholeReads (relFieldCandidates relation)
     where
+        wholeReads = Set.foldl' insertWildcard fromReads allSourceKeys
         colsOf readFact
             | null (readColumns readFact) = Nothing
             | otherwise = Just (Set.fromList (readColumns readFact))
@@ -412,7 +415,13 @@ buildLineageReqs ::
     [SourceColumn] ->
     Map.Map RelationKey (Maybe (Set Ident))
 buildLineageReqs session catalog viewIsTemp relation collectedSCs =
-    foldl' addSourceCol initMap (collectedSCs ++ relConditionColumns relation)
+    addViewColumns
+        session
+        catalog
+        viewIsTemp
+        relation
+        initMap
+        (collectedSCs ++ relConditionColumns relation)
     where
         baseMap = Map.fromList [(sourceKey, Just Set.empty) | sourceKey <- Set.toList (relSources relation)]
         unresolvedBase =
@@ -421,6 +430,17 @@ buildLineageReqs session catalog viewIsTemp relation collectedSCs =
                 | sourceKey <- resolvedViewUnresolvedSources session catalog viewIsTemp relation
                 ]
         initMap = baseMap `Map.union` unresolvedBase
+
+addViewColumns ::
+    SessionState ->
+    Catalog ->
+    Bool ->
+    RelationState ->
+    Map.Map RelationKey (Maybe (Set Ident)) ->
+    [SourceColumn] ->
+    Map.Map RelationKey (Maybe (Set Ident))
+addViewColumns session catalog viewIsTemp relation = foldl' addSourceCol
+    where
         addSourceCol m sc =
             let keys =
                     filter

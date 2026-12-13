@@ -358,6 +358,7 @@ updateViewSources session resolutionCatalog oldKey newKey catalog =
                 , relSourceReads = map (updateRead relation) (relSourceReads relation)
                 , relColumnLineage = map (updateLineage relation) (relColumnLineage relation)
                 , relConditionColumns = map (updateSourceCol relation) (relConditionColumns relation)
+                , relFieldCandidates = map (updateSourceCol relation) (relFieldCandidates relation)
                 }
         updateSourceCol relation sc
             | resolvesToOldKey relation (sourceColumnRelation sc) = sc {sourceColumnRelation = newReference}
@@ -441,6 +442,7 @@ renameSourceReadColumns session catalog key rename relation =
         { relSourceReads = map renameRead (relSourceReads relation)
         , relColumnLineage = map renameLineage (relColumnLineage relation)
         , relConditionColumns = map renameSourceCol (relConditionColumns relation)
+        , relFieldCandidates = map renameSourceCol (relFieldCandidates relation)
         }
     where
         resolvesToKey ref

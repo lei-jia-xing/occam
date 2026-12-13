@@ -181,6 +181,7 @@ data RelationState = RelationState
     , relTableDomains :: !(Set Name)
     , relColumnLineage :: ![ViewColumnLineage]
     , relConditionColumns :: ![SourceColumn]
+    , relFieldCandidates :: ![SourceColumn]
     }
     deriving (Eq, Show)
 
@@ -338,6 +339,7 @@ newRelation kind =
         , relTableDomains = Set.empty
         , relColumnLineage = []
         , relConditionColumns = []
+        , relFieldCandidates = []
         }
 
 -- Pure catalog operations

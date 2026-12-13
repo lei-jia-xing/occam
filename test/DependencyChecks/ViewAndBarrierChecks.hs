@@ -131,6 +131,13 @@ checks =
             ]
             False
         check ["UPDATE t AS s SET a=s.b;", "SELECT a FROM t;"] True
+        check
+            [ "CREATE VIEW v AS SELECT a,spare FROM t;"
+            , "CREATE VIEW w AS SELECT DISTINCT q.a FROM v AS q;"
+            , "SELECT a FROM w;"
+            ]
+            False
+        check ["CREATE VIEW w AS SELECT DISTINCT s.b AS x FROM t AS s;", "SELECT x FROM w;"] True
         check ["CREATE VIEW v AS SELECT a,s.b AS p FROM t AS s;", "SELECT p FROM v;"] True
         check ["CREATE VIEW v AS SELECT a,s.b AS p FROM t AS s;", "SELECT a FROM v;"] False
         check
