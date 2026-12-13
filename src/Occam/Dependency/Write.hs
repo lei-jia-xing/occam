@@ -76,8 +76,8 @@ import Occam.Dependency.Query (
     allForeignKeys,
     childrenOf,
     foreignKeyParentKeys,
-    generatedRowidNames,
     partitionChildrenOf,
+    possibleRowidAliases,
     referencedParentColumns,
     relationReadDeps,
     relationWriteDeps,
@@ -516,7 +516,7 @@ processDataWrite sid write = do
         writeColumns key =
             let relation = lookupRelation catalog key
                 knownColumns = maybe Set.empty relColumns relation
-                possibleRowidNames = maybe Set.empty (generatedRowidNames session) relation
+                possibleRowidNames = maybe Set.empty (possibleRowidAliases session catalog) relation
                 resolved
                     | Set.null knownColumns || maybe False relOpaqueLike relation = unqualified
                     | otherwise =
@@ -816,13 +816,17 @@ applyParentActions sid key kind columns = do
         fks = allForeignKeys catalog
         parentMatches state foreignKey =
             key `elem` foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey
+        aliases = maybe Set.empty (possibleRowidAliases session catalog) (lookupRelation catalog key)
         foreignKeyEventMatches (DeleteWrite _) _ _ = True
         foreignKeyEventMatches (UpdateWrite _) updatedParentColumns foreignKey =
-            null updatedParentColumns
-                || null relevant
-                || not (Set.disjoint (Set.fromList updatedParentColumns) (Set.fromList relevant))
+            Set.null changed
+                || Set.null relevant
+                || not (Set.disjoint changed relevant)
+                -- Unlike UPDATE OF, a foreign key observes the stored key.
+                || (not (Set.disjoint changed aliases) && not (Set.disjoint relevant aliases))
             where
-                relevant = referencedParentColumns catalog key foreignKey
+                changed = Set.fromList updatedParentColumns
+                relevant = Set.fromList (referencedParentColumns catalog key foreignKey)
         foreignKeyEventMatches _ _ _ = False
         referentialAction (DeleteWrite _) = foreignKeyOnDelete
         referentialAction (UpdateWrite _) = foreignKeyOnUpdate
