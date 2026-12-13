@@ -101,10 +101,10 @@ data TriggerKey
     | TableTriggerKey !RelationKey !Ident
     deriving (Eq, Ord, Show)
 
-{- | An index and a trigger can have the same spelling but different
+{- | Indexes, triggers and sequences can share a spelling but have different
 lookup rules. Use their resolved keys, not the unqualified name.
 -}
-data OwnedKey = OwnedIndex !IndexKey | OwnedTrigger !TriggerKey
+data OwnedKey = OwnedIndex !IndexKey | OwnedTrigger !TriggerKey | OwnedSequence !SequenceKey
     deriving (Eq, Ord, Show)
 
 recordOwnedRelease :: StatementId -> OwnedKey -> Catalog -> Catalog

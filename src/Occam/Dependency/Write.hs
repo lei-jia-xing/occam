@@ -92,6 +92,7 @@ import Occam.Dependency.Query (
     relationReadDeps,
     relationTargetDeps,
     relationWriteDeps,
+    sequenceAccessDeps,
     storedViewSourceKeys,
     storedWriteColumns,
     viewSourceRequirements,
@@ -361,13 +362,16 @@ historySensitiveInputBarriers session catalog mode keys
                 )
 
 -- | Apply sequence read dependencies after relation reads.
-applySequenceReads :: Catalog -> ReadMode -> [SequenceKey] -> Eval -> Eval
-applySequenceReads catalog mode sequenceKeys eval =
+applySequenceReads :: Catalog -> ReadFact -> [SequenceKey] -> Eval -> Eval
+applySequenceReads catalog readFact sequenceKeys eval =
     Foldable.foldl'
         ( \current key ->
             addTouches
                 (sequenceTouchKeys key)
-                (addDeps (sequenceDeps catalog key (mode /= ReadSchema)) current)
+                ( addDeps
+                    (sequenceAccessDeps (evalSession eval) catalog (readSource readFact) key (readMode readFact))
+                    current
+                )
         )
         eval
         sequenceKeys
@@ -464,7 +468,7 @@ processReadWith resolveRelKeys eval readFact =
                 (resolveSequenceKeys session catalog (readSource readFact))
      in eval
             & applyRelationReads (resolveRelKeys session) session catalog readFact relationKeys
-            & applySequenceReads catalog (readMode readFact) sequenceKeys
+            & applySequenceReads catalog readFact sequenceKeys
             & addReadBarriers
                 [ ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing
                 | readsSampledView session catalog (readMode readFact) relationKeys
@@ -477,19 +481,6 @@ processReadWith resolveRelKeys eval readFact =
                 , key <- Set.toList (unpopulatedReadSources catalog (readMode readFact) relationKeys)
                 ]
             & finishRead session relationKeys sequenceKeys readFact
-
-sequenceDeps :: Catalog -> SequenceKey -> Bool -> Set StatementId
-sequenceDeps catalog key withData =
-    case Map.lookup key (catalogSequences catalog) of
-        Nothing -> Set.empty
-        Just state ->
-            Set.fromList
-                ( catMaybes
-                    [ sequenceDefinition state
-                    , sequenceRestoredBy state
-                    ]
-                )
-                `Set.union` (if withData then sequenceWrites state else Set.empty)
 
 -- Trigger matching
 
@@ -899,9 +890,7 @@ processSequenceWrite sid write = do
                 let existing = Map.lookup key (catalogSequences (evalCatalog current))
                     state = fromMaybe (SequenceState Nothing Set.empty Set.empty Nothing transactional) existing
                     nextState = recordSequenceWrite sid transactional state
-                    deps =
-                        Set.fromList (catMaybes [sequenceDefinition state, sequenceRestoredBy state])
-                            `Set.union` sequenceWrites state
+                    deps = sequenceAccessDeps session catalog (sequenceWriteTarget write) key ReadData
                  in current
                         & addTouches (sequenceTouchKeys key)
                         & addDeps deps

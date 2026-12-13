@@ -113,6 +113,49 @@ tests =
         , mysqlFamilyExecutableCommentTests
         , mysqlFamilyTriggerHeaderTests
         , mysqlFamilyPipesModeTests
+        , testCase "a skipped conditional sequence definition preserves the next value" $ do
+            forM_ [(PostgreSQL, "pg_catalog.nextval('q')"), (DuckDB, "nextval('q')")] $ \(dialect, call) ->
+                forM_ ["", "TEMP "] $ \temp -> do
+                    let create = "CREATE " <> temp <> "SEQUENCE "
+                        sql =
+                            BSC.unlines
+                                [ create <> "q START 3;"
+                                , "SELECT " <> call <> ";"
+                                , create <> "IF NOT EXISTS q START 11;"
+                                , "SELECT " <> call <> ";"
+                                ]
+                    (_, graph, deps, _) <- parseAndSlice dialect sql 4
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "the new declaration was a no-op" [1, 2, 4] (IntSet.toList deps)
+        , testCase "sequence release survives same-name recreation and unshadowing" $ do
+            forM_
+                [ (PostgreSQL, "pg_catalog.nextval('q')", "pg_catalog.nextval('public.q')")
+                , (DuckDB, "nextval('q')", "nextval('memory.main.q')")
+                ]
+                $ \(dialect, call, qualified) -> do
+                    let script prefix suffix final =
+                            BSC.unlines
+                                ( prefix
+                                    ++ [ "CREATE TABLE observed(firstvalue INT);"
+                                       , "INSERT INTO observed VALUES (" <> call <> ");"
+                                       , "DROP SEQUENCE q;"
+                                       , "CREATE TABLE noise(i INT);"
+                                       ]
+                                    ++ suffix
+                                    ++ ["SELECT firstvalue," <> final <> " FROM observed;"]
+                                )
+                        permanent = "CREATE SEQUENCE q START 11;"
+                        shadow = [permanent, "CREATE TEMP SEQUENCE q START 3;"]
+                        check sql expected = do
+                            (_, graph, deps, _) <- parseAndSlice dialect sql 7
+                            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                            assertEqual "only a relevant DROP is kept" expected (IntSet.toList deps)
+                    forM_ ["", "IF NOT EXISTS "] $ \guard ->
+                        check
+                            (script ["CREATE SEQUENCE q START 3;"] ["CREATE SEQUENCE " <> guard <> "q START 11;"] call)
+                            [1, 2, 3, 4, 6, 7]
+                    check (script shadow [] call) [1, 2, 3, 4, 5, 7]
+                    check (script shadow [] qualified) [1, 2, 3, 4, 7]
         , testCase "an ordinary INSERT can reuse a key freed by an UPDATE" $
             forM_ [SQLite, DuckDB, PostgreSQL, MySQL, MariaDB] $ \dialect ->
                 forM_ ["UNIQUE", ""] $ \constraint -> do

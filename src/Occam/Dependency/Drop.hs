@@ -35,6 +35,7 @@ import Occam.Core.Schema (
     Name (..),
     NameRef,
     ReadFact (readSource),
+    ReadMode (ReadData),
     RelationKind (..),
     TriggerRef,
     WriteKind (..),
@@ -65,6 +66,7 @@ import Occam.Dependency.Query (
     relationAllDeps,
     relationConstraintDeps,
     relationTargetDeps,
+    sequenceAccessDeps,
     statsStateDeps,
     typeStateAllDeps,
     typeStateDeps,
@@ -221,7 +223,7 @@ dropOne sid mode object =
         DropRelation reference _kind -> dropRelation sid mode reference
         DropIndex reference -> dropIndex sid reference
         DropTrigger reference -> dropTrigger sid reference
-        DropSequence reference -> dropSequence reference
+        DropSequence reference -> dropSequence sid reference
         DropType name -> dropType sid mode name
         DropDomain name -> dropDomain sid mode name
         DropStatistics name -> dropStatistics name
@@ -408,22 +410,19 @@ dropTableOwned spec = do
                                 & addDeps deps
                                 & modifyCatalog (detach . ownedDelete spec key)
 
-dropSequence :: NameRef -> State Eval ()
-dropSequence reference =
+dropSequence :: StatementId -> NameRef -> State Eval ()
+dropSequence sid reference =
     modify' $ \eval ->
         let catalog = evalCatalog eval
             keys = resolveSequenceKeys (evalSession eval) catalog reference
          in case keys of
                 _ : _ : _ -> ambiguousMutation eval
                 [key]
-                    | Just state <- Map.lookup key (catalogSequences catalog) ->
-                        let deps =
-                                definitionDeps (sequenceDefinition state) (sequenceRestoredBy state)
-                                    `Set.union` sequenceWrites state
-                         in eval
-                                & addTouches (sequenceTouchKeys key)
-                                & addDeps deps
-                                & modifyCatalog (deleteSequence key)
+                    | Map.member key (catalogSequences catalog) ->
+                        eval
+                            & addTouches (sequenceTouchKeys key)
+                            & addDeps (sequenceAccessDeps (evalSession eval) catalog reference key ReadData)
+                            & modifyCatalog (recordOwnedRelease sid (OwnedSequence key) . deleteSequence key)
                 _ -> eval
 
 dropType :: StatementId -> DropMode -> Name -> State Eval ()

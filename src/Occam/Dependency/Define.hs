@@ -99,6 +99,7 @@ import Occam.Dependency.Query (
     relationReadDeps,
     relationTargetDeps,
     schemaPrefixDeps,
+    sequenceAccessDeps,
     statsStateDeps,
     typeDomainDeps,
     typeStateDeps,
@@ -685,10 +686,8 @@ triggerBodyDeps session catalog = \case
 sequenceWriteDeps :: SessionState -> Catalog -> NameRef -> Set StatementId
 sequenceWriteDeps session catalog target =
     Set.unions
-        [ Set.fromList (catMaybes [sequenceDefinition state, sequenceRestoredBy state])
-            `Set.union` sequenceWrites state
+        [ sequenceAccessDeps session catalog target key ReadData
         | key <- resolveSequenceKeys session catalog target
-        , Just state <- [Map.lookup key (catalogSequences catalog)]
         ]
 
 -- Triggers, sequences, types, schemas
@@ -873,10 +872,23 @@ processDefineSequence sid definition =
                     Set.empty
                     Nothing
                     (sequenceTransactional definition)
+            -- A skipped definition does not restart the sequence. Unbound
+            -- calls can also create a placeholder, not proof of existence.
+            install
+                | sequenceIfNotExists definition
+                , Just _ <- existing >>= sequenceDefinition =
+                    id
+                | otherwise = modifyCatalog (#catalogSequences %~ Map.insert key state)
          in eval
                 & addTouches (sequenceTouchKeys key)
-                & addDeps (existingDeps `Set.union` objectSchemaDeps session catalog (sequenceKeyName key))
-                & modifyCatalog (#catalogSequences %~ Map.insert key state)
+                & addDeps
+                    ( Set.unions
+                        [ existingDeps
+                        , objectSchemaDeps session catalog (sequenceKeyName key)
+                        , ownedReleaseDeps catalog (OwnedSequence key)
+                        ]
+                    )
+                & install
 
 resolveTypeOrDomainDeps ::
     SessionState -> Catalog -> [Name] -> (Set StatementId, Set Name, Set Name)
