@@ -56,7 +56,7 @@ import Occam.Frontend.Semantics.Query (
     visitorReads,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
-import Occam.Parser.Types (SQLDialect (DuckDB, PostgreSQL, SQLite))
+import Occam.Parser.Types (SQLDialect (DuckDB, MariaDB, MySQL, PostgreSQL, SQLite))
 
 -- | Collect spans of MySQL @VALUES(col)@ proposed-row markers in @ON DUPLICATE KEY UPDATE@ assignments.
 valuesMarkerSpans :: [Located AST.Assignment] -> [ByteSpan]
@@ -283,11 +283,11 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                     -- REPLACE can delete conflicting rows before inserting. Keep
                     -- source and conflict reads before either possible mutation.
                     insertEffects
-                        | ctxDialect ctx == SQLite
+                        | ctxDialect ctx `elem` [SQLite, MySQL, MariaDB]
                         , Core.dataWriteKind dw == Core.InsertWrite Core.ConflictReplace =
                             [ Core.WriteDataOp
                                 dw
-                                    { Core.dataWriteKind = Core.DeleteWrite Core.DeleteSqliteConflictRows
+                                    { Core.dataWriteKind = Core.DeleteWrite Core.DeleteReplaceConflictRows
                                     , Core.dataWriteColumns = []
                                     }
                             , Core.WriteDataOp dw {Core.dataWriteReads = []}

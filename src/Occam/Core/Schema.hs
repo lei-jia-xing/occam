@@ -332,8 +332,8 @@ data UpdateScope
 data DeleteScope
     = DeleteAllRows
     | DeleteFilteredRows
-    | -- | Possible implicit delete before SQLite REPLACE inserts a row.
-      DeleteSqliteConflictRows
+    | -- | Possible implicit delete before REPLACE inserts a row.
+      DeleteReplaceConflictRows
     deriving (Eq, Ord, Show)
 
 -- | Restrict vs cascade dependency behavior on @TRUNCATE@.

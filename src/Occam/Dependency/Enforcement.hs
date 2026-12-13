@@ -303,7 +303,7 @@ expandWrite initial catalog write = case dataWriteKind write of
             fromMaybe
                 (catalogTableKey initial (dataWriteTarget write))
                 (resolveTableKeyWithTempShadow initial catalog implicitConflict (dataWriteTarget write))
-        implicitConflict = dataWriteKind write == DeleteWrite DeleteSqliteConflictRows
+        implicitConflict = dataWriteKind write == DeleteWrite DeleteReplaceConflictRows
         writeColumns = map lowerIdent (dataWriteColumns write ++ dataWriteUnqualifiedColumns write)
 
         bfs :: Set (TableKey, Bool, Set Text) -> [(TableKey, Bool, [Text])] -> [DataWrite]

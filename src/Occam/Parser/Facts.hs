@@ -17,7 +17,7 @@ import Occam.Core.Schema (
     ConflictAction (..),
     ConstraintRef (..),
     DataWrite (..),
-    DeleteScope (DeleteSqliteConflictRows),
+    DeleteScope (DeleteReplaceConflictRows),
     DmlEvent (..),
     DomainDef (..),
     DropMode (..),
@@ -236,7 +236,7 @@ writeKindName (InsertWrite ConflictIgnore) = "insert-or-ignore"
 writeKindName (InsertWrite ConflictReplace) = "insert-or-replace"
 writeKindName (InsertWrite ConflictUpdate) = "insert-or-update"
 writeKindName (UpdateWrite _) = "update"
-writeKindName (DeleteWrite DeleteSqliteConflictRows) = "delete-on-replace-conflict"
+writeKindName (DeleteWrite DeleteReplaceConflictRows) = "delete-on-replace-conflict"
 writeKindName (DeleteWrite _) = "delete"
 writeKindName MergeWrite = "merge"
 writeKindName (TruncateWrite _ _) = "truncate"
