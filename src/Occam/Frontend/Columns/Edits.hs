@@ -142,7 +142,7 @@ isInsertTainted ins =
     AST.insertReplace ins
         || not (null (AST.insertPartitions ins))
         || not (null (AST.insertSettings ins))
-        || maybe False (isTaintedOrAction . locValue) (AST.insertOrAction ins)
+        || maybe False (isTaintedModifier . locValue) (AST.insertModifier ins)
         || not (null (AST.insertOnConflict ins))
         || (locValue <$> AST.insertColumnOrder ins) == Just AST.InsertByName
         || isJust (AST.insertOnDuplicate ins)
@@ -152,7 +152,8 @@ isInsertTainted ins =
             AST.InsertSet {} -> True
             _ -> False
     where
-        isTaintedOrAction = \case
+        isTaintedModifier = \case
+            AST.InsertIgnore -> True
             AST.InsertOrIgnore -> True
             AST.InsertOrReplace -> True
             _ -> False

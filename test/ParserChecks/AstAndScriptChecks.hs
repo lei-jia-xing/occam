@@ -4619,7 +4619,7 @@ grammarGapTests =
                             assertEqual
                                 ("INSERT OR action for " <> show sql)
                                 (Just expectedAction)
-                                (locValue <$> insertOrAction ins)
+                                (locValue <$> insertModifier ins)
                         other -> assertFailure ("expected InsertStmt, got " <> show other)
             assertRejected postgresqlProfile "INSERT OR IGNORE INTO t (a) VALUES (1)"
             assertRejected mysqlProfile "INSERT OR IGNORE INTO t (a) VALUES (1)"
@@ -4632,6 +4632,27 @@ grammarGapTests =
                 pure ()
             forM_ ["ABORT", "FAIL", "ROLLBACK"] $ \action ->
                 assertRejected duckdbProfile ("INSERT OR " <> action <> " INTO t(a) VALUES(1)")
+        , testCase "MySQL-family INSERT modifiers precede optional INTO and are not target names" $
+            forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                stmt <- parseSingleChecked profile "INSERT HIGH_PRIORITY IGNORE t(p) VALUES(7)"
+                case locValue stmt of
+                    StatementInsert (L _ ins) -> do
+                        assertEqual "priority" (Just InsertHighPriority) (locValue <$> insertPriority ins)
+                        assertEqual "conflict modifier" (Just InsertIgnore) (locValue <$> insertModifier ins)
+                    other -> assertFailure (show other)
+                _ <- parseSingleChecked profile "REPLACE LOW_PRIORITY INTO t VALUES(7)"
+                _ <- parseSingleChecked profile "INSERT IGNORE INTO t SET p=7"
+                _ <- parseSingleChecked profile "INSERT INTO `ignore` VALUES(7)"
+                forM_
+                    [ "INSERT OR IGNORE"
+                    , "INSERT IGNORE IGNORE"
+                    , "INSERT IGNORE LOW_PRIORITY"
+                    , "REPLACE IGNORE"
+                    , "REPLACE HIGH_PRIORITY"
+                    , "INSERT DELAYED"
+                    ]
+                    $ \prefix ->
+                        assertRejected profile (prefix <> " t VALUES(7)")
         , testCase "MySQL 8.0 INSERT ... VALUES (...) AS alias [(cols)] ON DUPLICATE KEY UPDATE" $ do
             stmt <-
                 parseSingleChecked

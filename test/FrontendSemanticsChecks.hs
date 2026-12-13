@@ -601,7 +601,16 @@ mysqlAndMariaDbTests :: TestTree
 mysqlAndMariaDbTests =
     testGroup
         "MySQL and MariaDB semantics"
-        [ testCase "user variables are scoped to UserVariableScope and excluded from table reads" do
+        [ testCase "IGNORE leaves the ON DUPLICATE KEY UPDATE arm active" $
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                facts <- parseSingleFacts dialect "INSERT IGNORE t(p) VALUES(7) ON DUPLICATE KEY UPDATE p=7;"
+                case writeFacts facts of
+                    [ins, update] -> do
+                        assertEqual "target" (plainRef [Ident "t"]) (dataWriteTarget ins)
+                        assertEqual "insert with duplicate update" (InsertWrite ConflictUpdate) (dataWriteKind ins)
+                        assertEqual "possible update" (UpdateWrite UpdateFilteredRows) (dataWriteKind update)
+                    other -> assertFailure (show other)
+        , testCase "user variables are scoped to UserVariableScope and excluded from table reads" do
             facts <- parseSingleFacts MySQL "SELECT @x := a FROM t WHERE b = @y;"
             assertEqual
                 "user variable barriers"

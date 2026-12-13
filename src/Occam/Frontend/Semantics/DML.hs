@@ -85,19 +85,20 @@ valuesMarkerSpans = concatMap (go . AST.assignValue . locValue)
 -- instead deletes the conflicting row before inserting.
 duckdbConflictUpdate :: AnalysisContext -> AST.InsertStmt -> Bool
 duckdbConflictUpdate ctx ins =
-    ctxDialect ctx == DuckDB && (locValue <$> AST.insertOrAction ins) == Just AST.InsertOrReplace
+    ctxDialect ctx == DuckDB && (locValue <$> AST.insertModifier ins) == Just AST.InsertOrReplace
 
 insertConflict :: AnalysisContext -> AST.InsertStmt -> Core.ConflictAction
 insertConflict ctx ins
     | duckdbConflictUpdate ctx ins = Core.ConflictUpdate
     | AST.insertReplace ins = Core.ConflictReplace
-    | Just (L _ act) <- AST.insertOrAction ins = case act of
+    | isJust (AST.insertOnDuplicate ins) = Core.ConflictUpdate
+    | Just (L _ act) <- AST.insertModifier ins = case act of
         AST.InsertOrReplace -> Core.ConflictReplace
+        AST.InsertIgnore -> Core.ConflictIgnore
         AST.InsertOrIgnore -> Core.ConflictIgnore
         AST.InsertOrRollback -> Core.ConflictError
         AST.InsertOrAbort -> Core.ConflictError
         AST.InsertOrFail -> Core.ConflictError
-    | isJust (AST.insertOnDuplicate ins) = Core.ConflictUpdate
     | hasConflictUpdate ins = Core.ConflictUpdate
     | not (null (AST.insertOnConflict ins)) = Core.ConflictIgnore
     | otherwise = Core.ConflictError
@@ -134,7 +135,7 @@ conflictKeyMode ctx ins
         Just Core.ReadUniqueConflictKeys
     | otherwise = Nothing
     where
-        ignore = (locValue <$> AST.insertOrAction ins) == Just AST.InsertOrIgnore
+        ignore = (locValue <$> AST.insertModifier ins) `elem` [Just AST.InsertOrIgnore, Just AST.InsertIgnore]
         noKeyList = any (null . AST.onConflictKeys . locValue) (AST.insertOnConflict ins)
 
 hasConflictUpdate :: AST.InsertStmt -> Bool

@@ -105,6 +105,27 @@ tests =
         , mysqlFamilyExecutableCommentTests
         , mysqlFamilyTriggerHeaderTests
         , mysqlFamilyPipesModeTests
+        , testCase "INSERT IGNORE binds the target with or without INTO and consults unique keys" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_
+                    [ "INSERT IGNORE"
+                    , "INSERT IGNORE INTO"
+                    , "INSERT LOW_PRIORITY IGNORE"
+                    , "INSERT HIGH_PRIORITY IGNORE INTO"
+                    ]
+                    $ \prefix -> do
+                        let sql =
+                                BSC.unlines
+                                    [ "CREATE TABLE t(k INT UNIQUE DEFAULT 42,p INT,spare INT);"
+                                    , "INSERT INTO t VALUES(1,9,3);"
+                                    , "UPDATE t SET k=42;"
+                                    , "UPDATE t SET spare=777;"
+                                    , prefix <> " t(k,p) VALUES(DEFAULT,7),(43,8);"
+                                    , "SELECT p FROM t ORDER BY p;"
+                                    ]
+                        (_, graph, deps, _) <- parseAndSlice dialect sql 6
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                        assertEqual (show (dialect, prefix)) (IntSet.fromList [1, 2, 3, 5, 6]) deps
         , testCase "An omitted defaulted unique key still decides ON DUPLICATE KEY UPDATE" $
             forM_ [MySQL, MariaDB] $ \dialect -> do
                 let sql =
