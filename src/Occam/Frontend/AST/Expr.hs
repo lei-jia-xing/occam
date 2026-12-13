@@ -150,7 +150,11 @@ data Expr
     | ExprCollate !(Located Expr) !(Located Name)
     | ExprIsNormalized !Bool !(Maybe NormalizationForm) !(Located Expr)
     | ExprSpecialFunc !SpecialFuncCall
-    | ExprWildcardModifier !(Located Expr) ![Located Name] ![(Located Expr, Located NamePart)]
+    | ExprWildcardModifier
+        !(Located Expr)
+        ![Located Name]
+        ![(Located Expr, Located NamePart)]
+        ![(Located Name, Located NamePart)]
     | ExprWildcardApply !(Located Expr) !(Located Expr) !(Maybe (Located Literal))
     | ExprListComprehension !(Located Expr) !(Located NamePart) !(Located Expr) !(Maybe (Located Expr))
     | ExprInterval !(Located Expr) !IntervalModifier

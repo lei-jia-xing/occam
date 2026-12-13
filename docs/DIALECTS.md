@@ -48,6 +48,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   source is an alternative to `ON`. Match keys are reads on both inputs.
   Positional source aliases keep conservative whole-row reads; Occam does
   not resolve individual matches or predict affected rows.
+- **DuckDB star renaming**: `* RENAME` and `relation.* RENAME` parse after optional `EXCLUDE` and `REPLACE`. Occam retains the wildcard source columns and does not infer output-column lineage from the rename list. Star modifiers inside `COLUMNS(*)` remain outside this alignment.
 - **DuckDB ORDER BY ALL**: this orders by the projected values (using the optional direction and null placement), not by a source column named `all`. Quoted or qualified `all` remains an ordinary column reference. View dependencies retain the projection inputs needed for sorting, including a key not requested by an outer query.
 - **MySQL/MariaDB trigger order**: an explicit FOLLOWS/PRECEDES keeps the
   prerequisite trigger definition through a subject-relation barrier.

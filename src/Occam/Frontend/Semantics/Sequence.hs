@@ -261,7 +261,7 @@ visitExprSeq ctx sp expr st0 =
             AST.ExprInterval (L s e) _ -> visitExprSeq ctx s e st1
             AST.ExprWildcardApply (L s1 base) (L s2 fn) _ ->
                 visitExprSeq ctx s2 fn (visitExprSeq ctx s1 base st1)
-            AST.ExprWildcardModifier (L s base) _ repls ->
+            AST.ExprWildcardModifier (L s base) _ repls _ ->
                 foldl'
                     (\acc (L sr er, _) -> visitExprSeq ctx sr er acc)
                     (visitExprSeq ctx s base st1)
