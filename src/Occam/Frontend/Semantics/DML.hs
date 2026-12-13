@@ -562,13 +562,23 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                     assigns =
                         concat [xs | L _ cl <- AST.mergeClauses m, AST.MergeUpdate xs <- [AST.mergeClauseAction cl]]
                     cols = mergeColumns ctx m
+                    -- An INSERT arm can also write omitted columns via defaults.
+                    -- An update-only MERGE needs just its affected key groups.
+                    insertKeys =
+                        [ Core.ReadFact target Core.ReadUniqueConflictKeys [] (AST.mergeOnly m)
+                        | any isInsert (AST.mergeClauses m)
+                        ]
+                    isInsert (L _ cl) = case AST.mergeClauseAction cl of
+                        AST.MergeInsert {} -> True
+                        _ -> False
                     dw =
                         Core.DataWrite
                             { Core.dataWriteTarget = target
                             , Core.dataWriteKind = Core.MergeWrite
                             , Core.dataWriteColumns = cols
                             , Core.dataWriteUnqualifiedColumns = []
-                            , Core.dataWriteReads = readPartialAssignmentRoots ctx target (AST.mergeOnly m) assigns readFacts
+                            , Core.dataWriteReads =
+                                insertKeys ++ readPartialAssignmentRoots ctx target (AST.mergeOnly m) assigns readFacts
                             , Core.dataWriteOnly = AST.mergeOnly m
                             }
                     facts1 = appendFactOps [Core.WriteDataOp dw] (appendUnmodeledBarriers visitor [] baseFacts)

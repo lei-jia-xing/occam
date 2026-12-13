@@ -234,6 +234,98 @@ tests =
                     "retain the newly bound column update"
                     (not (graphHasGlobalBarrier graph) && IntSet.member release deps)
                 forM_ [sql, cut] (assertEqual "both inserts succeed" [[Number 2], [Number 7]] <=< execSqliteOrFail)
+        , testCase "UPDATE rechecks all inputs of an affected standalone unique index" $
+            forM_ [SQLite, DuckDB, PostgreSQL, MySQL, MariaDB] $ \dialect ->
+                forM_ ["UNIQUE", ""] $ \unique ->
+                    forM_ ["WHERE a=2", ""] $ \predicate -> do
+                        let sql =
+                                BSC.unlines
+                                    [ "CREATE TABLE t(a INT,x INT,y INT,p INT,spare INT UNIQUE);"
+                                    , "CREATE " <> unique <> " INDEX ix ON t(x,y);"
+                                    , "INSERT INTO t VALUES(1,1,1,2,10),(2,2,1,3,20);"
+                                    , "UPDATE t SET y=42 WHERE a=1;"
+                                    , "UPDATE t SET spare=99 WHERE a=2;"
+                                    , "UPDATE t SET x=1,p=7 " <> predicate <> ";"
+                                    , "SELECT p FROM t ORDER BY p;"
+                                    ]
+                            expected = if BSC.null predicate then [[Number 7], [Number 7]] else [[Number 2], [Number 7]]
+                        (_, graph, deps, cut) <- parseAndSlice dialect sql 7
+                        assertBool "no fence" (not (graphHasGlobalBarrier graph))
+                        assertEqual "only a unique key needs the release" (unique == "UNIQUE") (IntSet.member 4 deps)
+                        assertBool "unrelated unique key remains removable" (IntSet.notMember 5 deps)
+                        when (dialect == SQLite) $
+                            forM_ [sql, cut] (assertEqual "update succeeds" expected <=< execSqliteOrFail)
+        , testCase "UPDATE rechecks generated, expression and partial unique inputs"
+            $ forM_
+                [ ("", ["CREATE UNIQUE INDEX ix ON t((x+y));"])
+                , ("", ["CREATE UNIQUE INDEX ix ON t(x) WHERE y=1;"])
+                , (",g INT AS (x+y) STORED UNIQUE", [])
+                ]
+            $ \(extra, ix) -> do
+                let sql =
+                        BSC.unlines $
+                            ["CREATE TABLE t(a INT,x INT,y INT,p INT,spare INT" <> extra <> ");"]
+                                ++ ix
+                                ++ [ "INSERT INTO t(a,x,y,p) VALUES(1,1,1,2),(2,2,1,3);"
+                                   , "UPDATE t SET y=42 WHERE a=1;"
+                                   , "UPDATE t SET spare=99;"
+                                   , "UPDATE t SET x=1,p=7 WHERE a=2;"
+                                   , "SELECT p FROM t ORDER BY p;"
+                                   ]
+                    release = 3 + length ix
+                (_, graph, deps, cut) <- parseAndSlice SQLite sql (release + 3)
+                assertBool "no fence" (not (graphHasGlobalBarrier graph))
+                assertBool
+                    "other input retained, spare omitted"
+                    (IntSet.member release deps && IntSet.notMember (release + 1) deps)
+                forM_ [sql, cut] (assertEqual "update succeeds" [[Number 2], [Number 7]] <=< execSqliteOrFail)
+        , testCase "an unfiltered key overwrite may collide with a row not yet updated" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a INT,k INT UNIQUE,p INT);"
+                        , "INSERT INTO t VALUES(1,10,1),(2,1,2);"
+                        , "UPDATE t SET k=42 WHERE a=2;"
+                        , "UPDATE t SET k=a,p=7;"
+                        , "SELECT p FROM t ORDER BY p;"
+                        ]
+            (_, graph, deps, cut) <- parseAndSlice SQLite sql 5
+            assertBool
+                "keep the intermediate key release"
+                (not (graphHasGlobalBarrier graph) && IntSet.member 3 deps)
+            forM_ [sql, cut] (assertEqual "both rows overwritten" [[Number 7], [Number 7]] <=< execSqliteOrFail)
+        , testCase "MERGE checks affected keys for UPDATE and omitted defaults for INSERT" $
+            forM_ [DuckDB, PostgreSQL] $ \dialect ->
+                forM_
+                    [
+                        ( ",spare INT UNIQUE"
+                        , "CREATE UNIQUE INDEX ix ON t(x,y);"
+                        , "(1,1,1,2,10),(2,2,1,3,20)"
+                        , "WHEN MATCHED THEN UPDATE SET x=1,p=7"
+                        )
+                    ,
+                        ( ",spare INT"
+                        , "CREATE UNIQUE INDEX ix ON t(y);"
+                        , "(1,1,1,2,10)"
+                        , "WHEN NOT MATCHED THEN INSERT (a,x,p) VALUES(2,1,7)"
+                        )
+                    ]
+                    $ \(extra, idx, rows, action) -> do
+                        let sql =
+                                BSC.unlines
+                                    [ "CREATE TABLE t(a INT,x INT,y INT DEFAULT 1,p INT" <> extra <> ");"
+                                    , "CREATE TABLE s(a INT);"
+                                    , idx
+                                    , "INSERT INTO t VALUES " <> rows <> ";"
+                                    , "INSERT INTO s VALUES(2);"
+                                    , "UPDATE t SET y=42 WHERE a=1;"
+                                    , "UPDATE t SET spare=99 WHERE a=1;"
+                                    , "MERGE INTO t USING s ON t.a=s.a " <> action <> ";"
+                                    , "SELECT p FROM t ORDER BY p;"
+                                    ]
+                        (_, graph, deps, _) <- parseAndSlice dialect sql 9
+                        assertBool
+                            "only the relevant release"
+                            (not (graphHasGlobalBarrier graph) && IntSet.member 6 deps && IntSet.notMember 7 deps)
         , testCase "INSERT IGNORE binds the target with or without INTO and consults unique keys" $
             forM_ [MySQL, MariaDB] $ \dialect ->
                 forM_
