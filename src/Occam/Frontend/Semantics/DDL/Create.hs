@@ -66,7 +66,7 @@ import Occam.Frontend.Lexer (
     lexSQL,
  )
 import Occam.Frontend.Parser (ParsedScript (parsedScriptStatements), parseScript)
-import Occam.Frontend.Semantics.Expr (exprColumns, exprTypeNames)
+import Occam.Frontend.Semantics.Expr (exprColumns, exprTypeNames, indexExprColumns)
 import Occam.Frontend.Semantics.Facts (
     appendFactBarriers,
     appendFactOps,
@@ -824,10 +824,9 @@ indexDefinition ctx createStmt ci idxName tbl =
     Core.IndexDef
         { Core.indexRef = indexRef ctx idxName (Just tbl)
         , Core.indexTable = tbl
-        , Core.indexColumns = mapMaybe (indexColumnIdent ctx . locValue) (AST.createIndexKeys ci)
+        , Core.indexColumns = columns
         , Core.indexUnique = AST.createUnique createStmt
-        , Core.indexPredicate = isJust (AST.createIndexWhere ci)
-        , Core.indexExpression = any (isNothing . indexColumnIdent ctx . locValue) (AST.createIndexKeys ci)
+        , Core.indexShape = shape
         , Core.indexIfNotExists = False
         , -- DuckDB 2.0.1 accepts OR REPLACE INDEX, but duplicate names still
           -- raise a catalog error. Keep the existing definition on that path.
@@ -835,6 +834,16 @@ indexDefinition ctx createStmt ci idxName tbl =
             dialectId (ctxProfile ctx) == DuckDB && AST.createOrReplace createStmt
         , Core.indexSchemaPlacement = indexSchemaPlacement ctx
         }
+    where
+        keys = map locValue (AST.createIndexKeys ci)
+        direct = mapMaybe (indexColumnIdent ctx) keys
+        predicate = maybeToList (AST.createIndexWhere ci)
+        expressions = [AST.indexKeyExpr k | k <- keys, isNothing (indexColumnIdent ctx k)] ++ predicate
+        (shape, columns)
+            | null expressions = (Core.PlainIndex, direct)
+            | Just inputs <- traverse (indexExprColumns ctx . locValue) expressions =
+                (Core.ComputedIndex, dedupPreserve (direct ++ concat inputs))
+            | otherwise = (Core.OpaqueIndex, direct)
 
 -- | Extract trigger definition dependencies from its table, condition, and body.
 createTriggerFacts ::

@@ -6,6 +6,7 @@ module Occam.Frontend.Semantics.Expr (
     conflictExprColumns,
     duplicateExprColumns,
     collectExprColParts,
+    indexExprColumns,
     queryHasNestedQualifiedStar,
     ProjectionStar (..),
     projectionStar,
@@ -172,6 +173,24 @@ collectExprColParts ctx = fmap reverse . go []
                 -- WITHIN GROUP and LIKE ESCAPE. Only descend through the
                 -- supported shapes above, never through another query scope.
                 descend = foldExprChildren (\child cols -> cols >>= (`go` child)) expr (Just acc)
+
+{- | Only accept unqualified inputs from a single expression scope.
+SQLite can rebind TRUE/FALSE to columns added or renamed *after*
+index creation, including in IS TRUE and IS FALSE. The boolean AST
+nodes do not carry a stable column binding, so keep these opaque.
+-}
+indexExprColumns :: AnalysisContext -> AST.Expr -> Maybe [Core.Ident]
+indexExprColumns ctx root
+    | ctxDialect ctx == SQLite && booleanName root = Nothing
+    | otherwise = collectExprColParts ctx root >>= traverse localColumn
+    where
+        localColumn [part] = Just (canonicalIdent ctx IdentColumn part)
+        localColumn _ = Nothing
+        booleanName = \case
+            AST.ExprBoolean {} -> True
+            AST.ExprIsTrue {} -> True
+            AST.ExprIsFalse {} -> True
+            expr -> foldExprChildren (\child found -> found || booleanName child) expr False
 
 -- | The source of a projection star, not an arbitrary star inside a call.
 data ProjectionStar = StarAll | StarQualified AST.Name | StarComposite

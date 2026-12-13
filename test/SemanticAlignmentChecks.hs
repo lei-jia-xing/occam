@@ -153,6 +153,87 @@ tests =
                     "membership update, not a fence"
                     (not (graphHasGlobalBarrier graph) && IntSet.member 4 deps)
                 forM_ [sql, cut] (assertEqual "both rows" [[Number 2], [Number 7]] <=< execSqliteOrFail)
+        , testCase "ON CONFLICT(a) must still satisfy other unique keys" $
+            forM_ [SQLite, DuckDB, PostgreSQL] $ \dialect ->
+                forM_ ["DO NOTHING", "DO UPDATE SET p=excluded.p"] $ \action ->
+                    forM_ ["UNIQUE", ""] $ \constraint -> do
+                        let sql =
+                                BSC.unlines
+                                    [ "CREATE TABLE t(a INT UNIQUE,k INT " <> constraint <> ",p INT,spare INT);"
+                                    , "INSERT INTO t VALUES(0,1,2,0);"
+                                    , "UPDATE t SET k=42;"
+                                    , "UPDATE t SET spare=99;"
+                                    , "INSERT INTO t VALUES(1,1,7,0) ON CONFLICT(a) " <> action <> ";"
+                                    , "SELECT p FROM t ORDER BY p;"
+                                    ]
+                        (_, graph, deps, cut) <- parseAndSlice dialect sql 6
+                        assertBool "no fence" (not (graphHasGlobalBarrier graph))
+                        assertEqual "check secondary key only if unique" (constraint == "UNIQUE") (IntSet.member 3 deps)
+                        assertBool "unrelated column remains removable" (IntSet.notMember 4 deps)
+                        when (dialect == SQLite) $
+                            forM_ [sql, cut] (assertEqual "both inserts succeed" [[Number 2], [Number 7]] <=< execSqliteOrFail)
+        , testCase "a secondary index depends on the expression and the predicate, not the whole row" $
+            forM_ [SQLite, PostgreSQL] $ \dialect ->
+                forM_ ["k=42", "active=0"] $ \change -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE t(a INT UNIQUE,k INT,p INT,active INT,spare INT);"
+                                , "CREATE UNIQUE INDEX ix ON t((k+1)) WHERE active=1;"
+                                , "INSERT INTO t VALUES(0,1,2,1,0);"
+                                , "UPDATE t SET " <> change <> ";"
+                                , "UPDATE t SET spare=99;"
+                                , "INSERT INTO t VALUES(1,1,7,1,0) ON CONFLICT(a) DO NOTHING;"
+                                , "SELECT p FROM t ORDER BY p;"
+                                ]
+                    (_, graph, deps, cut) <- parseAndSlice dialect sql 7
+                    assertBool "no fence" (not (graphHasGlobalBarrier graph))
+                    assertBool "secondary release" (IntSet.member 4 deps && IntSet.notMember 5 deps)
+                    when (dialect == SQLite) $
+                        forM_ [sql, cut] (assertEqual "both inserts succeed" [[Number 2], [Number 7]] <=< execSqliteOrFail)
+        , testCase "a SQLite predicate can bind TRUE and FALSE to owner columns" $
+            forM_ ["true", "false"] $ \name -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(a INT UNIQUE,k INT,p INT,flag INT," <> name <> " INT);"
+                            , "CREATE UNIQUE INDEX ix ON t(k) WHERE flag IS " <> name <> ";"
+                            , "INSERT INTO t VALUES(0,1,2,1,1);"
+                            , "UPDATE t SET " <> name <> "=0;"
+                            , "INSERT INTO t VALUES(1,1,7,1,1) ON CONFLICT(a) DO NOTHING;"
+                            , "SELECT p FROM t ORDER BY p;"
+                            ]
+                (_, graph, deps, cut) <- parseAndSlice SQLite sql 6
+                assertBool
+                    "preserve the membership change"
+                    (not (graphHasGlobalBarrier graph) && IntSet.member 4 deps)
+                forM_ [sql, cut] (assertEqual "both inserts succeed" [[Number 2], [Number 7]] <=< execSqliteOrFail)
+        , testCase "a SQLite partial index can acquire a TRUE binding after creation"
+            $ forM_
+                [ ("", ["ALTER TABLE t ADD COLUMN true INT DEFAULT 1;"], "true")
+                , (",later INT DEFAULT 1", ["ALTER TABLE t RENAME COLUMN later TO true;"], "true")
+                ,
+                    ( ""
+                    , ["ALTER TABLE t ADD COLUMN true INT DEFAULT 1;", "ALTER TABLE t RENAME COLUMN true TO renamed;"]
+                    , "renamed"
+                    )
+                ]
+            $ \(extra, changes, name) -> do
+                let sql =
+                        BSC.unlines $
+                            [ "CREATE TABLE t(a INT UNIQUE,k INT,p INT,flag INT" <> extra <> ");"
+                            , "CREATE UNIQUE INDEX ix ON t(k) WHERE flag IS TRUE;"
+                            , "INSERT INTO t(a,k,p,flag) VALUES(0,1,2,1);"
+                            ]
+                                ++ changes
+                                ++ [ "UPDATE t SET " <> name <> "=0;"
+                                   , "INSERT INTO t(a,k,p,flag) VALUES(1,1,7,1);"
+                                   , "SELECT p FROM t ORDER BY p;"
+                                   ]
+                    release = 4 + length changes
+                (_, graph, deps, cut) <- parseAndSlice SQLite sql (release + 2)
+                assertBool
+                    "retain the newly bound column update"
+                    (not (graphHasGlobalBarrier graph) && IntSet.member release deps)
+                forM_ [sql, cut] (assertEqual "both inserts succeed" [[Number 2], [Number 7]] <=< execSqliteOrFail)
         , testCase "INSERT IGNORE binds the target with or without INTO and consults unique keys" $
             forM_ [MySQL, MariaDB] $ \dialect ->
                 forM_
