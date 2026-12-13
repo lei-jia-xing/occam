@@ -101,23 +101,12 @@ insertColumns ctx ins =
         namedSource = case (locValue <$> AST.insertColumnOrder ins, AST.insertSource ins) of
             (Just AST.InsertByName, AST.InsertQuery (L _ query)) -> fromMaybe [] (queryOutputColumns ctx query)
             _ -> []
-        onConflict
-            | ctxDialect ctx == SQLite = [] -- Emitted as a separate possible write.
-            | otherwise = conflictUpdateColumns ctx ins
-     in dedupPreserve (explicit ++ namedSource ++ onConflict)
+     in dedupPreserve (explicit ++ namedSource)
 
 insertInputColumns :: AnalysisContext -> AST.InsertStmt -> [Core.Ident]
 insertInputColumns ctx ins = case AST.insertSource ins of
     AST.InsertSet assigns -> assignmentColumns ctx assigns
     _ -> map (canonicalIdent ctx IdentColumn . locValue) (AST.insertColumns ins)
-
-conflictUpdateColumns :: AnalysisContext -> AST.InsertStmt -> [Core.Ident]
-conflictUpdateColumns ctx ins =
-    [ col
-    | L _ clause <- AST.insertOnConflict ins
-    , AST.OnConflictDoUpdate assigns _ <- [AST.onConflictAction clause]
-    , col <- assignmentColumns ctx assigns
-    ]
 
 assignmentColumns :: AnalysisContext -> [Located AST.Assignment] -> [Core.Ident]
 assignmentColumns ctx assigns =
@@ -128,9 +117,18 @@ assignmentColumns ctx assigns =
     , Just col <- [listToMaybe (reverse (Core.nameParts name))]
     ]
 
-isTargetlessConflict :: AST.OnConflictClause -> Bool
-isTargetlessConflict clause =
-    null (AST.onConflictKeys clause) && isNothing (AST.onConflictConstraint clause)
+-- A missing column list means that we cannot identify the conflict key
+-- from expressions, even for PostgreSQL's ON CONSTRAINT name. Conservatively
+-- consult all declared unique keys. SQLite also checks implicit rowids.
+conflictKeyMode :: AnalysisContext -> AST.InsertStmt -> Maybe Core.ReadMode
+conflictKeyMode ctx ins
+    | ctxDialect ctx == SQLite
+    , (locValue <$> AST.insertOrAction ins) == Just AST.InsertOrIgnore || noKeyList =
+        Just Core.ReadSQLiteConflictKeys
+    | isJust (AST.insertOnDuplicate ins) || noKeyList = Just Core.ReadUniqueConflictKeys
+    | otherwise = Nothing
+    where
+        noKeyList = any (null . AST.onConflictKeys . locValue) (AST.insertOnConflict ins)
 
 hasConflictUpdate :: AST.InsertStmt -> Bool
 hasConflictUpdate = any (isUpdate . AST.onConflictAction . locValue) . AST.insertOnConflict
@@ -140,11 +138,10 @@ hasConflictUpdate = any (isUpdate . AST.onConflictAction . locValue) . AST.inser
 
 conflictReadColumns :: AnalysisContext -> AST.OnConflictClause -> [Core.Ident]
 conflictReadColumns ctx occ =
-    let arbiterCols =
-            [ canonicalIdent ctx IdentColumn part
-            | L _ kp <- AST.onConflictKeys occ
-            , AST.ExprColumn (L _ (AST.Name [L _ part])) <- [locValue (AST.indexKeyExpr kp)]
-            ]
+    let keyColumns (L _ key) = case locValue (AST.indexKeyExpr key) of
+            AST.ExprColumn (L _ (AST.Name [L _ part])) -> [canonicalIdent ctx IdentColumn part]
+            expr -> conflictExprColumns ctx expr
+        arbiterCols = concatMap keyColumns (AST.onConflictKeys occ)
         predCols = maybe [] (conflictExprColumns ctx . locValue) (AST.onConflictWhere occ)
         updateCols = case AST.onConflictAction occ of
             AST.OnConflictDoNothing -> []
@@ -248,16 +245,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                     conflictReads = concatMap (conflictReadColumns ctx . locValue) (AST.insertOnConflict ins)
                     duplicateReads = maybe [] (duplicateReadColumns ctx ins) (AST.insertOnDuplicate ins)
                     reads1 = mergeTargetReads reads0 target (dedupPreserve (conflictReads ++ duplicateReads))
-                    -- The conflict key need not occur in the input list:
-                    -- it can have a default or be generated from other columns.
-                    keyReads
-                        | isJust (AST.insertOnDuplicate ins) =
-                            [Core.ReadFact target Core.ReadUniqueConflictKeys [] False]
-                        | ctxDialect ctx == SQLite
-                        , (locValue <$> AST.insertOrAction ins) == Just AST.InsertOrIgnore
-                            || any (isTargetlessConflict . locValue) (AST.insertOnConflict ins) =
-                            [Core.ReadFact target Core.ReadSQLiteConflictKeys [] False]
-                        | otherwise = []
+                    keyReads = [Core.ReadFact target mode [] False | Just mode <- [conflictKeyMode ctx ins]]
                     dw =
                         Core.DataWrite
                             { Core.dataWriteTarget = target
@@ -271,10 +259,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                     -- INSERT input columns and possible UPDATE assignments
                     -- differ. Only the assignments can drive UPDATE triggers
                     -- and ON UPDATE foreign-key actions.
-                    updateAssignments
-                        | Just assigns <- AST.insertOnDuplicate ins = assigns
-                        | ctxDialect ctx == SQLite = conflictAssignments
-                        | otherwise = []
+                    updateAssignments = fromMaybe conflictAssignments (AST.insertOnDuplicate ins)
                     updates =
                         [ Core.WriteDataOp
                             dw

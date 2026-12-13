@@ -329,6 +329,17 @@ sqliteIgnoreConflictKeyTests =
                 3
                 []
           , check
+                "explicit expression arbiter observes its input, not unrelated columns"
+                [ "CREATE TABLE t(id INTEGER,v INTEGER,aux INTEGER);"
+                , "CREATE UNIQUE INDEX idx_expr ON t((id+1));"
+                , "INSERT INTO t VALUES(1,100,0);"
+                , "UPDATE t SET id=2;"
+                , "UPDATE t SET aux=99;"
+                , "INSERT INTO t VALUES(1,200,0) ON CONFLICT((id+1)) DO NOTHING;"
+                ]
+                4
+                [5]
+          , check
                 "targetless DO NOTHING after a targeted clause"
                 [ "CREATE TABLE t(id INTEGER UNIQUE,v INTEGER,other INTEGER UNIQUE,aux INTEGER);"
                 , "INSERT INTO t VALUES(1,100,5,0);"
@@ -1430,7 +1441,22 @@ duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
         "DuckDB 2.0.1 live semantic alignment"
-        [ testCase "DuckDB native SELECT INTO is rejected, not mistaken for a table definition" $ do
+        [ testCase "DuckDB targetless conflict arms consult existing keys" $
+            forM_ [("DO NOTHING", 9), ("DO UPDATE SET p=excluded.p", 7)] $ \(action, expected) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,p INT,spare INT);"
+                            , "INSERT INTO t VALUES(1,9,2);"
+                            , "UPDATE t SET k=42;"
+                            , "UPDATE t SET spare=777;"
+                            , "INSERT INTO t VALUES(42,7,3) ON CONFLICT " <> action <> ";"
+                            , "SELECT p FROM t ORDER BY p;"
+                            ]
+                (_, graph, deps, sliced) <- parseAndSlice DuckDB sql 6
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual "retain the key change only" (IntSet.fromList [1, 2, 3, 5, 6]) deps
+                forM_ [sql, sliced] (assertEqual "stored payload" [[Number expected]] <=< execDuckOrFail)
+        , testCase "DuckDB native SELECT INTO is rejected, not mistaken for a table definition" $ do
             forM_
                 [ "SELECT 1 INTO dst;"
                 , "SELECT * FROM (SELECT 1 INTO dst) q;"
@@ -2156,7 +2182,42 @@ postgresSemanticTests :: TestTree
 postgresSemanticTests =
     testGroup
         "PostgreSQL 18 semantic alignment"
-        [ testCase "PostgreSQL JSONB existence operator reads both operands" $ do
+        [ testCase "PostgreSQL targetless, named and expression arbiters retain key writes"
+            $ forM_
+                [ ("", "CREATE TABLE noise(x INT);")
+                , (" ON CONSTRAINT pk", "CREATE TABLE noise(x INT);")
+                , ("((k+1))", "CREATE UNIQUE INDEX t_u ON t((k+1));")
+                ]
+            $ \(target, setup) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT CONSTRAINT pk PRIMARY KEY,p INT,spare INT);"
+                            , setup
+                            , "INSERT INTO t VALUES(1,9,2);"
+                            , "UPDATE t SET k=42;"
+                            , "UPDATE t SET spare=777;"
+                            , "INSERT INTO t VALUES(42,7,3) ON CONFLICT" <> target <> " DO NOTHING;"
+                            , "SELECT p FROM t ORDER BY p;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 7
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                assertBool "retain the key change" (IntSet.member 4 deps)
+                assertBool "unrelated column stays removable" (IntSet.notMember 5 deps)
+        , testCase "PostgreSQL conflict UPDATE cascades only from assigned keys" $
+            forM_ [("DO UPDATE SET k=2", True), ("DO UPDATE SET p=7", False), ("DO NOTHING", False)] $ \(action, cascades) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,p INT);"
+                            , "CREATE TABLE ch(id INT REFERENCES t(k) ON UPDATE CASCADE);"
+                            , "INSERT INTO t VALUES(1,9);"
+                            , "INSERT INTO ch VALUES(1);"
+                            , "INSERT INTO t VALUES(1,7) ON CONFLICT(k) " <> action <> ";"
+                            , "SELECT id FROM ch;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 6
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual "child observes only the key mutation" cascades (IntSet.member 5 deps)
+        , testCase "PostgreSQL JSONB existence operator reads both operands" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE documents(j jsonb);"
