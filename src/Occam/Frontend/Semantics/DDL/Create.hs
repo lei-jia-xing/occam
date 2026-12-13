@@ -267,8 +267,18 @@ columnDefinition ctx col =
         step colName mConstraintName acc@(nn, hd, gen, refs, cons) (L _ cc) = case cc of
             AST.ColumnConstraintNamed (L _ namePart) inner ->
                 step colName (Just (canonicalIdent ctx IdentOther namePart)) acc (L (ByteSpan 0 0) inner)
-            AST.ColumnConstraintOnConflict inner _ ->
-                step colName mConstraintName acc (L (ByteSpan 0 0) inner)
+            AST.ColumnConstraintOnConflict inner (L _ action) ->
+                let keyEffect = case action of
+                        AST.ColumnConflictIgnore -> [Core.SkipDuplicate]
+                        AST.ColumnConflictReplace -> [Core.ReplaceDuplicate]
+                        _ -> []
+                    effects = case inner of
+                        AST.ColumnConstraintPrimaryKey {} -> keyEffect
+                        AST.ColumnConstraintUnique -> keyEffect
+                        AST.ColumnConstraintNotNull -> [Core.SkipNull | action == AST.ColumnConflictIgnore]
+                        _ -> []
+                    rules = map (Core.ColumnConflictConstraint colName) effects
+                 in step colName mConstraintName (nn, hd, gen, refs, rules ++ cons) (L (ByteSpan 0 0) inner)
             AST.ColumnConstraintNotNull -> (True, hd, gen, refs, cons)
             AST.ColumnConstraintDefault _ -> (nn, True, gen, refs, cons)
             AST.ColumnConstraintGenerated _ _ -> (nn, True, True, refs, cons)

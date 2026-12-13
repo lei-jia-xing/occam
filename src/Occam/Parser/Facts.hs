@@ -233,6 +233,9 @@ dataWriteJson w =
 
 writeKindName :: WriteKind -> T.Text
 writeKindName (InsertWrite ConflictError) = "insert"
+writeKindName (InsertWrite ConflictExplicitError) = "insert"
+writeKindName (InsertWrite ConflictExplicitIgnore) = "insert-or-ignore"
+writeKindName (InsertWrite ConflictExplicitUpdate) = "insert-or-update"
 writeKindName (InsertWrite ConflictIgnore) = "insert-or-ignore"
 writeKindName (InsertWrite ConflictReplace) = "insert-or-replace"
 writeKindName (InsertWrite ConflictUpdate) = "insert-or-update"

@@ -122,7 +122,10 @@ grammarRegressionSemantics =
                         "conflict reads"
                         [Ident "a", Ident "b", Ident "e"]
                         (concatMap readColumns (dataWriteReads dw))
-                    assertEqual "possible filtered update" (UpdateWrite UpdateFilteredRows) (dataWriteKind update)
+                    assertEqual
+                        "possible SQLite UPSERT update"
+                        (UpdateWrite UpdateSqliteUpsertRows)
+                        (dataWriteKind update)
                     assertEqual "only conflict assignments trigger UPDATE OF" [Ident "d"] (dataWriteColumns update)
                 other -> assertFailure ("expected insert and possible update, got " <> show other)
         , testCase "REPLACE keeps source reads before its possible conflict delete" $

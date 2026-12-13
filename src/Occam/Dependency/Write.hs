@@ -34,7 +34,9 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (
+    ColumnConflictEffect (..),
     ConflictAction (..),
+    Constraint (ColumnConflictConstraint),
     DataWrite (..),
     DeleteScope (..),
     DmlEvent (..),
@@ -55,10 +57,12 @@ import Occam.Core.Schema (
     nameParts,
     nameText,
     populationReadMode,
+    usesDeclaredConflicts,
  )
 import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
+    DefaultRelationSchema (SQLiteMain),
     ScopedBarrier (..),
     TriggerBody (..),
     TriggerEffect (..),
@@ -76,10 +80,12 @@ import Occam.Dependency.Barrier (
 import Occam.Dependency.Query (
     allForeignKeys,
     childrenOf,
+    coupledWriteColumns,
     foreignKeyParentKeys,
     partitionChildrenOf,
     possibleRowidAliases,
     referencedParentColumns,
+    relationColumnWriteDeps,
     relationNameDeps,
     relationReadDeps,
     relationTargetDeps,
@@ -551,7 +557,38 @@ processDataWrite sid write = do
         _ -> Foldable.traverse_ applyTarget targetKeys
 
 writeRelation :: StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
-writeRelation = writeRelationFrom SqlWrite
+writeRelation sid key kind columns only = do
+    eval <- get
+    let session = evalSession eval
+        catalog = evalCatalog eval
+    -- Resolve rules on the live target, including for trigger writes. An
+    -- assignment to a generated key's input or a rowid alias can hit it.
+    when (sessDefaultRelationSchema session == Just SQLiteMain && usesDeclaredConflicts kind) $
+        forM_ (lookupRelation catalog key) $ \relation -> do
+            let affected column effect = case kind of
+                    InsertWrite _ -> effect /= SkipNull
+                    UpdateWrite _ ->
+                        null columns || not (Set.disjoint written (coupledWriteColumns session catalog key [column]))
+                    _ -> False
+                written = Set.fromList columns
+                rules =
+                    [ (column, effect)
+                    | constraint <- Set.toList (relConstraints relation)
+                    , Just state <- [Map.lookup constraint (catalogConstraints catalog)]
+                    , ColumnConflictConstraint column effect <- [constraintValue state]
+                    , affected column effect
+                    ]
+                -- A skipped UPDATE can expose the pre-assignment values
+                -- even with no WHERE clause. INSERT probes only the keys.
+                inputs =
+                    map fst rules ++ case kind of
+                        UpdateWrite _ -> columns
+                        _ -> []
+            unless (null rules) $
+                modify' (addDeps (relationColumnWriteDeps session catalog key relation inputs))
+            when (any ((== ReplaceDuplicate) . snd) rules) $
+                writeRelationFrom SqlWrite sid key (DeleteWrite DeleteReplaceConflictRows) [] only
+    writeRelationFrom SqlWrite sid key kind columns only
 
 -- | Referential actions write rows transitively, but need not fire SQL triggers.
 data WriteOrigin = SqlWrite | ForeignKeyAction deriving (Eq)
