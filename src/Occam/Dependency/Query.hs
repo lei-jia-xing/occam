@@ -40,7 +40,6 @@ module Occam.Dependency.Query (
     relationConstraintDeps,
 ) where
 
-import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set (Set)
@@ -65,7 +64,7 @@ import Occam.Core.Schema (
     WriteKind (..),
  )
 import Occam.Core.Semantics (
-    DefaultRelationSchema (SQLiteMain),
+    DefaultRelationSchema (DuckDBMain, SQLiteMain),
     ViewSourceBinding (BindViewRelations),
  )
 import Occam.Core.Types (StatementId)
@@ -75,6 +74,7 @@ import Occam.Dependency.Resolve (
     resolvePostgresRelationAtDefinition,
     resolveRelationKeys,
     resolveViewSourceKeys,
+    tableSchemaIndexKey,
  )
 import Occam.Dependency.State (
     Catalog (..),
@@ -640,7 +640,16 @@ relationWriteDeps session catalog key kind columns
             releasedKeys = case kind of
                 DeleteWrite _ -> Set.empty
                 TruncateWrite {} -> Set.empty
-                _ -> relDroppedUniqueIndexes relation
+                -- DuckDB 2.0.1 can remove the catalog entry yet still
+                -- enforce the unique key on a temporary table. Its key
+                -- expression is no longer in the live catalog; preserve
+                -- previous column writes on this owner, not just the DROP.
+                _
+                    | Just DuckDBMain <- sessDefaultRelationSchema session
+                    , relationKeyTemp key
+                    , not (Set.null (relDroppedUniqueIndexes relation)) ->
+                        relDroppedUniqueIndexes relation `Set.union` Set.unions (Map.elems (relColumnWrites relation))
+                    | otherwise -> relDroppedUniqueIndexes relation
             writes = writeKindDataDeps session catalog key relation kind columns
             sourceDeps = viewWriteSourceDeps session catalog relation
          in Set.unions [base, releasedKeys, writes, sourceDeps]
@@ -790,16 +799,9 @@ resolveUsingIndex session catalog tableKey (UsingIndexConstraint name index role
     | role == PrimaryIndex = PrimaryKeyConstraint name columns
     | otherwise = UniqueConstraint name columns
     where
-        unqualifiedIndexKeys = resolveIndexKeys session catalog (NamedIndex (Name [index]))
-        tableName = relationKeyName tableKey
-        -- Resolve unqualified index in table's schema or current schema.
-        tableSchemaIndexKeys = case unsnoc (nameParts tableName) of
-            Just (prefixParts@(_ : _), _) ->
-                resolveIndexKeys session catalog (NamedIndex (Name (prefixParts ++ [index])))
-            _ -> []
         indexKeys = case placement of
-            IndexTableSchema | not (null tableSchemaIndexKeys) -> tableSchemaIndexKeys
-            _ -> unqualifiedIndexKeys
+            IndexTableSchema -> [tableSchemaIndexKey session tableKey index]
+            IndexCurrentSchema -> resolveIndexKeys session catalog (NamedIndex (Name [index]))
         columns =
             concat
                 [ indexStateColumns state

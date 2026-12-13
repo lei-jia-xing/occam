@@ -146,6 +146,7 @@ sessionInit options =
                 (semDefaultForeignKeyChecks (dialectSemantics profile))
                 (serverForeignKeyChecks server)
         , Core.sessionVariables = serverVariables server
+        , Core.sessionTempSchema = Core.Ident <$> semTempSchema (dialectSemantics profile)
         , Core.sessionTempInNamespace = semTempInNamespace (dialectSemantics profile)
         , Core.sessionPermViewIgnoresTemp = semPermViewIgnoresTemp (dialectSemantics profile)
         , Core.sessionViewSourceBinding = semViewSourceBinding (dialectSemantics profile)

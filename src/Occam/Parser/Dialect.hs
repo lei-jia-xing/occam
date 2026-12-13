@@ -146,7 +146,7 @@ data SemanticsProfile = SemanticsProfile
     , semIndexScope :: !IndexScopeRule
     , semTriggerScope :: !TriggerScopeRule
     , semDefaultTriggerForEachRow :: !Bool
-    , semTempSchemas :: ![Text]
+    , semTempSchema :: !(Maybe Text)
     , semTempInNamespace :: !Bool
     , semPermViewIgnoresTemp :: !Bool
     , semViewSourceBinding :: !ViewSourceBinding
@@ -345,7 +345,7 @@ postgresqlProfile =
                 , semIndexScope = IndexSchemaScoped
                 , semTriggerScope = TriggerTableScoped
                 , semDefaultTriggerForEachRow = False
-                , semTempSchemas = ["pg_temp"]
+                , semTempSchema = Just "pg_temp"
                 , semTempInNamespace = False
                 , semPermViewIgnoresTemp = False
                 , semViewSourceBinding = BindViewRelations
@@ -413,7 +413,7 @@ mysqlSharedSemantics =
         , semIndexScope = IndexTableOwned
         , semTriggerScope = TriggerSchemaScoped
         , semDefaultTriggerForEachRow = True
-        , semTempSchemas = []
+        , semTempSchema = Nothing
         , semTempInNamespace = True
         , semPermViewIgnoresTemp = False
         , semViewSourceBinding = KeepViewNames
@@ -565,7 +565,7 @@ sqliteProfile =
                 , semIndexScope = IndexSchemaScoped
                 , semTriggerScope = TriggerSchemaScoped
                 , semDefaultTriggerForEachRow = True
-                , semTempSchemas = ["temp"]
+                , semTempSchema = Just "temp"
                 , semTempInNamespace = False
                 , semPermViewIgnoresTemp = True
                 , semViewSourceBinding = RewriteViewNames
@@ -654,7 +654,7 @@ duckdbProfile =
                 , semIndexScope = IndexSchemaScoped
                 , semTriggerScope = TriggerSchemaScoped
                 , semDefaultTriggerForEachRow = False
-                , semTempSchemas = ["temp"]
+                , semTempSchema = Just "temp"
                 , semTempInNamespace = False
                 , semPermViewIgnoresTemp = False
                 , semViewSourceBinding = KeepViewNames
@@ -746,7 +746,7 @@ clickhouseProfile =
                 , semIndexScope = IndexSchemaScoped
                 , semTriggerScope = TriggerSchemaScoped
                 , semDefaultTriggerForEachRow = False
-                , semTempSchemas = []
+                , semTempSchema = Nothing
                 , semTempInNamespace = False
                 , semPermViewIgnoresTemp = False
                 , semViewSourceBinding = KeepViewNames

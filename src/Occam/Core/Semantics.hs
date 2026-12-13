@@ -102,6 +102,8 @@ data SessionInit = SessionInit
     , sessionAutocommit :: !Bool
     , sessionForeignKeyChecks :: !Bool
     , sessionVariables :: !(Map Text Text)
+    , sessionTempSchema :: !(Maybe Ident)
+    -- ^ Name of the temporary namespace for schema-scoped objects.
     , sessionTempInNamespace :: !Bool
     , sessionPermViewIgnoresTemp :: !Bool
     , sessionViewSourceBinding :: !ViewSourceBinding

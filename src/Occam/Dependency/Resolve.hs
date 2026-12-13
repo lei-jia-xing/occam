@@ -13,6 +13,8 @@ module Occam.Dependency.Resolve (
     resolvePermanentRelationKeys,
     resolveViewSourceKeys,
     resolveSequenceKeys,
+    tableSchemaIndexKey,
+    indexLookupPath,
     resolveIndexKeys,
     resolveTriggerKeys,
     resolveSchemaObjectName,
@@ -318,10 +320,47 @@ resolveViewSourceKeys key session catalog ref
 resolveSequenceKeys :: SessionState -> Catalog -> NameRef -> [SequenceKey]
 resolveSequenceKeys = resolveNamespacedKeys True catalogSequences (wildcardScan catalogSequences) sequenceFallbackKey
 
+{- | CREATE and USING INDEX bind within the owner's namespace, not by
+looking up an existing index of the same spelling on the search path.
+-}
+tableSchemaIndexKey :: SessionState -> RelationKey -> Ident -> IndexKey
+tableSchemaIndexKey session (RelationKey temporary (Name parts)) part
+    | temporary, Just schema <- sessTempSchema session = NamedIndexKey (Name [schema, part])
+    | otherwise = NamedIndexKey (Name (maybe [] fst (unsnoc parts) ++ [part]))
+
+{- | The ordered prefix of a named index lookup. PostgreSQL can put
+pg_temp at an explicit position in the path; otherwise temporary names
+come first. DuckDB's main.ix also searches its temporary catalog.
+-}
+indexLookupPath :: SessionState -> IndexRef -> [IndexKey]
+indexLookupPath session (NamedIndex name) =
+    case name of
+        Name [part] -> [NamedIndexKey (Name (prefix ++ [part])) | Name prefix <- search]
+        Name [Ident "main", part]
+            | sessDefaultRelationSchema session == Just Core.DuckDBMain ->
+                [NamedIndexKey (Name [Ident "temp", part])]
+        _ -> []
+    where
+        path = case effectiveNamespacePrefix session of
+            [] -> effectiveSearchPath session
+            prefix -> [Name prefix]
+        search = case sessTempSchema session of
+            Just schema | Name [schema] `notElem` path -> Name [schema] : path
+            _ -> path
+indexLookupPath _ _ = []
+
 -- | Resolve index references (named or table-qualified) against catalog metadata.
 resolveIndexKeys :: SessionState -> Catalog -> IndexRef -> [IndexKey]
 resolveIndexKeys session catalog indexRef =
     case indexRef of
+        NamedIndex _
+            | Just key <- find (`Map.member` catalogIndexes catalog) (indexLookupPath session indexRef) ->
+                [key]
+        NamedIndex (Name [Ident "temp", Ident "main", part])
+            | sessDefaultRelationSchema session == Just Core.DuckDBMain ->
+                [NamedIndexKey (Name [Ident "temp", part])]
+        NamedIndex (Name [Ident "memory", part])
+            | inMemoryCatalog session -> [NamedIndexKey (Name [Ident "main", part])]
         NamedIndex name ->
             [ NamedIndexKey resolved
             | resolved <- resolveSchemaObjectName session (schemaIndexNames catalog) name
