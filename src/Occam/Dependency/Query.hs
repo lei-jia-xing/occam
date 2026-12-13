@@ -599,19 +599,20 @@ conflictKeyWriteDeps ::
 conflictKeyWriteDeps session catalog key relation implicitKeys =
     relDroppedUniqueIndexes relation
         `Set.union` relDataWrites relation
-        `Set.union` uniqueColumnWriteDeps session catalog key relation implicitKeys
+        `Set.union` uniqueColumnWriteDeps session catalog key relation (CheckAllKeys implicitKeys)
+
+data UniqueProbe = CheckAllKeys !(Set Ident) | CheckChangedKeys ![Ident]
 
 -- Even a targeted ON CONFLICT can insert a row, so it must satisfy
 -- uniqueness outside its arbiter. Share only the key-column frontier: the
 -- INSERT chain already reaches prior rows, without a quadratic read clique.
 uniqueColumnWriteDeps ::
-    SessionState -> Catalog -> RelationKey -> RelationState -> Set Ident -> Set StatementId
-uniqueColumnWriteDeps session catalog key relation implicitKeys
+    SessionState -> Catalog -> RelationKey -> RelationState -> UniqueProbe -> Set StatementId
+uniqueColumnWriteDeps session catalog key relation probe
     | Map.null (relColumnWrites relation) = Set.empty
     | any ((== IndexUniqueOpaque) . indexStateUniqueKeys) indexes =
         Set.unions (Map.elems (relColumnWrites relation))
-    | Set.null keys = Set.empty
-    | otherwise = relationColumnWriteDeps session catalog key relation (Set.toList keys)
+    | otherwise = columnWritesFor relation inputs
     where
         indexes =
             [ st
@@ -619,22 +620,38 @@ uniqueColumnWriteDeps session catalog key relation implicitKeys
             , Just st <- [Map.lookup idx (catalogIndexes catalog)]
             ]
         constraintKeys =
-            [ col
+            [ cols
             | constraint <- Set.toList (relConstraints relation)
             , Just st <- [Map.lookup constraint (catalogConstraints catalog)]
-            , col <- case constraintValue st of
-                PrimaryKeyConstraint _ cols -> cols
-                UniqueConstraint _ cols -> cols
-                IndexConstraint _ inputs IndexUnique -> inputs
-                _ -> []
+            , Just cols <- [uniqueColumns (constraintValue st)]
             ]
-        indexKeys =
-            [ col
-            | st <- indexes
-            , indexStateUniqueKeys st == IndexUniqueColumns
-            , col <- indexStateColumns st
-            ]
-        keys = Set.fromList (constraintKeys ++ indexKeys) `Set.union` implicitKeys
+        uniqueColumns = \case
+            PrimaryKeyConstraint _ cols -> Just cols
+            UniqueConstraint _ cols -> Just cols
+            IndexConstraint _ cols IndexUnique -> Just cols
+            _ -> Nothing
+        indexKeys = [indexStateColumns st | st <- indexes, indexStateUniqueKeys st == IndexUniqueColumns]
+        groups = constraintKeys ++ indexKeys
+        expand = coupledWriteColumns session catalog key
+        inputs = case probe of
+            CheckAllKeys implicitKeys -> expand (Set.toList implicitKeys ++ concat groups)
+            -- A change to one input can collide with an old entry built
+            -- from the other inputs, including generated keys and partial
+            -- index membership. Do not couple independent keys on reads.
+            CheckChangedKeys columns ->
+                let aliases = possibleRowidAliases session catalog relation
+                    written = Set.fromList columns
+                    changed
+                        | Set.disjoint aliases written = written
+                        | otherwise = Set.union aliases written
+                    -- Scan ordinary groups once. Only a generated input
+                    -- can hide an affected source outside its key list.
+                    affected cols
+                        | null columns || any (`Set.member` changed) cols = True
+                        | any (`Map.member` relGeneratedInputs relation) cols =
+                            not (Set.disjoint changed (expand cols))
+                        | otherwise = False
+                 in expand (concat (filter affected (Set.toList aliases : groups)))
 
 -- | Transitive dependency edges required to perform a DML write on @key@.
 relationWriteDeps ::
@@ -676,19 +693,32 @@ writeKindDataDeps session catalog key relation kind columns = case kind of
     -- and triggers can observe it before any SELECT reads the table.
     InsertWrite _ ->
         relCardinalityWrites relation
-            `Set.union` uniqueColumnWriteDeps session catalog key relation (possibleRowidAliases session catalog relation)
+            `Set.union` uniqueColumnWriteDeps
+                session
+                catalog
+                key
+                relation
+                (CheckAllKeys (possibleRowidAliases session catalog relation))
     DeleteWrite DeleteAllRows -> relCardinalityWrites relation
     DeleteWrite _ ->
         relCardinalityWrites relation
             `Set.union` relationColumnWriteDeps session catalog key relation columns
-    UpdateWrite UpdateAllRows
-        | null columns -> relDataWrites relation
-        | otherwise -> relCardinalityWrites relation
-    UpdateWrite _ ->
-        relCardinalityWrites relation
-            `Set.union` relationColumnWriteDeps session catalog key relation columns
+    -- Even a full overwrite can encounter a not-yet-updated row.
+    UpdateWrite scope ->
+        let previous = case scope of
+                UpdateAllRows
+                    | null columns -> relDataWrites relation
+                    | otherwise -> relCardinalityWrites relation
+                _ ->
+                    relCardinalityWrites relation
+                        `Set.union` relationColumnWriteDeps session catalog key relation columns
+         in previous `Set.union` changedKeyWrites
     MergeWrite ->
-        relDataWrites relation `Set.union` relationColumnWriteDeps session catalog key relation columns
+        relDataWrites relation
+            `Set.union` relationColumnWriteDeps session catalog key relation columns
+            `Set.union` changedKeyWrites
+    where
+        changedKeyWrites = uniqueColumnWriteDeps session catalog key relation (CheckChangedKeys columns)
 
 viewWriteSourceDeps :: SessionState -> Catalog -> RelationState -> Set StatementId
 viewWriteSourceDeps session catalog relation
