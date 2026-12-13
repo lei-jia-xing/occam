@@ -1132,6 +1132,32 @@ checks =
                 "close the copied source's transaction before z is created"
                 (all (\n -> has (StatementId n) deps) [1, 6, 8])
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL batch rollback restores the pre-overwrite write frontier" $ do
+        forM_ ["UPDATE t SET k=2;", "TRUNCATE t;"] $ \overwrite -> do
+            graph <-
+                analyzeParsed
+                    PostgreSQL
+                    ( BSC.unlines
+                        [ "BEGIN;"
+                        , "CREATE TEMP TABLE noise(x INT);"
+                        , "CREATE TEMP TABLE t(k INT);"
+                        , "INSERT INTO t VALUES(1);"
+                        , "UPDATE t SET k=8;"
+                        , "COMMIT;"
+                        , overwrite
+                        , "BEGIN;"
+                        , "INSERT INTO t VALUES(4);"
+                        , "ROLLBACK;"
+                        , "SELECT k FROM t;"
+                        ]
+                    )
+            let deps = backwardSlice (StatementId 11) graph
+            assertBool
+                "both possible values and the two boundaries"
+                (all (\n -> has (StatementId n) deps) [4, 5, 6, 7, 8, 10])
+            assertBool
+                "not unrelated setup or aborted insert"
+                (not (has (StatementId 2) deps || has (StatementId 9) deps))
     , testCase "ON COMMIT DELETE ROWS clears write dependencies after rollback and commit" $ do
         let sql =
                 BSC.unlines

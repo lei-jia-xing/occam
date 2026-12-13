@@ -301,7 +301,7 @@ preservePostgresBoundaries scan effects eval
     -- the last close, even ones preceding BEGIN. Keep only the two
     -- boundaries; rolled-back writes need not be retained.
     | TxRollbackAll : rest <- effects =
-        let order = addDeps (maybe Set.empty Set.singleton (scanLastTransactionExit scan)) eval
+        let order = addDeps (rollbackPrefixDeps scan) eval
          in if not (null rest) && not (evalTransactionActive eval) then boundary order else order
     | [TxCommit True] <- effects, not (evalTransactionActive eval) = boundary eval
     | not (catalogMayHaveOnCommit catalog) = eval
@@ -372,10 +372,34 @@ markImplicitRollback sid state catalog
         mark relation
             | inPrefix (relDefinition relation) =
                 relation {relRestoredBy = Just sid, relImplicitRollback = True}
-            | inPrefix (Set.lookupMax (relSchemaWrites relation))
-                || inPrefix (Set.lookupMax (relDataWrites relation)) =
+            | writtenInPrefix state relation =
                 relation {relRestoredBy = Just sid}
             | otherwise = relation
+
+-- An unconditional UPDATE, DELETE or TRUNCATE can replace a write
+-- frontier before BEGIN. A batch rollback brings the old values back.
+-- Only recover history through the last close, on relations modified
+-- in the implicit prefix. Do not pull in the rolled-back transaction.
+rollbackPrefixDeps :: ScanState -> Set StatementId
+rollbackPrefixDeps state = case (scanLastTransactionExit state, scanTransactions state) of
+    (Just previous, frame : _) ->
+        Set.insert previous $
+            Set.unions
+                [ Set.takeWhileAntitone (<= previous) history
+                | (key, relation) <- Map.toList (catalogRelations (frameCatalog frame))
+                , relDefinition relation <= Just previous
+                , writtenInPrefix state relation
+                , Just history <- [Map.lookup (RelationBarrierKey key) (scanTouchers state)]
+                ]
+    _ -> Set.empty
+
+writtenInPrefix :: ScanState -> RelationState -> Bool
+writtenInPrefix state relation =
+    changed (relSchemaWrites relation)
+        || changed (relDataWrites relation)
+        || any changed (relColumnWrites relation)
+    where
+        changed ids = Set.lookupMax ids > scanLastTransactionExit state
 
 -- | Apply matching ON COMMIT DELETE ROWS and DROP actions to catalog relations.
 applyOnCommit :: Bool -> Int -> SessionState -> Catalog -> Catalog
