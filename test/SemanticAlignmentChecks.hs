@@ -3170,6 +3170,28 @@ postgresSemanticTests =
                     (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
                     assertEqual "only copied unsupported options fence" fenced (graphHasGlobalBarrier graph)
                     assertEqual "a fence is also present at the write, not just the DDL" fenced (IntSet.member 3 deps)
+        , testCase "PostgreSQL object alias casts read names unless a sequence call already binds them" $ do
+            forM_
+                [ ("CREATE TABLE t(a INT);", "SELECT 't'::regclass;")
+                , ("CREATE TABLE t(a INT);", "CREATE VIEW v AS SELECT CAST('t' AS pg_catalog.regclass) AS id;")
+                , ("CREATE TABLE t(a INT);", "EXPLAIN SELECT 't'::regclass;")
+                , ("CREATE SCHEMA s;", "SELECT 's'::regnamespace;")
+                , ("CREATE TYPE mood AS ENUM ('ok');", "SELECT 'mood'::regtype;")
+                ]
+                \(setup, query) -> do
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (setup <> query) 2
+                    assertBool (BSC.unpack query) (graphHasGlobalBarrier graph && IntSet.member 1 deps)
+            let prefix = "CREATE TABLE t(a INT); CREATE SEQUENCE seq; "
+            forM_
+                [ ("SELECT pg_catalog.nextval('seq'::regclass);", False)
+                , ("SELECT pg_catalog.setval('seq'::regclass,42);", False)
+                , ("SELECT pg_catalog.setval('seq'::regclass,'t'::regclass::oid::bigint);", True)
+                ]
+                \(query, readsTable) -> do
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (prefix <> query) 3
+                    assertBool "retains sequence" (IntSet.member 2 deps)
+                    assertEqual "only the additional lookup fences" readsTable (graphHasGlobalBarrier graph)
+                    assertEqual "retains only a referenced table" readsTable (IntSet.member 1 deps)
         , testCase "pg_catalog.nextval is non-transactional across ROLLBACK without GlobalScope" $ do
             let sql =
                     BSC.unlines

@@ -6,6 +6,7 @@ module Occam.Frontend.Semantics.Sequence (
     sequenceRefFromExpr,
     sequenceFunctionEffect,
     sequenceExprEffect,
+    isPostgresObjectCast,
     inIgnoredFunctionRoot,
     recordSequenceExpr,
     sequenceEffectsForStatement,
@@ -24,7 +25,9 @@ import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
 import Occam.Frontend.Context (
     AnalysisContext (..),
+    IdentifierClass (..),
     IdentifierRules,
+    canonicalIdentText,
     literalRelationName,
     unquoteNamePart,
  )
@@ -152,14 +155,39 @@ sequenceExprEffect ctx = \case
             sequenceFunctionEffect (ctxDialect ctx) (ctxPureTableEnabled ctx) (ctxIdentRules ctx) fn
     _ -> Nothing
 
+{- | PostgreSQL OID alias input functions resolve object names at bind
+or evaluation time. The target need not appear anywhere in FROM.
+-}
+isPostgresObjectCast :: AnalysisContext -> AST.TypeName -> Bool
+isPostgresObjectCast ctx ty =
+    ctxDialect ctx == PostgreSQL && case map (canonicalIdentText ctx IdentOther . locValue) (AST.typeNameParts ty) of
+        [name] -> objectAlias name
+        ["pg_catalog", name] -> objectAlias name
+        _ -> False
+    where
+        objectAlias name =
+            name
+                `elem` [ "regclass"
+                       , "regcollation"
+                       , "regconfig"
+                       , "regdictionary"
+                       , "regnamespace"
+                       , "regoper"
+                       , "regoperator"
+                       , "regproc"
+                       , "regprocedure"
+                       , "regrole"
+                       , "regtype"
+                       ]
+
 -- | Update 'SequenceState' when visiting an expression node.
 recordSequenceExpr :: AnalysisContext -> ByteSpan -> AST.Expr -> SequenceState -> SequenceState
 recordSequenceExpr ctx sp expr st = case sequenceExprEffect ctx expr of
     Just (SeqWrite ref)
         | Set.notMember ref (seqSeen st) ->
-            st {seqWrites = seqWrites st ++ [ref], seqSeen = Set.insert ref (seqSeen st)}
-        | otherwise -> st
-    Just (SeqRead ref) -> st {seqReads = seqReads st ++ [ref]}
+            boundSequenceName st {seqWrites = seqWrites st ++ [ref], seqSeen = Set.insert ref (seqSeen st)}
+        | otherwise -> boundSequenceName st
+    Just (SeqRead ref) -> boundSequenceName st {seqReads = seqReads st ++ [ref]}
     Just SeqUnknown -> st {seqUnknown = True}
     Nothing -> case expr of
         AST.ExprCall (L _ fn) ->
@@ -176,6 +204,19 @@ recordSequenceExpr ctx sp expr st = case sequenceExprEffect ctx expr of
             , not (inIgnoredFunctionRoot (seqIgnoredRoots st) sp) ->
                 st {seqUnknown = True}
         _ -> st
+    where
+        -- A resolved nextval/currval/setval already owns its literal
+        -- regclass input. Only the first argument is accounted for:
+        -- setval's value can contain an independent object lookup.
+        boundSequenceName state = case expr of
+            AST.ExprCall (L _ fn)
+                | ctxDialect ctx == PostgreSQL
+                , L argSpan (AST.FunctionArgExpr (L _ arg)) : _ <- AST.functionArgs fn
+                , not (plainLiteral arg) ->
+                    state {seqIgnoredRoots = argSpan : seqIgnoredRoots state}
+            _ -> state
+        plainLiteral AST.ExprLiteral {} = True
+        plainLiteral _ = False
 
 -- | Extract sequence effects for evaluated DDL statements (CTAS, matviews, ADD COLUMN DEFAULT).
 sequenceEffectsForStatement :: AnalysisContext -> AST.Statement -> SequenceState
