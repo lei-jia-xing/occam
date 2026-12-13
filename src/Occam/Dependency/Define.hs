@@ -91,6 +91,7 @@ import Occam.Dependency.Barrier (
     typeTouchKeys,
  )
 import Occam.Dependency.Query (
+    constraintIndexDeps,
     createReleaseDeps,
     domainStateDeps,
     hasUnresolvedForeignKeyDefinition,
@@ -251,6 +252,7 @@ tableDefinitionDeps ::
 tableDefinitionDeps session catalog key definition existing =
     existingDeps
         `Set.union` createReleaseDeps catalog key
+        `Set.union` constraintIndexDeps session catalog key (tableConstraintValues definition)
         `Set.union` rowTypeDeps session catalog key
         `Set.union` parentDeps
         `Set.union` objectSchemaDeps session catalog (relationKeyName key)
@@ -266,6 +268,10 @@ installColumnInputs sid relation column =
     relation
         { relGeneratedInputs = install (columnGenerated column) (relGeneratedInputs relation)
         , relDefaultInputs = install (not (columnGenerated column)) (relDefaultInputs relation)
+        , relOwnedSequenceColumns =
+            case columnDefault column of
+                OwnedSequenceDefault -> Set.insert (columnName column) (relOwnedSequenceColumns relation)
+                _ -> relOwnedSequenceColumns relation
         , relSequenceDefaults =
             case columnDefault column of
                 OwnedSequenceDefault -> assignOwner (ColumnSequence sid (columnName column))

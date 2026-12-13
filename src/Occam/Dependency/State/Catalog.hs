@@ -185,6 +185,8 @@ data RelationState = RelationState
     -- ^ LIKE copied metadata not represented by the catalog model.
     , relGeneratedInputs :: !(Map Ident (Set Ident))
     , relDefaultInputs :: !(Map Ident (Set Ident))
+    , relOwnedSequenceColumns :: !(Set Ident)
+    -- ^ PostgreSQL ownership survives changing a column's default.
     , relSequenceDefaults :: !(Map Ident AllocationOwner)
     -- ^ Current column to stable origin, independent of later renames.
     , relDataWrites :: !(Set StatementId)
@@ -326,6 +328,8 @@ data Catalog = Catalog
     -- ^ Latest move or release of either endpoint, indexed by final identifier.
     , catalogIndexes :: !(Map IndexKey IndexState)
     , catalogTriggers :: !(Map TriggerKey TriggerState)
+    , catalogGeneratedReleases :: !(Map (Bool, [Ident]) StatementId)
+    -- ^ Possible pg_class releases by temporary flag and schema prefix.
     , catalogOwnedReleases :: !(Map OwnedKey StatementId)
     -- ^ A name can be reused on a different owner after a drop.
     , catalogSequences :: !(Map SequenceKey SequenceState)
@@ -353,6 +357,7 @@ emptyCatalog =
         , catalogNameHistory = Map.empty
         , catalogIndexes = Map.empty
         , catalogTriggers = Map.empty
+        , catalogGeneratedReleases = Map.empty
         , catalogOwnedReleases = Map.empty
         , catalogSequences = Map.empty
         , catalogOwnedSequenceWrites = Map.empty
@@ -378,6 +383,7 @@ newRelation kind =
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty
         , relDefaultInputs = Map.empty
+        , relOwnedSequenceColumns = Set.empty
         , relSequenceDefaults = Map.empty
         , relDataWrites = Set.empty
         , relCardinalityWrites = Set.empty

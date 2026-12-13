@@ -349,6 +349,7 @@ restoreCatalog sid snapshot current =
             , catalogRelationsByLast = relsByLast
             , catalogCopiedDeps = catalogCopiedDeps snapshot
             , catalogNameHistory = catalogNameHistory snapshot
+            , catalogGeneratedReleases = catalogGeneratedReleases snapshot
             , catalogOwnedReleases = catalogOwnedReleases snapshot
             , catalogIndexes =
                 restoreIndexMap sid snapshot current
