@@ -307,6 +307,7 @@ data BarrierReason
     | OpaqueTriggerBodyBarrier
     | DuckDBSampleOrderBarrier
     | PositionalInputOrderBarrier
+    | PhysicalRowLocatorBarrier
     | MySQLTableAccessBarrier
     | MariaDBSystemTimeHistoryBarrier
     | MariaDBDeleteHistoryBarrier

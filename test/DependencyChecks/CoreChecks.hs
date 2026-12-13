@@ -200,6 +200,53 @@ checks =
         assertBool
             "both CTE definitions remain dependencies"
             (has (StatementId 2) deps && has (StatementId 3) deps)
+    , testCase "physical row locators need write history even through a view" $ do
+        forM_ [(DuckDB, "rowid"), (PostgreSQL, "ctid")] $ \(dialect, col) -> do
+            let setup =
+                    [ "CREATE TABLE t(a INT,k INT UNIQUE);"
+                    , "INSERT INTO t VALUES(1,11),(2,22);"
+                    , "CREATE TABLE noise(a INT);"
+                    , "UPDATE t SET k=k+33;"
+                    , "UPDATE t SET k=k+44;"
+                    ]
+                view = "CREATE VIEW v AS SELECT a," <> col <> " AS p FROM t;"
+                check extra observe = do
+                    let stmts = setup ++ extra
+                    graph <- analyzeParsed dialect (BSC.unlines stmts)
+                    let deps = backwardSlice (StatementId (length stmts)) graph
+                    assertBool
+                        "only the input table is scoped"
+                        (not (graphHasGlobalBarrier graph || has (StatementId 3) deps))
+                    forM_ [4, 5] $ \sid -> assertEqual (show (dialect, extra, sid)) observe (has (StatementId sid) deps)
+            check ["SELECT a," <> col <> " FROM t;"] True
+            check [view, "SELECT p FROM v;"] True
+            check [view, "SELECT a FROM v;"] False
+            check ["SELECT a FROM t;"] False
+    , testCase "a rolled-back PostgreSQL update can change a later ctid even with a wildcard" $ do
+        forM_
+            [ ["SELECT *,ctid FROM t;"]
+            , ["CREATE VIEW v AS SELECT *,ctid AS p FROM t;", "SELECT p FROM v;"]
+            ]
+            $ \query -> do
+                let stmts =
+                        [ "CREATE TABLE t(a INT);"
+                        , "INSERT INTO t VALUES(1);"
+                        , "BEGIN;"
+                        , "SAVEPOINT s;"
+                        , "UPDATE t SET a=2;"
+                        , "ROLLBACK TO s;"
+                        , "UPDATE t SET a=3;"
+                        ]
+                            ++ query
+                graph <- analyzeParsed PostgreSQL (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertBool "retains physical history, not just live row values" (has (StatementId 5) deps)
+    , testCase "a declared DuckDB rowid column shadows the physical locator" $ do
+        graph <-
+            analyzeParsed
+                DuckDB
+                "CREATE TABLE t(rowid INT,k INT UNIQUE); INSERT INTO t VALUES(1,11); UPDATE t SET k=22; SELECT rowid FROM t;"
+        assertBool "ordinary column" (not (has (StatementId 3) (backwardSlice (StatementId 4) graph)))
     , testCase "DuckDB bare niladic spellings can resolve to a column" $ do
         forM_ ["current_date", "current_timestamp", "localtime", "current_catalog", "session_user"] $ \name ->
             forM_
