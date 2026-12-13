@@ -46,6 +46,7 @@ import Occam.Core (
     TableDef (..),
     TableRollbackPolicy (RollbackDefinitionAndRows),
     TriggerBody (..),
+    TriggerCreateMode (NewTrigger),
     TriggerDef (..),
     TriggerEvent (..),
     TriggerRef (..),
@@ -527,8 +528,7 @@ checks =
                     (TriggerInline [])
                     Nothing
                     False
-                    False
-                    False
+                    NewTrigger
             graph =
                 buildGraph
                     defaultSessionInit

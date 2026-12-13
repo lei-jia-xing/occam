@@ -20,6 +20,7 @@ module Occam.Core.Semantics (
     TriggerEvent (..),
     TriggerBody (..),
     TriggerEffect (..),
+    TriggerCreateMode (..),
     TriggerDef (..),
     mapTriggerBody,
     dmlEventTarget,
@@ -162,6 +163,16 @@ mapDmlTarget f = \case
     DmlDelete target scope -> DmlDelete (f target) scope
     DmlTruncate target behavior -> DmlTruncate (f target) behavior
 
+{- | A trigger name can be schema-scoped even when a conditional
+creation is only idempotent for the original table (MySQL).
+-}
+data TriggerCreateMode
+    = NewTrigger
+    | ReplaceTrigger
+    | SkipNamedTrigger
+    | SkipTriggerOnSameTable
+    deriving (Eq, Show)
+
 -- | Full metadata for a trigger definition extracted from @CREATE TRIGGER@.
 data TriggerDef = TriggerDef
     { triggerRef :: !TriggerRef
@@ -173,8 +184,7 @@ data TriggerDef = TriggerDef
     , triggerBody :: !TriggerBody
     , triggerReferencedTable :: !(Maybe NameRef)
     , triggerTemporary :: !Bool
-    , triggerIfNotExists :: !Bool
-    , triggerOrReplace :: !Bool
+    , triggerCreateMode :: !TriggerCreateMode
     }
     deriving (Eq, Show)
 

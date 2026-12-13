@@ -467,6 +467,7 @@ data CreateTriggerEvent
 -- | Trigger header and action.
 data CreateTrigger = CreateTrigger
     { createTriggerName :: !(Located Name)
+    , createTriggerIfNotExists :: !Bool
     , createTriggerTiming :: !(Maybe (Located ByteString))
     , createTriggerEvents :: ![Located CreateTriggerEvent]
     , createTriggerTable :: !(Located Name)
@@ -480,7 +481,6 @@ data CreateTrigger = CreateTrigger
 -- | MySQL-family declaration metadata, separate from the stored-program body.
 data MySQLTriggerOptions = MySQLTriggerOptions
     { mysqlTriggerCurrentUser :: !(Maybe ByteSpan)
-    , mysqlTriggerIfNotExists :: !Bool
     , mysqlTriggerOrder :: !(Maybe (Located MySQLTriggerOrder))
     }
     deriving (Eq, Show)

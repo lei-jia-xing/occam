@@ -50,7 +50,8 @@ import Occam.Core (
     StatementId (..),
     TableDef (tableColumns, tableConstraints),
     TriggerBody (TriggerInline, TriggerOpaque),
-    TriggerDef (triggerBody, triggerEvents, triggerIfNotExists),
+    TriggerCreateMode (SkipNamedTrigger, SkipTriggerOnSameTable),
+    TriggerDef (triggerBody, triggerCreateMode, triggerEvents),
     TriggerEvent (TriggerUpdate),
     TruncateBehavior (TruncateCascade),
     TruncateIdentity (RestartIdentity),
@@ -1185,6 +1186,66 @@ sqliteSemanticTests =
                 [[Number 2], [Number 8]]
             check "BEGIN UPDATE x SET k=(SELECT k FROM t);" "SELECT k FROM x;" [[Number 2]]
             check "WHEN (SELECT k FROM t)=2 BEGIN UPDATE x SET k=7;" "SELECT k FROM x;" [[Number 7]]
+        , testCase "SQLite IF NOT EXISTS preserves the original trigger owner and body" $ do
+            forM_ ["TRIGGER", "TEMP TRIGGER", "TEMPORARY TRIGGER"] $ \kind -> do
+                let header = "CREATE " <> kind <> " IF NOT EXISTS tr AFTER INSERT ON "
+                    sql =
+                        BSC.unlines
+                            [ "CREATE TABLE x(k INT); CREATE TABLE y(k INT); CREATE TABLE t(k INT);"
+                            , header <> "x BEGIN INSERT INTO t VALUES(NEW.k); END;"
+                            , header <> "y BEGIN INSERT INTO t VALUES(99); END;"
+                            , "INSERT INTO x VALUES(8); INSERT INTO y VALUES(11); SELECT k FROM t;"
+                            ]
+                (parsed, graph, deps, cut) <- parseAndSlice SQLite sql 8
+                validateSqliteTrigger parsed graph
+                assertEqual
+                    "the ignored trigger and unrelated owner are removable"
+                    [1, 3, 4, 6, 8]
+                    (IntSet.toAscList deps)
+                assertEqual "original" [[Number 8]] =<< execSqliteOrFail sql
+                assertEqual "slice" [[Number 8]] =<< execSqliteOrFail cut
+        , testCase "SQLite resolves the trigger owner even when IF NOT EXISTS would skip the body" $ do
+            forM_ ["TRIGGER", "TEMP TRIGGER"] $ \kind ->
+                forM_ [True, False] $ \existing -> do
+                    let setup =
+                            ["CREATE TABLE x(k INT);", "CREATE TABLE log(k INT);"]
+                                ++ ["CREATE " <> kind <> " tr AFTER INSERT ON x BEGIN INSERT INTO log VALUES(NEW.k); END;" | existing]
+                        stmts =
+                            setup
+                                ++ [ "CREATE "
+                                        <> kind
+                                        <> " IF NOT EXISTS tr AFTER INSERT ON missing BEGIN INSERT INTO log VALUES(99); END;"
+                                   , "INSERT INTO x VALUES(2);"
+                                   , "SELECT k FROM log;"
+                                   ]
+                        sql = BSC.unlines stmts
+                    (parsed, graph, deps, cut) <- parseAndSlice SQLite sql (length stmts)
+                    assertBool "header parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "missing owner is fenced" (graphHasGlobalBarrier graph)
+                    assertBool "rejected definition remains" (IntSet.member (length setup + 1) deps)
+                    forM_ [sql, cut] $ \script -> do
+                        result <- executeSqliteCandidate script
+                        case result of
+                            Left err -> assertBool "native owner error" ("no such table" `T.isInfixOf` T.pack (show err))
+                            Right rows -> assertFailure ("missing trigger owner unexpectedly succeeded: " <> show rows)
+        , testCase "SQLite skips a duplicate before checking the new owner's trigger timing" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE x(k INT); CREATE TABLE log(k INT); CREATE VIEW v AS SELECT k FROM x;"
+                        , "CREATE TRIGGER tr AFTER INSERT ON x BEGIN INSERT INTO log VALUES(NEW.k); END;"
+                        , "CREATE TRIGGER IF NOT EXISTS tr AFTER INSERT ON v BEGIN INSERT INTO log VALUES(99); END;"
+                        , "INSERT INTO x VALUES(2); SELECT k FROM log;"
+                        ]
+            (parsed, graph, deps, cut) <- parseAndSlice SQLite sql 7
+            validateSqliteTrigger parsed graph
+            assertBool "ignored definition is removable" (not (IntSet.member 5 deps))
+            assertEqual "original" [[Number 2]] =<< execSqliteOrFail sql
+            assertEqual "slice" [[Number 2]] =<< execSqliteOrFail cut
+        , testCase "SQLite conditional triggers require the complete IF NOT EXISTS clause" $ do
+            forM_ ["IF EXISTS tr", "IF NOT tr", "IF NOT EXISTS main.tr"] $ \name -> do
+                let sql = "CREATE TEMP TRIGGER " <> name <> " AFTER INSERT ON x BEGIN UPDATE t SET k=7; END;"
+                (parsed, _, _, _) <- parseAndSlice SQLite sql 1
+                assertBool "invalid header" (any ((/= Nothing) . unitParseError) (parsedUnits parsed))
         , testCase "SQLite TEMP trigger cannot have a qualified name" $ do
             forM_ ["main.tr", "temp.tr"] $ \name -> do
                 let sql = "CREATE TEMP TRIGGER " <> name <> " AFTER INSERT ON x BEGIN UPDATE t SET k=7; END;"
@@ -4218,6 +4279,20 @@ mysqlFamilyTriggerHeaderTests =
                 assertBool
                     "both ordered trigger definitions and activating insert survive"
                     (all (`IntSet.member` firedDeps) [4, 5, 6])
+        , testCase "only MySQL rejects a conditional trigger on a different owner" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE x(k INT); CREATE TABLE y(k INT); CREATE TABLE t(k INT);"
+                        , "CREATE TRIGGER tr AFTER INSERT ON x FOR EACH ROW INSERT INTO t VALUES(NEW.k);"
+                        , "CREATE TRIGGER IF NOT EXISTS tr AFTER INSERT ON y FOR EACH ROW INSERT INTO t VALUES(99);"
+                        , "INSERT INTO x VALUES(8); INSERT INTO y VALUES(11); SELECT k FROM t;"
+                        ]
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                (parsed, graph, deps, _) <- parseAndSlice dialect sql 8
+                assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertEqual "cross-table collision" (dialect == MySQL) (graphHasGlobalBarrier graph)
+                assertBool "original trigger still present" (IntSet.member 4 deps)
+                assertEqual "keep the rejected declaration only" (dialect == MySQL) (IntSet.member 5 deps)
         , testCase "IF NOT EXISTS doesn't install the second trigger body" $
             forM_ [MySQL, MariaDB] \dialect -> do
                 let fixture =
@@ -4228,9 +4303,9 @@ mysqlFamilyTriggerHeaderTests =
                 (parsed, graph, deps, _) <- parseAndSlice dialect fixture 6
                 facts <- singleUnitFacts parsed 4
                 assertEqual
-                    "idempotent flag reaches the catalog"
-                    [True]
-                    [triggerIfNotExists t | DefineTriggerOp t <- factOps facts]
+                    "dialect-specific idempotence reaches the catalog"
+                    [if dialect == MySQL then SkipTriggerOnSameTable else SkipNamedTrigger]
+                    [triggerCreateMode t | DefineTriggerOp t <- factOps facts]
                 case [triggerBody t | DefineTriggerOp t <- factOps facts] of
                     [TriggerInline _] -> pure ()
                     other ->
