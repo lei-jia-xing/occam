@@ -509,6 +509,26 @@ tests =
                     "cascade census"
                     ["aux.c"]
                     (map (nameText . nameRefName . dataWriteTarget) (Map.findWithDefault [] (StatementId 9) effects))
+        , testCase "InnoDB cascade census follows a moved parent but not a moved child's database" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_ [True, False] $ \moveChild -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE DATABASE a;"
+                                , "CREATE DATABASE b;"
+                                , "CREATE TABLE a.p(k INT PRIMARY KEY);"
+                                , "CREATE TABLE a.c(k INT, FOREIGN KEY(k) REFERENCES p(k) ON DELETE CASCADE);"
+                                , if moveChild then "RENAME TABLE a.c TO b.c;" else "RENAME TABLE a.p TO b.p;"
+                                , if moveChild then "CREATE TABLE b.p(k INT PRIMARY KEY);" else "CREATE TABLE a.p(k INT PRIMARY KEY);"
+                                , "DELETE FROM a.p;"
+                                , "DELETE FROM b.p;"
+                                ]
+                    (parsed, graph, _, _) <- parseAndSlice dialect sql 8
+                    let effects = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+                        targets i = map (nameText . nameRefName . dataWriteTarget) (Map.findWithDefault [] (StatementId i) effects)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "original database" ["b.c" | moveChild] (targets 7)
+                    assertEqual "new database" ["a.c" | not moveChild] (targets 8)
         , testCase "DuckDB unqualified REFERENCES follows the child schema" $ do
             let sql =
                     BSC.unlines

@@ -22,6 +22,7 @@ import Occam.Core.Schema (
     DropObject (..),
     DropOp (..),
     ForeignKey (..),
+    ForeignKeyParentBinding (BindParentAtDefinition, BoundParent),
     Ident (..),
     Name (..),
     NameRef (..),
@@ -136,6 +137,18 @@ collectTable def =
                 ++ [foreignKey | column <- tableColumns def, foreignKey <- columnReferences column]
         }
 
+-- Moving a child across databases must not retarget an unqualified
+-- REFERENCES to a different parent. Freeze the child-relative binding
+-- at CREATE/ALTER, just as the dependency catalog does.
+bindParent :: SessionInit -> TableKey -> ForeignKey -> ForeignKey
+bindParent initial (TableKey temporary parts) fk
+    | BindParentAtDefinition <- foreignKeyParentBinding fk
+    , Just parent <- childSchemaParent (sessionFromInit initial) child fk =
+        fk {foreignKeyParentBinding = BoundParent parent}
+    | otherwise = fk
+    where
+        child = NameRef (Name (map Ident parts)) temporary
+
 -- | Per-statement cascade expansion against accumulated flag and catalog.
 cascadeWrites :: SessionInit -> [StatementUnit] -> Map StatementId [DataWrite]
 cascadeWrites initial = go (sessionForeignKeyChecks initial) Map.empty (initialScanState initial)
@@ -178,7 +191,7 @@ applyOp initial catalog op = case op of
             key = catalogTableKey initial (infoRef info)
          in if tableIfNotExists def && Map.member key catalog
                 then catalog
-                else Map.insert key info catalog
+                else Map.insert key (info {infoFKs = map (bindParent initial key) (infoFKs info)}) catalog
     AlterTableOp alter ->
         foldl' (applyChange initial (alterTableTarget alter)) catalog (alterTableChanges alter)
     DropCatalogOp dropOp -> foldl' (applyDrop initial (dropImplicitDelete dropOp)) catalog (dropObjects dropOp)
@@ -194,7 +207,10 @@ applyChange ::
     SessionInit -> NameRef -> Map TableKey TableInfo -> AlterChange -> Map TableKey TableInfo
 applyChange initial target catalog = \case
     AddConstraint (ForeignKeyConstraint foreignKey) ->
-        Map.adjust (\info -> info {infoFKs = infoFKs info ++ [foreignKey]}) key ensured
+        Map.adjust
+            (\info -> info {infoFKs = infoFKs info ++ [bindParent initial key foreignKey]})
+            key
+            ensured
     AddConstraint (PrimaryKeyConstraint _ columns) ->
         Map.adjust (\info -> info {infoPK = infoPK info ++ map lowerIdent columns}) key ensured
     AddColumn column extras ->
@@ -209,8 +225,9 @@ applyChange initial target catalog = \case
             info
                 { infoFKs =
                     infoFKs info
-                        ++ [foreignKey | ForeignKeyConstraint foreignKey <- extras]
-                        ++ columnReferences column
+                        ++ map
+                            (bindParent initial key)
+                            ([foreignKey | ForeignKeyConstraint foreignKey <- extras] ++ columnReferences column)
                 , infoPK =
                     infoPK info
                         ++ [lowerIdent columnName | PrimaryKeyConstraint _ columns <- extras, columnName <- columns]
@@ -264,8 +281,13 @@ applyRenameRelation initial old new catalog =
                 | Just _ <- sessionDefaultRelationSchema initial =
                     NameRef (qualifyRenameName (Name (map Ident oldParts)) new) wasTemp
                 | otherwise = NameRef new (nameRefTemp old)
-        pure
-            (Map.insert (catalogTableKey initial newRef) (info {infoRef = newRef}) (Map.delete oldKey catalog))
+            moved = Map.insert (catalogTableKey initial newRef) (info {infoRef = newRef}) (Map.delete oldKey catalog)
+            moveParent fk
+                | BoundParent parent <- foreignKeyParentBinding fk
+                , tableKeyOf parent == oldKey =
+                    fk {foreignKeyParent = newRef, foreignKeyParentBinding = BoundParent newRef}
+                | otherwise = fk
+        pure (Map.map (\table -> table {infoFKs = map moveParent (infoFKs table)}) moved)
 
 renameColumn ::
     SessionInit -> NameRef -> Ident -> Ident -> Map TableKey TableInfo -> Map TableKey TableInfo
@@ -361,6 +383,7 @@ cascadeChildren initial catalog parentKey isDelete columns =
     ]
 
 parentFor :: SessionInit -> Map TableKey TableInfo -> TableKey -> ForeignKey -> Maybe TableKey
+parentFor _ _ _ fk | BoundParent target <- foreignKeyParentBinding fk = Just (tableKeyOf target)
 parentFor initial catalog (TableKey temporary parts) fk =
     case childSchemaParent (sessionFromInit initial) (NameRef (Name (map Ident parts)) temporary) fk of
         Just target -> Just (tableKeyOf target)
