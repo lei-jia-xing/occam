@@ -6,6 +6,7 @@ module Occam.Dependency.Drop (
     markResolutionChange,
     markViewSourceRelease,
     dropOne,
+    recordDroppedForeignKeys,
     removeRelationCascade,
     detachRelationTypes,
     SchemaContents (..),
@@ -45,6 +46,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (UnknownDropBarrier),
     BarrierScope (GlobalScope),
+    DefaultRelationSchema (PostgreSQLPublic),
     ScopedBarrier (..),
     ViewSourceBinding (BindViewRelations),
  )
@@ -112,7 +114,7 @@ import Occam.Dependency.State (
     RelationState (..),
     SequenceKey (..),
     SequenceState (..),
-    SessionState (sessForeignKeyChecks, sessViewSourceBinding),
+    SessionState (sessDefaultRelationSchema, sessForeignKeyChecks, sessViewSourceBinding),
     StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
@@ -245,6 +247,29 @@ dropOne sid mode object = do
         DropStatistics name -> dropStatistics name
         DropSchema name -> dropSchema sid mode name
     modify' (finishRemovedRelations sid mode (evalCatalog before))
+    case mode of
+        DropCascade -> modify' (recordDroppedForeignKeys sid (evalCatalog before))
+        DropRestrict -> pure ()
+
+-- A PostgreSQL CASCADE on a parent table, column, key or schema can
+-- remove a constraint on a surviving child. That is a schema write to
+-- the child just like an explicit ALTER TABLE child DROP CONSTRAINT.
+-- Compare resolved keys, not the spelling of the dropped parent.
+recordDroppedForeignKeys :: StatementId -> Catalog -> Eval -> Eval
+recordDroppedForeignKeys sid before eval
+    | Just PostgreSQLPublic <- sessDefaultRelationSchema (evalSession eval)
+    , not (Map.null previous) =
+        eval {evalCatalog = Foldable.foldl' mark current removed}
+    | otherwise = eval
+    where
+        previous = catalogForeignKeys before
+        current = evalCatalog eval
+        removed = Map.difference previous (catalogForeignKeys current)
+        mark catalog (state, _) =
+            modifyRelation
+                (constraintStateTable state)
+                (\relation -> relation {relSchemaWrites = Set.insert sid (relSchemaWrites relation)})
+                catalog
 
 -- A DROP can remove more than the named owner (bound views or schema
 -- members). Process only actual disappearances, after the ordinary DROP.

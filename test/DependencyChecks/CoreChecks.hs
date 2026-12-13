@@ -291,6 +291,47 @@ checks =
         check "src" "SELECT k FROM src;" True
         check "src" "" False
         check "t" "" False
+    , testCase "PostgreSQL parent cascades are schema writes to surviving children" $ do
+        forM_
+            [ "DROP TABLE s.p CASCADE;"
+            , "DROP SCHEMA s CASCADE;"
+            , "ALTER TABLE s.p DROP COLUMN k CASCADE;"
+            , "ALTER TABLE s.p DROP CONSTRAINT pk CASCADE;"
+            ]
+            $ \release -> do
+                graph <-
+                    analyzeParsed PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE SCHEMA s;"
+                            , "CREATE TABLE s.p(k INT CONSTRAINT pk PRIMARY KEY);"
+                            , "CREATE TABLE c(k INT REFERENCES s.p(k));"
+                            , "CREATE TABLE spare(x INT);"
+                            , release
+                            , "INSERT INTO c VALUES(11);"
+                            , "SELECT k FROM c;"
+                            ]
+                let deps = backwardSlice (StatementId 7) graph
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertBool (show release) (has (StatementId 5) deps)
+                assertBool "unrelated relation" (not (has (StatementId 4) deps))
+    , testCase "PostgreSQL detached ALTER references can retain the old parent" $ do
+        forM_
+            [ "ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY(k) REFERENCES p(k);"
+            , "ALTER TABLE c ADD COLUMN x INT CONSTRAINT fk REFERENCES p(k);"
+            ]
+            $ \add -> do
+                graph <-
+                    analyzeParsed PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                            , "CREATE TABLE c(k INT);"
+                            , add
+                            , "ALTER TABLE c DROP CONSTRAINT fk;"
+                            , "DROP TABLE p;"
+                            , "CREATE TABLE p(k INT);"
+                            , "SELECT p.k,c.k FROM p,c;"
+                            ]
+                assertBool (show add) (has (StatementId 5) (backwardSlice (StatementId 7) graph))
     , testCase "a copied PostgreSQL view must be released before DROP RESTRICT" $ do
         graph <-
             analyzeParsed PostgreSQL $
