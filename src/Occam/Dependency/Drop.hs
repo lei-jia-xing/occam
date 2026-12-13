@@ -64,10 +64,12 @@ import Occam.Dependency.Query (
     domainStateAllDeps,
     domainStateDeps,
     foreignKeyParentKeys,
+    mayDisambiguateGeneratedName,
     ownedReleaseDeps,
     relationAllDeps,
     relationConstraintDeps,
     relationTargetDeps,
+    releaseGeneratedObjects,
     releaseNamedObject,
     releaseRowType,
     sequenceAccessDeps,
@@ -206,7 +208,8 @@ markResolutionChange session sid dropped catalog =
         droppedName = relationKeyName dropped
         release
             | Just generation <- lookupRelation catalog dropped >>= relDefinition
-            , Set.member generation (catalogCopiedDeps catalog) =
+            , Set.member generation (catalogCopiedDeps catalog)
+                || mayDisambiguateGeneratedName session catalog dropped generation =
                 CoupledName sid
             | otherwise = DropOnly sid
         boundSources
@@ -297,8 +300,9 @@ dropRelation sid mode reference = do
                             `Set.union` relationTargetDeps session currentCatalog key reference
                             `Set.union` relationConstraintDeps currentCatalog relation
                             `Set.union` (if mode == DropRestrict then relDetachedDependents relation else Set.empty)
-                    removed = removeRelationCascade session mode key (markResolutionChange session sid key currentCatalog)
-                 in (addTouches (relationTouchKeys key) (addDeps deps current))
+                    dropped = removeRelationCascade session mode key (markResolutionChange session sid key currentCatalog)
+                    (removed, prior) = releaseGeneratedObjects session sid key currentCatalog dropped
+                 in (addTouches (relationTouchKeys key) (addDeps (deps `Set.union` prior) current))
                         { evalCatalog = removed
                         }
 

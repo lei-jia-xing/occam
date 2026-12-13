@@ -4922,6 +4922,105 @@ postgresSemanticTests =
                 (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 7
                 assertBool "no global fence" (not (graphHasGlobalBarrier graph))
                 assertEqual (show decl) (decl == "serial") (IntSet.member 3 deps)
+        , testCase "PostgreSQL copied owners release generated pg_class names" $ do
+            let check decl release name = do
+                    let prefix =
+                            [ "CREATE TABLE t(k " <> decl <> ",v INT);"
+                            , "INSERT INTO t(v) VALUES(7);"
+                            , "CREATE TABLE snapshot AS SELECT v FROM t;"
+                            ]
+                        suffix =
+                            [ "CREATE TABLE spare(v INT);"
+                            , "CREATE TABLE " <> name <> "(x INT);"
+                            , "SELECT v,x FROM snapshot," <> name <> ";"
+                            ]
+                        statements = prefix ++ release ++ suffix
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines statements) (length statements)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual
+                        "keep the release but not the spare"
+                        [n | n <- [1 .. length statements], n /= length prefix + length release + 1]
+                        (IntSet.toList deps)
+            forM_ ["serial", "int GENERATED ALWAYS AS IDENTITY"] $ \decl -> do
+                check decl ["DROP TABLE t;"] "t_k_seq"
+                check decl ["ALTER TABLE t DROP COLUMN k;"] "t_k_seq"
+                check decl ["ALTER TABLE t RENAME TO z;", "DROP TABLE z;"] "t_k_seq"
+            check "serial" ["ALTER TABLE t ALTER COLUMN k DROP DEFAULT;", "DROP TABLE t;"] "t_k_seq"
+            check "int UNIQUE" ["DROP TABLE t;"] "t_k_key"
+            check "int CONSTRAINT named_key UNIQUE" ["ALTER TABLE t DROP CONSTRAINT named_key;"] "named_key"
+        , testCase "PostgreSQL generated releases do not guess disambiguated key names" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t_pkey(v int);"
+                        , "CREATE TABLE t(k int PRIMARY KEY);"
+                        , "ALTER TABLE t DROP CONSTRAINT t_pkey1;"
+                        , "INSERT INTO t VALUES(1),(1);"
+                        , "SELECT k FROM t;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+            assertBool "the actual constraint name needs the original namespace" (graphHasGlobalBarrier graph)
+            assertEqual "keep the original collision" [1 .. 5] (IntSet.toList deps)
+        , testCase "PostgreSQL generated releases retain original name reservations on reuse" $ do
+            let check decl name expected = do
+                    let statements =
+                            [ "CREATE VIEW " <> name <> " AS SELECT 11 AS v;"
+                            , "CREATE TABLE t(k " <> decl <> ");"
+                            , "DROP VIEW " <> name <> ";"
+                            , "CREATE TABLE " <> name <> "(x int);"
+                            , "SELECT k,x FROM t," <> name <> ";"
+                            ]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines statements) 5
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "only a generated name can need the reservation" expected (IntSet.member 3 deps)
+            check "serial" "t_k_seq" True
+            check "int PRIMARY KEY" "t_pkey" True
+            check "int CONSTRAINT named_key UNIQUE" "t_k_key" False
+        , testCase "PostgreSQL generated release history is scoped to the owner and namespace" $ do
+            let check decl target expected = do
+                    let statements =
+                            [ "CREATE SCHEMA s;"
+                            , "CREATE TABLE t(k " <> decl <> ");"
+                            , "CREATE TABLE snapshot AS SELECT k FROM t;"
+                            , "DROP TABLE t;"
+                            , "CREATE TABLE " <> target <> "(v INT);"
+                            , "SELECT k,v FROM snapshot," <> target <> ";"
+                            ]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines statements) 6
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "only a possible collision" expected (IntSet.member 4 deps)
+            check "int PRIMARY KEY" "t_pkey" True
+            check "int PRIMARY KEY" "s.t_pkey" False
+            check "serial" "s.t_k_seq" False
+            check "int CONSTRAINT named_key UNIQUE" "other" False
+            check "int" "t_k_seq" False
+        , testCase "PostgreSQL generated release chains retain earlier possible collisions" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(k serial);"
+                        , "CREATE TABLE u(k int UNIQUE);"
+                        , "CREATE TABLE snapshot AS SELECT t.k FROM t,u;"
+                        , "DROP TABLE t;"
+                        , "DROP TABLE u;"
+                        , "CREATE SEQUENCE t_k_seq START 11;"
+                        , "SELECT k,pg_catalog.nextval('t_k_seq') FROM snapshot;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 7
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual "the last release carries its predecessor" [1 .. 7] (IntSet.toList deps)
+        , testCase "PostgreSQL copied owners can release an index to another named key" $ do
+            let check define = do
+                    let statements =
+                            [ "CREATE TABLE t(k int CONSTRAINT used_name UNIQUE);"
+                            , "CREATE TABLE snapshot AS SELECT k FROM t;"
+                            , "DROP TABLE t;"
+                            ]
+                                ++ define
+                                ++ ["SELECT snapshot.k,u.k FROM snapshot,u;"]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines statements) (length statements)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertBool "release the old backing index" (IntSet.member 3 deps)
+            check ["CREATE TABLE u(k int CONSTRAINT used_name PRIMARY KEY);"]
+            check ["CREATE TABLE u(k int);", "ALTER TABLE u ADD CONSTRAINT used_name UNIQUE(k);"]
         , testCase "PostgreSQL owned defaults never depend on guessed sequence names" $ do
             forM_ ["SELECT pg_catalog.currval('t_id_seq');", "SELECT last_value FROM t_id_seq;"] $ \consumer -> do
                 let sql = BSC.unlines ["CREATE TABLE t(id serial);", "INSERT INTO t DEFAULT VALUES;", consumer]

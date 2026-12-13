@@ -51,6 +51,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (UnknownAlterBarrier),
     BarrierScope (GlobalScope),
+    DefaultRelationSchema (PostgreSQLPublic),
     ScopedBarrier (..),
  )
 import Occam.Core.Types (StatementId)
@@ -60,6 +61,7 @@ import Occam.Dependency.Drop (detachRelationTypes, removeRelationCascade)
 import Occam.Dependency.Query (
     allForeignKeys,
     constraintColumnsOf,
+    constraintIndexDeps,
     domainStateAllDeps,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
@@ -70,6 +72,7 @@ import Occam.Dependency.Query (
     relationDefinitionDeps,
     relationReadDeps,
     relationTargetDeps,
+    releaseGeneratedObjects,
     releaseNamedObject,
     schemaPrefixDeps,
     statsStateDeps,
@@ -98,7 +101,7 @@ import Occam.Dependency.State (
     OwnedKey (..),
     RelationKey (..),
     RelationState (..),
-    SessionState,
+    SessionState (sessDefaultRelationSchema),
     StatisticsState (..),
     TypeState (..),
     addBarrier,
@@ -243,6 +246,12 @@ alterRelationKey session sid changes foreignKeyDeps key =
                     `Set.union` foreignKeyDeps
                     `Set.union` validationDeps
                     `Set.union` dropColumnViewDeps
+                    `Set.union` constraintIndexDeps session currentCatalog key newConstraints
+            newConstraints =
+                [ constraintValue state
+                | ck <- Set.toList (relConstraints relation1 `Set.difference` relConstraints relation)
+                , Just state <- [Map.lookup ck (catalogConstraints catalog1)]
+                ]
             current1 = addTouches (relationTouchKeys key) (addDeps deps current)
             (catalog1, relation1) = Foldable.foldl' (applyAlterChange session sid key) (currentCatalog, relation) changes
             relation2 = relation1 {relSchemaWrites = Set.insert sid (relSchemaWrites relation1)}
@@ -251,7 +260,28 @@ alterRelationKey session sid changes foreignKeyDeps key =
             catalog2 =
                 Foldable.foldl' (\cat idx -> releaseNamedObject session sid (OwnedIndex idx) cat) catalog1 released
             catalog3 = detachRelationTypes session sid relation (Just relation2) catalog2
-            installed = current1 {evalCatalog = insertRelation key relation2 catalog3}
+            updated = insertRelation key relation2 catalog3
+            (releasedCatalog, prior) = releaseGeneratedObjects session sid key currentCatalog updated
+            releasedState = (addDeps prior current1) {evalCatalog = releasedCatalog}
+            -- A generated constraint name can depend on an otherwise
+            -- unrelated relation claiming its first spelling. The name
+            -- in DROP alone cannot identify or reconstruct that history.
+            installed
+                | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+                , any
+                    (\name -> Set.notMember (ConstraintKey key (NamedConstraint name)) (relConstraints relation))
+                    [name | DropConstraint name _ <- changes]
+                , any anonymousKey (relConstraints relation) =
+                    addBarrier
+                        (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "unresolved PostgreSQL generated key name"))
+                        releasedState
+                | otherwise = releasedState
+            anonymousKey ck
+                | UnnamedConstraint {} <- constraintKeyIdentity ck
+                , Just state <- Map.lookup ck (catalogConstraints currentCatalog)
+                , Just _ <- constraintDropTarget state =
+                    True
+                | otherwise = False
          in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
                 then
                     addBarrier
@@ -488,6 +518,7 @@ applyDropColumn session key (catalog, relation) column cascade =
                 , relColumnWrites = Map.delete column (relColumnWrites relation)
                 , relGeneratedInputs = Map.delete column (relGeneratedInputs relation)
                 , relDefaultInputs = Map.delete column (relDefaultInputs relation)
+                , relOwnedSequenceColumns = Set.delete column (relOwnedSequenceColumns relation)
                 , relSequenceDefaults = Map.delete column (relSequenceDefaults relation)
                 , relConstraints = relConstraints relation `Set.difference` Set.fromList removedConstraints
                 , relIndexes = relIndexes relation `Set.difference` Set.fromList removedIndexes
@@ -677,7 +708,8 @@ applyAlterColumn sid (catalog, relation) column refs effect =
             ReplaceColumnDefinition definition -> installColumnInputs sid withoutType definition
             AddColumnIdentity ->
                 relation
-                    { relSequenceDefaults = Map.insert column (ColumnSequence sid column) (relSequenceDefaults relation)
+                    { relOwnedSequenceColumns = Set.insert column (relOwnedSequenceColumns relation)
+                    , relSequenceDefaults = Map.insert column (ColumnSequence sid column) (relSequenceDefaults relation)
                     }
             ReplaceColumnDefault ->
                 relation

@@ -8,6 +8,9 @@ module Occam.Dependency.Query (
     renameReleaseDeps,
     ownedReleaseDeps,
     relationSlotDeps,
+    constraintIndexDeps,
+    releaseGeneratedObjects,
+    mayDisambiguateGeneratedName,
     releaseNamedObject,
     releaseRowType,
     rowTypeDeps,
@@ -49,6 +52,7 @@ module Occam.Dependency.Query (
     relationConstraintDeps,
 ) where
 
+import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set (Set)
@@ -201,12 +205,101 @@ lastRelease catalog key
 the old generation, even when the release itself was an ordinary DROP.
 -}
 createReleaseDeps :: Catalog -> RelationKey -> Set StatementId
-createReleaseDeps catalog key = case lastRelease catalog key of
-    Just (CoupledName sid) -> Set.singleton sid
-    _ -> Set.empty
+createReleaseDeps catalog key =
+    generatedReleaseDeps catalog key `Set.union` case lastRelease catalog key of
+        Just (CoupledName sid) -> Set.singleton sid
+        _ -> Set.empty
 
 renameReleaseDeps :: Catalog -> RelationKey -> Set StatementId
-renameReleaseDeps catalog key = maybe Set.empty (Set.singleton . nameEventStatement) (lastRelease catalog key)
+renameReleaseDeps catalog key =
+    generatedReleaseDeps catalog key
+        `Set.union` maybe Set.empty (Set.singleton . nameEventStatement) (lastRelease catalog key)
+
+classNamespace :: RelationKey -> (Bool, [Ident])
+classNamespace (RelationKey temporary (Name parts)) = (temporary, maybe [] fst (unsnoc parts))
+
+generatedReleaseDeps :: Catalog -> RelationKey -> Set StatementId
+generatedReleaseDeps catalog key =
+    maybe Set.empty Set.singleton (Map.lookup (classNamespace key) (catalogGeneratedReleases catalog))
+
+-- A surviving snapshot can retain an owner after a table/column drop.
+-- PostgreSQL chooses names for serial/identity sequences and unnamed
+-- key indexes, including truncation and disambiguation. Do not guess:
+-- a later pg_class name in this namespace may need the release.
+-- Explicitly named key indexes have an exact slot instead. Chain each
+-- uncertain release to the previous one, so consumers need one edge.
+releaseGeneratedObjects ::
+    SessionState -> StatementId -> RelationKey -> Catalog -> Catalog -> (Catalog, Set StatementId)
+releaseGeneratedObjects session sid key before after
+    | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+    , Just old <- lookupRelation before key
+    , Just generation <- relDefinition old
+    , Set.member generation (catalogCopiedDeps before) =
+        let current = lookupRelation after key
+            removed :: (Ord a) => (RelationState -> Set a) -> Set a
+            removed field = field old `Set.difference` maybe Set.empty field current
+            names =
+                constraintIndexNames
+                    [ constraintValue state
+                    | ck <- Set.toList (removed relConstraints)
+                    , Just state <- [Map.lookup ck (catalogConstraints before)]
+                    ]
+            release catalog name =
+                releaseNamedObject session sid (OwnedIndex (tableSchemaIndexKey session key name)) catalog
+            named = foldl' release after (catMaybes names)
+         in if Set.null (removed relOwnedSequenceColumns) && Nothing `notElem` names
+                then (named, Set.empty)
+                else
+                    ( named
+                        { catalogGeneratedReleases = Map.insert (classNamespace key) sid (catalogGeneratedReleases named)
+                        }
+                    , generatedReleaseDeps before key
+                    )
+    | otherwise = (after, Set.empty)
+
+-- The reverse dependency matters too: dropping an earlier table/view
+-- can leave behind an owner which chose a different generated name
+-- because that slot was occupied. Reusing the slot then needs both
+-- the original reservation and its release.
+mayDisambiguateGeneratedName :: SessionState -> Catalog -> RelationKey -> StatementId -> Bool
+mayDisambiguateGeneratedName session catalog reserved generation =
+    sessDefaultRelationSchema session == Just PostgreSQLPublic
+        && any laterOwner (Map.toList (catalogRelations catalog))
+    where
+        laterOwner (key, relation) =
+            key /= reserved
+                && classNamespace key == classNamespace reserved
+                && ( relDefinition relation > Just generation
+                        || Set.lookupMax (relSchemaWrites relation) > Just generation
+                   )
+                && ( not (Set.null (relOwnedSequenceColumns relation))
+                        || Nothing `elem` constraintIndexNames (constraints relation)
+                   )
+        constraints relation =
+            [ constraintValue state
+            | ck <- Set.toList (relConstraints relation)
+            , Just state <- [Map.lookup ck (catalogConstraints catalog)]
+            ]
+
+constraintIndexNames :: [Constraint] -> [Maybe Ident]
+constraintIndexNames constraints =
+    [constraintNameIdent constraint | constraint <- constraints, isKey constraint]
+    where
+        isKey PrimaryKeyConstraint {} = True
+        isKey UniqueConstraint {} = True
+        isKey UsingIndexConstraint {} = True
+        isKey _ = False
+
+-- A named key on a different table can claim the same slot as an
+-- explicit CREATE INDEX. An unnamed key lets PostgreSQL choose a name.
+constraintIndexDeps :: SessionState -> Catalog -> RelationKey -> [Constraint] -> Set StatementId
+constraintIndexDeps session catalog key constraints
+    | Just PostgreSQLPublic <- sessDefaultRelationSchema session =
+        Set.unions
+            [ ownedReleaseDeps session catalog (OwnedIndex (tableSchemaIndexKey session key name))
+            | Just name <- constraintIndexNames constraints
+            ]
+    | otherwise = Set.empty
 
 -- PostgreSQL objects share pg_class. MariaDB sequences are special
 -- tables, but an index name does not occupy a table slot there.

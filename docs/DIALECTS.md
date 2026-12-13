@@ -121,6 +121,15 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **PostgreSQL materialized views**: refresh reads the sources bound by the stored definition, including after an underlying rename or a change to `search_path`. Reads use the stored snapshot. `CREATE` or `REFRESH ... WITH NO DATA` binds source schema without scanning rows and leaves the view unpopulated. Scans of an unpopulated view, including through ordinary views, receive a relation-scoped barrier. Refresh with data makes the snapshot scannable even if it has zero rows; transaction rollback restores the prior population state.
 - **Conditional sequence definitions**: `CREATE SEQUENCE IF NOT EXISTS` on a known sequence preserves its prior advances. A missing or dropped sequence starts a new history. Reusing a released name or exposing a previously shadowed sequence keeps the relevant DROP, even if an earlier allocation survives in a table.
 - **Literal sequence references**: PostgreSQL `pg_temp.q` and DuckDB `temp.q` use the same temporary owner as the corresponding DDL. DuckDB also accepts `temp.main.q`; `main.q` can be shadowed by a temporary sequence, while `memory.main.q` bypasses it.
+- **PostgreSQL generated names**: A copied table generation can retain its
+  implicit serial/identity sequences and primary/unique indexes. When a table,
+  column or key is removed, later table, view, sequence and index names in the
+  same namespace can require that release. Use the exact name for an explicitly
+  named constraint; do not synthesize server-generated spellings. Fence an
+  unresolved DROP CONSTRAINT that could target an unnamed key, since spelling
+  can depend on existing names. Changing a serial default alone does not
+  release the owned sequence. A later owner can also require an earlier table
+  or view to occupy a name while PostgreSQL disambiguates its generated name.
 - **PostgreSQL owned defaults**: For explicitly declared `serial` variants and identity columns, possible allocations depend on the preceding allocation for the same owner, even after renames, row deletion, truncation or rollback. Insertions and assignments targeting those columns may allocate; reassignments and INSERT … SELECT also retain target or source heap history because scan order can determine which row receives each value. Unresolved accesses that may reference an implicit owner fence instead of guessing a sequence name.
 - **PostgreSQL TRUNCATE**: `RESTART IDENTITY` retains the existing table and cascade writes and adds an explicit ordering barrier for the unmodeled owned-sequence reset. The analyzer does not guess the name of a generated sequence or treat the reset as a nontransactional `nextval` write. Default and explicit `CONTINUE IDENTITY` do not add this barrier.
 - **MariaDB system-time reads**: a written `FOR SYSTEM_TIME` selector
