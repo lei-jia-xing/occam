@@ -120,6 +120,7 @@ import Occam.Dependency.State (
     Eval (..),
     IndexKey (..),
     IndexState (..),
+    OwnedKey (..),
     RelationKey (..),
     RelationState (..),
     SequenceKey (..),
@@ -479,6 +480,9 @@ processDefineIndex sid definition = do
             [indexKey] -> installDefinedIndex sid definition catalog tableKeys tableDeps indexKey
             _ -> modify' ambiguousMutation
 
+ownedReleaseDeps :: Catalog -> OwnedKey -> Set StatementId
+ownedReleaseDeps catalog key = maybe Set.empty Set.singleton (Map.lookup key (catalogOwnedReleases catalog))
+
 installDefinedIndex ::
     StatementId -> IndexDef -> Catalog -> [RelationKey] -> Set StatementId -> IndexKey -> State Eval ()
 installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
@@ -495,7 +499,16 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
             current1 =
                 addTouches
                     (indexTouchKeys indexKey (listToMaybe tableKeys))
-                    (addDeps (tableDeps `Set.union` existingDeps `Set.union` schemaPrefixDeps catalog ownerName) current)
+                    ( addDeps
+                        ( Set.unions
+                            [ tableDeps
+                            , existingDeps
+                            , ownedReleaseDeps catalog (OwnedIndex indexKey)
+                            , schemaPrefixDeps catalog ownerName
+                            ]
+                        )
+                        current
+                    )
             catalog0 =
                 maybe
                     (evalCatalog current1)
@@ -678,7 +691,7 @@ installDefinedTrigger sid definition catalog tableKeys triggerKey =
             ownerName = case triggerKey of
                 NamedTriggerKey name -> name
                 TableTriggerKey table _ -> relationKeyName table
-            release = maybe Set.empty Set.singleton (Map.lookup triggerKey (catalogTriggerReleases catalog))
+            release = ownedReleaseDeps catalog (OwnedTrigger triggerKey)
             current1 = addDeps (Set.unions [existingDeps, release, schemaPrefixDeps catalog ownerName]) current
             catalog0 =
                 maybe

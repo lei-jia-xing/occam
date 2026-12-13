@@ -635,9 +635,15 @@ relationWriteDeps session catalog key kind columns
                     `Set.union` relationStatisticsDeps catalog relation
                     `Set.union` relationTypeDomainDeps catalog relation
                     `Set.union` relationTriggerDeps catalog relation
+            -- A surviving CREATE UNIQUE INDEX may reject an ordinary
+            -- INSERT, UPDATE or MERGE, not only conflict-handling writes.
+            releasedKeys = case kind of
+                DeleteWrite _ -> Set.empty
+                TruncateWrite {} -> Set.empty
+                _ -> relDroppedUniqueIndexes relation
             writes = writeKindDataDeps session catalog key relation kind columns
             sourceDeps = viewWriteSourceDeps session catalog relation
-         in base `Set.union` writes `Set.union` sourceDeps
+         in Set.unions [base, releasedKeys, writes, sourceDeps]
     | otherwise = Set.empty
 
 writeKindDataDeps ::
@@ -657,10 +663,9 @@ writeKindDataDeps session catalog key relation kind columns = case kind of
     UpdateWrite UpdateAllRows
         | null columns -> relDataWrites relation
         | otherwise -> relCardinalityWrites relation
-    UpdateWrite scope ->
+    UpdateWrite _ ->
         relCardinalityWrites relation
             `Set.union` relationColumnWriteDeps session catalog key relation columns
-            `Set.union` (if scope == UpdateSqliteIgnoreRows then relDroppedUniqueIndexes relation else Set.empty)
     MergeWrite ->
         relDataWrites relation `Set.union` relationColumnWriteDeps session catalog key relation columns
 

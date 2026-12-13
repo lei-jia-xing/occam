@@ -88,6 +88,7 @@ import Occam.Dependency.State (
     Eval (..),
     IndexKey (..),
     IndexState (..),
+    OwnedKey (..),
     RelationKey (..),
     RelationState (..),
     SessionState,
@@ -106,6 +107,7 @@ import Occam.Dependency.State (
     modifyRelation,
     nameLast,
     newRelation,
+    recordOwnedRelease,
  )
 
 -- Constraint columns
@@ -238,7 +240,10 @@ alterRelationKey session sid changes foreignKeyDeps key =
             current1 = addTouches (relationTouchKeys key) (addDeps deps current)
             (catalog1, relation1) = Foldable.foldl' (applyAlterChange session sid key) (currentCatalog, relation) changes
             relation2 = relation1 {relSchemaWrites = Set.insert sid (relSchemaWrites relation1)}
-            installed = current1 {evalCatalog = insertRelation key relation2 catalog1}
+            -- ALTER can also free a name by dropping an indexed column.
+            released = relIndexes relation `Set.difference` relIndexes relation1
+            catalog2 = Foldable.foldl' (\cat idx -> recordOwnedRelease sid (OwnedIndex idx) cat) catalog1 released
+            installed = current1 {evalCatalog = insertRelation key relation2 catalog2}
          in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
                 then
                     addBarrier

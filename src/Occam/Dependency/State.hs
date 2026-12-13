@@ -8,6 +8,8 @@ module Occam.Dependency.State (
     recordRelationNameEvent,
     IndexKey (..),
     TriggerKey (..),
+    OwnedKey (..),
+    recordOwnedRelease,
     SequenceKey (..),
     ConstraintIdentity (..),
     ConstraintKey (..),

@@ -1265,6 +1265,36 @@ sqliteSemanticTests =
             assertBool "attachment is ambiguous" (graphHasGlobalBarrier graph)
             original <- execSqliteOrFail sql
             assertEqual "protected slice" original =<< execSqliteOrFail sliced
+        , testCase "SQLite plain writes can create duplicates after DROP INDEX" $ do
+            let check action expected = do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE x(k INT); CREATE UNIQUE INDEX ix ON x(k);"
+                                , "INSERT INTO x VALUES(1),(2); DROP INDEX ix;"
+                                , action
+                                , "SELECT k FROM x ORDER BY k;"
+                                ]
+                    (_, graph, deps, cut) <- parseAndSlice SQLite sql 6
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertBool "uniqueness removed before write" (IntSet.member 4 deps)
+                    assertEqual "original" expected =<< execSqliteOrFail sql
+                    assertEqual "slice" expected =<< execSqliteOrFail cut
+            check "INSERT INTO x VALUES(1);" [[Number 1], [Number 1], [Number 2]]
+            check "UPDATE x SET k=1;" [[Number 1], [Number 1]]
+        , testCase "SQLite an index name can move between tables after a release" $ do
+            forM_ ["DROP INDEX ix;", "DROP TABLE x;"] $ \release -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE x(k INT); CREATE TABLE y(k INT); CREATE INDEX ix ON x(k);"
+                            , "INSERT INTO x VALUES(2); CREATE TABLE snap AS SELECT k FROM x;"
+                            , release
+                            , "CREATE UNIQUE INDEX ix ON y(k); INSERT INTO y VALUES(3);"
+                            , "SELECT snap.k,y.k FROM snap,y;"
+                            ]
+                (_, graph, deps, cut) <- parseAndSlice SQLite sql 9
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertBool "release retained" (IntSet.member 6 deps)
+                assertEqual "slice" [[Number 2, Number 3]] =<< execSqliteOrFail cut
         , testCase "SQLite DROP TRIGGER prevents a second firing after a retained write" $ do
             let sql =
                     BSC.unlines
