@@ -121,6 +121,7 @@ duckdbGrammar =
                 , exprBitwiseGenericPrec = True
                 , exprPowerRightAssociative = False
                 , exprPatternKeywords = Set.fromList ["GLOB", "NOT GLOB", "ILIKE", "NOT ILIKE"]
+                , exprSimilarTo = Native
                 , exprStarModifiers = StarModifierDuckDB duckdbNonColumnIdentifiers
                 , exprListComprehension = Native
                 , exprLambdaKeyword = Just duckdbNonColumnIdentifiers

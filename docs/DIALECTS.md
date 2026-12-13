@@ -49,6 +49,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   Positional source aliases keep conservative whole-row reads; Occam does
   not resolve individual matches or predict affected rows.
 - **DuckDB star renaming**: `* RENAME` and `relation.* RENAME` parse after optional `EXCLUDE` and `REPLACE`. Occam retains the wildcard source columns and does not infer output-column lineage from the rename list.
+- **DuckDB star patterns**: parentheses and `LIKE`, `ILIKE`, `GLOB` or `SIMILAR TO` on a star preserve its input shape. Occam retains the source columns rather than evaluating the pattern, including in filters and sorting. A star qualifier that does not resolve to a relation may name a `STRUCT` column. Unlike PostgreSQL, DuckDB rejects `ESCAPE` with `SIMILAR TO`.
 - **DuckDB `COLUMNS`**: stars (including modifiers), regexes, and lists can expand inside larger expressions. Occam keeps whole-row reads in that scope and does not infer a fixed output width, per-column view lineage, or safe column deletions from the selector.
 - **DuckDB ORDER BY ALL**: this orders by the projected values (using the optional direction and null placement), not by a source column named `all`. Quoted or qualified `all` remains an ordinary column reference. View dependencies retain the projection inputs needed for sorting, including a key not requested by an outer query.
 - **MySQL/MariaDB trigger order**: an explicit FOLLOWS/PRECEDES keeps the

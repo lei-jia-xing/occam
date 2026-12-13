@@ -528,7 +528,10 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
         _ <- advanceTok
         when (likeOp == LikeSimilar) (void (expectWordCI "TO"))
         rhs <- parseExprPrecWithin endsHere (precCompare + 1)
-        escapeExpr <- whenWord "ESCAPE" (parseExprPrecWithin endsHere (precCompare + 1))
+        escapeExpr <- whenWordTok "ESCAPE" \tok -> do
+            when (likeOp == LikeSimilar) $
+                void (requireSupport (exprSimilarToEscape . gramExpr) (locSpan tok) "SIMILAR TO ... ESCAPE")
+            parseExprPrecWithin endsHere (precCompare + 1)
         let endLoc = maybe (locSpan rhs) locSpan escapeExpr
         pure
             (L (ByteSpan (spanStart (locSpan lhs)) (spanEnd endLoc)) (ExprLike negated likeOp lhs rhs escapeExpr))

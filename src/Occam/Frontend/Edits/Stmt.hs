@@ -50,10 +50,7 @@ import Occam.Parser.Dialect (DialectProfile (dialectEdit), EditProfile (..))
 
 -- | Traverse a top-level statement, emitting all non-column edits.
 visitStatement :: AST.Statement -> EditM ()
-visitStatement = \case
-    AST.StatementQuery q@(L _ query) ->
-        visitQuery visitNestedStmt (isTopLevelSelectableQuery query) q
-    stmt -> visitStatementAt False stmt
+visitStatement = visitStatementAt False
 
 -- Lightweight WHERE is required. Its partition selector and settings are not
 -- separately editable; its predicate still has the usual expression edits.
@@ -73,7 +70,7 @@ visitStatementAt isNested stmt = do
         visitE = visitExpr visitQ
     case stmt of
         AST.StatementQuery q ->
-            visitQuery visitNestedStmt (not isNested && isTopLevelSelectableQuery (locValue q)) q
+            visitQuery visitNestedStmt (not isNested && isTopLevelSelectableQuery ctx (locValue q)) q
         AST.StatementInsert (L insSp ins) -> do
             forM_ (AST.insertWith ins) withClauseEdits
             forM_ (AST.insertWith ins) (visitWithClause visitNestedStmt)

@@ -54,9 +54,12 @@ import Occam.Frontend.Context (
  )
 import Occam.Frontend.Lexer (SpannedToken)
 import Occam.Frontend.Semantics.Expr (
-    exprHasColumnsSelector,
+    ProjectionStar (..),
+    isExpandingProjection,
+    orderStars,
     queryHasColumnsSelector,
     queryHasNestedQualifiedStar,
+    selectStars,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Parser.Dialect (DialectProfile (..), ProjectionProfile (..))
@@ -283,16 +286,10 @@ queryProjectionRows pp table = bodyRows . locValue . AST.queryBody
             let spans = [(spanStart sp, spanEnd sp) | L sp _ <- items]
             pure [V.fromList (commaDeleteSpans table spans)]
 
-        explicitItem (L _ item) =
-            let e = locValue (AST.selectItemExpr item)
-             in explicitExpr e && not (dialectId (ppProfile pp) == DuckDB && exprHasColumnsSelector e)
-        explicitExpr = \case
-            AST.ExprStar -> False
-            AST.ExprQualifiedStar _ -> False
-            AST.ExprFieldStar _ -> False
-            AST.ExprWildcardModifier {} -> False
-            AST.ExprWildcardApply {} -> False
-            AST.ExprParen inner -> explicitExpr (locValue inner)
+        explicitItem = explicitExpr . locValue . AST.selectItemExpr . locValue
+        explicitExpr (AST.ExprParen inner) = explicitExpr (locValue inner)
+        explicitExpr e | isExpandingProjection (dialectId (ppProfile pp)) e = False
+        explicitExpr e = case e of
             AST.ExprCall (L _ call) ->
                 all ((`notElem` ["columns", "unnest"]) . T.toLower . unquoteNamePart . locValue) $
                     AST.nameParts (locValue (AST.functionName call))
@@ -535,7 +532,9 @@ collectStmtStars profile rules = walkStmt Set.empty
             let ctes' = maybe ctes ((`withCteNames` ctes) . locValue) (AST.queryWith q)
                 withAcc = maybe ([], False) (walkWith ctes . locValue) (AST.queryWith q)
                 bodyAcc = walkQueryBody ctes' (locValue (AST.queryBody q))
-                orderAcc = combineStar [walkExpr ctes' e | L _ e <- AST.queryOrderExpressions q]
+                orderAcc =
+                    combineStar
+                        (([], not (null (orderStars dialect q))) : [walkExpr ctes' e | L _ e <- AST.queryOrderExpressions q])
                 limAcc = maybe ([], False) (walkLimit ctes' . locValue) (AST.queryLimit q)
                 limByAcc = maybe ([], False) (walkLimitBy ctes' . locValue) (AST.queryLimitBy q)
                 offAcc = maybe ([], False) (walkExpr ctes' . locValue . AST.offsetCount . locValue) (AST.queryOffset q)
@@ -579,24 +578,17 @@ collectStmtStars profile rules = walkStmt Set.empty
 
         walkSelect ctes core =
             let (entries, subAcc) = maybe ([], ([], False)) (collectFrom ctes) (AST.selectFrom core)
-                projAcc = combineStar [walkSelectItem ctes entries it | L _ it <- AST.selectItems core]
+                stars = combineStar (map (resolveStar entries) (selectStars dialect core))
+                projAcc = combineStar [walkExpr ctes (locValue (AST.selectItemExpr it)) | L _ it <- AST.selectItems core]
                 whereAcc = maybe ([], False) (walkExpr ctes . locValue) (AST.selectWhere core)
                 preAcc = maybe ([], False) (walkExpr ctes . locValue . locValue) (AST.selectPrewhere core)
                 havAcc = maybe ([], False) (walkExpr ctes . locValue) (AST.selectHaving core)
-             in combineStar [subAcc, projAcc, whereAcc, preAcc, havAcc]
+             in combineStar [subAcc, stars, projAcc, whereAcc, preAcc, havAcc]
 
-        walkSelectItem ctes entries item = walkStar (locValue (AST.selectItemExpr item))
-            where
-                walkStar = \case
-                    AST.ExprStar -> ([nr | BaseFrom nr _ <- entries], False)
-                    AST.ExprQualifiedStar (L _ qName) -> qualifiedStar entries qName
-                    AST.ExprFieldStar (L _ inner) ->
-                        combineStar [([], True), walkExpr ctes inner]
-                    AST.ExprWildcardModifier (L _ base) _ repls _ ->
-                        combineStar (walkStar base : [walkExpr ctes (locValue e) | (e, _) <- repls])
-                    AST.ExprWildcardApply (L _ base) (L _ fn) _ ->
-                        combineStar [walkStar base, walkExpr ctes fn]
-                    other -> walkExpr ctes other
+        resolveStar entries = \case
+            StarAll -> ([nr | BaseFrom nr _ <- entries], False)
+            StarQualified name -> qualifiedStar entries name
+            StarComposite -> ([], True)
 
         qualifiedStar entries qName = case namePartsWith rules IdentRelation qName of
             Nothing -> ([], True)
@@ -604,7 +596,9 @@ collectStmtStars profile rules = walkStmt Set.empty
                 let qLow = asciiLowerText qTxt
                     aliasMatches = filter (entryHasAlias qLow) entries
                  in if null aliasMatches
-                        then (matchingLastPart qLow, False)
+                        then
+                            let matching = matchingLastPart qLow
+                             in (matching, dialect == DuckDB && null matching)
                         else ([nr | BaseFrom nr _ <- aliasMatches], False)
             Just qParts ->
                 ( [ nr

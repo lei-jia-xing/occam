@@ -1474,6 +1474,26 @@ duckdbSemanticTests =
                     assertBool "writer kept, noise removed" (IntSet.member 3 deps && IntSet.notMember 4 deps)
                     assertEqual "original" [[Number 42]] =<< execDuckOrFail sql
                     assertEqual "dependency slice" [[Number 42]] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB filtered stars preserve projection, predicate and sort dependencies" $ do
+            let prefix =
+                    "CREATE TABLE t(a INT,b INT); INSERT INTO t VALUES (1,0),(2,1); UPDATE t SET b=42 WHERE a=1; CREATE TABLE noise(n INT); "
+            forM_
+                [ ("CREATE VIEW v(x,y) AS SELECT (t.*),a FROM t; SELECT y FROM v WHERE x=1;", 6, [[Number 42]])
+                ,
+                    ( "CREATE TABLE v AS SELECT a, * SIMILAR TO 'b' FROM t; SELECT b FROM v WHERE a=1;"
+                    , 6
+                    , [[Number 42]]
+                    )
+                , ("SELECT a FROM t WHERE * LIKE 'b' ORDER BY a;", 5, [[Number 1], [Number 2]])
+                , ("SELECT a FROM t ORDER BY t.* GLOB 'b' LIMIT 1;", 5, [[Number 2]])
+                ]
+                $ \(query, root, expected) -> do
+                    let sql = prefix <> query
+                    (parsed, _, deps, sliceSql) <- parseAndSlice DuckDB sql root
+                    assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "writer kept, noise removed" (IntSet.member 3 deps && IntSet.notMember 4 deps)
+                    assertEqual "original" expected =<< execDuckOrFail sql
+                    assertEqual "dependency slice" expected =<< execDuckOrFail sliceSql
         , testCase "DuckDB FILTER without WHERE retains predicate-only writes in aggregates and windows" $ do
             let prefix =
                     BSC.unlines

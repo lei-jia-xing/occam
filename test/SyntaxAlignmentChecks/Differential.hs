@@ -369,6 +369,9 @@ grammarRegressionTests oracles =
                 ++ compoundRowCounts
         duckAccepted =
             [ "SELECT 20 // 3 * 2"
+            , "SELECT * SIMILAR TO 'b' FROM t"
+            , "SELECT 'abc' NOT SIMILAR TO 'd%'"
+            , "SELECT (t.* EXCLUDE a) ILIKE 'B' FROM t"
             , "SELECT OVERLAY('abc', 'z', 2)"
             , "SELECT * EXCEPT (t.a, 'b',) REPLACE (1 AS c) FROM t"
             , "SELECT * EXCLUDE (t.a,) FROM t"
@@ -396,6 +399,8 @@ grammarRegressionTests oracles =
                 ++ compoundRowCounts
         duckRejected =
             [ "SELECT 1 AS a UNION BY NAME ALL SELECT 2 AS b"
+            , "SELECT 'abc' NOT SIMILAR TO 'd%' ESCAPE '!'"
+            , "SELECT * SIMILAR 'b' FROM t"
             , "SELECT 1 AS a EXCEPT BY NAME SELECT 2 AS b"
             , "SELECT * FROM (SELECT 1 AS a) x POSITIONAL JOIN (SELECT 2 AS b) y ON true"
             , "SELECT TREAT(x AS INT) FROM t"

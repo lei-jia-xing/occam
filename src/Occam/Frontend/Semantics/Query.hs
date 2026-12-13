@@ -88,6 +88,7 @@ import Occam.Frontend.Semantics.Builtin (
     isTableGeneratorNameInCtx,
  )
 
+import Occam.Frontend.Semantics.Expr (ProjectionStar (..), orderStars, selectStars)
 import Occam.Frontend.Semantics.Nested (isDmlStatement)
 import Occam.Frontend.Semantics.Pure (
     extractPathsFromFunctionArgs,
@@ -599,6 +600,9 @@ visitQuery q = do
     when (nested == 0) (recordTableCommands (locSpan (AST.queryBody q)) (locValue (AST.queryBody q)))
     traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.queryWith q))
     visitQueryBody (locValue (AST.queryBody q))
+    when (nested == 0) do
+        ctx <- gets vsContext
+        recordStars ctx (orderStars (ctxDialect ctx) q)
     traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
     -- The native parser normalizes the disabled-mode sort key to lowercase.
     -- No session value is assumed: keep this read as well as the projection.
@@ -680,21 +684,7 @@ visitSelectCore sc = do
     when (nested == 0) do
         when (isJust (AST.selectInto sc)) $
             modify' (\s -> s {vsSelectIntoCount = vsSelectIntoCount s + 1})
-        scopeIdx <- currentAliasScope
-        forM_ (AST.selectItems sc) \(L _ si) ->
-            let recordWholeRow = \case
-                    AST.ExprStar ->
-                        modify' (\s -> s {vsWholeRows = WholeRowProjection [] scopeIdx : vsWholeRows s})
-                    AST.ExprQualifiedStar (L _ name)
-                        | ctxDialect ctx /= PostgreSQL ->
-                            recordQualifiedWholeRow WholeRowProjection ctx scopeIdx name
-                    AST.ExprFieldStar _ ->
-                        modify' (\s -> s {vsUnmodeledTableSource = True})
-                    AST.ExprWildcardModifier (L _ inner) _ _ _ ->
-                        recordWholeRow inner
-                    AST.ExprWildcardApply (L _ inner) _ _ -> recordWholeRow inner
-                    _ -> pure ()
-             in recordWholeRow (locValue (AST.selectItemExpr si))
+        recordStars ctx (selectStars (ctxDialect ctx) sc)
     case AST.selectQuantifier sc of
         AST.SelectDistinctOn exprs -> traverse_ visitLocatedExpr exprs
         _ -> pure ()
@@ -711,6 +701,22 @@ visitSelectCore sc = do
     traverse_ visitLocatedExpr (AST.selectHaving sc)
     forM_ (AST.selectWindows sc) \(L _ wd) -> visitWindowSpec (AST.windowDefSpec wd)
     traverse_ (visitLocatedExpr . locValue) (AST.selectQualify sc)
+
+recordStars :: AnalysisContext -> [ProjectionStar] -> VisitM ()
+recordStars _ [] = pure ()
+recordStars ctx stars = do
+    scopeIdx <- currentAliasScope
+    forM_ stars \case
+        StarAll -> modify' (\s -> s {vsWholeRows = WholeRowProjection [] scopeIdx : vsWholeRows s})
+        StarQualified name -> case ctxDialect ctx of
+            -- PostgreSQL also admits composite values inside expressions,
+            -- so its general expression visitor records these.
+            PostgreSQL -> pure ()
+            -- A qualifier with no matching relation can name a STRUCT
+            -- column. Retain the visible sources until it can be bound.
+            DuckDB -> recordQualifiedWholeRow WholeRowComposite ctx scopeIdx name
+            _ -> recordQualifiedWholeRow WholeRowProjection ctx scopeIdx name
+        StarComposite -> modify' (\s -> s {vsUnmodeledTableSource = True})
 
 recordQualifiedWholeRow ::
     ([Text] -> Int -> WholeRowUse) -> AnalysisContext -> Int -> AST.Name -> VisitM ()

@@ -80,7 +80,7 @@ data RelationUse = RelationUse
     }
     deriving (Eq, Show)
 
--- | A whole-row read from a source, projection, or PostgreSQL composite value.
+-- | A whole-row read from a source, projection, or possible composite value.
 data WholeRowUse
     = WholeRowSource !ByteSpan
     | WholeRowProjection ![Text] !Int
