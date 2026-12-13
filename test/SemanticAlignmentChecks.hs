@@ -111,6 +111,31 @@ tests =
         , implicitJoinDependencyTests
         , mysqlShareModeEditTests
         , limitedDeleteDependencyTests
+        , testCase "Generated reads keep input updates but not unrelated writes" $
+            forM_
+                [ (PostgreSQL, "STORED")
+                , (PostgreSQL, "VIRTUAL")
+                , (MySQL, "STORED")
+                , (MySQL, "VIRTUAL")
+                , (MariaDB, "STORED")
+                , (MariaDB, "VIRTUAL")
+                , (DuckDB, "VIRTUAL")
+                ]
+                (uncurry generatedInputSlice)
+        , testCase "SQLite rowid aliases do not leak into MySQL-family generated inputs" $
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(i INT PRIMARY KEY,g INT GENERATED ALWAYS AS(i+1) STORED);"
+                            , "CREATE TABLE u(rowid INT);"
+                            , "INSERT INTO t(i) VALUES(1);"
+                            , "INSERT INTO u VALUES(7);"
+                            , "UPDATE t JOIN u ON t.i=1 SET rowid=42;"
+                            , "SELECT g FROM t;"
+                            ]
+                (parsed, _, deps, _) <- parseAndSlice dialect sql 6
+                assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertBool "rowid belongs only to u" (IntSet.notMember 5 deps)
         , mysqlFamilyRollupModelTests
         , mysqlTableModifierModelTests
         , clickhouseMergeModelTests
@@ -1495,6 +1520,10 @@ duckdbSemanticTests =
                     assertBool "writer kept, noise removed" (IntSet.member 3 deps && IntSet.notMember 4 deps)
                     assertEqual "original" expected =<< execDuckOrFail sql
                     assertEqual "dependency slice" expected =<< execDuckOrFail sliceSql
+        , testCase "DuckDB virtual generated reads retain the input mutation" $ do
+            (sql, sliceSql) <- generatedInputSlice DuckDB "VIRTUAL"
+            assertEqual "original" [[Number 43]] =<< execDuckOrFail sql
+            assertEqual "dependency slice" [[Number 43]] =<< execDuckOrFail sliceSql
         , testCase "DuckDB binds main.t and t through writes, temp shadows and renames" $ do
             let prefix = "CREATE TABLE t(a INT); INSERT INTO main.t VALUES (1); CREATE TABLE noise(z INT); "
                 shadow = "CREATE TEMP TABLE main.t(a INT); INSERT INTO temp.t VALUES(2); "
@@ -3756,6 +3785,30 @@ mysqlFamilyRollupViewSQL group =
         , "SELECT n FROM totals ORDER BY n;"
         ]
 
+generatedInputSlice :: SQLDialect -> ByteString -> IO (ByteString, ByteString)
+generatedInputSlice dialect storage = do
+    let sql =
+            BSC.unlines
+                [ "CREATE TABLE t(a INT, spare INT, g INT GENERATED ALWAYS AS(a+1) " <> storage <> ");"
+                , "INSERT INTO t(a,spare) VALUES(1,2);"
+                , "UPDATE t SET a=42;"
+                , "UPDATE t SET spare=777;"
+                , "SELECT g FROM t;"
+                ]
+    (parsed, _, deps, sliceSql) <- parseAndSlice dialect sql 5
+    assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+    assertEqual (show (dialect, storage)) (IntSet.fromList [1, 2, 3, 5]) deps
+    pure (sql, sliceSql)
+
+mysqlFamilyGeneratedLiveTest :: SQLDialect -> MysqlServer -> TestTree
+mysqlFamilyGeneratedLiveTest dialect srv =
+    testCase "stored and virtual generated reads retain the input mutation" $
+        forM_ ["STORED", "VIRTUAL"] $ \storage -> do
+            (sql, sliceSql) <- generatedInputSlice dialect storage
+            let execute = execMysqlOrFail (show dialect) srv []
+            assertEqual "original" "43" =<< execute sql
+            assertEqual "dependency slice" "43" =<< execute sliceSql
+
 mysqlFamilyRollupModelTests :: TestTree
 mysqlFamilyRollupModelTests =
     testGroup
@@ -3795,6 +3848,7 @@ mysqlSemanticTests srv =
     testGroup
         "MySQL 8.4 vs mysqld live semantic alignment"
         [ mysqlFamilyRollupLiveTest MySQL srv
+        , mysqlFamilyGeneratedLiveTest MySQL srv
         , mysqlFamilyNativeCascadeTriggerTests MySQL srv
         , testCase "DROP TEMPORARY TABLE does not implicitly commit whereas DROP TABLE commits" $ do
             let sqlNoCommit =
@@ -3924,6 +3978,7 @@ mariadbSemanticTests srv =
     testGroup
         "MariaDB 11.4 vs mariadbd live semantic alignment"
         [ mysqlFamilyRollupLiveTest MariaDB srv
+        , mysqlFamilyGeneratedLiveTest MariaDB srv
         , mysqlFamilyNativeCascadeTriggerTests MariaDB srv
         , testCase "DROP TEMPORARY TABLE/SEQUENCE do not commit; CREATE TEMPORARY SEQUENCE commits" $ do
             let sqlDropTemp =

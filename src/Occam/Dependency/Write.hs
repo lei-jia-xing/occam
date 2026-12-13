@@ -516,7 +516,7 @@ processDataWrite sid write = do
         writeColumns key =
             let relation = lookupRelation catalog key
                 knownColumns = maybe Set.empty relColumns relation
-                possibleRowidNames = maybe Set.empty generatedRowidNames relation
+                possibleRowidNames = maybe Set.empty (generatedRowidNames session) relation
                 resolved
                     | Set.null knownColumns || maybe False relOpaqueLike relation = unqualified
                     | otherwise =
