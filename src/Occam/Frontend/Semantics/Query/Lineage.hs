@@ -24,6 +24,8 @@ import Data.Maybe (
     maybeToList,
  )
 
+import Data.Set qualified as Set
+
 import Occam.Core.Schema qualified as Core
 
 import Occam.Frontend.AST.Expr qualified as AST
@@ -84,9 +86,11 @@ extractViewLineage ctx query mExplicitCols visitor excluded
     , not (null fromRefs)
     , all isPlainFromItem fromRefs
     , isNothing (AST.selectSample sc)
-    , -- Subtotals can synthesize keys. Aliases and ordinal keys can also hide
-      -- reads from the plain view-lineage extractor; keep all recorded reads.
-      not (maybe False (AST.groupByHasModifiers . locValue) (AST.selectGrouping sc))
+    , -- These row filters are not part of the plain condition extractor.
+      isNothing (AST.selectPrewhere sc)
+    , isNothing (AST.selectQualify sc)
+    , isNothing (AST.queryLimitBy query)
+    , not (maybe False (AST.groupByHasModifiers . locValue) (AST.selectGrouping sc))
     , null (compositeValueRows visitor)
     , not (null (AST.selectItems sc))
     , all (isJust . selectItemNonStarExpr ctx . locValue) (AST.selectItems sc) =
@@ -97,10 +101,16 @@ extractViewLineage ctx query mExplicitCols visitor excluded
          in fromMaybe ([], []) do
                 (_, firstRel) <- listToMaybe relations
                 guard (length outputNames == length (AST.selectItems sc))
-                let colScope = relScope firstRel
-                    lineage = zipWith (itemLineage relations colScope) outputNames (AST.selectItems sc)
+                let aliases =
+                        Set.fromList
+                            [ canonicalIdent ctx IdentColumn (locValue (AST.aliasName alias))
+                            | L _ item <- AST.selectItems sc
+                            , Just (L _ alias) <- [AST.selectItemAlias item]
+                            ]
+                    resolve = resolvePartList relations (relScope firstRel) aliases
+                    lineage = zipWith (itemLineage resolve) outputNames (AST.selectItems sc)
                 condParts <- collectCondParts sc
-                resolvedLists <- traverse (resolvePartList relations colScope) condParts
+                resolvedLists <- traverse resolve condParts
                 let implicitKeys =
                         [ Core.SourceColumn ref key
                         | ordinaryJoinDialect (ctxDialect ctx)
@@ -122,13 +132,16 @@ extractViewLineage ctx query mExplicitCols visitor excluded
                 AST.JoinOutputTable tr -> isPlainFromItem tr
                 _ -> False
 
-        itemLineage relations colScope outCol (L _ item) =
+        itemLineage resolve outCol (L _ item) =
             Core.ViewColumnLineage outCol $ do
                 parts <- selectItemNonStarExpr ctx item >>= collectExprColParts ctx
-                resolved <- traverse (resolvePartList relations colScope) parts
+                resolved <- traverse resolve parts
                 pure (dedupPreserve (concat resolved))
 
-        resolvePartList relations colScope parts = case reverse parts of
+        -- A bare name can bind an output alias rather than a column in
+        -- each FROM input. Leave precedence to the engine and retain the
+        -- recorded reads instead of attributing it to a guessed column.
+        resolvePartList relations colScope aliases parts = case reverse parts of
             colPart : revQual ->
                 let qual = map (canonicalIdentText ctx IdentRelation) (reverse revQual)
                     colIdent = canonicalIdent ctx IdentColumn colPart
@@ -137,7 +150,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
                         | (ref, usage) <- relations
                         , relationQualifierMatches ref usage qual colScope (vsAliases visitor)
                         ]
-                 in if null matches then Nothing else Just matches
+                 in if (null qual && Set.member colIdent aliases) || null matches then Nothing else Just matches
             [] -> Nothing
 
         collectCondParts sc = do
@@ -158,7 +171,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
                     ([clickHouseAllColumn] :) <$> projectionParts
                 _ ->
                     concat
-                        <$> traverse (collectExprColParts ctx . locValue) (AST.queryOrderExpressions query)
+                        <$> traverse (collectKeyParts . locValue) (AST.queryOrderExpressions query)
             pure (p1 ++ p2 ++ p3 ++ p4 ++ p5)
 
         collectFromJoinParts (L _ tr) = concat <$> traverse (collectJoinParts . locValue) (AST.tableRefJoins tr)
@@ -178,9 +191,16 @@ extractViewLineage ctx query mExplicitCols visitor excluded
                 AST.JoinTargetArray _ -> Nothing
             pure (own ++ inner)
 
+        -- A key with no direct column reads may name an output by
+        -- position. It is not necessarily a constant for this dialect.
+        collectKeyParts e = do
+            parts <- collectExprColParts ctx e
+            guard (not (null parts))
+            pure parts
+
         collectGroupPart = \case
-            AST.GroupByExpr (L _ e) -> collectExprColParts ctx e
-            AST.GroupByDirected (L _ e) _ -> collectExprColParts ctx e
+            AST.GroupByExpr (L _ e) -> collectKeyParts e
+            AST.GroupByDirected (L _ e) _ -> collectKeyParts e
             _ -> Nothing
 
 -- ---------------------------------------------------------------------------
