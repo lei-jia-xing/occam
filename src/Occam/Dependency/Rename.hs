@@ -43,6 +43,7 @@ import Occam.Dependency.Query (
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
+    qualifyRelationDefinitionName,
     qualifyRenameName,
     resolvePermanentRelationKeys,
     resolveRelationKeys,
@@ -140,7 +141,12 @@ renameRelationWith sid resolveFn eval from to placement =
         stepKey current oldKey =
             let currentCatalog = evalCatalog current
                 relation = fromMaybe (newRelation TableRelation) (lookupRelation currentCatalog oldKey)
-                newKey = RelationKey (relationKeyTemp oldKey) (qualifyRenameName (relationKeyName oldKey) to)
+                -- A qualified target may still carry the source spelling
+                -- supplied by the front end (e.g. memory.main.moved).
+                target = case to of
+                    Name (_ : _ : _) -> qualifyRelationDefinitionName session to (relationKeyTemp oldKey)
+                    _ -> qualifyRenameName (relationKeyName oldKey) to
+                newKey = RelationKey (relationKeyTemp oldKey) target
                 deps =
                     relationAllDeps session currentCatalog oldKey
                         `Set.union` relationConstraintDeps currentCatalog relation

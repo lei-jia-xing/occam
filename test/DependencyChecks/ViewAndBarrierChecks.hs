@@ -166,7 +166,31 @@ checks =
         check SQLite "SELECT a FROM main.t;" [2]
         check DuckDB "SELECT a FROM main.t;" [4]
         check DuckDB "SELECT a FROM temp.main.t;" [4]
+        check DuckDB "SELECT a FROM memory.main.t;" [2]
+        check DuckDB "SELECT a FROM memory.t;" [2]
         check DuckDB "SELECT a FROM t;" [4]
+    , testCase "DuckDB USE memory.schema keeps the schema and selects the right relation" do
+        let check query expected = do
+                graph <-
+                    analyzeParsed DuckDB $
+                        "CREATE TABLE t(a INT); INSERT INTO t VALUES(1); CREATE SCHEMA s; CREATE TABLE s.t(a INT); INSERT INTO s.t VALUES(2); USE memory.s; CREATE TABLE noise(k INT); "
+                            <> query
+                let deps = backwardSlice (StatementId 8) graph
+                assertEqual (BSC.unpack query) expected [i | i <- [2, 3, 5, 6, 7], has (StatementId i) deps]
+        check "SELECT a FROM t;" [3, 5, 6]
+        check "SELECT a FROM memory.t;" [3, 5, 6]
+        check "SELECT a FROM memory.main.t;" [2, 3, 6]
+    , testCase "permanent DuckDB views drop their own catalog but retain their schema" do
+        let check ddl expected = do
+                graph <-
+                    analyzeParsed DuckDB $
+                        "CREATE TABLE t(k INT); INSERT INTO t VALUES(1); CREATE SCHEMA s; CREATE TABLE s.t(k INT); INSERT INTO s.t VALUES(2); "
+                            <> ddl
+                            <> " USE memory.main; SELECT k FROM s.v;"
+                assertBool (BSC.unpack ddl) (has (StatementId expected) (backwardSlice (StatementId 8) graph))
+        check "CREATE VIEW s.v AS SELECT k FROM t;" 5
+        check "CREATE VIEW s.v AS SELECT k FROM memory.t;" 5
+        check "CREATE VIEW s.v AS SELECT k FROM memory.main.t;" 2
     , testCase "a nested writer binds siblings, not an identically named table" do
         let scriptWith table dialect statement =
                 analyzeParsed dialect $

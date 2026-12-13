@@ -20,6 +20,7 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Query (namespaceDeps)
+import Occam.Dependency.Resolve (canonicalSchemaName)
 import Occam.Dependency.State (
     BarrierKey (..),
     Eval (..),
@@ -48,7 +49,10 @@ applySessionEffects _ effects eval =
         applyEffect current effect =
             let session' = applySessionEffect effect (evalSession current)
                 deps = case effect of
-                    SetNamespace _ _ -> namespaceDeps (evalCatalog current) (effectiveNamespacePrefix session')
+                    SetNamespace _ _ ->
+                        namespaceDeps
+                            (evalCatalog current)
+                            (nameParts (canonicalSchemaName session' (Name (effectiveNamespacePrefix session'))))
                     SetSearchPath _ _ -> searchPathDeps current session'
                     SetSessionUser _ _ -> searchPathDeps current session'
                     ResetSessionUser _ -> searchPathDeps current session'

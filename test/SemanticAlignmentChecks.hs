@@ -1974,8 +1974,35 @@ duckdbSemanticTests =
                 [ ("SELECT a FROM t;", 4, 1)
                 , ("CREATE VIEW v AS SELECT a FROM main.t; SELECT a FROM main.v;", 5, 1)
                 , (shadow <> "SELECT a FROM main.t;", 6, 2)
+                , (shadow <> "SELECT a FROM memory.main.t;", 6, 1)
+                , (shadow <> "CREATE VIEW v AS SELECT a FROM memory.main.t; SELECT a FROM v;", 7, 2)
+                , (shadow <> "CREATE TEMP VIEW v AS SELECT a FROM memory.main.t; SELECT a FROM v;", 7, 1)
+                ,
+                    ( "CREATE SCHEMA s; CREATE TABLE s.t(a INT); INSERT INTO s.t VALUES(7); CREATE VIEW s.v AS SELECT a FROM memory.t; SELECT a FROM s.v;"
+                    , 8
+                    , 7
+                    )
+                ,
+                    ( "CREATE SCHEMA s; CREATE SCHEMA u; CREATE TABLE u.t(a INT); INSERT INTO u.t VALUES(8); CREATE VIEW s.v AS SELECT a FROM t; USE memory.u; SELECT a FROM s.v;"
+                    , 10
+                    , 8
+                    )
+                , (shadow <> "UPDATE memory.t SET a=9; SELECT a FROM t;", 7, 2)
+                ,
+                    ( "CREATE SCHEMA s; CREATE TABLE memory.s.t(a INT); INSERT INTO s.t VALUES(42); USE memory.s; SELECT a FROM t;"
+                    , 8
+                    , 42
+                    )
+                , ("CREATE SCHEMA memory.s; USE memory.s; SELECT a FROM t;", 6, 1)
+                , ("CREATE SCHEMA memory.s; CREATE SEQUENCE memory.s.q; SELECT nextval('memory.s.q');", 6, 1)
+                ,
+                    ( "CREATE SCHEMA memory.s; CREATE TYPE memory.s.e AS ENUM ('a','b'); SELECT ('a'::memory.s.e='a')::INT;"
+                    , 6
+                    , 1
+                    )
                 , (shadow <> "UPDATE main.t SET a=42; SELECT a FROM temp.main.t;", 7, 42)
                 , (shadow <> "ALTER TABLE main.t RENAME TO u; SELECT a FROM u;", 7, 2)
+                , (shadow <> "ALTER TABLE memory.main.t RENAME TO u; SELECT a FROM memory.main.u;", 7, 1)
                 , (shadow <> "DROP TABLE main.t; SELECT a FROM t;", 7, 1)
                 ]
                 $ \(suffix, root, expected) -> do

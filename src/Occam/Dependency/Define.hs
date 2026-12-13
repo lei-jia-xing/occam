@@ -93,6 +93,7 @@ import Occam.Dependency.Query (
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
+    canonicalSchemaName,
     qualifyDefinitionName,
     qualifyObjectName,
     qualifyRelationDefinitionName,
@@ -361,7 +362,7 @@ processDefineView sid definition =
             bindSources = viewSourcesBound session kind
             resolveSource
                 | bindSources = resolvePostgresRelationAtDefinition
-                | otherwise = \s -> resolveViewSourceKeys s (viewTemporary definition)
+                | otherwise = resolveViewSourceKeys key
             refs =
                 Map.fromList
                     [ (reference, NameRef name temporary)
@@ -866,7 +867,7 @@ processDefineSchema :: StatementId -> SchemaDef -> State Eval ()
 processDefineSchema sid definition =
     modify' $ \eval ->
         let catalog = evalCatalog eval
-            name = schemaName definition
+            name = canonicalSchemaName (evalSession eval) (schemaName definition)
             existing = Map.lookup name (catalogSchemas catalog)
             existingDeps =
                 maybe
