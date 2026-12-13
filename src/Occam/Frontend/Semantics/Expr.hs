@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.Expr (
     ProjectionStar (..),
     projectionStar,
     selectStars,
+    duckDBSelector,
     orderStars,
     isExpandingProjection,
     queryHasColumnsSelector,
@@ -16,7 +17,7 @@ module Occam.Frontend.Semantics.Expr (
 
 import Control.Monad (foldM)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, isJust, mapMaybe)
+import Data.Maybe (isJust, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -181,9 +182,8 @@ collectExprColParts ctx = fmap reverse . go []
 -- | The source of a projection star, not an arbitrary star inside a call.
 data ProjectionStar = StarAll | StarQualified AST.Name | StarComposite
 
-{- | DuckDB filters column names with a pattern on a star. This still
-projects the source, unlike a scalar LIKE predicate or COUNT(*).
-Keep walking the original expression for replacements and operands.
+{- | Peel wrappers that preserve the projection source. Continue walking
+the original expression for replacements and other operands.
 -}
 projectionStar :: SQLDialect -> AST.Expr -> Maybe ProjectionStar
 projectionStar dialect = go
@@ -195,20 +195,11 @@ projectionStar dialect = go
             AST.ExprWildcardModifier (L _ inner) _ _ _ -> go inner
             AST.ExprWildcardApply (L _ inner) _ _ -> go inner
             AST.ExprParen (L _ inner) | dialect == DuckDB -> go inner
-            AST.ExprLike _ _ (L _ lhs) _ _ | dialect == DuckDB -> go lhs
             _ -> Nothing
 
-{- | DuckDB also expands star patterns in predicates and ordering.
-Inspect clause roots only: COUNT(*) must not become a whole-row read.
--}
+-- | A bare star is a projection here, not inside a call like COUNT(*).
 selectStars :: SQLDialect -> AST.SelectCore -> [ProjectionStar]
-selectStars dialect sc = mapMaybe (projectionStar dialect . locValue) (items ++ predicates)
-    where
-        items = map (AST.selectItemExpr . locValue) (AST.selectItems sc)
-        predicates
-            | dialect == DuckDB =
-                catMaybes [AST.selectWhere sc, AST.selectHaving sc, locValue <$> AST.selectQualify sc]
-            | otherwise = []
+selectStars dialect = mapMaybe (projectionStar dialect . locValue . AST.selectItemExpr . locValue) . AST.selectItems
 
 orderStars :: SQLDialect -> AST.Query -> [ProjectionStar]
 orderStars DuckDB q = mapMaybe (projectionStar DuckDB . locValue) (AST.queryOrderExpressions q)
@@ -218,11 +209,20 @@ isExpandingProjection :: SQLDialect -> AST.Expr -> Bool
 isExpandingProjection dialect e =
     isJust (projectionStar dialect e) || (dialect == DuckDB && exprHasColumnsSelector e)
 
--- | A selector can expand even when nested in a scalar expression or aggregate.
+{- | DuckDB turns a pattern on a star into a column selector. Such a
+selector can occur below the clause root, e.g. either side of AND.
+Ordinary scalar LIKE has no star source.
+-}
+duckDBSelector :: AST.Expr -> Maybe ProjectionStar
+duckDBSelector (AST.ExprCall (L _ fn))
+    | isColumnsSelectorName (locValue (AST.functionName fn)) = Just StarAll
+duckDBSelector (AST.ExprLike _ _ (L _ lhs) _ _) = projectionStar DuckDB lhs
+duckDBSelector _ = Nothing
+
 exprHasColumnsSelector :: AST.Expr -> Bool
-exprHasColumnsSelector (AST.ExprCall (L _ fn))
-    | isColumnsSelectorName (locValue (AST.functionName fn)) = True
-exprHasColumnsSelector e = foldExprChildren (\child found -> found || exprHasColumnsSelector child) e False
+exprHasColumnsSelector e =
+    isJust (duckDBSelector e)
+        || foldExprChildren (\child found -> found || exprHasColumnsSelector child) e False
 
 queryHasColumnsSelector :: AST.Query -> Bool
 queryHasColumnsSelector q = foldQueryExprs (\e found -> found || exprHasColumnsSelector e) q False

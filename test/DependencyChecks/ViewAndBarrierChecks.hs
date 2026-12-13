@@ -90,6 +90,8 @@ checks =
         check "SELECT a, (t.* EXCLUDE a) FROM t;" True
         check "SELECT a, * NOT SIMILAR TO 'a' FROM t;" True
         check "SELECT a FROM t WHERE * LIKE 'b';" True
+        check "SELECT a FROM t WHERE (* GLOB 'b') AND true ORDER BY a;" True
+        check "SELECT a FROM t WHERE a>0 AND (t.* ILIKE 'B');" True
         check "SELECT a FROM t ORDER BY t.* GLOB 'b' LIMIT 1;" True
         check "SELECT a, (a::VARCHAR LIKE '1') FROM t;" False
         graph <-

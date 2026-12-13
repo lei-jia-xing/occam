@@ -1485,6 +1485,7 @@ duckdbSemanticTests =
                     , [[Number 42]]
                     )
                 , ("SELECT a FROM t WHERE * LIKE 'b' ORDER BY a;", 5, [[Number 1], [Number 2]])
+                , ("SELECT a FROM t WHERE (* GLOB 'b') AND true ORDER BY a;", 5, [[Number 1], [Number 2]])
                 , ("SELECT a FROM t ORDER BY t.* GLOB 'b' LIMIT 1;", 5, [[Number 2]])
                 ]
                 $ \(query, root, expected) -> do

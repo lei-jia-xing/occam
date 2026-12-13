@@ -352,9 +352,10 @@ assembleColumnsTests =
             check "SELECT a, max(COLUMNS('^b$')) FROM t GROUP BY a;" (Just "column-unknown-source")
             check "SELECT a, count(*) FROM t GROUP BY a;" Nothing
             check "SELECT a, (t.*) FROM t;" (Just "column-star-projection")
-            check "SELECT a, t.* ILIKE 'B' FROM t;" (Just "column-star-projection")
-            check "SELECT a FROM t WHERE * LIKE 'b';" (Just "column-star-projection")
+            check "SELECT a, t.* ILIKE 'B' FROM t;" (Just "column-unknown-source")
+            check "SELECT a FROM t WHERE * LIKE 'b';" (Just "column-unknown-source")
             check "SELECT a FROM t ORDER BY * LIKE 'b';" (Just "column-unknown-source")
+            check "SELECT a FROM t WHERE (* GLOB 'b') AND true;" (Just "column-unknown-source")
             (_, structTargets) <-
                 parseAndAssemble DuckDB "CREATE TABLE t(a INT,s STRUCT(b INT)); SELECT a,s.* FROM t;"
             assertEqual "STRUCT star" (Just "column-unknown-source") . targetBlocked

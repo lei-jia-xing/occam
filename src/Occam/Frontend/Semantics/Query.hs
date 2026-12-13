@@ -73,7 +73,6 @@ import Occam.Frontend.Context (
     IdentifierClass (..),
     canonicalIdent,
     canonicalIdentText,
-    isColumnsSelectorName,
     isVariableIdent,
     nameParts,
     relationFromParts,
@@ -88,7 +87,7 @@ import Occam.Frontend.Semantics.Builtin (
     isTableGeneratorNameInCtx,
  )
 
-import Occam.Frontend.Semantics.Expr (ProjectionStar (..), orderStars, selectStars)
+import Occam.Frontend.Semantics.Expr (ProjectionStar (..), duckDBSelector, orderStars, selectStars)
 import Occam.Frontend.Semantics.Nested (isDmlStatement)
 import Occam.Frontend.Semantics.Pure (
     extractPathsFromFunctionArgs,
@@ -706,17 +705,20 @@ recordStars :: AnalysisContext -> [ProjectionStar] -> VisitM ()
 recordStars _ [] = pure ()
 recordStars ctx stars = do
     scopeIdx <- currentAliasScope
-    forM_ stars \case
-        StarAll -> modify' (\s -> s {vsWholeRows = WholeRowProjection [] scopeIdx : vsWholeRows s})
-        StarQualified name -> case ctxDialect ctx of
-            -- PostgreSQL also admits composite values inside expressions,
-            -- so its general expression visitor records these.
-            PostgreSQL -> pure ()
-            -- A qualifier with no matching relation can name a STRUCT
-            -- column. Retain the visible sources until it can be bound.
-            DuckDB -> recordQualifiedWholeRow WholeRowComposite ctx scopeIdx name
-            _ -> recordQualifiedWholeRow WholeRowProjection ctx scopeIdx name
-        StarComposite -> modify' (\s -> s {vsUnmodeledTableSource = True})
+    traverse_ (recordStar ctx scopeIdx) stars
+
+recordStar :: AnalysisContext -> Int -> ProjectionStar -> VisitM ()
+recordStar ctx scopeIdx = \case
+    StarAll -> modify' (\s -> s {vsWholeRows = WholeRowProjection [] scopeIdx : vsWholeRows s})
+    StarQualified name -> case ctxDialect ctx of
+        -- PostgreSQL also admits composite values inside expressions,
+        -- so its general expression visitor records these.
+        PostgreSQL -> pure ()
+        -- A qualifier with no matching relation can name a STRUCT
+        -- column. Retain the visible sources until it can be bound.
+        DuckDB -> recordQualifiedWholeRow WholeRowComposite ctx scopeIdx name
+        _ -> recordQualifiedWholeRow WholeRowProjection ctx scopeIdx name
+    StarComposite -> modify' (\s -> s {vsUnmodeledTableSource = True})
 
 recordQualifiedWholeRow ::
     ([Text] -> Int -> WholeRowUse) -> AnalysisContext -> Int -> AST.Name -> VisitM ()
@@ -1060,13 +1062,12 @@ visitLocatedExpr (L sp expr) = do
                             canonicalIdentText ctx (if idx + 1 < n then IdentRelation else IdentColumn) p
                         folded = zipWith foldPart [0 ..] parts
                     modify' (\s -> s {vsColumns = (folded, scopeIdx) : vsColumns s})
-            -- Even list and regex selectors can read columns not mentioned
-            -- by any ordinary expression. Do not narrow this scope to those
-            -- explicit reads; still visit selector arguments below.
-            AST.ExprCall (L _ fn)
+            -- Selectors can read more than the adjacent explicit columns.
+            -- Record the expansion here, then visit all operands below.
+            _
                 | ctxDialect ctx == DuckDB
-                , isColumnsSelectorName (locValue (AST.functionName fn)) ->
-                    modify' (\s -> s {vsWholeRows = WholeRowProjection [] scopeIdx : vsWholeRows s})
+                , Just star <- duckDBSelector expr ->
+                    recordStar ctx scopeIdx star
             AST.ExprQualifiedStar (L _ name)
                 | ctxDialect ctx == PostgreSQL ->
                     recordQualifiedWholeRow WholeRowComposite ctx scopeIdx name
