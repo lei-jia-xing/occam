@@ -470,6 +470,47 @@ tests =
             (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
             assertEqual "temporary s survives; public.q becomes visible" [1 .. 8] (IntSet.toList deps)
+        , testCase "PostgreSQL detached keys follow referenced columns through rename"
+            $ forM_
+                [ ("ALTER TABLE p DROP CONSTRAINT pk;", True)
+                , ("ALTER TABLE p DROP COLUMN j;", True)
+                , ("ALTER TABLE p ALTER COLUMN j TYPE text USING j::text;", True)
+                , ("ALTER TABLE p DROP CONSTRAINT pk CASCADE;", False)
+                , ("ALTER TABLE p DROP COLUMN j CASCADE;", False)
+                , ("ALTER TABLE p DROP CONSTRAINT uq;", False)
+                , ("ALTER TABLE p DROP COLUMN spare;", False)
+                , ("ALTER TABLE p ALTER COLUMN spare TYPE text USING spare::text;", False)
+                ]
+            $ \(operation, needed) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE p(k INT CONSTRAINT pk PRIMARY KEY,x INT,spare INT CONSTRAINT uq UNIQUE);"
+                            , "CREATE TABLE c(v INT REFERENCES p);"
+                            , "CREATE TABLE snap AS SELECT v FROM c;"
+                            , "DROP TABLE c;"
+                            , "ALTER TABLE p RENAME COLUMN k TO j;"
+                            , operation
+                            , "SELECT v,x FROM snap,p;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 7
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual (BSC.unpack operation) needed (IntSet.member 4 deps)
+        , testCase "PostgreSQL parent index needs only its own key release" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE p(k INT, x INT CONSTRAINT uq UNIQUE);"
+                        , "CREATE UNIQUE INDEX ux ON p(k);"
+                        , "CREATE TABLE c(a INT CONSTRAINT f REFERENCES p(k),b INT CONSTRAINT g REFERENCES p(x));"
+                        , "CREATE TABLE snap AS SELECT a FROM c;"
+                        , "ALTER TABLE c DROP CONSTRAINT f;"
+                        , "ALTER TABLE c DROP CONSTRAINT g;"
+                        , "DROP INDEX ux;"
+                        , "INSERT INTO p VALUES(1,3),(1,4);"
+                        , "SELECT a,x FROM snap,p;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 9
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "release k, not x" (IntSet.member 5 deps && IntSet.notMember 6 deps)
         , testCase "Restrictive parent DROP keeps foreign key removals after a child snapshot" $
             forM_ [PostgreSQL, DuckDB, MySQL, MariaDB] $ \dialect -> do
                 let variants = case dialect of

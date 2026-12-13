@@ -63,6 +63,7 @@ import Occam.Dependency.Query (
     allForeignKeys,
     constraintColumnsOf,
     constraintIndexDeps,
+    detachedKeyDeps,
     domainStateAllDeps,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
@@ -288,6 +289,7 @@ alterRelationKey session sid changes foreignKeyDeps key =
             deps =
                 relationAllDeps session currentCatalog key
                     `Set.union` relationConstraintDeps currentCatalog relation
+                    `Set.union` keyReleaseDeps session currentCatalog key relation changes
                     `Set.union` foreignKeyDeps
                     `Set.union` validationDeps
                     `Set.union` dropColumnViewDeps
@@ -619,6 +621,25 @@ constraintDropTarget state =
         PrimaryKeyConstraint _ columns -> Just (True, Set.fromList columns)
         UniqueConstraint _ columns -> Just (False, Set.fromList columns)
         _ -> Nothing
+
+-- A retained child declaration can prevent changing a parent key,
+-- even when both tables and all unrelated columns survive the ALTER.
+keyReleaseDeps ::
+    SessionState -> Catalog -> RelationKey -> RelationState -> [AlterChange] -> Set StatementId
+keyReleaseDeps session catalog key relation changes
+    | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+    , not (Map.null (relDetachedForeignKeys relation)) =
+        foldMap affected changes
+    | otherwise = Set.empty
+    where
+        columnDeps column = detachedKeyDeps relation (Set.member column)
+        affected (DropColumn column False) = columnDeps column
+        affected (AlterColumn column _ _ _ ReplaceColumnType) = columnDeps column
+        affected (DropConstraint name False)
+            | Just state <- Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog)
+            , Just (_, columns) <- constraintDropTarget state =
+                detachedKeyDeps relation (== columns)
+        affected _ = Set.empty
 
 -- | Test whether a foreign key depends on the dropped unique or primary key.
 foreignKeyDependsOnDrop ::

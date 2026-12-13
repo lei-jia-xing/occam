@@ -212,7 +212,9 @@ data RelationState = RelationState
     , relRollbackPolicy :: !TableRollbackPolicy
     , relIndexes :: !(Set IndexKey)
     , relDetachedDependents :: !(Set StatementId)
-    -- ^ Restrictive drops can need the removal of bound views, row-type users or foreign keys.
+    -- ^ Restrictive drops can need the removal of bound views and row-type users.
+    , relDetachedForeignKeys :: !(Map (Set Ident) (Set StatementId))
+    -- ^ Releases by referenced parent columns; an empty key means unknown support.
     , relDroppedCheckingIndexes :: !(Set StatementId)
     -- ^ A surviving index can reject duplicates or fail computing a key or predicate.
     , relDroppedOtherIndexes :: !(Set StatementId)
@@ -406,6 +408,7 @@ newRelation kind =
         , relRollbackPolicy = RollbackDefinitionAndRows
         , relIndexes = Set.empty
         , relDetachedDependents = Set.empty
+        , relDetachedForeignKeys = Map.empty
         , relDroppedCheckingIndexes = Set.empty
         , relDroppedOtherIndexes = Set.empty
         , relTriggers = Set.empty
