@@ -108,7 +108,7 @@ import Occam.Dependency.Resolve (
     canonicalSchemaName,
     qualifyDefinitionName,
     qualifyObjectName,
-    qualifyRelationDefinitionName,
+    relationFallbackKey,
     resolveDomainKeys,
     resolveIndexKeys,
     resolvePostgresRelationAtDefinition,
@@ -117,6 +117,7 @@ import Occam.Dependency.Resolve (
     resolveTriggerKeys,
     resolveTypeKeys,
     resolveViewSourceKeys,
+    sequenceFallbackKey,
     tableSchemaIndexKey,
  )
 import Occam.Dependency.State (
@@ -235,9 +236,7 @@ objectSchemaDeps session catalog name
 -- | Canonical relation key for a table definition.
 definedTableKey :: SessionState -> TableDef -> RelationKey
 definedTableKey session definition =
-    RelationKey
-        (tableTemporary definition)
-        (qualifyRelationDefinitionName session (tableName definition) (tableTemporary definition))
+    relationFallbackKey session (NameRef (tableName definition) (tableTemporary definition))
 
 -- | Dependencies required before replacing a table definition.
 tableDefinitionDeps ::
@@ -462,10 +461,7 @@ processDefineView sid definition =
     modify' $ \eval ->
         let session = evalSession eval
             catalog = evalCatalog eval
-            key =
-                RelationKey
-                    (viewTemporary definition)
-                    (qualifyRelationDefinitionName session (viewName definition) (viewTemporary definition))
+            key = relationFallbackKey session (NameRef (viewName definition) (viewTemporary definition))
             bindSources = viewSourcesBound session kind
             resolveSource
                 | bindSources = resolvePostgresRelationAtDefinition
@@ -862,10 +858,7 @@ processDefineSequence sid definition =
     modify' $ \eval ->
         let session = evalSession eval
             catalog = evalCatalog eval
-            key =
-                SequenceKey
-                    (sequenceTemporary definition)
-                    (qualifyDefinitionName session (sequenceName definition) (sequenceTemporary definition))
+            key = sequenceFallbackKey session (NameRef (sequenceName definition) (sequenceTemporary definition))
             existing = Map.lookup key (catalogSequences catalog)
             existingDeps =
                 maybe

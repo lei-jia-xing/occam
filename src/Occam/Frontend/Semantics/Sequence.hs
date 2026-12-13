@@ -29,6 +29,7 @@ import Occam.Frontend.Context (
     IdentifierRules,
     canonicalIdentText,
     literalRelationName,
+    relationFromParts,
     unquoteNamePart,
  )
 import Occam.Frontend.Semantics.Builtin (
@@ -79,17 +80,17 @@ inIgnoredFunctionRoot roots sp =
     any (\root -> spanStart root <= spanStart sp && spanEnd sp <= spanEnd root) roots
 
 -- | Extract a sequence 'Core.NameRef' from a literal or @regclass@/@text@ cast expression.
-sequenceRefFromExpr :: IdentifierRules -> AST.Expr -> Maybe Core.NameRef
-sequenceRefFromExpr rules = \case
+sequenceRefFromExpr :: SQLDialect -> IdentifierRules -> AST.Expr -> Maybe Core.NameRef
+sequenceRefFromExpr dialect rules = \case
     AST.ExprLiteral lit -> do
         txt <- decodeStringLiteral lit
-        name <- literalRelationName rules txt
-        pure (Core.NameRef name False)
+        Core.Name parts <- literalRelationName rules txt
+        pure (relationFromParts dialect parts)
     AST.ExprCast style (L _ inner) (L _ ty)
         | style `elem` [AST.CastFunction, AST.CastDoubleColon]
         , isSequenceCastType ty ->
-            sequenceRefFromExpr rules inner
-    AST.ExprParen (L _ inner) -> sequenceRefFromExpr rules inner
+            sequenceRefFromExpr dialect rules inner
+    AST.ExprParen (L _ inner) -> sequenceRefFromExpr dialect rules inner
     _ -> Nothing
     where
         isSequenceCastType ty =
@@ -140,7 +141,7 @@ sequenceFunctionEffect dialect pureEnabled rules fn = do
         then Just SeqUnknown
         else case args of
             L _ (AST.FunctionArgExpr (L _ argExpr)) : _ ->
-                case sequenceRefFromExpr rules argExpr of
+                case sequenceRefFromExpr dialect rules argExpr of
                     Just ref
                         | seqOp == "currval" -> Just (SeqRead ref)
                         | otherwise -> Just (SeqWrite ref)

@@ -2943,6 +2943,22 @@ duckdbSemanticTests =
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
             assertEqual "drop targets the temporary index" (IntSet.fromList [1, 2, 6, 7]) deps
             forM_ [sql, cut] (assertEqual "one row" [[Number 1]] <=< execDuckOrFail)
+        , testCase
+            "DuckDB temporary sequence literals share lookup with DDL and respect catalog qualification"
+            $ do
+                forM_ ["q", "main.q", "temp.q", "temp.main.q"] $ \written ->
+                    forM_ ["q", "main.q", "temp.q", "temp.main.q", "memory.q", "memory.main.q"] $ \observed -> do
+                        let sql =
+                                BSC.unlines
+                                    [ "CREATE SEQUENCE q START 10;"
+                                    , "CREATE TEMP SEQUENCE q START 3;"
+                                    , "SELECT nextval('" <> written <> "');"
+                                    , "SELECT nextval('" <> observed <> "');"
+                                    ]
+                            expected = if "memory." `BSC.isPrefixOf` observed then [1, 4] else [2, 3, 4]
+                        (_, graph, deps, _) <- parseAndSlice DuckDB sql 4
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                        assertEqual (show sql) expected (IntSet.toList deps)
         , testCase "DuckDB memory.ix follows the catalog default, not the search path" $ do
             let sql =
                     BSC.unlines
@@ -4082,6 +4098,45 @@ postgresSemanticTests =
                                     parseAndSlice PostgreSQL (BSC.unlines ("CREATE SEQUENCE spare;" : script)) root
                                 assertBool "no global fence" (not (graphHasGlobalBarrier graph))
                                 assertEqual (show script) [2 .. root] (IntSet.toList deps)
+        , testCase "PostgreSQL pg_temp sequence literals select the temporary owner" $ do
+            forM_ ["'q'", "'pg_temp.q'", "'pg_temp.q'::regclass"] $ \written ->
+                forM_ ["'q'", "'pg_temp.q'", "'pg_temp.q'::regclass"] $ \observed -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE SEQUENCE q START 10;"
+                                , "CREATE TEMP SEQUENCE q START 3;"
+                                , "SELECT pg_catalog.nextval(" <> written <> ");"
+                                , "SELECT pg_catalog.nextval(" <> observed <> ");"
+                                ]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual (show sql) [2, 3, 4] (IntSet.toList deps)
+        , testCase "PostgreSQL pg_temp sequence literals follow the explicit path position" $ do
+            forM_ [("public,pg_temp", 1), ("pg_temp,public", 2), ("public", 2)] $ \(path, owner) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE SEQUENCE public.q START 10;"
+                            , "CREATE TEMP SEQUENCE q START 3;"
+                            , "SET search_path=" <> path <> ";"
+                            , "SELECT pg_catalog.nextval('q');"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual (show sql) [owner, 3, 4] (IntSet.toList deps)
+        , testCase "PostgreSQL pg_temp sequence literals see bare definitions on a temporary path" $ do
+            forM_
+                [
+                    [ "CREATE SEQUENCE q START 3;"
+                    , "SELECT pg_catalog.nextval('q');"
+                    , "SELECT pg_catalog.nextval('pg_temp.q');"
+                    ]
+                , ["CREATE TABLE q(x INT);", "INSERT INTO q VALUES(3);", "SELECT x FROM pg_temp.q;"]
+                ]
+                $ \body -> do
+                    let sql = BSC.unlines ("SET search_path=pg_temp,public;" : body)
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual (show sql) [1, 2, 3, 4] (IntSet.toList deps)
         , testCase "PostgreSQL public sequence and the temporary counter remain independent" $ do
             let sql =
                     BSC.unlines
