@@ -367,6 +367,50 @@ tests =
                 assertBool
                     "only default key release"
                     (not (graphHasGlobalBarrier graph) && IntSet.member 5 deps && IntSet.notMember 6 deps)
+        , testCase "an unfiltered UPDATE can reuse other inputs of a CHECK or composite foreign key" $
+            forM_ [SQLite, DuckDB, PostgreSQL, MySQL, MariaDB] $ \dialect ->
+                forM_ ["CHECK(x<y)", "FOREIGN KEY(x,y) REFERENCES parent(x,y)"] $ \constraint ->
+                    forM_ ["x=10,p=7", "x=10,y=42,p=7"] $ \assign -> do
+                        let fk = "FOREIGN KEY" `BSC.isPrefixOf` constraint
+                            parent =
+                                [ "CREATE TABLE parent(x INT,y INT,PRIMARY KEY(x,y));"
+                                , "INSERT INTO parent VALUES(1,2),(1,42),(10,42);"
+                                ]
+                            setup = ["PRAGMA foreign_keys=ON;" | fk && dialect == SQLite] ++ if fk then parent else []
+                            sql =
+                                BSC.unlines $
+                                    setup
+                                        ++ [ "CREATE TABLE t(x INT,y INT,p INT,spare INT," <> constraint <> ");"
+                                           , "INSERT INTO t VALUES(1,2,3,4);"
+                                           , "UPDATE t SET y=42;"
+                                           , "UPDATE t SET spare=99;"
+                                           , "UPDATE t SET " <> assign <> ";"
+                                           , "SELECT p FROM t;"
+                                           ]
+                            prior = length setup + 3
+                        (_, graph, deps, cut) <- parseAndSlice dialect sql (prior + 3)
+                        assertBool
+                            "no fence or spare"
+                            (not (graphHasGlobalBarrier graph) && IntSet.notMember (prior + 1) deps)
+                        assertEqual "need only unchanged inputs" (assign == "x=10,p=7") (IntSet.member prior deps)
+                        when (dialect == SQLite) $
+                            forM_ [sql, cut] (assertEqual "constraints hold" [[Number 7]] <=< execSqliteOrFail)
+        , testCase "an affected generated CHECK input can depend on an unchanged column" $
+            forM_ ["", " WHERE p=3"] $ \whereClause -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(x INT,y INT,p INT,spare INT,g INT AS (x-y) STORED,CHECK(g<0));"
+                            , "INSERT INTO t(x,y,p,spare) VALUES(1,2,3,4);"
+                            , "UPDATE t SET y=42;"
+                            , "UPDATE t SET spare=99;"
+                            , "UPDATE t SET x=10,p=7" <> whereClause <> ";"
+                            , "SELECT p FROM t;"
+                            ]
+                (_, graph, deps, cut) <- parseAndSlice SQLite sql 6
+                assertBool
+                    "generated input, no spare"
+                    (not (graphHasGlobalBarrier graph) && IntSet.member 3 deps && IntSet.notMember 4 deps)
+                forM_ [sql, cut] (assertEqual "CHECK holds" [[Number 7]] <=< execSqliteOrFail)
         , testCase "INSERT IGNORE binds the target with or without INTO and consults unique keys" $
             forM_ [MySQL, MariaDB] $ \dialect ->
                 forM_
