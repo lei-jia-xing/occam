@@ -71,7 +71,6 @@ import Occam.Dependency (
     DependencyGraph (..),
     analyzeStatements,
     cascadeWrites,
-    postgresCascadeWrites,
  )
 import Occam.Facts (ParserEdit (..), StatementFacts (..), StatementUnit (..))
 import Occam.Frontend.Pipeline (parseFrontend)
@@ -626,6 +625,44 @@ tests =
                     -- namesake declaration, but not its unrelated rows.
                     assertBool "persistent parent and its row" (IntSet.member 1 deps && IntSet.member 2 deps)
                     assertBool "no temporary rows" (IntSet.notMember (if before then 4 else 5) deps)
+        , testCase "SQLite rollback restores the parent link in cascade diagnostics" $ do
+            let sql =
+                    BSC.unlines
+                        [ "PRAGMA foreign_keys=ON;"
+                        , "CREATE TABLE p(k INT PRIMARY KEY);"
+                        , "CREATE TABLE c(k INT REFERENCES p(k) ON DELETE CASCADE);"
+                        , "BEGIN;"
+                        , "DROP TABLE c;"
+                        , "ROLLBACK;"
+                        , "DELETE FROM p;"
+                        ]
+            (parsed, _, _, _) <- parseAndSlice SQLite sql 7
+            let effects = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+            assertEqual "restored child" ["main.c"] $
+                map (nameText . nameRefName . dataWriteTarget) (Map.findWithDefault [] (StatementId 7) effects)
+        , testCase "InnoDB cascade diagnostics use the active database and bound parent" $
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE DATABASE a;"
+                            , "CREATE DATABASE b;"
+                            , "CREATE TABLE a.p(k INT PRIMARY KEY);"
+                            , "CREATE TABLE b.p(k INT PRIMARY KEY);"
+                            , "USE a;"
+                            , "CREATE TABLE c(k INT,FOREIGN KEY(k) REFERENCES p(k) ON DELETE CASCADE);"
+                            , "USE b;"
+                            , "DELETE FROM p;"
+                            , "USE a;"
+                            , "DELETE FROM p;"
+                            ]
+                (parsed, graph, _, _) <- parseAndSlice dialect sql 10
+                let extra = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual "only a.p cascades" [StatementId 10] (Map.keys extra)
+                assertEqual
+                    "resolved target"
+                    ["a.c"]
+                    (map (nameText . nameRefName . dataWriteTarget) (Map.findWithDefault [] (StatementId 10) extra))
         , testCase "InnoDB cascades select the parent database of the child" $
             forM_ [MySQL, MariaDB] $ \dialect -> do
                 let sql =
@@ -3781,6 +3818,8 @@ sqliteSemanticTests =
                 let effects = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
                 assertEqual "census shows only the TEMP child's update" [UpdateWrite UpdateFilteredRows] $
                     map dataWriteKind (Map.findWithDefault [] (StatementId 10) effects)
+                assertEqual "temporary target is unambiguous in the dump" ["temp.tc"] $
+                    map (nameText . nameRefName . dataWriteTarget) (Map.findWithDefault [] (StatementId 10) effects)
                 assertEqual "only TEMP child sees REPLACE" targetTemp (IntSet.member 10 deps)
                 assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
                 assertEqual "native child value" expected =<< execSqliteOrFail sql
@@ -5892,7 +5931,7 @@ postgresSemanticTests =
                         , "SELECT v FROM a.c;"
                         ]
             (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 13
-            let cascades = postgresCascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+            let cascades = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
             assertBool "updating the bound parent changes the child" (IntSet.member 12 deps)
             assertBool "same-named table update is independent" (not (IntSet.member 11 deps))
@@ -5922,7 +5961,7 @@ postgresSemanticTests =
                         , "SELECT v FROM a.c;"
                         ]
             (parsed, graph, deps, _) <- parseAndSlice PostgreSQL sql 14
-            let cascades = postgresCascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+            let cascades = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
                 childCheck = Map.findWithDefault Set.empty (StatementId 12) (graphEdges graph)
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
             assertBool "child INSERT checks the bound parent's rows" (Set.member (StatementId 8) childCheck)
@@ -5943,7 +5982,7 @@ postgresSemanticTests =
             (parsed, graph, _, _) <- parseAndSlice PostgreSQL sql 7
             assertBool "unbound parent is fenced" (graphHasGlobalBarrier graph)
             assertEqual "neither the off-path table nor the later relation binds" Map.empty $
-                postgresCascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+                cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
         , testCase "multiple LIKE clauses snapshot columns and keep schema-only inputs" $ do
             let sql =
                     BSC.unlines

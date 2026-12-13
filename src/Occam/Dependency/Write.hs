@@ -44,6 +44,7 @@ import Occam.Core.Schema (
     Ident (..),
     MaterializedViewPopulation (..),
     MergeArm (..),
+    Name (..),
     NameRef (..),
     ReadFact (..),
     ReadMode (..),
@@ -1070,9 +1071,19 @@ applyParentActions sid key kind columns = do
                     case evalCapturedCascades current of
                         Nothing -> pure ()
                         Just captured ->
-                            let target = NameRef (relationKeyName childKey) (relationKeyTemp childKey)
+                            let
+                                -- SQLite temp keys have no schema component in the
+                                -- graph; the JSON write target has no separate temp bit.
+                                name
+                                    | Just SQLiteMain <- sessDefaultRelationSchema session
+                                    , relationKeyTemp childKey
+                                    , Name [part] <- relationKeyName childKey =
+                                        Name [Ident "temp", part]
+                                    | otherwise = relationKeyName childKey
+                                target = NameRef name (relationKeyTemp childKey)
                                 effect = DataWrite target childKind childColumns [] [] False
-                             in modify' (\eval -> eval {evalCapturedCascades = Just (effect : captured)})
+                             in
+                                modify' (\eval -> eval {evalCapturedCascades = Just (effect : captured)})
                     writeRelationFrom ForeignKeyAction sid childKey childKind childColumns False
         applyReferentialAction action childKey foreignKey =
             case (referentialAction action foreignKey, action) of

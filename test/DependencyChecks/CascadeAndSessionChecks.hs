@@ -461,7 +461,7 @@ checks =
             (Map.keys enforcedExtras)
         assertEqual
             "the parent update cascades to the direct child"
-            ["emp"]
+            ["main.emp"]
             (targets (StatementId 8))
         case Map.findWithDefault [] (StatementId 8) enforcedExtras of
             [write] -> do
@@ -476,7 +476,7 @@ checks =
             writes -> assertFailure ("expected one cascaded update, got " ++ show (length writes))
         assertEqual
             "the parent delete cascades down the chain"
-            ["emp", "task"]
+            ["main.emp", "main.task"]
             (targets (StatementId 11))
         assertBool
             "cascaded deletes are limited to matching child rows"
@@ -568,8 +568,8 @@ checks =
                 [ nameText (nameRefName (dataWriteTarget write))
                 | write <- Map.findWithDefault [] (StatementId 4) extras
                 ]
-        assertBool "the first FK path reaches c" ("c" `elem` targets)
-        assertBool "the second FK path reaches g through c(b)" ("g" `elem` targets)
+        assertBool "the first FK path reaches c" ("public.c" `elem` targets)
+        assertBool "the second FK path reaches g through c(b)" ("public.g" `elem` targets)
     , testCase "MySQL SET foreign_key_checks dynamically controls foreign key cascading" $ do
         let baseSql =
                 BSC.unlines
