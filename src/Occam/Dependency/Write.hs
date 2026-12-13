@@ -91,6 +91,7 @@ import Occam.Dependency.Query (
     relationTargetDeps,
     relationWriteDeps,
     storedViewSourceKeys,
+    storedWriteColumns,
     viewSourceRequirements,
     viewSourcesBound,
  )
@@ -872,18 +873,15 @@ applyParentActions sid key kind columns = do
         fks = allForeignKeys catalog
         parentMatches state foreignKey =
             key `elem` foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey
-        aliases = maybe Set.empty (possibleRowidAliases session catalog) (lookupRelation catalog key)
-        foreignKeyEventMatches (DeleteWrite _) _ _ = True
-        foreignKeyEventMatches (UpdateWrite _) updatedParentColumns foreignKey =
-            Set.null changed
-                || Set.null relevant
-                || not (Set.disjoint changed relevant)
-                -- Unlike UPDATE OF, a foreign key observes the stored key.
-                || (not (Set.disjoint changed aliases) && not (Set.disjoint relevant aliases))
+        changed = case lookupRelation catalog key of
+            Nothing -> Set.fromList columns
+            Just relation -> storedWriteColumns session catalog relation columns
+        foreignKeyEventMatches (DeleteWrite _) _ = True
+        foreignKeyEventMatches (UpdateWrite _) foreignKey =
+            Set.null changed || Set.null relevant || not (Set.disjoint changed relevant)
             where
-                changed = Set.fromList updatedParentColumns
                 relevant = Set.fromList (referencedParentColumns catalog key foreignKey)
-        foreignKeyEventMatches _ _ _ = False
+        foreignKeyEventMatches _ _ = False
         referentialAction (DeleteWrite _) = foreignKeyOnDelete
         referentialAction (UpdateWrite _) = foreignKeyOnUpdate
         referentialAction _ = const NoAction
@@ -919,10 +917,10 @@ applyParentActions sid key kind columns = do
             modify' $ \current ->
                 addDeps (relationReadDeps session catalog childKey ReadData [] False) $
                     current {evalDropForeignKeyCheck = True <$ evalDropForeignKeyCheck current}
-        parentAction action updatedParentColumns (_, state, foreignKey)
+        parentAction (_, state, foreignKey)
             | not (parentMatches state foreignKey) = pure ()
-            | not (foreignKeyEventMatches action updatedParentColumns foreignKey) = pure ()
-            | otherwise = applyReferentialAction action (constraintStateTable state) foreignKey
+            | not (foreignKeyEventMatches kind foreignKey) = pure ()
+            | otherwise = applyReferentialAction kind (constraintStateTable state) foreignKey
         cascadeTruncate (_, state, foreignKey)
             | parentMatches state foreignKey =
                 writeChild (constraintStateTable state) (TruncateWrite TruncateCascade ContinueIdentity) []
@@ -934,12 +932,11 @@ applyParentActions sid key kind columns = do
                     childDeps = relationReadDeps session catalog childKey ReadSchema [] False
                  in modify' (addDeps (childDeps `Set.union` constraintDeps))
             | otherwise = pure ()
-        foldActions action updatedParentColumns =
-            Foldable.traverse_ (parentAction action updatedParentColumns) fks
+        foldActions = Foldable.traverse_ parentAction fks
         foldForeignKeyDeps = Foldable.traverse_ addForeignKeyDep fks
     case kind of
-        DeleteWrite _ -> foldActions (DeleteWrite DeleteAllRows) []
-        UpdateWrite scope -> foldActions (UpdateWrite scope) columns
+        DeleteWrite _ -> foldActions
+        UpdateWrite _ -> foldActions
         TruncateWrite TruncateCascade _ -> Foldable.traverse_ cascadeTruncate fks
         TruncateWrite {} -> foldForeignKeyDeps
         _ -> pure ()
