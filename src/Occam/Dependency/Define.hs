@@ -94,6 +94,7 @@ import Occam.Dependency.Barrier (
 import Occam.Dependency.Query (
     constraintIndexDeps,
     createReleaseDeps,
+    detachedRelationDeps,
     domainStateDeps,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
@@ -269,7 +270,7 @@ tableDefinitionDeps session catalog key definition existing =
             Nothing -> Set.empty
             Just old
                 | tableOrReplace definition ->
-                    relationAllDeps session catalog key `Set.union` relDetachedDependents old
+                    relationAllDeps session catalog key `Set.union` detachedRelationDeps old
                 | otherwise -> relationAllDeps session catalog key
         parentDeps = foreignKeyParentDeps session catalog key (tableConstraintValues definition)
 

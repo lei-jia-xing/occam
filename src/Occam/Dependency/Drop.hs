@@ -64,6 +64,8 @@ import Occam.Dependency.Barrier (
  )
 import Occam.Dependency.Query (
     allForeignKeys,
+    detachedKeyDeps,
+    detachedRelationDeps,
     domainStateAllDeps,
     domainStateDeps,
     foreignKeyParentKeys,
@@ -287,22 +289,26 @@ recordDroppedForeignKeys sid before eval
 detachIndexForeignKeys :: DropMode -> Catalog -> Eval -> Eval
 detachIndexForeignKeys mode before eval
     | Just PostgreSQLPublic <- sessDefaultRelationSchema session
-    , not (Map.null (catalogForeignKeys before))
     , [index] <- Map.elems (Map.difference (catalogIndexes before) (catalogIndexes current))
     , indexStateUnique index
-    , Just owner <- indexStateTable index
-    , let affected =
-            [ key
-            | (key, state, fk) <- allForeignKeys before
-            , owner `elem` foreignKeyParentKeys session before (constraintStateTable state) fk
-            , not (null (foreignKeyParentColumns fk))
-            , indexStateShape index == OpaqueIndex
-                || Set.fromList (indexStateColumns index) == Set.fromList (foreignKeyParentColumns fk)
-            ]
-    , not (null affected) =
-        if mode == DropRestrict || indexStateShape index /= PlainIndex
-            then unknownKeyDrop eval
-            else eval {evalCatalog = Foldable.foldl' (flip deleteConstraint) current affected}
+    , Just owner <- indexStateTable index =
+        let matches columns = indexStateShape index == OpaqueIndex || Set.fromList (indexStateColumns index) == columns
+            affected =
+                [ key
+                | (key, state, fk) <- allForeignKeys before
+                , owner `elem` foreignKeyParentKeys session before (constraintStateTable state) fk
+                , not (null (foreignKeyParentColumns fk))
+                , matches (Set.fromList (foreignKeyParentColumns fk))
+                ]
+         in case affected of
+                []
+                    | mode == DropRestrict
+                    , Just relation <- lookupRelation before owner ->
+                        addDeps (detachedKeyDeps relation matches) eval
+                    | otherwise -> eval
+                _
+                    | mode == DropRestrict || indexStateShape index /= PlainIndex -> unknownKeyDrop eval
+                    | otherwise -> eval {evalCatalog = Foldable.foldl' (flip deleteConstraint) current affected}
     | otherwise = eval
     where
         current = evalCatalog eval
@@ -379,7 +385,7 @@ dropRelation sid mode reference = do
                     -- DuckDB and InnoDB still require the detach.
                     releases
                         | mode == DropCascade, Just PostgreSQLPublic <- sessDefaultRelationSchema session = Set.empty
-                        | otherwise = relDetachedDependents relation
+                        | otherwise = detachedRelationDeps relation
                     deps =
                         relationAllDeps session currentCatalog key
                             `Set.union` relationTargetDeps session currentCatalog key reference

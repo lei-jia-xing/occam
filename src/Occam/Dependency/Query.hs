@@ -46,6 +46,8 @@ module Occam.Dependency.Query (
     relationAllDeps,
     allForeignKeys,
     foreignKeyParentKeys,
+    detachedKeyDeps,
+    detachedRelationDeps,
     recordForeignKeyRemovals,
     hasUnresolvedForeignKeyDefinition,
     constraintNameIdent,
@@ -1107,19 +1109,38 @@ recordForeignKeyRemovals session sid child before after
         foldl' mark after (parents before old `Set.difference` remaining)
     | otherwise = after
     where
-        -- Renaming a key or removing one of two links to the same
-        -- parent does not release the parent table.
+        -- Different keys on the same parent can be released separately.
+        -- Keep the resolved columns even when REFERENCES omitted them.
         remaining = maybe Set.empty (parents after) (lookupRelation after child)
         parents catalog relation =
             Set.fromList
-                [ parent
+                [ (parent, Set.fromList (referencedParentColumns catalog parent fk))
                 | key <- Set.toList (relConstraints relation)
                 , Just (_, fk) <- [Map.lookup key (catalogForeignKeys catalog)]
                 , parent <- foreignKeyParentKeys session catalog child fk
                 , parent /= child
                 ]
-        mark catalog parent = modifyRelation parent detach catalog
-        detach relation = relation {relDetachedDependents = Set.insert sid (relDetachedDependents relation)}
+        mark catalog (parent, columns) = modifyRelation parent detach catalog
+            where
+                detach relation =
+                    relation
+                        { relDetachedForeignKeys =
+                            Map.insertWith Set.union columns (Set.singleton sid) (relDetachedForeignKeys relation)
+                        }
+
+{- | A column change can affect several keys. A key or unique index
+drop instead needs the matching column set, independent of ordering.
+-}
+detachedKeyDeps :: RelationState -> (Set Ident -> Bool) -> Set StatementId
+detachedKeyDeps relation matches =
+    Set.unions
+        [ deps
+        | (columns, deps) <- Map.toList (relDetachedForeignKeys relation)
+        , Set.null columns || matches columns
+        ]
+
+detachedRelationDeps :: RelationState -> Set StatementId
+detachedRelationDeps relation = relDetachedDependents relation `Set.union` detachedKeyDeps relation (const True)
 
 -- An unbound PostgreSQL constraint must not attach to whatever table a
 -- later search_path happens to find. Fence the defining statement instead.
