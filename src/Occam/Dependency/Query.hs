@@ -46,6 +46,7 @@ module Occam.Dependency.Query (
     relationAllDeps,
     allForeignKeys,
     foreignKeyParentKeys,
+    recordForeignKeyRemovals,
     hasUnresolvedForeignKeyDefinition,
     constraintNameIdent,
     installConstraints,
@@ -125,6 +126,7 @@ import Occam.Dependency.State (
     TypeState (..),
     insertRelation,
     lookupRelation,
+    modifyRelation,
     nameLast,
     newRelation,
     recordOwnedRelease,
@@ -1090,6 +1092,34 @@ foreignKeyParentKeys session catalog (RelationKey temporary name) fk
         UnresolvedBoundParent -> []
         BindParentAtDefinition -> resolvePostgresRelationAtDefinition session catalog (foreignKeyParent fk)
         ParentByName -> resolveRelationKeys session catalog (foreignKeyParent fk)
+
+-- Another owner (e.g. a CTAS snapshot) can keep a child declaration
+-- alive. Removing that child or one of its keys can then be needed to
+-- drop the parent, even though the snapshot predates the removal.
+-- SQLite does not require incoming key declarations to disappear.
+recordForeignKeyRemovals ::
+    SessionState -> StatementId -> RelationKey -> Catalog -> Catalog -> Catalog
+recordForeignKeyRemovals session sid child before after
+    | sessDefaultRelationSchema session /= Just SQLiteMain
+    , Just old <- lookupRelation before child
+    , Just generation <- relDefinition old
+    , Set.member generation (catalogCopiedDeps before) =
+        foldl' mark after (parents before old `Set.difference` remaining)
+    | otherwise = after
+    where
+        -- Renaming a key or removing one of two links to the same
+        -- parent does not release the parent table.
+        remaining = maybe Set.empty (parents after) (lookupRelation after child)
+        parents catalog relation =
+            Set.fromList
+                [ parent
+                | key <- Set.toList (relConstraints relation)
+                , Just (_, fk) <- [Map.lookup key (catalogForeignKeys catalog)]
+                , parent <- foreignKeyParentKeys session catalog child fk
+                , parent /= child
+                ]
+        mark catalog parent = modifyRelation parent detach catalog
+        detach relation = relation {relDetachedDependents = Set.insert sid (relDetachedDependents relation)}
 
 -- An unbound PostgreSQL constraint must not attach to whatever table a
 -- later search_path happens to find. Fence the defining statement instead.

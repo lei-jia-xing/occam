@@ -69,6 +69,7 @@ import Occam.Dependency.Query (
     foreignKeyParentKeys,
     mayDisambiguateGeneratedName,
     ownedReleaseDeps,
+    recordForeignKeyRemovals,
     relationAllDeps,
     relationConstraintDeps,
     relationTargetDeps,
@@ -339,12 +340,9 @@ finishRemovedRelations sid mode before after
         remaining = catalogRelations (evalCatalog after)
         session = evalSession after
         finish current key relation =
-            let catalog =
-                    releaseRowType
-                        session
-                        sid
-                        key
-                        (detachRelationTypes session sid relation Nothing (evalCatalog current))
+            let detached = detachRelationTypes session sid relation Nothing (evalCatalog current)
+                released = recordForeignKeyRemovals session sid key before detached
+                catalog = releaseRowType session sid key released
                 done = current {evalCatalog = catalog}
              in case postgresRowTypeName session key of
                     Just name
@@ -377,11 +375,16 @@ dropRelation sid mode reference = do
             modify' $ \current ->
                 let currentCatalog = evalCatalog current
                     relation = fromMaybe (newRelation TableRelation) (lookupRelation currentCatalog key)
+                    -- PostgreSQL CASCADE removes incoming keys itself;
+                    -- DuckDB and InnoDB still require the detach.
+                    releases
+                        | mode == DropCascade, Just PostgreSQLPublic <- sessDefaultRelationSchema session = Set.empty
+                        | otherwise = relDetachedDependents relation
                     deps =
                         relationAllDeps session currentCatalog key
                             `Set.union` relationTargetDeps session currentCatalog key reference
                             `Set.union` relationConstraintDeps currentCatalog relation
-                            `Set.union` (if mode == DropRestrict then relDetachedDependents relation else Set.empty)
+                            `Set.union` releases
                     dropped = removeRelationCascade session mode key (markResolutionChange session sid key currentCatalog)
                     (removed, prior) = releaseGeneratedObjects session sid key currentCatalog dropped
                  in (addTouches (relationTouchKeys key) (addDeps (deps `Set.union` prior) current))

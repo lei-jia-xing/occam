@@ -101,6 +101,7 @@ import Occam.Dependency.Query (
     indexRelationKey,
     installConstraints,
     ownedReleaseDeps,
+    recordForeignKeyRemovals,
     relationAllDeps,
     relationObjectDeps,
     relationReadDeps,
@@ -264,7 +265,12 @@ tableDefinitionDeps session catalog key definition existing =
         `Set.union` parentDeps
         `Set.union` objectSchemaDeps session catalog (relationKeyName key)
     where
-        existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing
+        existingDeps = case existing of
+            Nothing -> Set.empty
+            Just old
+                | tableOrReplace definition ->
+                    relationAllDeps session catalog key `Set.union` relDetachedDependents old
+                | otherwise -> relationAllDeps session catalog key
         parentDeps = foreignKeyParentDeps session catalog key (tableConstraintValues definition)
 
 {- | A generated column follows its inputs on every change. A DEFAULT
@@ -355,7 +361,11 @@ installDefinedTable sid frameId session key definition unresolved copies opaqueL
         (catalog2, constraintKeys) =
             installConstraints session sid key (tableConstraintValues definition ++ extraConstraints) catalog1
         relation = base {relConstraints = constraintKeys, relIndexes = Map.keysSet indexes}
-     in insertRelation key relation catalog2 {catalogIndexes = Map.union indexes (catalogIndexes catalog2)}
+        installed =
+            insertRelation key relation catalog2 {catalogIndexes = Map.union indexes (catalogIndexes catalog2)}
+     in if tableOrReplace definition
+            then recordForeignKeyRemovals session sid key catalog installed
+            else installed
 
 -- MySQL-family LIKE copies index definitions and generated expressions
 -- at creation, not rows, foreign keys, triggers, or future source DDL.
