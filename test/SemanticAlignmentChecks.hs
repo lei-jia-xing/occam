@@ -732,6 +732,36 @@ tests =
                 assertBool
                     "only t.x supplies the default"
                     (not (graphHasGlobalBarrier graph) && IntSet.member 5 deps && IntSet.notMember 6 deps)
+        , testCase "DELETE RETURNING cannot narrow OLD values read by a DELETE trigger" $
+            forM_ [SQLite, MariaDB] $ \dialect ->
+                forM_ ["BEFORE", "AFTER"] $ \timing ->
+                    forM_ ["DELETE", "INSERT"] $ \event -> do
+                        let body =
+                                if event == "DELETE" then "INSERT INTO log_t VALUES(OLD.x);" else "INSERT INTO log_t VALUES(NEW.x);"
+                            trigger =
+                                "CREATE TRIGGER tr "
+                                    <> timing
+                                    <> " "
+                                    <> event
+                                    <> " ON t "
+                                    <> if dialect == SQLite then "BEGIN " <> body <> " END;" else "FOR EACH ROW " <> body
+                            sql =
+                                BSC.unlines
+                                    [ "CREATE TABLE t(k INT,x INT);"
+                                    , "CREATE TABLE log_t(v INT);"
+                                    , trigger
+                                    , "INSERT INTO t VALUES(1,2);"
+                                    , "UPDATE t SET x=42;"
+                                    , "CREATE TABLE noise(k INT);"
+                                    , "DELETE FROM t RETURNING k;"
+                                    , "SELECT v FROM log_t;"
+                                    ]
+                        (_, graph, deps, _) <- parseAndSlice dialect sql 7
+                        assertBool "no fence or noise" (not (graphHasGlobalBarrier graph) && IntSet.notMember 6 deps)
+                        assertEqual "only DELETE observes OLD.x" (event == "DELETE") (IntSet.member 5 deps)
+                        when (dialect == SQLite && event == "DELETE") $ do
+                            (_, _, _, cut) <- parseAndSlice SQLite sql 8
+                            forM_ [sql, cut] (assertEqual "logged input" [[Number 42]] <=< execSqliteOrFail)
         , mysqlFamilyRollupModelTests
         , mysqlTableModifierModelTests
         , clickhouseMergeModelTests

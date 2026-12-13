@@ -629,14 +629,16 @@ applyRelationWrite origin sid key kind columns only = do
         insteadOf = [triggerKey | (triggerKey, trigger) <- matching, triggerStateTiming trigger == TriggerInsteadOf]
         isView = relKind relation `elem` [ViewRelation, MaterializedViewRelation]
         suppressOriginal = isView && not (null insteadOf)
-        -- The current inline model does not bind NEW/OLD column reads.
-        -- A matching UPDATE trigger can observe OLD values outside the
-        -- assigned columns, including on a duplicate-key update.
-        triggerInputDeps
-            | UpdateWrite _ <- kind
-            , not (null matching) =
-                relationReadDeps session catalog key ReadData [] only
-            | otherwise = Set.empty
+        -- The inline model does not bind OLD columns. A matching trigger
+        -- can observe values outside either SET or DELETE RETURNING.
+        -- Filtered deletes already read all prior column writes.
+        triggerInputDeps = case kind of
+            UpdateWrite _ -> oldRowDeps
+            DeleteWrite DeleteAllRows -> oldRowDeps
+            _ -> Set.empty
+        oldRowDeps
+            | null matching = Set.empty
+            | otherwise = relationReadDeps session catalog key ReadData [] only
         signature = writeSignature kind columns
     -- The outer OR action overrides conflict policies in SQLite trigger
     -- bodies. The inline event model does not carry that inherited policy.
