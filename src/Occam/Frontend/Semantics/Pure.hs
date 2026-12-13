@@ -201,9 +201,13 @@ isValuesMarker fn =
             AST.Name [L _ (AST.NamePart raw False)] -> T.toLower (TE.decodeUtf8 raw) == "values"
             _ -> False
 
--- | Extract the column identifier of a plain or MySQL prefix-length index key part.
+-- | Extract a DDL key column, not an arbitrary expression's inputs.
 indexColumnIdent :: AnalysisContext -> AST.IndexKeyPart -> Maybe Core.Ident
-indexColumnIdent ctx kp = case locValue (AST.indexKeyExpr kp) of
+indexColumnIdent ctx kp = case keyExpr (locValue (AST.indexKeyExpr kp)) of
+    -- SQLite accepts a single-quoted column name as the entire index
+    -- term. Neither general expressions nor UPSERT targets use this rule.
+    AST.ExprLiteral (AST.Literal LitString raw)
+        | ctxDialect ctx == SQLite -> Just (canonicalIdent ctx IdentColumn (AST.NamePart raw True))
     AST.ExprColumn (L _ (AST.Name [L _ part])) ->
         case AST.indexKeyPrefixLength kp of
             Nothing -> Just (canonicalIdent ctx IdentColumn part)
@@ -214,6 +218,13 @@ indexColumnIdent ctx kp = case locValue (AST.indexKeyExpr kp) of
                     Just (canonicalIdent ctx IdentColumn part)
             _ -> Nothing
     _ -> Nothing
+    where
+        -- SQLite still indexes a single column under parentheses and
+        -- COLLATE. Other expressions, including function calls, stay opaque.
+        keyExpr expr | ctxDialect ctx /= SQLite = expr
+        keyExpr (AST.ExprParen (L _ inner)) = keyExpr inner
+        keyExpr (AST.ExprCollate (L _ inner) _) = keyExpr inner
+        keyExpr expr = expr
 
 -- | Parse a boolean literal or keyword identifier (@ON@/@OFF@, @TRUE@/@FALSE@, @1@/@0@).
 exprBool :: AST.Expr -> Maybe Bool

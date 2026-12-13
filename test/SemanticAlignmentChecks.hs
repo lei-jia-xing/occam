@@ -742,6 +742,47 @@ sqliteIgnoreConflictKeyTests =
                 3
                 []
           , check
+                "grouping preserves the first part of a composite SQLite key"
+                [ "CREATE TABLE t(id INT,v INT,b INT,spare INT,UNIQUE(((id)),b));"
+                , "INSERT INTO t VALUES(1,100,2,0);"
+                , "UPDATE t SET id=2;"
+                , "UPDATE t SET spare=9;"
+                , "INSERT OR IGNORE INTO t VALUES(1,200,2,0);"
+                ]
+                3
+                [4]
+          , check
+                "nested collation preserves a SQLite primary key input"
+                [ "CREATE TABLE t(id TEXT,v INT,spare INT,PRIMARY KEY((id COLLATE NOCASE) DESC));"
+                , "INSERT INTO t VALUES('A',100,0);"
+                , "UPDATE t SET id='B';"
+                , "UPDATE t SET spare=9;"
+                , "INSERT INTO t VALUES('a',200,0) ON CONFLICT DO NOTHING;"
+                ]
+                3
+                [4]
+          , check
+                "single-quoted SQLite DDL key with an escaped identifier"
+                [ "CREATE TABLE t(\"k's\" TEXT,v INT,spare INT,UNIQUE(('k''s') COLLATE NOCASE));"
+                , "INSERT INTO t VALUES('A',100,0);"
+                , "UPDATE t SET \"k's\"='B';"
+                , "UPDATE t SET spare=9;"
+                , "INSERT OR IGNORE INTO t VALUES('a',200,0);"
+                ]
+                3
+                [4]
+          , check
+                "SQLite COLLATE on an indexed column and conflict target"
+                [ "CREATE TABLE t(id TEXT,v INT,spare INT);"
+                , "CREATE UNIQUE INDEX ix ON t(id COLLATE 'NOCASE' DESC);"
+                , "INSERT INTO t VALUES('A',100,0);"
+                , "UPDATE t SET id='B';"
+                , "UPDATE t SET spare=9;"
+                , "INSERT INTO t VALUES('a',200,0) ON CONFLICT(id COLLATE NOCASE) DO NOTHING;"
+                ]
+                4
+                [5]
+          , check
                 "explicit expression arbiter observes its input, not unrelated columns"
                 [ "CREATE TABLE t(id INTEGER,v INTEGER,aux INTEGER);"
                 , "CREATE UNIQUE INDEX idx_expr ON t((id+1));"
