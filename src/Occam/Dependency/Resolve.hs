@@ -359,8 +359,11 @@ resolveIndexKeys session catalog indexRef =
         NamedIndex (Name [Ident "temp", Ident "main", part])
             | sessDefaultRelationSchema session == Just Core.DuckDBMain ->
                 [NamedIndexKey (Name [Ident "temp", part])]
-        NamedIndex (Name [Ident "memory", part])
-            | inMemoryCatalog session -> [NamedIndexKey (Name [Ident "main", part])]
+        -- USE memory.s changes memory's default schema; USE s changes
+        -- only the search path. A catalog-qualified lookup never falls
+        -- through to main or temp if the selected schema has no match.
+        NamedIndex name@(Name [Ident "memory", _])
+            | inMemoryCatalog session -> [NamedIndexKey (qualifyRelationDefinitionName session name False)]
         NamedIndex name ->
             [ NamedIndexKey resolved
             | resolved <- resolveSchemaObjectName session (schemaIndexNames catalog) name

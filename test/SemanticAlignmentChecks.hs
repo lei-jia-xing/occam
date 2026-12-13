@@ -2149,6 +2149,34 @@ duckdbSemanticTests =
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
             assertEqual "drop targets the temporary index" (IntSet.fromList [1, 2, 6, 7]) deps
             forM_ [sql, cut] (assertEqual "one row" [[Number 1]] <=< execDuckOrFail)
+        , testCase "DuckDB memory.ix follows the catalog default, not the search path" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA s; CREATE TABLE s.p(k INT); CREATE UNIQUE INDEX ix ON s.p(k);"
+                        , "CREATE TEMP TABLE u(k INT); CREATE UNIQUE INDEX ix ON u(k);"
+                        , "INSERT INTO u VALUES(3),(3) ON CONFLICT DO NOTHING;"
+                        , "USE memory.s; DROP INDEX memory.ix;"
+                        , "INSERT INTO s.p VALUES(1),(1); SELECT p.k,u.k FROM s.p p,u;"
+                        ]
+            (_, selectedGraph, selectedDeps, selectedCut) <- parseAndSlice DuckDB sql 10
+            assertBool "no global fence" (not (graphHasGlobalBarrier selectedGraph))
+            assertBool "keep the DROP in s" (IntSet.member 8 selectedDeps)
+            forM_
+                [sql, selectedCut]
+                (assertEqual "only the selected key is gone" (replicate 2 [Number 1, Number 3]) <=< execDuckOrFail)
+            let missing =
+                    BSC.unlines
+                        [ "CREATE SCHEMA s; CREATE TABLE main.q(k INT); CREATE UNIQUE INDEX ix ON main.q(k);"
+                        , "CREATE TEMP TABLE u(k INT); CREATE UNIQUE INDEX ix ON u(k);"
+                        , "USE memory.s; DROP INDEX IF EXISTS memory.ix;"
+                        , "INSERT INTO main.q VALUES(1),(1) ON CONFLICT DO NOTHING;"
+                        , "INSERT INTO u VALUES(3),(3) ON CONFLICT DO NOTHING;"
+                        , "SELECT q.k,u.k FROM main.q q,u;"
+                        ]
+            (_, graph, deps, cut) <- parseAndSlice DuckDB missing 10
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "no fallback" (IntSet.notMember 7 deps)
+            forM_ [missing, cut] (assertEqual "both keys survive" [[Number 1, Number 3]] <=< execDuckOrFail)
         , testCase "DuckDB can still consult a dropped unique key on a temporary table" $ do
             let prefix =
                     BSC.unlines
