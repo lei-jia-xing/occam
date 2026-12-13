@@ -326,24 +326,24 @@ viewSourcesBound session kind =
 to look up again under the querying statement's search path.
 -}
 storedViewSourceKeys ::
-    SessionState -> Catalog -> Bool -> RelationState -> NameRef -> [RelationKey]
-storedViewSourceKeys session catalog viewIsTemp relation ref@(NameRef name temporary)
+    SessionState -> Catalog -> RelationKey -> RelationState -> NameRef -> [RelationKey]
+storedViewSourceKeys session catalog viewKey relation ref@(NameRef name temporary)
     | viewSourcesBound session (relKind relation) = [RelationKey temporary name]
-    | otherwise = resolveViewSourceKeys session viewIsTemp catalog ref
+    | otherwise = resolveViewSourceKeys viewKey session catalog ref
 
 viewSourceRequirements ::
     SessionState ->
     Catalog ->
-    Bool ->
+    RelationKey ->
     RelationState ->
     Maybe (Set Ident) ->
     Map.Map RelationKey (Maybe (Set Ident))
-viewSourceRequirements session catalog viewIsTemp relation requestedCols
-    | null (relColumnLineage relation) = conservativeViewReqs session catalog viewIsTemp relation
+viewSourceRequirements session catalog viewKey relation requestedCols
+    | null (relColumnLineage relation) = conservativeViewReqs session catalog viewKey relation
     | otherwise =
         maybe
-            (conservativeViewReqs session catalog viewIsTemp relation)
-            (buildLineageReqs session catalog viewIsTemp relation . concat)
+            (conservativeViewReqs session catalog viewKey relation)
+            (buildLineageReqs session catalog viewKey relation . concat)
             (traverse lookupSources cols)
     where
         lineageMap = Map.fromList [(lineageColumn l, l) | l <- relColumnLineage relation]
@@ -354,22 +354,23 @@ combineViewReq :: Maybe (Set Ident) -> Maybe (Set Ident) -> Maybe (Set Ident)
 combineViewReq (Just a) (Just b) = Just (a `Set.union` b)
 combineViewReq _ _ = Nothing
 
-resolvedViewUnresolvedSources :: SessionState -> Catalog -> Bool -> RelationState -> [RelationKey]
-resolvedViewUnresolvedSources session catalog viewIsTemp relation
+resolvedViewUnresolvedSources ::
+    SessionState -> Catalog -> RelationKey -> RelationState -> [RelationKey]
+resolvedViewUnresolvedSources session catalog viewKey relation
     | viewSourcesBound session (relKind relation) = []
     | otherwise =
         [ sourceKey
         | reference <- Set.toList (relUnresolvedSources relation)
-        , sourceKey <- resolveViewSourceKeys session viewIsTemp catalog reference
+        , sourceKey <- resolveViewSourceKeys viewKey session catalog reference
         , Map.member sourceKey (catalogRelations catalog)
         ]
 
 conservativeViewReqs ::
-    SessionState -> Catalog -> Bool -> RelationState -> Map.Map RelationKey (Maybe (Set Ident))
-conservativeViewReqs session catalog viewIsTemp relation =
+    SessionState -> Catalog -> RelationKey -> RelationState -> Map.Map RelationKey (Maybe (Set Ident))
+conservativeViewReqs session catalog viewKey relation =
     -- Preserve wildcard inputs. A field candidate can add a column
     -- only when the current binding does not rule it out.
-    addViewColumns session catalog viewIsTemp relation wholeReads (relFieldCandidates relation)
+    addViewColumns session catalog viewKey relation wholeReads (relFieldCandidates relation)
     where
         wholeReads = Set.foldl' insertWildcard fromReads allSourceKeys
         colsOf readFact
@@ -380,11 +381,11 @@ conservativeViewReqs session catalog viewIsTemp relation =
                 combineViewReq
                 [ (sourceKey, colsOf readFact)
                 | readFact <- relSourceReads relation
-                , sourceKey <- storedViewSourceKeys session catalog viewIsTemp relation (readSource readFact)
+                , sourceKey <- storedViewSourceKeys session catalog viewKey relation (readSource readFact)
                 ]
         allSourceKeys =
             relSources relation
-                `Set.union` Set.fromList (resolvedViewUnresolvedSources session catalog viewIsTemp relation)
+                `Set.union` Set.fromList (resolvedViewUnresolvedSources session catalog viewKey relation)
         insertWildcard m k
             | Map.member k m = m
             | otherwise = Map.insert k Nothing m
@@ -410,15 +411,15 @@ sourceColumnAvailable _ _ _ = True
 buildLineageReqs ::
     SessionState ->
     Catalog ->
-    Bool ->
+    RelationKey ->
     RelationState ->
     [SourceColumn] ->
     Map.Map RelationKey (Maybe (Set Ident))
-buildLineageReqs session catalog viewIsTemp relation collectedSCs =
+buildLineageReqs session catalog viewKey relation collectedSCs =
     addViewColumns
         session
         catalog
-        viewIsTemp
+        viewKey
         relation
         initMap
         (collectedSCs ++ relConditionColumns relation)
@@ -427,25 +428,25 @@ buildLineageReqs session catalog viewIsTemp relation collectedSCs =
         unresolvedBase =
             Map.fromList
                 [ (sourceKey, Just Set.empty)
-                | sourceKey <- resolvedViewUnresolvedSources session catalog viewIsTemp relation
+                | sourceKey <- resolvedViewUnresolvedSources session catalog viewKey relation
                 ]
         initMap = baseMap `Map.union` unresolvedBase
 
 addViewColumns ::
     SessionState ->
     Catalog ->
-    Bool ->
+    RelationKey ->
     RelationState ->
     Map.Map RelationKey (Maybe (Set Ident)) ->
     [SourceColumn] ->
     Map.Map RelationKey (Maybe (Set Ident))
-addViewColumns session catalog viewIsTemp relation = foldl' addSourceCol
+addViewColumns session catalog viewKey relation = foldl' addSourceCol
     where
         addSourceCol m sc =
             let keys =
                     filter
                         (\k -> sourceColumnAvailable catalog k sc)
-                        (storedViewSourceKeys session catalog viewIsTemp relation (sourceColumnRelation sc))
+                        (storedViewSourceKeys session catalog viewKey relation (sourceColumnRelation sc))
                 col = sourceColumnName sc
              in foldl' (\acc k -> Map.insertWith combineViewReq k (Just (Set.singleton col)) acc) m keys
 
@@ -483,7 +484,7 @@ relationReadDeps session catalog key mode columns only =
                 Set.unions
                     [ go seen' sourceKey sourceMode neededCols
                     | (sourceKey, neededCols) <-
-                        Map.toList (viewSourceRequirements session catalog (relationKeyTemp viewKey) relation viewCols)
+                        Map.toList (viewSourceRequirements session catalog viewKey relation viewCols)
                     , Map.member sourceKey (catalogRelations catalog)
                     ]
             where

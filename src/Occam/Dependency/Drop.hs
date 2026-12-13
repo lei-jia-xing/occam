@@ -64,6 +64,7 @@ import Occam.Dependency.Query (
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
+    canonicalSchemaName,
     relationFallbackKey,
     resolveDomainKeys,
     resolveIndexKeys,
@@ -565,11 +566,12 @@ removeDroppedColsStats mSid droppedCols hadTableRef relKey rel catalog =
      in (c2 {catalogRelations = Map.insert relKey rel1 (catalogRelations c2)}, touches, relDeps)
 
 dropSchema :: StatementId -> DropMode -> Name -> State Eval ()
-dropSchema sid mode key =
+dropSchema sid mode name =
     modify' $ \eval ->
         let catalog = evalCatalog eval
             session = evalSession eval
             -- Schema names are not resolved through search_path.
+            key = canonicalSchemaName session name
             contents = schemaContents catalog key
             schemaDeps = maybe Set.empty definitionStateDeps (Map.lookup key (catalogSchemas catalog))
             deps = schemaDeps `Set.union` schemaContentsDeps session catalog contents

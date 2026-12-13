@@ -236,7 +236,7 @@ readsSampledView session catalog _ keys = go Set.empty keys
                 relDuckDBTableSample rel
                     || go
                         (Set.insert key seen)
-                        (Map.keys (viewSourceRequirements session catalog (relationKeyTemp key) rel Nothing) ++ rest)
+                        (Map.keys (viewSourceRequirements session catalog key rel Nothing) ++ rest)
             | otherwise = go seen rest
 
 {- | Observations requiring statement history rather than only the latest
@@ -276,7 +276,7 @@ historySensitiveInputBarriers session catalog mode keys
                                     [ (historyReason (readMode source), sourceKey)
                                     | relKind rel == ViewRelation
                                     , source <- relSourceReads rel
-                                    , sourceKey <- storedViewSourceKeys session catalog (relationKeyTemp key) rel (readSource source)
+                                    , sourceKey <- storedViewSourceKeys session catalog key rel (readSource source)
                                     ]
                                 -- An unqualified stored source whose binding
                                 -- changed cannot prove a physical identity.
@@ -363,7 +363,7 @@ unresolvedReadBarriers session catalog readFact relationKeys =
     , viewSourcesBound session (relKind relation)
         || null
             [ sourceKey
-            | sourceKey <- resolveViewSourceKeys session (relationKeyTemp key) catalog reference
+            | sourceKey <- resolveViewSourceKeys key session catalog reference
             , Map.member sourceKey (catalogRelations catalog)
             ]
     ]
@@ -933,7 +933,7 @@ processRefresh sid refresh =
                 withTarget = addTouches (relationTouchKeys key) (addDeps targetDeps eval)
                 bound = viewSourcesBound session (relKind relation)
                 resolveSource
-                    | bound = \s c -> storedViewSourceKeys s c (relationKeyTemp key) relation
+                    | bound = \s c -> storedViewSourceKeys s c key relation
                     | otherwise = resolveRelationKeys
                 sourceReads = [readFact {readMode = mode} | readFact <- relSourceReads relation]
                 unpopulated =

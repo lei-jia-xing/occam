@@ -2,6 +2,7 @@
 module Occam.Dependency.Resolve (
     qualifyDefinitionName,
     qualifyRelationDefinitionName,
+    canonicalSchemaName,
     qualifyObjectName,
     qualifyReferenceName,
     qualifyRenameName,
@@ -56,11 +57,11 @@ import Occam.Dependency.State (
 -- | Qualify a newly defined object name according to session namespace prefix and @search_path@.
 qualifyDefinitionName :: SessionState -> Name -> Bool -> Name
 qualifyDefinitionName session name@(Name parts) temporary
-    | length parts /= 1 = name
+    | length parts /= 1 = canonicalObjectName session name
     | temporary && not (sessTempInNamespace session) = name
     | otherwise =
         case effectiveNamespacePrefix session of
-            prefix@(_ : _) -> Name (prefix ++ parts)
+            prefix@(_ : _) -> canonicalObjectName session (Name (prefix ++ parts))
             []
                 | temporary -> name
                 | otherwise ->
@@ -76,11 +77,39 @@ qualifyObjectName session name = qualifyDefinitionName session name False
 qualifyReferenceName :: SessionState -> Name -> Name
 qualifyReferenceName = qualifyObjectName
 
+-- The embedded DuckDB baseline starts in memory.main. An explicit
+-- catalog is not a schema alias: it bypasses the temporary catalog.
+-- Leave a different configured catalog alone.
+inMemoryCatalog :: SessionState -> Bool
+inMemoryCatalog session =
+    sessDefaultRelationSchema session == Just Core.DuckDBMain
+        && case effectiveNamespacePrefix session of
+            [] -> True
+            [Ident "memory", _] -> True
+            _ -> False
+
+canonicalSchemaName :: SessionState -> Name -> Name
+canonicalSchemaName session (Name [Ident "memory", schema])
+    | inMemoryCatalog session = Name [schema]
+canonicalSchemaName _ name = name
+
+-- Use the same key for a schema and the owner of its objects,
+-- including sequences and types, not only relations.
+canonicalObjectName :: SessionState -> Name -> Name
+canonicalObjectName session (Name [Ident "memory", schema, part])
+    | inMemoryCatalog session = Name [schema, part]
+canonicalObjectName _ name = name
+
 {- | Resolve the default permanent schema after explicit session rules.
 DuckDB also accepts @CREATE TEMP TABLE main.t@ and @temp.main.t@;
 both describe the same temporary relation as @temp.t@.
 -}
 qualifyRelationDefinitionName :: SessionState -> Name -> Bool -> Name
+qualifyRelationDefinitionName session (Name [Ident "memory", part]) False
+    | inMemoryCatalog session =
+        case effectiveNamespacePrefix session of
+            [_, schema] -> Name [schema, part]
+            _ -> Name [Ident "main", part]
 qualifyRelationDefinitionName session name temporary =
     case qualifyDefinitionName session name temporary of
         Name [part]
@@ -105,7 +134,6 @@ relationFallbackKey session (NameRef name temporary) =
 -- | Fallback 'SequenceKey' derived solely from session rules when no matching sequence exists.
 sequenceFallbackKey :: SessionState -> NameRef -> SequenceKey
 sequenceFallbackKey session (NameRef name temporary)
-    | length (nameParts name) > 1 = SequenceKey temporary name
     | temporary = SequenceKey True (qualifyDefinitionName session name True)
     | otherwise = SequenceKey False (qualifyReferenceName session name)
 
@@ -138,7 +166,7 @@ resolveNamespacedKeys allowTemp entriesOf wildcardOf fallbackKeyOf session catal
     | isQualified =
         if allowTemp && sessTempInNamespace session && Map.member temporaryKey entries
             then [temporaryKey]
-            else [scopedKey False name]
+            else [scopedKey False (canonicalObjectName session name)]
     | allowTemp && Map.member qualifiedTempKey entries = [qualifiedTempKey]
     | not (null prefixKeys) = prefixKeys
     | null (effectiveSearchPath session) =
@@ -168,7 +196,7 @@ resolveNamespacedKeys allowTemp entriesOf wildcardOf fallbackKeyOf session catal
         prefixKeys =
             case effectiveNamespacePrefix session of
                 [] -> []
-                prefix -> [scopedKey False (Name (prefix ++ nameParts name))]
+                _ -> [scopedKey False (qualifyObjectName session name)]
         searchKeys =
             prefixKeys
                 ++ [ scopedKey False (Name (nameParts entry ++ nameParts name))
@@ -209,12 +237,26 @@ resolveRelationWildcard catalog name =
 -- | Resolve all matching permanent and temporary relation keys in the catalog.
 resolveRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationKey]
 resolveRelationKeys session catalog ref
+    | inMemoryCatalog session
+    , not (nameRefTemp ref)
+    , Ident "memory" : _ : _ <- nameParts (nameRefName ref) =
+        [relationFallbackKey session ref]
     -- In DuckDB, main is a schema, not a catalog. A temporary table
     -- shadows the permanent one for both @t@ and @main.t@.
     | Just Core.DuckDBMain <- sessDefaultRelationSchema session
     , let temp = relationFallbackKey session ref {nameRefTemp = True}
     , nameRefTemp ref || Map.member temp (catalogRelations catalog) =
         [temp]
+    -- An unqualified name searches the selected schema, then main.
+    -- Explicit memory.t, handled above, never does that second lookup.
+    | inMemoryCatalog session
+    , [_, _] <- effectiveNamespacePrefix session
+    , Name [part] <- nameRefName ref =
+        let key = relationFallbackKey session ref
+            fallback = RelationKey False (Name [Ident "main", part])
+         in if Map.member key (catalogRelations catalog) || Map.notMember fallback (catalogRelations catalog)
+                then [key]
+                else [fallback]
     | otherwise = resolve session catalog ref
     where
         resolve = resolveNamespacedKeys True catalogRelations resolveRelationWildcard relationFallbackKey
@@ -248,10 +290,28 @@ resolvePermanentRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationK
 resolvePermanentRelationKeys = resolveNamespacedKeys False catalogRelations resolveRelationWildcard relationFallbackKey
 
 -- | Resolve relation references inside a view definition, honoring temp-shadowing rules.
-resolveViewSourceKeys :: SessionState -> Bool -> Catalog -> NameRef -> [RelationKey]
-resolveViewSourceKeys session viewIsTemp catalog ref
-    | not viewIsTemp && sessPermViewIgnoresTemp session =
+resolveViewSourceKeys :: RelationKey -> SessionState -> Catalog -> NameRef -> [RelationKey]
+resolveViewSourceKeys key session catalog ref
+    | not (relationKeyTemp key) && sessPermViewIgnoresTemp session =
         resolvePermanentRelationKeys session catalog ref
+    -- DuckDB stores a permanent view relative to its own catalog and
+    -- schema: memory.main.t becomes main.t (which a temp can shadow),
+    -- and memory.t becomes t. A temporary view keeps the qualification.
+    | inMemoryCatalog session
+    , RelationKey False (Name [schema, _]) <- key =
+        let source = case ref of
+                NameRef (Name (Ident "memory" : parts@(_ : _))) False -> NameRef (Name parts) False
+                _ -> ref
+            ordinary = resolveRelationKeys session catalog source
+         in case source of
+                -- For a bare name the view schema comes after temp but
+                -- before the caller's search path, not instead of it.
+                NameRef (Name [part]) False
+                    | let local = RelationKey False (Name [schema, part])
+                    , Map.member local (catalogRelations catalog)
+                    , not (any relationKeyTemp ordinary) ->
+                        [local]
+                _ -> ordinary
     | otherwise = resolveRelationKeys session catalog ref
 
 -- | Resolve all matching temporary and permanent sequence keys in the catalog.
@@ -287,7 +347,7 @@ resolveTriggerKeys session catalog triggerRef =
 -- | Resolve a schema-level object name using namespace and search-path rules.
 resolveSchemaObjectName :: SessionState -> [Name] -> Name -> [Name]
 resolveSchemaObjectName session existing name@(Name parts)
-    | length parts > 1 = [name]
+    | length parts > 1 = [canonicalObjectName session name]
     | not (null prefixKeys) = prefixKeys
     | null (effectiveSearchPath session) =
         case wildcardMatches of
@@ -302,7 +362,7 @@ resolveSchemaObjectName session existing name@(Name parts)
         prefixKeys =
             case effectiveNamespacePrefix session of
                 [] -> []
-                prefix -> [Name (prefix ++ parts)]
+                _ -> [fallback]
         searchKeys =
             prefixKeys
                 ++ [ Name (nameParts entry ++ parts)
@@ -349,7 +409,7 @@ resolveObjectKeys session catalog objectRef =
         Core.ObjectType name -> map BarrierTypeKey (resolveTypeKeys session catalog name)
         Core.ObjectDomain name -> map BarrierDomainKey (resolveDomainKeys session catalog name)
         Core.ObjectStatistics name -> map BarrierStatisticsKey (resolveStatisticsKeys session catalog name)
-        Core.ObjectSchema name -> [BarrierSchemaKey name]
+        Core.ObjectSchema name -> [BarrierSchemaKey (canonicalSchemaName session name)]
         Core.ObjectConstraint constraintRef ->
             map BarrierConstraintKey (resolveConstraintKeys session catalog constraintRef)
 
