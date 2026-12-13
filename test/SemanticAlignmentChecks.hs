@@ -1204,6 +1204,43 @@ sqliteSemanticTests =
                     (IntSet.toAscList deps)
                 assertEqual "original" [[Number 8]] =<< execSqliteOrFail sql
                 assertEqual "slice" [[Number 8]] =<< execSqliteOrFail cut
+        , testCase "SQLite resolves the trigger owner even when IF NOT EXISTS would skip the body" $ do
+            forM_ ["TRIGGER", "TEMP TRIGGER"] $ \kind ->
+                forM_ [True, False] $ \existing -> do
+                    let setup =
+                            ["CREATE TABLE x(k INT);", "CREATE TABLE log(k INT);"]
+                                ++ ["CREATE " <> kind <> " tr AFTER INSERT ON x BEGIN INSERT INTO log VALUES(NEW.k); END;" | existing]
+                        stmts =
+                            setup
+                                ++ [ "CREATE "
+                                        <> kind
+                                        <> " IF NOT EXISTS tr AFTER INSERT ON missing BEGIN INSERT INTO log VALUES(99); END;"
+                                   , "INSERT INTO x VALUES(2);"
+                                   , "SELECT k FROM log;"
+                                   ]
+                        sql = BSC.unlines stmts
+                    (parsed, graph, deps, cut) <- parseAndSlice SQLite sql (length stmts)
+                    assertBool "header parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "missing owner is fenced" (graphHasGlobalBarrier graph)
+                    assertBool "rejected definition remains" (IntSet.member (length setup + 1) deps)
+                    forM_ [sql, cut] $ \script -> do
+                        result <- executeSqliteCandidate script
+                        case result of
+                            Left err -> assertBool "native owner error" ("no such table" `T.isInfixOf` T.pack (show err))
+                            Right rows -> assertFailure ("missing trigger owner unexpectedly succeeded: " <> show rows)
+        , testCase "SQLite skips a duplicate before checking the new owner's trigger timing" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE x(k INT); CREATE TABLE log(k INT); CREATE VIEW v AS SELECT k FROM x;"
+                        , "CREATE TRIGGER tr AFTER INSERT ON x BEGIN INSERT INTO log VALUES(NEW.k); END;"
+                        , "CREATE TRIGGER IF NOT EXISTS tr AFTER INSERT ON v BEGIN INSERT INTO log VALUES(99); END;"
+                        , "INSERT INTO x VALUES(2); SELECT k FROM log;"
+                        ]
+            (parsed, graph, deps, cut) <- parseAndSlice SQLite sql 7
+            validateSqliteTrigger parsed graph
+            assertBool "ignored definition is removable" (not (IntSet.member 5 deps))
+            assertEqual "original" [[Number 2]] =<< execSqliteOrFail sql
+            assertEqual "slice" [[Number 2]] =<< execSqliteOrFail cut
         , testCase "SQLite conditional triggers require the complete IF NOT EXISTS clause" $ do
             forM_ ["IF EXISTS tr", "IF NOT tr", "IF NOT EXISTS main.tr"] $ \name -> do
                 let sql = "CREATE TEMP TRIGGER " <> name <> " AFTER INSERT ON x BEGIN UPDATE t SET k=7; END;"

@@ -634,6 +634,16 @@ processDefineTrigger sid rawDefinition = do
                 ]
     case tableKeys of
         _ : _ : _ -> modify' ambiguousMutation
+        -- SQLite resolves the ON relation before testing whether the
+        -- trigger name already exists. A fallback key is not an owner.
+        _
+            | sessDefaultRelationSchema session == Just SQLiteMain
+            , triggerCreateMode definition == SkipNamedTrigger
+            , null (mapMaybe (lookupRelation catalog) tableKeys) ->
+                modify'
+                    ( addBarrier
+                        (ScopedBarrier GlobalScope UnknownTriggerBarrier (Just "unresolved SQLite trigger owner"))
+                    )
         _ -> do
             modify' $ \eval ->
                 let eval0 = case triggerBody definition of
