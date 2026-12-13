@@ -958,7 +958,13 @@ removeRelationCascade session mode = go Set.empty
                 dependentViews
                     | sessViewSourceBinding session == BindViewRelations = dependentViewKeys session catalog currentKey
                     | otherwise = []
-                foreignKeys = dependentForeignKeys session catalog currentKey
+                -- With FOREIGN_KEY_CHECKS=0 InnoDB permits dropping the
+                -- parent, but the child still owns its key. A compatible
+                -- replacement is subject to it when checks resume, even
+                -- if the DROP was spelled CASCADE.
+                foreignKeys
+                    | not (sessForeignKeyChecks session) = []
+                    | otherwise = dependentForeignKeys session catalog currentKey
 
 dependentViewKeys :: SessionState -> Catalog -> RelationKey -> [RelationKey]
 dependentViewKeys session catalog currentKey =
