@@ -38,6 +38,7 @@ import Occam.Core (
     IndexRef (..),
     IndexSchemaPlacement (..),
     IndexShape (..),
+    MergeArm (..),
     ReadFact (..),
     ReadMode (..),
     RenameOp (..),
@@ -659,7 +660,7 @@ checks =
         let mergeDeps = dependenciesFor (StatementId 4) graph
         assertBool
             "MERGE has a write on target_tbl"
-            (hasWrite ["target_tbl"] MergeWrite (opsFor (StatementId 4) graph))
+            (hasWrite ["target_tbl"] (MergeWrite [MergeSets [Ident "val"]]) (opsFor (StatementId 4) graph))
         assertBool
             "MERGE has a read on source_tbl"
             (hasStatementRead ["source_tbl"] (StatementId 4) graph)

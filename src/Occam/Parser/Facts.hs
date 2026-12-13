@@ -43,6 +43,7 @@ import Occam.Core.Schema (
     TypeDef (..),
     ViewDef (..),
     WriteKind (..),
+    mergeArmColumns,
     nameText,
     tableLikeReads,
  )
@@ -242,7 +243,7 @@ writeKindName (InsertWrite ConflictUpdate) = "insert-or-update"
 writeKindName (UpdateWrite _) = "update"
 writeKindName (DeleteWrite DeleteReplaceConflictRows) = "delete-on-replace-conflict"
 writeKindName (DeleteWrite _) = "delete"
-writeKindName MergeWrite = "merge"
+writeKindName MergeWrite {} = "merge"
 writeKindName (TruncateWrite _ _) = "truncate"
 
 alterChangeName :: AlterChange -> T.Text
@@ -427,7 +428,7 @@ dmlEventJson :: DmlEvent -> Value
 dmlEventJson event = case event of
     DmlInsert t cols -> trigWrite "insert" t cols
     DmlUpdate t cols -> trigWrite "update" t cols
-    DmlMerge t cols -> trigWrite "merge" t cols
+    DmlMerge t arms -> trigWrite "merge" t (mergeArmColumns arms)
     DmlDelete t scope -> trigWrite (writeKindName (DeleteWrite scope)) t []
     DmlTruncate t _ -> trigWrite "truncate" t []
     where

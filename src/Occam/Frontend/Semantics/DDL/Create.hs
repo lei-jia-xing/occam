@@ -1086,7 +1086,7 @@ dmlEventFromWrite :: Core.DataWrite -> Core.DmlEvent
 dmlEventFromWrite write = case Core.dataWriteKind write of
     Core.InsertWrite _ -> Core.DmlInsert (Core.dataWriteTarget write) (Core.dataWriteColumns write)
     Core.UpdateWrite _ -> Core.DmlUpdate (Core.dataWriteTarget write) (Core.dataWriteColumns write)
-    Core.MergeWrite -> Core.DmlMerge (Core.dataWriteTarget write) (Core.dataWriteColumns write)
+    Core.MergeWrite arms -> Core.DmlMerge (Core.dataWriteTarget write) arms
     Core.DeleteWrite scope -> Core.DmlDelete (Core.dataWriteTarget write) scope
     Core.TruncateWrite behavior _ -> Core.DmlTruncate (Core.dataWriteTarget write) behavior
 

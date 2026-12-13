@@ -55,6 +55,8 @@ module Occam.Core.Schema (
     DeleteScope (..),
     TruncateBehavior (..),
     TruncateIdentity (..),
+    MergeArm (..),
+    mergeArmColumns,
     WriteKind (..),
     DataWrite (..),
     SequenceWrite (..),
@@ -70,6 +72,8 @@ module Occam.Core.Schema (
 ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (..))
+import Data.Containers.ListUtils (nubOrd)
+import Data.Foldable (toList)
 import Data.Text (Text)
 import Data.Text qualified as T
 import GHC.Generics (Generic)
@@ -380,7 +384,7 @@ data TruncateIdentity = ContinueIdentity | RestartIdentity
 data DmlEvent
     = DmlInsert !NameRef ![Ident]
     | DmlUpdate !NameRef ![Ident]
-    | DmlMerge !NameRef ![Ident]
+    | DmlMerge !NameRef ![MergeArm Ident]
     | DmlDelete !NameRef !DeleteScope
     | DmlTruncate !NameRef !TruncateBehavior
     deriving (Eq, Show)
@@ -504,12 +508,22 @@ data ConflictAction
     | ConflictExplicitError
     deriving (Eq, Ord, Show)
 
+{- | Possible mutations, not a guessed choice of which MERGE arm runs.
+Omitted insert columns (including DEFAULT VALUES) are still an insert.
+-}
+data MergeArm col = MergeAdds ![col] | MergeSets ![col] | MergeRemoves
+    deriving (Eq, Show, Functor, Foldable)
+
+-- | Preserve the flat, first-seen column order for existing write consumers.
+mergeArmColumns :: [MergeArm Ident] -> [Ident]
+mergeArmColumns = nubOrd . concatMap toList
+
 -- | Classification of a table data write (@INSERT@, @UPDATE@, @DELETE@, @MERGE@, @TRUNCATE@).
 data WriteKind
     = InsertWrite !ConflictAction
     | UpdateWrite !UpdateScope
     | DeleteWrite !DeleteScope
-    | MergeWrite
+    | MergeWrite ![MergeArm Ident]
     | TruncateWrite !TruncateBehavior !TruncateIdentity
     deriving (Eq, Show)
 
