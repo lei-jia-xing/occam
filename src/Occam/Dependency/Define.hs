@@ -938,7 +938,7 @@ processDefineType sid definition = do
                 else
                     modifyCatalog
                         ( #catalogTypes
-                            %~ Map.insert name (TypeState (Just sid) Set.empty Nothing depTypes depDomains)
+                            %~ Map.insert name (TypeState (Just sid) Set.empty Nothing depTypes depDomains Set.empty)
                         )
                         eval1
 
@@ -967,7 +967,7 @@ processDefineDomain sid definition =
                 & addTouches (domainTouchKeys name ++ depTouches)
                 & modifyCatalog
                     ( #catalogDomains
-                        %~ Map.insert name (DomainState (Just sid) Set.empty Nothing depTypes depDomains)
+                        %~ Map.insert name (DomainState (Just sid) Set.empty Nothing depTypes depDomains Set.empty)
                     )
 
 -- | Install an extended statistics object attached to its target relation.
@@ -1084,5 +1084,11 @@ processDefineSchema sid definition =
                         (#catalogSchemas %~ Map.insert name (DefinitionState (Just sid) Nothing))
          in eval
                 & addTouches (schemaTouchKeys name)
-                & addDeps (existingDeps `Set.union` schemaPrefixDeps catalog name)
+                & addDeps
+                    ( Set.unions
+                        [ existingDeps
+                        , schemaPrefixDeps catalog name
+                        , ownedReleaseDeps (evalSession eval) catalog (OwnedSchema name)
+                        ]
+                    )
                 & installSchema

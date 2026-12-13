@@ -250,7 +250,15 @@ dropRelation sid mode reference = do
                             `Set.union` relationTargetDeps session currentCatalog key reference
                             `Set.union` relationConstraintDeps currentCatalog relation
                             `Set.union` (if mode == DropRestrict then relDroppedViews relation else Set.empty)
-                    catalog1 = removeRelationCascade session mode key (markResolutionChange session sid key currentCatalog)
+                    removed = removeRelationCascade session mode key (markResolutionChange session sid key currentCatalog)
+                    catalog1
+                        | Map.member key (catalogRelations removed) = removed
+                        | otherwise =
+                            detachTypeRefs
+                                sid
+                                (Set.union (relTableTypes relation) (Foldable.fold (relColumnTypes relation)))
+                                (Set.union (relTableDomains relation) (Foldable.fold (relColumnDomains relation)))
+                                removed
                  in (addTouches (relationTouchKeys key) (addDeps deps current))
                         { evalCatalog = catalog1
                         }
@@ -426,6 +434,19 @@ dropSequence sid reference =
                             & modifyCatalog (releaseNamedObject (evalSession eval) sid (OwnedSequence key) . deleteSequence key)
                 _ -> eval
 
+-- A table outside the schema may have used one of its types. Its
+-- removal makes the later DROP TYPE (and then DROP SCHEMA) legal.
+detachTypeRefs :: StatementId -> Set Name -> Set Name -> Catalog -> Catalog
+detachTypeRefs sid types domains catalog =
+    let markType t = t {typeStateDetached = Set.insert sid (typeStateDetached t)}
+        markDomain d = d {domainStateDetached = Set.insert sid (domainStateDetached d)}
+        mark :: (a -> a) -> Map.Map Name a -> Set Name -> Map.Map Name a
+        mark f = Foldable.foldl' (flip (Map.adjust f))
+     in catalog
+            { catalogTypes = mark markType (catalogTypes catalog) types
+            , catalogDomains = mark markDomain (catalogDomains catalog) domains
+            }
+
 dropType :: StatementId -> DropMode -> Name -> State Eval ()
 dropType sid mode name =
     dropTypeLike
@@ -478,7 +499,11 @@ dropTypeLike sid mode spec = do
                         then typeLikeDeps spec catalog key
                         else Set.empty
                 blocked = typeLikeBlocked spec key catalog
-                eval1 = addTouches (typeLikeTouches spec key) (addDeps deps0 eval)
+                detached = case (mode, typeLikeTag spec key) of
+                    (DropRestrict, Left k) -> maybe Set.empty typeStateDetached (Map.lookup k (catalogTypes catalog))
+                    (DropRestrict, Right k) -> maybe Set.empty domainStateDetached (Map.lookup k (catalogDomains catalog))
+                    _ -> Set.empty
+                eval1 = addTouches (typeLikeTouches spec key) (addDeps (Set.union deps0 detached) eval)
              in if mode == DropRestrict && blocked
                     then eval1
                     else
@@ -534,6 +559,12 @@ cascadeDropItemWithTouches ::
     Maybe StatementId -> Either Name Name -> Catalog -> (Catalog, [BarrierKey], Set StatementId)
 cascadeDropItemWithTouches mSid root initialCatalog = go Set.empty root (initialCatalog, [], Set.empty)
     where
+        released key members catalog
+            | Just sid <- mSid
+            , Just (types, domains) <- members =
+                detachTypeRefs sid types domains (recordOwnedRelease sid (OwnedType key) catalog)
+            | otherwise = catalog
+
         go seen item (catalog, touches, depsAcc)
             | Set.member item seen = (catalog, touches, depsAcc)
             | otherwise =
@@ -552,7 +583,10 @@ cascadeDropItemWithTouches mSid root initialCatalog = go Set.empty root (initial
                                     , Set.member typeKey (domainStateDepTypes st)
                                     ]
                                 selfDeps = typeStateAllDeps catalog typeKey
-                                c0 = deleteType typeKey catalog
+                                refs =
+                                    (\st -> (typeStateDepTypes st, typeStateDepDomains st))
+                                        <$> Map.lookup typeKey (catalogTypes catalog)
+                                c0 = released typeKey refs (deleteType typeKey catalog)
                                 (c1, relTouches, relDeps) = stripTypeFromRelations mSid typeKey c0
                              in (c1, typeTouchKeys typeKey ++ relTouches, selfDeps `Set.union` relDeps, depTypes ++ depDomains)
                         Right domainKey ->
@@ -568,7 +602,10 @@ cascadeDropItemWithTouches mSid root initialCatalog = go Set.empty root (initial
                                     , Set.member domainKey (domainStateDepDomains st)
                                     ]
                                 selfDeps = domainStateAllDeps catalog domainKey
-                                c0 = deleteDomain domainKey catalog
+                                refs =
+                                    (\st -> (domainStateDepTypes st, domainStateDepDomains st))
+                                        <$> Map.lookup domainKey (catalogDomains catalog)
+                                c0 = released domainKey refs (deleteDomain domainKey catalog)
                                 (c1, relTouches, relDeps) = stripDomainFromRelations mSid domainKey c0
                              in (c1, domainTouchKeys domainKey ++ relTouches, selfDeps `Set.union` relDeps, depTypes ++ depDomains)
                  in Foldable.foldl'
@@ -680,20 +717,60 @@ dropSchema sid mode name =
             key = canonicalSchemaName session name
             contents = schemaContents catalog key
             schemaDeps = maybe Set.empty definitionStateDeps (Map.lookup key (catalogSchemas catalog))
+            -- The snapshot also lists the schema itself so a cascade can
+            -- release it. Only strict descendants count against RESTRICT.
+            emptySchema = schemaContentsEmpty (contents {contentsSchemas = filter (/= key) (contentsSchemas contents)})
             deps = schemaDeps `Set.union` schemaContentsDeps session catalog contents
             catalog1 = case mode of
                 DropCascade ->
-                    Foldable.foldl'
-                        (flip (markResolutionChange session sid))
-                        (removeSchemaCascadeWith (Just sid) session key catalog)
-                        (contentsRelations contents)
+                    let removed = removeSchemaCascadeWith (Just sid) session contents catalog
+                        released =
+                            Foldable.foldl'
+                                (flip (releaseNamedObject session sid))
+                                removed
+                                ( map OwnedSequence (contentsSequences contents)
+                                    ++ map OwnedIndex (contentsIndexes contents)
+                                    ++ map OwnedTrigger (contentsTriggers contents)
+                                    ++ map OwnedSchema (contentsSchemas contents)
+                                )
+                     in Foldable.foldl' (flip (markResolutionChange session sid)) released (contentsRelations contents)
                 DropRestrict
                     -- A non-empty schema makes the server reject the drop, so the catalog must stay unchanged.
-                    | schemaContentsEmpty contents ->
-                        catalog {catalogSchemas = Map.delete key (catalogSchemas catalog)}
+                    | emptySchema
+                    , Map.member key (catalogSchemas catalog) ->
+                        recordOwnedRelease
+                            sid
+                            (OwnedSchema key)
+                            catalog {catalogSchemas = Map.delete key (catalogSchemas catalog)}
                     | otherwise -> catalog
-            eval1 = addTouches (schemaTouchKeys key) (addDeps deps eval)
+            prerequisites
+                | mode == DropRestrict, emptySchema = schemaVacancyDeps catalog key
+                | otherwise = Set.empty
+            eval1 = addTouches (schemaTouchKeys key) (addDeps (deps `Set.union` prerequisites) eval)
          in eval1 {evalCatalog = catalog1}
+
+-- Keeping an empty-schema DROP must also keep the member releases
+-- that made it legal. An earlier INSERT can still require the old table.
+schemaVacancyDeps :: Catalog -> Name -> Set StatementId
+schemaVacancyDeps catalog schema =
+    Set.fromList
+        ( [ case event of
+                DropOnly sid -> sid
+                CoupledName sid -> sid
+          | releases <- Map.elems (catalogNameHistory catalog)
+          , (key, event) <- Map.toList releases
+          , relationInSchema schema key
+          ]
+            ++ [ sid
+               | (owner, sid) <- Map.toList (catalogOwnedReleases catalog)
+               , case owner of
+                    OwnedSequence key -> schemaContains schema (sequenceKeyName key)
+                    OwnedType key -> schemaContains schema key
+                    OwnedSchema key -> schemaContains schema key
+                    OwnedIndex key -> indexKeyInSchema schema key
+                    OwnedTrigger key -> triggerKeyInSchema schema key
+               ]
+        )
 
 -- | Remove a relation and dependent objects, retaining them when RESTRICT rejects the drop.
 removeRelationCascade :: SessionState -> DropMode -> RelationKey -> Catalog -> Catalog
@@ -759,7 +836,7 @@ schemaContents catalog schema =
         { contentsRelations =
             [ key
             | key <- Map.keys (catalogRelations catalog)
-            , schemaContains schema (relationKeyName key)
+            , relationInSchema schema key
             ]
         , contentsSequences =
             [ key
@@ -794,7 +871,7 @@ schemaContents catalog schema =
         , contentsSchemas =
             [ name
             | name <- Map.keys (catalogSchemas catalog)
-            , schemaContains schema name
+            , name == schema || schemaContains schema name
             ]
         }
 
@@ -865,10 +942,9 @@ schemaContentsDeps session catalog contents =
             ]
 
 -- | Remove all tracked objects under a schema, including dependent relations.
-removeSchemaCascadeWith :: Maybe StatementId -> SessionState -> Name -> Catalog -> Catalog
-removeSchemaCascadeWith mSid session schema catalog =
-    let contents = schemaContents catalog schema
-        catalog1 =
+removeSchemaCascadeWith :: Maybe StatementId -> SessionState -> SchemaContents -> Catalog -> Catalog
+removeSchemaCascadeWith mSid session contents catalog =
+    let catalog1 =
             Foldable.foldl'
                 (flip (removeRelationCascade session DropCascade))
                 catalog
@@ -895,21 +971,30 @@ removeSchemaCascadeWith mSid session schema catalog =
             & #catalogSchemas
             %~ deleteDefinitions (contentsSchemas contents)
 
+-- A temporary table is session-owned. In MySQL and MariaDB even a
+-- database-qualified temporary table survives DROP DATABASE, together
+-- with its indexes. Namespace qualification is not ownership.
+relationInSchema :: Name -> RelationKey -> Bool
+relationInSchema schema key =
+    not (relationKeyTemp key) && schemaContains schema (relationKeyName key)
+
 -- | Test whether an index key's owning name or table belongs to a schema prefix.
 indexKeyInSchema :: Name -> IndexKey -> Bool
 indexKeyInSchema schema key =
     case key of
         NamedIndexKey name -> schemaContains schema name
-        TableIndexKey relation _ -> schemaContains schema (relationKeyName relation)
+        TableIndexKey relation _ -> relationInSchema schema relation
 
 -- | Test whether a trigger key's owning name or table belongs to a schema prefix.
 triggerKeyInSchema :: Name -> TriggerKey -> Bool
 triggerKeyInSchema schema key =
     case key of
         NamedTriggerKey name -> schemaContains schema name
-        TableTriggerKey relation _ -> schemaContains schema (relationKeyName relation)
+        TableTriggerKey relation _ -> relationInSchema schema relation
 
--- | True when the object name begins with all identifier parts of the schema name.
+{- | A member must extend the schema prefix. A bare temporary object
+with the same name is not a member of the schema.
+-}
 schemaContains :: Name -> Name -> Bool
 schemaContains (Name schemaParts) (Name objectParts) =
-    take (length schemaParts) objectParts == schemaParts
+    length objectParts > length schemaParts && take (length schemaParts) objectParts == schemaParts
