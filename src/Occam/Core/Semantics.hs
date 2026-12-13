@@ -4,6 +4,7 @@
 module Occam.Core.Semantics (
     SearchPathEntry (..),
     SearchPathValue (..),
+    DefaultRelationSchema (..),
     SessionInit (..),
     SessionScope (..),
     SessionValue (..),
@@ -69,11 +70,17 @@ data SearchPathValue
     | SearchPathDefault
     deriving (Eq, Ord, Show)
 
+{- | Both engines default to @main@, but only DuckDB also looks up
+temporary relations through an explicit @main.t@ reference.
+-}
+data DefaultRelationSchema = SQLiteMain | DuckDBMain
+    deriving (Eq, Show)
+
 -- | Initial session configuration captured before analyzing statements in a SQL seed.
 data SessionInit = SessionInit
     { sessionNamespacePrefix :: ![Ident]
     , sessionSearchPath :: ![SearchPathEntry]
-    , sessionDefaultRelationSchema :: !(Maybe Ident)
+    , sessionDefaultRelationSchema :: !(Maybe DefaultRelationSchema)
     -- ^ Schema for otherwise unqualified permanent relations.
     , sessionCurrentUser :: !(Maybe Ident)
     , sessionAutocommit :: !Bool

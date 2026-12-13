@@ -115,6 +115,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
+    DefaultRelationSchema,
     ScopedBarrier (..),
     SearchPathEntry (..),
     SessionInit (..),
@@ -129,7 +130,7 @@ import Occam.Dependency.State.Catalog
 data SessionState = SessionState
     { sessNamespacePrefix :: ![Ident]
     , sessSearchPath :: ![SearchPathEntry]
-    , sessDefaultRelationSchema :: !(Maybe Ident)
+    , sessDefaultRelationSchema :: !(Maybe DefaultRelationSchema)
     , sessCurrentUser :: !(Maybe Ident)
     , sessAuthenticatedUser :: !(Maybe Ident)
     -- ^ User that originally authenticated the connection.
