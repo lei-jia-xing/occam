@@ -19,6 +19,7 @@ import Control.Monad (unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Data.ByteString (ByteString)
+import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (traverse_)
 import Data.Functor (void, ($>))
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -759,6 +760,23 @@ parseAlterRename = evalContT do
     where
         renameCol = AlterRenameColumn <$> parseNamePart <*> (expectWordCI "TO" *> parseNamePart)
 
+-- PostgreSQL expects a signed integer token, not an expression.
+-- Leave non-decimal spellings and out-of-range tokens unmodeled.
+parseColumnStatsTarget :: P (Maybe Int)
+parseColumnStatsTarget = evalContT do
+    onWord "DEFAULT" (pure Nothing)
+    lift do
+        negative <- isJust <$> matchTok TokMinus
+        unless negative (void (matchTok TokPlus))
+        peekTok >>= \case
+            Just (L _ (TokLiteral LitNumber raw))
+                | BSC.length raw <= 10
+                , Just (magnitude, rest) <- BSC.readInteger raw
+                , BSC.null rest
+                , magnitude <= 2147483647 ->
+                    advanceTok $> Just (fromInteger (if negative then negate magnitude else magnitude))
+            _ -> unexpectedHere "expected a decimal integer or DEFAULT after SET STATISTICS"
+
 parseAlterColumn :: P AlterAction
 parseAlterColumn = do
     _ <- matchWordCI "COLUMN"
@@ -766,6 +784,10 @@ parseAlterColumn = do
     action <- evalContT do
         onWord "SET" $ evalContT do
             onWord "DEFAULT" (AlterSetDefault <$> parseExpr)
+            onWordTok "STATISTICS" \tok -> do
+                _ <-
+                    requireSupport (alterColumnStatistics . gramAlter) (locSpan tok) "ALTER COLUMN ... SET STATISTICS"
+                AlterSetStatistics <$> parseColumnStatsTarget
             onWord "NOT" (expectWordCI "NULL" $> AlterSetNotNull)
             onWord "DATA" (expectWordCI "TYPE" *> parseAlterType)
             lift (expectWordCI "TYPE" *> parseAlterType)

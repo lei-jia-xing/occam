@@ -240,6 +240,26 @@ uncertainValidation _ _ changes = any pending changes
         pending (AddConstraint (ForeignKeyConstraint fk)) = foreignKeyNotValid fk
         pending _ = False
 
+-- Statistics are column metadata, not an expression or a new definition.
+-- An unresolved target, a bad value or a change to the same schema in
+-- another subcommand can make the ALTER fail even when no rows are read.
+uncertainStatistics :: RelationState -> [AlterChange] -> Bool
+uncertainStatistics relation changes =
+    case [(col, target) | AlterColumn col _ _ _ (SetColumnStatistics target) <- changes] of
+        [] -> False
+        targets ->
+            relKind relation /= TableRelation
+                || length targets /= length changes
+                || any unresolved targets
+    where
+        unresolved (col, target) =
+            Set.notMember col (relColumns relation)
+                || relOpaqueLike relation
+                -- PG18 rejects virtual columns. The catalog does not
+                -- distinguish their storage from stored generated ones.
+                || Map.member col (relGeneratedInputs relation)
+                || maybe False (< -1) target
+
 alterRelationKey ::
     SessionState -> StatementId -> [AlterChange] -> Set StatementId -> RelationKey -> State Eval ()
 alterRelationKey session sid changes foreignKeyDeps key =
@@ -295,6 +315,10 @@ alterRelationKey session sid changes foreignKeyDeps key =
             -- unrelated relation claiming its first spelling. The name
             -- in DROP alone cannot identify or reconstruct that history.
             installed
+                | uncertainStatistics relation changes =
+                    addBarrier
+                        (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "unresolved column statistics change"))
+                        releasedState
                 | uncertainValidation currentCatalog key changes =
                     addBarrier
                         ( ScopedBarrier
@@ -736,6 +760,7 @@ applyAlterColumn ::
     [Ident] ->
     ColumnAlteration ->
     (Catalog, RelationState)
+applyAlterColumn _ current _ _ (SetColumnStatistics _) = current
 applyAlterColumn sid (catalog, relation) column refs effect =
     (catalog, updated {relColumns = Set.insert column (relColumns relation)})
     where

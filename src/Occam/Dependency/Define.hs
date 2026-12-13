@@ -284,8 +284,11 @@ installColumnInputs sid relation column =
     where
         assignOwner owner = Map.insert (columnName column) owner (relSequenceDefaults relation)
         inputs = columnValueInputs column
+        -- A generated constant is still a generated column. Keep its
+        -- empty input set so metadata operations can tell the difference.
         install active
-            | active && not (null inputs) = Map.insert (columnName column) (Set.fromList inputs)
+            | active && (columnGenerated column || not (null inputs)) =
+                Map.insert (columnName column) (Set.fromList inputs)
             | otherwise = Map.delete (columnName column)
 
 -- | Build relation metadata before attaching normalized constraint keys.
