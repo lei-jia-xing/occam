@@ -57,6 +57,14 @@ import Occam.Dependency.State (
     nameSuffix,
  )
 
+-- An explicit but unresolved path (e.g. $user) is not the default path.
+defaultObjectPath :: SessionState -> [Name]
+defaultObjectPath session
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , null (configuredSearchPath session) =
+        [Name [Ident "public"]]
+    | otherwise = effectiveSearchPath session
+
 -- | Qualify a newly defined object name according to session namespace prefix and @search_path@.
 qualifyDefinitionName :: SessionState -> Name -> Bool -> Name
 qualifyDefinitionName session name@(Name parts) temporary
@@ -68,7 +76,7 @@ qualifyDefinitionName session name@(Name parts) temporary
             []
                 | temporary -> name
                 | otherwise ->
-                    case effectiveSearchPath session of
+                    case defaultObjectPath session of
                         Name searchParts : _ | not (null searchParts) -> Name (searchParts ++ parts)
                         _ -> name
 
@@ -116,12 +124,9 @@ qualifyRelationDefinitionName session (Name [Ident "memory", part]) False
 qualifyRelationDefinitionName session name temporary =
     case qualifyDefinitionName session name temporary of
         Name [part]
-            | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session ->
-                if not temporary && null (configuredSearchPath session)
-                    then Name [Ident "public", part]
-                    else name
-            | Just schema <- sessDefaultRelationSchema session
-            , not temporary || schema == Core.DuckDBMain ->
+            | Just Core.DuckDBMain <- sessDefaultRelationSchema session -> Name [Ident "main", part]
+            | Just Core.SQLiteMain <- sessDefaultRelationSchema session
+            , not temporary ->
                 Name [Ident "main", part]
         qualified -> qualified
 
@@ -323,7 +328,15 @@ resolveViewSourceKeys key session catalog ref
 
 -- | Resolve all matching temporary and permanent sequence keys in the catalog.
 resolveSequenceKeys :: SessionState -> Catalog -> NameRef -> [SequenceKey]
-resolveSequenceKeys = resolveNamespacedKeys True catalogSequences (wildcardScan catalogSequences) sequenceFallbackKey
+resolveSequenceKeys session = resolveNamespacedKeys True catalogSequences fallback sequenceFallbackKey session
+    where
+        -- A same-suffix sequence outside the default path cannot discharge
+        -- the unresolved-owner check for an implicit SERIAL/identity sequence.
+        fallback catalog name
+            | not (null (defaultObjectPath session))
+            , not (Map.null (catalogOwnedSequenceWrites catalog)) =
+                []
+            | otherwise = wildcardScan catalogSequences catalog name
 
 {- | CREATE and USING INDEX bind within the owner's namespace, not by
 looking up an existing index of the same spelling on the search path.
@@ -347,11 +360,7 @@ indexLookupPath session (NamedIndex name) =
         _ -> []
     where
         path = case effectiveNamespacePrefix session of
-            []
-                | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
-                , null (configuredSearchPath session) ->
-                    [Name [Ident "public"]]
-                | otherwise -> effectiveSearchPath session
+            [] -> defaultObjectPath session
             prefix -> [Name prefix]
         search = case sessTempSchema session of
             Just schema | Name [schema] `notElem` path -> Name [schema] : path
