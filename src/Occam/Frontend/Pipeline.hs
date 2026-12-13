@@ -137,6 +137,7 @@ sessionInit options =
                 SQLite -> Just Core.SQLiteMain
                 -- https://duckdb.org/docs/stable/sql/statements/create_table
                 DuckDB -> Just Core.DuckDBMain
+                PostgreSQL -> Just Core.PostgreSQLPublic
                 _ -> Nothing
         , Core.sessionCurrentUser =
             fmap (sessionConfigIdent rules) (serverCurrentUser server)

@@ -50,6 +50,7 @@ import Occam.Dependency.State (
     SequenceKey (..),
     SessionState (..),
     TriggerKey (..),
+    configuredSearchPath,
     effectiveNamespacePrefix,
     effectiveSearchPath,
     nameLast,
@@ -115,6 +116,10 @@ qualifyRelationDefinitionName session (Name [Ident "memory", part]) False
 qualifyRelationDefinitionName session name temporary =
     case qualifyDefinitionName session name temporary of
         Name [part]
+            | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session ->
+                if not temporary && null (configuredSearchPath session)
+                    then Name [Ident "public", part]
+                    else name
             | Just schema <- sessDefaultRelationSchema session
             , not temporary || schema == Core.DuckDBMain ->
                 Name [Ident "main", part]
@@ -278,7 +283,7 @@ resolvePostgresRelationAtDefinition session catalog ref@(NameRef name temporary)
         path = effectiveSearchPath session
         prefix = effectiveNamespacePrefix session
         public = Name [Ident "public"]
-        -- The default catalog representation can store public tables unqualified.
+        -- An unresolved symbolic path can leave the owner unqualified.
         inSchema schema@(Name parts) =
             RelationKey False (Name (parts ++ nameParts name))
                 : [RelationKey False name | schema == public]
@@ -342,7 +347,11 @@ indexLookupPath session (NamedIndex name) =
         _ -> []
     where
         path = case effectiveNamespacePrefix session of
-            [] -> effectiveSearchPath session
+            []
+                | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+                , null (configuredSearchPath session) ->
+                    [Name [Ident "public"]]
+                | otherwise -> effectiveSearchPath session
             prefix -> [Name prefix]
         search = case sessTempSchema session of
             Just schema | Name [schema] `notElem` path -> Name [schema] : path
