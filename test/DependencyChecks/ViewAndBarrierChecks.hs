@@ -101,6 +101,27 @@ checks =
         assertBool
             "the star may name a struct column"
             (has (StatementId 3) (backwardSlice (StatementId 4) graph))
+    , testCase "DuckDB dotted fields read their STRUCT column, not an unrelated update" do
+        let check statements expected = do
+                graph <-
+                    analyzeParsed DuckDB $
+                        BSC.unlines $
+                            [ "CREATE TABLE t(a INT, s STRUCT(b INT), spare INT);"
+                            , "INSERT INTO t VALUES (1,{'b':2},3);"
+                            , "UPDATE t SET s={'b':42};"
+                            , "UPDATE t SET spare=4;"
+                            ]
+                                ++ statements
+                let deps = backwardSlice (StatementId (4 + length statements)) graph
+                assertEqual (show statements) expected (has (StatementId 3) deps)
+                assertBool "still narrows the same input" (not (has (StatementId 4) deps))
+        check ["SELECT a,s.b FROM t;"] True
+        check ["SELECT q.a,q.s.b FROM t AS q;"] True
+        check ["SELECT a FROM t WHERE main.t.s.b=42;"] True
+        check ["UPDATE t SET a=s.b;", "SELECT a FROM t;"] True
+        check ["CREATE VIEW v AS SELECT a,s.b AS p FROM t;", "SELECT p FROM v;"] True
+        check ["CREATE VIEW v AS SELECT a,s.b AS p FROM t;", "SELECT a FROM v;"] False
+        check ["SELECT t.a FROM t;"] False
     , testCase "a nested writer binds siblings, not an identically named table" do
         let scriptWith table dialect statement =
                 analyzeParsed dialect $

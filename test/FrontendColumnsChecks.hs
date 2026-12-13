@@ -360,6 +360,17 @@ assembleColumnsTests =
                 parseAndAssemble DuckDB "CREATE TABLE t(a INT,s STRUCT(b INT)); SELECT a,s.* FROM t;"
             assertEqual "STRUCT star" (Just "column-unknown-source") . targetBlocked
                 =<< findTarget structTargets "s"
+        , testCase "DuckDB dotted fields protect the STRUCT source but not the field name" $ do
+            forM_ ["s.b", "q.s.b"] $ \field -> do
+                (units, targets) <-
+                    parseAndAssemble DuckDB $
+                        "CREATE TABLE t(a INT,s STRUCT(b INT),b INT); INSERT INTO t VALUES (1,{'b':2},3); "
+                            <> "SELECT a,"
+                            <> field
+                            <> " FROM t AS q;"
+                assertEqual "fully parsed" (replicate 3 Nothing) (map unitParseError units)
+                assertEqual "source" (Just "column-read-elsewhere") . targetBlocked =<< findTarget targets "s"
+                assertEqual "unrelated scalar" Nothing . targetBlocked =<< findTarget targets "b"
         , testCase "DuckDB alias lists depend on row shape, not on comment bytes" $ do
             let setup = "CREATE TABLE t(a INT,b INT); INSERT INTO t VALUES (1,2); "
                 check suffix expected = do
