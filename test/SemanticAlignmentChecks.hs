@@ -488,6 +488,58 @@ tests =
                     "generated input, no spare"
                     (not (graphHasGlobalBarrier graph) && IntSet.member 3 deps && IntSet.notMember 4 deps)
                 forM_ [sql, cut] (assertEqual "CHECK holds" [[Number 7]] <=< execSqliteOrFail)
+        , testCase "UPDATE can fail while recomputing a generated value even without a CHECK or a key" $
+            forM_ ["STORED", "VIRTUAL"] $ \storage ->
+                forM_ ["", " WHERE p=3"] $ \whereClause ->
+                    forM_ ["x=2,p=7", "x=2,y=42,p=7", "p=7"] $ \assign -> do
+                        let sql =
+                                BSC.unlines
+                                    [ "CREATE TABLE t(x INT,y INT,p INT,spare INT,g INT AS (CASE WHEN x<y THEN 1 END) "
+                                        <> storage
+                                        <> " NOT NULL);"
+                                    , "INSERT INTO t(x,y,p,spare) VALUES(1,2,3,4);"
+                                    , "UPDATE t SET y=42;"
+                                    , "UPDATE t SET spare=99;"
+                                    , "UPDATE t SET " <> assign <> whereClause <> ";"
+                                    , "SELECT p FROM t;"
+                                    ]
+                        (_, graph, deps, cut) <- parseAndSlice SQLite sql 6
+                        assertBool "no fence or spare" (not (graphHasGlobalBarrier graph) && IntSet.notMember 4 deps)
+                        when (BSC.null whereClause || assign /= "x=2,y=42,p=7") $
+                            assertEqual
+                                "only unchanged inputs of an affected output"
+                                (assign == "x=2,p=7")
+                                (IntSet.member 3 deps)
+                        forM_ [sql, cut] (assertEqual "generated value is non-null" [[Number 7]] <=< execSqliteOrFail)
+        , testCase "nonunique index expressions and predicates can reject a changed row" $
+            forM_ [SQLite, PostgreSQL] $ \dialect ->
+                forM_ [False, True] $ \dropped -> do
+                    let expr =
+                            if dialect == SQLite then "abs(CASE WHEN x=y THEN -9223372036854775808 ELSE 1 END)" else "10/(y-x)"
+                    forM_
+                        [ ("((" <> expr <> "))", True)
+                        , ("(p) WHERE " <> expr <> ">0", True)
+                        , ("(x,y)", False)
+                        ]
+                        $ \(key, checksRows) -> do
+                            let sql =
+                                    BSC.unlines
+                                        [ "CREATE TABLE t(x INT,y INT,p INT,spare INT);"
+                                        , "CREATE INDEX ix ON t" <> key <> ";"
+                                        , "INSERT INTO t VALUES(1,2,3,4);"
+                                        , if dropped then "DROP INDEX ix;" else "UPDATE t SET y=42;"
+                                        , "UPDATE t SET spare=99;"
+                                        , "UPDATE t SET x=2,p=7;"
+                                        , "SELECT p FROM t;"
+                                        ]
+                            (_, graph, deps, cut) <- parseAndSlice dialect sql 7
+                            assertBool "no fence or spare" (not (graphHasGlobalBarrier graph) && IntSet.notMember 5 deps)
+                            assertEqual
+                                "only expression indexes need the other input or release"
+                                checksRows
+                                (IntSet.member 4 deps)
+                            when (dialect == SQLite) $
+                                forM_ [sql, cut] (assertEqual "no integer overflow" [[Number 7]] <=< execSqliteOrFail)
         , testCase "INSERT IGNORE binds the target with or without INTO and consults unique keys" $
             forM_ [MySQL, MariaDB] $ \dialect ->
                 forM_

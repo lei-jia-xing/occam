@@ -19,7 +19,6 @@ module Occam.Dependency.State.Catalog (
     -- Catalog state
     RelationState (..),
     IndexState (..),
-    UniqueIndexKeys (..),
     TriggerState (..),
     SequenceState (..),
     ConstraintState (..),
@@ -65,6 +64,7 @@ import Occam.Core.Schema (
     DeleteScope,
     ForeignKey,
     Ident,
+    IndexShape,
     MaterializedViewPopulation,
     Name (..),
     NameRef,
@@ -186,10 +186,10 @@ data RelationState = RelationState
     , relIndexes :: !(Set IndexKey)
     , relDroppedViews :: !(Set StatementId)
     -- ^ Releases needed by DROP RESTRICT when a copied result retains a bound view.
-    , relDroppedUniqueIndexes :: !(Set StatementId)
-    -- ^ Removing an arbiter matters if its CREATE survives through an earlier write.
+    , relDroppedCheckingIndexes :: !(Set StatementId)
+    -- ^ A surviving index can reject duplicates or fail computing a key or predicate.
     , relDroppedOtherIndexes :: !(Set StatementId)
-    -- ^ LIKE copies nonunique names, but ordinary writes do not consult them.
+    -- ^ LIKE copies plain nonunique names, but ordinary writes do not consult them.
     , relTriggers :: !(Set TriggerKey)
     , relLastTriggerDrop :: !(Maybe StatementId)
     {- ^ Each DROP depends on prior owner writes and the previous DROP.
@@ -211,15 +211,10 @@ data IndexState = IndexState
     { indexDefinition :: !(Maybe StatementId)
     , indexStateTable :: !(Maybe RelationKey)
     , indexStateColumns :: ![Ident]
-    , indexStateUniqueKeys :: !UniqueIndexKeys
+    , indexStateUnique :: !Bool
+    , indexStateShape :: !IndexShape
     , indexRestoredBy :: !(Maybe StatementId)
     }
-    deriving (Eq, Show)
-
-{- | Whether an index can reject duplicates and whether named key columns
-describe all the inputs to that test, including any membership predicate.
--}
-data UniqueIndexKeys = IndexNotUnique | IndexUniqueColumns | IndexUniqueOpaque
     deriving (Eq, Show)
 
 data TriggerState = TriggerState
@@ -369,7 +364,7 @@ newRelation kind =
         , relRollbackPolicy = RollbackDefinitionAndRows
         , relIndexes = Set.empty
         , relDroppedViews = Set.empty
-        , relDroppedUniqueIndexes = Set.empty
+        , relDroppedCheckingIndexes = Set.empty
         , relDroppedOtherIndexes = Set.empty
         , relTriggers = Set.empty
         , relLastTriggerDrop = Nothing
