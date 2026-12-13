@@ -1967,6 +1967,22 @@ duckdbSemanticTests =
             (sql, sliceSql) <- generatedInputSlice DuckDB "VIRTUAL"
             assertEqual "original" [[Number 43]] =<< execDuckOrFail sql
             assertEqual "dependency slice" [[Number 43]] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB snapshot and replacement must not share the old rows" $ do
+            forM_
+                [ ("CREATE TABLE snap AS SELECT k FROM t;", 7)
+                , ("CREATE VIEW v AS SELECT k FROM t; CREATE TABLE snap AS SELECT k FROM v; DROP VIEW v;", 9)
+                , ("CREATE TABLE snap(k INT); INSERT INTO snap SELECT k FROM t;", 8)
+                , ("CREATE TABLE snap(k INT); INSERT INTO snap VALUES(8); UPDATE snap SET k=(SELECT k FROM t);", 9)
+                ]
+                $ \(copy, root) -> do
+                    let sql =
+                            "CREATE TABLE t(k INT); INSERT INTO t VALUES(1); "
+                                <> copy
+                                <> " DROP TABLE t; CREATE TABLE IF NOT EXISTS t(k INT); INSERT INTO t VALUES(2); "
+                                <> "SELECT snap.k,t.k FROM snap,t;"
+                    (_, _, _, cut) <- parseAndSlice DuckDB sql root
+                    assertEqual "original" [[Number 1, Number 2]] =<< execDuckOrFail sql
+                    assertEqual "slice" [[Number 1, Number 2]] =<< execDuckOrFail cut
         , testCase "DuckDB reads a snapshot and the table revealed by renaming its shadow" $ do
             let prefix =
                     "CREATE TABLE t(k INT); INSERT INTO t VALUES(1); CREATE TEMP TABLE t(k INT); INSERT INTO t VALUES(2); "

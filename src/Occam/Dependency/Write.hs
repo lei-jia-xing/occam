@@ -117,6 +117,7 @@ import Occam.Dependency.State (
     lookupRelation,
     modifyCatalog,
     newRelation,
+    recordCopiedInputs,
     writeSignature,
  )
 import Optics.Core ((%~), (&))
@@ -543,6 +544,7 @@ processDataWrite sid write = do
                     else do
                         modify'
                             (addDeps (relationTargetDeps session catalog key (dataWriteTarget write)))
+                        unless (null (dataWriteReads write)) $ modify' (recordCopiedInputs key)
                         writeRelation sid key (dataWriteKind write) columns (dataWriteOnly write)
     case targetKeys of
         _ : _ : _ -> modify' ambiguousMutation

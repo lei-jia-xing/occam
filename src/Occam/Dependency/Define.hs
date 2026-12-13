@@ -135,6 +135,7 @@ import Occam.Dependency.State (
     modifyCatalog,
     modifyRelation,
     newRelation,
+    recordCopiedInputs,
  )
 import Occam.Dependency.Write (processRead, processReadWith)
 import Optics.Core ((%~), (&))
@@ -344,7 +345,7 @@ processDefineTable sid definition =
                     let installed =
                             modifyCatalog
                                 (installDefinedTable sid (evalFrameId eval) session key definition unresolved copies opaqueLike)
-                                eval3
+                                (recordCopiedInputs key eval3)
                      in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
                             then
                                 addBarrier
