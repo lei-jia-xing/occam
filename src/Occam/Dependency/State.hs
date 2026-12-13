@@ -260,6 +260,7 @@ data TxFrame = TxFrame
     , frameCatalog :: !Catalog
     , frameSession :: !SessionState
     , frameSavepoints :: ![Savepoint]
+    , frameDeferredCheck :: !Bool
     }
     deriving (Eq, Show)
 
@@ -309,6 +310,7 @@ initialScanState initSession =
                             , frameCatalog = emptyCatalog
                             , frameSession = session
                             , frameSavepoints = []
+                            , frameDeferredCheck = False
                             }
                         ]
                     }
@@ -330,6 +332,7 @@ data Eval = Eval
     , evalDropForeignKeyCheck :: !(Maybe Bool)
     -- ^ During SQLite implicit deletes, whether a row-dependent FK check was reached.
     , evalFrameId :: !(Maybe Int)
+    , evalDeferredCheck :: !Bool
     , evalTransactionActive :: !Bool
     , evalTransactionBoundary :: Maybe StatementId
     -- ^ Transaction boundary used for SQLite foreign-key PRAGMA semantics.
@@ -350,6 +353,7 @@ initialEval _ state =
         , evalCapturedCascades = Nothing
         , evalDropForeignKeyCheck = Nothing
         , evalFrameId = frameId <$> listToMaybe (scanTransactions state)
+        , evalDeferredCheck = False
         , evalTransactionActive = active
         , evalTransactionBoundary = if active then transactionOpener state else scanLastTransactionExit state
         , evalSessionTouched = False
@@ -460,4 +464,7 @@ evalToState eval state =
     state
         { scanCatalog = evalCatalog eval
         , scanSession = evalSession eval
+        , scanTransactions = case scanTransactions state of
+            frame : rest | evalDeferredCheck eval -> frame {frameDeferredCheck = True} : rest
+            frames -> frames
         }

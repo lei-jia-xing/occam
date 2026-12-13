@@ -1012,6 +1012,22 @@ applyForeignKeys sid key kind columns = do
         else do
             modify' (\current -> applyChildChecks current key kind columns)
             applyParentActions sid key kind columns
+
+-- A read inside the transaction may need the opener even before
+-- COMMIT is scanned. A PostgreSQL simple-query batch can be atomic
+-- without any explicit opener, so its boundaries cannot be inferred.
+deferCheck :: ForeignKey -> Eval -> Eval
+deferCheck fk eval
+    | not (foreignKeyInitiallyDeferred fk) = eval
+    | evalTransactionActive eval
+    , Just opener <- evalTransactionBoundary eval =
+        addDeps (Set.singleton opener) eval {evalDeferredCheck = True}
+    | evalTransactionActive eval || sessDefaultRelationSchema (evalSession eval) == Just PostgreSQLPublic =
+        addBarrier
+            (ScopedBarrier GlobalScope DeferredForeignKeyBarrier (Just "implicit deferred check boundary"))
+            eval
+    | otherwise = eval
+
 applyChildChecks :: Eval -> RelationKey -> WriteKind -> [Ident] -> Eval
 applyChildChecks eval key kind _columns = case kind of
     InsertWrite _ -> Foldable.foldl' checkParent eval (allForeignKeys catalog)
@@ -1023,7 +1039,7 @@ applyChildChecks eval key kind _columns = case kind of
         session = evalSession eval
         checkParent current (_, state, foreignKey)
             | constraintStateTable state /= key = current
-            | otherwise = addDeps parentDeps current
+            | otherwise = deferCheck foreignKey (addDeps parentDeps current)
             where
                 parentDeps =
                     Set.unions
@@ -1098,7 +1114,7 @@ applyParentActions sid key kind columns = do
                 (SetDefault, _) ->
                     writeChild childKey (UpdateWrite UpdateFilteredRows) (foreignKeyChildColumns foreignKey)
                 (Restrict, _) -> recordRowDependentCheck childKey
-                (NoAction, _) -> recordRowDependentCheck childKey
+                (NoAction, _) -> modify' (deferCheck foreignKey) >> recordRowDependentCheck childKey
                 _ -> pure ()
         recordRowDependentCheck childKey =
             modify' $ \current ->
