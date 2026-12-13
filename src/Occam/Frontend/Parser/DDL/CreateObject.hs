@@ -157,7 +157,7 @@ parseCreateObject upper objTok flags triggerStyle definer =
                     CreateTriggerObject
                         <$> if mysqlFamilyTriggerHeader triggerStyle
                             then parseMySQLTrigger triggerStyle flags definer
-                            else parseCreateTrigger triggerStyle
+                            else parseCreateTrigger triggerStyle (cfTemp flags)
             "FUNCTION" -> requireObj ObjFunction "CREATE FUNCTION" (CreateFunctionObject <$> parseCreateRoutine False)
             "PROCEDURE" -> requireObj ObjProcedure "CREATE PROCEDURE" (CreateProcedureObject <$> parseCreateRoutine True)
             "AGGREGATE" -> requireObj ObjAggregate "CREATE AGGREGATE" (CreateAggregateObject <$> parseCreateAggregate)
@@ -851,9 +851,13 @@ parseRawTriggerBody = do
     when (spanIsEmpty (opaqueBodySpan opaque)) (unexpectedHere "expected a trigger body")
     pure (TriggerRawBody opaque)
 
-parseCreateTrigger :: TriggerBodyStyle -> P CreateTrigger
-parseCreateTrigger triggerBody = do
+parseCreateTrigger :: TriggerBodyStyle -> Maybe ByteSpan -> P CreateTrigger
+parseCreateTrigger triggerBody temp = do
     name <- parseName
+    case (triggerBody, temp, locValue name) of
+        (TriggerBodySqliteBeginEnd, Just _, Name (_ : _ : _)) ->
+            throwParse ParseUnexpectedToken (locSpan name) "a TEMP trigger cannot have a qualified name"
+        _ -> pure ()
     timing <-
         matchAnyWordCI ["BEFORE", "AFTER", "INSTEAD"] >>= traverse \(L sp _, tw) -> do
             when (asciiEqCI "INSTEAD" tw) do

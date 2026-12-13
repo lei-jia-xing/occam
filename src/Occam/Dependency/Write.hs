@@ -25,7 +25,7 @@ module Occam.Dependency.Write (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (unless, when)
+import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
@@ -749,7 +749,9 @@ processDmlEvent sid event = do
         keys = resolveRelationKeys session catalog target
     case keys of
         _ : _ : _ -> modify' ambiguousMutation
-        _ -> Foldable.traverse_ (\key -> writeRelation sid key kind columns False) keys
+        _ -> forM_ keys $ \key -> do
+            modify' (addDeps (relationTargetDeps session catalog key target))
+            writeRelation sid key kind columns False
 
 -- ----------------------------------------------------------------------------
 -- Sequences

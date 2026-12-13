@@ -10,7 +10,6 @@ module Occam.Dependency.Define (
     processDefineView,
     processDefineIndex,
     triggerBodyDeps,
-    dmlEventTarget,
     sequenceWriteDeps,
     processDefineTrigger,
     processDefineSequence,
@@ -34,9 +33,9 @@ import Data.Text (Text)
 import Occam.Core.Schema (
     ColumnDef (..),
     Constraint (..),
-    DmlEvent (..),
     DomainDef (..),
     ForeignKey (..),
+    Ident (..),
     IndexDef (..),
     IndexRef (..),
     IndexSchemaPlacement (..),
@@ -54,6 +53,7 @@ import Occam.Core.Schema (
     TableDef (..),
     TableLike (..),
     TableLikePolicy (..),
+    TriggerRef (..),
     TypeDef (..),
     TypeRefOp (..),
     ViewColumnLineage (..),
@@ -64,10 +64,14 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
+    DefaultRelationSchema (SQLiteMain),
     ScopedBarrier (..),
     TriggerBody (..),
     TriggerDef (..),
     TriggerEffect (..),
+    dmlEventTarget,
+    mapDmlTarget,
+    mapTriggerBody,
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
@@ -119,7 +123,7 @@ import Occam.Dependency.State (
     RelationState (..),
     SequenceKey (..),
     SequenceState (..),
-    SessionState,
+    SessionState (sessDefaultRelationSchema),
     StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
@@ -553,15 +557,6 @@ triggerBodyDeps session catalog = \case
             TriggerSession _ -> Set.empty
             TriggerBarrier _ -> Set.empty
 
--- | Return the target relation for any supported DML event.
-dmlEventTarget :: DmlEvent -> NameRef
-dmlEventTarget = \case
-    DmlInsert target _ -> target
-    DmlUpdate target _ -> target
-    DmlMerge target _ -> target
-    DmlDelete target _ -> target
-    DmlTruncate target _ -> target
-
 -- | Collect sequence-definition and prior-write dependencies for a sequence target.
 sequenceWriteDeps :: SessionState -> Catalog -> NameRef -> Set StatementId
 sequenceWriteDeps session catalog target =
@@ -574,12 +569,43 @@ sequenceWriteDeps session catalog target =
 
 -- Triggers, sequences, types, schemas
 
+{- | A non-TEMP SQLite trigger can access only its own database.
+Bind the stored references once, so definition, rename and firing all
+see the same owner even if a temporary shadow appears later.
+https://www.sqlite.org/lang_createtrigger.html#syntax_restrictions_on_update_delete_and_insert_statements_within_triggers
+-}
+scopeTrigger :: SessionState -> Catalog -> TriggerDef -> TriggerDef
+scopeTrigger session catalog def
+    | sessDefaultRelationSchema session /= Just SQLiteMain = def
+    | NamedTrigger (Name [schema, _]) <- triggerRef def =
+        if schema == temp then def else bind schema def {triggerTable = qualify schema (triggerTable def)}
+    | NamedTrigger (Name [name]) <- triggerRef def =
+        let named schema = def {triggerRef = NamedTrigger (Name [schema, name])}
+         in if triggerTemporary def
+                then named temp
+                else case resolveRelationKeys session catalog (triggerTable def) of
+                    [RelationKey True _] -> named temp
+                    [RelationKey False (Name [schema, _])] -> bind schema (named schema)
+                    _ -> def
+    | otherwise = def
+    where
+        temp = Ident "temp"
+        qualify schema (NameRef (Name [part]) False) = NameRef (Name [schema, part]) False
+        qualify _ ref = ref
+        bind schema trigger =
+            let onRead fact = fact {readSource = qualify schema (readSource fact)}
+             in trigger
+                    { triggerWhenReads = map onRead (triggerWhenReads trigger)
+                    , triggerBody = mapTriggerBody onRead (mapDmlTarget (qualify schema)) (triggerBody trigger)
+                    }
+
 -- | Install a trigger and record dependencies from its target, conditions, and body.
 processDefineTrigger :: StatementId -> TriggerDef -> State Eval ()
-processDefineTrigger sid definition = do
+processDefineTrigger sid rawDefinition = do
     initial <- get
     let session = evalSession initial
         catalog = evalCatalog initial
+        definition = scopeTrigger session catalog rawDefinition
         triggerKeys = resolveTriggerKeys session catalog (triggerRef definition)
         tableKeys = resolveRelationKeys session catalog (triggerTable definition)
         tableDeps =
@@ -661,6 +687,7 @@ installDefinedTrigger sid definition catalog tableKeys triggerKey =
                     (triggerEvents definition)
                     (triggerWhenReads definition)
                     (triggerBody definition)
+                    Set.empty
                     Nothing
             catalog1 = catalog0 {catalogTriggers = Map.insert triggerKey newState (catalogTriggers catalog0)}
             catalog2 =

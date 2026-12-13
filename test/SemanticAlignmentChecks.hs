@@ -1004,6 +1004,11 @@ sqliteLeftRightJoinTests =
                     =<< execSqliteOrFail (Join.script (List.delete leftKeyWrite setup) query)
         ]
 
+validateSqliteTrigger :: ParsedSQL -> DependencyGraph -> IO ()
+validateSqliteTrigger parsed graph = do
+    assertBool "all statements modeled" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+    assertBool "no global fence masks missed edges" (not (graphHasGlobalBarrier graph))
+
 sqliteTriggerUpdateOfTests :: TestTree
 sqliteTriggerUpdateOfTests =
     testGroup
@@ -1019,7 +1024,7 @@ sqliteTriggerUpdateOfTests =
                     , "SELECT v FROM log;"
                     ]
             (parsed, graph, deps, sliced) <- parseAndSlice SQLite (BSC.unlines statements) 7
-            validateNoFence parsed graph
+            validateSqliteTrigger parsed graph
             facts <- singleUnitFacts parsed 4
             assertEqual
                 "native ASCII case folding preserves the unbound name"
@@ -1047,7 +1052,7 @@ sqliteTriggerUpdateOfTests =
                     , "SELECT v FROM log;"
                     ]
             (parsed, graph, deps, sliced) <- parseAndSlice SQLite (BSC.unlines statements) 9
-            validateNoFence parsed graph
+            validateSqliteTrigger parsed graph
             assertEqual
                 "keep OLD.x and NEW.y but not the unrelated table"
                 [1, 2, 3, 4, 5, 6, 8, 9]
@@ -1093,12 +1098,9 @@ sqliteTriggerUpdateOfTests =
         ]
     where
         omit n statements = BSC.unlines [sql | (idx, sql) <- zip [1 :: Int ..] statements, idx /= n]
-        validateNoFence parsed graph = do
-            assertBool "all statements modeled" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
-            assertBool "no global fence masks missed edges" (not (graphHasGlobalBarrier graph))
         check count required expected sql = do
             (parsed, graph, deps, sliced) <- parseAndSlice SQLite sql count
-            validateNoFence parsed graph
+            validateSqliteTrigger parsed graph
             assertBool "required statements remain" (all (`IntSet.member` deps) required)
             assertEqual "native original" expected =<< execSqliteOrFail sql
             assertEqual "native slice" expected =<< execSqliteOrFail sliced
@@ -1114,6 +1116,94 @@ sqliteSemanticTests =
         , sqliteUpdateIgnoreTests
         , sqliteLeftRightJoinTests
         , sqliteTriggerUpdateOfTests
+        , testCase "SQLite trigger reads and writes use the trigger database" $ do
+            let check declaration predicate expected = do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE x(k INT); CREATE TABLE t(k INT); INSERT INTO t VALUES(1);"
+                                , "CREATE TEMP TABLE t(k INT); INSERT INTO t VALUES(2);"
+                                , "CREATE "
+                                    <> declaration
+                                    <> " AFTER INSERT ON main.x WHEN (SELECT k FROM t)="
+                                    <> predicate
+                                    <> " BEGIN UPDATE t SET k=k+NEW.k; END;"
+                                , "INSERT INTO x VALUES(8); SELECT a.k,b.k FROM main.t a,temp.t b;"
+                                ]
+                    (parsed, graph, _, cut) <- parseAndSlice SQLite sql 8
+                    validateSqliteTrigger parsed graph
+                    assertEqual "native original" expected =<< execSqliteOrFail sql
+                    assertEqual "native dependency slice" expected =<< execSqliteOrFail cut
+            check "TRIGGER tr" "1" [[Number 9, Number 2]]
+            check "TRIGGER main.tr" "1" [[Number 9, Number 2]]
+            forM_ ["TEMP TRIGGER tr", "TEMPORARY TRIGGER tr", "TRIGGER temp.tr"] $ \decl ->
+                check decl "2" [[Number 1, Number 10]]
+        , testCase "SQLite TEMP trigger rename with two possible target bindings fences only on firing" $ do
+            let prefix =
+                    "CREATE TABLE x(k INT); CREATE TABLE t(k INT); INSERT INTO t VALUES(1); CREATE TEMP TABLE t(k INT); "
+                        <> "CREATE TEMP TRIGGER tr AFTER INSERT ON x BEGIN UPDATE t SET k=7; END; ALTER TABLE main.t RENAME TO u; "
+            (_, idle, _, _) <- parseAndSlice SQLite (prefix <> "SELECT k FROM u;") 7
+            assertBool "idle trigger" (not (graphHasGlobalBarrier idle))
+            let sql = prefix <> "INSERT INTO x VALUES(1); SELECT k FROM u;"
+            (_, fired, _, sliced) <- parseAndSlice SQLite sql 8
+            assertBool "ambiguous rewrite" (graphHasGlobalBarrier fired)
+            assertEqual "actual rewritten target" [[Number 7]] =<< execSqliteOrFail sql
+            assertEqual "protected slice" [[Number 7]] =<< execSqliteOrFail sliced
+        , testCase "SQLite TEMP trigger follows a rename even if the new name is shadowed" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE x(k INT); CREATE TABLE t(k INT);"
+                        , "CREATE TEMP TRIGGER tr AFTER INSERT ON x BEGIN UPDATE t SET k=7; END;"
+                        , "ALTER TABLE t RENAME TO u;"
+                        , "CREATE TEMP TABLE u(k INT); INSERT INTO u VALUES(2);"
+                        , "INSERT INTO x VALUES(8); SELECT k FROM temp.u;"
+                        ]
+            (parsed, graph, deps, cut) <- parseAndSlice SQLite sql 8
+            validateSqliteTrigger parsed graph
+            assertBool "rewrite retained" (IntSet.member 4 deps)
+            assertEqual "original" [[Number 7]] =<< execSqliteOrFail sql
+            assertEqual "slice" [[Number 7]] =<< execSqliteOrFail cut
+        , testCase "SQLite TEMP trigger keeps column rewrites before a shadow supplies the table" $ do
+            let check action query expected = do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE x(k INT); CREATE TABLE t(k INT);"
+                                , "CREATE TEMP TRIGGER tr AFTER INSERT ON x " <> action <> " END;"
+                                , "ALTER TABLE t RENAME COLUMN k TO v;"
+                                , "CREATE TEMP TABLE t(v INT); INSERT INTO t VALUES(2);"
+                                , "INSERT INTO x VALUES(8);"
+                                , query
+                                ]
+                    (parsed, graph, deps, cut) <- parseAndSlice SQLite sql 8
+                    validateSqliteTrigger parsed graph
+                    assertBool "column rewrite retained" (IntSet.member 4 deps)
+                    assertEqual "original" expected =<< execSqliteOrFail sql
+                    assertEqual "slice" expected =<< execSqliteOrFail cut
+            check "BEGIN UPDATE t SET k=7;" "SELECT v FROM temp.t;" [[Number 7]]
+            check
+                "BEGIN INSERT INTO t(k) VALUES(NEW.k);"
+                "SELECT v FROM temp.t ORDER BY v;"
+                [[Number 2], [Number 8]]
+            check "BEGIN UPDATE x SET k=(SELECT k FROM t);" "SELECT k FROM x;" [[Number 2]]
+            check "WHEN (SELECT k FROM t)=2 BEGIN UPDATE x SET k=7;" "SELECT k FROM x;" [[Number 7]]
+        , testCase "SQLite TEMP trigger cannot have a qualified name" $ do
+            forM_ ["main.tr", "temp.tr"] $ \name -> do
+                let sql = "CREATE TEMP TRIGGER " <> name <> " AFTER INSERT ON x BEGIN UPDATE t SET k=7; END;"
+                (parsed, _, _, _) <- parseAndSlice SQLite sql 1
+                assertBool
+                    "TEMP and schema qualifier conflict"
+                    (any ((/= Nothing) . unitParseError) (parsedUnits parsed))
+        , testCase "SQLite renaming a temporary shadow can rewrite a trigger's ON clause" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE x(k INT); CREATE TABLE t(k INT); INSERT INTO t VALUES(1);"
+                        , "CREATE TEMP TRIGGER tr AFTER INSERT ON x BEGIN UPDATE t SET k=7; END;"
+                        , "CREATE TEMP TABLE x(k INT); ALTER TABLE temp.x RENAME TO y;"
+                        , "INSERT INTO main.x VALUES(8); SELECT k FROM t;"
+                        ]
+            (_, graph, _, sliced) <- parseAndSlice SQLite sql 8
+            assertBool "attachment is ambiguous" (graphHasGlobalBarrier graph)
+            original <- execSqliteOrFail sql
+            assertEqual "protected slice" original =<< execSqliteOrFail sliced
         , testCase "SQLite DROP TRIGGER prevents a second firing after a retained write" $ do
             let sql =
                     BSC.unlines

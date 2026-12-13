@@ -215,6 +215,8 @@ data TriggerState = TriggerState
     , triggerStateEvents :: ![TriggerEvent]
     , triggerStateWhenReads :: ![ReadFact]
     , triggerStateBody :: !TriggerBody
+    , triggerRewrites :: !(Set StatementId)
+    -- ^ Renames can redirect bare references independently of the final target.
     , triggerRestoredBy :: !(Maybe StatementId)
     }
     deriving (Eq, Show)
