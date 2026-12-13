@@ -101,7 +101,7 @@ data TriggerKey
     | TableTriggerKey !RelationKey !Ident
     deriving (Eq, Ord, Show)
 
-{- | Indexes, triggers, sequences and schemas can share a spelling but have different
+{- | Indexes, triggers, sequences, types and schemas can share a spelling but have different
 lookup rules. Use their resolved keys, not the unqualified name.
 -}
 data OwnedKey
@@ -109,6 +109,7 @@ data OwnedKey
     | OwnedTrigger !TriggerKey
     | OwnedSequence !SequenceKey
     | OwnedSchema !Name
+    | OwnedType !Name
     deriving (Eq, Ord, Show)
 
 recordOwnedRelease :: StatementId -> OwnedKey -> Catalog -> Catalog
@@ -280,6 +281,8 @@ data TypeState = TypeState
     , typeStateRestoredBy :: !(Maybe StatementId)
     , typeStateDepTypes :: !(Set Name)
     , typeStateDepDomains :: !(Set Name)
+    , typeStateDetached :: !(Set StatementId)
+    -- ^ Releases required by DROP RESTRICT, not by ordinary type reads.
     }
     deriving (Eq, Show)
 
@@ -290,6 +293,8 @@ data DomainState = DomainState
     , domainStateRestoredBy :: !(Maybe StatementId)
     , domainStateDepTypes :: !(Set Name)
     , domainStateDepDomains :: !(Set Name)
+    , domainStateDetached :: !(Set StatementId)
+    -- ^ Releases required by DROP RESTRICT, not by ordinary type reads.
     }
     deriving (Eq, Show)
 

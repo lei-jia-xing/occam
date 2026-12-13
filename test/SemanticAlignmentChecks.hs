@@ -113,6 +113,50 @@ tests =
         , mysqlFamilyExecutableCommentTests
         , mysqlFamilyTriggerHeaderTests
         , mysqlFamilyPipesModeTests
+        , testCase "RESTRICT schema release excludes the owner but not its children" $ do
+            forM_ [PostgreSQL, DuckDB] $ \dialect -> do
+                let check sql expected = do
+                        (_, graph, deps, _) <- parseAndSlice dialect (BSC.unlines sql) (length sql)
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                        assertEqual "the actual schema generation is retained" expected (IntSet.toList deps)
+                check
+                    [ "CREATE SCHEMA s;"
+                    , "DROP SCHEMA s;"
+                    , "CREATE SCHEMA s;"
+                    , "CREATE TABLE s.t(i INT);"
+                    , "SELECT i FROM s.t;"
+                    ]
+                    [1 .. 5]
+                check ["CREATE SCHEMA s;", "CREATE TABLE s.t(i INT);", "DROP SCHEMA s RESTRICT;"] [1, 2, 3]
+                check
+                    [ "CREATE SCHEMA s;"
+                    , "CREATE TABLE s.t(i INT);"
+                    , "INSERT INTO s.t VALUES (3);"
+                    , "CREATE TABLE observed(k INT);"
+                    , "INSERT INTO observed SELECT i FROM s.t;"
+                    , "DROP TABLE s.t;"
+                    , "DROP SCHEMA s;"
+                    , "CREATE SCHEMA s;"
+                    , "CREATE TABLE s.v(i INT);"
+                    , "INSERT INTO s.v VALUES (11);"
+                    , "SELECT k,i FROM observed,s.v;"
+                    ]
+                    [1 .. 11]
+                check
+                    [ "CREATE SCHEMA s;"
+                    , "CREATE TABLE observed(k VARCHAR);"
+                    , "CREATE TYPE s.q AS ENUM('3');"
+                    , "CREATE TABLE other(i s.q);"
+                    , "INSERT INTO other VALUES('3');"
+                    , "INSERT INTO observed SELECT CAST(i AS VARCHAR) FROM other;"
+                    , "DROP TABLE other;"
+                    , "DROP TYPE s.q;"
+                    , "DROP SCHEMA s;"
+                    , "CREATE SCHEMA s;"
+                    , "CREATE TABLE s.t(i INT);"
+                    , "SELECT k FROM observed,s.t;"
+                    ]
+                    [1 .. 12]
         , testCase "a schema release precedes conditional same-name recreation" $ do
             forM_
                 [ (PostgreSQL, "SCHEMA", " CASCADE")
