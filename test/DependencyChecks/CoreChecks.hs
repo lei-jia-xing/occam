@@ -200,6 +200,46 @@ checks =
         assertBool
             "both CTE definitions remain dependencies"
             (has (StatementId 2) deps && has (StatementId 3) deps)
+    , testCase "DuckDB bare niladic spellings can resolve to a column" $ do
+        forM_ ["current_date", "current_timestamp", "localtime", "current_catalog", "session_user"] $ \name ->
+            forM_
+                [ ["SELECT k," <> name <> " FROM t;"]
+                , ["SELECT k FROM t WHERE " <> name <> ">5;"]
+                , ["UPDATE t SET k=" <> name <> "+1;", "SELECT k FROM t;"]
+                ]
+                $ \query -> do
+                    let stmts =
+                            [ "CREATE TABLE t(k INT,\"" <> name <> "\" INT,spare INT);"
+                            , "INSERT INTO t VALUES(1,2,3);"
+                            , "UPDATE t SET \"" <> name <> "\"=11;"
+                            , "UPDATE t SET spare=12;"
+                            ]
+                                ++ query
+                    graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                    let deps = backwardSlice (StatementId (length stmts)) graph
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertBool (show (name, query)) (has (StatementId 3) deps)
+                    assertBool "unrelated column is still removable" (not (has (StatementId 4) deps))
+    , testCase "DuckDB's niladic fallback does not read an unrelated column" $ do
+        graph <-
+            analyzeParsed DuckDB $
+                BSC.unlines
+                    [ "CREATE TABLE t(k INT,spare INT);"
+                    , "INSERT INTO t VALUES(1,2);"
+                    , "UPDATE t SET spare=11;"
+                    , "CREATE VIEW v AS SELECT k,spare FROM t;"
+                    , "SELECT k,current_catalog FROM v;"
+                    ]
+        assertBool "no matching input" (not (has (StatementId 3) (backwardSlice (StatementId 5) graph)))
+    , testCase "DuckDB niladic names can denote rows, but deferred functions still fence" $ do
+        let setup = "CREATE TABLE t(k INT,v INT); INSERT INTO t VALUES(1,2); UPDATE t SET v=11; "
+        rows <- analyzeParsed DuckDB (setup <> "SELECT k,current_user FROM t AS current_user;")
+        assertBool "alias reads full row" (has (StatementId 3) (backwardSlice (StatementId 4) rows))
+        deferred <-
+            analyzeParsed
+                DuckDB
+                (setup <> "CREATE VIEW v AS SELECT k,current_date AS z FROM t; SELECT k,z FROM v;")
+        assertBool "deferred built-in remains guarded" (graphHasGlobalBarrier deferred)
     , testCase "DROP and CREATE start a fresh table and column generation" $ do
         let sql =
                 BSC.unlines

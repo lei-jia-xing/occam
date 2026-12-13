@@ -86,6 +86,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsIgnoredUserVarSpans = ignoredVarSpans
         , vsSelectIntoCount = 0
         , vsColumns = []
+        , vsNiladicColumns = []
         , vsJoinInputColumnAliases = []
         , vsInsideAssignmentTarget = False
         , vsWholeRows = []

@@ -175,12 +175,18 @@ visitorFieldCandidates :: VisitorState -> [ByteSpan] -> [Core.SourceColumn]
 visitorFieldCandidates st excluded
     | ctxDialect (vsContext st) /= DuckDB = []
     | otherwise =
-        dedupPreserve
+        dedupPreserve $
             [ candidate
             | (parts, scope) <- vsColumns st
             , Just qualifier <- [boundQualifier st relations scope parts]
             , candidate <- duckFieldCandidates st relations scope qualifier
             ]
+                -- An absent niladic name falls back to a built-in, not a
+                -- missing view output that would require all source columns.
+                ++ [ candidate
+                   | (column, scope) <- vsNiladicColumns st
+                   , candidate <- duckFieldCandidates st relations scope [column]
+                   ]
     where
         relations = visitorRelations st excluded
 
@@ -280,9 +286,10 @@ compositeValueRows st
     | otherwise = aliasRows ++ relationRows
     where
         dialect = ctxDialect (vsContext st)
+        columns = vsColumns st ++ [([name], scope) | (name, scope) <- vsNiladicColumns st]
         aliasRows =
             [ WholeRowProjection [name] scope
-            | ([name], scope) <- vsColumns st
+            | ([name], scope) <- columns
             , Just (_, target) <- [resolveAlias name scope (vsAliases st)]
             , case target of
                 AliasRelation _ -> True
@@ -294,7 +301,7 @@ compositeValueRows st
             | (ref, usage) <- visitorRelations st []
             , isNothing (relAlias usage)
             , let tableName = map Core.identText (Core.nameParts (Core.nameRefName ref))
-            , (parts, scope) <- vsColumns st
+            , (parts, scope) <- columns
             , dialect == DuckDB || length parts == 1
             , lastPart parts == lastPart tableName
             , relationVisible (relScope usage) (relFactor usage) scope (vsAliases st)

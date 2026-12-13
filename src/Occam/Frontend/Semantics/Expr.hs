@@ -34,7 +34,7 @@ import Occam.Frontend.Context (
     isVariableIdent,
     unquoteNamePart,
  )
-import Occam.Frontend.Semantics.Builtin (isNiladicBuiltinName)
+import Occam.Frontend.Semantics.Builtin (isUnshadowableNiladic)
 import Occam.Frontend.Semantics.Pure (dedupPreserve, isValuesMarker, typeNameCoreRefs)
 import Occam.Frontend.Span (Located (..))
 import Occam.Parser.Types (SQLDialect (..))
@@ -63,7 +63,7 @@ exprColumns ctx root = reverse (fst (go root ([], Set.empty)))
              in if Set.member ident seen then (acc, seen) else (ident : acc, Set.insert ident seen)
         go expr st = case expr of
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
-                [L _ part] | isNiladicBuiltinName ctx part -> st
+                [L _ part] | isUnshadowableNiladic ctx part -> st
                 L _ first : _ | isVariableIdent first -> st
                 _ -> case reverse parts of
                     L _ lastPart : _ -> addCol lastPart st
@@ -95,7 +95,7 @@ conflictExprColumns ctx root =
                     Nothing -> (col : ord, Map.insert col (not isExcluded) m)
         go expr st = case expr of
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
-                [L _ part] | isNiladicBuiltinName ctx part -> st
+                [L _ part] | isUnshadowableNiladic ctx part -> st
                 L _ first : _ | isVariableIdent first -> st
                 [L _ single] -> record single False st
                 L _ first : _ ->
@@ -125,7 +125,7 @@ duplicateExprColumns ctx root mRowAlias =
                 let depth' = if isValuesMarker fn then valuesDepth + 1 else valuesDepth
                  in foldFunctionCall (go depth') fn st
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
-                [L _ part] | isNiladicBuiltinName ctx part -> st
+                [L _ part] | isUnshadowableNiladic ctx part -> st
                 L _ first : _ | isVariableIdent first -> st
                 [L _ single] -> record single (valuesDepth > 0) st
                 L _ first : _ ->
@@ -147,7 +147,7 @@ collectExprColParts ctx = fmap reverse . go []
     where
         go previous expr = case expr of
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
-                [L _ part] | isNiladicBuiltinName ctx part -> Just acc
+                [L _ part] | isUnshadowableNiladic ctx part -> Just acc
                 L _ first : _ | isVariableIdent first -> Nothing
                 [] -> Nothing
                 _ -> Just (map locValue parts : acc)

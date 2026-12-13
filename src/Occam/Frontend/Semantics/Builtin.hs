@@ -7,6 +7,7 @@ module Occam.Frontend.Semantics.Builtin (
     isPureDeterministicCallInCtx,
     isSpecialFuncPureDeterministic,
     isNiladicBuiltinName,
+    isUnshadowableNiladic,
     isTableGeneratorNameInCtx,
     isExternalIOTableFuncInCtx,
 ) where
@@ -117,6 +118,12 @@ isNiladicBuiltinName :: AnalysisContext -> AST.NamePart -> Bool
 isNiladicBuiltinName ctx part =
     not (AST.namePartQuoted part)
         && isDialectNiladicBuiltin (dialectGrammar (ctxProfile ctx)) (AST.namePartRaw part)
+
+-- DuckDB resolves bare CURRENT_DATE and the other niladic spellings
+-- as columns first. Keep their possible function effects independently:
+-- an unbound spelling still falls back to the built-in.
+isUnshadowableNiladic :: AnalysisContext -> AST.NamePart -> Bool
+isUnshadowableNiladic ctx part = ctxDialect ctx /= DuckDB && isNiladicBuiltinName ctx part
 
 -- | Check whether @name@ designates a pure table-generating built-in function in context.
 isTableGeneratorNameInCtx :: AnalysisContext -> AST.Name -> Bool

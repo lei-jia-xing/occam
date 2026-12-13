@@ -138,6 +138,7 @@ runAnalysisVisitor ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq stmt =
      in st
             { vsRelations = reverse (vsRelations st)
             , vsColumns = reverse (vsColumns st)
+            , vsNiladicColumns = reverse (vsNiladicColumns st)
             , vsWholeRows = reverse (vsWholeRows st)
             , vsUserVars = reverse (vsUserVars st)
             , vsTypeNames = reverse (vsTypeNames st)
@@ -1100,7 +1101,10 @@ visitLocatedExpr (L sp expr) = do
         scopeIdx <- currentAliasScope
         case expr of
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
-                [L _ part] | isNiladicBuiltinName ctx part -> pure ()
+                [L _ part] | isNiladicBuiltinName ctx part ->
+                    when (ctxDialect ctx == DuckDB) do
+                        let column = canonicalIdentText ctx IdentColumn part
+                        modify' (\s -> s {vsNiladicColumns = (column, scopeIdx) : vsNiladicColumns s})
                 L _ first : _ | isVariableIdent first -> pure ()
                 [] -> pure ()
                 _ -> do

@@ -283,7 +283,7 @@ data SourceColumn
         { sourceColumnRelation :: !NameRef
         , sourceColumnName :: !Ident
         }
-    | -- | A possible STRUCT root, not a definite column on this input.
+    | -- | A possible STRUCT root or built-in shadow, not a definite input column.
       FieldCandidate
         { sourceColumnRelation :: !NameRef
         , sourceColumnName :: !Ident
