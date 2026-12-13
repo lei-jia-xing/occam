@@ -314,6 +314,39 @@ checks =
                 assertBool "no global fence" (not (graphHasGlobalBarrier graph))
                 assertBool (show release) (has (StatementId 5) deps)
                 assertBool "unrelated relation" (not (has (StatementId 4) deps))
+    , testCase "PostgreSQL standalone foreign-key indexes release the child on CASCADE" $ do
+        let check target referenced expected = do
+                graph <-
+                    analyzeParsed PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TABLE p(k INT PRIMARY KEY,x INT);"
+                            , "CREATE UNIQUE INDEX ix ON p(x,k);"
+                            , "CREATE UNIQUE INDEX spare ON p(x);"
+                            , "CREATE TABLE c(k INT,x INT," <> referenced <> ");"
+                            , "DROP INDEX " <> target <> " CASCADE;"
+                            , if expected then "INSERT INTO c VALUES(11,2);" else "INSERT INTO c VALUES(NULL,NULL);"
+                            , "SELECT k FROM c;"
+                            ]
+                let deps = backwardSlice (StatementId 7) graph
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual "only the matching support matters" expected (has (StatementId 5) deps)
+        check "ix" "FOREIGN KEY(k,x) REFERENCES p(k,x)" True
+        check "spare" "FOREIGN KEY(k,x) REFERENCES p(k,x)" False
+        check "ix" "FOREIGN KEY(k) REFERENCES p" False
+    , testCase "PostgreSQL disputed foreign-key support does not pick an arbitrary key" $ do
+        forM_ ["DROP INDEX ix CASCADE;", "ALTER TABLE p DROP CONSTRAINT uq CASCADE;", "DROP INDEX ix;"] $ \remove -> do
+            graph <-
+                analyzeParsed PostgreSQL $
+                    BSC.unlines
+                        [ "CREATE TABLE p(k INT);"
+                        , "CREATE UNIQUE INDEX ix ON p(k);"
+                        , "ALTER TABLE p ADD CONSTRAINT uq UNIQUE(k);"
+                        , "CREATE TABLE c(k INT REFERENCES p(k) ON DELETE CASCADE);"
+                        , remove
+                        , "DELETE FROM p;"
+                        , "SELECT k FROM c;"
+                        ]
+            assertBool (show remove) (graphHasGlobalBarrier graph)
     , testCase "PostgreSQL detached ALTER references can retain the old parent" $ do
         forM_
             [ "ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY(k) REFERENCES p(k);"
