@@ -334,14 +334,15 @@ relationTypeDomainDeps catalog relation = typeDomainDeps catalog typeNames domai
         typeNames = relTableTypes relation `Set.union` Set.unions (Map.elems (relColumnTypes relation))
         domainNames = relTableDomains relation `Set.union` Set.unions (Map.elems (relColumnDomains relation))
 
--- | Dependency edges for all triggers currently attached to @relation@.
+-- | Keep both the triggers attached at this write and earlier detachments.
 relationTriggerDeps :: Catalog -> RelationState -> Set StatementId
 relationTriggerDeps catalog relation =
-    Set.unions
-        [ Set.fromList (catMaybes [triggerDefinition trigger, triggerRestoredBy trigger])
-        | key <- Set.toList (relTriggers relation)
-        , Just trigger <- [Map.lookup key (catalogTriggers catalog)]
-        ]
+    maybe Set.empty Set.singleton (relLastTriggerDrop relation)
+        `Set.union` Set.unions
+            [ Set.fromList (catMaybes [triggerDefinition trigger, triggerRestoredBy trigger])
+            | key <- Set.toList (relTriggers relation)
+            , Just trigger <- [Map.lookup key (catalogTriggers catalog)]
+            ]
 
 -- | Partition and inheritance children of a parent relation.
 childrenOf :: SessionState -> Catalog -> RelationKey -> [RelationKey]
