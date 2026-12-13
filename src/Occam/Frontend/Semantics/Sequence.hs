@@ -343,23 +343,14 @@ visitQuerySeq ctx q st0 =
                 (\acc (L s e) -> visitExprSeq ctx s e acc)
                 st2
                 (AST.queryOrderExpressions q)
-        st4 = maybe st3 (\(L _ lim) -> visitLimitSeq lim st3) (AST.queryLimit q)
-        st4b = maybe st4 (\(L _ lb) -> visitLimitBySeq lb st4) (AST.queryLimitBy q)
-        st5 = maybe st4b (flip visitOffsetSeq st4b . locValue) (AST.queryOffset q)
-        st6 = maybe st5 (\(L _ f) -> visitFetchSeq f st5) (AST.queryFetch q)
+        st4 = foldl' (\acc (L s e) -> visitExprSeq ctx s e acc) st3 (AST.queryLimitExpressions q)
      in maybe
-            st6
-            ( foldl' (\acc (L _ si) -> let L s e = AST.settingValue si in visitExprSeq ctx s e acc) st6
+            st4
+            ( foldl' (\acc (L _ si) -> let L s e = AST.settingValue si in visitExprSeq ctx s e acc) st4
                 . locValue
             )
             (AST.querySettings q)
     where
-        visitOffsetSeq off acc = case AST.offsetCount off of
-            L s e -> visitExprSeq ctx s e acc
-        visitLimitBySeq lb acc =
-            let a1 = visitLimitSeq (locValue (AST.limitByLimit lb)) acc
-                a2 = maybe a1 (flip visitOffsetSeq a1 . locValue) (AST.limitByOffset lb)
-             in foldl' (\a (L s e) -> visitExprSeq ctx s e a) a2 (AST.limitByExprs lb)
         visitWithSeq w =
             foldl'
                 (\acc (L _ cte) -> visitCteBodySeq (locValue (AST.cteBody cte)) acc)
@@ -374,10 +365,6 @@ visitQuerySeq ctx q st0 =
             AST.QueryBodyValues rows -> foldl' (foldl' (\a (L s e) -> visitExprSeq ctx s e a)) acc rows
             AST.QueryBodyTable _ _ -> acc
             AST.QueryBodyParen (L _ iq) -> visitQuerySeq ctx iq acc
-        visitLimitSeq lim acc =
-            let a1 = let L s e = AST.limitFirst lim in visitExprSeq ctx s e acc
-             in maybe a1 (\(L s e) -> visitExprSeq ctx s e a1) (AST.limitSecond lim)
-        visitFetchSeq f acc = maybe acc (\(L s e) -> visitExprSeq ctx s e acc) (AST.fetchCount f)
         visitSelectCoreSeq sc acc =
             let a1 = case AST.selectQuantifier sc of
                     AST.SelectDistinctOn exprs -> foldl' (\a (L s e) -> visitExprSeq ctx s e a) acc exprs

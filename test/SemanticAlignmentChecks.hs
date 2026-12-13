@@ -93,7 +93,8 @@ tests :: TestTree
 tests =
     testGroup
         "Multi-engine semantic alignment"
-        [ viewKeyTests
+        [ viewBoundTests
+        , viewKeyTests
         , sqliteSemanticTests
         , postgresSemanticTests
         , postgresRowsFromModelTests
@@ -338,6 +339,42 @@ windowFrameExclusionNativeTest dialect execute =
     where
         rules = [("CURRENT ROW", [2, 2, 2]), ("GROUP", [1, 1, 2]), ("TIES", [2, 2, 3]), ("NO OTHERS", [3, 3, 3])]
         rows = map (pure . Number)
+
+viewBoundTests :: TestTree
+viewBoundTests =
+    testCase "a view can read a different relation just to choose a page" $
+        forM_ [SQLite, DuckDB, PostgreSQL, ClickHouse] $ \dialect -> do
+            let ch = dialect == ClickHouse
+                create name fields = "CREATE TABLE " <> name <> "(" <> fields <> ")" <> (if ch then " ENGINE=Memory;" else ";")
+                bound = if ch then "CAST((SELECT n FROM cap) AS UInt64)" else "(SELECT n FROM cap)"
+                cases =
+                    [("LIMIT " <> bound, [1, 2]), ("LIMIT 1 OFFSET " <> bound, [3])]
+                        ++ [("FETCH FIRST " <> bound <> " ROWS ONLY", [1, 2]) | dialect `elem` [DuckDB, PostgreSQL]]
+                change col =
+                    if ch
+                        then "ALTER TABLE cap UPDATE " <> col <> "=2 WHERE n>0 SETTINGS mutations_sync=2;"
+                        else "UPDATE cap SET " <> col <> "=2 WHERE n>0;"
+            forM_ cases $ \(clause, expected) -> do
+                let sql =
+                        BSC.unlines
+                            [ create "t" (if ch then "a Int32" else "a INT")
+                            , "INSERT INTO t VALUES(1),(2),(3);"
+                            , create "cap" (if ch then "n Int32,unused Int32" else "n INT,unused INT")
+                            , "INSERT INTO cap VALUES(1,0);"
+                            , "CREATE VIEW v AS SELECT a FROM t ORDER BY a " <> clause <> ";"
+                            , change "n"
+                            , change "unused"
+                            , "SELECT a FROM v ORDER BY a;"
+                            ]
+                (_, graph, deps, sliced) <- parseAndSlice dialect sql 8
+                assertBool (show dialect ++ ": " ++ BSC.unpack clause) (IntSet.member 6 deps)
+                assertBool
+                    "no unrelated update or global fence"
+                    (not (graphHasGlobalBarrier graph) && IntSet.notMember 7 deps)
+                when (dialect == SQLite) $
+                    forM_
+                        [sql, sliced]
+                        (assertEqual "returned rows" (map (pure . Number) expected) <=< execSqliteOrFail)
 
 viewKeyTests :: TestTree
 viewKeyTests =

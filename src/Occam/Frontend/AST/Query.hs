@@ -8,6 +8,7 @@ module Occam.Frontend.AST.Query (
     queryOrderingItems,
     queryHasOrderLocale,
     queryOrderExpressions,
+    queryLimitExpressions,
     orderingHasFill,
     queryHasOrderFill,
     WithClause (..),
@@ -158,6 +159,23 @@ queryOrderExpressions = concatMap (orderExpressions . locValue) . queryOrderingI
             orderExpr (locValue (queryOrderKey item))
                 : maybe [] (fillExpressions . locValue) (queryOrderFill item)
         fillExpressions (OrderFill from to step) = catMaybes [from, to, step]
+
+{- | Query pagination inputs in visitor order, including both comma
+operands and the separate per-group limit and keys of LIMIT BY.
+-}
+queryLimitExpressions :: Query -> [Located Expr]
+queryLimitExpressions q =
+    foldMap (limitInputs . locValue) (queryLimit q)
+        ++ foldMap (byInputs . locValue) (queryLimitBy q)
+        ++ offsetInputs (queryOffset q)
+        ++ maybeToList (queryFetch q >>= fetchCount . locValue)
+    where
+        limitInputs lim = limitFirst lim : maybeToList (limitSecond lim)
+        offsetInputs off = maybeToList (offsetCount . locValue <$> off)
+        byInputs lb =
+            limitInputs (locValue (limitByLimit lb))
+                ++ offsetInputs (limitByOffset lb)
+                ++ limitByExprs lb
 
 -- | A locale is a sort modifier rather than an expression dependency.
 queryHasOrderLocale :: Query -> Bool

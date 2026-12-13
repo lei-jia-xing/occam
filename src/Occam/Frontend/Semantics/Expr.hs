@@ -339,19 +339,12 @@ foldQueryExprs step q st0 =
     let s1 = maybe st0 (flip foldWith st0 . locValue) (AST.queryWith q)
         s2 = foldQueryBody (locValue (AST.queryBody q)) s1
         s3 = foldl' (\a (L _ e) -> step e a) s2 (AST.queryOrderExpressions q)
-        s4 = maybe s3 (flip foldLimit s3 . locValue) (AST.queryLimit q)
-        s4b = maybe s4 (flip foldLimitBy s4 . locValue) (AST.queryLimitBy q)
-        s5 = maybe s4b (flip step s4b . locValue . AST.offsetCount . locValue) (AST.queryOffset q)
-        s6 = maybe s5 (maybe s5 (flip step s5 . locValue) . AST.fetchCount . locValue) (AST.queryFetch q)
+        s4 = foldl' (\a (L _ e) -> step e a) s3 (AST.queryLimitExpressions q)
      in maybe
-            s6
-            (foldl' (\a (L _ si) -> step (locValue (AST.settingValue si)) a) s6 . locValue)
+            s4
+            (foldl' (\a (L _ si) -> step (locValue (AST.settingValue si)) a) s4 . locValue)
             (AST.querySettings q)
     where
-        foldLimitBy lb a =
-            let a1 = foldLimit (locValue (AST.limitByLimit lb)) a
-                a2 = maybe a1 (flip step a1 . locValue . AST.offsetCount . locValue) (AST.limitByOffset lb)
-             in foldl' (\acc (L _ e) -> step e acc) a2 (AST.limitByExprs lb)
         foldWith w a =
             foldl' (\acc (L _ cte) -> foldCteBody (locValue (AST.cteBody cte)) acc) a (AST.withCtes w)
         foldCteBody (AST.CteQuery (L _ iq)) a = foldQueryExprs step iq a
@@ -363,9 +356,6 @@ foldQueryExprs step q st0 =
             AST.QueryBodyValues rows -> foldl' (foldl' (\acc (L _ e) -> step e acc)) a rows
             AST.QueryBodyTable _ _ -> a
             AST.QueryBodyParen (L _ iq) -> foldQueryExprs step iq a
-        foldLimit lim a =
-            let a1 = step (locValue (AST.limitFirst lim)) a
-             in maybe a1 (flip step a1 . locValue) (AST.limitSecond lim)
         foldSelectCore sc a =
             let a1 = case AST.selectQuantifier sc of
                     AST.SelectDistinctOn exprs -> foldl' (\acc (L _ e) -> step e acc) a exprs
