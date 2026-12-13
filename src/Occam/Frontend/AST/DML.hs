@@ -1,7 +1,8 @@
 -- | Data manipulation statement syntax nodes.
 module Occam.Frontend.AST.DML (
     InsertStmt (..),
-    InsertOrAction (..),
+    InsertPriority (..),
+    InsertModifier (..),
     InsertColumnOrder (..),
     InsertOverride (..),
     ReturningAlias (..),
@@ -43,7 +44,8 @@ import Occam.Frontend.Span (Located (..))
 -- | INSERT/REPLACE with optional conflict, row alias, and RETURNING clauses.
 data InsertStmt = InsertStmt
     { insertWith :: !(Maybe (Located WithClause))
-    , insertOrAction :: !(Maybe (Located InsertOrAction))
+    , insertPriority :: !(Maybe (Located InsertPriority))
+    , insertModifier :: !(Maybe (Located InsertModifier))
     , insertTable :: !(Located Name)
     , insertPartitions :: ![Located NamePart]
     , insertAlias :: !(Maybe (Located Alias))
@@ -73,11 +75,16 @@ data InsertOverride = InsertOverrideSystem | InsertOverrideUser
 data ReturningAlias = ReturningOld !(Located NamePart) | ReturningNew !(Located NamePart)
     deriving (Eq, Show)
 
--- | SQLite or DuckDB @INSERT OR <action>@, retaining the spelling, not the effect.
-data InsertOrAction
+-- | MySQL-family priority changes scheduling, not the single-session row effects.
+data InsertPriority = InsertLowPriority | InsertHighPriority
+    deriving (Eq, Ord, Show)
+
+-- | Preserve @INSERT IGNORE@ separately from @INSERT OR IGNORE@.
+data InsertModifier
     = InsertOrRollback
     | InsertOrAbort
     | InsertOrFail
+    | InsertIgnore
     | InsertOrIgnore
     | InsertOrReplace
     deriving (Eq, Ord, Show)

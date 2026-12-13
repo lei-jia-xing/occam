@@ -349,10 +349,13 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   The forms cannot be combined or extended by a trailing key after the
   prefix call. Query-level `ORDER BY` (including grouping indicators) and
   `LIMIT` remain available. This does not enable `CUBE` or `WITH TOTALS`.
-- DML: INSERT/REPLACE with `ON DUPLICATE KEY UPDATE` (including
+- DML: INSERT with optional `IGNORE` and `ON DUPLICATE KEY UPDATE` (including
   `INSERT ... VALUES ROW(...)`), multi-table UPDATE/DELETE (`ORDER BY` /
   `LIMIT` / `RETURNING` rejected on multi-table `DELETE`), `RETURNING` is
   rejected.
+- MySQL and MariaDB accept `INSERT [LOW_PRIORITY | HIGH_PRIORITY] [IGNORE] [INTO]`
+  and `REPLACE [LOW_PRIORITY] [INTO]`. Priority affects scheduling, not
+  single-session dependencies. `DELAYED` remains unsupported.
 - MySQL-family UPDATE/DELETE take a count-only `LIMIT` where the clause is
   allowed. The count can be an unsigned integer, prepared-statement `?`, or
   a stored-routine variable (also a local row-variable field in MariaDB).
@@ -564,7 +567,7 @@ are not silently re-emitted as opaque bodies unless listed as opaque.
   option combinations outside the AST fields (`VACUUM (...)` options and
   `ALTER TABLE/VIEW ... OWNER TO` / `SET LOGGED` / `DISABLE TRIGGER` /
   row-level security are parsed).
-- MySQL/MariaDB: `INSERT IGNORE`, `LOAD DATA`, `HANDLER`, `CREATE/DROP EVENT`,
+- MySQL/MariaDB: `LOAD DATA`, `HANDLER`, `CREATE/DROP EVENT`,
   `CREATE/DROP SPATIAL`, `CHECK TABLE`, and multi-option `SHOW` forms beyond
   `ShowStmt`. `RETURNING` is rejected for MySQL and supported for MariaDB.
 - SQLite: trigger bodies are parsed as statements only inside `BEGIN ... END`;

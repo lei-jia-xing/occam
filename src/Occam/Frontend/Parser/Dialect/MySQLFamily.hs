@@ -117,6 +117,7 @@ mysqlFamilyGrammar =
                 , -- MySQL 8.4 and MariaDB 13.1.2 share this placement.
                   -- INSERT/REPLACE may instead begin their source query with WITH.
                   dmlLeadingWith = Set.fromList [WithUpdate, WithDelete]
+                , dmlInsertModifierStyle = MySQLInsertModifiers
                 , dmlInsertPartition = Native
                 , dmlOnDuplicateKey = Native
                 , dmlUpdateOrderLimit = Native

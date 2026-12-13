@@ -141,7 +141,9 @@ deriving instance Data InsertStmt
 deriving instance Data InsertColumnOrder
 deriving instance Data InsertOverride
 deriving instance Data ReturningAlias
-deriving instance Data InsertOrAction
+deriving instance Data InsertPriority
+
+deriving instance Data InsertModifier
 deriving instance Data InsertSource
 deriving instance Data InsertValuesKeyword
 deriving instance Data OnConflictClause

@@ -41,7 +41,7 @@ module Occam.Parser.Grammar (
     TableSampleStyle (..),
     SetOperationStyle (..),
     DmlLimitStyle (..),
-    InsertOrStyle (..),
+    InsertModifierStyle (..),
     AssignmentTargetStyle (..),
     WithDml (..),
     UpdateDeleteStyle (..),
@@ -540,10 +540,8 @@ data QueryGrammar = QueryGrammar
     }
     deriving (Eq, Ord, Show)
 
-{- | SQLite conflict policies and DuckDB's two UPSERT shorthands differ
-in both the allowed actions and whether ON CONFLICT can follow.
--}
-data InsertOrStyle = NoInsertOr | SQLiteInsertOr | DuckDBInsertOr
+-- | Leading INSERT modifiers differ in spelling and allowed conflict clauses.
+data InsertModifierStyle = NoInsertModifier | SQLiteInsertOr | DuckDBInsertOr | MySQLInsertModifiers
     deriving (Eq, Ord, Show)
 
 -- | LIMIT operand syntax, where UPDATE or DELETE permits the clause.
@@ -582,7 +580,7 @@ Upstream source: REL_18_0 gram.y#L12239,#L12427,#L12497,#L12573; mysql-8.4.11 sq
 data DmlGrammar = DmlGrammar
     { dmlReplace :: !Support
     , dmlLeadingWith :: !(Set WithDml)
-    , dmlInsertOrStyle :: !InsertOrStyle
+    , dmlInsertModifierStyle :: !InsertModifierStyle
     , dmlInsertDefaultValues :: !Support
     , dmlInsertEmptyLists :: !Support
     , dmlInsertSet :: !Support
@@ -1238,7 +1236,7 @@ defaultBaseGrammar =
             DmlGrammar
                 { dmlReplace = Unsupported
                 , dmlLeadingWith = Set.fromList [WithInsert, WithUpdate, WithDelete]
-                , dmlInsertOrStyle = NoInsertOr
+                , dmlInsertModifierStyle = NoInsertModifier
                 , dmlInsertDefaultValues = Unsupported
                 , dmlInsertEmptyLists = Unsupported
                 , dmlInsertSet = Unsupported

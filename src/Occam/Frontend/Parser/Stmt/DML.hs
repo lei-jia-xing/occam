@@ -17,7 +17,7 @@ module Occam.Frontend.Parser.Stmt.DML (
     parseUse,
 ) where
 
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Data.ByteString.Char8 qualified as BSC
@@ -40,36 +40,54 @@ import Occam.Parser.Grammar (
     DmlGrammar (..),
     DmlLimitStyle (..),
     GrammarProfile (..),
-    InsertOrStyle (..),
+    InsertModifierStyle (..),
     QueryGrammar (..),
     UpdateDeleteStyle (..),
     ValuesRowStyle (..),
  )
 
+-- Parse before optional INTO, or INSERT IGNORE t would bind IGNORE
+-- as the table and t as its alias. Keep DELAYED outside this synchronous path.
+parseMySQLInsertModifiers ::
+    Bool -> P (Maybe (Located InsertPriority), Maybe (Located InsertModifier))
+parseMySQLInsertModifiers isReplace = do
+    priority <- evalContT do
+        onWordTok "LOW_PRIORITY" \tok -> pure (Just (L (locSpan tok) InsertLowPriority))
+        unless isReplace $
+            onWordTok "HIGH_PRIORITY" \tok -> pure (Just (L (locSpan tok) InsertHighPriority))
+        onWordTok "DELAYED" \tok -> throwParse ParseUnsupported (locSpan tok) "DELAYED write"
+        lift (pure Nothing)
+    ignore <-
+        if isReplace then pure Nothing else whenWordTok "IGNORE" \tok -> pure (L (locSpan tok) InsertIgnore)
+    next <- currentHeadWord
+    when (maybe False (wordIn ["LOW_PRIORITY", "HIGH_PRIORITY", "DELAYED", "IGNORE", "OR"]) next) $
+        unexpectedHere "unexpected INSERT or REPLACE modifier"
+    pure (priority, ignore)
+
+parseInsertOr :: InsertModifierStyle -> P (Maybe (Located InsertModifier))
+parseInsertOr style = whenWordTok "OR" \orTok -> do
+    when (style == NoInsertModifier) $
+        throwParse ParseUnsupported (locSpan orTok) "INSERT OR is not supported by this dialect"
+    action <- evalContT do
+        onWord "IGNORE" (pure InsertOrIgnore)
+        onWord "REPLACE" (pure InsertOrReplace)
+        when (style == DuckDBInsertOr) $
+            lift (unexpectedHere "expected IGNORE or REPLACE after INSERT OR")
+        onWord "ROLLBACK" (pure InsertOrRollback)
+        onWord "ABORT" (pure InsertOrAbort)
+        onWord "FAIL" (pure InsertOrFail)
+        lift (unexpectedHere "expected ABORT, FAIL, IGNORE, REPLACE, or ROLLBACK after INSERT OR")
+    locatedSpanning (locSpan orTok) action
+
 -- | Parse INSERT or REPLACE after the optional WITH clause, using @start@ for its full span.
 parseInsertFrom :: Bool -> ByteSpan -> Maybe (Located WithClause) -> P (Located InsertStmt)
 parseInsertFrom isReplace start mWith = do
-    orStyle <- asksGrammar (dmlInsertOrStyle . gramDml)
-    orAction <-
-        if isReplace
-            then do
-                _ <- expectWordCI "REPLACE"
-                pure Nothing
-            else do
-                _ <- expectWordCI "INSERT"
-                whenWordTok "OR" \orTok -> do
-                    when (orStyle == NoInsertOr) $
-                        throwParse ParseUnsupported (locSpan orTok) "INSERT OR is not supported by this dialect"
-                    action <- evalContT do
-                        onWord "IGNORE" (pure InsertOrIgnore)
-                        onWord "REPLACE" (pure InsertOrReplace)
-                        when (orStyle == DuckDBInsertOr) $
-                            lift (unexpectedHere "expected IGNORE or REPLACE after INSERT OR")
-                        onWord "ROLLBACK" (pure InsertOrRollback)
-                        onWord "ABORT" (pure InsertOrAbort)
-                        onWord "FAIL" (pure InsertOrFail)
-                        lift (unexpectedHere "expected ABORT, FAIL, IGNORE, REPLACE, or ROLLBACK after INSERT OR")
-                    locatedSpanning (locSpan orTok) action
+    style <- asksGrammar (dmlInsertModifierStyle . gramDml)
+    _ <- expectWordCI (if isReplace then "REPLACE" else "INSERT")
+    (priority, modifier) <- case style of
+        MySQLInsertModifiers -> parseMySQLInsertModifiers isReplace
+        _ | isReplace -> pure (Nothing, Nothing)
+        _ -> (,) Nothing <$> parseInsertOr style
     requiresInto <- asksGrammar (dmlInsertRequireInto . gramDml)
     if requiresInto then void (expectWordCI "INTO") else void (matchWordCI "INTO")
     table <- parseName
@@ -148,7 +166,7 @@ parseInsertFrom isReplace start mWith = do
     (onConflictClause, onDuplicateClause) <-
         fromMaybe ([], Nothing) <$> whenWordTok "ON" \tok -> evalContT do
             onWord "CONFLICT" do
-                when (orStyle == DuckDBInsertOr && isJust orAction) $
+                when (style == DuckDBInsertOr && isJust modifier) $
                     throwParse ParseUnexpectedToken (locSpan tok) "DuckDB INSERT OR cannot also specify ON CONFLICT"
                 _ <- requireSupport (dmlOnConflict . gramDml) (locSpan tok) "ON CONFLICT"
                 clause <- parseOnConflictClause (locSpan tok)
@@ -165,7 +183,8 @@ parseInsertFrom isReplace start mWith = do
         start
         InsertStmt
             { insertWith = mWith
-            , insertOrAction = orAction
+            , insertPriority = priority
+            , insertModifier = modifier
             , insertTable = table
             , insertPartitions = partitions
             , insertAlias = alias
