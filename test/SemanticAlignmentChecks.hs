@@ -1840,6 +1840,63 @@ sqliteSemanticTests =
                     , ("STRICT and WITHOUT ROWID", "(k INTEGER PRIMARY KEY) STRICT, WITHOUT ROWID", ["k"], [True])
                     ]
             ]
+        , testCase "SQLite declared IGNORE probes the live key without reading spare columns" $
+            forM_ ["k INT CONSTRAINT uq UNIQUE", "k INT, g INT AS (k+1) UNIQUE"] \key -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(" <> key <> " ON CONFLICT IGNORE,p INT,spare INT);"
+                            , "INSERT INTO t(k,p) VALUES(1,2);"
+                            , "UPDATE t SET k=42;"
+                            , "UPDATE t SET spare=9;"
+                            , "INSERT INTO t(k,p) VALUES(42,7);"
+                            , "SELECT p FROM t;"
+                            ]
+                (_, graph, deps, cut) <- parseAndSlice SQLite sql 6
+                assertBool "no fence" (not (graphHasGlobalBarrier graph))
+                assertEqual "only the key input matters" (IntSet.fromList [1, 2, 3, 5, 6]) deps
+                forM_ [sql, cut] (assertEqual "duplicate skipped" [[Number 2]] <=< execSqliteOrFail)
+        , testCase "SQLite declared IGNORE can skip an unfiltered overwrite" $
+            forM_ [("UNIQUE", "1"), ("NOT NULL", "NULL")] \(constraint, value) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT " <> constraint <> " ON CONFLICT IGNORE,p INT);"
+                            , "INSERT INTO t VALUES(1,2),(3,4);"
+                            , "UPDATE t SET p=8;"
+                            , "UPDATE t SET k=" <> value <> ",p=9;"
+                            , "SELECT p FROM t ORDER BY p;"
+                            ]
+                (_, graph, deps, cut) <- parseAndSlice SQLite sql 5
+                assertBool "no fence" (not (graphHasGlobalBarrier graph))
+                assertBool "possible skipped assignment" (IntSet.member 3 deps)
+                let expected = [[Number 8], [Number (if constraint == "UNIQUE" then 9 else 8)]]
+                forM_ [sql, cut] (assertEqual "old value survives" expected <=< execSqliteOrFail)
+        , testCase "SQLite declared REPLACE can delete a conflicting row on INSERT or UPDATE" $
+            forM_
+                [ ("INSERT INTO t VALUES(1,7);", True)
+                , ("UPDATE t SET k=1 WHERE k=2;", True)
+                , ("INSERT OR IGNORE INTO t VALUES(1,7);", False)
+                , ("INSERT INTO t VALUES(1,7) ON CONFLICT DO NOTHING;", False)
+                , ("INSERT INTO t VALUES(1,7) ON CONFLICT DO UPDATE SET p=7;", False)
+                , ("UPDATE OR IGNORE t SET k=1 WHERE k=2;", False)
+                ]
+                \(stmt, replaces) -> do
+                    let sql =
+                            BSC.unlines
+                                [ "PRAGMA foreign_keys=ON;"
+                                , "CREATE TABLE t(old INT PRIMARY KEY ON CONFLICT REPLACE,p INT);"
+                                , "ALTER TABLE t RENAME COLUMN old TO k;"
+                                , "CREATE TABLE c(v REFERENCES t(k) ON DELETE CASCADE);"
+                                , "INSERT INTO t VALUES(1,2),(2,3);"
+                                , "INSERT INTO c VALUES(1);"
+                                , stmt
+                                , "SELECT v FROM c;"
+                                ]
+                    (parsed, graph, deps, cut) <- parseAndSlice SQLite sql 8
+                    let cascades = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
+                    assertBool "no fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "possible FK action" replaces (Map.member (StatementId 7) cascades)
+                    assertEqual "only a possible replacement affects c" replaces (IntSet.member 7 deps)
+                    forM_ [sql, cut] (assertEqual "child rows" [[Number 1] | not replaces] <=< execSqliteOrFail)
         , testCase "SQLite REPLACE and INSERT OR REPLACE keep their implicit cascade" $ do
             forM_ ["REPLACE", "INSERT OR REPLACE"] \command -> do
                 let sql =

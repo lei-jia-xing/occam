@@ -14,6 +14,8 @@ module Occam.Core.Schema (
     IndexRole (..),
     IndexSchemaPlacement (..),
     Constraint (..),
+    ColumnConflictEffect (..),
+    usesDeclaredConflicts,
     ForeignKey (..),
     ForeignKeyParentBinding (..),
     ReferentialAction (..),
@@ -152,7 +154,13 @@ data Constraint
     | CheckConstraint !(Maybe Ident) ![Ident] !ConstraintValidity
     | IndexConstraint !(Maybe Ident) ![Ident] !IndexUniqueness
     | UsingIndexConstraint !(Maybe Ident) !Ident !IndexRole !IndexSchemaPlacement
+    | -- | An independent non-error effect of a SQLite column constraint.
+      ColumnConflictConstraint !Ident !ColumnConflictEffect
     | OtherConstraint !(Maybe Ident)
+    deriving (Eq, Show)
+
+-- | NOT NULL ... REPLACE substitutes a default, never deletes a row.
+data ColumnConflictEffect = SkipNull | SkipDuplicate | ReplaceDuplicate
     deriving (Eq, Show)
 
 -- | Foreign-key relationship linking child columns on a table to parent columns.
@@ -342,6 +350,8 @@ data UpdateScope
     | UpdateFilteredRows
     | -- | Rows can be skipped after evaluating SQLite constraints.
       UpdateSqliteIgnoreRows
+    | -- | SQLite UPSERT's DO UPDATE arm always uses ABORT.
+      UpdateSqliteUpsertRows
     deriving (Eq, Ord, Show)
 
 -- | Scope and origin of a deletion.
@@ -477,7 +487,15 @@ newtype SchemaDef = SchemaDef {schemaName :: Name}
     deriving (Eq, Show)
 
 -- | Conflict-handling policy on @INSERT@ or SQLite\/MySQL @REPLACE@ \/ @ON CONFLICT@.
-data ConflictAction = ConflictError | ConflictIgnore | ConflictReplace | ConflictUpdate
+data ConflictAction
+    = ConflictError
+    | ConflictIgnore
+    | ConflictReplace
+    | ConflictUpdate
+    | -- | SQLite OR IGNORE or a targetless DO NOTHING catches all duplicate keys.
+      ConflictExplicitIgnore
+    | ConflictExplicitUpdate
+    | ConflictExplicitError
     deriving (Eq, Ord, Show)
 
 -- | Classification of a table data write (@INSERT@, @UPDATE@, @DELETE@, @MERGE@, @TRUNCATE@).
@@ -488,6 +506,14 @@ data WriteKind
     | MergeWrite
     | TruncateWrite !TruncateBehavior !TruncateIdentity
     deriving (Eq, Show)
+
+{- | An explicit SQLite OR action overrides the declared rule. An UPSERT
+arm, by contrast, may leave a different uniqueness constraint unhandled.
+-}
+usesDeclaredConflicts :: WriteKind -> Bool
+usesDeclaredConflicts (InsertWrite action) = action `elem` [ConflictError, ConflictUpdate, ConflictIgnore]
+usesDeclaredConflicts (UpdateWrite scope) = scope `elem` [UpdateAllRows, UpdateFilteredRows]
+usesDeclaredConflicts _ = False
 
 -- | Full DML write fact including target relation, written columns, and embedded read facts.
 data DataWrite = DataWrite

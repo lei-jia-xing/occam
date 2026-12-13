@@ -100,6 +100,7 @@ constraintTouches c col = case c of
     Core.IndexConstraint _ cols _ -> col `elem` cols
     Core.ForeignKeyConstraint fk -> col `elem` Core.foreignKeyChildColumns fk
     Core.UsingIndexConstraint {} -> False
+    Core.ColumnConflictConstraint column _ -> col == column
     Core.OtherConstraint _ -> False
 
 constraintIsOpaque :: Core.Constraint -> Bool

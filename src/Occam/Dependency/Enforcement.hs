@@ -14,6 +14,7 @@ import Data.Text qualified as T
 import Occam.Core.Schema (
     AlterChange (..),
     AlterTable (..),
+    ColumnConflictEffect (ReplaceDuplicate),
     ColumnDef (..),
     Constraint (..),
     DataWrite (..),
@@ -30,6 +31,7 @@ import Occam.Core.Schema (
     TableDef (..),
     UpdateScope (..),
     WriteKind (..),
+    usesDeclaredConflicts,
  )
 import Occam.Core.Semantics (
     CatalogOp (..),
@@ -110,6 +112,7 @@ data TableInfo = TableInfo
     { infoRef :: !NameRef
     , infoPK :: ![Text]
     , infoFKs :: ![ForeignKey]
+    , infoMayReplace :: !Bool
     }
     deriving (Eq, Show)
 
@@ -122,6 +125,8 @@ collectTable def =
             | PrimaryKeyConstraint _ columns <- tableConstraints def
             , column <- columns
             ]
+        , infoMayReplace =
+            or [effect == ReplaceDuplicate | ColumnConflictConstraint _ effect <- tableConstraints def]
         , infoFKs =
             [foreignKey | ForeignKeyConstraint foreignKey <- tableConstraints def]
                 ++ [foreignKey | column <- tableColumns def, foreignKey <- columnReferences column]
@@ -179,7 +184,7 @@ applyOp initial catalog op = case op of
 ensureTable :: SessionInit -> NameRef -> Map TableKey TableInfo -> Map TableKey TableInfo
 ensureTable initial ref catalog =
     let key = fromMaybe (catalogTableKey initial ref) (resolveTableKey initial catalog ref)
-     in if Map.member key catalog then catalog else Map.insert key (TableInfo ref [] []) catalog
+     in if Map.member key catalog then catalog else Map.insert key (TableInfo ref [] [] False) catalog
 
 applyChange ::
     SessionInit -> NameRef -> Map TableKey TableInfo -> AlterChange -> Map TableKey TableInfo
@@ -296,14 +301,26 @@ expand _ _ _ = []
 expandWrite :: SessionInit -> Map TableKey TableInfo -> DataWrite -> [DataWrite]
 expandWrite initial catalog write = case dataWriteKind write of
     DeleteWrite _ -> bfs Set.empty [(keyOfTarget, True, [])]
-    UpdateWrite _ -> bfs Set.empty [(keyOfTarget, False, writeColumns)]
+    UpdateWrite _ -> bfs Set.empty (replacements ++ [(keyOfTarget, False, writeColumns)])
+    InsertWrite _ -> bfs Set.empty replacements
     _ -> []
     where
         keyOfTarget =
             fromMaybe
                 (catalogTableKey initial (dataWriteTarget write))
                 (resolveTableKeyWithTempShadow initial catalog implicitConflict (dataWriteTarget write))
-        implicitConflict = dataWriteKind write == DeleteWrite DeleteReplaceConflictRows
+        -- The census lacks the graph's generated-column and rowid closure,
+        -- so report a possible replacement on any non-overriding update.
+        replacements =
+            [ (keyOfTarget, True, [])
+            | declared
+            , Just info <- [Map.lookup keyOfTarget catalog]
+            , infoMayReplace info
+            ]
+        declared =
+            sessionDefaultRelationSchema initial == Just SQLiteMain
+                && usesDeclaredConflicts (dataWriteKind write)
+        implicitConflict = dataWriteKind write == DeleteWrite DeleteReplaceConflictRows || declared
         writeColumns = map lowerIdent (dataWriteColumns write ++ dataWriteUnqualifiedColumns write)
 
         bfs :: Set (TableKey, Bool, Set Text) -> [(TableKey, Bool, [Text])] -> [DataWrite]

@@ -249,6 +249,7 @@ constraintColumnsOf constraint =
         CheckConstraint _ columns _ -> columns
         IndexConstraint _ columns _ -> columns
         UsingIndexConstraint {} -> []
+        ColumnConflictConstraint column _ -> [column]
         OtherConstraint _ -> []
 
 -- | Columns referenced in the parent table of a foreign key.
@@ -747,6 +748,7 @@ constraintNameIdent constraint =
         CheckConstraint name _ _ -> name
         IndexConstraint name _ _ -> name
         UsingIndexConstraint name _ _ _ -> name
+        ColumnConflictConstraint {} -> Nothing
         OtherConstraint name -> name
 
 -- Constraint installation

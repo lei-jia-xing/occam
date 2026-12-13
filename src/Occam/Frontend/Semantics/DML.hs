@@ -95,10 +95,14 @@ insertConflict ctx ins
     | Just (L _ act) <- AST.insertModifier ins = case act of
         AST.InsertOrReplace -> Core.ConflictReplace
         AST.InsertIgnore -> Core.ConflictIgnore
-        AST.InsertOrIgnore -> Core.ConflictIgnore
-        AST.InsertOrRollback -> Core.ConflictError
-        AST.InsertOrAbort -> Core.ConflictError
-        AST.InsertOrFail -> Core.ConflictError
+        AST.InsertOrIgnore
+            | ctxDialect ctx == SQLite -> Core.ConflictExplicitIgnore
+            | otherwise -> Core.ConflictIgnore
+        AST.InsertOrRollback -> Core.ConflictExplicitError
+        AST.InsertOrAbort -> Core.ConflictExplicitError
+        AST.InsertOrFail -> Core.ConflictExplicitError
+    | ctxDialect ctx == SQLite && hasImplicitArbiter ins =
+        if hasConflictUpdate ins then Core.ConflictExplicitUpdate else Core.ConflictExplicitIgnore
     | hasConflictUpdate ins = Core.ConflictUpdate
     | not (null (AST.insertOnConflict ins)) = Core.ConflictIgnore
     | otherwise = Core.ConflictError
@@ -136,7 +140,10 @@ conflictKeyMode ctx ins
     | otherwise = Nothing
     where
         ignore = (locValue <$> AST.insertModifier ins) `elem` [Just AST.InsertOrIgnore, Just AST.InsertIgnore]
-        noKeyList = any (null . AST.onConflictKeys . locValue) (AST.insertOnConflict ins)
+        noKeyList = hasImplicitArbiter ins
+
+hasImplicitArbiter :: AST.InsertStmt -> Bool
+hasImplicitArbiter = any (null . AST.onConflictKeys . locValue) . AST.insertOnConflict
 
 hasConflictUpdate :: AST.InsertStmt -> Bool
 hasConflictUpdate = any (isUpdate . AST.onConflictAction . locValue) . AST.insertOnConflict
@@ -282,10 +289,13 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         | duckdbConflictUpdate ctx ins = Just insertedColumns
                         | null updateAssignments = Nothing
                         | otherwise = Just (dedupPreserve (assignmentColumns ctx updateAssignments))
+                    updateScope
+                        | ctxDialect ctx == SQLite = Core.UpdateSqliteUpsertRows
+                        | otherwise = Core.UpdateFilteredRows
                     updates =
                         [ Core.WriteDataOp
                             dw
-                                { Core.dataWriteKind = Core.UpdateWrite Core.UpdateFilteredRows
+                                { Core.dataWriteKind = Core.UpdateWrite updateScope
                                 , Core.dataWriteColumns = columns
                                 , Core.dataWriteReads = []
                                 }

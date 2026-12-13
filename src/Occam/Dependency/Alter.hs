@@ -682,6 +682,7 @@ renameConstraintName name constraint =
             IndexConstraint (Just name) columns unique
         UsingIndexConstraint _ index primary placement ->
             UsingIndexConstraint (Just name) index primary placement
+        ColumnConflictConstraint {} -> constraint
         OtherConstraint _ -> OtherConstraint (Just name)
 
 -- | Mark a validated foreign key or check constraint valid.
