@@ -470,6 +470,46 @@ tests =
             (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
             assertEqual "temporary s survives; public.q becomes visible" [1 .. 8] (IntSet.toList deps)
+        , testCase "Foreign key removals protect parent writes after a snapshot" $
+            forM_ [PostgreSQL, DuckDB, MySQL, MariaDB, SQLite] $ \dialect -> do
+                let setup =
+                        ["PRAGMA foreign_keys=ON;" | dialect == SQLite]
+                            ++ [ "CREATE TABLE p(k INT PRIMARY KEY,x INT);"
+                               , "CREATE TABLE c(k INT,v INT,FOREIGN KEY(k) REFERENCES p(k));"
+                               , "INSERT INTO p VALUES(1,3);"
+                               , "INSERT INTO c VALUES(1,7);"
+                               , "CREATE TABLE snap AS SELECT v FROM c;"
+                               , "DROP TABLE c;"
+                               ]
+                    writes =
+                        [ ("DELETE FROM p WHERE k=1;", True)
+                        , ("UPDATE p SET k=2;", True)
+                        , ("UPDATE p SET x=8;", False)
+                        , ("INSERT INTO p VALUES(2,4);", False)
+                        ]
+                            ++ [("TRUNCATE TABLE p;", True) | dialect /= SQLite]
+                forM_ writes $ \(operation, needed) -> do
+                    let sql = BSC.unlines (setup ++ [operation, "SELECT v,k,x FROM snap,p;"])
+                    (_, graph, deps, _) <- parseAndSlice dialect sql (length setup + 2)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual (show (dialect, operation)) needed (IntSet.member (length setup) deps)
+        , testCase "SQLite detached keys only affect writes with enforcement enabled" $
+            forM_ [True, False] $ \enabled -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                            , "CREATE TABLE c(k INT REFERENCES p(k));"
+                            , "INSERT INTO p VALUES(1);"
+                            , "INSERT INTO c VALUES(1);"
+                            , "CREATE TABLE snap AS SELECT k FROM c;"
+                            , "DROP TABLE c;"
+                            , if enabled then "PRAGMA foreign_keys=ON;" else "PRAGMA foreign_keys=OFF;"
+                            , "UPDATE p SET k=2;"
+                            , "SELECT * FROM snap,p;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice SQLite sql 9
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual "use checks at the time of the parent write" enabled (IntSet.member 6 deps)
         , testCase "PostgreSQL detached keys follow referenced columns through rename"
             $ forM_
                 [ ("ALTER TABLE p DROP CONSTRAINT pk;", True)
