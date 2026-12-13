@@ -5,7 +5,7 @@ Upstream sources/docs:
 - MySQL 8.4 (mysql-8.4.11, sql/item_create.cc): https://dev.mysql.com/doc/refman/8.4/en/functions.html
 - MariaDB 11.4 (mariadb-11.4.13, sql/item_create.cc): https://mariadb.com/kb/en/built-in-functions/
 - SQLite 3.53 (version-3.53.3, pragma_function_list): https://www.sqlite.org/lang_corefunc.html
-- DuckDB 1.5 (v1.5.5, duckdb_functions()): https://duckdb.org/docs/1.5/sql/functions/overview
+- DuckDB 2.0.1 (duckdb_functions(), including macro_definition)
 - ClickHouse 26.8 (v26.8.7.19-lts, system.functions / system.aggregate_function_combinators): https://clickhouse.com/docs/sql-reference/functions
 -}
 module Occam.Parser.Builtins (

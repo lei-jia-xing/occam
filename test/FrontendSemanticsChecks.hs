@@ -1315,6 +1315,26 @@ builtinFunctionSemanticsTests =
                     DuckDB
                     "SELECT list_transform(xs, x -> x + 1), first_value(x IGNORE NULLS) OVER (), TODAY() FROM t;"
                 checkNoBarrier ClickHouse "SELECT sumIf(x, p), quantileExactState(0.5)(x), now() FROM t;"
+        , testCase "catalog lookups and SQL text arguments can read unmentioned objects" do
+            forM_
+                [ (DuckDB, "SELECT pg_get_viewdef(1);")
+                , (DuckDB, "SELECT system.pg_get_constraintdef(1, true);")
+                , (DuckDB, "SELECT format_type(1, -1);")
+                , (DuckDB, "SELECT get_block_size('memory');")
+                , (PostgreSQL, "SELECT to_regclass('t');")
+                , (PostgreSQL, "SELECT pg_catalog.pg_get_viewdef('v'::regclass);")
+                , (PostgreSQL, "SELECT pg_get_serial_sequence('t','a');")
+                , (PostgreSQL, "SELECT pg_relation_size('t');")
+                , (PostgreSQL, "SELECT pg_input_is_valid('ok','mood');")
+                , (PostgreSQL, "SELECT * FROM ts_stat('SELECT v FROM docs');")
+                , (PostgreSQL, "SELECT ts_rewrite('foo'::tsquery, 'SELECT a,b FROM rules');")
+                ]
+                \(dialect, sql) -> do
+                    facts <- parseSingleFacts dialect sql
+                    assertBool (BSC.unpack sql) (any ((== GlobalScope) . barrierScope) (factBarriers facts))
+            forM_ [DuckDB, PostgreSQL] \dialect -> do
+                facts <- parseSingleFacts dialect "SELECT pg_typeof(1), pg_size_pretty(CAST(1024 AS BIGINT));"
+                assertEqual "ordinary scalar introspection stays precise" [] (factBarriers facts)
         , testCase "SQLite hidden state: connection counters retain an ordering barrier" do
             forM_ ["changes()", "total_changes()", "last_insert_rowid()"] \fn -> do
                 facts <- parseSingleFacts SQLite ("SELECT " <> fn <> ";")
