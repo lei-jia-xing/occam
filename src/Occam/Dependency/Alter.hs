@@ -81,6 +81,7 @@ import Occam.Dependency.Resolve (
     resolveTypeKeys,
  )
 import Occam.Dependency.State (
+    AllocationOwner (..),
     Catalog (..),
     ConstraintIdentity (..),
     ConstraintKey (..),
@@ -669,16 +670,21 @@ applyAlterColumn sid (catalog, relation) column refs effect =
             ReplaceColumnType -> withoutType
             ReplaceColumnDefinition definition -> installColumnInputs sid withoutType definition
             AddColumnIdentity ->
-                relation {relSequenceDefaults = Map.insert column (sid, column) (relSequenceDefaults relation)}
+                relation
+                    { relSequenceDefaults = Map.insert column (ColumnSequence sid column) (relSequenceDefaults relation)
+                    }
             ReplaceColumnDefault ->
                 relation
-                    { relSequenceDefaults = Map.delete column (relSequenceDefaults relation)
+                    { relSequenceDefaults =
+                        Map.update keepCounter column (relSequenceDefaults relation)
                     , relDefaultInputs =
                         if null refs
                             then Map.delete column (relDefaultInputs relation)
                             else Map.insert column (Set.fromList refs) (relDefaultInputs relation)
                     }
             OtherColumnAlteration -> relation
+        keepCounter owner@TableCounter {} = Just owner
+        keepCounter ColumnSequence {} = Nothing
         withoutType =
             relation
                 { relColumnTypes = removeCol (relColumnTypes relation)

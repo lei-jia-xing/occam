@@ -251,13 +251,17 @@ columnDefinition ctx col =
         , reverse cons
         )
     where
-        -- Only the unqualified PostgreSQL shorthands create sequences.
+        -- Only unqualified shorthands allocate. MySQL-family SERIAL
+        -- owns a table counter, not a PostgreSQL sequence.
         typeDefault = case locValue <$> AST.columnType col of
             Just (AST.TypeName [L _ part] [] [] 0)
                 | ctxDialect ctx == PostgreSQL
                 , canonicalIdent ctx IdentOther part
                     `elem` map Core.Ident ["smallserial", "serial2", "serial", "serial4", "bigserial", "serial8"] ->
                     Core.OwnedSequenceDefault
+                | ctxDialect ctx `elem` [MySQL, MariaDB]
+                , asciiEqCI "SERIAL" (TE.encodeUtf8 (unquoteNamePart part)) ->
+                    Core.AutoIncrementDefault
             _ -> Core.NoColumnDefault
         identityDefault
             | ctxDialect ctx == PostgreSQL = Core.OwnedSequenceDefault
@@ -289,7 +293,11 @@ columnDefinition ctx col =
                     rules = map (Core.ColumnConflictConstraint colName) effects
                  in step colName mConstraintName (nn, hd, gen, refs, rules ++ cons) (L (ByteSpan 0 0) inner)
             AST.ColumnConstraintNotNull -> (True, hd, gen, refs, cons)
-            AST.ColumnConstraintDefault _ -> (nn, Core.ValueDefault, gen, refs, cons)
+            AST.ColumnConstraintAutoIncrement
+                | ctxDialect ctx `elem` [MySQL, MariaDB] -> (nn, Core.AutoIncrementDefault, gen, refs, cons)
+            AST.ColumnConstraintDefault _
+                | hd == Core.AutoIncrementDefault -> acc
+                | otherwise -> (nn, Core.ValueDefault, gen, refs, cons)
             AST.ColumnConstraintGenerated _ _ -> (nn, Core.ValueDefault, True, refs, cons)
             AST.ColumnConstraintGeneratedRow _ -> (nn, Core.ValueDefault, True, refs, cons)
             AST.ColumnConstraintIdentity _ _ -> (nn, identityDefault, True, refs, cons)

@@ -11,6 +11,8 @@ module Occam.Dependency.State (
     OwnedKey (..),
     recordOwnedRelease,
     SequenceKey (..),
+    AllocationOwner (..),
+    isTableCounter,
     ConstraintIdentity (..),
     ConstraintKey (..),
     ObjectKey (..),

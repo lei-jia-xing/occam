@@ -693,6 +693,65 @@ tests =
                             (_, graph, deps, _) <- parseAndSlice dialect sql 6
                             assertBool "no fence or spare" (not (graphHasGlobalBarrier graph) && IntSet.notMember 4 deps)
                             assertEqual "y can see the old x" (usesDefault && needsInput) (IntSet.member 3 deps)
+        , testCase "MySQL-family AUTO_INCREMENT survives rollback and savepoint recovery" $ do
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_ ["INT PRIMARY KEY AUTO_INCREMENT", "SERIAL", "INT PRIMARY KEY DEFAULT 2"] $ \decl ->
+                    forM_ ["UPDATE t SET id=41;", "INSERT INTO t(id,x) VALUES(41,3);", "UPDATE t SET x=41;"] $ \write ->
+                        forM_ [False, True] $ \savepoint -> do
+                            let script =
+                                    [ "CREATE TABLE t(id " <> decl <> ",x int) ENGINE=InnoDB;"
+                                    , "INSERT INTO t(id,x) VALUES(1,1);"
+                                    , "START TRANSACTION;"
+                                    ]
+                                        ++ ["SAVEPOINT a;" | savepoint]
+                                        ++ [write]
+                                        ++ (if savepoint then ["ROLLBACK TO a;", "COMMIT;"] else ["ROLLBACK;"])
+                                        ++ ["INSERT INTO t(x) VALUES(2);", "SELECT id FROM t ORDER BY x;"]
+                                mutation = if savepoint then 5 else 4
+                                observes = decl /= "INT PRIMARY KEY DEFAULT 2" && write /= "UPDATE t SET x=41;"
+                            (_, graph, deps, _) <- parseAndSlice dialect (BSC.unlines script) (length script)
+                            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                            assertEqual (show (dialect, script)) observes (IntSet.member mutation deps)
+        , testCase "MySQL-family AUTO_INCREMENT survives a replacement with and without rename" $ do
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_ ["MODIFY id", "CHANGE oldid id"] $ \action ->
+                    forM_ [False, True] $ \existing -> do
+                        let old = if action == "MODIFY id" then "id" else "oldid"
+                            create =
+                                "CREATE TABLE t("
+                                    <> old
+                                    <> " INT PRIMARY KEY"
+                                    <> (if existing then " AUTO_INCREMENT" else "")
+                                    <> ",x INT) ENGINE=InnoDB;"
+                            alter = "ALTER TABLE t " <> action <> " INT AUTO_INCREMENT;"
+                            script =
+                                [create, "INSERT INTO t VALUES(1,1);"]
+                                    ++ [alter | not existing]
+                                    ++ ["START TRANSACTION;", "UPDATE t SET " <> (if existing then old else "id") <> "=41;", "ROLLBACK;"]
+                                    ++ [alter | existing]
+                                    ++ ["INSERT INTO t(x) VALUES(2);", "SELECT id FROM t ORDER BY x;"]
+                        (_, graph, deps, _) <- parseAndSlice dialect (BSC.unlines script) (length script)
+                        assertBool
+                            "retain allocation"
+                            (not (graphHasGlobalBarrier graph) && IntSet.member (if existing then 4 else 5) deps)
+        , testCase "MySQL-family AUTO_INCREMENT on a LIKE copy is independent and TRUNCATE resets it" $ do
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_ [False, True] $ \reset -> do
+                    let script =
+                            [ "CREATE TABLE src(id INT PRIMARY KEY AUTO_INCREMENT,x INT) ENGINE=InnoDB;"
+                            , "CREATE TABLE t LIKE src;"
+                            , "START TRANSACTION;"
+                            , "INSERT INTO src(id,x) VALUES (10,1);"
+                            , "INSERT INTO t(id,x) VALUES (41,1);"
+                            , "ROLLBACK;"
+                            ]
+                                ++ ["TRUNCATE TABLE t;" | reset]
+                                ++ ["INSERT INTO t(x) VALUES (2);", "SELECT id FROM t;"]
+                    (_, graph, deps, _) <- parseAndSlice dialect (BSC.unlines script) (length script)
+                    assertBool
+                        "no global fence or unrelated allocation"
+                        (not (graphHasGlobalBarrier graph) && IntSet.notMember 4 deps)
+                    assertEqual "truncate starts a new counter" (not reset) (IntSet.member 5 deps)
         , testCase "MySQL-family defaults follow LIKE, ADD and replacement" $
             forM_ [MySQL, MariaDB] $ \dialect ->
                 forM_

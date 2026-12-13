@@ -12,6 +12,8 @@ module Occam.Dependency.State.Catalog (
     OwnedKey (..),
     recordOwnedRelease,
     SequenceKey (..),
+    AllocationOwner (..),
+    isTableCounter,
     ConstraintIdentity (..),
     ConstraintKey (..),
     ObjectKey (..),
@@ -109,6 +111,17 @@ recordOwnedRelease :: StatementId -> OwnedKey -> Catalog -> Catalog
 recordOwnedRelease sid key catalog =
     catalog {catalogOwnedReleases = Map.insert key sid (catalogOwnedReleases catalog)}
 
+{- | PostgreSQL can declare several owned sequences on one table.
+MySQL-family tables have one counter, reset by TRUNCATE and not by
+ordinary transaction rollback.
+-}
+data AllocationOwner = ColumnSequence !StatementId !Ident | TableCounter !StatementId
+    deriving (Eq, Ord, Show)
+
+isTableCounter :: AllocationOwner -> Bool
+isTableCounter TableCounter {} = True
+isTableCounter ColumnSequence {} = False
+
 -- | Canonical key identifying a sequence and whether it is session-temporary.
 data SequenceKey = SequenceKey
     { sequenceKeyTemp :: !Bool
@@ -166,10 +179,8 @@ data RelationState = RelationState
     -- ^ LIKE copied metadata not represented by the catalog model.
     , relGeneratedInputs :: !(Map Ident (Set Ident))
     , relDefaultInputs :: !(Map Ident (Set Ident))
-    , relSequenceDefaults :: !(Map Ident (StatementId, Ident))
-    {- ^ Current column to declaring statement and original column. No
-    dependence on guessed sequence names or on later renames.
-    -}
+    , relSequenceDefaults :: !(Map Ident AllocationOwner)
+    -- ^ Current column to stable origin, independent of later renames.
     , relDataWrites :: !(Set StatementId)
     , relCardinalityWrites :: !(Set StatementId)
     , relColumnWrites :: !(Map Ident (Set StatementId))
@@ -308,7 +319,7 @@ data Catalog = Catalog
     , catalogOwnedReleases :: !(Map OwnedKey StatementId)
     -- ^ A name can be reused on a different owner after a drop.
     , catalogSequences :: !(Map SequenceKey SequenceState)
-    , catalogOwnedSequenceWrites :: !(Map (StatementId, Ident) StatementId)
+    , catalogOwnedSequenceWrites :: !(Map AllocationOwner StatementId)
     -- ^ Declaration or most recent possible allocation for each implicit sequence.
     , catalogConstraints :: !(Map ConstraintKey ConstraintState)
     , catalogForeignKeys :: !(Map ConstraintKey (ConstraintState, ForeignKey))
@@ -413,6 +424,8 @@ insertRelation key relation catalog =
             | isChild = Set.insert key children
             | Set.null children = children
             | otherwise = Set.delete key children
+        ownerStatement (ColumnSequence sid _) = sid
+        ownerStatement (TableCounter sid) = sid
         (mbExisting, rels') =
             Map.insertLookupWithKey (\_ new _ -> new) key relation (catalogRelations catalog)
         byLast'
@@ -428,7 +441,7 @@ insertRelation key relation catalog =
             , catalogChildRelations = children'
             , catalogOwnedSequenceWrites =
                 Map.foldl'
-                    (\history owner -> Map.insertWith (\_ old -> old) owner (fst owner) history)
+                    (\history owner -> Map.insertWith (\_ old -> old) owner (ownerStatement owner) history)
                     (catalogOwnedSequenceWrites catalog)
                     (relSequenceDefaults relation)
             }

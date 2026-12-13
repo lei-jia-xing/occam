@@ -32,7 +32,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (
     ColumnDef (..),
-    ColumnDefault (OwnedSequenceDefault),
+    ColumnDefault (..),
     Constraint (..),
     DomainDef (..),
     ForeignKey (..),
@@ -119,6 +119,7 @@ import Occam.Dependency.Resolve (
     tableSchemaIndexKey,
  )
 import Occam.Dependency.State (
+    AllocationOwner (..),
     Catalog (..),
     ConstraintState (..),
     DefinitionState (..),
@@ -244,11 +245,15 @@ installColumnInputs sid relation column =
         { relGeneratedInputs = install (columnGenerated column) (relGeneratedInputs relation)
         , relDefaultInputs = install (not (columnGenerated column)) (relDefaultInputs relation)
         , relSequenceDefaults =
-            if columnDefault column == OwnedSequenceDefault
-                then Map.insert (columnName column) (sid, columnName column) (relSequenceDefaults relation)
-                else Map.delete (columnName column) (relSequenceDefaults relation)
+            case columnDefault column of
+                OwnedSequenceDefault -> assignOwner (ColumnSequence sid (columnName column))
+                -- MODIFY/CHANGE can keep the same table counter.
+                AutoIncrementDefault ->
+                    Map.insertWith (\_ old -> old) (columnName column) (TableCounter sid) (relSequenceDefaults relation)
+                _ -> Map.delete (columnName column) (relSequenceDefaults relation)
         }
     where
+        assignOwner owner = Map.insert (columnName column) owner (relSequenceDefaults relation)
         inputs = columnValueInputs column
         install active
             | active && not (null inputs) = Map.insert (columnName column) (Set.fromList inputs)
@@ -323,6 +328,7 @@ mysqlLikeSnapshot sid target catalog source initial =
     ( initial
         { relGeneratedInputs = relGeneratedInputs source
         , relDefaultInputs = relDefaultInputs source
+        , relSequenceDefaults = TableCounter sid <$ relSequenceDefaults source
         , relRollbackPolicy = policy
         }
     , [ value

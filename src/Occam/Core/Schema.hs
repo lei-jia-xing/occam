@@ -207,7 +207,7 @@ data OnCommitAction = OnCommitDeleteRows | OnCommitDrop
 {- | Unlike a value expression, a sequence-backed default can change
 later allocations even when the affected rows no longer exist.
 -}
-data ColumnDefault = NoColumnDefault | ValueDefault | OwnedSequenceDefault
+data ColumnDefault = NoColumnDefault | ValueDefault | OwnedSequenceDefault | AutoIncrementDefault
     deriving (Eq, Show)
 
 -- | Normalized column metadata tracked inside the catalog.
