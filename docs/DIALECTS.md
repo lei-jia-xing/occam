@@ -25,6 +25,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.
   Other nonstandard modifier permutations are not added by this rule.
+- **Physical row locators**: a PostgreSQL `ctid` or unshadowed DuckDB
+  `rowid` can change even if no requested value changed. Keep the table's
+  history, including updates hidden by later writes or rollback, rather
+  than predicting tuple movement. Views defer this check until read.
+  Ambiguous identity or schema changes use a conservative global fence.
 - **SQLite rowid**: unshadowed `rowid`, `oid` and `_rowid_` share storage. Reads and foreign-key actions conservatively include a single-column primary key as a possible INTEGER alias because the dependency catalog does not retain declared type spelling. An INSERT can allocate its key from the existing maximum rowid. Trigger filters still compare written names.
 - **Table name reuse**: a statement that writes multiple relations can
   survive through any of them. This includes writes from inline triggers

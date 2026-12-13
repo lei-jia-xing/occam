@@ -41,7 +41,7 @@ import Occam.Core.Schema (
     DeleteScope (..),
     DmlEvent (..),
     ForeignKey (..),
-    Ident,
+    Ident (..),
     MaterializedViewPopulation (..),
     MergeArm (..),
     NameRef (..),
@@ -64,7 +64,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
-    DefaultRelationSchema (SQLiteMain),
+    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
     TriggerBody (..),
     TriggerEffect (..),
@@ -268,6 +268,7 @@ value/cardinality frontier.
 -}
 data HistoryDependency
     = PositionalHistory
+    | PhysicalRowHistory
     | MySQLAccessHistory
     | MariaDBSystemTimeHistory
     deriving (Eq, Ord)
@@ -279,25 +280,53 @@ scans observe older versions. Reuse relation touchers, including reads
 deferred inside an ordinary view.
 -}
 historySensitiveInputBarriers ::
-    SessionState -> Catalog -> ReadMode -> [RelationKey] -> [ScopedBarrier]
-historySensitiveInputBarriers _ _ ReadSchema _ = []
-historySensitiveInputBarriers session catalog mode keys
+    SessionState -> Catalog -> ReadFact -> [RelationKey] -> [ScopedBarrier]
+historySensitiveInputBarriers session catalog fact keys
+    | readMode fact == ReadSchema = []
     | null keys = maybeToList (unknownIdentity <$> startMode)
-    | otherwise = go Set.empty [(False, startMode, key) | key <- keys]
+    | otherwise = go Set.empty [(False, startMode, key, inputColumns fact) | key <- keys]
     where
-        startMode = historyReason mode
+        startMode = historyReason (readMode fact)
+        inputColumns source
+            | readMode source `elem` [ReadRowCount, ReadRowExistence] = Just Set.empty
+            | null (readColumns source) = Nothing
+            | otherwise = Just (Set.fromList (readColumns source))
+        -- A heap update can move a PostgreSQL tuple. DuckDB may also
+        -- delete and reinsert rows on indexed or nested assignments.
+        -- Neither row location is determined by the last value written.
+        locator = case sessDefaultRelationSchema session of
+            Just PostgreSQLPublic -> Just (Ident "ctid")
+            Just DuckDBMain -> Just (Ident "rowid")
+            _ -> Nothing
+        physical rel columns
+            | relKind rel /= ViewRelation
+            , Just col <- locator
+            , maybe False (Set.member col) columns
+            , Set.notMember col (relColumns rel) =
+                Just PhysicalRowHistory
+            | otherwise = Nothing
 
         go _ [] = []
-        go seen (entry@(uncertain, reason, key) : rest)
+        go seen (entry@(uncertain, reason, key, columns) : rest)
             | Set.member entry seen = go seen rest
             | otherwise =
                 let seen' = Set.insert entry seen
                  in case lookupRelation catalog key of
                         Nothing -> maybeToList (unknownIdentity <$> reason) ++ go seen' rest
                         Just rel ->
-                            let own = [if uncertain then unknownIdentity why else barrier why key rel | why <- maybeToList reason]
+                            let own =
+                                    [ if uncertain then unknownIdentity why else barrier why key rel
+                                    | why <- maybeToList (reason <|> physical rel columns)
+                                    ]
+                                -- A locator projected by a view need not be
+                                -- observed by a caller reading another output.
+                                required = viewSourceRequirements session catalog key rel columns
+                                requested source k
+                                    | isNothing locator = Nothing
+                                    | Just (Just cs) <- Map.lookup k required = Just cs
+                                    | otherwise = inputColumns source
                                 sources =
-                                    [ (historyReason (readMode source), sourceKey)
+                                    [ (historyReason (readMode source), sourceKey, requested source sourceKey)
                                     | relKind rel == ViewRelation
                                     , source <- relSourceReads rel
                                     , sourceKey <- storedViewSourceKeys session catalog key rel (readSource source)
@@ -306,13 +335,13 @@ historySensitiveInputBarriers session catalog mode keys
                                 -- changed cannot prove a physical identity.
                                 changedBinding =
                                     any ((== 1) . length . nameParts . nameRefName . readSource) (relSourceReads rel)
-                                        && Set.fromList (map snd sources) /= relSources rel
+                                        && Set.fromList [k | (_, k, _) <- sources] /= relSources rel
                                 present =
-                                    [(uncertain || changedBinding, reason <|> marked, k) | (marked, k) <- sources]
+                                    [(uncertain || changedBinding, reason <|> marked, k, cols) | (marked, k, cols) <- sources]
                                 priorReason =
                                     reason <|> listToMaybe (mapMaybe (historyReason . readMode) (relSourceReads rel))
                                 prior =
-                                    [ (True, priorReason, k)
+                                    [ (True, priorReason, k, Nothing)
                                     | changedBinding
                                     , relKind rel == ViewRelation
                                     , k <- Set.toList (relSources rel)
@@ -329,6 +358,10 @@ historySensitiveInputBarriers session catalog mode keys
         -- touchers. A modifier applied to a view is not a known base-table
         -- access. Neither case is proof of one relation's full history.
         barrier reason key rel
+            | reason == PhysicalRowHistory
+            , not (null (childrenOf session catalog key))
+                || resolveRelationKeys session catalog (NameRef (relationKeyName key) (relationKeyTemp key)) /= [key] =
+                unknownIdentity reason
             | reason == MySQLAccessHistory && relKind rel /= TableRelation =
                 unknownIdentity reason
             | not (Set.null (relSchemaWrites rel)) =
@@ -345,6 +378,11 @@ historySensitiveInputBarriers session catalog mode keys
              in ScopedBarrier GlobalScope barrierKind (Just unknownDetail)
 
         historyDescription = \case
+            PhysicalRowHistory ->
+                ( PhysicalRowLocatorBarrier
+                , "schema changes can obscure physical row history"
+                , "ambiguous physical row history"
+                )
             PositionalHistory ->
                 ( PositionalInputOrderBarrier
                 , "schema changes can obscure positional input history"
@@ -473,7 +511,7 @@ processReadWith resolveRelKeys eval readFact =
                 [ ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing
                 | readsSampledView session catalog (readMode readFact) relationKeys
                 ]
-            & addReadBarriers (historySensitiveInputBarriers session catalog (readMode readFact) relationKeys)
+            & addReadBarriers (historySensitiveInputBarriers session catalog readFact relationKeys)
             & addReadBarriers (unresolvedReadBarriers session catalog readFact relationKeys)
             & addReadBarriers
                 [ populationBarrier key "scan of an unpopulated materialized view"

@@ -343,18 +343,32 @@ visitorWholeRows st = recorded ++ compositeValueRows st ++ grouped ++ unresolved
 -- | Convert visited physical relations into 'Core.ReadFact's.
 visitorReads :: VisitorState -> [ByteSpan] -> Core.ReadMode -> [Core.ReadFact]
 visitorReads st excluded mode =
-    [ let cols =
+    [ Core.ReadFact ref readMode cols (relOnly usage)
+    | (ref, usage) <- visitorRelations st excluded
+    , let readMode = readModeFor usage
+          inputs =
             if mode `elem` [Core.ReadRowCount, Core.ReadRowExistence] || readsWholeHistory readMode
                 then []
                 else relationColumns ref usage columns wholeRows (vsAliases st)
-          readMode = readModeFor usage
-       in Core.ReadFact ref readMode cols (relOnly usage)
-    | (ref, usage) <- visitorRelations st excluded
+    , -- An explicit locator alongside * still observes row history. Keep
+    -- the whole-row fact as well; the two are not interchangeable.
+    cols <-
+        inputs
+            : [ [col]
+              | readMode == Core.ReadData
+              , null inputs
+              , col <- locators
+              , col `elem` relationColumns ref usage columns [] (vsAliases st)
+              ]
     ]
     where
         wholeRows = visitorWholeRows st
         columns = visitorColumnReads st
         readModeFor = inputReadMode st mode
+        locators = case ctxDialect (vsContext st) of
+            PostgreSQL -> [Core.Ident "ctid"]
+            DuckDB -> [Core.Ident "rowid"]
+            _ -> []
 
 {- | Keep history-sensitive source reads for evaluation of ordinary views.
 MySQL table modifiers can also bind a partition or index during definition.

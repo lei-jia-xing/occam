@@ -346,6 +346,7 @@ barrierReasonName reason = case reason of
     OpaqueTriggerBodyBarrier -> "OpaqueTriggerBodyBarrier"
     DuckDBSampleOrderBarrier -> "DuckDBSampleOrderBarrier"
     PositionalInputOrderBarrier -> "PositionalInputOrderBarrier"
+    PhysicalRowLocatorBarrier -> "PhysicalRowLocatorBarrier"
     MySQLTableAccessBarrier -> "MySQLTableAccessBarrier"
     MariaDBSystemTimeHistoryBarrier -> "MariaDBSystemTimeHistoryBarrier"
     MariaDBDeleteHistoryBarrier -> "MariaDBDeleteHistoryBarrier"
