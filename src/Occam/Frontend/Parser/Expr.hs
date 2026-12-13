@@ -47,13 +47,16 @@ import Data.ByteString qualified as BS
 import Data.Foldable (find, for_, traverse_)
 import Data.Functor (($>))
 import Data.Int (Int64)
+import Data.List (isSuffixOf)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text.Encoding qualified as TE
 import Data.Vector qualified as V
 import Data.Word (Word8)
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
+import Occam.Frontend.Context (unquoteNamePart)
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.SpecialFuncs (
@@ -1125,39 +1128,72 @@ parseOptionalWildcardModifier baseExpr = do
                     else pure False
             excluded <-
                 if exclude || (except && not setOperand)
-                    then advanceTok *> parseDuckExcludeCols nonColumnIds
+                    then advanceTok *> parseDuckStarItems (parseDuckStarSource nonColumnIds)
                     else pure []
             replaced <- fromMaybe [] <$> whenWord "REPLACE" parseReplaceItems
-            finishWildcardMod baseExpr excluded replaced
+            renamed <-
+                fromMaybe [] <$> whenWord "RENAME" (parseDuckStarItems (parseDuckRenameItem nonColumnIds))
+            for_ renamed \(source, _) -> do
+                let sourceParts = duckStarNameParts source
+                    targetParts = (: []) . foldDuckStarName . snd
+                when (any (overlappingName sourceParts . duckStarNameParts) excluded) $
+                    throwParse
+                        ParseUnexpectedToken
+                        (locSpan source)
+                        "column occurs in both DuckDB star EXCLUDE and RENAME"
+                when (any (overlappingName sourceParts . targetParts) replaced) $
+                    throwParse
+                        ParseUnexpectedToken
+                        (locSpan source)
+                        "column occurs in both DuckDB star REPLACE and RENAME"
+            finishWildcardMod baseExpr excluded replaced renamed
         StarModifierClickHouseExcept -> parseClickHouseWildcardMods baseExpr
     where
-        finishWildcardMod base [] [] = pure base
-        finishWildcardMod base excluded replaced =
-            locatedSpanning (locSpan base) (ExprWildcardModifier base excluded replaced)
+        finishWildcardMod base [] [] [] = pure base
+        finishWildcardMod base excluded replaced renamed =
+            locatedSpanning (locSpan base) (ExprWildcardModifier base excluded replaced renamed)
 
-        parseDuckExcludeCols nonColumnIds =
+        parseDuckStarItems item =
             peekToken >>= \case
                 Just TokLParen -> inParens do
-                    first <- parseDuckExcludeItem nonColumnIds
-                    rest <- manyPrefix commaStartsItem (parseDuckExcludeItem nonColumnIds)
+                    first <- item
+                    rest <- manyPrefix commaStartsItem item
                     _ <- matchTok TokComma
                     pure (first : rest)
-                _ -> (: []) <$> parseDuckExcludeItem nonColumnIds
+                _ -> (: []) <$> item
 
         commaStartsItem = do
             comma <- (== Just TokComma) <$> peekToken
             next <- fmap locValue <$> peekTokAt 1
             if comma && next /= Just TokRParen then matchTok TokComma else pure Nothing
 
-        parseDuckExcludeItem nonColumnIds = do
-            mWord <- currentWord
-            for_ mWord \(tok, raw) ->
-                when (Set.member (asciiUpperBS raw) nonColumnIds) $
-                    throwParse ParseUnexpectedToken (locSpan tok) "expected a column name in DuckDB star exclusion"
+        parseDuckStarSource nonColumnIds = do
+            requireDuckStarColumn nonColumnIds
             peekTok >>= \case
                 Just (L sp (TokLiteral LitString raw)) ->
                     advanceTok $> L sp (Name [L sp (NamePart raw True)])
                 _ -> parseName
+
+        parseDuckRenameItem nonColumnIds = do
+            source <- parseDuckStarSource nonColumnIds
+            _ <- expectWordCI "AS"
+            requireDuckStarColumn nonColumnIds
+            target <- parseNamePart
+            pure (source, target)
+
+        requireDuckStarColumn nonColumnIds = do
+            mWord <- currentWord
+            for_ mWord \(tok, raw) ->
+                when (Set.member (asciiUpperBS raw) nonColumnIds) $
+                    throwParse ParseUnexpectedToken (locSpan tok) "expected a column name in a DuckDB star modifier"
+
+        duckStarNameParts (L _ (Name parts)) = map foldDuckStarName parts
+
+        foldDuckStarName = asciiUpperBS . TE.encodeUtf8 . unquoteNamePart . locValue
+
+        -- An omitted qualifier matches the same suffix, but two different
+        -- explicit qualifiers may name independent columns.
+        overlappingName left right = left `isSuffixOf` right || right `isSuffixOf` left
 
         parseClickHouseExceptCols =
             peekToken >>= \case
@@ -1183,12 +1219,12 @@ parseOptionalWildcardModifier baseExpr = do
             isExcept <- lift ((&&) <$> wordIsCurrent "EXCEPT" <*> isClickHouseExceptStart)
             when isExcept do
                 excluded <- lift (expectWordCI "EXCEPT" *> parseClickHouseExceptCols)
-                modified <- lift (finishWildcardMod base excluded [])
+                modified <- lift (finishWildcardMod base excluded [] [])
                 lift (parseClickHouseWildcardMods modified) >>= earlyExit
             nextParen <- lift ((== Just TokLParen) . fmap locValue <$> peekTokAt 1)
             when nextParen $ onWord "REPLACE" do
                 replacements <- parseReplaceItems
-                modified <- finishWildcardMod base [] replacements
+                modified <- finishWildcardMod base [] replacements []
                 parseClickHouseWildcardMods modified
             onWord "APPLY" do
                 (func, prefix) <-

@@ -1439,6 +1439,25 @@ duckdbSemanticTests =
             let expected = [[Number 2, Number 3, Number 4]]
             assertEqual "original" expected =<< execDuckOrFail sql
             assertEqual "dependency slice" expected =<< execDuckOrFail sliceSql
+        , testCase "DuckDB star RENAME keeps source writes for a view or CTAS without fencing the script" $ do
+            let prefix =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a INT, b INT);"
+                        , "INSERT INTO t VALUES (1, 2);"
+                        , "UPDATE t SET a=42;"
+                        , "CREATE TABLE unrelated(z INT);"
+                        , "INSERT INTO unrelated VALUES (999);"
+                        ]
+                selectSql = " AS SELECT t.* RENAME (t.a AS renamed) FROM t; SELECT renamed FROM dst;"
+            forM_ ["CREATE VIEW dst", "CREATE TABLE dst"] $ \definition -> do
+                let sql = prefix <> definition <> selectSql
+                (parsed, graph, deps, sliceSql) <- parseAndSlice DuckDB sql 7
+                assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                assertBool "source UPDATE retained" (IntSet.member 3 deps)
+                assertBool "unrelated schema and insert removed" (all (`IntSet.notMember` deps) [4, 5])
+                assertEqual "original" [[Number 42]] =<< execDuckOrFail sql
+                assertEqual "dependency slice" [[Number 42]] =<< execDuckOrFail sliceSql
         , testCase "DuckDB FILTER without WHERE retains predicate-only writes in aggregates and windows" $ do
             let prefix =
                     BSC.unlines

@@ -689,7 +689,7 @@ visitSelectCore sc = do
                             recordQualifiedWholeRow WholeRowProjection ctx scopeIdx name
                     AST.ExprFieldStar _ ->
                         modify' (\s -> s {vsUnmodeledTableSource = True})
-                    AST.ExprWildcardModifier (L _ inner) _ _ ->
+                    AST.ExprWildcardModifier (L _ inner) _ _ _ ->
                         recordWholeRow inner
                     AST.ExprWildcardApply (L _ inner) _ _ -> recordWholeRow inner
                     _ -> pure ()
@@ -1112,7 +1112,7 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprParen e -> visitLocatedExpr e
         AST.ExprCollate e _ -> visitLocatedExpr e
         AST.ExprInterval e _ -> visitLocatedExpr e
-        AST.ExprWildcardModifier base _ repls ->
+        AST.ExprWildcardModifier base _ repls _ ->
             visitLocatedExpr base >> traverse_ (visitLocatedExpr . fst) repls
         AST.ExprWildcardApply base fn _ -> visitLocatedExpr base >> visitLocatedExpr fn
         AST.ExprListComprehension body _ listExpr mCond ->

@@ -505,7 +505,7 @@ visitExpr visitQuery expr@(L sp node) = do
         -- Generic scalar edits could replace it with a number or NULL.
         AST.ExprInterval _ AST.IntervalPrefixPrecision {} -> pure ()
         AST.ExprInterval inner _ -> visitExpr visitQuery inner
-        AST.ExprWildcardModifier base _ repls -> do
+        AST.ExprWildcardModifier base _ repls _ -> do
             visitExpr visitQuery base
             forM_ repls (visitExpr visitQuery . fst)
         AST.ExprWildcardApply base fn _ -> do

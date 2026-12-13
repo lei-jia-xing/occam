@@ -579,7 +579,7 @@ collectStmtStars profile rules = walkStmt Set.empty
                     AST.ExprQualifiedStar (L _ qName) -> qualifiedStar entries qName
                     AST.ExprFieldStar (L _ inner) ->
                         combineStar [([], True), walkExpr ctes inner]
-                    AST.ExprWildcardModifier (L _ base) _ repls ->
+                    AST.ExprWildcardModifier (L _ base) _ repls _ ->
                         combineStar (walkStar base : [walkExpr ctes (locValue e) | (e, _) <- repls])
                     AST.ExprWildcardApply (L _ base) (L _ fn) _ ->
                         combineStar [walkStar base, walkExpr ctes fn]
@@ -754,7 +754,7 @@ collectStmtStars profile rules = walkStmt Set.empty
             AST.ExprParen (L _ e) -> walkExpr ctes e
             AST.ExprCollate (L _ e) _ -> walkExpr ctes e
             AST.ExprInterval (L _ e) _ -> walkExpr ctes e
-            AST.ExprWildcardModifier (L _ base) _ repls ->
+            AST.ExprWildcardModifier (L _ base) _ repls _ ->
                 combineStar (walkExpr ctes base : [walkExpr ctes (locValue e) | (e, _) <- repls])
             AST.ExprWildcardApply (L _ base) (L _ fn) _ ->
                 combineStar [walkExpr ctes base, walkExpr ctes fn]

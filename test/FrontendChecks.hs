@@ -1401,6 +1401,20 @@ phase4GrammarParserTests =
                 rejectInvalid DuckDB "SELECT * REPLACE (a + 1 AS a) EXCLUDE (b) FROM t;"
                 rejectInvalid DuckDB "SELECT ARRAY[x FOR x IN [1, 2]];"
 
+                acceptValid DuckDB "SELECT * RENAME a AS x, t.* RENAME (t.a AS x, 'b' AS y,) FROM t;"
+                acceptValid DuckDB "SELECT * EXCLUDE (c) REPLACE (b + 1 AS b) RENAME (a AS x) FROM t;"
+                acceptValid DuckDB "SELECT * EXCLUDE (s.a) RENAME (u.a AS x) FROM s, u;"
+                acceptValid DuckDB "SELECT * RENAME (a AS x, a AS y, b AS y) FROM t;"
+                rejectInvalid DuckDB "SELECT * RENAME () FROM t;"
+                rejectInvalid DuckDB "SELECT * RENAME (a AS t.x) FROM t;"
+                rejectInvalid DuckDB "SELECT * RENAME (a AS 'x') FROM t;"
+                rejectInvalid DuckDB "SELECT * RENAME (a AS SELECT) FROM t;"
+                rejectInvalid DuckDB "SELECT * RENAME (a AS x) REPLACE (b + 1 AS b) FROM t;"
+                rejectInvalid DuckDB "SELECT * EXCLUDE ('A') RENAME (s.a AS x) FROM s;"
+                rejectInvalid DuckDB "SELECT * REPLACE (a + 1 AS \"A\") RENAME (s.a AS x) FROM s;"
+                rejectInvalid PostgreSQL "SELECT * RENAME (a AS x) FROM t;"
+                rejectInvalid ClickHouse "SELECT * RENAME (a AS x) FROM t;"
+
                 acceptValid
                     ClickHouse
                     "SELECT * EXCEPT (a), t.* EXCEPT 'b', * REPLACE (a + 1 AS a) EXCEPT (c) FROM t;"

@@ -528,7 +528,7 @@ foldNested onDml onWith skipRoot = collectStmt skipRoot Nothing (0 :: Int)
             AST.ExprParen (L _ e) -> collectExpr depth e acc
             AST.ExprCollate (L _ e) _ -> collectExpr depth e acc
             AST.ExprInterval (L _ e) _ -> collectExpr depth e acc
-            AST.ExprWildcardModifier base _ repls ->
+            AST.ExprWildcardModifier base _ repls _ ->
                 foldr
                     (\(e, _) a -> collectLocatedExpr depth e a)
                     (collectLocatedExpr depth base acc)
