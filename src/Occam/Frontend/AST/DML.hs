@@ -73,7 +73,7 @@ data InsertOverride = InsertOverrideSystem | InsertOverrideUser
 data ReturningAlias = ReturningOld !(Located NamePart) | ReturningNew !(Located NamePart)
     deriving (Eq, Show)
 
--- | SQLite @INSERT OR <action>@ conflict resolution modifier.
+-- | SQLite or DuckDB @INSERT OR <action>@, retaining the spelling, not the effect.
 data InsertOrAction
     = InsertOrRollback
     | InsertOrAbort

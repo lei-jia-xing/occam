@@ -152,6 +152,15 @@ grammarRegressionSemantics =
             case writeFacts facts of
                 [dw] -> assertEqual "assigned columns" [Ident "a", Ident "b"] (dataWriteUnqualifiedColumns dw)
                 other -> assertFailure ("expected one write, got " <> show other)
+        , testCase "DuckDB INSERT OR REPLACE is an update, not a delete" $ do
+            facts <- parseSingleFacts DuckDB "INSERT OR REPLACE INTO t BY NAME SELECT 1 AS k, 2 AS p;"
+            case writeFacts facts of
+                [ins, update] -> do
+                    assertEqual "probe unique keys" [ReadUniqueConflictKeys] (map readMode (dataWriteReads ins))
+                    assertEqual "insert with possible update" (InsertWrite ConflictUpdate) (dataWriteKind ins)
+                    assertEqual "update only on conflict" (UpdateWrite UpdateFilteredRows) (dataWriteKind update)
+                    assertEqual "supplied columns" [Ident "k", Ident "p"] (dataWriteColumns update)
+                other -> assertFailure (show other)
         , testCase "DuckDB BY NAME binds the query's output names" $ do
             facts <- parseSingleFacts DuckDB "INSERT INTO t BY NAME SELECT 1 AS b, 2 AS a;"
             case writeFacts facts of

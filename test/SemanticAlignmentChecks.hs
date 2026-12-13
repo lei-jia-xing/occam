@@ -1441,7 +1441,23 @@ duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
         "DuckDB 2.0.1 live semantic alignment"
-        [ testCase "DuckDB targetless conflict arms consult existing keys" $
+        [ testCase "DuckDB INSERT OR keeps the key update and omitted stored values" $
+            forM_ [("IGNORE", 9), ("REPLACE", 7)] $ \(action, expected) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE noise(x INT);"
+                            , "CREATE TABLE t(k INT PRIMARY KEY DEFAULT 42,p INT,spare INT DEFAULT 0);"
+                            , "INSERT INTO t VALUES(1,9,2);"
+                            , "UPDATE t SET k=42;"
+                            , "UPDATE t SET spare=777;"
+                            , "INSERT OR " <> action <> " INTO t(p) VALUES(7);"
+                            , "SELECT p,spare FROM t ORDER BY p;"
+                            ]
+                (_, graph, deps, sliced) <- parseAndSlice DuckDB sql 7
+                assertBool "not a syntax fence" (not (graphHasGlobalBarrier graph))
+                assertEqual "only unrelated setup drops" (IntSet.fromList [2 .. 7]) deps
+                forM_ [sql, sliced] (assertEqual "stored values" [[Number expected, Number 777]] <=< execDuckOrFail)
+        , testCase "DuckDB targetless conflict arms consult existing keys" $
             forM_ [("DO NOTHING", 9), ("DO UPDATE SET p=excluded.p", 7)] $ \(action, expected) -> do
                 let sql =
                         BSC.unlines

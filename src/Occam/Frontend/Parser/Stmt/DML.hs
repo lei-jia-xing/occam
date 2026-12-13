@@ -40,6 +40,7 @@ import Occam.Parser.Grammar (
     DmlGrammar (..),
     DmlLimitStyle (..),
     GrammarProfile (..),
+    InsertOrStyle (..),
     QueryGrammar (..),
     UpdateDeleteStyle (..),
     ValuesRowStyle (..),
@@ -48,6 +49,7 @@ import Occam.Parser.Grammar (
 -- | Parse INSERT or REPLACE after the optional WITH clause, using @start@ for its full span.
 parseInsertFrom :: Bool -> ByteSpan -> Maybe (Located WithClause) -> P (Located InsertStmt)
 parseInsertFrom isReplace start mWith = do
+    orStyle <- asksGrammar (dmlInsertOrStyle . gramDml)
     orAction <-
         if isReplace
             then do
@@ -56,13 +58,16 @@ parseInsertFrom isReplace start mWith = do
             else do
                 _ <- expectWordCI "INSERT"
                 whenWordTok "OR" \orTok -> do
-                    _ <- requireSupport (dmlInsertOrAction . gramDml) (locSpan orTok) "INSERT OR"
+                    when (orStyle == NoInsertOr) $
+                        throwParse ParseUnsupported (locSpan orTok) "INSERT OR is not supported by this dialect"
                     action <- evalContT do
+                        onWord "IGNORE" (pure InsertOrIgnore)
+                        onWord "REPLACE" (pure InsertOrReplace)
+                        when (orStyle == DuckDBInsertOr) $
+                            lift (unexpectedHere "expected IGNORE or REPLACE after INSERT OR")
                         onWord "ROLLBACK" (pure InsertOrRollback)
                         onWord "ABORT" (pure InsertOrAbort)
                         onWord "FAIL" (pure InsertOrFail)
-                        onWord "IGNORE" (pure InsertOrIgnore)
-                        onWord "REPLACE" (pure InsertOrReplace)
                         lift (unexpectedHere "expected ABORT, FAIL, IGNORE, REPLACE, or ROLLBACK after INSERT OR")
                     locatedSpanning (locSpan orTok) action
     requiresInto <- asksGrammar (dmlInsertRequireInto . gramDml)
@@ -143,6 +148,8 @@ parseInsertFrom isReplace start mWith = do
     (onConflictClause, onDuplicateClause) <-
         fromMaybe ([], Nothing) <$> whenWordTok "ON" \tok -> evalContT do
             onWord "CONFLICT" do
+                when (orStyle == DuckDBInsertOr && isJust orAction) $
+                    throwParse ParseUnexpectedToken (locSpan tok) "DuckDB INSERT OR cannot also specify ON CONFLICT"
                 _ <- requireSupport (dmlOnConflict . gramDml) (locSpan tok) "ON CONFLICT"
                 clause <- parseOnConflictClause (locSpan tok)
                 clauses <- parseConflictTail clause

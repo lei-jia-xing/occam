@@ -83,7 +83,7 @@ sqliteGrammar =
             (gramDml defaultBaseGrammar)
                 { dmlReplace = Native
                 , dmlLeadingWith = Set.insert WithReplace (dmlLeadingWith (gramDml defaultBaseGrammar))
-                , dmlInsertOrAction = Native
+                , dmlInsertOrStyle = SQLiteInsertOr
                 , dmlOnConflict = Native
                 , dmlMultipleOnConflict = Native
                 , dmlTupleAssignment = Native

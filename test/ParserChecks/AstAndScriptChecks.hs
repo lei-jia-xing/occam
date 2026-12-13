@@ -4623,6 +4623,15 @@ grammarGapTests =
                         other -> assertFailure ("expected InsertStmt, got " <> show other)
             assertRejected postgresqlProfile "INSERT OR IGNORE INTO t (a) VALUES (1)"
             assertRejected mysqlProfile "INSERT OR IGNORE INTO t (a) VALUES (1)"
+        , testCase "DuckDB only accepts IGNORE and REPLACE, without a second conflict clause" $ do
+            forM_ ["IGNORE", "REPLACE"] $ \action -> do
+                let sql = "INSERT OR " <> action <> " INTO t(a) VALUES(1)"
+                _ <- parseSingleChecked duckdbProfile sql
+                assertRejected duckdbProfile (sql <> " ON CONFLICT DO NOTHING")
+                _ <- parseSingleChecked sqliteProfile (sql <> " ON CONFLICT DO NOTHING")
+                pure ()
+            forM_ ["ABORT", "FAIL", "ROLLBACK"] $ \action ->
+                assertRejected duckdbProfile ("INSERT OR " <> action <> " INTO t(a) VALUES(1)")
         , testCase "MySQL 8.0 INSERT ... VALUES (...) AS alias [(cols)] ON DUPLICATE KEY UPDATE" $ do
             stmt <-
                 parseSingleChecked
