@@ -641,7 +641,8 @@ installDefinedTrigger sid definition catalog tableKeys triggerKey =
             ownerName = case triggerKey of
                 NamedTriggerKey name -> name
                 TableTriggerKey table _ -> relationKeyName table
-            current1 = addDeps (existingDeps `Set.union` schemaPrefixDeps catalog ownerName) current
+            release = maybe Set.empty Set.singleton (Map.lookup triggerKey (catalogTriggerReleases catalog))
+            current1 = addDeps (Set.unions [existingDeps, release, schemaPrefixDeps catalog ownerName]) current
             catalog0 =
                 maybe
                     (evalCatalog current1)

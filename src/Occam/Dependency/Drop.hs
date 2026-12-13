@@ -174,10 +174,13 @@ markResolutionChange session sid dropped catalog =
     recordRelationNameEvent
         dropped
         release
-        catalog
+        released
             { catalogRelations = Map.mapWithKey adjust (catalogRelations catalog)
             }
     where
+        released = case lookupRelation catalog dropped of
+            Just relation -> Foldable.foldl' (flip (recordTriggerRelease sid)) catalog (relTriggers relation)
+            Nothing -> catalog
         droppedName = relationKeyName dropped
         release
             | Just generation <- lookupRelation catalog dropped >>= relDefinition
@@ -206,7 +209,7 @@ dropOne sid mode object =
     case object of
         DropRelation reference _kind -> dropRelation sid mode reference
         DropIndex reference -> dropIndex sid reference
-        DropTrigger reference -> dropTrigger reference
+        DropTrigger reference -> dropTrigger sid reference
         DropSequence reference -> dropSequence reference
         DropType name -> dropType sid mode name
         DropDomain name -> dropDomain sid mode name
@@ -305,17 +308,26 @@ dropIndex sid reference =
                     }
             }
 
-dropTrigger :: TriggerRef -> State Eval ()
-dropTrigger reference =
+-- The key can be freed by DROP TRIGGER or by dropping its owner.
+recordTriggerRelease :: StatementId -> TriggerKey -> Catalog -> Catalog
+recordTriggerRelease sid key catalog =
+    catalog {catalogTriggerReleases = Map.insert key sid (catalogTriggerReleases catalog)}
+
+dropTrigger :: StatementId -> TriggerRef -> State Eval ()
+dropTrigger sid reference =
     dropTableOwned
         TableOwnedDropSpec
             { ownedResolve = \session catalog -> resolveTriggerKeys session catalog reference
             , ownedLookup = \key -> Map.lookup key . catalogTriggers
-            , ownedDelete = deleteTrigger
+            , ownedDelete = \key -> recordTriggerRelease sid key . deleteTrigger key
             , ownedTouches = triggerTouchKeys
             , ownedTable = triggerStateTable
             , ownedDeps = \state -> definitionDeps (triggerDefinition state) (triggerRestoredBy state)
-            , ownedDetach = \key _ rel -> rel {relTriggers = Set.delete key (relTriggers rel)}
+            , ownedDetach = \key _ rel ->
+                rel
+                    { relTriggers = Set.delete key (relTriggers rel)
+                    , relLastTriggerDrop = Just sid
+                    }
             }
 
 data TableOwnedDropSpec key st = TableOwnedDropSpec

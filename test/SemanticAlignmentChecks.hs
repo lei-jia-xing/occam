@@ -1114,6 +1114,51 @@ sqliteSemanticTests =
         , sqliteUpdateIgnoreTests
         , sqliteLeftRightJoinTests
         , sqliteTriggerUpdateOfTests
+        , testCase "SQLite DROP TRIGGER prevents a second firing after a retained write" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE x(k INT); CREATE TABLE t(k INT);"
+                        , "CREATE TRIGGER tr AFTER INSERT ON x BEGIN INSERT INTO t VALUES(NEW.k); END;"
+                        , "INSERT INTO x VALUES(8); DROP TRIGGER tr; INSERT INTO x VALUES(11);"
+                        , "SELECT x.k,t.k FROM x,t ORDER BY x.k,t.k;"
+                        ]
+                expected = [[Number 8, Number 8], [Number 11, Number 8]]
+            (_, graph, deps, cut) <- parseAndSlice SQLite sql 7
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "release retained" (IntSet.member 5 deps)
+            assertEqual "original" expected =<< execSqliteOrFail sql
+            assertEqual "slice" expected =<< execSqliteOrFail cut
+        , testCase "SQLite consecutive trigger drops retain earlier detachments transitively" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE x(k INT); CREATE TABLE t(k INT);"
+                        , "CREATE TRIGGER a AFTER INSERT ON x BEGIN INSERT INTO t VALUES(NEW.k); END;"
+                        , "CREATE TRIGGER b AFTER INSERT ON x BEGIN INSERT INTO t VALUES(NEW.k+1); END;"
+                        , "INSERT INTO x VALUES(8); DROP TRIGGER a; DROP TRIGGER b; INSERT INTO x VALUES(11);"
+                        , "SELECT x.k,t.k FROM x,t ORDER BY x.k,t.k;"
+                        ]
+            (_, graph, deps, cut) <- parseAndSlice SQLite sql 9
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "both drops retained" (all (`IntSet.member` deps) [6, 7])
+            original <- execSqliteOrFail sql
+            assertEqual "slice" original =<< execSqliteOrFail cut
+        , testCase "SQLite can reuse a released trigger name on a different table" $ do
+            forM_ ["DROP TRIGGER tr;", "DROP TABLE x;"] $ \release -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE x(k INT); CREATE TABLE y(k INT); CREATE TABLE t(k INT);"
+                            , "CREATE TRIGGER tr AFTER INSERT ON x BEGIN INSERT INTO t VALUES(NEW.k); END;"
+                            , "INSERT INTO x VALUES(8);"
+                            , release
+                            , "CREATE TRIGGER tr AFTER INSERT ON y BEGIN INSERT INTO t VALUES(NEW.k); END;"
+                            , "INSERT INTO y VALUES(11); SELECT k FROM t ORDER BY k;"
+                            ]
+                    expected = [[Number 8], [Number 11]]
+                (_, graph, deps, cut) <- parseAndSlice SQLite sql 9
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertBool "release retained" (IntSet.member 6 deps)
+                assertEqual "original" expected =<< execSqliteOrFail sql
+                assertEqual "slice" expected =<< execSqliteOrFail cut
         , testCase "MATCH retains its FTS source, search term read and function effects" $ do
             let sql =
                     BSC.unlines

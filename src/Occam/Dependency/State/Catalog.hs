@@ -177,6 +177,10 @@ data RelationState = RelationState
     , relDroppedUniqueIndexes :: !(Set StatementId)
     -- ^ Removing an arbiter matters if its CREATE survives through an earlier write.
     , relTriggers :: !(Set TriggerKey)
+    , relLastTriggerDrop :: !(Maybe StatementId)
+    {- ^ Each DROP depends on prior owner writes and the previous DROP.
+    Keeping the latest one protects later writes from a surviving CREATE.
+    -}
     , relConstraints :: !(Set ConstraintKey)
     , relStatistics :: !(Set Name)
     , relColumnTypes :: !(Map Ident (Set Name))
@@ -285,6 +289,8 @@ data Catalog = Catalog
     -- ^ Latest move or release of either endpoint, indexed by final identifier.
     , catalogIndexes :: !(Map IndexKey IndexState)
     , catalogTriggers :: !(Map TriggerKey TriggerState)
+    , catalogTriggerReleases :: !(Map TriggerKey StatementId)
+    -- ^ A trigger name can be reused on a different owner after a drop.
     , catalogSequences :: !(Map SequenceKey SequenceState)
     , catalogConstraints :: !(Map ConstraintKey ConstraintState)
     , catalogForeignKeys :: !(Map ConstraintKey (ConstraintState, ForeignKey))
@@ -308,6 +314,7 @@ emptyCatalog =
         , catalogNameHistory = Map.empty
         , catalogIndexes = Map.empty
         , catalogTriggers = Map.empty
+        , catalogTriggerReleases = Map.empty
         , catalogSequences = Map.empty
         , catalogConstraints = Map.empty
         , catalogForeignKeys = Map.empty
@@ -348,6 +355,7 @@ newRelation kind =
         , relDroppedViews = Set.empty
         , relDroppedUniqueIndexes = Set.empty
         , relTriggers = Set.empty
+        , relLastTriggerDrop = Nothing
         , relConstraints = Set.empty
         , relStatistics = Set.empty
         , relColumnTypes = Map.empty
