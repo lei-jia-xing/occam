@@ -72,6 +72,7 @@ import Occam.Dependency.Transaction (
     ensureFrame,
     ensureFrameForOps,
     finishStatement,
+    preserveDeferredChecks,
     preservePostgresBoundaries,
     settleAutocommit,
  )
@@ -259,10 +260,11 @@ scanStatement capture priorState details (sid, facts) =
         state5 = settleAutocommit sid state3 state4
         (state6, postTxDeps) = applyTxEffects sid (factPostTx facts) state5
         eval3 =
-            (addDeps (Set.union preTxDeps postTxDeps) eval2)
-                { evalCatalog = scanCatalog state6
-                , evalSession = scanSession state6
-                }
+            preserveDeferredChecks state5 state6 $
+                (addDeps (Set.union preTxDeps postTxDeps) eval2)
+                    { evalCatalog = scanCatalog state6
+                    , evalSession = scanSession state6
+                    }
         (deps, state7, newBarrierEdges, hasBarrier, barrierActions) =
             finalizeStatement sid eval3 sessionTouched (factReadsSessionConfig facts) priorState state6
         state8 = finishStatement sid state7 {scanCatalogChanges = changes}

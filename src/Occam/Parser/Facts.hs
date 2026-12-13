@@ -334,6 +334,7 @@ barrierReasonName reason = case reason of
     UnsupportedConflictClauseBarrier -> "UnsupportedConflictClauseBarrier"
     UnsupportedTriggerBodyBarrier -> "UnsupportedTriggerBodyBarrier"
     UnsupportedTransactionBarrier -> "UnsupportedTransactionBarrier"
+    DeferredForeignKeyBarrier -> "DeferredForeignKeyBarrier"
     PostgreSQLTransactionBoundaryBarrier -> "PostgreSQLTransactionBoundaryBarrier"
     ExecutableCommentBarrier -> "ExecutableCommentBarrier"
     UnknownMySQLPipesModeBarrier -> "UnknownMySQLPipesModeBarrier"

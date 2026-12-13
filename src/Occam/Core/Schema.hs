@@ -185,6 +185,7 @@ data ForeignKey = ForeignKey
     , foreignKeyOnUpdate :: !ReferentialAction
     , foreignKeyNotValid :: !Bool
     , foreignKeyDeferrable :: !Bool
+    , foreignKeyInitiallyDeferred :: !Bool
     }
     deriving (Eq, Show)
 

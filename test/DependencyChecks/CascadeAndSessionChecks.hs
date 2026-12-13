@@ -599,6 +599,74 @@ checks =
         assertBool
             "SET @@foreign_key_checks = 1 enables cascade dependency"
             (has (StatementId 4) enabledDeps)
+    , testCase "initially deferred keys retain late repairs at commit, not unrelated prefixes" $ do
+        let check (dialect, timing, opener, close) = do
+                let sql =
+                        BSC.unlines
+                            [ if dialect == SQLite then "PRAGMA foreign_keys=ON;" else "SELECT 1;"
+                            , "CREATE TABLE spare(x INT);"
+                            , "CREATE TABLE p(k INT PRIMARY KEY);"
+                            , "CREATE TABLE c(k INT, FOREIGN KEY(k) REFERENCES p(k) " <> timing <> ");"
+                            , opener
+                            , "INSERT INTO c VALUES(1);"
+                            , "SELECT k FROM c;"
+                            , "INSERT INTO p VALUES(1);"
+                            , close
+                            , "SELECT COUNT(*) FROM c;"
+                            ]
+                graph <- analyzeParsed dialect sql
+                let kept = backwardSliceFast 10 graph
+                assertBool "inside read needs the opener" (IntSet.member 5 (backwardSliceFast 7 graph))
+                assertBool
+                    (show (dialect, timing, kept))
+                    (all (`IntSet.member` kept) [5, 6, 8, 9] && all (`IntSet.notMember` kept) [2, 7])
+        mapM_
+            check
+            [ (SQLite, "DEFERRABLE INITIALLY DEFERRED", "BEGIN;", "COMMIT;")
+            , (SQLite, "DEFERRABLE INITIALLY DEFERRED", "SAVEPOINT a;", "RELEASE a;")
+            , (PostgreSQL, "DEFERRABLE INITIALLY DEFERRED", "BEGIN;", "COMMIT;")
+            , (PostgreSQL, "INITIALLY DEFERRED", "BEGIN;", "COMMIT;")
+            ]
+    , testCase "deferred NO ACTION retains the child repair after a parent delete" $ do
+        let check dialect = do
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ if dialect == SQLite then "PRAGMA foreign_keys=ON;" else "SELECT 1;"
+                            , "CREATE TABLE p(k INT PRIMARY KEY);"
+                            , "CREATE TABLE c(k INT REFERENCES p(k) DEFERRABLE INITIALLY DEFERRED);"
+                            , "BEGIN;"
+                            , "INSERT INTO p VALUES(1);"
+                            , "INSERT INTO c VALUES(1);"
+                            , "COMMIT;"
+                            , "CREATE TABLE spare(x INT);"
+                            , "BEGIN;"
+                            , "DELETE FROM p;"
+                            , "DELETE FROM c;"
+                            , "COMMIT;"
+                            , "SELECT COUNT(*) FROM p;"
+                            ]
+                let kept = backwardSliceFast 13 graph
+                assertBool
+                    (show (dialect, kept))
+                    (all (`IntSet.member` kept) [9, 10, 11, 12] && IntSet.notMember 8 kept)
+        mapM_ check [SQLite, PostgreSQL]
+    , testCase "initially immediate checks do not retain a later parent insert" $ do
+        let check dialect = do
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ if dialect == SQLite then "PRAGMA foreign_keys=ON;" else "SELECT 1;"
+                            , "CREATE TABLE p(k INT PRIMARY KEY);"
+                            , "CREATE TABLE c(k INT REFERENCES p(k) DEFERRABLE INITIALLY IMMEDIATE);"
+                            , "BEGIN;"
+                            , "INSERT INTO c VALUES(NULL);"
+                            , "INSERT INTO p VALUES(1);"
+                            , "COMMIT;"
+                            , "SELECT COUNT(*) FROM c;"
+                            ]
+                assertBool (show dialect) (IntSet.notMember 6 (backwardSliceFast 8 graph))
+        mapM_ check [SQLite, PostgreSQL]
     , testCase "InnoDB empty child REFERENCES can retain the first parent declaration" $ do
         let check dialect = do
                 graph <-

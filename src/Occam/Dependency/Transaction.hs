@@ -8,6 +8,7 @@ module Occam.Dependency.Transaction (
     finishStatement,
     settleAutocommit,
     applyTxEffects,
+    preserveDeferredChecks,
     preservePostgresBoundaries,
     applyTxEffect,
     savepoint,
@@ -59,7 +60,7 @@ import Occam.Core.Schema (
     TableRollbackPolicy (..),
  )
 import Occam.Core.Semantics (
-    BarrierReason (PostgreSQLTransactionBoundaryBarrier),
+    BarrierReason (DeferredForeignKeyBarrier, PostgreSQLTransactionBoundaryBarrier),
     BarrierScope (GlobalScope, TransactionStateScope),
     BeginPolicy (..),
     DefaultRelationSchema (PostgreSQLPublic),
@@ -116,6 +117,7 @@ createFrame state explicit begin =
                 , frameCatalog = scanCatalog state
                 , frameSession = scanSession state
                 , frameSavepoints = []
+                , frameDeferredCheck = False
                 }
      in (frame, state {scanNextFrameId = identifier + 1})
 
@@ -287,6 +289,22 @@ releaseSavepoint sid name state =
                      in if not (frameExplicit frame) && null older
                             then commitFrame sid state1
                             else state1
+
+-- The write may precede its repair. At the actual end of an affected
+-- frame (including an outer SQLite RELEASE), keep mutations since the
+-- opener. This also covers a repair routed through a trigger, a renamed
+-- table or a savepoint rollback. No forward edge or global prefix fence.
+preserveDeferredChecks :: ScanState -> ScanState -> Eval -> Eval
+preserveDeferredChecks before after eval
+    | frame : _ <- scanTransactions before
+    , frameDeferredCheck frame
+    , (frameId <$> listToMaybe (scanTransactions after)) /= Just (frameId frame)
+    , Just opener <- transactionOpener before =
+        let changes = snd (Set.split opener (scanCatalogChanges before))
+         in addBarrier
+                (ScopedBarrier TransactionStateScope DeferredForeignKeyBarrier Nothing)
+                (addDeps (Set.insert opener changes) eval)
+    | otherwise = eval
 
 {- | An ON COMMIT table must stay within its transaction even if a
 different statement (e.g. CTAS) is the only consumer of its old rows.

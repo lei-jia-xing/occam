@@ -167,6 +167,10 @@ foreignKey :: AnalysisContext -> AST.ForeignKeyRef -> [Core.Ident] -> Maybe Core
 foreignKey ctx fk childCols = do
     parent <- relationRef ctx (locValue (AST.foreignKeyTable fk))
     let parentCols = map (canonicalIdent ctx IdentColumn . locValue) (AST.foreignKeyColumns fk)
+        -- PostgreSQL implies DEFERRABLE from INITIALLY DEFERRED.
+        -- SQLite requires both, and DuckDB does not defer FK checks.
+        deferred = AST.foreignKeyInitially fk == Just AST.ForeignKeyInitiallyDeferred
+        deferrable = fromMaybe (ctxDialect ctx == PostgreSQL && deferred) (AST.foreignKeyDeferrable fk)
     pure
         Core.ForeignKey
             { Core.foreignKeyName = Nothing
@@ -180,7 +184,9 @@ foreignKey ctx fk childCols = do
             , Core.foreignKeyOnDelete = referentialAction (AST.foreignKeyOnDelete fk)
             , Core.foreignKeyOnUpdate = referentialAction (AST.foreignKeyOnUpdate fk)
             , Core.foreignKeyNotValid = False
-            , Core.foreignKeyDeferrable = fromMaybe False (AST.foreignKeyDeferrable fk)
+            , Core.foreignKeyDeferrable = deferrable
+            , Core.foreignKeyInitiallyDeferred =
+                deferred && deferrable && ctxDialect ctx `elem` [SQLite, PostgreSQL]
             }
 
 -- | Convert supported table constraints; unsupported/unresolved forms yield 'Nothing'.
