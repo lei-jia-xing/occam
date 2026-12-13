@@ -89,6 +89,7 @@ import Occam.Dependency.State (
     Eval (..),
     IndexKey (..),
     IndexState (..),
+    OwnedKey (..),
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
@@ -119,6 +120,7 @@ import Occam.Dependency.State (
     nameLast,
     nameSuffix,
     newRelation,
+    recordOwnedRelease,
     recordRelationNameEvent,
  )
 import Occam.Dependency.Write (applyParentActions)
@@ -179,7 +181,13 @@ markResolutionChange session sid dropped catalog =
             }
     where
         released = case lookupRelation catalog dropped of
-            Just relation -> Foldable.foldl' (flip (recordTriggerRelease sid)) catalog (relTriggers relation)
+            Just relation ->
+                Foldable.foldl'
+                    (flip (recordOwnedRelease sid))
+                    catalog
+                    ( map OwnedTrigger (Set.toList (relTriggers relation))
+                        ++ map OwnedIndex (Set.toList (relIndexes relation))
+                    )
             Nothing -> catalog
         droppedName = relationKeyName dropped
         release
@@ -294,7 +302,7 @@ dropIndex sid reference =
         TableOwnedDropSpec
             { ownedResolve = \session catalog -> resolveIndexKeys session catalog reference
             , ownedLookup = \key -> Map.lookup key . catalogIndexes
-            , ownedDelete = deleteIndex
+            , ownedDelete = \key -> recordOwnedRelease sid (OwnedIndex key) . deleteIndex key
             , ownedTouches = indexTouchKeys
             , ownedTable = indexStateTable
             , ownedDeps = \state -> definitionDeps (indexDefinition state) (indexRestoredBy state)
@@ -308,18 +316,13 @@ dropIndex sid reference =
                     }
             }
 
--- The key can be freed by DROP TRIGGER or by dropping its owner.
-recordTriggerRelease :: StatementId -> TriggerKey -> Catalog -> Catalog
-recordTriggerRelease sid key catalog =
-    catalog {catalogTriggerReleases = Map.insert key sid (catalogTriggerReleases catalog)}
-
 dropTrigger :: StatementId -> TriggerRef -> State Eval ()
 dropTrigger sid reference =
     dropTableOwned
         TableOwnedDropSpec
             { ownedResolve = \session catalog -> resolveTriggerKeys session catalog reference
             , ownedLookup = \key -> Map.lookup key . catalogTriggers
-            , ownedDelete = \key -> recordTriggerRelease sid key . deleteTrigger key
+            , ownedDelete = \key -> recordOwnedRelease sid (OwnedTrigger key) . deleteTrigger key
             , ownedTouches = triggerTouchKeys
             , ownedTable = triggerStateTable
             , ownedDeps = \state -> definitionDeps (triggerDefinition state) (triggerRestoredBy state)

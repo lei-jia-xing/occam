@@ -9,6 +9,8 @@ module Occam.Dependency.State.Catalog (
     recordRelationNameEvent,
     IndexKey (..),
     TriggerKey (..),
+    OwnedKey (..),
+    recordOwnedRelease,
     SequenceKey (..),
     ConstraintIdentity (..),
     ConstraintKey (..),
@@ -96,6 +98,16 @@ data TriggerKey
     = NamedTriggerKey !Name
     | TableTriggerKey !RelationKey !Ident
     deriving (Eq, Ord, Show)
+
+{- | An index and a trigger can have the same spelling but different
+lookup rules. Use their resolved keys, not the unqualified name.
+-}
+data OwnedKey = OwnedIndex !IndexKey | OwnedTrigger !TriggerKey
+    deriving (Eq, Ord, Show)
+
+recordOwnedRelease :: StatementId -> OwnedKey -> Catalog -> Catalog
+recordOwnedRelease sid key catalog =
+    catalog {catalogOwnedReleases = Map.insert key sid (catalogOwnedReleases catalog)}
 
 -- | Canonical key identifying a sequence and whether it is session-temporary.
 data SequenceKey = SequenceKey
@@ -291,8 +303,8 @@ data Catalog = Catalog
     -- ^ Latest move or release of either endpoint, indexed by final identifier.
     , catalogIndexes :: !(Map IndexKey IndexState)
     , catalogTriggers :: !(Map TriggerKey TriggerState)
-    , catalogTriggerReleases :: !(Map TriggerKey StatementId)
-    -- ^ A trigger name can be reused on a different owner after a drop.
+    , catalogOwnedReleases :: !(Map OwnedKey StatementId)
+    -- ^ A name can be reused on a different owner after a drop.
     , catalogSequences :: !(Map SequenceKey SequenceState)
     , catalogConstraints :: !(Map ConstraintKey ConstraintState)
     , catalogForeignKeys :: !(Map ConstraintKey (ConstraintState, ForeignKey))
@@ -316,7 +328,7 @@ emptyCatalog =
         , catalogNameHistory = Map.empty
         , catalogIndexes = Map.empty
         , catalogTriggers = Map.empty
-        , catalogTriggerReleases = Map.empty
+        , catalogOwnedReleases = Map.empty
         , catalogSequences = Map.empty
         , catalogConstraints = Map.empty
         , catalogForeignKeys = Map.empty
