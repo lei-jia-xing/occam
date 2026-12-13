@@ -160,6 +160,7 @@ import Occam.Dependency.State (
     modifyRelation,
     newRelation,
     recordCopiedInputs,
+    recordExternalInputs,
  )
 import Occam.Dependency.Write (processRead, processReadWith)
 import Optics.Core ((%~), (&))
@@ -764,6 +765,7 @@ processDefineTrigger sid rawDefinition = do
                 )
                 (triggerReferencedTable definition)
         bodyDeps = triggerBodyDeps session catalog (triggerBody definition)
+        inputs = Set.unions [referencedDeps, bodyDeps, whenDeps]
         whenDeps =
             Set.unions
                 [ relationReadDeps session catalog key (readMode readFact) (readColumns readFact) (readOnly readFact)
@@ -796,7 +798,10 @@ processDefineTrigger sid rawDefinition = do
                         _ -> eval
                  in addTouches
                         (concatMap (`triggerTouchKeys` listToMaybe tableKeys) triggerKeys)
-                        (addDeps (tableDeps `Set.union` referencedDeps `Set.union` bodyDeps `Set.union` whenDeps) eval0)
+                        (addDeps (tableDeps `Set.union` inputs) eval0)
+            -- An owner write can retain the declaration even if the
+            -- trigger never fires or has been removed before that write.
+            for_ tableKeys $ \owner -> modify' (recordExternalInputs owner inputs)
             case triggerKeys of
                 [] -> pure ()
                 [triggerKey] -> installDefinedTrigger sid definition catalog tableKeys triggerKey

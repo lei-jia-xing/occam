@@ -233,6 +233,64 @@ checks =
             check dialect "INSERT INTO snap SELECT k FROM t;" True
             check dialect "INSERT INTO snap VALUES(1);" False
             check dialect "UPDATE t SET k=k+1;" False
+    , testCase "trigger writes keep both generations until either name is reused" $ do
+        forM_ [SQLite, MySQL, MariaDB] $ \dialect -> do
+            let trigger = case dialect of
+                    SQLite -> "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO dest VALUES(11); END;"
+                    _ -> "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW INSERT INTO dest VALUES(11);"
+            forM_ ["t", "dest"] $ \name -> do
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT);"
+                            , "CREATE TABLE dest(k INT);"
+                            , trigger
+                            , "INSERT INTO t VALUES(7);"
+                            , "DROP TABLE " <> name <> ";"
+                            , "CREATE TABLE IF NOT EXISTS " <> name <> "(k INT);"
+                            , "INSERT INTO " <> name <> " VALUES(99);"
+                            , "SELECT t.k,dest.k FROM t,dest;"
+                            ]
+                let deps = backwardSlice (StatementId 8) graph
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertBool (show (dialect, name)) (has (StatementId 5) deps)
+    , testCase "retained trigger declarations keep their old target release even without firing" $ do
+        forM_ ["", "DROP TRIGGER tr;"] $ \dropTrigger -> do
+            graph <-
+                analyzeParsed SQLite $
+                    BSC.unlines
+                        [ "CREATE TABLE t(k INT);"
+                        , "CREATE TABLE dest(k INT);"
+                        , "INSERT INTO dest VALUES(1);"
+                        , "CREATE TRIGGER tr AFTER DELETE ON t BEGIN INSERT INTO dest VALUES(11); END;"
+                        , dropTrigger
+                        , "INSERT INTO t VALUES(7);"
+                        , "DROP TABLE dest;"
+                        , "CREATE TABLE IF NOT EXISTS dest(k INT);"
+                        , "SELECT t.k,dest.k FROM t,dest;"
+                        ]
+            let extra = if BSC.null dropTrigger then 0 else 1
+            assertBool "the old row must not survive" $
+                has (StatementId (6 + extra)) (backwardSlice (StatementId (8 + extra)) graph)
+    , testCase "trigger writes preserve late reads without coupling a self-write" $ do
+        let check input body expected = do
+                graph <-
+                    analyzeParsed SQLite $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT);"
+                            , "CREATE TABLE src(k INT);"
+                            , "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET k=k+1; " <> body <> " END;"
+                            , "INSERT INTO t VALUES(7);"
+                            , "DROP TABLE " <> input <> ";"
+                            , "CREATE TABLE " <> input <> "(k INT);"
+                            , "SELECT t.k,src.k FROM t,src;"
+                            ]
+                let deps = backwardSlice (StatementId 7) graph
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual "only a surviving read needs the release" expected (has (StatementId 5) deps)
+        check "src" "SELECT k FROM src;" True
+        check "src" "" False
+        check "t" "" False
     , testCase "a copied PostgreSQL view must be released before DROP RESTRICT" $ do
         graph <-
             analyzeParsed PostgreSQL $
