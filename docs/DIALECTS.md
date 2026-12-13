@@ -26,6 +26,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   when an earlier join omits ON or USING; explicit grouping still applies.
   Other nonstandard modifier permutations are not added by this rule.
 - **SQLite rowid**: unshadowed `rowid`, `oid` and `_rowid_` share storage. Reads and foreign-key actions conservatively include a single-column primary key as a possible INTEGER alias because the dependency catalog does not retain declared type spelling. An INSERT can allocate its key from the existing maximum rowid. Trigger filters still compare written names.
+- **Table name reuse**: a statement that writes multiple relations can
+  survive through any of them. This includes writes from inline triggers
+  and cascades. Keep relevant name releases before recreation, even if
+  a trigger logged a constant rather than copying a column. A retained
+  trigger declaration can also keep a referenced relation without firing.
 - **SQLite UPDATE OF triggers**: the event list matches the written SET names,
   even for `SET x=x`. SQLite accepts unknown event names without rejecting the
   trigger; they are not treated as a wildcard. Different names for rowid are

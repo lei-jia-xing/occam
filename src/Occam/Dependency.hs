@@ -67,6 +67,7 @@ import Occam.Dependency.State (
     initialEval,
     initialScanState,
     nameLast,
+    recordWriteInputs,
  )
 import Occam.Dependency.Transaction (
     applyTxEffects,
@@ -220,7 +221,7 @@ step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActi
         eval0
             | capture == CaptureCascades = (initialEval sid state3) {evalCapturedCascades = Just []}
             | otherwise = initialEval sid state3
-        eval1 = execState (processOps state3 sid (factOps facts)) eval0
+        eval1 = recordWriteInputs (execState (processOps state3 sid (factOps facts)) eval0)
         eval1' = foldl' (flip addBarrier) eval1 (factBarriers facts)
         (eval2, sessionTouched) = applySessionEffects sid (factSession facts) eval1'
         state4 = evalToState eval2 state3

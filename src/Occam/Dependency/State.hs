@@ -58,6 +58,8 @@ module Occam.Dependency.State (
     initialEval,
     addDeps,
     recordCopiedInputs,
+    recordExternalInputs,
+    recordWriteInputs,
     addTouch,
     addTouches,
     addBarrier,
@@ -383,16 +385,34 @@ A self-read alone cannot escape into another relation.
 -}
 recordCopiedInputs :: RelationKey -> Eval -> Eval
 recordCopiedInputs target eval
-    | any otherRelation (evalTouches eval) =
-        let catalog = evalCatalog eval
-            inputs = case lookupRelation catalog target >>= relDefinition of
-                Just own -> Set.delete own (evalDeps eval)
-                Nothing -> evalDeps eval
-         in eval {evalCatalog = catalog {catalogCopiedDeps = Set.union inputs (catalogCopiedDeps catalog)}}
+    | any otherRelation (evalTouches eval) = recordExternalInputs target (evalDeps eval) eval
     | otherwise = eval
     where
         otherRelation (RelationBarrierKey key) = key /= target
         otherRelation _ = False
+
+-- | Keep only inputs that can survive in another owner.
+recordExternalInputs :: RelationKey -> Set StatementId -> Eval -> Eval
+recordExternalInputs target inputs eval =
+    case lookupRelation (evalCatalog eval) target >>= relDefinition of
+        Just own -> rememberInputs (Set.delete own inputs) eval
+        Nothing -> rememberInputs inputs eval
+
+-- A trigger can write a constant, read another source after a write,
+-- or fire a second trigger. Look at the completed statement, not just
+-- the outer write's explicit reads. With multiple targets the statement
+-- can survive through either one, so neither definition is a self-read.
+recordWriteInputs :: Eval -> Eval
+recordWriteInputs eval =
+    case Set.minView (evalVisitedWrites eval) of
+        Nothing -> eval
+        Just ((target, _), others)
+            | any ((/= target) . fst) others -> rememberInputs (evalDeps eval) eval
+            | otherwise -> recordCopiedInputs target eval
+
+rememberInputs :: Set StatementId -> Eval -> Eval
+rememberInputs inputs = modifyCatalog $ \catalog ->
+    catalog {catalogCopiedDeps = Set.union inputs (catalogCopiedDeps catalog)}
 
 -- | Record one barrier key touched by the current statement.
 addTouch :: BarrierKey -> Eval -> Eval
