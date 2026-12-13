@@ -76,10 +76,11 @@ data SearchPathValue
     | SearchPathDefault
     deriving (Eq, Ord, Show)
 
-{- | Both engines default to @main@, but only DuckDB also looks up
-temporary relations through an explicit @main.t@ reference.
+{- | Default permanent relation namespace when the session supplies
+no explicit path. Only DuckDB looks up temporary relations through
+an explicit @main.t@ reference.
 -}
-data DefaultRelationSchema = SQLiteMain | DuckDBMain
+data DefaultRelationSchema = SQLiteMain | DuckDBMain | PostgreSQLPublic
     deriving (Eq, Show)
 
 -- | How an ordinary view tracks a source across renames and replacement.

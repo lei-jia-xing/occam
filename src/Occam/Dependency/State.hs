@@ -42,6 +42,7 @@ module Occam.Dependency.State (
     effectiveNamespacePrefix,
     effectiveCurrentUser,
     effectiveSessionUser,
+    configuredSearchPath,
     effectiveSearchPath,
     clearTransactionSession,
     Savepoint (..),
@@ -208,12 +209,15 @@ effectiveSessionUser :: SessionState -> Maybe Ident
 effectiveSessionUser state =
     fromMaybe (sessSessionUser state) (sessTxSessionUser state)
 
+{- | An explicitly configured path containing an unresolved @$user@
+is not the same as the default path.
+-}
+configuredSearchPath :: SessionState -> [SearchPathEntry]
+configuredSearchPath state = fromMaybe (sessSearchPath state) (sessTxSearchPath state)
+
 -- | Resolve symbolic search path entries against the current user.
 effectiveSearchPath :: SessionState -> [Name]
-effectiveSearchPath state =
-    case fromMaybe (sessSearchPath state) (sessTxSearchPath state) of
-        [] -> []
-        entries -> fromMaybe [] (traverse resolveEntry entries)
+effectiveSearchPath state = fromMaybe [] (traverse resolveEntry (configuredSearchPath state))
     where
         resolveEntry (SearchPathName name) = Just name
         resolveEntry SearchPathCurrentUser =

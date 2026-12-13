@@ -3979,6 +3979,51 @@ postgresSemanticTests =
                 "only predicate and ordering columns are read"
                 (Set.fromList [Ident "enabled", Ident "id"])
                 $ Set.fromList [c | ReadOp r <- factOps facts, c <- readColumns r]
+        , testCase "PostgreSQL public and bare relation names refer to one default permanent owner" $ do
+            forM_ ["t", "public.t"] $ \created ->
+                forM_ ["t", "public.t"] $ \written ->
+                    forM_ ["t", "public.t"] $ \observed -> do
+                        let sql =
+                                BSC.unlines
+                                    [ "CREATE TABLE " <> created <> "(k int, x int);"
+                                    , "INSERT INTO " <> created <> " VALUES(1,2);"
+                                    , "CREATE TABLE spare(k int);"
+                                    , "UPDATE " <> written <> " SET x=42;"
+                                    , "SELECT x FROM " <> observed <> ";"
+                                    ]
+                        (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                        assertEqual (show sql) [1, 2, 4, 5] (IntSet.toList deps)
+        , testCase "PostgreSQL public bypasses temporary shadowing and an explicit path" $ do
+            forM_
+                [ ["CREATE TEMP TABLE t(k int);"]
+                , ["CREATE SCHEMA s;", "SET search_path=s,public;", "CREATE TABLE t(k int);"]
+                ]
+                $ \shadow -> do
+                    let script =
+                            ["CREATE TABLE t(k int);", "INSERT INTO t VALUES(1);"]
+                                ++ shadow
+                                ++ ["INSERT INTO t VALUES(2);", "UPDATE public.t SET k=42;", "SELECT k FROM public.t;"]
+                        root = length script
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines script) root
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertBool "permanent owner and update" (all (`IntSet.member` deps) [1, 2, root - 1])
+                    assertBool "shadow row stays out" (IntSet.notMember (root - 2) deps)
+        , testCase "PostgreSQL public does not absorb an unresolved user schema" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA postgres;"
+                        , "SET search_path=\"$user\",public;"
+                        , "CREATE TABLE t(k int);"
+                        , "CREATE TABLE public.t(k int);"
+                        , "INSERT INTO t VALUES(1);"
+                        , "INSERT INTO public.t VALUES(2);"
+                        , "UPDATE t SET k=42;"
+                        , "SELECT k FROM public.t;"
+                        ]
+            (_, _, deps, _) <- parseAndSlice PostgreSQL sql 8
+            assertBool "retain the explicit owner" (all (`IntSet.member` deps) [4, 6])
+            assertBool "do not conflate the unknown user table" (all (`IntSet.notMember` deps) [3, 5, 7])
         , testCase "PostgreSQL owned defaults survive row replacement without retaining unrelated owners" $ do
             forM_
                 [ "serial"
