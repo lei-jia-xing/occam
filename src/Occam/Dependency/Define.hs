@@ -1084,5 +1084,11 @@ processDefineSchema sid definition =
                         (#catalogSchemas %~ Map.insert name (DefinitionState (Just sid) Nothing))
          in eval
                 & addTouches (schemaTouchKeys name)
-                & addDeps (existingDeps `Set.union` schemaPrefixDeps catalog name)
+                & addDeps
+                    ( Set.unions
+                        [ existingDeps
+                        , schemaPrefixDeps catalog name
+                        , ownedReleaseDeps (evalSession eval) catalog (OwnedSchema name)
+                        ]
+                    )
                 & installSchema

@@ -113,6 +113,65 @@ tests =
         , mysqlFamilyExecutableCommentTests
         , mysqlFamilyTriggerHeaderTests
         , mysqlFamilyPipesModeTests
+        , testCase "a schema release precedes conditional same-name recreation" $ do
+            forM_
+                [ (PostgreSQL, "SCHEMA", " CASCADE")
+                , (DuckDB, "SCHEMA", " CASCADE")
+                , (MySQL, "DATABASE", "")
+                , (MariaDB, "DATABASE", "")
+                ]
+                $ \(dialect, kind, mode) -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE " <> kind <> " s;"
+                                , "CREATE TABLE s.q(i INT);"
+                                , "INSERT INTO s.q VALUES(3);"
+                                , "CREATE TABLE observed(k INT);"
+                                , "INSERT INTO observed SELECT i FROM s.q;"
+                                , "DROP " <> kind <> " s" <> mode <> ";"
+                                , "CREATE TABLE noise(i INT);"
+                                , "CREATE " <> kind <> " IF NOT EXISTS s;"
+                                , "CREATE TABLE IF NOT EXISTS s.q(i INT);"
+                                , "INSERT INTO s.q VALUES(11);"
+                                , "SELECT k,i FROM observed,s.q ORDER BY i;"
+                                ]
+                    (_, graph, deps, _) <- parseAndSlice dialect sql 11
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual
+                        "the old and new table are different generations"
+                        [1, 2, 3, 4, 5, 6, 8, 9, 10, 11]
+                        (IntSet.toList deps)
+        , testCase "schema release leaves MySQL-family temporary tables in the session" $ do
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE DATABASE s;"
+                            , "CREATE TEMPORARY TABLE s.q(i INT);"
+                            , "INSERT INTO s.q VALUES(3);"
+                            , "UPDATE s.q SET i=4;"
+                            , "CREATE TABLE noise(i INT);"
+                            , "DROP DATABASE s;"
+                            , "SELECT i FROM s.q;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice dialect sql 7
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertBool "session-owned rows survive" (all (`IntSet.member` deps) [1, 2, 3, 4, 7])
+                assertBool "unrelated statements still removable" (IntSet.notMember 5 deps)
+        , testCase "schema release respects unrelated temp objects and newly exposed sequences" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA s;"
+                        , "CREATE TEMP TABLE s(k INT);"
+                        , "CREATE SEQUENCE public.q START 11;"
+                        , "CREATE SEQUENCE s.q START 3;"
+                        , "SET search_path=s,public;"
+                        , "INSERT INTO s VALUES(pg_catalog.nextval('q'));"
+                        , "DROP SCHEMA s CASCADE;"
+                        , "SELECT k,pg_catalog.nextval('q') FROM s;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual "temporary s survives; public.q becomes visible" [1 .. 8] (IntSet.toList deps)
         , testCase "PostgreSQL pg_class names are shared across object kinds, not schemas" $ do
             let check prefix suffix release expected = do
                     let sql = prefix ++ [release, "CREATE TABLE noise(i int);"] ++ suffix

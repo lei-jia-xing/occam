@@ -683,10 +683,17 @@ dropSchema sid mode name =
             deps = schemaDeps `Set.union` schemaContentsDeps session catalog contents
             catalog1 = case mode of
                 DropCascade ->
-                    Foldable.foldl'
-                        (flip (markResolutionChange session sid))
-                        (removeSchemaCascadeWith (Just sid) session key catalog)
-                        (contentsRelations contents)
+                    let removed = removeSchemaCascadeWith (Just sid) session contents catalog
+                        released =
+                            Foldable.foldl'
+                                (flip (releaseNamedObject session sid))
+                                removed
+                                ( map OwnedSequence (contentsSequences contents)
+                                    ++ map OwnedIndex (contentsIndexes contents)
+                                    ++ map OwnedTrigger (contentsTriggers contents)
+                                    ++ map OwnedSchema (contentsSchemas contents)
+                                )
+                     in Foldable.foldl' (flip (markResolutionChange session sid)) released (contentsRelations contents)
                 DropRestrict
                     -- A non-empty schema makes the server reject the drop, so the catalog must stay unchanged.
                     | schemaContentsEmpty contents ->
@@ -759,7 +766,7 @@ schemaContents catalog schema =
         { contentsRelations =
             [ key
             | key <- Map.keys (catalogRelations catalog)
-            , schemaContains schema (relationKeyName key)
+            , relationInSchema schema key
             ]
         , contentsSequences =
             [ key
@@ -794,7 +801,7 @@ schemaContents catalog schema =
         , contentsSchemas =
             [ name
             | name <- Map.keys (catalogSchemas catalog)
-            , schemaContains schema name
+            , name == schema || schemaContains schema name
             ]
         }
 
@@ -865,10 +872,9 @@ schemaContentsDeps session catalog contents =
             ]
 
 -- | Remove all tracked objects under a schema, including dependent relations.
-removeSchemaCascadeWith :: Maybe StatementId -> SessionState -> Name -> Catalog -> Catalog
-removeSchemaCascadeWith mSid session schema catalog =
-    let contents = schemaContents catalog schema
-        catalog1 =
+removeSchemaCascadeWith :: Maybe StatementId -> SessionState -> SchemaContents -> Catalog -> Catalog
+removeSchemaCascadeWith mSid session contents catalog =
+    let catalog1 =
             Foldable.foldl'
                 (flip (removeRelationCascade session DropCascade))
                 catalog
@@ -895,21 +901,30 @@ removeSchemaCascadeWith mSid session schema catalog =
             & #catalogSchemas
             %~ deleteDefinitions (contentsSchemas contents)
 
+-- A temporary table is session-owned. In MySQL and MariaDB even a
+-- database-qualified temporary table survives DROP DATABASE, together
+-- with its indexes. Namespace qualification is not ownership.
+relationInSchema :: Name -> RelationKey -> Bool
+relationInSchema schema key =
+    not (relationKeyTemp key) && schemaContains schema (relationKeyName key)
+
 -- | Test whether an index key's owning name or table belongs to a schema prefix.
 indexKeyInSchema :: Name -> IndexKey -> Bool
 indexKeyInSchema schema key =
     case key of
         NamedIndexKey name -> schemaContains schema name
-        TableIndexKey relation _ -> schemaContains schema (relationKeyName relation)
+        TableIndexKey relation _ -> relationInSchema schema relation
 
 -- | Test whether a trigger key's owning name or table belongs to a schema prefix.
 triggerKeyInSchema :: Name -> TriggerKey -> Bool
 triggerKeyInSchema schema key =
     case key of
         NamedTriggerKey name -> schemaContains schema name
-        TableTriggerKey relation _ -> schemaContains schema (relationKeyName relation)
+        TableTriggerKey relation _ -> relationInSchema schema relation
 
--- | True when the object name begins with all identifier parts of the schema name.
+{- | A member must extend the schema prefix. A bare temporary object
+with the same name is not a member of the schema.
+-}
 schemaContains :: Name -> Name -> Bool
 schemaContains (Name schemaParts) (Name objectParts) =
-    take (length schemaParts) objectParts == schemaParts
+    length objectParts > length schemaParts && take (length schemaParts) objectParts == schemaParts
