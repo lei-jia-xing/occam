@@ -69,6 +69,7 @@ import Occam.Dependency.Query (
  )
 import Occam.Dependency.Resolve (
     canonicalSchemaName,
+    indexLookupPath,
     relationFallbackKey,
     resolveDomainKeys,
     resolveIndexKeys,
@@ -297,7 +298,18 @@ dropSqliteTable sid reference = do
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "SQLite DROP TABLE target kind")))
 
 dropIndex :: StatementId -> IndexRef -> State Eval ()
-dropIndex sid reference =
+dropIndex sid reference = do
+    -- A prior release can be what exposed this index to DROP. The
+    -- earlier namesake may still be needed by a write before that release.
+    eval <- get
+    let prior = evalCatalog eval
+        path = indexLookupPath (evalSession eval) reference
+        releases =
+            [ release
+            | key <- takeWhile (`Map.notMember` catalogIndexes prior) path
+            , Just release <- [Map.lookup (OwnedIndex key) (catalogOwnedReleases prior)]
+            ]
+    modify' (addDeps (Set.fromList releases))
     dropTableOwned
         TableOwnedDropSpec
             { ownedResolve = \session catalog -> resolveIndexKeys session catalog reference

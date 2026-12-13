@@ -96,6 +96,7 @@ tests =
         "Multi-engine semantic alignment"
         [ catalogSourceTests
         , catalogHistoryTests
+        , temporaryIndexTests
         , viewNameTests
         , viewOperandTests
         , viewBoundTests
@@ -402,6 +403,53 @@ catalogHistoryTests =
                 )
                 3
         assertBool "catalog row counts depend on writes" (IntSet.member 2 writes)
+
+temporaryIndexTests :: TestTree
+temporaryIndexTests =
+    testGroup
+        "Temporary and permanent indexes have separate names"
+        [ testCase "a later namesake cannot evict an earlier unique index" $
+            forM_ [PostgreSQL, DuckDB, SQLite] $ \dialect ->
+                forM_ [("", "TEMP "), ("TEMP ", "")] $ \(first, second) -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE " <> first <> "TABLE t(k INT); CREATE UNIQUE INDEX ix ON t(k);"
+                                , "CREATE " <> second <> "TABLE u(k INT); CREATE UNIQUE INDEX ix ON u(k);"
+                                , "INSERT INTO t VALUES(1),(1) ON CONFLICT DO NOTHING; SELECT k FROM t;"
+                                ]
+                    (_, graph, deps, _) <- parseAndSlice dialect sql 6
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual (show dialect) (IntSet.fromList [1, 2, 5, 6]) deps
+        , testCase "PostgreSQL respects an explicit position of pg_temp in the index path" $
+            forM_ [("pg_temp, s", True), ("s, pg_temp", False)] $ \(path, needed) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE SCHEMA s; CREATE TABLE s.t(k INT); CREATE UNIQUE INDEX ix ON s.t(k);"
+                            , "CREATE TEMP TABLE u(k INT); CREATE UNIQUE INDEX ix ON u(k);"
+                            , "INSERT INTO u VALUES(1),(1) ON CONFLICT DO NOTHING;"
+                            , "CREATE TABLE s.snap AS SELECT k FROM u; SET search_path TO " <> path <> ";"
+                            , "DROP INDEX pg_temp.ix; DROP INDEX ix;"
+                            , "INSERT INTO s.t VALUES(2),(2); SELECT t.k,p.k FROM s.t,s.snap p;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 12
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual (show path) needed (IntSet.member 9 deps)
+        , testCase "a temporary release exposes the permanent index to the next DROP" $
+            forM_ [(PostgreSQL, "pg_temp.ix"), (SQLite, "temp.ix"), (DuckDB, "temp.main.ix")] $ \(dialect, name) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT); CREATE UNIQUE INDEX ix ON t(k);"
+                            , "CREATE TEMP TABLE u(k INT); CREATE UNIQUE INDEX ix ON u(k);"
+                            , "INSERT INTO u VALUES(1),(1) ON CONFLICT DO NOTHING;"
+                            , "DROP INDEX " <> name <> "; DROP INDEX ix;"
+                            , "INSERT INTO t VALUES(2),(2); SELECT t.k, u.k FROM t,u;"
+                            ]
+                (_, graph, deps, cut) <- parseAndSlice dialect sql 9
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual (show dialect) (IntSet.fromList [1 .. 9]) deps
+                when (dialect == SQLite) $
+                    assertEqual "both duplicates survive" (replicate 2 [Number 2, Number 1]) =<< execSqliteOrFail cut
+        ]
 
 viewNameTests :: TestTree
 viewNameTests =
@@ -2089,6 +2137,63 @@ duckdbSemanticTests =
         "DuckDB 2.0.1 live semantic alignment"
         [ updateReturningTests DuckDB (Just execDuckOrFail)
         , conflictReturningTests DuckDB (Just execDuckOrFail)
+        , testCase "DuckDB a temporary index with the same name cannot steal the conflict key" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(k INT); CREATE UNIQUE INDEX ix ON t(k);"
+                        , "CREATE TEMP TABLE u(k INT); CREATE UNIQUE INDEX ix ON u(k);"
+                        , "DROP INDEX main.ix;"
+                        , "INSERT INTO t VALUES(1),(1) ON CONFLICT DO NOTHING; SELECT k FROM t;"
+                        ]
+            (_, graph, deps, cut) <- parseAndSlice DuckDB sql 7
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual "drop targets the temporary index" (IntSet.fromList [1, 2, 6, 7]) deps
+            forM_ [sql, cut] (assertEqual "one row" [[Number 1]] <=< execDuckOrFail)
+        , testCase "DuckDB memory.ix follows the catalog default, not the search path" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA s; CREATE TABLE s.p(k INT); CREATE UNIQUE INDEX ix ON s.p(k);"
+                        , "CREATE TEMP TABLE u(k INT); CREATE UNIQUE INDEX ix ON u(k);"
+                        , "INSERT INTO u VALUES(3),(3) ON CONFLICT DO NOTHING;"
+                        , "USE memory.s; DROP INDEX memory.ix;"
+                        , "INSERT INTO s.p VALUES(1),(1); SELECT p.k,u.k FROM s.p p,u;"
+                        ]
+            (_, selectedGraph, selectedDeps, selectedCut) <- parseAndSlice DuckDB sql 10
+            assertBool "no global fence" (not (graphHasGlobalBarrier selectedGraph))
+            assertBool "keep the DROP in s" (IntSet.member 8 selectedDeps)
+            forM_
+                [sql, selectedCut]
+                (assertEqual "only the selected key is gone" (replicate 2 [Number 1, Number 3]) <=< execDuckOrFail)
+            let missing =
+                    BSC.unlines
+                        [ "CREATE SCHEMA s; CREATE TABLE main.q(k INT); CREATE UNIQUE INDEX ix ON main.q(k);"
+                        , "CREATE TEMP TABLE u(k INT); CREATE UNIQUE INDEX ix ON u(k);"
+                        , "USE memory.s; DROP INDEX IF EXISTS memory.ix;"
+                        , "INSERT INTO main.q VALUES(1),(1) ON CONFLICT DO NOTHING;"
+                        , "INSERT INTO u VALUES(3),(3) ON CONFLICT DO NOTHING;"
+                        , "SELECT q.k,u.k FROM main.q q,u;"
+                        ]
+            (_, graph, deps, cut) <- parseAndSlice DuckDB missing 10
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "no fallback" (IntSet.notMember 7 deps)
+            forM_ [missing, cut] (assertEqual "both keys survive" [[Number 1, Number 3]] <=< execDuckOrFail)
+        , testCase "DuckDB can still consult a dropped unique key on a temporary table" $ do
+            let prefix =
+                    BSC.unlines
+                        [ "CREATE TEMP TABLE u(k INT,p INT); CREATE UNIQUE INDEX ix ON u(k);"
+                        , "INSERT INTO u VALUES(1,2); DROP INDEX temp.ix; UPDATE u SET k=42;"
+                        ]
+                sql = prefix <> "INSERT INTO u VALUES(42,3) ON CONFLICT DO NOTHING; SELECT p FROM u;"
+            (_, graph, deps, cut) <- parseAndSlice DuckDB sql 7
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "keep the post-DROP key update" (IntSet.member 5 deps)
+            forM_ [sql, cut] (assertEqual "duplicate skipped" [[Number 2]] <=< execDuckOrFail)
+            let plain = prefix <> "INSERT INTO u VALUES(42,3); SELECT p FROM u;"
+            (_, _, _, plainCut) <- parseAndSlice DuckDB plain 7
+            forM_ [plain, plainCut] $
+                executeDuckDBCandidate >=> \case
+                    Left err -> assertBool (show err) ("Duplicate key" `T.isInfixOf` err)
+                    Right rows -> assertFailure ("duplicate unexpectedly accepted: " <> show rows)
         , testCase "DuckDB INSERT OR keeps the key update and omitted stored values" $
             forM_ [("IGNORE", 9), ("REPLACE", 7)] $ \(action, expected) -> do
                 let sql =

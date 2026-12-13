@@ -115,7 +115,7 @@ buildFactGraph rawFacts =
         ]
 
 defaultSessionInit :: SessionInit
-defaultSessionInit = SessionInit [] [] Nothing Nothing True True Map.empty False False BindViewRelations True
+defaultSessionInit = SessionInit [] [] Nothing Nothing True True Map.empty Nothing False False BindViewRelations True
 
 -- Data.Graph independently computes reachability along each statement's predecessors.
 backwardReachabilityOracle ::

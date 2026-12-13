@@ -24,7 +24,6 @@ module Occam.Dependency.Define (
 import Control.Monad (unless)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable (for_)
-import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
@@ -112,6 +111,7 @@ import Occam.Dependency.Resolve (
     resolveTriggerKeys,
     resolveTypeKeys,
     resolveViewSourceKeys,
+    tableSchemaIndexKey,
  )
 import Occam.Dependency.State (
     Catalog (..),
@@ -460,17 +460,9 @@ processDefineIndex sid definition = do
     let session = evalSession eval
         catalog = evalCatalog eval
         tableKeys = resolveRelationKeys session catalog (indexTable definition)
-        -- Resolve unqualified index in table's schema or current schema.
         indexKeys = case (indexRef definition, indexSchemaPlacement definition, tableKeys) of
-            -- The temporary relation key has no schema prefix, but its
-            -- index lives in temp even when main has the same index name.
-            (NamedIndex (Name [part]), IndexTableSchema, [RelationKey True _])
-                | sessDefaultRelationSchema session == Just SQLiteMain ->
-                    [NamedIndexKey (Name [Ident "temp", part])]
-            (NamedIndex name@(Name [_]), IndexTableSchema, tableKey : _)
-                | Just (schemaParts, _) <- unsnoc (nameParts (relationKeyName tableKey))
-                , not (null schemaParts) ->
-                    [NamedIndexKey (Name (schemaParts ++ nameParts name))]
+            (NamedIndex (Name [part]), IndexTableSchema, [tableKey]) ->
+                [tableSchemaIndexKey session tableKey part]
             _ -> resolveIndexKeys session catalog (indexRef definition)
         tableDeps =
             Set.unions

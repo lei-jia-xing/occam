@@ -159,6 +159,7 @@ data SessionState = SessionState
     -- ^ Outer Nothing inherits; Just Nothing explicitly clears.
     , sessTxVariables :: !(Map Text SessionValue)
     -- ^ Transaction-local setting overrides.
+    , sessTempSchema :: !(Maybe Ident)
     , sessTempInNamespace :: !Bool
     , sessPermViewIgnoresTemp :: !Bool
     , sessViewSourceBinding :: !ViewSourceBinding
@@ -186,6 +187,7 @@ sessionFromInit SessionInit {..} =
         , sessTxSessionUser = Nothing
         , sessTxCurrentUser = Nothing
         , sessTxVariables = Map.empty
+        , sessTempSchema = sessionTempSchema
         , sessTempInNamespace = sessionTempInNamespace
         , sessPermViewIgnoresTemp = sessionPermViewIgnoresTemp
         , sessViewSourceBinding = sessionViewSourceBinding
