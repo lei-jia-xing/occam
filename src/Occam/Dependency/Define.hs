@@ -95,13 +95,14 @@ import Occam.Dependency.Query (
     createReleaseDeps,
     domainStateDeps,
     hasUnresolvedForeignKeyDefinition,
+    indexCreationDeps,
     installConstraints,
     ownedReleaseDeps,
     relationAllDeps,
+    relationObjectDeps,
     relationReadDeps,
     relationSlotDeps,
     relationTargetDeps,
-    rowTypeDeps,
     schemaPrefixDeps,
     sequenceAccessDeps,
     statsStateDeps,
@@ -254,7 +255,7 @@ tableDefinitionDeps session catalog key definition existing =
     existingDeps
         `Set.union` createReleaseDeps catalog key
         `Set.union` constraintIndexDeps session catalog key (tableConstraintValues definition)
-        `Set.union` rowTypeDeps session catalog key
+        `Set.union` relationObjectDeps session catalog key
         `Set.union` parentDeps
         `Set.union` objectSchemaDeps session catalog (relationKeyName key)
     where
@@ -536,7 +537,7 @@ processDefineView sid definition =
                     ( addDeps
                         ( existingDeps
                             `Set.union` createReleaseDeps catalog key
-                            `Set.union` rowTypeDeps session catalog key
+                            `Set.union` relationObjectDeps session catalog key
                             `Set.union` objectSchemaDeps session catalog (relationKeyName key)
                         )
                         evalReads
@@ -648,7 +649,7 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                         ( Set.unions
                             [ tableDeps
                             , existingDeps
-                            , ownedReleaseDeps (evalSession current) catalog (OwnedIndex indexKey)
+                            , indexCreationDeps (evalSession current) catalog indexKey
                             , objectSchemaDeps (evalSession current) catalog ownerName
                             ]
                         )

@@ -7,13 +7,14 @@ module Occam.Dependency.Query (
     createReleaseDeps,
     renameReleaseDeps,
     ownedReleaseDeps,
+    indexCreationDeps,
     relationSlotDeps,
     constraintIndexDeps,
     releaseGeneratedObjects,
     mayDisambiguateGeneratedName,
     releaseNamedObject,
     releaseRowType,
-    rowTypeDeps,
+    relationObjectDeps,
     typeNameDeps,
     typeShadowDeps,
     relationColumnWriteDeps,
@@ -312,11 +313,25 @@ sharedRelationKey session (OwnedSequence (SequenceKey temporary name))
     | sharesSequenceNames session = Just (RelationKey temporary name)
 sharedRelationKey session owner
     | Just PostgreSQLPublic <- sessDefaultRelationSchema session = case owner of
-        OwnedIndex (NamedIndexKey (Name [schema, part]))
-            | Just schema == sessTempSchema session -> Just (RelationKey True (Name [part]))
-        OwnedIndex (NamedIndexKey name) -> Just (RelationKey False name)
+        OwnedIndex (NamedIndexKey name) -> Just (indexRelationKey session name)
         _ -> Nothing
     | otherwise = Nothing
+
+indexRelationKey :: SessionState -> Name -> RelationKey
+indexRelationKey session (Name [schema, part])
+    | Just schema == sessTempSchema session = RelationKey True (Name [part])
+indexRelationKey _ name = RelationKey False name
+
+-- SQLite shares DDL slots, not lookup paths. A temporary index can
+-- block CREATE TEMP TABLE but cannot shadow a SELECT from main.
+-- Keep the two release histories separate and consult both at creation.
+indexCreationDeps :: SessionState -> Catalog -> IndexKey -> Set StatementId
+indexCreationDeps session catalog key =
+    ownedReleaseDeps session catalog (OwnedIndex key) `Set.union` case key of
+        NamedIndexKey name
+            | sessDefaultRelationSchema session == Just SQLiteMain ->
+                createReleaseDeps catalog (indexRelationKey session name)
+        _ -> Set.empty
 
 -- IF NOT EXISTS also skips installation when another kind of object
 -- occupies the slot. Placeholder states do not prove existence.
@@ -363,10 +378,13 @@ releaseRowType session sid key = case postgresRowTypeName session key of
     Just name -> recordOwnedRelease sid (OwnedRowType name)
     Nothing -> id
 
-rowTypeDeps :: SessionState -> Catalog -> RelationKey -> Set StatementId
-rowTypeDeps session catalog key = case postgresRowTypeName session key of
-    Just name -> ownedReleaseDeps session catalog (OwnedType name)
-    Nothing -> Set.empty
+relationObjectDeps :: SessionState -> Catalog -> RelationKey -> Set StatementId
+relationObjectDeps session catalog key
+    | Just name <- postgresRowTypeName session key = ownedReleaseDeps session catalog (OwnedType name)
+    | Just SQLiteMain <- sessDefaultRelationSchema session
+    , Just part <- nameLast (relationKeyName key) =
+        ownedReleaseDeps session catalog (OwnedIndex (tableSchemaIndexKey session key part))
+    | otherwise = Set.empty
 
 typeNameDeps :: SessionState -> Catalog -> Name -> Set StatementId
 typeNameDeps session catalog name =
