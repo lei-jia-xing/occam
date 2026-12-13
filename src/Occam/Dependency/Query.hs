@@ -150,7 +150,7 @@ coupledWriteColumns session catalog key columns = expand (Set.fromList columns)
                     | otherwise = foldMap (\col -> Map.findWithDefault Set.empty col inputs) current
                 rowidSources
                     | Map.null inputs || Set.disjoint current primaryColumns = Set.empty
-                    | otherwise = generatedRowidNames relation
+                    | otherwise = generatedRowidNames session relation
                 expanded = Set.unions [current, next, generatedSources, rowidSources]
 
 {- | Potential SQLite rowid spellings for tables with tracked generated inputs.
@@ -158,10 +158,12 @@ An ordinary declared column shadows each corresponding spelling. A single
 declared primary key can alias the rowid, so retain such writes for reads
 depending on that key without attributing UPDATE OF to a different column.
 -}
-generatedRowidNames :: RelationState -> Set Ident
-generatedRowidNames relation
-    | Map.null (relGeneratedInputs relation) = Set.empty
-    | otherwise = sqliteRowidNames relation
+generatedRowidNames :: SessionState -> RelationState -> Set Ident
+generatedRowidNames session relation
+    | Just SQLiteMain <- sessDefaultRelationSchema session
+    , not (Map.null (relGeneratedInputs relation)) =
+        sqliteRowidNames relation
+    | otherwise = Set.empty
 
 -- Declared columns hide the corresponding implicit SQLite rowid names.
 sqliteRowidNames :: RelationState -> Set Ident

@@ -239,13 +239,11 @@ columnDefinition ctx col =
         , reverse cons
         )
     where
-        -- SQLite generated expressions may read other generated columns but
-        -- cannot contain subqueries or read another table.
-        -- https://www.sqlite.org/gencol.html#limitations
-        generatedInputs
-            | ctxDialect ctx == SQLite =
-                dedupPreserve (concatMap (inputColumns . locValue) (AST.columnConstraints col))
-            | otherwise = []
+        -- The expression-bearing GENERATED AS node reads the current
+        -- row. Identity, row-period and other generation forms are distinct
+        -- nodes and do not acquire expression inputs here.
+        generatedInputs =
+            dedupPreserve (concatMap (inputColumns . locValue) (AST.columnConstraints col))
         inputColumns = \case
             AST.ColumnConstraintNamed _ inner -> inputColumns inner
             AST.ColumnConstraintOnConflict inner _ -> inputColumns inner
