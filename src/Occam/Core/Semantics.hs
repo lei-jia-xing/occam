@@ -5,6 +5,7 @@ module Occam.Core.Semantics (
     SearchPathEntry (..),
     SearchPathValue (..),
     DefaultRelationSchema (..),
+    postgresHistoryColumns,
     ViewSourceBinding (..),
     SessionInit (..),
     SessionScope (..),
@@ -43,7 +44,7 @@ import Occam.Core.Schema (
     DmlEvent (..),
     DomainDef,
     DropOp,
-    Ident,
+    Ident (..),
     IndexDef,
     IndexRef,
     Name,
@@ -82,6 +83,14 @@ an explicit @main.t@ reference.
 -}
 data DefaultRelationSchema = SQLiteMain | DuckDBMain | PostgreSQLPublic
     deriving (Eq, Show)
+
+{- | PostgreSQL 18 system attributes whose values can depend on other
+commands, transactions or catalog allocations. Unlike ctid these are
+not determined even by the complete history of the source table.
+https://www.postgresql.org/docs/18/ddl-system-columns.html
+-}
+postgresHistoryColumns :: [Ident]
+postgresHistoryColumns = map Ident ["xmin", "xmax", "cmin", "cmax", "tableoid"]
 
 -- | How an ordinary view tracks a source across renames and replacement.
 data ViewSourceBinding
@@ -308,6 +317,7 @@ data BarrierReason
     | DuckDBSampleOrderBarrier
     | PositionalInputOrderBarrier
     | PhysicalRowLocatorBarrier
+    | PostgreSQLSystemColumnBarrier
     | MySQLTableAccessBarrier
     | MariaDBSystemTimeHistoryBarrier
     | MariaDBDeleteHistoryBarrier

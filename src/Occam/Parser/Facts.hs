@@ -347,6 +347,7 @@ barrierReasonName reason = case reason of
     DuckDBSampleOrderBarrier -> "DuckDBSampleOrderBarrier"
     PositionalInputOrderBarrier -> "PositionalInputOrderBarrier"
     PhysicalRowLocatorBarrier -> "PhysicalRowLocatorBarrier"
+    PostgreSQLSystemColumnBarrier -> "PostgreSQLSystemColumnBarrier"
     MySQLTableAccessBarrier -> "MySQLTableAccessBarrier"
     MariaDBSystemTimeHistoryBarrier -> "MariaDBSystemTimeHistoryBarrier"
     MariaDBDeleteHistoryBarrier -> "MariaDBDeleteHistoryBarrier"
