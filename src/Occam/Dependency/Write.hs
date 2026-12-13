@@ -80,7 +80,9 @@ import Occam.Dependency.Query (
     partitionChildrenOf,
     possibleRowidAliases,
     referencedParentColumns,
+    relationNameDeps,
     relationReadDeps,
+    relationTargetDeps,
     relationWriteDeps,
     storedViewSourceKeys,
     viewSourceRequirements,
@@ -209,14 +211,23 @@ processHistoryPurge scan target cutoffReads eval
             addBarrier (ScopedBarrier GlobalScope MariaDBDeleteHistoryBarrier (Just detail)) withTarget
 
 -- | Apply relation read dependencies in resolver order.
-applyRelationReads :: SessionState -> Catalog -> ReadFact -> [RelationKey] -> Eval -> Eval
-applyRelationReads session catalog readFact relationKeys eval =
+applyRelationReads ::
+    (Catalog -> NameRef -> [RelationKey]) ->
+    SessionState ->
+    Catalog ->
+    ReadFact ->
+    [RelationKey] ->
+    Eval ->
+    Eval
+applyRelationReads resolve session catalog readFact relationKeys eval =
     Foldable.foldl'
         ( \current key ->
             addTouches
                 (relationTouchKeys key)
                 ( addDeps
-                    (relationReadDeps session catalog key (readMode readFact) (readColumns readFact) (readOnly readFact))
+                    ( relationReadDeps session catalog key (readMode readFact) (readColumns readFact) (readOnly readFact)
+                        `Set.union` relationNameDeps resolve catalog key (readSource readFact)
+                    )
                     current
                 )
         )
@@ -423,7 +434,7 @@ processReadWith resolveRelKeys eval readFact =
                 (`Map.member` catalogSequences catalog)
                 (resolveSequenceKeys session catalog (readSource readFact))
      in eval
-            & applyRelationReads session catalog readFact relationKeys
+            & applyRelationReads (resolveRelKeys session) session catalog readFact relationKeys
             & applySequenceReads catalog (readMode readFact) sequenceKeys
             & addReadBarriers
                 [ ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing
@@ -529,7 +540,10 @@ processDataWrite sid write = do
                 -- columns belongs to a different table in a multi-table update.
                 if null columns && not (null unqualified)
                     then pure ()
-                    else writeRelation sid key (dataWriteKind write) columns (dataWriteOnly write)
+                    else do
+                        modify'
+                            (addDeps (relationTargetDeps session catalog key (dataWriteTarget write)))
+                        writeRelation sid key (dataWriteKind write) columns (dataWriteOnly write)
     case targetKeys of
         _ : _ : _ -> modify' ambiguousMutation
         _ -> Foldable.traverse_ applyTarget targetKeys

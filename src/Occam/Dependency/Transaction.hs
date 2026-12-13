@@ -347,6 +347,7 @@ restoreCatalog sid snapshot current =
             { catalogRelations = rels
             , catalogMayHaveOnCommit = catalogMayHaveOnCommit snapshot || catalogMayHaveOnCommit current
             , catalogRelationsByLast = relsByLast
+            , catalogNameHistory = catalogNameHistory snapshot
             , catalogIndexes =
                 restoreIndexMap sid snapshot current
             , catalogTriggers =

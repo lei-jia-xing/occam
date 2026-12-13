@@ -67,6 +67,7 @@ import Occam.Dependency.Query (
     relationConstraintDeps,
     relationDefinitionDeps,
     relationReadDeps,
+    relationTargetDeps,
     schemaPrefixDeps,
     statsStateDeps,
     typeStateAllDeps,
@@ -199,7 +200,10 @@ processAlterTable sid alter = do
     case keys of
         _ : _ : _ -> modify' ambiguousMutation
         [] -> pure ()
-        [key] -> alterRelationKey session sid changes foreignKeyDeps key
+        [key] -> do
+            modify'
+                (addDeps (relationTargetDeps session catalog key (alterTableTarget alter)))
+            alterRelationKey session sid changes foreignKeyDeps key
 
 alterRelationKey ::
     SessionState -> StatementId -> [AlterChange] -> Set StatementId -> RelationKey -> State Eval ()

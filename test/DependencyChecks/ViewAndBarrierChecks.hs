@@ -226,6 +226,45 @@ checks =
                     then "ALTER TABLE t UPDATE k=42 WHERE 1 SETTINGS mutations_sync=2;"
                     else "UPDATE t SET k=9;"
                 ]
+    , testCase "a rename exposes only spellings that formerly selected the temporary table" do
+        let check dialect source expected = do
+                let temp
+                        | dialect == MySQL || dialect == MariaDB = "CREATE TEMPORARY TABLE t(k INT);"
+                        | otherwise = "CREATE TEMP TABLE t(k INT);"
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT);"
+                            , "INSERT INTO t VALUES(1);"
+                            , temp
+                            , "INSERT INTO t VALUES(2);"
+                            , "CREATE TABLE snap AS SELECT k FROM t;"
+                            , "ALTER TABLE t RENAME TO u;"
+                            , "CREATE TABLE noise(k INT);"
+                            , "SELECT snap.k,t.k FROM snap," <> source <> ";"
+                            ]
+                let deps = backwardSlice (StatementId 8) graph
+                assertEqual (show (dialect, source)) expected (has (StatementId 6) deps)
+                assertBool "no unrelated DDL" (not (has (StatementId 7) deps))
+        forM_ [SQLite, DuckDB, MySQL, MariaDB, PostgreSQL] $ \dialect -> check dialect "t" True
+        check DuckDB "main.t" True
+        check DuckDB "memory.main.t" False
+        check SQLite "main.t" False
+        forM_
+            [ "CREATE UNIQUE INDEX idx ON t(k);"
+            , "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET k=42; END;"
+            ]
+            $ \ddl -> do
+                graph <-
+                    analyzeParsed SQLite $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT); INSERT INTO t VALUES(1);"
+                            , "CREATE TEMP TABLE t(k INT); INSERT INTO t VALUES(2);"
+                            , "CREATE TABLE snap AS SELECT k FROM t; ALTER TABLE t RENAME TO u;"
+                            , ddl
+                            , "INSERT OR IGNORE INTO main.t VALUES(1); SELECT snap.k,t.k FROM snap,main.t;"
+                            ]
+                assertBool (BSC.unpack ddl) (has (StatementId 6) (dependenciesFor (StatementId 7) graph))
     , testCase "a nested writer binds siblings, not an identically named table" do
         let scriptWith table dialect statement =
                 analyzeParsed dialect $

@@ -1,6 +1,10 @@
 -- | Pure catalog dependency queries shared by catalog-operation handlers.
 module Occam.Dependency.Query (
     relationDefinitionDeps,
+    relationNameDeps,
+    relationTargetDeps,
+    createReleaseDeps,
+    renameReleaseDeps,
     relationColumnWriteDeps,
     coupledWriteColumns,
     possibleRowidAliases,
@@ -81,17 +85,66 @@ import Occam.Dependency.State (
     DomainState (..),
     IndexState (..),
     RelationKey (..),
+    RelationNameEvent (..),
     RelationState (..),
     SessionState (sessDefaultRelationSchema, sessViewSourceBinding),
     StatisticsState (..),
     TriggerState (..),
     TypeState (..),
     UniqueIndexKeys (..),
+    insertRelation,
     lookupRelation,
+    nameLast,
     newRelation,
  )
 
 -- Relation dependency queries
+
+{- | A snapshot can keep the original shadow alive. Test the reference
+in the reader's current namespace, not the namespace at RENAME time.
+The last identifier only narrows the candidates; the original resolver
+decides whether restoring the old key would change this binding.
+-}
+relationNameDeps ::
+    (Catalog -> NameRef -> [RelationKey]) -> Catalog -> RelationKey -> NameRef -> Set StatementId
+relationNameDeps resolve catalog key ref
+    | Just ident <- nameLast (nameRefName ref)
+    , Just candidates <- Map.lookup ident (catalogNameHistory catalog) =
+        Set.fromList
+            [ nameEventStatement release
+            | (old, release) <- Map.toList candidates
+            , old /= key
+            , Map.notMember old (catalogRelations catalog)
+            , resolve (insertRelation old (newRelation TableRelation) catalog) ref == [old]
+            ]
+    | otherwise = Set.empty
+
+-- | DML and DDL targets use ordinary relation resolution.
+relationTargetDeps :: SessionState -> Catalog -> RelationKey -> NameRef -> Set StatementId
+relationTargetDeps session = relationNameDeps (resolveRelationKeys session)
+
+nameEventStatement :: RelationNameEvent -> StatementId
+nameEventStatement (DropOnly sid) = sid
+nameEventStatement (RenameChain sid) = sid
+
+lastRelease :: Catalog -> RelationKey -> Maybe RelationNameEvent
+lastRelease catalog key
+    | Map.member key (catalogRelations catalog) = Nothing
+    | otherwise = do
+        ident <- nameLast (relationKeyName key)
+        releases <- Map.lookup ident (catalogNameHistory catalog)
+        Map.lookup key releases
+
+{- | A retained move can occupy either endpoint. Reuse must keep the
+last release even when the destination was freed by an ordinary DROP.
+-}
+createReleaseDeps :: Catalog -> RelationKey -> Set StatementId
+createReleaseDeps catalog key = case lastRelease catalog key of
+    Just (RenameChain sid) -> Set.singleton sid
+    _ -> Set.empty
+
+renameReleaseDeps :: Catalog -> RelationKey -> Set StatementId
+renameReleaseDeps catalog key = maybe Set.empty (Set.singleton . nameEventStatement) (lastRelease catalog key)
 
 -- | Statement IDs that defined, schema-wrote, or restored @key@.
 relationDefinitionDeps :: Catalog -> RelationKey -> Set StatementId

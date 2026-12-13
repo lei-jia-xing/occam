@@ -61,6 +61,7 @@ import Occam.Dependency.Query (
     foreignKeyParentKeys,
     relationAllDeps,
     relationConstraintDeps,
+    relationTargetDeps,
     statsStateDeps,
     typeStateAllDeps,
     typeStateDeps,
@@ -89,6 +90,7 @@ import Occam.Dependency.State (
     IndexKey (..),
     IndexState (..),
     RelationKey (..),
+    RelationNameEvent (..),
     RelationState (..),
     SequenceKey (..),
     SequenceState (..),
@@ -117,6 +119,7 @@ import Occam.Dependency.State (
     nameLast,
     nameSuffix,
     newRelation,
+    recordRelationNameEvent,
  )
 import Occam.Dependency.Write (applyParentActions)
 import Optics.Core ((%~), (&))
@@ -168,9 +171,12 @@ markViewSourceRelease sid session before source viewKey relation
 -- | Record a schema write on relations whose resolution might be affected by the drop.
 markResolutionChange :: SessionState -> StatementId -> RelationKey -> Catalog -> Catalog
 markResolutionChange session sid dropped catalog =
-    catalog
-        { catalogRelations = Map.mapWithKey adjust (catalogRelations catalog)
-        }
+    recordRelationNameEvent
+        dropped
+        (DropOnly sid)
+        catalog
+            { catalogRelations = Map.mapWithKey adjust (catalogRelations catalog)
+            }
     where
         droppedName = relationKeyName dropped
         adjust key relation
@@ -210,6 +216,7 @@ dropRelation sid mode reference = do
                     relation = fromMaybe (newRelation TableRelation) (lookupRelation currentCatalog key)
                     deps =
                         relationAllDeps session currentCatalog key
+                            `Set.union` relationTargetDeps session currentCatalog key reference
                             `Set.union` relationConstraintDeps currentCatalog relation
                     catalog1 = removeRelationCascade session mode key (markResolutionChange session sid key currentCatalog)
                  in (addTouches (relationTouchKeys key) (addDeps deps current))
@@ -232,7 +239,10 @@ dropSqliteTable sid reference = do
         [key]
             | Just relation <- lookupRelation catalog key
             , relKind relation == TableRelation -> do
-                let deps = relationAllDeps session catalog key `Set.union` relationConstraintDeps catalog relation
+                let deps =
+                        relationAllDeps session catalog key
+                            `Set.union` relationTargetDeps session catalog key reference
+                            `Set.union` relationConstraintDeps catalog relation
                     finishDrop = modifyCatalog (clearRelationObjects key . markResolutionChange session sid key)
                 modify' (addTouches (relationTouchKeys key) . addDeps deps)
                 if not (sessForeignKeyChecks session)
