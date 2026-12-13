@@ -46,6 +46,7 @@ import Occam.Core.Semantics (
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Alter (renameTypeReferences)
 import Occam.Dependency.Barrier (relationTouchKeys, sequenceTouchKeys)
+import Occam.Dependency.Define (installInFreeSqliteSlot)
 import Occam.Dependency.Drop (markViewSourceRelease)
 import Occam.Dependency.Query (
     foreignKeyParentKeys,
@@ -222,9 +223,10 @@ renameRelationWith sid resolveFn eval from to placement =
                     (addTouches (relationTouchKeys newKey ++ relationTouchKeys oldKey) (addDeps deps current))
                         { evalCatalog = catalog2
                         }
-             in if shadowsTriggerOwner session currentCatalog oldKey
-                    then ambiguousMutation result
-                    else result
+             in installInFreeSqliteSlot newKey current $
+                    if shadowsTriggerOwner session currentCatalog oldKey
+                        then ambiguousMutation result
+                        else result
 
 -- SQLite can rewrite the ON clause of a TEMP trigger installed on
 -- main.x when a later temp.x is renamed. We cannot assume that the
