@@ -113,6 +113,46 @@ tests =
         , mysqlFamilyExecutableCommentTests
         , mysqlFamilyTriggerHeaderTests
         , mysqlFamilyPipesModeTests
+        , testCase "an ordinary INSERT can reuse a key freed by an UPDATE" $
+            forM_ [SQLite, DuckDB, PostgreSQL, MySQL, MariaDB] $ \dialect ->
+                forM_ ["UNIQUE", ""] $ \constraint -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE t(k INT " <> constraint <> " DEFAULT 1,p INT,spare INT);"
+                                , "INSERT INTO t VALUES(1,2,0);"
+                                , "UPDATE t SET k=42;"
+                                , "UPDATE t SET spare=99;"
+                                , "INSERT INTO t(p) VALUES(7);"
+                                , "INSERT INTO t(k,p) VALUES(3,9);"
+                                , "SELECT p FROM t ORDER BY p;"
+                                ]
+                        needsKey = constraint == "UNIQUE"
+                    (_, graph, deps, cut) <- parseAndSlice dialect sql 7
+                    assertBool "no fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "only a unique input needs the release" needsKey (IntSet.member 3 deps)
+                    assertBool "unrelated column remains removable" (IntSet.notMember 4 deps)
+                    let lastInsert = Map.findWithDefault Set.empty (StatementId 6) (graphEdges graph)
+                    assertBool "earlier rows stay transitive" (Set.notMember (StatementId 2) lastInsert)
+                    when (dialect == SQLite) $
+                        forM_
+                            [sql, cut]
+                            (assertEqual "all inserts succeed" [[Number 2], [Number 7], [Number 9]] <=< execSqliteOrFail)
+        , testCase "SQLite plain and explicit error policies observe partial unique membership" $
+            forM_ ["INSERT", "INSERT OR ABORT", "INSERT OR ROLLBACK", "INSERT OR FAIL"] $ \verb -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT,p INT,active INT);"
+                            , "CREATE UNIQUE INDEX ix ON t(k) WHERE active=1;"
+                            , "INSERT INTO t VALUES(1,2,1);"
+                            , "UPDATE t SET active=0;"
+                            , verb <> " INTO t VALUES(1,7,1);"
+                            , "SELECT p FROM t ORDER BY p;"
+                            ]
+                (_, graph, deps, cut) <- parseAndSlice SQLite sql 6
+                assertBool
+                    "membership update, not a fence"
+                    (not (graphHasGlobalBarrier graph) && IntSet.member 4 deps)
+                forM_ [sql, cut] (assertEqual "both rows" [[Number 2], [Number 7]] <=< execSqliteOrFail)
         , testCase "INSERT IGNORE binds the target with or without INTO and consults unique keys" $
             forM_ [MySQL, MariaDB] $ \dialect ->
                 forM_
