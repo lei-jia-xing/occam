@@ -74,6 +74,7 @@ import Occam.Frontend.Context (
     IdentifierClass (..),
     canonicalIdent,
     canonicalIdentText,
+    indexOwnerRef,
     isVariableIdent,
     nameParts,
     relationFromParts,
@@ -459,8 +460,7 @@ visitCreate cr = case locValue (AST.createObject cr) of
             AST.ViewBodyOpaque _ -> pure ()
     AST.CreateIndexObject ci -> do
         ctx <- gets vsContext
-        let L tSpan tName = AST.createIndexTable ci
-        recordRelationWith (relationRef ctx tName) tSpan 0 Nothing False
+        recordRelationWith (indexOwnerRef ctx ci) (locSpan (AST.createIndexTable ci)) 0 Nothing False
         traverse_ (visitLocatedExpr . AST.indexKeyExpr . locValue) (AST.createIndexKeys ci)
         traverse_ visitLocatedExpr (AST.createIndexWhere ci)
     AST.CreateVirtualTableObject cvt -> do

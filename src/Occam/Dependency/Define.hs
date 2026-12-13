@@ -462,6 +462,11 @@ processDefineIndex sid definition = do
         tableKeys = resolveRelationKeys session catalog (indexTable definition)
         -- Resolve unqualified index in table's schema or current schema.
         indexKeys = case (indexRef definition, indexSchemaPlacement definition, tableKeys) of
+            -- The temporary relation key has no schema prefix, but its
+            -- index lives in temp even when main has the same index name.
+            (NamedIndex (Name [part]), IndexTableSchema, [RelationKey True _])
+                | sessDefaultRelationSchema session == Just SQLiteMain ->
+                    [NamedIndexKey (Name [Ident "temp", part])]
             (NamedIndex name@(Name [_]), IndexTableSchema, tableKey : _)
                 | Just (schemaParts, _) <- unsnoc (nameParts (relationKeyName tableKey))
                 , not (null schemaParts) ->
@@ -475,10 +480,21 @@ processDefineIndex sid definition = do
                 ]
     case tableKeys of
         _ : _ : _ -> modify' ambiguousMutation
+        _
+            | NamedIndex (Name [_, _]) <- indexRef definition
+            , unresolvedSqliteOwner session catalog tableKeys ->
+                modify'
+                    (addBarrier (ScopedBarrier GlobalScope UnknownIndexBarrier (Just "unresolved SQLite index owner")))
         _ -> case indexKeys of
             [] -> pure ()
             [indexKey] -> installDefinedIndex sid definition catalog tableKeys tableDeps indexKey
             _ -> modify' ambiguousMutation
+
+-- A fallback name is not evidence that SQLite can resolve the owner.
+unresolvedSqliteOwner :: SessionState -> Catalog -> [RelationKey] -> Bool
+unresolvedSqliteOwner session catalog keys =
+    sessDefaultRelationSchema session == Just SQLiteMain
+        && all (`Map.notMember` catalogRelations catalog) keys
 
 ownedReleaseDeps :: Catalog -> OwnedKey -> Set StatementId
 ownedReleaseDeps catalog key = maybe Set.empty Set.singleton (Map.lookup key (catalogOwnedReleases catalog))
@@ -650,9 +666,8 @@ processDefineTrigger sid rawDefinition = do
         -- SQLite resolves the ON relation before testing whether the
         -- trigger name already exists. A fallback key is not an owner.
         _
-            | sessDefaultRelationSchema session == Just SQLiteMain
-            , triggerCreateMode definition == SkipNamedTrigger
-            , null (mapMaybe (lookupRelation catalog) tableKeys) ->
+            | triggerCreateMode definition == SkipNamedTrigger
+            , unresolvedSqliteOwner session catalog tableKeys ->
                 modify'
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownTriggerBarrier (Just "unresolved SQLite trigger owner"))

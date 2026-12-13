@@ -49,6 +49,7 @@ import Occam.Frontend.Context (
     IdentifierClass (..),
     canonicalIdent,
     definitionName,
+    indexOwnerRef,
     nameFromAST,
     relationRef,
     sliceSource,
@@ -765,7 +766,7 @@ createIndexFacts ::
     Core.SemanticFacts ->
     Core.SemanticFacts
 createIndexFacts ctx visitor createStmt ci baseFacts =
-    let mTable = relationRef ctx (locValue (AST.createIndexTable ci))
+    let mTable = indexOwnerRef ctx ci
         mIndexName = AST.createIndexName ci >>= nameFromAST ctx IdentOther . locValue
         (ops', idxBarriers) = indexCatalogEffects ctx createStmt ci mIndexName mTable
         barriers' =
