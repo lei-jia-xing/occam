@@ -74,6 +74,7 @@ import Occam.Dependency.Query (
     relationTargetDeps,
     releaseGeneratedObjects,
     releaseNamedObject,
+    releaseRelationObjectNames,
     releaseRowType,
     sequenceAccessDeps,
     statsStateDeps,
@@ -199,15 +200,7 @@ markResolutionChange session sid dropped catalog =
             { catalogRelations = Map.mapWithKey adjust (catalogRelations catalog)
             }
     where
-        released = case lookupRelation catalog dropped of
-            Just relation ->
-                Foldable.foldl'
-                    (flip (releaseNamedObject session sid))
-                    catalog
-                    ( map OwnedTrigger (Set.toList (relTriggers relation))
-                        ++ map OwnedIndex (Set.toList (relIndexes relation))
-                    )
-            Nothing -> catalog
+        released = releaseRelationObjectNames session sid dropped catalog
         droppedName = relationKeyName dropped
         release
             | Just generation <- lookupRelation catalog dropped >>= relDefinition

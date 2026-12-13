@@ -14,6 +14,7 @@ module Occam.Dependency.Query (
     releaseGeneratedObjects,
     mayDisambiguateGeneratedName,
     releaseNamedObject,
+    releaseRelationObjectNames,
     releaseRowType,
     relationObjectDeps,
     typeNameDeps,
@@ -354,6 +355,22 @@ relationSlotDeps session catalog key@(RelationKey temporary name)
     | otherwise = Set.empty
     where
         deps sid restored = Set.insert sid (foldMap Set.singleton restored)
+
+{- | DROP and CREATE OR REPLACE both remove the old owner's indexes
+and triggers. Record these names before clearing the catalog objects:
+a snapshot or a trigger write can keep the old definition in a slice.
+-}
+releaseRelationObjectNames :: SessionState -> StatementId -> RelationKey -> Catalog -> Catalog
+releaseRelationObjectNames session sid key catalog =
+    case lookupRelation catalog key of
+        Just relation ->
+            foldl'
+                (flip (releaseNamedObject session sid))
+                catalog
+                ( map OwnedTrigger (Set.toList (relTriggers relation))
+                    ++ map OwnedIndex (Set.toList (relIndexes relation))
+                )
+        Nothing -> catalog
 
 -- Index and sequence releases can expose a previously shadowed name,
 -- even when the subsequent use refers to a different kind of object.

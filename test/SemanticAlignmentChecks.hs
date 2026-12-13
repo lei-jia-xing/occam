@@ -470,6 +470,21 @@ tests =
             (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
             assertBool "no global fence" (not (graphHasGlobalBarrier graph))
             assertEqual "temporary s survives; public.q becomes visible" [1 .. 8] (IntSet.toList deps)
+        , testCase "MariaDB table replacement releases a trigger name, not unrelated triggers" $
+            forM_ ["tr", "other"] $ \name -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT); CREATE TABLE u(k INT); CREATE TABLE log_t(k INT);"
+                            , "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW INSERT INTO log_t VALUES(1);"
+                            , "INSERT INTO t VALUES(2);"
+                            , "CREATE OR REPLACE TABLE t(z INT);"
+                            , "CREATE TRIGGER " <> name <> " AFTER INSERT ON u FOR EACH ROW INSERT INTO log_t VALUES(3);"
+                            , "INSERT INTO u VALUES(4); SELECT k FROM log_t ORDER BY k;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice MariaDB sql 9
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertBool "both trigger writes" (all (`IntSet.member` deps) [4, 5, 7, 8])
+                assertEqual "only the reused name" (name == "tr") (IntSet.member 6 deps)
         , testCase "MariaDB sequence tables share table slots and release histories" $ do
             let check sql expected = do
                     (_, graph, deps, _) <- parseAndSlice MariaDB (BSC.unlines sql) (length sql)
@@ -1595,6 +1610,24 @@ temporaryIndexTests =
                     (_, graph, deps, _) <- parseAndSlice dialect sql 6
                     assertBool "no global fence" (not (graphHasGlobalBarrier graph))
                     assertEqual (show dialect) (IntSet.fromList [1, 2, 5, 6]) deps
+        , testCase "DuckDB table replacement releases indexes in the old owner's schema" $
+            forM_ ["", "TEMP "] $ \first ->
+                forM_ ["", "TEMP "] $ \second ->
+                    forM_ ["(z INT)", " AS SELECT 7 AS z"] $ \replacement -> do
+                        let sql =
+                                BSC.unlines
+                                    [ "CREATE " <> first <> "TABLE t(k INT); CREATE UNIQUE INDEX ix ON t(k);"
+                                    , "INSERT INTO t VALUES(1),(1) ON CONFLICT DO NOTHING;"
+                                    , "CREATE TABLE snap AS SELECT k FROM t;"
+                                    , "CREATE OR REPLACE " <> first <> "TABLE t" <> replacement <> ";"
+                                    , "CREATE " <> second <> "TABLE u(v INT); CREATE UNIQUE INDEX ix ON u(v);"
+                                    , "INSERT INTO u VALUES(3),(3) ON CONFLICT DO NOTHING;"
+                                    , "SELECT k,v FROM snap,u;"
+                                    ]
+                        (_, graph, deps, _) <- parseAndSlice DuckDB sql 9
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                        assertBool "both index definitions" (all (`IntSet.member` deps) [2, 7])
+                        assertEqual "only the occupied slot" (first == second) (IntSet.member 5 deps)
         , testCase "PostgreSQL respects an explicit position of pg_temp in the index path" $
             forM_ [("pg_temp, s", True), ("s, pg_temp", False)] $ \(path, needed) -> do
                 let sql =

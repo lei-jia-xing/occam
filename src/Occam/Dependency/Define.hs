@@ -106,6 +106,7 @@ import Occam.Dependency.Query (
     relationReadDeps,
     relationSlotDeps,
     relationTargetDeps,
+    releaseRelationObjectNames,
     schemaPrefixDeps,
     sequenceAccessDeps,
     statsStateDeps,
@@ -341,7 +342,10 @@ installDefinedTable ::
     Catalog ->
     Catalog
 installDefinedTable sid frameId session key definition unresolved copies opaqueLike catalog =
-    let catalog1 = insertRelation key (newRelation TableRelation) (clearRelationObjects key catalog)
+    let released
+            | tableOrReplace definition = releaseRelationObjectNames session sid key catalog
+            | otherwise = catalog
+        catalog1 = insertRelation key (newRelation TableRelation) (clearRelationObjects key released)
         initial = definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike
         (base, extraConstraints, indexes) = case (tableLike definition, copies) of
             ([TableLike _ (LikeKeySnapshot _)], [source])
