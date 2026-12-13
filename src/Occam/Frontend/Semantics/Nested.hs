@@ -154,7 +154,6 @@ foldNested onDml onWith skipRoot = collectStmt skipRoot Nothing (0 :: Int)
         collectDelete :: Int -> a -> AST.DeleteStmt -> a
         collectMerge :: Int -> a -> AST.MergeStmt -> a
         collectQuery :: Int -> AST.Query -> a -> a
-        collectFetch :: Int -> Maybe (Located AST.FetchClause) -> a -> a
         collectFrom :: Int -> AST.FromClause -> a -> a
         collectExpr :: Int -> AST.Expr -> a -> a
 
@@ -299,20 +298,8 @@ foldNested onDml onWith skipRoot = collectStmt skipRoot Nothing (0 :: Int)
             collectOptionalWith depth acc (AST.queryWith q)
                 & collectQueryBody depth (locValue (AST.queryBody q))
                 & collectLocatedExprs depth (AST.queryOrderExpressions q)
-                & maybe id (collectLimit depth . locValue) (AST.queryLimit q)
-                & maybe id (collectLimitBy depth . locValue) (AST.queryLimitBy q)
-                & maybe id (collectLocatedExpr depth . AST.offsetCount . locValue) (AST.queryOffset q)
-                & collectFetch depth (AST.queryFetch q)
+                & collectLocatedExprs depth (AST.queryLimitExpressions q)
                 & maybe id (collectSettings depth . locValue) (AST.querySettings q)
-
-        collectLimitBy depth lb acc =
-            collectLimit depth (locValue (AST.limitByLimit lb)) acc
-                & maybe id (collectLocatedExpr depth . AST.offsetCount . locValue) (AST.limitByOffset lb)
-                & collectLocatedExprs depth (AST.limitByExprs lb)
-
-        collectFetch depth mFetch acc = case mFetch of
-            Nothing -> acc
-            Just (L _ fetch) -> maybe acc (\expr -> collectLocatedExpr depth expr acc) (AST.fetchCount fetch)
 
         collectSettings depth settings acc =
             Foldable.foldl'

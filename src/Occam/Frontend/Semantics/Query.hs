@@ -646,17 +646,7 @@ visitQuery q = do
         L _ (AST.OrderByClickHouseAll (L sp _) _ _) ->
             visitLocatedExpr (L sp (AST.ExprColumn (L sp (AST.Name [L sp clickHouseAllColumn]))))
         _ -> pure ()
-    forM_ (AST.queryLimit q) \(L _ lim) -> do
-        visitLocatedExpr (AST.limitFirst lim)
-        traverse_ visitLocatedExpr (AST.limitSecond lim)
-    forM_ (AST.queryLimitBy q) \(L _ lb) -> do
-        let L _ lim = AST.limitByLimit lb
-        visitLocatedExpr (AST.limitFirst lim)
-        traverse_ visitLocatedExpr (AST.limitSecond lim)
-        traverse_ (visitLocatedExpr . AST.offsetCount . locValue) (AST.limitByOffset lb)
-        traverse_ visitLocatedExpr (AST.limitByExprs lb)
-    traverse_ (visitLocatedExpr . AST.offsetCount . locValue) (AST.queryOffset q)
-    forM_ (AST.queryFetch q) \(L _ f) -> traverse_ visitLocatedExpr (AST.fetchCount f)
+    traverse_ visitLocatedExpr (AST.queryLimitExpressions q)
     forM_ (AST.querySettings q) \(L _ items) ->
         traverse_ (visitLocatedExpr . AST.settingValue . locValue) items
     popCteScope

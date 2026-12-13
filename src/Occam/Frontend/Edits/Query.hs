@@ -226,20 +226,7 @@ visitQueryChildren visitStmt isTopProj q = do
     forM_ (AST.queryWith q) (visitWithClause visitStmt)
     visitQueryBody visitStmt isTopProj (AST.queryBody q)
     forM_ (AST.queryOrderExpressions q) (visitExpr (visitQuery visitStmt False))
-    forM_ (AST.queryLimit q) \(L _ lc) -> do
-        visitExpr (visitQuery visitStmt False) (AST.limitFirst lc)
-        traverse_ (visitExpr (visitQuery visitStmt False)) (AST.limitSecond lc)
-    forM_ (AST.queryLimitBy q) \(L _ lb) -> do
-        let L _ lc = AST.limitByLimit lb
-        visitExpr (visitQuery visitStmt False) (AST.limitFirst lc)
-        traverse_ (visitExpr (visitQuery visitStmt False)) (AST.limitSecond lc)
-        traverse_
-            (visitExpr (visitQuery visitStmt False) . AST.offsetCount . locValue)
-            (AST.limitByOffset lb)
-        mapM_ (visitExpr (visitQuery visitStmt False)) (AST.limitByExprs lb)
-    traverse_ (visitExpr (visitQuery visitStmt False) . AST.offsetCount . locValue) (AST.queryOffset q)
-    forM_ (AST.queryFetch q) \(L _ fc) ->
-        traverse_ (visitExpr (visitQuery visitStmt False)) (AST.fetchCount fc)
+    forM_ (AST.queryLimitExpressions q) (visitExpr (visitQuery visitStmt False))
 
 -- | Visit SETTINGS values and emit the clause removal when bindings allow it.
 emitSettingsEdits ::

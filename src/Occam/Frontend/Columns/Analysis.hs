@@ -535,10 +535,7 @@ collectStmtStars profile rules = walkStmt Set.empty
                 orderAcc =
                     combineStar
                         (([], not (null (orderStars dialect q))) : [walkExpr ctes' e | L _ e <- AST.queryOrderExpressions q])
-                limAcc = maybe ([], False) (walkLimit ctes' . locValue) (AST.queryLimit q)
-                limByAcc = maybe ([], False) (walkLimitBy ctes' . locValue) (AST.queryLimitBy q)
-                offAcc = maybe ([], False) (walkExpr ctes' . locValue . AST.offsetCount . locValue) (AST.queryOffset q)
-                fetchAcc = maybe ([], False) (walkExpr ctes' . locValue) (AST.queryFetch q >>= AST.fetchCount . locValue)
+                limAcc = combineStar [walkExpr ctes' e | L _ e <- AST.queryLimitExpressions q]
                 -- Composite values can appear in grouping, windows, or nested
                 -- scopes. Do not infer a deformable column list from them.
                 compositeAcc =
@@ -546,20 +543,7 @@ collectStmtStars profile rules = walkStmt Set.empty
                     , (projNestedQualifiedStarComposite projection && queryHasNestedQualifiedStar q)
                         || (dialect == DuckDB && queryHasColumnsSelector q)
                     )
-             in combineStar [withAcc, bodyAcc, orderAcc, limAcc, limByAcc, offAcc, fetchAcc, compositeAcc]
-
-        walkLimit ctes lim =
-            combineStar
-                [ walkExpr ctes (locValue (AST.limitFirst lim))
-                , maybe ([], False) (walkExpr ctes . locValue) (AST.limitSecond lim)
-                ]
-
-        walkLimitBy ctes lb =
-            combineStar
-                [ walkLimit ctes (locValue (AST.limitByLimit lb))
-                , maybe ([], False) (walkExpr ctes . locValue . AST.offsetCount . locValue) (AST.limitByOffset lb)
-                , combineStar [walkExpr ctes (locValue e) | e <- AST.limitByExprs lb]
-                ]
+             in combineStar [withAcc, bodyAcc, orderAcc, limAcc, compositeAcc]
 
         walkQueryBody ctes = \case
             AST.QueryBodySelect core -> walkSelect ctes core

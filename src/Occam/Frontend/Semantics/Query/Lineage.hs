@@ -172,7 +172,10 @@ extractViewLineage ctx query mExplicitCols visitor excluded
                 _ ->
                     concat
                         <$> traverse (collectKeyParts . locValue) (AST.queryOrderExpressions query)
-            pure (p1 ++ p2 ++ p3 ++ p4 ++ p5)
+            -- A scalar subquery can choose the page without contributing
+            -- any projected columns. Keep its recorded reads if unbound.
+            bounds <- concat <$> traverse (collectExprColParts ctx . locValue) (AST.queryLimitExpressions query)
+            pure (p1 ++ p2 ++ p3 ++ p4 ++ p5 ++ bounds)
 
         collectFromJoinParts (L _ tr) = concat <$> traverse (collectJoinParts . locValue) (AST.tableRefJoins tr)
         collectJoinParts j = do
