@@ -157,6 +157,7 @@ defaultSessionInit =
         , sessionDefaultRelationSchema = Nothing
         , sessionCurrentUser = Nothing
         , sessionAutocommit = True
+        , sessionSettingsSurviveRollback = False
         , sessionForeignKeyChecks = True
         , sessionVariables = Map.empty
         , sessionTempSchema = Nothing

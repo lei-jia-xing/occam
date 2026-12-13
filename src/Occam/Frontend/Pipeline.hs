@@ -61,7 +61,7 @@ import Occam.Parser.Types (
     ParsedSQL (..),
     ParserError (..),
     ParserErrorKind (..),
-    SQLDialect (ClickHouse, DuckDB, MariaDB, PostgreSQL, SQLite),
+    SQLDialect (..),
     ServerConfig (..),
  )
 import Occam.Parser.Validate (validateColumns)
@@ -142,6 +142,7 @@ sessionInit options =
         , Core.sessionCurrentUser =
             fmap (sessionConfigIdent rules) (serverCurrentUser server)
         , Core.sessionAutocommit = serverAutocommit server
+        , Core.sessionSettingsSurviveRollback = dialect `elem` [MySQL, MariaDB, DuckDB]
         , Core.sessionForeignKeyChecks =
             fromMaybe
                 (semDefaultForeignKeyChecks (dialectSemantics profile))
