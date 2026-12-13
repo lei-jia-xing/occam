@@ -4,6 +4,8 @@
 module Occam.Dependency.State (
     -- Canonical catalog keys
     RelationKey (..),
+    RelationNameEvent (..),
+    recordRelationNameEvent,
     IndexKey (..),
     TriggerKey (..),
     SequenceKey (..),

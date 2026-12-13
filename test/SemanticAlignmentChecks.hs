@@ -1967,6 +1967,53 @@ duckdbSemanticTests =
             (sql, sliceSql) <- generatedInputSlice DuckDB "VIRTUAL"
             assertEqual "original" [[Number 43]] =<< execDuckOrFail sql
             assertEqual "dependency slice" [[Number 43]] =<< execDuckOrFail sliceSql
+        , testCase "DuckDB reads a snapshot and the table revealed by renaming its shadow" $ do
+            let prefix =
+                    "CREATE TABLE t(k INT); INSERT INTO t VALUES(1); CREATE TEMP TABLE t(k INT); INSERT INTO t VALUES(2); "
+                        <> "CREATE TABLE snap AS SELECT k FROM t; ALTER TABLE temp.t RENAME TO u; "
+            forM_
+                [ ("SELECT snap.k,t.k FROM snap,t;", 7, 1)
+                , ("UPDATE t SET k=k+10; SELECT snap.k,t.k FROM snap,memory.main.t;", 8, 11)
+                , ("ALTER TABLE t ADD COLUMN j INT DEFAULT 8; SELECT snap.k,t.j FROM snap,memory.main.t;", 8, 8)
+                , ("ALTER TABLE t RENAME COLUMN k TO j; SELECT snap.k,t.j FROM snap,memory.main.t;", 8, 1)
+                , ("CREATE VIEW v AS SELECT k FROM memory.main.t; SELECT snap.k,v.k FROM snap,v;", 8, 1)
+                ,
+                    ( "CREATE UNIQUE INDEX idx ON t(k); INSERT OR IGNORE INTO memory.main.t VALUES(1); SELECT snap.k,t.k FROM snap,memory.main.t;"
+                    , 9
+                    , 1
+                    )
+                , ("DROP TABLE u; CREATE TEMP TABLE u AS SELECT 3 k; SELECT snap.k,t.k+u.k FROM snap,t,u;", 9, 4)
+                ,
+                    ( "ALTER TABLE u RENAME TO v; CREATE TEMP TABLE u AS SELECT 3 k; SELECT snap.k,t.k+u.k FROM snap,t,u;"
+                    , 9
+                    , 4
+                    )
+                ,
+                    ( "CREATE SCHEMA sch; CREATE TABLE sch.t AS SELECT 9 k; USE memory.sch; SELECT snap.k,t.k FROM main.snap,t;"
+                    , 10
+                    , 9
+                    )
+                ]
+                $ \(suffix, root, expected) -> do
+                    let sql = prefix <> suffix
+                    (_, _, deps, sliceSql) <- parseAndSlice DuckDB sql root
+                    assertBool "keep rename" (IntSet.member 6 deps)
+                    assertEqual "original" [[Number 2, Number expected]] =<< execDuckOrFail sql
+                    assertEqual "dependency slice" [[Number 2, Number expected]] =<< execDuckOrFail sliceSql
+            let occupied =
+                    "CREATE TEMP TABLE u(k INT); INSERT INTO u VALUES(5); CREATE TABLE before_move AS SELECT k FROM u; "
+                        <> "DROP TABLE u; "
+                        <> prefix
+                        <> "SELECT before_move.k,t.k FROM before_move,t;"
+            (_, _, _, moved) <- parseAndSlice DuckDB occupied 11
+            assertEqual "occupied destination" [[Number 5, Number 1]] =<< execDuckOrFail occupied
+            assertEqual "destination released" [[Number 5, Number 1]] =<< execDuckOrFail moved
+            let later =
+                    "CREATE TEMP TABLE t(k INT); INSERT INTO t VALUES(2); CREATE TABLE snap AS SELECT k FROM t; "
+                        <> "ALTER TABLE t RENAME TO u; CREATE TABLE t(k INT); INSERT INTO t VALUES(1); SELECT snap.k,t.k FROM snap,t;"
+            (_, _, _, cut) <- parseAndSlice DuckDB later 7
+            assertEqual "later replacement" [[Number 2, Number 1]] =<< execDuckOrFail later
+            assertEqual "later replacement slice" [[Number 2, Number 1]] =<< execDuckOrFail cut
         , testCase "DuckDB binds main.t and t through writes, temp shadows and renames" $ do
             let prefix = "CREATE TABLE t(a INT); INSERT INTO main.t VALUES (1); CREATE TABLE noise(z INT); "
                 shadow = "CREATE TEMP TABLE main.t(a INT); INSERT INTO temp.t VALUES(2); "

@@ -5,6 +5,8 @@
 module Occam.Dependency.State.Catalog (
     -- Canonical catalog keys
     RelationKey (..),
+    RelationNameEvent (..),
+    recordRelationNameEvent,
     IndexKey (..),
     TriggerKey (..),
     SequenceKey (..),
@@ -264,11 +266,19 @@ data StatisticsState = StatisticsState
     }
     deriving (Eq, Show)
 
+{- | Plain DROP/CREATE starts a fresh generation. A rename also leaves
+another name occupied, so later reuse may need the entire move chain.
+-}
+data RelationNameEvent = DropOnly !StatementId | RenameChain !StatementId
+    deriving (Eq, Show)
+
 data Catalog = Catalog
     { catalogRelations :: !(Map RelationKey RelationState)
     , -- True if this catalog or a restored snapshot may contain ON COMMIT actions.
       catalogMayHaveOnCommit :: !Bool
     , catalogRelationsByLast :: !(Map Ident (Set RelationKey))
+    , catalogNameHistory :: !(Map Ident (Map RelationKey RelationNameEvent))
+    -- ^ Latest move or release of either endpoint, indexed by final identifier.
     , catalogIndexes :: !(Map IndexKey IndexState)
     , catalogTriggers :: !(Map TriggerKey TriggerState)
     , catalogSequences :: !(Map SequenceKey SequenceState)
@@ -290,6 +300,7 @@ emptyCatalog =
         { catalogRelations = Map.empty
         , catalogMayHaveOnCommit = False
         , catalogRelationsByLast = Map.empty
+        , catalogNameHistory = Map.empty
         , catalogIndexes = Map.empty
         , catalogTriggers = Map.empty
         , catalogSequences = Map.empty
@@ -343,6 +354,18 @@ newRelation kind =
         }
 
 -- Pure catalog operations
+recordRelationNameEvent :: RelationKey -> RelationNameEvent -> Catalog -> Catalog
+recordRelationNameEvent key event catalog
+    | Just ident <- nameLast (relationKeyName key) =
+        let entry = Map.singleton key event
+         in catalog
+                { catalogNameHistory = Map.insertWith (Map.unionWith latest) ident entry (catalogNameHistory catalog)
+                }
+    | otherwise = catalog
+    where
+        latest (DropOnly sid) (RenameChain _) = RenameChain sid
+        latest new _ = new
+
 lookupRelation :: Catalog -> RelationKey -> Maybe RelationState
 lookupRelation catalog key = Map.lookup key (catalogRelations catalog)
 

@@ -81,11 +81,13 @@ import Occam.Dependency.Barrier (
     typeTouchKeys,
  )
 import Occam.Dependency.Query (
+    createReleaseDeps,
     domainStateDeps,
     hasUnresolvedForeignKeyDefinition,
     installConstraints,
     relationAllDeps,
     relationReadDeps,
+    relationTargetDeps,
     schemaPrefixDeps,
     statsStateDeps,
     typeDomainDeps,
@@ -214,6 +216,7 @@ tableDefinitionDeps ::
     SessionState -> Catalog -> RelationKey -> TableDef -> Maybe RelationState -> Set StatementId
 tableDefinitionDeps session catalog key definition existing =
     existingDeps
+        `Set.union` createReleaseDeps catalog key
         `Set.union` parentDeps
         `Set.union` schemaPrefixDeps catalog (relationKeyName key)
     where
@@ -400,7 +403,13 @@ processDefineView sid definition =
             eval1 =
                 addTouches
                     (relationTouchKeys key)
-                    (addDeps (existingDeps `Set.union` schemaPrefixDeps catalog (relationKeyName key)) evalReads)
+                    ( addDeps
+                        ( existingDeps
+                            `Set.union` createReleaseDeps catalog key
+                            `Set.union` schemaPrefixDeps catalog (relationKeyName key)
+                        )
+                        evalReads
+                    )
             unresolved = unresolvedSourceRefsWith resolveSource session catalog (viewSources definition)
             eval2 = addUnresolvedSourceBarriers "view" (viewName definition) unresolved eval1
             kind
@@ -454,6 +463,7 @@ processDefineIndex sid definition = do
         tableDeps =
             Set.unions
                 [ relationReadDeps session catalog tableKey ReadData (indexColumns definition) False
+                    `Set.union` relationTargetDeps session catalog tableKey (indexTable definition)
                 | tableKey <- tableKeys
                 ]
     case tableKeys of
@@ -571,7 +581,12 @@ processDefineTrigger sid definition = do
         catalog = evalCatalog initial
         triggerKeys = resolveTriggerKeys session catalog (triggerRef definition)
         tableKeys = resolveRelationKeys session catalog (triggerTable definition)
-        tableDeps = Set.unions [relationAllDeps session catalog tableKey | tableKey <- tableKeys]
+        tableDeps =
+            Set.unions
+                [ relationAllDeps session catalog tableKey
+                    `Set.union` relationTargetDeps session catalog tableKey (triggerTable definition)
+                | tableKey <- tableKeys
+                ]
         referencedDeps =
             maybe
                 Set.empty
