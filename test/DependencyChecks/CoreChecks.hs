@@ -37,6 +37,7 @@ import Occam.Core (
     IndexDef (..),
     IndexRef (..),
     IndexSchemaPlacement (..),
+    IndexShape (..),
     ReadFact (..),
     ReadMode (..),
     RenameOp (..),
@@ -511,8 +512,7 @@ checks =
                     , indexTable = ref ["t"]
                     , indexColumns = [Ident "id"]
                     , indexUnique = False
-                    , indexPredicate = False
-                    , indexExpression = False
+                    , indexShape = PlainIndex
                     , indexIfNotExists = False
                     , indexPreserveOnDuplicate = False
                     , indexSchemaPlacement = IndexTableSchema

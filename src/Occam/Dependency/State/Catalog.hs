@@ -217,7 +217,7 @@ data IndexState = IndexState
     deriving (Eq, Show)
 
 {- | Whether an index can reject duplicates and whether named key columns
-describe all the inputs to that test. Partial and expression indexes do not.
+describe all the inputs to that test, including any membership predicate.
 -}
 data UniqueIndexKeys = IndexNotUnique | IndexUniqueColumns | IndexUniqueOpaque
     deriving (Eq, Show)

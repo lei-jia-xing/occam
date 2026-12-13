@@ -38,6 +38,7 @@ import Occam.Core.Schema (
     IndexDef (..),
     IndexRef (..),
     IndexSchemaPlacement (..),
+    IndexShape (..),
     LikeSourceCheck (..),
     Name (..),
     NameRef (..),
@@ -511,20 +512,39 @@ addUnresolvedSourceBarriers kindLabel objName unresolved eval0 =
         | reference <- Set.toList unresolved
         ]
 
+-- A computed key may reference a PostgreSQL whole row. SQLite can
+-- also bind TRUE/FALSE to owner columns even where the syntax tree
+-- represents a boolean test. Keep such indexes opaque.
+resolveIndexInputs :: SessionState -> Catalog -> [RelationKey] -> IndexDef -> IndexDef
+resolveIndexInputs session catalog keys def
+    | indexShape def /= ComputedIndex = def
+    | [key] <- keys
+    , Just owner <- Map.lookup key (catalogRelations catalog)
+    , all (`Set.member` relColumns owner) (indexColumns def)
+    , not (shadowsBoolean owner) =
+        def
+    | otherwise = def {indexShape = OpaqueIndex}
+    where
+        shadowsBoolean owner =
+            sessDefaultRelationSchema session == Just SQLiteMain
+                && any (`Set.member` relColumns owner) [Ident "true", Ident "false"]
+
 -- | Install an index and associate it with its resolved table.
 processDefineIndex :: StatementId -> IndexDef -> State Eval ()
-processDefineIndex sid definition = do
+processDefineIndex sid raw = do
     eval <- get
     let session = evalSession eval
         catalog = evalCatalog eval
-        tableKeys = resolveRelationKeys session catalog (indexTable definition)
+        tableKeys = resolveRelationKeys session catalog (indexTable raw)
+        definition = resolveIndexInputs session catalog tableKeys raw
+        inputs = if indexShape definition == OpaqueIndex then [] else indexColumns definition
         indexKeys = case (indexRef definition, indexSchemaPlacement definition, tableKeys) of
             (NamedIndex (Name [part]), IndexTableSchema, [tableKey]) ->
                 [tableSchemaIndexKey session tableKey part]
             _ -> resolveIndexKeys session catalog (indexRef definition)
         tableDeps =
             Set.unions
-                [ relationReadDeps session catalog tableKey ReadData (indexColumns definition) False
+                [ relationReadDeps session catalog tableKey ReadData inputs False
                     `Set.union` relationTargetDeps session catalog tableKey (indexTable definition)
                 | tableKey <- tableKeys
                 ]
@@ -587,7 +607,7 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                     (existing >>= indexStateTable)
             uniqueKeys
                 | not (indexUnique definition) = IndexNotUnique
-                | indexPredicate definition || indexExpression definition = IndexUniqueOpaque
+                | indexShape definition == OpaqueIndex = IndexUniqueOpaque
                 | otherwise = IndexUniqueColumns
             newState =
                 IndexState

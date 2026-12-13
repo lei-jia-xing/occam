@@ -155,7 +155,7 @@ stepOp unitIdx acc = \case
                     { baRelNames = Set.insert tbl (baRelNames acc)
                     , baDdlNames = Set.insert tbl (baDdlNames acc)
                     }
-         in if Core.indexExpression idx || Core.indexPredicate idx
+         in if Core.indexShape idx /= Core.PlainIndex
                 then acc' {baIndexOpaque = Set.insert tbl (baIndexOpaque acc')}
                 else
                     acc'

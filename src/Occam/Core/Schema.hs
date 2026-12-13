@@ -35,6 +35,7 @@ module Occam.Core.Schema (
     populationReadMode,
     IndexRef (..),
     IndexDef (..),
+    IndexShape (..),
     TriggerRef (..),
     ConstraintRef (..),
     SequenceDef (..),
@@ -315,14 +316,19 @@ data IndexRef
     deriving (Eq, Ord, Show, Generic)
     deriving anyclass (FromJSON, ToJSON)
 
+{- | Only plain keys are directly editable. Computed keys can still have
+a complete set of column inputs for statement-level dependencies.
+-}
+data IndexShape = PlainIndex | ComputedIndex | OpaqueIndex
+    deriving (Eq, Show)
+
 -- | Metadata extracted from @CREATE INDEX@ or inline index declarations.
 data IndexDef = IndexDef
     { indexRef :: !IndexRef
     , indexTable :: !NameRef
     , indexColumns :: ![Ident]
     , indexUnique :: !Bool
-    , indexPredicate :: !Bool
-    , indexExpression :: !Bool
+    , indexShape :: !IndexShape
     , indexIfNotExists :: !Bool
     , indexPreserveOnDuplicate :: !Bool
     , indexSchemaPlacement :: !IndexSchemaPlacement

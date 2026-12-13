@@ -45,7 +45,6 @@ import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
-    ConflictAction (ConflictError, ConflictExplicitError),
     Constraint (..),
     DeleteScope (..),
     ForeignKey (..),
@@ -602,8 +601,8 @@ conflictKeyWriteDeps session catalog key relation implicitKeys =
         `Set.union` relDataWrites relation
         `Set.union` uniqueColumnWriteDeps session catalog key relation implicitKeys
 
--- A plain INSERT must not replay a duplicate just because the UPDATE that
--- freed the key disappeared. Share only the key-column frontier here: the
+-- Even a targeted ON CONFLICT can insert a row, so it must satisfy
+-- uniqueness outside its arbiter. Share only the key-column frontier: the
 -- INSERT chain already reaches prior rows, without a quadratic read clique.
 uniqueColumnWriteDeps ::
     SessionState -> Catalog -> RelationKey -> RelationState -> Set Ident -> Set StatementId
@@ -675,13 +674,9 @@ writeKindDataDeps session catalog key relation kind columns = case kind of
     -- SQLite can allocate the next rowid from the existing maximum,
     -- including when the input supplies NULL. RETURNING, later inserts
     -- and triggers can observe it before any SELECT reads the table.
-    InsertWrite action ->
-        let aliases = possibleRowidAliases session catalog relation
-            inputs
-                | action `elem` [ConflictError, ConflictExplicitError] =
-                    uniqueColumnWriteDeps session catalog key relation aliases
-                | otherwise = columnWritesFor relation aliases
-         in relCardinalityWrites relation `Set.union` inputs
+    InsertWrite _ ->
+        relCardinalityWrites relation
+            `Set.union` uniqueColumnWriteDeps session catalog key relation (possibleRowidAliases session catalog relation)
     DeleteWrite DeleteAllRows -> relCardinalityWrites relation
     DeleteWrite _ ->
         relCardinalityWrites relation
