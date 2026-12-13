@@ -25,6 +25,15 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.
   Other nonstandard modifier permutations are not added by this rule.
+- **PostgreSQL temporary tables**: ON COMMIT DROP and DELETE ROWS
+  preserve the explicit opener and commit boundary without retaining
+  discarded rows by default. Outside explicit transactions, keep possible
+  row inputs for clients that submit a single batch. An implicit DROP
+  lifetime has ambiguous name resolution and keeps a global fence.
+  A full ROLLBACK also keeps the preceding transaction boundary so that
+  an earlier committed definition cannot be rolled back in a batch.
+  If a definition could disappear under batch rollback, a later
+  CREATE TABLE IF NOT EXISTS cannot be assumed to skip and is fenced.
 - **PostgreSQL system columns**: explicit reads of `xmin`, `xmax`,
   `cmin`, `cmax` or `tableoid` can observe prior commands, row locks,
   aborted updates and allocations on other tables. Use a global fence,

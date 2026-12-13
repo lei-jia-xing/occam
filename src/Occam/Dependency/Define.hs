@@ -461,7 +461,18 @@ processDefineTable sid definition =
             checkBeforeSkip = any ((== LikeKeySnapshot CheckLikeSourceFirst) . likePolicy) (tableLike definition)
             occupant = relationSlotDeps session catalog key
          in if tableIfNotExists definition && (isJust existing || not (Set.null occupant))
-                then addDeps occupant (if checkBeforeSkip then eval3 else eval2)
+                then
+                    let skipped = addDeps occupant (if checkBeforeSkip then eval3 else eval2)
+                     in if any relImplicitRollback existing
+                            then
+                                addBarrier
+                                    ( ScopedBarrier
+                                        GlobalScope
+                                        PostgreSQLTransactionBoundaryBarrier
+                                        (Just "IF NOT EXISTS after an implicit rollback")
+                                    )
+                                    skipped
+                            else skipped
                 else
                     let installed =
                             modifyCatalog

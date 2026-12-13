@@ -1030,6 +1030,108 @@ checks =
         assertBool "Query does not depend on t_in_tx" (not (has (StatementId 3) queryDeps))
         assertBool "Query does not depend on INSERT" (not (has (StatementId 4) queryDeps))
         assertBool "Query does not depend on COMMIT" (not (has (StatementId 5) queryDeps))
+    , testCase "PostgreSQL ON COMMIT preserves the opener and closing action across a copied result" $ do
+        forM_ ["DROP", "DELETE ROWS"] $ \policy -> do
+            let reopen = ["CREATE TEMP TABLE t(k INT);" | policy == "DROP"]
+                script =
+                    [ "CREATE TEMP TABLE noise(z INT);"
+                    , "BEGIN;"
+                    , "CREATE TEMP TABLE t(k INT) ON COMMIT " <> policy <> ";"
+                    , "INSERT INTO t VALUES(1);"
+                    , "CREATE TEMP TABLE u AS SELECT k FROM t;"
+                    , "COMMIT;"
+                    , "BEGIN;"
+                    ]
+                        ++ reopen
+                        ++ ["INSERT INTO t VALUES(2);", "SELECT u.k,t.k FROM u,t;"]
+            graph <- analyzeParsed PostgreSQL (BSC.unlines script)
+            let deps = backwardSlice (StatementId (length script)) graph
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "drop unrelated setup" (not (has (StatementId 1) deps))
+            assertBool
+                "create, copy, and close the first transaction"
+                (all (\n -> has (StatementId n) deps) [2 .. 6])
+            assertBool
+                "keep the opener while DELETE ROWS remains active"
+                (policy == "DROP" || has (StatementId 7) deps)
+    , testCase "implicit PostgreSQL transaction boundaries depend on the client's submission mode" $ do
+        let check policy =
+                analyzeParsed
+                    PostgreSQL
+                    ( BSC.unlines
+                        [ "CREATE TEMP TABLE t(k INT) ON COMMIT " <> policy <> ";"
+                        , "INSERT INTO t VALUES(1);"
+                        , "SELECT k FROM t;"
+                        ]
+                    )
+        cleared <- check "DELETE ROWS"
+        assertBool
+            "a single batch still sees the inserted row"
+            (has (StatementId 2) (backwardSlice (StatementId 3) cleared))
+        dropped <- check "DROP"
+        assertBool "ambiguous name lifetime" (graphHasGlobalBarrier dropped)
+    , testCase "PostgreSQL batch rollback must not reach an earlier committed definition" $ do
+        forM_ [[], ["BEGIN;"]] $ \opener -> do
+            let script =
+                    opener
+                        ++ [ "CREATE TEMP TABLE t(k INT);"
+                           , "COMMIT;"
+                           , "BEGIN;"
+                           , "INSERT INTO t VALUES(1);"
+                           , "ROLLBACK;"
+                           , "SELECT k FROM t;"
+                           ]
+            graph <- analyzeParsed PostgreSQL (BSC.unlines script)
+            let deps = backwardSlice (StatementId (length script)) graph
+                kept i = has (StatementId (i + length opener)) deps
+            assertBool "both closes and the second opener" (all kept [1, 2, 3, 5])
+            assertBool "not the rolled-back write" (not (kept 4))
+            assertBool "not globally fenced" (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL conditional redefinition depends on which batch rolled back" $ do
+        let check prefix =
+                analyzeParsed
+                    PostgreSQL
+                    ( BSC.unlines
+                        ( ["CREATE TEMP TABLE t(k INT);"]
+                            ++ prefix
+                            ++ [ "BEGIN;"
+                               , "INSERT INTO t VALUES(1);"
+                               , "ROLLBACK;"
+                               , "CREATE TEMP TABLE IF NOT EXISTS t(k INT);"
+                               , "SELECT k FROM t;"
+                               ]
+                        )
+                    )
+        ambiguous <- check []
+        assertBool "the first table can disappear in a batch" (graphHasGlobalBarrier ambiguous)
+        committed <- check ["COMMIT;"]
+        assertBool "an earlier explicit close proves existence" (not (graphHasGlobalBarrier committed))
+        assertBool
+            "skip the redundant replacement"
+            (not (has (StatementId 6) (backwardSlice (StatementId 7) committed)))
+    , testCase
+        "PostgreSQL copied temporary rows must not keep a later implicit table in the old transaction"
+        $ do
+            graph <-
+                analyzeParsed
+                    PostgreSQL
+                    ( BSC.unlines
+                        [ "BEGIN;"
+                        , "CREATE TEMP TABLE t(k INT) ON COMMIT DELETE ROWS;"
+                        , "INSERT INTO t VALUES(1);"
+                        , "CREATE TEMP TABLE u AS SELECT k FROM t;"
+                        , "DROP TABLE t;"
+                        , "COMMIT;"
+                        , "CREATE TEMP TABLE z(k INT) ON COMMIT DELETE ROWS;"
+                        , "INSERT INTO z VALUES(2);"
+                        , "SELECT u.k,z.k FROM u LEFT JOIN z ON TRUE;"
+                        ]
+                    )
+            let deps = backwardSlice (StatementId 9) graph
+            assertBool
+                "close the copied source's transaction before z is created"
+                (all (\n -> has (StatementId n) deps) [1, 6, 8])
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
     , testCase "ON COMMIT DELETE ROWS clears write dependencies after rollback and commit" $ do
         let sql =
                 BSC.unlines
