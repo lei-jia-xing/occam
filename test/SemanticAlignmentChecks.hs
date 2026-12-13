@@ -326,6 +326,47 @@ tests =
                         assertBool
                             "only the relevant release"
                             (not (graphHasGlobalBarrier graph) && IntSet.member 6 deps && IntSet.notMember 7 deps)
+        , testCase "PostgreSQL MERGE propagates only applicable parent actions"
+            $ forM_
+                [ ("WHEN MATCHED THEN DELETE", True)
+                , ("WHEN MATCHED THEN UPDATE SET k=42", True)
+                , ("WHEN MATCHED THEN UPDATE SET spare=42", False)
+                , ("WHEN NOT MATCHED THEN INSERT(k) VALUES(2)", False)
+                , ("WHEN MATCHED THEN UPDATE SET spare=42 WHEN NOT MATCHED THEN INSERT(k) VALUES(2)", False)
+                , ("WHEN MATCHED THEN DO NOTHING", False)
+                ]
+            $ \(action, keep) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE p(k INT PRIMARY KEY,spare INT);"
+                            , "CREATE TABLE c(k INT REFERENCES p(k) ON UPDATE CASCADE ON DELETE CASCADE);"
+                            , "CREATE TABLE s(k INT);"
+                            , "INSERT INTO p VALUES(1,0);"
+                            , "INSERT INTO c VALUES(1);"
+                            , "INSERT INTO s VALUES(1);"
+                            , "MERGE INTO p USING s ON p.k=s.k " <> action <> ";"
+                            , "SELECT k FROM c;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual "only MERGE arms changing a parent key can cascade" keep (IntSet.member 7 deps)
+        , testCase "an INSERT DEFAULT VALUES arm checks keys outside MERGE assignments" $
+            forM_ [DuckDB, PostgreSQL] $ \dialect -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(a INT DEFAULT 3,k INT UNIQUE DEFAULT 1,p INT DEFAULT 7,spare INT);"
+                            , "CREATE TABLE s(a INT);"
+                            , "INSERT INTO t VALUES(1,1,2,0);"
+                            , "INSERT INTO s VALUES(3);"
+                            , "UPDATE t SET k=42;"
+                            , "UPDATE t SET spare=99;"
+                            , "MERGE INTO t USING s ON t.a=s.a WHEN MATCHED THEN UPDATE SET p=9 WHEN NOT MATCHED THEN INSERT DEFAULT VALUES;"
+                            , "SELECT p FROM t ORDER BY p;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice dialect sql 8
+                assertBool
+                    "only default key release"
+                    (not (graphHasGlobalBarrier graph) && IntSet.member 5 deps && IntSet.notMember 6 deps)
         , testCase "INSERT IGNORE binds the target with or without INTO and consults unique keys" $
             forM_ [MySQL, MariaDB] $ \dialect ->
                 forM_

@@ -43,6 +43,7 @@ import Occam.Core.Schema (
     ForeignKey (..),
     Ident,
     MaterializedViewPopulation (..),
+    MergeArm (..),
     NameRef (..),
     ReadFact (..),
     ReadMode (..),
@@ -54,6 +55,7 @@ import Occam.Core.Schema (
     TruncateIdentity (..),
     UpdateScope (..),
     WriteKind (..),
+    mergeArmColumns,
     nameParts,
     nameText,
     populationReadMode,
@@ -145,7 +147,7 @@ applyWriteState sid (InsertWrite _) _ relation =
         { relDataWrites = Set.insert sid (relDataWrites relation)
         , relCardinalityWrites = Set.singleton sid
         }
-applyWriteState sid MergeWrite _ relation =
+applyWriteState sid MergeWrite {} _ relation =
     relation
         { relDataWrites = Set.insert sid (relDataWrites relation)
         , relCardinalityWrites = Set.singleton sid
@@ -488,7 +490,7 @@ dmlTagFor kind columns =
         InsertWrite _ -> TagInsert
         UpdateWrite _ -> TagUpdate columns
         DeleteWrite _ -> TagDelete
-        MergeWrite -> TagMerge
+        MergeWrite {} -> TagMerge
         TruncateWrite {} -> TagTruncate
 
 -- | Determine whether a DML operation tag can fire a trigger event specification.
@@ -778,8 +780,8 @@ processDmlEvent sid event = do
                     (target', InsertWrite ConflictError, columns')
                 DmlUpdate target' columns' ->
                     (target', UpdateWrite UpdateFilteredRows, columns')
-                DmlMerge target' columns' ->
-                    (target', MergeWrite, columns')
+                DmlMerge target' arms ->
+                    (target', MergeWrite arms, mergeArmColumns arms)
                 DmlDelete target' scope ->
                     (target', DeleteWrite scope, [])
                 DmlTruncate target' behavior ->
@@ -850,7 +852,7 @@ applyChildChecks :: Eval -> RelationKey -> WriteKind -> [Ident] -> Eval
 applyChildChecks eval key kind _columns = case kind of
     InsertWrite _ -> Foldable.foldl' checkParent eval (allForeignKeys catalog)
     UpdateWrite _ -> Foldable.foldl' checkParent eval (allForeignKeys catalog)
-    MergeWrite -> Foldable.foldl' checkParent eval (allForeignKeys catalog)
+    MergeWrite {} -> Foldable.foldl' checkParent eval (allForeignKeys catalog)
     _ -> eval
     where
         catalog = evalCatalog eval
@@ -866,6 +868,13 @@ applyChildChecks eval key kind _columns = case kind of
                         ]
 
 applyParentActions :: StatementId -> RelationKey -> WriteKind -> [Ident] -> State Eval ()
+-- An inserted column is not an assignment to an existing parent key.
+-- Only the actual UPDATE and DELETE arms can propagate to children.
+applyParentActions sid key (MergeWrite arms) _ =
+    forM_ arms $ \case
+        MergeAdds _ -> pure ()
+        MergeSets columns -> applyParentActions sid key (UpdateWrite UpdateFilteredRows) columns
+        MergeRemoves -> applyParentActions sid key (DeleteWrite DeleteFilteredRows) []
 applyParentActions sid key kind columns = do
     initial <- get
     let catalog = evalCatalog initial

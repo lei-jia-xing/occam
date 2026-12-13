@@ -561,21 +561,21 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                 let readFacts = visitorReads visitor [] Core.ReadData
                     assigns =
                         concat [xs | L _ cl <- AST.mergeClauses m, AST.MergeUpdate xs <- [AST.mergeClauseAction cl]]
-                    cols = mergeColumns ctx m
+                    arms = mapMaybe (mergeArm ctx . AST.mergeClauseAction . locValue) (AST.mergeClauses m)
                     -- An INSERT arm can also write omitted columns via defaults.
                     -- An update-only MERGE needs just its affected key groups.
                     insertKeys =
                         [ Core.ReadFact target Core.ReadUniqueConflictKeys [] (AST.mergeOnly m)
-                        | any isInsert (AST.mergeClauses m)
+                        | any isInsert arms
                         ]
-                    isInsert (L _ cl) = case AST.mergeClauseAction cl of
-                        AST.MergeInsert {} -> True
+                    isInsert = \case
+                        Core.MergeAdds {} -> True
                         _ -> False
                     dw =
                         Core.DataWrite
                             { Core.dataWriteTarget = target
-                            , Core.dataWriteKind = Core.MergeWrite
-                            , Core.dataWriteColumns = cols
+                            , Core.dataWriteKind = Core.MergeWrite arms
+                            , Core.dataWriteColumns = Core.mergeArmColumns arms
                             , Core.dataWriteUnqualifiedColumns = []
                             , Core.dataWriteReads =
                                 insertKeys ++ readPartialAssignmentRoots ctx target (AST.mergeOnly m) assigns readFacts
@@ -584,20 +584,13 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                     facts1 = appendFactOps [Core.WriteDataOp dw] (appendUnmodeledBarriers visitor [] baseFacts)
                  in mergeNested facts1 nested
 
-mergeColumns :: AnalysisContext -> AST.MergeStmt -> [Core.Ident]
-mergeColumns ctx m = dedupPreserve (concatMap clauseCols (AST.mergeClauses m))
-    where
-        clauseCols (L _ cl) = case AST.mergeClauseAction cl of
-            AST.MergeUpdate assigns ->
-                [ col
-                | L _ asgn <- assigns
-                , targetName <- AST.assignmentTargetNames asgn
-                , Just name <- [nameFromAST ctx IdentColumn (locValue targetName)]
-                , Just col <- [listToMaybe (reverse (Core.nameParts name))]
-                ]
-            AST.MergeInsert cols _ ->
-                map (canonicalIdent ctx IdentColumn . locValue) cols
-            _ -> []
+mergeArm :: AnalysisContext -> AST.MergeAction -> Maybe (Core.MergeArm Core.Ident)
+mergeArm ctx = \case
+    AST.MergeUpdate assigns -> Just (Core.MergeSets (assignmentColumns ctx assigns))
+    AST.MergeInsert cols _ -> Just (Core.MergeAdds (map (canonicalIdent ctx IdentColumn . locValue) cols))
+    AST.MergeInsertDefaultValues -> Just (Core.MergeAdds [])
+    AST.MergeDelete -> Just Core.MergeRemoves
+    AST.MergeDoNothing -> Nothing
 
 -- | Convert each resolved TRUNCATE target into a write fact with its modifiers.
 truncateFacts :: AnalysisContext -> AST.TruncateStmt -> Core.SemanticFacts -> Core.SemanticFacts

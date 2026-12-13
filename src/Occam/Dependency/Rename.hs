@@ -557,8 +557,8 @@ renameTriggerColumns session catalog key rename state =
                     | resolvesToKey target -> DmlInsert target (map rename columns)
                 DmlUpdate target columns
                     | resolvesToKey target -> DmlUpdate target (map rename columns)
-                DmlMerge target columns
-                    | resolvesToKey target -> DmlMerge target (map rename columns)
+                DmlMerge target arms
+                    | resolvesToKey target -> DmlMerge target (map (fmap rename) arms)
                 other -> other
 
 renameTriggerRelations ::

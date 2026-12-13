@@ -541,7 +541,7 @@ writeSignature kind columns =
         InsertWrite _ -> InsertSignature
         UpdateWrite _ -> UpdateSignature (Set.fromList columns)
         DeleteWrite scope -> DeleteSignature scope
-        MergeWrite -> MergeSignature
+        MergeWrite {} -> MergeSignature
         TruncateWrite {} -> TruncateSignature
 
 -- Name utilities

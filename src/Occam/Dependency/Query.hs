@@ -724,7 +724,7 @@ writeKindDataDeps session catalog key relation kind columns = case kind of
                     relCardinalityWrites relation
                         `Set.union` relationColumnWriteDeps session catalog key relation columns
          in previous `Set.union` changedKeyWrites
-    MergeWrite ->
+    MergeWrite {} ->
         relDataWrites relation
             `Set.union` relationColumnWriteDeps session catalog key relation columns
             `Set.union` changedKeyWrites
