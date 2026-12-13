@@ -385,6 +385,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             , Core.tableColumns = cols
             , Core.tableConstraints = cons
             , Core.tableSources = sources
+            , Core.tableFromQuery = isJust (AST.createTableAs ct)
             , Core.tableLike = like
             , Core.tablePartitionParent = partitionParent
             , Core.tableInheritParents = inheritParents
@@ -870,7 +871,7 @@ indexDefinition ctx createStmt ci idxName tbl =
         , Core.indexColumns = columns
         , Core.indexUnique = AST.createUnique createStmt
         , Core.indexShape = shape
-        , Core.indexIfNotExists = False
+        , Core.indexIfNotExists = AST.createIndexIfNotExists ci
         , -- DuckDB 2.0.1 accepts OR REPLACE INDEX, but duplicate names still
           -- raise a catalog error. Keep the existing definition on that path.
           Core.indexPreserveOnDuplicate =
@@ -1262,6 +1263,7 @@ virtualTableDefinition ctx cvt name temporary =
         , Core.tableColumns = []
         , Core.tableConstraints = []
         , Core.tableSources = []
+        , Core.tableFromQuery = False
         , Core.tableLike = []
         , Core.tablePartitionParent = Nothing
         , Core.tableInheritParents = []

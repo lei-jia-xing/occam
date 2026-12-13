@@ -256,6 +256,7 @@ selectIntoDefinition ctx sc
                 , Core.tableColumns = colDefs
                 , Core.tableConstraints = []
                 , Core.tableSources = []
+                , Core.tableFromQuery = True
                 , Core.tableLike = []
                 , Core.tablePartitionParent = Nothing
                 , Core.tableInheritParents = []

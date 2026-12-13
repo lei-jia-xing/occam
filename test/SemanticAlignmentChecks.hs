@@ -2600,6 +2600,97 @@ sqliteSemanticTests =
                     case result of
                         Left _ -> pure ()
                         Right rows -> assertFailure ("wrong database unexpectedly succeeded: " <> show rows)
+        , testCase "SQLite conditional indexes keep the first owner and skip replacement keys" $ do
+            forM_ [("", "ix"), ("", "main.ix"), ("TEMP ", "temp.ix"), ("", "main.\"if\"")] $ \(kind, name) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE noise(z INT);"
+                            , "CREATE " <> kind <> "TABLE t(k INT);"
+                            , "CREATE " <> kind <> "TABLE u(k INT);"
+                            , "CREATE UNIQUE INDEX IF NOT EXISTS " <> name <> " ON t(k);"
+                            , "CREATE INDEX IF NOT EXISTS " <> name <> " ON u(missing);"
+                            , "INSERT OR IGNORE INTO t VALUES(1),(1);"
+                            , "INSERT OR IGNORE INTO u VALUES(2),(2);"
+                            , "SELECT t.k,u.k FROM t,u;"
+                            ]
+                (parsed, graph, deps, cut) <- parseAndSlice SQLite sql 8
+                assertBool
+                    "normal conditional index syntax"
+                    (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertBool
+                    "only the installed definition"
+                    (IntSet.member 4 deps && IntSet.notMember 5 deps && IntSet.notMember 1 deps)
+                forM_
+                    [sql, cut]
+                    ( assertEqual "only t enforces uniqueness" [[Number 1, Number 2], [Number 1, Number 2]]
+                        <=< execSqliteOrFail
+                    )
+        , testCase "SQLite conditional indexes preserve invalid owners, collisions, keys and duplicate data" $ do
+            forM_
+                [ ("CREATE INDEX ix ON t(k);", "ix ON missing(k)")
+                , ("CREATE INDEX ix ON t(k);", "ix ON t((k + TABLE))")
+                , ("CREATE INDEX ix ON t(k);", "ix ON t(k) WHERE k > TABLE")
+                , ("CREATE INDEX ix ON t(k); CREATE VIEW v AS SELECT k FROM t;", "ix ON v(k)")
+                , ("CREATE TABLE ix(a INT);", "ix ON t(k)")
+                , ("CREATE VIEW ix AS SELECT 1;", "ix ON t(k)")
+                , ("", "ix ON t(missing)")
+                , ("INSERT INTO t VALUES(1),(1);", "ix ON t(k)")
+                , ("", "sqlite_reserved ON t(k)")
+                ]
+                $ \(setup, target) -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE t(k INT);"
+                                , setup
+                                , "CREATE UNIQUE INDEX IF NOT EXISTS " <> target <> ";"
+                                , "SELECT 42;"
+                                ]
+                        root = 3 + BSC.count ';' setup
+                    (parsed, graph, _, cut) <- parseAndSlice SQLite sql root
+                    assertBool "semantic, not syntax" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "uncertain install stays fenced" (graphHasGlobalBarrier graph)
+                    forM_ [sql, cut] $ \script -> do
+                        result <- executeSqliteCandidate script
+                        case result of
+                            Left _ -> pure ()
+                            Right rows -> assertFailure ("expected SQLite rejection: " <> show rows)
+        , testCase "SQLite conditional uniqueness on constant CTAS must check the original rows" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t AS SELECT 1 AS k UNION ALL SELECT 1;"
+                        , "CREATE UNIQUE INDEX IF NOT EXISTS ix ON t(k);"
+                        , "SELECT 42;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice SQLite sql 3
+            assertBool
+                "a query without a source can still have duplicate rows"
+                (graphHasGlobalBarrier graph && IntSet.member 2 deps)
+        , testCase "SQLite parses conditional index syntax even if the result is unused" $ do
+            forM_
+                [ "IF ON t(k)"
+                , "main.IF ON t(k)"
+                , "SELECT ON t(k)"
+                , "ix ON main.t(k)"
+                , "ix ON t(k NULLS LAST)"
+                , "ix ON t((SELECT))"
+                , "ix ON SELECT(k)"
+                ]
+                $ \target -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE t(k INT, \"SELECT\" INT);"
+                                , "CREATE TABLE \"SELECT\"(k INT);"
+                                , "CREATE INDEX IF NOT EXISTS " <> target <> ";"
+                                , "SELECT 42;"
+                                ]
+                    (_, graph, deps, cut) <- parseAndSlice SQLite sql 4
+                    assertBool "invalid declaration retained" (graphHasGlobalBarrier graph && IntSet.member 3 deps)
+                    forM_ [sql, cut] $ \script -> do
+                        result <- executeSqliteCandidate script
+                        case result of
+                            Left _ -> pure ()
+                            Right rows -> assertFailure ("expected SQLite rejection: " <> show rows)
         , testCase "SQLite tables and indexes share names within but not across databases" $ do
             forM_ [("", "main.ix"), ("TEMP ", "temp.ix")] $ \(origin, oldIndex) -> do
                 forM_ [("", "main.ix"), ("TEMP ", "temp.ix")] $ \(target, newIndex) -> do

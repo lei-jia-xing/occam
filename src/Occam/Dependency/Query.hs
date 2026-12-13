@@ -8,6 +8,7 @@ module Occam.Dependency.Query (
     renameReleaseDeps,
     ownedReleaseDeps,
     indexCreationDeps,
+    indexRelationKey,
     relationSlotDeps,
     constraintIndexDeps,
     releaseGeneratedObjects,

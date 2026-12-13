@@ -245,6 +245,8 @@ data TableDef = TableDef
     , tableColumns :: ![ColumnDef]
     , tableConstraints :: ![Constraint]
     , tableSources :: ![ReadFact]
+    , tableFromQuery :: !Bool
+    -- ^ CTAS or SELECT INTO may produce rows even without a FROM clause.
     , tableLike :: ![TableLike]
     , tablePartitionParent :: !(Maybe NameRef)
     -- ^ PostgreSQL @PARTITION OF@ parent.

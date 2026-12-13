@@ -30,6 +30,7 @@ import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMayb
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 import Occam.Core.Schema (
     ColumnDef (..),
     ColumnDefault (..),
@@ -96,6 +97,7 @@ import Occam.Dependency.Query (
     domainStateDeps,
     hasUnresolvedForeignKeyDefinition,
     indexCreationDeps,
+    indexRelationKey,
     installConstraints,
     ownedReleaseDeps,
     relationAllDeps,
@@ -314,6 +316,7 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relSources = resolvedSourceKeys session catalog (tableSources definition)
         , relUnresolvedSources = unresolved
         , relSourceReads = tableSources definition
+        , relFromQuery = tableFromQuery definition
         , relPartitionParents = Set.fromList (maybeToList (tablePartitionParent definition))
         , relInheritParents = Set.fromList (tableInheritParents definition)
         , relOnCommit = tableOnCommit definition
@@ -620,8 +623,38 @@ processDefineIndex sid raw = do
                     (addBarrier (ScopedBarrier GlobalScope UnknownIndexBarrier (Just "unresolved SQLite index owner")))
         _ -> case indexKeys of
             [] -> pure ()
-            [indexKey] -> installDefinedIndex sid definition catalog tableKeys tableDeps indexKey
+            [indexKey]
+                | sessDefaultRelationSchema session == Just SQLiteMain
+                , indexIfNotExists definition
+                , not (knownConditionalIndex session catalog definition tableKeys indexKey) ->
+                    modify'
+                        ( addBarrier
+                            (ScopedBarrier GlobalScope UnknownIndexBarrier (Just "uncertain SQLite conditional index"))
+                        )
+                | otherwise -> installDefinedIndex sid definition catalog tableKeys tableDeps indexKey
             _ -> modify' ambiguousMutation
+
+-- SQLite resolves the owner before testing the name, but a known
+-- duplicate need not bind replacement columns. SQLite still parses
+-- the entire declaration before skipping: only direct keys have had
+-- their syntax checked. A fresh unique build can fail on existing rows.
+knownConditionalIndex :: SessionState -> Catalog -> IndexDef -> [RelationKey] -> IndexKey -> Bool
+knownConditionalIndex session catalog def [table] key@(NamedIndexKey name@(Name [db, part]))
+    | db `elem` [Ident "main", Ident "temp"]
+    , not ("sqlite_" `T.isPrefixOf` identText part)
+    , Just owner <- lookupRelation catalog table
+    , isJust (relDefinition owner)
+    , relKind owner == TableRelation
+    , not (Set.null (relColumns owner))
+    , indexShape def == PlainIndex
+    , not (null (indexColumns def))
+    , Map.notMember (indexRelationKey session name) (catalogRelations catalog) =
+        isJust (Map.lookup key (catalogIndexes catalog) >>= indexDefinition)
+            || ( all (`Set.member` relColumns owner) (indexColumns def)
+                    && not (relFromQuery owner)
+                    && (not (indexUnique def) || Set.null (relDataWrites owner))
+               )
+knownConditionalIndex _ _ _ _ _ = False
 
 -- A fallback name is not evidence that SQLite can resolve the owner.
 unresolvedSqliteOwner :: SessionState -> Catalog -> [RelationKey] -> Bool

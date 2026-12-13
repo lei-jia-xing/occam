@@ -902,6 +902,7 @@ checks =
                     [ColumnDef (Ident "id") False NoColumnDefault False [] []]
                     []
                     []
+                    False
                     []
                     Nothing
                     []
