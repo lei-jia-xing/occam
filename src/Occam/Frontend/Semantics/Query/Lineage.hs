@@ -86,7 +86,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
       not (maybe False (AST.groupByHasModifiers . locValue) (AST.selectGrouping sc))
     , null (duckdbStructRows visitor)
     , not (null (AST.selectItems sc))
-    , all (isJust . selectItemNonStarExpr . locValue) (AST.selectItems sc) =
+    , all (isJust . selectItemNonStarExpr ctx . locValue) (AST.selectItems sc) =
         let outputNames = case mExplicitCols of
                 Just cols | not (null cols) -> cols
                 _ -> fromMaybe [] (selectOutputColumns ctx sc)
@@ -121,7 +121,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
 
         itemLineage relations colScope outCol (L _ item) =
             Core.ViewColumnLineage outCol $ do
-                parts <- selectItemNonStarExpr item >>= collectExprColParts ctx
+                parts <- selectItemNonStarExpr ctx item >>= collectExprColParts ctx
                 resolved <- traverse (resolvePartList relations colScope) parts
                 pure (dedupPreserve (concat resolved))
 

@@ -41,7 +41,7 @@ import Occam.Frontend.Context (
     definitionName,
  )
 
-import Occam.Frontend.Semantics.Expr (exprHasColumnsSelector)
+import Occam.Frontend.Semantics.Expr (isExpandingProjection)
 import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
     isNonNullScalarLiteral,
@@ -87,7 +87,9 @@ selectOutputColumns ctx sc = do
         hasPrefix = maybe False (isJust . AST.aliasPrefixColon . locValue) . AST.selectItemAlias . locValue
         itemIdent (L _ si) = case AST.selectItemAlias si of
             Just (L _ al)
-                | ctxDialect ctx == DuckDB, exprHasColumnsSelector (locValue (AST.selectItemExpr si)) -> Nothing
+                | ctxDialect ctx == DuckDB
+                , isExpandingProjection DuckDB (locValue (AST.selectItemExpr si)) ->
+                    Nothing
                 | isJust (AST.aliasPrefixColon al), not (knownScalar (locValue (AST.selectItemExpr si))) -> Nothing
                 | otherwise -> Just (canonicalIdent ctx IdentColumn (locValue (AST.aliasName al)))
             Nothing -> case locValue (AST.selectItemExpr si) of
@@ -138,14 +140,11 @@ isPlainTableRef tr =
             AST.TableSourceName _ -> True
             _ -> False
 
-selectItemNonStarExpr :: AST.SelectItem -> Maybe AST.Expr
-selectItemNonStarExpr si = case locValue (AST.selectItemExpr si) of
-    AST.ExprStar -> Nothing
-    AST.ExprQualifiedStar _ -> Nothing
-    AST.ExprFieldStar _ -> Nothing
-    AST.ExprWildcardModifier {} -> Nothing
-    AST.ExprWildcardApply {} -> Nothing
-    e -> Just e
+selectItemNonStarExpr :: AnalysisContext -> AST.SelectItem -> Maybe AST.Expr
+selectItemNonStarExpr ctx si = do
+    let e = locValue (AST.selectItemExpr si)
+    guard (not (isExpandingProjection (ctxDialect ctx) e))
+    pure e
 
 -- | Classify a standalone query's 'Core.ReadMode' ('ReadRowCount', 'ReadRowExistence', or 'ReadData').
 classifyQueryReadMode :: AnalysisContext -> AST.Query -> VisitorState -> Core.ReadMode
@@ -196,7 +195,7 @@ classifyQueryReadMode ctx query st
                 && checkItems False (AST.selectItems sc)
             where
                 checkItems hasCount [] = hasCount
-                checkItems hasCount (L _ item : rest) = case selectItemNonStarExpr item of
+                checkItems hasCount (L _ item : rest) = case selectItemNonStarExpr ctx item of
                     Nothing -> False
                     Just expr
                         | isUnconditionalCountExpr ctx expr (ctxPureTableEnabled ctx) -> checkItems True rest
@@ -208,7 +207,7 @@ classifyQueryReadMode ctx query st
                 && isBasePlainSelect sc
                 && isPlainSingleFrom sc
                 && not (null (AST.selectItems sc))
-                && all (maybe False isNonNullScalarLiteral . selectItemNonStarExpr . locValue) (AST.selectItems sc)
+                && all (maybe False isNonNullScalarLiteral . selectItemNonStarExpr ctx . locValue) (AST.selectItems sc)
 
         isPureExistenceExistsQuery sc =
             isNothing (AST.queryLimit query)
@@ -217,7 +216,7 @@ classifyQueryReadMode ctx query st
                 && isBasePlainSelect sc
                 && case AST.selectItems sc of
                     [L _ item]
-                        | Just (AST.ExprExists (L _ subq)) <- selectItemNonStarExpr item
+                        | Just (AST.ExprExists (L _ subq)) <- selectItemNonStarExpr ctx item
                         , isNothing (AST.queryWith subq)
                         , isNothing (AST.queryOrderBy subq)
                         , isNothing (AST.queryLimit subq)

@@ -78,6 +78,29 @@ checks =
         check ["CREATE VIEW v(x,y) AS SELECT COLUMNS(*),a FROM t;", "SELECT y FROM v;"] True
         check ["CREATE VIEW v AS SELECT a FROM t WHERE COLUMNS(*)<10;", "SELECT a FROM v;"] True
         check ["SELECT a, count(*) FROM t GROUP BY a;"] False
+    , testCase "DuckDB wrapped stars retain source writes without turning ordinary LIKE into a star" do
+        let check suffix expected = do
+                graph <-
+                    analyzeParsed DuckDB $
+                        "CREATE TABLE t(a INT, b INT); INSERT INTO t VALUES (1,2); UPDATE t SET b=42; CREATE TABLE noise(n INT); "
+                            <> suffix
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (BSC.unpack suffix) expected (has (StatementId 3) deps)
+                assertBool "no global barrier" (not (has (StatementId 4) deps))
+        check "SELECT a, (t.* EXCLUDE a) FROM t;" True
+        check "SELECT a, * NOT SIMILAR TO 'a' FROM t;" True
+        check "SELECT a FROM t WHERE * LIKE 'b';" True
+        check "SELECT a FROM t WHERE (* GLOB 'b') AND true ORDER BY a;" True
+        check "SELECT a FROM t WHERE a>0 AND (t.* ILIKE 'B');" True
+        check "SELECT a FROM t ORDER BY t.* GLOB 'b' LIMIT 1;" True
+        check "SELECT a, (a::VARCHAR LIKE '1') FROM t;" False
+        graph <-
+            analyzeParsed DuckDB $
+                "CREATE TABLE t(a INT, s STRUCT(b INT)); INSERT INTO t VALUES (1,{'b':2}); "
+                    <> "UPDATE t SET s={'b':42}; SELECT a, s.* LIKE 'b' FROM t;"
+        assertBool
+            "the star may name a struct column"
+            (has (StatementId 3) (backwardSlice (StatementId 4) graph))
     , testCase "a nested writer binds siblings, not an identically named table" do
         let scriptWith table dialect statement =
                 analyzeParsed dialect $

@@ -72,12 +72,13 @@ import Occam.Frontend.Edits.Tokens (
     valuesRowSpans,
  )
 import Occam.Frontend.Lexer (Token (..))
+import Occam.Frontend.Semantics.Expr (isExpandingProjection)
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Parser.Dialect (DialectProfile (dialectEdit), EditProfile (..))
 
 -- | True when a top-level @StatementQuery@ qualifies for @parserEditTopProjection@ marking.
-isTopLevelSelectableQuery :: AST.Query -> Bool
-isTopLevelSelectableQuery q = case locValue (AST.queryBody q) of
+isTopLevelSelectableQuery :: AnalysisContext -> AST.Query -> Bool
+isTopLevelSelectableQuery ctx q = case locValue (AST.queryBody q) of
     AST.QueryBodySelect core -> checkCore core
     AST.QueryBodyFrom core -> checkCore core
     _ -> False
@@ -86,13 +87,7 @@ isTopLevelSelectableQuery q = case locValue (AST.queryBody q) of
             isNothing (AST.selectInto core)
                 && length (AST.selectItems core) >= 2
                 && not (any isWildcardItem (AST.selectItems core))
-        isWildcardItem (L _ item) = case locValue (AST.selectItemExpr item) of
-            AST.ExprStar -> True
-            AST.ExprQualifiedStar _ -> True
-            AST.ExprFieldStar _ -> True
-            AST.ExprWildcardModifier {} -> True
-            AST.ExprWildcardApply {} -> True
-            _ -> False
+        isWildcardItem (L _ item) = isExpandingProjection (ctxDialect ctx) (locValue (AST.selectItemExpr item))
 
 -- | Query-shape decisions shared by the clause emitters below.
 data QueryEditPolicy = QueryEditPolicy

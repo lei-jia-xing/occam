@@ -188,6 +188,7 @@ postgresqlGrammar =
                 , exprSymbolicOperators = PostgreSQLSymbolicOperators
                 , exprPowerRightAssociative = False
                 , exprSimilarTo = Native
+                , exprSimilarToEscape = Native
                 , exprPatternKeywords = Set.fromList ["ILIKE", "NOT ILIKE"]
                 , exprCompositeWildcard = Native
                 , exprPositionIn = Native

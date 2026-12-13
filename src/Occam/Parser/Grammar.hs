@@ -712,6 +712,7 @@ data ExprGrammar = ExprGrammar
     , exprPatternKeywords :: !(Set ByteString)
     , exprSqlitePredicates :: !Support
     , exprSimilarTo :: !Support
+    , exprSimilarToEscape :: !Support
     , exprBitwiseGenericPrec :: !Bool
     , exprNotForbidsHigherPrec :: !Bool
     , exprStarModifiers :: !StarModifierStyle
@@ -1309,6 +1310,7 @@ defaultBaseGrammar =
                 , exprPatternKeywords = Set.empty
                 , exprSqlitePredicates = Unsupported
                 , exprSimilarTo = Unsupported
+                , exprSimilarToEscape = Unsupported
                 , exprBitwiseGenericPrec = False
                 , exprNotForbidsHigherPrec = False
                 , exprStarModifiers = StarModifierNone

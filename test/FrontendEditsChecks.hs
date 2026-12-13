@@ -1279,6 +1279,9 @@ testFrontendContractFlags = do
         any
             (\e -> parserEditLabel e == editLabelText L.removeSelectExpression && parserEditTopProjection e)
             edits
+    forM_ ["(*)", "t.* LIKE 'b'", "COLUMNS(*)+1"] $ \expansion -> do
+        (_, expanded) <- firstUnitEdits DuckDB False ("SELECT a, " <> expansion <> " FROM t;")
+        assertBool "no fixed-width top projection" (not (any parserEditTopProjection expanded))
     assertBool "recursive predicate tagged as parserEditRecursivePredicate" $
         any (\e -> parserEditLabel e == editLabelText L.removeWhere && parserEditRecursivePredicate e) edits
     assertBool "inner select_expression not tagged as top projection" $
