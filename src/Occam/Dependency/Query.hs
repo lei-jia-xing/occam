@@ -87,9 +87,9 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Resolve (
+    childSchemaParent,
     postgresRowOwner,
     postgresRowTypeName,
-    qualifyRenameName,
     resolveIndexKeys,
     resolvePostgresRelationAtDefinition,
     resolveRelationKeys,
@@ -1079,19 +1079,17 @@ allForeignKeys catalog =
     | (key, (state, foreignKey)) <- Map.toList (catalogForeignKeys catalog)
     ]
 
--- SQLite REFERENCES binds in the schema of the child, not through the
--- ordinary TEMP-first table lookup.
+-- Resolve the same parent for DDL inputs, installation and subsequent
+-- writes. Owner-relative names can be fixed even before a row exists.
 foreignKeyParentKeys :: SessionState -> Catalog -> RelationKey -> ForeignKey -> [RelationKey]
-foreignKeyParentKeys session catalog child foreignKey =
-    case foreignKeyParentBinding foreignKey of
-        BoundParent (NameRef name temporary) -> [RelationKey temporary name]
+foreignKeyParentKeys session catalog (RelationKey temporary name) fk
+    | Just (NameRef parent temp) <- childSchemaParent session (NameRef name temporary) fk =
+        [RelationKey temp parent]
+    | otherwise = case foreignKeyParentBinding fk of
+        BoundParent (NameRef parent temp) -> [RelationKey temp parent]
         UnresolvedBoundParent -> []
-        BindParentAtDefinition -> resolvePostgresRelationAtDefinition session catalog (foreignKeyParent foreignKey)
-        ParentByName -> case foreignKeyParent foreignKey of
-            NameRef name@(Name [_]) False
-                | Just SQLiteMain <- sessDefaultRelationSchema session ->
-                    [RelationKey (relationKeyTemp child) (qualifyRenameName (relationKeyName child) name)]
-            ref -> resolveRelationKeys session catalog ref
+        BindParentAtDefinition -> resolvePostgresRelationAtDefinition session catalog (foreignKeyParent fk)
+        ParentByName -> resolveRelationKeys session catalog (foreignKeyParent fk)
 
 -- An unbound PostgreSQL constraint must not attach to whatever table a
 -- later search_path happens to find. Fence the defining statement instead.
@@ -1158,9 +1156,7 @@ installConstraints session sid key constraints catalog =
                 ForeignKeyConstraint fk {foreignKeyParentBinding = parentBinding}
             where
                 parentBinding =
-                    case filter
-                        (`Map.member` catalogRelations current)
-                        (foreignKeyParentKeys session current key fk) of
+                    case foreignKeyParentKeys session current key fk of
                         [RelationKey temporary name] -> BoundParent (NameRef name temporary)
                         _ -> UnresolvedBoundParent
         bindParent _ constraint = constraint

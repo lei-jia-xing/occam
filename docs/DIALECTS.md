@@ -142,6 +142,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **PostgreSQL type lookup**: Enums, domains and implicit table and view row types compete in the same search order. A row-type reference depends on the live shape and nested column types, not the owner's data. Dropping the owner can remove dependent columns and domains; a cascade into an explicit composite type fences because individual attributes are not tracked. Removing the first match can expose a different type or domain; a schema-qualified reference skips that search. Generic DROP TYPE, ALTER TYPE RENAME and ALTER TYPE SET SCHEMA also work on domains.
 - **Type release**: Retain the drop or rename that freed a reused type or domain name, including table or column removals needed by a restrictive drop. PostgreSQL tables and views also own row types, but sequences and indexes do not. In DuckDB a temporary type can shadow both `q` and `main.q`; an explicit `memory` catalog bypasses that shadow.
 - **Schema release**: cascading schema drops release the tracked schema and its member names. A later creation of the same schema retains the drop, and a previously shadowed name can become visible again. An unqualified temporary object is not a member just because its name matches the schema. MySQL and MariaDB temporary tables belong to the session even when their names are database-qualified.
+- **Foreign-key parent lookup**: In DuckDB and MySQL/MariaDB, a bare
+  REFERENCES name uses the child table's namespace. A temporary name
+  shadowing a permanent parent in a SELECT does not redirect the key.
+  Use the same parent for definition, checks and cascades. PostgreSQL
+  still binds in the creation-time search path.
 - **Table replacement**: CREATE OR REPLACE TABLE releases index and
   trigger names owned by the replaced table, just like DROP TABLE.
   A prior snapshot or trigger write can keep the old definition, so a

@@ -43,7 +43,11 @@ import Occam.Core.Semantics (
     SessionScope (..),
  )
 import Occam.Core.Types (Statement (..), StatementId)
-import Occam.Dependency.Resolve (qualifyRelationDefinitionName, qualifyRenameName)
+import Occam.Dependency.Resolve (
+    childSchemaParent,
+    qualifyRelationDefinitionName,
+    qualifyRenameName,
+ )
 import Occam.Dependency.State (initialScanState, sessionFromInit, transactionActive)
 import Occam.Dependency.Transaction (applyTxEffects, finishStatement)
 import Occam.Facts (StatementFacts (..), StatementUnit (..))
@@ -276,10 +280,10 @@ renameColumn initial targetRef old new catalog = Map.mapWithKey fix catalog
                     , infoFKs = map renameChildCols (infoFKs info)
                     }
             | otherwise =
-                info {infoFKs = map renameParentCols (infoFKs info)}
+                info {infoFKs = map (renameParentCols key) (infoFKs info)}
         renameChildCols fk = fk {foreignKeyChildColumns = renameIdents (foreignKeyChildColumns fk)}
-        renameParentCols fk
-            | resolveTableKey initial catalog (foreignKeyParent fk) == Just target =
+        renameParentCols child fk
+            | parentFor initial catalog child fk == Just target =
                 fk {foreignKeyParentColumns = renameIdents (foreignKeyParentColumns fk)}
             | otherwise = fk
         renameLowered = map (\column -> if column == oldLower then lowerIdent new else column)
@@ -352,16 +356,15 @@ cascadeChildren initial catalog parentKey isDelete columns =
     [ (childKey, infoRef info, childIsDelete, foreignKeyChildColumns foreignKey)
     | (childKey, info) <- Map.toList catalog
     , foreignKey <- infoFKs info
-    , parentFor childKey (foreignKeyParent foreignKey) == Just parentKey
+    , parentFor initial catalog childKey foreignKey == Just parentKey
     , Just childIsDelete <- [matchCascadeAction catalog parentKey isDelete columns foreignKey]
     ]
-    where
-        parentFor (TableKey temporary childParts) ref
-            | Just SQLiteMain <- sessionDefaultRelationSchema initial
-            , Name [parent] <- nameRefName ref
-            , not (nameRefTemp ref) =
-                Just (TableKey temporary (take (length childParts - 1) childParts ++ [lowerIdent parent]))
-            | otherwise = resolveTableKey initial catalog ref
+
+parentFor :: SessionInit -> Map TableKey TableInfo -> TableKey -> ForeignKey -> Maybe TableKey
+parentFor initial catalog (TableKey temporary parts) fk =
+    case childSchemaParent (sessionFromInit initial) (NameRef (Name (map Ident parts)) temporary) fk of
+        Just target -> Just (tableKeyOf target)
+        Nothing -> resolveTableKey initial catalog (foreignKeyParent fk)
 
 matchCascadeAction ::
     Map TableKey TableInfo -> TableKey -> Bool -> [Text] -> ForeignKey -> Maybe Bool

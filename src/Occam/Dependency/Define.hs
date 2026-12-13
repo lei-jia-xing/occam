@@ -37,7 +37,6 @@ import Occam.Core.Schema (
     ColumnDefault (..),
     Constraint (..),
     DomainDef (..),
-    ForeignKey (..),
     Ident (..),
     IndexDef (..),
     IndexRef (..),
@@ -96,6 +95,7 @@ import Occam.Dependency.Query (
     constraintIndexDeps,
     createReleaseDeps,
     domainStateDeps,
+    foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
     indexCreationDeps,
     indexRelationKey,
@@ -187,12 +187,12 @@ tableConstraintValues definition =
            ]
 
 -- | Collect catalog dependencies required to resolve foreign-key parent tables.
-foreignKeyParentDeps :: SessionState -> Catalog -> [Constraint] -> Set StatementId
-foreignKeyParentDeps session catalog constraints =
+foreignKeyParentDeps :: SessionState -> Catalog -> RelationKey -> [Constraint] -> Set StatementId
+foreignKeyParentDeps session catalog child constraints =
     Set.unions
         [ relationReadDeps session catalog parentKey ReadSchema [] False
         | ForeignKeyConstraint foreignKey <- constraints
-        , parentKey <- resolveRelationKeys session catalog (foreignKeyParent foreignKey)
+        , parentKey <- foreignKeyParentKeys session catalog child foreignKey
         ]
 
 resolvedSourceKeysWith ::
@@ -265,7 +265,7 @@ tableDefinitionDeps session catalog key definition existing =
         `Set.union` objectSchemaDeps session catalog (relationKeyName key)
     where
         existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing
-        parentDeps = foreignKeyParentDeps session catalog (tableConstraintValues definition)
+        parentDeps = foreignKeyParentDeps session catalog key (tableConstraintValues definition)
 
 {- | A generated column follows its inputs on every change. A DEFAULT
 expression reads them only when the assignment asks for the default.
