@@ -52,11 +52,11 @@ import Occam.Dependency.Query (
     relationAllDeps,
     relationConstraintDeps,
     relationNameDeps,
+    relationObjectDeps,
     relationTargetDeps,
     releaseNamedObject,
     releaseRowType,
     renameReleaseDeps,
-    rowTypeDeps,
     schemaPrefixDeps,
     sequenceAccessDeps,
     storedViewSourceKeys,
@@ -200,7 +200,7 @@ renameRelationWith sid resolveFn eval from to placement =
                         `Set.union` relationNameDeps (resolveFn session) currentCatalog oldKey from
                         `Set.union` relationConstraintDeps currentCatalog relation
                         `Set.union` renameReleaseDeps currentCatalog newKey
-                        `Set.union` rowTypeDeps session currentCatalog newKey
+                        `Set.union` relationObjectDeps session currentCatalog newKey
                         `Set.union` schemaPrefixDeps currentCatalog (relationKeyName newKey)
                 (catalog1, relation1) =
                     moveRelationObjects placement sid oldKey newKey relation currentCatalog

@@ -2600,6 +2600,45 @@ sqliteSemanticTests =
                     case result of
                         Left _ -> pure ()
                         Right rows -> assertFailure ("wrong database unexpectedly succeeded: " <> show rows)
+        , testCase "SQLite tables and indexes share names within but not across databases" $ do
+            forM_ [("", "main.ix"), ("TEMP ", "temp.ix")] $ \(origin, oldIndex) -> do
+                forM_ [("", "main.ix"), ("TEMP ", "temp.ix")] $ \(target, newIndex) -> do
+                    let check setup release suffix = do
+                            let statements = ["CREATE TABLE noise(x INT);"] ++ setup ++ [release] ++ suffix
+                                sql = BSC.unlines statements
+                            (_, graph, deps, cut) <- parseAndSlice SQLite sql (length statements)
+                            assertBool
+                                "no global fence or unrelated setup"
+                                (not (graphHasGlobalBarrier graph || IntSet.member 1 deps))
+                            assertEqual
+                                "only release the occupied slot"
+                                (origin == target)
+                                (IntSet.member (length setup + 2) deps)
+                            forM_ [sql, cut] (assertEqual "both snapshots survive" [[Number 7, Number 1]] <=< execSqliteOrFail)
+                    forM_ ["DROP TABLE ix;", "ALTER TABLE ix RENAME TO former;"] $ \release ->
+                        check
+                            [ "CREATE " <> origin <> "TABLE ix(k INT);"
+                            , "INSERT INTO ix VALUES(7);"
+                            , "CREATE TABLE snap AS SELECT k FROM ix;"
+                            ]
+                            release
+                            [ "CREATE " <> target <> "TABLE t(k INT);"
+                            , "CREATE UNIQUE INDEX " <> newIndex <> " ON t(k);"
+                            , "INSERT OR IGNORE INTO t VALUES(1),(1);"
+                            , "SELECT snap.k,t.k FROM snap,t;"
+                            ]
+                    forM_ ["DROP INDEX " <> oldIndex <> ";", "DROP TABLE t;"] $ \release ->
+                        check
+                            [ "CREATE " <> origin <> "TABLE t(k INT);"
+                            , "CREATE UNIQUE INDEX ix ON t(k);"
+                            , "INSERT OR IGNORE INTO t VALUES(1),(1);"
+                            , "CREATE TABLE snap AS SELECT k FROM t;"
+                            ]
+                            release
+                            [ "CREATE " <> target <> "TABLE ix(k INT);"
+                            , "INSERT INTO ix VALUES(7);"
+                            , "SELECT ix.k,snap.k FROM ix,snap;"
+                            ]
         , testCase "SQLite DROP INDEX temp.ix finds an implicit temporary index beside main.ix" $ do
             let sql =
                     BSC.unlines
