@@ -93,7 +93,7 @@ tests :: TestTree
 tests =
     testGroup
         "Multi-engine semantic alignment"
-        [ distinctViewTests
+        [ viewKeyTests
         , sqliteSemanticTests
         , postgresSemanticTests
         , postgresRowsFromModelTests
@@ -339,10 +339,15 @@ windowFrameExclusionNativeTest dialect execute =
         rules = [("CURRENT ROW", [2, 2, 2]), ("GROUP", [1, 1, 2]), ("TIES", [2, 2, 3]), ("NO OTHERS", [3, 3, 3])]
         rows = map (pure . Number)
 
-distinctViewTests :: TestTree
-distinctViewTests =
-    testCase "DISTINCT views preserve multiplicity even when the consumer drops the key" $
-        forM_ [SQLite, DuckDB, PostgreSQL, MySQL, MariaDB, ClickHouse] $ \dialect -> do
+viewKeyTests :: TestTree
+viewKeyTests =
+    testGroup
+        "View projections preserve row selection and multiplicity"
+        [ testCase (show dialect) (check dialect)
+        | dialect <- [SQLite, DuckDB, PostgreSQL, MySQL, MariaDB, ClickHouse]
+        ]
+    where
+        check dialect = do
             let ch = dialect == ClickHouse
                 table =
                     if ch
@@ -350,31 +355,44 @@ distinctViewTests =
                         else "CREATE TABLE t(a INT,b INT,c INT);"
                 change col =
                     if ch
-                        then "ALTER TABLE t UPDATE " <> col <> "=1 WHERE a=1 SETTINGS mutations_sync=2;"
-                        else "UPDATE t SET " <> col <> "=1 WHERE a=1;"
+                        then "ALTER TABLE t UPDATE " <> col <> "=3 WHERE a=1 SETTINGS mutations_sync=2;"
+                        else "UPDATE t SET " <> col <> "=3 WHERE a=1;"
+                groups query kept = ("(1,1,0),(1,2,0)", query, kept, if kept then [1] else [1, 1])
+                pick clause kept value = ("(1,1,0),(2,2,0)", "a,b AS k FROM t " <> clause, kept, [value])
                 cases =
-                    [("DISTINCT a,b", True), ("ALL a,b", False), ("a,b", False)]
-                        ++ [("DISTINCTROW a,b", True) | dialect `elem` [MySQL, MariaDB]]
-                        ++ [("DISTINCT ON (b) a", True) | dialect `elem` [DuckDB, PostgreSQL, ClickHouse]]
-            forM_ cases $ \(projection, distinct) -> do
+                    [ groups "DISTINCT a,b FROM t" True
+                    , groups "ALL a,b FROM t" False
+                    , groups "a,b FROM t" False
+                    , groups "a,b AS k FROM t GROUP BY a,k" True
+                    , groups "a,b FROM t GROUP BY 1,2" True
+                    , pick "ORDER BY k LIMIT 1" True 2
+                    , pick "ORDER BY 2 LIMIT 1" True 2
+                    , pick "ORDER BY t.a LIMIT 1" False 1
+                    ]
+                        ++ [groups "DISTINCTROW a,b FROM t" True | dialect `elem` [MySQL, MariaDB]]
+                        ++ [groups "DISTINCT ON (b) a FROM t" True | dialect `elem` [DuckDB, PostgreSQL, ClickHouse]]
+                        ++ [pick "WHERE k=3" True 1 | dialect `elem` [SQLite, DuckDB, ClickHouse]]
+                        ++ [pick "QUALIFY row_number() OVER (ORDER BY b)=1" True 2 | dialect `elem` [DuckDB, ClickHouse]]
+                        ++ [groups "a,b AS k FROM t LIMIT 1 BY b" True | ch]
+            forM_ cases $ \(rows, query, kept, expected) -> do
                 let sql =
                         BSC.unlines
                             [ table
-                            , "INSERT INTO t VALUES(1,1,0),(1,2,0);"
-                            , "CREATE VIEW v AS SELECT " <> projection <> " FROM t;"
+                            , "INSERT INTO t VALUES" <> rows <> ";"
+                            , "CREATE VIEW v AS SELECT " <> query <> ";"
                             , change "b"
                             , change "c"
                             , "SELECT a FROM v ORDER BY a;"
                             ]
                 (_, graph, deps, sliced) <- parseAndSlice dialect sql 6
-                assertEqual (show dialect ++ ": " ++ BSC.unpack projection) distinct (IntSet.member 4 deps)
+                assertEqual (BSC.unpack query) kept (IntSet.member 4 deps)
                 assertBool
                     "no unrelated update or global fence"
                     (not (graphHasGlobalBarrier graph) && IntSet.notMember 5 deps)
                 when (dialect == SQLite) $
                     forM_
                         [sql, sliced]
-                        (assertEqual "returned rows" (replicate (if distinct then 1 else 2) [Number 1]) <=< execSqliteOrFail)
+                        (assertEqual "returned rows" (map (pure . Number) expected) <=< execSqliteOrFail)
 
 updateReturningTests :: SQLDialect -> Maybe (ByteString -> IO [[Value]]) -> TestTree
 updateReturningTests dialect execute =
