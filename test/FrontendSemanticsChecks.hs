@@ -885,13 +885,17 @@ postgresAssignmentTargetTests =
                 other -> assertFailure (show other)
         , testCase "ON CONFLICT and MERGE retain old roots and bound expressions" $ do
             let cases =
-                    [ "INSERT INTO t(id) VALUES(1) ON CONFLICT(id) DO UPDATE SET a[(SELECT pos FROM cfg)]=8;"
-                    , "MERGE INTO t USING cfg ON t.id=cfg.id WHEN MATCHED THEN UPDATE SET a[cfg.pos]=8;"
+                    [
+                        ( "INSERT INTO t(id) VALUES(1) ON CONFLICT(id) DO UPDATE SET a[(SELECT pos FROM cfg)]=8;"
+                        , [UpdateWrite UpdateFilteredRows]
+                        )
+                    , ("MERGE INTO t USING cfg ON t.id=cfg.id WHEN MATCHED THEN UPDATE SET a[cfg.pos]=8;", [])
                     ]
-            forM_ cases $ \sql -> do
+            forM_ cases $ \(sql, otherWrites) -> do
                 facts <- parseSingleFacts PostgreSQL sql
                 case writeFacts facts of
-                    [w] -> do
+                    w : ws -> do
+                        assertEqual "possible update after the insert" otherWrites (map dataWriteKind ws)
                         assertRead w "t" "a"
                         assertRead w "cfg" "pos"
                     other -> assertFailure (show other)
