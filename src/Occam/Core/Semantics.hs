@@ -110,6 +110,8 @@ data SessionInit = SessionInit
     -- ^ Schema for otherwise unqualified permanent relations.
     , sessionCurrentUser :: !(Maybe Ident)
     , sessionAutocommit :: !Bool
+    , sessionSettingsSurviveRollback :: !Bool
+    -- ^ A rollback restores local overrides but not connection settings.
     , sessionForeignKeyChecks :: !Bool
     , sessionVariables :: !(Map Text Text)
     , sessionTempSchema :: !(Maybe Ident)

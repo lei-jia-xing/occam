@@ -148,6 +148,7 @@ data SessionState = SessionState
     , sessSessionUser :: !(Maybe Ident)
     -- ^ SQL session_user, changed by SET SESSION AUTHORIZATION.
     , sessAutocommit :: !Bool
+    , sessSettingsSurviveRollback :: !Bool
     , sessVariables :: !(Map Text SessionValue)
     , sessForeignKeyChecks :: !Bool
     , sessSqliteRecursiveTriggers :: !(Maybe Bool)
@@ -184,6 +185,7 @@ sessionFromInit SessionInit {..} =
         , sessAuthenticatedUser = sessionCurrentUser
         , sessSessionUser = sessionCurrentUser
         , sessAutocommit = sessionAutocommit
+        , sessSettingsSurviveRollback = sessionSettingsSurviveRollback
         , sessVariables = Map.map SessionText sessionVariables
         , sessForeignKeyChecks = sessionForeignKeyChecks
         , sessSqliteRecursiveTriggers = Nothing

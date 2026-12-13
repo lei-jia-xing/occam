@@ -256,6 +256,21 @@ savepoint sid name state =
         frame1 = frame {frameSavepoints = saved : frameSavepoints frame}
      in state1 {scanTransactions = frame1 : drop 1 (scanTransactions state1)}
 
+{- | Transaction-local overrides always rewind. Connection settings
+such as USE can outlive both full and savepoint rollback.
+-}
+restoreSettings :: SessionState -> SessionState -> SessionState
+restoreSettings current saved
+    | sessSettingsSurviveRollback current =
+        current
+            { sessTxNamespacePrefix = sessTxNamespacePrefix saved
+            , sessTxSearchPath = sessTxSearchPath saved
+            , sessTxSessionUser = sessTxSessionUser saved
+            , sessTxCurrentUser = sessTxCurrentUser saved
+            , sessTxVariables = sessTxVariables saved
+            }
+    | otherwise = saved
+
 -- | Restore catalog/session state to a savepoint while retaining that savepoint.
 rollbackTo :: StatementId -> Ident -> ScanState -> ScanState
 rollbackTo sid name state =
@@ -267,7 +282,7 @@ rollbackTo sid name state =
                 (_, saved : older) ->
                     let catalog1 =
                             restoreCatalog sid (savepointCatalog saved) (scanCatalog state)
-                        session1 = savepointSession saved
+                        session1 = restoreSettings (scanSession state) (savepointSession saved)
                         frame1 = frame {frameSavepoints = saved : older}
                      in state
                             { scanCatalog = catalog1
@@ -369,7 +384,7 @@ rollbackFrame sid state =
         frame : rest ->
             let restored = restoreCatalog sid (frameCatalog frame) (scanCatalog state)
                 catalog1 = markImplicitRollback sid state restored
-                session1 = frameSession frame
+                session1 = restoreSettings (scanSession state) (frameSession frame)
              in state
                     { scanCatalog = catalog1
                     , scanSession = session1

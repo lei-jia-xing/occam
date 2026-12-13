@@ -599,6 +599,68 @@ checks =
         assertBool
             "SET @@foreign_key_checks = 1 enables cascade dependency"
             (has (StatementId 4) enabledDeps)
+    , testCase "USE survives rollback in MySQL, MariaDB and DuckDB" $ do
+        let check (dialect, prefix) = do
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE SCHEMA a;"
+                            , "CREATE SCHEMA b;"
+                            , "CREATE TABLE a.t(x INT);"
+                            , "CREATE TABLE b.t(x INT);"
+                            , "INSERT INTO a.t VALUES(1);"
+                            , "INSERT INTO b.t VALUES(2);"
+                            , "USE " <> prefix <> "a;"
+                            , "BEGIN;"
+                            , "USE " <> prefix <> "b;"
+                            , "ROLLBACK;"
+                            , "SELECT x FROM t;"
+                            ]
+                let kept = backwardSliceFast 11 graph
+                assertBool (show (dialect, kept)) (IntSet.member 6 kept && IntSet.notMember 5 kept)
+        mapM_ check [(MySQL, ""), (MariaDB, ""), (DuckDB, "memory.")]
+    , testCase "InnoDB session foreign_key_checks survives ROLLBACK TO" $ do
+        let check dialect = do
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                            , "CREATE TABLE c(k INT, FOREIGN KEY(k) REFERENCES p(k) ON DELETE CASCADE);"
+                            , "SET FOREIGN_KEY_CHECKS=0;"
+                            , "BEGIN;"
+                            , "SAVEPOINT s;"
+                            , "SET FOREIGN_KEY_CHECKS=1;"
+                            , "ROLLBACK TO s;"
+                            , "COMMIT;"
+                            , "DELETE FROM p;"
+                            , "SELECT * FROM c;"
+                            ]
+                assertBool (show dialect) (IntSet.member 9 (backwardSliceFast 10 graph))
+        mapM_ check [MySQL, MariaDB]
+    , testCase "PostgreSQL search_path retains the boundary that changes its effective value" $ do
+        let check (steps, needed, excluded) = do
+                let sql =
+                        [ "CREATE SCHEMA a;"
+                        , "CREATE SCHEMA b;"
+                        , "CREATE TABLE a.t(x INT);"
+                        , "CREATE TABLE b.t(x INT);"
+                        , "SET search_path TO a;"
+                        , "BEGIN;"
+                        ]
+                            ++ steps
+                            ++ ["SELECT x FROM t;"]
+                graph <- analyzeParsed PostgreSQL (BSC.unlines sql)
+                let kept = backwardSliceFast (length sql) graph
+                assertBool
+                    (show (steps, kept))
+                    (all (`IntSet.member` kept) needed && IntSet.notMember excluded kept)
+        mapM_
+            check
+            [ (["SET LOCAL search_path TO b;"], [4, 6], 3)
+            , (["SET LOCAL search_path TO b;", "COMMIT;"], [3, 6, 8], 4)
+            , (["SET LOCAL search_path TO b;", "SET search_path TO a;"], [3, 6, 8], 4)
+            , (["SAVEPOINT s;", "SET search_path TO b;", "ROLLBACK TO s;"], [3, 6, 7, 9], 4)
+            ]
     , testCase "initially deferred keys retain late repairs at commit, not unrelated prefixes" $ do
         let check (dialect, timing, opener, close) = do
                 let sql =

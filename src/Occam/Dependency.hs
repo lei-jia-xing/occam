@@ -265,8 +265,17 @@ scanStatement capture priorState details (sid, facts) =
                     { evalCatalog = scanCatalog state6
                     , evalSession = scanSession state6
                     }
+        -- ROLLBACK TO can undo a SET and COMMIT can remove a SET LOCAL.
+        -- A later lookup needs this restoring statement, not only the SET.
+        restoredSettings = not (null (factPostTx facts)) && scanSession state5 /= scanSession state6
         (deps, state7, newBarrierEdges, hasBarrier, barrierActions) =
-            finalizeStatement sid eval3 sessionTouched (factReadsSessionConfig facts) priorState state6
+            finalizeStatement
+                sid
+                eval3
+                (sessionTouched || restoredSettings)
+                (factReadsSessionConfig facts)
+                priorState
+                state6
         state8 = finishStatement sid state7 {scanCatalogChanges = changes}
         -- Catalogs can expose data (row counts, sequence state), not
         -- just definitions. Include rollback and session visibility

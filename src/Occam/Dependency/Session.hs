@@ -13,6 +13,10 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (Ident, Name (..), nameText)
 import Occam.Core.Semantics (
+    BarrierReason (PostgreSQLTransactionBoundaryBarrier),
+    BarrierScope (GlobalScope),
+    DefaultRelationSchema (PostgreSQLPublic),
+    ScopedBarrier (..),
     SearchPathValue (..),
     SessionEffect (..),
     SessionScope (..),
@@ -25,7 +29,9 @@ import Occam.Dependency.State (
     BarrierKey (..),
     Eval (..),
     SessionState (..),
+    addBarrier,
     addDeps,
+    clearTransactionSession,
     effectiveNamespacePrefix,
     effectiveSearchPath,
     effectiveSessionUser,
@@ -39,7 +45,21 @@ applySessionEffects _ effects eval =
                 applyEffect
                 eval
                 effects
-     in (eval', evalSessionTouched eval')
+        session = evalSession eval'
+        -- SET LOCAL is meaningful only in its transaction. Without an
+        -- opener the client may send PostgreSQL a single implicit batch.
+        ordered
+            | evalSessionTouched eval'
+            , sessDefaultRelationSchema session == Just PostgreSQLPublic
+            , session /= clearTransactionSession session =
+                if evalTransactionActive eval'
+                    then addDeps (boundaryDeps eval') eval'
+                    else
+                        addBarrier
+                            (ScopedBarrier GlobalScope PostgreSQLTransactionBoundaryBarrier (Just "implicit SET LOCAL lifetime"))
+                            eval'
+            | otherwise = eval'
+     in (ordered, evalSessionTouched eval')
     where
         applyEffect current (SetSqliteForeignKeys _)
             | evalTransactionActive current =
@@ -146,7 +166,8 @@ applySessionEffect effect session =
 setSearchPath :: SessionScope -> SearchPathValue -> SessionState -> SessionState
 setSearchPath scope path session =
     case scope of
-        ScopeSession -> session {sessSearchPath = entries}
+        -- An ordinary SET also replaces an earlier SET LOCAL of the same key.
+        ScopeSession -> session {sessSearchPath = entries, sessTxSearchPath = Nothing}
         ScopeGlobal -> session
         _ -> session {sessTxSearchPath = Just entries}
     where
