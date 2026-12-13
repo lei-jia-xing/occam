@@ -38,6 +38,7 @@ import Occam.Core.Schema (
     IndexDef (..),
     IndexRef (..),
     IndexSchemaPlacement (..),
+    LikeSourceCheck (..),
     Name (..),
     NameRef (..),
     OnCommitAction (..),
@@ -52,6 +53,7 @@ import Occam.Core.Schema (
     TableDef (..),
     TableLike (..),
     TableLikePolicy (..),
+    TableRollbackPolicy (..),
     TriggerRef (..),
     TypeDef (..),
     TypeRefOp (..),
@@ -115,6 +117,7 @@ import Occam.Dependency.Resolve (
  )
 import Occam.Dependency.State (
     Catalog (..),
+    ConstraintState (..),
     DefinitionState (..),
     DomainState (..),
     Eval (..),
@@ -282,18 +285,65 @@ installDefinedTable ::
     Catalog
 installDefinedTable sid frameId session key definition unresolved copies opaqueLike catalog =
     let catalog1 = insertRelation key (newRelation TableRelation) (clearRelationObjects key catalog)
+        initial = definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike
+        (base, extraConstraints, indexes) = case (tableLike definition, copies) of
+            ([TableLike _ (LikeKeySnapshot _)], [source])
+                | not opaqueLike ->
+                    mysqlLikeSnapshot sid key catalog source initial
+            _ -> (initial, [], Map.empty)
         (catalog2, constraintKeys) =
-            installConstraints session sid key (tableConstraintValues definition) catalog1
-        relation =
-            (definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike)
-                { relConstraints = constraintKeys
-                }
-     in insertRelation key relation catalog2
+            installConstraints session sid key (tableConstraintValues definition ++ extraConstraints) catalog1
+        relation = base {relConstraints = constraintKeys, relIndexes = Map.keysSet indexes}
+     in insertRelation key relation catalog2 {catalogIndexes = Map.union indexes (catalogIndexes catalog2)}
+
+-- MySQL-family LIKE copies index definitions and generated expressions
+-- at creation, not rows, foreign keys, triggers, or future source DDL.
+mysqlLikeSnapshot ::
+    StatementId ->
+    RelationKey ->
+    Catalog ->
+    RelationState ->
+    RelationState ->
+    (RelationState, [Constraint], Map.Map IndexKey IndexState)
+mysqlLikeSnapshot sid target catalog source initial =
+    ( initial {relGeneratedInputs = relGeneratedInputs source, relRollbackPolicy = policy}
+    , [ value
+      | key <- Set.toList (relConstraints source)
+      , Just state <- [Map.lookup key (catalogConstraints catalog)]
+      , let value = constraintValue state
+      , isKey value
+      ]
+    , Map.fromList
+        [ ( TableIndexKey target name
+          , state {indexDefinition = Just sid, indexStateTable = Just target, indexRestoredBy = Nothing}
+          )
+        | key@(TableIndexKey _ name) <- Set.toList (relIndexes source)
+        , Just state <- [Map.lookup key (catalogIndexes catalog)]
+        ]
+    )
+    where
+        isKey PrimaryKeyConstraint {} = True
+        isKey UniqueConstraint {} = True
+        isKey IndexConstraint {} = True
+        isKey _ = False
+        -- The destination selects the lifetime of the definition, while
+        -- the storage engine of the source determines row rollback.
+        policy
+            | relRollbackPolicy source == RollbackDefinitionKeepRows =
+                if relationKeyTemp target then KeepDefinitionAndRows else RollbackDefinitionKeepRows
+            | relationKeyTemp target = KeepDefinitionRollbackRows
+            | otherwise = RollbackDefinitionAndRows
 
 -- A resolved relation is not necessarily a complete column snapshot.
 -- Inheritance and partition links are kept separately from local columns,
 -- and cloning an earlier opaque snapshot does not make it complete.
 incompleteLikeSnapshot :: (TableLikePolicy, [RelationState]) -> Bool
+incompleteLikeSnapshot (LikeKeySnapshot _, [source]) =
+    relKind source /= TableRelation
+        -- An implicit temporary engine and an explicit nontransactional
+        -- one can share this policy. Do not infer an engine for the copy.
+        || relRollbackPolicy source == KeepDefinitionAndRows
+        || incompleteLikeSnapshot (LikeColumnSnapshot, [source])
 incompleteLikeSnapshot (LikeColumnSnapshot, [source]) =
     isNothing (relDefinition source)
         || relOpaqueLike source
@@ -326,7 +376,14 @@ processDefineTable sid definition =
                 ]
             copies = concatMap snd snapshots
             opaqueLike = any incompleteLikeSnapshot snapshots
-            deps = tableDefinitionDeps session catalog key definition existing
+            -- Even a nonunique index would occupy its name on the copy
+            -- if an earlier read kept its CREATE but not its DROP.
+            droppedKeys =
+                Set.unions
+                    [ relDroppedUniqueIndexes source `Set.union` relDroppedOtherIndexes source
+                    | (LikeKeySnapshot _, [source]) <- snapshots
+                    ]
+            deps = tableDefinitionDeps session catalog key definition existing `Set.union` droppedKeys
             eval1 =
                 addTouches
                     (relationTouchKeys key)
@@ -345,8 +402,9 @@ processDefineTable sid definition =
                         (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "unmodeled CREATE TABLE LIKE metadata"))
                         eval2
                 | otherwise = eval2
+            checkBeforeSkip = any ((== LikeKeySnapshot CheckLikeSourceFirst) . likePolicy) (tableLike definition)
          in if tableIfNotExists definition && isJust existing
-                then eval2
+                then if checkBeforeSkip then eval3 else eval2
                 else
                     let installed =
                             modifyCatalog

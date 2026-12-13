@@ -561,6 +561,8 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
 -- Optional copied objects and executable expressions are not modeled here.
 tableLikePolicy :: AnalysisContext -> [Located AST.TableLikeOption] -> Core.TableLikePolicy
 tableLikePolicy ctx options
+    | ctxDialect ctx == MySQL = Core.LikeKeySnapshot Core.CheckLikeSourceFirst
+    | ctxDialect ctx == MariaDB = Core.LikeKeySnapshot Core.CheckLikeSourceOnCreate
     | ctxDialect ctx /= PostgreSQL = Core.LikeDependencyOnly
     | Set.null (Foldable.foldl' apply Set.empty options) = Core.LikeColumnSnapshot
     | otherwise = Core.LikeOpaqueSnapshot

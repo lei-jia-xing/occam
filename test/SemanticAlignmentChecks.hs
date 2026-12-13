@@ -135,6 +135,40 @@ tests =
                         assertBool "no global fence" (not (graphHasGlobalBarrier graph))
                         assertEqual (show (dialect, prefix)) (IntSet.fromList [1, 2, 3, 5, 6]) deps
         , mysqlFunctionalIndexTests Nothing
+        , mysqlLikeTests MySQL Nothing
+        , mysqlLikeTests MariaDB Nothing
+        , testCase "LIKE takes index releases only from the current owner generation" $
+            forM_ [MySQL, MariaDB] $ \dialect -> do
+                let prefix = "CREATE TABLE src(k INT); CREATE INDEX ix ON src(k);"
+                    copy = "CREATE TABLE t LIKE src; CREATE UNIQUE INDEX ix ON t(k); INSERT INTO t VALUES(1);"
+                    old =
+                        prefix
+                            <> "DROP INDEX ix ON src; DROP TABLE src; CREATE TABLE src(k INT);"
+                            <> copy
+                            <> "SELECT k FROM t;"
+                    live =
+                        prefix
+                            <> "INSERT INTO src VALUES(5); CREATE TABLE snap AS SELECT k FROM src; DROP INDEX ix ON src;"
+                            <> copy
+                            <> "SELECT snap.k,t.k FROM snap,t;"
+                (_, _, oldDeps, _) <- parseAndSlice dialect old 9
+                (_, _, liveDeps, _) <- parseAndSlice dialect live 9
+                assertEqual "old generation is irrelevant" (IntSet.fromList [5 .. 9]) oldDeps
+                assertBool "release needed to reuse ix" (IntSet.member 5 liveDeps)
+        , testCase "LIKE checks a missing source before IF NOT EXISTS in MySQL but not MariaDB" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_ ["LIKE missing", "(LIKE missing)"] $ \clause -> do
+                    let sql = "CREATE TABLE t(k INT); CREATE TABLE IF NOT EXISTS t " <> clause <> "; SELECT k FROM t;"
+                    (_, graph, deps, _) <- parseAndSlice dialect sql 3
+                    assertEqual "source validation" (dialect == MySQL) (graphHasGlobalBarrier graph)
+                    assertEqual "keep the error only" (dialect == MySQL) (IntSet.member 2 deps)
+        , testCase "MySQL family LIKE cannot be mixed with columns or a trailing query" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_ ["(LIKE src,k INT)", "LIKE src AS SELECT 1", "(LIKE src) ENGINE=InnoDB"] $ \clause -> do
+                    (parsed, _, _, _) <- parseAndSlice dialect ("CREATE TABLE t " <> clause <> ";") 1
+                    assertBool
+                        "not a complete LIKE definition"
+                        (any ((/= Nothing) . unitParseError) (parsedUnits parsed))
         , testCase "Dropping an inline unique index affects later inserts" $
             forM_ [MySQL, MariaDB] $ \dialect -> do
                 let sql =
@@ -5003,6 +5037,28 @@ mysqlFamilyRollupLiveTest dialect srv =
         assertEqual "original detail and grand total" "11\n11" =<< execute sql
         assertEqual "sliced detail and grand total" "11\n11" =<< execute sliceSql
 
+mysqlLikeTests :: SQLDialect -> Maybe MysqlServer -> TestTree
+mysqlLikeTests dialect server =
+    testCase (show dialect <> " LIKE snapshots generated keys and index ownership, not source rows") $
+        forM_ ["LIKE src", "(LIKE src)"] $ \clause -> do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE src(k INT, g INT AS (k+1) STORED, p INT, spare INT);"
+                        , "CREATE UNIQUE INDEX ix ON src(g); INSERT INTO src(k,p) VALUES(73,99);"
+                        , "CREATE TABLE snap " <> clause <> "; CREATE TABLE t LIKE snap;"
+                        , "DROP INDEX ix ON src;"
+                        , "INSERT INTO t(k,p) VALUES(1,2); UPDATE t SET k=42; UPDATE t SET spare=11;"
+                        , "INSERT IGNORE INTO t(k,p) VALUES(42,7); SELECT p FROM t ORDER BY p;"
+                        ]
+            (_, graph, deps, cut) <- parseAndSlice dialect sql 11
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual
+                "key inputs, not source rows, later DDL or spare"
+                (IntSet.fromList [1, 2, 4, 5, 7, 8, 10, 11])
+                deps
+            forM_ server $ \srv ->
+                forM_ [sql, cut] (assertEqual "duplicate skipped" "2" <=< execMysqlOrFail "LIKE snapshot" srv [])
+
 mysqlFunctionalIndexTests :: Maybe MysqlServer -> TestTree
 mysqlFunctionalIndexTests server =
     testCase "MySQL functional UNIQUE inputs survive conflict checks without retaining spare columns" $
@@ -5048,6 +5104,7 @@ mysqlSemanticTests srv =
         [ mysqlFunctionalIndexTests (Just srv)
         , mysqlFamilyRollupLiveTest MySQL srv
         , mysqlFamilyGeneratedLiveTest MySQL srv
+        , mysqlLikeTests MySQL (Just srv)
         , mysqlMutationModifierTests MySQL (Just srv)
         , mysqlFamilyNativeCascadeTriggerTests MySQL srv
         , testCase "DROP TEMPORARY TABLE does not implicitly commit whereas DROP TABLE commits" $ do
@@ -5179,6 +5236,7 @@ mariadbSemanticTests srv =
         "MariaDB 11.4 vs mariadbd live semantic alignment"
         [ mysqlFamilyRollupLiveTest MariaDB srv
         , mysqlFamilyGeneratedLiveTest MariaDB srv
+        , mysqlLikeTests MariaDB (Just srv)
         , mysqlMutationModifierTests MariaDB (Just srv)
         , mysqlFamilyNativeCascadeTriggerTests MariaDB srv
         , testCase "DROP TEMPORARY TABLE/SEQUENCE do not commit; CREATE TEMPORARY SEQUENCE commits" $ do

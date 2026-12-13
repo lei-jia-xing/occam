@@ -88,26 +88,43 @@ parseCreateTable = do
     name <- parseName
     parseOptionalOnCluster
     hasParens <- (== Just TokLParen) <$> peekToken
-    elements <- parseOptParenList parseTableElement
+    standaloneLike <- allowSupport (tblStandaloneLike . gramTable)
+    bareLike <- (standaloneLike &&) <$> wordIsCurrent "LIKE"
+    elements <-
+        if bareLike
+            then do
+                tok <- expectWordCI "LIKE"
+                source <- parseName
+                let clause = L (mergeSpan (locSpan tok) (locSpan source)) (TableConstraintLike source [])
+                pure [rewrap TableElementConstraint clause]
+            else parseOptParenList parseTableElement
+    -- In MySQL and MariaDB LIKE is the entire table body, with or
+    -- without parentheses. Do not accept PostgreSQL's mixed elements.
+    likeOnly <-
+        if standaloneLike && any isLike elements
+            then case elements of
+                [L _ (TableElementConstraint (L _ (TableConstraintLike _ [])))] -> pure True
+                _ -> unexpectedHere "LIKE must be the only table definition"
+            else pure False
     when (hasParens && null elements) $
         void
             (requireSupport (tblEmptyColumnList . gramTable) (locSpan name) "empty column list in CREATE TABLE")
     partOf <-
-        if hasParens
+        if hasParens || likeOnly
             then pure Nothing
             else whenWordTok "PARTITION" \tok -> do
                 _ <- requireSupport (tblPartitionOf . gramTable) (locSpan tok) "PARTITION OF"
                 parsePartitionOf (locSpan tok)
     sqlite <- allowSupport (tblOptSqliteStrict . tblOptions . gramTable)
     let emptyTail = CreateTableTail [] Nothing [] Nothing Nothing Nothing Nothing
-    tailInfo <-
-        if sqlite
-            then do
-                options <- whenTokenStartsTableOption
-                case options of
-                    Just opts -> pure emptyTail {cttOptions = reverse opts}
-                    Nothing -> execStateT parseCreateTableTail emptyTail
-            else execStateT parseCreateTableTail emptyTail
+    tailInfo <- case (likeOnly, sqlite) of
+        (True, _) -> pure emptyTail
+        (_, True) -> do
+            options <- whenTokenStartsTableOption
+            case options of
+                Just opts -> pure emptyTail {cttOptions = reverse opts}
+                Nothing -> execStateT parseCreateTableTail emptyTail
+        _ -> execStateT parseCreateTableTail emptyTail
     when (hasParens && isJust (cttAs tailInfo)) $
         void (requireSupport (tblCtasColumnList . gramTable) (locSpan name) "CTAS column list")
     let hasBody =
@@ -133,6 +150,8 @@ parseCreateTable = do
             , createTableWithData = cttWithData tailInfo
             }
     where
+        isLike (L _ (TableElementConstraint (L _ TableConstraintLike {}))) = True
+        isLike _ = False
         whenTokenStartsTableOption = do
             startsOption <- maybe False (wordIn ["STRICT", "WITHOUT"]) <$> currentHeadWord
             if startsOption

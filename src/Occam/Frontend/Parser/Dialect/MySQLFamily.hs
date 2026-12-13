@@ -25,6 +25,7 @@ mysqlFamilyGrammar =
         { gramTable =
             (gramTable defaultBaseGrammar)
                 { tblTempKeywordAllowed = Unsupported
+                , tblStandaloneLike = Native
                 , tblColumnKeyAttr = Native
                 , tblColumnOnUpdate = Native
                 , tblInlineIndexMethod = Native
