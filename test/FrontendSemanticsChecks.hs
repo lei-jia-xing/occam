@@ -426,12 +426,12 @@ sequenceAndPureTableTests =
             fPg <- parseSingleFacts PostgreSQL "CREATE SEQUENCE s1;"
             assertEqual
                 "PG sequence def"
-                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True)]
+                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True False)]
                 (factOps fPg)
             fMaria <- parseSingleFacts MariaDB "CREATE SEQUENCE s1;"
             assertEqual
                 "MariaDB sequence def"
-                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False False)]
+                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False False False)]
                 (factOps fMaria)
         , testCase "routine DDL disables COUNT(*) pure-table specialization across the script" do
             unitsClean <-

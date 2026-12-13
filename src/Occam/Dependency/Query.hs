@@ -3,6 +3,7 @@ module Occam.Dependency.Query (
     relationDefinitionDeps,
     relationNameDeps,
     relationTargetDeps,
+    sequenceAccessDeps,
     createReleaseDeps,
     renameReleaseDeps,
     relationColumnWriteDeps,
@@ -76,6 +77,7 @@ import Occam.Dependency.Resolve (
     resolveIndexKeys,
     resolvePostgresRelationAtDefinition,
     resolveRelationKeys,
+    resolveSequenceKeys,
     resolveViewSourceKeys,
     tableSchemaIndexKey,
  )
@@ -87,9 +89,12 @@ import Occam.Dependency.State (
     DefinitionState (..),
     DomainState (..),
     IndexState (..),
+    OwnedKey (..),
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
+    SequenceKey (..),
+    SequenceState (..),
     SessionState (sessDefaultRelationSchema, sessForeignKeyChecks, sessViewSourceBinding),
     StatisticsState (..),
     TriggerState (..),
@@ -120,6 +125,30 @@ relationNameDeps resolve catalog key ref
             , resolve (insertRelation old (newRelation TableRelation) catalog) ref == [old]
             ]
     | otherwise = Set.empty
+
+{- | A retained allocation can keep a dropped shadow alive. As for
+relationNameDeps, test whether the original reference would bind to
+that key if restored. Resolution only inspects membership, not values.
+-}
+sequenceAccessDeps ::
+    SessionState -> Catalog -> NameRef -> SequenceKey -> ReadMode -> Set StatementId
+sequenceAccessDeps session catalog ref key mode = case Map.lookup key entries of
+    Nothing -> Set.empty
+    Just state ->
+        Set.unions
+            [ Set.fromList (catMaybes [sequenceDefinition state, sequenceRestoredBy state])
+            , if mode == ReadSchema then Set.empty else sequenceWrites state
+            , Set.fromList
+                [ sid
+                | (OwnedSequence old, sid) <- Map.toList (catalogOwnedReleases catalog)
+                , nameLast (sequenceKeyName old) == nameLast (nameRefName ref)
+                , Map.notMember old entries
+                , let restored = catalog {catalogSequences = Map.insert old state entries}
+                , resolveSequenceKeys session restored ref == [old]
+                ]
+            ]
+    where
+        entries = catalogSequences catalog
 
 -- | DML and DDL targets use ordinary relation resolution.
 relationTargetDeps :: SessionState -> Catalog -> RelationKey -> NameRef -> Set StatementId

@@ -408,6 +408,7 @@ data SequenceDef = SequenceDef
     { sequenceName :: !Name
     , sequenceTemporary :: !Bool
     , sequenceTransactional :: !Bool
+    , sequenceIfNotExists :: !Bool
     }
     deriving (Eq, Show)
 
