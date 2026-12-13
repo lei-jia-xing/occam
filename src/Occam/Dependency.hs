@@ -6,7 +6,6 @@ module Occam.Dependency (
     analyzeStatements,
     analyzeStatementsWithBarriers,
     cascadeWrites,
-    postgresCascadeWrites,
 ) where
 
 import Control.Monad.Trans.State.Strict (State, execState, modify', state)
@@ -53,7 +52,6 @@ import Occam.Dependency.Define (
     processReadType,
  )
 import Occam.Dependency.Drop (processDrop)
-import Occam.Dependency.Enforcement (cascadeWrites)
 import Occam.Dependency.Query (fieldReadDeps)
 import Occam.Dependency.Rename (processRename)
 import Occam.Dependency.Session (applySessionEffects)
@@ -162,12 +160,19 @@ statementFacts units =
 buildGraph :: SessionInit -> [(StatementId, SemanticFacts)] -> DependencyGraph
 buildGraph initialSession stmtFacts = fst (buildGraphWithDetails CaptureNothing initialSession stmtFacts)
 
-{- | PostgreSQL diagnostics use the same bound foreign keys and transaction
-state as the dependency graph, rather than the independent census.
+{- | Collect diagnostics during the same catalog scan that records
+dependencies. Only the facts dump asks the scan to capture these writes.
 -}
-postgresCascadeWrites :: SessionInit -> [StatementUnit] -> Map StatementId [DataWrite]
-postgresCascadeWrites initialSession units =
-    detailedCascades (snd (buildGraphWithDetails CaptureCascades initialSession (statementFacts units)))
+cascadeWrites :: SessionInit -> [StatementUnit] -> Map StatementId [DataWrite]
+cascadeWrites initialSession units =
+    detailedCascades
+        (snd (foldl' capture (initialScanState initialSession, emptyDetails) (statementFacts units)))
+    where
+        -- Facts need the catalog, not a retained graph or per-statement
+        -- IntSets. Keep only the scan state and emitted diagnostics.
+        capture (prior, details) input =
+            let (!next, _, _, _, _, !captured) = scanStatement CaptureCascades prior details input
+             in (next, captured)
 
 data GraphDetail = CaptureNothing | CaptureCascades | CaptureBarriers
     deriving (Eq)
@@ -176,6 +181,9 @@ data CapturedDetails = CapturedDetails
     { detailedCascades :: !(Map StatementId [DataWrite])
     , detailedBarriers :: !(Map StatementId [ScopedBarrier])
     }
+
+emptyDetails :: CapturedDetails
+emptyDetails = CapturedDetails Map.empty Map.empty
 
 buildGraphWithDetails ::
     GraphDetail ->
@@ -186,7 +194,7 @@ buildGraphWithDetails capture initialSession stmtFacts =
     let (finalState, fastEdges, barrierEdgeCount, barrierStmtCount, barrierActionCount, details) =
             foldl'
                 (step capture)
-                (initialScanState initialSession, IntMap.empty, 0, 0, 0, CapturedDetails Map.empty Map.empty)
+                (initialScanState initialSession, IntMap.empty, 0, 0, 0, emptyDetails)
                 stmtFacts
         !edgeCount = sum (map IntSet.size (IntMap.elems fastEdges))
         -- Derive public Map/Set views on demand
@@ -214,7 +222,25 @@ step ::
     (ScanState, IntMap IntSet, Int, Int, Int, CapturedDetails) ->
     (StatementId, SemanticFacts) ->
     (ScanState, IntMap IntSet, Int, Int, Int, CapturedDetails)
-step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActionCount, details) (sid, facts) =
+step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActionCount, details) input@(sid, _) =
+    let (state8, deps, newBarrierEdges, hasBarrier, barrierActions, details') = scanStatement capture priorState details input
+        !fastDeps = IntSet.fromDistinctAscList (map unStatementId (Set.toAscList deps))
+        edges' = IntMap.insert (unStatementId sid) fastDeps edges
+     in ( state8
+        , edges'
+        , barrierEdgeCount + newBarrierEdges
+        , barrierStmtCount + if hasBarrier then 1 else 0
+        , barrierActionCount + barrierActions
+        , details'
+        )
+
+scanStatement ::
+    GraphDetail ->
+    ScanState ->
+    CapturedDetails ->
+    (StatementId, SemanticFacts) ->
+    (ScanState, Set StatementId, Int, Bool, Int, CapturedDetails)
+scanStatement capture priorState details (sid, facts) =
     let
         (state1, _) = ensureFrame priorState
         (state2, preTxDeps) = applyTxEffects sid (factPreTx facts) state1
@@ -255,8 +281,6 @@ step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActi
             ReadCatalogOp -> False
             ReadFieldOp _ -> False
             _ -> True
-        !fastDeps = IntSet.fromDistinctAscList (map unStatementId (Set.toAscList deps))
-        edges' = IntMap.insert (unStatementId sid) fastDeps edges
         !details'
             | capture == CaptureBarriers
             , barriers@(_ : _) <- evalBarriers eval3 =
@@ -265,13 +289,7 @@ step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActi
                 details {detailedCascades = Map.insert sid (reverse writes) (detailedCascades details)}
             | otherwise = details
      in
-        ( state8
-        , edges'
-        , barrierEdgeCount + newBarrierEdges
-        , barrierStmtCount + if hasBarrier then 1 else 0
-        , barrierActionCount + barrierActions
-        , details'
-        )
+        (state8, deps, newBarrierEdges, hasBarrier, barrierActions, details')
 
 -- ----------------------------------------------------------------------------
 -- Catalog operation dispatch

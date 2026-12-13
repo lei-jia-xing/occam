@@ -61,11 +61,11 @@ import Occam.Core.Semantics (
     TxEffect (..),
  )
 import Occam.Core.Types (Span (..), Statement (..), StatementId)
-import Occam.Dependency (cascadeWrites, postgresCascadeWrites)
+import Occam.Dependency (cascadeWrites)
 import Occam.Facts (StatementFacts (..), StatementUnit (..))
 import Occam.Frontend.Diagnostic (OpaqueBody (..), ParseError (..), ParseErrorKind (..))
 import Occam.Frontend.Span (ByteSpan (..))
-import Occam.Parser.Types (ParsedSQL (..), SQLDialect (..), dialectName)
+import Occam.Parser.Types (ParsedSQL (..), SQLDialect, dialectName)
 
 factDumpJson :: SQLDialect -> ParsedSQL -> Value
 factDumpJson dialect parsed =
@@ -74,10 +74,7 @@ factDumpJson dialect parsed =
         , "statements" .= zipWith (statementFactsJson extras) [0 :: Int ..] (parsedUnits parsed)
         ]
     where
-        extras =
-            (if dialect == PostgreSQL then postgresCascadeWrites else cascadeWrites)
-                (parsedInitialSession parsed)
-                (parsedUnits parsed)
+        extras = cascadeWrites (parsedInitialSession parsed) (parsedUnits parsed)
 
 statementFactsJson :: Map StatementId [DataWrite] -> Int -> StatementUnit -> Value
 statementFactsJson extras idx unit =
