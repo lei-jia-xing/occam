@@ -860,9 +860,14 @@ triggerDefinition analyzeStmt ctx createStmt tr = do
             , Core.triggerBody = triggerBody analyzeStmt ctx tr
             , Core.triggerReferencedTable = Nothing
             , Core.triggerTemporary = AST.createTemp createStmt
-            , Core.triggerIfNotExists = maybe False AST.mysqlTriggerIfNotExists (AST.createTriggerMySQLOptions tr)
-            , Core.triggerOrReplace = AST.createOrReplace createStmt
+            , Core.triggerCreateMode = mode
             }
+    where
+        mode
+            | AST.createOrReplace createStmt = Core.ReplaceTrigger
+            | not (AST.createTriggerIfNotExists tr) = Core.NewTrigger
+            | ctxDialect ctx == MySQL = Core.SkipTriggerOnSameTable
+            | otherwise = Core.SkipNamedTrigger
 
 triggerTiming :: AST.CreateTrigger -> Core.TriggerTiming
 triggerTiming tr = case fmap (T.toUpper . TE.decodeUtf8 . locValue) (AST.createTriggerTiming tr) of

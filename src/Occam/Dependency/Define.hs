@@ -67,6 +67,7 @@ import Occam.Core.Semantics (
     DefaultRelationSchema (SQLiteMain),
     ScopedBarrier (..),
     TriggerBody (..),
+    TriggerCreateMode (..),
     TriggerDef (..),
     TriggerEffect (..),
     dmlEventTarget,
@@ -700,9 +701,21 @@ installDefinedTrigger sid definition catalog tableKeys triggerKey =
                     )
                     catalog1
                     tableKeys
-         in if triggerIfNotExists definition && isJust existing
-                then current1
-                else current1 {evalCatalog = catalog2}
+         in case (triggerCreateMode definition, existing) of
+                (SkipNamedTrigger, Just _) -> current1
+                (SkipTriggerOnSameTable, Just old)
+                    | Just owner <- triggerStateTable old
+                    , [owner] == tableKeys ->
+                        current1
+                    | otherwise ->
+                        addBarrier
+                            ( ScopedBarrier
+                                GlobalScope
+                                UnknownTriggerBarrier
+                                (Just "IF NOT EXISTS trigger belongs to another table")
+                            )
+                            current1
+                _ -> current1 {evalCatalog = catalog2}
 
 -- | Install sequence state and dependencies for a sequence definition.
 processDefineSequence :: StatementId -> SequenceDef -> State Eval ()

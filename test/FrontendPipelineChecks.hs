@@ -315,7 +315,7 @@ opaqueTriggerTests =
                             , Just (L orderSpan orderNode) <- AST.mysqlTriggerOrder opts
                             , Just definerSpan <- AST.mysqlTriggerCurrentUser opts -> do
                                 validateStatementInvariants sql located
-                                assertEqual "standalone header metadata" True (AST.mysqlTriggerIfNotExists opts)
+                                assertEqual "standalone header metadata" True (AST.createTriggerIfNotExists tr)
                                 assertEqual "written definer" (Just definer) (sliceSpan definerSpan sql)
                                 assertEqual "located object starts at definer" (spanStart definerSpan) (spanStart objSpan)
                                 let name = case orderNode of

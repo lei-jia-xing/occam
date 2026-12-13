@@ -780,13 +780,14 @@ parseMySQLTrigger style flags definer = do
     pure
         CreateTrigger
             { createTriggerName = name
+            , createTriggerIfNotExists = isJust ifNotExists
             , createTriggerTiming = Just timing
             , createTriggerEvents = [event]
             , createTriggerTable = table
             , createTriggerGranularity = Just granularity
             , createTriggerWhen = Nothing
             , createTriggerAction = action
-            , createTriggerMySQLOptions = Just (MySQLTriggerOptions definer (isJust ifNotExists) ordering)
+            , createTriggerMySQLOptions = Just (MySQLTriggerOptions definer ordering)
             }
     where
         required msg words' =
@@ -853,6 +854,7 @@ parseRawTriggerBody = do
 
 parseCreateTrigger :: TriggerBodyStyle -> Maybe ByteSpan -> P CreateTrigger
 parseCreateTrigger triggerBody temp = do
+    ifNotExists <- if triggerBody == TriggerBodySqliteBeginEnd then parseIfNotExists else pure False
     name <- parseName
     case (triggerBody, temp, locValue name) of
         (TriggerBodySqliteBeginEnd, Just _, Name (_ : _ : _)) ->
@@ -908,6 +910,7 @@ parseCreateTrigger triggerBody temp = do
     pure
         CreateTrigger
             { createTriggerName = name
+            , createTriggerIfNotExists = ifNotExists
             , createTriggerTiming = timing
             , createTriggerEvents = events
             , createTriggerTable = table
