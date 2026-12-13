@@ -45,6 +45,7 @@ import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
+    ConflictAction (ConflictError, ConflictExplicitError),
     Constraint (..),
     DeleteScope (..),
     ForeignKey (..),
@@ -597,7 +598,21 @@ target-row writes. For named keys, reuse generated-column dependency closure.
 conflictKeyWriteDeps ::
     SessionState -> Catalog -> RelationKey -> RelationState -> Set Ident -> Set StatementId
 conflictKeyWriteDeps session catalog key relation implicitKeys =
-    relDroppedUniqueIndexes relation `Set.union` relDataWrites relation `Set.union` keyWrites
+    relDroppedUniqueIndexes relation
+        `Set.union` relDataWrites relation
+        `Set.union` uniqueColumnWriteDeps session catalog key relation implicitKeys
+
+-- A plain INSERT must not replay a duplicate just because the UPDATE that
+-- freed the key disappeared. Share only the key-column frontier here: the
+-- INSERT chain already reaches prior rows, without a quadratic read clique.
+uniqueColumnWriteDeps ::
+    SessionState -> Catalog -> RelationKey -> RelationState -> Set Ident -> Set StatementId
+uniqueColumnWriteDeps session catalog key relation implicitKeys
+    | Map.null (relColumnWrites relation) = Set.empty
+    | any ((== IndexUniqueOpaque) . indexStateUniqueKeys) indexes =
+        Set.unions (Map.elems (relColumnWrites relation))
+    | Set.null keys = Set.empty
+    | otherwise = relationColumnWriteDeps session catalog key relation (Set.toList keys)
     where
         indexes =
             [ st
@@ -621,11 +636,6 @@ conflictKeyWriteDeps session catalog key relation implicitKeys =
             , col <- indexStateColumns st
             ]
         keys = Set.fromList (constraintKeys ++ indexKeys) `Set.union` implicitKeys
-        keyWrites
-            | any ((== IndexUniqueOpaque) . indexStateUniqueKeys) indexes =
-                Set.unions (Map.elems (relColumnWrites relation))
-            | Set.null keys = Set.empty
-            | otherwise = relationColumnWriteDeps session catalog key relation (Set.toList keys)
 
 -- | Transitive dependency edges required to perform a DML write on @key@.
 relationWriteDeps ::
@@ -665,9 +675,13 @@ writeKindDataDeps session catalog key relation kind columns = case kind of
     -- SQLite can allocate the next rowid from the existing maximum,
     -- including when the input supplies NULL. RETURNING, later inserts
     -- and triggers can observe it before any SELECT reads the table.
-    InsertWrite _ ->
-        relCardinalityWrites relation
-            `Set.union` columnWritesFor relation (possibleRowidAliases session catalog relation)
+    InsertWrite action ->
+        let aliases = possibleRowidAliases session catalog relation
+            inputs
+                | action `elem` [ConflictError, ConflictExplicitError] =
+                    uniqueColumnWriteDeps session catalog key relation aliases
+                | otherwise = columnWritesFor relation aliases
+         in relCardinalityWrites relation `Set.union` inputs
     DeleteWrite DeleteAllRows -> relCardinalityWrites relation
     DeleteWrite _ ->
         relCardinalityWrites relation
