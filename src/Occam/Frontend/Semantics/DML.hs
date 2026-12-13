@@ -81,8 +81,15 @@ valuesMarkerSpans = concatMap (go . AST.assignValue . locValue)
         argSpans (L _ (AST.FunctionArgNulls e _)) = go e
         argSpans _ = []
 
-insertConflict :: AST.InsertStmt -> Core.ConflictAction
-insertConflict ins
+-- DuckDB OR REPLACE updates the proposed columns. SQLite's spelling
+-- instead deletes the conflicting row before inserting.
+duckdbConflictUpdate :: AnalysisContext -> AST.InsertStmt -> Bool
+duckdbConflictUpdate ctx ins =
+    ctxDialect ctx == DuckDB && (locValue <$> AST.insertOrAction ins) == Just AST.InsertOrReplace
+
+insertConflict :: AnalysisContext -> AST.InsertStmt -> Core.ConflictAction
+insertConflict ctx ins
+    | duckdbConflictUpdate ctx ins = Core.ConflictUpdate
     | AST.insertReplace ins = Core.ConflictReplace
     | Just (L _ act) <- AST.insertOrAction ins = case act of
         AST.InsertOrReplace -> Core.ConflictReplace
@@ -122,12 +129,12 @@ assignmentColumns ctx assigns =
 -- consult all declared unique keys. SQLite also checks implicit rowids.
 conflictKeyMode :: AnalysisContext -> AST.InsertStmt -> Maybe Core.ReadMode
 conflictKeyMode ctx ins
-    | ctxDialect ctx == SQLite
-    , (locValue <$> AST.insertOrAction ins) == Just AST.InsertOrIgnore || noKeyList =
-        Just Core.ReadSQLiteConflictKeys
-    | isJust (AST.insertOnDuplicate ins) || noKeyList = Just Core.ReadUniqueConflictKeys
+    | ctxDialect ctx == SQLite && (ignore || noKeyList) = Just Core.ReadSQLiteConflictKeys
+    | ignore || noKeyList || duckdbConflictUpdate ctx ins || isJust (AST.insertOnDuplicate ins) =
+        Just Core.ReadUniqueConflictKeys
     | otherwise = Nothing
     where
+        ignore = (locValue <$> AST.insertOrAction ins) == Just AST.InsertOrIgnore
         noKeyList = any (null . AST.onConflictKeys . locValue) (AST.insertOnConflict ins)
 
 hasConflictUpdate :: AST.InsertStmt -> Bool
@@ -246,28 +253,42 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                     duplicateReads = maybe [] (duplicateReadColumns ctx ins) (AST.insertOnDuplicate ins)
                     reads1 = mergeTargetReads reads0 target (dedupPreserve (conflictReads ++ duplicateReads))
                     keyReads = [Core.ReadFact target mode [] False | Just mode <- [conflictKeyMode ctx ins]]
+                    -- RETURNING on a conflict update can expose stored fields
+                    -- omitted from both the insert list and the assignments,
+                    -- including via stars or OLD/NEW aliases. Keep the target
+                    -- row, not just the key. A skipped insert returns no row.
+                    returningReads =
+                        [ Core.ReadFact target Core.ReadData [] False
+                        | isJust updateColumns
+                        , not (null (AST.insertReturning ins))
+                        ]
+                    insertedColumns = insertColumns ctx ins
                     dw =
                         Core.DataWrite
                             { Core.dataWriteTarget = target
-                            , Core.dataWriteKind = Core.InsertWrite (insertConflict ins)
-                            , Core.dataWriteColumns = insertColumns ctx ins
+                            , Core.dataWriteKind = Core.InsertWrite (insertConflict ctx ins)
+                            , Core.dataWriteColumns = insertedColumns
                             , Core.dataWriteUnqualifiedColumns = []
                             , Core.dataWriteReads =
-                                keyReads ++ readPartialAssignmentRoots ctx target False conflictAssignments reads1
+                                keyReads ++ returningReads ++ readPartialAssignmentRoots ctx target False conflictAssignments reads1
                             , Core.dataWriteOnly = False
                             }
                     -- INSERT input columns and possible UPDATE assignments
                     -- differ. Only the assignments can drive UPDATE triggers
                     -- and ON UPDATE foreign-key actions.
                     updateAssignments = fromMaybe conflictAssignments (AST.insertOnDuplicate ins)
+                    updateColumns
+                        | duckdbConflictUpdate ctx ins = Just insertedColumns
+                        | null updateAssignments = Nothing
+                        | otherwise = Just (dedupPreserve (assignmentColumns ctx updateAssignments))
                     updates =
                         [ Core.WriteDataOp
                             dw
                                 { Core.dataWriteKind = Core.UpdateWrite Core.UpdateFilteredRows
-                                , Core.dataWriteColumns = dedupPreserve (assignmentColumns ctx updateAssignments)
+                                , Core.dataWriteColumns = columns
                                 , Core.dataWriteReads = []
                                 }
-                        | not (null updateAssignments)
+                        | Just columns <- [updateColumns]
                         ]
                     -- REPLACE can delete conflicting rows before inserting. Keep
                     -- source and conflict reads before either possible mutation.

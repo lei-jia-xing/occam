@@ -424,7 +424,8 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   `SEMI JOIN` / `ANTI JOIN` (ON, USING, NATURAL), `TABLESAMPLE`, `DISTINCT ON`, `QUALIFY`, window
   functions, set operations, PIVOT/UNPIVOT, `GROUP_CONCAT`. DuckDB also accepts ASOF
   FULL, SEMI, and ANTI joins, which Occam does not model.
-- DML: INSERT, UPDATE ... FROM, DELETE ... USING, MERGE, RETURNING.
+- DML: INSERT including `OR IGNORE` or `OR REPLACE` (neither combines with
+  `ON CONFLICT`), UPDATE ... FROM, DELETE ... USING, MERGE, RETURNING.
 - DDL: CREATE/DROP/ALTER TABLE, INDEX, VIEW, SEQUENCE, SCHEMA, MACRO
   (`CREATE MACRO ... AS TABLE`), TYPE (`ENUM`, `STRUCT(...)`, `UNION(...)`,
   type aliases; rejecting combined `OR REPLACE` + `IF NOT EXISTS`), `CREATE OR REPLACE`

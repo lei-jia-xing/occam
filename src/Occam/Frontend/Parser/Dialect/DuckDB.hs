@@ -92,6 +92,7 @@ duckdbGrammar =
         , gramDml =
             (gramDml defaultBaseGrammar)
                 { dmlOnConflict = Native
+                , dmlInsertOrStyle = DuckDBInsertOr
                 , dmlInsertColumnOrder = Native
                 , dmlTupleAssignment = Native
                 , dmlReturning = Native
