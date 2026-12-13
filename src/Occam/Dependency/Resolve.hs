@@ -141,13 +141,24 @@ qualifyRenameName (Name oldParts) newName@(Name newParts)
 -- | Fallback 'RelationKey' derived solely from session rules when no matching catalog entry exists.
 relationFallbackKey :: SessionState -> NameRef -> RelationKey
 relationFallbackKey session (NameRef name temporary) =
-    RelationKey temporary (qualifyRelationDefinitionName session name temporary)
+    qualifiedKey session temporary (qualifyRelationDefinitionName session name temporary)
 
 -- | Fallback 'SequenceKey' derived solely from session rules when no matching sequence exists.
 sequenceFallbackKey :: SessionState -> NameRef -> SequenceKey
 sequenceFallbackKey session (NameRef name temporary)
+    | Just Core.DuckDBMain <- sessDefaultRelationSchema session =
+        SequenceKey temporary (qualifyRelationDefinitionName session name temporary)
     | temporary = SequenceKey True (qualifyDefinitionName session name True)
-    | otherwise = SequenceKey False (qualifyReferenceName session name)
+    | otherwise = qualifiedKey session False (qualifyReferenceName session name)
+
+-- A bare CREATE under search_path=pg_temp,... has a temporary owner
+-- even when the statement did not spell TEMP.
+qualifiedKey :: (ScopedKey k) => SessionState -> Bool -> Name -> k
+qualifiedKey session _ (Name [schema, part])
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , Just schema == sessTempSchema session =
+        scopedKey True (Name [part])
+qualifiedKey _ temporary name = scopedKey temporary name
 
 class ScopedKey k where
     scopedKey :: Bool -> Name -> k
@@ -172,13 +183,39 @@ resolveNamespacedKeys ::
     Catalog ->
     NameRef ->
     [k]
-resolveNamespacedKeys allowTemp entriesOf wildcardOf fallbackKeyOf session catalog (NameRef name temporary)
+resolveNamespacedKeys allowTemp entriesOf wildcardOf fallbackKeyOf session catalog ref@(NameRef name temporary)
     | temporary && not allowTemp = []
+    -- DuckDB applies the same namespace search to relations and sequences.
+    -- Explicit memory.x chooses the catalog and bypasses temp.
+    | inMemoryCatalog session
+    , not temporary
+    , Ident "memory" : _ : _ <- nameParts name =
+        [permFallbackKey]
+    -- main is a schema, so the temporary catalog can still shadow main.x.
+    | allowTemp
+    , Just Core.DuckDBMain <- sessDefaultRelationSchema session
+    , let temp = fallbackKeyOf session ref {nameRefTemp = True}
+    , temporary || Map.member temp entries =
+        [temp]
+    -- The selected schema precedes main for an unqualified reference.
+    | inMemoryCatalog session
+    , [_, _] <- effectiveNamespacePrefix session
+    , Name [part] <- name =
+        let fallback = scopedKey False (Name [Ident "main", part])
+         in if Map.member permFallbackKey entries || Map.notMember fallback entries
+                then [permFallbackKey]
+                else [fallback]
     | temporary = [qualifiedTempKey]
     | isQualified =
         if allowTemp && sessTempInNamespace session && Map.member temporaryKey entries
             then [temporaryKey]
             else [scopedKey False (canonicalObjectName session name)]
+    | allowTemp
+    , Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , not (null (effectiveSearchPath session)) =
+        case firstExisting (postgresCandidates session name ++ [directKey]) of
+            Just key -> [key]
+            Nothing -> [permFallbackKey]
     | allowTemp && Map.member qualifiedTempKey entries = [qualifiedTempKey]
     | not (null prefixKeys) = prefixKeys
     | null (effectiveSearchPath session) =
@@ -248,30 +285,7 @@ resolveRelationWildcard catalog name =
 
 -- | Resolve all matching permanent and temporary relation keys in the catalog.
 resolveRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationKey]
-resolveRelationKeys session catalog ref
-    | inMemoryCatalog session
-    , not (nameRefTemp ref)
-    , Ident "memory" : _ : _ <- nameParts (nameRefName ref) =
-        [relationFallbackKey session ref]
-    -- In DuckDB, main is a schema, not a catalog. A temporary table
-    -- shadows the permanent one for both @t@ and @main.t@.
-    | Just Core.DuckDBMain <- sessDefaultRelationSchema session
-    , let temp = relationFallbackKey session ref {nameRefTemp = True}
-    , nameRefTemp ref || Map.member temp (catalogRelations catalog) =
-        [temp]
-    -- An unqualified name searches the selected schema, then main.
-    -- Explicit memory.t, handled above, never does that second lookup.
-    | inMemoryCatalog session
-    , [_, _] <- effectiveNamespacePrefix session
-    , Name [part] <- nameRefName ref =
-        let key = relationFallbackKey session ref
-            fallback = RelationKey False (Name [Ident "main", part])
-         in if Map.member key (catalogRelations catalog) || Map.notMember fallback (catalogRelations catalog)
-                then [key]
-                else [fallback]
-    | otherwise = resolve session catalog ref
-    where
-        resolve = resolveNamespacedKeys True catalogRelations resolveRelationWildcard relationFallbackKey
+resolveRelationKeys = resolveNamespacedKeys True catalogRelations resolveRelationWildcard relationFallbackKey
 
 {- | PostgreSQL stored definitions bind an existing relation in the active path;
 suffix matches in unrelated schemas are not evidence of a binding.
@@ -281,21 +295,33 @@ resolvePostgresRelationAtDefinition session catalog ref@(NameRef name temporary)
     case name of
         Name [_]
             | not temporary ->
-                maybeToList (find present (RelationKey True name : candidates))
+                maybeToList (find present (postgresCandidates session name))
         _ -> filter present (resolveRelationKeys session catalog ref)
     where
         present = (`Map.member` catalogRelations catalog)
-        path = effectiveSearchPath session
-        prefix = effectiveNamespacePrefix session
+
+-- The PG temporary schema is first only when the path does not place it
+-- explicitly. Share that order with bare sequence calls and view binding.
+postgresCandidates :: (ScopedKey k) => SessionState -> Name -> [k]
+postgresCandidates session name =
+    concatMap inSchema (withTemporarySchema session path)
+    where
         public = Name [Ident "public"]
+        path = case effectiveNamespacePrefix session of
+            prefix@(_ : _) -> [Name prefix]
+            [] -> case effectiveSearchPath session of
+                [] -> [public]
+                entries -> entries
+        inSchema (Name [part]) | Just part == sessTempSchema session = [scopedKey True name]
         -- An unresolved symbolic path can leave the owner unqualified.
         inSchema schema@(Name parts) =
-            RelationKey False (Name (parts ++ nameParts name))
-                : [RelationKey False name | schema == public]
-        candidates =
-            case prefix of
-                _ : _ -> inSchema (Name prefix)
-                [] -> concatMap inSchema (if null path then [public] else path)
+            scopedKey False (Name (parts ++ nameParts name))
+                : [scopedKey False name | schema == public]
+
+withTemporarySchema :: SessionState -> [Name] -> [Name]
+withTemporarySchema session path = case sessTempSchema session of
+    Just schema | Name [schema] `notElem` path -> Name [schema] : path
+    _ -> path
 
 -- | Resolve only permanent (non-temporary) relation keys in the catalog.
 resolvePermanentRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationKey]
@@ -362,9 +388,7 @@ indexLookupPath session (NamedIndex name) =
         path = case effectiveNamespacePrefix session of
             [] -> defaultObjectPath session
             prefix -> [Name prefix]
-        search = case sessTempSchema session of
-            Just schema | Name [schema] `notElem` path -> Name [schema] : path
-            _ -> path
+        search = withTemporarySchema session path
 indexLookupPath _ _ = []
 
 -- | Resolve index references (named or table-qualified) against catalog metadata.
