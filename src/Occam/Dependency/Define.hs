@@ -134,7 +134,6 @@ import Occam.Dependency.State (
     TriggerKey (..),
     TriggerState (..),
     TypeState (..),
-    UniqueIndexKeys (..),
     addBarrier,
     addDeps,
     addTouches,
@@ -381,7 +380,7 @@ processDefineTable sid definition =
             -- if an earlier read kept its CREATE but not its DROP.
             droppedKeys =
                 Set.unions
-                    [ relDroppedUniqueIndexes source `Set.union` relDroppedOtherIndexes source
+                    [ relDroppedCheckingIndexes source `Set.union` relDroppedOtherIndexes source
                     | (LikeKeySnapshot _, [source]) <- snapshots
                     ]
             deps = tableDefinitionDeps session catalog key definition existing `Set.union` droppedKeys
@@ -598,16 +597,13 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                             (evalCatalog current1)
                     )
                     (existing >>= indexStateTable)
-            uniqueKeys
-                | not (indexUnique definition) = IndexNotUnique
-                | indexShape definition == OpaqueIndex = IndexUniqueOpaque
-                | otherwise = IndexUniqueColumns
             newState =
                 IndexState
                     { indexDefinition = Just sid
                     , indexStateTable = listToMaybe tableKeys
                     , indexStateColumns = indexColumns definition
-                    , indexStateUniqueKeys = uniqueKeys
+                    , indexStateUnique = indexUnique definition
+                    , indexStateShape = indexShape definition
                     , indexRestoredBy = Nothing
                     }
             catalog1 = catalog0 {catalogIndexes = Map.insert indexKey newState (catalogIndexes catalog0)}

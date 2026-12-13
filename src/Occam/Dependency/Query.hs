@@ -54,6 +54,7 @@ import Occam.Core.Schema (
     IndexRef (..),
     IndexRole (..),
     IndexSchemaPlacement (..),
+    IndexShape (..),
     IndexUniqueness (IndexUnique),
     Name (..),
     NameRef (..),
@@ -93,7 +94,6 @@ import Occam.Dependency.State (
     StatisticsState (..),
     TriggerState (..),
     TypeState (..),
-    UniqueIndexKeys (..),
     insertRelation,
     lookupRelation,
     nameLast,
@@ -625,7 +625,7 @@ target-row writes. For named keys, reuse generated-column dependency closure.
 conflictKeyWriteDeps ::
     SessionState -> Catalog -> RelationKey -> RelationState -> Set Ident -> Set StatementId
 conflictKeyWriteDeps session catalog key relation implicitKeys =
-    relDroppedUniqueIndexes relation
+    relDroppedCheckingIndexes relation
         `Set.union` relDataWrites relation
         `Set.union` constraintInputWriteDeps session catalog key relation (CheckAllKeys implicitKeys)
 
@@ -639,7 +639,7 @@ constraintInputWriteDeps ::
     SessionState -> Catalog -> RelationKey -> RelationState -> ConstraintProbe -> Set StatementId
 constraintInputWriteDeps session catalog key relation probe
     | Map.null (relColumnWrites relation) = Set.empty
-    | any ((== IndexUniqueOpaque) . indexStateUniqueKeys) indexes =
+    | any opaqueInput indexes =
         Set.unions (Map.elems (relColumnWrites relation))
     | otherwise = columnWritesFor relation inputs
     where
@@ -654,8 +654,21 @@ constraintInputWriteDeps session catalog key relation probe
             , Just st <- [Map.lookup constraint (catalogConstraints catalog)]
             ]
         constraintKeys = [cols | c <- constraints, Just cols <- [uniqueColumns c]]
+        opaqueInput st =
+            indexStateShape st == OpaqueIndex && case probe of
+                CheckAllKeys _ -> indexStateUnique st
+                CheckUpdatedRow _ -> True
+        -- Recomputing a generated column, index expression or predicate
+        -- can itself fail, even with no UNIQUE or CHECK on the result.
+        -- Retain unchanged inputs only for outputs an update can affect.
         rowChecks =
-            [cols | CheckConstraint _ cols _ <- constraints]
+            map (: []) (Map.keys (relGeneratedInputs relation))
+                ++ [ indexStateColumns st
+                   | st <- indexes
+                   , not (indexStateUnique st)
+                   , indexStateShape st == ComputedIndex
+                   ]
+                ++ [cols | CheckConstraint _ cols _ <- constraints]
                 ++ [ foreignKeyChildColumns fk
                    | sessForeignKeyChecks session
                    , ForeignKeyConstraint fk <- constraints
@@ -665,7 +678,7 @@ constraintInputWriteDeps session catalog key relation probe
             UniqueConstraint _ cols -> Just cols
             IndexConstraint _ cols IndexUnique -> Just cols
             _ -> Nothing
-        indexKeys = [indexStateColumns st | st <- indexes, indexStateUniqueKeys st == IndexUniqueColumns]
+        indexKeys = [indexStateColumns st | st <- indexes, indexStateUnique st]
         groups = constraintKeys ++ indexKeys
         expand = coupledWriteColumns session catalog key
         inputs = case probe of
@@ -678,8 +691,8 @@ constraintInputWriteDeps session catalog key relation probe
                     changed = storedWriteColumns session catalog relation columns
                     affected cols = null columns || any (`Set.member` changed) cols
                     uniqueInputs = expand (concat (filter affected (Set.toList aliases : groups)))
-                    -- CHECK and child-side foreign keys inspect the new row,
-                    -- not the previous values of overwritten inputs. Expand
+                    -- Row expressions inspect the result, not the previous
+                    -- values of overwritten inputs. Expand
                     -- generated columns before subtracting the written set.
                     existingInputs = expand (concat (filter affected rowChecks)) `Set.difference` changed
                  in Set.union uniqueInputs existingInputs
@@ -695,8 +708,8 @@ relationWriteDeps session catalog key kind columns
                     `Set.union` relationStatisticsDeps catalog relation
                     `Set.union` relationTypeDomainDeps catalog relation
                     `Set.union` relationTriggerDeps catalog relation
-            -- A surviving CREATE UNIQUE INDEX may reject an ordinary
-            -- INSERT, UPDATE or MERGE, not only conflict-handling writes.
+            -- An index kept by an earlier write may reject a duplicate or
+            -- fail while evaluating even a nonunique expression or predicate.
             releasedKeys = case kind of
                 DeleteWrite _ -> Set.empty
                 TruncateWrite {} -> Set.empty
@@ -707,9 +720,9 @@ relationWriteDeps session catalog key kind columns
                 _
                     | Just DuckDBMain <- sessDefaultRelationSchema session
                     , relationKeyTemp key
-                    , not (Set.null (relDroppedUniqueIndexes relation)) ->
-                        relDroppedUniqueIndexes relation `Set.union` Set.unions (Map.elems (relColumnWrites relation))
-                    | otherwise -> relDroppedUniqueIndexes relation
+                    , not (Set.null (relDroppedCheckingIndexes relation)) ->
+                        relDroppedCheckingIndexes relation `Set.union` Set.unions (Map.elems (relColumnWrites relation))
+                    | otherwise -> relDroppedCheckingIndexes relation
             writes = writeKindDataDeps session catalog key relation kind columns
             sourceDeps = viewWriteSourceDeps session catalog relation
          in Set.unions [base, releasedKeys, writes, sourceDeps]

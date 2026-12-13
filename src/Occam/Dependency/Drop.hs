@@ -30,6 +30,7 @@ import Occam.Core.Schema (
     DropOp (..),
     Ident,
     IndexRef (..),
+    IndexShape (PlainIndex),
     IndexUniqueness (IndexUnique),
     Name (..),
     NameRef,
@@ -103,7 +104,6 @@ import Occam.Dependency.State (
     TriggerKey (..),
     TriggerState (..),
     TypeState (..),
-    UniqueIndexKeys (..),
     addBarrier,
     addDeps,
     addTouch,
@@ -299,11 +299,10 @@ dropSqliteTable sid reference = do
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "SQLite DROP TABLE target kind")))
 
-rememberIndexDrop :: StatementId -> UniqueIndexKeys -> RelationState -> RelationState
-rememberIndexDrop sid IndexNotUnique rel =
-    rel {relDroppedOtherIndexes = Set.insert sid (relDroppedOtherIndexes rel)}
-rememberIndexDrop sid _ rel =
-    rel {relDroppedUniqueIndexes = Set.insert sid (relDroppedUniqueIndexes rel)}
+rememberIndexDrop :: StatementId -> Bool -> RelationState -> RelationState
+rememberIndexDrop sid checksRows rel
+    | checksRows = rel {relDroppedCheckingIndexes = Set.insert sid (relDroppedCheckingIndexes rel)}
+    | otherwise = rel {relDroppedOtherIndexes = Set.insert sid (relDroppedOtherIndexes rel)}
 
 dropIndex :: StatementId -> IndexRef -> State Eval ()
 dropIndex sid reference = do
@@ -335,7 +334,7 @@ dropIndex sid reference = do
                     detach =
                         rememberIndexDrop
                             sid
-                            (if any inlineUnique (relConstraints relation) then IndexUniqueOpaque else IndexNotUnique)
+                            (any inlineUnique (relConstraints relation))
                 modify' $ \current ->
                     current
                         & addTouches (indexTouchKeys key (Just owner))
@@ -353,7 +352,7 @@ dropIndex sid reference = do
             , ownedDetach = \key state rel ->
                 rememberIndexDrop
                     sid
-                    (indexStateUniqueKeys state)
+                    (indexStateUnique state || indexStateShape state /= PlainIndex)
                     rel {relIndexes = Set.delete key (relIndexes rel)}
             }
 
