@@ -59,6 +59,7 @@ import Occam.Dependency.Query (
     rowTypeDeps,
     schemaPrefixDeps,
     sequenceAccessDeps,
+    storedViewSourceKeys,
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
@@ -283,7 +284,7 @@ renameCatalogColumns sid session currentCatalog key renameColumn
                 , catalogTriggers =
                     rewriteTriggers sid (renameTriggerColumns session currentCatalog key renameColumn) currentCatalog
                 , catalogRelations =
-                    Map.map
+                    Map.mapWithKey
                         (renameSourceReadColumns session currentCatalog key renameColumn)
                         (catalogRelations currentCatalog)
                 }
@@ -426,16 +427,20 @@ keepsViewNames :: SessionState -> RelationState -> Bool
 keepsViewNames session relation =
     sessViewSourceBinding session == KeepViewNames && relKind relation == ViewRelation
 
+-- Tables may also carry CREATE TABLE AS source metadata, but those
+-- references do not use the namespace rules of stored views.
+renameSourceKeys ::
+    SessionState -> Catalog -> RelationKey -> RelationState -> NameRef -> [RelationKey]
+renameSourceKeys session catalog viewKey relation
+    | relKind relation == TableRelation = resolveRelationKeys session catalog
+    | otherwise = storedViewSourceKeys session catalog viewKey relation
+
 updateViewSources ::
     StatementId -> SessionState -> Catalog -> RelationKey -> RelationKey -> Catalog -> Catalog
 updateViewSources sid session resolutionCatalog oldKey newKey catalog =
     catalog {catalogRelations = Map.mapWithKey updateRelation (catalogRelations catalog)}
     where
         newReference = NameRef (relationKeyName newKey) (relationKeyTemp newKey)
-        resolvesToOldKey relation ref
-            | viewSourcesBound session (relKind relation) =
-                ref == NameRef (relationKeyName oldKey) (relationKeyTemp oldKey)
-            | otherwise = oldKey `elem` resolveRelationKeys session resolutionCatalog ref
         updateSources srcs
             | Set.member oldKey srcs = Set.insert newKey (Set.delete oldKey srcs)
             | otherwise = srcs
@@ -445,24 +450,29 @@ updateViewSources sid session resolutionCatalog oldKey newKey catalog =
             | otherwise =
                 relation
                     { relSources = updateSources (relSources relation)
-                    , relUnresolvedSources = Set.map (updateUnresolved relation) (relUnresolvedSources relation)
-                    , relSourceReads = map (updateRead relation) (relSourceReads relation)
-                    , relColumnLineage = map (updateLineage relation) (relColumnLineage relation)
-                    , relConditionColumns = map (updateSourceCol relation) (relConditionColumns relation)
-                    , relFieldCandidates = map (updateSourceCol relation) (relFieldCandidates relation)
+                    , relUnresolvedSources = Set.map updateUnresolved (relUnresolvedSources relation)
+                    , relSourceReads = map updateRead (relSourceReads relation)
+                    , relColumnLineage = map updateLineage (relColumnLineage relation)
+                    , relConditionColumns = map updateSourceCol (relConditionColumns relation)
+                    , relFieldCandidates = map updateSourceCol (relFieldCandidates relation)
                     }
-        updateSourceCol relation sc
-            | resolvesToOldKey relation (sourceColumnRelation sc) = sc {sourceColumnRelation = newReference}
-            | otherwise = sc
-        updateLineage relation lineage =
-            lineage {lineageSources = fmap (map (updateSourceCol relation)) (lineageSources lineage)}
-        updateUnresolved relation reference
-            | viewSourcesBound session (relKind relation) = reference
-            | resolveRelationKeys session resolutionCatalog reference == [oldKey] = newReference
-            | otherwise = reference
-        updateRead relation readFact
-            | resolvesToOldKey relation (readSource readFact) = readFact {readSource = newReference}
-            | otherwise = readFact
+            where
+                -- Use the same namespace as a read of this view, before
+                -- moving the source. A TEMP shadow can hide it from ALTER
+                -- without hiding it from a permanent SQLite view.
+                sourceKeys = renameSourceKeys session resolutionCatalog viewKey relation
+                updateSourceCol sc
+                    | oldKey `elem` sourceKeys (sourceColumnRelation sc) = sc {sourceColumnRelation = newReference}
+                    | otherwise = sc
+                updateLineage lineage =
+                    lineage {lineageSources = fmap (map updateSourceCol) (lineageSources lineage)}
+                updateUnresolved reference
+                    | viewSourcesBound session (relKind relation) = reference
+                    | sourceKeys reference == [oldKey] = newReference
+                    | otherwise = reference
+                updateRead readFact
+                    | oldKey `elem` sourceKeys (readSource readFact) = readFact {readSource = newReference}
+                    | otherwise = readFact
 
 updateForeignKeyParents ::
     SessionState ->
@@ -526,11 +536,12 @@ renameSourceReadColumns ::
     Catalog ->
     RelationKey ->
     (Ident -> Ident) ->
+    RelationKey ->
     RelationState ->
     RelationState
-renameSourceReadColumns session _ _ _ relation
+renameSourceReadColumns session _ _ _ _ relation
     | keepsViewNames session relation = relation
-renameSourceReadColumns session catalog key rename relation =
+renameSourceReadColumns session catalog key rename viewKey relation =
     relation
         { relSourceReads = map renameRead (relSourceReads relation)
         , relColumnLineage = map renameLineage (relColumnLineage relation)
@@ -538,10 +549,7 @@ renameSourceReadColumns session catalog key rename relation =
         , relFieldCandidates = map renameSourceCol (relFieldCandidates relation)
         }
     where
-        resolvesToKey ref
-            | viewSourcesBound session (relKind relation) =
-                ref == NameRef (relationKeyName key) (relationKeyTemp key)
-            | otherwise = key `elem` resolveRelationKeys session catalog ref
+        resolvesToKey ref = key `elem` renameSourceKeys session catalog viewKey relation ref
         renameSourceCol sc
             | resolvesToKey (sourceColumnRelation sc) =
                 sc {sourceColumnName = rename (sourceColumnName sc)}

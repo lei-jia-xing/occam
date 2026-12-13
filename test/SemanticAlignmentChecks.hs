@@ -2727,6 +2727,43 @@ sqliteSemanticTests =
             assertBool "retains CREATE VIEW v" (IntSet.member 6 deps)
             sliceRows <- execSqliteOrFail sliceSql
             assertEqual "slice produces identical live SQLite result" fullRows sliceRows
+        , testCase "SQLite rewrites only references owned by the table or column being renamed" $ do
+            let table = ("TO moved", "moved SET v=55;")
+                column = ("COLUMN v TO changed", "t SET changed=55;")
+            forM_
+                [ ("", "main", table, 55, 9)
+                , ("", "temp", table, 33, 6)
+                , ("", "main", column, 55, 9)
+                , ("", "temp", column, 33, 6)
+                , ("TEMP ", "main", table, 44, 7)
+                , ("TEMP ", "temp", table, 55, 9)
+                , ("TEMP ", "main", column, 44, 7)
+                ]
+                $ \(owner, target, (rename, write), expected, sourceWrite) -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE t(k INT,v INT);"
+                                , "INSERT INTO t VALUES(1,11);"
+                                , "CREATE TEMP TABLE t(k INT,v INT);"
+                                , "INSERT INTO t VALUES(2,22);"
+                                , "CREATE " <> owner <> "VIEW vw AS SELECT v AS z FROM t WHERE k>2;"
+                                , "UPDATE main.t SET k=3,v=33;"
+                                , "UPDATE t SET k=4,v=44;"
+                                , "ALTER TABLE " <> target <> ".t RENAME " <> rename <> ";"
+                                , "UPDATE " <> target <> "." <> write
+                                , "SELECT z FROM vw;"
+                                ]
+                    fullRows <- execSqliteOrFail sql
+                    assertEqual
+                        "read through view namespace"
+                        [[Number expected]]
+                        fullRows
+                    (_, _, deps, sliceSql) <- parseAndSlice SQLite sql 10
+                    assertBool
+                        "keep the source's value"
+                        (IntSet.member sourceWrite deps)
+                    sliceRows <- execSqliteOrFail sliceSql
+                    assertEqual "rename preserves source bindings" fullRows sliceRows
         , testCase "DROP TABLE removes TEMP shadow first and keeps permanent table intact" $ do
             let sql =
                     BSC.unlines
