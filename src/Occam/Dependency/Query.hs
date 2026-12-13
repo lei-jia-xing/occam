@@ -429,7 +429,15 @@ viewSourceRequirements session catalog viewKey relation requestedCols
     where
         lineageMap = Map.fromList [(lineageColumn l, l) | l <- relColumnLineage relation]
         cols = maybe (map lineageColumn (relColumnLineage relation)) Set.toList requestedCols
-        lookupSources col = Map.lookup col lineageMap >>= lineageSources
+        lookupSources col = case Map.lookup col lineageMap of
+            Just lineage -> lineageSources lineage
+            -- Bare SQLite booleans are possible reads, not missing
+            -- outputs that should widen an otherwise precise view.
+            Nothing
+                | Just SQLiteMain <- sessDefaultRelationSchema session
+                , col `elem` [Ident "true", Ident "false"] ->
+                    Just []
+            Nothing -> Nothing
 
 combineViewReq :: Maybe (Set Ident) -> Maybe (Set Ident) -> Maybe (Set Ident)
 combineViewReq (Just a) (Just b) = Just (a `Set.union` b)

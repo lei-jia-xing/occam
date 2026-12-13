@@ -312,6 +312,19 @@ columnDefinition ctx col =
                 )
             _ -> acc
 
+-- SQLite makes boolean-looking result names positional in a view or
+-- CTAS. Normalize before the duplicate-name guard: a written column2
+-- can collide with an implicit column2. Declared table columns are not
+-- result names and keep their original spelling.
+catalogResultNames :: AnalysisContext -> [Core.Ident] -> [Core.Ident]
+catalogResultNames ctx
+    | ctxDialect ctx == SQLite = zipWith positional [1 :: Int ..]
+    | otherwise = id
+    where
+        positional n col
+            | col `elem` [Core.Ident "true", Core.Ident "false"] = Core.Ident ("column" <> T.pack (show n))
+            | otherwise = col
+
 -- | Build a normalized table definition, returning 'Nothing' for an unresolvable name.
 tableDefinition ::
     AnalysisContext ->
@@ -337,7 +350,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
                 then
                     maybe
                         []
-                        (map (\c -> Core.ColumnDef c False False False [] []))
+                        (map (\c -> Core.ColumnDef c False False False [] []) . catalogResultNames ctx)
                         (AST.createTableAs ct >>= queryOutputColumns ctx . locValue)
                 else cols0
         rollbackPolicy = case mysqlEngineRollback ctx ct of
@@ -770,9 +783,9 @@ viewColumnEffects ::
     ([Core.Ident], [Core.ViewColumnLineage], [Core.SourceColumn], [Core.ScopedBarrier])
 viewColumnEffects ctx visitor excluded cv explicitCols = case AST.createViewBody cv of
     AST.ViewBodyQuery (L _ q) ->
-        let cols = fromMaybe [] (explicitCols <|> queryOutputColumns ctx q)
-            (lineage, condCols) = extractViewLineage ctx q explicitCols visitor excluded
-         in (cols, lineage, condCols, [])
+        let cols = catalogResultNames ctx <$> (explicitCols <|> queryOutputColumns ctx q)
+            (lineage, condCols) = extractViewLineage ctx q cols visitor excluded
+         in (fromMaybe [] cols, lineage, condCols, [])
     AST.ViewBodyOpaque _ ->
         ( fromMaybe [] explicitCols
         , []

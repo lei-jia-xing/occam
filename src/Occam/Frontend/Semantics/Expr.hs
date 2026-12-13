@@ -1,6 +1,7 @@
 -- | Column-reference extraction helpers for expressions, upserts, and view lineage.
 module Occam.Frontend.Semantics.Expr (
     exprColumns,
+    sqliteBooleanInput,
     hasUnknownSQLiteKeyCollation,
     exprTypeNames,
     conflictExprColumns,
@@ -38,6 +39,21 @@ import Occam.Frontend.Semantics.Pure (dedupPreserve, isValuesMarker, typeNameCor
 import Occam.Frontend.Span (Located (..))
 import Occam.Parser.Types (SQLDialect (..))
 
+{- | SQLite resolves these tokens as column names first, even on the
+right of IS. Keep the parser's boolean nodes, including for dialects
+where no such lookup is possible.
+-}
+sqliteBooleanInput :: AnalysisContext -> AST.Expr -> Maybe AST.NamePart
+sqliteBooleanInput ctx expr
+    | ctxDialect ctx == SQLite = case expr of
+        AST.ExprBoolean value -> column value
+        AST.ExprIsTrue {} -> column True
+        AST.ExprIsFalse {} -> column False
+        _ -> Nothing
+    | otherwise = Nothing
+    where
+        column value = Just (AST.NamePart (if value then "true" else "false") False)
+
 -- | Extract distinct column identifiers referenced in expression positions within @expr@.
 exprColumns :: AnalysisContext -> AST.Expr -> [Core.Ident]
 exprColumns ctx root = reverse (fst (go root ([], Set.empty)))
@@ -52,7 +68,7 @@ exprColumns ctx root = reverse (fst (go root ([], Set.empty)))
                 _ -> case reverse parts of
                     L _ lastPart : _ -> addCol lastPart st
                     [] -> st
-            _ -> foldExprChildren go expr st
+            _ -> foldExprChildren go expr (maybe st (`addCol` st) (sqliteBooleanInput ctx expr))
 
 -- | Extract distinct user type\/domain names referenced anywhere inside @expr@.
 exprTypeNames :: AnalysisContext -> AST.Expr -> [Core.Name]
@@ -90,7 +106,8 @@ conflictExprColumns ctx root =
                             L _ lastPart : _ -> record lastPart excluded st
                             [] -> st
                 [] -> st
-            _ -> foldExprChildren go expr st
+            _ ->
+                foldExprChildren go expr (maybe st (\part -> record part False st) (sqliteBooleanInput ctx expr))
 
 -- | Extract column references in a MySQL @ON DUPLICATE KEY UPDATE@ expression that read stored target rows.
 duplicateExprColumns :: AnalysisContext -> AST.Expr -> Maybe Text -> [Core.Ident]
@@ -128,7 +145,7 @@ duplicateExprColumns ctx root mRowAlias =
 collectExprColParts :: AnalysisContext -> AST.Expr -> Maybe [[AST.NamePart]]
 collectExprColParts ctx = fmap reverse . go []
     where
-        go acc expr = case expr of
+        go previous expr = case expr of
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
                 [L _ part] | isNiladicBuiltinName ctx part -> Just acc
                 L _ first : _ | isVariableIdent first -> Nothing
@@ -169,6 +186,7 @@ collectExprColParts ctx = fmap reverse . go []
                 | likeOp `elem` [AST.LikeLike, AST.LikeILike] -> descend
             _ -> Nothing
             where
+                acc = maybe previous (\part -> [part] : previous) (sqliteBooleanInput ctx expr)
                 -- Share the operand walk, including aggregate ORDER BY,
                 -- WITHIN GROUP and LIKE ESCAPE. Only descend through the
                 -- supported shapes above, never through another query scope.
@@ -186,11 +204,9 @@ indexExprColumns ctx root
     where
         localColumn [part] = Just (canonicalIdent ctx IdentColumn part)
         localColumn _ = Nothing
-        booleanName = \case
-            AST.ExprBoolean {} -> True
-            AST.ExprIsTrue {} -> True
-            AST.ExprIsFalse {} -> True
-            expr -> foldExprChildren (\child found -> found || booleanName child) expr False
+        booleanName expr =
+            isJust (sqliteBooleanInput ctx expr)
+                || foldExprChildren (\child found -> found || booleanName child) expr False
 
 -- | The source of a projection star, not an arbitrary star inside a call.
 data ProjectionStar = StarAll | StarQualified AST.Name | StarComposite
