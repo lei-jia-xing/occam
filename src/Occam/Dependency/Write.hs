@@ -103,6 +103,7 @@ import Occam.Dependency.Resolve (
     resolveRelationKeys,
     resolveSequenceKeys,
     resolveViewSourceKeys,
+    tableSequenceOwner,
  )
 import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
@@ -577,9 +578,14 @@ processDataWrite sid write = do
                         unless (null (dataWriteReads write)) $ modify' (recordCopiedInputs key)
                         writeRelation sid key (dataWriteKind write) columns (dataWriteOnly write)
     modify' $ \eval -> Foldable.foldl' readInput eval (dataWriteReads write)
-    case targetKeys of
-        _ : _ : _ -> modify' ambiguousMutation
-        _ -> Foldable.traverse_ applyTarget targetKeys
+    -- MariaDB permits an INSERT or REPLACE of the sequence's entire
+    -- state row. The write survives ROLLBACK and follows the sequence
+    -- through RENAME; do not create a separate table placeholder.
+    case tableSequenceOwner session catalog (dataWriteTarget write) of
+        Just _ -> processSequenceWrite sid (SequenceWrite (dataWriteTarget write) False)
+        Nothing -> case targetKeys of
+            _ : _ : _ -> modify' ambiguousMutation
+            _ -> Foldable.traverse_ applyTarget targetKeys
 
 writeRelation :: StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
 writeRelation sid key kind columns only = do

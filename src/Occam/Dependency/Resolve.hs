@@ -13,6 +13,7 @@ module Occam.Dependency.Resolve (
     resolvePermanentRelationKeys,
     resolveViewSourceKeys,
     resolveSequenceKeys,
+    tableSequenceOwner,
     tableSchemaIndexKey,
     indexLookupPath,
     resolveIndexKeys,
@@ -54,6 +55,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationState (relDefinition),
     SequenceKey (..),
+    SequenceState (sequenceDefinition),
     SessionState (..),
     TriggerKey (..),
     configuredSearchPath,
@@ -357,6 +359,20 @@ resolveViewSourceKeys key session catalog ref
                         [local]
                 _ -> ordinary
     | otherwise = resolveRelationKeys session catalog ref
+
+-- MariaDB DROP TABLE and RENAME TABLE see temporary tables and
+-- temporary sequences first. DROP SEQUENCE is narrower: it can reach
+-- a permanent sequence even behind an ordinary temporary table.
+tableSequenceOwner :: SessionState -> Catalog -> NameRef -> Maybe SequenceKey
+tableSequenceOwner session catalog ref
+    | sessSequenceTables session
+    , let temporary = relationFallbackKey session ref {nameRefTemp = True}
+    , Map.notMember temporary (catalogRelations catalog)
+    , [key] <- resolveSequenceKeys session catalog ref
+    , key == sequenceFallbackKey session ref {nameRefTemp = sequenceKeyTemp key}
+    , Just _ <- Map.lookup key (catalogSequences catalog) >>= sequenceDefinition =
+        Just key
+    | otherwise = Nothing
 
 -- | Resolve all matching temporary and permanent sequence keys in the catalog.
 resolveSequenceKeys :: SessionState -> Catalog -> NameRef -> [SequenceKey]

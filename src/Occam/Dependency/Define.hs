@@ -96,9 +96,9 @@ import Occam.Dependency.Query (
     hasUnresolvedForeignKeyDefinition,
     installConstraints,
     ownedReleaseDeps,
-    postgresOccupantDeps,
     relationAllDeps,
     relationReadDeps,
+    relationSlotDeps,
     relationTargetDeps,
     rowTypeDeps,
     schemaPrefixDeps,
@@ -141,7 +141,7 @@ import Occam.Dependency.State (
     RelationState (..),
     SequenceKey (..),
     SequenceState (..),
-    SessionState (sessDefaultRelationSchema),
+    SessionState (sessDefaultRelationSchema, sessSequenceTables),
     StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
@@ -449,7 +449,7 @@ processDefineTable sid definition =
                         eval2
                 | otherwise = eval2
             checkBeforeSkip = any ((== LikeKeySnapshot CheckLikeSourceFirst) . likePolicy) (tableLike definition)
-            occupant = postgresOccupantDeps session catalog key
+            occupant = relationSlotDeps session catalog key
          in if tableIfNotExists definition && (isJust existing || not (Set.null occupant))
                 then addDeps occupant (if checkBeforeSkip then eval3 else eval2)
                 else
@@ -462,7 +462,7 @@ processDefineTable sid definition =
                                 addBarrier
                                     (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "unresolved PostgreSQL foreign-key parent"))
                                     installed
-                            else installed
+                            else protectSequenceSlot key installed
 
 -- | Install a view definition and its source/lineage metadata.
 processDefineView :: StatementId -> ViewDef -> State Eval ()
@@ -539,10 +539,13 @@ processDefineView sid definition =
                     , relColumnLineage = columnLineage
                     , relConditionColumns = conditionColumns
                     }
-            occupant = postgresOccupantDeps session catalog key
+            occupant = relationSlotDeps session catalog key
          in if viewIfNotExists definition && (isJust existing || not (Set.null occupant))
                 then addDeps occupant eval2
-                else eval2 {evalCatalog = insertRelation key relation (clearRelationObjects key catalog)}
+                else
+                    protectSequenceSlot
+                        key
+                        (eval2 {evalCatalog = insertRelation key relation (clearRelationObjects key catalog)})
 
 -- | Collect view-source barriers after the definition's read dependencies.
 addUnresolvedSourceBarriers :: Text -> Name -> Set NameRef -> Eval -> Eval
@@ -881,12 +884,13 @@ processDefineSequence sid definition =
                     (sequenceTransactional definition)
             -- A skipped definition does not restart the sequence. Unbound
             -- calls can also create a placeholder, not proof of existence.
-            occupant = postgresOccupantDeps session catalog (RelationKey (sequenceKeyTemp key) (sequenceKeyName key))
+            slot = RelationKey (sequenceKeyTemp key) (sequenceKeyName key)
+            occupant = relationSlotDeps session catalog slot
             install
                 | sequenceIfNotExists definition
                 , isJust (existing >>= sequenceDefinition) || not (Set.null occupant) =
                     addDeps occupant
-                | otherwise = modifyCatalog (#catalogSequences %~ Map.insert key state)
+                | otherwise = protectSequenceSlot slot . modifyCatalog (#catalogSequences %~ Map.insert key state)
          in eval
                 & addTouches (sequenceTouchKeys key)
                 & addDeps
@@ -897,6 +901,22 @@ processDefineSequence sid definition =
                         ]
                     )
                 & install
+
+-- A MariaDB table and a sequence cannot both own this exact slot.
+-- IF NOT EXISTS has already skipped the install. A remaining collision
+-- is either a duplicate error or a cross-kind OR REPLACE, whose implicit
+-- removal of the previous object is not modeled by either definition.
+protectSequenceSlot :: RelationKey -> Eval -> Eval
+protectSequenceSlot key@(RelationKey temporary name) eval
+    | sessSequenceTables (evalSession eval)
+    , Just _ <- lookupRelation catalog key >>= relDefinition
+    , Just _ <- Map.lookup (SequenceKey temporary name) (catalogSequences catalog) >>= sequenceDefinition =
+        addBarrier
+            (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "MariaDB table/sequence replacement"))
+            eval
+    | otherwise = eval
+    where
+        catalog = evalCatalog eval
 
 resolveTypeOrDomainDeps ::
     SessionState -> Catalog -> [Name] -> (Set StatementId, Set Name, Set Name)

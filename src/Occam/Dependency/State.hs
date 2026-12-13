@@ -163,6 +163,7 @@ data SessionState = SessionState
     -- ^ Transaction-local setting overrides.
     , sessTempSchema :: !(Maybe Ident)
     , sessTempInNamespace :: !Bool
+    , sessSequenceTables :: !Bool
     , sessPermViewIgnoresTemp :: !Bool
     , sessViewSourceBinding :: !ViewSourceBinding
     , sessForeignKeyActionsFireTriggers :: !Bool
@@ -191,6 +192,7 @@ sessionFromInit SessionInit {..} =
         , sessTxVariables = Map.empty
         , sessTempSchema = sessionTempSchema
         , sessTempInNamespace = sessionTempInNamespace
+        , sessSequenceTables = sessionSequenceTables
         , sessPermViewIgnoresTemp = sessionPermViewIgnoresTemp
         , sessViewSourceBinding = sessionViewSourceBinding
         , sessForeignKeyActionsFireTriggers = sessionForeignKeyActionsFireTriggers

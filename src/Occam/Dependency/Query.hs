@@ -7,7 +7,7 @@ module Occam.Dependency.Query (
     createReleaseDeps,
     renameReleaseDeps,
     ownedReleaseDeps,
-    postgresOccupantDeps,
+    relationSlotDeps,
     releaseNamedObject,
     releaseRowType,
     rowTypeDeps,
@@ -109,6 +109,7 @@ import Occam.Dependency.State (
     SessionState (
         sessDefaultRelationSchema,
         sessForeignKeyChecks,
+        sessSequenceTables,
         sessTempSchema,
         sessViewSourceBinding
     ),
@@ -168,7 +169,7 @@ sequenceAccessDeps session catalog ref key mode = case Map.lookup key entries of
         entries = catalogSequences catalog
         ident = nameLast (nameRefName ref)
         releases
-            | Just PostgreSQLPublic <- sessDefaultRelationSchema session =
+            | sharesSequenceNames session =
                 [ (SequenceKey temporary name, nameEventStatement event)
                 | Just part <- [ident]
                 , (RelationKey temporary name, event) <-
@@ -207,28 +208,34 @@ createReleaseDeps catalog key = case lastRelease catalog key of
 renameReleaseDeps :: Catalog -> RelationKey -> Set StatementId
 renameReleaseDeps catalog key = maybe Set.empty (Set.singleton . nameEventStatement) (lastRelease catalog key)
 
--- PostgreSQL sequences, tables, views and named indexes occupy the
--- same pg_class namespace. Use the resolved schema, never a suffix.
-postgresClassKey :: SessionState -> OwnedKey -> Maybe RelationKey
-postgresClassKey session owner
+-- PostgreSQL objects share pg_class. MariaDB sequences are special
+-- tables, but an index name does not occupy a table slot there.
+sharesSequenceNames :: SessionState -> Bool
+sharesSequenceNames session =
+    sessDefaultRelationSchema session == Just PostgreSQLPublic || sessSequenceTables session
+
+sharedRelationKey :: SessionState -> OwnedKey -> Maybe RelationKey
+sharedRelationKey session (OwnedSequence (SequenceKey temporary name))
+    | sharesSequenceNames session = Just (RelationKey temporary name)
+sharedRelationKey session owner
     | Just PostgreSQLPublic <- sessDefaultRelationSchema session = case owner of
-        OwnedSequence (SequenceKey temporary name) -> Just (RelationKey temporary name)
         OwnedIndex (NamedIndexKey (Name [schema, part]))
             | Just schema == sessTempSchema session -> Just (RelationKey True (Name [part]))
         OwnedIndex (NamedIndexKey name) -> Just (RelationKey False name)
         _ -> Nothing
     | otherwise = Nothing
 
--- IF NOT EXISTS also skips installation when a different pg_class
--- object occupies the slot. Placeholder states do not prove existence.
-postgresOccupantDeps :: SessionState -> Catalog -> RelationKey -> Set StatementId
-postgresOccupantDeps session catalog key@(RelationKey temporary name)
-    | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+-- IF NOT EXISTS also skips installation when another kind of object
+-- occupies the slot. Placeholder states do not prove existence.
+relationSlotDeps :: SessionState -> Catalog -> RelationKey -> Set StatementId
+relationSlotDeps session catalog key@(RelationKey temporary name)
+    | sharesSequenceNames session
     , Just part <- nameLast name =
         case lookupRelation catalog key of
             Just relation | Just _ <- relDefinition relation -> relationDefinitionDeps catalog key
             _
-                | Just index <- Map.lookup (tableSchemaIndexKey session key part) (catalogIndexes catalog)
+                | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+                , Just index <- Map.lookup (tableSchemaIndexKey session key part) (catalogIndexes catalog)
                 , Just sid <- indexDefinition index ->
                     deps sid (indexRestoredBy index)
                 | Just sequenceState <- Map.lookup (SequenceKey temporary name) (catalogSequences catalog)
@@ -243,14 +250,14 @@ postgresOccupantDeps session catalog key@(RelationKey temporary name)
 -- even when the subsequent use refers to a different kind of object.
 releaseNamedObject :: SessionState -> StatementId -> OwnedKey -> Catalog -> Catalog
 releaseNamedObject session sid owner =
-    case postgresClassKey session owner of
+    case sharedRelationKey session owner of
         Just key -> recordRelationNameEvent key (CoupledName sid) . release
         Nothing -> release
     where
         release = recordOwnedRelease sid owner
 
 ownedReleaseDeps :: SessionState -> Catalog -> OwnedKey -> Set StatementId
-ownedReleaseDeps session catalog owner = case postgresClassKey session owner of
+ownedReleaseDeps session catalog owner = case sharedRelationKey session owner of
     Just key -> renameReleaseDeps catalog key
     Nothing -> maybe Set.empty Set.singleton (Map.lookup owner (catalogOwnedReleases catalog))
 

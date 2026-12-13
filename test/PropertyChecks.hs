@@ -6,6 +6,7 @@ import Data.List (subsequences)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
+import DependencyChecks.Support (defaultSessionInit)
 import Occam.Core (
     CatalogOp (..),
     ColumnDef (..),
@@ -18,11 +19,9 @@ import Occam.Core (
     ReadFact (..),
     ReadMode (..),
     SemanticFacts (..),
-    SessionInit (..),
     StatementId (..),
     TableDef (..),
     TableRollbackPolicy (RollbackDefinitionAndRows),
-    ViewSourceBinding (BindViewRelations),
     WriteKind (..),
  )
 import Occam.Dependency (DependencyGraph (..), buildGraph)
@@ -114,9 +113,6 @@ buildFactGraph rawFacts =
           )
         | (sid, facts) <- zip [1 ..] rawFacts
         ]
-
-defaultSessionInit :: SessionInit
-defaultSessionInit = SessionInit [] [] Nothing Nothing True True Map.empty Nothing False False BindViewRelations True
 
 -- Data.Graph independently computes reachability along each statement's predecessors.
 backwardReachabilityOracle ::

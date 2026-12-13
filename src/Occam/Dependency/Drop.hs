@@ -92,6 +92,7 @@ import Occam.Dependency.Resolve (
     resolveTriggerKeys,
     resolveTypeKeys,
     resolveViewSourceKeys,
+    tableSequenceOwner,
  )
 import Occam.Dependency.State (
     BarrierKey (..),
@@ -229,6 +230,9 @@ dropOne :: StatementId -> DropMode -> DropObject -> State Eval ()
 dropOne sid mode object = do
     before <- get
     case object of
+        DropRelation reference TableRelation
+            | Just _ <- tableSequenceOwner (evalSession before) (evalCatalog before) reference ->
+                dropSequence sid reference
         DropRelation reference _kind -> dropRelation sid mode reference
         DropIndex reference -> dropIndex sid reference
         DropTrigger reference -> dropTrigger sid reference
@@ -824,7 +828,7 @@ schemaVacancyDeps catalog schema =
             ++ [ sid
                | (owner, sid) <- Map.toList (catalogOwnedReleases catalog)
                , case owner of
-                    OwnedSequence key -> schemaContains schema (sequenceKeyName key)
+                    OwnedSequence key -> sequenceInSchema schema key
                     OwnedType key -> schemaContains schema key
                     OwnedRowType key -> schemaContains schema key
                     OwnedSchema key -> schemaContains schema key
@@ -902,7 +906,7 @@ schemaContents catalog schema =
         , contentsSequences =
             [ key
             | key <- Map.keys (catalogSequences catalog)
-            , schemaContains schema (sequenceKeyName key)
+            , sequenceInSchema schema key
             ]
         , contentsIndexes =
             [ key
@@ -1032,9 +1036,13 @@ removeSchemaCascadeWith mSid session contents catalog =
             & #catalogSchemas
             %~ deleteDefinitions (contentsSchemas contents)
 
--- A temporary table is session-owned. In MySQL and MariaDB even a
--- database-qualified temporary table survives DROP DATABASE, together
--- with its indexes. Namespace qualification is not ownership.
+-- In the MySQL family, even database-qualified temporary tables (with
+-- their indexes) and temporary MariaDB sequences survive DROP DATABASE.
+-- Namespace qualification is not ownership.
+sequenceInSchema :: Name -> SequenceKey -> Bool
+sequenceInSchema schema key =
+    not (sequenceKeyTemp key) && schemaContains schema (sequenceKeyName key)
+
 relationInSchema :: Name -> RelationKey -> Bool
 relationInSchema schema key =
     not (relationKeyTemp key) && schemaContains schema (relationKeyName key)
