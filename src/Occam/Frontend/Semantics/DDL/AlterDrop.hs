@@ -76,7 +76,7 @@ import Text.Read (readMaybe)
 dropFacts :: AnalysisContext -> AST.DropStmt -> Core.SemanticFacts -> Core.SemanticFacts
 dropFacts ctx stmt baseFacts = case locValue (AST.dropObject stmt) of
     AST.DropTrigger ->
-        recordDropOrBarrier ctx Core.DropRestrict False (dropTriggerObjects ctx stmt) baseFacts
+        recordDropOrBarrier ctx stmt Core.DropRestrict False (dropTriggerObjects ctx stmt) baseFacts
     objKind
         | objKind `elem` [AST.DropPolicy, AST.DropRule] ->
             case AST.dropOnTable stmt >>= relationRef ctx . locValue of
@@ -118,6 +118,7 @@ dropFacts ctx stmt baseFacts = case locValue (AST.dropObject stmt) of
         | otherwise ->
             recordDropOrBarrier
                 ctx
+                stmt
                 (dropMode ctx stmt objKind)
                 (ctxDialect ctx == SQLite && objKind == AST.DropTable)
                 (dropObjects ctx stmt objKind)
@@ -177,15 +178,25 @@ dropMode ctx stmt objKind
 
 recordDropOrBarrier ::
     AnalysisContext ->
+    AST.DropStmt ->
     Core.DropMode ->
     Bool ->
     Maybe [Core.DropObject] ->
     Core.SemanticFacts ->
     Core.SemanticFacts
-recordDropOrBarrier ctx mode implicitDelete mObjects baseFacts = case mObjects of
+recordDropOrBarrier ctx stmt mode implicitDelete mObjects baseFacts = case mObjects of
     Just objects
         | not (null objects) ->
-            appendFactOps [Core.DropCatalogOp (Core.DropOp objects mode implicitDelete)] baseFacts
+            appendFactOps
+                [ Core.DropCatalogOp
+                    Core.DropOp
+                        { Core.dropObjects = objects
+                        , Core.dropMode = mode
+                        , Core.dropImplicitDelete = implicitDelete
+                        , Core.dropIfExists = AST.dropIfExists stmt
+                        }
+                ]
+                baseFacts
     _ ->
         appendFactBarriers [unknownDropBarrier ctx] baseFacts
 

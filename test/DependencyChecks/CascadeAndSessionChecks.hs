@@ -2031,6 +2031,52 @@ checks =
             "the type can remove a copied column even though the source is no longer read"
             (graphHasGlobalBarrier graph)
         assertBool "the original cascade is retained" (IntSet.member 5 (backwardSliceFast 6 graph))
+    , testCase "a required qualified DROP retains an immediately repeated missing-object error" $ do
+        let check dialect decl name noun = do
+                let dropSql = "DROP " <> noun <> " " <> name <> ";"
+                    sql = BSC.unlines [decl, dropSql, dropSql, "SELECT 42;"]
+                graph <- analyze dialect sql
+                assertBool (show (dialect, decl)) (graphHasGlobalBarrier graph)
+                let slice = backwardSliceFast 4 graph
+                assertBool
+                    "the second DROP, preceding release and original definition survive"
+                    (IntSet.member 1 slice && IntSet.member 2 slice && IntSet.member 3 slice)
+        forM_ [(SQLite, "main.a"), (DuckDB, "memory.main.a"), (PostgreSQL, "public.a")] $ \(dialect, name) -> do
+            check dialect ("CREATE TABLE " <> name <> "(k INT);") name "TABLE"
+            check dialect ("CREATE VIEW " <> name <> " AS SELECT 7 AS k;") name "VIEW"
+        check
+            PostgreSQL
+            "CREATE MATERIALIZED VIEW public.a AS SELECT 7 AS k;"
+            "public.a"
+            "MATERIALIZED VIEW"
+        check SQLite "CREATE TEMP TABLE a(k INT);" "temp.a" "TABLE"
+        check DuckDB "CREATE TEMP TABLE a(k INT);" "temp.main.a" "TABLE"
+        check PostgreSQL "CREATE TEMP TABLE a(k INT);" "pg_temp.a" "TABLE"
+    , testCase "known DROP release does not reject IF EXISTS or an occupied slot" $ do
+        forM_ [(SQLite, "main.a"), (DuckDB, "memory.main.a"), (PostgreSQL, "public.a")] $ \(dialect, name) -> do
+            let decl = "CREATE TABLE " <> name <> "(k INT);"
+                dropSql = "DROP TABLE " <> name <> ";"
+                noOp = "DROP TABLE IF EXISTS " <> name <> ";"
+                cases =
+                    [ [decl, dropSql, noOp, "SELECT 42;"]
+                    , [decl, dropSql, decl, dropSql, "SELECT 42;"]
+                    , [decl, "BEGIN;", dropSql, "ROLLBACK;", dropSql, "SELECT 42;"]
+                    ]
+            forM_ cases $ \sql -> do
+                graph <- analyze dialect (BSC.unlines sql)
+                assertBool (show (dialect, sql)) (not (graphHasGlobalBarrier graph))
+    , testCase "a bare repeated DROP can fall through to an existing namesake" $ do
+        forM_ [SQLite, DuckDB, PostgreSQL] $ \dialect -> do
+            graph <-
+                analyze dialect $
+                    BSC.unlines
+                        [ "CREATE TABLE a(k INT);"
+                        , "CREATE TEMP TABLE a(k INT);"
+                        , "DROP TABLE a;"
+                        , "DROP TABLE a;"
+                        , "SELECT 42;"
+                        ]
+            assertBool (show dialect) (not (graphHasGlobalBarrier graph))
     , testCase "DROP relation preserves a known wrong-kind rejection with or without IF EXISTS" $ do
         let check dialect definition verb = do
                 forM_ ["", " IF EXISTS"] $ \optional -> do

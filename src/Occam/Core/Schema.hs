@@ -671,6 +671,7 @@ data DropOp = DropOp
     , dropMode :: !DropMode
     , dropImplicitDelete :: !Bool
     -- ^ SQLite removes the table after applying its enabled foreign-key actions.
+    , dropIfExists :: !Bool
     }
     deriving (Eq, Show)
 

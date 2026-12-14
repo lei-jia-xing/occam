@@ -33,12 +33,12 @@ import Occam.Core.Schema (
     DropObject (..),
     DropOp (..),
     ForeignKey (foreignKeyParentColumns),
-    Ident,
+    Ident (..),
     IndexRef (..),
     IndexShape (..),
     InlineIndexKind (..),
     Name (..),
-    NameRef,
+    NameRef (..),
     ReadFact (readSource),
     ReadMode (ReadData),
     RelationKind (..),
@@ -52,7 +52,7 @@ import Occam.Core.Semantics (
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
  )
-import Occam.Core.Types (StatementId)
+import Occam.Core.Types (StatementId (..))
 import Occam.Dependency.Barrier (
     domainTouchKeys,
     indexTouchKeys,
@@ -182,6 +182,10 @@ processDrop sid dropOp = do
             , any (wrongRelationKind session catalog) objects ->
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP relation target kind")))
+            | not (dropIfExists dropOp)
+            , any (alreadyReleasedRelation sid session catalog) objects ->
+                modify'
+                    (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP previously released relation")))
             | viewSourcesBound session ViewRelation
             , length objects > 1
             , not (all (null . childrenOf session catalog) roots) ->
@@ -201,6 +205,34 @@ wrongRelationKind session catalog (DropRelation reference expected)
     , Just _ <- relDefinition relation =
         relKind relation /= expected
 wrongRelationKind _ _ _ = False
+
+-- An exact slot released by the preceding statement is known vacant.
+-- A bare name can fall back to a different object, including an external
+-- one, and an intervening statement need not be transparent to the catalog.
+alreadyReleasedRelation :: StatementId -> SessionState -> Catalog -> DropObject -> Bool
+alreadyReleasedRelation sid session catalog (DropRelation ref _)
+    | exactNamespace session ref
+    , [key] <- resolveRelationKeys session catalog ref
+    , Map.notMember key (catalogRelations catalog)
+    , Just part <- nameLast (relationKeyName key)
+    , Just events <- Map.lookup part (catalogNameHistory catalog)
+    , Just (DropOnly released) <- Map.lookup key events =
+        unStatementId sid == unStatementId released + 1
+alreadyReleasedRelation _ _ _ _ = False
+
+exactNamespace :: SessionState -> NameRef -> Bool
+exactNamespace session (NameRef (Name parts) temporary) =
+    case sessDefaultRelationSchema session of
+        Just SQLiteMain ->
+            temporary || case parts of
+                [Ident "main", _] -> True
+                _ -> False
+        Just DuckDBMain ->
+            temporary || case parts of
+                [Ident "memory", _, _] -> True
+                _ -> False
+        Just PostgreSQLPublic -> temporary || length parts == 2
+        _ -> False
 
 -- | Statement dependencies recorded by a definition and its last rollback.
 definitionDeps :: Maybe StatementId -> Maybe StatementId -> Set StatementId

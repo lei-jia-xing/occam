@@ -38,6 +38,7 @@ import Occam.Core (
     ObjectRef (..),
     ReadFact (..),
     ReadMode (..),
+    RelationKind (TableRelation),
     ScopedBarrier (..),
     SemanticFacts (..),
     SequenceDef (..),
@@ -1753,8 +1754,15 @@ phase4And5ScopedBarrierTests =
                 assertEqual "DROP STATISTICS barriers" [] (factBarriers fDropStat)
                 assertEqual
                     "DROP STATISTICS ops"
-                    [DropCatalogOp (DropOp [DropStatistics (Name [Ident "s0"])] DropRestrict False)]
+                    [DropCatalogOp (DropOp [DropStatistics (Name [Ident "s0"])] DropRestrict False False)]
                     (factOps fDropStat)
+                fDropIf <- parseSingleFacts PostgreSQL "DROP TABLE IF EXISTS q.t;"
+                assertEqual
+                    "DROP IF EXISTS keeps the optional target"
+                    [ DropCatalogOp
+                        (DropOp [DropRelation (plainRef [Ident "q", Ident "t"]) TableRelation] DropRestrict False True)
+                    ]
+                    (factOps fDropIf)
 
                 fDropFn <- parseSingleFacts PostgreSQL "DROP FUNCTION f(int);"
                 assertHasBarrier fDropFn GlobalScope UnknownStatementBarrier "DROP FUNCTION"
