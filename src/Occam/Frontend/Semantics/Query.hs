@@ -659,7 +659,11 @@ visitWithCteBody :: AST.Cte -> VisitM ()
 visitWithCteBody cte = case locValue (AST.cteBody cte) of
     -- Visit every output position of every arm: CYCLE keys can affect
     -- the result even when the CTE's consumer does not project them.
-    AST.CteQuery (L _ q) -> visitQuery q
+    AST.CteQuery (L _ q) -> do
+        nested <- gets vsNestedDmlDepth
+        when (nested == 0) $
+            modify' (\s -> s {vsVisitedCteBodies = locSpan (AST.cteBody cte) : vsVisitedCteBodies s})
+        visitQuery q
     AST.CteStatement (L _ (AST.StatementCopy (L _ cp))) -> do
         modify' (\s -> s {vsCteCopyTo = True})
         case AST.copySource cp of

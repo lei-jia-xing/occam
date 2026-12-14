@@ -37,8 +37,7 @@ import Occam.Frontend.Span (
 -- | Lexical CTE scope introduced by a @WITH@ clause.
 data CteScope = CteScope
     { cteScopeRecursive :: !Bool
-    , cteScopeNames :: ![Text]
-    , cteScopeBodySpans :: ![Maybe ByteSpan]
+    , cteScopeBindings :: ![(Text, ByteSpan)]
     }
     deriving (Eq, Show)
 
@@ -65,7 +64,7 @@ data AliasScope = AliasScope
 {- | PostgreSQL DML targets name physical relations even when an equally
 named CTE is visible to ordinary query sources.
 -}
-data RelationBinding = LookupRelation | CteRelation | PostgreSQLWriteTarget
+data RelationBinding = LookupRelation | CteRelation !(Maybe ByteSpan) | PostgreSQLWriteTarget
     deriving (Eq, Show)
 
 -- | A relation reference recorded during statement traversal.
@@ -105,6 +104,7 @@ data VisitorState = VisitorState
     , vsStatementDepth :: !Int
     , vsNestedDmlDepth :: !Int
     , vsCteScopes :: ![CteScope]
+    , vsVisitedCteBodies :: ![ByteSpan]
     , vsRelations :: ![RelationUse]
     , vsUnmodeledRelationSpans :: ![ByteSpan]
     , vsUnmodeledTableSource :: !Bool

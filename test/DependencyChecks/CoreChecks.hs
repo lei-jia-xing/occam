@@ -756,6 +756,35 @@ checks =
         check "PIVOT t ON g USING SUM(a);" True True
         check "PIVOT t ON g;" True True
         check "UNPIVOT t ON a INTO NAME n VALUE v;" True True
+    , testCase "Scan-order reads follow only the CTE bodies bound at the source" $ do
+        let setup =
+                [ "CREATE TABLE l(k INT PRIMARY KEY,ts INT);"
+                , "CREATE TABLE r(k INT PRIMARY KEY,ts INT,a INT);"
+                , "CREATE TABLE u(k INT PRIMARY KEY,a INT);"
+                , "INSERT INTO l VALUES(1,10),(2,12);"
+                , "INSERT INTO r VALUES(1,9,7),(2,9,8),(3,11,9);"
+                , "INSERT INTO u VALUES(1,101),(2,102);"
+                , "UPDATE l SET k=20 WHERE k=1;"
+                , "UPDATE r SET k=20 WHERE k=1;"
+                , "UPDATE u SET k=20 WHERE k=1;"
+                ]
+            check q = do
+                g <- analyzeParsed DuckDB (BSC.unlines (setup ++ [q]))
+                let deps = backwardSlice (StatementId 10) g
+                assertBool (show q) (has (StatementId 8) deps)
+                assertBool "direct left input remains precise" (not (has (StatementId 7) deps))
+                assertBool "outside and shadowed writes remain removable" (not (has (StatementId 9) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier g))
+        check
+            "WITH x AS(SELECT ts,a FROM r) SELECT l.ts,x.a FROM l ASOF LEFT JOIN x ON l.ts>=x.ts ORDER BY l.ts,x.a;"
+        check
+            "WITH a AS(SELECT ts,a FROM r),b AS(SELECT ts,a FROM a),c AS(SELECT ts,a FROM b) SELECT l.ts,c.a FROM l ASOF LEFT JOIN c ON l.ts>=c.ts ORDER BY l.ts,c.a;"
+        check
+            "WITH x AS(SELECT 9 AS ts,a FROM u),y AS(WITH x AS(SELECT ts,a FROM r) SELECT ts,a FROM x) SELECT l.ts,y.a FROM l ASOF LEFT JOIN y ON l.ts>=y.ts ORDER BY l.ts,y.a;"
+        check
+            "WITH RECURSIVE x(ts,a) AS(SELECT ts,a FROM r UNION ALL SELECT ts,a FROM x WHERE FALSE) SELECT l.ts,x.a FROM l ASOF LEFT JOIN x ON l.ts>=x.ts ORDER BY l.ts,x.a;"
+        check
+            "WITH x AS(SELECT ts,a FROM r) SELECT l.ts,x.a,u.a FROM l ASOF LEFT JOIN x ON l.ts>=x.ts CROSS JOIN u ORDER BY l.ts,x.a,u.a;"
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
