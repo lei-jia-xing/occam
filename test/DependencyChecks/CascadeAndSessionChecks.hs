@@ -2030,6 +2030,70 @@ checks =
             "the type can remove a copied column even though the source is no longer read"
             (graphHasGlobalBarrier graph)
         assertBool "the original cascade is retained" (IntSet.member 5 (backwardSliceFast 6 graph))
+    , testCase "PostgreSQL a whole source projection keeps known storage types by name" $ do
+        let check setup copy = do
+                let sql =
+                        [ "CREATE TYPE mood AS ENUM ('a','c');"
+                        , "CREATE TABLE source(x mood,k INT);"
+                        , "INSERT INTO source VALUES('a',7);"
+                        ]
+                            ++ setup
+                            ++ [ copy
+                               , "ALTER TYPE mood RENAME VALUE 'a' TO 'b';"
+                               , "SELECT x::TEXT FROM snap;"
+                               ]
+                graph <- analyze PostgreSQL (BSC.unlines sql)
+                let root = length sql
+                assertBool (show setup) (IntSet.member (root - 1) (backwardSliceFast root graph))
+                assertBool "keeping a known type does not fence" (not (graphHasGlobalBarrier graph))
+        check ["CREATE TABLE base AS SELECT * FROM source;"] "CREATE TABLE snap AS SELECT x FROM base;"
+        check ["CREATE TABLE base AS SELECT s.* FROM source AS s;"] "SELECT x INTO snap FROM base;"
+        check ["CREATE TABLE base AS TABLE source;"] "CREATE TABLE snap AS SELECT x FROM base;"
+        check ["SELECT * INTO base FROM source;"] "CREATE TABLE snap AS SELECT x FROM base;"
+        check
+            ["CREATE VIEW v AS SELECT * FROM source;", "CREATE TABLE base AS SELECT v.* FROM v;"]
+            "CREATE TABLE snap AS SELECT x FROM base;"
+    , testCase "PostgreSQL star copies do not guess output names through aliases or further slots" $ do
+        let check definition use = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TYPE mood AS ENUM ('a','c');"
+                            , "CREATE TABLE source(x mood,k INT);"
+                            , "INSERT INTO source VALUES('a',7);"
+                            , definition
+                            , use
+                            , "ALTER TYPE mood RENAME VALUE 'a' TO 'b';"
+                            , "SELECT val FROM snap;"
+                            ]
+                assertBool (show definition) (IntSet.notMember 6 (backwardSliceFast 7 graph))
+                assertBool "unproved field names do not fence" (not (graphHasGlobalBarrier graph))
+        check
+            "CREATE TABLE base(k,x) AS SELECT * FROM source;"
+            "CREATE TABLE snap AS SELECT x AS val FROM base;"
+        check
+            "CREATE VIEW base(k,x) AS SELECT * FROM source;"
+            "CREATE TABLE snap AS SELECT x AS val FROM base;"
+        check
+            "CREATE TABLE base AS SELECT *,42 AS spare FROM source;"
+            "SELECT spare AS val INTO snap FROM base;"
+    , testCase "PostgreSQL a preserved star field shadows its range name" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TYPE mood AS ENUM ('a','c');"
+                    , "CREATE TABLE source(x mood,k INT);"
+                    , "INSERT INTO source VALUES('a',7);"
+                    , "CREATE TABLE base AS SELECT * FROM source;"
+                    , "CREATE TABLE snap AS SELECT x AS val FROM base AS x;"
+                    , "ALTER TABLE base ADD COLUMN other INT;"
+                    , "ALTER TYPE mood RENAME VALUE 'a' TO 'b';"
+                    , "SELECT val::TEXT FROM snap;"
+                    ]
+        let slice = backwardSliceFast 8 graph
+        assertBool "the bound field type still changes" (IntSet.member 7 slice)
+        assertBool "a bound field does not copy the range's row type" (IntSet.notMember 6 slice)
+        assertBool "the typed field shadows the range without a fence" (not (graphHasGlobalBarrier graph))
     , testCase "PostgreSQL copied named CTAS column keeps only its chosen type" $ do
         let check materialize intermediate = do
                 let sql =

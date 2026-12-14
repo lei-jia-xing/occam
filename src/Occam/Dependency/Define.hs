@@ -47,6 +47,7 @@ import Occam.Core.Schema (
     Name (..),
     NameRef (..),
     OnCommitAction (..),
+    QueryOutputTypeBinding (..),
     QueryOutputTypeRef (..),
     ReadFact (..),
     ReadMode (..),
@@ -547,7 +548,7 @@ resolveOutputTypeDeps session catalog refs =
         project (QueryWholeColumnTypes ref)
             | [key] <- resolvePostgresRelationAtDefinition session catalog ref
             , Just relation <- lookupRelation catalog key =
-                let (types, domains) = foldMap allColumnTypes (columnOwners key)
+                let (types, domains) = foldMap allColumnTypes (outputColumnOwners session catalog key)
                     (storedTypes, storedDomains)
                         | relKind relation == TableRelation = postgresBoundTypeCandidates session catalog relation
                         | otherwise = (Set.empty, Set.empty)
@@ -558,22 +559,17 @@ resolveOutputTypeDeps session catalog refs =
         knownColumn alsoRow source
             | [key] <- resolvePostgresRelationAtDefinition session catalog (sourceColumnRelation source)
             , Just relation <- lookupRelation catalog key =
-                let owners = columnOwners key
+                let owners = outputColumnOwners session catalog key
                     col = sourceColumnName source
                     (types, domains) = foldMap (columnTypes col) owners
                     (storedTypes, storedDomains) = copiedOutputs relation (sourceColumnRelation source)
                     rowTypes
                         | alsoRow
-                        , not (any (Set.member col . relColumns) owners) =
+                        , not (any (knownOutputColumn col) owners) =
                             foldMap Set.singleton (postgresRowTypeName session key)
                         | otherwise = Set.empty
                  in (Set.unions [types, storedTypes, rowTypes], Set.union domains storedDomains)
             | otherwise = (Set.empty, Set.empty)
-        columnOwners key =
-            mapMaybe
-                (lookupRelation catalog)
-                (Set.toList (relationAndAncestors session catalog parentLinks key))
-        parentLinks rel = Set.union (relInheritParents rel) (relPartitionParents rel)
         allColumnTypes rel =
             ( Foldable.fold (relColumnTypes rel)
             , Foldable.fold (relColumnDomains rel)
@@ -599,18 +595,46 @@ resolveOutputTypeDeps session catalog refs =
         projected (QueryRowOrColumnType source) = Just source
         projected _ = Nothing
 
+outputColumnOwners :: SessionState -> Catalog -> RelationKey -> [RelationState]
+outputColumnOwners session catalog key =
+    mapMaybe
+        (lookupRelation catalog)
+        (Set.toList (relationAndAncestors session catalog parentLinks key))
+    where
+        parentLinks rel = Set.union (relInheritParents rel) (relPartitionParents rel)
+
+knownOutputColumn :: Ident -> RelationState -> Bool
+knownOutputColumn col rel =
+    Set.member col (relColumns rel)
+        || Map.member col (relColumnTypes rel)
+        || Map.member col (relColumnDomains rel)
+
+outputBindingReferences :: QueryOutputTypeBinding -> [QueryOutputTypeRef]
+outputBindingReferences = \case
+    NamedQueryOutput _ refs -> refs
+    CopyQueryColumnNames source -> [QueryWholeColumnTypes source]
+    UnnamedQueryOutputs refs -> refs
+
 resolveNamedOutputTypes ::
     SessionState ->
     Catalog ->
-    [(Ident, [QueryOutputTypeRef])] ->
+    [QueryOutputTypeBinding] ->
     (Set StatementId, Map.Map Ident (Set Name), Map.Map Ident (Set Name))
-resolveNamedOutputTypes session catalog refs =
+resolveNamedOutputTypes session catalog bindings =
     ( foldMap (\(_, (deps, _, _)) -> deps) resolved
-    , Map.fromList [(col, types) | (col, (_, types, _)) <- resolved, not (Set.null types)]
-    , Map.fromList [(col, domains) | (col, (_, _, domains)) <- resolved, not (Set.null domains)]
+    , Map.unionsWith Set.union (namedTypes : map relColumnTypes copied)
+    , Map.unionsWith Set.union (namedDomains : map relColumnDomains copied)
     )
     where
-        resolved = [(col, resolveOutputTypeDeps session catalog inputs) | (col, inputs) <- refs]
+        resolved = [(col, resolveOutputTypeDeps session catalog inputs) | NamedQueryOutput col inputs <- bindings]
+        namedTypes = Map.fromList [(col, types) | (col, (_, types, _)) <- resolved, not (Set.null types)]
+        namedDomains = Map.fromList [(col, domains) | (col, (_, _, domains)) <- resolved, not (Set.null domains)]
+        copied =
+            [ owner
+            | CopyQueryColumnNames source <- bindings
+            , [key] <- [resolvePostgresRelationAtDefinition session catalog source]
+            , owner <- outputColumnOwners session catalog key
+            ]
 
 -- | Install a table definition, its constraints, source links, and dependencies.
 processDefineTable :: StatementId -> TableDef -> State Eval ()
@@ -685,9 +709,9 @@ processDefineTable sid definition =
             occupant = relationSlotDeps session catalog key
             outputRefs = tableQueryTypeReferences definition
             (outputTypeDeps, outputTypes, outputDomains) =
-                resolveOutputTypeDeps session catalog (concatMap snd outputRefs)
+                resolveOutputTypeDeps session catalog (concatMap outputBindingReferences outputRefs)
             (_, outputColumnTypes, outputColumnDomains) =
-                resolveNamedOutputTypes session catalog [(col, refs) | (Just col, refs) <- outputRefs]
+                resolveNamedOutputTypes session catalog outputRefs
          in if tableIfNotExists definition && (isJust existing || not (Set.null occupant))
                 then
                     let skipped = addDeps occupant (if checkBeforeSkip then eval3 else eval2)

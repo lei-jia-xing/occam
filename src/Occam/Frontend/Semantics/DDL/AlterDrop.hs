@@ -54,8 +54,8 @@ import Occam.Frontend.Semantics.Query (
     addUnmodeledBarriers,
     classifyQueryReadMode,
     extractViewLineage,
-    queryNamedOutputTypeRefs,
     queryOutputColumns,
+    queryOutputTypeBindings,
     visitorFieldCandidates,
     visitorReads,
     visitorTypeNames,
@@ -290,7 +290,7 @@ alterViewQueryFacts ctx visitor stmt query baseFacts =
                         , Core.viewDeferredSequenceEffects = False
                         , Core.viewTypeReferences =
                             if ctxDialect ctx `elem` [DuckDB, PostgreSQL] then visitorTypeNames visitor else []
-                        , Core.viewOutputTypeReferences = queryNamedOutputTypeRefs ctx cols query
+                        , Core.viewOutputTypeReferences = queryOutputTypeBindings ctx cols query
                         , Core.viewDuckDBTableSample = vsDuckDBTableSample visitor
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
