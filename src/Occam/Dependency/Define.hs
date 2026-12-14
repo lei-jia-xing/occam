@@ -654,6 +654,7 @@ processDefineView sid definition =
                     , relUnresolvedSources = unresolved
                     , relSourceReads = sourceReads
                     , relFieldCandidates = viewFieldCandidates definition
+                    , relViewCountsRows = viewCountsRows definition
                     , relColumnLineage = columnLineage
                     , relConditionColumns = conditionColumns
                     }

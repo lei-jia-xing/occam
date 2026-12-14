@@ -328,6 +328,8 @@ data ViewDef = ViewDef
     -- ^ Deferred alternatives for reads that cannot use output lineage.
     , viewIfNotExists :: !Bool
     , viewOrReplace :: !Bool
+    , viewCountsRows :: !Bool
+    -- ^ An unconditional row count needs the relation, not every column.
     , viewColumnLineage :: ![ViewColumnLineage]
     , viewConditionColumns :: ![SourceColumn]
     }

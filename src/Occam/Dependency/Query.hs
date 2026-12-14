@@ -763,6 +763,9 @@ viewSourceRequirementsIn ::
     Maybe (Set Ident) ->
     Map.Map RelationKey (Maybe (Set Ident))
 viewSourceRequirementsIn enclosing session catalog viewKey relation requestedCols
+    -- COUNT(*) does not expand the input row like SELECT *. This proof
+    -- does not require output names, even for an unnamed count.
+    | relViewCountsRows relation = fromLineage []
     | null (relColumnLineage relation) = conservative
     | otherwise = maybe conservative (fromLineage . concat) (traverse lookupSources cols)
     where
