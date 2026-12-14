@@ -333,6 +333,28 @@ checks =
             physical
             "SELECT (SELECT COUNT(a) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t);"
             True
+    , testCase "SQLite UPDATE FROM depends on the storage keys of matching sources" $ do
+        let setup =
+                [ "CREATE TABLE d(k INT,v INT);"
+                , "INSERT INTO d VALUES(1,0);"
+                , "UPDATE d SET rowid=20 WHERE rowid=1;"
+                , "CREATE TABLE s(a INT,k INT,spare INT);"
+                , "INSERT INTO s VALUES(7,1,0),(8,1,0);"
+                , "UPDATE s SET rowid=20 WHERE rowid=1;"
+                , "UPDATE s SET spare=42;"
+                ]
+            check extra upd = do
+                let stmts = setup ++ extra ++ [upd, "SELECT v FROM d;"]
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertBool (BSC.unpack upd) (has (StatementId 6) deps)
+                assertBool "unrelated source column is still removable" (not (has (StatementId 7) deps))
+                assertBool "the direct target does not choose an input row" (not (has (StatementId 3) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check [] "UPDATE d SET v=s.a FROM s WHERE d.k=s.k;"
+        check [] "UPDATE d SET v=q.a FROM (SELECT a,k FROM s) AS q WHERE d.k=q.k;"
+        check ["CREATE VIEW v AS SELECT a,k FROM s;"] "UPDATE d SET v=q.a FROM v q WHERE d.k=q.k;"
+        check [] "WITH q AS (SELECT a,k FROM s) UPDATE d SET v=q.a FROM q WHERE d.k=q.k;"
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines

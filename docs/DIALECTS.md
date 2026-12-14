@@ -56,6 +56,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   without an explicit LIMIT, unlike EXISTS or IN. A plain one-row COUNT
   still does not observe that row's position. See
   [SQLite subquery expressions](https://www.sqlite.org/lang_expr.html#subquery_expressions).
+  SQLite UPDATE FROM also chooses one matching input per target row.
+  Its source reads retain the key writes that can change the choice; the
+  direct UPDATE target is not one of those inputs. See
+  [SQLite UPDATE FROM](https://www.sqlite.org/lang_update.html#update_from).
 - **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.
