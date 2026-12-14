@@ -1247,7 +1247,7 @@ tableTypeAlternatives session catalog op
 
 -- | Record dependencies and attach type\/domain usages from a column or expression.
 processReadType :: StatementId -> TypeRefOp -> State Eval ()
-processReadType _sid op =
+processReadType sid op =
     modify' $ \eval ->
         let session = evalSession eval
             catalog = evalCatalog eval
@@ -1264,17 +1264,26 @@ processReadType _sid op =
                     eval
                         & addDeps (Set.union deps exposed)
                         & addTouches touches
-                        & modifyCatalog (attachTypeRefOwner session op matchedTypes matchedDomains)
+                        & modifyCatalog (attachTypeRefOwner sid session op matchedTypes matchedDomains)
 
-attachTypeRefOwner :: SessionState -> TypeRefOp -> Set Name -> Set Name -> Catalog -> Catalog
-attachTypeRefOwner session op matchedTypes matchedDomains catalog0 =
+attachTypeRefOwner ::
+    StatementId -> SessionState -> TypeRefOp -> Set Name -> Set Name -> Catalog -> Catalog
+attachTypeRefOwner sid session op matchedTypes matchedDomains catalog0 =
     case typeRefOwner op of
         Nothing -> catalog0
         Just ownerRef ->
             foldl'
-                (\cat key -> modifyRelation key (attachToRelation op matchedTypes matchedDomains) cat)
+                (\cat key -> modifyRelation key attach cat)
                 catalog0
                 (resolveRelationKeys session catalog0 ownerRef)
+    where
+        -- Reading all viable names does not make every one a column
+        -- owner. ADD COLUMN can also use a type without blocking DROP.
+        attach rel
+            | sessDefaultRelationSchema session == Just DuckDBMain
+            , Set.size matchedTypes > 1 || relDefinition rel /= Just sid =
+                rel {relPossibleTypes = Set.union matchedTypes (relPossibleTypes rel)}
+            | otherwise = attachToRelation op matchedTypes matchedDomains rel
 
 attachToRelation :: TypeRefOp -> Set Name -> Set Name -> RelationState -> RelationState
 attachToRelation op matchedTypes matchedDomains rel =
