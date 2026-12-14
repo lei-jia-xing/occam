@@ -680,6 +680,8 @@ visitQuery q = do
         recordStars ctx (orderStars (ctxDialect ctx) q)
     unless (null (AST.queryLimitExpressions q)) $
         recordUnorderedRows ctx q
+    when (ctxDialect ctx == DuckDB) $
+        recordScanOrderInputs (unorderedDistinctOnInputs q)
     traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
     -- The native parser normalizes the disabled-mode sort key to lowercase.
     -- No session value is assumed: keep this read as well as the projection.
@@ -730,17 +732,41 @@ recordUnorderedRows ctx q =
 -- QUALIFY, grouped output and predicates can also affect the row selection.
 plainLiteralRows :: AST.Query -> Bool
 plainLiteralRows q = case locValue (AST.queryBody q) of
-    AST.QueryBodySelect sc
-        | isNothing (AST.selectWhere sc)
-        , isNothing (AST.selectGrouping sc)
-        , isNothing (AST.selectHaving sc)
-        , isNothing (AST.selectQualify sc)
-        , let items = AST.selectItems sc ->
-            not (null items)
-                && all (isNonNullScalarLiteral . locValue . AST.selectItemExpr . locValue) items
+    AST.QueryBodySelect sc -> plainLiteralSelect sc
+    AST.QueryBodyFrom sc -> plainLiteralSelect sc
     _ -> False
 
+plainLiteralSelect :: AST.SelectCore -> Bool
+plainLiteralSelect sc =
+    isNothing (AST.selectWhere sc)
+        && isNothing (AST.selectGrouping sc)
+        && isNothing (AST.selectHaving sc)
+        && isNothing (AST.selectQualify sc)
+        && not (null items)
+        && all (isNonNullScalarLiteral . locValue . AST.selectItemExpr . locValue) items
+    where
+        items = AST.selectItems sc
+
+-- A sort on the set result cannot choose a representative in one of
+-- its arms. Parenthesized query bodies visit their own ORDER BY.
+unorderedDistinctOnInputs :: AST.Query -> [ByteSpan]
+unorderedDistinctOnInputs q = go (isJust (AST.queryOrderBy q)) (AST.queryBody q)
+    where
+        go ordered (L sp body) = case body of
+            AST.QueryBodySet _ _ left right -> go False left ++ go False right
+            AST.QueryBodySelect sc -> mark sc
+            AST.QueryBodyFrom sc -> mark sc
+            _ -> []
+            where
+                mark sc
+                    | not ordered
+                    , AST.SelectDistinctOn _ <- AST.selectQuantifier sc
+                    , not (plainLiteralSelect sc) =
+                        [sp]
+                    | otherwise = []
+
 recordScanOrderInputs :: [ByteSpan] -> VisitM ()
+recordScanOrderInputs [] = pure ()
 recordScanOrderInputs spans =
     modify' (\s -> s {vsScanOrderInputs = spans ++ vsScanOrderInputs s})
 

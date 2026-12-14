@@ -82,6 +82,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   rowids can reveal it. Sequence allocation still keeps its broader
   positional read. See
   [DuckDB insertion order](https://duckdb.org/docs/current/sql/dialect/order_preservation#insertion-order).
+  DISTINCT ON without a sort can observe scan order when it chooses one
+  representative per key. Sorting a surrounding view or set result does
+  not sort the inputs to the representative selection. See
+  [DuckDB DISTINCT ON](https://duckdb.org/docs/sql/query_syntax/select#distinct-on-clause).
 - **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.
