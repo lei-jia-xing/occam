@@ -355,6 +355,29 @@ checks =
         check [] "UPDATE d SET v=q.a FROM (SELECT a,k FROM s) AS q WHERE d.k=q.k;"
         check ["CREATE VIEW v AS SELECT a,k FROM s;"] "UPDATE d SET v=q.a FROM v q WHERE d.k=q.k;"
         check [] "WITH q AS (SELECT a,k FROM s) UPDATE d SET v=q.a FROM q WHERE d.k=q.k;"
+    , testCase "SQLite CTAS rowid allocation follows its unordered source" $ do
+        let setup =
+                [ "CREATE TABLE t(a INT,spare INT);"
+                , "INSERT INTO t VALUES(7,0),(8,0);"
+                , "UPDATE t SET rowid=20 WHERE rowid=1;"
+                , "UPDATE t SET spare=42;"
+                ]
+            check extra ctas retain = do
+                let stmts = setup ++ extra ++ [ctas, "SELECT rowid,a FROM snap ORDER BY rowid;"]
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (BSC.unpack ctas) retain (has (StatementId 3) deps)
+                assertBool "unrelated source column is still removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check [] "CREATE TABLE snap AS SELECT a FROM t;" True
+        check [] "CREATE TEMP TABLE snap AS WITH v AS (SELECT a FROM t) SELECT a FROM v;" True
+        check ["CREATE VIEW v AS SELECT a FROM t;"] "CREATE TABLE snap AS SELECT a FROM v;" True
+        check [] "CREATE TABLE snap AS SELECT a FROM t ORDER BY a;" False
+        check [] "CREATE TABLE snap AS SELECT COUNT(a) AS a FROM t;" False
+        check
+            ["CREATE TABLE snap(a INT);", "INSERT INTO snap VALUES(17);"]
+            "CREATE TABLE IF NOT EXISTS snap AS SELECT a FROM t;"
+            False
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
