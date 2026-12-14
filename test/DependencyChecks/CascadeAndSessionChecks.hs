@@ -1650,6 +1650,41 @@ checks =
                             (all ((/= GlobalScope) . barrierScope) bs)
                 )
                 [1 .. 18]
+    , testCase "single-target UPDATE writes inherited columns despite an incomplete local shape" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE p(k INT,b INT);"
+                    , "CREATE TABLE ch(x INT) INHERITS(p);"
+                    , "INSERT INTO ch(x,k,b) VALUES(9,3,1);"
+                    , "CREATE TABLE source(k INT,b INT);"
+                    , "INSERT INTO source VALUES(3,7);"
+                    , "UPDATE ch SET b=source.b FROM source WHERE ch.k=source.k;"
+                    , "SELECT b FROM ch;"
+                    ]
+        let slice = backwardSliceFast 7 graph
+        assertBool "the UPDATE writes the child, not the source's same-named column" (IntSet.member 6 slice)
+        assertBool "the target update still uses its FROM input" (IntSet.member 5 slice)
+        assertBool
+            "an incomplete catalog shape does not require a fence"
+            (not (graphHasGlobalBarrier graph))
+    , testCase "single-target UPDATE writes CTAS columns after a known ALTER adds a column" $ do
+        mapM_
+            ( \dialect -> do
+                graph <-
+                    analyze dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE base(k INT);"
+                            , "INSERT INTO base VALUES(1);"
+                            , "CREATE TABLE h AS SELECT * FROM base;"
+                            , "ALTER TABLE h ADD COLUMN x INT;"
+                            , "UPDATE h SET k=7;"
+                            , "SELECT k FROM h;"
+                            ]
+                assertBool (show dialect) (IntSet.member 5 (backwardSliceFast 6 graph))
+                assertBool "syntactically single target needs no scope fence" (not (graphHasGlobalBarrier graph))
+            )
+            [PostgreSQL, DuckDB]
     , testCase "PostgreSQL parent renames update child columns and stored view sources" $ do
         graph <-
             analyze PostgreSQL $
