@@ -864,6 +864,32 @@ checks =
                 "SELECT a,COUNT(a) OVER(ORDER BY g GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"
                 False
             check dialect "SELECT a,RANK() OVER(ORDER BY g ROWS 1 PRECEDING) FROM t ORDER BY a;" False
+    , testCase "Explicit non-binary collations can expose the selected raw value" $ do
+        let check dialect expr expected = do
+                let pk = if dialect == SQLite then "INTEGER" else "INT"
+                    stmts =
+                        [ "CREATE TABLE t(k " <> pk <> " PRIMARY KEY,a VARCHAR,spare INT);"
+                        , "INSERT INTO t VALUES(1,'a',0),(2,'A',0);"
+                        , "UPDATE t SET k=20 WHERE k=1;"
+                        , "UPDATE t SET spare=99;"
+                        , expr
+                        ]
+                graph <- analyzeParsed dialect (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (show (dialect, expr)) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload is still removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        forM_ [SQLite, DuckDB] $ \dialect -> do
+            check dialect "SELECT a FROM t ORDER BY a COLLATE NOCASE LIMIT 1;" True
+            check dialect "SELECT a FROM t ORDER BY a COLLATE NOCASE, a COLLATE \"BINARY\" LIMIT 1;" False
+            check dialect "SELECT MIN(a COLLATE NOCASE) FROM t;" True
+            check dialect "SELECT MAX((a COLLATE NOCASE)) FROM t;" True
+            check dialect "SELECT a,MIN(a COLLATE NOCASE) OVER () FROM t ORDER BY a;" True
+            check dialect "SELECT MIN(a COLLATE \"BINARY\") FROM t;" False
+            check dialect "SELECT MIN('same' COLLATE NOCASE) FILTER (WHERE a IS NOT NULL) FROM t;" False
+        check SQLite "SELECT (SELECT a FROM t ORDER BY a COLLATE RTRIM);" True
+        check DuckDB "SELECT MIN(a COLLATE C),MAX(a COLLATE POSIX) FROM t;" False
+        check DuckDB "SELECT MIN(a COLLATE NOACCENT),MAX(a COLLATE NFC) FROM t;" True
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines

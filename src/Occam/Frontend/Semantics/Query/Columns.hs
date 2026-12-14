@@ -49,7 +49,7 @@ import Occam.Frontend.Context (
  )
 
 import Occam.Frontend.Lexer (LiteralKind (LitNumber))
-import Occam.Frontend.Semantics.Expr (isExpandingProjection)
+import Occam.Frontend.Semantics.Expr (isBinaryTextCollation, isExpandingProjection, outerCollation)
 import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
     isNonNullScalarLiteral,
@@ -108,18 +108,24 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
     guard (Set.size (Set.fromList outputs) == length outputs)
     let slots = zip [1 ..] (zip inputs outputs)
         outSlots = [(output, pos) | (pos, (_, output)) <- slots]
-        cover (L _ expr) = case expr of
-            AST.ExprLiteral (AST.Literal LitNumber raw)
-                | Just (pos, rest) <- BSC.readInteger raw
-                , BSC.null rest
-                , 1 <= pos
-                , pos <= toInteger (length slots) ->
-                    Just [pos]
-            _ -> do
-                name <- bareColumn expr
-                pure $ case lookup name outSlots of
-                    Just pos -> [pos]
-                    Nothing -> [pos | (pos, (input, _)) <- slots, input == name]
+        cover (L _ expr)
+            | Just (input@(L _ bare), collation) <- outerCollation expr
+            , Just _ <- bareColumn bare =
+                -- A coarser comparator does not cover the raw output
+                -- value, even when computed from the same column.
+                if isBinaryTextCollation ctx collation then cover input else Just []
+            | otherwise = case expr of
+                AST.ExprLiteral (AST.Literal LitNumber raw)
+                    | Just (pos, rest) <- BSC.readInteger raw
+                    , BSC.null rest
+                    , 1 <= pos
+                    , pos <= toInteger (length slots) ->
+                        Just [pos]
+                _ -> do
+                    name <- bareColumn expr
+                    pure $ case lookup name outSlots of
+                        Just pos -> [pos]
+                        Nothing -> [pos | (pos, (input, _)) <- slots, input == name]
     used <- Set.fromList . concat <$> traverse cover keys
     pure (any ((`Set.notMember` used) . fst) slots)
     where
