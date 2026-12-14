@@ -108,6 +108,47 @@ checks =
                     (show (dialect, kept))
                     (all (`IntSet.member` kept) [1 .. 7] && IntSet.notMember 8 kept)
         mapM_ check [DuckDB, MySQL, MariaDB]
+    , testCase "row-only reads respect SQLite boolean column bindings" $ do
+        let check query = do
+                let sql =
+                        [ "CREATE TABLE t(true INT, j INT);"
+                        , "INSERT INTO t VALUES(1, 2);"
+                        , "UPDATE t SET true=NULL;"
+                        , "UPDATE t SET j=3;"
+                        ]
+                            ++ query
+                graph <- analyze SQLite (BSC.unlines sql)
+                let kept = backwardSliceFast (length sql) graph
+                assertBool (show (query, kept)) (IntSet.member 3 kept && IntSet.notMember 4 kept)
+        mapM_
+            check
+            [ ["SELECT COUNT(true) FROM t;"]
+            , ["SELECT true FROM t LIMIT 1;"]
+            , ["CREATE VIEW v AS SELECT COUNT(true) AS n FROM t;", "SELECT n FROM v;"]
+            ]
+    , testCase "DROP COLUMN CASCADE distinguishes row counts from column reads" $ do
+        let check projection survives = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT, j INT);"
+                            , "INSERT INTO t VALUES(1, 2);"
+                            , "CREATE VIEW v AS SELECT " <> projection <> " FROM t;"
+                            , "CREATE VIEW w AS SELECT * FROM v;"
+                            , "ALTER TABLE t DROP COLUMN k CASCADE;"
+                            , "SELECT * FROM w;"
+                            ]
+                let kept = backwardSliceFast 6 graph
+                assertEqual (show (projection, kept)) survives (IntSet.member 3 kept)
+                assertEqual "parent view and source rows" survives (all (`IntSet.member` kept) [2, 4])
+        mapM_
+            (uncurry check)
+            [ ("COUNT(*)", True)
+            , ("COUNT(*) AS n", True)
+            , ("(pg_catalog.count(*))", True)
+            , ("COUNT(k)", False)
+            , ("*", False)
+            ]
     , testCase "DROP COLUMN CASCADE drops views that read the column" $ do
         let sql =
                 BSC.unlines

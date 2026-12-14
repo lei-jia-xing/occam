@@ -147,9 +147,9 @@ selectItemNonStarExpr ctx si = do
     guard (not (isExpandingProjection (ctxDialect ctx) e))
     pure e
 
--- | Classify a standalone query's 'Core.ReadMode' ('ReadRowCount', 'ReadRowExistence', or 'ReadData').
-classifyQueryReadMode :: AnalysisContext -> AST.Query -> VisitorState -> Core.ReadMode
-classifyQueryReadMode ctx query st
+-- | Classify query inputs, excluding a view definition's target if present.
+classifyQueryReadMode :: AnalysisContext -> AST.Query -> VisitorState -> [ByteSpan] -> Core.ReadMode
+classifyQueryReadMode ctx query st excluded
     | isJust (AST.queryWith query)
         || isJust (AST.queryOrderBy query)
         || isJust (AST.queryLimitBy query)
@@ -161,7 +161,7 @@ classifyQueryReadMode ctx query st
         || not (null (vsUnmodeledRelationSpans st))
         || not (null (vsMySQLTableAccess st))
         || not (null (vsMariaDBSystemTime st))
-        || length (vsRelations st) /= 1 =
+        || length (filter ((`notElem` excluded) . relSpan) (vsRelations st)) /= 1 =
         Core.ReadData
     | AST.QueryBodySelect sc <- locValue (AST.queryBody query) =
         if isNothing (AST.queryLimit query)
@@ -189,11 +189,16 @@ classifyQueryReadMode ctx query st
                 && null (AST.selectWindows sc)
                 && isNothing (AST.selectGrouping sc)
 
-        isUnconditionalRowCountSelect sc =
-            isBasePlainSelect sc
+        -- A syntactic literal can still have a column binding (e.g.
+        -- SQLite TRUE). Never discard a read recorded by the visitor.
+        plainRowProjection sc =
+            null (vsColumns st)
+                && isBasePlainSelect sc
                 && isPlainSingleFrom sc
                 && not (null (AST.selectItems sc))
-                && checkItems False (AST.selectItems sc)
+
+        isUnconditionalRowCountSelect sc =
+            plainRowProjection sc && checkItems False (AST.selectItems sc)
             where
                 checkItems hasCount [] = hasCount
                 checkItems hasCount (L _ item : rest) = case selectItemNonStarExpr ctx item of
@@ -205,9 +210,7 @@ classifyQueryReadMode ctx query st
 
         isPureExistenceSelectWithLimit sc =
             queryHasPositiveLimit query
-                && isBasePlainSelect sc
-                && isPlainSingleFrom sc
-                && not (null (AST.selectItems sc))
+                && plainRowProjection sc
                 && all (maybe False isNonNullScalarLiteral . selectItemNonStarExpr ctx . locValue) (AST.selectItems sc)
 
         isPureExistenceExistsQuery sc =

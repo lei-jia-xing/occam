@@ -52,6 +52,7 @@ import Occam.Frontend.Semantics.Pure (dedupPreserve, typeNameCoreRefs)
 import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
+    classifyQueryReadMode,
     extractViewLineage,
     queryOutputColumns,
     visitorFieldCandidates,
@@ -285,6 +286,7 @@ alterViewQueryFacts ctx visitor stmt query baseFacts =
                         , Core.viewFieldCandidates = visitorFieldCandidates visitor excluded
                         , Core.viewIfNotExists = False
                         , Core.viewOrReplace = True
+                        , Core.viewCountsRows = classifyQueryReadMode ctx query visitor excluded == Core.ReadRowCount
                         , Core.viewColumnLineage = lineage
                         , Core.viewConditionColumns = condCols
                         }

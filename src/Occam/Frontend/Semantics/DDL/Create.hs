@@ -85,6 +85,7 @@ import Occam.Frontend.Semantics.Pure (
 import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
+    classifyQueryReadMode,
     extractViewLineage,
     queryOutputColumns,
     runAnalysisVisitor,
@@ -796,6 +797,9 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                         , Core.viewFieldCandidates = visitorFieldCandidates visitor excluded
                         , Core.viewIfNotExists = AST.createViewIfNotExists cv
                         , Core.viewOrReplace = AST.createOrReplace createStmt
+                        , Core.viewCountsRows = case AST.createViewBody cv of
+                            AST.ViewBodyQuery (L _ q) -> classifyQueryReadMode ctx q visitor excluded == Core.ReadRowCount
+                            AST.ViewBodyOpaque _ -> False
                         , Core.viewColumnLineage = lineage
                         , Core.viewConditionColumns = condCols
                         }

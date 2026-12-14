@@ -838,7 +838,7 @@ queryFacts ctx visitor query baseFacts =
     let nested = analyzeNested analyzeStatement ctx False (AST.StatementQuery (L (ByteSpan 0 0) query))
         readMode =
             if null nested && vsSelectIntoCount visitor == 0
-                then classifyQueryReadMode ctx query visitor
+                then classifyQueryReadMode ctx query visitor []
                 else Core.ReadData
         readFacts = visitorReads visitor [] readMode
         -- Retain ordinary binding too: a user relation may shadow a catalog name.

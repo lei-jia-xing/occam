@@ -239,6 +239,7 @@ data RelationState = RelationState
     -- ^ DuckDB table reads that do not prove a persistent type dependency.
     , relTableTypes :: !(Set Name)
     , relTableDomains :: !(Set Name)
+    , relViewCountsRows :: !Bool
     , relColumnLineage :: ![ViewColumnLineage]
     , relConditionColumns :: ![SourceColumn]
     , relFieldCandidates :: ![SourceColumn]
@@ -440,6 +441,7 @@ newRelation kind =
         , relPossibleTypes = Set.empty
         , relTableTypes = Set.empty
         , relTableDomains = Set.empty
+        , relViewCountsRows = False
         , relColumnLineage = []
         , relConditionColumns = []
         , relFieldCandidates = []

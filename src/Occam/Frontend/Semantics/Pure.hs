@@ -156,6 +156,7 @@ isNonNullScalarLiteral = \case
 isUnconditionalCountExpr :: AnalysisContext -> AST.Expr -> Bool -> Bool
 isUnconditionalCountExpr ctx expr pureTableEnabled
     | not pureTableEnabled = False
+    | AST.ExprParen (L _ inner) <- expr = isUnconditionalCountExpr ctx inner pureTableEnabled
     | AST.ExprCall (L _ fn) <- expr
     , Just ident <- countIdent (locValue (AST.functionName fn))
     , matchesName ident "count"
