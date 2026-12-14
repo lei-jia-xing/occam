@@ -251,6 +251,7 @@ objectSchemaDeps session catalog name
         foldMap
             (\d -> definitionDeps (definitionStatement d) (definitionRestoredBy d))
             (catalogSchemas catalog)
+            `Set.union` Set.fromList [sid | (OwnedSchema _, sid) <- Map.toList (catalogOwnedReleases catalog)]
     | otherwise = schemaPrefixDeps catalog name
 
 creationSchemaDeps :: SessionState -> Catalog -> RelationKey -> NameRef -> Set StatementId

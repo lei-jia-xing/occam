@@ -1147,12 +1147,12 @@ resolveUsingIndex _ _ _ other = other
 -- | Resolve namespace prefix dependencies from catalog schemas.
 namespaceDeps :: Catalog -> [Ident] -> Set StatementId
 namespaceDeps catalog parts =
-    Set.fromList
-        [ sid
-        | count <- [1 .. length parts]
-        , Just state <- [Map.lookup (Name (take count parts)) (catalogSchemas catalog)]
-        , sid <- catMaybes [definitionStatement state, definitionRestoredBy state]
-        ]
+    foldMap owner [Name (take count parts) | count <- [1 .. length parts]]
+    where
+        -- A missing search-path entry can be the result of a DROP.
+        owner name = case Map.lookup name (catalogSchemas catalog) of
+            Just state -> Set.fromList (catMaybes [definitionStatement state, definitionRestoredBy state])
+            Nothing -> maybe Set.empty Set.singleton (Map.lookup (OwnedSchema name) (catalogOwnedReleases catalog))
 
 schemaPrefixDeps :: Catalog -> Name -> Set StatementId
 schemaPrefixDeps catalog (Name parts) =
