@@ -572,6 +572,41 @@ checks =
         check ["(SELECT DISTINCT ON(g) a FROM t ORDER BY a) UNION ALL SELECT 99 ORDER BY a;"] False
         check ["CREATE VIEW v AS SELECT DISTINCT ON(g) a FROM t;", "SELECT a FROM v ORDER BY a;"] True
         check ["SELECT DISTINCT ON(g) 42 FROM t;"] False
+    , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
+        let setup =
+                [ "CREATE TABLE t(a INT,spare INT);"
+                , "INSERT INTO t VALUES(7,0),(8,0);"
+                , "UPDATE t SET rowid=20 WHERE rowid=1;"
+                , "UPDATE t SET spare=42;"
+                ]
+            check body expected = do
+                let stmts = setup ++ body
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show body) expected (has (StatementId 3) deps)
+                assertBool "unrelated source payload is still removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            rowidTarget = "CREATE TABLE dst(a INT);"
+            keyedTarget = "CREATE TABLE dst(k INT PRIMARY KEY,a INT) WITHOUT ROWID;"
+            rowidResult = "SELECT rowid,a FROM dst ORDER BY rowid;"
+            keyResult = "SELECT k,a FROM dst ORDER BY k;"
+        check [rowidTarget, "INSERT INTO dst SELECT a FROM t;", rowidResult] True
+        check
+            [ "CREATE TABLE dst(k INTEGER PRIMARY KEY AUTOINCREMENT,a INT);"
+            , "WITH w AS (SELECT a FROM t) INSERT INTO dst(a) SELECT a FROM w;"
+            , "SELECT k,a FROM dst ORDER BY k;"
+            ]
+            True
+        check [keyedTarget, "INSERT OR IGNORE INTO dst SELECT 1,a FROM t;", keyResult] True
+        check [keyedTarget, "INSERT OR REPLACE INTO dst SELECT 1,a FROM t;", keyResult] True
+        check
+            [ keyedTarget
+            , "INSERT INTO dst SELECT 1,a FROM t WHERE 1=1 ON CONFLICT(k) DO UPDATE SET a=excluded.a;"
+            , keyResult
+            ]
+            True
+        check [rowidTarget, "INSERT INTO dst SELECT a FROM t ORDER BY a;", rowidResult] False
+        check [rowidTarget, "INSERT INTO dst SELECT COUNT(a) FROM t;", rowidResult] False
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
