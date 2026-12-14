@@ -29,8 +29,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   references and parsed textual names (such as sequence names and
   search-path entries) use that same boundary. A string in PostgreSQL's
   SET search_path is one schema name, retaining case, spaces and commas.
-  Custom build limits and
-  Unicode-escaped identifier decoding are not modeled by this rule. See
+  A U& identifier containing an undecoded escape gets a global barrier
+  rather than a guessed binding. Ordinary quoted names, Unicode strings,
+  and U& names without escapes are not fenced by this rule. Custom build
+  limits are not modeled. See
   [PostgreSQL's identifier lexer](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/parser/scansup.c).
 - **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including

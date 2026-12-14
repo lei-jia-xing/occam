@@ -147,6 +147,12 @@ nameNormalizationTests =
             assertEqual "literal names share the byte boundary" (Just (Name [Ident ascii62])) $
                 literalRelationName pg (ascii62 <> "Äz")
             assertEqual "no new limit for DuckDB" (Ident (ascii62 <> "Äz")) (unquoted dk (ascii62 <> "Äz"))
+        , testCase "an unescaped PostgreSQL U& name uses the ordinary byte boundary" do
+            let rules = identifierRulesFor PostgreSQL defaultServerConfig
+                prefix = T.replicate 62 "a"
+                raw = encodeUtf8 ("U&\"" <> prefix <> "Äz\"")
+            assertEqual "complete UTF-8 prefix" (Ident prefix) $
+                canonicalIdentWith rules IdentColumn (AST.NamePart raw True)
         , testCase "folds name parts with IdentRelation on prefixes and target class on leaf" do
             let rules = identifierRulesFor MySQL defaultServerConfig
                 astName =
