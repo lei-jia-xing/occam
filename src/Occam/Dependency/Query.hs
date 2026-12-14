@@ -72,7 +72,7 @@ module Occam.Dependency.Query (
 
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe)
+import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
@@ -656,7 +656,8 @@ duckDBUpdateOrderImpact ::
     [Ident] ->
     (Set StatementId, Bool)
 duckDBUpdateOrderImpact session catalog key relation kind columns
-    | Just DuckDBMain <- sessDefaultRelationSchema session =
+    | Just DuckDBMain <- sessDefaultRelationSchema session
+    , not (null writes) =
         (releases, isUpdate && (any affected liveInputs || tempRetainedIndex))
     | otherwise = (Set.empty, False)
     where
@@ -664,7 +665,24 @@ duckDBUpdateOrderImpact session catalog key relation kind columns
             UpdateWrite _ -> [columns]
             MergeWrite arms -> [cs | MergeSets cs <- arms]
             _ -> []
-        changed = map (storedWriteColumns session catalog relation) writes
+        constraints =
+            [ constraintValue st
+            | keyConstraint <- Set.toList (relConstraints relation)
+            , Just st <- [Map.lookup keyConstraint (catalogConstraints catalog)]
+            ]
+        -- DuckDB projects the other fields of every multi-column CHECK
+        -- as self-assignments before deciding whether this UPDATE moves rows.
+        checkedInputs =
+            Set.unions
+                [ group
+                | CheckConstraint _ cs _ <- constraints
+                , let group = Set.fromList cs
+                , Set.size group > 1
+                ]
+        boundWrites [] = Set.empty
+        boundWrites cs =
+            storedWriteColumns session catalog relation (Set.toList (Set.fromList cs `Set.union` checkedInputs))
+        changed = map boundWrites writes
         affected inputs =
             any (\cs -> Set.null cs || maybe True (not . Set.disjoint cs) inputs) changed
         isUpdate = case kind of
@@ -679,11 +697,7 @@ duckDBUpdateOrderImpact session catalog key relation kind columns
                 )
         tempRetainedIndex = relationKeyTemp key && not (Set.null releases)
         liveInputs =
-            [ inputs
-            | constraintKey <- Set.toList (relConstraints relation)
-            , Just st <- [Map.lookup constraintKey (catalogConstraints catalog)]
-            , Just inputs <- [constraintInputs (constraintValue st)]
-            ]
+            mapMaybe constraintInputs constraints
                 ++ [ indexInputs (indexStateShape index) (indexStateColumns index)
                    | indexKey <- Set.toList (relIndexes relation)
                    , Just index <- [Map.lookup indexKey (catalogIndexes catalog)]

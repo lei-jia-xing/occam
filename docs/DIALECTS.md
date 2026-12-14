@@ -66,11 +66,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **DuckDB indexed updates**: DuckDB can rewrite an UPDATE of an indexed
   input as a row deletion and insertion, even if the assigned value is
   unchanged. Unordered LIMIT/OFFSET reads keep those writes, using the
-  indexes at the time of the UPDATE. A relevant earlier DROP can change
-  that behavior; temporary tables can also keep a dropped index's update
-  behavior. This does not assume unrelated scalar payload writes move
+  indexes at the time of the UPDATE. DuckDB binds multi-column CHECK
+  inputs as implicit self-assignments, which can touch an indexed column
+  even when the written SET list does not. A relevant earlier DROP can
+  change that behavior; temporary tables can also keep a dropped index's
+  update behavior. This does not assume unrelated scalar payload writes move
   rows, and does not model rewrite rules for unindexed composite types.
-  See [DuckDB index constraints](https://duckdb.org/docs/sql/indexes).
+  See [DuckDB index constraints](https://duckdb.org/docs/sql/indexes)
+  and [the UPDATE binder](https://github.com/duckdb/duckdb/blob/v2.0.1/src/catalog/catalog_entry/table_catalog_entry.cpp#L277-L316).
   Unordered inputs to CREATE TABLE AS and INSERT SELECT also use this
   read mode: insertion order is preserved by default and destination
   rowids can reveal it. Sequence allocation still keeps its broader
