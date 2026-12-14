@@ -1650,6 +1650,132 @@ checks =
                             (all ((/= GlobalScope) . barrierScope) bs)
                 )
                 [1 .. 18]
+    , testCase "PostgreSQL parent constraints affect direct writes to attached descendants" $ do
+        let check parent child ddl insert = do
+                graph <- analyze PostgreSQL (BSC.unlines [parent, child, ddl, insert, "SELECT k FROM ch;"])
+                assertBool (show (parent, child, ddl)) (IntSet.member 3 (backwardSliceFast 5 graph))
+                assertBool "modeled descendant dependency has no fence" (not (graphHasGlobalBarrier graph))
+        check
+            "CREATE TABLE p(k INT, CONSTRAINT c CHECK (k > 0));"
+            "CREATE TABLE ch() INHERITS(p);"
+            "ALTER TABLE p DROP CONSTRAINT c;"
+            "INSERT INTO ch VALUES(-1);"
+        check
+            "CREATE TABLE p(k INT);"
+            "CREATE TABLE ch() INHERITS(p);"
+            "ALTER TABLE p ADD CONSTRAINT c CHECK (k > 0);"
+            "INSERT INTO ch VALUES(-1);"
+        check
+            "CREATE TABLE p(k INT, CONSTRAINT c UNIQUE(k)) PARTITION BY RANGE(k);"
+            "CREATE TABLE ch PARTITION OF p FOR VALUES FROM (-100) TO (100);"
+            "ALTER TABLE p DROP CONSTRAINT c;"
+            "INSERT INTO ch VALUES(1),(1);"
+        check
+            "CREATE TABLE p(k INT, b INT, CONSTRAINT c UNIQUE(k,b)) PARTITION BY RANGE(b);"
+            "CREATE TABLE ch PARTITION OF p FOR VALUES FROM (-100) TO (100);"
+            "ALTER TABLE ONLY p DROP CONSTRAINT c;"
+            "INSERT INTO ch VALUES(1,1),(1,1);"
+        check
+            "CREATE TABLE p(k INT NOT NULL);"
+            "CREATE TABLE ch() INHERITS(p);"
+            "ALTER TABLE p ALTER COLUMN k DROP NOT NULL;"
+            "INSERT INTO ch VALUES (NULL);"
+    , testCase "PostgreSQL writes to partition leaves use ancestor FK bindings and later releases" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE lookup(k INT PRIMARY KEY);"
+                    , "INSERT INTO lookup VALUES (1),(2);"
+                    , "CREATE TABLE p(k INT, b INT, CONSTRAINT c FOREIGN KEY(k) REFERENCES lookup(k)) PARTITION BY RANGE(b);"
+                    , "CREATE TABLE m PARTITION OF p FOR VALUES FROM (-100) TO (100) PARTITION BY RANGE(b);"
+                    , "CREATE TABLE ch PARTITION OF m FOR VALUES FROM (-99) TO (99);"
+                    , "INSERT INTO ch VALUES (1,1),(2,1);"
+                    , "ALTER TABLE p DROP CONSTRAINT c;"
+                    , "UPDATE ch SET k=-1 WHERE k=2;"
+                    , "SELECT k FROM ch ORDER BY k;"
+                    ]
+        let slice = backwardSliceFast 9 graph
+        assertBool "the earlier leaf insert needs rows checked by the original FK" (IntSet.member 2 slice)
+        assertBool "the final leaf update needs the ancestor's release" (IntSet.member 7 slice)
+        assertBool "a bound ancestor foreign key has no fence" (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL detached partitions may keep their ancestor FK checks" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE lookup(k INT PRIMARY KEY);"
+                    , "INSERT INTO lookup VALUES (1);"
+                    , "CREATE TABLE p(k INT, b INT, CONSTRAINT c FOREIGN KEY(k) REFERENCES lookup(k)) PARTITION BY RANGE(b);"
+                    , "CREATE TABLE ch PARTITION OF p FOR VALUES FROM (-99) TO (99);"
+                    , "ALTER TABLE p DETACH PARTITION ch;"
+                    , "ALTER TABLE p DROP CONSTRAINT c;"
+                    , "INSERT INTO ch VALUES (1,1);"
+                    , "SELECT k FROM ch;"
+                    ]
+        assertBool
+            "detached FK ownership cannot be reconstructed from the attached graph"
+            (graphHasGlobalBarrier graph)
+        assertBool
+            "the independent child still needs the referenced row"
+            (IntSet.member 2 (backwardSliceFast 8 graph))
+    , testCase "PostgreSQL ancestor constraint changes follow the right hierarchy only" $ do
+        let statements parent ddl prefix =
+                prefix
+                    ++ [ parent
+                       , "CREATE TABLE ch() INHERITS(p);"
+                       , ddl
+                       , "INSERT INTO ch VALUES (1),(1);"
+                       , "SELECT k FROM ch;"
+                       ]
+            check parent ddl = do
+                graph <- analyze PostgreSQL $ BSC.unlines (statements parent ddl [])
+                assertBool
+                    "child must not observe this parent-only change"
+                    (not (IntSet.member 3 (backwardSliceFast 5 graph)))
+                assertBool "the case does not require a fence" (not (graphHasGlobalBarrier graph))
+        check "CREATE TABLE p(k INT, CONSTRAINT c UNIQUE(k));" "ALTER TABLE p DROP CONSTRAINT c;"
+        check "CREATE TABLE p(k INT, CONSTRAINT c CHECK(k>0));" "ALTER TABLE ONLY p DROP CONSTRAINT c;"
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE p(k INT, CONSTRAINT c CHECK(k>0));"
+                    , "CREATE TABLE m() INHERITS(p);"
+                    , "CREATE TABLE ch() INHERITS(m);"
+                    , "ALTER TABLE p DROP CONSTRAINT c;"
+                    , "INSERT INTO ch VALUES (-1);"
+                    , "SELECT k FROM ch;"
+                    ]
+        assertBool "live inheritance is transitive" (IntSet.member 4 (backwardSliceFast 6 graph))
+        assertBool "a known transitive change has no fence" (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL unresolved constraint drops distinguish IF EXISTS and inherited constraints" $ do
+        let check setup ddl mustFence = do
+                graph <- analyze PostgreSQL $ BSC.unlines (setup ++ [ddl, "SELECT 42;"])
+                assertEqual (show ddl) mustFence (graphHasGlobalBarrier graph)
+        check ["CREATE TABLE p(k INT);"] "ALTER TABLE p DROP CONSTRAINT absent;" True
+        check ["CREATE TABLE p(k INT);"] "ALTER TABLE p DROP CONSTRAINT IF EXISTS absent;" False
+        check
+            [ "CREATE TABLE p(k INT, CONSTRAINT inherited CHECK(k>0));"
+            , "CREATE TABLE ch() INHERITS(p);"
+            ]
+            "ALTER TABLE ch DROP CONSTRAINT IF EXISTS inherited;"
+            True
+        check
+            [ "CREATE TABLE p(k INT, CONSTRAINT inherited CHECK(k>0));"
+            , "CREATE TABLE ch(CONSTRAINT inherited CHECK(k>0)) INHERITS(p);"
+            ]
+            "ALTER TABLE ch DROP CONSTRAINT IF EXISTS inherited;"
+            True
+        check
+            [ "CREATE TABLE p(k INT, CONSTRAINT inherited CHECK(k>0));"
+            , "CREATE TABLE ch(CONSTRAINT local CHECK(k>1)) INHERITS(p);"
+            ]
+            "ALTER TABLE ch DROP CONSTRAINT IF EXISTS local;"
+            False
+        check
+            [ "CREATE TABLE p(k INT, b INT) PARTITION BY RANGE(b);"
+            , "CREATE TABLE ch PARTITION OF p FOR VALUES FROM(-99) TO (99);"
+            ]
+            "ALTER TABLE ONLY p ADD CONSTRAINT c CHECK(k>0);"
+            True
     , testCase "PostgreSQL materialized query outputs retain live cast types" $ do
         let check materialize = do
                 graph <-

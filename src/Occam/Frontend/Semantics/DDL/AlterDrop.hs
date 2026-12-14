@@ -211,7 +211,7 @@ alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
                 baseFacts
         Just table ->
             let (changes, ops, barriers) = Foldable.foldl' (stepAction table) ([], [], []) (AST.alterActions stmt)
-                alterOp = [Core.AlterTableOp (Core.AlterTable table changes) | not (null changes)]
+                alterOp = [Core.AlterTableOp (Core.AlterTable table (AST.alterOnly stmt) changes) | not (null changes)]
                 hasMutation = any (isMutation . locValue) (AST.alterActions stmt)
                 finalFacts
                     | hasMutation =
@@ -382,8 +382,8 @@ alterChange ctx visitor table actionSpan action =
             ([Core.ValidateConstraint (canonicalIdent ctx IdentOther name)], [], [])
         AST.AlterAddIndex mName keys ->
             ([Core.AddConstraint (nonUniqueIndexConstraint ctx mName keys)], [], [])
-        AST.AlterDropConstraint _ (L _ part) mBehavior ->
-            ( [Core.DropConstraint (canonicalIdent ctx IdentOther part) (mBehavior == Just AST.DropCascade)]
+        AST.AlterDropConstraint ifExists (L _ part) mBehavior ->
+            ( [Core.DropConstraint (canonicalIdent ctx IdentOther part) (dropBeh mBehavior) ifExists]
             , []
             , []
             )

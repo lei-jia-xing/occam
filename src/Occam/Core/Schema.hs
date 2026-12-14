@@ -598,7 +598,8 @@ data AlterChange
     = AddColumn !ColumnDef ![Constraint]
     | DropColumn !Ident !Bool
     | AddConstraint !Constraint
-    | DropConstraint !Ident !Bool
+    | -- | Name, behavior, and IF EXISTS.
+      DropConstraint !Ident !DropMode !Bool
     | RenameConstraint !Ident !Ident
     | ValidateConstraint !Ident
     | DropIndexChange !Ident
@@ -610,6 +611,7 @@ data AlterChange
 -- | Parsed @ALTER TABLE@ action list targeting a single relation.
 data AlterTable = AlterTable
     { alterTableTarget :: !NameRef
+    , alterTableOnly :: !Bool
     , alterTableChanges :: ![AlterChange]
     }
     deriving (Eq, Show)

@@ -75,6 +75,7 @@ import Occam.Dependency.Query (
     ownedReleaseDeps,
     partitionChildrenOf,
     postgresBoundTypeCandidates,
+    reachableRelations,
     recordForeignKeyRemovals,
     recordViewBindingReleases,
     relationAllDeps,
@@ -1119,12 +1120,8 @@ and bound views only follow the parent under CASCADE.
 -}
 relationDropGroup :: SessionState -> DropMode -> Catalog -> [RelationKey] -> Set RelationKey
 relationDropGroup session mode catalog roots =
-    visit Set.empty (filter (`Map.member` catalogRelations catalog) roots)
+    reachableRelations destinations (filter (`Map.member` catalogRelations catalog) roots)
     where
-        visit seen [] = seen
-        visit seen (key : rest)
-            | Set.member key seen = visit seen rest
-            | otherwise = visit (Set.insert key seen) (destinations key ++ rest)
         destinations key
             | not (viewSourcesBound session ViewRelation) = []
             | mode == DropRestrict = partitionChildrenOf session catalog key

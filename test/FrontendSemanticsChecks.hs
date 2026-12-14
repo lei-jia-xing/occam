@@ -713,7 +713,7 @@ mysqlAndMariaDbTests =
             facts <- parseSingleFacts MySQL "ALTER TABLE t MODIFY COLUMN a INT AUTO_INCREMENT;"
             assertEqual "no barriers" [] (factBarriers facts)
             case factOps facts of
-                [AlterTableOp (AlterTable _ [AlterColumn (Ident "a") _ [] False (ReplaceColumnDefinition def)])] ->
+                [AlterTableOp (AlterTable _ _ [AlterColumn (Ident "a") _ [] False (ReplaceColumnDefinition def)])] ->
                     assertEqual "counter" AutoIncrementDefault (columnDefault def)
                 other -> assertFailure (show other)
         , testCase "MariaDB and MySQL ALTER TABLE ALGORITHM=INPLACE scopes barrier to target relation" do

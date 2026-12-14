@@ -90,7 +90,9 @@ import Occam.Dependency.Query (
     partitionChildrenOf,
     possibleRowidAliases,
     referencedParentColumns,
+    relationAndAncestors,
     relationColumnWriteDeps,
+    relationDefinitionDeps,
     relationNameDeps,
     relationReadDeps,
     relationReadDepsIn,
@@ -1054,14 +1056,25 @@ applyChildChecks eval key kind _columns = case kind of
     where
         catalog = evalCatalog eval
         session = evalSession eval
+        -- PostgreSQL clones a partition parent's FK checks on the leaf.
+        -- Keep the original owner and binding instead of inventing cloned
+        -- catalog entries. Ordinary INHERITS does not copy these checks.
+        owners
+            | sessDefaultRelationSchema session == Just PostgreSQLPublic =
+                relationAndAncestors session catalog relPartitionParents key
+            | otherwise = Set.singleton key
         checkParent current (_, state, foreignKey)
-            | constraintStateTable state /= key = current
-            | otherwise = deferCheck foreignKey (addDeps parentDeps current)
+            | Set.notMember owner owners = current
+            | otherwise = deferCheck foreignKey (addDeps (Set.union ownerDeps parentDeps) current)
             where
+                owner = constraintStateTable state
+                ownerDeps
+                    | owner == key = Set.empty
+                    | otherwise = relationDefinitionDeps catalog owner
                 parentDeps =
                     Set.unions
                         [ relationReadDeps session catalog parentKey ReadData [] False
-                        | parentKey <- foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey
+                        | parentKey <- foreignKeyParentKeys session catalog owner foreignKey
                         ]
 
 applyParentActions :: StatementId -> RelationKey -> WriteKind -> [Ident] -> State Eval ()

@@ -249,7 +249,7 @@ alterChangeName :: AlterChange -> T.Text
 alterChangeName (AddColumn _ _) = "add-column"
 alterChangeName (DropColumn _ _) = "drop-column"
 alterChangeName (AddConstraint _) = "add-constraint"
-alterChangeName (DropConstraint _ _) = "drop-constraint"
+alterChangeName DropConstraint {} = "drop-constraint"
 alterChangeName (RenameConstraint _ _) = "rename-constraint"
 alterChangeName (ValidateConstraint _) = "validate-constraint"
 alterChangeName (DropIndexChange _) = "drop-index"
