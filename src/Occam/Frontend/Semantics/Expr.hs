@@ -3,6 +3,7 @@ module Occam.Frontend.Semantics.Expr (
     exprColumns,
     sqliteBooleanInput,
     hasSQLiteRepresentativeExtremum,
+    hasSQLiteBareAggregateRow,
     exprWindowRefs,
     hasUnknownSQLiteKeyCollation,
     exprTypeNames,
@@ -39,6 +40,7 @@ import Occam.Frontend.Context (
 import Occam.Frontend.Semantics.Builtin (isUnshadowableNiladic)
 import Occam.Frontend.Semantics.Pure (dedupPreserve, isValuesMarker, typeNameCoreRefs)
 import Occam.Frontend.Span (Located (..))
+import Occam.Parser.Builtins (isAggregateBuiltin)
 import Occam.Parser.Types (SQLDialect (..))
 
 {- | SQLite resolves these tokens as column names first, even on the
@@ -63,22 +65,52 @@ hasSQLiteRepresentativeExtremum :: AnalysisContext -> AST.Expr -> Bool
 hasSQLiteRepresentativeExtremum ctx = go
     where
         go e = selectsRow e || foldExprChildren (\child found -> found || go child) e False
-        selectsRow (AST.ExprCall (L _ call))
-            | L _ (AST.Name [L _ name]) <- AST.functionName call
-            , [L _ AST.FunctionArgExpr {}] <- AST.functionArgs call
-            , null (AST.functionParamArgs call)
-            , Nothing <- AST.functionOver call =
-                canonicalIdent ctx IdentOther name `elem` [Core.Ident "min", Core.Ident "max"]
+        selectsRow (AST.ExprCall (L _ call)) = isSQLiteAggregateExtremum ctx call
         selectsRow _ = False
+
+isSQLiteAggregateExtremum :: AnalysisContext -> AST.FunctionCall -> Bool
+isSQLiteAggregateExtremum ctx call
+    | L _ (AST.Name [L _ name]) <- AST.functionName call
+    , [L _ AST.FunctionArgExpr {}] <- AST.functionArgs call
+    , null (AST.functionParamArgs call)
+    , Nothing <- AST.functionOver call =
+        isSQLiteExtremumName ctx name
+    | otherwise = False
+
+isSQLiteExtremumName :: AnalysisContext -> AST.NamePart -> Bool
+isSQLiteExtremumName ctx name =
+    canonicalIdent ctx IdentOther name `elem` [Core.Ident "min", Core.Ident "max"]
+
+{- | A single aggregate group may evaluate bare expressions on one source
+row. Find a known local aggregate and a separate column read: an
+aggregate's arguments are not bare, and a subquery opens its own group.
+-}
+hasSQLiteBareAggregateRow :: AnalysisContext -> [AST.Expr] -> Maybe AST.Expr -> Bool
+hasSQLiteBareAggregateRow ctx exprs having =
+    let (aggregate, bare) = foldr visit (False, False) exprs
+     in aggregate && (bare || maybe False (snd . flip visit (False, False)) having)
+    where
+        visit _ flags@(True, True) = flags
+        visit (AST.ExprCall (L _ call)) (_, bare)
+            | isLocalAggregate call = (True, bare)
+        visit AST.ExprColumn {} (aggregate, _) = (aggregate, True)
+        visit AST.ExprStar (aggregate, _) = (aggregate, True)
+        visit AST.ExprQualifiedStar {} (aggregate, _) = (aggregate, True)
+        visit expr flags = foldLocalExprChildren visit expr flags
+
+        isLocalAggregate call
+            | Nothing <- AST.functionOver call
+            , L _ (AST.Name [L _ name]) <- AST.functionName call
+            , ctxPureTableEnabled ctx
+            , isAggregateBuiltin SQLite Nothing (AST.namePartQuoted name, unquoteNamePart name) =
+                not (isSQLiteExtremumName ctx name) || isSQLiteAggregateExtremum ctx call
+            | otherwise = False
 
 -- | Windows evaluated in this expression's SELECT, not subqueries.
 exprWindowRefs :: AST.Expr -> [AST.WindowRef]
 exprWindowRefs expr = visit expr []
     where
-        visit AST.ExprExists {} acc = acc
-        visit AST.ExprSubquery {} acc = acc
-        visit (AST.ExprInSubquery _ (L _ lhs) _) acc = visit lhs acc
-        visit e acc = foldExprChildren visit e (maybe acc (: acc) (attached e))
+        visit e acc = foldLocalExprChildren visit e (maybe acc (: acc) (attached e))
 
         attached (AST.ExprCall (L _ fn)) = AST.functionOver fn
         attached (AST.ExprSpecialFunc fn) = AST.specialFuncOver fn
@@ -308,6 +340,14 @@ queryHasNestedQualifiedStar query = foldQueryExprs visitRoot query False
         visitRoot e found = found || foldExprChildren visitNested e False
         visitNested AST.ExprQualifiedStar {} _ = True
         visitNested e found = found || foldExprChildren visitNested e False
+
+-- Do not attribute expressions evaluated by another SELECT to this group.
+foldLocalExprChildren :: (AST.Expr -> s -> s) -> AST.Expr -> s -> s
+foldLocalExprChildren step expr acc = case expr of
+    AST.ExprExists {} -> acc
+    AST.ExprSubquery {} -> acc
+    AST.ExprInSubquery _ (L _ lhs) _ -> step lhs acc
+    _ -> foldExprChildren step expr acc
 
 foldExprChildren :: (AST.Expr -> s -> s) -> AST.Expr -> s -> s
 foldExprChildren step expr st = case expr of

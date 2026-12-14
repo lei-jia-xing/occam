@@ -607,6 +607,31 @@ checks =
             True
         check [rowidTarget, "INSERT INTO dst SELECT a FROM t ORDER BY a;", rowidResult] False
         check [rowidTarget, "INSERT INTO dst SELECT COUNT(a) FROM t;", rowidResult] False
+    , testCase "SQLite bare aggregate values can observe the representative's scan order" $ do
+        let setup =
+                [ "CREATE TABLE t(a INT,b INT,spare INT);"
+                , "INSERT INTO t VALUES(7,3,0),(8,3,0);"
+                , "UPDATE t SET rowid=20 WHERE rowid=1;"
+                , "UPDATE t SET spare=42;"
+                ]
+            check body expected = do
+                let stmts = setup ++ body
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show body) expected (has (StatementId 3) deps)
+                assertBool "unrelated source payload is still removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check ["SELECT MIN(b),a FROM t;"] True
+        check ["SELECT a+100,MAX(b)+4 FROM t ORDER BY 1;"] True
+        check ["SELECT COUNT(*),a FROM t;"] True
+        check ["SELECT COUNT(*) FROM t HAVING a=8;"] True
+        check ["SELECT MIN(b),a FROM t UNION ALL SELECT 0,0 ORDER BY 2;"] True
+        check ["CREATE VIEW v AS SELECT MAX(b) AS m,a FROM t;", "SELECT a FROM v ORDER BY a;"] True
+        check ["SELECT MIN(b),COUNT(*) FROM t;"] False
+        check ["SELECT MIN(b,0),a FROM t ORDER BY a;"] False
+        check ["SELECT MIN(b) OVER (),a FROM t ORDER BY a;"] False
+        check ["SELECT a,(SELECT MIN(b) FROM t AS inner_t ORDER BY 1) FROM t ORDER BY a;"] False
+        check ["SELECT b,COUNT(*) FROM t GROUP BY b ORDER BY b;"] False
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
