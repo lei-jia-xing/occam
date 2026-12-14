@@ -305,6 +305,27 @@ checks =
         check "k AS x FROM t" "j AS x FROM t" ["ALTER TABLE t RENAME COLUMN k TO z;"] "DROP COLUMN z" True
         check "j AS x FROM t" "k AS x FROM u" [] "ALTER COLUMN k TYPE BIGINT" False
         check "k AS x FROM t" "j AS x FROM t" [] "DROP COLUMN k CASCADE" False
+    , testCase "relation name reuse keeps the drop after replacing a copied definition" $ do
+        let check dialect kind snapshot expected = do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE " <> kind <> " v AS SELECT 1 AS x;"
+                            , snapshot
+                            , "CREATE OR REPLACE " <> kind <> " v AS SELECT 2 AS x;"
+                            , "CREATE OR REPLACE " <> kind <> " v AS SELECT 3 AS x;"
+                            , "DROP " <> kind <> " v;"
+                            , "CREATE " <> kind <> " v AS SELECT 17 AS x;"
+                            , "SELECT history.x, v.x FROM history, v;"
+                            ]
+                graph <- analyze dialect sql
+                let kept = backwardSliceFast 7 graph
+                assertEqual (show (dialect, kind, snapshot, kept)) expected (IntSet.member 5 kept)
+        mapM_
+            ( \(dialect, kind) -> do
+                check dialect kind "CREATE TABLE history AS SELECT x FROM v;" True
+                check dialect kind "CREATE TABLE history AS SELECT 1 AS x;" False
+            )
+            [(PostgreSQL, "VIEW"), (DuckDB, "VIEW"), (DuckDB, "TABLE")]
     , testCase "PostgreSQL restrictive relation drops retain bound-view releases" $ do
         let check stmt postdrop needsRelease = do
                 let sql =

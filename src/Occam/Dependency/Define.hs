@@ -468,6 +468,20 @@ installInFreeSqliteSlot key before installed
         session = evalSession before
         catalog = evalCatalog before
 
+{- | A copy may keep the old definition at this slot even after a replacement.
+Carry the release requirement forward, since a slice can omit the replacement.
+-}
+carryCopiedRelationName ::
+    StatementId -> Bool -> RelationKind -> Maybe RelationState -> Catalog -> Catalog
+carryCopiedRelationName sid replacing kind existing catalog
+    | replacing
+    , Just old <- existing
+    , relKind old == kind
+    , Just original <- relDefinition old
+    , Set.member original (catalogCopiedDeps catalog) =
+        catalog {catalogCopiedDeps = Set.insert sid (catalogCopiedDeps catalog)}
+    | otherwise = catalog
+
 -- | Install a table definition, its constraints, source links, and dependencies.
 processDefineTable :: StatementId -> TableDef -> State Eval ()
 processDefineTable sid definition =
@@ -549,7 +563,9 @@ processDefineTable sid definition =
                 else
                     let installed =
                             modifyCatalog
-                                (installDefinedTable sid (evalFrameId eval) session key definition unresolved copies opaqueLike)
+                                ( carryCopiedRelationName sid (tableOrReplace definition) TableRelation existing
+                                    . installDefinedTable sid (evalFrameId eval) session key definition unresolved copies opaqueLike
+                                )
                                 (recordExternalInputs key parentDeps (recordCopiedInputs key eval3))
                      in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
                             then
@@ -664,7 +680,13 @@ processDefineView sid definition =
                 | Just DuckDBMain <- sessDefaultRelationSchema session = evalDeps evalReads
                 | otherwise = Set.empty
             occupant = relationSlotDeps session catalog key
-            install rel = insertRelation key rel (clearRelationObjects key catalog)
+            install rel =
+                carryCopiedRelationName
+                    sid
+                    (viewOrReplace definition)
+                    kind
+                    existing
+                    (insertRelation key rel (clearRelationObjects key catalog))
             afterReplacement
                 | viewOrReplace definition
                 , bindSources
