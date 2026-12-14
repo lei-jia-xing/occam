@@ -4,6 +4,7 @@ module Occam.Frontend.Semantics.Expr (
     sqliteBooleanInput,
     hasSQLiteRepresentativeExtremum,
     hasSQLiteBareAggregateRow,
+    hasSQLiteBareGroupedRow,
     exprWindowRefs,
     hasInputOrderObservingCall,
     hasUnknownSQLiteKeyCollation,
@@ -113,16 +114,29 @@ row. Find a known local aggregate and a separate column read: an
 aggregate's arguments are not bare, and a subquery opens its own group.
 -}
 hasSQLiteBareAggregateRow :: AnalysisContext -> [AST.Expr] -> Maybe AST.Expr -> Bool
-hasSQLiteBareAggregateRow ctx exprs having =
-    let (aggregate, bare) = foldr visit (False, False) exprs
+hasSQLiteBareAggregateRow ctx =
+    hasSQLiteBareRepresentative ctx False (const True) True
+
+{- | An explicit group may choose a row even when no aggregate is called.
+Only reads of named, non-key columns are modeled here.
+-}
+hasSQLiteBareGroupedRow ::
+    AnalysisContext -> (AST.Name -> Bool) -> [AST.Expr] -> Maybe AST.Expr -> Bool
+hasSQLiteBareGroupedRow ctx observes =
+    hasSQLiteBareRepresentative ctx True observes False
+
+hasSQLiteBareRepresentative ::
+    AnalysisContext -> Bool -> (AST.Name -> Bool) -> Bool -> [AST.Expr] -> Maybe AST.Expr -> Bool
+hasSQLiteBareRepresentative ctx grouped observes observeStars exprs having =
+    let (aggregate, bare) = foldr visit (grouped, False) exprs
      in aggregate && (bare || maybe False (snd . flip visit (False, False)) having)
     where
         visit _ flags@(True, True) = flags
         visit (AST.ExprCall (L _ call)) (_, bare)
             | isLocalAggregate call = (True, bare)
-        visit AST.ExprColumn {} (aggregate, _) = (aggregate, True)
-        visit AST.ExprStar (aggregate, _) = (aggregate, True)
-        visit AST.ExprQualifiedStar {} (aggregate, _) = (aggregate, True)
+        visit (AST.ExprColumn (L _ name)) (aggregate, bare) = (aggregate, bare || observes name)
+        visit AST.ExprStar (aggregate, bare) = (aggregate, bare || observeStars)
+        visit AST.ExprQualifiedStar {} (aggregate, bare) = (aggregate, bare || observeStars)
         visit expr flags = foldLocalExprChildren visit expr flags
 
         isLocalAggregate call

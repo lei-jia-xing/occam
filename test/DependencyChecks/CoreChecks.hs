@@ -643,6 +643,33 @@ checks =
         duck
             ["SELECT a COLLATE NOCASE AS x,a COLLATE \"BINARY\" AS y,COUNT(*) FROM t GROUP BY ALL ORDER BY y;"]
             False
+    , testCase "SQLite non-key bare values observe which row represents a simple group" $ do
+        let setup =
+                [ "CREATE TABLE t(k INT,g INT,a TEXT,spare INT);"
+                , "INSERT INTO t VALUES(1,0,'aa',0),(2,0,'B',0),(3,1,'z',0);"
+                , "UPDATE t SET rowid=20 WHERE k=1;"
+                , "UPDATE t SET spare=42 WHERE g<0;"
+                ]
+            check body expected = do
+                let stmts = setup ++ body
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show body) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check ["SELECT g,a,COUNT(*) FROM t GROUP BY g ORDER BY g;"] True
+        check ["SELECT g,a FROM t GROUP BY 1 ORDER BY g;"] True
+        check ["SELECT x.g,length(x.a),COUNT(*) FROM t x GROUP BY (g) ORDER BY g;"] True
+        check ["SELECT g,COUNT(*) FROM t GROUP BY g HAVING a='aa' ORDER BY g;"] True
+        check
+            ["CREATE VIEW v AS SELECT g,a,COUNT(*) AS n FROM t GROUP BY g;", "SELECT a FROM v ORDER BY g;"]
+            True
+        check ["SELECT x.g,COUNT(a) FROM t x GROUP BY g ORDER BY x.g;"] False
+        check ["SELECT g,COUNT(a) FROM t x GROUP BY x.g ORDER BY g;"] False
+        check ["SELECT g,a,COUNT(*) FROM t GROUP BY g,a ORDER BY g,a;"] False
+        check ["SELECT g AS x,COUNT(a) FROM t GROUP BY x ORDER BY x;"] False
+        check ["SELECT g,COUNT(*) AS n FROM t GROUP BY g HAVING n>1 ORDER BY g;"] False
+        check ["SELECT g,MIN(a) FROM t GROUP BY 1 ORDER BY g;"] False
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

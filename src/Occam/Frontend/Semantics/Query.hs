@@ -38,6 +38,7 @@ module Occam.Frontend.Semantics.Query (
 import Control.Monad (
     foldM_,
     forM_,
+    guard,
     unless,
     when,
  )
@@ -98,6 +99,7 @@ import Occam.Frontend.Semantics.Expr (
     duckDBSelector,
     hasInputOrderObservingCall,
     hasSQLiteBareAggregateRow,
+    hasSQLiteBareGroupedRow,
     hasUnknownSQLiteKeyCollation,
     isBinaryTextCollation,
     isExpandingProjection,
@@ -806,6 +808,7 @@ selectScanOrderInputs ctx query =
                     | orderSensitiveDistinctOn sc
                         || collatedDistinct sc outputs
                         || collatedGrouping sc outputs
+                        || sqliteBareGrouping sc outputs
                         || bareAggregate sc outputs
                         || orderObservingCall sc outputs =
                         [sp]
@@ -841,13 +844,10 @@ selectScanOrderInputs ctx query =
                 -- direct evidence. A bare name may bind to an input instead
                 -- of an output alias; do not resolve that choice here.
                 collatedGroupKey outputs key
-                    | Just pos <- simpleProjectionOrdinal key
-                    , pos <= toInteger (length outputs)
-                    , (earlier, projected : _) <- splitAt (fromInteger pos - 1) outputs =
-                        not (any (isExpandingProjection dialect) earlier)
-                            && case collatedColumn projected of
-                                Just (_, False) -> True
-                                _ -> False
+                    | Just pos <- simpleProjectionOrdinal key =
+                        case projectionAt outputs pos >>= collatedColumn of
+                            Just (_, False) -> True
+                            _ -> False
                     | Just (name, False) <- collatedColumn key =
                         any ((== Just name) . projectedColumn) outputs
                     | otherwise = False
@@ -866,9 +866,53 @@ selectScanOrderInputs ctx query =
                     (L _ value, collation) <- outerCollation expr
                     name <- columnName value
                     pure (name, isBinaryTextCollation ctx collation)
-                columnName (AST.ExprColumn (L _ name)) = nameParts ctx IdentColumn name
-                columnName (AST.ExprParen (L _ inner)) = columnName inner
-                columnName _ = Nothing
+                projectionAt outputs pos
+                    | pos <= toInteger (length outputs)
+                    , (earlier, projected : _) <- splitAt (fromInteger pos - 1) outputs
+                    , not (any (isExpandingProjection dialect) earlier) =
+                        Just projected
+                    | otherwise = Nothing
+                columnName expr = rawColumnName expr >>= nameParts ctx IdentColumn
+                rawColumnName (AST.ExprColumn (L _ name)) = Just name
+                rawColumnName (AST.ExprParen (L _ inner)) = rawColumnName inner
+                rawColumnName _ = Nothing
+                -- A simple SQLite group can return a non-key value from a
+                -- selected row, even without an aggregate call. Limit key
+                -- comparison to one named source and keys bound by syntax.
+                sqliteBareGrouping sc outputs
+                    | dialect /= SQLite = False
+                    | otherwise = fromMaybe False $ do
+                        L _ grouping <- AST.selectGrouping sc
+                        AST.GroupByExpressions _ items <- pure (AST.groupByKeys grouping)
+                        guard (not (null items) && not (AST.groupByHasModifiers grouping))
+                        AST.FromClause [L _ tr] <- AST.selectFrom sc
+                        guard (null (AST.tableRefJoins tr) && isPlainTableRef tr)
+                        source <- tableFactorSource ctx tr
+                        let aliases = Set.fromList (mapMaybe writtenAlias (AST.selectItems sc))
+                            -- A HAVING name can refer to an output alias.
+                            having = if Set.null aliases then locValue <$> AST.selectHaving sc else Nothing
+                        keys <-
+                            Set.fromList
+                                <$> traverse (\item -> singleGroupExpr (locValue item) >>= groupKey source aliases outputs) items
+                        let observes name = maybe False (`Set.notMember` keys) (localColumn source name)
+                        pure (hasSQLiteBareGroupedRow ctx observes outputs having)
+                writtenAlias item =
+                    canonicalIdent ctx IdentColumn . locValue . AST.aliasName . locValue
+                        <$> AST.selectItemAlias (locValue item)
+                groupKey source aliases outputs key
+                    | Just pos <- simpleProjectionOrdinal key =
+                        projectionAt outputs pos >>= rawColumnName >>= localColumn source
+                    | otherwise = do
+                        raw@(AST.Name parts) <- rawColumnName key
+                        case parts of
+                            [L _ part]
+                                | Set.member (canonicalIdent ctx IdentColumn part) aliases -> Nothing
+                            _ -> localColumn source raw
+                localColumn source (AST.Name parts) = case reverse parts of
+                    L _ column : qualifiers
+                        | null qualifiers || isJust (findSource ctx (AST.Name (reverse qualifiers)) [source]) ->
+                            Just (canonicalIdent ctx IdentColumn column)
+                    _ -> Nothing
                 bareAggregate sc outputs =
                     dialect == SQLite
                         && isNothing (AST.selectGrouping sc)
