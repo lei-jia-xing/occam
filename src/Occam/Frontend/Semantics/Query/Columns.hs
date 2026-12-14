@@ -71,10 +71,16 @@ updateVisitorReads st excluded targetSpans isAll mode =
         columns = visitorColumnReads st
         readModeFor = inputReadMode st mode
         build (ref, usage) =
-            let readMode = readModeFor usage
+            let isTarget = relSpan usage `elem` targetSpans
+                readMode = case readModeFor usage of
+                    -- A participating CTE can conservatively mark inputs
+                    -- outside its own span. The direct UPDATE target is not
+                    -- a source of candidate matches.
+                    Core.ReadSQLiteLimitedRows | isTarget -> mode
+                    picked -> picked
                 isWholeRow = readsWholeHistory readMode || relationWholeRow ref usage wholeRows (vsAliases st)
                 cols = if isWholeRow then [] else relationColumns ref usage columns wholeRows (vsAliases st)
-             in if isAll && relSpan usage `elem` targetSpans && null cols && not isWholeRow
+             in if isAll && isTarget && null cols && not isWholeRow
                     then Nothing
                     else Just (Core.ReadFact ref readMode cols (relOnly usage))
 

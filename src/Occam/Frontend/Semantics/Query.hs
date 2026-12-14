@@ -265,7 +265,12 @@ visitUpdate upd = do
     traverse_
         visitAssignment
         (AST.updateAssignments upd)
-    traverse_ visitFromClause (AST.updateFrom upd)
+    forM_ (AST.updateFrom upd) \from -> do
+        visitFromClause from
+        -- SQLite chooses one source row if a target matches more than one.
+        -- Keep the storage-key writes that can change that choice.
+        when (dialect == SQLite) $
+            recordSQLiteLimitedInputs (map locSpan (AST.fromItems from))
     traverse_ visitLocatedExpr (AST.dmlFilterExpressions (AST.updateFilter upd))
     traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.updateOrderBy upd)
     forM_ (AST.updateLimit upd) \(L _ lim) -> do
@@ -697,7 +702,11 @@ visitQuery q = do
 recordUnorderedSQLiteRows :: AnalysisContext -> AST.Query -> VisitM ()
 recordUnorderedSQLiteRows ctx q =
     when (ctxDialect ctx == SQLite && isNothing (AST.queryOrderBy q)) $
-        modify' (\s -> s {vsSQLiteLimitedInputs = locSpan (AST.queryBody q) : vsSQLiteLimitedInputs s})
+        recordSQLiteLimitedInputs [locSpan (AST.queryBody q)]
+
+recordSQLiteLimitedInputs :: [ByteSpan] -> VisitM ()
+recordSQLiteLimitedInputs spans =
+    modify' (\s -> s {vsSQLiteLimitedInputs = spans ++ vsSQLiteLimitedInputs s})
 
 -- A single plain aggregate count observes nullness, not the first input row.
 sqliteSingleCountProjection :: AnalysisContext -> AST.Query -> Bool
