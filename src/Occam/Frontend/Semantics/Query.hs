@@ -213,7 +213,7 @@ visitInsert ins = do
         AST.InsertValues _ rows -> traverse_ (traverse_ visitLocatedExpr) rows
         AST.InsertSet assigns -> traverse_ visitAssignment assigns
         AST.InsertQuery (L _ q)
-            | ctxDialect ctx == DuckDB -> visitOrderObservingQuery ctx q
+            | ctxDialect ctx `elem` [SQLite, DuckDB] -> visitOrderObservingQuery ctx q
             | otherwise -> visitQuery q
         AST.InsertDefaultValues -> pure ()
         AST.InsertFormat _ _ -> pure ()

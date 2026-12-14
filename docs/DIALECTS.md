@@ -62,7 +62,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   [SQLite UPDATE FROM](https://www.sqlite.org/lang_update.html#update_from).
   CREATE TABLE AS SELECT assigns the new table's rowids in source result
   order. An unordered source retains the earlier storage-key writes even
-  without LIMIT. See [SQLite CTAS](https://www.sqlite.org/lang_createtable.html#createtabas).
+  without LIMIT. INSERT SELECT can likewise allocate rowids in delivered
+  order, or decide which rows survive an IGNORE, REPLACE or UPSERT
+  conflict. See [SQLite CTAS](https://www.sqlite.org/lang_createtable.html#createtabas)
+  and [SQLite INSERT](https://www.sqlite.org/lang_insert.html).
 - **DuckDB indexed updates**: DuckDB can rewrite an UPDATE of an indexed
   input as a row deletion and insertion, even if the assigned value is
   unchanged. Unordered LIMIT/OFFSET reads keep those writes, using the
