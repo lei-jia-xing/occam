@@ -451,6 +451,36 @@ checks =
             ]
             False
         check ["CREATE TABLE IF NOT EXISTS snap AS SELECT a FROM t;"] True
+    , testCase "DuckDB multi-column CHECK binds implicit indexed UPDATE inputs" $ do
+        let rows = "INSERT INTO t VALUES(1,7,0,0),(2,8,0,0);"
+            upd = "UPDATE t SET z=3 WHERE id=1;"
+            check def retain = do
+                graph <-
+                    analyzeParsed DuckDB $
+                        BSC.unlines [def, rows, upd, "SELECT a FROM t LIMIT 1;", "SELECT a FROM t ORDER BY a LIMIT 1;"]
+                assertEqual (BSC.unpack def) retain (has (StatementId 3) (backwardSlice (StatementId 4) graph))
+                assertBool
+                    "explicit sorting does not need the movement"
+                    (not (has (StatementId 3) (backwardSlice (StatementId 5) graph)))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check "CREATE TABLE t(id INT PRIMARY KEY,a INT,b INT,z INT,CHECK(id+b>0));" True
+        check "CREATE TABLE t(id INT PRIMARY KEY,a INT,b INT,z INT,CHECK(id>0));" False
+        check "CREATE TABLE t(id INT PRIMARY KEY,a INT,b INT,z INT,CHECK(id+id>0));" False
+        check "CREATE TABLE t(id INT PRIMARY KEY,a INT,b INT,z INT,CHECK(z+b>=0));" False
+        check "CREATE TABLE t(id INT,a INT,b INT,z INT,CHECK(id+b>0));" False
+        dropped <-
+            analyzeParsed DuckDB $
+                BSC.unlines
+                    [ "CREATE TABLE t(id INT,a INT,b INT,z INT,CHECK(id+b>0));"
+                    , "CREATE INDEX ix ON t(id);"
+                    , rows
+                    , "DROP INDEX ix;"
+                    , "UPDATE t SET a=70 WHERE id=1;"
+                    , "SELECT a FROM t LIMIT 1;"
+                    ]
+        assertBool
+            "the release matters even for an implicit UPDATE input"
+            (has (StatementId 4) (backwardSlice (StatementId 6) dropped))
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
