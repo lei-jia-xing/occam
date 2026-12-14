@@ -40,7 +40,7 @@ module Occam.Dependency.Query (
     partitionChildrenOf,
     viewSourceRequirements,
     viewSourceRequirementsIn,
-    recordViewColumnReleases,
+    recordViewBindingReleases,
     fieldReadDeps,
     viewSourcesBound,
     viewTypeDeps,
@@ -768,23 +768,32 @@ viewSourceRequirements ::
     Map.Map RelationKey (Maybe (Set Ident))
 viewSourceRequirements = viewSourceRequirementsIn Nothing
 
-{- | Record the old column bindings that a view removal or replacement may
-have released. Only subtract bindings known to survive in the new view.
+{- | Record the old bindings that a view removal or replacement may have
+released. A whole relation is released only when the new definition no
+longer names it, including views that read rows but not columns.
 -}
-recordViewColumnReleases ::
+recordViewBindingReleases ::
     StatementId ->
     Map.Map RelationKey (Maybe (Set Ident)) ->
     Map.Map RelationKey (Maybe (Set Ident)) ->
     Catalog ->
     Catalog
-recordViewColumnReleases sid previous current catalog =
+recordViewBindingReleases sid previous current catalog =
     Map.foldlWithKey' remember catalog previous
     where
-        remember cat owner old =
-            let released = case (old, Map.lookup owner current) of
-                    (Just before, Just (Just after)) -> Just (Set.difference before after)
+        remember cat owner old = modifyRelation owner (detach (Map.lookup owner current) old) cat
+        detach Nothing old relation =
+            (recordDetachedColumnDeps sid old relation)
+                { relDetachedDependents = Set.insert sid (relDetachedDependents relation)
+                }
+        detach (Just new) old relation =
+            let
+                -- Only subtract column bindings known to survive.
+                released = case (old, new) of
+                    (Just before, Just after) -> Just (Set.difference before after)
                     _ -> old
-             in modifyRelation owner (recordDetachedColumnDeps sid released) cat
+             in
+                recordDetachedColumnDeps sid released relation
 
 viewSourceRequirementsIn ::
     Maybe RelationKey ->

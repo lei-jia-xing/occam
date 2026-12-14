@@ -60,7 +60,7 @@ import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchK
 import Occam.Dependency.Define (installColumnInputs, resolveTypeOrDomainDeps)
 import Occam.Dependency.Drop (
     detachRelationTypes,
-    recordDroppedBoundViewColumns,
+    recordDroppedBoundViewBindings,
     recordDroppedForeignKeys,
     removeRelationCascade,
  )
@@ -229,7 +229,7 @@ processAlterTable sid alter = do
             alterRelationKey session sid changes (foreignKeyDeps key) key
             when (any cascades changes) do
                 modify' (recordDroppedForeignKeys sid catalog)
-                modify' (recordDroppedBoundViewColumns sid catalog)
+                modify' (recordDroppedBoundViewBindings sid catalog)
     where
         cascades (DropColumn _ cascade) = cascade
         cascades (DropConstraint _ cascade) = cascade
