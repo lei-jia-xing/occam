@@ -4,6 +4,7 @@ module Occam.Frontend.Semantics.Pure (
     extractPathsFromFunctionArgs,
     isNonNullScalarLiteral,
     isUnconditionalCountExpr,
+    isOrderInsensitiveCountExpr,
     isEmptyClickHouseTuple,
     isValuesMarker,
     indexColumnIdent,
@@ -154,9 +155,28 @@ isNonNullScalarLiteral = \case
 
 -- | True for an unconditional @COUNT(*)@ or @COUNT(non_null_literal)@ call when unshadowed.
 isUnconditionalCountExpr :: AnalysisContext -> AST.Expr -> Bool -> Bool
-isUnconditionalCountExpr ctx expr pureTableEnabled
-    | not pureTableEnabled = False
-    | AST.ExprParen (L _ inner) <- expr = isUnconditionalCountExpr ctx inner pureTableEnabled
+isUnconditionalCountExpr ctx expr pureTableEnabled =
+    maybe False countArgAlwaysNonNull (plainCountArg ctx expr pureTableEnabled)
+
+{- | Such a count can observe the argument's nullness, but cannot distinguish
+an input row permutation. This does not say that all its inputs are non-null.
+-}
+isOrderInsensitiveCountExpr :: AnalysisContext -> AST.Expr -> Bool
+isOrderInsensitiveCountExpr ctx expr = case plainCountArg ctx expr (ctxPureTableEnabled ctx) of
+    Just (AST.FunctionArgExpr (L _ AST.ExprColumn {})) -> True
+    Just arg -> countArgAlwaysNonNull arg
+    Nothing -> False
+
+countArgAlwaysNonNull :: AST.FunctionArg -> Bool
+countArgAlwaysNonNull = \case
+    AST.FunctionArgStar -> True
+    AST.FunctionArgExpr (L _ arg) -> isNonNullScalarLiteral arg
+    _ -> False
+
+plainCountArg :: AnalysisContext -> AST.Expr -> Bool -> Maybe AST.FunctionArg
+plainCountArg ctx expr pureTableEnabled
+    | not pureTableEnabled = Nothing
+    | AST.ExprParen (L _ inner) <- expr = plainCountArg ctx inner pureTableEnabled
     | AST.ExprCall (L _ fn) <- expr
     , Just ident <- countIdent (locValue (AST.functionName fn))
     , matchesName ident "count"
@@ -168,11 +188,8 @@ isUnconditionalCountExpr ctx expr pureTableEnabled
     , Nothing <- AST.functionOver fn
     , not (AST.functionDistinct fn)
     , [L _ arg] <- AST.functionArgs fn =
-        case arg of
-            AST.FunctionArgStar -> True
-            AST.FunctionArgExpr (L _ argExpr) -> isNonNullScalarLiteral argExpr
-            _ -> False
-    | otherwise = False
+        Just arg
+    | otherwise = Nothing
     where
         dialect = ctxDialect ctx
         rules = ctxIdentRules ctx
