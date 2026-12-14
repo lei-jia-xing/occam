@@ -74,9 +74,12 @@ updateVisitorReads st excluded targetSpans isAll mode =
             let isTarget = relSpan usage `elem` targetSpans
                 readMode = case readModeFor usage of
                     -- A participating CTE can conservatively mark inputs
-                    -- outside its own span. The direct UPDATE target is not
-                    -- a source of candidate matches.
-                    Core.ReadScanOrder | isTarget -> mode
+                    -- outside its own span. Keep a target order dependency
+                    -- only when explicitly marked, not just through the CTE.
+                    Core.ReadScanOrder
+                        | isTarget
+                        , relSpan usage `notElem` vsScanOrderInputs st ->
+                            mode
                     picked -> picked
                 isWholeRow = readsWholeHistory readMode || relationWholeRow ref usage wholeRows (vsAliases st)
                 cols = if isWholeRow then [] else relationColumns ref usage columns wholeRows (vsAliases st)
