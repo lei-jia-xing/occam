@@ -11,6 +11,7 @@ module Occam.Dependency.State.Catalog (
     TriggerKey (..),
     OwnedKey (..),
     recordOwnedRelease,
+    recordDetachedColumnDeps,
     SequenceKey (..),
     AllocationOwner (..),
     isTableCounter,
@@ -112,6 +113,17 @@ data OwnedKey
     | OwnedType !Name
     | OwnedRowType !Name
     deriving (Eq, Ord, Show)
+
+recordDetachedColumnDeps :: StatementId -> Maybe (Set Ident) -> RelationState -> RelationState
+recordDetachedColumnDeps sid inputs relation
+    | Just cols <- inputs
+    , Set.null cols =
+        relation
+    | otherwise =
+        relation
+            { relDetachedColumnDeps =
+                Map.insertWith Set.union inputs (Set.singleton sid) (relDetachedColumnDeps relation)
+            }
 
 recordOwnedRelease :: StatementId -> OwnedKey -> Catalog -> Catalog
 recordOwnedRelease sid key catalog =
@@ -220,8 +232,8 @@ data RelationState = RelationState
     -- ^ Restrictive drops can need the removal of bound views and row-type users.
     , relDetachedForeignKeys :: !(Map (Set Ident) (Set StatementId))
     -- ^ Releases by referenced parent columns; an empty key means unknown support.
-    , relDetachedIndexColumns :: !(Map (Maybe (Set Ident)) (Set StatementId))
-    -- ^ SQLite column validation can need these releases; Nothing means opaque inputs.
+    , relDetachedColumnDeps :: !(Map (Maybe (Set Ident)) (Set StatementId))
+    -- ^ Earlier releases of objects that could block a column change. Nothing means opaque inputs.
     , relDroppedCheckingIndexes :: !(Set StatementId)
     -- ^ A surviving index can reject duplicates or fail computing a key or predicate.
     , relDroppedOtherIndexes :: !(Set StatementId)
@@ -431,7 +443,7 @@ newRelation kind =
         , relIndexes = Set.empty
         , relDetachedDependents = Set.empty
         , relDetachedForeignKeys = Map.empty
-        , relDetachedIndexColumns = Map.empty
+        , relDetachedColumnDeps = Map.empty
         , relDroppedCheckingIndexes = Set.empty
         , relDroppedOtherIndexes = Set.empty
         , relTriggers = Set.empty
