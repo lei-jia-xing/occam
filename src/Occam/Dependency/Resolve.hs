@@ -137,7 +137,11 @@ qualifyRelationDefinitionName session (Name [Ident "memory", part]) False
     | inMemoryCatalog session =
         case effectiveNamespacePrefix session of
             [_, schema] -> Name [schema, part]
-            _ -> Name [Ident "main", part]
+            -- memory.t uses the first *catalog-qualified* path entry,
+            -- not a bare schema that happens to be first for t.
+            _ -> case [s | Core.SearchPathName (Name [Ident "memory", s]) <- configuredSearchPath session] of
+                schema : _ -> Name [schema, part]
+                [] -> Name [Ident "main", part]
 qualifyRelationDefinitionName session name temporary =
     case qualifyDefinitionName session name temporary of
         Name [part]
