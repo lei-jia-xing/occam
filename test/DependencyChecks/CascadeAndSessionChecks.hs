@@ -1961,6 +1961,75 @@ checks =
             ]
             "ALTER TABLE ONLY p ADD CONSTRAINT c CHECK(k>0);"
             True
+    , testCase "PostgreSQL projected storage retains source types but not later source data" $ do
+        let check ddl = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TYPE mood AS ENUM ('a','c');"
+                            , "CREATE TYPE other AS ENUM ('x','y');"
+                            , "CREATE TABLE source(x mood, unused other);"
+                            , "INSERT INTO source VALUES ('a','x');"
+                            , ddl
+                            , "UPDATE source SET x='c';"
+                            , "ALTER TYPE mood RENAME VALUE 'a' TO 'b';"
+                            , "ALTER TYPE other RENAME VALUE 'x' TO 'z';"
+                            , "SELECT x::TEXT FROM holder;"
+                            ]
+                let slice = backwardSliceFast 9 graph
+                assertBool (show ddl) (IntSet.member 7 slice && not (IntSet.member 6 slice))
+                assertBool "binding uses existing known types" (not (graphHasGlobalBarrier graph))
+                pure slice
+        direct <- check "CREATE TABLE holder AS SELECT q.x FROM source AS q;"
+        assertBool "an unprojected type is not a dependency" (not (IntSet.member 8 direct))
+        _ <- check "SELECT x INTO holder FROM source;"
+        _ <- check "CREATE TABLE holder AS SELECT * FROM source;"
+        _ <- check "CREATE TABLE holder AS TABLE source;"
+        pure ()
+    , testCase "PostgreSQL projected storage does not infer a type through casts or set operations" $ do
+        let check ddl = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE DOMAIN dt AS INT;"
+                            , "CREATE TABLE source(x dt);"
+                            , "INSERT INTO source VALUES (3);"
+                            , ddl
+                            , "ALTER DOMAIN dt RENAME TO other;"
+                            , "SELECT pg_typeof(x)::TEXT FROM holder;"
+                            ]
+                assertBool (show ddl) (not (IntSet.member 5 (backwardSliceFast 6 graph)))
+        check "CREATE TABLE holder AS SELECT x::INT AS x FROM source;"
+        check "CREATE TABLE holder AS SELECT x FROM source UNION ALL SELECT 7;"
+    , testCase "PostgreSQL projected row types respect table names shadowed by columns" $ do
+        let check source expected = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ source
+                            , "CREATE TABLE holder AS SELECT q AS x FROM source AS q;"
+                            , "ALTER TABLE source ADD COLUMN spare INT;"
+                            , "SELECT x::TEXT FROM holder;"
+                            ]
+                assertEqual (show source) expected (IntSet.member 3 (backwardSliceFast 4 graph))
+                assertBool "row-vs-column binding is not a fence" (not (graphHasGlobalBarrier graph))
+        check "CREATE TABLE source(k INT);" True
+        check "CREATE TABLE source(k INT,q INT);" False
+    , testCase "PostgreSQL dropping a projected type remains conservative" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TYPE mood AS ENUM ('a','c');"
+                    , "CREATE TABLE source(x mood, k INT);"
+                    , "INSERT INTO source VALUES ('a',7);"
+                    , "CREATE TABLE holder AS SELECT source.x,source.k FROM source;"
+                    , "DROP TYPE mood CASCADE;"
+                    , "SELECT * FROM holder;"
+                    ]
+        assertBool
+            "the type can remove a copied column even though the source is no longer read"
+            (graphHasGlobalBarrier graph)
+        assertBool "the original cascade is retained" (IntSet.member 5 (backwardSliceFast 6 graph))
     , testCase "PostgreSQL materialized query outputs retain live cast types" $ do
         let check materialize = do
                 graph <-

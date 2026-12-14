@@ -844,7 +844,7 @@ queryFacts ctx visitor query baseFacts =
         -- Retain ordinary binding too: a user relation may shadow a catalog name.
         catalogReads = [Core.ReadCatalogOp | any (catalogSource (ctxDialect ctx) . Core.readSource) readFacts]
         mIntoTable = case locValue (AST.queryBody query) of
-            AST.QueryBodySelect sc | vsSelectIntoCount visitor == 1 -> selectIntoDefinition ctx sc
+            AST.QueryBodySelect sc | vsSelectIntoCount visitor == 1 -> selectIntoDefinition ctx query sc
             _ -> Nothing
         (ops', intoBarriers) = case mIntoTable of
             Just tbl -> ([Core.DefineTableOp tbl {Core.tableSources = readFacts}], [])

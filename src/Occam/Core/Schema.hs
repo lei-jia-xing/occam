@@ -23,6 +23,7 @@ module Occam.Core.Schema (
     ColumnDef (..),
     ColumnDefault (..),
     TableDef (..),
+    QueryOutputTypeRef (..),
     TableRollbackPolicy (..),
     tableRollbackFromTransactional,
     TableLike (..),
@@ -249,8 +250,8 @@ data TableDef = TableDef
     , tableSources :: ![ReadFact]
     , tableFromQuery :: !Bool
     -- ^ CTAS or SELECT INTO may produce rows even without a FROM clause.
-    , tableQueryTypeReferences :: ![Name]
-    -- ^ Type names from explicit casts in materialized query outputs.
+    , tableQueryTypeReferences :: ![QueryOutputTypeRef]
+    -- ^ Explicit casts and direct inputs of materialized query outputs.
     , tableLike :: ![TableLike]
     , tablePartitionParent :: !(Maybe NameRef)
     -- ^ PostgreSQL @PARTITION OF@ parent.
@@ -261,6 +262,15 @@ data TableDef = TableDef
     , tableOrReplace :: !Bool
     }
     deriving (Eq, Show)
+
+-- | Storage type inputs we can identify without inferring expression types.
+data QueryOutputTypeRef
+    = QueryCastType !Name
+    | QueryColumnType !SourceColumn
+    | QueryWholeColumnTypes !NameRef
+    | -- | A bare name equal to the sole table's alias may denote its row.
+      QueryRowOrColumnType !SourceColumn
+    deriving (Eq, Ord, Show)
 
 -- | A schema-copy clause in declaration order. It is not a live source link.
 data TableLike = TableLike
