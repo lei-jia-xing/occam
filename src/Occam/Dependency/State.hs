@@ -119,13 +119,13 @@ import GHC.Generics (Generic)
 import Occam.Core.Schema (
     ConflictAction,
     DataWrite,
-    Ident,
+    Ident (..),
     Name (..),
  )
 import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
-    DefaultRelationSchema,
+    DefaultRelationSchema (DuckDBMain),
     ScopedBarrier (..),
     SearchPathEntry (..),
     SessionInit (..),
@@ -226,8 +226,19 @@ configuredSearchPath state = fromMaybe (sessSearchPath state) (sessTxSearchPath 
 
 -- | Resolve symbolic search path entries against the current user.
 effectiveSearchPath :: SessionState -> [Name]
-effectiveSearchPath state = fromMaybe [] (traverse resolveEntry (configuredSearchPath state))
+effectiveSearchPath state
+    | sessDefaultRelationSchema state == Just DuckDBMain
+    , not (null entries) =
+        let schemas = map local entries
+            fallback = Name [Ident "main"]
+         in schemas ++ [fallback | fallback `notElem` schemas]
+    | otherwise = entries
     where
+        -- Preserve catalog qualifiers in configuredSearchPath for memory.t,
+        -- but use the same local keys for a.t and memory.a.t.
+        local (Name [Ident "memory", schema]) = Name [schema]
+        local name = name
+        entries = fromMaybe [] (traverse resolveEntry (configuredSearchPath state))
         resolveEntry (SearchPathName name) = Just name
         resolveEntry SearchPathCurrentUser =
             Name . pure <$> effectiveCurrentUser state

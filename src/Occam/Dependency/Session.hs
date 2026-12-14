@@ -11,12 +11,13 @@ module Occam.Dependency.Session (
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
-import Occam.Core.Schema (Ident, Name (..), nameText)
+import Occam.Core.Schema (Ident (..), Name (..), nameText)
 import Occam.Core.Semantics (
     BarrierReason (PostgreSQLTransactionBoundaryBarrier),
     BarrierScope (GlobalScope),
-    DefaultRelationSchema (PostgreSQLPublic),
+    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic),
     ScopedBarrier (..),
+    SearchPathEntry (..),
     SearchPathValue (..),
     SessionEffect (..),
     SessionScope (..),
@@ -32,6 +33,7 @@ import Occam.Dependency.State (
     addBarrier,
     addDeps,
     clearTransactionSession,
+    configuredSearchPath,
     effectiveNamespacePrefix,
     effectiveSearchPath,
     effectiveSessionUser,
@@ -167,10 +169,29 @@ setSearchPath :: SessionScope -> SearchPathValue -> SessionState -> SessionState
 setSearchPath scope path session =
     case scope of
         -- An ordinary SET also replaces an earlier SET LOCAL of the same key.
+        ScopeSession
+            | sessDefaultRelationSchema session == Just DuckDBMain ->
+                session
+                    { sessNamespacePrefix = []
+                    , sessTxNamespacePrefix = Nothing
+                    , sessSearchPath = duckEntries
+                    , sessTxSearchPath = Nothing
+                    }
         ScopeSession -> session {sessSearchPath = entries, sessTxSearchPath = Nothing}
         ScopeGlobal -> session
         _ -> session {sessTxSearchPath = Just entries}
     where
+        -- SET replaces USE. An unqualified first entry inherits the
+        -- catalog of the previous default entry, not its schema.
+        duckEntries = case entries of
+            SearchPathName (Name [schema]) : rest
+                | inMemory ->
+                    SearchPathName (Name [Ident "memory", schema]) : rest
+            _ -> entries
+        inMemory = case effectiveNamespacePrefix session of
+            [Ident "memory", _] -> True
+            [] | SearchPathName (Name [Ident "memory", _]) : _ <- configuredSearchPath session -> True
+            _ -> False
         entries =
             case path of
                 SearchPathDefault -> []

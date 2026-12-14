@@ -7,7 +7,7 @@ module Occam.Frontend.Semantics.Session (
     setFacts,
 ) where
 
-import Control.Monad (zipWithM)
+import Control.Monad (guard, zipWithM)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable qualified as Foldable
@@ -710,7 +710,12 @@ searchPathValue ctx = \case
     values -> Core.SearchPathExplicit . concat <$> traverse (searchPathEntries ctx) values
 
 searchPathEntries :: AnalysisContext -> AST.Expr -> Maybe [Core.SearchPathEntry]
-searchPathEntries ctx = \case
+searchPathEntries ctx expr
+    | ctxDialect ctx == DuckDB = case expr of
+        AST.ExprColumn (L _ (AST.Name [L _ part])) -> duckPath ctx (unquoteNamePart part)
+        AST.ExprLiteral (AST.Literal LitString raw) -> unquoteLiteral (TE.decodeUtf8 raw) >>= duckPath ctx
+        _ -> Nothing
+searchPathEntries ctx expr = case expr of
     AST.ExprColumn (L _ (AST.Name [L _ part]))
         | AST.namePartQuoted part && T.null (unquoteNamePart part) -> Nothing
         | unquoteNamePart part == "$user" -> Just [Core.SearchPathCurrentUser]
@@ -723,6 +728,25 @@ searchPathEntries ctx = \case
     AST.ExprLiteral (AST.Literal LitString raw) ->
         unquoteLiteral (TE.decodeUtf8 raw) >>= literalSearchPathEntries ctx
     _ -> Nothing
+
+-- DuckDB parses the setting value itself, including dots and commas
+-- inside double quotes. It does not trim path entries or expand $user.
+-- Only the embedded memory catalog has a known identity here.
+duckPath :: AnalysisContext -> Text -> Maybe [Core.SearchPathEntry]
+duckPath _ "" = Just []
+duckPath ctx value = splitIdentifierList ',' value >>= traverse entry
+    where
+        entry raw = do
+            parts <- splitIdentifierList '.' raw >>= traverse ident
+            case parts of
+                [schema] | schema `notElem` [Core.Ident "memory", Core.Ident "temp", Core.Ident "system"] -> named parts
+                [Core.Ident "memory", _] -> named parts
+                _ -> Nothing
+        named = Just . Core.SearchPathName . Core.Name
+        ident raw = do
+            guard (raw == T.strip raw)
+            (word, quoted) <- literalIdentifierPart raw
+            pure (foldIdentText (ctxIdentRules ctx) IdentRelation quoted word)
 
 literalSearchPathEntries :: AnalysisContext -> Text -> Maybe [Core.SearchPathEntry]
 literalSearchPathEntries ctx value = do

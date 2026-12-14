@@ -4243,6 +4243,56 @@ duckdbSemanticTests =
                         (_, graph, deps, _) <- parseAndSlice DuckDB sql 4
                         assertBool "no global fence" (not (graphHasGlobalBarrier graph))
                         assertEqual (show sql) expected (IntSet.toList deps)
+        , testCase "DuckDB search_path retains each listed schema and falls back to main" $ do
+            forM_ ["'a,b'", "'memory.a,b'", "'a,memory.b'"] $ \path -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE SCHEMA a;"
+                            , "CREATE SCHEMA b;"
+                            , "CREATE TABLE main.t AS SELECT 7 AS k;"
+                            , "CREATE TABLE b.extra(x INT);"
+                            , "SET search_path=" <> path <> ";"
+                            , "SELECT k FROM t;"
+                            ]
+                (_, graph, deps, cut) <- parseAndSlice DuckDB sql 6
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual "retain path owners, not unrelated table" [1, 2, 3, 5, 6] (IntSet.toList deps)
+                forM_ [sql, cut] (assertEqual "main row" [[Number 7]] <=< execDuckOrFail)
+        , testCase "DuckDB memory.t follows the catalog default rather than the first bare path entry" $ do
+            let start =
+                    [ "CREATE SCHEMA a;"
+                    , "CREATE SCHEMA b;"
+                    , "CREATE TABLE main.t AS SELECT 0 AS k;"
+                    , "CREATE TABLE a.t AS SELECT 1 AS k;"
+                    , "CREATE TABLE b.t AS SELECT 2 AS k;"
+                    ]
+            forM_
+                [ (["SET search_path='a,b';"], 0)
+                , (["SET search_path='a,memory.b';"], 2)
+                , (["SET search_path='memory.a,b';"], 1)
+                , (["USE memory.b;", "SET search_path='a,memory.b';"], 1)
+                , (["SET search_path='memory.b';", "SET search_path='a';"], 1)
+                , (["USE memory.b;", "RESET search_path;", "SET search_path='a';"], 0)
+                ]
+                $ \(settings, expected) -> do
+                    let sql = BSC.unlines (start ++ settings ++ ["SELECT x.k,y.k FROM t x,memory.t y;"])
+                    (_, graph, _, cut) <- parseAndSlice DuckDB sql (6 + length settings)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    forM_ [sql, cut] (assertEqual (show settings) [[Number 1, Number expected]] <=< execDuckOrFail)
+        , testCase "DuckDB literal paths protect quoted commas, dots and a literal $user" $ do
+            forM_ ["a,b", "memory.a", "$user"] $ \name -> do
+                let ident = "\"" <> name <> "\""
+                    sql =
+                        BSC.unlines
+                            [ "CREATE SCHEMA " <> ident <> ";"
+                            , "CREATE TABLE " <> ident <> ".t AS SELECT 7 AS k;"
+                            , "SET search_path='" <> ident <> "';"
+                            , "SELECT k FROM t;"
+                            ]
+                (_, graph, deps, cut) <- parseAndSlice DuckDB sql 4
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual "literal schema" [1 .. 4] (IntSet.toList deps)
+                forM_ [sql, cut] (assertEqual "literal path" [[Number 7]] <=< execDuckOrFail)
         , testCase "DuckDB memory.ix follows the catalog default, not the search path" $ do
             let sql =
                     BSC.unlines
