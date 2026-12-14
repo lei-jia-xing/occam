@@ -87,9 +87,8 @@ import Occam.Frontend.Semantics.Query (
     addUnmodeledBarriers,
     classifyQueryReadMode,
     extractViewLineage,
-    queryNamedOutputTypeRefs,
     queryOutputColumns,
-    queryOutputTypeRefs,
+    queryOutputTypeBindings,
     runAnalysisVisitor,
     visitorFieldCandidates,
     visitorReads,
@@ -398,7 +397,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             , Core.tableSources = sources
             , Core.tableFromQuery = isJust (AST.createTableAs ct)
             , Core.tableQueryTypeReferences =
-                maybe [] (queryOutputTypeRefs ctx (map Core.columnName cols) . locValue) (AST.createTableAs ct)
+                maybe [] (queryOutputTypeBindings ctx (map Core.columnName cols) . locValue) (AST.createTableAs ct)
             , Core.tableLike = like
             , Core.tablePartitionParent = partitionParent
             , Core.tableInheritParents = inheritParents
@@ -797,7 +796,7 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                         , Core.viewTypeReferences =
                             if ctxDialect ctx `elem` [DuckDB, PostgreSQL] then visitorTypeNames visitor else []
                         , Core.viewOutputTypeReferences = case AST.createViewBody cv of
-                            AST.ViewBodyQuery (L _ query) -> queryNamedOutputTypeRefs ctx cols query
+                            AST.ViewBodyQuery (L _ query) -> queryOutputTypeBindings ctx cols query
                             AST.ViewBodyOpaque _ -> []
                         , Core.viewDuckDBTableSample = vsDuckDBTableSample visitor
                         , Core.viewColumns = cols

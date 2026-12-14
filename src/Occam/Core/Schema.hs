@@ -24,6 +24,7 @@ module Occam.Core.Schema (
     ColumnDefault (..),
     TableDef (..),
     QueryOutputTypeRef (..),
+    QueryOutputTypeBinding (..),
     TableRollbackPolicy (..),
     tableRollbackFromTransactional,
     TableLike (..),
@@ -250,7 +251,7 @@ data TableDef = TableDef
     , tableSources :: ![ReadFact]
     , tableFromQuery :: !Bool
     -- ^ CTAS or SELECT INTO may produce rows even without a FROM clause.
-    , tableQueryTypeReferences :: ![(Maybe Ident, [QueryOutputTypeRef])]
+    , tableQueryTypeReferences :: ![QueryOutputTypeBinding]
     -- ^ Proven inputs of materialized output types, paired with names when known.
     , tableLike :: ![TableLike]
     , tablePartitionParent :: !(Maybe NameRef)
@@ -271,6 +272,15 @@ data QueryOutputTypeRef
     | -- | A bare name equal to the sole table's alias may denote its row.
       QueryRowOrColumnType !SourceColumn
     deriving (Eq, Ord, Show)
+
+{- | The output names are either known, preserved from an entire source,
+or unavailable (for example, a positional alias list over a star).
+-}
+data QueryOutputTypeBinding
+    = NamedQueryOutput !Ident ![QueryOutputTypeRef]
+    | CopyQueryColumnNames !NameRef
+    | UnnamedQueryOutputs ![QueryOutputTypeRef]
+    deriving (Eq, Show)
 
 -- | A schema-copy clause in declaration order. It is not a live source link.
 data TableLike = TableLike
@@ -332,8 +342,8 @@ data ViewDef = ViewDef
     -- ^ A schema-only definition binds sequence calls whose evaluation is deferred.
     , viewTypeReferences :: ![Name]
     -- ^ Names used by type references in the stored query.
-    , viewOutputTypeReferences :: ![(Ident, [QueryOutputTypeRef])]
-    -- ^ Proven type inputs of named output columns, separate from binding the query.
+    , viewOutputTypeReferences :: ![QueryOutputTypeBinding]
+    -- ^ Storage type inputs, separate from the types used to bind the query.
     , viewDuckDBTableSample :: !Bool
     -- ^ Evaluating this DuckDB view can sample physical input order.
     , viewColumns :: ![Ident]

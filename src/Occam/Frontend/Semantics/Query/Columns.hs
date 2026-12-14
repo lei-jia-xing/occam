@@ -7,8 +7,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     queryBodyOutputColumns,
     queryHasPositiveLimit,
     queryOutputColumns,
-    queryOutputTypeRefs,
-    queryNamedOutputTypeRefs,
+    queryOutputTypeBindings,
     selectIntoDefinition,
     selectItemNonStarExpr,
     selectOutputColumns,
@@ -142,23 +141,22 @@ queryOutputColumns ctx = queryBodyOutputColumns ctx . locValue . AST.queryBody
 direct projections of one physical input. An inner expression or a set
 operation can choose a different type; a CTE name is not a catalog source.
 -}
-queryOutputTypeRefs ::
-    AnalysisContext -> [Core.Ident] -> AST.Query -> [(Maybe Core.Ident, [Core.QueryOutputTypeRef])]
-queryOutputTypeRefs ctx cols query
-    -- A scalar output list lines up with known names. Star/row expansion
+queryOutputTypeBindings ::
+    AnalysisContext -> [Core.Ident] -> AST.Query -> [Core.QueryOutputTypeBinding]
+queryOutputTypeBindings ctx cols query
+    | null cols
+    , [(True, [Core.QueryWholeColumnTypes ref])] <- slots =
+        [Core.CopyQueryColumnNames ref]
+    -- A scalar output list lines up with known names. Other expansions
     -- can still contribute storage type candidates, but not by position.
     | length cols == length slots
     , not (any fst slots) =
-        [(Just col, dedupPreserve refs) | (col, (_, refs)) <- zip cols slots, not (null refs)]
-    | otherwise = [(Nothing, refs) | let refs = dedupPreserve (concatMap snd slots), not (null refs)]
+        [ Core.NamedQueryOutput col (dedupPreserve refs) | (col, (_, refs)) <- zip cols slots, not (null refs)
+        ]
+    | otherwise =
+        [Core.UnnamedQueryOutputs refs | let refs = dedupPreserve (concatMap snd slots), not (null refs)]
     where
         slots = queryTypeProjection ctx query
-
--- | A bound view only forwards proven evidence for a named output.
-queryNamedOutputTypeRefs ::
-    AnalysisContext -> [Core.Ident] -> AST.Query -> [(Core.Ident, [Core.QueryOutputTypeRef])]
-queryNamedOutputTypeRefs ctx cols query =
-    [(col, refs) | (Just col, refs) <- queryOutputTypeRefs ctx cols query]
 
 queryTypeProjection :: AnalysisContext -> AST.Query -> [(Bool, [Core.QueryOutputTypeRef])]
 queryTypeProjection ctx
@@ -343,7 +341,7 @@ selectIntoDefinition ctx query sc
                 , Core.tableConstraints = []
                 , Core.tableSources = []
                 , Core.tableFromQuery = True
-                , Core.tableQueryTypeReferences = queryOutputTypeRefs ctx cols query
+                , Core.tableQueryTypeReferences = queryOutputTypeBindings ctx cols query
                 , Core.tableLike = []
                 , Core.tablePartitionParent = Nothing
                 , Core.tableInheritParents = []
