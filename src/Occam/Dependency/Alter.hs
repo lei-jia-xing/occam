@@ -52,7 +52,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (UnknownAlterBarrier),
     BarrierScope (GlobalScope),
-    DefaultRelationSchema (PostgreSQLPublic),
+    DefaultRelationSchema (PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
  )
 import Occam.Core.Types (StatementId)
@@ -297,6 +297,7 @@ alterRelationKey session sid changes foreignKeyDeps key =
                     `Set.union` foreignKeyDeps
                     `Set.union` validationDeps
                     `Set.union` dropColumnViewDeps
+                    `Set.union` sqliteIndexColumnReleaseDeps session relation droppedColumns
                     `Set.union` (if any needsIndexRelease changes then duckDBIndexReleaseDeps session relation else Set.empty)
                     `Set.union` constraintIndexDeps session currentCatalog key newConstraints
             newConstraints =
@@ -356,6 +357,22 @@ alterRelationKey session sid changes foreignKeyDeps key =
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "unresolved PostgreSQL foreign-key parent"))
                         installed
                 else installed
+
+{- | SQLite rewrites the schema when dropping a column, so a surviving
+index on that column (including an expression or predicate) can block it.
+-}
+sqliteIndexColumnReleaseDeps :: SessionState -> RelationState -> [Ident] -> Set StatementId
+sqliteIndexColumnReleaseDeps session relation columns
+    | Just SQLiteMain <- sessDefaultRelationSchema session
+    , not (null columns) =
+        Set.unions
+            [ releases
+            | (inputs, releases) <- Map.toList (relDetachedIndexColumns relation)
+            , maybe True (not . Set.disjoint dropped) inputs
+            ]
+    | otherwise = Set.empty
+    where
+        dropped = Set.fromList columns
 
 {- | Alterations for which DuckDB may require earlier index releases.
 Plain additions and default changes do not need them.

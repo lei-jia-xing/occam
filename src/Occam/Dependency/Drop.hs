@@ -47,7 +47,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (UnknownDropBarrier),
     BarrierScope (GlobalScope),
-    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic),
+    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
  )
 import Occam.Core.Types (StatementId)
@@ -466,6 +466,20 @@ rememberIndexDrop sid checksRows rel
     | checksRows = rel {relDroppedCheckingIndexes = Set.insert sid (relDroppedCheckingIndexes rel)}
     | otherwise = rel {relDroppedOtherIndexes = Set.insert sid (relDroppedOtherIndexes rel)}
 
+rememberSqliteIndexColumns ::
+    SessionState -> StatementId -> IndexState -> RelationState -> RelationState
+rememberSqliteIndexColumns session sid index relation
+    | Just SQLiteMain <- sessDefaultRelationSchema session =
+        relation
+            { relDetachedIndexColumns =
+                Map.insertWith Set.union inputs (Set.singleton sid) (relDetachedIndexColumns relation)
+            }
+    | otherwise = relation
+    where
+        inputs
+            | indexStateShape index == OpaqueIndex = Nothing
+            | otherwise = Just (Set.fromList (indexStateColumns index))
+
 dropIndex :: StatementId -> IndexRef -> State Eval ()
 dropIndex sid reference = do
     eval <- get
@@ -518,10 +532,11 @@ dropKnownIndex sid reference eval = do
             , ownedTable = indexStateTable
             , ownedDeps = \state -> definitionDeps (indexDefinition state) (indexRestoredBy state)
             , ownedDetach = \key state rel ->
-                rememberIndexDrop
-                    sid
-                    (indexStateUnique state || indexStateShape state /= PlainIndex)
-                    rel {relIndexes = Set.delete key (relIndexes rel)}
+                rememberSqliteIndexColumns (evalSession eval) sid state $
+                    rememberIndexDrop
+                        sid
+                        (indexStateUnique state || indexStateShape state /= PlainIndex)
+                        rel {relIndexes = Set.delete key (relIndexes rel)}
             }
 
 dropTrigger :: StatementId -> TriggerRef -> State Eval ()
