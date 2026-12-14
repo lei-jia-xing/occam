@@ -2031,6 +2031,44 @@ checks =
             "the type can remove a copied column even though the source is no longer read"
             (graphHasGlobalBarrier graph)
         assertBool "the original cascade is retained" (IntSet.member 5 (backwardSliceFast 6 graph))
+    , testCase "CREATE INDEX on a known ordinary view retains the rejection" $ do
+        forM_ [SQLite, DuckDB, PostgreSQL] $ \dialect -> do
+            let check sql = do
+                    graph <- analyze dialect (BSC.unlines (sql ++ ["SELECT 42;"]))
+                    let end = length sql
+                    assertBool (show (dialect, sql)) (graphHasGlobalBarrier graph)
+                    assertBool
+                        "the rejecting CREATE INDEX is required"
+                        (IntSet.member end (backwardSliceFast (end + 1) graph))
+            check ["CREATE VIEW v AS SELECT 7 AS k;", "CREATE INDEX idx ON v(k);"]
+            check
+                [ "CREATE TABLE t(k INT);"
+                , "CREATE INDEX idx ON t(k);"
+                , "CREATE VIEW v AS SELECT 7 AS k;"
+                , "CREATE INDEX IF NOT EXISTS idx ON v(k);"
+                ]
+            check
+                [ "CREATE TABLE v(k INT);"
+                , "CREATE TEMP VIEW v AS SELECT 7 AS k;"
+                , "CREATE UNIQUE INDEX idx ON v(k);"
+                ]
+    , testCase "CREATE INDEX does not reject a table or a PostgreSQL materialized view" $ do
+        let check dialect sql = do
+                graph <- analyze dialect (BSC.unlines (sql ++ ["SELECT 42;"]))
+                assertBool (show (dialect, sql)) (not (graphHasGlobalBarrier graph))
+        forM_ [SQLite, DuckDB, PostgreSQL] $ \dialect -> do
+            check dialect ["CREATE TABLE v(k INT);", "CREATE INDEX idx ON v(k);"]
+            check
+                dialect
+                [ "CREATE VIEW v AS SELECT 7 AS k;"
+                , "CREATE TEMP TABLE v(k INT);"
+                , "CREATE INDEX idx ON v(k);"
+                ]
+        check
+            PostgreSQL
+            [ "CREATE MATERIALIZED VIEW v AS SELECT 7 AS k WITH NO DATA;"
+            , "CREATE INDEX idx ON v(k);"
+            ]
     , testCase "a required qualified DROP retains an immediately repeated missing-object error" $ do
         let check dialect decl name noun = do
                 let dropSql = "DROP " <> noun <> " " <> name <> ";"

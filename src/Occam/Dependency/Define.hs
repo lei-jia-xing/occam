@@ -950,6 +950,13 @@ processDefineIndex sid raw = do
                 ]
     case tableKeys of
         _ : _ : _ -> modify' ambiguousMutation
+        [key]
+            | sessDefaultRelationSchema session `elem` [Just SQLiteMain, Just DuckDBMain, Just PostgreSQLPublic]
+            , Just owner <- lookupRelation catalog key
+            , isJust (relDefinition owner)
+            , relKind owner == ViewRelation ->
+                modify'
+                    (addBarrier (ScopedBarrier GlobalScope UnknownIndexBarrier (Just "index owner is an ordinary view")))
         _
             | NamedIndex (Name [_, _]) <- indexRef definition
             , unresolvedSqliteOwner session catalog tableKeys ->
