@@ -73,6 +73,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   and DuckDB DISTINCT ON. It does not infer a total order for other shapes.
   See [SQLite SELECT](https://www.sqlite.org/lang_select.html#orderby)
   and [DuckDB order preservation](https://duckdb.org/docs/stable/sql/dialect/order_preservation).
+- **Explicit text collations and representative values**: a non-binary
+  comparison can tie raw values that differ in the result. Such a simple
+  collated sort key does not by itself cover the projected value, and an
+  explicitly collated one-argument MIN/MAX can expose the chosen raw
+  representative. Binary comparisons (including DuckDB C/POSIX) keep
+  their previous precision. This does not infer column or session collations.
 - **Input history through CTEs**: when a read requires input history,
   follow the actual lexical CTE bindings to the query bodies visited in
   the same analysis. Preserve the conservative all-input fallback when a

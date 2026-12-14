@@ -7,6 +7,8 @@ module Occam.Frontend.Semantics.Expr (
     exprWindowRefs,
     hasInputOrderObservingCall,
     hasUnknownSQLiteKeyCollation,
+    outerCollation,
+    isBinaryTextCollation,
     exprTypeNames,
     conflictExprColumns,
     duplicateExprColumns,
@@ -77,11 +79,30 @@ hasSQLiteRepresentativeExtremum ctx = go
 isSQLiteAggregateExtremum :: AnalysisContext -> AST.FunctionCall -> Bool
 isSQLiteAggregateExtremum ctx call
     | L _ (AST.Name [L _ name]) <- AST.functionName call
-    , [L _ AST.FunctionArgExpr {}] <- AST.functionArgs call
-    , null (AST.functionParamArgs call)
+    , Just _ <- singleExpressionArgument call
     , Nothing <- AST.functionOver call =
         isSQLiteExtremumName ctx name
     | otherwise = False
+
+singleExpressionArgument :: AST.FunctionCall -> Maybe AST.Expr
+singleExpressionArgument call = case (AST.functionParamArgs call, AST.functionArgs call) of
+    ([], [L _ (AST.FunctionArgExpr (L _ value))]) -> Just value
+    _ -> Nothing
+
+-- | An explicit comparison annotation, ignoring only outer parentheses.
+outerCollation :: AST.Expr -> Maybe (Located AST.Expr, AST.Name)
+outerCollation (AST.ExprCollate value (L _ collation)) = Just (value, collation)
+outerCollation (AST.ExprParen (L _ inner)) = outerCollation inner
+outerCollation _ = Nothing
+
+{- | The written binary comparisons preserve distinctions between text
+values. Do not infer this for other collation names.
+-}
+isBinaryTextCollation :: AnalysisContext -> AST.Name -> Bool
+isBinaryTextCollation ctx (AST.Name [L _ name]) =
+    let ident = Core.identText (canonicalIdent ctx IdentOther name)
+     in ident == "binary" || (ctxDialect ctx == DuckDB && ident `elem` ["c", "posix"])
+isBinaryTextCollation _ _ = False
 
 isSQLiteExtremumName :: AnalysisContext -> AST.NamePart -> Bool
 isSQLiteExtremumName ctx name =
@@ -140,9 +161,10 @@ hasInputOrderObservingCall ctx windows = go
                     window = AST.functionOver call
                     over = isJust window
                     readsSequence = fn `elem` sequenceAggregates && (over || not (all constantArg (AST.functionArgs call)))
+                    collatedExtremum = fn `elem` ["min", "max"] && maybe False observesCollatedValue (singleExpressionArgument call)
                  in (over && fn `elem` positionalWindows && isWindowBuiltin dialect Nothing part)
                         || ( isAggregateBuiltin dialect Nothing part
-                                && (readsSequence || maybe False readsFramePosition window)
+                                && (readsSequence || collatedExtremum || maybe False readsFramePosition window)
                            )
         observesPosition _ = False
 
@@ -170,6 +192,13 @@ hasInputOrderObservingCall ctx windows = go
             , "min_by"
             , "string_agg"
             ]
+
+        -- The chosen extremal value can have a different spelling even
+        -- if its comparison key ties and there is no separate bare output.
+        observesCollatedValue e
+            | Just (L _ value, collation) <- outerCollation e =
+                not (isBinaryTextCollation ctx collation) && not (constantExpr value)
+        observesCollatedValue _ = False
 
         readsFramePosition (AST.WindowRefSpec spec) = partialRowsFrame spec
         readsFramePosition (AST.WindowRefName (L _ name)) = Set.member (windowIdent name) namedPartialRows
