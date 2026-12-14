@@ -69,6 +69,7 @@ module Occam.Core.Schema (
     DropObject (..),
     DropOp (..),
     RenameOp (..),
+    RenamePlacement (..),
     RefreshOp (..),
     DmlEvent (..),
 ) where
@@ -640,10 +641,18 @@ data DropOp = DropOp
     }
     deriving (Eq, Show)
 
+{- | Where a bare rename destination lives. Placement of the table's
+indexes is independent of how the destination database is selected.
+-}
+data RenamePlacement
+    = RenameInSourceSchema {renameIndexPlacement :: !IndexSchemaPlacement}
+    | RenameInCurrentDatabase {renameIndexPlacement :: !IndexSchemaPlacement}
+    deriving (Eq, Show)
+
 -- | Catalog rename operation for a relation or table column.
 data RenameOp
-    = RenameRelation !NameRef !Name !IndexSchemaPlacement
-    | RenamePermanentRelation !NameRef !Name !IndexSchemaPlacement
+    = RenameRelation !NameRef !Name !RenamePlacement
+    | RenamePermanentRelation !NameRef !Name !RenamePlacement
     | RenameColumnOp !NameRef !Ident !Ident
     deriving (Eq, Show)
 

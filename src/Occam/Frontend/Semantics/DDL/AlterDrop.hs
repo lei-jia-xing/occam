@@ -308,7 +308,10 @@ alterViewRenameFacts ctx stmt newName =
         renameOp = do
             fromRef <- relationRef ctx (locValue (AST.alterTable stmt))
             toName <- nameFromAST ctx IdentRelation newName
-            pure (Core.RenameOp (Core.RenameRelation fromRef toName (indexSchemaPlacement ctx)))
+            pure
+                ( Core.RenameOp
+                    (Core.RenameRelation fromRef toName (Core.RenameInSourceSchema (indexSchemaPlacement ctx)))
+                )
 
 alterViewRenameColumnFacts ::
     AnalysisContext ->
@@ -418,10 +421,8 @@ alterChange ctx visitor table actionSpan action =
         AST.AlterRenameTable (L _ newName) ->
             case nameFromAST ctx IdentRelation newName of
                 Just n ->
-                    resolvedRelationOp
-                        ( Core.RenameOp
-                            (Core.RenameRelation table (qualifyRename (Core.nameRefName table) n) (indexSchemaPlacement ctx))
-                        )
+                    let (target, placement) = tableRenameTarget ctx table n
+                     in resolvedRelationOp (Core.RenameOp (Core.RenameRelation table target placement))
                 Nothing -> unknownAlter
         AST.AlterAttachPartition (L _ partName) bound ->
             case relationRef ctx partName of
@@ -617,6 +618,16 @@ alterParentMayBeSelf ctx parent table =
         Just parts -> listToMaybe (reverse parts) == listToMaybe (reverse (Core.nameParts (Core.nameRefName table)))
         Nothing -> True
 
+-- In the MySQL family the active database at execution, not the
+-- source spelling, supplies a missing destination qualifier.
+tableRenameTarget ::
+    AnalysisContext -> Core.NameRef -> Core.Name -> (Core.Name, Core.RenamePlacement)
+tableRenameTarget ctx source target
+    | ctxDialect ctx `elem` [MySQL, MariaDB] = (target, Core.RenameInCurrentDatabase indexes)
+    | otherwise = (qualifyRename (Core.nameRefName source) target, Core.RenameInSourceSchema indexes)
+    where
+        indexes = indexSchemaPlacement ctx
+
 -- | Extract pairwise relation renames from MySQL\/ClickHouse @RENAME TABLE@ statements.
 renameTableFacts ::
     AnalysisContext ->
@@ -632,15 +643,8 @@ renameTableFacts ctx renames baseFacts = Foldable.foldl' step baseFacts renames
                             if ctxDialect ctx == MySQL
                                 then Core.RenamePermanentRelation
                                 else Core.RenameRelation
-                     in appendFactOps
-                            [ Core.RenameOp
-                                ( mkRename
-                                    fromRef
-                                    (qualifyRename (Core.nameRefName fromRef) toName)
-                                    (indexSchemaPlacement ctx)
-                                )
-                            ]
-                            acc
+                        (target, placement) = tableRenameTarget ctx fromRef toName
+                     in appendFactOps [Core.RenameOp (mkRename fromRef target placement)] acc
                 _ ->
                     let detail =
                             TE.decodeUtf8 (unsafeSliceSource ctx spOld)

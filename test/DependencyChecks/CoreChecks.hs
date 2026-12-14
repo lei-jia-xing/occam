@@ -49,6 +49,7 @@ import Occam.Core (
     ReadFact (..),
     ReadMode (..),
     RenameOp (..),
+    RenamePlacement (..),
     ScopedBarrier (..),
     SemanticFacts (..),
     StatementId (..),
@@ -646,6 +647,59 @@ checks =
                     ]
         let deps = backwardSlice (StatementId 11) graph
         forM_ [6, 7, 8] $ \i -> assertBool ("keep release " ++ show i) (has (StatementId i) deps)
+    , testCase "MySQL and MariaDB bare rename destinations use the active database" $ do
+        forM_ [MySQL, MariaDB] $ \dialect ->
+            forM_ ["ALTER TABLE a.t RENAME TO ", "RENAME TABLE a.t TO "] $ \op ->
+                forM_ [("u", "b.u", "a.u"), ("a.u", "a.u", "b.u")] $ \(target, owner, other) -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE DATABASE a;"
+                                , "CREATE DATABASE b;"
+                                , "USE b;"
+                                , "CREATE TABLE a.t(k INT);"
+                                , "INSERT INTO a.t VALUES(7);"
+                                , "CREATE TABLE " <> other <> "(k INT);"
+                                , "INSERT INTO " <> other <> " VALUES(99);"
+                                , op <> target <> ";"
+                                , "SELECT k FROM " <> owner <> ";"
+                                ]
+                    graph <- analyzeParsed dialect sql
+                    let deps = backwardSlice (StatementId 9) graph
+                    assertBool "precise rename" (not (graphHasGlobalBarrier graph))
+                    assertBool (show (dialect, op, target, deps)) (all (\n -> has (StatementId n) deps) [4, 5, 8])
+                    assertBool "unrelated owner" (not (has (StatementId 7) deps))
+    , testCase "MySQL-family cross-database moves reject views and tables with triggers" $ do
+        forM_ [MySQL, MariaDB] $ \dialect ->
+            forM_
+                [ ["CREATE VIEW a.t AS SELECT 7 AS k;"]
+                , ["CREATE TABLE a.t(k INT);", "CREATE TRIGGER a.tr BEFORE INSERT ON a.t FOR EACH ROW SET NEW.k=7;"]
+                ]
+                $ \setup ->
+                    forM_ [("u", True), ("b.u", True), ("a.u", False)] $ \(target, blocked) -> do
+                        let sql =
+                                ["CREATE DATABASE a;", "CREATE DATABASE b;", "USE b;"]
+                                    ++ setup
+                                    ++ ["RENAME TABLE a.t TO " <> target <> ";", "SELECT 42;"]
+                        graph <- analyzeParsed dialect (BSC.unlines sql)
+                        assertEqual (show (dialect, setup, target)) blocked (graphHasGlobalBarrier graph)
+    , testCase "A bare MySQL-family rename also moves temporary tables and MariaDB sequences" $ do
+        let check (dialect, definition, rename, query) = do
+                let sql = BSC.unlines ["CREATE DATABASE a;", "CREATE DATABASE b;", "USE b;", definition, rename, query]
+                graph <- analyzeParsed dialect sql
+                let deps = backwardSlice (StatementId 6) graph
+                assertBool "precise rename" (not (graphHasGlobalBarrier graph))
+                assertBool (show (dialect, rename, deps)) (has (StatementId 4) deps && has (StatementId 5) deps)
+        mapM_
+            check
+            [ (MySQL, "CREATE TEMPORARY TABLE a.t(k INT);", "ALTER TABLE a.t RENAME TO u;", "SELECT k FROM b.u;")
+            , (MariaDB, "CREATE TEMPORARY TABLE a.t(k INT);", "RENAME TABLE a.t TO u;", "SELECT k FROM b.u;")
+            ,
+                ( MariaDB
+                , "CREATE SEQUENCE a.t START WITH 7;"
+                , "RENAME TABLE a.t TO u;"
+                , "SELECT next_not_cached_value FROM b.u;"
+                )
+            ]
     , testCase "table rename preserves its schema and generation" $ do
         let sql =
                 BSC.unlines
@@ -660,7 +714,7 @@ checks =
             ( RenameRelation
                 (ref ["accounting", "old_name"])
                 (objectName ["accounting", "new_name"])
-                IndexTableSchema
+                (RenameInSourceSchema IndexTableSchema)
                 `elem` renamesFor (StatementId 3) graph
             )
         assertBool
