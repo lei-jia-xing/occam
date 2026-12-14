@@ -272,9 +272,9 @@ visitUpdate upd = do
         (AST.updateAssignments upd)
     forM_ (AST.updateFrom upd) \from -> do
         visitFromClause from
-        -- SQLite chooses one source row if a target matches more than one.
-        -- Keep the storage-key writes that can change that choice.
-        when (dialect == SQLite) $
+        -- SQLite and DuckDB choose one source row if a target
+        -- matches more than one. The direct target is not that source.
+        when (dialect `elem` [SQLite, DuckDB]) $
             recordScanOrderInputs (map locSpan (AST.fromItems from))
     traverse_ visitLocatedExpr (AST.dmlFilterExpressions (AST.updateFilter upd))
     traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.updateOrderBy upd)
@@ -286,6 +286,10 @@ visitUpdate upd = do
             case locValue (AST.tableRefSource table) of
                 AST.TableSourceName name -> Just name
                 _ -> Nothing
+    -- RETURNING can expose DuckDB's target traversal as well as
+    -- the chosen source value. Mark the actual target name, not the FROM span.
+    when (dialect == DuckDB && isJust (AST.updateFrom upd) && not (null (AST.updateReturning upd))) $
+        forM_ target (recordScanOrderInputs . pure . locSpan)
     visitReturning target (AST.updateReturningAliases upd) (AST.updateReturning upd)
     when (isJust (AST.updateWith upd)) popCteScope
 
@@ -365,6 +369,11 @@ visitMerge m = do
         let binding = if ctxDialect ctx == PostgreSQL then PostgreSQLWriteTarget else LookupRelation
         recordNamedRelation binding factorIdx (AST.mergeOnly m) (AST.mergeTargetAlias m) (AST.mergeTarget m)
     visitTableRef (locValue (AST.mergeSource m))
+    -- DuckDB 2.0.1 can use one source row for a repeated matched
+    -- UPDATE. RETURNING can independently expose target traversal.
+    when (ctxDialect ctx == DuckDB && any (matchedUpdate . locValue) (AST.mergeClauses m)) $
+        recordScanOrderInputs
+            (locSpan (AST.mergeSource m) : [locSpan (AST.mergeTarget m) | not (null (AST.mergeReturning m))])
     case AST.mergeMatch m of
         AST.MergeOn predicate -> visitLocatedExpr predicate
         AST.MergeUsing cols -> when (nested == 0) (recordUnqualifiedMatchKeys cols)
@@ -381,6 +390,10 @@ visitMerge m = do
         (AST.mergeReturningAliases m)
         (AST.mergeReturning m)
     when (isJust (AST.mergeWith m)) popCteScope
+    where
+        matchedUpdate cl
+            | AST.MergeUpdate _ <- AST.mergeClauseAction cl = AST.mergeClauseMatched cl
+            | otherwise = False
 
 visitReturning ::
     Maybe (Located AST.Name) -> [Located AST.ReturningAlias] -> [Located AST.SelectItem] -> VisitM ()
@@ -971,8 +984,14 @@ visitJoin dialect nested leftStart leftRowsFrom (L sp j) = do
     when (nested == 0 && AST.joinPairsByPosition j) $
         modify' (\s -> s {vsPositionalInputs = ByteSpan leftStart (spanEnd sp) : vsPositionalInputs s})
     case AST.joinRightInput j of
-        AST.JoinOutputTable (L _ rhs) ->
-            visitTableRef rhs >> visitConstraint [scope]
+        AST.JoinOutputTable (L rhsSpan rhs) -> do
+            -- ASOF chooses a right-side candidate; equal match keys
+            -- can leave that choice dependent on the right input order.
+            when (nested == 0) $ case (dialect, AST.joinKind j) of
+                (DuckDB, AST.JoinAsof _) -> recordScanOrderInputs [rhsSpan]
+                _ -> pure ()
+            visitTableRef rhs
+            visitConstraint [scope]
         AST.JoinMatchOnlyTable (L _ rhs) ->
             withLocalBindings scope \rightScope ->
                 visitTableRef rhs >> visitConstraint [scope, rightScope]

@@ -1182,9 +1182,9 @@ duckdbSemanticsTests =
             case writeFacts facts of
                 [dw] ->
                     assertEqual
-                        "target keys, source keys and payload"
+                        "target keys and order-sensitive source keys and payload"
                         [ ReadFact (plainRef [Ident "dst"]) ReadData [Ident "id", Ident "k"] False
-                        , ReadFact (plainRef [Ident "src"]) ReadData [Ident "id", Ident "k", Ident "payload"] False
+                        , ReadFact (plainRef [Ident "src"]) ReadScanOrder [Ident "id", Ident "k", Ident "payload"] False
                         ]
                         [r {readColumns = sort (readColumns r)} | r <- dataWriteReads dw]
                 other -> assertFailure (show other)

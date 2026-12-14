@@ -62,6 +62,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   Plain collectors of identical scalar arguments do not need the scan
   order. See [SQLite's aggregate functions](https://sqlite.org/lang_aggfunc.html)
   and [DuckDB's aggregate functions](https://duckdb.org/docs/stable/sql/functions/aggregates).
+- **Matching source order in DuckDB 2.0.1**: a tie in ASOF can change
+  which right-hand row is returned. UPDATE FROM and repeated matched
+  MERGE UPDATE can likewise expose which source row supplies a value.
+  Retain scan-order writes on the matching source. RETURNING in those
+  updates can independently observe target traversal. See
+  [ASOF joins](https://duckdb.org/docs/sql/query_syntax/from#as-of-joins)
+  and [UPDATE FROM](https://duckdb.org/docs/2.0/sql/statements/update).
 - **SQLite storage key writes**: a write to a table's rowid, its INTEGER
   PRIMARY KEY alias, or a WITHOUT ROWID primary-key input can move an
   otherwise unchanged row. Unordered LIMIT and OFFSET reads retain

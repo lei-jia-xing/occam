@@ -699,6 +699,43 @@ checks =
         check SQLite ["SELECT GROUP_CONCAT(+TRUE) FROM t;"] True
         check DuckDB ["SELECT FIRST(a),LAST(a),ARRAY_AGG(a ORDER BY g),ARG_MAX(a,g) FROM t;"] True
         check DuckDB ["SELECT LIST_VALUE(a) FROM t ORDER BY a;"] False
+    , testCase "DuckDB match selection and RETURNING preserve their input orders" $ do
+        let setup =
+                [ "CREATE TABLE lhs(k INT PRIMARY KEY,g INT,ts INT,a INT);"
+                , "CREATE TABLE rhs(k INT PRIMARY KEY,g INT,ts INT,a INT,spare INT);"
+                , "INSERT INTO lhs VALUES(101,1,10,0),(102,2,12,0);"
+                , "INSERT INTO rhs VALUES(1,1,9,7,0),(2,1,9,8,0),(3,2,11,9,0);"
+                , "UPDATE lhs SET k=200 WHERE k=101;"
+                , "UPDATE rhs SET k=20 WHERE k=1;"
+                , "UPDATE rhs SET spare=42;"
+                ]
+            check body expected = checkWithTarget body expected False
+            checkWithTarget body expected targetKept = do
+                let stmts = setup ++ body
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show body) expected (has (StatementId 6) deps)
+                assertEqual "existing dependency on the direct target" targetKept (has (StatementId 5) deps)
+                assertBool "unrelated source payload remains removable" (not (has (StatementId 7) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            target = "SELECT g,a FROM lhs ORDER BY g;"
+        check ["SELECT l.g,r.a FROM lhs l ASOF LEFT JOIN rhs r ON l.ts>=r.ts ORDER BY l.g;"] True
+        check ["SELECT l.g,r.a FROM lhs l ASOF RIGHT JOIN rhs r ON l.ts>=r.ts ORDER BY l.g,r.a;"] True
+        check ["SELECT l.g,r.a FROM lhs l ASOF JOIN rhs r USING (g,ts) ORDER BY l.g;"] True
+        check
+            [ "CREATE VIEW v AS SELECT g,ts,a FROM rhs;"
+            , "SELECT l.g,r.a FROM lhs l ASOF JOIN v r ON l.ts>=r.ts AND l.g=r.g ORDER BY l.g;"
+            ]
+            True
+        check ["SELECT l.g,r.a FROM lhs l JOIN rhs r ON l.g=r.g ORDER BY l.g,r.a;"] False
+        check ["UPDATE lhs SET a=r.a FROM rhs r WHERE lhs.g=r.g;", target] True
+        check ["WITH r AS (SELECT g,a FROM rhs) UPDATE lhs SET a=r.a FROM r WHERE lhs.g=r.g;", target] True
+        check ["MERGE INTO lhs USING rhs r ON lhs.g=r.g WHEN MATCHED THEN UPDATE SET a=r.a;", target] True
+        checkWithTarget
+            ["MERGE INTO lhs USING rhs r ON lhs.g=r.g WHEN MATCHED THEN DELETE;", target]
+            False
+            True
+        checkWithTarget ["DELETE FROM lhs USING rhs r WHERE lhs.g=r.g;", target] False True
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
