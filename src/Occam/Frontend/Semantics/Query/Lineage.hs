@@ -1,19 +1,10 @@
 -- | View lineage extraction and FROM-source helpers for query analysis.
 module Occam.Frontend.Semantics.Query.Lineage (
     extractViewLineage,
-    findSource,
-    fromSources,
-    sourceFromName,
-    tableFactorSource,
-    tableWithJoinsSources,
 ) where
 
 import Control.Monad (
     guard,
- )
-
-import Data.Foldable as Foldable (
-    find,
  )
 
 import Data.Maybe (
@@ -21,7 +12,6 @@ import Data.Maybe (
     isJust,
     isNothing,
     listToMaybe,
-    maybeToList,
  )
 
 import Data.Set qualified as Set
@@ -36,7 +26,6 @@ import Occam.Frontend.Context (
     IdentifierClass (..),
     canonicalIdent,
     canonicalIdentText,
-    nameParts,
  )
 
 import Occam.Frontend.Semantics.Expr (collectExprColParts, queryHasColumnsSelector)
@@ -45,7 +34,7 @@ import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
  )
 
-import Occam.Frontend.Span (ByteSpan (..), Located (..))
+import Occam.Frontend.Span (ByteSpan, Located (..))
 
 import Occam.Parser.Types (SQLDialect (..))
 
@@ -214,59 +203,3 @@ extractViewLineage ctx query mExplicitCols visitor excluded
             AST.GroupByExpr (L _ e) -> collectKeyParts e
             AST.GroupByDirected (L _ e) _ -> collectKeyParts e
             _ -> Nothing
-
--- ---------------------------------------------------------------------------
--- DML Target Source Helpers
--- ---------------------------------------------------------------------------
-
--- | Extract a 'TableSource' from a 'AST.TableRef' when it names a physical table.
-tableFactorSource :: AnalysisContext -> AST.TableRef -> Maybe TableSource
-tableFactorSource ctx tr = case locValue (AST.tableRefSource tr) of
-    AST.TableSourceName (L sp name) -> do
-        parts <- nameParts ctx IdentRelation name
-        let aliasTxt =
-                canonicalIdentText ctx IdentRelation . locValue . AST.aliasName . locValue <$> AST.tableRefAlias tr
-        pure
-            TableSource
-                { tsName = name
-                , tsSpan = sp
-                , tsAlias = aliasTxt
-                , tsParts = map Core.identText parts
-                , tsOnly = AST.tableRefOnly tr
-                }
-    _ -> Nothing
-
--- | Collect all 'TableSource's across a 'AST.TableRef' and its join chain.
-tableWithJoinsSources :: AnalysisContext -> AST.TableRef -> [TableSource]
-tableWithJoinsSources ctx tr =
-    maybeToList (tableFactorSource ctx tr)
-        ++ concatMap joinSource (AST.tableRefJoins tr)
-    where
-        joinSource (L _ j) = case AST.joinTarget j of
-            AST.JoinTargetTable (L _ jtr) -> tableWithJoinsSources ctx jtr
-            AST.JoinTargetArray _ -> []
-
--- | Collect all 'TableSource's in a 'AST.FromClause'.
-fromSources :: AnalysisContext -> AST.FromClause -> [TableSource]
-fromSources ctx (AST.FromClause refs) = concatMap (tableWithJoinsSources ctx . locValue) refs
-
--- | Build an unaliased 'TableSource' directly from an 'AST.Name'.
-sourceFromName :: AnalysisContext -> ByteSpan -> AST.Name -> Maybe TableSource
-sourceFromName ctx sp name = do
-    parts <- nameParts ctx IdentRelation name
-    pure (TableSource name sp Nothing (map Core.identText parts) False)
-
--- | Resolve a target name against a list of 'TableSource's (by alias first, then table name).
-findSource :: AnalysisContext -> AST.Name -> [TableSource] -> Maybe TableSource
-findSource ctx name sources = do
-    parts <- map Core.identText <$> nameParts ctx IdentRelation name
-    case parts of
-        [single] ->
-            find (\s -> tsAlias s == Just single) sources
-                `orElse` find (\s -> isNothing (tsAlias s) && listToMaybe (reverse (tsParts s)) == Just single) sources
-                `orElse` find (\s -> isNothing (tsAlias s) && tsParts s == parts) sources
-        _ ->
-            find (\s -> isNothing (tsAlias s) && tsParts s == parts) sources
-    where
-        orElse (Just x) _ = Just x
-        orElse Nothing y = y

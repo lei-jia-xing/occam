@@ -2030,6 +2030,48 @@ checks =
             "the type can remove a copied column even though the source is no longer read"
             (graphHasGlobalBarrier graph)
         assertBool "the original cascade is retained" (IntSet.member 5 (backwardSliceFast 6 graph))
+    , testCase "PostgreSQL qualified join outputs keep declared types in snapshots" $ do
+        let check materialize = do
+                let sql =
+                        [ "CREATE TYPE mood AS ENUM ('a','c');"
+                        , "CREATE TABLE t(x mood,k INT);"
+                        , "CREATE TABLE u(k INT);"
+                        , "INSERT INTO t VALUES('a',7);"
+                        , "INSERT INTO u VALUES(7);"
+                        ]
+                            ++ materialize
+                            ++ [ "ALTER TYPE mood RENAME VALUE 'a' TO 'b';"
+                               , "SELECT x::TEXT FROM snap;"
+                               ]
+                graph <- analyze PostgreSQL (BSC.unlines sql)
+                let root = length sql
+                assertBool (show materialize) (IntSet.member (root - 1) (backwardSliceFast root graph))
+                assertBool "an identified field need not fence" (not (graphHasGlobalBarrier graph))
+        check ["CREATE TABLE snap AS SELECT x1.x FROM t AS x1 JOIN u AS x2 ON x1.k=x2.k;"]
+        check ["SELECT t.x INTO snap FROM t JOIN u USING(k);"]
+        check ["CREATE TABLE snap AS SELECT t.x FROM t,u;"]
+        check
+            [ "CREATE VIEW v AS SELECT r.x FROM u AS l LEFT JOIN t AS r ON l.k=r.k;"
+            , "CREATE TABLE snap AS SELECT x FROM v;"
+            ]
+    , testCase "PostgreSQL a qualified join output type is not guessed through positional aliases" $ do
+        let check query = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TYPE mood AS ENUM ('a','c');"
+                            , "CREATE TABLE t(x mood,k INT);"
+                            , "CREATE TABLE u(k INT);"
+                            , "INSERT INTO t VALUES('a',7);"
+                            , "INSERT INTO u VALUES(7);"
+                            , query
+                            , "ALTER TYPE mood RENAME VALUE 'a' TO 'b';"
+                            , "SELECT x::TEXT FROM snap;"
+                            ]
+                assertBool (show query) (IntSet.notMember 7 (backwardSliceFast 8 graph))
+                assertBool "unproved output types do not require a fence" (not (graphHasGlobalBarrier graph))
+        check "CREATE TABLE snap AS SELECT a.x FROM t AS a(k,x) CROSS JOIN u;"
+        check "CREATE TABLE snap AS SELECT a.x::TEXT AS x FROM t AS a JOIN u ON a.k=u.k;"
     , testCase "PostgreSQL a whole source projection keeps known storage types by name" $ do
         let check setup copy = do
                 let sql =

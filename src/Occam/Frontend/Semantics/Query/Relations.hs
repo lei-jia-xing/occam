@@ -3,6 +3,10 @@ module Occam.Frontend.Semantics.Query.Relations (
     addUnmodeledBarriers,
     compositeValueRows,
     duckFieldCandidates,
+    findSource,
+    findUniqueSource,
+    fromSources,
+    fromSourcesMatching,
     hasColumnAliases,
     hasUnmodeledRelation,
     inputReadMode,
@@ -15,6 +19,9 @@ module Occam.Frontend.Semantics.Query.Relations (
     relationVisible,
     relationWholeRow,
     resolveAlias,
+    sourceFromName,
+    tableFactorSource,
+    tableWithJoinsSources,
     visitorColumnReads,
     visitorFieldCandidates,
     visitorReads,
@@ -50,6 +57,9 @@ import Occam.Frontend.AST.Query qualified as AST
 
 import Occam.Frontend.Context (
     AnalysisContext (..),
+    IdentifierClass (..),
+    canonicalIdentText,
+    nameParts,
  )
 
 import Occam.Frontend.Semantics.Pure (
@@ -416,3 +426,76 @@ readsWholeHistory mode = mode `elem` [Core.ReadMySQLTableAccess, Core.ReadMariaD
 -- | Deduplicated user type\/domain names collected from casts and special built-in types.
 visitorTypeNames :: VisitorState -> [Core.Name]
 visitorTypeNames = dedupPreserve . vsTypeNames
+
+-- | Extract a 'TableSource' from a 'AST.TableRef' when it names a physical table.
+tableFactorSource :: AnalysisContext -> AST.TableRef -> Maybe TableSource
+tableFactorSource ctx tr = case locValue (AST.tableRefSource tr) of
+    AST.TableSourceName (L sp name) -> do
+        parts <- nameParts ctx IdentRelation name
+        let aliasTxt =
+                canonicalIdentText ctx IdentRelation . locValue . AST.aliasName . locValue <$> AST.tableRefAlias tr
+        pure
+            TableSource
+                { tsName = name
+                , tsSpan = sp
+                , tsAlias = aliasTxt
+                , tsParts = map Core.identText parts
+                , tsOnly = AST.tableRefOnly tr
+                }
+    _ -> Nothing
+
+-- | Collect all 'TableSource's across a 'AST.TableRef' and its join chain.
+tableWithJoinsSources :: AnalysisContext -> AST.TableRef -> [TableSource]
+tableWithJoinsSources = tableWithMatchingSources (const True)
+
+tableWithMatchingSources ::
+    (AST.TableRef -> Bool) -> AnalysisContext -> AST.TableRef -> [TableSource]
+tableWithMatchingSources accepts ctx tr =
+    here ++ concatMap joinSource (AST.tableRefJoins tr)
+    where
+        here
+            | accepts tr = maybeToList (tableFactorSource ctx tr)
+            | otherwise = []
+        joinSource (L _ j) = case AST.joinTarget j of
+            AST.JoinTargetTable (L _ jtr) -> tableWithMatchingSources accepts ctx jtr
+            AST.JoinTargetArray _ -> []
+
+-- | Collect all 'TableSource's in a 'AST.FromClause'.
+fromSources :: AnalysisContext -> AST.FromClause -> [TableSource]
+fromSources = fromSourcesMatching (const True)
+
+-- | Collect physical factors without interpreting rejected factors' outputs.
+fromSourcesMatching :: (AST.TableRef -> Bool) -> AnalysisContext -> AST.FromClause -> [TableSource]
+fromSourcesMatching accepts ctx (AST.FromClause refs) =
+    concatMap (tableWithMatchingSources accepts ctx . locValue) refs
+
+-- | Build an unaliased 'TableSource' directly from an 'AST.Name'.
+sourceFromName :: AnalysisContext -> ByteSpan -> AST.Name -> Maybe TableSource
+sourceFromName ctx sp name = do
+    parts <- nameParts ctx IdentRelation name
+    pure (TableSource name sp Nothing (map Core.identText parts) False)
+
+-- | Resolve a target name against physical factors, preferring aliases.
+findSource :: AnalysisContext -> AST.Name -> [TableSource] -> Maybe TableSource
+findSource ctx name = listToMaybe . matchingSources ctx name
+
+-- | A stored output cannot infer its type from ambiguous source matches.
+findUniqueSource :: AnalysisContext -> AST.Name -> [TableSource] -> Maybe TableSource
+findUniqueSource ctx name sources = case matchingSources ctx name sources of
+    [source] -> Just source
+    _ -> Nothing
+
+matchingSources :: AnalysisContext -> AST.Name -> [TableSource] -> [TableSource]
+matchingSources ctx name sources = case map Core.identText <$> nameParts ctx IdentRelation name of
+    Just [single]
+        | matches <- filter ((== Just single) . tsAlias) sources
+        , not (null matches) ->
+            matches
+        | otherwise ->
+            filter
+                (\source -> unaliased source && listToMaybe (reverse (tsParts source)) == Just single)
+                sources
+    Just parts -> filter (\source -> unaliased source && tsParts source == parts) sources
+    Nothing -> []
+    where
+        unaliased = isNothing . tsAlias

@@ -138,7 +138,8 @@ queryOutputColumns :: AnalysisContext -> AST.Query -> Maybe [Core.Ident]
 queryOutputColumns ctx = queryBodyOutputColumns ctx . locValue . AST.queryBody
 
 {- | Preserve storage type candidates from explicit outer casts and
-direct projections of one physical input. An inner expression or a set
+direct projections of physical inputs. With several inputs, only a unique
+qualified source supplies a column type. An inner expression or a set
 operation can choose a different type; a CTE name is not a catalog source.
 -}
 queryOutputTypeBindings ::
@@ -180,7 +181,7 @@ queryTypeProjection ctx
         outputCast (AST.ExprCast _ _ (L _ ty)) = map Core.QueryCastType (typeNameCoreRefs ctx ty)
         outputCast _ = []
         outputColumns sc =
-            fromMaybe (const Nothing) $ do
+            fromMaybe (qualifiedOutput sc) $ do
                 AST.FromClause [L _ tr] <- AST.selectFrom sc
                 guard (isPlainTableRef tr && null (AST.tableRefJoins tr))
                 AST.TableSourceName (L _ named) <- pure (locValue (AST.tableRefSource tr))
@@ -194,6 +195,18 @@ queryTypeProjection ctx
                     Nothing -> do
                         (_, base) <- unsnoc parts
                         pure (project ref [parts, [base]] base)
+        qualifiedOutput sc =
+            let directSource tr = isPlainTableRef tr && not (hasColumnAliases tr)
+                sources = maybe [] (fromSourcesMatching directSource ctx) (AST.selectFrom sc)
+             in projectQualified sources
+        projectQualified sources (AST.ExprParen (L _ expr)) = projectQualified sources expr
+        projectQualified sources (AST.ExprColumn (L _ (AST.Name parts))) = do
+            (prefix, L _ col) <- unsnoc parts
+            guard (not (null prefix))
+            source <- findUniqueSource ctx (AST.Name prefix) sources
+            ref <- relationRef ctx (tsName source)
+            pure (Core.QueryColumnType (Core.SourceColumn ref (canonicalIdent ctx IdentColumn col)))
+        projectQualified _ _ = Nothing
         project ref qualifiers alias (AST.ExprParen (L _ expr)) = project ref qualifiers alias expr
         project ref _ _ AST.ExprStar = Just (Core.QueryWholeColumnTypes ref)
         project ref qualifiers _ (AST.ExprQualifiedStar (L _ named)) = do
