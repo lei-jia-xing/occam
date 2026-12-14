@@ -471,6 +471,8 @@ attachDetachLink getLinks setLinks sid link isAttach = do
                             (insertRelation parentKey parent1 currentCatalog)
                  in current1 {evalCatalog = catalog1}
     case pairs of
+        []
+            | Just PostgreSQLPublic <- sessDefaultRelationSchema session -> modify' ambiguousMutation
         _ : _ : _ -> modify' ambiguousMutation
         _ -> Foldable.traverse_ step pairs
 

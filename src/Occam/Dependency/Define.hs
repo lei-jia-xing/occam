@@ -500,7 +500,13 @@ processDefineTable sid definition =
             existing = lookupRelation catalog key
             likeReads = tableLikeReads definition
             evalReads = foldl' processRead incoming (tableSources definition ++ likeReads)
+            unknownParent ref = case resolvePostgresRelationAtDefinition session catalog ref of
+                [_] -> False
+                _ -> True
             incoming
+                | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+                , any unknownParent (maybeToList (tablePartitionParent definition) ++ tableInheritParents definition) =
+                    ambiguousMutation eval
                 | creationCollision
                     RelationObject
                     session

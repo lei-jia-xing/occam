@@ -431,6 +431,81 @@ checks =
         check
             " PARTITION BY RANGE(k)"
             ["CREATE TABLE s.c(k INT);", "ALTER TABLE p ATTACH PARTITION s.c FOR VALUES FROM (0) TO (100);"]
+    , testCase "PostgreSQL parent drops release the names of removed descendants" $ do
+        let check parent child dropParent = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ parent
+                            , child
+                            , "INSERT INTO c VALUES(7);"
+                            , "CREATE TABLE history AS SELECT k FROM p;"
+                            , dropParent
+                            , "CREATE TABLE c(k INT);"
+                            , "INSERT INTO c VALUES(17);"
+                            , "SELECT history.k, c.k AS current FROM history, c;"
+                            ]
+                assertBool (show (child, dropParent)) (IntSet.member 5 (backwardSliceFast 8 graph))
+                assertBool "owned or cascaded removal is modeled" (not (graphHasGlobalBarrier graph))
+        check
+            "CREATE TABLE p(k INT) PARTITION BY RANGE(k);"
+            "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (100);"
+            "DROP TABLE p;"
+        check
+            "CREATE TABLE p(k INT) PARTITION BY RANGE(k);"
+            "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (100);"
+            "DROP TABLE p CASCADE;"
+        check "CREATE TABLE p(k INT);" "CREATE TABLE c() INHERITS (p);" "DROP TABLE p CASCADE;"
+    , testCase "PostgreSQL cascading child removal releases a copied index name" $ do
+        let check snapshot expected = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TABLE p(k INT) PARTITION BY RANGE(k);"
+                            , "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (100);"
+                            , "CREATE UNIQUE INDEX ix ON c(k);"
+                            , "INSERT INTO c VALUES (7);"
+                            , snapshot
+                            , "DROP TABLE p;"
+                            , "CREATE TABLE d(k INT);"
+                            , "CREATE UNIQUE INDEX ix ON d(k);"
+                            , "SELECT h.k,d.k FROM h,d;"
+                            ]
+                assertEqual (show snapshot) expected (IntSet.member 6 (backwardSliceFast 9 graph))
+        check "CREATE TABLE h AS SELECT k FROM c;" True
+        check "CREATE TABLE h AS SELECT 7 AS k;" False
+    , testCase "PostgreSQL blocked parent drops preserve their dependency error" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE p(k INT) PARTITION BY RANGE(k);"
+                    , "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (100);"
+                    , "CREATE VIEW v AS SELECT k FROM c;"
+                    , "DROP TABLE p;"
+                    , "SELECT 42;"
+                    ]
+        assertBool "a view on an owned partition blocks the parent drop" (graphHasGlobalBarrier graph)
+    , testCase "PostgreSQL untracked hierarchy parents stay conservative" $ do
+        let check statements = do
+                graph <- analyze PostgreSQL (BSC.unlines (statements ++ ["SELECT 42;"]))
+                assertBool (show statements) (graphHasGlobalBarrier graph)
+        check ["CREATE TABLE c() INHERITS (external.p);"]
+        check ["CREATE TABLE c(k INT);", "ALTER TABLE c INHERIT external.p;"]
+        check ["CREATE TABLE c PARTITION OF external.p FOR VALUES FROM (0) TO (100);"]
+        check
+            [ "CREATE TABLE c(k INT);"
+            , "ALTER TABLE external.p ATTACH PARTITION c FOR VALUES FROM (0) TO (100);"
+            ]
+    , testCase "PostgreSQL keeps atomic multi-table hierarchy drops conservative" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE p(k INT);"
+                    , "CREATE TABLE c() INHERITS (p);"
+                    , "DROP TABLE p, c;"
+                    , "SELECT 42;"
+                    ]
+        assertBool "sequential restriction checks cannot decide this drop" (graphHasGlobalBarrier graph)
     , testCase "PostgreSQL restrictive relation drops retain bound-view releases" $ do
         let check stmt postdrop needsRelease = do
                 let sql =
