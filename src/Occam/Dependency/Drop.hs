@@ -49,7 +49,6 @@ import Occam.Core.Semantics (
     BarrierScope (GlobalScope),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic),
     ScopedBarrier (..),
-    ViewSourceBinding (BindViewRelations),
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
@@ -121,7 +120,7 @@ import Occam.Dependency.State (
     RelationState (..),
     SequenceKey (..),
     SequenceState (..),
-    SessionState (sessDefaultRelationSchema, sessForeignKeyChecks, sessViewSourceBinding),
+    SessionState (sessDefaultRelationSchema, sessForeignKeyChecks),
     StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
@@ -1013,7 +1012,7 @@ removeRelationCascade session mode = go Set.empty
             where
                 seen' = Set.insert currentKey seen
                 dependentViews
-                    | sessViewSourceBinding session == BindViewRelations = dependentViewKeys session catalog currentKey
+                    | viewSourcesBound session ViewRelation = dependentViewKeys session catalog currentKey
                     | otherwise = []
                 -- With FOREIGN_KEY_CHECKS=0 InnoDB permits dropping the
                 -- parent, but the child still owns its key. A compatible

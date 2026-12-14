@@ -88,6 +88,26 @@ checks =
             "Child query does not depend on parent deletion without cascade"
             (not (has (StatementId 3) childQueryDeps))
         assertBool "Child query depends on child definition" (has (StatementId 2) childQueryDeps)
+    , testCase "DROP COLUMN CASCADE preserves name-based views across column replacement" $ do
+        let check dialect = do
+                graph <-
+                    analyze dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT, j INT);"
+                            , "INSERT INTO t VALUES(1, 2);"
+                            , "CREATE VIEW v AS SELECT k FROM t;"
+                            , "CREATE VIEW w AS SELECT k FROM v;"
+                            , "ALTER TABLE t DROP COLUMN k CASCADE;"
+                            , "ALTER TABLE t ADD COLUMN k INT DEFAULT 91;"
+                            , "UPDATE t SET k=96;"
+                            , "UPDATE t SET j=17;"
+                            , "SELECT k FROM w;"
+                            ]
+                let kept = backwardSliceFast 9 graph
+                assertBool
+                    (show (dialect, kept))
+                    (all (`IntSet.member` kept) [1 .. 7] && IntSet.notMember 8 kept)
+        mapM_ check [DuckDB, MySQL, MariaDB]
     , testCase "DROP COLUMN CASCADE drops views that read the column" $ do
         let sql =
                 BSC.unlines
