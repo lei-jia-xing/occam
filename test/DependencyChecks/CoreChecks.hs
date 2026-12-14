@@ -419,6 +419,38 @@ checks =
         assertBool
             "the earlier DROP kept the UPDATE in place"
             (has (StatementId 4) (backwardSlice (StatementId 6) released))
+    , testCase "DuckDB table materialization preserves the delivered row order" $ do
+        let setup =
+                [ "CREATE TABLE t(id INT PRIMARY KEY,a INT,spare INT);"
+                , "INSERT INTO t VALUES(1,7,0),(2,8,0);"
+                , "UPDATE t SET id=20 WHERE id=1;"
+                , "UPDATE t SET spare=42;"
+                ]
+            check body expected = do
+                let stmts = setup ++ body ++ ["SELECT rowid,a FROM snap ORDER BY rowid;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show body) expected (has (StatementId 3) deps)
+                assertBool "the source's spare payload is still removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check ["CREATE TABLE snap AS SELECT a FROM t;"] True
+        check ["CREATE TEMP TABLE snap AS WITH v AS (SELECT a FROM t) SELECT a FROM v;"] True
+        check ["CREATE TABLE snap(a INT);", "INSERT INTO snap SELECT a FROM t;"] True
+        check
+            [ "CREATE VIEW v AS SELECT a FROM t;"
+            , "CREATE TABLE snap(a INT);"
+            , "INSERT INTO snap SELECT a FROM v;"
+            ]
+            True
+        check ["CREATE TABLE snap AS SELECT a FROM t ORDER BY a;"] False
+        check ["CREATE TABLE snap(a INT);", "INSERT INTO snap SELECT COUNT(a) FROM t;"] False
+        check
+            [ "CREATE TABLE snap(a INT);"
+            , "INSERT INTO snap VALUES(99);"
+            , "CREATE TABLE IF NOT EXISTS snap AS SELECT a FROM t;"
+            ]
+            False
+        check ["CREATE TABLE IF NOT EXISTS snap AS SELECT a FROM t;"] True
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines

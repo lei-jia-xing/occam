@@ -647,7 +647,21 @@ processDefineTable sid definition =
             key = definedTableKey session definition
             existing = lookupRelation catalog key
             likeReads = tableLikeReads definition
-            evalReads = foldl' processRead incoming (tableSources definition ++ likeReads)
+            sourceReads
+                | Just DuckDBMain <- sessDefaultRelationSchema session
+                , tableIfNotExists definition
+                , tableFromQuery definition
+                , Just old <- existing
+                , isJust (relDefinition old) =
+                    -- DuckDB binds the source of a skipped CTAS, but
+                    -- does not materialize its rows. Keep its usual
+                    -- dependencies without requiring their scan order.
+                    map withoutScanOrder (tableSources definition)
+                | otherwise = tableSources definition
+            withoutScanOrder readFact
+                | readMode readFact == ReadScanOrder = readFact {readMode = ReadData}
+                | otherwise = readFact
+            evalReads = foldl' processRead incoming (sourceReads ++ likeReads)
             unknownParent ref = case resolvePostgresRelationAtDefinition session catalog ref of
                 [_] -> False
                 _ -> True
