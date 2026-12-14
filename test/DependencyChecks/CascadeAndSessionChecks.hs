@@ -271,6 +271,51 @@ checks =
         assertBool
             "view read follows the unresolved source to its later definition"
             (has (StatementId 2) viewReadDeps)
+    , testCase "Recreating an external schema retains its release, not unrelated drops" $ do
+        let check release dialect = do
+                let sql =
+                        BSC.unlines
+                            [ "DROP SCHEMA IF EXISTS spare;"
+                            , release
+                            , "CREATE SCHEMA s;"
+                            , "CREATE TABLE s.t(k INT);"
+                            , "SELECT k FROM s.t;"
+                            ]
+                graph <- analyzeParsed dialect sql
+                assertEqual "required release only" [2, 3, 4, 5] (IntSet.toList (backwardSliceFast 5 graph))
+        mapM_ (check "DROP SCHEMA s;") [PostgreSQL, DuckDB, MySQL, MariaDB]
+        mapM_ (check "DROP SCHEMA s CASCADE;") [PostgreSQL, DuckDB]
+    , testCase "PostgreSQL a repeated conditional schema drop keeps the first cascade" $ do
+        let sql =
+                BSC.unlines
+                    [ "CREATE SCHEMA sink;"
+                    , "CREATE TABLE public.t(k INT);"
+                    , "CREATE TABLE sink.copy AS SELECT k FROM public.t;"
+                    , "DROP SCHEMA public CASCADE;"
+                    , "DROP SCHEMA IF EXISTS public;"
+                    , "CREATE SCHEMA public;"
+                    , "CREATE TABLE public.t(k INT);"
+                    , "SELECT * FROM public.t, sink.copy;"
+                    ]
+        graph <- analyzeParsed PostgreSQL sql
+        assertBool "release survives a skipped DROP" (IntSet.member 4 (backwardSliceFast 8 graph))
+    , testCase "PostgreSQL skipped schema depends on the DROP that removed it" $ do
+        let check prefix = do
+                let sql =
+                        prefix
+                            ++ [ "DROP SCHEMA s CASCADE;"
+                               , "CREATE TABLE t(k INT);"
+                               , "INSERT INTO t VALUES(7);"
+                               , "SELECT k FROM public.t;"
+                               ]
+                graph <- analyzeParsed PostgreSQL (BSC.unlines sql)
+                assertBool
+                    "retain skipped schema release"
+                    (IntSet.member (length prefix + 1) (backwardSliceFast (length sql) graph))
+        check ["SET search_path TO s,public;"]
+        check ["CREATE SCHEMA s;", "SET search_path TO s,public;"]
+        check ["CREATE SCHEMA s;", "SET search_path TO missing,s,public;"]
+        check ["CREATE SCHEMA s;", "SET search_path TO \"$user\",public;"]
     , testCase "MySQL DROP SCHEMA cascades through its contents" $ do
         let sql =
                 BSC.unlines

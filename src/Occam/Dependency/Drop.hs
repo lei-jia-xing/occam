@@ -886,7 +886,13 @@ dropSchema sid mode name =
             -- Schema names are not resolved through search_path.
             key = canonicalSchemaName session name
             contents = schemaContents catalog key
-            schemaDeps = maybe Set.empty definitionStateDeps (Map.lookup key (catalogSchemas catalog))
+            -- A second conditional DROP must retain the earlier release that
+            -- made it harmless (notably RESTRICT following CASCADE).
+            schemaDeps =
+                maybe
+                    (ownedReleaseDeps session catalog (OwnedSchema key))
+                    definitionStateDeps
+                    (Map.lookup key (catalogSchemas catalog))
             -- The snapshot also lists the schema itself so a cascade can
             -- release it. Only strict descendants count against RESTRICT.
             emptySchema = schemaContentsEmpty (contents {contentsSchemas = filter (/= key) (contentsSchemas contents)})
@@ -906,8 +912,7 @@ dropSchema sid mode name =
                      in Foldable.foldl' (flip (markResolutionChange session sid)) released (contentsRelations contents)
                 DropRestrict
                     -- A non-empty schema makes the server reject the drop, so the catalog must stay unchanged.
-                    | emptySchema
-                    , Map.member key (catalogSchemas catalog) ->
+                    | emptySchema ->
                         recordOwnedRelease
                             sid
                             (OwnedSchema key)
@@ -1045,11 +1050,9 @@ schemaContents catalog schema =
             | name <- Map.keys (catalogStatistics catalog)
             , schemaContains schema name
             ]
-        , contentsSchemas =
-            [ name
-            | name <- Map.keys (catalogSchemas catalog)
-            , name == schema || schemaContains schema name
-            ]
+        , -- The target can be an engine-provided or external schema.
+          -- Its name is released even without a CREATE in this script.
+          contentsSchemas = schema : filter (schemaContains schema) (Map.keys (catalogSchemas catalog))
         }
 
 -- | True when a schema-contents snapshot contains no tracked objects.
