@@ -100,6 +100,7 @@ import Occam.Frontend.Semantics.Expr (
     hasSQLiteBareAggregateRow,
     hasUnknownSQLiteKeyCollation,
     isBinaryTextCollation,
+    isExpandingProjection,
     orderStars,
     outerCollation,
     projectionStar,
@@ -804,6 +805,7 @@ selectScanOrderInputs ctx query =
                 mark sc
                     | orderSensitiveDistinctOn sc
                         || collatedDistinct sc outputs
+                        || collatedGrouping sc outputs
                         || bareAggregate sc outputs
                         || orderObservingCall sc outputs =
                         [sp]
@@ -822,10 +824,44 @@ selectScanOrderInputs ctx query =
                 collatedDistinct sc outputs
                     | dialect `elem` [SQLite, DuckDB]
                     , AST.SelectDistinct <- AST.selectQuantifier sc =
-                        let keys = mapMaybe collatedColumn outputs
-                            binaryKeys = Set.fromList [name | (name, True) <- keys]
-                         in any (\(name, binary) -> not binary && Set.notMember name binaryKeys) keys
+                        collatedKeysCanChooseSpelling outputs
                     | otherwise = False
+                collatedGrouping sc outputs
+                    | dialect `elem` [SQLite, DuckDB]
+                    , Just (L _ grouping) <- AST.selectGrouping sc
+                    , not (AST.groupByHasModifiers grouping) =
+                        case AST.groupByKeys grouping of
+                            AST.GroupByAllProjection ->
+                                dialect == DuckDB && collatedKeysCanChooseSpelling outputs
+                            AST.GroupByExpressions _ [L _ item] ->
+                                maybe False (collatedGroupKey outputs) (singleGroupExpr item)
+                            _ -> False
+                    | otherwise = False
+                -- Projection ordinals and a written column expression have
+                -- direct evidence. A bare name may bind to an input instead
+                -- of an output alias; do not resolve that choice here.
+                collatedGroupKey outputs key
+                    | Just pos <- simpleProjectionOrdinal key
+                    , pos <= toInteger (length outputs)
+                    , (earlier, projected : _) <- splitAt (fromInteger pos - 1) outputs =
+                        not (any (isExpandingProjection dialect) earlier)
+                            && case collatedColumn projected of
+                                Just (_, False) -> True
+                                _ -> False
+                    | Just (name, False) <- collatedColumn key =
+                        any ((== Just name) . projectedColumn) outputs
+                    | otherwise = False
+                projectedColumn expr
+                    | Just (name, _) <- collatedColumn expr = Just name
+                    | dialect == SQLite = columnName expr
+                    | otherwise = Nothing
+                singleGroupExpr (AST.GroupByExpr (L _ expr)) = Just expr
+                singleGroupExpr (AST.GroupByParens [L _ item]) = singleGroupExpr item
+                singleGroupExpr _ = Nothing
+                collatedKeysCanChooseSpelling outputs =
+                    let keys = mapMaybe collatedColumn outputs
+                        binaryKeys = Set.fromList [name | (name, True) <- keys]
+                     in any (\(name, binary) -> not binary && Set.notMember name binaryKeys) keys
                 collatedColumn expr = do
                     (L _ value, collation) <- outerCollation expr
                     name <- columnName value

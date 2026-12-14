@@ -12,6 +12,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     selectItemNonStarExpr,
     selectOutputColumns,
     simpleOrderLeavesPayload,
+    simpleProjectionOrdinal,
     updateVisitorReads,
 ) where
 
@@ -114,23 +115,28 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
                 -- A coarser comparator does not cover the raw output
                 -- value, even when computed from the same column.
                 if isBinaryTextCollation ctx collation then cover input else Just []
-            | otherwise = case expr of
-                AST.ExprLiteral (AST.Literal LitNumber raw)
-                    | Just (pos, rest) <- BSC.readInteger raw
-                    , BSC.null rest
-                    , 1 <= pos
-                    , pos <= toInteger (length slots) ->
-                        Just [pos]
-                _ -> do
-                    name <- bareColumn expr
-                    pure $ case lookup name outSlots of
-                        Just pos -> [pos]
-                        Nothing -> [pos | (pos, (input, _)) <- slots, input == name]
+            | Just pos <- simpleProjectionOrdinal expr
+            , pos <= toInteger (length slots) =
+                Just [pos]
+            | otherwise = do
+                name <- bareColumn expr
+                pure $ case lookup name outSlots of
+                    Just pos -> [pos]
+                    Nothing -> [pos | (pos, (input, _)) <- slots, input == name]
     used <- Set.fromList . concat <$> traverse cover keys
     pure (any ((`Set.notMember` used) . fst) slots)
     where
         bareColumn (AST.ExprColumn (L _ (AST.Name [L _ name]))) = Just (canonicalIdent ctx IdentColumn name)
         bareColumn _ = Nothing
+
+-- | Parse just an integer projection position, not a general constant expression.
+simpleProjectionOrdinal :: AST.Expr -> Maybe Integer
+simpleProjectionOrdinal (AST.ExprLiteral (AST.Literal LitNumber raw))
+    | Just (pos, rest) <- BSC.readInteger raw
+    , BSC.null rest
+    , 1 <= pos =
+        Just pos
+simpleProjectionOrdinal _ = Nothing
 
 -- | Closed-world output columns of a single @SELECT@ projection, or 'Nothing' on wildcards/expressions without alias.
 selectOutputColumns :: AnalysisContext -> AST.SelectCore -> Maybe [Core.Ident]
