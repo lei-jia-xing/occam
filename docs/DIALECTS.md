@@ -59,8 +59,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   collectors and supported DuckDB first/last or arg-min/arg-max selectors
   can expose the input sequence. A sort inside the aggregate can leave
   peers, and a sort on the result does not order the aggregate input.
-  Plain collectors of identical scalar arguments do not need the scan
-  order. See [SQLite's aggregate functions](https://sqlite.org/lang_aggfunc.html)
+  DuckDB's top-level PIVOT USING applies the same rule to its aggregates.
+  Without a written GROUP BY, PIVOT can group by other source columns;
+  UNPIVOT can pass them through. Preserve those source reads, without
+  broadening explicit GROUP BY. Plain collectors of identical scalar
+  arguments do not need the scan order. See [SQLite's aggregate functions](https://sqlite.org/lang_aggfunc.html)
   and [DuckDB's aggregate functions](https://duckdb.org/docs/stable/sql/functions/aggregates).
 - **Matching source order in DuckDB 2.0.1**: a tie in ASOF can change
   which right-hand row is returned. UPDATE FROM and repeated matched

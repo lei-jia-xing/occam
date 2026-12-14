@@ -631,10 +631,23 @@ visitAlter alt = case AST.alterObject alt of
 
 visitPivot :: AST.PivotStmt -> VisitM ()
 visitPivot piv = do
-    visitTableRef (locValue (AST.pivotSource piv))
+    ctx <- gets vsContext
+    let source = AST.pivotSource piv
+        usingExprs = map (AST.selectItemExpr . locValue) (AST.pivotUsing piv)
+    visitTableRef (locValue source)
+    -- Columns not mentioned by the pivot clauses can still be
+    -- implicit grouping keys or unpivot passthrough outputs.
+    when (ctxDialect ctx == DuckDB && (AST.pivotIsUnpivot piv || null (AST.pivotGroupBy piv))) $
+        recordStars ctx [StarAll]
+    when
+        ( ctxDialect ctx == DuckDB
+            && not (AST.pivotIsUnpivot piv)
+            && any (hasInputOrderObservingCall ctx . locValue) usingExprs
+        )
+        $ recordScanOrderInputs [locSpan source]
     traverse_ visitLocatedExpr (AST.pivotOn piv)
     traverse_ visitLocatedExpr (AST.pivotIn piv)
-    traverse_ (visitLocatedExpr . AST.selectItemExpr . locValue) (AST.pivotUsing piv)
+    traverse_ visitLocatedExpr usingExprs
     traverse_ visitLocatedExpr (AST.pivotGroupBy piv)
 
 visitSet :: AST.SetStmt -> VisitM ()
