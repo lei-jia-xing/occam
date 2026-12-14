@@ -23,6 +23,7 @@ module Occam.Dependency.Query (
     coupledWriteColumns,
     storedWriteColumns,
     possibleRowidAliases,
+    sqlitePhysicalKeyColumns,
     constraintColumnsOf,
     referencedParentColumns,
     relationIndexDeps,
@@ -90,6 +91,7 @@ import Occam.Core.Schema (
     ReadMode (..),
     RelationKind (..),
     SourceColumn (..),
+    SqliteRowLayout (..),
     UpdateScope (..),
     ViewColumnLineage (..),
     WriteKind (..),
@@ -566,16 +568,28 @@ group, not a rewrite of the SET names seen by UPDATE OF triggers.
 possibleRowidAliases :: SessionState -> Catalog -> RelationState -> Set Ident
 possibleRowidAliases session catalog relation
     | Just SQLiteMain <- sessDefaultRelationSchema session =
-        sqliteRowidNames relation `Set.union` primaryColumns
+        sqliteRowidNames relation `Set.union` Set.fromList [col | [col] <- primaryKeys catalog relation]
     | otherwise = Set.empty
+
+{- | Updates of a known SQLite storage key can move a row even when its
+other values and the row count are unchanged.
+-}
+sqlitePhysicalKeyColumns :: Catalog -> RelationState -> Set Ident
+sqlitePhysicalKeyColumns catalog relation = case relSqliteRowLayout relation of
+    Just SqliteRowidTable -> sqliteRowidNames relation
+    Just SqliteRowidAliasTable -> sqliteRowidNames relation `Set.union` keyColumns
+    Just SqliteWithoutRowidTable -> keyColumns
+    Nothing -> Set.empty
     where
-        primaryColumns =
-            Set.fromList
-                [ col
-                | constraintKey <- Set.toList (relConstraints relation)
-                , Just state <- [Map.lookup constraintKey (catalogConstraints catalog)]
-                , PrimaryKeyConstraint _ [col] <- [constraintValue state]
-                ]
+        keyColumns = Set.fromList (concat (primaryKeys catalog relation))
+
+primaryKeys :: Catalog -> RelationState -> [[Ident]]
+primaryKeys catalog relation =
+    [ keys
+    | constraintKey <- Set.toList (relConstraints relation)
+    , Just state <- [Map.lookup constraintKey (catalogConstraints catalog)]
+    , PrimaryKeyConstraint _ keys <- [constraintValue state]
+    ]
 
 -- Declared columns hide the corresponding implicit SQLite rowid names.
 sqliteRowidNames :: RelationState -> Set Ident
@@ -1020,6 +1034,10 @@ relationReadDepsIn parent session catalog key mode columns only =
                 sourceMode
                     | currentMode == ReadSchema && viewSourcesBound session (relKind relation) = ReadSchema
                     | currentMode == ReadPositionalInput = ReadPositionalInput
+                    | currentMode == ReadSQLiteLimitedRows = ReadSQLiteLimitedRows
+                    | currentMode == ReadData
+                    , any ((== ReadSQLiteLimitedRows) . readMode) (relSourceReads relation) =
+                        ReadSQLiteLimitedRows
                     | otherwise = ReadData
                 viewCols
                     | currentMode == ReadPositionalInput = Nothing
@@ -1053,14 +1071,17 @@ readModeDataDeps session catalog current relation mode cols = case mode of
          in columnWritesFor
                 relation
                 (coupledWriteColumns session catalog current (Set.toList (Set.unions (Map.elems inputs))))
-    ReadData -> case cols of
-        Nothing -> allData
-        Just cs
-            | Set.null cs -> relDataWrites relation
-            | otherwise ->
-                relDataWrites relation
-                    `Set.union` relationColumnWriteDeps session catalog current relation (Set.toList cs)
+    ReadSQLiteLimitedRows ->
+        projectedData `Set.union` columnWritesFor relation (sqlitePhysicalKeyColumns catalog relation)
+    ReadData -> projectedData
     where
+        projectedData = case cols of
+            Nothing -> allData
+            Just cs
+                | Set.null cs -> relDataWrites relation
+                | otherwise ->
+                    relDataWrites relation
+                        `Set.union` relationColumnWriteDeps session catalog current relation (Set.toList cs)
         allData = relDataWrites relation `Set.union` Set.unions (Map.elems (relColumnWrites relation))
 
 {- | An implicit conflict arbiter can observe any existing unique entry,

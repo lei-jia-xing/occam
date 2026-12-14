@@ -55,6 +55,7 @@ import Data.List.NonEmpty (NonEmpty)
 import Data.Maybe (
     fromMaybe,
     isJust,
+    isNothing,
     listToMaybe,
  )
 
@@ -663,9 +664,15 @@ visitQuery q = do
     when (nested == 0) (recordTableCommands (locSpan (AST.queryBody q)) (locValue (AST.queryBody q)))
     traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.queryWith q))
     visitQueryBody (locValue (AST.queryBody q))
-    when (nested == 0) do
-        ctx <- gets vsContext
+    ctx <- gets vsContext
+    when (nested == 0) $
         recordStars ctx (orderStars (ctxDialect ctx) q)
+    when
+        ( ctxDialect ctx == SQLite
+            && isNothing (AST.queryOrderBy q)
+            && not (null (AST.queryLimitExpressions q))
+        )
+        $ modify' (\s -> s {vsSQLiteLimitedInputs = locSpan (AST.queryBody q) : vsSQLiteLimitedInputs s})
     traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
     -- The native parser normalizes the disabled-mode sort key to lowercase.
     -- No session value is assumed: keep this read as well as the projection.

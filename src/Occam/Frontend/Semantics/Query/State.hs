@@ -76,6 +76,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsDuckDBTableSample = False
         , vsCteCopyTo = False
         , vsPositionalInputs = []
+        , vsSQLiteLimitedInputs = []
         , vsMySQLTableAccess = []
         , vsMariaDBSystemTime = []
         , vsHasFunction = False

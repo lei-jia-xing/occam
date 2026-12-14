@@ -213,6 +213,7 @@ readFactJson r =
             ReadSchema -> "schema"
             ReadRowCount -> "row_count"
             ReadRowExistence -> "row_existence"
+            ReadSQLiteLimitedRows -> "sqlite_limited_rows"
             ReadPositionalInput -> "positional_input"
             ReadMySQLTableAccess -> "mysql_table_access"
             ReadMariaDBSystemTime -> "mariadb_system_time"

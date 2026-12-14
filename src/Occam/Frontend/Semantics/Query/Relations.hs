@@ -387,7 +387,11 @@ MySQL table modifiers can also bind a partition or index during definition.
 visitorViewSources :: VisitorState -> [ByteSpan] -> [Core.ReadFact]
 visitorViewSources st excluded =
     [ if Core.readMode r
-        `elem` [Core.ReadPositionalInput, Core.ReadMySQLTableAccess, Core.ReadMariaDBSystemTime]
+        `elem` [ Core.ReadPositionalInput
+               , Core.ReadSQLiteLimitedRows
+               , Core.ReadMySQLTableAccess
+               , Core.ReadMariaDBSystemTime
+               ]
         then r
         else r {Core.readMode = Core.ReadSchema}
     | r <- visitorReads st excluded Core.ReadData
@@ -413,11 +417,13 @@ inputReadMode st mode = pick
     where
         temporal = withinHistoryInputs (vsMariaDBSystemTime st) st
         positional = withinHistoryInputs (vsPositionalInputs st) st
+        sqliteLimited = withinHistoryInputs (vsSQLiteLimitedInputs st) st
         pick usage
             | mode == Core.ReadSchema = mode
             | temporal usage = Core.ReadMariaDBSystemTime
             | relSpan usage `elem` vsMySQLTableAccess st = Core.ReadMySQLTableAccess
             | positional usage = Core.ReadPositionalInput
+            | mode == Core.ReadData && sqliteLimited usage = Core.ReadSQLiteLimitedRows
             | otherwise = mode
 
 readsWholeHistory :: Core.ReadMode -> Bool

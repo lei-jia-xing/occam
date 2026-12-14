@@ -241,6 +241,71 @@ checks =
         check ["CREATE TABLE \"d\\0061t\"(k INT);", "SELECT k FROM \"d\\0061t\";"]
         check ["CREATE TABLE U&\"dat\"(k INT);", "SELECT k FROM dat;"]
         check ["SELECT U&'d\\0061t' AS x;"]
+    , testCase "SQLite storage key moves affect data reads but not COUNT(*)" $ do
+        let check setup update expected = do
+                graph <-
+                    analyzeParsed SQLite $
+                        BSC.unlines (setup ++ [update, "SELECT a FROM t LIMIT 1;", "SELECT COUNT(*) FROM t;"])
+                let dataDeps = backwardSlice (StatementId 4) graph
+                    countDeps = backwardSlice (StatementId 5) graph
+                assertEqual (BSC.unpack update) expected (has (StatementId 3) dataDeps)
+                assertBool "a storage key move does not change the count" (not (has (StatementId 3) countDeps))
+                assertBool "no global barrier is needed" (not (graphHasGlobalBarrier graph))
+        check
+            ["CREATE TABLE t(a INT);", "INSERT INTO t VALUES(1),(2);"]
+            "UPDATE t SET rowid=10 WHERE rowid=1;"
+            True
+        check
+            ["CREATE TABLE t(rowid INT, a INT);", "INSERT INTO t VALUES(1,1),(2,2);"]
+            "UPDATE t SET rowid=10 WHERE rowid=1;"
+            False
+        check
+            ["CREATE TABLE t(rowid INT, a INT);", "INSERT INTO t VALUES(1,1),(2,2);"]
+            "UPDATE t SET oid=10 WHERE oid=1;"
+            True
+        check
+            ["CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);", "INSERT INTO t VALUES(1,1),(2,2);"]
+            "UPDATE t SET id=10 WHERE id=1;"
+            True
+        check
+            ["CREATE TABLE t(id INTEGER PRIMARY KEY DESC, a INT);", "INSERT INTO t VALUES(1,1),(2,2);"]
+            "UPDATE t SET id=10 WHERE id=1;"
+            False
+        check
+            ["CREATE TABLE t(id INTEGER, a INT, PRIMARY KEY(id DESC));", "INSERT INTO t VALUES(1,1),(2,2);"]
+            "UPDATE t SET id=10 WHERE id=1;"
+            True
+        check
+            ["CREATE TABLE t(id TEXT PRIMARY KEY, a INT);", "INSERT INTO t VALUES('a',1),('b',2);"]
+            "UPDATE t SET id='z' WHERE id='a';"
+            False
+        check
+            [ "CREATE TABLE t(id INT, n INT, a INT, PRIMARY KEY(id,n)) WITHOUT ROWID;"
+            , "INSERT INTO t VALUES(1,1,1),(2,2,2);"
+            ]
+            "UPDATE t SET id=10 WHERE id=1;"
+            True
+        check
+            ["CREATE TABLE t(id INT, n INT, a INT, PRIMARY KEY(id,n));", "INSERT INTO t VALUES(1,1,1),(2,2,2);"]
+            "UPDATE t SET id=10 WHERE id=1;"
+            False
+    , testCase "unordered SQLite row selection retains the storage key through a view" $ do
+        graph <-
+            analyzeParsed SQLite $
+                BSC.unlines
+                    [ "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, spare INT);"
+                    , "INSERT INTO t VALUES(1,1,0),(2,2,0);"
+                    , "UPDATE t SET id=10 WHERE id=1;"
+                    , "UPDATE t SET spare=42;"
+                    , "CREATE VIEW v AS SELECT a FROM t;"
+                    , "SELECT a FROM v LIMIT 1;"
+                    , "SELECT a FROM v ORDER BY a LIMIT 1;"
+                    ]
+        let unordered = backwardSlice (StatementId 6) graph
+            ordered = backwardSlice (StatementId 7) graph
+        assertBool "the unordered page depends on the storage key" (has (StatementId 3) unordered)
+        assertBool "unrelated payload stays removable" (not (has (StatementId 4) unordered))
+        assertBool "an explicit order uses its own keys" (not (has (StatementId 3) ordered))
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
@@ -1077,6 +1142,7 @@ checks =
                     Nothing
                     False
                     False
+                    Nothing
             index =
                 IndexDef
                     { indexRef = NamedIndex (objectName ["ix_t_id"])
