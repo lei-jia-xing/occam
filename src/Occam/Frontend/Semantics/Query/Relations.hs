@@ -388,7 +388,7 @@ visitorViewSources :: VisitorState -> [ByteSpan] -> [Core.ReadFact]
 visitorViewSources st excluded =
     [ if Core.readMode r
         `elem` [ Core.ReadPositionalInput
-               , Core.ReadSQLiteLimitedRows
+               , Core.ReadScanOrder
                , Core.ReadMySQLTableAccess
                , Core.ReadMariaDBSystemTime
                ]
@@ -417,13 +417,13 @@ inputReadMode st mode = pick
     where
         temporal = withinHistoryInputs (vsMariaDBSystemTime st) st
         positional = withinHistoryInputs (vsPositionalInputs st) st
-        sqliteLimited = withinHistoryInputs (vsSQLiteLimitedInputs st) st
+        scanOrder = withinHistoryInputs (vsScanOrderInputs st) st
         pick usage
             | mode == Core.ReadSchema = mode
             | temporal usage = Core.ReadMariaDBSystemTime
             | relSpan usage `elem` vsMySQLTableAccess st = Core.ReadMySQLTableAccess
             | positional usage = Core.ReadPositionalInput
-            | mode == Core.ReadData && sqliteLimited usage = Core.ReadSQLiteLimitedRows
+            | mode == Core.ReadData && scanOrder usage = Core.ReadScanOrder
             | otherwise = mode
 
 readsWholeHistory :: Core.ReadMode -> Bool

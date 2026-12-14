@@ -459,6 +459,7 @@ applyOnCommit explicit transactionId session catalog
                 relation
                     { relDataWrites = Set.empty
                     , relCardinalityWrites = Set.empty
+                    , relScanOrderWrites = Set.empty
                     , relColumnWrites = Map.empty
                     }
             | otherwise = relation
@@ -598,17 +599,20 @@ restoreRelationMap sid = Map.mergeWithKey restoreBoth restoreDropped restoreCrea
             new
                 { relDataWrites = Set.empty
                 , relCardinalityWrites = Set.empty
+                , relScanOrderWrites = Set.empty
                 , relColumnWrites = Map.empty
                 , relCreationRowsRestoredBy = relCreationRowsRestoredBy new <|> Just sid
                 }
         restoreRows old new
             | relDataWrites old /= relDataWrites new
                 || relCardinalityWrites old /= relCardinalityWrites new
+                || relScanOrderWrites old /= relScanOrderWrites new
                 || relColumnWrites old /= relColumnWrites new =
                 markRestored
                     new
                         { relDataWrites = relDataWrites old
                         , relCardinalityWrites = relCardinalityWrites old
+                        , relScanOrderWrites = relScanOrderWrites old
                         , relColumnWrites = relColumnWrites old
                         }
             | otherwise = new
@@ -617,6 +621,7 @@ restoreRelationMap sid = Map.mergeWithKey restoreBoth restoreDropped restoreCrea
                     old
                         { relDataWrites = relDataWrites new
                         , relCardinalityWrites = relCardinalityWrites new
+                        , relScanOrderWrites = relScanOrderWrites new
                         , relColumnWrites = relColumnWrites new
                         }
              in if stripRelationRestored restored == stripRelationRestored new

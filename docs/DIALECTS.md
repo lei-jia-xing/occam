@@ -63,6 +63,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   CREATE TABLE AS SELECT assigns the new table's rowids in source result
   order. An unordered source retains the earlier storage-key writes even
   without LIMIT. See [SQLite CTAS](https://www.sqlite.org/lang_createtable.html#createtabas).
+- **DuckDB indexed updates**: DuckDB can rewrite an UPDATE of an indexed
+  input as a row deletion and insertion, even if the assigned value is
+  unchanged. Unordered LIMIT/OFFSET reads keep those writes, using the
+  indexes at the time of the UPDATE. A relevant earlier DROP can change
+  that behavior; temporary tables can also keep a dropped index's update
+  behavior. This does not assume unrelated scalar payload writes move
+  rows, and does not model rewrite rules for unindexed composite types.
+  See [DuckDB index constraints](https://duckdb.org/docs/sql/indexes).
 - **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.

@@ -590,15 +590,18 @@ rememberIndexDrop sid checksRows rel
     | checksRows = rel {relDroppedCheckingIndexes = Set.insert sid (relDroppedCheckingIndexes rel)}
     | otherwise = rel {relDroppedOtherIndexes = Set.insert sid (relDroppedOtherIndexes rel)}
 
-rememberSqliteIndexColumns ::
+rememberReleasedIndexColumns ::
     SessionState -> StatementId -> IndexState -> RelationState -> RelationState
-rememberSqliteIndexColumns session sid index relation
-    | Just SQLiteMain <- sessDefaultRelationSchema session =
+rememberReleasedIndexColumns session sid index relation
+    | sessDefaultRelationSchema session `elem` [Just SQLiteMain, Just DuckDBMain] =
         recordDetachedColumnDeps sid inputs relation
     | otherwise = relation
     where
         inputs
             | indexStateShape index == OpaqueIndex = Nothing
+            | Just DuckDBMain <- sessDefaultRelationSchema session
+            , null (indexStateColumns index) =
+                Nothing
             | otherwise = Just (Set.fromList (indexStateColumns index))
 
 dropIndex :: StatementId -> IndexRef -> State Eval ()
@@ -653,7 +656,7 @@ dropKnownIndex sid reference eval = do
             , ownedTable = indexStateTable
             , ownedDeps = \state -> definitionDeps (indexDefinition state) (indexRestoredBy state)
             , ownedDetach = \key state rel ->
-                rememberSqliteIndexColumns (evalSession eval) sid state $
+                rememberReleasedIndexColumns (evalSession eval) sid state $
                     rememberIndexDrop
                         sid
                         (indexStateUnique state || indexStateShape state /= PlainIndex)

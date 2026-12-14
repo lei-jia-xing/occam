@@ -823,7 +823,7 @@ processDefineView sid definition =
             -- Keep the original markers for reads of the view.
             definingRead readFact
                 | kind == ViewRelation
-                , readMode readFact `elem` [ReadPositionalInput, ReadSQLiteLimitedRows, ReadMariaDBSystemTime] =
+                , readMode readFact `elem` [ReadPositionalInput, ReadScanOrder, ReadMariaDBSystemTime] =
                     readFact {readMode = ReadSchema}
                 | otherwise = readFact
             existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing

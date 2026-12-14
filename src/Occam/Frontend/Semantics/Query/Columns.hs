@@ -76,7 +76,7 @@ updateVisitorReads st excluded targetSpans isAll mode =
                     -- A participating CTE can conservatively mark inputs
                     -- outside its own span. The direct UPDATE target is not
                     -- a source of candidate matches.
-                    Core.ReadSQLiteLimitedRows | isTarget -> mode
+                    Core.ReadScanOrder | isTarget -> mode
                     picked -> picked
                 isWholeRow = readsWholeHistory readMode || relationWholeRow ref usage wholeRows (vsAliases st)
                 cols = if isWholeRow then [] else relationColumns ref usage columns wholeRows (vsAliases st)

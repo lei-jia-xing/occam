@@ -211,6 +211,8 @@ data RelationState = RelationState
     -- ^ Current column to stable origin, independent of later renames.
     , relDataWrites :: !(Set StatementId)
     , relCardinalityWrites :: !(Set StatementId)
+    , relScanOrderWrites :: !(Set StatementId)
+    -- ^ In-place-looking writes that can physically move rows.
     , relColumnWrites :: !(Map Ident (Set StatementId))
     , relSchemaWrites :: !(Set StatementId)
     , relRestoredBy :: !(Maybe StatementId)
@@ -430,6 +432,7 @@ newRelation kind =
         , relSequenceDefaults = Map.empty
         , relDataWrites = Set.empty
         , relCardinalityWrites = Set.empty
+        , relScanOrderWrites = Set.empty
         , relColumnWrites = Map.empty
         , relSchemaWrites = Set.empty
         , relRestoredBy = Nothing

@@ -111,7 +111,7 @@ data VisitorState = VisitorState
     , vsDuckDBTableSample :: !Bool
     , vsCteCopyTo :: !Bool
     , vsPositionalInputs :: ![ByteSpan]
-    , vsSQLiteLimitedInputs :: ![ByteSpan]
+    , vsScanOrderInputs :: ![ByteSpan]
     , vsMySQLTableAccess :: ![ByteSpan]
     , vsMariaDBSystemTime :: ![ByteSpan]
     , vsHasFunction :: !Bool
