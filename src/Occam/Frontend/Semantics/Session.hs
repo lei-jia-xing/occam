@@ -725,8 +725,17 @@ searchPathEntries ctx expr = case expr of
         (: []) . Core.SearchPathName <$> nameFromAST ctx IdentRelation astName
     AST.ExprParam AST.ParamPositional raw
         | raw == "$user" -> Just [Core.SearchPathCurrentUser]
-    AST.ExprLiteral (AST.Literal LitString raw) ->
-        unquoteLiteral (TE.decodeUtf8 raw) >>= literalSearchPathEntries ctx
+    AST.ExprLiteral (AST.Literal LitString raw)
+        -- PostgreSQL quotes each SET argument before reading the GUC list.
+        -- A literal is one schema name, not a new list or identifier token.
+        | ctxDialect ctx == PostgreSQL -> do
+            name <- unquoteLiteral (TE.decodeUtf8 raw)
+            pure $ case name of
+                "" -> []
+                "$user" -> [Core.SearchPathCurrentUser]
+                _ -> [Core.SearchPathName (Core.Name [foldIdentText (ctxIdentRules ctx) IdentRelation True name])]
+        | otherwise ->
+            unquoteLiteral (TE.decodeUtf8 raw) >>= literalSearchPathEntries ctx
     _ -> Nothing
 
 -- DuckDB parses the setting value itself, including dots and commas
