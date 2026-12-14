@@ -90,6 +90,7 @@ import Occam.Dependency.Resolve (
     resolveRelationKeys,
     resolveStatisticsKeys,
     resolveTypeKeys,
+    uncertainTypeOwner,
  )
 import Occam.Dependency.State (
     AllocationOwner (..),
@@ -935,6 +936,7 @@ processAlterType sid op = do
                 ++ concatMap typeTouchKeys (Set.toList depTypes)
                 ++ concatMap domainTouchKeys (Set.toList depDomains)
     case matched of
+        _ | any (uncertainTypeOwner catalog) candidateKeys -> modify' ambiguousMutation
         _ : _ : _ -> modify' ambiguousMutation
         []
             | postgresDomainTarget session catalog (alterTypeTarget op)
@@ -998,6 +1000,7 @@ processAlterDomain sid op = do
                 ]
         targetTouches = concatMap domainTouchKeys candidateKeys
     case matched of
+        _ | any (uncertainTypeOwner catalog) candidateKeys -> modify' ambiguousMutation
         _ : _ : _ -> modify' ambiguousMutation
         [] -> modify' (addTouches targetTouches . addDeps targetDeps)
         [(oldKey, st)] -> do

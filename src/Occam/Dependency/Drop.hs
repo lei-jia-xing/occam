@@ -102,6 +102,7 @@ import Occam.Dependency.Resolve (
     resolveTypeKeys,
     resolveViewSourceKeys,
     tableSequenceOwner,
+    uncertainTypeOwner,
  )
 import Occam.Dependency.State (
     BarrierKey (..),
@@ -653,6 +654,7 @@ dropTypeLike sid mode spec = do
     initial <- get
     let keys = typeLikeResolve spec (evalSession initial) (evalCatalog initial)
     case keys of
+        _ | any (uncertainTypeOwner (evalCatalog initial)) keys -> modify' ambiguousMutation
         _ : _ : _ -> modify' ambiguousMutation
         _ -> Foldable.traverse_ (modify' . dropEntry) keys
     where
