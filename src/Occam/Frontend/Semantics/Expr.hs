@@ -5,6 +5,7 @@ module Occam.Frontend.Semantics.Expr (
     hasSQLiteRepresentativeExtremum,
     hasSQLiteBareAggregateRow,
     exprWindowRefs,
+    hasPeerPositionWindow,
     hasUnknownSQLiteKeyCollation,
     exprTypeNames,
     conflictExprColumns,
@@ -40,7 +41,7 @@ import Occam.Frontend.Context (
 import Occam.Frontend.Semantics.Builtin (isUnshadowableNiladic)
 import Occam.Frontend.Semantics.Pure (dedupPreserve, isValuesMarker, typeNameCoreRefs)
 import Occam.Frontend.Span (Located (..))
-import Occam.Parser.Builtins (isAggregateBuiltin)
+import Occam.Parser.Builtins (isAggregateBuiltin, isWindowBuiltin)
 import Occam.Parser.Types (SQLDialect (..))
 
 {- | SQLite resolves these tokens as column names first, even on the
@@ -115,6 +116,22 @@ exprWindowRefs expr = visit expr []
         attached (AST.ExprCall (L _ fn)) = AST.functionOver fn
         attached (AST.ExprSpecialFunc fn) = AST.specialFuncOver fn
         attached _ = Nothing
+
+{- | These windows can distinguish rows that compare equal on every window
+ordering key. The peer-rank and distribution functions cannot.
+-}
+hasPeerPositionWindow :: AnalysisContext -> AST.Expr -> Bool
+hasPeerPositionWindow ctx = go
+    where
+        go e = observesPosition e || foldLocalExprChildren (\child found -> found || go child) e False
+        observesPosition (AST.ExprCall (L _ call))
+            | Just _ <- AST.functionOver call
+            , L _ (AST.Name [L _ name]) <- AST.functionName call
+            , ctxPureTableEnabled ctx
+            , isWindowBuiltin (ctxDialect ctx) Nothing (AST.namePartQuoted name, unquoteNamePart name) =
+                Core.identText (canonicalIdent ctx IdentOther name)
+                    `elem` ["first_value", "lag", "last_value", "lead", "nth_value", "ntile", "row_number"]
+        observesPosition _ = False
 
 -- | Extract distinct column identifiers referenced in expression positions within @expr@.
 exprColumns :: AnalysisContext -> AST.Expr -> [Core.Ident]

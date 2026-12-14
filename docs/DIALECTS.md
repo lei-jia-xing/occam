@@ -47,6 +47,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   result column is unused. Keep inline and named layout keys without
   retaining an unrequested aggregate's value arguments. See
   [SQLite's window rewrite](https://sqlite.org/src/doc/trunk/src/window.c).
+- **Positional windows in SQLite and DuckDB**: ROW_NUMBER, NTILE, LAG,
+  LEAD, FIRST_VALUE, LAST_VALUE and NTH_VALUE can distinguish the sequence
+  of rows within a window, including peers tied on all window sort keys.
+  Retain source-order dependencies even if the outer result is sorted.
+  This is not the peer-ranking rule for RANK or DENSE_RANK. See the
+  [SQLite](https://www.sqlite.org/windowfunctions.html) and
+  [DuckDB](https://duckdb.org/docs/stable/sql/functions/window_functions)
+  window function references.
 - **SQLite storage key writes**: a write to a table's rowid, its INTEGER
   PRIMARY KEY alias, or a WITHOUT ROWID primary-key input can move an
   otherwise unchanged row. Unordered LIMIT and OFFSET reads retain

@@ -632,6 +632,42 @@ checks =
         check ["SELECT MIN(b) OVER (),a FROM t ORDER BY a;"] False
         check ["SELECT a,(SELECT MIN(b) FROM t AS inner_t ORDER BY 1) FROM t ORDER BY a;"] False
         check ["SELECT b,COUNT(*) FROM t GROUP BY b ORDER BY b;"] False
+    , testCase "SQLite and DuckDB positional windows observe order within peers" $ do
+        let check dialect body expected = do
+                let pk = if dialect == SQLite then "INTEGER" else "INT"
+                    stmts =
+                        [ "CREATE TABLE t(k " <> pk <> " PRIMARY KEY,g INT,a INT,spare INT);"
+                        , "INSERT INTO t VALUES(1,0,7,0),(2,0,8,0);"
+                        , "UPDATE t SET k=20 WHERE k=1;"
+                        , "UPDATE t SET spare=42;"
+                        ]
+                            ++ body
+                graph <- analyzeParsed dialect (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show (dialect, body)) expected (has (StatementId 3) deps)
+                assertBool "unrelated source payload is still removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        forM_ [SQLite, DuckDB] $ \dialect -> do
+            check dialect ["SELECT a,ROW_NUMBER() OVER () FROM t ORDER BY a;"] True
+            check dialect ["SELECT a,LAG(a) OVER (PARTITION BY g) FROM t ORDER BY a;"] True
+            check dialect ["SELECT a,LEAD(a) OVER (ORDER BY g) FROM t ORDER BY a;"] True
+            check
+                dialect
+                ["SELECT a,COALESCE(NTH_VALUE(a,2) OVER w,0) FROM t WINDOW w AS (ORDER BY g) ORDER BY a;"]
+                True
+            check dialect ["SELECT a FROM t ORDER BY ROW_NUMBER() OVER (ORDER BY g);"] True
+            check dialect ["SELECT a,NTILE(2) OVER () FROM t UNION ALL SELECT 99,0 ORDER BY 1;"] True
+            check
+                dialect
+                ["CREATE VIEW v AS SELECT a,ROW_NUMBER() OVER () AS n FROM t;", "SELECT a,n FROM v ORDER BY a;"]
+                True
+            check dialect ["SELECT a,RANK() OVER (ORDER BY g),DENSE_RANK() OVER () FROM t ORDER BY a;"] False
+            check dialect ["SELECT a,COUNT(a) OVER (),MIN(a) OVER (ORDER BY g) FROM t ORDER BY a;"] False
+            check
+                dialect
+                ["CREATE VIEW v AS SELECT a,ROW_NUMBER() OVER () AS n FROM t;", "SELECT COUNT(*) FROM v;"]
+                False
+        check DuckDB ["SELECT a FROM t QUALIFY ROW_NUMBER() OVER (ORDER BY g)=1 ORDER BY a;"] True
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines

@@ -94,6 +94,7 @@ import Occam.Frontend.Semantics.Builtin (
 import Occam.Frontend.Semantics.Expr (
     ProjectionStar (..),
     duckDBSelector,
+    hasPeerPositionWindow,
     hasSQLiteBareAggregateRow,
     hasUnknownSQLiteKeyCollation,
     orderStars,
@@ -681,10 +682,8 @@ visitQuery q = do
         recordStars ctx (orderStars (ctxDialect ctx) q)
     unless (null (AST.queryLimitExpressions q)) $
         recordUnorderedRows ctx q
-    when (ctxDialect ctx == DuckDB) $
-        recordScanOrderInputs (unorderedDistinctOnInputs q)
-    when (ctxDialect ctx == SQLite) $
-        recordScanOrderInputs (sqliteBareAggregateInputs ctx (AST.queryBody q))
+    when (ctxDialect ctx `elem` [SQLite, DuckDB]) $
+        recordScanOrderInputs (selectScanOrderInputs ctx q)
     traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
     -- The native parser normalizes the disabled-mode sort key to lowercase.
     -- No session value is assumed: keep this read as well as the projection.
@@ -750,35 +749,41 @@ plainLiteralSelect sc =
     where
         items = AST.selectItems sc
 
--- A sort on the set result cannot choose a representative in one of
--- its arms. Parenthesized query bodies visit their own ORDER BY.
-unorderedDistinctOnInputs :: AST.Query -> [ByteSpan]
-unorderedDistinctOnInputs q = go (isJust (AST.queryOrderBy q)) (AST.queryBody q)
+-- Result ordering belongs to this SELECT, not to a compound arm.
+-- In particular, it cannot order the input to a bare aggregate or window.
+selectScanOrderInputs :: AnalysisContext -> AST.Query -> [ByteSpan]
+selectScanOrderInputs ctx query =
+    go (isJust (AST.queryOrderBy query)) (AST.queryOrderExpressions query) (AST.queryBody query)
     where
-        go ordered (L sp body) = case body of
-            AST.QueryBodySet _ _ left right -> go False left ++ go False right
+        dialect = ctxDialect ctx
+        go ordered orderExprs (L sp body) = case body of
+            AST.QueryBodySet _ _ left right -> go False [] left ++ go False [] right
             AST.QueryBodySelect sc -> mark sc
             AST.QueryBodyFrom sc -> mark sc
             _ -> []
             where
                 mark sc
-                    | not ordered
-                    , AST.SelectDistinctOn _ <- AST.selectQuantifier sc
-                    , not (plainLiteralSelect sc) =
-                        [sp]
+                    | unorderedDistinctOn sc || bareAggregate sc outputs || peerPosition sc outputs = [sp]
                     | otherwise = []
-
--- The outer ORDER BY sorts the group result, not its input. Each
--- compound arm can choose its own representative before result sorting.
-sqliteBareAggregateInputs :: AnalysisContext -> Located AST.QueryBody -> [ByteSpan]
-sqliteBareAggregateInputs ctx (L sp body) = case body of
-    AST.QueryBodySelect sc
-        | isNothing (AST.selectGrouping sc)
-        , let outputs = map (locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
-        , hasSQLiteBareAggregateRow ctx outputs (locValue <$> AST.selectHaving sc) ->
-            [sp]
-    AST.QueryBodySet _ _ left right -> sqliteBareAggregateInputs ctx left ++ sqliteBareAggregateInputs ctx right
-    _ -> []
+                    where
+                        outputs = map (locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
+                unorderedDistinctOn sc
+                    | dialect == DuckDB
+                    , not ordered
+                    , AST.SelectDistinctOn _ <- AST.selectQuantifier sc =
+                        not (plainLiteralSelect sc)
+                    | otherwise = False
+                bareAggregate sc outputs =
+                    dialect == SQLite
+                        && isNothing (AST.selectGrouping sc)
+                        && hasSQLiteBareAggregateRow ctx outputs (locValue <$> AST.selectHaving sc)
+                -- Even an explicit window sort can leave peers. No
+                -- uniqueness of its ordering keys is assumed here.
+                peerPosition sc outputs =
+                    let observes = hasPeerPositionWindow ctx
+                     in any observes outputs
+                            || maybe False (observes . locValue . locValue) (AST.selectQualify sc)
+                            || any (observes . locValue) orderExprs
 
 recordScanOrderInputs :: [ByteSpan] -> VisitM ()
 recordScanOrderInputs [] = pure ()
