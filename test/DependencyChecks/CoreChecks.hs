@@ -668,6 +668,37 @@ checks =
                 ["CREATE VIEW v AS SELECT a,ROW_NUMBER() OVER () AS n FROM t;", "SELECT COUNT(*) FROM v;"]
                 False
         check DuckDB ["SELECT a FROM t QUALIFY ROW_NUMBER() OVER (ORDER BY g)=1 ORDER BY a;"] True
+    , testCase "sequence-sensitive aggregates retain only the relevant physical writes" $ do
+        let check dialect body expected = do
+                let pk = if dialect == SQLite then "INTEGER" else "INT"
+                    stmts =
+                        [ "CREATE TABLE t(k " <> pk <> " PRIMARY KEY,g INT,a INT,spare INT,\"true\" INT);"
+                        , "INSERT INTO t VALUES(1,0,7,0,7),(2,0,8,0,8);"
+                        , "UPDATE t SET k=20 WHERE k=1;"
+                        , "UPDATE t SET spare=42;"
+                        ]
+                            ++ body
+                graph <- analyzeParsed dialect (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show (dialect, body)) expected (has (StatementId 3) deps)
+                assertBool "unrelated source payload is still removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        forM_ [SQLite, DuckDB] $ \dialect -> do
+            check dialect ["SELECT GROUP_CONCAT(a) FROM t;"] True
+            check dialect ["SELECT g,GROUP_CONCAT(a ORDER BY g) FROM t GROUP BY g ORDER BY g;"] True
+            check dialect ["SELECT COUNT(a) FROM t HAVING GROUP_CONCAT(a)='8,7';"] True
+            check
+                dialect
+                [ "SELECT a,GROUP_CONCAT(42) OVER(ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"
+                ]
+                True
+            check dialect ["SELECT MIN(a),MAX(a),COUNT(a) FROM t;"] False
+            check dialect ["SELECT GROUP_CONCAT(42) FILTER (WHERE a>0) FROM t;"] False
+        check SQLite ["CREATE VIEW v AS SELECT JSON_GROUP_ARRAY(a) AS j FROM t;", "SELECT j FROM v;"] True
+        check SQLite ["SELECT JSON_ARRAY(a) FROM t ORDER BY a;"] False
+        check SQLite ["SELECT GROUP_CONCAT(+TRUE) FROM t;"] True
+        check DuckDB ["SELECT FIRST(a),LAST(a),ARRAY_AGG(a ORDER BY g),ARG_MAX(a,g) FROM t;"] True
+        check DuckDB ["SELECT LIST_VALUE(a) FROM t ORDER BY a;"] False
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
