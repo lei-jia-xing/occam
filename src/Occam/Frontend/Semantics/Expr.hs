@@ -2,6 +2,7 @@
 module Occam.Frontend.Semantics.Expr (
     exprColumns,
     sqliteBooleanInput,
+    hasSQLiteRepresentativeExtremum,
     hasUnknownSQLiteKeyCollation,
     exprTypeNames,
     conflictExprColumns,
@@ -53,6 +54,21 @@ sqliteBooleanInput ctx expr
     | otherwise = Nothing
     where
         column value = Just (AST.NamePart (if value then "true" else "false") False)
+
+{- | SQLite's one-argument aggregate MIN/MAX can choose the source
+row of a bare output. Scalar and window calls do not do that.
+-}
+hasSQLiteRepresentativeExtremum :: AnalysisContext -> AST.Expr -> Bool
+hasSQLiteRepresentativeExtremum ctx = go
+    where
+        go e = selectsRow e || foldExprChildren (\child found -> found || go child) e False
+        selectsRow (AST.ExprCall (L _ call))
+            | L _ (AST.Name [L _ name]) <- AST.functionName call
+            , [L _ AST.FunctionArgExpr {}] <- AST.functionArgs call
+            , null (AST.functionParamArgs call)
+            , Nothing <- AST.functionOver call =
+                canonicalIdent ctx IdentOther name `elem` [Core.Ident "min", Core.Ident "max"]
+        selectsRow _ = False
 
 -- | Extract distinct column identifiers referenced in expression positions within @expr@.
 exprColumns :: AnalysisContext -> AST.Expr -> [Core.Ident]

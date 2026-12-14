@@ -28,7 +28,11 @@ import Occam.Frontend.Context (
     canonicalIdentText,
  )
 
-import Occam.Frontend.Semantics.Expr (collectExprColParts, queryHasColumnsSelector)
+import Occam.Frontend.Semantics.Expr (
+    collectExprColParts,
+    hasSQLiteRepresentativeExtremum,
+    queryHasColumnsSelector,
+ )
 
 import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
@@ -173,7 +177,19 @@ extractViewLineage ctx query mExplicitCols visitor excluded
             -- A scalar subquery can choose the page without contributing
             -- any projected columns. Keep its recorded reads if unbound.
             bounds <- concat <$> traverse (collectExprColParts ctx . locValue) (AST.queryLimitExpressions query)
-            pure (p1 ++ p2 ++ p3 ++ p4 ++ p5 ++ bounds)
+            -- An aggregate extremum can decide which bare values a SQLite
+            -- view exposes even when the aggregate output is unrequested.
+            extrema <-
+                concat
+                    <$> traverse
+                        (collectExprColParts ctx)
+                        [ expr
+                        | ctxDialect ctx == SQLite
+                        , item <- AST.selectItems sc
+                        , let expr = locValue (AST.selectItemExpr (locValue item))
+                        , hasSQLiteRepresentativeExtremum ctx expr
+                        ]
+            pure (p1 ++ p2 ++ p3 ++ p4 ++ p5 ++ bounds ++ extrema)
 
         collectFromJoinParts (L _ tr) = concat <$> traverse (collectJoinParts . locValue) (AST.tableRefJoins tr)
         collectJoinParts j = do

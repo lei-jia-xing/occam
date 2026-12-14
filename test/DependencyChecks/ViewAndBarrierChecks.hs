@@ -518,6 +518,27 @@ checks =
                     (has (StatementId 6) modifiedDeps && not (has (StatementId 4) modifiedDeps))
             )
             [("", True), (" WITH NO DATA", False)]
+    , testCase "SQLite view bare values depend on an unrequested aggregate extremum" $ do
+        let check aggregate expected = do
+                graph <-
+                    analyzeParsed SQLite $
+                        BSC.unlines
+                            [ "CREATE TABLE t(a INT, b INT, spare INT);"
+                            , "INSERT INTO t VALUES(1,11,0),(2,70,0);"
+                            , "UPDATE t SET b=99 WHERE a=1;"
+                            , "UPDATE t SET spare=42;"
+                            , "CREATE VIEW v AS SELECT a, " <> aggregate <> " AS sort_key FROM t;"
+                            , "SELECT a FROM v ORDER BY a;"
+                            ]
+                let deps = backwardSlice (StatementId 6) graph
+                assertEqual (BSC.unpack aggregate) expected (has (StatementId 3) deps)
+                assertBool "a truly unrelated column is still removable" (not (has (StatementId 4) deps))
+                assertBool "no global barrier is needed" (not (graphHasGlobalBarrier graph))
+        check "MAX(b)" True
+        check "COALESCE(MIN(b),0)" True
+        check "MAX(b,0)" False
+        check "MAX(b) OVER ()" False
+        check "SUM(b)" False
     , testCase "materialized refresh captures source rows at refresh time only" $ do
         graph <-
             analyzeParsed PostgreSQL $
