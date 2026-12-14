@@ -53,6 +53,7 @@ import Occam.Dependency.Barrier (relationTouchKeys, sequenceTouchKeys)
 import Occam.Dependency.Define (installInFreeSqliteSlot)
 import Occam.Dependency.Drop (markViewSourceRelease)
 import Occam.Dependency.Query (
+    duckDBIndexReleaseDeps,
     foreignKeyParentKeys,
     relationAllDeps,
     relationConstraintDeps,
@@ -170,6 +171,7 @@ processRename sid eval (RenameColumnOp table from to) =
                 relation = fromMaybe (newRelation TableRelation) (lookupRelation currentCatalog key)
                 deps =
                     relationAllDeps session currentCatalog key
+                        `Set.union` duckDBIndexReleaseDeps session relation
                         `Set.union` relationTargetDeps session currentCatalog key table
                         `Set.union` relationConstraintDeps currentCatalog relation
                 relation1 = renameRelationColumns from to sid relation
@@ -216,6 +218,7 @@ renameRelationWith sid resolveFn eval from to placement =
                 newKey = RelationKey (relationKeyTemp oldKey) target
                 deps =
                     relationAllDeps session currentCatalog oldKey
+                        `Set.union` duckDBIndexReleaseDeps session relation
                         `Set.union` relationNameDeps (resolveFn session) currentCatalog oldKey from
                         `Set.union` relationConstraintDeps currentCatalog relation
                         `Set.union` renameReleaseDeps currentCatalog newKey
