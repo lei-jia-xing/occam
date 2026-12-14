@@ -39,6 +39,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   Retain the extremum's input even if the caller never reads the
   aggregate output. This is not the scalar multi-argument or window
   form. See [SQLite's bare-column rules](https://www.sqlite.org/lang_select.html#bareagg).
+- **SQLite window order through views**: SQLite can expose a window's
+  partition or ordering keys to a later unordered LIMIT even when its
+  result column is unused. Keep inline and named layout keys without
+  retaining an unrequested aggregate's value arguments. See
+  [SQLite's window rewrite](https://sqlite.org/src/doc/trunk/src/window.c).
 - **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.
