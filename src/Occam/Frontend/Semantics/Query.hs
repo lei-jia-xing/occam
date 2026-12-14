@@ -855,7 +855,7 @@ visitTableRefFrom mLeftStart ref = do
 visitJoin :: SQLDialect -> Int -> Int -> Bool -> Located AST.JoinClause -> VisitM Bool
 visitJoin dialect nested leftStart leftRowsFrom (L sp j) = do
     scope <- currentAliasScope
-    when (nested == 0 && AST.joinKind j == AST.JoinPaste) $
+    when (nested == 0 && AST.joinPairsByPosition j) $
         modify' (\s -> s {vsPositionalInputs = ByteSpan leftStart (spanEnd sp) : vsPositionalInputs s})
     case AST.joinRightInput j of
         AST.JoinOutputTable (L _ rhs) ->

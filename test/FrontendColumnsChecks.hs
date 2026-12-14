@@ -501,6 +501,19 @@ assembleColumnsTests =
             assertEqual "the tuple's first position cannot disappear" (Just "column-star-projection")
                 . targetBlocked
                 =<< findTarget targets "pad"
+        , testCase "DuckDB POSITIONAL JOIN protects both physical inputs from column removal" $ do
+            let sql =
+                    "CREATE TABLE a(k INT, a_unused INT);"
+                        <> "CREATE TABLE b(z INT, b_rank INT);"
+                        <> "INSERT INTO a VALUES (1,2); INSERT INTO b VALUES (3,4);"
+                        <> "SELECT l.k,r.z FROM (SELECT k FROM a) l "
+                        <> "POSITIONAL JOIN (SELECT z,b_rank FROM b ORDER BY 2) r;"
+            (_, targets) <- parseAndAssemble DuckDB sql
+            forM_
+                ["a_unused", "b_rank"]
+                ( assertEqual "positional source is fenced" (Just "column-dependent-object") . targetBlocked
+                    <=< findTarget targets
+                )
         , testCase "ClickHouse PASTE JOIN protects both physical inputs from column removal" $ do
             let sql =
                     "CREATE TABLE a(k UInt8, a_unused UInt8) ENGINE=Memory;"

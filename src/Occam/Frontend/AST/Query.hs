@@ -66,7 +66,8 @@ module Occam.Frontend.AST.Query (
     joinRightCarriesRowsFrom,
     joinUsesSpecialMatching,
     joinContainsSpecialMatch,
-    fromUsesPasteJoin,
+    joinPairsByPosition,
+    fromUsesPositionalJoin,
     ArrayJoinItem (..),
     JoinConstraint (..),
     LimitClause (..),
@@ -607,12 +608,17 @@ refCarriesRowsFrom ref =
     tableSourceCarriesRowsFrom (locValue (tableRefSource ref))
         || any (joinRightCarriesRowsFrom . locValue) (tableRefJoins ref)
 
+-- The engines pad or truncate differently, but both consume
+-- rows by position rather than matching column values.
+joinPairsByPosition :: JoinClause -> Bool
+joinPairsByPosition j = joinKind j `elem` [JoinPaste, JoinPositional]
+
 -- | Matching beyond a normal product of the pairs satisfying ON/USING.
 joinUsesSpecialMatching :: JoinClause -> Bool
 joinUsesSpecialMatching j =
     case joinKind j of
         JoinAsof _ -> True
-        JoinPaste -> True
+        _ | joinPairsByPosition j -> True
         _ -> case joinRightInput j of
             JoinMatchOnlyTable _ -> True
             _ -> maybe False ((/= JoinStrictAll) . locValue) (joinStrictness j)
@@ -634,19 +640,19 @@ tableRefContainsSpecialMatch ref =
             TableSourceLateral (L _ inner) -> sourceContainsSpecialMatch inner
             _ -> False
 
-{- | A PASTE changes the pairing across its FROM block, including any
+{- | A positional join changes the pairing across its FROM block, including any
 parenthesized join groups. Inline subqueries get their own FROM edits.
 -}
-fromUsesPasteJoin :: FromClause -> Bool
-fromUsesPasteJoin (FromClause refs) = any table refs
+fromUsesPositionalJoin :: FromClause -> Bool
+fromUsesPositionalJoin (FromClause refs) = any table refs
     where
         table (L _ ref) = source (tableRefSource ref) || any join (tableRefJoins ref)
         join (L _ j) =
-            joinKind j == JoinPaste || case joinTarget j of
+            joinPairsByPosition j || case joinTarget j of
                 JoinTargetTable rhs -> table rhs
                 JoinTargetArray _ -> False
         source (L _ src) = case src of
-            TableSourceParens fc -> fromUsesPasteJoin fc
+            TableSourceParens fc -> fromUsesPositionalJoin fc
             TableSourceLateral inner -> source inner
             _ -> False
 

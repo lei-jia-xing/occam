@@ -428,7 +428,7 @@ visitSelectCore visitStmt isTopProj bodySp core = do
         (bodyStart, _) = absTuple ctx bodySp
         visitQ = visitQuery visitStmt False
         fromItems = maybe [] AST.fromItems (AST.selectFrom core)
-        positionalInputs = maybe False AST.fromUsesPasteJoin (AST.selectFrom core)
+        positionalInputs = maybe False AST.fromUsesPositionalJoin (AST.selectFrom core)
     when positionalInputs markPositionalJoin
     if isTopProj
         then
