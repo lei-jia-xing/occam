@@ -72,6 +72,7 @@ import Occam.Dependency.Query (
     mayDisambiguateGeneratedName,
     ownedReleaseDeps,
     recordForeignKeyRemovals,
+    recordViewColumnReleases,
     relationAllDeps,
     relationConstraintDeps,
     relationTargetDeps,
@@ -362,10 +363,11 @@ recordDroppedBoundViewColumns sid before eval
         session = evalSession eval
         remember catalog key relation
             | viewSourcesBound session (relKind relation) =
-                Map.foldlWithKey'
-                    (\cat owner inputs -> modifyRelation owner (recordDetachedColumnDeps sid inputs) cat)
-                    catalog
+                recordViewColumnReleases
+                    sid
                     (viewSourceRequirements session before key relation Nothing)
+                    Map.empty
+                    catalog
             | otherwise = catalog
 
 -- A DROP can remove more than the named owner (bound views or schema

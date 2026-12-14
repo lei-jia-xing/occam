@@ -104,6 +104,7 @@ import Occam.Dependency.Query (
     namespaceDeps,
     ownedReleaseDeps,
     recordForeignKeyRemovals,
+    recordViewColumnReleases,
     relationAllDeps,
     relationObjectDeps,
     relationReadDeps,
@@ -117,6 +118,7 @@ import Occam.Dependency.Query (
     typeNameDeps,
     typeShadowDeps,
     typeStateDeps,
+    viewSourceRequirements,
     viewSourcesBound,
     viewTypeDeps,
  )
@@ -662,13 +664,25 @@ processDefineView sid definition =
                 | Just DuckDBMain <- sessDefaultRelationSchema session = evalDeps evalReads
                 | otherwise = Set.empty
             occupant = relationSlotDeps session catalog key
+            installed = insertRelation key relation (clearRelationObjects key catalog)
+            afterReplacement
+                | viewOrReplace definition
+                , bindSources
+                , Just old <- existing
+                , viewSourcesBound session (relKind old) =
+                    recordViewColumnReleases
+                        sid
+                        (viewSourceRequirements session catalog key old Nothing)
+                        (viewSourceRequirements session installed key relation Nothing)
+                        installed
+                | otherwise = installed
          in if viewIfNotExists definition && (isJust existing || not (Set.null occupant))
                 then addDeps occupant eval2
                 else
                     installInFreeSqliteSlot key eval $
                         protectSequenceSlot
                             key
-                            (eval2 {evalCatalog = insertRelation key relation (clearRelationObjects key catalog)})
+                            (eval2 {evalCatalog = afterReplacement})
 
 -- | Collect view-source barriers after the definition's read dependencies.
 addUnresolvedSourceBarriers :: Text -> Name -> Set NameRef -> Eval -> Eval

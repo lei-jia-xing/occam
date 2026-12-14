@@ -285,6 +285,26 @@ checks =
         check "k" "DROP COLUMN k CASCADE" False
         check "j" "DROP COLUMN k" False
         check "COUNT(*)" "ALTER COLUMN k TYPE BIGINT" False
+    , testCase "PostgreSQL column changes keep replacements that release old view inputs" $ do
+        let check old new steps alteration required = do
+                let sql =
+                        [ "CREATE TABLE t(k INT, j INT);"
+                        , "CREATE TABLE u(k INT);"
+                        , "INSERT INTO t VALUES(1, 2);"
+                        , "CREATE VIEW v AS SELECT " <> old <> ";"
+                        , "CREATE TABLE history AS SELECT x FROM v;"
+                        , "CREATE OR REPLACE VIEW v AS SELECT " <> new <> ";"
+                        ]
+                            ++ steps
+                            ++ ["ALTER TABLE t " <> alteration <> ";", "SELECT history.x, t.j FROM history, t;"]
+                graph <- analyze PostgreSQL (BSC.unlines sql)
+                let kept = backwardSliceFast (length sql) graph
+                assertEqual (show (old, new, steps, alteration, kept)) required (IntSet.member 6 kept)
+        check "k AS x FROM t" "j AS x FROM t" [] "DROP COLUMN k" True
+        check "k AS x FROM t" "k AS x FROM u" [] "ALTER COLUMN k TYPE BIGINT" True
+        check "k AS x FROM t" "j AS x FROM t" ["ALTER TABLE t RENAME COLUMN k TO z;"] "DROP COLUMN z" True
+        check "j AS x FROM t" "k AS x FROM u" [] "ALTER COLUMN k TYPE BIGINT" False
+        check "k AS x FROM t" "j AS x FROM t" [] "DROP COLUMN k CASCADE" False
     , testCase "PostgreSQL records a bound view release from a schema cascade" $ do
         graph <-
             analyze PostgreSQL $

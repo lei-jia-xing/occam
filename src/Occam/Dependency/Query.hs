@@ -40,6 +40,7 @@ module Occam.Dependency.Query (
     partitionChildrenOf,
     viewSourceRequirements,
     viewSourceRequirementsIn,
+    recordViewColumnReleases,
     fieldReadDeps,
     viewSourcesBound,
     viewTypeDeps,
@@ -143,11 +144,13 @@ import Occam.Dependency.State (
     TypeState (..),
     insertRelation,
     lookupRelation,
+    modifyRelation,
     nameLast,
     newRelation,
     recordOwnedRelease,
     recordRelationNameEvent,
  )
+import Occam.Dependency.State.Catalog (recordDetachedColumnDeps)
 
 -- Relation dependency queries
 
@@ -764,6 +767,24 @@ viewSourceRequirements ::
     Maybe (Set Ident) ->
     Map.Map RelationKey (Maybe (Set Ident))
 viewSourceRequirements = viewSourceRequirementsIn Nothing
+
+{- | Record the old column bindings that a view removal or replacement may
+have released. Only subtract bindings known to survive in the new view.
+-}
+recordViewColumnReleases ::
+    StatementId ->
+    Map.Map RelationKey (Maybe (Set Ident)) ->
+    Map.Map RelationKey (Maybe (Set Ident)) ->
+    Catalog ->
+    Catalog
+recordViewColumnReleases sid previous current catalog =
+    Map.foldlWithKey' remember catalog previous
+    where
+        remember cat owner old =
+            let released = case (old, Map.lookup owner current) of
+                    (Just before, Just (Just after)) -> Just (Set.difference before after)
+                    _ -> old
+             in modifyRelation owner (recordDetachedColumnDeps sid released) cat
 
 viewSourceRequirementsIn ::
     Maybe RelationKey ->
