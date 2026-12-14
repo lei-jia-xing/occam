@@ -572,6 +572,38 @@ checks =
         check ["(SELECT DISTINCT ON(g) a FROM t ORDER BY a) UNION ALL SELECT 99 ORDER BY a;"] False
         check ["CREATE VIEW v AS SELECT DISTINCT ON(g) a FROM t;", "SELECT a FROM v ORDER BY a;"] True
         check ["SELECT DISTINCT ON(g) 42 FROM t;"] False
+    , testCase "SQLite and DuckDB collated DISTINCT can expose a different raw value" $ do
+        let check dialect key move body expected = do
+                let setup =
+                        [ "CREATE TABLE t(" <> key <> "g INT,a TEXT,spare INT);"
+                        , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0);"
+                        , move
+                        , "UPDATE t SET spare=42 WHERE g<0;"
+                        ]
+                    stmts = setup ++ body
+                graph <- analyzeParsed dialect (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show (dialect, body)) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            bodies =
+                [ (["SELECT DISTINCT (t.a) COLLATE NOCASE AS x FROM t ORDER BY x COLLATE \"BINARY\";"], True)
+                , (["SELECT DISTINCT g,(a COLLATE NOCASE) AS x FROM t ORDER BY g,x COLLATE \"BINARY\";"], True)
+                , (["WITH u AS (SELECT a FROM t) SELECT DISTINCT a COLLATE NOCASE AS x FROM u;"], True)
+                , (["CREATE VIEW v AS SELECT DISTINCT a COLLATE NOCASE AS x FROM t;", "SELECT x FROM v;"], True)
+                , (["SELECT DISTINCT a COLLATE \"BINARY\" AS x FROM t ORDER BY x;"], False)
+                ,
+                    (
+                        [ "SELECT DISTINCT a COLLATE NOCASE AS x,a COLLATE \"BINARY\" AS y FROM t ORDER BY y COLLATE \"BINARY\";"
+                        ]
+                    , False
+                    )
+                , (["SELECT DISTINCT a AS x FROM t ORDER BY x;"], False)
+                , (["SELECT DISTINCT 'fixed' COLLATE NOCASE FROM t WHERE g>=0;"], False)
+                , (["SELECT ALL a COLLATE NOCASE AS x FROM t ORDER BY x COLLATE \"BINARY\";"], False)
+                ]
+        mapM_ (uncurry (check SQLite "k INT," "UPDATE t SET rowid=20 WHERE k=1;")) bodies
+        mapM_ (uncurry (check DuckDB "k INT PRIMARY KEY," "UPDATE t SET k=20 WHERE k=1;")) bodies
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

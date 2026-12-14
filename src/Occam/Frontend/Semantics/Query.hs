@@ -57,9 +57,11 @@ import Data.Maybe (
     isJust,
     isNothing,
     listToMaybe,
+    mapMaybe,
  )
 
 import Data.Sequence qualified as Seq
+import Data.Set qualified as Set
 
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -97,7 +99,9 @@ import Occam.Frontend.Semantics.Expr (
     hasInputOrderObservingCall,
     hasSQLiteBareAggregateRow,
     hasUnknownSQLiteKeyCollation,
+    isBinaryTextCollation,
     orderStars,
+    outerCollation,
     projectionStar,
     selectStars,
     sqliteBooleanInput,
@@ -798,7 +802,11 @@ selectScanOrderInputs ctx query =
             _ -> []
             where
                 mark sc
-                    | orderSensitiveDistinctOn sc || bareAggregate sc outputs || orderObservingCall sc outputs = [sp]
+                    | orderSensitiveDistinctOn sc
+                        || collatedDistinct sc outputs
+                        || bareAggregate sc outputs
+                        || orderObservingCall sc outputs =
+                        [sp]
                     | otherwise = []
                     where
                         outputs = map (locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
@@ -808,6 +816,23 @@ selectScanOrderInputs ctx query =
                         not (plainLiteralSelect sc)
                             && (not ordered || simpleOrderLeavesPayload ctx sc orderExprs)
                     | otherwise = False
+                -- A collation can collapse distinct raw values while retaining
+                -- one of their spellings. ORDER BY here sorts the result; it
+                -- does not choose which spelling survives deduplication.
+                collatedDistinct sc outputs
+                    | dialect `elem` [SQLite, DuckDB]
+                    , AST.SelectDistinct <- AST.selectQuantifier sc =
+                        let keys = mapMaybe collatedColumn outputs
+                            binaryKeys = Set.fromList [name | (name, True) <- keys]
+                         in any (\(name, binary) -> not binary && Set.notMember name binaryKeys) keys
+                    | otherwise = False
+                collatedColumn expr = do
+                    (L _ value, collation) <- outerCollation expr
+                    name <- columnName value
+                    pure (name, isBinaryTextCollation ctx collation)
+                columnName (AST.ExprColumn (L _ name)) = nameParts ctx IdentColumn name
+                columnName (AST.ExprParen (L _ inner)) = columnName inner
+                columnName _ = Nothing
                 bareAggregate sc outputs =
                     dialect == SQLite
                         && isNothing (AST.selectGrouping sc)
