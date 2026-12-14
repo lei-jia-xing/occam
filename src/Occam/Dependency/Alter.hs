@@ -52,7 +52,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (UnknownAlterBarrier),
     BarrierScope (GlobalScope),
-    DefaultRelationSchema (PostgreSQLPublic, SQLiteMain),
+    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
  )
 import Occam.Core.Types (StatementId)
@@ -123,6 +123,7 @@ import Occam.Dependency.State (
     addDeps,
     addTouches,
     ambiguousMutation,
+    definedRelationKind,
     deleteConstraint,
     deleteIndex,
     deleteStatistics,
@@ -227,14 +228,27 @@ processAlterTable sid alter = do
     case keys of
         _ : _ : _ -> modify' ambiguousMutation
         [] -> pure ()
-        [key] -> do
-            modify'
-                (addDeps (relationTargetDeps session catalog key (alterTableTarget alter)))
-            alterRelationKey session sid (alterTableOnly alter) changes (foreignKeyDeps key) key
-            when (any cascades changes) do
-                modify' (recordDroppedForeignKeys sid catalog)
-                modify' (recordDroppedBoundViewBindings sid catalog)
+        [key]
+            | any changesColumnList changes
+            , Just kind <- definedRelationKind catalog key
+            , let dialect = sessDefaultRelationSchema session
+            , (kind == ViewRelation && dialect `elem` [Just SQLiteMain, Just DuckDBMain, Just PostgreSQLPublic])
+                || (kind == MaterializedViewRelation && dialect == Just PostgreSQLPublic) ->
+                modify'
+                    ( addBarrier
+                        (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "cannot add or drop columns on a view"))
+                    )
+            | otherwise -> do
+                modify'
+                    (addDeps (relationTargetDeps session catalog key (alterTableTarget alter)))
+                alterRelationKey session sid (alterTableOnly alter) changes (foreignKeyDeps key) key
+                when (any cascades changes) do
+                    modify' (recordDroppedForeignKeys sid catalog)
+                    modify' (recordDroppedBoundViewBindings sid catalog)
     where
+        changesColumnList AddColumn {} = True
+        changesColumnList DropColumn {} = True
+        changesColumnList _ = False
         cascades (DropColumn _ cascade) = cascade
         cascades (DropConstraint _ mode _) = mode == DropCascade
         cascades _ = False

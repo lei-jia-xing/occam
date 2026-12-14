@@ -140,6 +140,7 @@ import Occam.Dependency.State (
     addTouches,
     ambiguousMutation,
     clearRelationObjects,
+    definedRelationKind,
     deleteConstraint,
     deleteDomain,
     deleteIndex,
@@ -201,9 +202,8 @@ wrongRelationKind :: SessionState -> Catalog -> DropObject -> Bool
 wrongRelationKind session catalog (DropRelation reference expected)
     | [key] <-
         filter (`Map.member` catalogRelations catalog) (resolveRelationKeys session catalog reference)
-    , Just relation <- lookupRelation catalog key
-    , Just _ <- relDefinition relation =
-        relKind relation /= expected
+    , Just actual <- definedRelationKind catalog key =
+        actual /= expected
 wrongRelationKind _ _ _ = False
 
 -- An exact slot released by the preceding statement is known vacant.

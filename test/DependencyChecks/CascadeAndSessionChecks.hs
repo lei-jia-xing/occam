@@ -2031,6 +2031,47 @@ checks =
             "the type can remove a copied column even though the source is no longer read"
             (graphHasGlobalBarrier graph)
         assertBool "the original cascade is retained" (IntSet.member 5 (backwardSliceFast 6 graph))
+    , testCase "ALTER TABLE preserves rejected column-list changes on a defined view" $ do
+        let check dialect setup action = do
+                graph <- analyze dialect (BSC.unlines (setup ++ ["ALTER TABLE v " <> action <> ";", "SELECT 42;"]))
+                let root = length setup + 2
+                assertBool (show (dialect, setup, action)) (graphHasGlobalBarrier graph)
+                assertBool
+                    "the original rejecting column change remains"
+                    (IntSet.member (root - 1) (backwardSliceFast root graph))
+        forM_ [SQLite, DuckDB, PostgreSQL] $ \dialect -> do
+            check dialect ["CREATE VIEW v AS SELECT 7 AS k,8 AS spare;"] "ADD COLUMN other INT"
+            check dialect ["CREATE VIEW v AS SELECT 7 AS k,8 AS spare;"] "DROP COLUMN spare"
+            check dialect ["CREATE TABLE v(k INT);", "CREATE TEMP VIEW v AS SELECT 7 AS k;"] "ADD COLUMN x INT"
+        check PostgreSQL ["CREATE MATERIALIZED VIEW v AS SELECT 7 AS k;"] "ADD COLUMN IF NOT EXISTS k INT"
+        check PostgreSQL ["CREATE MATERIALIZED VIEW v AS SELECT 7 AS k;"] "DROP COLUMN IF EXISTS absent"
+    , testCase "ALTER TABLE column-list check leaves valid table and supported view changes alone" $ do
+        let check dialect setup cmd = do
+                graph <- analyze dialect (BSC.unlines (setup ++ [cmd, "SELECT 42;"]))
+                assertBool (show (dialect, setup, cmd)) (not (graphHasGlobalBarrier graph))
+        forM_ [SQLite, DuckDB, PostgreSQL] $ \dialect -> do
+            check dialect ["CREATE TABLE v(k INT);"] "ALTER TABLE v ADD COLUMN other INT;"
+            check dialect ["CREATE TABLE v(k INT,spare INT);"] "ALTER TABLE v DROP COLUMN spare;"
+            check
+                dialect
+                ["CREATE VIEW v AS SELECT 7 AS k;", "CREATE TEMP TABLE v(k INT);"]
+                "ALTER TABLE v ADD COLUMN x INT;"
+        check
+            SQLite
+            ["CREATE TABLE v(k INT);", "CREATE TEMP VIEW v AS SELECT 7 AS k;"]
+            "ALTER TABLE main.v ADD COLUMN other INT;"
+        check
+            DuckDB
+            ["CREATE TABLE v(k INT);", "CREATE TEMP VIEW v AS SELECT 7 AS k;"]
+            "ALTER TABLE memory.main.v ADD COLUMN other INT;"
+        check
+            PostgreSQL
+            ["CREATE TABLE v(k INT);", "CREATE TEMP VIEW v AS SELECT 7 AS k;"]
+            "ALTER TABLE public.v ADD COLUMN other INT;"
+        check DuckDB ["CREATE VIEW v AS SELECT 7 AS k;"] "ALTER TABLE v RENAME TO w;"
+        check PostgreSQL ["CREATE VIEW v AS SELECT 7 AS k;"] "ALTER TABLE v RENAME COLUMN k TO m;"
+        check PostgreSQL ["CREATE VIEW v AS SELECT 7 AS k;"] "ALTER TABLE v ALTER COLUMN k SET DEFAULT 8;"
+        check PostgreSQL ["CREATE MATERIALIZED VIEW v AS SELECT 7 AS k;"] "ALTER TABLE v RENAME TO w;"
     , testCase "CREATE INDEX on a known ordinary view retains the rejection" $ do
         forM_ [SQLite, DuckDB, PostgreSQL] $ \dialect -> do
             let check sql = do
