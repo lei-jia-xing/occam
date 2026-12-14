@@ -571,6 +571,7 @@ dropSequence sid reference =
          in case keys of
                 _ : _ : _ -> ambiguousMutation eval
                 [key]
+                    | Map.member key (catalogSequenceFallbacks catalog) -> ambiguousMutation eval
                     | Map.member key (catalogSequences catalog) ->
                         eval
                             & addTouches (sequenceTouchKeys key)
@@ -922,7 +923,24 @@ dropSchema sid mode name =
                 | mode == DropRestrict, emptySchema = schemaVacancyDeps catalog key
                 | otherwise = Set.empty
             eval1 = addTouches (schemaTouchKeys key) (addDeps (deps `Set.union` prerequisites) eval)
-         in eval1 {evalCatalog = catalog1}
+         in if sessDefaultRelationSchema session == Just PostgreSQLPublic && provisionalSchema catalog key contents
+                then ambiguousMutation eval1
+                else eval1 {evalCatalog = catalog1}
+
+-- A name under the dropped schema might actually live in a later
+-- schema, or a dropped fallback might be the true owner. Neither
+-- releasing the provisional key nor assuming it survives is sound.
+provisionalSchema :: Catalog -> Name -> SchemaContents -> Bool
+provisionalSchema catalog schema contents =
+    affected (catalogRelations catalog) relCreationFallbacks (contentsRelations contents)
+        || affected (catalogSequenceFallbacks catalog) id (contentsSequences contents)
+        || affected (catalogTypes catalog) typeStateFallbacks (contentsTypes contents)
+        || affected (catalogDomains catalog) domainStateFallbacks (contentsDomains contents)
+    where
+        affected :: (Ord k) => Map.Map k a -> (a -> Set Name) -> [k] -> Bool
+        affected entries fallbacks included =
+            any (Set.member schema . fallbacks) entries
+                || any (\key -> maybe False (not . Set.null . fallbacks) (Map.lookup key entries)) included
 
 -- Keeping an empty-schema DROP must also keep the member releases
 -- that made it legal. An earlier INSERT can still require the old table.

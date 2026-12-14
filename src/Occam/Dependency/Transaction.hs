@@ -495,6 +495,8 @@ restoreCatalog sid snapshot current =
                 restoreTriggerMap sid snapshot current
             , catalogSequences =
                 restoreSequenceMap sid (catalogSequences snapshot) (catalogSequences current)
+            , -- PG rolls back sequence ownership, not allocated values.
+              catalogSequenceFallbacks = catalogSequenceFallbacks snapshot
             , -- Roll back ownership with the table, not nextval or counter allocations.
               -- Tokens for discarded definitions cannot bind a new column.
               catalogOwnedSequenceWrites = catalogOwnedSequenceWrites current
