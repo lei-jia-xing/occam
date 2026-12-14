@@ -3,6 +3,7 @@ module Occam.Frontend.Semantics.Expr (
     exprColumns,
     sqliteBooleanInput,
     hasSQLiteRepresentativeExtremum,
+    exprWindowRefs,
     hasUnknownSQLiteKeyCollation,
     exprTypeNames,
     conflictExprColumns,
@@ -69,6 +70,19 @@ hasSQLiteRepresentativeExtremum ctx = go
             , Nothing <- AST.functionOver call =
                 canonicalIdent ctx IdentOther name `elem` [Core.Ident "min", Core.Ident "max"]
         selectsRow _ = False
+
+-- | Windows evaluated in this expression's SELECT, not subqueries.
+exprWindowRefs :: AST.Expr -> [AST.WindowRef]
+exprWindowRefs expr = visit expr []
+    where
+        visit AST.ExprExists {} acc = acc
+        visit AST.ExprSubquery {} acc = acc
+        visit (AST.ExprInSubquery _ (L _ lhs) _) acc = visit lhs acc
+        visit e acc = foldExprChildren visit e (maybe acc (: acc) (attached e))
+
+        attached (AST.ExprCall (L _ fn)) = AST.functionOver fn
+        attached (AST.ExprSpecialFunc fn) = AST.specialFuncOver fn
+        attached _ = Nothing
 
 -- | Extract distinct column identifiers referenced in expression positions within @expr@.
 exprColumns :: AnalysisContext -> AST.Expr -> [Core.Ident]

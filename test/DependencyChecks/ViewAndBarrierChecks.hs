@@ -539,6 +539,32 @@ checks =
         check "MAX(b,0)" False
         check "MAX(b) OVER ()" False
         check "SUM(b)" False
+    , testCase "SQLite view window layouts survive an unrequested window value" $ do
+        let check definition expected = do
+                graph <-
+                    analyzeParsed SQLite $
+                        BSC.unlines
+                            [ "CREATE TABLE t(a INT, b INT, payload INT);"
+                            , "INSERT INTO t VALUES(1,10,0),(2,0,0);"
+                            , "UPDATE t SET b=-10 WHERE a=1;"
+                            , "UPDATE t SET payload=42;"
+                            , definition
+                            , "SELECT a FROM v LIMIT 1;"
+                            ]
+                let deps = backwardSlice (StatementId 6) graph
+                assertEqual (BSC.unpack definition) expected (has (StatementId 3) deps)
+                assertBool "the unrequested window payload is removable" (not (has (StatementId 4) deps))
+                assertBool "no global barrier is needed" (not (graphHasGlobalBarrier graph))
+        check "CREATE VIEW v AS SELECT a,SUM(payload) OVER (ORDER BY b,a) r FROM t;" True
+        check "CREATE VIEW v AS SELECT a,SUM(payload) OVER (PARTITION BY b) r FROM t;" True
+        check "CREATE VIEW v AS SELECT a,SUM(payload) OVER w r FROM t WINDOW w AS (ORDER BY b,a);" True
+        check
+            "CREATE VIEW v AS SELECT a,SUM(payload) OVER (w ORDER BY a) r FROM t WINDOW w AS (PARTITION BY b);"
+            True
+        check "CREATE VIEW v AS SELECT a,SUM(payload) OVER () r FROM t;" False
+        check
+            "CREATE VIEW v AS SELECT a,SUM(payload) OVER (ORDER BY a) r FROM t WINDOW unused AS (ORDER BY b);"
+            False
     , testCase "materialized refresh captures source rows at refresh time only" $ do
         graph <-
             analyzeParsed PostgreSQL $

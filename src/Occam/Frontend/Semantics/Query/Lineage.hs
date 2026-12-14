@@ -30,6 +30,7 @@ import Occam.Frontend.Context (
 
 import Occam.Frontend.Semantics.Expr (
     collectExprColParts,
+    exprWindowRefs,
     hasSQLiteRepresentativeExtremum,
     queryHasColumnsSelector,
  )
@@ -189,7 +190,35 @@ extractViewLineage ctx query mExplicitCols visitor excluded
                         , let expr = locValue (AST.selectItemExpr (locValue item))
                         , hasSQLiteRepresentativeExtremum ctx expr
                         ]
-            pure (p1 ++ p2 ++ p3 ++ p4 ++ p5 ++ bounds ++ extrema)
+            layout <-
+                if ctxDialect ctx == SQLite
+                    then collectWindowLayoutParts sc
+                    else Just []
+            pure (p1 ++ p2 ++ p3 ++ p4 ++ p5 ++ bounds ++ extrema ++ layout)
+
+        -- SQLite can expose its window sort to an unordered consumer of
+        -- the view, even when the window value itself is not selected.
+        -- Keep only layout keys, not window value arguments or frames.
+        collectWindowLayoutParts sc = do
+            let exprs =
+                    map (AST.selectItemExpr . locValue) (AST.selectItems sc)
+                        ++ AST.queryOrderExpressions query
+                refs = concatMap (exprWindowRefs . locValue) exprs
+                inlineSpecs = [spec | AST.WindowRefSpec spec <- refs]
+                needsNamedSpecs = any usesNamed refs
+                -- Use the SELECT's written definitions rather than
+                -- duplicating window-name and inheritance resolution.
+                namedSpecs =
+                    [AST.windowDefSpec (locValue def) | needsNamedSpecs, def <- AST.selectWindows sc]
+            guard (not needsNamedSpecs || not (null namedSpecs))
+            concat
+                <$> traverse
+                    (collectExprColParts ctx . locValue)
+                    (concatMap keys (inlineSpecs ++ namedSpecs))
+            where
+                usesNamed (AST.WindowRefName _) = True
+                usesNamed (AST.WindowRefSpec spec) = isJust (AST.windowBaseName spec)
+                keys spec = AST.windowPartitionBy spec ++ map (AST.orderExpr . locValue) (AST.windowOrderBy spec)
 
         collectFromJoinParts (L _ tr) = concat <$> traverse (collectJoinParts . locValue) (AST.tableRefJoins tr)
         collectJoinParts j = do
