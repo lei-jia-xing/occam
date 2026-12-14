@@ -34,6 +34,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   and U& names without escapes are not fenced by this rule. Custom build
   limits are not modeled. See
   [PostgreSQL's identifier lexer](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/parser/scansup.c).
+- **SQLite bare values beside MIN/MAX**: a one-argument aggregate MIN
+  or MAX can choose the source row for a bare output in the same view.
+  Retain the extremum's input even if the caller never reads the
+  aggregate output. This is not the scalar multi-argument or window
+  form. See [SQLite's bare-column rules](https://www.sqlite.org/lang_select.html#bareagg).
 - **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.
