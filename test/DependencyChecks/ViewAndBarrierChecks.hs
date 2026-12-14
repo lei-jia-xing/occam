@@ -598,6 +598,53 @@ checks =
             "the new source rows and refresh remain"
             (all (\sid -> has (StatementId sid) deps) [4, 8])
         assertBool "rolled-back empty snapshot is not required" (not (has (StatementId 6) deps))
+    , testCase "proved view write rejections survive an unrelated result root" $ do
+        let check dialect setup statement = do
+                graph <- analyzeParsed dialect (BSC.unlines (setup ++ [statement, "SELECT 42;"]))
+                let sid = length setup + 1
+                assertBool (show (dialect, setup, statement)) (graphHasGlobalBarrier graph)
+                assertBool "the unrelated result keeps the rejected write" $
+                    has (StatementId sid) (backwardSlice (StatementId (sid + 1)) graph)
+            writes =
+                [ "INSERT INTO v VALUES(8);"
+                , "UPDATE v SET k=8;"
+                , "DELETE FROM v;"
+                , "TRUNCATE TABLE v;"
+                , "MERGE INTO v USING (VALUES (7)) AS s(k) ON v.k=s.k WHEN MATCHED THEN UPDATE SET k=8;"
+                ]
+        mapM_ (check DuckDB ["CREATE VIEW v AS SELECT 7 AS k;"]) writes
+        mapM_ (check PostgreSQL ["CREATE MATERIALIZED VIEW v AS SELECT 7 AS k;"]) writes
+        check
+            PostgreSQL
+            ["CREATE TABLE src(k INT);", "CREATE VIEW v AS SELECT k FROM src;"]
+            "TRUNCATE TABLE src,v;"
+        check
+            PostgreSQL
+            ["CREATE TABLE src(k INT);", "CREATE VIEW v AS SELECT k FROM src;"]
+            "TRUNCATE TABLE v,src;"
+        check DuckDB ["CREATE TABLE v(k INT);", "CREATE TEMP VIEW v AS SELECT 7 AS k;"] "TRUNCATE TABLE v;"
+    , testCase "view write rejection uses the resolved target, not its spelling" $ do
+        let check dialect setup statement root = do
+                graph <- analyzeParsed dialect (BSC.unlines (setup ++ [statement, root]))
+                let sid = length setup + 1
+                assertBool (show (dialect, setup, statement)) (not (graphHasGlobalBarrier graph))
+                assertBool "a real write dependency is kept" $
+                    has (StatementId sid) (backwardSlice (StatementId (sid + 1)) graph)
+        check
+            PostgreSQL
+            ["CREATE TABLE src(k INT);", "INSERT INTO src VALUES(7);", "CREATE VIEW v AS SELECT k FROM src;"]
+            "UPDATE v SET k=8;"
+            "SELECT k FROM src;"
+        check
+            DuckDB
+            ["CREATE VIEW v AS SELECT 7 AS k;", "CREATE TEMP TABLE v(k INT);"]
+            "INSERT INTO v VALUES(8);"
+            "SELECT k FROM v;"
+        check
+            DuckDB
+            ["CREATE TABLE v(k INT);", "CREATE TEMP VIEW v AS SELECT 7 AS k;"]
+            "INSERT INTO memory.main.v VALUES(8);"
+            "SELECT k FROM memory.main.v;"
     , testCase "ambiguous destructive targets preserve possible state across later writes" $ do
         graph <-
             analyzeParsed PostgreSQL $
