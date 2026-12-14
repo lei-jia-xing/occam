@@ -552,6 +552,70 @@ tests =
                     ++ later
                 )
                 >>= assertEqual "a sequence is not a row type" ([1 .. 3] ++ [5 .. 8])
+        , testCase "DuckDB defaults and checks rebind at the write, not the final scan" $ do
+            let start = ["CREATE TYPE q AS ENUM('x','y');"]
+                shadow = "CREATE TEMP TYPE q AS ENUM('y','x');"
+                write = "INSERT INTO t DEFAULT VALUES;"
+                check ddl dml = do
+                    let sql = start ++ ddl ++ [shadow, dml, "DROP TYPE temp.q;", "SELECT k FROM t;"]
+                    (_, graph, deps, _) <- parseAndSlice DuckDB (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertBool "retain write-time shadow" (IntSet.member (length ddl + 2) deps)
+            check ["CREATE TABLE t(k BOOLEAN DEFAULT ('x'::q < 'y'::q));"] write
+            check
+                ["CREATE TABLE t(k BOOLEAN);", "ALTER TABLE t ALTER COLUMN k SET DEFAULT ('x'::q < 'y'::q);"]
+                write
+            check ["CREATE TABLE t(k BOOLEAN CHECK (k=('x'::q < 'y'::q)));"] "INSERT INTO t VALUES(false);"
+            check ["CREATE TABLE t(k BOOLEAN, CHECK (k=('x'::q < 'y'::q)));"] "INSERT INTO t VALUES(false);"
+        , testCase "DuckDB virtual casts rebind at scan; declarations and saved defaults do not" $ do
+            let check ddl dml expected = do
+                    let sql =
+                            [ "CREATE TYPE q AS ENUM('x','y');"
+                            , ddl
+                            , dml
+                            , "CREATE TEMP TYPE q AS ENUM('y','x');"
+                            , "SELECT k FROM t;"
+                            ]
+                    (_, graph, deps, _) <- parseAndSlice DuckDB (BSC.unlines sql) 5
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "read-time shadow dependency" expected (IntSet.member 4 deps)
+            check "CREATE TABLE t(i INT,k BOOLEAN AS ('x'::q < 'y'::q));" "INSERT INTO t VALUES(1);" True
+            check
+                "CREATE TABLE t(i INT,k BOOLEAN AS ('x'::memory.main.q < 'y'::memory.main.q));"
+                "INSERT INTO t VALUES(1);"
+                False
+            check "CREATE TABLE t(k q);" "INSERT INTO t VALUES('x');" False
+            check "CREATE TABLE t(k BOOLEAN DEFAULT ('x'::q < 'y'::q));" "INSERT INTO t DEFAULT VALUES;" False
+        , testCase "DuckDB table defaults can use a different permanent schema at each bind" $ do
+            let sql =
+                    [ "CREATE SCHEMA a;"
+                    , "CREATE SCHEMA b;"
+                    , "CREATE SCHEMA c;"
+                    , "CREATE TYPE b.q AS ENUM('x','y');"
+                    , "CREATE TYPE c.q AS ENUM('y','x');"
+                    , "SET search_path='b,c,a';"
+                    , "CREATE TABLE a.t(k BOOLEAN DEFAULT ('x'::memory.q < 'y'::memory.q));"
+                    , "SET search_path='c,b,a';"
+                    , "INSERT INTO a.t DEFAULT VALUES;"
+                    , "SELECT k FROM a.t;"
+                    ]
+            (_, graph, deps, _) <- parseAndSlice DuckDB (BSC.unlines sql) 10
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "definition and execution require both schemas" (all (`IntSet.member` deps) [4, 5])
+        , testCase "DuckDB virtual casts can inherit the enclosing view schema" $ do
+            let sql =
+                    [ "CREATE SCHEMA b;"
+                    , "CREATE TYPE q AS ENUM('x','y');"
+                    , "CREATE TABLE t(i INT,k BOOLEAN AS ('x'::q < 'y'::q));"
+                    , "INSERT INTO t VALUES(1);"
+                    , "CREATE TEMP VIEW v AS SELECT k FROM t;"
+                    , "CREATE VIEW b.w AS SELECT k FROM v;"
+                    , "CREATE TYPE b.q AS ENUM('y','x');"
+                    , "SELECT k FROM b.w;"
+                    ]
+            (_, graph, deps, _) <- parseAndSlice DuckDB (BSC.unlines sql) 8
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertBool "nested scan requires the new type" (IntSet.member 7 deps)
         , testCase "DuckDB stored casts rebind after type replacement and temporary shadowing" $ do
             let check owner spelling mutation expected = do
                     let sql =

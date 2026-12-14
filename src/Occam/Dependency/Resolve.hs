@@ -30,6 +30,7 @@ module Occam.Dependency.Resolve (
     qualifyTypeName,
     typeLookupPath,
     viewTypeLookupPath,
+    tableTypePath,
     postgresDomainTarget,
     postgresRowTypeName,
     postgresRowOwner,
@@ -784,6 +785,28 @@ typeLookupPath session name
         postgresPath = case effectiveNamespacePrefix session of
             [] -> defaultObjectPath session
             prefix -> [Name prefix]
+
+-- A table default can prefer the table's schema and main over
+-- the session search path. Unlike a stored view it keeps explicit
+-- catalog qualification: memory.q still bypasses temporary types.
+tableTypePath :: SessionState -> Catalog -> RelationKey -> Name -> [Name]
+tableTypePath session catalog owner name
+    | inMemoryCatalog session =
+        case name of
+            Name [part] | Map.notMember name (catalogTypes catalog) -> local part
+            Name [Ident "memory", part] -> local part ++ permanentFallback part
+            _ -> []
+    | otherwise = []
+    where
+        -- A catalog-only table type may still use the first permanent
+        -- session match (and a DEFAULT can do so again at the write).
+        permanentFallback part =
+            let path = drop 1 (typeLookupPath session (Name [part]))
+                (prior, matches) = break (`Map.member` catalogTypes catalog) path
+             in prior ++ take 1 matches
+        local part =
+            [Name [schema, part] | RelationKey False (Name [schema, _]) <- [owner]]
+                ++ [Name [Ident "main", part]]
 
 -- Like table sources, a stored DuckDB cast drops its own catalog
 -- qualifier. A permanent view tries temp, its schema and main before

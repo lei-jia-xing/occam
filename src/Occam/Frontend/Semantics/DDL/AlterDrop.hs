@@ -541,7 +541,7 @@ alterOpTypeOps ctx table col act =
                     then column declared ++ refs Nothing Nothing inputs
                     else column (declared ++ inputs)
         AST.AlterSetDefault (L _ e)
-            | ctxDialect ctx == PostgreSQL -> refs (Just table) Nothing (exprTypeNames ctx e)
+            | ctxDialect ctx `elem` [PostgreSQL, DuckDB] -> refs (Just table) Nothing (exprTypeNames ctx e)
             | otherwise -> column (exprTypeNames ctx e)
         AST.AlterAddIdentity _ opts ->
             column [nm | L _ opt <- opts, Just (L _ e) <- [AST.tableOptionValue opt], nm <- exprTypeNames ctx e]
