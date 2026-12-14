@@ -74,6 +74,7 @@ import Occam.Dependency.Query (
     mayDisambiguateGeneratedName,
     ownedReleaseDeps,
     partitionChildrenOf,
+    postgresBoundTypeCandidates,
     recordForeignKeyRemovals,
     recordViewBindingReleases,
     relationAllDeps,
@@ -85,6 +86,7 @@ import Occam.Dependency.Query (
     releaseRowType,
     sequenceAccessDeps,
     statsStateDeps,
+    typeDomainNames,
     typeShadowDeps,
     typeStateAllDeps,
     typeStateDeps,
@@ -678,14 +680,21 @@ dropSequence sid reference =
 -- A table drop removes all references; an ALTER may leave others.
 detachRelationTypes ::
     SessionState -> StatementId -> RelationState -> Maybe RelationState -> Catalog -> Catalog
-detachRelationTypes session sid before after =
+detachRelationTypes session sid before after catalog =
     let removed refs = Set.difference (refs before) (foldMap refs after)
-        types rel = Set.unions [relTableTypes rel, possible rel, Foldable.fold (relColumnTypes rel)]
-        possible rel
-            | viewSourcesBound session (relKind rel) = Set.empty -- Released by recordViewTypeReleases.
+        types rel = Set.unions [relTableTypes rel, possibleTypes rel, Foldable.fold (relColumnTypes rel)]
+        domains rel = Set.unions [relTableDomains rel, possibleDomains rel, Foldable.fold (relColumnDomains rel)]
+        -- Bound views have their own replacement path. A materialized query
+        -- output is detached only by changes to the resulting table.
+        possibleTypes rel
+            | viewSourcesBound session (relKind rel) = Set.empty
+            | sessDefaultRelationSchema session == Just PostgreSQLPublic = fst (bound rel)
             | otherwise = relPossibleTypes rel
-        domains rel = Set.union (relTableDomains rel) (Foldable.fold (relColumnDomains rel))
-     in detachTypeRefs session sid (removed types) (removed domains)
+        possibleDomains rel
+            | viewSourcesBound session (relKind rel) = Set.empty
+            | otherwise = snd (bound rel)
+        bound = postgresBoundTypeCandidates session catalog
+     in detachTypeRefs session sid (removed types) (removed domains) catalog
 
 {- | A removed or replaced bound view may have freed a type, a domain, or
 a relation's row type. A candidate appearing in the new query is not proof
@@ -694,7 +703,7 @@ that the previous binding survived the replacement.
 recordViewTypeReleases :: StatementId -> SessionState -> RelationState -> Catalog -> Catalog
 recordViewTypeReleases sid session relation catalog
     | viewSourcesBound session (relKind relation) =
-        let (domains, types) = Set.partition (`Map.member` catalogDomains catalog) (relPossibleTypes relation)
+        let (types, domains) = postgresBoundTypeCandidates session catalog relation
          in detachTypeRefs session sid types domains catalog
     | otherwise = catalog
 
@@ -762,13 +771,17 @@ data TypeLikeDropSpec = TypeLikeDropSpec
 -- A possible dependency neither proves RESTRICT must fail nor tells
 -- us which table CASCADE would affect. Only guard a matching mutation.
 possibleTypeDrop :: SessionState -> Catalog -> Set RelationKey -> [Name] -> Bool
-possibleTypeDrop session catalog removed names =
-    not (null names) && any mightBind (Map.withoutKeys (catalogRelations catalog) removed)
+possibleTypeDrop session catalog removed names
+    | null names = False
+    | sessDefaultRelationSchema session == Just PostgreSQLPublic =
+        let (types, domains) = foldMap (postgresBoundTypeCandidates session catalog) survivors
+         in not (Set.disjoint keys (typeDomainNames session catalog types domains))
+    | sessDefaultRelationSchema session == Just DuckDBMain =
+        not (all (Set.disjoint keys . relPossibleTypes) survivors)
+    | otherwise = False
     where
         keys = Set.fromList names
-        mightBind relation =
-            (sessDefaultRelationSchema session == Just DuckDBMain || viewSourcesBound session (relKind relation))
-                && not (Set.disjoint keys (relPossibleTypes relation))
+        survivors = Map.withoutKeys (catalogRelations catalog) removed
 
 dropTypeLike :: StatementId -> DropMode -> TypeLikeDropSpec -> State Eval ()
 dropTypeLike sid mode spec = do

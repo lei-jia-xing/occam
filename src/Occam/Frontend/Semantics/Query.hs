@@ -23,6 +23,7 @@ module Occam.Frontend.Semantics.Query (
     selectOutputColumns,
     queryBodyOutputColumns,
     queryOutputColumns,
+    queryOutputTypeRefs,
     classifyQueryReadMode,
     selectIntoDefinition,
     isMySqlUserVarSelectInto,

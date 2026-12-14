@@ -29,10 +29,12 @@ module Occam.Dependency.Query (
     duckDBIndexReleaseDeps,
     relationStatisticsDeps,
     relationTypeDomainDeps,
+    postgresBoundTypeCandidates,
     typeStateDeps,
     domainStateDeps,
     statsStateDeps,
     typeDomainDeps,
+    typeDomainNames,
     typeStateAllDeps,
     domainStateAllDeps,
     relationTriggerDeps,
@@ -645,7 +647,19 @@ data TypeNode = CatalogType !Name | CatalogDomain !Name
 the same statement IDs on every path, so expand each tagged name only once.
 -}
 typeDomainDeps :: SessionState -> Catalog -> Set Name -> Set Name -> Set StatementId
-typeDomainDeps session catalog types domains = go Set.empty Set.empty (nodes types domains)
+typeDomainDeps session catalog types domains = foldTypeDomains session catalog types domains (const id)
+
+-- | Names reachable from a stored candidate, for guarding a matching DROP.
+typeDomainNames :: SessionState -> Catalog -> Set Name -> Set Name -> Set Name
+typeDomainNames session catalog types domains = foldTypeDomains session catalog types domains (\node _ -> Set.singleton (nodeName node))
+    where
+        nodeName (CatalogType name) = name
+        nodeName (CatalogDomain name) = name
+
+foldTypeDomains ::
+    (Ord a) =>
+    SessionState -> Catalog -> Set Name -> Set Name -> (TypeNode -> Set StatementId -> Set a) -> Set a
+foldTypeDomains session catalog types domains emit = go Set.empty Set.empty (nodes types domains)
     where
         nodes ts ds = map CatalogType (Set.toList ts) ++ map CatalogDomain (Set.toList ds)
 
@@ -656,7 +670,7 @@ typeDomainDeps session catalog types domains = go Set.empty Set.empty (nodes typ
                 let seen' = Set.insert node seen
                  in case lookupNode node of
                         Nothing -> go seen' deps pending
-                        Just (direct, children) -> go seen' (Set.union deps direct) (children ++ pending)
+                        Just (direct, children) -> go seen' (Set.union deps (emit node direct)) (children ++ pending)
 
         lookupNode (CatalogType name) = case Map.lookup name (catalogTypes catalog) of
             Just st -> Just (typeStateDeps st, nodes (typeStateDepTypes st) (typeStateDepDomains st))
@@ -665,7 +679,8 @@ typeDomainDeps session catalog types domains = go Set.empty Set.empty (nodes typ
                 -- types, not the owner's rows or indexes.
                 key <- postgresRowOwner session catalog name
                 relation <- lookupRelation catalog key
-                pure (relationDefinitionDeps catalog key, uncurry nodes (relationTypeNames relation))
+                pure
+                    (relationDefinitionDeps catalog key, uncurry nodes (relationTypeNames session catalog relation))
         lookupNode (CatalogDomain name) = do
             st <- Map.lookup name (catalogDomains catalog)
             pure (domainStateDeps st, nodes (domainStateDepTypes st) (domainStateDepDomains st))
@@ -686,18 +701,25 @@ relationStatisticsDeps catalog relation =
 
 relationTypeDomainDeps :: SessionState -> Catalog -> RelationState -> Set StatementId
 relationTypeDomainDeps session catalog relation =
-    let (types, domains) = relationTypeNames relation
-        (possibleDomains, possibleTypes)
-            | viewSourcesBound session (relKind relation) =
-                Set.partition (`Map.member` catalogDomains catalog) (relPossibleTypes relation)
-            | otherwise = (Set.empty, Set.empty)
-     in typeDomainDeps session catalog (Set.union types possibleTypes) (Set.union domains possibleDomains)
+    uncurry (typeDomainDeps session catalog) (relationTypeNames session catalog relation)
 
-relationTypeNames :: RelationState -> (Set Name, Set Name)
-relationTypeNames relation = (typeNames, domainNames)
+-- | PostgreSQL binds these candidate names on definition, unlike DuckDB.
+postgresBoundTypeCandidates :: SessionState -> Catalog -> RelationState -> (Set Name, Set Name)
+postgresBoundTypeCandidates session catalog relation
+    | sessDefaultRelationSchema session == Just PostgreSQLPublic =
+        let (domains, types) = Set.partition (`Map.member` catalogDomains catalog) (relPossibleTypes relation)
+         in (types, domains)
+    | otherwise = (Set.empty, Set.empty)
+
+relationTypeNames :: SessionState -> Catalog -> RelationState -> (Set Name, Set Name)
+relationTypeNames session catalog relation = (typeNames, domainNames)
     where
-        typeNames = relTableTypes relation `Set.union` Set.unions (Map.elems (relColumnTypes relation))
-        domainNames = relTableDomains relation `Set.union` Set.unions (Map.elems (relColumnDomains relation))
+        (possibleTypes, possibleDomains) = postgresBoundTypeCandidates session catalog relation
+        typeNames =
+            Set.unions [relTableTypes relation, Set.unions (Map.elems (relColumnTypes relation)), possibleTypes]
+        domainNames =
+            Set.unions
+                [relTableDomains relation, Set.unions (Map.elems (relColumnDomains relation)), possibleDomains]
 
 -- | Keep both the triggers attached at this write and earlier detachments.
 relationTriggerDeps :: Catalog -> RelationState -> Set StatementId

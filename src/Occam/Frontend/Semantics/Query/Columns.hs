@@ -7,6 +7,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     queryBodyOutputColumns,
     queryHasPositiveLimit,
     queryOutputColumns,
+    queryOutputTypeRefs,
     selectIntoDefinition,
     selectItemNonStarExpr,
     selectOutputColumns,
@@ -46,6 +47,7 @@ import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
     isNonNullScalarLiteral,
     isUnconditionalCountExpr,
+    typeNameCoreRefs,
  )
 
 import Occam.Frontend.Semantics.Query.Relations
@@ -130,6 +132,28 @@ queryBodyOutputColumns ctx = \case
 -- | Closed-world output columns of a 'AST.Query'.
 queryOutputColumns :: AnalysisContext -> AST.Query -> Maybe [Core.Ident]
 queryOutputColumns ctx = queryBodyOutputColumns ctx . locValue . AST.queryBody
+
+{- | An outer cast can determine a stored PostgreSQL output type. A cast
+inside an expression is a query-time read only, and a set operation can
+choose a different common type. Do not infer either as a stored type.
+-}
+queryOutputTypeRefs :: AnalysisContext -> AST.Query -> [Core.Name]
+queryOutputTypeRefs ctx = body . locValue . AST.queryBody
+    where
+        body (AST.QueryBodySelect sc) = selectOutputTypeRefs ctx sc
+        body (AST.QueryBodyParen (L _ q)) = queryOutputTypeRefs ctx q
+        body _ = []
+
+selectOutputTypeRefs :: AnalysisContext -> AST.SelectCore -> [Core.Name]
+selectOutputTypeRefs ctx sc
+    | ctxDialect ctx == PostgreSQL =
+        dedupPreserve
+            [nm | L _ si <- AST.selectItems sc, nm <- outputCast (locValue (AST.selectItemExpr si))]
+    | otherwise = []
+    where
+        outputCast (AST.ExprParen (L _ expr)) = outputCast expr
+        outputCast (AST.ExprCast _ _ (L _ ty)) = typeNameCoreRefs ctx ty
+        outputCast _ = []
 
 isPlainTableRef :: AST.TableRef -> Bool
 isPlainTableRef tr =
@@ -260,6 +284,7 @@ selectIntoDefinition ctx sc
                 , Core.tableConstraints = []
                 , Core.tableSources = []
                 , Core.tableFromQuery = True
+                , Core.tableQueryTypeReferences = selectOutputTypeRefs ctx sc
                 , Core.tableLike = []
                 , Core.tablePartitionParent = Nothing
                 , Core.tableInheritParents = []

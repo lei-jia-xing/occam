@@ -1650,6 +1650,102 @@ checks =
                             (all ((/= GlobalScope) . barrierScope) bs)
                 )
                 [1 .. 18]
+    , testCase "PostgreSQL materialized query outputs retain live cast types" $ do
+        let check materialize = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TYPE mood AS ENUM ('a','c');"
+                            , "CREATE TYPE unused AS ENUM ('u');"
+                            , materialize
+                            , "ALTER TYPE mood RENAME VALUE 'a' TO 'b';"
+                            , "ALTER TYPE unused RENAME VALUE 'u' TO 'v';"
+                            , "SELECT x::TEXT FROM t;"
+                            ]
+                let slice = backwardSliceFast 6 graph
+                assertBool (show materialize) (IntSet.member 4 slice && not (IntSet.member 5 slice))
+                assertBool "ordinary type mutations remain unfenced" (not (graphHasGlobalBarrier graph))
+        check "CREATE TABLE t AS SELECT 'a'::mood AS x;"
+        check "SELECT CAST('a' AS mood) AS x INTO t;"
+        check "CREATE TABLE t(x) AS SELECT ('a'::mood);"
+    , testCase "PostgreSQL materialized casts distinguish nested and skipped inputs from output types" $ do
+        let check materialize = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            ( ["CREATE TYPE mood AS ENUM ('a','c');"]
+                                ++ materialize
+                                ++ ["ALTER TYPE mood RENAME VALUE 'a' TO 'b';", "SELECT x::TEXT FROM t;"]
+                            )
+                let root = length materialize + 3
+                assertBool (show materialize) (not (IntSet.member (root - 1) (backwardSliceFast root graph)))
+                assertBool "an input-only cast must not fence" (not (graphHasGlobalBarrier graph))
+        check ["CREATE TABLE t AS SELECT ('a'::mood)::TEXT AS x;"]
+        check
+            [ "CREATE TABLE t AS SELECT 'ready'::TEXT AS x;"
+            , "CREATE TABLE IF NOT EXISTS t AS SELECT 'a'::mood AS x;"
+            ]
+    , testCase "PostgreSQL saves a materialized domain's binding across rename" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE DOMAIN pos AS INT CHECK (VALUE>0);"
+                    , "CREATE TABLE t AS SELECT 42::pos AS x;"
+                    , "ALTER DOMAIN pos RENAME TO positive;"
+                    , "SELECT pg_typeof(x)::TEXT FROM t;"
+                    ]
+        assertBool
+            "the stored domain identity follows its rename"
+            (IntSet.member 3 (backwardSliceFast 4 graph))
+        assertBool "the binding does not require a fence" (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL conservatively guards native cascades through materialized type candidates" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TYPE mood AS ENUM ('a','c');"
+                    , "CREATE DOMAIN dm AS mood;"
+                    , "CREATE TABLE t AS SELECT 'a'::dm AS x, 7 AS k;"
+                    , "DROP TYPE mood CASCADE;"
+                    , "SELECT * FROM t;"
+                    ]
+        assertBool "an enum cascade can drop a column typed by its domain" (graphHasGlobalBarrier graph)
+        assertBool
+            "the result must not regain the dropped column"
+            (IntSet.member 4 (backwardSliceFast 5 graph))
+    , testCase "PostgreSQL LIKE copies a materialized output type without rebinding to its source" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TYPE mood AS ENUM ('a','c');"
+                    , "CREATE TABLE source AS SELECT 'a'::mood AS x;"
+                    , "CREATE TABLE copy(LIKE source);"
+                    , "DROP TABLE source;"
+                    , "INSERT INTO copy VALUES ('a');"
+                    , "ALTER TYPE mood RENAME VALUE 'a' TO 'b';"
+                    , "SELECT x::TEXT FROM copy;"
+                    ]
+        let slice = backwardSliceFast 7 graph
+        assertBool "the materialized type still changes after the source is gone" (IntSet.member 6 slice)
+        assertBool
+            "unused source release is not a prerequisite for reading the copy"
+            (not (IntSet.member 4 slice))
+        assertBool "the copy has no opaque type effect" (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL materialized row casts retain schema changes but not later source writes" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE base(k INT);"
+                    , "CREATE TABLE t AS SELECT ROW(1)::base AS x;"
+                    , "ALTER TABLE base ADD COLUMN unused INT;"
+                    , "INSERT INTO base VALUES(4, 9);"
+                    , "SELECT x::TEXT FROM t;"
+                    ]
+        let slice = backwardSliceFast 5 graph
+        assertBool "the captured row type has a live shape" (IntSet.member 3 slice)
+        assertBool "the captured row value is not a live table read" (not (IntSet.member 4 slice))
+        assertBool
+            "a live shape and a frozen value are modeled separately"
+            (not (graphHasGlobalBarrier graph))
     , testCase
         "DROP TYPE/DOMAIN CASCADE and RESTRICT, column drops, and rollback preserve catalog invariants"
         $ do

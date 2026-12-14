@@ -69,6 +69,7 @@ factOp fact =
                     , tableConstraints = []
                     , tableSources = []
                     , tableFromQuery = False
+                    , tableQueryTypeReferences = []
                     , tableLike = []
                     , tablePartitionParent = Nothing
                     , tableInheritParents = []
