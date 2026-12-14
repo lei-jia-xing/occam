@@ -98,8 +98,9 @@ import Occam.Dependency.Query (
     relationWriteDeps,
     sequenceAccessDeps,
     storedViewSourceKeys,
+    storedViewSourceKeysIn,
     storedWriteColumns,
-    viewSourceRequirements,
+    viewSourceRequirementsIn,
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
@@ -108,6 +109,7 @@ import Occam.Dependency.Resolve (
     resolveSequenceKeys,
     resolveViewSourceKeys,
     tableSequenceOwner,
+    viewScope,
  )
 import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
@@ -260,19 +262,19 @@ applyRelationReads enclosing resolve session catalog readFact relationKeys eval 
 
 -- Sampling observes physical order, including key updates no longer in the
 -- value-write frontier. Defer the fence for ordinary views until they are read.
-readsSampledView :: SessionState -> Catalog -> ReadMode -> [RelationKey] -> Bool
-readsSampledView _ _ ReadSchema _ = False
-readsSampledView session catalog _ keys = go Set.empty keys
+readsSampledView ::
+    Maybe RelationKey -> SessionState -> Catalog -> ReadMode -> [RelationKey] -> Bool
+readsSampledView _ _ _ ReadSchema _ = False
+readsSampledView parent session catalog _ keys = go Set.empty [(parent, key) | key <- keys]
     where
         go _ [] = False
-        go seen (key : rest)
-            | Set.notMember key seen
+        go seen (entry@(enclosing, key) : rest)
+            | Set.notMember entry seen
             , Just rel <- lookupRelation catalog key
             , relKind rel == ViewRelation =
-                relDuckDBTableSample rel
-                    || go
-                        (Set.insert key seen)
-                        (Map.keys (viewSourceRequirements session catalog key rel Nothing) ++ rest)
+                let sources = viewSourceRequirementsIn enclosing session catalog key rel Nothing
+                    next = [(viewScope enclosing key, source) | source <- Map.keys sources]
+                 in relDuckDBTableSample rel || go (Set.insert entry seen) (next ++ rest)
             | otherwise = go seen rest
 
 {- | Observations requiring statement history rather than only the latest
@@ -292,11 +294,11 @@ scans observe older versions. Reuse relation touchers, including reads
 deferred inside an ordinary view.
 -}
 historySensitiveInputBarriers ::
-    SessionState -> Catalog -> ReadFact -> [RelationKey] -> [ScopedBarrier]
-historySensitiveInputBarriers session catalog fact keys
+    Maybe RelationKey -> SessionState -> Catalog -> ReadFact -> [RelationKey] -> [ScopedBarrier]
+historySensitiveInputBarriers parent session catalog fact keys
     | readMode fact == ReadSchema = []
     | null keys = maybeToList (unknownIdentity <$> startMode)
-    | otherwise = go Set.empty [(False, startMode, key, inputColumns fact) | key <- keys]
+    | otherwise = go Set.empty [(parent, False, startMode, key, inputColumns fact) | key <- keys]
     where
         startMode = historyReason (readMode fact)
         inputColumns source
@@ -331,7 +333,7 @@ historySensitiveInputBarriers session catalog fact keys
             ]
 
         go _ [] = []
-        go seen (entry@(uncertain, reason, key, columns) : rest)
+        go seen (entry@(enclosing, uncertain, reason, key, columns) : rest)
             | Set.member entry seen = go seen rest
             | otherwise =
                 let seen' = Set.insert entry seen
@@ -344,7 +346,8 @@ historySensitiveInputBarriers session catalog fact keys
                                     ]
                                 -- A locator projected by a view need not be
                                 -- observed by a caller reading another output.
-                                required = viewSourceRequirements session catalog key rel columns
+                                scope = viewScope enclosing key
+                                required = viewSourceRequirementsIn enclosing session catalog key rel columns
                                 requested source k
                                     | isNothing locator = Nothing
                                     | Just (Just cs) <- Map.lookup k required = Just cs
@@ -353,7 +356,7 @@ historySensitiveInputBarriers session catalog fact keys
                                     [ (historyReason (readMode source), sourceKey, requested source sourceKey)
                                     | relKind rel == ViewRelation
                                     , source <- relSourceReads rel
-                                    , sourceKey <- storedViewSourceKeys session catalog key rel (readSource source)
+                                    , sourceKey <- storedViewSourceKeysIn enclosing session catalog key rel (readSource source)
                                     ]
                                 -- An unqualified stored source whose binding
                                 -- changed cannot prove a physical identity.
@@ -361,11 +364,11 @@ historySensitiveInputBarriers session catalog fact keys
                                     any ((== 1) . length . nameParts . nameRefName . readSource) (relSourceReads rel)
                                         && Set.fromList [k | (_, k, _) <- sources] /= relSources rel
                                 present =
-                                    [(uncertain || changedBinding, reason <|> marked, k, cols) | (marked, k, cols) <- sources]
+                                    [(scope, uncertain || changedBinding, reason <|> marked, k, cols) | (marked, k, cols) <- sources]
                                 priorReason =
                                     reason <|> listToMaybe (mapMaybe (historyReason . readMode) (relSourceReads rel))
                                 prior =
-                                    [ (True, priorReason, k, Nothing)
+                                    [ (scope, True, priorReason, k, Nothing)
                                     | changedBinding
                                     , relKind rel == ViewRelation
                                     , k <- Set.toList (relSources rel)
@@ -538,9 +541,9 @@ processReadWith enclosing resolveRelKeys eval readFact =
             & applySequenceReads catalog readFact sequenceKeys
             & addReadBarriers
                 [ ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing
-                | readsSampledView session catalog (readMode readFact) relationKeys
+                | readsSampledView enclosing session catalog (readMode readFact) relationKeys
                 ]
-            & addReadBarriers (historySensitiveInputBarriers session catalog readFact relationKeys)
+            & addReadBarriers (historySensitiveInputBarriers enclosing session catalog readFact relationKeys)
             & addReadBarriers (unresolvedReadBarriers session catalog readFact relationKeys)
             & addReadBarriers
                 [ populationBarrier key "scan of an unpopulated materialized view"

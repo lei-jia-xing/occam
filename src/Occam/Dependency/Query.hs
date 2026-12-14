@@ -38,10 +38,12 @@ module Occam.Dependency.Query (
     childrenOf,
     partitionChildrenOf,
     viewSourceRequirements,
+    viewSourceRequirementsIn,
     fieldReadDeps,
     viewSourcesBound,
     viewTypeDeps,
     storedViewSourceKeys,
+    storedViewSourceKeysIn,
     relationReadDeps,
     relationReadDepsIn,
     relationWriteDeps,
@@ -106,10 +108,11 @@ import Occam.Dependency.Resolve (
     resolveIndexKeys,
     resolveRelationKeys,
     resolveSequenceKeys,
-    resolveViewSourceKeys,
+    resolveViewSourceKeysIn,
     tableSchemaIndexKey,
     tableTypePath,
     typeLookupPath,
+    viewScope,
     viewTypeLookupPath,
  )
 import Occam.Dependency.State (
@@ -728,9 +731,19 @@ to look up again under the querying statement's search path.
 -}
 storedViewSourceKeys ::
     SessionState -> Catalog -> RelationKey -> RelationState -> NameRef -> [RelationKey]
-storedViewSourceKeys session catalog viewKey relation ref@(NameRef name temporary)
+storedViewSourceKeys = storedViewSourceKeysIn Nothing
+
+storedViewSourceKeysIn ::
+    Maybe RelationKey ->
+    SessionState ->
+    Catalog ->
+    RelationKey ->
+    RelationState ->
+    NameRef ->
+    [RelationKey]
+storedViewSourceKeysIn enclosing session catalog viewKey relation ref@(NameRef name temporary)
     | viewSourcesBound session (relKind relation) = [RelationKey temporary name]
-    | otherwise = resolveViewSourceKeys viewKey session catalog ref
+    | otherwise = resolveViewSourceKeysIn enclosing viewKey session catalog ref
 
 viewSourceRequirements ::
     SessionState ->
@@ -739,14 +752,56 @@ viewSourceRequirements ::
     RelationState ->
     Maybe (Set Ident) ->
     Map.Map RelationKey (Maybe (Set Ident))
-viewSourceRequirements session catalog viewKey relation requestedCols
-    | null (relColumnLineage relation) = conservativeViewReqs session catalog viewKey relation
-    | otherwise =
-        maybe
-            (conservativeViewReqs session catalog viewKey relation)
-            (buildLineageReqs session catalog viewKey relation . concat)
-            (traverse lookupSources cols)
+viewSourceRequirements = viewSourceRequirementsIn Nothing
+
+viewSourceRequirementsIn ::
+    Maybe RelationKey ->
+    SessionState ->
+    Catalog ->
+    RelationKey ->
+    RelationState ->
+    Maybe (Set Ident) ->
+    Map.Map RelationKey (Maybe (Set Ident))
+viewSourceRequirementsIn enclosing session catalog viewKey relation requestedCols
+    | null (relColumnLineage relation) = conservative
+    | otherwise = maybe conservative (fromLineage . concat) (traverse lookupSources cols)
     where
+        resolve = storedViewSourceKeysIn enclosing session catalog viewKey relation
+        -- Even a constant projection or a COUNT needs the rows of
+        -- the current source, not the relation at CREATE VIEW time.
+        sources
+            | Just DuckDBMain <- sessDefaultRelationSchema session =
+                Set.fromList (concatMap (resolve . readSource) (relSourceReads relation))
+            | viewSourcesBound session (relKind relation) = relSources relation
+            | otherwise =
+                relSources relation
+                    `Set.union` Set.fromList
+                        [ sourceKey
+                        | reference <- Set.toList (relUnresolvedSources relation)
+                        , sourceKey <- resolve reference
+                        , Map.member sourceKey (catalogRelations catalog)
+                        ]
+        conservative =
+            addViewColumns catalog resolve wholeReads (relFieldCandidates relation)
+        wholeReads =
+            Map.union
+                ( Map.fromListWith
+                    combineViewReq
+                    [ (sourceKey, colsOf readFact)
+                    | readFact <- relSourceReads relation
+                    , sourceKey <- resolve (readSource readFact)
+                    ]
+                )
+                (Map.fromSet (const Nothing) sources)
+        colsOf readFact
+            | null (readColumns readFact) = Nothing
+            | otherwise = Just (Set.fromList (readColumns readFact))
+        fromLineage columns =
+            addViewColumns
+                catalog
+                resolve
+                (Map.fromSet (const (Just Set.empty)) sources)
+                (columns ++ relConditionColumns relation)
         lineageMap = Map.fromList [(lineageColumn l, l) | l <- relColumnLineage relation]
         cols = maybe (map lineageColumn (relColumnLineage relation)) Set.toList requestedCols
         lookupSources col = case Map.lookup col lineageMap of
@@ -762,42 +817,6 @@ viewSourceRequirements session catalog viewKey relation requestedCols
 combineViewReq :: Maybe (Set Ident) -> Maybe (Set Ident) -> Maybe (Set Ident)
 combineViewReq (Just a) (Just b) = Just (a `Set.union` b)
 combineViewReq _ _ = Nothing
-
-resolvedViewUnresolvedSources ::
-    SessionState -> Catalog -> RelationKey -> RelationState -> [RelationKey]
-resolvedViewUnresolvedSources session catalog viewKey relation
-    | viewSourcesBound session (relKind relation) = []
-    | otherwise =
-        [ sourceKey
-        | reference <- Set.toList (relUnresolvedSources relation)
-        , sourceKey <- resolveViewSourceKeys viewKey session catalog reference
-        , Map.member sourceKey (catalogRelations catalog)
-        ]
-
-conservativeViewReqs ::
-    SessionState -> Catalog -> RelationKey -> RelationState -> Map.Map RelationKey (Maybe (Set Ident))
-conservativeViewReqs session catalog viewKey relation =
-    -- Preserve wildcard inputs. A field candidate can add a column
-    -- only when the current binding does not rule it out.
-    addViewColumns session catalog viewKey relation wholeReads (relFieldCandidates relation)
-    where
-        wholeReads = Set.foldl' insertWildcard fromReads allSourceKeys
-        colsOf readFact
-            | null (readColumns readFact) = Nothing
-            | otherwise = Just (Set.fromList (readColumns readFact))
-        fromReads =
-            Map.fromListWith
-                combineViewReq
-                [ (sourceKey, colsOf readFact)
-                | readFact <- relSourceReads relation
-                , sourceKey <- storedViewSourceKeys session catalog viewKey relation (readSource readFact)
-                ]
-        allSourceKeys =
-            relSources relation
-                `Set.union` Set.fromList (resolvedViewUnresolvedSources session catalog viewKey relation)
-        insertWildcard m k
-            | Map.member k m = m
-            | otherwise = Map.insert k Nothing m
 
 fieldReadDeps :: SessionState -> Catalog -> SourceColumn -> Set StatementId
 fieldReadDeps session catalog field =
@@ -817,45 +836,19 @@ sourceColumnAvailable catalog key (FieldCandidate _ column)
         Set.member column (relColumns rel)
 sourceColumnAvailable _ _ _ = True
 
-buildLineageReqs ::
-    SessionState ->
-    Catalog ->
-    RelationKey ->
-    RelationState ->
-    [SourceColumn] ->
-    Map.Map RelationKey (Maybe (Set Ident))
-buildLineageReqs session catalog viewKey relation collectedSCs =
-    addViewColumns
-        session
-        catalog
-        viewKey
-        relation
-        initMap
-        (collectedSCs ++ relConditionColumns relation)
-    where
-        baseMap = Map.fromList [(sourceKey, Just Set.empty) | sourceKey <- Set.toList (relSources relation)]
-        unresolvedBase =
-            Map.fromList
-                [ (sourceKey, Just Set.empty)
-                | sourceKey <- resolvedViewUnresolvedSources session catalog viewKey relation
-                ]
-        initMap = baseMap `Map.union` unresolvedBase
-
 addViewColumns ::
-    SessionState ->
     Catalog ->
-    RelationKey ->
-    RelationState ->
+    (NameRef -> [RelationKey]) ->
     Map.Map RelationKey (Maybe (Set Ident)) ->
     [SourceColumn] ->
     Map.Map RelationKey (Maybe (Set Ident))
-addViewColumns session catalog viewKey relation = foldl' addSourceCol
+addViewColumns catalog resolve = foldl' addSourceCol
     where
         addSourceCol m sc =
             let keys =
                     filter
                         (\k -> sourceColumnAvailable catalog k sc)
-                        (storedViewSourceKeys session catalog viewKey relation (sourceColumnRelation sc))
+                        (resolve (sourceColumnRelation sc))
                 col = sourceColumnName sc
              in foldl' (\acc k -> Map.insertWith combineViewReq k (Just (Set.singleton col)) acc) m keys
 
@@ -901,9 +894,25 @@ relationReadDepsIn parent session catalog key mode columns only =
                     dataDeps = readModeDataDeps session catalog current relation currentMode currentCols
                     sourceDeps =
                         viewTypeDeps session catalog enclosing current (relViewTypeNames relation)
+                            `Set.union` nestedNameDeps enclosing current relation
                             `Set.union` viewReadDeps enclosing seen' current relation currentMode currentCols
                     childDeps = childReadDeps seen' current currentMode currentCols
                  in base `Set.union` dataDeps `Set.union` sourceDeps `Set.union` childDeps
+            | otherwise = Set.empty
+        -- A rename or drop in the outer view's schema can expose a
+        -- fallback even though a direct read of the temp view is unchanged.
+        nestedNameDeps enclosing current relation
+            | Just DuckDBMain <- sessDefaultRelationSchema session
+            , relationKeyTemp current
+            , Just _ <- enclosing
+            , relKind relation == ViewRelation =
+                let resolve = resolveViewSourceKeysIn enclosing current session
+                 in Set.unions
+                        [ relationNameDeps resolve catalog source ref
+                        | fact <- relSourceReads relation
+                        , let ref = readSource fact
+                        , source <- resolve catalog ref
+                        ]
             | otherwise = Set.empty
         -- PostgreSQL schema binding does not evaluate an ordinary view.
         viewReadDeps enclosing seen' viewKey relation currentMode currentCols
@@ -912,11 +921,11 @@ relationReadDepsIn parent session catalog key mode columns only =
                 Set.unions
                     [ go scope seen' sourceKey sourceMode neededCols
                     | (sourceKey, neededCols) <-
-                        Map.toList (viewSourceRequirements session catalog viewKey relation viewCols)
+                        Map.toList (viewSourceRequirementsIn enclosing session catalog viewKey relation viewCols)
                     , Map.member sourceKey (catalogRelations catalog)
                     ]
             where
-                scope = if relationKeyTemp viewKey then enclosing else Just viewKey
+                scope = viewScope enclosing viewKey
                 sourceMode
                     | currentMode == ReadSchema && viewSourcesBound session (relKind relation) = ReadSchema
                     | currentMode == ReadPositionalInput = ReadPositionalInput

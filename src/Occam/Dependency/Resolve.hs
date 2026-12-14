@@ -16,6 +16,8 @@ module Occam.Dependency.Resolve (
     childSchemaParent,
     resolvePermanentRelationKeys,
     resolveViewSourceKeys,
+    resolveViewSourceKeysIn,
+    viewScope,
     resolveSequenceKeys,
     tableSequenceOwner,
     tableSchemaIndexKey,
@@ -503,35 +505,44 @@ resolvePermanentRelationKeys = resolveNamespacedKeys False catalogRelations reso
 
 -- | Resolve relation references inside a view definition, honoring temp-shadowing rules.
 resolveViewSourceKeys :: RelationKey -> SessionState -> Catalog -> NameRef -> [RelationKey]
-resolveViewSourceKeys key session catalog ref
+resolveViewSourceKeys = resolveViewSourceKeysIn Nothing
+
+-- DuckDB temporary views retain the nearest permanent view's
+-- schema. Track this independently of the recursion guard.
+viewScope :: Maybe RelationKey -> RelationKey -> Maybe RelationKey
+viewScope enclosing viewKey
+    | relationKeyTemp viewKey = enclosing
+    | otherwise = Just viewKey
+
+-- A stored temporary view inherits a permanent caller's schema,
+-- not its catalog: memory.t still bypasses the temporary namespace.
+resolveViewSourceKeysIn ::
+    Maybe RelationKey -> RelationKey -> SessionState -> Catalog -> NameRef -> [RelationKey]
+resolveViewSourceKeysIn enclosing key session catalog ref
     | not (relationKeyTemp key) && sessPermViewIgnoresTemp session =
         resolvePermanentRelationKeys session catalog ref
-    -- DuckDB removes the view's own catalog qualifier. For a temp
-    -- view the frontend has already stripped "temp" into the flag:
-    -- temp.t becomes t, temp.main.t becomes main.t, but memory.t
-    -- still bypasses temporary tables. Direct reads keep the flag.
-    | inMemoryCatalog session
-    , relationKeyTemp key
-    , nameRefTemp ref =
-        resolveRelationKeys session catalog ref {nameRefTemp = False}
-    -- A permanent view is relative to its own schema and catalog:
-    -- memory.main.t becomes main.t, and memory.t becomes t.
-    | inMemoryCatalog session
-    , RelationKey False (Name [schema, _]) <- key =
-        let source = case ref of
-                NameRef (Name (Ident "memory" : parts@(_ : _))) False -> NameRef (Name parts) False
-                _ -> ref
-            ordinary = resolveRelationKeys session catalog source
-         in case source of
-                -- For a bare name the view schema comes after temp but
-                -- before the caller's search path, not instead of it.
-                NameRef (Name [part]) False
-                    | let local = RelationKey False (Name [schema, part])
-                    , Map.member local (catalogRelations catalog)
-                    , not (any relationKeyTemp ordinary) ->
-                        [local]
-                _ -> ordinary
+    | inMemoryCatalog session =
+        case (scope, localPart) of
+            (Just (RelationKey False (Name [schema, _])), Just part)
+                | let local = RelationKey False (Name [schema, part])
+                , Map.member local (catalogRelations catalog)
+                , not (any relationKeyTemp ordinary) ->
+                    [local]
+            _ -> ordinary
     | otherwise = resolveRelationKeys session catalog ref
+    where
+        scope = viewScope enclosing key
+        -- DuckDB removes the view's own catalog. The frontend has
+        -- already stripped a leading temp qualifier into nameRefTemp.
+        source
+            | relationKeyTemp key = ref {nameRefTemp = False}
+            | NameRef (Name (Ident "memory" : parts@(_ : _))) False <- ref = NameRef (Name parts) False
+            | otherwise = ref
+        localPart = case source of
+            NameRef (Name [part]) False -> Just part
+            NameRef (Name [Ident "memory", part]) False | relationKeyTemp key -> Just part
+            _ -> Nothing
+        ordinary = resolveRelationKeys session catalog source
 
 -- MariaDB DROP TABLE and RENAME TABLE see temporary tables and
 -- temporary sequences first. DROP SEQUENCE is narrower: it can reach
@@ -823,7 +834,7 @@ viewTypeLookupPath session enclosing owner spelling
             _ -> typeLookupPath session local
     | otherwise = typeLookupPath session spelling
     where
-        scope = if relationKeyTemp owner then enclosing else Just owner
+        scope = viewScope enclosing owner
         pathTail part = drop 1 (typeLookupPath session (Name [part]))
         ownCatalog = if relationKeyTemp owner then Ident "temp" else Ident "memory"
         local = case spelling of

@@ -187,10 +187,16 @@ markViewSourceRelease ::
 markViewSourceRelease sid session before source viewKey relation
     | relKind relation == ViewRelation
     , not (viewSourcesBound session ViewRelation)
-    , Set.member source (relSources relation) || any readsSource (relSourceReads relation) =
+    , Set.member source (relSources relation) || captured || any readsSource (relSourceReads relation) =
         relation {relSchemaWrites = Set.insert sid (relSchemaWrites relation)}
     | otherwise = relation
     where
+        -- A DuckDB view can capture a different generation through
+        -- a nested temporary view. Attach the release to that reader,
+        -- not every later reuse of the name by an unrelated statement.
+        captured = case lookupRelation before source >>= relDefinition of
+            Just generation -> Set.member generation (relViewBindDeps relation)
+            Nothing -> False
         -- A nested reader may have retained a temporary shadow that
         -- was not present when this view was created.
         readsSource fact = source `elem` resolveViewSourceKeys viewKey session before (readSource fact)

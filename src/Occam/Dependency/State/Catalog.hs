@@ -182,6 +182,8 @@ data RelationState = RelationState
     , relViewPopulation :: !(Maybe MaterializedViewPopulation)
     , relDeferredSequenceEffects :: !Bool
     , relViewTypeNames :: ![Name]
+    , relViewBindDeps :: !(Set StatementId)
+    -- ^ Dependencies of binding the stored DuckDB query, including nested sources.
     , relDuckDBTableSample :: !Bool
     , relColumns :: !(Set Ident)
     , relOpaqueLike :: !Bool
@@ -399,6 +401,7 @@ newRelation kind =
         , relViewPopulation = Nothing
         , relDeferredSequenceEffects = False
         , relViewTypeNames = []
+        , relViewBindDeps = Set.empty
         , relDuckDBTableSample = False
         , relColumns = Set.empty
         , relOpaqueLike = False
