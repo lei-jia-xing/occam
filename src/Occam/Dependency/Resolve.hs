@@ -8,6 +8,7 @@ module Occam.Dependency.Resolve (
     qualifyRenameName,
     relationFallbackKey,
     creationFallbacks,
+    CreationObject (..),
     creationCollision,
     sequenceFallbackKey,
     resolveRelationKeys,
@@ -345,56 +346,83 @@ creationFallbacks session catalog (NameRef (Name [_]) False)
         possible (schema : rest) = schema : if known schema then [] else possible rest
 creationFallbacks _ _ _ = Set.empty
 
+-- A relation owns a pg_class slot and a row type. Sequences have
+-- no row type; scalar types do not compete for sequence names.
+data CreationObject = RelationObject | SequenceObject | TypeObject
+    deriving (Eq)
+
 -- Reusing a provisional key can overwrite a different physical object
 -- after a namespace change. Between distinct keys only conditional or
 -- replacing definitions can succeed while hitting an existing object.
-creationCollision :: SessionState -> Catalog -> NameRef -> Bool -> Bool
-creationCollision session catalog ref canUseExisting
+creationCollision :: CreationObject -> SessionState -> Catalog -> NameRef -> Bool -> Bool
+creationCollision object session catalog ref canUseExisting
     | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
     , Just part <- nameLast (nameRefName ref) =
-        any (uncertainTypeOwner catalog) (postgresRowTypeName session key)
-            || any overlap (Map.findWithDefault Set.empty part (catalogRelationsByLast catalog))
+        (object /= SequenceObject && any (uncertainTypeOwner catalog) (postgresRowTypeName session key))
+            || any relationOverlap (Map.findWithDefault Set.empty part (catalogRelationsByLast catalog))
+            || (object /= TypeObject && any sequenceOverlap (sequenceCandidates part))
     | otherwise = False
     where
         key = relationFallbackKey session ref
         options = creationFallbacks session catalog ref
-        overlap other
-            | Just relation <- Map.lookup other (catalogRelations catalog) =
-                let old = relCreationFallbacks relation
-                 in if key == other
-                        then old /= options
-                        else canUseExisting && not (Set.disjoint (schemas key options) (schemas other old))
-            | otherwise = False
+        relationOverlap other =
+            any (overlap other . relCreationFallbacks) (Map.lookup other (catalogRelations catalog))
+        sequenceCandidates part
+            | canUseExisting && not (Set.null options && Map.null (catalogSequenceFallbacks catalog)) =
+                [ other | other <- Map.keys (catalogSequences catalog), nameLast (sequenceKeyName other) == Just part
+                ]
+            | otherwise = [sequenceFallbackKey session ref]
+        sequenceOverlap other@(SequenceKey temporary name) =
+            Map.member other (catalogSequences catalog)
+                && overlap
+                    (RelationKey temporary name)
+                    (Map.findWithDefault Set.empty other (catalogSequenceFallbacks catalog))
+        overlap other old
+            | key == other = old /= options
+            | otherwise = canUseExisting && not (Set.disjoint (schemas key options) (schemas other old))
         schemas owner = maybe id Set.insert (ownerSchema session owner)
 
-ownerSchema :: SessionState -> RelationKey -> Maybe Name
-ownerSchema _ (RelationKey False (Name [schema, _])) = Just (Name [schema])
-ownerSchema session (RelationKey True _) = Name . pure <$> sessTempSchema session
-ownerSchema _ _ = Nothing
+ownerSchema :: (ScopedKey k) => SessionState -> k -> Maybe Name
+ownerSchema session key = case scopedKeyParts key of
+    Just (False, Name [schema, _]) -> Just (Name [schema])
+    Just (True, _) -> Name . pure <$> sessTempSchema session
+    _ -> Nothing
 
 -- Unknown creation slots can match a path entry with no exact occupant.
 -- Use the same candidates for immediate lookups and stored bindings.
 creationCandidates :: SessionState -> Catalog -> Ident -> [RelationKey] -> [RelationKey]
-creationCandidates session catalog part slots
+creationCandidates session catalog part =
+    possibleOwners
+        session
+        (catalogRelations catalog)
+        [ (key, relCreationFallbacks rel)
+        | key <- Set.toList (Map.findWithDefault Set.empty part (catalogRelationsByLast catalog))
+        , Just rel <- [Map.lookup key (catalogRelations catalog)]
+        ]
+
+possibleOwners ::
+    (Ord k, ScopedKey k) => SessionState -> Map.Map k a -> [(k, Set.Set Name)] -> [k] -> [k]
+possibleOwners session entries candidates slots
     | Set.null missing = []
     | otherwise =
         [ candidate
-        | candidate <- Set.toList (Map.findWithDefault Set.empty part (catalogRelationsByLast catalog))
-        , Just relation <- [Map.lookup candidate (catalogRelations catalog)]
-        , not (Set.disjoint missing (relCreationFallbacks relation))
+        | (candidate, alternatives) <- candidates
+        , not (Set.disjoint missing alternatives)
         ]
     where
         missing =
             Set.fromList
                 [ schema
                 | slot <- slots
-                , Map.notMember slot (catalogRelations catalog)
+                , Map.notMember slot entries
                 , Just schema <- [ownerSchema session slot]
                 ]
 
--- | Resolve all matching permanent and temporary relation keys in the catalog.
-resolveRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationKey]
-resolveRelationKeys session catalog ref
+-- The first known match can be preceded by a skipped creation slot,
+-- both for tables and for PostgreSQL sequences read as relations.
+withCreationCandidates ::
+    (Eq k, ScopedKey k) => SessionState -> NameRef -> (Ident -> [k] -> [k]) -> [k] -> [k]
+withCreationCandidates session ref candidates resolved
     | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
     , [key] <- resolved
     , Just part <- nameLast (nameRefName ref) =
@@ -404,18 +432,21 @@ resolveRelationKeys session catalog ref
                 NameRef name@(Name [_]) False -> takeWhile (/= key) (postgresCandidates session name)
                 _ -> []
          in
-            key : filter (/= key) (creationCandidates session catalog part (key : path))
+            key : filter (/= key) (candidates part (key : path))
     | otherwise = resolved
-    where
-        resolved =
-            resolveNamespacedKeys
-                True
-                catalogRelations
-                resolveRelationWildcard
-                relationFallbackKey
-                session
-                catalog
-                ref
+
+-- | Resolve all matching permanent and temporary relation keys in the catalog.
+resolveRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationKey]
+resolveRelationKeys session catalog ref =
+    withCreationCandidates session ref (creationCandidates session catalog) $
+        resolveNamespacedKeys
+            True
+            catalogRelations
+            resolveRelationWildcard
+            relationFallbackKey
+            session
+            catalog
+            ref
 
 {- | PostgreSQL stored definitions bind an existing relation in the active path;
 suffix matches in unrelated schemas are not evidence of a binding.
@@ -509,15 +540,26 @@ tableSequenceOwner session catalog ref
 
 -- | Resolve all matching temporary and permanent sequence keys in the catalog.
 resolveSequenceKeys :: SessionState -> Catalog -> NameRef -> [SequenceKey]
-resolveSequenceKeys session = resolveNamespacedKeys True catalogSequences fallback sequenceFallbackKey session
+resolveSequenceKeys session catalog ref =
+    withCreationCandidates session ref candidates $
+        resolveNamespacedKeys True catalogSequences fallback sequenceFallbackKey session catalog ref
     where
+        candidates _ | Map.null (catalogSequenceFallbacks catalog) = const []
+        candidates part =
+            possibleOwners
+                session
+                (catalogSequences catalog)
+                [ (key, owners)
+                | (key, owners) <- Map.toList (catalogSequenceFallbacks catalog)
+                , nameLast (sequenceKeyName key) == Just part
+                ]
         -- A same-suffix sequence outside the default path cannot discharge
         -- the unresolved-owner check for an implicit SERIAL/identity sequence.
-        fallback catalog name
+        fallback entries name
             | not (null (defaultObjectPath session))
-            , not (Map.null (catalogOwnedSequenceWrites catalog)) =
+            , not (Map.null (catalogOwnedSequenceWrites entries)) =
                 []
-            | otherwise = wildcardScan catalogSequences catalog name
+            | otherwise = wildcardScan catalogSequences entries name
 
 {- | CREATE and USING INDEX bind within the owner's namespace, not by
 looking up an existing index of the same spelling on the search path.

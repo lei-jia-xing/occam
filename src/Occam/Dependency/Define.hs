@@ -120,6 +120,7 @@ import Occam.Dependency.Query (
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
+    CreationObject (..),
     canonicalSchemaName,
     creationCollision,
     creationFallbacks,
@@ -474,6 +475,7 @@ processDefineTable sid definition =
             evalReads = foldl' processRead incoming (tableSources definition ++ likeReads)
             incoming
                 | creationCollision
+                    RelationObject
                     session
                     catalog
                     (NameRef (tableName definition) (tableTemporary definition))
@@ -598,7 +600,12 @@ processDefineView sid definition =
                     addBarrier
                         (ScopedBarrier GlobalScope UnknownViewBarrier (Just "ambiguous PostgreSQL view binding"))
                         eval
-                | creationCollision session catalog viewRef (viewIfNotExists definition || viewOrReplace definition) =
+                | creationCollision
+                    RelationObject
+                    session
+                    catalog
+                    viewRef
+                    (viewIfNotExists definition || viewOrReplace definition) =
                     ambiguousMutation eval
                 | otherwise = eval
             -- Binding an ordinary view does not evaluate these sources.
@@ -1009,7 +1016,9 @@ processDefineSequence sid definition =
     modify' $ \eval ->
         let session = evalSession eval
             catalog = evalCatalog eval
-            key = sequenceFallbackKey session (NameRef (sequenceName definition) (sequenceTemporary definition))
+            ref = NameRef (sequenceName definition) (sequenceTemporary definition)
+            key = sequenceFallbackKey session ref
+            fallbacks = creationFallbacks session catalog ref
             existing = Map.lookup key (catalogSequences catalog)
             existingDeps =
                 maybe
@@ -1029,16 +1038,27 @@ processDefineSequence sid definition =
             slot = RelationKey (sequenceKeyTemp key) (sequenceKeyName key)
             occupant = relationSlotDeps session catalog slot
             install
+                | creationCollision SequenceObject session catalog ref (sequenceIfNotExists definition) =
+                    ambiguousMutation
                 | sequenceIfNotExists definition
                 , isJust (existing >>= sequenceDefinition) || not (Set.null occupant) =
                     addDeps occupant
-                | otherwise = protectSequenceSlot slot . modifyCatalog (#catalogSequences %~ Map.insert key state)
+                | otherwise = protectSequenceSlot slot . modifyCatalog remember
+            remember cat =
+                cat
+                    { catalogSequences = Map.insert key state (catalogSequences cat)
+                    , catalogSequenceFallbacks =
+                        if Set.null fallbacks
+                            then catalogSequenceFallbacks cat
+                            else Map.insert key fallbacks (catalogSequenceFallbacks cat)
+                    }
          in eval
                 & addTouches (sequenceTouchKeys key)
                 & addDeps
                     ( Set.unions
                         [ existingDeps
                         , objectSchemaDeps session catalog (sequenceKeyName key)
+                        , fallbackSchemaDeps catalog fallbacks
                         , ownedReleaseDeps session catalog (OwnedSequence key)
                         ]
                     )
@@ -1104,7 +1124,7 @@ processDefineType sid definition = do
                 `Set.union` objectSchemaDeps session catalog name
     modify' $ \eval ->
         let incoming =
-                if creationCollision session catalog (NameRef name False) False
+                if creationCollision TypeObject session catalog (NameRef name False) False
                     then ambiguousMutation eval
                     else eval
             eval1 = addTouches (typeTouchKeys name ++ depTouches) (addDeps deps incoming)
@@ -1140,7 +1160,7 @@ processDefineDomain sid definition =
                     `Set.union` fallbackSchemaDeps catalog fallbacks
                     `Set.union` refDeps
                     `Set.union` objectSchemaDeps session catalog name
-         in ( if creationCollision session catalog (NameRef name False) False
+         in ( if creationCollision TypeObject session catalog (NameRef name False) False
                 then ambiguousMutation eval
                 else eval
             )

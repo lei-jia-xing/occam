@@ -342,6 +342,10 @@ data Catalog = Catalog
     , catalogOwnedReleases :: !(Map OwnedKey StatementId)
     -- ^ A name can be reused on a different owner after a drop.
     , catalogSequences :: !(Map SequenceKey SequenceState)
+    , catalogSequenceFallbacks :: !(Map SequenceKey (Set Name))
+    {- ^ Only provisional PostgreSQL sequences. Ordinary relation reads also
+    check for sequences; they must not scan all exact owners.
+    -}
     , catalogOwnedSequenceWrites :: !(Map AllocationOwner StatementId)
     -- ^ Declaration or most recent possible allocation for each implicit sequence.
     , catalogConstraints :: !(Map ConstraintKey ConstraintState)
@@ -369,6 +373,7 @@ emptyCatalog =
         , catalogGeneratedReleases = Map.empty
         , catalogOwnedReleases = Map.empty
         , catalogSequences = Map.empty
+        , catalogSequenceFallbacks = Map.empty
         , catalogOwnedSequenceWrites = Map.empty
         , catalogConstraints = Map.empty
         , catalogForeignKeys = Map.empty
@@ -502,7 +507,11 @@ deleteTrigger :: TriggerKey -> Catalog -> Catalog
 deleteTrigger key = #catalogTriggers %~ Map.delete key
 
 deleteSequence :: SequenceKey -> Catalog -> Catalog
-deleteSequence key = #catalogSequences %~ Map.delete key
+deleteSequence key catalog =
+    catalog
+        { catalogSequences = Map.delete key (catalogSequences catalog)
+        , catalogSequenceFallbacks = Map.delete key (catalogSequenceFallbacks catalog)
+        }
 
 deleteType :: Name -> Catalog -> Catalog
 deleteType key = #catalogTypes %~ Map.delete key

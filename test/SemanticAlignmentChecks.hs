@@ -326,6 +326,89 @@ tests =
                 (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 6
                 assertBool "fence provisional release" (graphHasGlobalBarrier graph)
                 assertEqual "retain previous definition and release" [1 .. 6] (IntSet.toList deps)
+        , testCase "PostgreSQL sequence reads follow skipped creation schemas" $ do
+            forM_
+                [["SELECT last_value FROM public.s;"], ["SET search_path=public;", "SELECT last_value FROM s;"]]
+                $ \query -> do
+                    let sql =
+                            [ "SET search_path=missing, public;"
+                            , "CREATE SEQUENCE s START 7;"
+                            , "CREATE SEQUENCE public.unrelated;"
+                            ]
+                                ++ query
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool "simple sequence read is precise" (not (graphHasGlobalBarrier graph))
+                    assertBool "retain sequence, not its neighbor" (IntSet.member 2 deps && not (IntSet.member 3 deps))
+        , testCase "PostgreSQL sequence alternatives are scoped and transactional" $ do
+            let check sql expected = do
+                    (_, graph, deps, _) <-
+                        parseAndSlice PostgreSQL (BSC.unlines ("SET search_path=missing,public;" : sql)) (1 + length sql)
+                    assertBool "no uncertain owner touched" (not (graphHasGlobalBarrier graph))
+                    assertEqual "keep only the selected sequence and its schema" expected (IntSet.toList deps)
+            check
+                [ "CREATE SEQUENCE s;"
+                , "CREATE SCHEMA b;"
+                , "DROP SCHEMA b CASCADE;"
+                , "SELECT last_value FROM public.s;"
+                ]
+                [1, 2, 5]
+            check
+                ["CREATE SEQUENCE s;", "CREATE SCHEMA b;", "CREATE SEQUENCE b.s;", "SELECT last_value FROM b.s;"]
+                [1, 3, 4, 5]
+            check
+                [ "BEGIN;"
+                , "CREATE SEQUENCE s;"
+                , "ROLLBACK;"
+                , "CREATE SEQUENCE public.s;"
+                , "DROP SCHEMA IF EXISTS missing CASCADE;"
+                , "SELECT last_value FROM public.s;"
+                ]
+                [1, 5, 7]
+        , testCase "PostgreSQL provisional sequence releases and name reuse cannot erase old state" $ do
+            forM_
+                [ ["DROP SEQUENCE public.s;", "CREATE SEQUENCE public.s;"]
+                , ["CREATE SCHEMA missing;", "CREATE SEQUENCE s;"]
+                , ["CREATE TABLE IF NOT EXISTS public.s (k int);"]
+                ]
+                $ \mutation -> do
+                    let sql =
+                            ["SET search_path=missing,public;", "CREATE SEQUENCE s START 7;"]
+                                ++ mutation
+                                ++ ["SELECT last_value FROM public.s;"]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool "uncertain sequence identity" (graphHasGlobalBarrier graph)
+                    assertEqual "retain the release or both possible owners" [1 .. length sql] (IntSet.toList deps)
+        , testCase "PostgreSQL DROP SCHEMA cannot discard objects with provisional owners" $ do
+            forM_
+                [ ("CREATE TABLE m(k int);", "SELECT k FROM public.m;")
+                , ("CREATE VIEW m AS SELECT 7 AS k;", "SELECT k FROM public.m;")
+                , ("CREATE SEQUENCE m START 7;", "SELECT last_value FROM public.m;")
+                , ("CREATE TYPE m AS ENUM ('ok');", "SELECT 'ok'::public.m;")
+                , ("CREATE DOMAIN m AS int;", "SELECT 7::public.m;")
+                ]
+                $ \(decl, query) -> do
+                    let sql = ["SET search_path=missing, public;", decl, "DROP SCHEMA IF EXISTS missing CASCADE;", query]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) 4
+                    assertBool "ambiguous schema mutation" (graphHasGlobalBarrier graph)
+                    assertEqual "schema might not contain the object" [1 .. 4] (IntSet.toList deps)
+        , testCase "PostgreSQL sequences do not occupy scalar type names" $ do
+            forM_
+                [
+                    ( "CREATE SEQUENCE s START 7;"
+                    , "CREATE TYPE missing.s AS ENUM ('k');"
+                    , "SELECT last_value, 'k'::missing.s FROM public.s;"
+                    )
+                ,
+                    ( "CREATE DOMAIN s AS int;"
+                    , "CREATE SEQUENCE missing.s START 7;"
+                    , "SELECT last_value, 8::public.s FROM missing.s;"
+                    )
+                ]
+                $ \(prior, later, query) -> do
+                    let sql = ["SET search_path=missing,public;", prior, "CREATE SCHEMA missing;", later, query]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) 5
+                    assertBool "no false cross-namespace collision" (not (graphHasGlobalBarrier graph))
+                    assertEqual "retain sequence and scalar type" [1 .. 5] (IntSet.toList deps)
         , testCase "PostgreSQL type path looks up enums and domains together" $ do
             let check sql expected = do
                     (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
