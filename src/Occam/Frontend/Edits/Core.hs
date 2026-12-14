@@ -111,13 +111,13 @@ runEditM ctx action = StatementEditPlan (reverse candidates) (editHasPositionalJ
                 , editPositionalRanges = []
                 }
 
-{- | Register a real PASTE reached by the ordinary edit traversal, including
+{- | Register a positional join reached by the ordinary edit traversal, including
 when it occurs in a scalar subquery.
 -}
 markPositionalJoin :: EditM ()
 markPositionalJoin = modify' (\s -> s {editHasPositionalJoin = True})
 
-{- | Preserve CTE and settings spans of this statement if a PASTE uses row
+{- | Preserve CTE and settings spans of this statement if a positional join uses row
 order. We do not guess which containing CTEs contribute to a nested input.
 -}
 protectIfPositionalJoin :: (Int, Int) -> EditM ()

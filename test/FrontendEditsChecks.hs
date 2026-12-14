@@ -471,6 +471,19 @@ tests =
                                 && parserEditLabel edit /= editLabelText L.removeOrderByExpression
                         )
                         edits
+        , testCase "DuckDB POSITIONAL JOIN protects input ordering and permits the output sort" $ do
+            let sql = "SELECT l.k,r.z FROM (SELECT k FROM t ORDER BY j LIMIT 3) l POSITIONAL JOIN r ORDER BY l.k;"
+            (_, edits) <- firstUnitEdits DuckDB False sql
+            let order = filter ((== editLabelText L.removeOrderBy) . parserEditLabel) edits
+            assertEqual
+                "only the output sort is editable"
+                ["ORDER BY l.k"]
+                (map (BSC.dropWhile (== ' ') . sliceEdit sql) order)
+            assertBool
+                "preserve paired inputs and their limits"
+                ( not
+                    (any ((`elem` [editLabelText L.removeJoin, editLabelText L.removeLimit]) . parserEditLabel) edits)
+                )
         , testCase "ClickHouse PASTE JOIN protects input order and lets the output ORDER edit stand alone" $ do
             let sql =
                     "WITH r AS (SELECT z FROM b ORDER BY rk, z LIMIT 2) "

@@ -279,6 +279,29 @@ checks =
         check "t" "k,rowid AS p" "k,p" True
         check "memory.t" "k,rowid AS p" "k,p" True
         check "t" "k,rowid AS p" "k" False
+        check "t l POSITIONAL JOIN (SELECT 1 AS x) r WHERE r.x=1" "l.k" "k" True
+    , testCase "DuckDB POSITIONAL JOIN retains physical input writes, not an unrelated table" do
+        let check query expected = do
+                graph <-
+                    analyzeParsed DuckDB $
+                        BSC.unlines
+                            [ "CREATE TABLE l(k INT,j INT PRIMARY KEY);"
+                            , "CREATE TABLE r(k INT,j INT PRIMARY KEY);"
+                            , "CREATE TABLE unrelated(k INT);"
+                            , "INSERT INTO l SELECT range,range FROM range(10);"
+                            , "INSERT INTO r SELECT range,range FROM range(10);"
+                            , "UPDATE l SET j=j+200 WHERE k<3;"
+                            , "UPDATE r SET j=j+100 WHERE k>5;"
+                            , "INSERT INTO unrelated VALUES(1);"
+                            , query
+                            ]
+                let deps = backwardSlice (StatementId 9) graph
+                forM_ [6, 7] $ \i -> assertEqual "retains physical writes" expected (has (StatementId i) deps)
+                assertBool "scope limited to participants" (not (has (StatementId 8) deps))
+        check "SELECT l.k,r.k FROM l POSITIONAL JOIN r;" True
+        check "SELECT a.k,b.k FROM (SELECT k FROM l) a POSITIONAL JOIN (SELECT k FROM r) b;" True
+        check "WITH a AS (SELECT k FROM l) SELECT a.k,r.k FROM a POSITIONAL JOIN r;" True
+        check "SELECT l.k,r.k FROM l CROSS JOIN r;" False
     , testCase "view sources follow relation identities, rewritten names or replacement names" do
         forM_ [DuckDB, SQLite, PostgreSQL, MySQL, MariaDB, ClickHouse] $ \dialect -> do
             let create

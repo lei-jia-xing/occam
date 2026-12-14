@@ -288,7 +288,7 @@ data HistoryDependency
     deriving (Eq, Ord)
 
 {- | Some table inputs observe history beyond the latest row/value frontier.
-PASTE observes physical order; MySQL partition and index names observe
+Positional pairing observes physical order; MySQL partition and index names observe
 catalog history and may narrow the physical input. MariaDB system-time
 scans observe older versions. Reuse relation touchers, including reads
 deferred inside an ordinary view.
