@@ -11,6 +11,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     selectIntoDefinition,
     selectItemNonStarExpr,
     selectOutputColumns,
+    simpleOrderLeavesPayload,
     updateVisitorReads,
 ) where
 
@@ -18,6 +19,7 @@ import Control.Monad (
     guard,
  )
 
+import Data.ByteString.Char8 qualified as BSC
 import Data.List (unsnoc)
 import Data.Maybe (
     fromMaybe,
@@ -46,6 +48,7 @@ import Occam.Frontend.Context (
     relationRef,
  )
 
+import Occam.Frontend.Lexer (LiteralKind (LitNumber))
 import Occam.Frontend.Semantics.Expr (isExpandingProjection)
 import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
@@ -90,6 +93,38 @@ updateVisitorReads st excluded targetSpans isAll mode =
 -- ---------------------------------------------------------------------------
 -- Query Output Columns, Read Modes, and SELECT INTO
 -- ---------------------------------------------------------------------------
+
+{- | A simple sort can leave ties that differ in a projected column.
+Use the existing output names for aliases, and handle bare source keys
+and ordinals in a single-input SELECT. Other shapes keep their existing
+policy: this is not a proof that a sort is total.
+-}
+simpleOrderLeavesPayload :: AnalysisContext -> AST.SelectCore -> [Located AST.Expr] -> Bool
+simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
+    AST.FromClause [L _ source] <- AST.selectFrom sc
+    guard (null (AST.tableRefJoins source) && isNothing (AST.selectGrouping sc) && not (null keys))
+    inputs <- traverse (bareColumn . locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
+    outputs <- selectOutputColumns ctx sc
+    guard (Set.size (Set.fromList outputs) == length outputs)
+    let slots = zip [1 ..] (zip inputs outputs)
+        outSlots = [(output, pos) | (pos, (_, output)) <- slots]
+        cover (L _ expr) = case expr of
+            AST.ExprLiteral (AST.Literal LitNumber raw)
+                | Just (pos, rest) <- BSC.readInteger raw
+                , BSC.null rest
+                , 1 <= pos
+                , pos <= toInteger (length slots) ->
+                    Just [pos]
+            _ -> do
+                name <- bareColumn expr
+                pure $ case lookup name outSlots of
+                    Just pos -> [pos]
+                    Nothing -> [pos | (pos, (input, _)) <- slots, input == name]
+    used <- Set.fromList . concat <$> traverse cover keys
+    pure (any ((`Set.notMember` used) . fst) slots)
+    where
+        bareColumn (AST.ExprColumn (L _ (AST.Name [L _ name]))) = Just (canonicalIdent ctx IdentColumn name)
+        bareColumn _ = Nothing
 
 -- | Closed-world output columns of a single @SELECT@ projection, or 'Nothing' on wildcards/expressions without alias.
 selectOutputColumns :: AnalysisContext -> AST.SelectCore -> Maybe [Core.Ident]
