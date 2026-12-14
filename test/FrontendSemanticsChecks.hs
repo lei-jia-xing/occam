@@ -1743,7 +1743,7 @@ phase4And5ScopedBarrierTests =
                 assertBool
                     "CREATE TABLE emits owned ReadTypeOp for column type"
                     ( ReadTypeOp
-                        (TypeRefOp (Name [Ident "mood"]) (Just (plainRef [Ident "t"])) (Just (Ident "x")))
+                        (TypeRefOp (Name [Ident "mood"]) (Just (plainRef [Ident "t"])) (Just (Ident "x")) False)
                         `elem` factOps fTblType
                     )
 

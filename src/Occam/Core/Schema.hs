@@ -514,6 +514,8 @@ data TypeRefOp = TypeRefOp
     { typeRefName :: !Name
     , typeRefOwner :: !(Maybe NameRef)
     , typeRefColumn :: !(Maybe Ident)
+    , typeRefIncludeInherited :: !Bool
+    -- ^ A recursive PostgreSQL ALTER can change this type in descendants.
     }
     deriving (Eq, Ord, Show)
 
