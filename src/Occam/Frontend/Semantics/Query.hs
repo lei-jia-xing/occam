@@ -642,7 +642,7 @@ visitPivot piv = do
     when
         ( ctxDialect ctx == DuckDB
             && not (AST.pivotIsUnpivot piv)
-            && any (hasInputOrderObservingCall ctx . locValue) usingExprs
+            && any (hasInputOrderObservingCall ctx [] . locValue) usingExprs
         )
         $ recordScanOrderInputs [locSpan source]
     traverse_ visitLocatedExpr (AST.pivotOn piv)
@@ -815,7 +815,7 @@ selectScanOrderInputs ctx query =
                 -- An aggregate or window sort can still leave peers.
                 -- No uniqueness of its ordering keys is assumed here.
                 orderObservingCall sc outputs =
-                    let observes = hasInputOrderObservingCall ctx
+                    let observes = hasInputOrderObservingCall ctx (AST.selectWindows sc)
                      in any observes outputs
                             || maybe False (observes . locValue) (AST.selectHaving sc)
                             || maybe False (observes . locValue . locValue) (AST.selectQualify sc)
