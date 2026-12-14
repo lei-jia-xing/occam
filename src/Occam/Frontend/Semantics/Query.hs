@@ -212,7 +212,9 @@ visitInsert ins = do
     case AST.insertSource ins of
         AST.InsertValues _ rows -> traverse_ (traverse_ visitLocatedExpr) rows
         AST.InsertSet assigns -> traverse_ visitAssignment assigns
-        AST.InsertQuery (L _ q) -> visitQuery q
+        AST.InsertQuery (L _ q)
+            | ctxDialect ctx == DuckDB -> visitOrderObservingQuery ctx q
+            | otherwise -> visitQuery q
         AST.InsertDefaultValues -> pure ()
         AST.InsertFormat _ _ -> pure ()
     -- Keep the target alias in a sibling scope, not the parent of
@@ -470,7 +472,8 @@ visitCreate cr = case locValue (AST.createObject cr) of
                 AST.PartitionBoundIn es -> traverse_ visitLocatedExpr es
                 AST.PartitionBoundFromTo es1 es2 -> traverse_ visitLocatedExpr es1 >> traverse_ visitLocatedExpr es2
                 AST.PartitionBoundWith ps -> traverse_ (visitLocatedExpr . snd) ps
-        -- SQLite assigns the new table's rowids in source result order.
+        -- The new table's rowids can expose the delivered order in
+        -- SQLite and DuckDB.
         traverse_ (visitOrderObservingQuery ctx . locValue) (AST.createTableAs ct)
     AST.CreateViewObject cv -> do
         ctx <- gets vsContext
@@ -701,15 +704,15 @@ visitQuery q = do
         [] -> pure ()
     modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
 
--- Both first-row expressions and CTAS can expose the source scan order.
+-- Both first-row expressions and table materialization can expose scan order.
 -- An explicit page is already marked by visitQuery.
 visitOrderObservingQuery :: AnalysisContext -> AST.Query -> VisitM ()
 visitOrderObservingQuery ctx q = do
     visitQuery q
     when
-        ( ctxDialect ctx == SQLite
+        ( ctxDialect ctx `elem` [SQLite, DuckDB]
             && null (AST.queryLimitExpressions q)
-            && not (sqliteSingleCountProjection ctx q)
+            && not (singleCountProjection ctx q)
         )
         $ recordUnorderedRows ctx q
 
@@ -742,11 +745,12 @@ recordScanOrderInputs spans =
     modify' (\s -> s {vsScanOrderInputs = spans ++ vsScanOrderInputs s})
 
 -- A single plain aggregate count observes nullness, not the first input row.
-sqliteSingleCountProjection :: AnalysisContext -> AST.Query -> Bool
-sqliteSingleCountProjection ctx q = case locValue (AST.queryBody q) of
+singleCountProjection :: AnalysisContext -> AST.Query -> Bool
+singleCountProjection ctx q = case locValue (AST.queryBody q) of
     AST.QueryBodySelect sc
         | isNothing (AST.selectGrouping sc)
         , isNothing (AST.selectHaving sc)
+        , isNothing (AST.selectQualify sc)
         , [L _ item] <- AST.selectItems sc ->
             isOrderInsensitiveCountExpr ctx (locValue (AST.selectItemExpr item))
     _ -> False
@@ -1251,7 +1255,9 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprTuple xs -> traverse_ visitLocatedExpr xs
         -- SQLite scalar and row-value expressions use the first row,
         -- unlike the distinct EXISTS and IN constructors.
-        AST.ExprSubquery (L _ q) -> visitOrderObservingQuery ctx q
+        AST.ExprSubquery (L _ q)
+            | ctxDialect ctx == SQLite -> visitOrderObservingQuery ctx q
+            | otherwise -> visitQuery q
         AST.ExprParen e -> visitLocatedExpr e
         AST.ExprCollate e _ -> visitLocatedExpr e
         AST.ExprInterval e _ -> visitLocatedExpr e

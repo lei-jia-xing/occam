@@ -71,6 +71,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   behavior. This does not assume unrelated scalar payload writes move
   rows, and does not model rewrite rules for unindexed composite types.
   See [DuckDB index constraints](https://duckdb.org/docs/sql/indexes).
+  Unordered inputs to CREATE TABLE AS and INSERT SELECT also use this
+  read mode: insertion order is preserved by default and destination
+  rowids can reveal it. Sequence allocation still keeps its broader
+  positional read. See
+  [DuckDB insertion order](https://duckdb.org/docs/current/sql/dialect/order_preservation#insertion-order).
 - **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.

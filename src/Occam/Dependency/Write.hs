@@ -628,7 +628,7 @@ processDataWrite sid write = do
             _ -> False
         hasOwner key = maybe False (not . Map.null . relSequenceDefaults) (lookupRelation catalog key)
         readInput current input
-            | orderedSource && readMode input == ReadData =
+            | orderedSource && readMode input `elem` [ReadData, ReadScanOrder] =
                 processRead current input {readMode = ReadPositionalInput}
             | otherwise = processRead current input
         unqualified = dataWriteUnqualifiedColumns write
