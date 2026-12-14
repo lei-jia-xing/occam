@@ -322,7 +322,7 @@ alterRelationKey session sid only changes foreignKeyDeps key =
                 | ck <- Set.toList (relConstraints relation1 `Set.difference` relConstraints relation)
                 , Just state <- [Map.lookup ck (catalogConstraints catalog1)]
                 ]
-            descendants = constraintChangeDescendants session currentCatalog key only changes
+            descendants = schemaChangeDescendants session currentCatalog key only changes
             current1 = addTouches (foldMap relationTouchKeys (Set.insert key descendants)) (addDeps deps current)
             (catalog1, relation1) = Foldable.foldl' (applyAlterChange session sid key) (currentCatalog, relation) changes
             relation2 = relation1 {relSchemaWrites = Set.insert sid (relSchemaWrites relation1)}
@@ -363,6 +363,15 @@ alterRelationKey session sid only changes foreignKeyDeps key =
                         )
                         releasedState
                 | sessDefaultRelationSchema session == Just PostgreSQLPublic
+                , any (uncertainInheritedColumnChange session currentCatalog key relation only descendants) changes =
+                    addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownAlterBarrier
+                            (Just "unresolved or blocked PostgreSQL inherited column change")
+                        )
+                        releasedState
+                | sessDefaultRelationSchema session == Just PostgreSQLPublic
                 , any (uncertainConstraintDrop session currentCatalog key relation) changes
                     || (only && any (uncertainOnlyConstraintAdd session currentCatalog key) changes) =
                     addBarrier
@@ -380,21 +389,21 @@ alterRelationKey session sid only changes foreignKeyDeps key =
                         installed
                 else installed
 
-data ConstraintPropagation = LocalConstraint | PartitionConstraint | InheritedConstraint
+data HierarchyPropagation = LocalChange | PartitionChange | InheritedChange
     deriving (Eq, Ord)
 
-{- | PostgreSQL propagates CHECK and nullability changes to inherited
-tables; other constraints can propagate through partitions. Keep the parent
-DDL on these descendants without inventing or duplicating child constraints.
+{- | Keep recursive schema changes with the descendants they affect.
+This is an ordering dependency; it does not invent inherited catalog objects
+or conflate a local column with a merged inherited copy.
 -}
-constraintChangeDescendants ::
+schemaChangeDescendants ::
     SessionState -> Catalog -> RelationKey -> Bool -> [AlterChange] -> Set RelationKey
-constraintChangeDescendants session catalog key only changes
+schemaChangeDescendants session catalog key only changes
     | sessDefaultRelationSchema session /= Just PostgreSQLPublic = Set.empty
-    | otherwise = case foldr (max . propagation) LocalConstraint changes of
-        InheritedConstraint -> descendants (childrenOf session catalog)
-        PartitionConstraint -> descendants (partitionChildrenOf session catalog)
-        LocalConstraint -> Set.empty
+    | otherwise = case foldr (max . propagation) LocalChange changes of
+        InheritedChange -> descendants (childrenOf session catalog)
+        PartitionChange -> descendants (partitionChildrenOf session catalog)
+        LocalChange -> Set.empty
     where
         descendants next = Set.delete key (reachableRelations next [key])
         -- Dropping an owning key or FK can remove partition clones even
@@ -402,20 +411,70 @@ constraintChangeDescendants session catalog key only changes
         propagation (DropConstraint name _ _)
             | Just st <- namedConstraint catalog key name =
                 case scope (constraintValue st) of
-                    PartitionConstraint -> PartitionConstraint
-                    effect -> if only then LocalConstraint else effect
-            | only = PartitionConstraint
-            | otherwise = InheritedConstraint
-        propagation _ | only = LocalConstraint
+                    PartitionChange -> PartitionChange
+                    effect -> if only then LocalChange else effect
+            | only = PartitionChange
+            | otherwise = InheritedChange
+        propagation _ | only = LocalChange
         propagation (AddConstraint constraint) = scope constraint
-        propagation (AlterColumn _ _ _ _ ChangeColumnNullability) = InheritedConstraint
-        propagation _ = LocalConstraint
-        scope CheckConstraint {} = InheritedConstraint
-        scope PrimaryKeyConstraint {} = PartitionConstraint
-        scope UniqueConstraint {} = PartitionConstraint
-        scope ForeignKeyConstraint {} = PartitionConstraint
-        scope UsingIndexConstraint {} = PartitionConstraint
-        scope _ = LocalConstraint
+        propagation AddColumn {} = InheritedChange
+        propagation DropColumn {} = InheritedChange
+        propagation (AlterColumn _ _ _ _ effect) = case effect of
+            ChangeColumnNullability -> InheritedChange
+            ReplaceColumnType -> InheritedChange
+            ReplaceColumnDefault -> InheritedChange
+            _ -> LocalChange
+        propagation _ = LocalChange
+        scope CheckConstraint {} = InheritedChange
+        scope PrimaryKeyConstraint {} = PartitionChange
+        scope UniqueConstraint {} = PartitionChange
+        scope ForeignKeyConstraint {} = PartitionChange
+        scope UsingIndexConstraint {} = PartitionChange
+        scope _ = LocalChange
+
+-- Recursive ALTER may eliminate descendant dependents or fail because
+-- they exist. The catalog does not model the ownership of each local
+-- and inherited column copy, so do not infer those effects here.
+uncertainInheritedColumnChange ::
+    SessionState ->
+    Catalog ->
+    RelationKey ->
+    RelationState ->
+    Bool ->
+    Set RelationKey ->
+    AlterChange ->
+    Bool
+uncertainInheritedColumnChange session catalog key relation only descendants = \case
+    AddColumn col _
+        | only -> Set.notMember (columnName col) (relColumns relation) && hasChildren
+    DropColumn col _
+        | only -> hasPartitions
+        | otherwise ->
+            any (childEffects col) descendants
+                || (hasPartitions && ownsClonedObjects (effects key relation col))
+    AlterColumn col _ _ _ ReplaceColumnType
+        | only -> hasChildren
+        | otherwise ->
+            any (\child -> hasBoundViews col child || childUsesGenerated col child) descendants
+    _ -> False
+    where
+        hasChildren = not (null (childrenOf session catalog key))
+        hasPartitions = not (null (partitionChildrenOf session catalog key))
+        effects = dropColumnEffects session catalog
+        ownsClonedObjects delta =
+            not (null (dceSameTableIndexes delta))
+                || not (null (dceSameTableConstraints delta))
+        childEffects col child
+            | Just rel <- lookupRelation catalog child =
+                let delta = effects child rel col
+                 in ownsClonedObjects delta
+                        || not (null (dceSameTableStatistics delta))
+                        || dceHasExternalDependents delta
+                        || usesGenerated col rel
+            | otherwise = False
+        hasBoundViews col child = not (null (dropColumnDependentViews session catalog child col))
+        childUsesGenerated col child = maybe False (usesGenerated col) (lookupRelation catalog child)
+        usesGenerated col rel = any (Set.member col) (relGeneratedInputs rel)
 
 namedConstraint :: Catalog -> RelationKey -> Ident -> Maybe ConstraintState
 namedConstraint catalog key name = Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog)

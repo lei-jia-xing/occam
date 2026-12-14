@@ -572,7 +572,7 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             ]
         sources = sources0 ++ parentSources
         ctasTypeOps =
-            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing)
+            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing False)
             | isJust (AST.createTableAs ct)
             , nm <- dedupPreserve (visitorTypeNames visitor)
             ]
@@ -672,7 +672,7 @@ tableTypeRefOps ctx ct = case relationRef ctx (locValue (AST.createTableName ct)
             AST.TableElementColumn (L _ cdef) ->
                 columnDefinitionTypeRefs ctx tblRef cdef
             AST.TableElementConstraint (L _ (AST.TableConstraintCheck _ (L _ expr))) ->
-                [ Core.ReadTypeOp (Core.TypeRefOp nm (Just tblRef) Nothing)
+                [ Core.ReadTypeOp (Core.TypeRefOp nm (Just tblRef) Nothing False)
                 | nm <- exprTypeNames ctx expr
                 ]
             _ -> []
@@ -688,7 +688,7 @@ columnDefinitionTypeRefs ctx tableRef cdef =
             | L _ con <- AST.columnConstraints cdef
             , nm <- columnConstraintTypes con
             ]
-     in [ Core.ReadTypeOp (Core.TypeRefOp nm (Just tableRef) owner)
+     in [ Core.ReadTypeOp (Core.TypeRefOp nm (Just tableRef) owner False)
         | (owner, nm) <- dedupPreserve (declared ++ constraintRefs)
         ]
     where
@@ -1427,7 +1427,7 @@ createStatisticsFacts ctx visitor cs baseFacts =
                         excluded = tblSpan : maybeToList (locSpan <$> AST.createStatisticsName cs)
                         exprReads = map Core.ReadOp (visitorReads visitor excluded Core.ReadData)
                         typeOps =
-                            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing)
+                            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing False)
                             | nm <- visitorTypeNames visitor
                             ]
                         defOp =

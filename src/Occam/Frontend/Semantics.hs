@@ -295,7 +295,7 @@ analyzeStatement ctx stmt =
                 (any (\b -> Core.barrierScope b == Core.UserVariableScope varName) (Core.factBarriers factsWithBody))
             ]
         visitorTypeOps =
-            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing)
+            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing False)
             | shouldEmitVisitorTypeOps stmt
             , nm <- visitorTypeNames visitor
             ]

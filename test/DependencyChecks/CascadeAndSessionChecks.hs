@@ -1650,6 +1650,92 @@ checks =
                             (all ((/= GlobalScope) . barrierScope) bs)
                 )
                 [1 .. 18]
+    , testCase "PostgreSQL recursive column changes remain visible to direct child queries" $ do
+        let check ddl more = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            ( [ "CREATE TABLE p(k INT, b INT);"
+                              , "CREATE TABLE ch() INHERITS(p);"
+                              , "INSERT INTO ch VALUES (3,1);"
+                              , ddl
+                              ]
+                                ++ more
+                            )
+                assertBool (show ddl) (IntSet.member 4 (backwardSliceFast (4 + length more) graph))
+                assertBool
+                    "simple inherited column changes are modeled without a barrier"
+                    (not (graphHasGlobalBarrier graph))
+        check "ALTER TABLE p ADD COLUMN v INT DEFAULT 7;" ["SELECT v FROM ch;"]
+        check "ALTER TABLE p DROP COLUMN b;" ["SELECT * FROM ch;"]
+        check "ALTER TABLE p ALTER COLUMN k TYPE BIGINT USING k+10;" ["SELECT k FROM ch;"]
+        check
+            "ALTER TABLE p ALTER COLUMN k SET DEFAULT 8;"
+            ["INSERT INTO ch(b) VALUES (2);", "SELECT k FROM ch;"]
+    , testCase "PostgreSQL inherited columns keep stored type candidates, not USING inputs" $ do
+        let check decl change readSql keep = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            ( [ "CREATE TYPE mood AS ENUM ('a','c');"
+                              , decl
+                              , "CREATE TABLE ch() INHERITS(p);"
+                              , "INSERT INTO ch VALUES ('a');"
+                              ]
+                                ++ change
+                                ++ ["ALTER TYPE mood RENAME VALUE 'a' TO 'b';", readSql]
+                            )
+                let root = 6 + length change
+                assertEqual (show change) keep (IntSet.member (root - 1) (backwardSliceFast root graph))
+                assertBool "normal type mutations remain unfenced" (not (graphHasGlobalBarrier graph))
+        check "CREATE TABLE p(k mood);" [] "SELECT k::TEXT FROM ch;" True
+        check
+            "CREATE TABLE p(k TEXT);"
+            ["ALTER TABLE p ALTER COLUMN k TYPE mood USING k::mood;"]
+            "SELECT k::TEXT FROM ch;"
+            True
+        check
+            "CREATE TABLE p(k TEXT);"
+            ["ALTER TABLE p ADD COLUMN x mood DEFAULT 'a';"]
+            "SELECT x::TEXT FROM ch;"
+            True
+        check
+            "CREATE TABLE p(k TEXT);"
+            ["ALTER TABLE p ALTER COLUMN k TYPE TEXT USING (k::mood)::TEXT;"]
+            "SELECT k::TEXT FROM ch;"
+            False
+    , testCase "PostgreSQL inherited column ALTER preserves descendant catalog failures and releases" $ do
+        let check childObject ddl = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TABLE p(k INT,b INT);"
+                            , "CREATE TABLE ch() INHERITS(p);"
+                            , childObject
+                            , ddl
+                            , "SELECT 42;"
+                            ]
+                assertBool (show (childObject, ddl)) (graphHasGlobalBarrier graph)
+                assertBool "opaque inherited change cannot disappear" (IntSet.member 4 (backwardSliceFast 5 graph))
+        check "CREATE VIEW v AS SELECT k FROM ch;" "ALTER TABLE p DROP COLUMN k;"
+        check "CREATE VIEW v AS SELECT k FROM ch;" "ALTER TABLE p ALTER COLUMN k TYPE BIGINT USING k+10;"
+        check "CREATE INDEX ix ON ch(k);" "ALTER TABLE p DROP COLUMN k;"
+    , testCase "PostgreSQL ONLY inherited column changes distinguish rejected and local cases" $ do
+        let check ddl fenced = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TABLE p(k INT DEFAULT 7);"
+                            , "CREATE TABLE ch() INHERITS(p);"
+                            , ddl
+                            , "SELECT * FROM ch;"
+                            ]
+                assertEqual (show ddl) fenced (graphHasGlobalBarrier graph)
+                assertEqual (show ddl) fenced (IntSet.member 3 (backwardSliceFast 4 graph))
+        check "ALTER TABLE ONLY p ADD COLUMN v INT DEFAULT 7;" True
+        check "ALTER TABLE ONLY p ALTER COLUMN k TYPE BIGINT USING k+10;" True
+        check "ALTER TABLE ONLY p DROP COLUMN k;" False
+        check "ALTER TABLE ONLY p ALTER COLUMN k DROP DEFAULT;" False
     , testCase "PostgreSQL parent constraints affect direct writes to attached descendants" $ do
         let check parent child ddl insert = do
                 graph <- analyze PostgreSQL (BSC.unlines [parent, child, ddl, insert, "SELECT k FROM ch;"])

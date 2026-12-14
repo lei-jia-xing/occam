@@ -220,8 +220,14 @@ alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
                                 addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts ++ barriers)
                             }
                     | otherwise = appendFactBarriers barriers baseFacts
-             in appendFactOps (alterOp ++ ops) finalFacts
+                inheritedTypes
+                    | ctxDialect ctx == PostgreSQL && not (AST.alterOnly stmt) = map inheritedColumnType ops
+                    | otherwise = ops
+             in appendFactOps (alterOp ++ inheritedTypes) finalFacts
     where
+        inheritedColumnType (Core.ReadTypeOp ref)
+            | isJust (Core.typeRefColumn ref) = Core.ReadTypeOp ref {Core.typeRefIncludeInherited = True}
+        inheritedColumnType op = op
         isMutation = \case
             AST.AlterUpdate {} -> True
             AST.AlterDelete {} -> True
@@ -434,7 +440,7 @@ alterChange ctx visitor table actionSpan action =
             case relationRef ctx partName of
                 Just child ->
                     let boundTypes =
-                            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing)
+                            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing False)
                             | nm <- partitionBoundTypeOps ctx bound
                             ]
                      in ([], Core.AttachPartitionOp (Core.PartitionLink table child) : boundTypes, [])
@@ -471,7 +477,7 @@ alterChange ctx visitor table actionSpan action =
                         , Just col <- [listToMaybe (reverse (Core.nameParts name))]
                         ]
                 readFacts = visitorReads visitor [] Core.ReadData
-                typeOps = [Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing) | nm <- visitorTypeNames visitor]
+                typeOps = [Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing False) | nm <- visitorTypeNames visitor]
                 dw =
                     Core.DataWrite
                         { Core.dataWriteTarget = table
@@ -484,7 +490,7 @@ alterChange ctx visitor table actionSpan action =
              in ([], Core.WriteDataOp dw : typeOps, [])
         AST.AlterDelete _ _ ->
             let readFacts = visitorReads visitor [] Core.ReadData
-                typeOps = [Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing) | nm <- visitorTypeNames visitor]
+                typeOps = [Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing False) | nm <- visitorTypeNames visitor]
                 dw =
                     Core.DataWrite
                         { Core.dataWriteTarget = table
@@ -500,7 +506,7 @@ alterChange ctx visitor table actionSpan action =
         addConstraint tc value =
             let checkTypeOps = case tc of
                     AST.TableConstraintCheck _ (L _ expr) ->
-                        [ Core.ReadTypeOp (Core.TypeRefOp nm (Just table) Nothing)
+                        [ Core.ReadTypeOp (Core.TypeRefOp nm (Just table) Nothing False)
                         | nm <- exprTypeNames ctx expr
                         ]
                     _ -> []
@@ -554,7 +560,7 @@ alterOpTypeOps ctx table col act =
     where
         column = refs (Just table) (Just col)
         refs owner attr names =
-            [Core.ReadTypeOp (Core.TypeRefOp nm owner attr) | nm <- dedupPreserve names]
+            [Core.ReadTypeOp (Core.TypeRefOp nm owner attr False) | nm <- dedupPreserve names]
 
 partitionBoundTypeOps :: AnalysisContext -> AST.PartitionBound -> [Core.Name]
 partitionBoundTypeOps ctx = \case
@@ -743,7 +749,7 @@ alterTypeFacts ctx stmt baseFacts =
                     AST.AlterTypeAddAttribute (L _ attr) _ ->
                         let col = canonicalIdent ctx IdentColumn (locValue (AST.typeAttrName attr))
                             tys = typeNameCoreRefs ctx (locValue (AST.typeAttrType attr))
-                            extraRefs = [Core.ReadTypeOp (Core.TypeRefOp r Nothing Nothing) | r <- drop 1 tys]
+                            extraRefs = [Core.ReadTypeOp (Core.TypeRefOp r Nothing Nothing False) | r <- drop 1 tys]
                          in (opAcc ++ [mkDef (Core.AlterTypeAddAttribute col (listToMaybe tys))] ++ extraRefs, bAcc)
                     AST.AlterTypeDropAttribute _ (L _ col) beh ->
                         ( opAcc ++ [mkDef (Core.AlterTypeDropAttribute (canonicalIdent ctx IdentColumn col) (dropBeh beh))]
@@ -752,7 +758,7 @@ alterTypeFacts ctx stmt baseFacts =
                     AST.AlterTypeAlterAttribute (L _ col) (L _ tn) _ ->
                         let colId = canonicalIdent ctx IdentColumn col
                             tys = typeNameCoreRefs ctx tn
-                            extraRefs = [Core.ReadTypeOp (Core.TypeRefOp r Nothing Nothing) | r <- drop 1 tys]
+                            extraRefs = [Core.ReadTypeOp (Core.TypeRefOp r Nothing Nothing False) | r <- drop 1 tys]
                          in (opAcc ++ [mkDef (Core.AlterTypeAlterAttribute colId (listToMaybe tys))] ++ extraRefs, bAcc)
                     _ -> unknown
 
@@ -766,7 +772,7 @@ alterDomainFacts ctx visitor stmt baseFacts =
             let excluded = [locSpan (AST.alterTable stmt)]
                 (ops, stepBarriers) = Foldable.foldl' (step target) ([], []) (AST.alterActions stmt)
                 typeOps =
-                    [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing)
+                    [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing False)
                     | nm <- visitorTypeNames visitor
                     ]
                 readOps = map Core.ReadOp (visitorReads visitor excluded Core.ReadData)

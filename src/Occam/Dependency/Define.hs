@@ -26,6 +26,7 @@ module Occam.Dependency.Define (
 import Control.Monad (unless)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable (for_)
+import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
@@ -93,6 +94,7 @@ import Occam.Dependency.Barrier (
  )
 import Occam.Dependency.Drop (recordViewTypeReleases)
 import Occam.Dependency.Query (
+    childrenOf,
     constraintIndexDeps,
     createReleaseDeps,
     detachedRelationDeps,
@@ -104,6 +106,7 @@ import Occam.Dependency.Query (
     installConstraints,
     namespaceDeps,
     ownedReleaseDeps,
+    reachableRelations,
     recordForeignKeyRemovals,
     recordViewBindingReleases,
     relationAllDeps,
@@ -341,6 +344,7 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
             Set.fromList (map columnName (tableColumns definition)) `Set.union` foldMap relColumns copies
         , relColumnTypes = Map.unionsWith Set.union (map relColumnTypes copies)
         , relColumnDomains = Map.unionsWith Set.union (map relColumnDomains copies)
+        , relPossibleTypes = inheritedTypes
         , relOpaqueLike = opaqueLike
         , relSources = resolvedSourceKeys session catalog (tableSources definition)
         , relUnresolvedSources = unresolved
@@ -355,6 +359,25 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relRollbackPolicy = tableRollbackPolicy definition
         }
     where
+        inheritedTypes
+            | sessDefaultRelationSchema session == Just PostgreSQLPublic =
+                foldMap
+                    storedCandidates
+                    [ rel
+                    | ref <- maybeToList (tablePartitionParent definition) ++ tableInheritParents definition
+                    , [parent] <- [resolvePostgresRelationAtDefinition session catalog ref]
+                    , Just rel <- [lookupRelation catalog parent]
+                    ]
+            | otherwise = Set.empty
+        -- Only column types are copied here, not one-time expressions or
+        -- relation-scoped defaults and checks.
+        storedCandidates rel =
+            Set.unions
+                [ relPossibleTypes rel
+                , Foldable.fold (relColumnTypes rel)
+                , Foldable.fold (relColumnDomains rel)
+                ]
+
         -- PostgreSQL binds these parent links at creation, not at a later read.
         bindParent ref
             | Just PostgreSQLPublic <- sessDefaultRelationSchema session
@@ -383,9 +406,10 @@ installDefinedTable sid frameId session key definition unresolved copies opaqueL
             | tableOrReplace definition = releaseRelationObjectNames session sid key catalog
             | otherwise = catalog
         catalog1 = insertRelation key (newRelation TableRelation) (clearRelationObjects key released)
+        declared = definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike
         initial =
-            (definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike)
-                { relPossibleTypes = Set.union outputTypes copiedOutputTypes
+            declared
+                { relPossibleTypes = Set.unions [relPossibleTypes declared, outputTypes, copiedOutputTypes]
                 }
         (base, extraConstraints, indexes) = case (tableLike definition, copies) of
             ([TableLike _ (LikeKeySnapshot _)], [source])
@@ -1368,11 +1392,20 @@ attachTypeRefOwner sid session op matchedTypes matchedDomains catalog0 =
     case typeRefOwner op of
         Nothing -> catalog0
         Just ownerRef ->
-            foldl'
-                (\cat key -> modifyRelation key attach cat)
-                catalog0
-                (resolveRelationKeys session catalog0 ownerRef)
+            foldl' attachOwner catalog0 (resolveRelationKeys session catalog0 ownerRef)
     where
+        attachOwner cat key
+            | typeRefIncludeInherited op
+            , Just PostgreSQLPublic <- sessDefaultRelationSchema session =
+                let inherited =
+                        Set.delete key (reachableRelations (childrenOf session catalog0) [key])
+                    remember rel = rel {relPossibleTypes = Set.union candidates (relPossibleTypes rel)}
+                    candidates = Set.union matchedTypes matchedDomains
+                 in Set.foldl' (\c child -> modifyRelation child remember c) owned inherited
+            | otherwise = owned
+            where
+                owned = modifyRelation key attach cat
+
         -- Reading all viable names does not make every one a column
         -- owner. ADD COLUMN can also use a type without blocking DROP.
         attach rel
