@@ -181,6 +181,7 @@ data RelationState = RelationState
     -- ^ Other schemas that could have received an unqualified declaration.
     , relViewPopulation :: !(Maybe MaterializedViewPopulation)
     , relDeferredSequenceEffects :: !Bool
+    , relViewTypeNames :: ![Name]
     , relDuckDBTableSample :: !Bool
     , relColumns :: !(Set Ident)
     , relOpaqueLike :: !Bool
@@ -395,6 +396,7 @@ newRelation kind =
         , relCreationFallbacks = Set.empty
         , relViewPopulation = Nothing
         , relDeferredSequenceEffects = False
+        , relViewTypeNames = []
         , relDuckDBTableSample = False
         , relColumns = Set.empty
         , relOpaqueLike = False
