@@ -83,6 +83,7 @@ import Occam.Dependency.Query (
     typeShadowDeps,
     typeStateAllDeps,
     viewSourceRequirements,
+    viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
     postgresDomainTarget,
@@ -557,8 +558,10 @@ applyDropColumn session key (catalog, relation) column cascade =
                     else []
         removedIndexes = dceSameTableIndexes effects
         removedStats = dceSameTableStatistics effects
+        -- Like DROP TABLE, only remove views bound to the dropped
+        -- object. Name-based views can bind a replacement column.
         catalog1 =
-            if cascade
+            if cascade && viewSourcesBound session ViewRelation
                 then
                     Foldable.foldl'
                         (flip (removeRelationCascade session DropCascade))
