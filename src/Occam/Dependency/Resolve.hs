@@ -768,6 +768,10 @@ typeLookupPath session name
         [Name (parts ++ [part]) | Name parts <- withTemporarySchema session path] ++ [name]
     | Just Core.DuckDBMain <- sessDefaultRelationSchema session =
         case nameParts name of
+            [part]
+                | null (effectiveNamespacePrefix session)
+                , path@(_ : _) <- effectiveSearchPath session ->
+                    name : [Name (parts ++ [part]) | Name parts <- path]
             [part] ->
                 let mainKey = Name [Ident "main", part]
                  in name : current : [mainKey | inMemoryCatalog session, mainKey /= current]

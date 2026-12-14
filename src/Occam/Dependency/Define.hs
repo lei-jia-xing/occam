@@ -69,7 +69,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
-    DefaultRelationSchema (SQLiteMain),
+    DefaultRelationSchema (DuckDBMain, SQLiteMain),
     ScopedBarrier (..),
     SearchPathEntry (SearchPathCurrentUser),
     TriggerBody (..),
@@ -1229,14 +1229,32 @@ installStatisticsCatalog sid definition name existing tableKey catalog =
     where
         updateStats f rel = rel {relStatistics = f name (relStatistics rel)}
 
+-- DuckDB can bind a bare column type in the table's own schema.
+-- A DEFAULT expression or ADD COLUMN can also prefer main. These
+-- share a type fact, so retain the local alternatives as well as the
+-- session lookup. A temporary type shadows all three.
+tableTypeAlternatives :: SessionState -> Catalog -> TypeRefOp -> [Name]
+tableTypeAlternatives session catalog op
+    | Just DuckDBMain <- sessDefaultRelationSchema session
+    , Just owner <- typeRefOwner op
+    , Name [part] <- typeRefName op
+    , Map.notMember (typeRefName op) (catalogTypes catalog) =
+        [ Name [schema, part]
+        | RelationKey False (Name [schema, _]) <- resolveRelationKeys session catalog owner
+        ]
+            ++ [Name [Ident "main", part]]
+    | otherwise = []
+
 -- | Record dependencies and attach type\/domain usages from a column or expression.
 processReadType :: StatementId -> TypeRefOp -> State Eval ()
 processReadType _sid op =
     modify' $ \eval ->
         let session = evalSession eval
             catalog = evalCatalog eval
+            alternatives = tableTypeAlternatives session catalog op
             (deps, matchedTypes, matchedDomains) =
-                resolveTypeOrDomainDeps session catalog [typeRefName op]
+                resolveTypeOrDomainDeps session catalog (typeRefName op : alternatives)
+            exposed = foldMap (typeNameDeps session catalog) alternatives
             touches =
                 concatMap typeTouchKeys (Set.toList matchedTypes)
                     ++ concatMap domainTouchKeys (Set.toList matchedDomains)
@@ -1244,7 +1262,7 @@ processReadType _sid op =
                 then eval
                 else
                     eval
-                        & addDeps deps
+                        & addDeps (Set.union deps exposed)
                         & addTouches touches
                         & modifyCatalog (attachTypeRefOwner session op matchedTypes matchedDomains)
 

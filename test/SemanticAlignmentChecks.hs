@@ -552,6 +552,46 @@ tests =
                     ++ later
                 )
                 >>= assertEqual "a sequence is not a row type" ([1 .. 3] ++ [5 .. 8])
+        , testCase "DuckDB bare types search the entire path before main" $ do
+            let start =
+                    [ "CREATE SCHEMA a;"
+                    , "CREATE SCHEMA b;"
+                    , "CREATE TYPE main.q AS ENUM('fallback');"
+                    , "CREATE TYPE b.q AS ENUM('chosen');"
+                    , "SET search_path='a,memory.b';"
+                    ]
+                check statements expected = do
+                    let sql = start ++ statements
+                    (_, graph, deps, _) <- parseAndSlice DuckDB (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "retain only the visible type and its release history" expected (IntSet.toList deps)
+            check ["SELECT 'chosen'::q;"] [1, 2, 4, 5, 6]
+            check ["SELECT 'fallback'::memory.main.q;"] [1, 2, 3, 5, 6]
+            check ["CREATE TEMP TYPE q AS ENUM('tmp');", "SELECT 'tmp'::q;"] [1, 2, 5, 6, 7]
+            check
+                [ "CREATE TABLE observed(k VARCHAR);"
+                , "INSERT INTO observed VALUES(CAST('chosen'::q AS VARCHAR));"
+                , "DROP TYPE q;"
+                , "SELECT k,'fallback'::q FROM observed;"
+                ]
+                [1 .. 9]
+        , testCase "DuckDB table-local types may precede the session search path" $ do
+            forM_ ["CREATE TABLE c.t(k q);", "CREATE TABLE c.t(i INT); ALTER TABLE c.t ADD COLUMN k q;"] $ \ddl -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE SCHEMA a;"
+                            , "CREATE SCHEMA b;"
+                            , "CREATE SCHEMA c;"
+                            , "CREATE TYPE b.q AS ENUM('session');"
+                            , "CREATE TYPE c.q AS ENUM('owner');"
+                            , "SET search_path='a,b';"
+                            , ddl
+                            , "INSERT INTO c.t(k) VALUES('owner');"
+                            , "SELECT k FROM c.t;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice DuckDB sql (BSC.count ';' sql)
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertBool "column must keep the owner's definition" (IntSet.member 5 deps)
         , testCase "DuckDB type release distinguishes main from an explicit catalog" $ do
             let check spelling expected = do
                     let sql =
