@@ -352,6 +352,7 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relColumnDomains = Map.unionsWith Set.union (map relColumnDomains copies)
         , relPossibleTypes = inheritedTypes
         , relOpaqueLike = opaqueLike
+        , relSqliteRowLayout = tableSqliteRowLayout definition
         , relSources = resolvedSourceKeys session catalog (tableSources definition)
         , relUnresolvedSources = unresolved
         , relSourceReads = tableSources definition
@@ -822,7 +823,7 @@ processDefineView sid definition =
             -- Keep the original markers for reads of the view.
             definingRead readFact
                 | kind == ViewRelation
-                , readMode readFact `elem` [ReadPositionalInput, ReadMariaDBSystemTime] =
+                , readMode readFact `elem` [ReadPositionalInput, ReadSQLiteLimitedRows, ReadMariaDBSystemTime] =
                     readFact {readMode = ReadSchema}
                 | otherwise = readFact
             existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing

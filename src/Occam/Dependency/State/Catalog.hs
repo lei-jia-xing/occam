@@ -76,6 +76,7 @@ import Occam.Core.Schema (
     ReadFact,
     RelationKind,
     SourceColumn (..),
+    SqliteRowLayout,
     TableRollbackPolicy (..),
     ViewColumnLineage (..),
     WriteKind (..),
@@ -199,6 +200,7 @@ data RelationState = RelationState
     -- ^ Dependencies of binding the stored DuckDB query, including nested sources.
     , relDuckDBTableSample :: !Bool
     , relColumns :: !(Set Ident)
+    , relSqliteRowLayout :: !(Maybe SqliteRowLayout)
     , relOpaqueLike :: !Bool
     -- ^ LIKE copied metadata not represented by the catalog model.
     , relGeneratedInputs :: !(Map Ident (Set Ident))
@@ -420,6 +422,7 @@ newRelation kind =
         , relViewBindDeps = Set.empty
         , relDuckDBTableSample = False
         , relColumns = Set.empty
+        , relSqliteRowLayout = Nothing
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty
         , relDefaultInputs = Map.empty

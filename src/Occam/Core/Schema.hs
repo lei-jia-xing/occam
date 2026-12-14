@@ -23,6 +23,7 @@ module Occam.Core.Schema (
     ColumnDef (..),
     ColumnDefault (..),
     TableDef (..),
+    SqliteRowLayout (..),
     QueryOutputTypeRef (..),
     QueryOutputTypeBinding (..),
     TableRollbackPolicy (..),
@@ -117,6 +118,8 @@ data ReadMode
     | ReadSchema
     | ReadRowCount
     | ReadRowExistence
+    | -- | An unordered SQLite LIMIT/OFFSET can observe the table's storage key.
+      ReadSQLiteLimitedRows
     | ReadPositionalInput
     | ReadMySQLTableAccess
     | ReadMariaDBSystemTime
@@ -241,6 +244,15 @@ tableRollbackFromTransactional :: Bool -> TableRollbackPolicy
 tableRollbackFromTransactional True = RollbackDefinitionAndRows
 tableRollbackFromTransactional False = KeepDefinitionAndRows
 
+{- | A SQLite ordinary table's storage key. The alias or WITHOUT ROWID
+key names come from the existing primary-key constraints.
+-}
+data SqliteRowLayout
+    = SqliteRowidTable
+    | SqliteRowidAliasTable
+    | SqliteWithoutRowidTable
+    deriving (Eq, Show)
+
 -- | Normalized table creation metadata extracted from @CREATE TABLE@ or @SELECT ... INTO@.
 data TableDef = TableDef
     { tableName :: !Name
@@ -261,6 +273,7 @@ data TableDef = TableDef
     , tableOnCommit :: !(Maybe OnCommitAction)
     , tableIfNotExists :: !Bool
     , tableOrReplace :: !Bool
+    , tableSqliteRowLayout :: !(Maybe SqliteRowLayout)
     }
     deriving (Eq, Show)
 

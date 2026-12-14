@@ -44,6 +44,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   result column is unused. Keep inline and named layout keys without
   retaining an unrequested aggregate's value arguments. See
   [SQLite's window rewrite](https://sqlite.org/src/doc/trunk/src/window.c).
+- **SQLite storage key writes**: a write to a table's rowid, its INTEGER
+  PRIMARY KEY alias, or a WITHOUT ROWID primary-key input can move an
+  otherwise unchanged row. Unordered LIMIT and OFFSET reads retain
+  earlier key writes. Plain data scans, explicitly ordered pages and
+  direct row counts keep their existing precision. This uses the
+  declaration's known storage layout, not a
+  guess that every primary key or a column spelled rowid is the rowid.
+  See [SQLite's rowid rules](https://www.sqlite.org/lang_createtable.html#rowid).
 - **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.
