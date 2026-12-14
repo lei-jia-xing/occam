@@ -103,6 +103,7 @@ data IdentifierProfile = IdentifierProfile
     { identUnquotedFolding :: !CaseFolding
     , identQuotedFolding :: !CaseFolding
     , identSupportsLowerCaseTableNames :: !Bool
+    , identMaxBytes :: !(Maybe Int)
     }
     deriving (Eq, Show)
 
@@ -315,6 +316,7 @@ postgresqlProfile =
                   identUnquotedFolding = FoldAsciiLower
                 , identQuotedFolding = FoldPreserve
                 , identSupportsLowerCaseTableNames = False
+                , identMaxBytes = Just 63
                 }
         , dialectKeywords =
             Set.fromList
@@ -437,6 +439,7 @@ mysqlProfile =
                 { identUnquotedFolding = FoldLower
                 , identQuotedFolding = FoldLower
                 , identSupportsLowerCaseTableNames = True
+                , identMaxBytes = Nothing
                 }
         , dialectKeywords =
             Set.fromList
@@ -478,6 +481,7 @@ mariadbProfile =
                 { identUnquotedFolding = FoldLower
                 , identQuotedFolding = FoldLower
                 , identSupportsLowerCaseTableNames = True
+                , identMaxBytes = Nothing
                 }
         , dialectKeywords =
             Set.union
@@ -537,6 +541,7 @@ sqliteProfile =
                 { identUnquotedFolding = FoldAsciiLower
                 , identQuotedFolding = FoldAsciiLower
                 , identSupportsLowerCaseTableNames = False
+                , identMaxBytes = Nothing
                 }
         , dialectKeywords =
             Set.fromList
@@ -625,6 +630,7 @@ duckdbProfile =
                 { identUnquotedFolding = FoldAsciiLower
                 , identQuotedFolding = FoldAsciiLower
                 , identSupportsLowerCaseTableNames = False
+                , identMaxBytes = Nothing
                 }
         , dialectKeywords =
             Set.fromList
@@ -719,6 +725,7 @@ clickhouseProfile =
                 { identUnquotedFolding = FoldPreserve
                 , identQuotedFolding = FoldPreserve
                 , identSupportsLowerCaseTableNames = False
+                , identMaxBytes = Nothing
                 }
         , dialectKeywords =
             Set.fromList

@@ -107,6 +107,7 @@ data IdentifierRules = IdentifierRules
     , rulesRelationQuoted :: !(Maybe CaseFolding)
     , rulesColumnUnquoted :: !(Maybe CaseFolding)
     , rulesColumnQuoted :: !(Maybe CaseFolding)
+    , rulesMaxBytes :: !(Maybe Int)
     }
     deriving (Eq, Show)
 
@@ -120,6 +121,7 @@ identifierRulesFor dialect server =
         , rulesRelationQuoted = relationOverride
         , rulesColumnUnquoted = columnOverride
         , rulesColumnQuoted = columnOverride
+        , rulesMaxBytes = identMaxBytes identProfile
         }
     where
         identProfile = dialectIdentifiers (dialectProfile dialect)
@@ -150,10 +152,26 @@ foldFor rules cls quoted = fromMaybe fallback specific
             (IdentColumn, False) -> rulesColumnUnquoted rules
             (IdentOther, _) -> Nothing
 
--- | Fold raw unquoted identifier text into a canonical 'Core.Ident'.
+-- | Normalize an identifier component, including any native byte limit.
 foldIdentText :: IdentifierRules -> IdentifierClass -> Bool -> Text -> Core.Ident
 foldIdentText rules cls quoted raw =
-    Core.Ident (applyCaseFolding (foldFor rules cls quoted) raw)
+    let folded = applyCaseFolding (foldFor rules cls quoted) raw
+     in Core.Ident (maybe folded (`clipUtf8` folded) (rulesMaxBytes rules))
+
+-- The only bytes we may back over belong to the code point crossing
+-- the boundary. Both the source and the retained prefix are valid UTF-8.
+clipUtf8 :: Int -> Text -> Text
+clipUtf8 limit value
+    | limit <= 0 = T.empty
+    | BS.length bytes <= limit = value
+    | otherwise = TE.decodeUtf8 (BS.take (boundary limit) bytes)
+    where
+        bytes = TE.encodeUtf8 value
+        boundary n
+            | let b = BS.index bytes n
+            , b >= 0x80 && b < 0xc0 =
+                boundary (n - 1)
+            | otherwise = n
 
 -- ---------------------------------------------------------------------------
 -- AnalysisContext
@@ -292,7 +310,15 @@ unquoteLiteral value = do
 -- | Normalize an AST 'AST.NamePart' using explicit 'IdentifierRules' and 'IdentifierClass'.
 canonicalIdentWith :: IdentifierRules -> IdentifierClass -> AST.NamePart -> Core.Ident
 canonicalIdentWith rules cls part =
-    foldIdentText rules cls (AST.namePartQuoted part) (unquoteNamePart part)
+    foldIdentText nameRules cls (AST.namePartQuoted part) (unquoteNamePart part)
+    where
+        -- U& spellings are not fully escape-decoded here. Do not use
+        -- their escaped byte length to infer the server's identifier.
+        nameRules
+            | AST.namePartQuoted part
+            , any (\p -> BS.isPrefixOf p (AST.namePartRaw part)) ["U&\"", "u&\""] =
+                rules {rulesMaxBytes = Nothing}
+            | otherwise = rules
 
 -- | Normalize an AST 'AST.NamePart' under the context's identifier folding rules.
 canonicalIdent :: AnalysisContext -> IdentifierClass -> AST.NamePart -> Core.Ident

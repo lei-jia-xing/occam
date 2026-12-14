@@ -24,7 +24,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **PostgreSQL UTF-8 names**: unquoted identifiers lowercase ASCII letters
   and preserve non-ASCII letters. Quoted identifiers preserve both.
   For example, Ä and ä are distinct columns, but ÄDoc and "Ädoc" bind
-  to the same name. See
+  to the same name. The standard build also clips quoted and unquoted
+  identifiers to 63 bytes without splitting a UTF-8 code point; explicit
+  references and parsed textual names (such as sequence names and
+  search-path entries) use that same boundary. A string in PostgreSQL's
+  SET search_path is one schema name, retaining case, spaces and commas.
+  Custom build limits and
+  Unicode-escaped identifier decoding are not modeled by this rule. See
   [PostgreSQL's identifier lexer](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/parser/scansup.c).
 - **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including

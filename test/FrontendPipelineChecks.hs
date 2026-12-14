@@ -7,6 +7,7 @@ import Data.ByteString qualified as BS
 import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Vector qualified as V
 import FrontendAstInvariants (validateStatementInvariants)
@@ -132,6 +133,20 @@ nameNormalizationTests =
                 "quoted mixed-case UTF-8"
                 (Ident "ÄCase")
                 (canonicalIdentWith rules IdentColumn (AST.NamePart (encodeUtf8 "\"ÄCase\"") True))
+        , testCase "PostgreSQL clips quoted and unquoted names on UTF-8 byte boundaries" do
+            let pg = identifierRulesFor PostgreSQL defaultServerConfig
+                dk = identifierRulesFor DuckDB defaultServerConfig
+                unquoted rules name = canonicalIdentWith rules IdentRelation (AST.NamePart (encodeUtf8 name) False)
+                quoted rules name = canonicalIdentWith rules IdentColumn (AST.NamePart (encodeUtf8 ("\"" <> name <> "\"")) True)
+                ascii62 = T.replicate 62 "a"
+                exact63 = T.replicate 61 "x" <> "Ä"
+                upper63 = T.replicate 63 "B"
+            assertEqual "a partial code point is excluded" (Ident ascii62) (unquoted pg (ascii62 <> "Äz"))
+            assertEqual "an exact code point fits" (Ident exact63) (unquoted pg (exact63 <> "Z"))
+            assertEqual "quoted ASCII case survives clipping" (Ident upper63) (quoted pg (upper63 <> "Z"))
+            assertEqual "literal names share the byte boundary" (Just (Name [Ident ascii62])) $
+                literalRelationName pg (ascii62 <> "Äz")
+            assertEqual "no new limit for DuckDB" (Ident (ascii62 <> "Äz")) (unquoted dk (ascii62 <> "Äz"))
         , testCase "folds name parts with IdentRelation on prefixes and target class on leaf" do
             let rules = identifierRulesFor MySQL defaultServerConfig
                 astName =

@@ -159,6 +159,58 @@ checks =
         let deps = backwardSlice (StatementId 5) graph
         assertBool "quoted and unquoted spellings agree after ASCII fold" (has (StatementId 3) deps)
         assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL binds long UTF-8 names through the clipped catalog spelling" $ do
+        let prefix = T.replicate 62 "a"
+            name = prefix <> "Äsuffix"
+        graph <-
+            analyzeParsed PostgreSQL $
+                encodeUtf8 $
+                    T.unlines
+                        [ "CREATE TABLE " <> name <> "(k INT);"
+                        , "INSERT INTO " <> name <> " VALUES(1);"
+                        , "UPDATE \"" <> prefix <> "\" SET k = 7;"
+                        , "SELECT k FROM " <> prefix <> ";"
+                        ]
+        let deps = backwardSlice (StatementId 4) graph
+        assertBool "the clipped name keeps the original long definition" (has (StatementId 1) deps)
+        assertBool "both spellings share the latest write" (has (StatementId 3) deps)
+        assertBool "binding does not need a barrier" (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL long search path literals clip without folding their case" $ do
+        let upper = T.replicate 63 "A"
+            lower = T.toLower upper
+            quoted = "\"" <> upper <> "\""
+        graph <-
+            analyzeParsed PostgreSQL $
+                encodeUtf8 $
+                    T.unlines
+                        [ "CREATE SCHEMA " <> quoted <> ";"
+                        , "CREATE TABLE " <> quoted <> ".t(k INT);"
+                        , "INSERT INTO " <> quoted <> ".t VALUES(7);"
+                        , "CREATE SCHEMA " <> lower <> ";"
+                        , "CREATE TABLE " <> lower <> ".t(k INT);"
+                        , "INSERT INTO " <> lower <> ".t VALUES(9);"
+                        , "SET search_path TO '" <> upper <> "tail', " <> quoted <> ", pg_catalog;"
+                        , "SELECT k FROM t;"
+                        ]
+        let deps = backwardSlice (StatementId 8) graph
+        assertBool "the true schema keeps its write" (has (StatementId 3) deps)
+        assertBool "case folding must not pick a different schema" (not (has (StatementId 6) deps))
+    , testCase "one PostgreSQL search_path string is a single schema, including commas" $ do
+        graph <-
+            analyzeParsed PostgreSQL $
+                BSC.unlines
+                    [ "CREATE SCHEMA \"a,b\";"
+                    , "CREATE TABLE \"a,b\".t(k INT);"
+                    , "INSERT INTO \"a,b\".t VALUES(7);"
+                    , "CREATE SCHEMA a;"
+                    , "CREATE TABLE a.t(k INT);"
+                    , "INSERT INTO a.t VALUES(9);"
+                    , "SET search_path TO 'a,b', pg_catalog;"
+                    , "SELECT k FROM t;"
+                    ]
+        let deps = backwardSlice (StatementId 8) graph
+        assertBool "the comma belongs to the original schema name" (has (StatementId 3) deps)
+        assertBool "the prefix is not a search-path entry" (not (has (StatementId 6) deps))
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
