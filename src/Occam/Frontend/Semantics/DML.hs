@@ -57,6 +57,12 @@ import Occam.Frontend.Semantics.Query (
     visitorReads,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
+import Occam.Parser.Dialect (DialectProfile (dialectGrammar))
+import Occam.Parser.Grammar (
+    DmlGrammar (dmlMultiTableUpdate),
+    GrammarProfile (gramDml),
+    isSupported,
+ )
 import Occam.Parser.Types (SQLDialect (DuckDB, MariaDB, MySQL, PostgreSQL, SQLite))
 
 -- | Collect spans of MySQL @VALUES(col)@ proposed-row markers in @ON DUPLICATE KEY UPDATE@ assignments.
@@ -462,16 +468,19 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
         splitCols src = foldl' step ([], [])
             where
                 step (cs, ucs) (Nothing, c)
-                    -- SQLite has a single writable SET target. Filtering
-                    -- candidates through declared columns would discard its
-                    -- implicit rowid spellings before the catalog sees them.
-                    | ctxDialect ctx == SQLite =
+                    -- With a single writable target, FROM sources do not
+                    -- compete for SET. A partial column list (for example
+                    -- an inherited or CTAS table) must not discard a write.
+                    | singleWritableTarget =
                         (if c `elem` cs then cs else cs ++ [c], ucs)
                     | otherwise =
                         if c `elem` ucs then (cs, ucs) else (cs, ucs ++ [c])
                 step (cs, ucs) (Just qual, c)
                     | sourceMatchesQualifier src qual && c `notElem` cs = (cs ++ [c], ucs)
                     | otherwise = (cs, ucs)
+
+        singleWritableTarget =
+            not (isSupported (dmlMultiTableUpdate (gramDml (dialectGrammar (ctxProfile ctx)))))
 
 sourceMatchesQualifier :: TableSource -> [Text] -> Bool
 sourceMatchesQualifier src qual = case tsAlias src of

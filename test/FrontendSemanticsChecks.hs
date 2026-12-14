@@ -156,7 +156,9 @@ grammarRegressionSemantics =
         , testCase "PostgreSQL row assignments keep every target column" $ do
             facts <- parseSingleFacts PostgreSQL "UPDATE t SET (a,b) = (SELECT c,d FROM u);"
             case writeFacts facts of
-                [dw] -> assertEqual "assigned columns" [Ident "a", Ident "b"] (dataWriteUnqualifiedColumns dw)
+                [dw] -> do
+                    assertEqual "assigned columns belong to the target" [Ident "a", Ident "b"] (dataWriteColumns dw)
+                    assertEqual "no competing SET target" [] (dataWriteUnqualifiedColumns dw)
                 other -> assertFailure ("expected one write, got " <> show other)
         , testCase "DuckDB INSERT OR REPLACE is an update, not a delete" $ do
             facts <- parseSingleFacts DuckDB "INSERT OR REPLACE INTO t BY NAME SELECT 1 AS k, 2 AS p;"
@@ -889,7 +891,7 @@ postgresAssignmentTargetTests =
             case writeFacts facts of
                 [w] -> do
                     assertEqual "resolved update table" (plainRef [Ident "t"]) (dataWriteTarget w)
-                    assertEqual "root columns, never field names" [Ident "t", Ident "p"] (dataWriteUnqualifiedColumns w)
+                    assertEqual "root columns, never field names" [Ident "t", Ident "p"] (dataWriteColumns w)
                     assertEqual "WHERE-free update still visits every row" (UpdateWrite UpdateAllRows) (dataWriteKind w)
                     assertBool "old values are read from the ONLY target" $
                         any
