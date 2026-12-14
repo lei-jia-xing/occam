@@ -189,6 +189,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   A refresh of a defined non-materialized relation, use of CONCURRENTLY with
   WITH NO DATA, or a concurrent refresh of a known unpopulated view gets a
   global barrier to retain the engine error even for unrelated result roots.
+- **Direct view writes**: DuckDB rejects writes to defined ordinary views,
+  and PostgreSQL rejects writes to defined materialized views. PostgreSQL
+  also rejects TRUNCATE on an ordinary view, even if it is updatable.
+  Keep these errors when the result root does not read the target. An
+  external name or an ordinary PostgreSQL INSERT, UPDATE, DELETE, or
+  MERGE is not classified as a rejection by this rule.
 - **Conditional sequence definitions**: `CREATE SEQUENCE IF NOT EXISTS` on a known sequence preserves its prior advances. A missing or dropped sequence starts a new history. Reusing a released name or exposing a previously shadowed sequence keeps the relevant DROP, even if an earlier allocation survives in a table.
 - **Literal sequence references**: PostgreSQL `pg_temp.q` and DuckDB `temp.q` use the same temporary owner as the corresponding DDL. DuckDB also accepts `temp.main.q`; `main.q` can be shadowed by a temporary sequence, while `memory.main.q` bypasses it.
 - **Releasing a foreign key**: a snapshot can keep an earlier child declaration alive. In PostgreSQL, DuckDB, MySQL and MariaDB, a restrictive parent drop can therefore need a later child drop or key removal. PostgreSQL `DROP TABLE ... CASCADE` removes incoming keys itself; DuckDB still needs them released before a drop or table replacement.

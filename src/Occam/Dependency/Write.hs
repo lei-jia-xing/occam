@@ -638,6 +638,14 @@ processDataWrite sid write = do
                     | otherwise =
                         filter (\col -> Set.member col knownColumns || Set.member col possibleRowidNames) unqualified
              in dataWriteColumns write ++ resolved
+        -- Updatable PostgreSQL views still reject TRUNCATE. The other
+        -- cases have no ordinary row-write interface in these engines.
+        rejectsTarget key =
+            case (sessDefaultRelationSchema session, definedRelationKind catalog key, dataWriteKind write) of
+                (Just DuckDBMain, Just ViewRelation, _) -> True
+                (Just PostgreSQLPublic, Just MaterializedViewRelation, _) -> True
+                (Just PostgreSQLPublic, Just ViewRelation, TruncateWrite {}) -> True
+                _ -> False
         applyTarget key =
             let columns = writeColumns key
              in -- An unqualified assignment that names none of this target's
@@ -647,7 +655,13 @@ processDataWrite sid write = do
                     else do
                         modify'
                             (addDeps (relationTargetDeps session catalog key (dataWriteTarget write)))
-                        writeRelation sid key (dataWriteKind write) columns (dataWriteOnly write)
+                        if rejectsTarget key
+                            then
+                                modify'
+                                    ( addBarrier
+                                        (ScopedBarrier GlobalScope UnknownDMLBarrier (Just "write is rejected for this view kind"))
+                                    )
+                            else writeRelation sid key (dataWriteKind write) columns (dataWriteOnly write)
     modify' $ \eval -> Foldable.foldl' readInput eval (dataWriteReads write)
     -- MariaDB permits an INSERT or REPLACE of the sequence's entire
     -- state row. The write survives ROLLBACK and follows the sequence
