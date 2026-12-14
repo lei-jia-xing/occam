@@ -66,6 +66,7 @@ import Occam.Dependency.Drop (
  )
 import Occam.Dependency.Query (
     allForeignKeys,
+    childrenOf,
     constraintColumnsOf,
     constraintIndexDeps,
     detachedKeyDeps,
@@ -74,9 +75,12 @@ import Occam.Dependency.Query (
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
     installConstraints,
+    partitionChildrenOf,
+    reachableRelations,
     recordForeignKeyRemovals,
     referencedParentColumns,
     relationAllDeps,
+    relationAndAncestors,
     relationConstraintDeps,
     relationDefinitionDeps,
     relationReadDeps,
@@ -226,13 +230,13 @@ processAlterTable sid alter = do
         [key] -> do
             modify'
                 (addDeps (relationTargetDeps session catalog key (alterTableTarget alter)))
-            alterRelationKey session sid changes (foreignKeyDeps key) key
+            alterRelationKey session sid (alterTableOnly alter) changes (foreignKeyDeps key) key
             when (any cascades changes) do
                 modify' (recordDroppedForeignKeys sid catalog)
                 modify' (recordDroppedBoundViewBindings sid catalog)
     where
         cascades (DropColumn _ cascade) = cascade
-        cascades (DropConstraint _ cascade) = cascade
+        cascades (DropConstraint _ mode _) = mode == DropCascade
         cascades _ = False
 
 -- Installing NOT VALID skips old rows, not type/operator checks or
@@ -273,8 +277,14 @@ uncertainStatistics relation changes =
                 || maybe False (< -1) target
 
 alterRelationKey ::
-    SessionState -> StatementId -> [AlterChange] -> Set StatementId -> RelationKey -> State Eval ()
-alterRelationKey session sid changes foreignKeyDeps key =
+    SessionState ->
+    StatementId ->
+    Bool ->
+    [AlterChange] ->
+    Set StatementId ->
+    RelationKey ->
+    State Eval ()
+alterRelationKey session sid only changes foreignKeyDeps key =
     modify' $ \current ->
         let currentCatalog = evalCatalog current
             relation = fromMaybe (newRelation TableRelation) (lookupRelation currentCatalog key)
@@ -312,7 +322,8 @@ alterRelationKey session sid changes foreignKeyDeps key =
                 | ck <- Set.toList (relConstraints relation1 `Set.difference` relConstraints relation)
                 , Just state <- [Map.lookup ck (catalogConstraints catalog1)]
                 ]
-            current1 = addTouches (relationTouchKeys key) (addDeps deps current)
+            descendants = constraintChangeDescendants session currentCatalog key only changes
+            current1 = addTouches (foldMap relationTouchKeys (Set.insert key descendants)) (addDeps deps current)
             (catalog1, relation1) = Foldable.foldl' (applyAlterChange session sid key) (currentCatalog, relation) changes
             relation2 = relation1 {relSchemaWrites = Set.insert sid (relSchemaWrites relation1)}
             -- ALTER can also free a name by dropping an indexed column.
@@ -320,7 +331,15 @@ alterRelationKey session sid changes foreignKeyDeps key =
             catalog2 =
                 Foldable.foldl' (\cat idx -> releaseNamedObject session sid (OwnedIndex idx) cat) catalog1 released
             catalog3 = detachRelationTypes session sid relation (Just relation2) catalog2
-            updated = recordForeignKeyRemovals session sid key currentCatalog (insertRelation key relation2 catalog3)
+            mark rel = rel {relSchemaWrites = Set.insert sid (relSchemaWrites rel)}
+            withDescendantWrites = Set.foldl' (\cat child -> modifyRelation child mark cat) catalog3 descendants
+            updated =
+                recordForeignKeyRemovals
+                    session
+                    sid
+                    key
+                    currentCatalog
+                    (insertRelation key relation2 withDescendantWrites)
             (releasedCatalog, prior) = releaseGeneratedObjects session sid key currentCatalog updated
             -- An ALTER that adds a reference can retain the old parent
             -- through the child even after the constraint is removed.
@@ -343,27 +362,103 @@ alterRelationKey session sid changes foreignKeyDeps key =
                             (Just "unresolved constraint validation or deferred checks")
                         )
                         releasedState
-                | Just PostgreSQLPublic <- sessDefaultRelationSchema session
-                , any
-                    (\name -> Set.notMember (ConstraintKey key (NamedConstraint name)) (relConstraints relation))
-                    [name | DropConstraint name _ <- changes]
-                , any anonymousKey (relConstraints relation) =
+                | sessDefaultRelationSchema session == Just PostgreSQLPublic
+                , any (uncertainConstraintDrop session currentCatalog key relation) changes
+                    || (only && any (uncertainOnlyConstraintAdd session currentCatalog key) changes) =
                     addBarrier
-                        (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "unresolved PostgreSQL generated key name"))
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownAlterBarrier
+                            (Just "unresolved or blocked PostgreSQL constraint change")
+                        )
                         releasedState
                 | otherwise = releasedState
-            anonymousKey ck
-                | UnnamedConstraint {} <- constraintKeyIdentity ck
-                , Just state <- Map.lookup ck (catalogConstraints currentCatalog)
-                , Just _ <- constraintDropTarget state =
-                    True
-                | otherwise = False
          in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
                 then
                     addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "unresolved PostgreSQL foreign-key parent"))
                         installed
                 else installed
+
+data ConstraintPropagation = LocalConstraint | PartitionConstraint | InheritedConstraint
+    deriving (Eq, Ord)
+
+{- | PostgreSQL propagates CHECK and nullability changes to inherited
+tables; other constraints can propagate through partitions. Keep the parent
+DDL on these descendants without inventing or duplicating child constraints.
+-}
+constraintChangeDescendants ::
+    SessionState -> Catalog -> RelationKey -> Bool -> [AlterChange] -> Set RelationKey
+constraintChangeDescendants session catalog key only changes
+    | sessDefaultRelationSchema session /= Just PostgreSQLPublic = Set.empty
+    | otherwise = case foldr (max . propagation) LocalConstraint changes of
+        InheritedConstraint -> descendants (childrenOf session catalog)
+        PartitionConstraint -> descendants (partitionChildrenOf session catalog)
+        LocalConstraint -> Set.empty
+    where
+        descendants next = Set.delete key (reachableRelations next [key])
+        -- Dropping an owning key or FK can remove partition clones even
+        -- under ONLY. CHECK and nullability recursion still honors ONLY.
+        propagation (DropConstraint name _ _)
+            | Just st <- namedConstraint catalog key name =
+                case scope (constraintValue st) of
+                    PartitionConstraint -> PartitionConstraint
+                    effect -> if only then LocalConstraint else effect
+            | only = PartitionConstraint
+            | otherwise = InheritedConstraint
+        propagation _ | only = LocalConstraint
+        propagation (AddConstraint constraint) = scope constraint
+        propagation (AlterColumn _ _ _ _ ChangeColumnNullability) = InheritedConstraint
+        propagation _ = LocalConstraint
+        scope CheckConstraint {} = InheritedConstraint
+        scope PrimaryKeyConstraint {} = PartitionConstraint
+        scope UniqueConstraint {} = PartitionConstraint
+        scope ForeignKeyConstraint {} = PartitionConstraint
+        scope UsingIndexConstraint {} = PartitionConstraint
+        scope _ = LocalConstraint
+
+namedConstraint :: Catalog -> RelationKey -> Ident -> Maybe ConstraintState
+namedConstraint catalog key name = Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog)
+
+-- An unresolved mandatory drop may reject or name an unmodeled
+-- constraint. IF EXISTS can still find an inherited or generated one.
+uncertainConstraintDrop ::
+    SessionState -> Catalog -> RelationKey -> RelationState -> AlterChange -> Bool
+uncertainConstraintDrop session catalog key relation (DropConstraint name mode ifExists) =
+    case namedConstraint catalog key name of
+        Just st ->
+            inheritedCheck (constraintValue st)
+                || ( mode == DropRestrict
+                        && not (null (dceDependentConstraints (dropConstraintEffects session catalog key relation name)))
+                   )
+        Nothing ->
+            not ifExists
+                || not (Set.null (relPartitionParents relation) && Set.null (relInheritParents relation))
+                || any anonymousKey (relConstraints relation)
+    where
+        inheritedCheck CheckConstraint {} =
+            any (maybe False isCheck . (\owner -> namedConstraint catalog owner name)) ancestors
+        inheritedCheck _ = False
+        ancestors = Set.delete key (relationAndAncestors session catalog bothParents key)
+        bothParents rel = Set.union (relPartitionParents rel) (relInheritParents rel)
+        isCheck st = case constraintValue st of
+            CheckConstraint {} -> True
+            _ -> False
+        anonymousKey ck
+            | UnnamedConstraint {} <- constraintKeyIdentity ck
+            , Just st <- Map.lookup ck (catalogConstraints catalog)
+            , Just _ <- constraintDropTarget st =
+                True
+            | otherwise = False
+uncertainConstraintDrop _ _ _ _ _ = False
+
+-- PostgreSQL can reject adding a CHECK only on a parent with children,
+-- or an ONLY foreign key when the table owns partitions.
+uncertainOnlyConstraintAdd :: SessionState -> Catalog -> RelationKey -> AlterChange -> Bool
+uncertainOnlyConstraintAdd session catalog key = \case
+    AddConstraint CheckConstraint {} -> not (null (childrenOf session catalog key))
+    AddConstraint ForeignKeyConstraint {} -> not (null (partitionChildrenOf session catalog key))
+    _ -> False
 
 {- | PostgreSQL can require removal of bound views before a restrictive
 column drop or a type change. CASCADE removes those views itself.
@@ -407,7 +502,30 @@ processAttachPartition sid link = attachDetachPartition sid link True
 
 -- | Process @ALTER TABLE ... DETACH PARTITION@.
 processDetachPartition :: StatementId -> PartitionLink -> State Eval ()
-processDetachPartition sid link = attachDetachPartition sid link False
+processDetachPartition sid link = do
+    eval <- get
+    let session = evalSession eval
+        catalog = evalCatalog eval
+        -- The detached table can retain its own copies of the ancestor's
+        -- foreign keys. These are no longer just an attached owner's checks.
+        owners =
+            foldMap
+                (relationAndAncestors session catalog relPartitionParents)
+                (resolveRelationKeys session catalog (linkParent link))
+    when
+        ( sessDefaultRelationSchema session == Just PostgreSQLPublic
+            && any (\(_, st, _) -> Set.member (constraintStateTable st) owners) (allForeignKeys catalog)
+        )
+        ( modify'
+            ( addBarrier
+                ( ScopedBarrier
+                    GlobalScope
+                    UnknownAlterBarrier
+                    (Just "detached PostgreSQL partition may retain foreign keys")
+                )
+            )
+        )
+    attachDetachPartition sid link False
 
 attachDetachPartition :: StatementId -> PartitionLink -> Bool -> State Eval ()
 attachDetachPartition =
@@ -492,8 +610,8 @@ applyAlterChange session sid key current change =
             applyDropColumn session key current column cascade
         AddConstraint constraint ->
             applyAddConstraint session sid key current constraint
-        DropConstraint name cascade ->
-            applyDropConstraint session key current name cascade
+        DropConstraint name mode _ ->
+            applyDropConstraint session key current name (mode == DropCascade)
         RenameConstraint from to ->
             applyRenameConstraint key current from to
         ValidateConstraint name ->
@@ -689,7 +807,7 @@ keyReleaseDeps session catalog key relation changes
         columnDeps column = detachedKeyDeps relation (Set.member column)
         affected (DropColumn column False) = columnDeps column
         affected (AlterColumn column _ _ _ ReplaceColumnType) = columnDeps column
-        affected (DropConstraint name False)
+        affected (DropConstraint name DropRestrict _)
             | Just state <- Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog)
             , Just (_, columns) <- constraintDropTarget state =
                 detachedKeyDeps relation (== columns)

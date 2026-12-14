@@ -40,6 +40,8 @@ module Occam.Dependency.Query (
     relationTriggerDeps,
     childrenOf,
     partitionChildrenOf,
+    reachableRelations,
+    relationAndAncestors,
     viewSourceRequirements,
     viewSourceRequirementsIn,
     recordViewBindingReleases,
@@ -761,6 +763,23 @@ childrenWith session catalog key parents
                 (resolveRelationKeys session catalog)
                 (Set.toList (parents relation))
         ]
+
+-- | Follow a relation graph without revisiting shared descendants.
+reachableRelations :: (RelationKey -> [RelationKey]) -> [RelationKey] -> Set RelationKey
+reachableRelations next = visit Set.empty
+    where
+        visit seen [] = seen
+        visit seen (key : rest)
+            | Set.member key seen = visit seen rest
+            | otherwise = visit (Set.insert key seen) (next key ++ rest)
+
+-- | Follow the catalog bindings of selected parent links, including the root.
+relationAndAncestors ::
+    SessionState -> Catalog -> (RelationState -> Set NameRef) -> RelationKey -> Set RelationKey
+relationAndAncestors session catalog links key = reachableRelations parents [key]
+    where
+        parents owner =
+            maybe [] (foldMap (resolveRelationKeys session catalog) . links) (lookupRelation catalog owner)
 
 -- | PostgreSQL stores the definition of both ordinary and materialized views.
 viewSourcesBound :: SessionState -> RelationKind -> Bool
