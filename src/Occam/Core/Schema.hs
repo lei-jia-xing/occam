@@ -249,6 +249,8 @@ data TableDef = TableDef
     , tableSources :: ![ReadFact]
     , tableFromQuery :: !Bool
     -- ^ CTAS or SELECT INTO may produce rows even without a FROM clause.
+    , tableQueryTypeReferences :: ![Name]
+    -- ^ Type names from explicit casts in materialized query outputs.
     , tableLike :: ![TableLike]
     , tablePartitionParent :: !(Maybe NameRef)
     -- ^ PostgreSQL @PARTITION OF@ parent.

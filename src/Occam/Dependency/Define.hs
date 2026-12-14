@@ -372,14 +372,21 @@ installDefinedTable ::
     Set NameRef ->
     [RelationState] ->
     Bool ->
+    Set Name ->
     Catalog ->
     Catalog
-installDefinedTable sid frameId session key definition unresolved copies opaqueLike catalog =
-    let released
+installDefinedTable sid frameId session key definition unresolved copies opaqueLike outputTypes catalog =
+    let copiedOutputTypes
+            | sessDefaultRelationSchema session == Just PostgreSQLPublic = foldMap relPossibleTypes copies
+            | otherwise = Set.empty
+        released
             | tableOrReplace definition = releaseRelationObjectNames session sid key catalog
             | otherwise = catalog
         catalog1 = insertRelation key (newRelation TableRelation) (clearRelationObjects key released)
-        initial = definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike
+        initial =
+            (definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike)
+                { relPossibleTypes = Set.union outputTypes copiedOutputTypes
+                }
         (base, extraConstraints, indexes) = case (tableLike definition, copies) of
             ([TableLike _ (LikeKeySnapshot _)], [source])
                 | not opaqueLike ->
@@ -561,6 +568,8 @@ processDefineTable sid definition =
                 | otherwise = eval2
             checkBeforeSkip = any ((== LikeKeySnapshot CheckLikeSourceFirst) . likePolicy) (tableLike definition)
             occupant = relationSlotDeps session catalog key
+            (outputTypeDeps, outputTypes, outputDomains) =
+                resolveTypeOrDomainDeps session catalog (tableQueryTypeReferences definition)
          in if tableIfNotExists definition && (isJust existing || not (Set.null occupant))
                 then
                     let skipped = addDeps occupant (if checkBeforeSkip then eval3 else eval2)
@@ -578,9 +587,18 @@ processDefineTable sid definition =
                     let installed =
                             modifyCatalog
                                 ( carryCopiedRelationName sid (tableOrReplace definition) TableRelation existing
-                                    . installDefinedTable sid (evalFrameId eval) session key definition unresolved copies opaqueLike
+                                    . installDefinedTable
+                                        sid
+                                        (evalFrameId eval)
+                                        session
+                                        key
+                                        definition
+                                        unresolved
+                                        copies
+                                        opaqueLike
+                                        (Set.union outputTypes outputDomains)
                                 )
-                                (recordExternalInputs key parentDeps (recordCopiedInputs key eval3))
+                                (addDeps outputTypeDeps (recordExternalInputs key parentDeps (recordCopiedInputs key eval3)))
                      in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
                             then
                                 addBarrier

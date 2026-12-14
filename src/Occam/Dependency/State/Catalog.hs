@@ -250,7 +250,7 @@ data RelationState = RelationState
     , relExpressionTypes :: !(Set Name)
     -- ^ Stored DuckDB table expressions, not declared column types.
     , relPossibleTypes :: !(Set Name)
-    -- ^ Candidate type dependencies. DuckDB table reads and PostgreSQL view casts may not prove a binding.
+    -- ^ Candidate type dependencies. PostgreSQL stored-query casts and DuckDB table reads may not prove a binding.
     , relTableTypes :: !(Set Name)
     , relTableDomains :: !(Set Name)
     , relViewCountsRows :: !Bool

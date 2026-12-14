@@ -939,12 +939,13 @@ renameTypeReferences session oldKey newKey catalog =
             rel
                 { relTableTypes = replaceNameInSet oldKey newKey (relTableTypes rel)
                 , relColumnTypes = Map.map (replaceNameInSet oldKey newKey) (relColumnTypes rel)
-                , relPossibleTypes = renameViewTypeCandidates session oldKey newKey rel
+                , relPossibleTypes = renamePostgresTypeCandidates session oldKey newKey rel
                 }
 
-renameViewTypeCandidates :: SessionState -> Name -> Name -> RelationState -> Set Name
-renameViewTypeCandidates session oldKey newKey rel
-    | viewSourcesBound session (relKind rel) = replaceNameInSet oldKey newKey (relPossibleTypes rel)
+renamePostgresTypeCandidates :: SessionState -> Name -> Name -> RelationState -> Set Name
+renamePostgresTypeCandidates session oldKey newKey rel
+    | sessDefaultRelationSchema session == Just PostgreSQLPublic =
+        replaceNameInSet oldKey newKey (relPossibleTypes rel)
     | otherwise = relPossibleTypes rel
 
 renameDomainKeyInCatalog :: SessionState -> Name -> Name -> DomainState -> Catalog -> Catalog
@@ -965,7 +966,7 @@ renameDomainKeyInCatalog session oldKey newKey newState catalog =
             rel
                 { relTableDomains = replaceNameInSet oldKey newKey (relTableDomains rel)
                 , relColumnDomains = Map.map (replaceNameInSet oldKey newKey) (relColumnDomains rel)
-                , relPossibleTypes = renameViewTypeCandidates session oldKey newKey rel
+                , relPossibleTypes = renamePostgresTypeCandidates session oldKey newKey rel
                 }
 
 -- | Apply metadata updates and dependency tracking for @ALTER TYPE@.
