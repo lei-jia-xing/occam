@@ -47,7 +47,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (UnknownDropBarrier),
     BarrierScope (GlobalScope),
-    DefaultRelationSchema (PostgreSQLPublic),
+    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic),
     ScopedBarrier (..),
     ViewSourceBinding (BindViewRelations),
  )
@@ -592,7 +592,7 @@ detachRelationTypes ::
     SessionState -> StatementId -> RelationState -> Maybe RelationState -> Catalog -> Catalog
 detachRelationTypes session sid before after =
     let removed refs = Set.difference (refs before) (foldMap refs after)
-        types rel = Set.union (relTableTypes rel) (Foldable.fold (relColumnTypes rel))
+        types rel = Set.unions [relTableTypes rel, relPossibleTypes rel, Foldable.fold (relColumnTypes rel)]
         domains rel = Set.union (relTableDomains rel) (Foldable.fold (relColumnDomains rel))
      in detachTypeRefs session sid (removed types) (removed domains)
 
@@ -657,12 +657,23 @@ data TypeLikeDropSpec = TypeLikeDropSpec
     , typeLikeTag :: Name -> Either Name Name
     }
 
+-- A possible dependency neither proves RESTRICT must fail nor tells
+-- us which table CASCADE would affect. Only guard a matching mutation.
+possibleTypeDrop :: SessionState -> Catalog -> [Name] -> Bool
+possibleTypeDrop session catalog names =
+    sessDefaultRelationSchema session == Just DuckDBMain
+        && not (null names)
+        && not (all (Set.disjoint keys . relPossibleTypes) (catalogRelations catalog))
+    where
+        keys = Set.fromList names
+
 dropTypeLike :: StatementId -> DropMode -> TypeLikeDropSpec -> State Eval ()
 dropTypeLike sid mode spec = do
     initial <- get
     let keys = typeLikeResolve spec (evalSession initial) (evalCatalog initial)
     case keys of
         _ | any (uncertainTypeOwner (evalCatalog initial)) keys -> modify' ambiguousMutation
+        _ | possibleTypeDrop (evalSession initial) (evalCatalog initial) keys -> modify' ambiguousMutation
         _ : _ : _ -> modify' ambiguousMutation
         _ -> Foldable.traverse_ (modify' . dropEntry) keys
     where
@@ -930,7 +941,11 @@ dropSchema sid mode name =
                 | mode == DropRestrict, emptySchema = schemaVacancyDeps catalog key
                 | otherwise = Set.empty
             eval1 = addTouches (schemaTouchKeys key) (addDeps (deps `Set.union` prerequisites) eval)
-         in if sessDefaultRelationSchema session == Just PostgreSQLPublic && provisionalSchema catalog key contents
+            uncertain
+                | mode == DropCascade, possibleTypeDrop session catalog (contentsTypes contents) = True
+                | otherwise =
+                    sessDefaultRelationSchema session == Just PostgreSQLPublic && provisionalSchema catalog key contents
+         in if uncertain
                 then ambiguousMutation eval1
                 else eval1 {evalCatalog = catalog1}
 
