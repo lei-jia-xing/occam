@@ -21,6 +21,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 
 ## 2. Modeled Dependency Semantics
 
+- **PostgreSQL UTF-8 names**: unquoted identifiers lowercase ASCII letters
+  and preserve non-ASCII letters. Quoted identifiers preserve both.
+  For example, Ä and ä are distinct columns, but ÄDoc and "Ädoc" bind
+  to the same name. See
+  [PostgreSQL's identifier lexer](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/parser/scansup.c).
 - **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.

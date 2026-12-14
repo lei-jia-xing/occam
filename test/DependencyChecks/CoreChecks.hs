@@ -4,6 +4,8 @@ import Control.Monad (forM_)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
+import Data.Text qualified as T
+import Data.Text.Encoding (encodeUtf8)
 import DependencyChecks.Support (
     analyze,
     analyzeParsed,
@@ -128,6 +130,35 @@ checks =
         assertBool
             "qualified read excludes the colliding schema"
             (has (StatementId 5) qualifiedReads && not (has (StatementId 6) qualifiedReads))
+    , testCase "PostgreSQL UTF-8 column names do not share a write frontier" $ do
+        graph <-
+            analyzeParsed PostgreSQL $
+                encodeUtf8 $
+                    T.unlines
+                        [ "CREATE TABLE t(Ä INT, ä INT);"
+                        , "INSERT INTO t VALUES(1, 2);"
+                        , "UPDATE t SET Ä = 7;"
+                        , "UPDATE t SET ä = 8;"
+                        , "SELECT Ä FROM t;"
+                        ]
+        let deps = backwardSlice (StatementId 5) graph
+        assertBool "the selected column retains its own write" (has (StatementId 3) deps)
+        assertBool "a different non-ASCII column stays removable" (not (has (StatementId 4) deps))
+        assertBool "the distinction does not need a barrier" (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL UTF-8 with quoted and unquoted spellings binds one table" $ do
+        graph <-
+            analyzeParsed PostgreSQL $
+                encodeUtf8 $
+                    T.unlines
+                        [ "CREATE TABLE ÄDoc(k INT);"
+                        , "INSERT INTO ÄDOC VALUES(1);"
+                        , "UPDATE \"Ädoc\" SET k = 7;"
+                        , "CREATE VIEW v AS SELECT k FROM ÄDOC;"
+                        , "SELECT k FROM v;"
+                        ]
+        let deps = backwardSlice (StatementId 5) graph
+        assertBool "quoted and unquoted spellings agree after ASCII fold" (has (StatementId 3) deps)
+        assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
