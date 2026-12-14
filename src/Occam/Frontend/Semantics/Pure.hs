@@ -16,6 +16,7 @@ module Occam.Frontend.Semantics.Pure (
     dedupPreserve,
     collectAstTypeNames,
     typeNameCoreRefs,
+    declaredColumnStorageUpdate,
     createViewPopulation,
     hasPostgreSQLPartialConflict,
 ) where
@@ -72,6 +73,36 @@ hasPostgreSQLPartialConflict :: AnalysisContext -> [Located AST.Assignment] -> B
 hasPostgreSQLPartialConflict ctx assignments =
     ctxDialect ctx == PostgreSQL
         && not (all (null . AST.assignmentPartialRoots . locValue) assignments)
+
+{- | DuckDB cannot update certain storage types in place. Only infer
+this property from a directly written shape, not a user type name or an
+inferred query output. In particular not every STRUCT needs replacement.
+-}
+declaredColumnStorageUpdate :: AnalysisContext -> Maybe AST.TypeName -> Core.ColumnStorageUpdate
+declaredColumnStorageUpdate ctx mType
+    | ctxDialect ctx == DuckDB
+    , Just ty <- mType
+    , needsReplacement ty =
+        Core.ReinsertOnColumnUpdate
+    | otherwise = Core.UnspecifiedColumnStorageUpdate
+    where
+        needsReplacement ty
+            | AST.typeNameArrayDims ty > 0 = True
+            | [L _ (AST.NamePart raw False)] <- AST.typeNameParts ty =
+                case T.toLower (TE.decodeUtf8 raw) of
+                    "variant" -> True
+                    "list" -> hasArgs ty
+                    "array" -> hasArgs ty
+                    "map" -> hasArgs ty
+                    "union" -> hasArgs ty
+                    "struct" -> any (nested . locValue) (AST.typeNameArgs ty)
+                    _ -> False
+            | otherwise = False
+        hasArgs = not . null . AST.typeNameArgs
+        nested = \case
+            AST.TypeArgType (L _ ty) -> needsReplacement ty
+            AST.TypeArgField _ (L _ ty) -> needsReplacement ty
+            _ -> False
 
 -- | Classification of a table-valued function in @FROM@.
 data TableFunctionKind
