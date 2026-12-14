@@ -91,6 +91,7 @@ import Occam.Dependency.Barrier (
     triggerTouchKeys,
     typeTouchKeys,
  )
+import Occam.Dependency.Drop (recordViewTypeReleases)
 import Occam.Dependency.Query (
     constraintIndexDeps,
     createReleaseDeps,
@@ -583,6 +584,12 @@ processDefineView sid definition =
             viewRef = NameRef (viewName definition) (viewTemporary definition)
             key = relationFallbackKey session viewRef
             bindSources = viewSourcesBound session kind
+            typeNames = viewTypeReferences definition
+            (typeDeps, typeCandidates)
+                | bindSources =
+                    let (deps, types, domains) = resolveTypeOrDomainDeps session catalog typeNames
+                     in (deps, Set.union types domains)
+                | otherwise = (viewTypeDeps session catalog Nothing key typeNames, Set.empty)
             resolveSource
                 | bindSources = resolvePostgresRelationAtDefinition
                 | otherwise = resolveViewSourceKeys key
@@ -649,7 +656,7 @@ processDefineView sid definition =
                             `Set.union` createReleaseDeps catalog key
                             `Set.union` relationObjectDeps session catalog key
                             `Set.union` creationSchemaDeps session catalog key viewRef
-                            `Set.union` viewTypeDeps session catalog Nothing key (viewDeferredTypes definition)
+                            `Set.union` typeDeps
                         )
                         evalReads
                     )
@@ -664,7 +671,8 @@ processDefineView sid definition =
                     , relCreationFallbacks = creationFallbacks session catalog viewRef
                     , relViewPopulation = viewPopulation definition
                     , relDeferredSequenceEffects = viewDeferredSequenceEffects definition
-                    , relViewTypeNames = viewDeferredTypes definition
+                    , relViewTypeNames = if bindSources then [] else typeNames
+                    , relPossibleTypes = typeCandidates
                     , relViewBindDeps = bindings
                     , relDuckDBTableSample = viewDuckDBTableSample definition
                     , relColumns = Set.fromList (viewColumns definition)
@@ -705,7 +713,7 @@ processDefineView sid definition =
                             sid
                             (viewSourceRequirements session catalog key old Nothing)
                             (viewSourceRequirements session replaced key replacement Nothing)
-                            replaced
+                            (recordViewTypeReleases sid session old replaced)
                 | otherwise = install relation
          in if viewIfNotExists definition && (isJust existing || not (Set.null occupant))
                 then addDeps occupant eval2

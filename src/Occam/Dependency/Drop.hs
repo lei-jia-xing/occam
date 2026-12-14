@@ -8,6 +8,7 @@ module Occam.Dependency.Drop (
     dropOne,
     recordDroppedForeignKeys,
     recordDroppedBoundViewBindings,
+    recordViewTypeReleases,
     removeRelationCascade,
     detachRelationTypes,
     SchemaContents (..),
@@ -22,7 +23,7 @@ module Occam.Dependency.Drop (
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe)
+import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
@@ -359,7 +360,7 @@ recordDroppedBoundViewBindings sid before eval
                     sid
                     (viewSourceRequirements session before key relation Nothing)
                     Map.empty
-                    catalog
+                    (recordViewTypeReleases sid session relation catalog)
             | otherwise = catalog
 
 -- A DROP can remove more than the named owner (bound views or schema
@@ -407,6 +408,12 @@ dropRelation sid mode reference = do
         [key]
             | Just rel <- lookupRelation catalog key
             , not (Set.null (relCreationFallbacks rel)) ->
+                modify' ambiguousMutation
+            | Just rowType <- postgresRowTypeName session key
+            , possibleTypeDrop
+                session
+                (catalog {catalogRelations = Map.delete key (catalogRelations catalog)})
+                [rowType] ->
                 modify' ambiguousMutation
         [key] ->
             modify' $ \current ->
@@ -629,9 +636,23 @@ detachRelationTypes ::
     SessionState -> StatementId -> RelationState -> Maybe RelationState -> Catalog -> Catalog
 detachRelationTypes session sid before after =
     let removed refs = Set.difference (refs before) (foldMap refs after)
-        types rel = Set.unions [relTableTypes rel, relPossibleTypes rel, Foldable.fold (relColumnTypes rel)]
+        types rel = Set.unions [relTableTypes rel, possible rel, Foldable.fold (relColumnTypes rel)]
+        possible rel
+            | viewSourcesBound session (relKind rel) = Set.empty -- Released by recordViewTypeReleases.
+            | otherwise = relPossibleTypes rel
         domains rel = Set.union (relTableDomains rel) (Foldable.fold (relColumnDomains rel))
      in detachTypeRefs session sid (removed types) (removed domains)
+
+{- | A removed or replaced bound view may have freed a type, a domain, or
+a relation's row type. A candidate appearing in the new query is not proof
+that the previous binding survived the replacement.
+-}
+recordViewTypeReleases :: StatementId -> SessionState -> RelationState -> Catalog -> Catalog
+recordViewTypeReleases sid session relation catalog
+    | viewSourcesBound session (relKind relation) =
+        let (domains, types) = Set.partition (`Map.member` catalogDomains catalog) (relPossibleTypes relation)
+         in detachTypeRefs session sid types domains catalog
+    | otherwise = catalog
 
 -- A table outside the schema may have used one of its types. Its
 -- removal makes the later DROP TYPE (and then DROP SCHEMA) legal.
@@ -698,11 +719,12 @@ data TypeLikeDropSpec = TypeLikeDropSpec
 -- us which table CASCADE would affect. Only guard a matching mutation.
 possibleTypeDrop :: SessionState -> Catalog -> [Name] -> Bool
 possibleTypeDrop session catalog names =
-    sessDefaultRelationSchema session == Just DuckDBMain
-        && not (null names)
-        && not (all (Set.disjoint keys . relPossibleTypes) (catalogRelations catalog))
+    not (null names) && any mightBind (catalogRelations catalog)
     where
         keys = Set.fromList names
+        mightBind relation =
+            (sessDefaultRelationSchema session == Just DuckDBMain || viewSourcesBound session (relKind relation))
+                && not (Set.disjoint keys (relPossibleTypes relation))
 
 dropTypeLike :: StatementId -> DropMode -> TypeLikeDropSpec -> State Eval ()
 dropTypeLike sid mode spec = do
@@ -978,8 +1000,19 @@ dropSchema sid mode name =
                 | mode == DropRestrict, emptySchema = schemaVacancyDeps catalog key
                 | otherwise = Set.empty
             eval1 = addTouches (schemaTouchKeys key) (addDeps (deps `Set.union` prerequisites) eval)
+            typeCandidates =
+                contentsTypes contents
+                    ++ contentsDomains contents
+                    ++ mapMaybe (postgresRowTypeName session) (contentsRelations contents)
+            possibleSurvivors
+                | viewSourcesBound session ViewRelation =
+                    catalog
+                        { catalogRelations =
+                            Map.withoutKeys (catalogRelations catalog) (Set.fromList (contentsRelations contents))
+                        }
+                | otherwise = catalog
             uncertain
-                | mode == DropCascade, possibleTypeDrop session catalog (contentsTypes contents) = True
+                | mode == DropCascade, possibleTypeDrop session possibleSurvivors typeCandidates = True
                 | otherwise =
                     sessDefaultRelationSchema session == Just PostgreSQLPublic && provisionalSchema catalog key contents
          in if uncertain

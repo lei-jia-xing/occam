@@ -228,7 +228,7 @@ renameRelationWith sid resolveFn eval from to placement =
                     moveRelationObjects (renameIndexPlacement placement) sid oldKey newKey relation currentCatalog
                 relation2 = relation1 {relSchemaWrites = Set.insert sid (relSchemaWrites relation1)}
                 moveRowType = case (postgresRowTypeName session oldKey, postgresRowTypeName session newKey) of
-                    (Just oldName, Just newName) -> renameTypeReferences oldName newName
+                    (Just oldName, Just newName) -> renameTypeReferences session oldName newName
                     _ -> id
                 catalog2 =
                     insertRelation newKey relation2 (deleteRelation oldKey catalog1)
