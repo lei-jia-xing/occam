@@ -2030,6 +2030,49 @@ checks =
             "the type can remove a copied column even though the source is no longer read"
             (graphHasGlobalBarrier graph)
         assertBool "the original cascade is retained" (IntSet.member 5 (backwardSliceFast 6 graph))
+    , testCase "PostgreSQL copied named CTAS column keeps only its chosen type" $ do
+        let check materialize intermediate = do
+                let sql =
+                        [ "CREATE TYPE mood AS ENUM ('a','c');"
+                        , "CREATE TYPE spare AS ENUM ('a','d');"
+                        , materialize
+                        ]
+                            ++ intermediate
+                            ++ [ "ALTER TYPE mood RENAME VALUE 'a' TO 'b';"
+                               , "ALTER TYPE spare RENAME VALUE 'a' TO 'z';"
+                               , "SELECT x::TEXT FROM snap;"
+                               ]
+                graph <- analyze PostgreSQL (BSC.unlines sql)
+                let root = length sql
+                    slice = backwardSliceFast root graph
+                assertBool "the copied enum label changes" (IntSet.member (root - 2) slice)
+                assertBool "a non-selected output type is not copied" (IntSet.notMember (root - 1) slice)
+                assertBool "the named materialized type does not fence" (not (graphHasGlobalBarrier graph))
+        check
+            "CREATE TABLE base AS SELECT 'a'::mood AS x,'a'::spare AS y;"
+            ["CREATE TABLE snap AS SELECT x FROM base;"]
+        check
+            "CREATE TABLE base(x,y) AS SELECT 'a'::mood,'a'::spare;"
+            ["CREATE VIEW v AS SELECT x,y FROM base;", "SELECT x INTO snap FROM v;"]
+        check
+            "SELECT 'a'::mood AS x,'a'::spare AS y INTO base;"
+            ["CREATE TABLE snap AS SELECT x FROM base;"]
+    , testCase "PostgreSQL materialized output type follows a named column rename" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE DOMAIN amount AS INT CHECK(VALUE>0);"
+                    , "CREATE TABLE base AS SELECT 42::amount AS old,7 AS spare;"
+                    , "ALTER TABLE base RENAME COLUMN old TO kept;"
+                    , "SELECT kept INTO snap FROM base;"
+                    , "DELETE FROM base;"
+                    , "ALTER DOMAIN amount RENAME TO price;"
+                    , "SELECT pg_typeof(kept)::TEXT FROM snap;"
+                    ]
+        let slice = backwardSliceFast 7 graph
+        assertBool "the copied field still changes type name" (IntSet.member 6 slice)
+        assertBool "the copied value no longer sees source deletions" (IntSet.notMember 5 slice)
+        assertBool "the renamed column type does not fence" (not (graphHasGlobalBarrier graph))
     , testCase "PostgreSQL view output types survive CTAS and SELECT INTO" $ do
         let check setup copy = do
                 let sql =

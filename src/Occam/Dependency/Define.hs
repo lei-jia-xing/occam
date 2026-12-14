@@ -399,10 +399,10 @@ installDefinedTable ::
     Set NameRef ->
     [RelationState] ->
     Bool ->
-    Set Name ->
+    (Set Name, Map.Map Ident (Set Name), Map.Map Ident (Set Name)) ->
     Catalog ->
     Catalog
-installDefinedTable sid frameId session key definition unresolved copies opaqueLike outputTypes catalog =
+installDefinedTable sid frameId session key definition unresolved copies opaqueLike (outputTypes, columnTypes, columnDomains) catalog =
     let copiedOutputTypes
             | sessDefaultRelationSchema session == Just PostgreSQLPublic = foldMap relPossibleTypes copies
             | otherwise = Set.empty
@@ -414,6 +414,8 @@ installDefinedTable sid frameId session key definition unresolved copies opaqueL
         initial =
             declared
                 { relPossibleTypes = Set.unions [relPossibleTypes declared, outputTypes, copiedOutputTypes]
+                , relColumnTypes = Map.unionWith Set.union columnTypes (relColumnTypes declared)
+                , relColumnDomains = Map.unionWith Set.union columnDomains (relColumnDomains declared)
                 }
         (base, extraConstraints, indexes) = case (tableLike definition, copies) of
             ([TableLike _ (LikeKeySnapshot _)], [source])
@@ -597,6 +599,19 @@ resolveOutputTypeDeps session catalog refs =
         projected (QueryRowOrColumnType source) = Just source
         projected _ = Nothing
 
+resolveNamedOutputTypes ::
+    SessionState ->
+    Catalog ->
+    [(Ident, [QueryOutputTypeRef])] ->
+    (Set StatementId, Map.Map Ident (Set Name), Map.Map Ident (Set Name))
+resolveNamedOutputTypes session catalog refs =
+    ( foldMap (\(_, (deps, _, _)) -> deps) resolved
+    , Map.fromList [(col, types) | (col, (_, types, _)) <- resolved, not (Set.null types)]
+    , Map.fromList [(col, domains) | (col, (_, _, domains)) <- resolved, not (Set.null domains)]
+    )
+    where
+        resolved = [(col, resolveOutputTypeDeps session catalog inputs) | (col, inputs) <- refs]
+
 -- | Install a table definition, its constraints, source links, and dependencies.
 processDefineTable :: StatementId -> TableDef -> State Eval ()
 processDefineTable sid definition =
@@ -668,8 +683,11 @@ processDefineTable sid definition =
                 | otherwise = eval2
             checkBeforeSkip = any ((== LikeKeySnapshot CheckLikeSourceFirst) . likePolicy) (tableLike definition)
             occupant = relationSlotDeps session catalog key
+            outputRefs = tableQueryTypeReferences definition
             (outputTypeDeps, outputTypes, outputDomains) =
-                resolveOutputTypeDeps session catalog (tableQueryTypeReferences definition)
+                resolveOutputTypeDeps session catalog (concatMap snd outputRefs)
+            (_, outputColumnTypes, outputColumnDomains) =
+                resolveNamedOutputTypes session catalog [(col, refs) | (Just col, refs) <- outputRefs]
          in if tableIfNotExists definition && (isJust existing || not (Set.null occupant))
                 then
                     let skipped = addDeps occupant (if checkBeforeSkip then eval3 else eval2)
@@ -696,7 +714,7 @@ processDefineTable sid definition =
                                         unresolved
                                         copies
                                         opaqueLike
-                                        (Set.union outputTypes outputDomains)
+                                        (Set.union outputTypes outputDomains, outputColumnTypes, outputColumnDomains)
                                 )
                                 (addDeps outputTypeDeps (recordExternalInputs key parentDeps (recordCopiedInputs key eval3)))
                      in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
@@ -721,15 +739,9 @@ processDefineView sid definition =
                     let (deps, types, domains) = resolveTypeOrDomainDeps session catalog typeNames
                      in (deps, Set.union types domains)
                 | otherwise = (viewTypeDeps session catalog Nothing key typeNames, Set.empty)
-            outputTypes
-                | bindSources =
-                    [ (col, resolveOutputTypeDeps session catalog refs')
-                    | (col, refs') <- viewOutputTypeReferences definition
-                    ]
-                | otherwise = []
-            outputDeps = foldMap (\(_, (deps, _, _)) -> deps) outputTypes
-            outputTypesMap = Map.fromList [(col, types) | (col, (_, types, _)) <- outputTypes, not (Set.null types)]
-            outputDomainsMap = Map.fromList [(col, domains) | (col, (_, _, domains)) <- outputTypes, not (Set.null domains)]
+            (outputDeps, outputTypesMap, outputDomainsMap)
+                | bindSources = resolveNamedOutputTypes session catalog (viewOutputTypeReferences definition)
+                | otherwise = (Set.empty, Map.empty, Map.empty)
             outputTypeBindings rel = Foldable.fold (relColumnTypes rel) <> Foldable.fold (relColumnDomains rel)
             resolveSource
                 | bindSources = resolvePostgresRelationAtDefinition

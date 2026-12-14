@@ -397,7 +397,8 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             , Core.tableConstraints = cons
             , Core.tableSources = sources
             , Core.tableFromQuery = isJust (AST.createTableAs ct)
-            , Core.tableQueryTypeReferences = maybe [] (queryOutputTypeRefs ctx . locValue) (AST.createTableAs ct)
+            , Core.tableQueryTypeReferences =
+                maybe [] (queryOutputTypeRefs ctx (map Core.columnName cols) . locValue) (AST.createTableAs ct)
             , Core.tableLike = like
             , Core.tablePartitionParent = partitionParent
             , Core.tableInheritParents = inheritParents
