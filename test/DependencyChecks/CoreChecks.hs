@@ -604,6 +604,45 @@ checks =
                 ]
         mapM_ (uncurry (check SQLite "k INT," "UPDATE t SET rowid=20 WHERE k=1;")) bodies
         mapM_ (uncurry (check DuckDB "k INT PRIMARY KEY," "UPDATE t SET k=20 WHERE k=1;")) bodies
+    , testCase "SQLite and DuckDB collated grouping keys can expose a different raw value" $ do
+        let check dialect key move body expected = do
+                let setup =
+                        [ "CREATE TABLE t(" <> key <> "g INT,a TEXT,spare INT);"
+                        , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0);"
+                        , move
+                        , "UPDATE t SET spare=42 WHERE g<0;"
+                        ]
+                    stmts = setup ++ body
+                graph <- analyzeParsed dialect (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show (dialect, body)) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            sqlite = check SQLite "k INT," "UPDATE t SET rowid=20 WHERE k=1;"
+            duck = check DuckDB "k INT PRIMARY KEY," "UPDATE t SET k=20 WHERE k=1;"
+            both =
+                [ (["SELECT a COLLATE NOCASE AS x,COUNT(*) FROM t GROUP BY 1 ORDER BY x COLLATE \"BINARY\";"], True)
+                , (["SELECT a COLLATE NOCASE AS x,COUNT(*) FROM t GROUP BY (1) ORDER BY x COLLATE \"BINARY\";"], True)
+                , (["SELECT COUNT(*),a COLLATE NOCASE AS x FROM t GROUP BY 2 ORDER BY x COLLATE \"BINARY\";"], True)
+                ,
+                    (
+                        [ "SELECT a COLLATE NOCASE AS x,COUNT(*) FROM t GROUP BY a COLLATE NOCASE ORDER BY x COLLATE \"BINARY\";"
+                        ]
+                    , True
+                    )
+                , (["SELECT a COLLATE \"BINARY\" AS x,COUNT(*) FROM t GROUP BY 1 ORDER BY x;"], False)
+                , (["SELECT MIN(a) FROM t GROUP BY a COLLATE NOCASE ORDER BY 1;"], False)
+                , (["SELECT a COLLATE NOCASE AS a,COUNT(*) FROM t GROUP BY a ORDER BY a COLLATE \"BINARY\";"], False)
+                ]
+        mapM_ (uncurry sqlite) both
+        mapM_ (uncurry duck) both
+        sqlite ["SELECT a,COUNT(*) FROM t GROUP BY a COLLATE NOCASE ORDER BY a COLLATE \"BINARY\";"] True
+        duck
+            ["SELECT a COLLATE NOCASE AS x,COUNT(*) FROM t GROUP BY ALL ORDER BY x COLLATE \"BINARY\";"]
+            True
+        duck
+            ["SELECT a COLLATE NOCASE AS x,a COLLATE \"BINARY\" AS y,COUNT(*) FROM t GROUP BY ALL ORDER BY y;"]
+            False
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

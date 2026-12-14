@@ -81,7 +81,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   an explicitly collated column, even when ORDER BY sorts the result.
   An explicit binary projection of the same column still separates its
   spellings. Binary comparisons include DuckDB C/POSIX. This does not
-  infer column or session collations.
+  infer column or session collations. A single explicitly collated grouping
+  key can also expose its chosen raw spelling: the key can be written
+  directly or specified by a positive projection ordinal. DuckDB's
+  projection-based GROUP BY ALL uses the same comparison rule. Bare
+  grouping names are not assumed to resolve to projection aliases.
 - **Input history through CTEs**: when a read requires input history,
   follow the actual lexical CTE bindings to the query bodies visited in
   the same analysis. Preserve the conservative all-input fallback when a
