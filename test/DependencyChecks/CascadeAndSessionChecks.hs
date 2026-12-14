@@ -2030,6 +2030,60 @@ checks =
             "the type can remove a copied column even though the source is no longer read"
             (graphHasGlobalBarrier graph)
         assertBool "the original cascade is retained" (IntSet.member 5 (backwardSliceFast 6 graph))
+    , testCase "PostgreSQL view output types survive CTAS and SELECT INTO" $ do
+        let check setup copy = do
+                let sql =
+                        ["CREATE TYPE mood AS ENUM ('a','c');"]
+                            ++ setup
+                            ++ [ copy
+                               , "ALTER TYPE mood RENAME VALUE 'a' TO 'b';"
+                               , "SELECT x::TEXT FROM snap;"
+                               ]
+                graph <- analyze PostgreSQL (BSC.unlines sql)
+                let root = length sql
+                assertBool (show setup) (IntSet.member (root - 1) (backwardSliceFast root graph))
+                assertBool "the typed view output does not fence" (not (graphHasGlobalBarrier graph))
+        check ["CREATE VIEW v AS SELECT ('a'::mood) AS x;"] "CREATE TABLE snap AS SELECT x FROM v;"
+        check ["CREATE MATERIALIZED VIEW v(x) AS SELECT ('a'::mood);"] "SELECT x INTO snap FROM v;"
+        check
+            [ "CREATE TABLE source(x mood, spare INT);"
+            , "INSERT INTO source VALUES('a',7);"
+            , "CREATE VIEW v AS SELECT source.x AS x FROM source;"
+            , "CREATE VIEW outer_v(y) AS SELECT x FROM v;"
+            , "ALTER VIEW outer_v RENAME COLUMN y TO x;"
+            ]
+            "CREATE TABLE snap AS SELECT * FROM outer_v;"
+    , testCase "PostgreSQL replacement cannot silently change a known view output type" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE DOMAIN amount AS INT CHECK (VALUE>0);"
+                    , "CREATE VIEW v AS SELECT 42::amount AS x;"
+                    , "CREATE OR REPLACE VIEW v AS SELECT CASE WHEN TRUE THEN 42::amount ELSE 11::amount END AS x;"
+                    , "CREATE TABLE snap AS SELECT v.x FROM v;"
+                    , "ALTER DOMAIN amount RENAME TO price;"
+                    , "SELECT pg_typeof(x)::TEXT FROM snap;"
+                    ]
+        assertBool
+            "replacement retained the same output domain"
+            (IntSet.member 5 (backwardSliceFast 6 graph))
+        assertBool "the stable domain does not fence" (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL view casts outside the copied projection are not storage types" $ do
+        let check definition = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TYPE mood AS ENUM ('a','c');"
+                            , definition
+                            , "CREATE TABLE snap AS SELECT k FROM v;"
+                            , "ALTER TYPE mood RENAME VALUE 'a' TO 'b';"
+                            , "SELECT k FROM snap;"
+                            ]
+                assertBool (show definition) (not (IntSet.member 4 (backwardSliceFast 5 graph)))
+                assertBool "a non-output type does not fence" (not (graphHasGlobalBarrier graph))
+        check "CREATE VIEW v AS SELECT 'a'::mood AS x,17 AS k;"
+        check "CREATE VIEW v AS SELECT 17 AS k WHERE 'a'::mood <> 'c'::mood;"
+        check "CREATE VIEW v AS SELECT ('a'::mood)::TEXT AS k;"
     , testCase "PostgreSQL materialized query outputs retain live cast types" $ do
         let check materialize = do
                 graph <-

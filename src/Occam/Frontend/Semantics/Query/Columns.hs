@@ -8,6 +8,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     queryHasPositiveLimit,
     queryOutputColumns,
     queryOutputTypeRefs,
+    queryNamedOutputTypeRefs,
     selectIntoDefinition,
     selectItemNonStarExpr,
     selectOutputColumns,
@@ -142,8 +143,24 @@ direct projections of one physical input. An inner expression or a set
 operation can choose a different type; a CTE name is not a catalog source.
 -}
 queryOutputTypeRefs :: AnalysisContext -> AST.Query -> [Core.QueryOutputTypeRef]
-queryOutputTypeRefs ctx
-    | ctxDialect ctx == PostgreSQL = dedupPreserve . go True
+queryOutputTypeRefs ctx = dedupPreserve . concatMap snd . queryTypeProjection ctx
+
+{- | A known scalar output slot can carry its type to queries reading this view.
+An expanding projection has no positional correspondence to this name list.
+-}
+queryNamedOutputTypeRefs ::
+    AnalysisContext -> [Core.Ident] -> AST.Query -> [(Core.Ident, [Core.QueryOutputTypeRef])]
+queryNamedOutputTypeRefs ctx cols query
+    | length cols == length slots
+    , not (any fst slots) =
+        [(col, dedupPreserve refs) | (col, (_, refs)) <- zip cols slots, not (null refs)]
+    | otherwise = []
+    where
+        slots = queryTypeProjection ctx query
+
+queryTypeProjection :: AnalysisContext -> AST.Query -> [(Bool, [Core.QueryOutputTypeRef])]
+queryTypeProjection ctx
+    | ctxDialect ctx == PostgreSQL = go True
     | otherwise = const []
     where
         go allowColumns query =
@@ -151,16 +168,19 @@ queryOutputTypeRefs ctx
              in case locValue (AST.queryBody query) of
                     AST.QueryBodySelect sc ->
                         let outputExprs = [locValue (AST.selectItemExpr si) | L _ si <- AST.selectItems sc]
-                         in concatMap outputCast outputExprs ++ if direct then outputColumns sc outputExprs else []
+                            projectColumn = if direct then outputColumns sc else const Nothing
+                         in [ (isExpandingProjection PostgreSQL expr, outputCast expr ++ maybeToList (projectColumn expr))
+                            | expr <- outputExprs
+                            ]
                     AST.QueryBodyParen (L _ q) -> go direct q
                     AST.QueryBodyTable (L _ name) _
-                        | direct -> map Core.QueryWholeColumnTypes (maybeToList (relationRef ctx name))
+                        | direct -> [(True, map Core.QueryWholeColumnTypes (maybeToList (relationRef ctx name)))]
                     _ -> []
         outputCast (AST.ExprParen (L _ expr)) = outputCast expr
         outputCast (AST.ExprCast _ _ (L _ ty)) = map Core.QueryCastType (typeNameCoreRefs ctx ty)
         outputCast _ = []
-        outputColumns sc exprs =
-            fromMaybe [] $ do
+        outputColumns sc =
+            fromMaybe (const Nothing) $ do
                 AST.FromClause [L _ tr] <- AST.selectFrom sc
                 guard (isPlainTableRef tr && null (AST.tableRefJoins tr))
                 AST.TableSourceName (L _ named) <- pure (locValue (AST.tableRefSource tr))
@@ -170,10 +190,10 @@ queryOutputTypeRefs ctx
                     Just (L _ a) -> do
                         guard (null (AST.aliasColumns a))
                         let alias = canonicalIdent ctx IdentRelation (locValue (AST.aliasName a))
-                        pure (mapMaybe (project ref [[alias]] alias) exprs)
+                        pure (project ref [[alias]] alias)
                     Nothing -> do
                         (_, base) <- unsnoc parts
-                        pure (mapMaybe (project ref [parts, [base]] base) exprs)
+                        pure (project ref [parts, [base]] base)
         project ref qualifiers alias (AST.ExprParen (L _ expr)) = project ref qualifiers alias expr
         project ref _ _ AST.ExprStar = Just (Core.QueryWholeColumnTypes ref)
         project ref qualifiers _ (AST.ExprQualifiedStar (L _ named)) = do
