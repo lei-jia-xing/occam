@@ -47,6 +47,7 @@ import Occam.Core.Schema (
     Name (..),
     NameRef (..),
     OnCommitAction (..),
+    QueryOutputTypeRef (..),
     ReadFact (..),
     ReadMode (..),
     RelationKind (..),
@@ -106,10 +107,12 @@ import Occam.Dependency.Query (
     installConstraints,
     namespaceDeps,
     ownedReleaseDeps,
+    postgresBoundTypeCandidates,
     reachableRelations,
     recordForeignKeyRemovals,
     recordViewBindingReleases,
     relationAllDeps,
+    relationAndAncestors,
     relationObjectDeps,
     relationReadDeps,
     relationSlotDeps,
@@ -133,6 +136,7 @@ import Occam.Dependency.Resolve (
     creationFallbacks,
     indexOwnerFallbacks,
     postgresRowOwner,
+    postgresRowTypeName,
     qualifyObjectName,
     qualifyTypeName,
     relationFallbackKey,
@@ -521,6 +525,78 @@ carryCopiedRelationName sid replacing kind existing catalog
         catalog {catalogCopiedDeps = Set.insert sid (catalogCopiedDeps catalog)}
     | otherwise = catalog
 
+-- A direct output reuses its declared column type, not the current
+-- values from that column and not arbitrary types read while binding
+-- the source. Table-wide candidates only transfer on a complete
+-- projection of the recorded CTAS outputs.
+resolveOutputTypeDeps ::
+    SessionState -> Catalog -> [QueryOutputTypeRef] -> (Set StatementId, Set Name, Set Name)
+resolveOutputTypeDeps session catalog refs =
+    let (castDeps, castTypes, castDomains) =
+            resolveTypeOrDomainDeps session catalog [name | QueryCastType name <- refs]
+        (projectedTypes, projectedDomains) = foldMap project refs
+     in ( Set.union castDeps (typeDomainDeps session catalog projectedTypes projectedDomains)
+        , Set.union castTypes projectedTypes
+        , Set.union castDomains projectedDomains
+        )
+    where
+        project (QueryColumnType source) = knownColumn False source
+        project (QueryRowOrColumnType source) = knownColumn True source
+        project (QueryWholeColumnTypes ref)
+            | [key] <- resolvePostgresRelationAtDefinition session catalog ref
+            , Just relation <- lookupRelation catalog key =
+                let (types, domains) = foldMap allColumnTypes (columnOwners key)
+                    (storedTypes, storedDomains)
+                        | relKind relation == TableRelation = postgresBoundTypeCandidates session catalog relation
+                        | otherwise = (Set.empty, Set.empty)
+                 in (Set.union types storedTypes, Set.union domains storedDomains)
+            | otherwise = (Set.empty, Set.empty)
+        project QueryCastType {} = (Set.empty, Set.empty)
+
+        knownColumn alsoRow source
+            | [key] <- resolvePostgresRelationAtDefinition session catalog (sourceColumnRelation source)
+            , Just relation <- lookupRelation catalog key =
+                let owners = columnOwners key
+                    col = sourceColumnName source
+                    (types, domains) = foldMap (columnTypes col) owners
+                    (storedTypes, storedDomains) = copiedOutputs relation (sourceColumnRelation source)
+                    rowTypes
+                        | alsoRow
+                        , not (any (Set.member col . relColumns) owners) =
+                            foldMap Set.singleton (postgresRowTypeName session key)
+                        | otherwise = Set.empty
+                 in (Set.unions [types, storedTypes, rowTypes], Set.union domains storedDomains)
+            | otherwise = (Set.empty, Set.empty)
+        columnOwners key =
+            mapMaybe
+                (lookupRelation catalog)
+                (Set.toList (relationAndAncestors session catalog parentLinks key))
+        parentLinks rel = Set.union (relInheritParents rel) (relPartitionParents rel)
+        allColumnTypes rel =
+            ( Foldable.fold (relColumnTypes rel)
+            , Foldable.fold (relColumnDomains rel)
+            )
+        columnTypes col rel =
+            ( Map.findWithDefault Set.empty col (relColumnTypes rel)
+            , Map.findWithDefault Set.empty col (relColumnDomains rel)
+            )
+        copiedOutputs rel ref
+            | relKind rel == TableRelation
+            , relFromQuery rel
+            , not (Set.null (relColumns rel))
+            , relColumns rel `Set.isSubsetOf` Map.findWithDefault Set.empty ref selected =
+                postgresBoundTypeCandidates session catalog rel
+            | otherwise = (Set.empty, Set.empty)
+        selected =
+            Map.fromListWith
+                Set.union
+                [ (sourceColumnRelation source, Set.singleton (sourceColumnName source))
+                | source <- mapMaybe projected refs
+                ]
+        projected (QueryColumnType source) = Just source
+        projected (QueryRowOrColumnType source) = Just source
+        projected _ = Nothing
+
 -- | Install a table definition, its constraints, source links, and dependencies.
 processDefineTable :: StatementId -> TableDef -> State Eval ()
 processDefineTable sid definition =
@@ -593,7 +669,7 @@ processDefineTable sid definition =
             checkBeforeSkip = any ((== LikeKeySnapshot CheckLikeSourceFirst) . likePolicy) (tableLike definition)
             occupant = relationSlotDeps session catalog key
             (outputTypeDeps, outputTypes, outputDomains) =
-                resolveTypeOrDomainDeps session catalog (tableQueryTypeReferences definition)
+                resolveOutputTypeDeps session catalog (tableQueryTypeReferences definition)
          in if tableIfNotExists definition && (isJust existing || not (Set.null occupant))
                 then
                     let skipped = addDeps occupant (if checkBeforeSkip then eval3 else eval2)
