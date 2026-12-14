@@ -310,7 +310,9 @@ postgresqlProfile =
                 }
         , dialectIdentifiers =
             IdentifierProfile
-                { identUnquotedFolding = FoldLower
+                { -- PostgreSQL downcases the high-bit bytes only in single-byte
+                  -- server encodings. UTF-8 SQL folds ASCII only.
+                  identUnquotedFolding = FoldAsciiLower
                 , identQuotedFolding = FoldPreserve
                 , identSupportsLowerCaseTableNames = False
                 }

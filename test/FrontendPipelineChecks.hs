@@ -91,7 +91,7 @@ identifierRulesTests =
                     sq = identifierRulesFor SQLite defaultServerConfig
                     dk = identifierRulesFor DuckDB defaultServerConfig
                     ch = identifierRulesFor ClickHouse defaultServerConfig
-                assertEqual "PG unquoted relation" FoldLower (foldFor pg IdentRelation False)
+                assertEqual "PG unquoted relation" FoldAsciiLower (foldFor pg IdentRelation False)
                 assertEqual "PG quoted relation" FoldPreserve (foldFor pg IdentRelation True)
                 assertEqual "MySQL lctn=0 unquoted relation" FoldPreserve (foldFor my0 IdentRelation False)
                 assertEqual "MySQL lctn=0 unquoted column" FoldLower (foldFor my0 IdentColumn False)
@@ -122,6 +122,16 @@ nameNormalizationTests =
             assertEqual "backtick" "a`b" (unquoteNamePart (AST.NamePart "`a``b`" True))
             assertEqual "bracket" "a]b" (unquoteNamePart (AST.NamePart "[a]b]" True))
             assertEqual "unquoted" "Plain" (unquoteNamePart (AST.NamePart "Plain" False))
+        , testCase "PostgreSQL UTF-8 names fold ASCII but preserve non-ASCII letters" do
+            let rules = identifierRulesFor PostgreSQL defaultServerConfig
+            assertEqual
+                "unquoted mixed-case UTF-8"
+                (Ident "Äcase")
+                (canonicalIdentWith rules IdentRelation (AST.NamePart (encodeUtf8 "ÄCase") False))
+            assertEqual
+                "quoted mixed-case UTF-8"
+                (Ident "ÄCase")
+                (canonicalIdentWith rules IdentColumn (AST.NamePart (encodeUtf8 "\"ÄCase\"") True))
         , testCase "folds name parts with IdentRelation on prefixes and target class on leaf" do
             let rules = identifierRulesFor MySQL defaultServerConfig
                 astName =
