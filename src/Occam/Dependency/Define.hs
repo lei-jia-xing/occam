@@ -140,6 +140,7 @@ import Occam.Dependency.Resolve (
     resolveViewSourceKeys,
     sequenceFallbackKey,
     tableSchemaIndexKey,
+    tableTypePath,
  )
 import Occam.Dependency.State (
     AllocationOwner (..),
@@ -1236,20 +1237,15 @@ installStatisticsCatalog sid definition name existing tableKey catalog =
     where
         updateStats f rel = rel {relStatistics = f name (relStatistics rel)}
 
--- DuckDB can bind a bare column type in the table's own schema.
--- A DEFAULT expression or ADD COLUMN can also prefer main. These
--- share a type fact, so retain the local alternatives as well as the
--- session lookup. A temporary type shadows all three.
+-- Retain table-local alternatives and the ordinary expression
+-- path. A candidate is a catalog key, not a new input spelling.
 tableTypeAlternatives :: SessionState -> Catalog -> TypeRefOp -> [Name]
 tableTypeAlternatives session catalog op
     | Just DuckDBMain <- sessDefaultRelationSchema session
-    , Just owner <- typeRefOwner op
-    , Name [part] <- typeRefName op
-    , Map.notMember (typeRefName op) (catalogTypes catalog) =
-        [ Name [schema, part]
-        | RelationKey False (Name [schema, _]) <- resolveRelationKeys session catalog owner
-        ]
-            ++ [Name [Ident "main", part]]
+    , Just owner <- typeRefOwner op =
+        concatMap
+            (\key -> tableTypePath session catalog key (typeRefName op))
+            (resolveRelationKeys session catalog owner)
     | otherwise = []
 
 -- | Record dependencies and attach type\/domain usages from a column or expression.
@@ -1259,9 +1255,13 @@ processReadType sid op =
         let session = evalSession eval
             catalog = evalCatalog eval
             alternatives = tableTypeAlternatives session catalog op
-            (deps, matchedTypes, matchedDomains) =
-                resolveTypeOrDomainDeps session catalog (typeRefName op : alternatives)
-            exposed = foldMap (typeNameDeps session catalog) alternatives
+            (deps, direct, matchedDomains) =
+                resolveTypeOrDomainDeps session catalog [typeRefName op]
+            local = Set.fromList (filter (`Map.member` catalogTypes catalog) alternatives)
+            matchedTypes = Set.union direct local
+            exposed =
+                foldMap (typeNameDeps session catalog) alternatives
+                    `Set.union` typeDomainDeps session catalog local Set.empty
             touches =
                 concatMap typeTouchKeys (Set.toList matchedTypes)
                     ++ concatMap domainTouchKeys (Set.toList matchedDomains)
@@ -1287,6 +1287,12 @@ attachTypeRefOwner sid session op matchedTypes matchedDomains catalog0 =
         -- Reading all viable names does not make every one a column
         -- owner. ADD COLUMN can also use a type without blocking DROP.
         attach rel
+            | sessDefaultRelationSchema session == Just DuckDBMain
+            , Nothing <- typeRefColumn op =
+                rel
+                    { relExpressionTypes = Set.insert (typeRefName op) (relExpressionTypes rel)
+                    , relPossibleTypes = Set.union matchedTypes (relPossibleTypes rel)
+                    }
             | sessDefaultRelationSchema session == Just DuckDBMain
             , Set.size matchedTypes > 1 || relDefinition rel /= Just sid =
                 rel {relPossibleTypes = Set.union matchedTypes (relPossibleTypes rel)}

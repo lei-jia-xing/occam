@@ -691,6 +691,9 @@ columnDefinitionTypeRefs ctx tableRef cdef =
     where
         -- PostgreSQL CASCADE drops a DEFAULT or CHECK, not the column.
         -- Use the same relation-level ownership as a table CHECK.
+        -- A DuckDB expression is rebound on use. Keep it distinct
+        -- from the fixed column type even for the same spelling.
+        constraintOwner _ | ctxDialect ctx == DuckDB = const Nothing
         constraintOwner col = \case
             AST.ColumnConstraintNamed _ inner -> constraintOwner col inner
             AST.ColumnConstraintOnConflict inner _ -> constraintOwner col inner

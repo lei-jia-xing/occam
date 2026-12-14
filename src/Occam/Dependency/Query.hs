@@ -108,6 +108,7 @@ import Occam.Dependency.Resolve (
     resolveSequenceKeys,
     resolveViewSourceKeys,
     tableSchemaIndexKey,
+    tableTypePath,
     typeLookupPath,
     viewTypeLookupPath,
  )
@@ -433,15 +434,37 @@ typeShadowDeps session catalog spelling key =
 -- Retain both the current definition and releases exposing that name.
 viewTypeDeps ::
     SessionState -> Catalog -> Maybe RelationKey -> RelationKey -> [Name] -> Set StatementId
-viewTypeDeps session catalog enclosing owner = foldMap resolve
+viewTypeDeps session catalog enclosing owner =
+    foldMap (typePathDeps session catalog . viewTypeLookupPath session enclosing owner)
+
+typePathDeps :: SessionState -> Catalog -> [Name] -> Set StatementId
+typePathDeps session catalog path =
+    let (prior, matches) = break (`Map.member` catalogTypes catalog) path
+        selected = case matches of
+            key : _ -> typeDomainDeps session catalog (Set.singleton key) Set.empty
+            [] -> Set.empty
+     in foldMap (typeNameDeps session catalog) prior `Set.union` selected
+
+-- Defaults can use the owner path, whereas CHECK and virtual
+-- generated expressions use the current session. Only generated
+-- values can observe a new type during a later table scan.
+expressionTypeDeps ::
+    SessionState -> Catalog -> Maybe RelationKey -> RelationState -> Set StatementId
+expressionTypeDeps session catalog enclosing =
+    foldMap (typePathDeps session catalog . lookupPath) . relExpressionTypes
     where
-        resolve spelling =
-            let path = viewTypeLookupPath session enclosing owner spelling
-                (prior, matches) = break (`Map.member` catalogTypes catalog) path
-                selected = case matches of
-                    key : _ -> typeDomainDeps session catalog (Set.singleton key) Set.empty
-                    [] -> Set.empty
-             in foldMap (typeNameDeps session catalog) prior `Set.union` selected
+        -- A view supplies its schema for bare generated casts. A
+        -- qualified type still belongs to the table expression.
+        lookupPath name@(Name [_])
+            | Just view <- enclosing = viewTypeLookupPath session Nothing view name
+        lookupPath name = typeLookupPath session name
+
+tableWriteTypeDeps :: SessionState -> Catalog -> RelationKey -> RelationState -> Set StatementId
+tableWriteTypeDeps session catalog owner relation =
+    expressionTypeDeps session catalog Nothing relation
+        `Set.union` foldMap
+            (typePathDeps session catalog . tableTypePath session catalog owner)
+            (relExpressionTypes relation)
 
 -- | Statement IDs that defined, schema-wrote, or restored @key@.
 relationDefinitionDeps :: Catalog -> RelationKey -> Set StatementId
@@ -866,8 +889,12 @@ relationReadDepsIn parent session catalog key mode columns only =
                         if currentMode == ReadSchema
                             then Set.empty
                             else relationStatisticsDeps catalog relation
+                    generatedTypes
+                        | Map.null (relGeneratedInputs relation) = Set.empty
+                        | otherwise = expressionTypeDeps session catalog enclosing relation
                     base =
-                        relationDefinitionDeps catalog current
+                        generatedTypes
+                            `Set.union` relationDefinitionDeps catalog current
                             `Set.union` relationIndexDeps catalog relation
                             `Set.union` statsDeps
                             `Set.union` relationTypeDomainDeps session catalog relation
@@ -1025,6 +1052,7 @@ relationWriteDeps session catalog key kind columns
                     `Set.union` relationIndexDeps catalog relation
                     `Set.union` relationStatisticsDeps catalog relation
                     `Set.union` relationTypeDomainDeps session catalog relation
+                    `Set.union` tableWriteTypeDeps session catalog key relation
                     `Set.union` relationTriggerDeps catalog relation
             -- An index kept by an earlier write may reject a duplicate or
             -- fail while evaluating even a nonunique expression or predicate.
