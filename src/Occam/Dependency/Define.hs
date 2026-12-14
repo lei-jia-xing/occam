@@ -101,6 +101,7 @@ import Occam.Dependency.Query (
     indexCreationDeps,
     indexRelationKey,
     installConstraints,
+    namespaceDeps,
     ownedReleaseDeps,
     recordForeignKeyRemovals,
     relationAllDeps,
@@ -120,6 +121,8 @@ import Occam.Dependency.Query (
  )
 import Occam.Dependency.Resolve (
     canonicalSchemaName,
+    creationCollision,
+    creationFallbacks,
     postgresRowOwner,
     qualifyObjectName,
     qualifyTypeName,
@@ -250,6 +253,11 @@ objectSchemaDeps session catalog name
             (catalogSchemas catalog)
     | otherwise = schemaPrefixDeps catalog name
 
+creationSchemaDeps :: SessionState -> Catalog -> RelationKey -> NameRef -> Set StatementId
+creationSchemaDeps session catalog key ref =
+    objectSchemaDeps session catalog (relationKeyName key)
+        `Set.union` foldMap (\(Name parts) -> namespaceDeps catalog parts) (creationFallbacks session catalog ref)
+
 -- | Canonical relation key for a table definition.
 definedTableKey :: SessionState -> TableDef -> RelationKey
 definedTableKey session definition =
@@ -263,7 +271,7 @@ tableDefinitionDeps session catalog key definition existing =
         `Set.union` createReleaseDeps catalog key
         `Set.union` constraintIndexDeps session catalog key (tableConstraintValues definition)
         `Set.union` relationObjectDeps session catalog key
-        `Set.union` objectSchemaDeps session catalog (relationKeyName key)
+        `Set.union` creationSchemaDeps session catalog key (NameRef (tableName definition) (tableTemporary definition))
     where
         existingDeps = case existing of
             Nothing -> Set.empty
@@ -316,6 +324,8 @@ definedTableRelation ::
 definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike =
     (foldl' (installColumnInputs sid) (newRelation TableRelation) (tableColumns definition))
         { relDefinition = Just sid
+        , relCreationFallbacks =
+            creationFallbacks session catalog (NameRef (tableName definition) (tableTemporary definition))
         , relColumns =
             Set.fromList (map columnName (tableColumns definition)) `Set.union` foldMap relColumns copies
         , relColumnTypes = Map.unionsWith Set.union (map relColumnTypes copies)
@@ -457,7 +467,15 @@ processDefineTable sid definition =
             key = definedTableKey session definition
             existing = lookupRelation catalog key
             likeReads = tableLikeReads definition
-            evalReads = foldl' processRead eval (tableSources definition ++ likeReads)
+            evalReads = foldl' processRead incoming (tableSources definition ++ likeReads)
+            incoming
+                | creationCollision
+                    session
+                    catalog
+                    (NameRef (tableName definition) (tableTemporary definition))
+                    (tableIfNotExists definition || tableOrReplace definition) =
+                    ambiguousMutation eval
+                | otherwise = eval
             knownSnapshot clause =
                 [ rel
                 | sourceKey <- resolveRelationKeys session catalog (likeSource clause)
@@ -535,7 +553,8 @@ processDefineView sid definition =
     modify' $ \eval ->
         let session = evalSession eval
             catalog = evalCatalog eval
-            key = relationFallbackKey session (NameRef (viewName definition) (viewTemporary definition))
+            viewRef = NameRef (viewName definition) (viewTemporary definition)
+            key = relationFallbackKey session viewRef
             bindSources = viewSourcesBound session kind
             resolveSource
                 | bindSources = resolvePostgresRelationAtDefinition
@@ -565,7 +584,19 @@ processDefineView sid definition =
                 | bindSources = fromMaybe [] boundConditions
                 | otherwise = viewConditionColumns definition
             existing = lookupRelation catalog key
-            evalReads = foldl' (processReadWith resolveSource) eval (map definingRead (viewSources definition))
+            evalReads = foldl' (processReadWith resolveSource) incoming (map definingRead (viewSources definition))
+            -- A stored reference must not be rebound to a different search path on use.
+            ambiguousBinding readFact = case resolveSource session catalog (readSource readFact) of
+                _ : _ : _ -> True
+                _ -> False
+            incoming
+                | bindSources && any ambiguousBinding (viewSources definition) =
+                    addBarrier
+                        (ScopedBarrier GlobalScope UnknownViewBarrier (Just "ambiguous PostgreSQL view binding"))
+                        eval
+                | creationCollision session catalog viewRef (viewIfNotExists definition || viewOrReplace definition) =
+                    ambiguousMutation eval
+                | otherwise = eval
             -- Binding an ordinary view does not evaluate these sources.
             -- Keep the original markers for reads of the view.
             definingRead readFact
@@ -581,7 +612,7 @@ processDefineView sid definition =
                         ( existingDeps
                             `Set.union` createReleaseDeps catalog key
                             `Set.union` relationObjectDeps session catalog key
-                            `Set.union` objectSchemaDeps session catalog (relationKeyName key)
+                            `Set.union` creationSchemaDeps session catalog key viewRef
                         )
                         evalReads
                     )
@@ -593,6 +624,7 @@ processDefineView sid definition =
             relation =
                 (newRelation kind)
                     { relDefinition = Just sid
+                    , relCreationFallbacks = creationFallbacks session catalog viewRef
                     , relViewPopulation = viewPopulation definition
                     , relDeferredSequenceEffects = viewDeferredSequenceEffects definition
                     , relDuckDBTableSample = viewDuckDBTableSample definition

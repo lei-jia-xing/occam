@@ -7,6 +7,8 @@ module Occam.Dependency.Resolve (
     qualifyReferenceName,
     qualifyRenameName,
     relationFallbackKey,
+    creationFallbacks,
+    creationCollision,
     sequenceFallbackKey,
     resolveRelationKeys,
     resolvePostgresRelationAtDefinition,
@@ -36,7 +38,7 @@ module Occam.Dependency.Resolve (
 
 import Data.List (find, unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, maybeToList)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
     ConstraintRef (..),
@@ -56,7 +58,7 @@ import Occam.Dependency.State (
     IndexKey (..),
     ObjectKey (..),
     RelationKey (..),
-    RelationState (relDefinition),
+    RelationState (relCreationFallbacks, relDefinition),
     SequenceKey (..),
     SequenceState (sequenceDefinition),
     SessionState (..),
@@ -315,9 +317,101 @@ resolveRelationWildcard catalog name =
                     , nameSuffix name (relationKeyName key)
                     ]
 
+-- PostgreSQL skips missing search_path entries. A schema absent
+-- from the script may still exist on the server. Remember alternatives
+-- at declaration time, stopping at the first known schema. Do not bind
+-- a later qualified miss to an arbitrary same-named relation.
+creationFallbacks :: SessionState -> Catalog -> NameRef -> Set.Set Name
+creationFallbacks session catalog (NameRef (Name [_]) False)
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , null (effectiveNamespacePrefix session) =
+        case effectiveSearchPath session of
+            []
+                | Core.SearchPathCurrentUser `elem` configuredSearchPath session ->
+                    Map.keysSet (catalogSchemas catalog)
+                        `Set.union` Set.fromList [name | Core.SearchPathName name <- configuredSearchPath session]
+            first : rest | not (known first) -> Set.fromList (possible rest)
+            _ -> Set.empty
+    where
+        known schema@(Name [part]) =
+            part `elem` [Ident "public", Ident "pg_catalog"]
+                || Just part == sessTempSchema session
+                || Map.member schema (catalogSchemas catalog)
+        known _ = False
+        possible [] = []
+        possible (schema : rest) = schema : if known schema then [] else possible rest
+creationFallbacks _ _ _ = Set.empty
+
+-- Reusing a provisional key can overwrite a different physical object
+-- after a namespace change. Between distinct keys only conditional or
+-- replacing definitions can succeed while hitting an existing object.
+creationCollision :: SessionState -> Catalog -> NameRef -> Bool -> Bool
+creationCollision session catalog ref canUseExisting
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , Just part <- nameLast (nameRefName ref) =
+        any overlap (Map.findWithDefault Set.empty part (catalogRelationsByLast catalog))
+    | otherwise = False
+    where
+        key = relationFallbackKey session ref
+        options = creationFallbacks session catalog ref
+        overlap other
+            | Just relation <- Map.lookup other (catalogRelations catalog) =
+                let old = relCreationFallbacks relation
+                 in if key == other
+                        then old /= options
+                        else canUseExisting && not (Set.disjoint (schemas key options) (schemas other old))
+            | otherwise = False
+        schemas owner = maybe id Set.insert (ownerSchema session owner)
+
+ownerSchema :: SessionState -> RelationKey -> Maybe Name
+ownerSchema _ (RelationKey False (Name [schema, _])) = Just (Name [schema])
+ownerSchema session (RelationKey True _) = Name . pure <$> sessTempSchema session
+ownerSchema _ _ = Nothing
+
+-- Unknown creation slots can match a path entry with no exact occupant.
+-- Use the same candidates for immediate lookups and stored bindings.
+creationCandidates :: SessionState -> Catalog -> Ident -> [RelationKey] -> [RelationKey]
+creationCandidates session catalog part slots
+    | Set.null missing = []
+    | otherwise =
+        [ candidate
+        | candidate <- Set.toList (Map.findWithDefault Set.empty part (catalogRelationsByLast catalog))
+        , Just relation <- [Map.lookup candidate (catalogRelations catalog)]
+        , not (Set.disjoint missing (relCreationFallbacks relation))
+        ]
+    where
+        missing =
+            Set.fromList
+                [ schema
+                | slot <- slots
+                , Map.notMember slot (catalogRelations catalog)
+                , Just schema <- [ownerSchema session slot]
+                ]
+
 -- | Resolve all matching permanent and temporary relation keys in the catalog.
 resolveRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationKey]
-resolveRelationKeys = resolveNamespacedKeys True catalogRelations resolveRelationWildcard relationFallbackKey
+resolveRelationKeys session catalog ref
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , [key] <- resolved
+    , Just part <- nameLast (nameRefName ref) =
+        let
+            -- A possible match can precede the first known match.
+            path = case ref of
+                NameRef name@(Name [_]) False -> takeWhile (/= key) (postgresCandidates session name)
+                _ -> []
+         in
+            key : filter (/= key) (creationCandidates session catalog part (key : path))
+    | otherwise = resolved
+    where
+        resolved =
+            resolveNamespacedKeys
+                True
+                catalogRelations
+                resolveRelationWildcard
+                relationFallbackKey
+                session
+                catalog
+                ref
 
 {- | PostgreSQL stored definitions bind an existing relation in the active path;
 suffix matches in unrelated schemas are not evidence of a binding.
@@ -325,9 +419,13 @@ suffix matches in unrelated schemas are not evidence of a binding.
 resolvePostgresRelationAtDefinition :: SessionState -> Catalog -> NameRef -> [RelationKey]
 resolvePostgresRelationAtDefinition session catalog ref@(NameRef name temporary) =
     case name of
-        Name [_]
+        Name [part]
             | not temporary ->
-                maybeToList (find present (postgresCandidates session name))
+                let (prior, matches) = break present (postgresCandidates session name)
+                    alternatives = creationCandidates session catalog part prior
+                 in case matches of
+                        key : _ -> key : filter (/= key) alternatives
+                        [] -> alternatives
         _ -> filter present (resolveRelationKeys session catalog ref)
     where
         present = (`Map.member` catalogRelations catalog)

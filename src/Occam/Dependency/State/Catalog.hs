@@ -177,6 +177,8 @@ data BarrierKey
 data RelationState = RelationState
     { relKind :: !RelationKind
     , relDefinition :: !(Maybe StatementId)
+    , relCreationFallbacks :: !(Set Name)
+    -- ^ Other schemas that could have received an unqualified declaration.
     , relViewPopulation :: !(Maybe MaterializedViewPopulation)
     , relDeferredSequenceEffects :: !Bool
     , relDuckDBTableSample :: !Bool
@@ -381,6 +383,7 @@ newRelation kind =
     RelationState
         { relKind = kind
         , relDefinition = Nothing
+        , relCreationFallbacks = Set.empty
         , relViewPopulation = Nothing
         , relDeferredSequenceEffects = False
         , relDuckDBTableSample = False

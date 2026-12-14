@@ -377,6 +377,10 @@ dropRelation sid mode reference = do
     case existing of
         [] -> modify' (addTouch (RelationBarrierKey (relationFallbackKey session reference)))
         _ : _ : _ -> modify' ambiguousMutation
+        [key]
+            | Just rel <- lookupRelation catalog key
+            , not (Set.null (relCreationFallbacks rel)) ->
+                modify' ambiguousMutation
         [key] ->
             modify' $ \current ->
                 let currentCatalog = evalCatalog current
