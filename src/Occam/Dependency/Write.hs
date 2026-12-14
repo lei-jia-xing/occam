@@ -29,7 +29,7 @@ import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -132,6 +132,7 @@ import Occam.Dependency.State (
     addTouch,
     addTouches,
     ambiguousMutation,
+    definedRelationKind,
     insertRelation,
     isTableCounter,
     lookupRelation,
@@ -1185,28 +1186,35 @@ processRefresh sid refresh =
                 | key <- resolveRelationKeys session catalog (refreshTarget refresh)
                 , Just relation <- [lookupRelation catalog key]
                 ]
-         in case keys of
-                _ : _ : _ -> ambiguousMutation eval
-                [] -> eval
-                [(key, relation)] -> refreshRelation session catalog key relation eval
+         in if concurrently && population == ViewUnpopulated
+                then addBarrier (invalidPopulation "CONCURRENTLY cannot be used with WITH NO DATA") eval
+                else case keys of
+                    _ : _ : _ -> ambiguousMutation eval
+                    [] -> eval
+                    [(key, relation)] -> refreshRelation session catalog key relation eval
     where
         population = refreshPopulation refresh
         mode = populationReadMode population
         concurrently = refreshConcurrently refresh
 
+        invalidPopulation detail =
+            ScopedBarrier GlobalScope MaterializedViewPopulationBarrier (Just detail)
+
         refreshRelation session catalog key relation eval
             | relKind relation /= MaterializedViewRelation =
                 addBarrier
                     ( ScopedBarrier
-                        (RelationScope (refreshTarget refresh))
+                        ( if isJust (definedRelationKind catalog key)
+                            then GlobalScope
+                            else RelationScope (refreshTarget refresh)
+                        )
                         UnknownViewBarrier
                         (Just "refresh target is not a materialized view")
                     )
                     withTarget
-            | concurrently
-                && (population == ViewUnpopulated || relViewPopulation relation == Just ViewUnpopulated) =
+            | concurrently && relViewPopulation relation == Just ViewUnpopulated =
                 addBarrier
-                    (populationBarrier key "CONCURRENTLY requires a populated materialized view and WITH DATA")
+                    (invalidPopulation "CONCURRENTLY requires a populated materialized view")
                     withTarget
             | otherwise =
                 if Set.null unpopulated

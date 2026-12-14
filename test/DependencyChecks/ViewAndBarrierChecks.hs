@@ -28,6 +28,7 @@ import Occam.Core (
     StatementId (..),
     TableDef (..),
  )
+import Occam.Dependency (graphHasGlobalBarrier)
 import Occam.Parser (SQLDialect (..))
 import Occam.Slicer (backwardSlice)
 import Test.Tasty (TestTree)
@@ -545,6 +546,58 @@ checks =
         assertBool
             "the NO DATA refresh itself does not read earlier refresh data"
             (all (\sid -> not (has (StatementId sid) noDataRefreshDeps)) [3, 4, 5])
+    , testCase "rejecting materialized refresh survives an unrelated result root" $ do
+        let materialized = "CREATE MATERIALIZED VIEW v AS SELECT 7 AS k;"
+            refresh = "REFRESH MATERIALIZED VIEW v;"
+            concurrently = "REFRESH MATERIALIZED VIEW CONCURRENTLY v;"
+            noData = "REFRESH MATERIALIZED VIEW v WITH NO DATA;"
+            conflicts = "REFRESH MATERIALIZED VIEW CONCURRENTLY v WITH NO DATA;"
+            key = "CREATE UNIQUE INDEX v_k ON v(k);"
+            check (setup, statement) = do
+                graph <- analyzeParsed PostgreSQL (BSC.unlines (setup ++ [statement, "SELECT 42;"]))
+                let sid = length setup + 1
+                assertBool (show (setup, statement)) (graphHasGlobalBarrier graph)
+                assertBool "unrelated result retains the rejecting refresh" $
+                    has (StatementId sid) (backwardSlice (StatementId (sid + 1)) graph)
+        mapM_
+            check
+            [ (["CREATE TABLE v(k INT);"], refresh)
+            , (["CREATE VIEW v AS SELECT 7 AS k;"], noData)
+            , ([materialized, "CREATE TEMP TABLE v(k INT);"], refresh)
+            , (["CREATE MATERIALIZED VIEW v AS SELECT 7 AS k WITH NO DATA;", key], concurrently)
+            , ([materialized, key, noData], concurrently)
+            , ([materialized, key], conflicts)
+            , ([], conflicts)
+            ]
+    , testCase "materialized refresh does not guess validity of external targets" $ do
+        graph <-
+            analyzeParsed PostgreSQL $
+                BSC.unlines
+                    [ "INSERT INTO external_view VALUES (7);"
+                    , "REFRESH MATERIALIZED VIEW external_view;"
+                    , "SELECT 42;"
+                    ]
+        assertBool "external placeholder is not a proved non-view" (not (graphHasGlobalBarrier graph))
+    , testCase "valid concurrent refresh after rollback retains the new snapshot" $ do
+        graph <-
+            analyzeParsed PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE src(k INT);"
+                    , "CREATE MATERIALIZED VIEW v AS SELECT k FROM src;"
+                    , "CREATE UNIQUE INDEX v_k ON v(k);"
+                    , "INSERT INTO src VALUES (7);"
+                    , "BEGIN;"
+                    , "REFRESH MATERIALIZED VIEW v WITH NO DATA;"
+                    , "ROLLBACK;"
+                    , "REFRESH MATERIALIZED VIEW CONCURRENTLY v;"
+                    , "SELECT k FROM v;"
+                    ]
+        let deps = backwardSlice (StatementId 9) graph
+        assertBool "valid concurrent refresh remains precise" (not (graphHasGlobalBarrier graph))
+        assertBool
+            "the new source rows and refresh remain"
+            (all (\sid -> has (StatementId sid) deps) [4, 8])
+        assertBool "rolled-back empty snapshot is not required" (not (has (StatementId 6) deps))
     , testCase "ambiguous destructive targets preserve possible state across later writes" $ do
         graph <-
             analyzeParsed PostgreSQL $
