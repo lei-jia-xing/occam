@@ -94,6 +94,7 @@ import Occam.Frontend.Semantics.Builtin (
 import Occam.Frontend.Semantics.Expr (
     ProjectionStar (..),
     duckDBSelector,
+    hasSQLiteBareAggregateRow,
     hasUnknownSQLiteKeyCollation,
     orderStars,
     projectionStar,
@@ -682,6 +683,8 @@ visitQuery q = do
         recordUnorderedRows ctx q
     when (ctxDialect ctx == DuckDB) $
         recordScanOrderInputs (unorderedDistinctOnInputs q)
+    when (ctxDialect ctx == SQLite) $
+        recordScanOrderInputs (sqliteBareAggregateInputs ctx (AST.queryBody q))
     traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
     -- The native parser normalizes the disabled-mode sort key to lowercase.
     -- No session value is assumed: keep this read as well as the projection.
@@ -764,6 +767,18 @@ unorderedDistinctOnInputs q = go (isJust (AST.queryOrderBy q)) (AST.queryBody q)
                     , not (plainLiteralSelect sc) =
                         [sp]
                     | otherwise = []
+
+-- The outer ORDER BY sorts the group result, not its input. Each
+-- compound arm can choose its own representative before result sorting.
+sqliteBareAggregateInputs :: AnalysisContext -> Located AST.QueryBody -> [ByteSpan]
+sqliteBareAggregateInputs ctx (L sp body) = case body of
+    AST.QueryBodySelect sc
+        | isNothing (AST.selectGrouping sc)
+        , let outputs = map (locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
+        , hasSQLiteBareAggregateRow ctx outputs (locValue <$> AST.selectHaving sc) ->
+            [sp]
+    AST.QueryBodySet _ _ left right -> sqliteBareAggregateInputs ctx left ++ sqliteBareAggregateInputs ctx right
+    _ -> []
 
 recordScanOrderInputs :: [ByteSpan] -> VisitM ()
 recordScanOrderInputs [] = pure ()

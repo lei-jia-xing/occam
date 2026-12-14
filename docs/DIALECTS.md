@@ -34,11 +34,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   and U& names without escapes are not fenced by this rule. Custom build
   limits are not modeled. See
   [PostgreSQL's identifier lexer](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/parser/scansup.c).
-- **SQLite bare values beside MIN/MAX**: a one-argument aggregate MIN
-  or MAX can choose the source row for a bare output in the same view.
-  Retain the extremum's input even if the caller never reads the
-  aggregate output. This is not the scalar multi-argument or window
-  form. See [SQLite's bare-column rules](https://www.sqlite.org/lang_select.html#bareagg).
+- **SQLite bare values in aggregate queries**: a one-argument aggregate
+  MIN or MAX can choose the source row for a bare output in the same view.
+  Retain the extremum's input even if the caller never reads its output.
+  An aggregate without GROUP BY also retains storage-key writes when it
+  reads bare columns, which can come from a different representative row
+  after those writes. Sorting the finished result does not choose that row.
+  This is not the scalar multi-argument or window form. See
+  [SQLite's bare-column rules](https://www.sqlite.org/lang_select.html#bareagg).
 - **SQLite window order through views**: SQLite can expose a window's
   partition or ordering keys to a later unordered LIMIT even when its
   result column is unused. Keep inline and named layout keys without
