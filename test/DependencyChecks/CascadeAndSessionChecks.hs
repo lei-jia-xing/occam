@@ -637,6 +637,109 @@ checks =
                             ]
                 assertBool (show dialect) (IntSet.member 9 (backwardSliceFast 10 graph))
         mapM_ check [MySQL, MariaDB]
+    , testCase "PostgreSQL search_path may skip an unknown schema when creating a relation" $ do
+        let check (first, declaration, source) = do
+                graph <-
+                    analyzeParsed PostgreSQL $
+                        BSC.unlines
+                            [ "SET search_path TO " <> first <> ", dst;"
+                            , "CREATE SCHEMA dst;"
+                            , "CREATE TABLE spare(x INT);"
+                            , "CREATE TABLE t(x INT);"
+                            , "INSERT INTO t VALUES(7);"
+                            , declaration
+                            , "SET search_path TO public;"
+                            , "SELECT x FROM dst." <> source <> ";"
+                            ]
+                let kept = backwardSliceFast 8 graph
+                assertBool
+                    (show (first, source, kept))
+                    (all (`IntSet.member` kept) [2, 4, 5, 6] && IntSet.notMember 3 kept)
+        mapM_
+            check
+            [ (first, declaration, source)
+            | first <- ["missing", "\"$user\""]
+            , (declaration, source) <- [("UPDATE t SET x=8;", "t"), ("CREATE VIEW v AS SELECT x FROM t;", "v")]
+            ]
+    , testCase "PostgreSQL uncertain creation retains collisions, releases and earlier path candidates" $ do
+        let check (tailSql, needed) = do
+                let sql =
+                        [ "CREATE SCHEMA a;"
+                        , "SET search_path TO missing,public;"
+                        , "CREATE TABLE t(k INT);"
+                        , "INSERT INTO t VALUES(7);"
+                        ]
+                            ++ tailSql
+                graph <- analyzeParsed PostgreSQL (BSC.unlines sql)
+                let kept = backwardSliceFast (length sql) graph
+                assertBool (show (tailSql, kept)) (all (`IntSet.member` kept) needed)
+        mapM_
+            check
+            [
+                (
+                    [ "CREATE TABLE IF NOT EXISTS public.t(k INT);"
+                    , "INSERT INTO public.t VALUES(8);"
+                    , "SELECT SUM(k) FROM public.t;"
+                    ]
+                , [3, 4, 6]
+                )
+            ,
+                (
+                    [ "CREATE TABLE a.copy AS SELECT * FROM t;"
+                    , "DROP TABLE t;"
+                    , "CREATE TABLE public.t(k INT);"
+                    , "SELECT * FROM a.copy, public.t;"
+                    ]
+                , [3, 4, 5, 6, 7]
+                )
+            ,
+                (
+                    [ "CREATE TABLE a.t(k INT);"
+                    , "INSERT INTO a.t VALUES(8);"
+                    , "SET search_path TO public,a;"
+                    , "SELECT * FROM t;"
+                    ]
+                , [3, 4, 5, 6]
+                )
+            ,
+                (
+                    [ "CREATE TABLE a.t(k INT);"
+                    , "INSERT INTO a.t VALUES(8);"
+                    , "SET search_path TO public,a;"
+                    , "CREATE VIEW v AS SELECT k FROM t;"
+                    , "SELECT * FROM v;"
+                    ]
+                , [3, 4, 8, 9]
+                )
+            ,
+                (
+                    [ "CREATE SCHEMA missing;"
+                    , "CREATE TABLE missing.t(k INT);"
+                    , "INSERT INTO missing.t VALUES(8);"
+                    , "SELECT * FROM public.t;"
+                    ]
+                , [3, 4, 8]
+                )
+            ]
+    , testCase "PostgreSQL creation fallback is fixed at declaration time and exact owners win" $ do
+        let check (prefix, setup, needed, excluded) = do
+                let sql =
+                        prefix
+                            ++ ["SET search_path TO a,public;", "CREATE TABLE t(x INT);", "INSERT INTO t VALUES(1);"]
+                            ++ setup
+                            ++ ["SELECT x FROM public.t;"]
+                graph <- analyzeParsed PostgreSQL (BSC.unlines sql)
+                let kept = backwardSliceFast (length sql) graph
+                assertBool
+                    (show (prefix, setup, kept))
+                    (all (`IntSet.member` kept) needed && all (`IntSet.notMember` kept) excluded)
+        check ([], ["CREATE SCHEMA a;"], [2, 3], [4])
+        check
+            ( ["CREATE SCHEMA a;"]
+            , ["CREATE TABLE public.t(x INT);", "INSERT INTO public.t VALUES(2);"]
+            , [5, 6]
+            , [3, 4]
+            )
     , testCase "PostgreSQL search_path retains the boundary that changes its effective value" $ do
         let check (steps, needed, excluded) = do
                 let sql =

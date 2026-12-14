@@ -224,7 +224,7 @@ renameRelationWith sid resolveFn eval from to placement =
                         { evalCatalog = catalog2
                         }
              in installInFreeSqliteSlot newKey current $
-                    if shadowsTriggerOwner session currentCatalog oldKey
+                    if not (Set.null (relCreationFallbacks relation)) || shadowsTriggerOwner session currentCatalog oldKey
                         then ambiguousMutation result
                         else result
 
