@@ -383,6 +383,54 @@ checks =
                 assertEqual "only a matching cast candidate may fence" expected (graphHasGlobalBarrier graph)
         check "e" True
         check "unrelated" False
+    , testCase "PostgreSQL parent reads keep a child drop when a snapshot retains the child" $ do
+        let check parent child = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ parent
+                            , child
+                            , "INSERT INTO c VALUES(7);"
+                            , "CREATE TABLE history AS SELECT k FROM p;"
+                            , "DROP TABLE c;"
+                            , "SELECT history.k, (SELECT COUNT(*) FROM p) AS n FROM history;"
+                            ]
+                assertBool (show child) (IntSet.member 5 (backwardSliceFast 6 graph))
+        check "CREATE TABLE p(k INT);" "CREATE TABLE c() INHERITS (p);"
+        check
+            "CREATE TABLE p(k INT) PARTITION BY RANGE(k);"
+            "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (100);"
+    , testCase "PostgreSQL hierarchy links do not rebind to a same-named parent after SET search_path" $ do
+        let check parentKind childSQL = do
+                let prefix =
+                        [ "CREATE SCHEMA s;"
+                        , "CREATE SCHEMA alt;"
+                        , "CREATE TABLE s.p(k INT)" <> parentKind <> ";"
+                        , "CREATE TABLE alt.p(k INT)" <> parentKind <> ";"
+                        , "SET search_path TO s,alt,pg_catalog;"
+                        ]
+                            ++ childSQL
+                    write = length prefix + 1
+                    analyzeReader schema = do
+                        let sql =
+                                prefix
+                                    ++ [ "INSERT INTO s.c VALUES(7);"
+                                       , "SET search_path TO alt,s,pg_catalog;"
+                                       , "SELECT COUNT(*) FROM " <> schema <> ".p;"
+                                       ]
+                        backwardSliceFast (length sql) <$> analyze PostgreSQL (BSC.unlines sql)
+                owned <- analyzeReader "s"
+                other <- analyzeReader "alt"
+                assertBool (show childSQL) (IntSet.member write owned)
+                assertBool
+                    "the alternate same-named parent did not acquire the child"
+                    (not (IntSet.member write other))
+        check "" ["CREATE TABLE s.c() INHERITS (p);"]
+        check "" ["CREATE TABLE s.c(k INT);", "ALTER TABLE s.c INHERIT p;"]
+        check " PARTITION BY RANGE(k)" ["CREATE TABLE s.c PARTITION OF p FOR VALUES FROM (0) TO (100);"]
+        check
+            " PARTITION BY RANGE(k)"
+            ["CREATE TABLE s.c(k INT);", "ALTER TABLE p ATTACH PARTITION s.c FOR VALUES FROM (0) TO (100);"]
     , testCase "PostgreSQL restrictive relation drops retain bound-view releases" $ do
         let check stmt postdrop needsRelease = do
                 let sql =

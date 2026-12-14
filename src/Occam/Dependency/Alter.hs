@@ -456,8 +456,9 @@ attachDetachLink getLinks setLinks sid link isAttach = do
                         addTouches
                             (relationTouchKeys parentKey ++ relationTouchKeys childKey)
                             (addDeps deps current)
+                    parentRef = NameRef (relationKeyName parentKey) (relationKeyTemp parentKey)
                     updatedLinks
-                        | isAttach = Set.insert (linkParent link) (getLinks child)
+                        | isAttach = Set.insert parentRef (getLinks child)
                         | otherwise =
                             Set.filter
                                 (\reference -> parentKey `notElem` resolveRelationKeys session currentCatalog reference)
