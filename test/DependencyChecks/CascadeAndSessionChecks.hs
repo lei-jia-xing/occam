@@ -265,6 +265,54 @@ checks =
         assertBool "v2 does not depend on t1.b update" (not (has (StatementId 6) v2QueryDeps))
         assertBool "v2 depends on join condition column t2.id update" (has (StatementId 7) v2QueryDeps)
         assertBool "v2 depends on projected column t1.a update" (has (StatementId 8) v2QueryDeps)
+    , testCase "PostgreSQL restrictive column changes retain releases of bound views" $ do
+        let check expr alteration required = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT, j INT);"
+                            , "INSERT INTO t VALUES(1, 2);"
+                            , "CREATE VIEW v AS SELECT " <> expr <> " AS x FROM t;"
+                            , "CREATE TABLE history AS SELECT x FROM v;"
+                            , "DROP VIEW v;"
+                            , "ALTER TABLE t " <> alteration <> ";"
+                            , "SELECT history.x, t.j FROM history, t;"
+                            ]
+                let kept = backwardSliceFast 7 graph
+                assertEqual (show (expr, alteration, kept)) required (IntSet.member 5 kept)
+        check "k" "DROP COLUMN k" True
+        check "k" "ALTER COLUMN k TYPE BIGINT" True
+        check "k" "DROP COLUMN k CASCADE" False
+        check "j" "DROP COLUMN k" False
+        check "COUNT(*)" "ALTER COLUMN k TYPE BIGINT" False
+    , testCase "PostgreSQL records a bound view release from a schema cascade" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE t(k INT, j INT);"
+                    , "CREATE SCHEMA s;"
+                    , "CREATE VIEW s.v AS SELECT k FROM t;"
+                    , "CREATE TABLE history AS SELECT k FROM s.v;"
+                    , "DROP SCHEMA s CASCADE;"
+                    , "ALTER TABLE t DROP COLUMN k;"
+                    , "SELECT history.k, t.j FROM history, t;"
+                    ]
+        assertBool "the old view would block the column drop" (IntSet.member 5 (backwardSliceFast 7 graph))
+    , testCase "PostgreSQL records a view release from another table's column cascade" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE p(a INT, b INT);"
+                    , "CREATE TABLE t(k INT, j INT);"
+                    , "CREATE VIEW v AS SELECT p.a + t.k AS x FROM p, t;"
+                    , "CREATE TABLE history AS SELECT x FROM v;"
+                    , "ALTER TABLE p DROP COLUMN a CASCADE;"
+                    , "ALTER TABLE t DROP COLUMN k;"
+                    , "SELECT history.x, t.j FROM history, t;"
+                    ]
+        assertBool
+            "the earlier cascade released the bound view"
+            (IntSet.member 5 (backwardSliceFast 7 graph))
     , testCase "SQLite drops only need releases of indexes that read the column" $ do
         let check index renamed required = do
                 let sql =

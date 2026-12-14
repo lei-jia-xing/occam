@@ -7,6 +7,7 @@ module Occam.Dependency.Drop (
     markViewSourceRelease,
     dropOne,
     recordDroppedForeignKeys,
+    recordDroppedBoundViewColumns,
     removeRelationCascade,
     detachRelationTypes,
     SchemaContents (..),
@@ -83,6 +84,7 @@ import Occam.Dependency.Query (
     typeShadowDeps,
     typeStateAllDeps,
     typeStateDeps,
+    viewSourceRequirements,
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
@@ -147,6 +149,7 @@ import Occam.Dependency.State (
     recordOwnedRelease,
     recordRelationNameEvent,
  )
+import Occam.Dependency.State.Catalog (recordDetachedColumnDeps)
 import Occam.Dependency.Write (applyParentActions)
 import Optics.Core ((%~), (&))
 
@@ -253,6 +256,7 @@ dropOne sid mode object = do
         DropStatistics name -> dropStatistics name
         DropSchema name -> dropSchema sid mode name
     modify' (finishRemovedRelations sid mode (evalCatalog before))
+    modify' (recordDroppedBoundViewColumns sid (evalCatalog before))
     case mode of
         DropCascade -> modify' (recordDroppedForeignKeys sid (evalCatalog before))
         DropRestrict -> pure ()
@@ -341,6 +345,28 @@ hasSupport catalog columns owner
             , indexStateUnique index =
                 indexStateShape index == OpaqueIndex || Set.fromList (indexStateColumns index) == columns
             | otherwise = False
+
+{- | Record input-column releases for bound views removed by DROP
+or ALTER CASCADE. Resolve the old definition in the pre-change
+catalog, but annotate only surviving sources.
+-}
+recordDroppedBoundViewColumns :: StatementId -> Catalog -> Eval -> Eval
+recordDroppedBoundViewColumns sid before eval
+    | Map.size previous <= Map.size remaining = eval
+    | otherwise =
+        eval {evalCatalog = Map.foldlWithKey' remember current (Map.difference previous remaining)}
+    where
+        current = evalCatalog eval
+        previous = catalogRelations before
+        remaining = catalogRelations current
+        session = evalSession eval
+        remember catalog key relation
+            | viewSourcesBound session (relKind relation) =
+                Map.foldlWithKey'
+                    (\cat owner inputs -> modifyRelation owner (recordDetachedColumnDeps sid inputs) cat)
+                    catalog
+                    (viewSourceRequirements session before key relation Nothing)
+            | otherwise = catalog
 
 -- A DROP can remove more than the named owner (bound views or schema
 -- members). Process only actual disappearances, after the ordinary DROP.
@@ -470,10 +496,7 @@ rememberSqliteIndexColumns ::
     SessionState -> StatementId -> IndexState -> RelationState -> RelationState
 rememberSqliteIndexColumns session sid index relation
     | Just SQLiteMain <- sessDefaultRelationSchema session =
-        relation
-            { relDetachedIndexColumns =
-                Map.insertWith Set.union inputs (Set.singleton sid) (relDetachedIndexColumns relation)
-            }
+        recordDetachedColumnDeps sid inputs relation
     | otherwise = relation
     where
         inputs

@@ -58,7 +58,12 @@ import Occam.Core.Semantics (
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchKeys, typeTouchKeys)
 import Occam.Dependency.Define (installColumnInputs, resolveTypeOrDomainDeps)
-import Occam.Dependency.Drop (detachRelationTypes, recordDroppedForeignKeys, removeRelationCascade)
+import Occam.Dependency.Drop (
+    detachRelationTypes,
+    recordDroppedBoundViewColumns,
+    recordDroppedForeignKeys,
+    removeRelationCascade,
+ )
 import Occam.Dependency.Query (
     allForeignKeys,
     constraintColumnsOf,
@@ -222,7 +227,9 @@ processAlterTable sid alter = do
             modify'
                 (addDeps (relationTargetDeps session catalog key (alterTableTarget alter)))
             alterRelationKey session sid changes (foreignKeyDeps key) key
-            when (any cascades changes) $ modify' (recordDroppedForeignKeys sid catalog)
+            when (any cascades changes) do
+                modify' (recordDroppedForeignKeys sid catalog)
+                modify' (recordDroppedBoundViewColumns sid catalog)
     where
         cascades (DropColumn _ cascade) = cascade
         cascades (DropConstraint _ cascade) = cascade
@@ -297,7 +304,7 @@ alterRelationKey session sid changes foreignKeyDeps key =
                     `Set.union` foreignKeyDeps
                     `Set.union` validationDeps
                     `Set.union` dropColumnViewDeps
-                    `Set.union` sqliteIndexColumnReleaseDeps session relation droppedColumns
+                    `Set.union` columnReleasePrerequisites session relation changes
                     `Set.union` (if any needsIndexRelease changes then duckDBIndexReleaseDeps session relation else Set.empty)
                     `Set.union` constraintIndexDeps session currentCatalog key newConstraints
             newConstraints =
@@ -358,21 +365,28 @@ alterRelationKey session sid changes foreignKeyDeps key =
                         installed
                 else installed
 
-{- | SQLite rewrites the schema when dropping a column, so a surviving
-index on that column (including an expression or predicate) can block it.
+{- | PostgreSQL can require removal of bound views before a restrictive
+column drop or a type change. CASCADE removes those views itself.
+SQLite can require removal of an index before validating a column drop.
 -}
-sqliteIndexColumnReleaseDeps :: SessionState -> RelationState -> [Ident] -> Set StatementId
-sqliteIndexColumnReleaseDeps session relation columns
-    | Just SQLiteMain <- sessDefaultRelationSchema session
-    , not (null columns) =
+columnReleasePrerequisites :: SessionState -> RelationState -> [AlterChange] -> Set StatementId
+columnReleasePrerequisites session relation changes
+    | Set.null columns = Set.empty
+    | otherwise =
         Set.unions
             [ releases
-            | (inputs, releases) <- Map.toList (relDetachedIndexColumns relation)
-            , maybe True (not . Set.disjoint dropped) inputs
+            | (inputs, releases) <- Map.toList (relDetachedColumnDeps relation)
+            , maybe True (not . Set.disjoint columns) inputs
             ]
-    | otherwise = Set.empty
     where
-        dropped = Set.fromList columns
+        columns = Set.fromList $ case sessDefaultRelationSchema session of
+            Just SQLiteMain -> [column | DropColumn column _ <- changes]
+            Just PostgreSQLPublic -> concatMap postgresColumns changes
+            _ -> []
+        postgresColumns = \case
+            DropColumn column False -> [column]
+            AlterColumn column _ _ _ ReplaceColumnType -> [column]
+            _ -> []
 
 {- | Alterations for which DuckDB may require earlier index releases.
 Plain additions and default changes do not need them.
