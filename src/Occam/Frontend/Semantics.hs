@@ -515,6 +515,7 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
                                 , Core.dataWriteUnqualifiedColumns = []
                                 , Core.dataWriteReads = inputs
                                 , Core.dataWriteOnly = False
+                                , Core.dataWriteOutput = Core.NoDmlOutput
                                 }
                         ]
                     | otherwise = map Core.ReadOp inputs

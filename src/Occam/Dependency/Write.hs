@@ -40,6 +40,7 @@ import Occam.Core.Schema (
     DataWrite (..),
     DeleteScope (..),
     DmlEvent (..),
+    DmlOutput (..),
     ForeignKey (..),
     Ident (..),
     MaterializedViewPopulation (..),
@@ -664,7 +665,14 @@ processDataWrite sid write = do
                                     ( addBarrier
                                         (ScopedBarrier GlobalScope UnknownDMLBarrier (Just "write is rejected for this view kind"))
                                     )
-                            else writeRelation sid key (dataWriteKind write) columns (dataWriteOnly write)
+                            else
+                                writeRelationWithOutput
+                                    (dataWriteOutput write)
+                                    sid
+                                    key
+                                    (dataWriteKind write)
+                                    columns
+                                    (dataWriteOnly write)
     modify' $ \eval -> Foldable.foldl' readInput eval (dataWriteReads write)
     -- MariaDB permits an INSERT or REPLACE of the sequence's entire
     -- state row. The write survives ROLLBACK and follows the sequence
@@ -676,7 +684,11 @@ processDataWrite sid write = do
             _ -> Foldable.traverse_ applyTarget targetKeys
 
 writeRelation :: StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
-writeRelation sid key kind columns only = do
+writeRelation = writeRelationWithOutput NoDmlOutput
+
+writeRelationWithOutput ::
+    DmlOutput -> StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
+writeRelationWithOutput output sid key kind columns only = do
     eval <- get
     let session = evalSession eval
         catalog = evalCatalog eval
@@ -706,11 +718,11 @@ writeRelation sid key kind columns only = do
             unless (null rules) $
                 modify' (addDeps (relationColumnWriteDeps session catalog key relation inputs))
             when (any ((== ReplaceDuplicate) . snd) rules) $
-                writeRelationFrom SqlWrite sid key (DeleteWrite DeleteReplaceConflictRows) [] only
-    writeRelationFrom SqlWrite sid key kind columns only
+                writeRelationFrom (SqlWrite NoDmlOutput) sid key (DeleteWrite DeleteReplaceConflictRows) [] only
+    writeRelationFrom (SqlWrite output) sid key kind columns only
 
 -- | Referential actions write rows transitively, but need not fire SQL triggers.
-data WriteOrigin = SqlWrite | ForeignKeyAction deriving (Eq)
+data WriteOrigin = SqlWrite !DmlOutput | ForeignKeyAction deriving (Eq)
 
 writeRelationFrom ::
     WriteOrigin -> StatementId -> RelationKey -> WriteKind -> [Ident] -> Bool -> State Eval ()
@@ -756,7 +768,10 @@ applyRelationWrite origin sid key kind columns only = do
             | null matching = Set.empty
             | otherwise = relationReadDeps session catalog key ReadData [] only
         signature = writeSignature kind columns
-        (orderReleaseDeps, movesRows) = duckDBUpdateOrderImpact session catalog key relation kind columns
+        output = case origin of
+            SqlWrite dmlOutput -> dmlOutput
+            ForeignKeyAction -> NoDmlOutput
+        (orderReleaseDeps, movesRows) = duckDBUpdateOrderImpact session catalog key relation kind columns output
         written =
             let result = applyWriteState sid kind columns relation
              in if movesRows
@@ -1154,7 +1169,7 @@ applyParentActions sid key kind columns = do
                                         Name [Ident "temp", part]
                                     | otherwise = relationKeyName childKey
                                 target = NameRef name (relationKeyTemp childKey)
-                                effect = DataWrite target childKind childColumns [] [] False
+                                effect = DataWrite target childKind childColumns [] [] False NoDmlOutput
                              in
                                 modify' (\eval -> eval {evalCapturedCascades = Just (effect : captured)})
                     writeRelationFrom ForeignKeyAction sid childKey childKind childColumns False

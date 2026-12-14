@@ -315,6 +315,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                                     ++ defaultReads target (assignmentColumns ctx (defaultAssignments ctx updateAssignments))
                                     ++ readPartialAssignmentRoots ctx target False conflictAssignments reads1
                             , Core.dataWriteOnly = False
+                            , Core.dataWriteOutput = returningOutput (AST.insertReturning ins)
                             }
                     -- INSERT input columns and possible UPDATE assignments
                     -- differ. Only the assignments can drive UPDATE triggers
@@ -448,6 +449,7 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                                         ++ defaultReads ref (uncurry (++) (splitCols src defaults))
                                         ++ readPartialAssignmentRoots ctx ref onlyFlag (AST.updateAssignments upd) readFacts
                                 , Core.dataWriteOnly = onlyFlag
+                                , Core.dataWriteOutput = returningOutput (AST.updateReturning upd)
                                 }
                         | (src, _, cols, unqualCols) <- attributed
                         , let onlyFlag = tsOnly src
@@ -548,6 +550,7 @@ deleteFacts analyzeStmt ctx visitor stmtSpan del baseFacts =
                                 , Core.dataWriteUnqualifiedColumns = []
                                 , Core.dataWriteReads = readFacts
                                 , Core.dataWriteOnly = onlyFlag
+                                , Core.dataWriteOutput = returningOutput (AST.deleteReturning del)
                                 }
                         | (ref, onlyFlag) <- resolved
                         ]
@@ -614,9 +617,14 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                             , Core.dataWriteReads =
                                 insertKeys ++ readPartialAssignmentRoots ctx target (AST.mergeOnly m) assigns readFacts
                             , Core.dataWriteOnly = AST.mergeOnly m
+                            , Core.dataWriteOutput = returningOutput (AST.mergeReturning m)
                             }
                     facts1 = appendFactOps [Core.WriteDataOp dw] (appendUnmodeledBarriers visitor [] baseFacts)
                  in mergeNested facts1 nested
+
+returningOutput :: [a] -> Core.DmlOutput
+returningOutput [] = Core.NoDmlOutput
+returningOutput _ = Core.DmlReturning
 
 mergeArm :: AnalysisContext -> AST.MergeAction -> Maybe (Core.MergeArm Core.Ident)
 mergeArm ctx = \case
@@ -671,6 +679,7 @@ truncateFacts ctx tr baseFacts
                                     , Core.dataWriteUnqualifiedColumns = []
                                     , Core.dataWriteReads = []
                                     , Core.dataWriteOnly = AST.truncateTargetOnly targetItem
+                                    , Core.dataWriteOutput = Core.NoDmlOutput
                                     }
                             ]
                             acc
@@ -745,6 +754,7 @@ copyTableWriteFacts ctx (L sp tblName) cols acc =
                             , Core.dataWriteUnqualifiedColumns = []
                             , Core.dataWriteReads = []
                             , Core.dataWriteOnly = False
+                            , Core.dataWriteOutput = Core.NoDmlOutput
                             }
                     ]
                     acc

@@ -41,6 +41,7 @@ import Occam.Core (
     Constraint (..),
     ConstraintValidity (..),
     DataWrite (..),
+    DmlOutput (..),
     ForeignKey (..),
     Ident (..),
     IndexDef (..),
@@ -481,6 +482,31 @@ checks =
         assertBool
             "the release matters even for an implicit UPDATE input"
             (has (StatementId 4) (backwardSlice (StatementId 6) dropped))
+    , testCase "DuckDB RETURNING can move rows by binding unassigned index inputs" $ do
+        let table = "CREATE TABLE t(id INT,a INT,b INT);"
+            rows = "INSERT INTO t VALUES(1,7,0),(2,8,0);"
+            index = "CREATE INDEX ix ON t(id);"
+            dropIndex = "DROP INDEX ix;"
+            update = "UPDATE t SET b=70 WHERE id=1 RETURNING 42;"
+            page = "SELECT a FROM t LIMIT 1;"
+            check stmts sid expected = do
+                graph <- analyzeParsed DuckDB (BSC.unlines (stmts ++ [page]))
+                let slice = backwardSlice (StatementId (length stmts + 1)) graph
+                assertEqual (show stmts) expected (has (StatementId sid) slice)
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check [table, index, rows, update] 4 True
+        check [table, rows, update] 3 False
+        check [table, index, rows, "UPDATE t SET b=70 WHERE id=1;"] 4 False
+        check [table, index, rows, dropIndex, "UPDATE t SET a=70 WHERE id=1 RETURNING 42;"] 4 True
+        check
+            [ table
+            , index
+            , rows
+            , dropIndex
+            , "MERGE INTO t USING (SELECT 1 AS k) s ON t.id=s.k WHEN MATCHED THEN UPDATE SET a=70 RETURNING 42;"
+            ]
+            4
+            True
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
@@ -1352,7 +1378,7 @@ checks =
                         , emptySemanticFacts
                             { factOps =
                                 [ WriteDataOp
-                                    (DataWrite (ref ["t"]) (InsertWrite ConflictError) [Ident "id"] [] [] False)
+                                    (DataWrite (ref ["t"]) (InsertWrite ConflictError) [Ident "id"] [] [] False NoDmlOutput)
                                 ]
                             }
                         )

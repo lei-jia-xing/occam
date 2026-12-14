@@ -78,6 +78,7 @@ import Data.Set qualified as Set
 import Occam.Core.Schema (
     Constraint (..),
     DeleteScope (..),
+    DmlOutput (..),
     ForeignKey (..),
     ForeignKeyParentBinding (..),
     Ident (..),
@@ -654,8 +655,9 @@ duckDBUpdateOrderImpact ::
     RelationState ->
     WriteKind ->
     [Ident] ->
+    DmlOutput ->
     (Set StatementId, Bool)
-duckDBUpdateOrderImpact session catalog key relation kind columns
+duckDBUpdateOrderImpact session catalog key relation kind columns output
     | Just DuckDBMain <- sessDefaultRelationSchema session
     , not (null writes) =
         (releases, isUpdate && (any affected liveInputs || tempRetainedIndex))
@@ -679,6 +681,9 @@ duckDBUpdateOrderImpact session catalog key relation kind columns
                 , let group = Set.fromList cs
                 , Set.size group > 1
                 ]
+        -- RETURNING adds every column to the bound statement, even when
+        -- its expression is a literal. An empty set matches any index input.
+        boundWrites _ | output == DmlReturning = Set.empty
         boundWrites [] = Set.empty
         boundWrites cs =
             storedWriteColumns session catalog relation (Set.toList (Set.fromList cs `Set.union` checkedInputs))
