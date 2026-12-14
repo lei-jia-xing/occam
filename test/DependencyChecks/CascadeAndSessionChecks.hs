@@ -265,6 +265,29 @@ checks =
         assertBool "v2 does not depend on t1.b update" (not (has (StatementId 6) v2QueryDeps))
         assertBool "v2 depends on join condition column t2.id update" (has (StatementId 7) v2QueryDeps)
         assertBool "v2 depends on projected column t1.a update" (has (StatementId 8) v2QueryDeps)
+    , testCase "DuckDB column drops retain index releases on their own table" $ do
+        let check unique key alteration expected = do
+                graph <-
+                    analyze DuckDB $
+                        BSC.unlines
+                            [ "CREATE TABLE unrelated(k INT, j INT);"
+                            , "CREATE INDEX other_ix ON unrelated(j);"
+                            , "INSERT INTO unrelated VALUES(3, 4);"
+                            , "DROP INDEX other_ix;"
+                            , "CREATE TABLE t(k INT, j INT);"
+                            , "CREATE " <> unique <> "INDEX ix ON t(" <> key <> ");"
+                            , "INSERT INTO t VALUES(1, 2);"
+                            , "DROP INDEX ix;"
+                            , "ALTER TABLE t " <> alteration <> ";"
+                            , "SELECT j FROM t;"
+                            ]
+                let kept = backwardSliceFast 10 graph
+                assertEqual (show (unique, key, alteration)) expected (IntSet.member 8 kept)
+                assertBool "no unrelated table history" (all (`IntSet.notMember` kept) [1 .. 4])
+        check "" "k" "DROP COLUMN k" True
+        check "" "j" "DROP COLUMN k CASCADE" True
+        check "UNIQUE " "j" "DROP COLUMN k" True
+        check "" "j" "ADD COLUMN z INT DEFAULT 0" False
     , testCase "DROP COLUMN drops indexes on that column but a rejected RESTRICT keeps them" $ do
         let cascadeSql =
                 BSC.unlines

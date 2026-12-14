@@ -52,7 +52,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (UnknownAlterBarrier),
     BarrierScope (GlobalScope),
-    DefaultRelationSchema (PostgreSQLPublic),
+    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic),
     ScopedBarrier (..),
  )
 import Occam.Core.Types (StatementId)
@@ -280,11 +280,19 @@ alterRelationKey session sid changes foreignKeyDeps key =
                     , ForeignKeyConstraint foreignKey <- [constraintValue state]
                     , parentKey <- foreignKeyParentKeys session currentCatalog key foreignKey
                     ]
+            droppedColumns = [column | DropColumn column _ <- changes]
+            -- A surviving DuckDB index can block a column drop even
+            -- on a different key. Retain releases on this owner.
+            dropColumnIndexReleaseDeps
+                | Just DuckDBMain <- sessDefaultRelationSchema session
+                , not (null droppedColumns) =
+                    relDroppedCheckingIndexes relation `Set.union` relDroppedOtherIndexes relation
+                | otherwise = Set.empty
             dropColumnViewDeps =
                 Set.unions
                     [ relationAllDeps session currentCatalog viewKey
                         `Set.union` relationConstraintDeps currentCatalog viewRelation
-                    | DropColumn column _ <- changes
+                    | column <- droppedColumns
                     , viewKey <- dropColumnDependentViews session currentCatalog key column
                     , Just viewRelation <- [lookupRelation currentCatalog viewKey]
                     ]
@@ -295,6 +303,7 @@ alterRelationKey session sid changes foreignKeyDeps key =
                     `Set.union` foreignKeyDeps
                     `Set.union` validationDeps
                     `Set.union` dropColumnViewDeps
+                    `Set.union` dropColumnIndexReleaseDeps
                     `Set.union` constraintIndexDeps session currentCatalog key newConstraints
             newConstraints =
                 [ constraintValue state
