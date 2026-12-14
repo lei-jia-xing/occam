@@ -1650,6 +1650,70 @@ checks =
                             (all ((/= GlobalScope) . barrierScope) bs)
                 )
                 [1 .. 18]
+    , testCase "PostgreSQL parent renames update child columns and stored view sources" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE p(k INT,b INT);"
+                    , "CREATE TABLE ch() INHERITS(p);"
+                    , "INSERT INTO ch VALUES(3,1);"
+                    , "UPDATE ch SET k=4;"
+                    , "CREATE VIEW v AS SELECT k FROM ch;"
+                    , "ALTER TABLE p RENAME COLUMN k TO moved;"
+                    , "UPDATE ch SET b=2 WHERE moved=4;"
+                    , "UPDATE ch SET moved=moved+1;"
+                    , "SELECT v.k, ch.b FROM v,ch;"
+                    ]
+        let slice = backwardSliceFast 9 graph
+        mapM_ (\sid -> assertBool (show sid) (IntSet.member sid slice)) [4, 6, 7, 8]
+        assertBool
+            "the view keeps its old output name and follows the renamed child input"
+            (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL parent renames follow shared descendants without renaming unrelated parents" $ do
+        let check setup = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            ( setup
+                                ++ [ "ALTER TABLE p RENAME COLUMN k TO moved;"
+                                   , "INSERT INTO ch(moved,b) VALUES(7,8);"
+                                   , "SELECT moved,b FROM ch;"
+                                   ]
+                            )
+                assertBool
+                    ("rename retained: " <> show setup)
+                    (IntSet.member (length setup + 1) (backwardSliceFast (length setup + 3) graph))
+                assertBool "an unconflicted rename is not fenced" (not (graphHasGlobalBarrier graph))
+        check
+            [ "CREATE TABLE p(k INT,b INT);"
+            , "CREATE TABLE alt(x INT);"
+            , "CREATE TABLE ch() INHERITS(p,alt);"
+            ]
+        check
+            [ "CREATE TABLE p(k INT,b INT);"
+            , "CREATE TABLE l() INHERITS(p);"
+            , "CREATE TABLE r() INHERITS(p);"
+            , "CREATE TABLE ch() INHERITS(l,r);"
+            ]
+    , testCase "PostgreSQL rejected hierarchy renames are not simulated or discarded" $ do
+        let check setup ddl = do
+                graph <- analyze PostgreSQL $ BSC.unlines (setup ++ [ddl, "SELECT 42;"])
+                assertBool (show ddl) (graphHasGlobalBarrier graph)
+                assertBool
+                    "the native rejection remains observable"
+                    (IntSet.member (length setup + 1) (backwardSliceFast (length setup + 2) graph))
+        check
+            ["CREATE TABLE p(k INT);", "CREATE TABLE ch() INHERITS(p);"]
+            "ALTER TABLE ONLY p RENAME COLUMN k TO moved;"
+        check
+            ["CREATE TABLE p(k INT);", "CREATE TABLE ch() INHERITS(p);"]
+            "ALTER TABLE ch RENAME COLUMN k TO moved;"
+        check
+            ["CREATE TABLE p(k INT);", "CREATE TABLE ch(moved INT) INHERITS(p);"]
+            "ALTER TABLE p RENAME COLUMN k TO moved;"
+        check
+            ["CREATE TABLE p(k INT);", "CREATE TABLE alt(k INT);", "CREATE TABLE ch() INHERITS(p,alt);"]
+            "ALTER TABLE p RENAME COLUMN k TO moved;"
     , testCase "PostgreSQL recursive column changes remain visible to direct child queries" $ do
         let check ddl more = do
                 graph <-

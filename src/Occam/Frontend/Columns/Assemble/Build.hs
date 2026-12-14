@@ -205,7 +205,7 @@ stepOp unitIdx acc = \case
                 , baDdlNames = Set.insert fromName (Set.insert toName (baDdlNames acc))
                 , baRenamesRev = RelRename unitIdx (fromRef {Core.nameRefTemp = False}) toName : baRenamesRev acc
                 }
-    Core.RenameOp (Core.RenameColumnOp tbl _ _) ->
+    Core.RenameOp (Core.RenameColumnOp tbl _ _ _) ->
         let tName = Core.nameRefName tbl
          in acc
                 { baRelNames = Set.insert tName (baRelNames acc)
@@ -278,7 +278,7 @@ collectTouched facts readsList =
             Core.DefineTriggerOp tr -> [Core.nameRefName (Core.triggerTable tr)]
             Core.RenameOp (Core.RenameRelation from to _) -> [Core.nameRefName from, to]
             Core.RenameOp (Core.RenamePermanentRelation from to _) -> [Core.nameRefName from, to]
-            Core.RenameOp (Core.RenameColumnOp tbl _ _) -> [Core.nameRefName tbl]
+            Core.RenameOp (Core.RenameColumnOp tbl _ _ _) -> [Core.nameRefName tbl]
             Core.DropCatalogOp d -> [Core.nameRefName nr | Core.DropRelation nr _ <- Core.dropObjects d]
             _ -> []
         barrierName = \case

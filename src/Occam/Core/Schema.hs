@@ -664,7 +664,8 @@ data RenamePlacement
 data RenameOp
     = RenameRelation !NameRef !Name !RenamePlacement
     | RenamePermanentRelation !NameRef !Name !RenamePlacement
-    | RenameColumnOp !NameRef !Ident !Ident
+    | -- | Relation, old column, new column, and ONLY.
+      RenameColumnOp !NameRef !Ident !Ident !Bool
     deriving (Eq, Show)
 
 -- | Materialized-view refresh operation targeting a view name.

@@ -281,7 +281,7 @@ dropObjectJson mode implicitDelete obj =
 renameJson :: RenameOp -> Value
 renameJson (RenameRelation old new _) = renameRelationJson old new
 renameJson (RenamePermanentRelation old new _) = renameRelationJson old new
-renameJson (RenameColumnOp t old new) =
+renameJson (RenameColumnOp t old new _) =
     object
         [ "op" .= ("rename-column" :: T.Text)
         , "target" .= nameText (nameRefName t)
