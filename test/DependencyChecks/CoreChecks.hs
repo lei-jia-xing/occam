@@ -551,6 +551,27 @@ checks =
             ]
             "UPDATE t SET b=42 WHERE a=7;"
             False
+    , testCase "DuckDB unordered DISTINCT ON can observe the representative's scan order" $ do
+        let setup =
+                [ "CREATE TABLE t(id INT PRIMARY KEY,g INT,a INT,spare INT);"
+                , "INSERT INTO t VALUES(1,0,7,0),(2,0,8,0);"
+                , "UPDATE t SET id=20 WHERE id=1;"
+                , "UPDATE t SET spare=42;"
+                ]
+            check body expected = do
+                let stmts = setup ++ body
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show body) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload is still removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check ["SELECT DISTINCT ON(g) a FROM t;"] True
+        check ["SELECT DISTINCT ON(g) a FROM t ORDER BY a;"] False
+        check ["SELECT DISTINCT ON(g) a FROM t UNION ALL SELECT 99 ORDER BY a;"] True
+        check ["SELECT 99 AS a UNION ALL SELECT DISTINCT ON(g) a FROM t ORDER BY a;"] True
+        check ["(SELECT DISTINCT ON(g) a FROM t ORDER BY a) UNION ALL SELECT 99 ORDER BY a;"] False
+        check ["CREATE VIEW v AS SELECT DISTINCT ON(g) a FROM t;", "SELECT a FROM v ORDER BY a;"] True
+        check ["SELECT DISTINCT ON(g) 42 FROM t;"] False
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
