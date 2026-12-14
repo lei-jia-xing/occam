@@ -55,6 +55,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   [SQLite](https://www.sqlite.org/windowfunctions.html) and
   [DuckDB](https://duckdb.org/docs/stable/sql/functions/window_functions)
   window function references.
+- **Sequence-sensitive aggregates in SQLite and DuckDB**: string/list/JSON
+  collectors and supported DuckDB first/last or arg-min/arg-max selectors
+  can expose the input sequence. A sort inside the aggregate can leave
+  peers, and a sort on the result does not order the aggregate input.
+  Plain collectors of identical scalar arguments do not need the scan
+  order. See [SQLite's aggregate functions](https://sqlite.org/lang_aggfunc.html)
+  and [DuckDB's aggregate functions](https://duckdb.org/docs/stable/sql/functions/aggregates).
 - **SQLite storage key writes**: a write to a table's rowid, its INTEGER
   PRIMARY KEY alias, or a WITHOUT ROWID primary-key input can move an
   otherwise unchanged row. Unordered LIMIT and OFFSET reads retain

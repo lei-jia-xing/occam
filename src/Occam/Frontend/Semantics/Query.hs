@@ -94,7 +94,7 @@ import Occam.Frontend.Semantics.Builtin (
 import Occam.Frontend.Semantics.Expr (
     ProjectionStar (..),
     duckDBSelector,
-    hasPeerPositionWindow,
+    hasInputOrderObservingCall,
     hasSQLiteBareAggregateRow,
     hasUnknownSQLiteKeyCollation,
     orderStars,
@@ -763,7 +763,7 @@ selectScanOrderInputs ctx query =
             _ -> []
             where
                 mark sc
-                    | unorderedDistinctOn sc || bareAggregate sc outputs || peerPosition sc outputs = [sp]
+                    | unorderedDistinctOn sc || bareAggregate sc outputs || orderObservingCall sc outputs = [sp]
                     | otherwise = []
                     where
                         outputs = map (locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
@@ -777,11 +777,12 @@ selectScanOrderInputs ctx query =
                     dialect == SQLite
                         && isNothing (AST.selectGrouping sc)
                         && hasSQLiteBareAggregateRow ctx outputs (locValue <$> AST.selectHaving sc)
-                -- Even an explicit window sort can leave peers. No
-                -- uniqueness of its ordering keys is assumed here.
-                peerPosition sc outputs =
-                    let observes = hasPeerPositionWindow ctx
+                -- An aggregate or window sort can still leave peers.
+                -- No uniqueness of its ordering keys is assumed here.
+                orderObservingCall sc outputs =
+                    let observes = hasInputOrderObservingCall ctx
                      in any observes outputs
+                            || maybe False (observes . locValue) (AST.selectHaving sc)
                             || maybe False (observes . locValue . locValue) (AST.selectQualify sc)
                             || any (observes . locValue) orderExprs
 

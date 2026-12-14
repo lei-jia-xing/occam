@@ -5,7 +5,7 @@ module Occam.Frontend.Semantics.Expr (
     hasSQLiteRepresentativeExtremum,
     hasSQLiteBareAggregateRow,
     exprWindowRefs,
-    hasPeerPositionWindow,
+    hasInputOrderObservingCall,
     hasUnknownSQLiteKeyCollation,
     exprTypeNames,
     conflictExprColumns,
@@ -23,7 +23,7 @@ module Occam.Frontend.Semantics.Expr (
 ) where
 
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, mapMaybe)
+import Data.Maybe (isJust, isNothing, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -39,7 +39,12 @@ import Occam.Frontend.Context (
     unquoteNamePart,
  )
 import Occam.Frontend.Semantics.Builtin (isUnshadowableNiladic)
-import Occam.Frontend.Semantics.Pure (dedupPreserve, isValuesMarker, typeNameCoreRefs)
+import Occam.Frontend.Semantics.Pure (
+    dedupPreserve,
+    isNonNullScalarLiteral,
+    isValuesMarker,
+    typeNameCoreRefs,
+ )
 import Occam.Frontend.Span (Located (..))
 import Occam.Parser.Builtins (isAggregateBuiltin, isWindowBuiltin)
 import Occam.Parser.Types (SQLDialect (..))
@@ -117,21 +122,61 @@ exprWindowRefs expr = visit expr []
         attached (AST.ExprSpecialFunc fn) = AST.specialFuncOver fn
         attached _ = Nothing
 
-{- | These windows can distinguish rows that compare equal on every window
-ordering key. The peer-rank and distribution functions cannot.
+{- | These windows distinguish peers. These aggregates collect their
+input sequence or choose from it. A sort can leave ties.
 -}
-hasPeerPositionWindow :: AnalysisContext -> AST.Expr -> Bool
-hasPeerPositionWindow ctx = go
+hasInputOrderObservingCall :: AnalysisContext -> AST.Expr -> Bool
+hasInputOrderObservingCall ctx = go
     where
+        dialect = ctxDialect ctx
         go e = observesPosition e || foldLocalExprChildren (\child found -> found || go child) e False
         observesPosition (AST.ExprCall (L _ call))
-            | Just _ <- AST.functionOver call
-            , L _ (AST.Name [L _ name]) <- AST.functionName call
-            , ctxPureTableEnabled ctx
-            , isWindowBuiltin (ctxDialect ctx) Nothing (AST.namePartQuoted name, unquoteNamePart name) =
-                Core.identText (canonicalIdent ctx IdentOther name)
-                    `elem` ["first_value", "lag", "last_value", "lead", "nth_value", "ntile", "row_number"]
+            | L _ (AST.Name [L _ name]) <- AST.functionName call
+            , ctxPureTableEnabled ctx =
+                let part = (AST.namePartQuoted name, unquoteNamePart name)
+                    fn = Core.identText (canonicalIdent ctx IdentOther name)
+                    over = isJust (AST.functionOver call)
+                 in (over && fn `elem` positionalWindows && isWindowBuiltin dialect Nothing part)
+                        || ( fn `elem` sequenceAggregates
+                                && isAggregateBuiltin dialect Nothing part
+                                && (over || not (all constantArg (AST.functionArgs call)))
+                           )
         observesPosition _ = False
+
+        positionalWindows = ["first_value", "lag", "last_value", "lead", "nth_value", "ntile", "row_number"]
+        sequenceAggregates =
+            [ "any_value"
+            , "arbitrary"
+            , "arg_max"
+            , "arg_max_null"
+            , "arg_min"
+            , "arg_min_null"
+            , "argmax"
+            , "argmin"
+            , "array_agg"
+            , "first"
+            , "group_concat"
+            , "json_group_array"
+            , "json_group_object"
+            , "jsonb_group_array"
+            , "jsonb_group_object"
+            , "last"
+            , "list"
+            , "listagg"
+            , "max_by"
+            , "min_by"
+            , "string_agg"
+            ]
+
+        -- Identical argument tuples make the plain aggregate insensitive
+        -- to row order. Window frames can still differ. SQLite's boolean
+        -- spellings can bind a column instead of a literal.
+        constantArg (L _ (AST.FunctionArgExpr (L _ e))) = constantExpr e
+        constantArg _ = False
+        constantExpr AST.ExprNull = True
+        constantExpr (AST.ExprUnary op (L _ e))
+            | op `elem` [AST.UnaryNegate, AST.UnaryPositive] = constantExpr e
+        constantExpr e = isNothing (sqliteBooleanInput ctx e) && isNonNullScalarLiteral e
 
 -- | Extract distinct column identifiers referenced in expression positions within @expr@.
 exprColumns :: AnalysisContext -> AST.Expr -> [Core.Ident]
