@@ -469,7 +469,8 @@ visitCreate cr = case locValue (AST.createObject cr) of
                 AST.PartitionBoundIn es -> traverse_ visitLocatedExpr es
                 AST.PartitionBoundFromTo es1 es2 -> traverse_ visitLocatedExpr es1 >> traverse_ visitLocatedExpr es2
                 AST.PartitionBoundWith ps -> traverse_ (visitLocatedExpr . snd) ps
-        forM_ (AST.createTableAs ct) \(L _ q) -> visitQuery q
+        -- SQLite assigns the new table's rowids in source result order.
+        traverse_ (visitOrderObservingQuery ctx . locValue) (AST.createTableAs ct)
     AST.CreateViewObject cv -> do
         ctx <- gets vsContext
         let L vSpan vName = AST.createViewName cv
@@ -698,6 +699,18 @@ visitQuery q = do
                 Nothing -> pure ()
         [] -> pure ()
     modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
+
+-- Both first-row expressions and CTAS can expose the source scan order.
+-- An explicit page is already marked by visitQuery.
+visitOrderObservingQuery :: AnalysisContext -> AST.Query -> VisitM ()
+visitOrderObservingQuery ctx q = do
+    visitQuery q
+    when
+        ( ctxDialect ctx == SQLite
+            && null (AST.queryLimitExpressions q)
+            && not (sqliteSingleCountProjection ctx q)
+        )
+        $ recordUnorderedSQLiteRows ctx q
 
 recordUnorderedSQLiteRows :: AnalysisContext -> AST.Query -> VisitM ()
 recordUnorderedSQLiteRows ctx q =
@@ -1216,16 +1229,9 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprArray xs -> traverse_ visitLocatedExpr xs
         AST.ExprStruct pairs -> forM_ pairs \(k, v) -> visitLocatedExpr k >> visitLocatedExpr v
         AST.ExprTuple xs -> traverse_ visitLocatedExpr xs
-        AST.ExprSubquery (L _ q) -> do
-            visitQuery q
-            -- SQLite scalar and row-value expressions use the first
-            -- produced row, unlike the distinct EXISTS and IN constructors.
-            when
-                ( ctxDialect ctx == SQLite
-                    && null (AST.queryLimitExpressions q)
-                    && not (sqliteSingleCountProjection ctx q)
-                )
-                $ recordUnorderedSQLiteRows ctx q
+        -- SQLite scalar and row-value expressions use the first row,
+        -- unlike the distinct EXISTS and IN constructors.
+        AST.ExprSubquery (L _ q) -> visitOrderObservingQuery ctx q
         AST.ExprParen e -> visitLocatedExpr e
         AST.ExprCollate e _ -> visitLocatedExpr e
         AST.ExprInterval e _ -> visitLocatedExpr e

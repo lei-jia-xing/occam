@@ -60,6 +60,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   Its source reads retain the key writes that can change the choice; the
   direct UPDATE target is not one of those inputs. See
   [SQLite UPDATE FROM](https://www.sqlite.org/lang_update.html#update_from).
+  CREATE TABLE AS SELECT assigns the new table's rowids in source result
+  order. An unordered source retains the earlier storage-key writes even
+  without LIMIT. See [SQLite CTAS](https://www.sqlite.org/lang_createtable.html#createtabas).
 - **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.
