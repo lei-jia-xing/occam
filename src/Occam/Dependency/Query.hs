@@ -26,6 +26,7 @@ module Occam.Dependency.Query (
     constraintColumnsOf,
     referencedParentColumns,
     relationIndexDeps,
+    duckDBIndexReleaseDeps,
     relationStatisticsDeps,
     relationTypeDomainDeps,
     typeStateDeps,
@@ -607,6 +608,16 @@ relationIndexDeps catalog relation =
         | key <- Set.toList (relIndexes relation)
         , Just index <- [Map.lookup key (catalogIndexes catalog)]
         ]
+
+{- | Some DuckDB schema changes need an earlier index release even
+when the index was on a different column. The engine decides whether
+the release fully detached the index.
+-}
+duckDBIndexReleaseDeps :: SessionState -> RelationState -> Set StatementId
+duckDBIndexReleaseDeps session relation
+    | Just DuckDBMain <- sessDefaultRelationSchema session =
+        relDroppedCheckingIndexes relation `Set.union` relDroppedOtherIndexes relation
+    | otherwise = Set.empty
 
 -- | Definition, restoration and mutation edges for one type, excluding referenced objects.
 typeStateDeps :: TypeState -> Set StatementId

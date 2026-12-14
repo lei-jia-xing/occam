@@ -584,6 +584,7 @@ data SequenceWrite = SequenceWrite
 data ColumnAlteration
     = ReplaceColumnType
     | ReplaceColumnDefault
+    | ChangeColumnNullability
     | AddColumnIdentity
     | SetColumnStatistics !(Maybe Int)
     | ReplaceColumnDefinition !ColumnDef

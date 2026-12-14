@@ -52,7 +52,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (UnknownAlterBarrier),
     BarrierScope (GlobalScope),
-    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic),
+    DefaultRelationSchema (PostgreSQLPublic),
     ScopedBarrier (..),
  )
 import Occam.Core.Types (StatementId)
@@ -65,6 +65,7 @@ import Occam.Dependency.Query (
     constraintIndexDeps,
     detachedKeyDeps,
     domainStateAllDeps,
+    duckDBIndexReleaseDeps,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
     installConstraints,
@@ -281,13 +282,6 @@ alterRelationKey session sid changes foreignKeyDeps key =
                     , parentKey <- foreignKeyParentKeys session currentCatalog key foreignKey
                     ]
             droppedColumns = [column | DropColumn column _ <- changes]
-            -- A surviving DuckDB index can block a column drop even
-            -- on a different key. Retain releases on this owner.
-            dropColumnIndexReleaseDeps
-                | Just DuckDBMain <- sessDefaultRelationSchema session
-                , not (null droppedColumns) =
-                    relDroppedCheckingIndexes relation `Set.union` relDroppedOtherIndexes relation
-                | otherwise = Set.empty
             dropColumnViewDeps =
                 Set.unions
                     [ relationAllDeps session currentCatalog viewKey
@@ -303,7 +297,7 @@ alterRelationKey session sid changes foreignKeyDeps key =
                     `Set.union` foreignKeyDeps
                     `Set.union` validationDeps
                     `Set.union` dropColumnViewDeps
-                    `Set.union` dropColumnIndexReleaseDeps
+                    `Set.union` (if any needsIndexRelease changes then duckDBIndexReleaseDeps session relation else Set.empty)
                     `Set.union` constraintIndexDeps session currentCatalog key newConstraints
             newConstraints =
                 [ constraintValue state
@@ -362,6 +356,19 @@ alterRelationKey session sid changes foreignKeyDeps key =
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "unresolved PostgreSQL foreign-key parent"))
                         installed
                 else installed
+
+{- | Alterations for which DuckDB may require earlier index releases.
+Plain additions and default changes do not need them.
+-}
+needsIndexRelease :: AlterChange -> Bool
+needsIndexRelease = \case
+    DropColumn {} -> True
+    AlterColumn _ _ _ _ ReplaceColumnType -> True
+    AlterColumn _ _ _ _ ChangeColumnNullability -> True
+    AddConstraint (PrimaryKeyConstraint {}) -> True
+    AddConstraint (UniqueConstraint {}) -> True
+    AddColumn column _ -> columnNotNull column
+    _ -> False
 
 -- | Process @ALTER TABLE ... ATTACH PARTITION@.
 processAttachPartition :: StatementId -> PartitionLink -> State Eval ()
@@ -816,6 +823,7 @@ applyAlterColumn sid (catalog, relation) column refs effect =
                             then Map.delete column (relDefaultInputs relation)
                             else Map.insert column (Set.fromList refs) (relDefaultInputs relation)
                     }
+            ChangeColumnNullability -> relation
             OtherColumnAlteration -> relation
         keepCounter owner@TableCounter {} = Just owner
         keepCounter ColumnSequence {} = Nothing

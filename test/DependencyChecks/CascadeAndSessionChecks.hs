@@ -265,8 +265,8 @@ checks =
         assertBool "v2 does not depend on t1.b update" (not (has (StatementId 6) v2QueryDeps))
         assertBool "v2 depends on join condition column t2.id update" (has (StatementId 7) v2QueryDeps)
         assertBool "v2 depends on projected column t1.a update" (has (StatementId 8) v2QueryDeps)
-    , testCase "DuckDB column drops retain index releases on their own table" $ do
-        let check unique key alteration expected = do
+    , testCase "DuckDB schema changes retain index releases on their own table" $ do
+        let check unique key alteration target expected = do
                 graph <-
                     analyze DuckDB $
                         BSC.unlines
@@ -274,20 +274,36 @@ checks =
                             , "CREATE INDEX other_ix ON unrelated(j);"
                             , "INSERT INTO unrelated VALUES(3, 4);"
                             , "DROP INDEX other_ix;"
-                            , "CREATE TABLE t(k INT, j INT);"
+                            , "CREATE TABLE t(k INT NOT NULL, j INT);"
                             , "CREATE " <> unique <> "INDEX ix ON t(" <> key <> ");"
                             , "INSERT INTO t VALUES(1, 2);"
                             , "DROP INDEX ix;"
                             , "ALTER TABLE t " <> alteration <> ";"
-                            , "SELECT j FROM t;"
+                            , "SELECT j FROM " <> target <> ";"
                             ]
                 let kept = backwardSliceFast 10 graph
                 assertEqual (show (unique, key, alteration)) expected (IntSet.member 8 kept)
                 assertBool "no unrelated table history" (all (`IntSet.notMember` kept) [1 .. 4])
-        check "" "k" "DROP COLUMN k" True
-        check "" "j" "DROP COLUMN k CASCADE" True
-        check "UNIQUE " "j" "DROP COLUMN k" True
-        check "" "j" "ADD COLUMN z INT DEFAULT 0" False
+        check "" "k" "DROP COLUMN k" "t" True
+        check "" "j" "DROP COLUMN k CASCADE" "t" True
+        check "UNIQUE " "j" "DROP COLUMN k" "t" True
+        check "" "k" "RENAME TO renamed" "renamed" True
+        mapM_
+            (\action -> check "" "j" action "t" True)
+            [ "RENAME COLUMN k TO x"
+            , "ALTER COLUMN k TYPE BIGINT"
+            , "ALTER COLUMN j SET NOT NULL"
+            , "ALTER COLUMN k DROP NOT NULL"
+            , "ADD COLUMN z INT NOT NULL DEFAULT 0"
+            , "ADD PRIMARY KEY(k)"
+            , "ADD UNIQUE(k)"
+            ]
+        mapM_
+            (\action -> check "" "j" action "t" False)
+            [ "ADD COLUMN z INT DEFAULT 0"
+            , "ALTER COLUMN k SET DEFAULT 0"
+            , "ALTER COLUMN k DROP DEFAULT"
+            ]
     , testCase "DROP COLUMN drops indexes on that column but a rejected RESTRICT keeps them" $ do
         let cascadeSql =
                 BSC.unlines
