@@ -211,6 +211,36 @@ checks =
         let deps = backwardSlice (StatementId 8) graph
         assertBool "the comma belongs to the original schema name" (has (StatementId 3) deps)
         assertBool "the prefix is not a search-path entry" (not (has (StatementId 6) deps))
+    , testCase "PostgreSQL Unicode-escaped names preserve unmodeled bindings" $ do
+        let check statements sid root = do
+                graph <- analyzeParsed PostgreSQL (BSC.unlines statements)
+                assertBool "the undecoded name is fenced" (graphHasGlobalBarrier graph)
+                assertEqual "no guessed catalog facts for the escaped spelling" [] (opsFor (StatementId sid) graph)
+                assertBool "the result root retains the escaped statement" $
+                    has (StatementId sid) (backwardSlice (StatementId root) graph)
+        check
+            [ "CREATE TABLE U&\"d\\0061t\"(k INT);"
+            , "INSERT INTO dat VALUES(7);"
+            , "SELECT k FROM dat;"
+            ]
+            1
+            3
+        check
+            [ "CREATE TABLE t(a INT);"
+            , "INSERT INTO t VALUES(1);"
+            , "UPDATE t SET U&\"\\0061\" = 7;"
+            , "SELECT a FROM t;"
+            ]
+            3
+            4
+        check ["CREATE TABLE U&\"d\\XYZ1t\"(k INT);", "SELECT 42;"] 1 2
+    , testCase "PostgreSQL does not fence ordinary backslashes or unescaped U& names" $ do
+        let check statements = do
+                graph <- analyzeParsed PostgreSQL (BSC.unlines statements)
+                assertBool (show statements) (not (graphHasGlobalBarrier graph))
+        check ["CREATE TABLE \"d\\0061t\"(k INT);", "SELECT k FROM \"d\\0061t\";"]
+        check ["CREATE TABLE U&\"dat\"(k INT);", "SELECT k FROM dat;"]
+        check ["SELECT U&'d\\0061t' AS x;"]
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines

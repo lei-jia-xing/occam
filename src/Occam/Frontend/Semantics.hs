@@ -8,11 +8,13 @@ module Occam.Frontend.Semantics (
     emptySemanticFacts,
 ) where
 
+import Data.ByteString qualified as BS
 import Data.List (unsnoc)
 import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Vector qualified as V
 import Occam.Core.Schema qualified as Core
 import Occam.Core.Semantics qualified as Core
 import Occam.Frontend.AST.DDL qualified as AST
@@ -29,6 +31,7 @@ import Occam.Frontend.Context (
     unitSource,
     unwrapExplainAnalyze,
  )
+import Occam.Frontend.Lexer.Token (QuoteKind (QuoteUnicodeDouble), Token (TokWord), WordToken (..))
 import Occam.Frontend.Semantics.DDL (
     alterFacts,
     analyzeFacts,
@@ -130,7 +133,25 @@ statementSemantics _ AST.StatementOpaqueMySQLPipes =
         }
 statementSemantics ctx rawStmt
     | ctxSyntaxOnly ctx && not (ctxColumnIR ctx) = emptySemanticFacts
+    | ctxDialect ctx == PostgreSQL
+    , V.any hasUndecodedIdentifierEscape (ctxUnitTokens ctx) =
+        emptySemanticFacts
+            { Core.factBarriers =
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownStatementBarrier
+                    (Just "unmodeled PostgreSQL Unicode identifier escape")
+                ]
+            }
     | otherwise = analyzeStatement ctx (unwrapExplainAnalyze rawStmt)
+
+-- The lexer distinguishes U& identifiers from ordinary quoted names and
+-- Unicode string literals. Do not record a catalog name from bytes the
+-- backend must decode before it binds the identifier.
+hasUndecodedIdentifierEscape :: Located Token -> Bool
+hasUndecodedIdentifierEscape (L _ (TokWord word)) =
+    wordQuote word == Just QuoteUnicodeDouble && BS.elem 92 (wordRaw word)
+hasUndecodedIdentifierEscape _ = False
 
 analyzeStatement :: AnalysisContext -> AST.Statement -> Core.SemanticFacts
 analyzeStatement ctx stmt =

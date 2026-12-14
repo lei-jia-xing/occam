@@ -316,6 +316,7 @@ canonicalIdentWith rules cls part =
         -- their escaped byte length to infer the server's identifier.
         nameRules
             | AST.namePartQuoted part
+            , BS.elem 92 (AST.namePartRaw part)
             , any (\p -> BS.isPrefixOf p (AST.namePartRaw part)) ["U&\"", "u&\""] =
                 rules {rulesMaxBytes = Nothing}
             | otherwise = rules
