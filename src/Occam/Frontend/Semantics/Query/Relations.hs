@@ -397,20 +397,38 @@ visitorViewSources st excluded =
     | r <- visitorReads st excluded Core.ReadData
     ]
 
-{- | A marked input includes reads inside its derived query. A participating
-CTE can depend on other CTEs outside those spans; preserve the statement's
-physical reads without guessing transitive CTE binding.
+{- | Include a marked input's derived reads and the bodies of its
+resolved CTE references. Revisit each body at most once, including for
+recursive CTEs. If a body was not visited here (for example in a separate
+CTE writer visitor), retain the existing conservative all-input fallback.
 -}
 withinHistoryInputs :: [ByteSpan] -> VisitorState -> RelationUse -> Bool
-withinHistoryInputs spans st
-    | null spans = const False
-    | any (\u -> relIsCte u && inside u) (vsRelations st) = const True
-    | otherwise = inside
+withinHistoryInputs [] _ = const False
+withinHistoryInputs spans st = case expand Set.empty spans of
+    Nothing -> const True
+    Just covered ->
+        let inputs = Set.toList covered
+         in \usage -> any (inside usage) inputs
     where
-        inside usage =
+        uses = vsRelations st
+        visitedBodies = Set.fromList (vsVisitedCteBodies st)
+
+        expand covered [] = Just covered
+        expand covered (sp : rest)
+            | Set.member sp covered = expand covered rest
+            | otherwise = do
+                bodies <-
+                    traverse
+                        visitedBody
+                        [body | u <- uses, inside u sp, CteRelation body <- [relBinding u]]
+                expand (Set.insert sp covered) (bodies ++ rest)
+
+        visitedBody (Just body) | Set.member body visitedBodies = Just body
+        visitedBody _ = Nothing
+
+        inside usage (ByteSpan a b) =
             let ByteSpan start end = relSpan usage
-             in relSpan usage == ByteSpan 0 0
-                    || any (\(ByteSpan a b) -> a <= start && end <= b) spans
+             in relSpan usage == ByteSpan 0 0 || (a <= start && end <= b)
 
 inputReadMode :: VisitorState -> Core.ReadMode -> RelationUse -> Core.ReadMode
 inputReadMode st mode = pick

@@ -65,6 +65,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   broadening explicit GROUP BY. Plain collectors of identical scalar
   arguments do not need the scan order. See [SQLite's aggregate functions](https://sqlite.org/lang_aggfunc.html)
   and [DuckDB's aggregate functions](https://duckdb.org/docs/stable/sql/functions/aggregates).
+- **Input history through CTEs**: when a read requires input history,
+  follow the actual lexical CTE bindings to the query bodies visited in
+  the same analysis. Preserve the conservative all-input fallback when a
+  bound body is unavailable, for example in a separate CTE writer visit.
 - **Matching source order in DuckDB 2.0.1**: a tie in ASOF can change
   which right-hand row is returned. UPDATE FROM and repeated matched
   MERGE UPDATE can likewise expose which source row supplies a value.
