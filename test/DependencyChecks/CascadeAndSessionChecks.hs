@@ -265,6 +265,31 @@ checks =
         assertBool "v2 does not depend on t1.b update" (not (has (StatementId 6) v2QueryDeps))
         assertBool "v2 depends on join condition column t2.id update" (has (StatementId 7) v2QueryDeps)
         assertBool "v2 depends on projected column t1.a update" (has (StatementId 8) v2QueryDeps)
+    , testCase "SQLite drops only need releases of indexes that read the column" $ do
+        let check index renamed required = do
+                let sql =
+                        [ "CREATE TABLE t(k INT, j INT);"
+                        , "CREATE INDEX ix ON t" <> index <> ";"
+                        , "INSERT INTO t VALUES(1, 2);"
+                        , "DROP INDEX ix;"
+                        ]
+                            ++ ["ALTER TABLE t RENAME COLUMN k TO z;" | renamed]
+                    script =
+                        sql
+                            ++ [ "ALTER TABLE t DROP COLUMN " <> (if renamed then "z" else "k") <> ";"
+                               , "SELECT j FROM t;"
+                               ]
+                graph <- analyze SQLite (BSC.unlines script)
+                let kept = backwardSliceFast (length script) graph
+                assertEqual (show (index, renamed, kept)) required (IntSet.member 4 kept)
+        mapM_
+            ( \renamed -> do
+                check "(k)" renamed True
+                check "(j)" renamed False
+                check "((k+j))" renamed True
+                check "(j) WHERE k>0" renamed True
+            )
+            [False, True]
     , testCase "DuckDB schema changes retain index releases on their own table" $ do
         let check unique key alteration target expected = do
                 graph <-

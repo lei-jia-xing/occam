@@ -286,6 +286,8 @@ renameRelationColumns from to sid relation =
             renameColMap Set.union (Map.map (Set.map renameIdent) (relDefaultInputs relation))
         , relDetachedForeignKeys =
             Map.mapKeysWith Set.union (Set.map renameIdent) (relDetachedForeignKeys relation)
+        , relDetachedIndexColumns =
+            Map.mapKeysWith Set.union (fmap (Set.map renameIdent)) (relDetachedIndexColumns relation)
         , relColumnTypes = renameColMap Set.union (relColumnTypes relation)
         , relColumnDomains = renameColMap Set.union (relColumnDomains relation)
         , relSchemaWrites = Set.insert sid (relSchemaWrites relation)
