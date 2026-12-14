@@ -105,6 +105,7 @@ import Occam.Frontend.Semantics.Pure (
     extractPathsFromFunctionArgs,
     hasPostgreSQLPartialConflict,
     isEmptyClickHouseTuple,
+    isOrderInsensitiveCountExpr,
     typeNameCoreRefs,
  )
 import Occam.Frontend.Semantics.Sequence (
@@ -667,12 +668,8 @@ visitQuery q = do
     ctx <- gets vsContext
     when (nested == 0) $
         recordStars ctx (orderStars (ctxDialect ctx) q)
-    when
-        ( ctxDialect ctx == SQLite
-            && isNothing (AST.queryOrderBy q)
-            && not (null (AST.queryLimitExpressions q))
-        )
-        $ modify' (\s -> s {vsSQLiteLimitedInputs = locSpan (AST.queryBody q) : vsSQLiteLimitedInputs s})
+    unless (null (AST.queryLimitExpressions q)) $
+        recordUnorderedSQLiteRows ctx q
     traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
     -- The native parser normalizes the disabled-mode sort key to lowercase.
     -- No session value is assumed: keep this read as well as the projection.
@@ -696,6 +693,21 @@ visitQuery q = do
                 Nothing -> pure ()
         [] -> pure ()
     modify' (\s -> s {vsAliasScopeStack = drop 1 (vsAliasScopeStack s)})
+
+recordUnorderedSQLiteRows :: AnalysisContext -> AST.Query -> VisitM ()
+recordUnorderedSQLiteRows ctx q =
+    when (ctxDialect ctx == SQLite && isNothing (AST.queryOrderBy q)) $
+        modify' (\s -> s {vsSQLiteLimitedInputs = locSpan (AST.queryBody q) : vsSQLiteLimitedInputs s})
+
+-- A single plain aggregate count observes nullness, not the first input row.
+sqliteSingleCountProjection :: AnalysisContext -> AST.Query -> Bool
+sqliteSingleCountProjection ctx q = case locValue (AST.queryBody q) of
+    AST.QueryBodySelect sc
+        | isNothing (AST.selectGrouping sc)
+        , isNothing (AST.selectHaving sc)
+        , [L _ item] <- AST.selectItems sc ->
+            isOrderInsensitiveCountExpr ctx (locValue (AST.selectItemExpr item))
+    _ -> False
 
 recordTableCommands :: ByteSpan -> AST.QueryBody -> VisitM ()
 recordTableCommands sp = \case
@@ -1195,7 +1207,16 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprArray xs -> traverse_ visitLocatedExpr xs
         AST.ExprStruct pairs -> forM_ pairs \(k, v) -> visitLocatedExpr k >> visitLocatedExpr v
         AST.ExprTuple xs -> traverse_ visitLocatedExpr xs
-        AST.ExprSubquery (L _ q) -> visitQuery q
+        AST.ExprSubquery (L _ q) -> do
+            visitQuery q
+            -- SQLite scalar and row-value expressions use the first
+            -- produced row, unlike the distinct EXISTS and IN constructors.
+            when
+                ( ctxDialect ctx == SQLite
+                    && null (AST.queryLimitExpressions q)
+                    && not (sqliteSingleCountProjection ctx q)
+                )
+                $ recordUnorderedSQLiteRows ctx q
         AST.ExprParen e -> visitLocatedExpr e
         AST.ExprCollate e _ -> visitLocatedExpr e
         AST.ExprInterval e _ -> visitLocatedExpr e

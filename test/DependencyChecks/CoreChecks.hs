@@ -306,6 +306,33 @@ checks =
         assertBool "the unordered page depends on the storage key" (has (StatementId 3) unordered)
         assertBool "unrelated payload stays removable" (not (has (StatementId 4) unordered))
         assertBool "an explicit order uses its own keys" (not (has (StatementId 3) ordered))
+    , testCase "SQLite scalar subqueries can observe the storage key without LIMIT" $ do
+        let check setup query expected = do
+                graph <- analyzeParsed SQLite (BSC.unlines (setup ++ [query]))
+                let root = StatementId (length setup + 1)
+                assertEqual (BSC.unpack query) expected (has (StatementId 3) (backwardSlice root graph))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            physical =
+                [ "CREATE TABLE t(a INT,b INT,spare INT);"
+                , "INSERT INTO t VALUES(1,8,0),(2,9,0);"
+                , "UPDATE t SET rowid=10 WHERE rowid=1;"
+                , "UPDATE t SET spare=42;"
+                ]
+        check physical "SELECT (SELECT a FROM t);" True
+        check physical "SELECT (SELECT a,b FROM t)=(2,9);" True
+        check physical "SELECT (WITH v AS (SELECT a FROM t) SELECT a FROM v);" True
+        check
+            (physical ++ ["CREATE VIEW v AS SELECT (SELECT a FROM t) AS chosen;"])
+            "SELECT chosen FROM v;"
+            True
+        check physical "SELECT (SELECT a FROM t ORDER BY a);" False
+        check physical "SELECT EXISTS(SELECT a FROM t);" False
+        check physical "SELECT 1 IN (SELECT a FROM t);" False
+        check physical "SELECT (SELECT COUNT(a) FROM t);" False
+        check
+            physical
+            "SELECT (SELECT COUNT(a) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t);"
+            True
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines

@@ -52,6 +52,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   declaration's known storage layout, not a
   guess that every primary key or a column spelled rowid is the rowid.
   See [SQLite's rowid rules](https://www.sqlite.org/lang_createtable.html#rowid).
+  An unordered scalar or row-value subquery also consumes its first row
+  without an explicit LIMIT, unlike EXISTS or IN. A plain one-row COUNT
+  still does not observe that row's position. See
+  [SQLite subquery expressions](https://www.sqlite.org/lang_expr.html#subquery_expressions).
 - **SQLite LEFT RIGHT JOIN**: this compatibility spelling has the same model
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.
