@@ -23,7 +23,7 @@ module Occam.Frontend.Semantics.Expr (
 ) where
 
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, isNothing, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -122,11 +122,13 @@ exprWindowRefs expr = visit expr []
         attached (AST.ExprSpecialFunc fn) = AST.specialFuncOver fn
         attached _ = Nothing
 
-{- | These windows distinguish peers. These aggregates collect their
-input sequence or choose from it. A sort can leave ties.
+{- | A position-based window or aggregate can distinguish tied rows.
+Some aggregates expose input order directly, and a moving ROWS frame
+can expose it even for ordinary aggregates. Named windows can write
+their own frame; the modeled engines do not copy a base frame.
 -}
-hasInputOrderObservingCall :: AnalysisContext -> AST.Expr -> Bool
-hasInputOrderObservingCall ctx = go
+hasInputOrderObservingCall :: AnalysisContext -> [Located AST.WindowDef] -> AST.Expr -> Bool
+hasInputOrderObservingCall ctx windows = go
     where
         dialect = ctxDialect ctx
         go e = observesPosition e || foldLocalExprChildren (\child found -> found || go child) e False
@@ -135,11 +137,12 @@ hasInputOrderObservingCall ctx = go
             , ctxPureTableEnabled ctx =
                 let part = (AST.namePartQuoted name, unquoteNamePart name)
                     fn = Core.identText (canonicalIdent ctx IdentOther name)
-                    over = isJust (AST.functionOver call)
+                    window = AST.functionOver call
+                    over = isJust window
+                    readsSequence = fn `elem` sequenceAggregates && (over || not (all constantArg (AST.functionArgs call)))
                  in (over && fn `elem` positionalWindows && isWindowBuiltin dialect Nothing part)
-                        || ( fn `elem` sequenceAggregates
-                                && isAggregateBuiltin dialect Nothing part
-                                && (over || not (all constantArg (AST.functionArgs call)))
+                        || ( isAggregateBuiltin dialect Nothing part
+                                && (readsSequence || maybe False readsFramePosition window)
                            )
         observesPosition _ = False
 
@@ -167,6 +170,28 @@ hasInputOrderObservingCall ctx = go
             , "min_by"
             , "string_agg"
             ]
+
+        readsFramePosition (AST.WindowRefSpec spec) = partialRowsFrame spec
+        readsFramePosition (AST.WindowRefName (L _ name)) = Set.member (windowIdent name) namedPartialRows
+        windowIdent = canonicalIdent ctx IdentOther
+        namedPartialRows =
+            Set.fromList
+                [ windowIdent (locValue (AST.windowDefName def))
+                | L _ def <- windows
+                , partialRowsFrame (AST.windowDefSpec def)
+                ]
+
+        -- Unlike RANGE/GROUPS, a moving ROWS frame can cut through
+        -- peers. The entire partition and the current row do not.
+        partialRowsFrame spec
+            | Just frame <- AST.windowFrame spec
+            , AST.windowFrameUnit frame == AST.FrameRows =
+                let bounds = (AST.windowFrameStart frame, fromMaybe AST.BoundCurrentRow (AST.windowFrameEnd frame))
+                 in bounds
+                        `notElem` [ (AST.BoundUnboundedPreceding, AST.BoundUnboundedFollowing)
+                                  , (AST.BoundCurrentRow, AST.BoundCurrentRow)
+                                  ]
+            | otherwise = False
 
         -- Identical argument tuples make the plain aggregate insensitive
         -- to row order. Window frames can still differ. SQLite's boolean

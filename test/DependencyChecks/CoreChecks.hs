@@ -818,6 +818,52 @@ checks =
         check SQLite ["SELECT (SELECT a FROM t ORDER BY g);"] True
         check DuckDB ["SELECT DISTINCT ON(g) a FROM t ORDER BY g;"] True
         check DuckDB ["SELECT DISTINCT ON(g) a FROM t ORDER BY g,a;"] False
+    , testCase "SQLite and DuckDB ROWS frames observe peer order" $ do
+        let check dialect expr expected = do
+                let pk = if dialect == SQLite then "INTEGER" else "INT"
+                    stmts =
+                        [ "CREATE TABLE t(k " <> pk <> " PRIMARY KEY,g INT,a INT,spare INT);"
+                        , "INSERT INTO t VALUES(1,0,7,0),(2,0,8,0),(3,0,9,0);"
+                        , "UPDATE t SET k=20 WHERE k=1;"
+                        , "UPDATE t SET spare=99;"
+                        , expr
+                        ]
+                graph <- analyzeParsed dialect (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (show (dialect, expr)) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload is still removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        forM_ [SQLite, DuckDB] $ \dialect -> do
+            check
+                dialect
+                "SELECT a,COUNT(*) OVER(ORDER BY g ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"
+                True
+            check
+                dialect
+                "SELECT a,SUM(a) OVER(ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"
+                True
+            check
+                dialect
+                "SELECT a,COUNT(a) OVER w FROM t WINDOW b AS(ORDER BY g), w AS(b ROWS 1 PRECEDING) ORDER BY a;"
+                True
+            check
+                dialect
+                "SELECT a,MIN(a) OVER(w ROWS 1 PRECEDING) FROM t WINDOW w AS(ORDER BY g) ORDER BY a;"
+                True
+            check
+                dialect
+                "SELECT a,COUNT(a) OVER(ORDER BY g ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t ORDER BY a;"
+                False
+            check dialect "SELECT a,COUNT(a) OVER(ORDER BY g ROWS CURRENT ROW) FROM t ORDER BY a;" False
+            check
+                dialect
+                "SELECT a,SUM(a) OVER(ORDER BY g RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"
+                False
+            check
+                dialect
+                "SELECT a,COUNT(a) OVER(ORDER BY g GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"
+                False
+            check dialect "SELECT a,RANK() OVER(ORDER BY g ROWS 1 PRECEDING) FROM t ORDER BY a;" False
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
