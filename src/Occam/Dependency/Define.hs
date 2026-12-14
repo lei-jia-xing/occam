@@ -647,6 +647,7 @@ processDefineView sid definition =
                     , relViewPopulation = viewPopulation definition
                     , relDeferredSequenceEffects = viewDeferredSequenceEffects definition
                     , relViewTypeNames = viewDeferredTypes definition
+                    , relViewBindDeps = bindings
                     , relDuckDBTableSample = viewDuckDBTableSample definition
                     , relColumns = Set.fromList (viewColumns definition)
                     , relSources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
@@ -656,6 +657,9 @@ processDefineView sid definition =
                     , relColumnLineage = columnLineage
                     , relConditionColumns = conditionColumns
                     }
+            bindings
+                | Just DuckDBMain <- sessDefaultRelationSchema session = evalDeps evalReads
+                | otherwise = Set.empty
             occupant = relationSlotDeps session catalog key
          in if viewIfNotExists definition && (isJust existing || not (Set.null occupant))
                 then addDeps occupant eval2

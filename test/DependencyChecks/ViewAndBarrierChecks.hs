@@ -191,6 +191,94 @@ checks =
         check "CREATE VIEW s.v AS SELECT k FROM t;" 5
         check "CREATE VIEW s.v AS SELECT k FROM memory.t;" 5
         check "CREATE VIEW s.v AS SELECT k FROM memory.main.t;" 2
+    , testCase "DuckDB temporary views inherit a permanent caller's schema, not its catalog" do
+        let check source projection expected = do
+                let sql =
+                        [ "CREATE SCHEMA b;"
+                        , "CREATE TABLE t(k INT,spare INT);"
+                        , "INSERT INTO t VALUES(1,0);"
+                        , "CREATE TEMP VIEW v AS SELECT " <> projection <> " FROM " <> source <> ";"
+                        , "CREATE TABLE b.t(k INT,spare INT);"
+                        , "INSERT INTO b.t VALUES(2,0),(3,0);"
+                        , "CREATE VIEW b.w AS SELECT k FROM v;"
+                        , "UPDATE b.t SET k=8;"
+                        , "UPDATE b.t SET spare=9;"
+                        , "SELECT k FROM b.w;"
+                        ]
+                graph <- analyzeParsed DuckDB (BSC.unlines sql)
+                let deps = backwardSlice (StatementId 10) graph
+                assertBool "definition requires the visible source" (has (StatementId expected) deps)
+                assertEqual
+                    "keep only visible k updates"
+                    (expected == 6 && projection /= "1 AS k")
+                    (has (StatementId 8) deps)
+                assertBool "not an unrelated update" (not (has (StatementId 9) deps))
+        check "t" "k" 6
+        check "t" "DISTINCT k" 6
+        check "t" "1 AS k" 6
+        check "memory.t" "k" 6
+        check "memory.main.t" "k" 3
+    , testCase "DuckDB nested views check physical sampling in the same schema as data reads" do
+        let check sample expected = do
+                graph <-
+                    analyzeParsed DuckDB $
+                        BSC.unlines
+                            [ "CREATE SCHEMA b;"
+                            , "CREATE TABLE t(k INT);"
+                            , "CREATE TEMP VIEW v AS SELECT k FROM t;"
+                            , "CREATE VIEW b.w AS SELECT k FROM v;"
+                            , "CREATE TABLE base(k INT,j INT PRIMARY KEY);"
+                            , "INSERT INTO base SELECT range,range FROM range(10);"
+                            , "CREATE VIEW b.t AS SELECT k FROM base " <> sample <> ";"
+                            , "UPDATE base SET j=j+200 WHERE k<3;"
+                            , "SELECT k FROM b.w ORDER BY k;"
+                            ]
+                assertEqual "physical move" expected (has (StatementId 8) (backwardSlice (StatementId 9) graph))
+        check "TABLESAMPLE reservoir(3 ROWS) REPEATABLE(42)" True
+        check "" False
+    , testCase "DuckDB nested bindings keep releases exposing a fallback or a new generation" do
+        let check changes = do
+                let sql =
+                        [ "CREATE SCHEMA b;"
+                        , "CREATE TABLE t(k INT);"
+                        , "INSERT INTO t VALUES(1);"
+                        , "CREATE TEMP VIEW v AS SELECT k FROM t;"
+                        , "CREATE TABLE b.t(k INT);"
+                        , "INSERT INTO b.t VALUES(2);"
+                        , "CREATE VIEW b.w AS SELECT k FROM v;"
+                        ]
+                            ++ changes
+                            ++ ["SELECT k FROM b.w;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines sql)
+                let deps = backwardSlice (StatementId (length sql)) graph
+                assertBool "release of b.t" (has (StatementId 8) deps)
+        check ["ALTER TABLE b.t RENAME TO prior;"]
+        check ["DROP TABLE b.t;", "CREATE TABLE b.t(k INT);", "INSERT INTO b.t VALUES(3);"]
+        unrelated <-
+            analyzeParsed
+                DuckDB
+                "CREATE TABLE t(k INT); CREATE VIEW v AS SELECT k FROM t; DROP TABLE t; CREATE TABLE t(k INT); SELECT k FROM t;"
+        assertBool
+            "unused view does not pin a prior generation"
+            (not (has (StatementId 3) (backwardSlice (StatementId 5) unrelated)))
+    , testCase "DuckDB physical reads follow the scoped source, not the temporary view's initial table" do
+        let check source projection output expected = do
+                graph <-
+                    analyzeParsed DuckDB $
+                        BSC.unlines
+                            [ "CREATE SCHEMA b;"
+                            , "CREATE TABLE t(k INT,j INT PRIMARY KEY);"
+                            , "CREATE TEMP VIEW v AS SELECT " <> projection <> " FROM " <> source <> ";"
+                            , "CREATE TABLE b.t(k INT,j INT PRIMARY KEY);"
+                            , "INSERT INTO b.t SELECT range,range FROM range(10);"
+                            , "CREATE VIEW b.w AS SELECT " <> output <> " FROM v;"
+                            , "UPDATE b.t SET j=j+200 WHERE k<3;"
+                            , "SELECT " <> output <> " FROM b.w ORDER BY k;"
+                            ]
+                assertEqual "physical history" expected (has (StatementId 7) (backwardSlice (StatementId 8) graph))
+        check "t" "k,rowid AS p" "k,p" True
+        check "memory.t" "k,rowid AS p" "k,p" True
+        check "t" "k,rowid AS p" "k" False
     , testCase "view sources follow relation identities, rewritten names or replacement names" do
         forM_ [DuckDB, SQLite, PostgreSQL, MySQL, MariaDB, ClickHouse] $ \dialect -> do
             let create
