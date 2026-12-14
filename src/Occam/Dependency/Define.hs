@@ -124,6 +124,7 @@ import Occam.Dependency.Resolve (
     canonicalSchemaName,
     creationCollision,
     creationFallbacks,
+    indexOwnerFallbacks,
     postgresRowOwner,
     qualifyObjectName,
     qualifyTypeName,
@@ -708,6 +709,15 @@ processDefineIndex sid raw = do
         _ -> case indexKeys of
             [] -> pure ()
             [indexKey]
+                -- A later CREATE SCHEMA may make two different physical
+                -- indexes share the same provisional key. Never detach
+                -- the first table's unique key in that case.
+                | Just existing <- Map.lookup indexKey (catalogIndexes catalog)
+                , indexStateTable existing /= listToMaybe tableKeys
+                , let prior = indexOwnerFallbacks catalog existing
+                , let incoming = foldMap (maybe Set.empty relCreationFallbacks . lookupRelation catalog) tableKeys
+                , not (Set.null prior && Set.null incoming) ->
+                    modify' ambiguousMutation
                 | sessDefaultRelationSchema session == Just SQLiteMain
                 , indexIfNotExists definition
                 , not (knownConditionalIndex session catalog definition tableKeys indexKey) ->

@@ -20,6 +20,8 @@ module Occam.Dependency.Resolve (
     tableSequenceOwner,
     tableSchemaIndexKey,
     indexLookupPath,
+    indexOwnerFallbacks,
+    uncertainIndexDrop,
     resolveIndexKeys,
     resolveTriggerKeys,
     resolveSchemaObjectName,
@@ -59,6 +61,7 @@ import Occam.Dependency.State (
     ConstraintKey (..),
     DomainState (domainStateFallbacks),
     IndexKey (..),
+    IndexState (indexStateTable),
     ObjectKey (..),
     RelationKey (..),
     RelationState (relCreationFallbacks, relDefinition),
@@ -591,6 +594,39 @@ indexLookupPath session (NamedIndex name) =
             prefix -> [Name prefix]
         search = withTemporarySchema session path
 indexLookupPath _ _ = []
+
+-- PostgreSQL indexes inherit their table's actual schema, not
+-- necessarily the provisional key chosen for an unqualified CREATE.
+indexOwnerFallbacks :: Catalog -> IndexState -> Set.Set Name
+indexOwnerFallbacks catalog index =
+    foldMap
+        relCreationFallbacks
+        (indexStateTable index >>= (\key -> Map.lookup key (catalogRelations catalog)))
+
+-- Only inspect possible aliases up to the first exact match. Deleting
+-- either a provisional key or one of its aliases could release the
+-- wrong name for a later CREATE (including conditional DROP).
+uncertainIndexDrop :: SessionState -> Catalog -> IndexRef -> Bool
+uncertainIndexDrop session catalog ref@(NamedIndex name)
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , Just part <- nameLast name =
+        any provisional (resolveIndexKeys session catalog ref)
+            || (not (Set.null missing) && any (alias part) (Map.toList entries))
+    where
+        entries = catalogIndexes catalog
+        candidates = case name of
+            Name [_] -> indexLookupPath session ref
+            _ -> [NamedIndexKey name]
+        missing =
+            Set.fromList
+                [ Name [schema]
+                | NamedIndexKey (Name [schema, _]) <- takeWhile (`Map.notMember` entries) candidates
+                ]
+        provisional key = maybe False (not . Set.null . indexOwnerFallbacks catalog) (Map.lookup key entries)
+        alias part (NamedIndexKey other, index) =
+            nameLast other == Just part && not (Set.disjoint missing (indexOwnerFallbacks catalog index))
+        alias _ _ = False
+uncertainIndexDrop _ _ _ = False
 
 -- | Resolve index references (named or table-qualified) against catalog metadata.
 resolveIndexKeys :: SessionState -> Catalog -> IndexRef -> [IndexKey]
