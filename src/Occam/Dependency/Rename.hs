@@ -30,11 +30,15 @@ import Occam.Core.Schema (
     ReadMode (ReadData),
     RelationKind (..),
     RenameOp (..),
+    RenamePlacement (..),
     SourceColumn (..),
     ViewColumnLineage (..),
  )
 import Occam.Core.Semantics (
+    BarrierReason (UnknownDDLBarrier),
+    BarrierScope (GlobalScope),
     DefaultRelationSchema (SQLiteMain),
+    ScopedBarrier (..),
     TriggerBody (..),
     TriggerEffect (..),
     TriggerEvent (..),
@@ -88,6 +92,7 @@ import Occam.Dependency.State (
     StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
+    addBarrier,
     addDeps,
     addTouches,
     ambiguousMutation,
@@ -133,7 +138,7 @@ processRename :: StatementId -> Eval -> RenameOp -> Eval
 processRename sid eval (RenameRelation from to placement)
     | Just old <- tableSequenceOwner session catalog from
     , Just state <- Map.lookup old (catalogSequences catalog) =
-        let name = qualifyRenameName (sequenceKeyName old) to
+        let name = relationRenameDestination session placement (sequenceKeyTemp old) (sequenceKeyName old) to
             new = SequenceKey (sequenceKeyTemp old) name
             slot = RelationKey (sequenceKeyTemp old) name
             deps =
@@ -173,13 +178,20 @@ processRename sid eval (RenameColumnOp table from to) =
                     { evalCatalog = insertRelation key relation1 catalog1
                     }
 
+-- Qualified destinations still need catalog normalization (e.g.
+-- DuckDB memory.main.u). Only a bare, source-relative rename inherits.
+relationRenameDestination :: SessionState -> RenamePlacement -> Bool -> Name -> Name -> Name
+relationRenameDestination session placement temporary old to = case (placement, to) of
+    (RenameInSourceSchema {}, Name [_]) -> qualifyRenameName old to
+    _ -> qualifyRelationDefinitionName session to temporary
+
 renameRelationWith ::
     StatementId ->
     (SessionState -> Catalog -> NameRef -> [RelationKey]) ->
     Eval ->
     NameRef ->
     Name ->
-    IndexSchemaPlacement ->
+    RenamePlacement ->
     Eval
 renameRelationWith sid resolveFn eval from to placement =
     mutateResolved stepKey eval keys
@@ -187,14 +199,20 @@ renameRelationWith sid resolveFn eval from to placement =
         session = evalSession eval
         catalog = evalCatalog eval
         keys = filter (`Map.member` catalogRelations catalog) (resolveFn session catalog from)
+        -- Both MySQL-family engines reject a cross-database view (1450)
+        -- or a table that still owns triggers (1435). A qualified name
+        -- can cross databases too. Do not install a fictitious move.
+        blocked relation old new =
+            case placement of
+                RenameInSourceSchema {} -> False
+                RenameInCurrentDatabase {} ->
+                    database old /= database new
+                        && (relKind relation == ViewRelation || not (Set.null (relTriggers relation)))
+        database = fmap fst . unsnoc . nameParts . relationKeyName
         stepKey current oldKey =
             let currentCatalog = evalCatalog current
                 relation = fromMaybe (newRelation TableRelation) (lookupRelation currentCatalog oldKey)
-                -- A qualified target may still carry the source spelling
-                -- supplied by the front end (e.g. memory.main.moved).
-                target = case to of
-                    Name (_ : _ : _) -> qualifyRelationDefinitionName session to (relationKeyTemp oldKey)
-                    _ -> qualifyRenameName (relationKeyName oldKey) to
+                target = relationRenameDestination session placement (relationKeyTemp oldKey) (relationKeyName oldKey) to
                 newKey = RelationKey (relationKeyTemp oldKey) target
                 deps =
                     relationAllDeps session currentCatalog oldKey
@@ -204,7 +222,7 @@ renameRelationWith sid resolveFn eval from to placement =
                         `Set.union` relationObjectDeps session currentCatalog newKey
                         `Set.union` schemaPrefixDeps currentCatalog (relationKeyName newKey)
                 (catalog1, relation1) =
-                    moveRelationObjects placement sid oldKey newKey relation currentCatalog
+                    moveRelationObjects (renameIndexPlacement placement) sid oldKey newKey relation currentCatalog
                 relation2 = relation1 {relSchemaWrites = Set.insert sid (relSchemaWrites relation1)}
                 moveRowType = case (postgresRowTypeName session oldKey, postgresRowTypeName session newKey) of
                     (Just oldName, Just newName) -> renameTypeReferences oldName newName
@@ -223,10 +241,20 @@ renameRelationWith sid resolveFn eval from to placement =
                     (addTouches (relationTouchKeys newKey ++ relationTouchKeys oldKey) (addDeps deps current))
                         { evalCatalog = catalog2
                         }
-             in installInFreeSqliteSlot newKey current $
-                    if not (Set.null (relCreationFallbacks relation)) || shadowsTriggerOwner session currentCatalog oldKey
-                        then ambiguousMutation result
-                        else result
+             in if blocked relation oldKey newKey
+                    then
+                        addBarrier
+                            ( ScopedBarrier
+                                GlobalScope
+                                UnknownDDLBarrier
+                                (Just "cross-database move of a view or table with triggers")
+                            )
+                            current
+                    else
+                        installInFreeSqliteSlot newKey current $
+                            if not (Set.null (relCreationFallbacks relation)) || shadowsTriggerOwner session currentCatalog oldKey
+                                then ambiguousMutation result
+                                else result
 
 -- SQLite can rewrite the ON clause of a TEMP trigger installed on
 -- main.x when a later temp.x is renamed. We cannot assume that the
