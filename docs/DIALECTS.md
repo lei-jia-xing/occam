@@ -65,6 +65,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   broadening explicit GROUP BY. Plain collectors of identical scalar
   arguments do not need the scan order. See [SQLite's aggregate functions](https://sqlite.org/lang_aggfunc.html)
   and [DuckDB's aggregate functions](https://duckdb.org/docs/stable/sql/functions/aggregates).
+- **Tied simple sorts in SQLite and DuckDB**: an explicit sort can still
+  leave different projected values tied. For single-input queries with
+  simple projected columns and sort keys, retain scan order when the
+  keys leave a projected column uncovered by a name, alias, or ordinal.
+  This matters for pagination, first-row and materialization consumers,
+  and DuckDB DISTINCT ON. It does not infer a total order for other shapes.
+  See [SQLite SELECT](https://www.sqlite.org/lang_select.html#orderby)
+  and [DuckDB order preservation](https://duckdb.org/docs/stable/sql/dialect/order_preservation).
 - **Input history through CTEs**: when a read requires input history,
   follow the actual lexical CTE bindings to the query bodies visited in
   the same analysis. Preserve the conservative all-input fallback when a

@@ -711,7 +711,7 @@ visitQuery q = do
     when (nested == 0) $
         recordStars ctx (orderStars (ctxDialect ctx) q)
     unless (null (AST.queryLimitExpressions q)) $
-        recordUnorderedRows ctx q
+        recordRowChoiceInputs ctx q
     when (ctxDialect ctx `elem` [SQLite, DuckDB]) $
         recordScanOrderInputs (selectScanOrderInputs ctx q)
     traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
@@ -748,17 +748,22 @@ visitOrderObservingQuery ctx q = do
             && null (AST.queryLimitExpressions q)
             && not (singleCountProjection ctx q)
         )
-        $ recordUnorderedRows ctx q
+        $ recordRowChoiceInputs ctx q
 
-recordUnorderedRows :: AnalysisContext -> AST.Query -> VisitM ()
-recordUnorderedRows ctx q =
-    when (observesOrder && isNothing (AST.queryOrderBy q)) $
+recordRowChoiceInputs :: AnalysisContext -> AST.Query -> VisitM ()
+recordRowChoiceInputs ctx q =
+    when (observesOrder && (isNothing (AST.queryOrderBy q) || leavesPayload)) $
         recordScanOrderInputs [locSpan (AST.queryBody q)]
     where
         observesOrder = case ctxDialect ctx of
             SQLite -> True
             DuckDB -> not (plainLiteralRows q)
             _ -> False
+        leavesPayload = case locValue (AST.queryBody q) of
+            AST.QueryBodySelect sc -> check sc
+            AST.QueryBodyFrom sc -> check sc
+            _ -> False
+        check sc = simpleOrderLeavesPayload ctx sc (AST.queryOrderExpressions q)
 
 -- A page of identical literal rows observes cardinality, not row identity.
 -- QUALIFY, grouped output and predicates can also affect the row selection.
@@ -793,15 +798,15 @@ selectScanOrderInputs ctx query =
             _ -> []
             where
                 mark sc
-                    | unorderedDistinctOn sc || bareAggregate sc outputs || orderObservingCall sc outputs = [sp]
+                    | orderSensitiveDistinctOn sc || bareAggregate sc outputs || orderObservingCall sc outputs = [sp]
                     | otherwise = []
                     where
                         outputs = map (locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
-                unorderedDistinctOn sc
+                orderSensitiveDistinctOn sc
                     | dialect == DuckDB
-                    , not ordered
                     , AST.SelectDistinctOn _ <- AST.selectQuantifier sc =
                         not (plainLiteralSelect sc)
+                            && (not ordered || simpleOrderLeavesPayload ctx sc orderExprs)
                     | otherwise = False
                 bareAggregate sc outputs =
                     dialect == SQLite

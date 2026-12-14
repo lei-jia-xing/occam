@@ -785,6 +785,39 @@ checks =
             "WITH RECURSIVE x(ts,a) AS(SELECT ts,a FROM r UNION ALL SELECT ts,a FROM x WHERE FALSE) SELECT l.ts,x.a FROM l ASOF LEFT JOIN x ON l.ts>=x.ts ORDER BY l.ts,x.a;"
         check
             "WITH x AS(SELECT ts,a FROM r) SELECT l.ts,x.a,u.a FROM l ASOF LEFT JOIN x ON l.ts>=x.ts CROSS JOIN u ORDER BY l.ts,x.a,u.a;"
+    , testCase "Simple sorts can leave tied source rows with different payload" $ do
+        let check dialect body expected = do
+                let pk = if dialect == SQLite then "INTEGER" else "INT"
+                    stmts =
+                        [ "CREATE TABLE t(k " <> pk <> " PRIMARY KEY,g INT,a INT,spare INT);"
+                        , "INSERT INTO t VALUES(1,0,7,0),(2,0,8,0),(3,0,9,0);"
+                        , "UPDATE t SET k=20 WHERE k=1;"
+                        , "UPDATE t SET spare=99;"
+                        ]
+                            ++ body
+                graph <- analyzeParsed dialect (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show (dialect, body)) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload is still removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            materialized = "SELECT rowid,a FROM dst ORDER BY rowid;"
+        forM_ [SQLite, DuckDB] $ \dialect -> do
+            check dialect ["SELECT a FROM t ORDER BY g LIMIT 1;"] True
+            check dialect ["SELECT a FROM t ORDER BY g LIMIT 1 OFFSET 1;"] True
+            check dialect ["SELECT g,a FROM t ORDER BY 1 LIMIT 1;"] True
+            check dialect ["SELECT g,a FROM t ORDER BY 1,2 LIMIT 1;"] False
+            check dialect ["SELECT a AS visible FROM t ORDER BY visible LIMIT 1;"] False
+            check dialect ["SELECT a AS visible FROM t ORDER BY a LIMIT 1;"] False
+            check dialect ["SELECT a AS g,g AS payload FROM t ORDER BY g LIMIT 1;"] True
+            check dialect ["WITH v AS(SELECT g,a FROM t) SELECT a FROM v ORDER BY g LIMIT 1;"] True
+            check dialect ["CREATE TABLE dst AS SELECT a FROM t ORDER BY g;", materialized] True
+            check
+                dialect
+                ["CREATE TABLE dst(a INT);", "INSERT INTO dst SELECT a FROM t ORDER BY g;", materialized]
+                True
+        check SQLite ["SELECT (SELECT a FROM t ORDER BY g);"] True
+        check DuckDB ["SELECT DISTINCT ON(g) a FROM t ORDER BY g;"] True
+        check DuckDB ["SELECT DISTINCT ON(g) a FROM t ORDER BY g,a;"] False
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
