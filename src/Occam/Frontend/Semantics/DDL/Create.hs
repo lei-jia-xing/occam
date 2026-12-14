@@ -786,6 +786,7 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                         , Core.viewMaterialized = AST.createViewMaterialized cv
                         , Core.viewPopulation = population
                         , Core.viewDeferredSequenceEffects = deferredSequences
+                        , Core.viewDeferredTypes = if ctxDialect ctx == DuckDB then visitorTypeNames visitor else []
                         , Core.viewDuckDBTableSample = vsDuckDBTableSample visitor
                         , Core.viewColumns = cols
                         , Core.viewSources = sources

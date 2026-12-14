@@ -552,6 +552,57 @@ tests =
                     ++ later
                 )
                 >>= assertEqual "a sequence is not a row type" ([1 .. 3] ++ [5 .. 8])
+        , testCase "DuckDB stored casts rebind after type replacement and temporary shadowing" $ do
+            let check owner spelling mutation expected = do
+                    let sql =
+                            [ "CREATE TYPE q AS ENUM ('x','y');"
+                            , "CREATE "
+                                <> owner
+                                <> "VIEW v AS SELECT 'x'::"
+                                <> spelling
+                                <> " < 'y'::"
+                                <> spelling
+                                <> " AS before_y;"
+                            ]
+                                ++ mutation
+                                ++ ["SELECT before_y FROM v;"]
+                    (_, graph, deps, _) <- parseAndSlice DuckDB (BSC.unlines sql) (length sql)
+                    assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "read the effective enum at both bind points" expected (IntSet.toList deps)
+                shadow = ["CREATE TEMP TYPE q AS ENUM ('y','x');"]
+            forM_ ["", "TEMP "] $ \owner -> do
+                check owner "q" ["DROP TYPE q;", "CREATE TYPE q AS ENUM ('y','x');"] [1 .. 5]
+                check owner "q" shadow [1 .. 4]
+                check owner "q" ["CREATE TYPE other AS ENUM ('y','x');"] [1, 2, 4]
+            check "" "memory.main.q" shadow [1 .. 4]
+            check "TEMP " "memory.main.q" shadow [1, 2, 4]
+        , testCase "DuckDB nested temporary views inherit the enclosing schema for memory.q" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA b;"
+                        , "CREATE TYPE main.q AS ENUM ('x','y');"
+                        , "CREATE TYPE b.q AS ENUM ('y','x');"
+                        , "CREATE TEMP VIEW t AS SELECT 'x'::memory.q < 'y'::memory.q AS before_y;"
+                        , "CREATE VIEW b.v AS SELECT before_y FROM t;"
+                        , "SELECT before_y FROM b.v;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice DuckDB sql 6
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual "both the original and enclosing bindings survive" [1 .. 6] (IntSet.toList deps)
+        , testCase "DuckDB nested scans retain releases exposing the view-local enum" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SCHEMA a;"
+                        , "CREATE TYPE a.q AS ENUM ('x','y');"
+                        , "CREATE TEMP TYPE q AS ENUM ('y','x');"
+                        , "CREATE VIEW a.v AS SELECT 'x'::q < 'y'::q AS before_y;"
+                        , "CREATE VIEW w AS SELECT before_y FROM a.v;"
+                        , "DROP TYPE temp.q;"
+                        , "SELECT before_y FROM w;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice DuckDB sql 7
+            assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual "keep the hidden local type and intervening DROP" [1 .. 7] (IntSet.toList deps)
         , testCase "DuckDB bare types search the entire path before main" $ do
             let start =
                     [ "CREATE SCHEMA a;"

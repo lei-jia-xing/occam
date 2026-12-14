@@ -40,8 +40,10 @@ module Occam.Dependency.Query (
     viewSourceRequirements,
     fieldReadDeps,
     viewSourcesBound,
+    viewTypeDeps,
     storedViewSourceKeys,
     relationReadDeps,
+    relationReadDepsIn,
     relationWriteDeps,
     relationAllDeps,
     allForeignKeys,
@@ -107,6 +109,7 @@ import Occam.Dependency.Resolve (
     resolveViewSourceKeys,
     tableSchemaIndexKey,
     typeLookupPath,
+    viewTypeLookupPath,
  )
 import Occam.Dependency.State (
     Catalog (..),
@@ -425,6 +428,20 @@ typeNameDeps session catalog name =
 typeShadowDeps :: SessionState -> Catalog -> Name -> Name -> Set StatementId
 typeShadowDeps session catalog spelling key =
     foldMap (typeNameDeps session catalog) (takeWhile (/= key) (typeLookupPath session spelling))
+
+-- A recreated enum may have the same labels but a different ordering.
+-- Retain both the current definition and releases exposing that name.
+viewTypeDeps ::
+    SessionState -> Catalog -> Maybe RelationKey -> RelationKey -> [Name] -> Set StatementId
+viewTypeDeps session catalog enclosing owner = foldMap resolve
+    where
+        resolve spelling =
+            let path = viewTypeLookupPath session enclosing owner spelling
+                (prior, matches) = break (`Map.member` catalogTypes catalog) path
+                selected = case matches of
+                    key : _ -> typeDomainDeps session catalog (Set.singleton key) Set.empty
+                    [] -> Set.empty
+             in foldMap (typeNameDeps session catalog) prior `Set.union` selected
 
 -- | Statement IDs that defined, schema-wrote, or restored @key@.
 relationDefinitionDeps :: Catalog -> RelationKey -> Set StatementId
@@ -822,13 +839,26 @@ addViewColumns session catalog viewKey relation = foldl' addSourceCol
 -- | Transitive dependency edges for reading @key@ (including views and child partitions unless @only@).
 relationReadDeps ::
     SessionState -> Catalog -> RelationKey -> ReadMode -> [Ident] -> Bool -> Set StatementId
-relationReadDeps session catalog key mode columns only =
-    go Set.empty key mode initialCols
+relationReadDeps = relationReadDepsIn Nothing
+
+-- Pass the enclosing view separately from the recursion guard. Its
+-- schema can affect a nested cast even while the view is being created.
+relationReadDepsIn ::
+    Maybe RelationKey ->
+    SessionState ->
+    Catalog ->
+    RelationKey ->
+    ReadMode ->
+    [Ident] ->
+    Bool ->
+    Set StatementId
+relationReadDepsIn parent session catalog key mode columns only =
+    go parent Set.empty key mode initialCols
     where
         initialCols
             | null columns = Nothing
             | otherwise = Just (Set.fromList columns)
-        go seen current currentMode currentCols
+        go enclosing seen current currentMode currentCols
             | Set.member current seen = Set.empty
             | Just relation <- lookupRelation catalog current =
                 let seen' = Set.insert current seen
@@ -842,21 +872,24 @@ relationReadDeps session catalog key mode columns only =
                             `Set.union` statsDeps
                             `Set.union` relationTypeDomainDeps session catalog relation
                     dataDeps = readModeDataDeps session catalog current relation currentMode currentCols
-                    sourceDeps = viewReadDeps seen' current relation currentMode currentCols
+                    sourceDeps =
+                        viewTypeDeps session catalog enclosing current (relViewTypeNames relation)
+                            `Set.union` viewReadDeps enclosing seen' current relation currentMode currentCols
                     childDeps = childReadDeps seen' current currentMode currentCols
                  in base `Set.union` dataDeps `Set.union` sourceDeps `Set.union` childDeps
             | otherwise = Set.empty
         -- PostgreSQL schema binding does not evaluate an ordinary view.
-        viewReadDeps seen' viewKey relation currentMode currentCols
+        viewReadDeps enclosing seen' viewKey relation currentMode currentCols
             | relKind relation /= ViewRelation = Set.empty
             | otherwise =
                 Set.unions
-                    [ go seen' sourceKey sourceMode neededCols
+                    [ go scope seen' sourceKey sourceMode neededCols
                     | (sourceKey, neededCols) <-
                         Map.toList (viewSourceRequirements session catalog viewKey relation viewCols)
                     , Map.member sourceKey (catalogRelations catalog)
                     ]
             where
+                scope = if relationKeyTemp viewKey then enclosing else Just viewKey
                 sourceMode
                     | currentMode == ReadSchema && viewSourcesBound session (relKind relation) = ReadSchema
                     | currentMode == ReadPositionalInput = ReadPositionalInput
@@ -868,7 +901,8 @@ relationReadDeps session catalog key mode columns only =
         childReadDeps seen' current currentMode currentCols
             | only = Set.empty
             | otherwise =
-                Set.unions [go seen' child currentMode currentCols | child <- childrenOf session catalog current]
+                Set.unions
+                    [go Nothing seen' child currentMode currentCols | child <- childrenOf session catalog current]
 
 readModeDataDeps ::
     SessionState ->

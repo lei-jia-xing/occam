@@ -118,6 +118,7 @@ import Occam.Dependency.Query (
     typeShadowDeps,
     typeStateDeps,
     viewSourcesBound,
+    viewTypeDeps,
  )
 import Occam.Dependency.Resolve (
     CreationObject (..),
@@ -591,7 +592,11 @@ processDefineView sid definition =
                 | bindSources = fromMaybe [] boundConditions
                 | otherwise = viewConditionColumns definition
             existing = lookupRelation catalog key
-            evalReads = foldl' (processReadWith resolveSource) incoming (map definingRead (viewSources definition))
+            evalReads =
+                foldl'
+                    (processReadWith (Just key) resolveSource)
+                    incoming
+                    (map definingRead (viewSources definition))
             -- A stored reference must not be rebound to a different search path on use.
             ambiguousBinding readFact = case resolveSource session catalog (readSource readFact) of
                 _ : _ : _ -> True
@@ -625,6 +630,7 @@ processDefineView sid definition =
                             `Set.union` createReleaseDeps catalog key
                             `Set.union` relationObjectDeps session catalog key
                             `Set.union` creationSchemaDeps session catalog key viewRef
+                            `Set.union` viewTypeDeps session catalog Nothing key (viewDeferredTypes definition)
                         )
                         evalReads
                     )
@@ -639,6 +645,7 @@ processDefineView sid definition =
                     , relCreationFallbacks = creationFallbacks session catalog viewRef
                     , relViewPopulation = viewPopulation definition
                     , relDeferredSequenceEffects = viewDeferredSequenceEffects definition
+                    , relViewTypeNames = viewDeferredTypes definition
                     , relDuckDBTableSample = viewDuckDBTableSample definition
                     , relColumns = Set.fromList (viewColumns definition)
                     , relSources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)

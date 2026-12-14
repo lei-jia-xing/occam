@@ -29,6 +29,7 @@ module Occam.Dependency.Resolve (
     uncertainTypeOwner,
     qualifyTypeName,
     typeLookupPath,
+    viewTypeLookupPath,
     postgresDomainTarget,
     postgresRowTypeName,
     postgresRowOwner,
@@ -783,6 +784,28 @@ typeLookupPath session name
         postgresPath = case effectiveNamespacePrefix session of
             [] -> defaultObjectPath session
             prefix -> [Name prefix]
+
+-- Like table sources, a stored DuckDB cast drops its own catalog
+-- qualifier. A permanent view tries temp, its schema and main before
+-- the caller's path. A temporary view inherits an enclosing permanent
+-- view's schema even for catalog-only references to memory.
+viewTypeLookupPath :: SessionState -> Maybe RelationKey -> RelationKey -> Name -> [Name]
+viewTypeLookupPath session enclosing owner spelling
+    | inMemoryCatalog session =
+        case (scope, local) of
+            (Just (RelationKey False (Name [schema, _])), Name [part]) ->
+                local : Name [schema, part] : Name [Ident "main", part] : pathTail part
+            (Just (RelationKey False (Name [schema, _])), Name [Ident "memory", part])
+                | relationKeyTemp owner -> Name [schema, part] : pathTail part
+            _ -> typeLookupPath session local
+    | otherwise = typeLookupPath session spelling
+    where
+        scope = if relationKeyTemp owner then enclosing else Just owner
+        pathTail part = drop 1 (typeLookupPath session (Name [part]))
+        ownCatalog = if relationKeyTemp owner then Ident "temp" else Ident "memory"
+        local = case spelling of
+            Name (db : parts@(_ : _)) | db == ownCatalog -> Name parts
+            _ -> spelling
 
 -- Relations carry a temporary bit; the type namespace spells the
 -- temporary schema explicitly. Only a real PostgreSQL definition owns
