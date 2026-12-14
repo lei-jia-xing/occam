@@ -70,6 +70,7 @@ module Occam.Dependency.State (
 
     -- | Look up a relation by its canonical key.
     lookupRelation,
+    definedRelationKind,
     -- | Insert or replace a relation while maintaining derived catalog indexes.
     insertRelation,
     -- | Delete a relation entry and update its derived name/child indexes.

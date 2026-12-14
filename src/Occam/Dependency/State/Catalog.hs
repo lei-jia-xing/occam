@@ -34,6 +34,7 @@ module Occam.Dependency.State.Catalog (
     newRelation,
     -- Pure catalog operations
     lookupRelation,
+    definedRelationKind,
     insertRelation,
     deleteRelation,
     deleteIndex,
@@ -477,6 +478,13 @@ recordRelationNameEvent key event catalog
 
 lookupRelation :: Catalog -> RelationKey -> Maybe RelationState
 lookupRelation catalog key = Map.lookup key (catalogRelations catalog)
+
+-- | The kind of a relation with a known definition, not an external placeholder.
+definedRelationKind :: Catalog -> RelationKey -> Maybe RelationKind
+definedRelationKind catalog key = do
+    relation <- lookupRelation catalog key
+    _ <- relDefinition relation
+    pure (relKind relation)
 
 insertRelation :: RelationKey -> RelationState -> Catalog -> Catalog
 insertRelation key relation catalog =
