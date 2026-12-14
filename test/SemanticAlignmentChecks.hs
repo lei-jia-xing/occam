@@ -268,6 +268,64 @@ tests =
                         ]
             (_, graph, _, _) <- parseAndSlice PostgreSQL sql 4
             assertBool "an attribute can disappear without dropping its owner" (graphHasGlobalBarrier graph)
+        , testCase "PostgreSQL skipped schema binds types, domains and row shapes, not unrelated rows" $ do
+            forM_ ["missing", "\"$user\""] $ \first ->
+                forM_
+                    [ ("CREATE TYPE m AS ENUM ('z');", "SELECT 'z'::public.m;")
+                    , ("CREATE DOMAIN m AS INTEGER;", "SELECT 7::public.m;")
+                    , ("CREATE TABLE m(k INT);", "SELECT (ROW(42)::public.m).k;")
+                    , ("CREATE VIEW m AS SELECT 42 AS k;", "SELECT (ROW(42)::public.m).k;")
+                    ]
+                    $ \(definition, query) -> do
+                        let sql =
+                                BSC.unlines
+                                    ["SET search_path TO " <> first <> ",public;", definition, "CREATE TABLE spare(x INT);", query]
+                        (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+                        assertBool "unambiguous type read" (not (graphHasGlobalBarrier graph))
+                        assertEqual "retain only the defining object and path" [1, 2, 4] (IntSet.toList deps)
+        , testCase "PostgreSQL prior type candidates compete across enum, domain and row slots" $ do
+            forM_
+                [ ("CREATE TYPE m AS ENUM ('z');", "CREATE DOMAIN a.m AS INTEGER;", "SELECT 'z'::m;")
+                , ("CREATE DOMAIN m AS INTEGER;", "CREATE TABLE a.m(x INT);", "SELECT 7::m;")
+                , ("CREATE TABLE m(k INT);", "CREATE TYPE a.m AS ENUM ('z');", "SELECT (ROW(42)::m).k;")
+                ]
+                $ \(earlier, later, query) -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE SCHEMA a;"
+                                , "SET search_path TO missing,public;"
+                                , earlier
+                                , later
+                                , "SET search_path TO public,a;"
+                                , query
+                                ]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 6
+                    assertBool "read alternatives, do not fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "retain both possible definitions" [1 .. 6] (IntSet.toList deps)
+        , testCase "PostgreSQL type slots can be reused by a new row type or enum" $ do
+            forM_
+                [ ("CREATE TYPE m AS ENUM ('x');", "CREATE TABLE missing.m(k INT);", "SELECT (ROW(42)::missing.m).k;")
+                , ("CREATE TABLE m(k INT);", "CREATE TYPE missing.m AS ENUM ('x');", "SELECT (ROW(42)::public.m).k;")
+                ]
+                $ \(prior, later, query) -> do
+                    let sql = BSC.unlines ["SET search_path TO missing,public;", prior, "CREATE SCHEMA missing;", later, query]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
+                    assertBool "fence provisional cross-kind reuse" (graphHasGlobalBarrier graph)
+                    assertEqual "retain both physical objects" [1 .. 5] (IntSet.toList deps)
+        , testCase "PostgreSQL a provisional type release cannot erase an earlier cast" $ do
+            forM_ ["DROP TYPE public.m;", "ALTER TYPE public.m RENAME TO saved;"] $ \release -> do
+                let sql =
+                        BSC.unlines
+                            [ "SET search_path TO missing,public;"
+                            , "CREATE TYPE m AS ENUM ('x');"
+                            , "CREATE TABLE public.t AS SELECT 'x'::m::text AS k;"
+                            , release
+                            , "CREATE TYPE public.m AS ENUM ('y');"
+                            , "SELECT k, 'y'::public.m FROM public.t;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 6
+                assertBool "fence provisional release" (graphHasGlobalBarrier graph)
+                assertEqual "retain previous definition and release" [1 .. 6] (IntSet.toList deps)
         , testCase "PostgreSQL type path looks up enums and domains together" $ do
             let check sql expected = do
                     (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
@@ -288,6 +346,17 @@ tests =
                                    ]
                     check (copied ++ ["SELECT k, CAST('xyz' AS q) FROM public.observed;"]) [1 .. 8]
                     check (copied ++ ["SELECT k, CAST('xyz' AS public.q) FROM public.observed;"]) ([1 .. 6] ++ [8])
+        , testCase "PostgreSQL implicit pg_temp precedes unresolved user type schemas" $ do
+            let sql =
+                    BSC.unlines
+                        [ "SET search_path TO \"$user\",public;"
+                        , "CREATE TYPE m AS ENUM ('x');"
+                        , "CREATE TEMP TABLE m(k INT);"
+                        , "SELECT (ROW(42)::m).k;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 4
+            assertBool "exact temp row type" (not (graphHasGlobalBarrier graph))
+            assertEqual "skip the symbolic permanent owner" [1, 3, 4] (IntSet.toList deps)
         , testCase "PostgreSQL type path restores the pg_temp owner" $ do
             let check path spelling expected = do
                     let sql =

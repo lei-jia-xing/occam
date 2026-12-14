@@ -256,7 +256,10 @@ objectSchemaDeps session catalog name
 creationSchemaDeps :: SessionState -> Catalog -> RelationKey -> NameRef -> Set StatementId
 creationSchemaDeps session catalog key ref =
     objectSchemaDeps session catalog (relationKeyName key)
-        `Set.union` foldMap (\(Name parts) -> namespaceDeps catalog parts) (creationFallbacks session catalog ref)
+        `Set.union` fallbackSchemaDeps catalog (creationFallbacks session catalog ref)
+
+fallbackSchemaDeps :: Catalog -> Set Name -> Set StatementId
+fallbackSchemaDeps catalog = foldMap (\(Name parts) -> namespaceDeps catalog parts)
 
 -- | Canonical relation key for a table definition.
 definedTableKey :: SessionState -> TableDef -> RelationKey
@@ -1086,6 +1089,7 @@ processDefineType sid definition = do
         catalog = evalCatalog initial
         name = qualifyTypeName session (typeName definition) (typeTemporary definition)
         existing = Map.lookup name (catalogTypes catalog)
+        fallbacks = creationFallbacks session catalog (NameRef (typeName definition) (typeTemporary definition))
         (refDeps, depTypes, depDomains) =
             resolveTypeOrDomainDeps session catalog (typeReferencedTypes definition)
         depTouches =
@@ -1094,16 +1098,21 @@ processDefineType sid definition = do
         deps =
             maybe Set.empty typeStateDeps existing
                 `Set.union` typeNameDeps session catalog name
+                `Set.union` fallbackSchemaDeps catalog fallbacks
                 `Set.union` refDeps
                 `Set.union` objectSchemaDeps session catalog name
     modify' $ \eval ->
-        let eval1 = addTouches (typeTouchKeys name ++ depTouches) (addDeps deps eval)
+        let incoming =
+                if creationCollision session catalog (NameRef name False) False
+                    then ambiguousMutation eval
+                    else eval
+            eval1 = addTouches (typeTouchKeys name ++ depTouches) (addDeps deps incoming)
          in if typeIfNotExists definition && isJust existing
                 then eval1
                 else
                     modifyCatalog
                         ( #catalogTypes
-                            %~ Map.insert name (TypeState (Just sid) Set.empty Nothing depTypes depDomains Set.empty)
+                            %~ Map.insert name (TypeState (Just sid) Set.empty Nothing depTypes depDomains fallbacks Set.empty)
                         )
                         eval1
 
@@ -1115,6 +1124,7 @@ processDefineDomain sid definition =
             catalog = evalCatalog eval
             name = qualifyObjectName session (domainName definition)
             existing = Map.lookup name (catalogDomains catalog)
+            fallbacks = creationFallbacks session catalog (NameRef (domainName definition) False)
             (refDeps, depTypes, depDomains) =
                 resolveTypeOrDomainDeps
                     session
@@ -1126,14 +1136,18 @@ processDefineDomain sid definition =
             deps =
                 maybe Set.empty domainStateDeps existing
                     `Set.union` typeNameDeps session catalog name
+                    `Set.union` fallbackSchemaDeps catalog fallbacks
                     `Set.union` refDeps
                     `Set.union` objectSchemaDeps session catalog name
-         in eval
+         in ( if creationCollision session catalog (NameRef name False) False
+                then ambiguousMutation eval
+                else eval
+            )
                 & addDeps deps
                 & addTouches (domainTouchKeys name ++ depTouches)
                 & modifyCatalog
                     ( #catalogDomains
-                        %~ Map.insert name (DomainState (Just sid) Set.empty Nothing depTypes depDomains Set.empty)
+                        %~ Map.insert name (DomainState (Just sid) Set.empty Nothing depTypes depDomains fallbacks Set.empty)
                     )
 
 -- | Install an extended statistics object attached to its target relation.

@@ -23,6 +23,7 @@ module Occam.Dependency.Resolve (
     resolveTriggerKeys,
     resolveSchemaObjectName,
     resolveTypeKeys,
+    uncertainTypeOwner,
     qualifyTypeName,
     typeLookupPath,
     postgresDomainTarget,
@@ -38,7 +39,7 @@ module Occam.Dependency.Resolve (
 
 import Data.List (find, unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
     ConstraintRef (..),
@@ -55,6 +56,7 @@ import Occam.Dependency.State (
     Catalog (..),
     ConstraintIdentity (..),
     ConstraintKey (..),
+    DomainState (domainStateFallbacks),
     IndexKey (..),
     ObjectKey (..),
     RelationKey (..),
@@ -63,6 +65,7 @@ import Occam.Dependency.State (
     SequenceState (sequenceDefinition),
     SessionState (..),
     TriggerKey (..),
+    TypeState (typeStateFallbacks),
     configuredSearchPath,
     effectiveNamespacePrefix,
     effectiveSearchPath,
@@ -349,7 +352,8 @@ creationCollision :: SessionState -> Catalog -> NameRef -> Bool -> Bool
 creationCollision session catalog ref canUseExisting
     | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
     , Just part <- nameLast (nameRefName ref) =
-        any overlap (Map.findWithDefault Set.empty part (catalogRelationsByLast catalog))
+        any (uncertainTypeOwner catalog) (postgresRowTypeName session key)
+            || any overlap (Map.findWithDefault Set.empty part (catalogRelationsByLast catalog))
     | otherwise = False
     where
         key = relationFallbackKey session ref
@@ -674,6 +678,9 @@ qualifyTypeName session name temporary
 typeLookupPath :: SessionState -> Name -> [Name]
 typeLookupPath session name
     | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , Name [_, _] <- name =
+        [name]
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
     , Name [part] <- name
     , path@(_ : _) <- postgresPath =
         [Name (parts ++ [part]) | Name parts <- withTemporarySchema session path] ++ [name]
@@ -712,20 +719,74 @@ postgresRowOwner session catalog name
         Just key
     | otherwise = Nothing
 
+-- A mutation or key reuse must not silently release a provisional type.
+uncertainTypeOwner :: Catalog -> Name -> Bool
+uncertainTypeOwner catalog key =
+    maybe False (not . Set.null . typeStateFallbacks) (Map.lookup key (catalogTypes catalog))
+        || maybe False (not . Set.null . domainStateFallbacks) (Map.lookup key (catalogDomains catalog))
+
+-- PostgreSQL row types, explicitly named types and domains compete for
+-- the same slot. Consider provisional owners before the first exact hit.
+typeAlternatives :: SessionState -> Catalog -> Name -> [Name] -> [Name]
+typeAlternatives session catalog name prior
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
+    , Just part <- nameLast name
+    , not (Set.null missing) =
+        let possible :: Map.Map Name a -> (a -> Set.Set Name) -> [Name]
+            possible states fallbacks =
+                [ key
+                | (key, state) <- Map.toList states
+                , nameLast key == Just part
+                , not (Set.disjoint missing (fallbacks state))
+                ]
+            rows =
+                [ row
+                | key <- creationCandidates session catalog part (map (qualifiedKey session False) prior)
+                , Just row <- [postgresRowTypeName session key]
+                ]
+         in rows
+                ++ possible (catalogTypes catalog) typeStateFallbacks
+                ++ possible (catalogDomains catalog) domainStateFallbacks
+    | otherwise = []
+    where
+        missing = Set.fromList [Name [schema] | Name [schema, _] <- prior]
+
 resolveTypeKeys :: SessionState -> Catalog -> Name -> [Name]
 resolveTypeKeys session catalog name
     | path@(_ : _) <- typeLookupPath session name =
-        [ fromMaybe
-            (qualifyTypeName session name False)
-            ( find
-                ( \key ->
-                    Map.member key (catalogTypes catalog)
-                        || Map.member key (catalogDomains catalog)
-                        || isJust (postgresRowOwner session catalog key)
-                )
-                path
-            )
-        ]
+        let present key =
+                Map.member key (catalogTypes catalog)
+                    || Map.member key (catalogDomains catalog)
+                    || isJust (postgresRowOwner session catalog key)
+            (prior, matches) = break present path
+            alternatives = typeAlternatives session catalog name prior
+         in case (matches, alternatives) of
+                (key : _, _) -> key : filter (/= key) alternatives
+                ([], []) -> [qualifyTypeName session name False]
+                ([], _) -> alternatives
+-- A symbolic path is unresolved, not empty. Include possible row
+-- types as well as explicitly named types, respecting implicit pg_temp.
+resolveTypeKeys session catalog name@(Name [part])
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session =
+        let rows =
+                [ row
+                | -- The suffix index contains permanent owners only.
+                key <- RelationKey True name : resolveRelationWildcard catalog name
+                , Just row <- [postgresRowTypeName session key]
+                , isJust (postgresRowOwner session catalog row)
+                ]
+            matches =
+                resolveSchemaObjectName
+                    session
+                    (rows ++ Map.keys (catalogTypes catalog) ++ Map.keys (catalogDomains catalog))
+                    name
+         in case sessTempSchema session of
+                Just tmp
+                    | Core.SearchPathName (Name [tmp]) `notElem` configuredSearchPath session
+                    , let key = Name [tmp, part]
+                    , key `elem` matches ->
+                        [key]
+                _ -> matches
 resolveTypeKeys session catalog name@(Name parts) =
     case parts of
         [_]
@@ -736,8 +797,7 @@ resolveTypeKeys session catalog name@(Name parts) =
 
 resolveDomainKeys :: SessionState -> Catalog -> Name -> [Name]
 resolveDomainKeys session catalog name
-    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
-    , not (null (typeLookupPath session name)) =
+    | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session =
         resolveTypeKeys session catalog name
     | otherwise = resolveSchemaObjectName session (Map.keys (catalogDomains catalog)) name
 

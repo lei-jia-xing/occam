@@ -291,6 +291,7 @@ data TypeState = TypeState
     , typeStateRestoredBy :: !(Maybe StatementId)
     , typeStateDepTypes :: !(Set Name)
     , typeStateDepDomains :: !(Set Name)
+    , typeStateFallbacks :: !(Set Name)
     , typeStateDetached :: !(Set StatementId)
     -- ^ Releases required by DROP RESTRICT, not by ordinary type reads.
     }
@@ -303,6 +304,7 @@ data DomainState = DomainState
     , domainStateRestoredBy :: !(Maybe StatementId)
     , domainStateDepTypes :: !(Set Name)
     , domainStateDepDomains :: !(Set Name)
+    , domainStateFallbacks :: !(Set Name)
     , domainStateDetached :: !(Set StatementId)
     -- ^ Releases required by DROP RESTRICT, not by ordinary type reads.
     }
