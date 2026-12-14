@@ -305,6 +305,45 @@ checks =
         check "k AS x FROM t" "j AS x FROM t" ["ALTER TABLE t RENAME COLUMN k TO z;"] "DROP COLUMN z" True
         check "j AS x FROM t" "k AS x FROM u" [] "ALTER COLUMN k TYPE BIGINT" False
         check "k AS x FROM t" "j AS x FROM t" [] "DROP COLUMN k CASCADE" False
+    , testCase "PostgreSQL restrictive relation drops retain bound-view releases" $ do
+        let check stmt postdrop needsRelease = do
+                let sql =
+                        [ "CREATE TABLE t(k INT);"
+                        , "CREATE TABLE u(k INT);"
+                        , "CREATE SCHEMA vspace;"
+                        , "CREATE VIEW vspace.v AS SELECT COUNT(*) AS n FROM t;"
+                        , "CREATE TABLE history AS SELECT n FROM vspace.v;"
+                        , stmt
+                        , postdrop
+                        , "CREATE TABLE t(k INT);"
+                        , "SELECT history.n, t.k FROM history, t;"
+                        ]
+                graph <- analyze PostgreSQL (BSC.unlines sql)
+                let kept = backwardSliceFast (length sql) graph
+                assertEqual (show (stmt, postdrop, kept)) needsRelease (IntSet.member 6 kept)
+        check "CREATE OR REPLACE VIEW vspace.v AS SELECT COUNT(*) AS n FROM u;" "DROP TABLE t;" True
+        check "DROP SCHEMA vspace CASCADE;" "DROP TABLE t;" True
+        check
+            "CREATE OR REPLACE VIEW vspace.v AS SELECT COUNT(*) AS n FROM u;"
+            "DROP TABLE t CASCADE;"
+            False
+    , testCase "PostgreSQL replacing a view retains prior releases of its dependents" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE t(k INT, j INT);"
+                    , "CREATE VIEW v AS SELECT k FROM t;"
+                    , "CREATE VIEW w AS SELECT k FROM v;"
+                    , "CREATE TABLE old_data AS SELECT k FROM w;"
+                    , "DROP VIEW w;"
+                    , "CREATE OR REPLACE VIEW v AS SELECT j AS k FROM t;"
+                    , "CREATE TABLE new_data AS SELECT k FROM v;"
+                    , "DROP VIEW v;"
+                    , "CREATE VIEW v AS SELECT 17 AS k;"
+                    , "SELECT old_data.k, new_data.k, v.k FROM old_data, new_data, v;"
+                    ]
+        let kept = backwardSliceFast 10 graph
+        assertBool "replacement keeps the old view's dependency releases" (IntSet.member 5 kept)
     , testCase "PostgreSQL records a bound view release from a schema cascade" $ do
         graph <-
             analyze PostgreSQL $

@@ -7,7 +7,7 @@ module Occam.Dependency.Drop (
     markViewSourceRelease,
     dropOne,
     recordDroppedForeignKeys,
-    recordDroppedBoundViewColumns,
+    recordDroppedBoundViewBindings,
     removeRelationCascade,
     detachRelationTypes,
     SchemaContents (..),
@@ -72,7 +72,7 @@ import Occam.Dependency.Query (
     mayDisambiguateGeneratedName,
     ownedReleaseDeps,
     recordForeignKeyRemovals,
-    recordViewColumnReleases,
+    recordViewBindingReleases,
     relationAllDeps,
     relationConstraintDeps,
     relationTargetDeps,
@@ -222,15 +222,7 @@ markResolutionChange session sid dropped catalog =
                 || mayDisambiguateGeneratedName session catalog dropped generation =
                 CoupledName sid
             | otherwise = DropOnly sid
-        boundSources
-            | CoupledName _ <- release
-            , Just view <- lookupRelation catalog dropped
-            , viewSourcesBound session (relKind view) =
-                relSources view
-            | otherwise = Set.empty
         adjust key relation
-            | Set.member key boundSources =
-                relation {relDetachedDependents = Set.insert sid (relDetachedDependents relation)}
             | key /= dropped
             , nameLast droppedName == nameLast (relationKeyName key)
                 || nameSuffix droppedName (relationKeyName key)
@@ -257,7 +249,7 @@ dropOne sid mode object = do
         DropStatistics name -> dropStatistics name
         DropSchema name -> dropSchema sid mode name
     modify' (finishRemovedRelations sid mode (evalCatalog before))
-    modify' (recordDroppedBoundViewColumns sid (evalCatalog before))
+    modify' (recordDroppedBoundViewBindings sid (evalCatalog before))
     case mode of
         DropCascade -> modify' (recordDroppedForeignKeys sid (evalCatalog before))
         DropRestrict -> pure ()
@@ -347,13 +339,13 @@ hasSupport catalog columns owner
                 indexStateShape index == OpaqueIndex || Set.fromList (indexStateColumns index) == columns
             | otherwise = False
 
-{- | Record input-column releases for bound views removed by DROP
-or ALTER CASCADE. Resolve the old definition in the pre-change
-catalog, but annotate only surviving sources.
+{- | Record binding releases for views removed by DROP or ALTER CASCADE.
+Resolve the old definition in the pre-change catalog, but annotate only
+surviving sources.
 -}
-recordDroppedBoundViewColumns :: StatementId -> Catalog -> Eval -> Eval
-recordDroppedBoundViewColumns sid before eval
-    | Map.size previous <= Map.size remaining = eval
+recordDroppedBoundViewBindings :: StatementId -> Catalog -> Eval -> Eval
+recordDroppedBoundViewBindings sid before eval
+    | not (viewSourcesBound session ViewRelation) || Map.size previous <= Map.size remaining = eval
     | otherwise =
         eval {evalCatalog = Map.foldlWithKey' remember current (Map.difference previous remaining)}
     where
@@ -363,7 +355,7 @@ recordDroppedBoundViewColumns sid before eval
         session = evalSession eval
         remember catalog key relation
             | viewSourcesBound session (relKind relation) =
-                recordViewColumnReleases
+                recordViewBindingReleases
                     sid
                     (viewSourceRequirements session before key relation Nothing)
                     Map.empty

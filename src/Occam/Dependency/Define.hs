@@ -104,7 +104,7 @@ import Occam.Dependency.Query (
     namespaceDeps,
     ownedReleaseDeps,
     recordForeignKeyRemovals,
-    recordViewColumnReleases,
+    recordViewBindingReleases,
     relationAllDeps,
     relationObjectDeps,
     relationReadDeps,
@@ -664,18 +664,27 @@ processDefineView sid definition =
                 | Just DuckDBMain <- sessDefaultRelationSchema session = evalDeps evalReads
                 | otherwise = Set.empty
             occupant = relationSlotDeps session catalog key
-            installed = insertRelation key relation (clearRelationObjects key catalog)
+            install rel = insertRelation key rel (clearRelationObjects key catalog)
             afterReplacement
                 | viewOrReplace definition
                 , bindSources
                 , Just old <- existing
                 , viewSourcesBound session (relKind old) =
-                    recordViewColumnReleases
-                        sid
-                        (viewSourceRequirements session catalog key old Nothing)
-                        (viewSourceRequirements session installed key relation Nothing)
-                        installed
-                | otherwise = installed
+                    let
+                        -- Replacement changes the definition, not the view's identity.
+                        replacement =
+                            relation
+                                { relDetachedDependents = relDetachedDependents old
+                                , relDetachedColumnDeps = relDetachedColumnDeps old
+                                }
+                        replaced = install replacement
+                     in
+                        recordViewBindingReleases
+                            sid
+                            (viewSourceRequirements session catalog key old Nothing)
+                            (viewSourceRequirements session replaced key replacement Nothing)
+                            replaced
+                | otherwise = install relation
          in if viewIfNotExists definition && (isJust existing || not (Set.null occupant))
                 then addDeps occupant eval2
                 else
