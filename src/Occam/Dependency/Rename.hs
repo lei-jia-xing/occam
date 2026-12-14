@@ -37,7 +37,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (UnknownDDLBarrier),
     BarrierScope (GlobalScope),
-    DefaultRelationSchema (SQLiteMain),
+    DefaultRelationSchema (PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
     TriggerBody (..),
     TriggerEffect (..),
@@ -53,9 +53,12 @@ import Occam.Dependency.Barrier (relationTouchKeys, sequenceTouchKeys)
 import Occam.Dependency.Define (installInFreeSqliteSlot)
 import Occam.Dependency.Drop (markViewSourceRelease)
 import Occam.Dependency.Query (
+    childrenOf,
     duckDBIndexReleaseDeps,
     foreignKeyParentKeys,
+    reachableRelations,
     relationAllDeps,
+    relationAndAncestors,
     relationConstraintDeps,
     relationNameDeps,
     relationObjectDeps,
@@ -157,7 +160,7 @@ processRename sid eval (RenameRelation from to placement)
         catalog = evalCatalog eval
 processRename sid eval (RenamePermanentRelation from to placement) =
     renameRelationWith sid resolvePermanentRelationKeys eval from to placement
-processRename sid eval (RenameColumnOp table from to) =
+processRename sid eval (RenameColumnOp table from to only) =
     mutateResolved stepKey eval keys
     where
         session = evalSession eval
@@ -169,16 +172,55 @@ processRename sid eval (RenameColumnOp table from to) =
         stepKey current key =
             let currentCatalog = evalCatalog current
                 relation = fromMaybe (newRelation TableRelation) (lookupRelation currentCatalog key)
+                (group, uncertain) = columnRenameGroup session currentCatalog key from to only
                 deps =
                     relationAllDeps session currentCatalog key
                         `Set.union` duckDBIndexReleaseDeps session relation
                         `Set.union` relationTargetDeps session currentCatalog key table
-                        `Set.union` relationConstraintDeps currentCatalog relation
-                relation1 = renameRelationColumns from to sid relation
-                catalog1 = renameCatalogColumns sid session currentCatalog key renameColumn
-             in (addTouches (relationTouchKeys key) (addDeps deps current))
-                    { evalCatalog = insertRelation key relation1 catalog1
-                    }
+                        `Set.union` foldMap (foldMap (relationConstraintDeps currentCatalog) . lookupRelation currentCatalog) group
+                current1 = addTouches (foldMap relationTouchKeys group) (addDeps deps current)
+                renameOwn cat member =
+                    maybe
+                        cat
+                        (\rel -> insertRelation member (renameRelationColumns from to sid rel) cat)
+                        (lookupRelation cat member)
+                renamed =
+                    Set.foldl' renameOwn (renameCatalogColumns sid session currentCatalog group renameColumn) group
+             in if uncertain
+                    then
+                        addBarrier
+                            ( ScopedBarrier
+                                GlobalScope
+                                UnknownDDLBarrier
+                                (Just "blocked or unresolved PostgreSQL inherited column rename")
+                            )
+                            current1
+                    else current1 {evalCatalog = renamed}
+
+-- PostgreSQL renames an inherited column with its descendants, not
+-- with unrelated parents of a multiply inherited child. A blocked
+-- hierarchy mutation cannot be partially applied to our catalog.
+columnRenameGroup ::
+    SessionState -> Catalog -> RelationKey -> Ident -> Ident -> Bool -> (Set.Set RelationKey, Bool)
+columnRenameGroup session catalog root from to only
+    | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+    , Just rootRelation <- lookupRelation catalog root
+    , relKind rootRelation == TableRelation =
+        let group = reachableRelations (childrenOf session catalog) [root]
+            ancestors = relationAndAncestors session catalog parentLinks
+            effective member = foldMap declaredColumns (ancestors member)
+            outsideColumn member =
+                Set.member from (foldMap declaredColumns (ancestors member `Set.difference` group))
+            hierarchical = Set.size group > 1 || Set.size (ancestors root) > 1
+            badName member = Set.member to (effective member)
+         in ( group
+            , hierarchical
+                && ((only && Set.size group > 1) || any outsideColumn group || any badName group)
+            )
+    | otherwise = (Set.singleton root, False)
+    where
+        parentLinks rel = Set.union (relPartitionParents rel) (relInheritParents rel)
+        declaredColumns member = foldMap relColumns (lookupRelation catalog member)
 
 -- Qualified destinations still need catalog normalization (e.g.
 -- DuckDB memory.main.u). Only a bare, source-relative rename inherits.
@@ -276,7 +318,9 @@ shadowsTriggerOwner session catalog oldKey =
 renameRelationColumns :: Ident -> Ident -> StatementId -> RelationState -> RelationState
 renameRelationColumns from to sid relation =
     relation
-        { relColumns = Set.insert to (Set.delete from (relColumns relation))
+        { -- An inherited or query-defined column may be absent from this
+          -- collection. A rename must not make a partial shape look complete.
+          relColumns = Set.map renameIdent (relColumns relation)
         , relColumnWrites = renameColMap Set.union (relColumnWrites relation)
         , relOwnedSequenceColumns = Set.map renameIdent (relOwnedSequenceColumns relation)
         , relSequenceDefaults = renameColMap const (relSequenceDefaults relation)
@@ -308,8 +352,8 @@ renameRelationColumns from to sid relation =
             | otherwise = lineage
 
 renameCatalogColumns ::
-    StatementId -> SessionState -> Catalog -> RelationKey -> (Ident -> Ident) -> Catalog
-renameCatalogColumns sid session currentCatalog key renameColumn
+    StatementId -> SessionState -> Catalog -> Set.Set RelationKey -> (Ident -> Ident) -> Catalog
+renameCatalogColumns sid session currentCatalog group renameColumn
     | Map.null (catalogForeignKeys catalog1) = catalog1
     | otherwise = catalog1 {catalogForeignKeys = rebuildForeignKeys (catalogConstraints catalog1)}
     where
@@ -319,25 +363,25 @@ renameCatalogColumns sid session currentCatalog key renameColumn
                 , catalogIndexes = Map.map renameIndex (catalogIndexes currentCatalog)
                 , catalogStatistics = Map.map renameStatistics (catalogStatistics currentCatalog)
                 , catalogTriggers =
-                    rewriteTriggers sid (renameTriggerColumns session currentCatalog key renameColumn) currentCatalog
+                    rewriteTriggers sid (renameTriggerColumns session currentCatalog group renameColumn) currentCatalog
                 , catalogRelations =
                     Map.mapWithKey
-                        (renameSourceReadColumns session currentCatalog key renameColumn)
+                        (renameSourceReadColumns session currentCatalog group renameColumn)
                         (catalogRelations currentCatalog)
                 }
         renameConstraint state =
-            renameForeignKeyParentColumn session currentCatalog key renameColumn childRenamed
+            renameForeignKeyParentColumn session currentCatalog group renameColumn childRenamed
             where
                 childRenamed
-                    | constraintStateTable state == key =
+                    | Set.member (constraintStateTable state) group =
                         state {constraintValue = renameConstraintChildColumns renameColumn (constraintValue state)}
                     | otherwise = state
         renameIndex state
-            | indexStateTable state == Just key =
+            | maybe False (`Set.member` group) (indexStateTable state) =
                 state {indexStateColumns = map renameColumn (indexStateColumns state)}
             | otherwise = state
         renameStatistics state
-            | statsStateTable state == key =
+            | Set.member (statsStateTable state) group =
                 state {statsStateColumns = map renameColumn (statsStateColumns state)}
             | otherwise = state
 
@@ -571,14 +615,14 @@ updatePartitionParents session resolutionCatalog oldKey newKey catalog =
 renameSourceReadColumns ::
     SessionState ->
     Catalog ->
-    RelationKey ->
+    Set.Set RelationKey ->
     (Ident -> Ident) ->
     RelationKey ->
     RelationState ->
     RelationState
 renameSourceReadColumns session _ _ _ _ relation
     | keepsViewNames session relation = relation
-renameSourceReadColumns session catalog key rename viewKey relation =
+renameSourceReadColumns session catalog group rename viewKey relation =
     relation
         { relSourceReads = map renameRead (relSourceReads relation)
         , relColumnLineage = map renameLineage (relColumnLineage relation)
@@ -586,7 +630,7 @@ renameSourceReadColumns session catalog key rename viewKey relation =
         , relFieldCandidates = map renameSourceCol (relFieldCandidates relation)
         }
     where
-        resolvesToKey ref = key `elem` renameSourceKeys session catalog viewKey relation ref
+        resolvesToKey = any (`Set.member` group) . renameSourceKeys session catalog viewKey relation
         renameSourceCol sc
             | resolvesToKey (sourceColumnRelation sc) =
                 sc {sourceColumnName = rename (sourceColumnName sc)}
@@ -615,21 +659,22 @@ renameTriggerReadsAndBody renameRead renameEvent state =
 renameTriggerColumns ::
     SessionState ->
     Catalog ->
-    RelationKey ->
+    Set.Set RelationKey ->
     (Ident -> Ident) ->
     TriggerState ->
     TriggerState
-renameTriggerColumns session catalog key rename state =
+renameTriggerColumns session catalog group rename state =
     renameTriggerReadsAndBody renameRead renameEvent stateWithEvents
     where
         stateWithEvents
-            | triggerStateTable state == Just key =
+            | maybe False (`Set.member` group) (triggerStateTable state) =
                 state {triggerStateEvents = map renameHeader (triggerStateEvents state)}
             | otherwise = state
         renameHeader (TriggerUpdate columns) = TriggerUpdate (map rename columns)
         renameHeader other = other
-        resolvesToKey reference =
-            resolveRelationKeys session catalog reference == [key]
+        resolvesToKey reference = case resolveRelationKeys session catalog reference of
+            [key] -> Set.member key group
+            _ -> False
         renameRead readFact
             | resolvesToKey (readSource readFact) =
                 readFact {readColumns = map rename (readColumns readFact)}
@@ -709,13 +754,15 @@ rewriteTriggers sid apply catalog =
 renameForeignKeyParentColumn ::
     SessionState ->
     Catalog ->
-    RelationKey ->
+    Set.Set RelationKey ->
     (Ident -> Ident) ->
     ConstraintState ->
     ConstraintState
-renameForeignKeyParentColumn session catalog key rename state
+renameForeignKeyParentColumn session catalog group rename state
     | ForeignKeyConstraint foreignKey <- constraintValue state
-    , key `elem` foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey =
+    , any
+        (`Set.member` group)
+        (foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey) =
         let fk' = foreignKey {foreignKeyParentColumns = map rename (foreignKeyParentColumns foreignKey)}
          in state {constraintValue = ForeignKeyConstraint fk'}
     | otherwise = state

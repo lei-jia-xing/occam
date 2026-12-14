@@ -220,14 +220,16 @@ alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
                                 addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts ++ barriers)
                             }
                     | otherwise = appendFactBarriers barriers baseFacts
-                inheritedTypes
-                    | ctxDialect ctx == PostgreSQL && not (AST.alterOnly stmt) = map inheritedColumnType ops
-                    | otherwise = ops
-             in appendFactOps (alterOp ++ inheritedTypes) finalFacts
+             in appendFactOps (alterOp ++ map applyTableScope ops) finalFacts
     where
-        inheritedColumnType (Core.ReadTypeOp ref)
-            | isJust (Core.typeRefColumn ref) = Core.ReadTypeOp ref {Core.typeRefIncludeInherited = True}
-        inheritedColumnType op = op
+        applyTableScope (Core.ReadTypeOp ref)
+            | ctxDialect ctx == PostgreSQL
+            , not (AST.alterOnly stmt)
+            , isJust (Core.typeRefColumn ref) =
+                Core.ReadTypeOp ref {Core.typeRefIncludeInherited = True}
+        applyTableScope (Core.RenameOp (Core.RenameColumnOp ref old new _)) =
+            Core.RenameOp (Core.RenameColumnOp ref old new (AST.alterOnly stmt))
+        applyTableScope op = op
         isMutation = \case
             AST.AlterUpdate {} -> True
             AST.AlterDelete {} -> True
@@ -341,6 +343,7 @@ alterViewRenameColumnFacts ctx stmt oldPart newPart =
                         table
                         (canonicalIdent ctx IdentColumn oldPart)
                         (canonicalIdent ctx IdentColumn newPart)
+                        False
                     )
                 )
 
@@ -378,6 +381,7 @@ alterChange ctx visitor table actionSpan action =
                         table
                         (canonicalIdent ctx IdentColumn oldPart)
                         (canonicalIdent ctx IdentColumn newPart)
+                        False
                     )
                 ]
             , []
@@ -416,7 +420,7 @@ alterChange ctx visitor table actionSpan action =
             let oldName = canonicalIdent ctx IdentColumn oldPart
                 newName = canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef))
                 renameOps =
-                    [ Core.RenameOp (Core.RenameColumnOp table oldName newName)
+                    [ Core.RenameOp (Core.RenameColumnOp table oldName newName False)
                     | oldName /= newName
                     ]
                 typeOps = columnDefinitionTypeRefs ctx table cdef
