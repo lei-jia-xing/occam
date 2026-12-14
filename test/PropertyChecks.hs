@@ -13,6 +13,7 @@ import Occam.Core (
     ColumnDefault (NoColumnDefault),
     ConflictAction (..),
     DataWrite (..),
+    DmlOutput (..),
     Ident (..),
     Name (..),
     NameRef (..),
@@ -87,6 +88,7 @@ factOp fact =
                     , dataWriteUnqualifiedColumns = []
                     , dataWriteReads = []
                     , dataWriteOnly = False
+                    , dataWriteOutput = NoDmlOutput
                     }
         ReadTableFact name ->
             ReadOp

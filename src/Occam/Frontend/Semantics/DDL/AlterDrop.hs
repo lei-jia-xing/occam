@@ -503,6 +503,7 @@ alterChange ctx visitor table actionSpan action =
                         , Core.dataWriteUnqualifiedColumns = writtenCols
                         , Core.dataWriteReads = readFacts
                         , Core.dataWriteOnly = False
+                        , Core.dataWriteOutput = Core.NoDmlOutput
                         }
              in ([], Core.WriteDataOp dw : typeOps, [])
         AST.AlterDelete _ _ ->
@@ -516,6 +517,7 @@ alterChange ctx visitor table actionSpan action =
                         , Core.dataWriteUnqualifiedColumns = []
                         , Core.dataWriteReads = readFacts
                         , Core.dataWriteOnly = False
+                        , Core.dataWriteOutput = Core.NoDmlOutput
                         }
              in ([], Core.WriteDataOp dw : typeOps, [])
         _ -> unknownAlter

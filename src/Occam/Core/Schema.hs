@@ -63,6 +63,7 @@ module Occam.Core.Schema (
     mergeArmColumns,
     WriteKind (..),
     DataWrite (..),
+    DmlOutput (..),
     SequenceWrite (..),
     ColumnAlteration (..),
     AlterChange (..),
@@ -600,6 +601,10 @@ usesDeclaredConflicts (InsertWrite action) = action `elem` [ConflictError, Confl
 usesDeclaredConflicts (UpdateWrite scope) = scope `elem` [UpdateAllRows, UpdateFilteredRows]
 usesDeclaredConflicts _ = False
 
+-- | Whether a write requests a row result through RETURNING.
+data DmlOutput = NoDmlOutput | DmlReturning
+    deriving (Eq, Show)
+
 -- | Full DML write fact including target relation, written columns, and embedded read facts.
 data DataWrite = DataWrite
     { dataWriteTarget :: !NameRef
@@ -609,6 +614,7 @@ data DataWrite = DataWrite
     , dataWriteReads :: ![ReadFact]
     , dataWriteOnly :: !Bool
     -- ^ PostgreSQL @ONLY@ on the target: skip routing into children.
+    , dataWriteOutput :: !DmlOutput
     }
     deriving (Eq, Show)
 

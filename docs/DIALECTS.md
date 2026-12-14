@@ -68,7 +68,8 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   unchanged. Unordered LIMIT/OFFSET reads keep those writes, using the
   indexes at the time of the UPDATE. DuckDB binds multi-column CHECK
   inputs as implicit self-assignments, which can touch an indexed column
-  even when the written SET list does not. A relevant earlier DROP can
+  even when the written SET list does not. RETURNING adds the entire
+  row to the same binding, even when returning a literal. A relevant earlier DROP can
   change that behavior; temporary tables can also keep a dropped index's
   update behavior. This does not assume unrelated scalar payload writes move
   rows, and does not model rewrite rules for unindexed composite types.
