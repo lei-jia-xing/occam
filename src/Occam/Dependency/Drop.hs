@@ -65,6 +65,7 @@ import Occam.Dependency.Barrier (
  )
 import Occam.Dependency.Query (
     allForeignKeys,
+    childrenOf,
     detachedKeyDeps,
     detachedRelationDeps,
     domainStateAllDeps,
@@ -72,6 +73,7 @@ import Occam.Dependency.Query (
     foreignKeyParentKeys,
     mayDisambiguateGeneratedName,
     ownedReleaseDeps,
+    partitionChildrenOf,
     recordForeignKeyRemovals,
     recordViewBindingReleases,
     relationAllDeps,
@@ -155,10 +157,25 @@ import Occam.Dependency.State.Catalog (recordDetachedColumnDeps)
 import Occam.Dependency.Write (applyParentActions)
 import Optics.Core ((%~), (&))
 
--- | Apply a DROP operation to each object in source order.
+{- | Apply a DROP operation to each object in source order. PostgreSQL
+checks a multi-target hierarchy drop atomically, not one subtree at a time.
+-}
 processDrop :: StatementId -> DropOp -> State Eval ()
-processDrop sid dropOp =
-    Foldable.traverse_ dropTarget (dropObjects dropOp)
+processDrop sid dropOp = do
+    eval <- get
+    let session = evalSession eval
+        catalog = evalCatalog eval
+        objects = dropObjects dropOp
+        roots =
+            [ key
+            | DropRelation ref _ <- objects
+            , key <- resolveRelationKeys session catalog ref
+            ]
+    if viewSourcesBound session ViewRelation
+        && length objects > 1
+        && not (all (null . childrenOf session catalog) roots)
+        then modify' ambiguousMutation
+        else Foldable.traverse_ dropTarget objects
     where
         dropTarget (DropRelation reference TableRelation)
             | dropImplicitDelete dropOp = dropSqliteTable sid reference
@@ -217,12 +234,7 @@ markResolutionChange session sid dropped catalog =
     where
         released = releaseRelationObjectNames session sid dropped catalog
         droppedName = relationKeyName dropped
-        release
-            | Just generation <- lookupRelation catalog dropped >>= relDefinition
-            , Set.member generation (catalogCopiedDeps catalog)
-                || mayDisambiguateGeneratedName session catalog dropped generation =
-                CoupledName sid
-            | otherwise = DropOnly sid
+        release = relationReleaseEvent session sid catalog dropped
         adjust key relation
             | key /= dropped
             , nameLast droppedName == nameLast (relationKeyName key)
@@ -230,6 +242,14 @@ markResolutionChange session sid dropped catalog =
                 || nameSuffix (relationKeyName key) droppedName =
                 relation {relSchemaWrites = Set.insert sid (relSchemaWrites relation)}
             | otherwise = markViewSourceRelease sid session catalog dropped key relation
+
+relationReleaseEvent :: SessionState -> StatementId -> Catalog -> RelationKey -> RelationNameEvent
+relationReleaseEvent session sid catalog key
+    | Just generation <- lookupRelation catalog key >>= relDefinition
+    , Set.member generation (catalogCopiedDeps catalog)
+        || mayDisambiguateGeneratedName session catalog key generation =
+        CoupledName sid
+    | otherwise = DropOnly sid
 
 -- | Apply one resolved DROP object, respecting its dependency mode.
 dropOne :: StatementId -> DropMode -> DropObject -> State Eval ()
@@ -381,8 +401,24 @@ finishRemovedRelations sid mode before after
                 surviving = Foldable.foldl' (\cat parent -> modifyRelation parent mark cat) (evalCatalog current) affected
                 detached = detachRelationTypes session sid relation Nothing surviving
                 released = recordForeignKeyRemovals session sid key before detached
-                catalog = releaseRowType session sid key released
-                done = current {evalCatalog = catalog}
+                rowReleased = releaseRowType session sid key released
+                -- A snapshot can keep an index of an indirectly removed table.
+                capturedIndexes =
+                    [ OwnedIndex index
+                    | index <- Set.toList (relIndexes relation)
+                    , Just definition <- [Map.lookup index (catalogIndexes before) >>= indexDefinition]
+                    , Set.member definition (catalogCopiedDeps before)
+                    ]
+                -- An implicitly removed table or view also frees its named slot.
+                named
+                    | Just PostgreSQLPublic <- sessDefaultRelationSchema session =
+                        Foldable.foldl'
+                            (flip (releaseNamedObject session sid))
+                            (recordRelationNameEvent key (relationReleaseEvent session sid before key) rowReleased)
+                            capturedIndexes
+                    | otherwise = rowReleased
+                (catalog, prior) = releaseGeneratedObjects session sid key before named
+                done = addDeps prior (current {evalCatalog = catalog})
              in case postgresRowTypeName session key of
                     Just name
                         | hasTypeDependents name catalog ->
@@ -414,31 +450,34 @@ dropRelation sid mode reference = do
             | Just rel <- lookupRelation catalog key
             , not (Set.null (relCreationFallbacks rel)) ->
                 modify' ambiguousMutation
-            | Just rowType <- postgresRowTypeName session key
-            , possibleTypeDrop
-                session
-                (catalog {catalogRelations = Map.delete key (catalogRelations catalog)})
-                [rowType] ->
-                modify' ambiguousMutation
         [key] ->
-            modify' $ \current ->
-                let currentCatalog = evalCatalog current
-                    relation = fromMaybe (newRelation TableRelation) (lookupRelation currentCatalog key)
-                    -- PostgreSQL CASCADE removes incoming keys itself;
-                    -- DuckDB and InnoDB still require the detach.
-                    releases
-                        | mode == DropCascade, Just PostgreSQLPublic <- sessDefaultRelationSchema session = Set.empty
-                        | otherwise = detachedRelationDeps relation
-                    deps =
-                        relationAllDeps session currentCatalog key
-                            `Set.union` relationTargetDeps session currentCatalog key reference
-                            `Set.union` relationConstraintDeps currentCatalog relation
-                            `Set.union` releases
-                    dropped = removeRelationCascade session mode key (markResolutionChange session sid key currentCatalog)
-                    (removed, prior) = releaseGeneratedObjects session sid key currentCatalog dropped
-                 in (addTouches (relationTouchKeys key) (addDeps (deps `Set.union` prior) current))
-                        { evalCatalog = removed
-                        }
+            let group = relationDropGroup session mode catalog [key]
+                rowTypes = mapMaybe (postgresRowTypeName session) (Set.toList group)
+                allowed = relationDropAllowed session mode group catalog
+                blockedHierarchy =
+                    not allowed && viewSourcesBound session ViewRelation && not (null (childrenOf session catalog key))
+             in if possibleTypeDrop session catalog group rowTypes || blockedHierarchy
+                    then modify' ambiguousMutation
+                    else modify' $ \current ->
+                        let currentCatalog = evalCatalog current
+                            relation = fromMaybe (newRelation TableRelation) (lookupRelation currentCatalog key)
+                            -- PostgreSQL CASCADE removes incoming keys itself;
+                            -- DuckDB and InnoDB still require the detach.
+                            releases
+                                | mode == DropCascade, Just PostgreSQLPublic <- sessDefaultRelationSchema session = Set.empty
+                                | otherwise = detachedRelationDeps relation
+                            deps =
+                                relationAllDeps session currentCatalog key
+                                    `Set.union` relationTargetDeps session currentCatalog key reference
+                                    `Set.union` relationConstraintDeps currentCatalog relation
+                                    `Set.union` releases
+                            dropped
+                                | allowed =
+                                    removeRelationGroup session mode group (markResolutionChange session sid key currentCatalog)
+                                | otherwise = currentCatalog
+                         in (addTouches (relationTouchKeys key) (addDeps deps current))
+                                { evalCatalog = dropped
+                                }
 
 -- SQLite performs an implicit delete with FK checks enabled. The dropped
 -- table's own triggers are removed first; triggers on cascaded children can
@@ -722,9 +761,9 @@ data TypeLikeDropSpec = TypeLikeDropSpec
 
 -- A possible dependency neither proves RESTRICT must fail nor tells
 -- us which table CASCADE would affect. Only guard a matching mutation.
-possibleTypeDrop :: SessionState -> Catalog -> [Name] -> Bool
-possibleTypeDrop session catalog names =
-    not (null names) && any mightBind (catalogRelations catalog)
+possibleTypeDrop :: SessionState -> Catalog -> Set RelationKey -> [Name] -> Bool
+possibleTypeDrop session catalog removed names =
+    not (null names) && any mightBind (Map.withoutKeys (catalogRelations catalog) removed)
     where
         keys = Set.fromList names
         mightBind relation =
@@ -737,7 +776,9 @@ dropTypeLike sid mode spec = do
     let keys = typeLikeResolve spec (evalSession initial) (evalCatalog initial)
     case keys of
         _ | any (uncertainTypeOwner (evalCatalog initial)) keys -> modify' ambiguousMutation
-        _ | possibleTypeDrop (evalSession initial) (evalCatalog initial) keys -> modify' ambiguousMutation
+        _
+            | possibleTypeDrop (evalSession initial) (evalCatalog initial) Set.empty keys ->
+                modify' ambiguousMutation
         _ : _ : _ -> modify' ambiguousMutation
         _ -> Foldable.traverse_ (modify' . dropEntry) keys
     where
@@ -1005,19 +1046,16 @@ dropSchema sid mode name =
                 | mode == DropRestrict, emptySchema = schemaVacancyDeps catalog key
                 | otherwise = Set.empty
             eval1 = addTouches (schemaTouchKeys key) (addDeps (deps `Set.union` prerequisites) eval)
+            dropping
+                | viewSourcesBound session ViewRelation =
+                    relationDropGroup session DropCascade catalog (contentsRelations contents)
+                | otherwise = Set.empty
             typeCandidates =
                 contentsTypes contents
                     ++ contentsDomains contents
-                    ++ mapMaybe (postgresRowTypeName session) (contentsRelations contents)
-            possibleSurvivors
-                | viewSourcesBound session ViewRelation =
-                    catalog
-                        { catalogRelations =
-                            Map.withoutKeys (catalogRelations catalog) (Set.fromList (contentsRelations contents))
-                        }
-                | otherwise = catalog
+                    ++ mapMaybe (postgresRowTypeName session) (Set.toList dropping)
             uncertain
-                | mode == DropCascade, possibleTypeDrop session possibleSurvivors typeCandidates = True
+                | mode == DropCascade, possibleTypeDrop session catalog dropping typeCandidates = True
                 | otherwise =
                     sessDefaultRelationSchema session == Just PostgreSQLPublic && provisionalSchema catalog key contents
          in if uncertain
@@ -1063,34 +1101,60 @@ schemaVacancyDeps catalog schema =
                ]
         )
 
--- | Remove a relation and dependent objects, retaining them when RESTRICT rejects the drop.
-removeRelationCascade :: SessionState -> DropMode -> RelationKey -> Catalog -> Catalog
-removeRelationCascade session mode = go Set.empty
+{- | PostgreSQL partitions are owned by the parent. Inheritance links
+and bound views only follow the parent under CASCADE.
+-}
+relationDropGroup :: SessionState -> DropMode -> Catalog -> [RelationKey] -> Set RelationKey
+relationDropGroup session mode catalog roots =
+    visit Set.empty (filter (`Map.member` catalogRelations catalog) roots)
     where
-        go seen currentKey catalog
-            | Set.member currentKey seen = catalog
-            | DropRestrict <- mode
-            , not (null dependentViews) || not (null foreignKeys) =
-                -- The server rejects the drop while dependents exist.
-                catalog
-            | DropRestrict <- mode =
-                clearRelationObjects currentKey catalog
-            | otherwise =
-                let catalog1 = Foldable.foldl' (flip (go seen')) catalog dependentViews
-                    catalog2 = Foldable.foldl' (flip deleteConstraint) catalog1 foreignKeys
-                 in clearRelationObjects currentKey catalog2
-            where
-                seen' = Set.insert currentKey seen
-                dependentViews
-                    | viewSourcesBound session ViewRelation = dependentViewKeys session catalog currentKey
-                    | otherwise = []
-                -- With FOREIGN_KEY_CHECKS=0 InnoDB permits dropping the
-                -- parent, but the child still owns its key. A compatible
-                -- replacement is subject to it when checks resume, even
-                -- if the DROP was spelled CASCADE.
-                foreignKeys
-                    | not (sessForeignKeyChecks session) = []
-                    | otherwise = dependentForeignKeys session catalog currentKey
+        visit seen [] = seen
+        visit seen (key : rest)
+            | Set.member key seen = visit seen rest
+            | otherwise = visit (Set.insert key seen) (destinations key ++ rest)
+        destinations key
+            | not (viewSourcesBound session ViewRelation) = []
+            | mode == DropRestrict = partitionChildrenOf session catalog key
+            | otherwise = childrenOf session catalog key ++ dependentViewKeys session catalog key
+
+relationDropAllowed :: SessionState -> DropMode -> Set RelationKey -> Catalog -> Bool
+relationDropAllowed session mode group catalog =
+    mode == DropCascade || not (any blocked group)
+    where
+        blocked key =
+            ( viewSourcesBound session ViewRelation
+                && any outside (childrenOf session catalog key ++ dependentViewKeys session catalog key)
+            )
+                || any outsideConstraint (enabledForeignKeyDependents session catalog key)
+        outside = (`Set.notMember` group)
+        outsideConstraint key = maybe True (outside . constraintStateTable) (Map.lookup key (catalogConstraints catalog))
+
+-- | Remove a relation and dependent objects atomically within its known drop group.
+removeRelationCascade :: SessionState -> DropMode -> RelationKey -> Catalog -> Catalog
+removeRelationCascade session mode key catalog
+    | relationDropAllowed session mode group catalog = removeRelationGroup session mode group catalog
+    | otherwise = catalog
+    where
+        group = relationDropGroup session mode catalog [key]
+
+removeRelationGroup :: SessionState -> DropMode -> Set RelationKey -> Catalog -> Catalog
+removeRelationGroup session mode group catalog =
+    Set.foldl' (flip clearRelationObjects) withoutKeys group
+    where
+        withoutKeys
+            | mode == DropCascade =
+                Foldable.foldl'
+                    (flip deleteConstraint)
+                    catalog
+                    (foldMap (enabledForeignKeyDependents session catalog) group)
+            | otherwise = catalog
+
+-- With FOREIGN_KEY_CHECKS=0 InnoDB permits dropping the parent, but a
+-- surviving child still owns the key and can check the replacement later.
+enabledForeignKeyDependents :: SessionState -> Catalog -> RelationKey -> [ConstraintKey]
+enabledForeignKeyDependents session catalog key
+    | sessForeignKeyChecks session = dependentForeignKeys session catalog key
+    | otherwise = []
 
 dependentViewKeys :: SessionState -> Catalog -> RelationKey -> [RelationKey]
 dependentViewKeys session catalog currentKey =
