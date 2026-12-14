@@ -660,7 +660,7 @@ duckDBUpdateOrderImpact ::
 duckDBUpdateOrderImpact session catalog key relation kind columns output
     | Just DuckDBMain <- sessDefaultRelationSchema session
     , not (null writes) =
-        (releases, isUpdate && (any affected liveInputs || tempRetainedIndex))
+        (releases, isUpdate && (any affected liveInputs || tempRetainedIndex || typeReinsertsRows))
     | otherwise = (Set.empty, False)
     where
         writes = case kind of
@@ -701,6 +701,9 @@ duckDBUpdateOrderImpact session catalog key relation kind columns output
                     (relDetachedColumnDeps relation)
                 )
         tempRetainedIndex = relationKeyTemp key && not (Set.null releases)
+        typeReinsertsRows =
+            not (Set.null (relReinsertOnUpdate relation))
+                && affected (Just (relReinsertOnUpdate relation))
         liveInputs =
             mapMaybe constraintInputs constraints
                 ++ [ indexInputs (indexStateShape index) (indexStateColumns index)

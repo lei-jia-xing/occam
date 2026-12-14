@@ -11,6 +11,7 @@ import Occam.Core (
     CatalogOp (..),
     ColumnDef (..),
     ColumnDefault (NoColumnDefault),
+    ColumnStorageUpdate (..),
     ConflictAction (..),
     DataWrite (..),
     DmlOutput (..),
@@ -66,7 +67,8 @@ factOp fact =
                     { tableName = Name [Ident name]
                     , tableTemporary = False
                     , tableRollbackPolicy = RollbackDefinitionAndRows
-                    , tableColumns = [ColumnDef (Ident "id") False NoColumnDefault False [] []]
+                    , tableColumns =
+                        [ColumnDef (Ident "id") False NoColumnDefault False [] [] UnspecifiedColumnStorageUpdate]
                     , tableConstraints = []
                     , tableSources = []
                     , tableFromQuery = False

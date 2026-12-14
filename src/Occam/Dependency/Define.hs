@@ -188,6 +188,7 @@ import Occam.Dependency.State (
     newRelation,
     recordCopiedInputs,
     recordExternalInputs,
+    setColumnStorageUpdate,
  )
 import Occam.Dependency.Write (processRead, processReadWith)
 import Optics.Core ((%~), (&))
@@ -305,7 +306,7 @@ expression reads them only when the assignment asks for the default.
 -}
 installColumnInputs :: StatementId -> RelationState -> ColumnDef -> RelationState
 installColumnInputs sid relation column =
-    relation
+    (setColumnStorageUpdate (columnName column) (columnStorageUpdate column) relation)
         { relGeneratedInputs = install (columnGenerated column) (relGeneratedInputs relation)
         , relDefaultInputs = install (not (columnGenerated column)) (relDefaultInputs relation)
         , relOwnedSequenceColumns =

@@ -134,6 +134,7 @@ import Occam.Dependency.State (
     nameLast,
     newRelation,
     recordExternalInputs,
+    setColumnStorageUpdate,
  )
 
 -- Constraint columns
@@ -435,7 +436,7 @@ schemaChangeDescendants session catalog key only changes
         propagation DropColumn {} = InheritedChange
         propagation (AlterColumn _ _ _ _ effect) = case effect of
             ChangeColumnNullability -> InheritedChange
-            ReplaceColumnType -> InheritedChange
+            ReplaceColumnType _ -> InheritedChange
             ReplaceColumnDefault -> InheritedChange
             _ -> LocalChange
         propagation _ = LocalChange
@@ -466,7 +467,7 @@ uncertainInheritedColumnChange session catalog key relation only descendants = \
         | otherwise ->
             any (childEffects col) descendants
                 || (hasPartitions && ownsClonedObjects (effects key relation col))
-    AlterColumn col _ _ _ ReplaceColumnType
+    AlterColumn col _ _ _ (ReplaceColumnType _)
         | only -> hasChildren
         | otherwise ->
             any (\child -> hasBoundViews col child || childUsesGenerated col child) descendants
@@ -553,7 +554,7 @@ columnReleasePrerequisites session relation changes
             _ -> []
         postgresColumns = \case
             DropColumn column False -> [column]
-            AlterColumn column _ _ _ ReplaceColumnType -> [column]
+            AlterColumn column _ _ _ (ReplaceColumnType _) -> [column]
             _ -> []
 
 {- | Alterations for which DuckDB may require earlier index releases.
@@ -562,7 +563,7 @@ Plain additions and default changes do not need them.
 needsIndexRelease :: AlterChange -> Bool
 needsIndexRelease = \case
     DropColumn {} -> True
-    AlterColumn _ _ _ _ ReplaceColumnType -> True
+    AlterColumn _ _ _ _ (ReplaceColumnType _) -> True
     AlterColumn _ _ _ _ ChangeColumnNullability -> True
     AddConstraint (PrimaryKeyConstraint {}) -> True
     AddConstraint (UniqueConstraint {}) -> True
@@ -823,6 +824,7 @@ applyDropColumn session key (catalog, relation) column cascade =
         relation1 =
             relation
                 { relColumns = Set.delete column (relColumns relation)
+                , relReinsertOnUpdate = Set.delete column (relReinsertOnUpdate relation)
                 , relColumnWrites = Map.delete column (relColumnWrites relation)
                 , relGeneratedInputs = Map.delete column (relGeneratedInputs relation)
                 , relDefaultInputs = Map.delete column (relDefaultInputs relation)
@@ -879,7 +881,7 @@ keyReleaseDeps session catalog key relation changes
     where
         columnDeps column = detachedKeyDeps relation (Set.member column)
         affected (DropColumn column False) = columnDeps column
-        affected (AlterColumn column _ _ _ ReplaceColumnType) = columnDeps column
+        affected (AlterColumn column _ _ _ (ReplaceColumnType _)) = columnDeps column
         affected (DropConstraint name DropRestrict _)
             | Just state <- Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog)
             , Just (_, columns) <- constraintDropTarget state =
@@ -1032,7 +1034,7 @@ applyAlterColumn sid (catalog, relation) column refs effect =
     (catalog, updated {relColumns = Set.insert column (relColumns relation)})
     where
         updated = case effect of
-            ReplaceColumnType -> withoutType
+            ReplaceColumnType storage -> setColumnStorageUpdate column storage withoutType
             ReplaceColumnDefinition definition -> installColumnInputs sid withoutType definition
             AddColumnIdentity ->
                 relation

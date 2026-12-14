@@ -12,6 +12,7 @@ module Occam.Dependency.State.Catalog (
     OwnedKey (..),
     recordOwnedRelease,
     recordDetachedColumnDeps,
+    setColumnStorageUpdate,
     SequenceKey (..),
     AllocationOwner (..),
     isTableCounter,
@@ -64,6 +65,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import GHC.Generics (Generic)
 import Occam.Core.Schema (
+    ColumnStorageUpdate (..),
     Constraint (..),
     DeleteScope,
     ForeignKey,
@@ -115,6 +117,15 @@ data OwnedKey
     | OwnedType !Name
     | OwnedRowType !Name
     deriving (Eq, Ord, Show)
+
+-- | Keep the known storage-rewrite inputs of the current table generation.
+setColumnStorageUpdate :: Ident -> ColumnStorageUpdate -> RelationState -> RelationState
+setColumnStorageUpdate column storage relation =
+    relation {relReinsertOnUpdate = change column (relReinsertOnUpdate relation)}
+    where
+        change = case storage of
+            ReinsertOnColumnUpdate -> Set.insert
+            UnspecifiedColumnStorageUpdate -> Set.delete
 
 recordDetachedColumnDeps :: StatementId -> Maybe (Set Ident) -> RelationState -> RelationState
 recordDetachedColumnDeps sid inputs relation
@@ -200,6 +211,7 @@ data RelationState = RelationState
     -- ^ Dependencies of binding the stored DuckDB query, including nested sources.
     , relDuckDBTableSample :: !Bool
     , relColumns :: !(Set Ident)
+    , relReinsertOnUpdate :: !(Set Ident)
     , relSqliteRowLayout :: !(Maybe SqliteRowLayout)
     , relOpaqueLike :: !Bool
     -- ^ LIKE copied metadata not represented by the catalog model.
@@ -424,6 +436,7 @@ newRelation kind =
         , relViewBindDeps = Set.empty
         , relDuckDBTableSample = False
         , relColumns = Set.empty
+        , relReinsertOnUpdate = Set.empty
         , relSqliteRowLayout = Nothing
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty

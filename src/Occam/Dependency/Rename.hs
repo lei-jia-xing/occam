@@ -321,6 +321,7 @@ renameRelationColumns from to sid relation =
         { -- An inherited or query-defined column may be absent from this
           -- collection. A rename must not make a partial shape look complete.
           relColumns = Set.map renameIdent (relColumns relation)
+        , relReinsertOnUpdate = Set.map renameIdent (relReinsertOnUpdate relation)
         , relColumnWrites = renameColMap Set.union (relColumnWrites relation)
         , relOwnedSequenceColumns = Set.map renameIdent (relOwnedSequenceColumns relation)
         , relSequenceDefaults = renameColMap const (relSequenceDefaults relation)

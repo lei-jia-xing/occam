@@ -37,6 +37,7 @@ import Occam.Core (
     ColumnAlteration (SetColumnStatistics),
     ColumnDef (..),
     ColumnDefault (NoColumnDefault),
+    ColumnStorageUpdate (..),
     ConflictAction (..),
     Constraint (..),
     ConstraintValidity (..),
@@ -507,6 +508,49 @@ checks =
             ]
             4
             True
+    , testCase "DuckDB declared non-in-place types can move unindexed rows" $ do
+        let check setup move expected = do
+                let stmts = setup ++ [move, "SELECT a FROM t LIMIT 1;", "SELECT a FROM t ORDER BY a LIMIT 1;"]
+                    n = length setup
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let deps root = backwardSlice (StatementId root) graph
+                assertEqual (show setup) expected (has (StatementId (n + 1)) (deps (n + 2)))
+                assertBool
+                    "an explicit sort does not need the move"
+                    (not (has (StatementId (n + 1)) (deps (n + 3))))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check
+            ["CREATE TABLE t(a INT,b INT[]);", "INSERT INTO t VALUES(7,[1]),(8,[2]);"]
+            "UPDATE t SET b=[3,4] WHERE a=7;"
+            True
+        check
+            [ "CREATE TABLE t(a INT,b STRUCT(x INT[],y INT));"
+            , "INSERT INTO t VALUES(7,{'x':[1],'y':0}),(8,{'x':[2],'y':0});"
+            ]
+            "UPDATE t SET b={'x':[3,4],'y':1} WHERE a=7;"
+            True
+        check
+            [ "CREATE TABLE t(a INT,b STRUCT(x INT,y INT));"
+            , "INSERT INTO t VALUES(7,{'x':1,'y':0}),(8,{'x':2,'y':0});"
+            ]
+            "UPDATE t SET b={'x':3,'y':1} WHERE a=7;"
+            False
+        check
+            [ "CREATE TABLE t(a INT);"
+            , "INSERT INTO t VALUES(7),(8);"
+            , "ALTER TABLE t ADD COLUMN b INT[] DEFAULT [1];"
+            , "ALTER TABLE t RENAME COLUMN b TO payload;"
+            ]
+            "UPDATE t SET payload=[3] WHERE a=7;"
+            True
+        check
+            [ "CREATE TABLE t(a INT,b INT[]);"
+            , "INSERT INTO t VALUES(7,[1]),(8,[2]);"
+            , "ALTER TABLE t DROP COLUMN b;"
+            , "ALTER TABLE t ADD COLUMN b INT DEFAULT 0;"
+            ]
+            "UPDATE t SET b=42 WHERE a=7;"
+            False
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines
@@ -1332,7 +1376,7 @@ checks =
                     (objectName ["t"])
                     False
                     RollbackDefinitionAndRows
-                    [ColumnDef (Ident "id") False NoColumnDefault False [] []]
+                    [ColumnDef (Ident "id") False NoColumnDefault False [] [] UnspecifiedColumnStorageUpdate]
                     []
                     []
                     False

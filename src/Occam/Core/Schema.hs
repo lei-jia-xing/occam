@@ -21,6 +21,7 @@ module Occam.Core.Schema (
     ReferentialAction (..),
     OnCommitAction (..),
     ColumnDef (..),
+    ColumnStorageUpdate (..),
     ColumnDefault (..),
     TableDef (..),
     SqliteRowLayout (..),
@@ -218,6 +219,12 @@ later allocations even when the affected rows no longer exist.
 data ColumnDefault = NoColumnDefault | ValueDefault | OwnedSequenceDefault | AutoIncrementDefault
     deriving (Eq, Show)
 
+-- | A directly known storage restriction, not an inference about unknown types.
+data ColumnStorageUpdate
+    = UnspecifiedColumnStorageUpdate
+    | ReinsertOnColumnUpdate
+    deriving (Eq, Show)
+
 -- | Normalized column metadata tracked inside the catalog.
 data ColumnDef = ColumnDef
     { columnName :: !Ident
@@ -230,6 +237,7 @@ data ColumnDef = ColumnDef
     column, a row-dependent DEFAULT expression.
     -}
     , columnReferences :: ![ForeignKey]
+    , columnStorageUpdate :: !ColumnStorageUpdate
     }
     deriving (Eq, Show)
 
@@ -627,7 +635,7 @@ data SequenceWrite = SequenceWrite
 
 -- | Which parts of the column definition an ALTER replaces.
 data ColumnAlteration
-    = ReplaceColumnType
+    = ReplaceColumnType !ColumnStorageUpdate
     | ReplaceColumnDefault
     | ChangeColumnNullability
     | AddColumnIdentity

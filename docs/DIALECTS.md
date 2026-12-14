@@ -71,8 +71,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   even when the written SET list does not. RETURNING adds the entire
   row to the same binding, even when returning a literal. A relevant earlier DROP can
   change that behavior; temporary tables can also keep a dropped index's
-  update behavior. This does not assume unrelated scalar payload writes move
-  rows, and does not model rewrite rules for unindexed composite types.
+  update behavior. Directly declared list, array, map, union and variant
+  columns also reinsert rows on update, including when one of those types
+  is nested in a STRUCT. A scalar-only STRUCT does not. This does not
+  infer storage behavior from type aliases or inferred CTAS columns.
   See [DuckDB index constraints](https://duckdb.org/docs/sql/indexes)
   and [the UPDATE binder](https://github.com/duckdb/duckdb/blob/v2.0.1/src/catalog/catalog_entry/table_catalog_entry.cpp#L277-L316).
   Unordered inputs to CREATE TABLE AS and INSERT SELECT also use this

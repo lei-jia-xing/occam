@@ -48,7 +48,7 @@ import Occam.Frontend.Semantics.Facts (
     defineOrBarrier,
     replaceFactBarriers,
  )
-import Occam.Frontend.Semantics.Pure (dedupPreserve, typeNameCoreRefs)
+import Occam.Frontend.Semantics.Pure (declaredColumnStorageUpdate, dedupPreserve, typeNameCoreRefs)
 import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
@@ -417,7 +417,7 @@ alterChange ctx visitor table actionSpan action =
                 refs = alterOpColumns ctx colAct
                 typeOps = alterOpTypeOps ctx table col colAct
                 effect = case colAct of
-                    AST.AlterType _ _ -> Core.ReplaceColumnType
+                    AST.AlterType (L _ ty) _ -> Core.ReplaceColumnType (declaredColumnStorageUpdate ctx (Just ty))
                     AST.AlterSetNotNull -> Core.ChangeColumnNullability
                     AST.AlterDropNotNull -> Core.ChangeColumnNullability
                     AST.AlterSetStatistics target -> Core.SetColumnStatistics target
