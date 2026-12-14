@@ -102,6 +102,7 @@ import Occam.Dependency.Resolve (
     resolveTypeKeys,
     resolveViewSourceKeys,
     tableSequenceOwner,
+    uncertainIndexDrop,
     uncertainTypeOwner,
  )
 import Occam.Dependency.State (
@@ -462,9 +463,15 @@ rememberIndexDrop sid checksRows rel
 
 dropIndex :: StatementId -> IndexRef -> State Eval ()
 dropIndex sid reference = do
+    eval <- get
+    if uncertainIndexDrop (evalSession eval) (evalCatalog eval) reference
+        then modify' ambiguousMutation
+        else dropKnownIndex sid reference eval
+
+dropKnownIndex :: StatementId -> IndexRef -> Eval -> State Eval ()
+dropKnownIndex sid reference eval = do
     -- A prior release can be what exposed this index to DROP. The
     -- earlier namesake may still be needed by a write before that release.
-    eval <- get
     let prior = evalCatalog eval
         path = indexLookupPath (evalSession eval) reference
         releases =

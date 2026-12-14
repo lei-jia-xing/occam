@@ -409,6 +409,56 @@ tests =
                     (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) 5
                     assertBool "no false cross-namespace collision" (not (graphHasGlobalBarrier graph))
                     assertEqual "retain sequence and scalar type" [1 .. 5] (IntSet.toList deps)
+        , testCase "PostgreSQL DROP INDEX keeps a unique-key release across a skipped schema" $ do
+            let start =
+                    [ "SET search_path=missing,public;"
+                    , "CREATE TABLE t(k int);"
+                    , "CREATE UNIQUE INDEX ix ON t(k);"
+                    , "INSERT INTO t VALUES(1);"
+                    ]
+            forM_
+                [ ["DROP INDEX public.ix;"]
+                , ["SET search_path=public;", "DROP INDEX ix;"]
+                , ["DROP INDEX IF EXISTS public.ix;"]
+                ]
+                $ \release -> do
+                    let sql = start ++ release ++ ["INSERT INTO t VALUES(1);", "SELECT k FROM t;"]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool "uncertain release" (graphHasGlobalBarrier graph)
+                    assertEqual "keep the release and both one-row writes" [1 .. length sql] (IntSet.toList deps)
+        , testCase "PostgreSQL a later schema cannot steal a provisional unique index" $ do
+            let sql =
+                    BSC.unlines
+                        [ "SET search_path=missing,public;"
+                        , "CREATE TABLE t(k int);"
+                        , "CREATE UNIQUE INDEX ix ON t(k);"
+                        , "CREATE SCHEMA missing;"
+                        , "CREATE TABLE missing.u(k int);"
+                        , "CREATE INDEX ix ON missing.u(k);"
+                        , "INSERT INTO t VALUES(1),(1) ON CONFLICT DO NOTHING;"
+                        , "SELECT k FROM t;"
+                        ]
+            (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 8
+            assertBool "provisional index reuse" (graphHasGlobalBarrier graph)
+            assertEqual "keep both physical indexes" [1 .. 8] (IntSet.toList deps)
+        , testCase "PostgreSQL exact index owners precede later possible aliases" $ do
+            forM_ ["DROP INDEX b.ix;", "DROP INDEX ix;"] $ \release -> do
+                let sql =
+                        BSC.unlines
+                            [ "SET search_path=missing,public;"
+                            , "CREATE TABLE t(k int);"
+                            , "CREATE UNIQUE INDEX ix ON t(k);"
+                            , "CREATE SCHEMA b;"
+                            , "CREATE TABLE b.u(k int);"
+                            , "CREATE UNIQUE INDEX ix ON b.u(k);"
+                            , "SET search_path=b,public;"
+                            , release
+                            , "INSERT INTO b.u VALUES(1),(1);"
+                            , "SELECT k FROM b.u;"
+                            ]
+                (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 10
+                assertBool "exact release" (not (graphHasGlobalBarrier graph))
+                assertBool "keep only the selected table's index" (IntSet.member 8 deps && IntSet.notMember 3 deps)
         , testCase "PostgreSQL type path looks up enums and domains together" $ do
             let check sql expected = do
                     (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
