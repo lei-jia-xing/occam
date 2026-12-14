@@ -25,7 +25,7 @@ import Occam.Core (
     WriteKind (..),
     nameText,
  )
-import Occam.Dependency (cascadeWrites)
+import Occam.Dependency (cascadeWrites, graphHasGlobalBarrier)
 import Occam.Parser (
     ParseOptions (..),
     ParsedSQL (..),
@@ -326,6 +326,63 @@ checks =
                 check dialect kind "CREATE TABLE history AS SELECT 1 AS x;" False
             )
             [(PostgreSQL, "VIEW"), (DuckDB, "VIEW"), (DuckDB, "TABLE")]
+    , testCase "PostgreSQL retains type releases from view casts before reusing a type name" $ do
+        let check def cast release dropType reuse out = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ def
+                            , "CREATE VIEW v AS SELECT " <> cast <> " AS x;"
+                            , "CREATE TABLE history AS SELECT x FROM v;"
+                            , release
+                            , dropType
+                            , reuse
+                            , "SELECT history.x, " <> out <> " FROM history;"
+                            ]
+                assertBool (show (def, release)) (IntSet.member 4 (backwardSliceFast 7 graph))
+                assertBool "known release does not fence the later drop" (not (graphHasGlobalBarrier graph))
+        check
+            "CREATE TYPE e AS ENUM ('a', 'b');"
+            "('a'::e)::TEXT"
+            "CREATE OR REPLACE VIEW v AS SELECT 'b'::TEXT AS x;"
+            "DROP TYPE e;"
+            "CREATE TYPE e AS ENUM ('b', 'a');"
+            "'a'::e < 'b'::e"
+        check
+            "CREATE DOMAIN e AS INT CHECK (VALUE > 0);"
+            "(42::e)::INT"
+            "DROP VIEW v;"
+            "DROP DOMAIN e;"
+            "CREATE DOMAIN e AS INT CHECK (VALUE > 3);"
+            "70::e"
+    , testCase "PostgreSQL view row-type casts keep a row owner release" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE e(k INT);"
+                    , "CREATE VIEW v AS SELECT (ROW(42)::e).k AS x;"
+                    , "CREATE TABLE history AS SELECT x FROM v;"
+                    , "CREATE OR REPLACE VIEW v AS SELECT 17 AS x;"
+                    , "DROP TABLE e CASCADE;"
+                    , "CREATE TABLE e(k INT);"
+                    , "SELECT history.x, e.k FROM history, e;"
+                    ]
+        assertBool "the older history can keep the first e" (IntSet.member 5 (backwardSliceFast 7 graph))
+        assertBool "known replacement clears possible row-type binding" (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL possible view cast bindings fence only matching drops" $ do
+        let check name expected = do
+                graph <-
+                    analyze PostgreSQL $
+                        BSC.unlines
+                            [ "CREATE TYPE e AS ENUM ('a');"
+                            , "CREATE TYPE unrelated AS ENUM ('b');"
+                            , "CREATE VIEW v AS SELECT ('a'::e)::TEXT AS x;"
+                            , "DROP TYPE " <> name <> " CASCADE;"
+                            , "SELECT 42;"
+                            ]
+                assertEqual "only a matching cast candidate may fence" expected (graphHasGlobalBarrier graph)
+        check "e" True
+        check "unrelated" False
     , testCase "PostgreSQL restrictive relation drops retain bound-view releases" $ do
         let check stmt postdrop needsRelease = do
                 let sql =

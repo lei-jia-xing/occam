@@ -279,7 +279,8 @@ alterViewQueryFacts ctx visitor stmt query baseFacts =
                         , Core.viewMaterialized = False
                         , Core.viewPopulation = Nothing
                         , Core.viewDeferredSequenceEffects = False
-                        , Core.viewDeferredTypes = if ctxDialect ctx == DuckDB then visitorTypeNames visitor else []
+                        , Core.viewTypeReferences =
+                            if ctxDialect ctx `elem` [DuckDB, PostgreSQL] then visitorTypeNames visitor else []
                         , Core.viewDuckDBTableSample = vsDuckDBTableSample visitor
                         , Core.viewColumns = cols
                         , Core.viewSources = sources

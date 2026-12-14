@@ -915,15 +915,15 @@ replaceNameInSet oldKey newKey s
     | Set.member oldKey s = Set.insert newKey (Set.delete oldKey s)
     | otherwise = s
 
-renameTypeKeyInCatalog :: Name -> Name -> TypeState -> Catalog -> Catalog
-renameTypeKeyInCatalog oldKey newKey newState catalog =
-    let renamed = renameTypeReferences oldKey newKey catalog
+renameTypeKeyInCatalog :: SessionState -> Name -> Name -> TypeState -> Catalog -> Catalog
+renameTypeKeyInCatalog session oldKey newKey newState catalog =
+    let renamed = renameTypeReferences session oldKey newKey catalog
      in renamed {catalogTypes = Map.insert newKey newState (Map.delete oldKey (catalogTypes renamed))}
 
 -- Relations and explicit types both own names in PostgreSQL's type
 -- namespace. Stored column and nested-type references follow renames.
-renameTypeReferences :: Name -> Name -> Catalog -> Catalog
-renameTypeReferences oldKey newKey catalog =
+renameTypeReferences :: SessionState -> Name -> Name -> Catalog -> Catalog
+renameTypeReferences session oldKey newKey catalog =
     catalog
         { catalogTypes = Map.map fixType (catalogTypes catalog)
         , catalogDomains = Map.map fixDomain (catalogDomains catalog)
@@ -936,10 +936,16 @@ renameTypeReferences oldKey newKey catalog =
             rel
                 { relTableTypes = replaceNameInSet oldKey newKey (relTableTypes rel)
                 , relColumnTypes = Map.map (replaceNameInSet oldKey newKey) (relColumnTypes rel)
+                , relPossibleTypes = renameViewTypeCandidates session oldKey newKey rel
                 }
 
-renameDomainKeyInCatalog :: Name -> Name -> DomainState -> Catalog -> Catalog
-renameDomainKeyInCatalog oldKey newKey newState catalog =
+renameViewTypeCandidates :: SessionState -> Name -> Name -> RelationState -> Set Name
+renameViewTypeCandidates session oldKey newKey rel
+    | viewSourcesBound session (relKind rel) = replaceNameInSet oldKey newKey (relPossibleTypes rel)
+    | otherwise = relPossibleTypes rel
+
+renameDomainKeyInCatalog :: SessionState -> Name -> Name -> DomainState -> Catalog -> Catalog
+renameDomainKeyInCatalog session oldKey newKey newState catalog =
     catalog
         { catalogTypes = Map.map fixType (catalogTypes catalog)
         , catalogDomains =
@@ -956,6 +962,7 @@ renameDomainKeyInCatalog oldKey newKey newState catalog =
             rel
                 { relTableDomains = replaceNameInSet oldKey newKey (relTableDomains rel)
                 , relColumnDomains = Map.map (replaceNameInSet oldKey newKey) (relColumnDomains rel)
+                , relPossibleTypes = renameViewTypeCandidates session oldKey newKey rel
                 }
 
 -- | Apply metadata updates and dependency tracking for @ALTER TYPE@.
@@ -1018,7 +1025,7 @@ processAlterType sid op = do
                             session
                             sid
                             (OwnedType oldKey)
-                            (renameTypeKeyInCatalog oldKey newKey updatedState cat)
+                            (renameTypeKeyInCatalog session oldKey newKey updatedState cat)
                     Nothing -> cat {catalogTypes = Map.insert oldKey updatedState (catalogTypes cat)}
             modify' $
                 addTouches (targetTouches ++ extraTouches)
@@ -1073,7 +1080,7 @@ processAlterDomain sid op = do
                             session
                             sid
                             (OwnedType oldKey)
-                            (renameDomainKeyInCatalog oldKey newKey updatedState cat)
+                            (renameDomainKeyInCatalog session oldKey newKey updatedState cat)
                     Nothing -> cat {catalogDomains = Map.insert oldKey updatedState (catalogDomains cat)}
             modify' $
                 addTouches (targetTouches ++ extraTouches)

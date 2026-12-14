@@ -685,7 +685,13 @@ relationStatisticsDeps catalog relation =
         ]
 
 relationTypeDomainDeps :: SessionState -> Catalog -> RelationState -> Set StatementId
-relationTypeDomainDeps session catalog relation = uncurry (typeDomainDeps session catalog) (relationTypeNames relation)
+relationTypeDomainDeps session catalog relation =
+    let (types, domains) = relationTypeNames relation
+        (possibleDomains, possibleTypes)
+            | viewSourcesBound session (relKind relation) =
+                Set.partition (`Map.member` catalogDomains catalog) (relPossibleTypes relation)
+            | otherwise = (Set.empty, Set.empty)
+     in typeDomainDeps session catalog (Set.union types possibleTypes) (Set.union domains possibleDomains)
 
 relationTypeNames :: RelationState -> (Set Name, Set Name)
 relationTypeNames relation = (typeNames, domainNames)
