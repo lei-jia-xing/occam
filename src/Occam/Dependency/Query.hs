@@ -28,6 +28,7 @@ module Occam.Dependency.Query (
     referencedParentColumns,
     relationIndexDeps,
     duckDBIndexReleaseDeps,
+    duckDBUpdateOrderImpact,
     relationStatisticsDeps,
     relationTypeDomainDeps,
     postgresBoundTypeCandidates,
@@ -85,6 +86,7 @@ import Occam.Core.Schema (
     IndexSchemaPlacement (..),
     IndexShape (..),
     InlineIndexKind (..),
+    MergeArm (..),
     Name (..),
     NameRef (..),
     ReadFact (..),
@@ -640,6 +642,64 @@ duckDBIndexReleaseDeps session relation
         relDroppedCheckingIndexes relation `Set.union` relDroppedOtherIndexes relation
     | otherwise = Set.empty
 
+{- | DuckDB can replace a row when an UPDATE writes an index input. Look at
+the indexes at the write, not at a later reader. A relevant DROP can be
+what made an UPDATE in-place; temporary tables can also retain an old
+index's update behavior after DROP.
+-}
+duckDBUpdateOrderImpact ::
+    SessionState ->
+    Catalog ->
+    RelationKey ->
+    RelationState ->
+    WriteKind ->
+    [Ident] ->
+    (Set StatementId, Bool)
+duckDBUpdateOrderImpact session catalog key relation kind columns
+    | Just DuckDBMain <- sessDefaultRelationSchema session =
+        (releases, isUpdate && (any affected liveInputs || tempRetainedIndex))
+    | otherwise = (Set.empty, False)
+    where
+        writes = case kind of
+            UpdateWrite _ -> [columns]
+            MergeWrite arms -> [cs | MergeSets cs <- arms]
+            _ -> []
+        changed = map (storedWriteColumns session catalog relation) writes
+        affected inputs =
+            any (\cs -> Set.null cs || maybe True (not . Set.disjoint cs) inputs) changed
+        isUpdate = case kind of
+            UpdateWrite _ -> True
+            _ -> False
+        releases =
+            Set.intersection
+                (duckDBIndexReleaseDeps session relation)
+                ( Map.foldMapWithKey
+                    (\inputs ids -> if affected inputs then ids else Set.empty)
+                    (relDetachedColumnDeps relation)
+                )
+        tempRetainedIndex = relationKeyTemp key && not (Set.null releases)
+        liveInputs =
+            [ inputs
+            | constraintKey <- Set.toList (relConstraints relation)
+            , Just st <- [Map.lookup constraintKey (catalogConstraints catalog)]
+            , Just inputs <- [constraintInputs (constraintValue st)]
+            ]
+                ++ [ indexInputs (indexStateShape index) (indexStateColumns index)
+                   | indexKey <- Set.toList (relIndexes relation)
+                   , Just index <- [Map.lookup indexKey (catalogIndexes catalog)]
+                   ]
+        constraintInputs = \case
+            PrimaryKeyConstraint _ cs -> Just (knownInputs cs)
+            UniqueConstraint _ cs -> Just (knownInputs cs)
+            ForeignKeyConstraint foreignKey -> Just (knownInputs (foreignKeyChildColumns foreignKey))
+            IndexConstraint _ cs IndexUnique -> Just (knownInputs cs)
+            IndexConstraint _ cs (IndexNonUnique shape) -> Just (indexInputs shape cs)
+            _ -> Nothing
+        indexInputs OpaqueIndex _ = Nothing
+        indexInputs _ cs = knownInputs cs
+        knownInputs [] = Nothing
+        knownInputs cs = Just (Set.fromList cs)
+
 -- | Definition, restoration and mutation edges for one type, excluding referenced objects.
 typeStateDeps :: TypeState -> Set StatementId
 typeStateDeps st =
@@ -1034,10 +1094,10 @@ relationReadDepsIn parent session catalog key mode columns only =
                 sourceMode
                     | currentMode == ReadSchema && viewSourcesBound session (relKind relation) = ReadSchema
                     | currentMode == ReadPositionalInput = ReadPositionalInput
-                    | currentMode == ReadSQLiteLimitedRows = ReadSQLiteLimitedRows
+                    | currentMode == ReadScanOrder = ReadScanOrder
                     | currentMode == ReadData
-                    , any ((== ReadSQLiteLimitedRows) . readMode) (relSourceReads relation) =
-                        ReadSQLiteLimitedRows
+                    , any ((== ReadScanOrder) . readMode) (relSourceReads relation) =
+                        ReadScanOrder
                     | otherwise = ReadData
                 viewCols
                     | currentMode == ReadPositionalInput = Nothing
@@ -1071,8 +1131,12 @@ readModeDataDeps session catalog current relation mode cols = case mode of
          in columnWritesFor
                 relation
                 (coupledWriteColumns session catalog current (Set.toList (Set.unions (Map.elems inputs))))
-    ReadSQLiteLimitedRows ->
-        projectedData `Set.union` columnWritesFor relation (sqlitePhysicalKeyColumns catalog relation)
+    ReadScanOrder ->
+        Set.unions
+            [ projectedData
+            , relScanOrderWrites relation
+            , columnWritesFor relation (sqlitePhysicalKeyColumns catalog relation)
+            ]
     ReadData -> projectedData
     where
         projectedData = case cols of

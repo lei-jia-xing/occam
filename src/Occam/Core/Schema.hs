@@ -118,8 +118,8 @@ data ReadMode
     | ReadSchema
     | ReadRowCount
     | ReadRowExistence
-    | -- | An unordered SQLite LIMIT/OFFSET can observe the table's storage key.
-      ReadSQLiteLimitedRows
+    | -- | The consumer can observe the physical scan order of matching rows.
+      ReadScanOrder
     | ReadPositionalInput
     | ReadMySQLTableAccess
     | ReadMariaDBSystemTime

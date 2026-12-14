@@ -378,6 +378,47 @@ checks =
             ["CREATE TABLE snap(a INT);", "INSERT INTO snap VALUES(17);"]
             "CREATE TABLE IF NOT EXISTS snap AS SELECT a FROM t;"
             False
+    , testCase "DuckDB unordered pages keep indexed row moves at the time of the write" $ do
+        let check setup expected = do
+                let n = length setup
+                graph <-
+                    analyzeParsed DuckDB $
+                        BSC.unlines
+                            ( setup
+                                ++ ["SELECT a FROM t LIMIT 1;", "SELECT a FROM t ORDER BY a LIMIT 1;", "SELECT COUNT(*) FROM t;"]
+                            )
+                let page = backwardSlice (StatementId (n + 1)) graph
+                    ordered = backwardSlice (StatementId (n + 2)) graph
+                    count = backwardSlice (StatementId (n + 3)) graph
+                    moveSid = StatementId n
+                assertEqual (show setup) expected (has moveSid page)
+                assertBool "the explicit sort does not use the moved key" (not (has moveSid ordered))
+                assertBool "row movement does not change the count" (not (has moveSid count))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            rows = "INSERT INTO t VALUES(1,7),(2,8);"
+            move = "UPDATE t SET id=id WHERE id=1;"
+            table = "CREATE TABLE t(id INT,a INT);"
+            index = "CREATE INDEX ix ON t(id);"
+            dropIndex = "DROP INDEX ix;"
+        check ["CREATE TABLE t(id INT PRIMARY KEY,a INT);", rows, move] True
+        check [table, index, rows, move] True
+        check [table, "CREATE INDEX ix ON t(a);", rows, move] False
+        check [table, index, rows, dropIndex, move] False
+        check ["CREATE TEMP TABLE t(id INT,a INT);", index, rows, dropIndex, move] True
+        graph <-
+            analyzeParsed DuckDB $
+                BSC.unlines
+                    [table, index, rows, move, dropIndex, "SELECT a FROM t LIMIT 1;"]
+        assertBool
+            "a later DROP does not undo the earlier move"
+            (has (StatementId 4) (backwardSlice (StatementId 6) graph))
+        released <-
+            analyzeParsed DuckDB $
+                BSC.unlines
+                    [table, index, rows, dropIndex, "UPDATE t SET id=10,a=70 WHERE id=1;", "SELECT a FROM t LIMIT 1;"]
+        assertBool
+            "the earlier DROP kept the UPDATE in place"
+            (has (StatementId 4) (backwardSlice (StatementId 6) released))
     , testCase "unresolved column qualifiers do not bind to every table" $ do
         let sql =
                 BSC.unlines

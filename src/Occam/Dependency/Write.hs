@@ -86,6 +86,7 @@ import Occam.Dependency.Query (
     childrenOf,
     coupledWriteColumns,
     detachedKeyDeps,
+    duckDBUpdateOrderImpact,
     foreignKeyParentKeys,
     partitionChildrenOf,
     possibleRowidAliases,
@@ -167,6 +168,7 @@ applyWriteState sid (DeleteWrite DeleteAllRows) _ relation =
     relation
         { relDataWrites = Set.singleton sid
         , relCardinalityWrites = Set.singleton sid
+        , relScanOrderWrites = Set.empty
         , relColumnWrites = Map.empty
         }
 applyWriteState sid (DeleteWrite _) _ relation =
@@ -182,6 +184,7 @@ applyWriteState sid TruncateWrite {} _ relation =
     relation
         { relDataWrites = Set.singleton sid
         , relCardinalityWrites = Set.singleton sid
+        , relScanOrderWrites = Set.empty
         , relColumnWrites = Map.empty
         }
 
@@ -753,6 +756,12 @@ applyRelationWrite origin sid key kind columns only = do
             | null matching = Set.empty
             | otherwise = relationReadDeps session catalog key ReadData [] only
         signature = writeSignature kind columns
+        (orderReleaseDeps, movesRows) = duckDBUpdateOrderImpact session catalog key relation kind columns
+        written =
+            let result = applyWriteState sid kind columns relation
+             in if movesRows
+                    then result {relScanOrderWrites = Set.insert sid (relScanOrderWrites result)}
+                    else result
         policy
             | sessDefaultRelationSchema session /= Just SQLiteMain = Nothing
             | otherwise = case kind of
@@ -776,7 +785,10 @@ applyRelationWrite origin sid key kind columns only = do
             evalDeps =
                 addTouches
                     (relationTouchKeys key)
-                    (addDeps (relationWriteDeps session catalog key kind columns `Set.union` triggerInputDeps) evalMarked)
+                    ( addDeps
+                        (Set.unions [relationWriteDeps session catalog key kind columns, triggerInputDeps, orderReleaseDeps])
+                        evalMarked
+                    )
          in if suppressOriginal
                 then evalDeps
                 else
@@ -785,7 +797,7 @@ applyRelationWrite origin sid key kind columns only = do
                             { evalCatalog =
                                 insertRelation
                                     key
-                                    (applyWriteState sid kind columns relation)
+                                    written
                                     (evalCatalog evalDeps)
                             }
     Foldable.traverse_ (\(triggerKey, _) -> expandTrigger sid policy triggerKey) matching
@@ -1276,5 +1288,6 @@ processRefresh sid refresh =
                         { relViewPopulation = population <$ relViewPopulation relation
                         , relDataWrites = Set.singleton sid
                         , relCardinalityWrites = Set.singleton sid
+                        , relScanOrderWrites = Set.empty
                         , relColumnWrites = Map.empty
                         }

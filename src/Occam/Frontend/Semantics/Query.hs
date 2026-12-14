@@ -105,6 +105,7 @@ import Occam.Frontend.Semantics.Pure (
     extractPathsFromFunctionArgs,
     hasPostgreSQLPartialConflict,
     isEmptyClickHouseTuple,
+    isNonNullScalarLiteral,
     isOrderInsensitiveCountExpr,
     typeNameCoreRefs,
  )
@@ -270,7 +271,7 @@ visitUpdate upd = do
         -- SQLite chooses one source row if a target matches more than one.
         -- Keep the storage-key writes that can change that choice.
         when (dialect == SQLite) $
-            recordSQLiteLimitedInputs (map locSpan (AST.fromItems from))
+            recordScanOrderInputs (map locSpan (AST.fromItems from))
     traverse_ visitLocatedExpr (AST.dmlFilterExpressions (AST.updateFilter upd))
     traverse_ (visitLocatedExpr . AST.orderExpr . locValue) (AST.updateOrderBy upd)
     forM_ (AST.updateLimit upd) \(L _ lim) -> do
@@ -675,7 +676,7 @@ visitQuery q = do
     when (nested == 0) $
         recordStars ctx (orderStars (ctxDialect ctx) q)
     unless (null (AST.queryLimitExpressions q)) $
-        recordUnorderedSQLiteRows ctx q
+        recordUnorderedRows ctx q
     traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
     -- The native parser normalizes the disabled-mode sort key to lowercase.
     -- No session value is assumed: keep this read as well as the projection.
@@ -710,16 +711,35 @@ visitOrderObservingQuery ctx q = do
             && null (AST.queryLimitExpressions q)
             && not (sqliteSingleCountProjection ctx q)
         )
-        $ recordUnorderedSQLiteRows ctx q
+        $ recordUnorderedRows ctx q
 
-recordUnorderedSQLiteRows :: AnalysisContext -> AST.Query -> VisitM ()
-recordUnorderedSQLiteRows ctx q =
-    when (ctxDialect ctx == SQLite && isNothing (AST.queryOrderBy q)) $
-        recordSQLiteLimitedInputs [locSpan (AST.queryBody q)]
+recordUnorderedRows :: AnalysisContext -> AST.Query -> VisitM ()
+recordUnorderedRows ctx q =
+    when (observesOrder && isNothing (AST.queryOrderBy q)) $
+        recordScanOrderInputs [locSpan (AST.queryBody q)]
+    where
+        observesOrder = case ctxDialect ctx of
+            SQLite -> True
+            DuckDB -> not (plainLiteralRows q)
+            _ -> False
 
-recordSQLiteLimitedInputs :: [ByteSpan] -> VisitM ()
-recordSQLiteLimitedInputs spans =
-    modify' (\s -> s {vsSQLiteLimitedInputs = spans ++ vsSQLiteLimitedInputs s})
+-- A page of identical literal rows observes cardinality, not row identity.
+-- QUALIFY, grouped output and predicates can also affect the row selection.
+plainLiteralRows :: AST.Query -> Bool
+plainLiteralRows q = case locValue (AST.queryBody q) of
+    AST.QueryBodySelect sc
+        | isNothing (AST.selectWhere sc)
+        , isNothing (AST.selectGrouping sc)
+        , isNothing (AST.selectHaving sc)
+        , isNothing (AST.selectQualify sc)
+        , let items = AST.selectItems sc ->
+            not (null items)
+                && all (isNonNullScalarLiteral . locValue . AST.selectItemExpr . locValue) items
+    _ -> False
+
+recordScanOrderInputs :: [ByteSpan] -> VisitM ()
+recordScanOrderInputs spans =
+    modify' (\s -> s {vsScanOrderInputs = spans ++ vsScanOrderInputs s})
 
 -- A single plain aggregate count observes nullness, not the first input row.
 sqliteSingleCountProjection :: AnalysisContext -> AST.Query -> Bool
