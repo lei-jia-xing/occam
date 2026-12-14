@@ -1,5 +1,6 @@
 module DependencyChecks.CascadeAndSessionChecks (checks) where
 
+import Control.Monad (forM_)
 import Data.ByteString.Char8 qualified as BSC
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict qualified as Map
@@ -2030,6 +2031,67 @@ checks =
             "the type can remove a copied column even though the source is no longer read"
             (graphHasGlobalBarrier graph)
         assertBool "the original cascade is retained" (IntSet.member 5 (backwardSliceFast 6 graph))
+    , testCase "DROP relation preserves a known wrong-kind rejection with or without IF EXISTS" $ do
+        let check dialect definition verb = do
+                forM_ ["", " IF EXISTS"] $ \optional -> do
+                    let dropSql = "DROP " <> verb <> optional <> " a;"
+                    graph <- analyze dialect (BSC.unlines [definition, dropSql, "SELECT 42;"])
+                    assertBool (show (dialect, dropSql)) (graphHasGlobalBarrier graph)
+                    let slice = backwardSliceFast 3 graph
+                    assertBool
+                        "the rejecting DROP and its occupant survive"
+                        (IntSet.member 1 slice && IntSet.member 2 slice)
+        forM_ [SQLite, DuckDB, PostgreSQL] $ \dialect -> do
+            check dialect "CREATE TABLE a(k INT);" "VIEW"
+            check dialect "CREATE VIEW a AS SELECT 7 AS k;" "TABLE"
+        check PostgreSQL "CREATE MATERIALIZED VIEW a AS SELECT 7 AS k;" "VIEW"
+        check PostgreSQL "CREATE VIEW a AS SELECT 7 AS k;" "MATERIALIZED VIEW"
+    , testCase "DROP relation kind follows the resolved namespace rather than another namesake" $ do
+        let check dialect permanent = do
+                let setup = ["CREATE VIEW a AS SELECT 7 AS k;", "CREATE TEMP TABLE a(k INT);"]
+                    query name = BSC.unlines (setup ++ ["DROP VIEW IF EXISTS " <> name <> ";", "SELECT 42;"])
+                wrong <- analyze dialect (query "a")
+                right <- analyze dialect (query permanent)
+                assertBool "the wrong-kind nearer object causes the rejection" (graphHasGlobalBarrier wrong)
+                assertBool "explicitly dropping the correct view does not fence" (not (graphHasGlobalBarrier right))
+                assertBool
+                    "the valid DROP is irrelevant to the independent root"
+                    (IntSet.notMember 3 (backwardSliceFast 4 right))
+        check SQLite "main.a"
+        check DuckDB "memory.main.a"
+        check PostgreSQL "public.a"
+    , testCase "DROP relation kind does not infer rejections from missing names or other namespaces" $ do
+        forM_ [SQLite, DuckDB] $ \dialect -> do
+            graph <-
+                analyze dialect $
+                    BSC.unlines
+                        [ "CREATE TABLE base(k INT);"
+                        , "CREATE INDEX idx ON base(k);"
+                        , "DROP VIEW IF EXISTS idx;"
+                        , "DROP VIEW IF EXISTS missing;"
+                        , "SELECT 42;"
+                        ]
+            assertBool
+                "no relation of either name is known to reject DROP VIEW"
+                (not (graphHasGlobalBarrier graph))
+            assertBool
+                "reference-only metadata stays removable"
+                (backwardSliceFast 5 graph == IntSet.singleton 5)
+        pg <- analyze PostgreSQL (BSC.unlines ["DROP VIEW IF EXISTS missing;", "SELECT 42;"])
+        assertBool "an unknown IF EXISTS target need not fence" (not (graphHasGlobalBarrier pg))
+    , testCase "PostgreSQL a multi-target DROP keeps its wrong-kind error" $ do
+        graph <-
+            analyze PostgreSQL $
+                BSC.unlines
+                    [ "CREATE VIEW v AS SELECT 7 AS k;"
+                    , "CREATE TABLE a(k INT);"
+                    , "DROP VIEW IF EXISTS v,a;"
+                    , "SELECT 42;"
+                    ]
+        assertBool
+            "the invalid batch is fenced before applying a valid prefix"
+            (graphHasGlobalBarrier graph)
+        assertBool "the original rejecting batch survives" (IntSet.member 3 (backwardSliceFast 4 graph))
     , testCase "PostgreSQL qualified join outputs keep declared types in snapshots" $ do
         let check materialize = do
                 let sql =

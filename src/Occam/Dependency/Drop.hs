@@ -174,15 +174,33 @@ processDrop sid dropOp = do
             | DropRelation ref _ <- objects
             , key <- resolveRelationKeys session catalog ref
             ]
-    if viewSourcesBound session ViewRelation
-        && length objects > 1
-        && not (all (null . childrenOf session catalog) roots)
-        then modify' ambiguousMutation
-        else Foldable.traverse_ dropTarget objects
+    case () of
+        _
+            -- IF EXISTS does not hide a wrong-kind occupant on these engines.
+            -- Check all targets before applying any catalog changes.
+            | sessDefaultRelationSchema session `elem` [Just SQLiteMain, Just DuckDBMain, Just PostgreSQLPublic]
+            , any (wrongRelationKind session catalog) objects ->
+                modify'
+                    (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP relation target kind")))
+            | viewSourcesBound session ViewRelation
+            , length objects > 1
+            , not (all (null . childrenOf session catalog) roots) ->
+                modify' ambiguousMutation
+            | otherwise -> Foldable.traverse_ dropTarget objects
     where
         dropTarget (DropRelation reference TableRelation)
             | dropImplicitDelete dropOp = dropSqliteTable sid reference
         dropTarget object = dropOne sid (dropMode dropOp) object
+
+-- A placeholder for an external relation is not proof of its kind.
+wrongRelationKind :: SessionState -> Catalog -> DropObject -> Bool
+wrongRelationKind session catalog (DropRelation reference expected)
+    | [key] <-
+        filter (`Map.member` catalogRelations catalog) (resolveRelationKeys session catalog reference)
+    , Just relation <- lookupRelation catalog key
+    , Just _ <- relDefinition relation =
+        relKind relation /= expected
+wrongRelationKind _ _ _ = False
 
 -- | Statement dependencies recorded by a definition and its last rollback.
 definitionDeps :: Maybe StatementId -> Maybe StatementId -> Set StatementId
