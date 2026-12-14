@@ -69,7 +69,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
-    DefaultRelationSchema (DuckDBMain, SQLiteMain),
+    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
     SearchPathEntry (SearchPathCurrentUser),
     TriggerBody (..),
@@ -346,14 +346,21 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relUnresolvedSources = unresolved
         , relSourceReads = tableSources definition
         , relFromQuery = tableFromQuery definition
-        , relPartitionParents = Set.fromList (maybeToList (tablePartitionParent definition))
-        , relInheritParents = Set.fromList (tableInheritParents definition)
+        , relPartitionParents = Set.fromList (map bindParent (maybeToList (tablePartitionParent definition)))
+        , relInheritParents = Set.fromList (map bindParent (tableInheritParents definition))
         , relOnCommit = tableOnCommit definition
         , relOnCommitFrameId = case tableOnCommit definition of
             Just OnCommitDrop -> frameId
             _ -> Nothing
         , relRollbackPolicy = tableRollbackPolicy definition
         }
+    where
+        -- PostgreSQL binds these parent links at creation, not at a later read.
+        bindParent ref
+            | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+            , [RelationKey temporary name] <- resolvePostgresRelationAtDefinition session catalog ref =
+                NameRef name temporary
+            | otherwise = ref
 
 -- | Replace a table and install its normalized constraints in the catalog.
 installDefinedTable ::

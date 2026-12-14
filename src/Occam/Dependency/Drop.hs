@@ -374,7 +374,12 @@ finishRemovedRelations sid mode before after
         remaining = catalogRelations (evalCatalog after)
         session = evalSession after
         finish current key relation =
-            let detached = detachRelationTypes session sid relation Nothing (evalCatalog current)
+            let parents = relPartitionParents relation `Set.union` relInheritParents relation
+                affected = foldMap (Set.fromList . resolveRelationKeys session before) parents
+                -- Losing a child changes the surviving parent's routing and reads.
+                mark rel = rel {relSchemaWrites = Set.insert sid (relSchemaWrites rel)}
+                surviving = Foldable.foldl' (\cat parent -> modifyRelation parent mark cat) (evalCatalog current) affected
+                detached = detachRelationTypes session sid relation Nothing surviving
                 released = recordForeignKeyRemovals session sid key before detached
                 catalog = releaseRowType session sid key released
                 done = current {evalCatalog = catalog}
