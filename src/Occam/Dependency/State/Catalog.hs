@@ -354,7 +354,7 @@ data Catalog = Catalog
       catalogMayHaveOnCommit :: !Bool
     , catalogRelationsByLast :: !(Map Ident (Set RelationKey))
     , catalogCopiedDeps :: !(Set StatementId)
-    -- ^ Dependencies of writes fed by other relations. Only probed by definition ID.
+    -- ^ Source definitions retained by copies, carried forward to replacements in the same slot.
     , catalogNameHistory :: !(Map Ident (Map RelationKey RelationNameEvent))
     -- ^ Latest move or release of either endpoint, indexed by final identifier.
     , catalogIndexes :: !(Map IndexKey IndexState)
