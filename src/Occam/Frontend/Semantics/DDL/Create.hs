@@ -87,6 +87,7 @@ import Occam.Frontend.Semantics.Query (
     addUnmodeledBarriers,
     classifyQueryReadMode,
     extractViewLineage,
+    queryNamedOutputTypeRefs,
     queryOutputColumns,
     queryOutputTypeRefs,
     runAnalysisVisitor,
@@ -794,6 +795,9 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                         , Core.viewDeferredSequenceEffects = deferredSequences
                         , Core.viewTypeReferences =
                             if ctxDialect ctx `elem` [DuckDB, PostgreSQL] then visitorTypeNames visitor else []
+                        , Core.viewOutputTypeReferences = case AST.createViewBody cv of
+                            AST.ViewBodyQuery (L _ query) -> queryNamedOutputTypeRefs ctx cols query
+                            AST.ViewBodyOpaque _ -> []
                         , Core.viewDuckDBTableSample = vsDuckDBTableSample visitor
                         , Core.viewColumns = cols
                         , Core.viewSources = sources

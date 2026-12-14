@@ -332,6 +332,8 @@ data ViewDef = ViewDef
     -- ^ A schema-only definition binds sequence calls whose evaluation is deferred.
     , viewTypeReferences :: ![Name]
     -- ^ Names used by type references in the stored query.
+    , viewOutputTypeReferences :: ![(Ident, [QueryOutputTypeRef])]
+    -- ^ Proven type inputs of named output columns, separate from binding the query.
     , viewDuckDBTableSample :: !Bool
     -- ^ Evaluating this DuckDB view can sample physical input order.
     , viewColumns :: ![Ident]

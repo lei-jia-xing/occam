@@ -721,6 +721,16 @@ processDefineView sid definition =
                     let (deps, types, domains) = resolveTypeOrDomainDeps session catalog typeNames
                      in (deps, Set.union types domains)
                 | otherwise = (viewTypeDeps session catalog Nothing key typeNames, Set.empty)
+            outputTypes
+                | bindSources =
+                    [ (col, resolveOutputTypeDeps session catalog refs')
+                    | (col, refs') <- viewOutputTypeReferences definition
+                    ]
+                | otherwise = []
+            outputDeps = foldMap (\(_, (deps, _, _)) -> deps) outputTypes
+            outputTypesMap = Map.fromList [(col, types) | (col, (_, types, _)) <- outputTypes, not (Set.null types)]
+            outputDomainsMap = Map.fromList [(col, domains) | (col, (_, _, domains)) <- outputTypes, not (Set.null domains)]
+            outputTypeBindings rel = Foldable.fold (relColumnTypes rel) <> Foldable.fold (relColumnDomains rel)
             resolveSource
                 | bindSources = resolvePostgresRelationAtDefinition
                 | otherwise = resolveViewSourceKeys key
@@ -788,6 +798,7 @@ processDefineView sid definition =
                             `Set.union` relationObjectDeps session catalog key
                             `Set.union` creationSchemaDeps session catalog key viewRef
                             `Set.union` typeDeps
+                            `Set.union` outputDeps
                         )
                         evalReads
                     )
@@ -803,7 +814,9 @@ processDefineView sid definition =
                     , relViewPopulation = viewPopulation definition
                     , relDeferredSequenceEffects = viewDeferredSequenceEffects definition
                     , relViewTypeNames = if bindSources then [] else typeNames
-                    , relPossibleTypes = typeCandidates
+                    , relColumnTypes = outputTypesMap
+                    , relColumnDomains = outputDomainsMap
+                    , relPossibleTypes = typeCandidates <> Foldable.fold outputTypesMap <> Foldable.fold outputDomainsMap
                     , relViewBindDeps = bindings
                     , relDuckDBTableSample = viewDuckDBTableSample definition
                     , relColumns = Set.fromList (viewColumns definition)
@@ -837,6 +850,9 @@ processDefineView sid definition =
                             relation
                                 { relDetachedDependents = relDetachedDependents old
                                 , relDetachedColumnDeps = relDetachedColumnDeps old
+                                , relColumnTypes = Map.union outputTypesMap (relColumnTypes old)
+                                , relColumnDomains = Map.union outputDomainsMap (relColumnDomains old)
+                                , relPossibleTypes = relPossibleTypes relation <> outputTypeBindings old
                                 }
                         replaced = install replacement
                      in
