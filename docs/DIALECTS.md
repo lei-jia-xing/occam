@@ -58,8 +58,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   [DuckDB](https://duckdb.org/docs/stable/sql/functions/window_functions)
   window function references.
 - **Comparison peers and exact result representation**: SQLite can
-  compare an integer and its real counterpart as equal in a BLOB or
-  untyped column, or in an ANY column in a STRICT table. Ordinary
+  compare an integer and its real counterpart as equal in an untyped
+  column or in a column with BLOB affinity, not just the exact spelling
+  BLOB. For recognized declared type spellings, apply SQLite's
+  [affinity precedence](https://sqlite.org/datatype3.html#determination_of_column_affinity):
+  INTEGER and TEXT names take priority. The same result distinction can
+  occur in an ANY column in a STRICT table. Ordinary
   non-STRICT ANY instead applies numeric affinity. DuckDB can compare
   signed zeros as equal in a
   floating-point field, including inside a declared list, array, struct,
