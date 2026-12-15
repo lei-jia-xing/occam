@@ -97,7 +97,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   on the left, retain input order where UNION, INTERSECT or EXCEPT
   can select a different spelling of a column. UNION may take it
   from either arm, while INTERSECT and EXCEPT emit left values.
-  UNION ALL does not deduplicate.
+  UNION ALL does not deduplicate. For the same distinct operations
+  in DuckDB, the written right collation controls the comparison.
+  A written left collation suffices here only when the right
+  operand is a plain string literal; the bound collation of a
+  right-hand column is not inferred.
 - **Input history through CTEs**: when a read requires input history,
   follow the actual lexical CTE bindings to the query bodies visited in
   the same analysis. Preserve the conservative all-input fallback when a
