@@ -247,6 +247,11 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "((SELECT a,b FROM t ORDER BY a));"
+        , testCase "DuckDB a named sort can repeat an explicitly qualified projected key" $
+            checkOrderedPeerResult
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "(SELECT q.a AS a,q.b AS b FROM t AS q ORDER BY q.a DESC) ORDER BY a;"
         , testCase "DuckDB a named sort can repeat an inner ordinal peer key" $
             checkOrderedPeerResult
                 DuckDB

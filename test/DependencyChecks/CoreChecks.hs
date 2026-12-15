@@ -858,6 +858,11 @@ checks =
         check "(SELECT a AS b,b AS a FROM t ORDER BY b) ORDER BY b;" True
         check "(SELECT a AS b,b AS a FROM t ORDER BY b) ORDER BY a;" False
         check "(SELECT a AS x,b AS y FROM t ORDER BY x,y) ORDER BY 2,1;" False
+        check "(SELECT t.a AS x,t.b AS y FROM t ORDER BY t.a) ORDER BY x;" True
+        check "(SELECT q.a AS x,q.b AS y FROM t AS q ORDER BY q.a DESC) ORDER BY 1 LIMIT 1;" True
+        check "(SELECT t.a AS x,t.b AS y FROM t ORDER BY t.a,t.b) ORDER BY x,y;" False
+        check "(SELECT t.a AS x,t.b AS y FROM t ORDER BY t.a) ORDER BY y;" False
+        check "(SELECT a AS x,b AS y FROM t ORDER BY t.a) ORDER BY x;" False
         check "(SELECT a,b FROM t ORDER BY 1 DESC,1) ORDER BY 1 LIMIT 1;" True
         check "((SELECT a,b FROM t ORDER BY 1)) ORDER BY 1 OFFSET 1;" True
         check "(SELECT a,b FROM t ORDER BY 1,2) ORDER BY 2,1;" False
