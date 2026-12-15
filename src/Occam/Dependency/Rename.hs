@@ -57,6 +57,7 @@ import Occam.Dependency.Query (
     childrenOf,
     duckDBForeignKeyReleaseDeps,
     duckDBHasBoundForeignKeyChild,
+    duckDBHasOwnedForeignKeyColumn,
     duckDBIndexReleaseDeps,
     foreignKeyParentKeys,
     reachableRelations,
@@ -219,6 +220,8 @@ processRename sid eval (RenameColumnOp table from to only) =
                     | Set.member from (relColumns relation)
                     , duckDBHasBoundForeignKeyChild session currentCatalog key =
                         Just "DuckDB cannot rename a column while the table has a live foreign-key child"
+                    | duckDBHasOwnedForeignKeyColumn session currentCatalog key from =
+                        Just "DuckDB cannot rename a column used by a table-owned foreign key"
                     | uncertain = Just "blocked or unresolved PostgreSQL inherited column rename"
                     | otherwise = Nothing
              in case problem of

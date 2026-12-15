@@ -30,6 +30,7 @@ module Occam.Dependency.Query (
     duckDBIndexReleaseDeps,
     duckDBForeignKeyReleaseDeps,
     duckDBHasBoundForeignKeyChild,
+    duckDBHasOwnedForeignKeyColumn,
     duckDBUpdateOrderImpact,
     relationStatisticsDeps,
     relationTypeDomainDeps,
@@ -646,6 +647,29 @@ relationIndexDeps catalog relation =
         | key <- Set.toList (relIndexes relation)
         , Just index <- [Map.lookup key (catalogIndexes catalog)]
         ]
+
+{- | A DuckDB column rename cannot change a declared child key or an
+owning table's self-referenced parent key. Unrelated keys and columns
+are not members of that constraint.
+-}
+duckDBHasOwnedForeignKeyColumn :: SessionState -> Catalog -> RelationKey -> Ident -> Bool
+duckDBHasOwnedForeignKeyColumn session catalog key column
+    | Just DuckDBMain <- sessDefaultRelationSchema session
+    , Just owner <- lookupRelation catalog key
+    , Just _ <- relDefinition owner
+    , relKind owner == TableRelation
+    , Set.member column (relColumns owner) =
+        any usesColumn (relConstraints owner)
+    | otherwise = False
+    where
+        self = BoundParent (NameRef (relationKeyName key) (relationKeyTemp key))
+        usesColumn constraintKey
+            | Just (state, fk) <- Map.lookup constraintKey (catalogForeignKeys catalog)
+            , constraintStateTable state == key
+            , Just _ <- constraintDefinition state =
+                column `elem` foreignKeyChildColumns fk
+                    || (foreignKeyParentBinding fk == self && column `elem` referencedParentColumns catalog key fk)
+            | otherwise = False
 
 {- | Some DuckDB schema changes need an earlier index release even
 when the index was on a different column. The engine decides whether

@@ -448,6 +448,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   A bound foreign key on the altered table also rejects dropping or
   changing the type of an actual child column. Use its current child
   membership, not the parent column list or a different table's key.
+  DuckDB also rejects RENAME COLUMN on a table-owned foreign-key child
+  column or an actual self-referenced parent column, including case-only
+  renames. Unrelated columns in that same table can still be renamed.
   If a copied child can survive slicing, keep its recorded foreign-key
   release before a parent's catalog-replacing alteration: DROP COLUMN,
   type or nullability changes, key additions, additions of a NOT NULL
