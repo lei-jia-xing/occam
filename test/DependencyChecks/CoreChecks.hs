@@ -719,6 +719,11 @@ checks =
         check "SELECT a COLLATE \"BINARY\" AS x FROM t UNION SELECT 'b' COLLATE NOCASE" False
         check "SELECT a AS x FROM t UNION SELECT 'b' COLLATE NOCASE" False
         check (left <> "UNION SELECT 'b' COLLATE \"BINARY\"") True
+        check "SELECT 0,a COLLATE NOCASE AS x FROM t UNION SELECT 0,'w'" True
+        check "SELECT a COLLATE NOCASE AS x,0 FROM t INTERSECT SELECT 'A',0" True
+        check "SELECT a COLLATE NOCASE AS x,0 FROM t EXCEPT SELECT 'w' COLLATE \"BINARY\",0" True
+        check "SELECT a COLLATE NOCASE AS x,0 FROM t UNION ALL SELECT 'w',0" False
+        check "SELECT a COLLATE \"BINARY\" AS x,0 FROM t UNION SELECT 'w' COLLATE NOCASE,0" False
     , testCase "DuckDB collated compound operations can return a different raw spelling" $ do
         let setup =
                 [ "CREATE TABLE t(k INT PRIMARY KEY,a TEXT,spare INT);"
@@ -754,6 +759,12 @@ checks =
         check ("(" <> left <> ") UNION ALL (SELECT 'w' COLLATE NOCASE)") False
         check ("(" <> left <> ") INTERSECT (SELECT 'A' COLLATE C)") False
         check ("(" <> left <> " ORDER BY a COLLATE \"BINARY\") UNION (SELECT 'w')") False
+        check "(SELECT 0,a COLLATE NOCASE AS x FROM t) UNION (SELECT 0,'w')" True
+        check "FROM t SELECT a COLLATE NOCASE AS x,0 INTERSECT SELECT 'A',0" True
+        check "SELECT a COLLATE NOCASE AS x,0 FROM t EXCEPT SELECT 'w' COLLATE NOCASE,0" True
+        check "SELECT a COLLATE NOCASE AS x,0 FROM t EXCEPT SELECT 'w' COLLATE \"BINARY\",0" False
+        check "SELECT a COLLATE NOCASE AS x,0 FROM t UNION ALL SELECT 'w',0" False
+        check "SELECT a COLLATE NOCASE AS x,UNNEST({'p': 0, 'q': 0}) FROM t UNION SELECT 'w',0,0" False
     , testCase "Parenthesized and constant sort keys can leave raw payload tied" $ do
         let check dialect key move query expected = do
                 let setup =
