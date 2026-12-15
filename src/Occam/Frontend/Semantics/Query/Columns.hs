@@ -52,11 +52,14 @@ import Occam.Frontend.Context (
 
 import Occam.Frontend.Lexer (LiteralKind (LitNumber))
 import Occam.Frontend.Semantics.Expr (
+    collectExprColParts,
+    hasLocalAggregateExpr,
     isBinaryTextCollation,
     isExpandingProjection,
     outerCollation,
     rawValueCollation,
     rawValueColumnName,
+    sqliteBooleanInput,
  )
 import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
@@ -102,24 +105,40 @@ updateVisitorReads st excluded targetSpans isAll mode =
 -- Query Output Columns, Read Modes, and SELECT INTO
 -- ---------------------------------------------------------------------------
 
-{- | A simple sort can leave ties that differ in a projected column.
+data SortProjection
+    = FixedProjection
+    | ColumnProjection !Core.Ident !Bool
+    | ComputedProjection
+
+{- | A simple sort can leave ties that differ in a projected value.
 Use the existing output names for aliases, and handle bare source keys
-and ordinals in a single-input SELECT. A key with unknown coverage does
-not prove anything about the raw output or cancel another key's proof.
+and ordinals in a single-input SELECT. Keep literal slots when numbering
+outputs, and do not infer a comparison for a computed value from a
+column it happens to read.
 -}
 simpleOrderLeavesPayload :: AnalysisContext -> AST.SelectCore -> [Located AST.Expr] -> Bool
 simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
     AST.FromClause [L _ source] <- AST.selectFrom sc
     guard (null (AST.tableRefJoins source) && isNothing (AST.selectGrouping sc) && not (null keys))
+    exprs <- traverse (selectItemNonStarExpr ctx . locValue) (AST.selectItems sc)
     let sourceColumn columnName expr = case tableFactorSource ctx source of
             Just table -> columnName expr >>= sourceColumnIdentifier ctx table
             Nothing -> columnName expr >>= bareName
         projectedSource = sourceColumn (rawValueColumnName (ctxDialect ctx))
+        comparisonValue expr = case rawValueCollation (ctxDialect ctx) expr of
+            Just (L _ value, collation) -> (value, isBinaryTextCollation ctx collation)
+            Nothing -> (expr, True)
         projection expr
-            | Just (L _ value, collation) <- rawValueCollation (ctxDialect ctx) expr =
-                (,isBinaryTextCollation ctx collation) <$> projectedSource value
-            | otherwise = (,True) <$> projectedSource expr
-    inputs <- traverse (projection . locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
+            | literalSlot value = Just FixedProjection
+            | Just name <- projectedSource value = Just (ColumnProjection name binary)
+            | Just (_ : _) <- collectExprColParts ctx value = Just ComputedProjection
+            | otherwise = Nothing
+            where
+                (value, binary) = comparisonValue expr
+    -- A plain aggregate without grouping is not a page of input rows.
+    -- Its order-sensitive calls/bare representative are analyzed separately.
+    guard (not (any (hasLocalAggregateExpr ctx) (exprs ++ map locValue keys)))
+    inputs <- traverse projection exprs
     let outputs = selectOutputColumns ctx sc
     guard (maybe True (\names -> Set.size (Set.fromList names) == length names) outputs)
     let slots = zip [1 ..] inputs
@@ -129,7 +148,7 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
                 if isBinaryTextCollation ctx collation then coverKey True key else []
             | otherwise = coverKey False expr
         coverSlot explicitBinary pos
-            | Just (_, projectedBinary) <- lookup pos slots
+            | Just (ColumnProjection _ projectedBinary) <- lookup pos slots
             , explicitBinary || projectedBinary =
                 [pos]
             | otherwise = []
@@ -144,11 +163,20 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
             -- name is not known, do not guess that it is a source key.
             | isNothing outputs, isJust (bareColumn expr) = []
             | Just name <- sourceColumn rawColumn expr =
-                [pos | (pos, (input, _)) <- slots, input == name]
+                [pos | (pos, ColumnProjection input _) <- slots, input == name]
             | otherwise = []
         used = Set.fromList (concatMap cover keys)
-    pure (any ((`Set.notMember` used) . fst) slots)
+        uncovered (_, FixedProjection) = False
+        uncovered (pos, _) = Set.notMember pos used
+    pure (any uncovered slots)
     where
+        literalSlot expr
+            | isJust (sqliteBooleanInput ctx expr) = False
+        literalSlot AST.ExprNull = True
+        literalSlot (AST.ExprParen (L _ inner)) = literalSlot inner
+        literalSlot (AST.ExprUnary op (L _ inner))
+            | op `elem` [AST.UnaryNegate, AST.UnaryPositive] = literalSlot inner
+        literalSlot expr = isNonNullScalarLiteral expr
         bareColumn expr = rawColumn expr >>= bareName
         bareName (AST.Name [L _ name]) = Just (canonicalIdent ctx IdentColumn name)
         bareName _ = Nothing

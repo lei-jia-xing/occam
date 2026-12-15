@@ -357,6 +357,39 @@ checks =
         check [] "UPDATE d SET v=q.a FROM (SELECT a,k FROM s) AS q WHERE d.k=q.k;"
         check ["CREATE VIEW v AS SELECT a,k FROM s;"] "UPDATE d SET v=q.a FROM v q WHERE d.k=q.k;"
         check [] "WITH q AS (SELECT a,k FROM s) UPDATE d SET v=q.a FROM q WHERE d.k=q.k;"
+    , testCase "ordered pages keep row choice for literal and computed projection slots" $ do
+        let check dialect move query expected = do
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT,spare INT);"
+                            , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0),(3,1,'z',0);"
+                            , move
+                            , "UPDATE t SET spare=10;"
+                            , query
+                            ]
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (BSC.unpack query) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            run (dialect, move) = do
+                let testcase = check dialect move
+                testcase "SELECT a,'fixed' FROM t ORDER BY g LIMIT 1;" True
+                testcase "SELECT 'fixed',a FROM t ORDER BY 1 LIMIT 1;" True
+                testcase "SELECT 'fixed',a FROM t ORDER BY 2 LIMIT 1;" False
+                testcase "SELECT a,NULL FROM t ORDER BY t.a LIMIT 1;" False
+                testcase "SELECT a AS payload,7 AS literal FROM t ORDER BY payload LIMIT 1;" False
+                testcase "SELECT 7,NULL FROM t ORDER BY g LIMIT 1;" False
+                testcase "SELECT a||'' AS q FROM t ORDER BY g LIMIT 1;" True
+                testcase "SELECT coalesce(a,'') AS q FROM t ORDER BY g LIMIT 1;" True
+                testcase "SELECT CAST(a AS TEXT) AS q FROM t ORDER BY g LIMIT 1;" True
+                testcase "SELECT COUNT(a) AS n FROM t ORDER BY n LIMIT 1;" False
+                testcase "SELECT MAX(a) AS n FROM t ORDER BY n LIMIT 1;" False
+        mapM_
+            run
+            [ (SQLite, "UPDATE t SET rowid=20 WHERE k=1;")
+            , (DuckDB, "UPDATE t SET k=20 WHERE k=1;")
+            ]
     , testCase "SQLite CTAS rowid allocation follows its unordered source" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

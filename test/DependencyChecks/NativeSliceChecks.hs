@@ -78,6 +78,8 @@ nativeSliceChecks =
                 "SELECT 0 AS answer WHERE 0;"
                 [1]
                 [(4, "SELECT 42 AS answer;"), (7, "SELECT 42 AS answer;")]
+        , testCase "SQLite pagination preserves a computed value from tied rows" $
+            checkTiedComputedPage SQLite "UPDATE t SET rowid=20 WHERE k=1;"
         , testCase "SQLite integer SUM observes a row move before intermediate overflow" $ do
             let input =
                     [ "CREATE TABLE noise(x INT);"
@@ -137,6 +139,8 @@ duckdbNativeSliceChecks =
                 "SELECT 20 AS highval,20 AS lowval,'[20]' AS pick;"
                 [1]
                 [(4, "SELECT 10 AS highval,10 AS lowval,'[10]' AS pick;")]
+        , testCase "DuckDB pagination preserves a computed value from tied rows" $
+            checkTiedComputedPage DuckDB "UPDATE t SET k=20 WHERE k=1;"
         , testCase "DuckDB SUM observes floating-point cancellation order" $
             checkDuckDBPhysicalMove
                 [ "CREATE TABLE t(k INT PRIMARY KEY,a DOUBLE);"
@@ -337,6 +341,20 @@ sqliteForeignKeyBoundaryChecks =
                 "cascade diagnostics agree with enforcement"
                 expected
                 (Map.member (StatementId sid) cascades)
+
+checkTiedComputedPage :: SQLDialect -> ByteString -> IO ()
+checkTiedComputedPage dialect move =
+    checkNativeSlice
+        dialect
+        [ "CREATE TABLE noise(x INT);"
+        , "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT);"
+        , "INSERT INTO t VALUES(1,0,'a'),(2,0,'A'),(3,1,'z');"
+        , move
+        , "SELECT a||'' AS q,'fixed' AS label FROM t ORDER BY g LIMIT 1;"
+        ]
+        "SELECT 'A' AS q,'fixed' AS label;"
+        [1]
+        [(4, "SELECT 'a' AS q,'fixed' AS label;")]
 
 checkDuckDBPhysicalMove :: [ByteString] -> ByteString -> ByteString -> IO ()
 checkDuckDBPhysicalMove setup move query =
