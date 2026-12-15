@@ -390,6 +390,49 @@ checks =
             [ (SQLite, "UPDATE t SET rowid=20 WHERE k=1;")
             , (DuckDB, "UPDATE t SET k=20 WHERE k=1;")
             ]
+    , testCase "ordered UNION ALL pages preserve only arms with uncovered payload" $ do
+        let run (dialect, moveT, moveU) = do
+                let check query expect = do
+                        graph <-
+                            analyzeParsed dialect $
+                                BSC.unlines
+                                    [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT,spare INT);"
+                                    , "CREATE TABLE u(k INT PRIMARY KEY,g INT,a TEXT,spare INT);"
+                                    , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0);"
+                                    , "INSERT INTO u VALUES(1,9,'b',0),(2,9,'B',0);"
+                                    , moveT
+                                    , moveU
+                                    , "UPDATE t SET spare=10;"
+                                    , query
+                                    ]
+                        let deps = backwardSlice (StatementId 8) graph
+                        assertEqual (BSC.unpack query) expect (map ((`has` deps) . StatementId) [5, 6])
+                        assertBool "unrelated payload remains removable" (not (has (StatementId 7) deps))
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                check "SELECT g,a FROM t UNION ALL SELECT g,'fixed' FROM u ORDER BY 1 LIMIT 1;" [True, False]
+                check "SELECT g,'fixed' FROM u UNION ALL SELECT g,a FROM t ORDER BY 1 LIMIT 1;" [True, False]
+                check "SELECT g,a FROM t UNION ALL SELECT g,a FROM u ORDER BY 1 LIMIT 1;" [True, True]
+                check "SELECT g,a FROM t UNION ALL SELECT g,a FROM u ORDER BY 1,2 LIMIT 1;" [False, False]
+                check "SELECT g,a AS q FROM t UNION ALL SELECT g,'fixed' FROM u ORDER BY g LIMIT 1;" [True, False]
+                check
+                    "SELECT g,a AS q FROM t UNION ALL SELECT g,'fixed' FROM u ORDER BY 1,q COLLATE \"BINARY\" LIMIT 1;"
+                    [False, False]
+                check
+                    "SELECT g,a AS q FROM t UNION ALL SELECT g,'fixed' COLLATE NOCASE FROM u ORDER BY 1,2 LIMIT 1;"
+                    [True, False]
+                check
+                    "SELECT 9 AS g,'fixed' AS q UNION ALL SELECT g,a COLLATE NOCASE FROM t ORDER BY 1,2 LIMIT 1;"
+                    [True, False]
+                check
+                    "SELECT 9 AS g,'fixed' AS q UNION ALL SELECT g,a COLLATE NOCASE FROM t ORDER BY 1,2 COLLATE \"BINARY\" LIMIT 1;"
+                    [False, False]
+                check "SELECT g,'fixed' FROM t UNION ALL SELECT g,a FROM u ORDER BY 1 LIMIT 1;" [False, True]
+                check "SELECT g,'fixed' FROM t UNION ALL SELECT g,'fixed' FROM u ORDER BY 1 LIMIT 1;" [False, False]
+        mapM_
+            run
+            [ (SQLite, "UPDATE t SET rowid=20 WHERE k=1;", "UPDATE u SET rowid=20 WHERE k=1;")
+            , (DuckDB, "UPDATE t SET k=20 WHERE k=1;", "UPDATE u SET k=20 WHERE k=1;")
+            ]
     , testCase "SQLite CTAS rowid allocation follows its unordered source" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

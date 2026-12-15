@@ -12,6 +12,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     selectItemNonStarExpr,
     selectOutputColumns,
     simpleOrderLeavesPayload,
+    unionAllOrderInputs,
     simpleProjectionOrdinal,
     updateVisitorReads,
 ) where
@@ -107,8 +108,69 @@ updateVisitorReads st excluded targetSpans isAll mode =
 
 data SortProjection
     = FixedProjection
-    | ColumnProjection !Core.Ident !Bool
+    | ColumnProjection !Core.Ident
     | ComputedProjection
+
+-- Keep the written comparison separately even for fixed values:
+-- a compound result can inherit a collation from a literal arm.
+data SortSlot = SortSlot !SortProjection !Bool
+
+sortSlots ::
+    AnalysisContext ->
+    Maybe AST.TableRef ->
+    AST.SelectCore ->
+    [Located AST.Expr] ->
+    Maybe [(Integer, SortSlot)]
+sortSlots ctx source sc keys = do
+    exprs <- traverse (selectItemNonStarExpr ctx . locValue) (AST.selectItems sc)
+    -- A plain aggregate without grouping is not a page of input rows.
+    -- Its order-sensitive calls/bare representative are analyzed separately.
+    guard
+        ( isNothing (AST.selectGrouping sc)
+            && not (any (hasLocalAggregateExpr ctx) (exprs ++ map locValue keys))
+        )
+    zip [1 ..] <$> traverse project exprs
+    where
+        comparisonValue expr = case rawValueCollation (ctxDialect ctx) expr of
+            Just (L _ value, collation) -> (value, isBinaryTextCollation ctx collation)
+            Nothing -> (expr, True)
+        project expr
+            | literalSlot value = slot FixedProjection
+            | Just table <- source
+            , Just name <- rawValueColumnName (ctxDialect ctx) value >>= sortSourceColumn ctx table =
+                slot (ColumnProjection name)
+            -- A source-free arm can still carry a correlated expression.
+            -- SQLite TRUE/FALSE also have a possible column binding.
+            | Just (_ : _) <- collectExprColParts ctx value = slot ComputedProjection
+            | otherwise = Nothing
+            where
+                (value, binary) = comparisonValue expr
+                slot projected = Just (SortSlot projected binary)
+        literalSlot expr
+            | isJust (sqliteBooleanInput ctx expr) = False
+        literalSlot AST.ExprNull = True
+        literalSlot (AST.ExprParen (L _ inner)) = literalSlot inner
+        literalSlot (AST.ExprUnary op (L _ inner))
+            | op `elem` [AST.UnaryNegate, AST.UnaryPositive] = literalSlot inner
+        literalSlot expr = isNonNullScalarLiteral expr
+
+sortSourceColumn :: AnalysisContext -> AST.TableRef -> AST.Name -> Maybe Core.Ident
+sortSourceColumn ctx source name = case tableFactorSource ctx source of
+    Just table -> sourceColumnIdentifier ctx table name
+    Nothing -> bareSortName ctx name
+
+bareSortName :: AnalysisContext -> AST.Name -> Maybe Core.Ident
+bareSortName ctx (AST.Name [L _ name]) = Just (canonicalIdent ctx IdentColumn name)
+bareSortName _ _ = Nothing
+
+writtenSortColumn :: AST.Expr -> Maybe AST.Name
+writtenSortColumn (AST.ExprColumn (L _ name)) = Just name
+writtenSortColumn (AST.ExprParen (L _ inner)) = writtenSortColumn inner
+writtenSortColumn _ = Nothing
+
+uncoveredSortSlot :: Set.Set Integer -> (Integer, SortSlot) -> Bool
+uncoveredSortSlot _ (_, SortSlot FixedProjection _) = False
+uncoveredSortSlot used (pos, _) = Set.notMember pos used
 
 {- | A simple sort can leave ties that differ in a projected value.
 Use the existing output names for aliases, and handle bare source keys
@@ -119,36 +181,17 @@ column it happens to read.
 simpleOrderLeavesPayload :: AnalysisContext -> AST.SelectCore -> [Located AST.Expr] -> Bool
 simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
     AST.FromClause [L _ source] <- AST.selectFrom sc
-    guard (null (AST.tableRefJoins source) && isNothing (AST.selectGrouping sc) && not (null keys))
-    exprs <- traverse (selectItemNonStarExpr ctx . locValue) (AST.selectItems sc)
-    let sourceColumn columnName expr = case tableFactorSource ctx source of
-            Just table -> columnName expr >>= sourceColumnIdentifier ctx table
-            Nothing -> columnName expr >>= bareName
-        projectedSource = sourceColumn (rawValueColumnName (ctxDialect ctx))
-        comparisonValue expr = case rawValueCollation (ctxDialect ctx) expr of
-            Just (L _ value, collation) -> (value, isBinaryTextCollation ctx collation)
-            Nothing -> (expr, True)
-        projection expr
-            | literalSlot value = Just FixedProjection
-            | Just name <- projectedSource value = Just (ColumnProjection name binary)
-            | Just (_ : _) <- collectExprColParts ctx value = Just ComputedProjection
-            | otherwise = Nothing
-            where
-                (value, binary) = comparisonValue expr
-    -- A plain aggregate without grouping is not a page of input rows.
-    -- Its order-sensitive calls/bare representative are analyzed separately.
-    guard (not (any (hasLocalAggregateExpr ctx) (exprs ++ map locValue keys)))
-    inputs <- traverse projection exprs
+    guard (null (AST.tableRefJoins source) && not (null keys))
+    slots <- sortSlots ctx (Just source) sc keys
     let outputs = selectOutputColumns ctx sc
     guard (maybe True (\names -> Set.size (Set.fromList names) == length names) outputs)
-    let slots = zip [1 ..] inputs
-        outSlots = maybe [] (`zip` [1 ..]) outputs
+    let outSlots = maybe [] (`zip` [1 ..]) outputs
         cover (L _ expr)
             | Just (L _ key, collation) <- outerCollation expr =
                 if isBinaryTextCollation ctx collation then coverKey True key else []
             | otherwise = coverKey False expr
         coverSlot explicitBinary pos
-            | Just (ColumnProjection _ projectedBinary) <- lookup pos slots
+            | Just (SortSlot (ColumnProjection _) projectedBinary) <- lookup pos slots
             , explicitBinary || projectedBinary =
                 [pos]
             | otherwise = []
@@ -162,27 +205,64 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
             -- A bare key can bind to the output. When an output
             -- name is not known, do not guess that it is a source key.
             | isNothing outputs, isJust (bareColumn expr) = []
-            | Just name <- sourceColumn rawColumn expr =
-                [pos | (pos, ColumnProjection input _) <- slots, input == name]
+            | Just name <- writtenSortColumn expr >>= sortSourceColumn ctx source =
+                [pos | (pos, SortSlot (ColumnProjection input) _) <- slots, input == name]
             | otherwise = []
         used = Set.fromList (concatMap cover keys)
-        uncovered (_, FixedProjection) = False
-        uncovered (pos, _) = Set.notMember pos used
-    pure (any uncovered slots)
+    pure (any (uncoveredSortSlot used) slots)
     where
-        literalSlot expr
-            | isJust (sqliteBooleanInput ctx expr) = False
-        literalSlot AST.ExprNull = True
-        literalSlot (AST.ExprParen (L _ inner)) = literalSlot inner
-        literalSlot (AST.ExprUnary op (L _ inner))
-            | op `elem` [AST.UnaryNegate, AST.UnaryPositive] = literalSlot inner
-        literalSlot expr = isNonNullScalarLiteral expr
-        bareColumn expr = rawColumn expr >>= bareName
-        bareName (AST.Name [L _ name]) = Just (canonicalIdent ctx IdentColumn name)
-        bareName _ = Nothing
-        rawColumn (AST.ExprColumn (L _ name)) = Just name
-        rawColumn (AST.ExprParen (L _ inner)) = rawColumn inner
-        rawColumn _ = Nothing
+        bareColumn expr = writtenSortColumn expr >>= bareSortName ctx
+
+{- | A sorted UNION ALL page can choose among peers inside an input arm.
+Only pair fixed-width positional SELECTs. A complete sort by raw output
+positions still makes the scan order of an input unnecessary.
+-}
+unionAllOrderInputs :: AnalysisContext -> Located AST.QueryBody -> [Located AST.Expr] -> [ByteSpan]
+unionAllOrderInputs ctx body@(L _ (AST.QueryBodySet AST.SetUnion AST.SetAll _ _)) keys = fromMaybe [] $ do
+    arms@((_, firstNames, first) : _) <- collect body
+    let width = length first
+        armSlots (_, _, slots) = slots
+    guard (width > 0 && all ((== width) . length . armSlots) arms && not (null keys))
+    let names = fromMaybe [] $ do
+            cols <- firstNames
+            guard (length cols == width && Set.size (Set.fromList cols) == width)
+            pure (zip cols [1 ..])
+        position expr =
+            case simpleProjectionOrdinal (ctxDialect ctx) expr of
+                Just pos -> Just pos
+                Nothing -> writtenSortColumn expr >>= bareSortName ctx >>= (`lookup` names)
+        sortKey (L _ expr)
+            | Just (L _ key, collation) <- outerCollation expr =
+                if isBinaryTextCollation ctx collation then (,True) <$> position key else Nothing
+            | otherwise = (,False) <$> position expr
+        binarySlot pos slots = case lookup pos slots of
+            Just (SortSlot ComputedProjection _) -> False
+            Just (SortSlot _ binary) -> binary
+            Nothing -> False
+        -- A result slot can inherit a nonbinary collation from another
+        -- arm, including a literal in DuckDB or an SQLite right arm
+        -- when the left expression supplies no collation. Unless the
+        -- sort overrides it, do not choose one arm's comparator here.
+        suitable (pos, explicitBinary) = explicitBinary || all (binarySlot pos . armSlots) arms
+        positions = map fst (filter suitable (mapMaybe sortKey keys))
+        covered slots =
+            Set.fromList [pos | pos <- positions, Just (SortSlot (ColumnProjection _) _) <- [lookup pos slots]]
+    pure [sp | (Just sp, _, slots) <- arms, any (uncoveredSortSlot (covered slots)) slots]
+    where
+        collect (L _ (AST.QueryBodySet AST.SetUnion AST.SetAll left right)) =
+            (++) <$> collect left <*> collect right
+        collect (L sp (AST.QueryBodySelect sc)) = arm sp sc
+        collect (L sp (AST.QueryBodyFrom sc))
+            | ctxDialect ctx == DuckDB = arm sp sc
+        collect _ = Nothing
+        arm sp sc = do
+            source <- case AST.selectFrom sc of
+                Nothing -> Just Nothing
+                Just (AST.FromClause [L _ src]) | null (AST.tableRefJoins src) -> Just (Just src)
+                _ -> Nothing
+            slots <- sortSlots ctx source sc []
+            pure [(sp <$ source, selectOutputColumns ctx sc, slots)]
+unionAllOrderInputs _ _ _ = []
 
 {- | A written positive projection position, not a folded constant.
 SQLite binds unary plus and positive hexadecimal integer spellings as
