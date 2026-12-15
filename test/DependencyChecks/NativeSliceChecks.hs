@@ -845,6 +845,28 @@ duckdbNativeSliceChecks =
                         Set.member (StatementId committedKey) kept
                     checkDuckDBError "still referenced by a foreign key" (BSC.unlines input)
                     checkDuckDBError "still referenced by a foreign key" (replay kept)
+        , testCase "DuckDB retains committed foreign-key values for transactional DELETE and key UPDATE" $ do
+            let setup =
+                    [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"
+                    , "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+                    , "INSERT INTO p VALUES(1,7);"
+                    , "INSERT INTO c VALUES(NULL,11);"
+                    , "UPDATE c SET x=1;"
+                    , "BEGIN;"
+                    ]
+            forM_ ["TRUNCATE c;", "UPDATE c SET x=NULL;"] $ \cleanup ->
+                forM_ ["DELETE FROM p;", "DELETE FROM p WHERE k=1;", "UPDATE p SET k=3;"] $ \operation -> do
+                    let ending = [operation, "SELECT * FROM p;"]
+                        pending = setup ++ [cleanup] ++ ending
+                        committed = setup ++ [cleanup, "COMMIT;"] ++ ending
+                    (retained, render) <- nativeSlice DuckDB pending
+                    assertBool "retain the old key, opener, and cleanup" $
+                        all (flip Set.member retained . StatementId) [5, 6, 7]
+                    checkDuckDBError "still referenced by a foreign key" (BSC.unlines pending)
+                    checkDuckDBError "still referenced by a foreign key" (render retained)
+                    checkNativeSlice DuckDB committed (BSC.unlines committed) [] []
+            let control = setup ++ ["UPDATE c SET x=NULL;", "UPDATE p SET l=3;", "SELECT * FROM p;"]
+            checkNativeSlice DuckDB control (BSC.unlines control) [5, 6, 7] []
         , testCase "DuckDB ALTER TYPE to a bound alias preserves the selected comparison peer" $
             forM_
                 [ (["CREATE TYPE fx AS FLOAT;"], "fx", "'0.0'", "'-0.0'")

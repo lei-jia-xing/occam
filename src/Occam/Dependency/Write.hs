@@ -662,7 +662,7 @@ processDataWrite scan sid write = do
                         modify'
                             ( addDeps
                                 ( relationTargetDeps session catalog key (dataWriteTarget write)
-                                    `Set.union` duckDBTruncateForeignKeyDeps scan initial key (dataWriteKind write)
+                                    `Set.union` duckDBParentForeignKeyDeps scan initial key (dataWriteKind write) columns
                                 )
                             )
                         if rejectsTarget key
@@ -1074,43 +1074,69 @@ referencingForeignKeys session catalog parent =
     , parent `elem` foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey
     ]
 
-duckDBTruncateChecksRows :: SessionState -> WriteKind -> Bool
-duckDBTruncateChecksRows session (TruncateWrite TruncateRestrict _) =
-    sessDefaultRelationSchema session == Just DuckDBMain
-duckDBTruncateChecksRows _ _ = False
+changedParentColumns :: SessionState -> Catalog -> RelationKey -> [Ident] -> Set Ident
+changedParentColumns session catalog parent columns =
+    case lookupRelation catalog parent of
+        Nothing -> Set.fromList columns
+        Just relation -> storedWriteColumns session catalog relation columns
+
+affectsParentKey :: Set Ident -> Set Ident -> Bool
+affectsParentKey changed relevant =
+    Set.null changed || Set.null relevant || not (Set.disjoint changed relevant)
+
+parentForeignKeyEventMatches ::
+    Catalog -> RelationKey -> Set Ident -> WriteKind -> ForeignKey -> Bool
+parentForeignKeyEventMatches _ _ _ (DeleteWrite _) _ = True
+parentForeignKeyEventMatches catalog parent changed (UpdateWrite _) foreignKey =
+    affectsParentKey changed (Set.fromList (referencedParentColumns catalog parent foreignKey))
+parentForeignKeyEventMatches _ _ _ _ _ = False
 
 -- DuckDB checks incoming FK entries at TRUNCATE, not just declarations.
+-- The same entries matter for DELETE and key UPDATE inside a transaction.
 -- Read them before overwriting the parent (which may itself be the child).
 -- An uncommitted delete or key update can leave an old committed entry
 -- visible; reuse the transaction's existing snapshot for the same child
 -- generation rather than assuming the current row frontier is enough.
-duckDBTruncateForeignKeyDeps :: ScanState -> Eval -> RelationKey -> WriteKind -> Set StatementId
-duckDBTruncateForeignKeyDeps scan eval parent kind
-    | duckDBTruncateChecksRows session kind
+duckDBParentForeignKeyDeps ::
+    ScanState -> Eval -> RelationKey -> WriteKind -> [Ident] -> Set StatementId
+duckDBParentForeignKeyDeps scan eval parent kind columns
+    | Just DuckDBMain <- sessDefaultRelationSchema session
     , sessForeignKeyChecks session
-    , checks@(_ : _) <- referencingForeignKeys session catalog parent =
+    , observesRows
+    , checks@(_ : _) <- filter matching (referencingForeignKeys session catalog parent) =
         Set.fromList (maybeToList (evalTransactionBoundary eval))
             `Set.union` foldMap readChild checks
     | otherwise = Set.empty
     where
         session = evalSession eval
         catalog = evalCatalog eval
+        truncateRows = case kind of
+            TruncateWrite TruncateRestrict _ -> True
+            _ -> False
+        observesRows =
+            truncateRows || case kind of
+                DeleteWrite _ -> evalTransactionActive eval
+                UpdateWrite _ -> evalTransactionActive eval
+                _ -> False
+        changed = changedParentColumns session catalog parent columns
+        matching (_, foreignKey) =
+            truncateRows || parentForeignKeyEventMatches catalog parent changed kind foreignKey
         snapshot
             | evalTransactionActive eval = frameCatalog <$> listToMaybe (scanTransactions scan)
             | otherwise = Nothing
 
         readChild (state, foreignKey) =
-            readKeys catalog child columns `Set.union` fromMaybe Set.empty oldValues
+            readKeys catalog child childColumns `Set.union` fromMaybe Set.empty oldValues
             where
                 child = constraintStateTable state
-                columns = foreignKeyChildColumns foreignKey
+                childColumns = foreignKeyChildColumns foreignKey
                 oldValues = do
                     old <- snapshot
                     generation <- lookupRelation catalog child >>= relDefinition
                     previous <- findGeneration old child generation
-                    pure (readKeys old previous columns)
+                    pure (readKeys old previous childColumns)
 
-        readKeys source child columns = relationReadDeps session source child ReadData columns False
+        readKeys source child inputs = relationReadDeps session source child ReadData inputs False
 
         -- A rename keeps the generation, while a fresh same-name table
         -- has no committed entries in this transaction's opening catalog.
@@ -1202,18 +1228,11 @@ applyParentActions sid key kind columns = do
         session = evalSession initial
         fks = referencingForeignKeys session catalog key
         parent = lookupRelation catalog key
-        changed = case parent of
-            Nothing -> Set.fromList columns
-            Just relation -> storedWriteColumns session catalog relation columns
-        affectsKey relevant = Set.null changed || Set.null relevant || not (Set.disjoint changed relevant)
+        changed = changedParentColumns session catalog key columns
         -- The snapshot that retained a former child can also keep its
         -- FK checks alive. Keep the release, not a cascade into that child.
         release matches = forM_ parent $ \relation ->
             modify' (addDeps (detachedKeyDeps relation matches))
-        foreignKeyEventMatches (DeleteWrite _) _ = True
-        foreignKeyEventMatches (UpdateWrite _) foreignKey =
-            affectsKey (Set.fromList (referencedParentColumns catalog key foreignKey))
-        foreignKeyEventMatches _ _ = False
         referentialAction (DeleteWrite _) = foreignKeyOnDelete
         referentialAction (UpdateWrite _) = foreignKeyOnUpdate
         referentialAction _ = const NoAction
@@ -1260,7 +1279,7 @@ applyParentActions sid key kind columns = do
                 addDeps (relationReadDeps session catalog childKey ReadData [] False) $
                     current {evalDropForeignKeyCheck = True <$ evalDropForeignKeyCheck current}
         parentAction (state, foreignKey)
-            | not (foreignKeyEventMatches kind foreignKey) = pure ()
+            | not (parentForeignKeyEventMatches catalog key changed kind foreignKey) = pure ()
             | otherwise = applyReferentialAction kind (constraintStateTable state) foreignKey
         cascadeTruncate (state, _) =
             writeChild (constraintStateTable state) (TruncateWrite TruncateCascade ContinueIdentity) []
@@ -1271,7 +1290,7 @@ applyParentActions sid key kind columns = do
         foldForeignKeyDeps = Foldable.traverse_ addForeignKeyDep fks
     case kind of
         DeleteWrite _ -> release (const True) >> foldActions
-        UpdateWrite _ -> release affectsKey >> foldActions
+        UpdateWrite _ -> release (affectsParentKey changed) >> foldActions
         TruncateWrite TruncateCascade _ -> Foldable.traverse_ cascadeTruncate fks
         TruncateWrite {} -> release (const True) >> foldForeignKeyDeps
         _ -> pure ()
