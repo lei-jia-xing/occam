@@ -76,7 +76,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   of NULL) do not separate rows. SQLite treats positive integer
   positions written with unary plus or hexadecimal digits as positions;
   the corresponding DuckDB unary-plus sort expression is constant.
-  It does not infer a total order for other shapes.
+  An unrecognized sort expression does not prove any raw projection
+  covered; another written key can still cover it. This rule is limited
+  to simple single-input projections, not a general total-order proof.
   See [SQLite SELECT](https://www.sqlite.org/lang_select.html#orderby)
   and [DuckDB order preservation](https://duckdb.org/docs/stable/sql/dialect/order_preservation).
 - **Explicit text collations and representative values**: a non-binary
