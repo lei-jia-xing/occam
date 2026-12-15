@@ -219,6 +219,9 @@ data CatalogOp
     | ReadCatalogOp
     | ReadFieldOp !SourceColumn
     | ReadTypeOp !TypeRefOp
+    | -- Check the write's transaction access without interpreting its
+      -- metadata payload. Other facts still describe its reads and scope.
+      CheckCatalogWriteOp !ObjectRef
     | WriteDataOp !DataWrite
     | PurgeMariaDBHistoryOp !NameRef ![ReadFact]
     | WriteSequenceOp !SequenceWrite

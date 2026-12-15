@@ -2257,14 +2257,39 @@ checks =
             , "DROP SCHEMA IF EXISTS memory.absent;"
             , "CREATE TYPE IF NOT EXISTS mood AS ENUM ('x');"
             , "DROP TYPE IF EXISTS memory.main.mood;"
-            ] $ \sql -> check sql True
+            ]
+            $ \sql -> check sql True
         forM_
             [ "CREATE SCHEMA IF NOT EXISTS temp.main;"
             , "DROP SCHEMA IF EXISTS temp.absent;"
             , "CREATE TEMP TYPE IF NOT EXISTS mood AS ENUM ('x');"
             , "DROP TYPE IF EXISTS mood;"
             , "DROP TYPE IF EXISTS memory.main.absent;"
-            ] $ \sql -> check sql False
+            ]
+            $ \sql -> check sql False
+    , testCase "DuckDB comment writes check the actual catalog without widening legal scoped comments" $ do
+        let setup =
+                [ "CREATE TABLE t(k INT);"
+                , "CREATE TEMP TABLE t(k INT);"
+                , "CREATE TYPE mood AS ENUM ('a');"
+                , "CREATE TEMP TYPE mood AS ENUM ('b');"
+                ]
+            check dialect mode sql expected = do
+                graph <- analyzeParsed dialect (BSC.unlines (setup ++ mode ++ [sql, "SELECT 42;"]))
+                assertEqual (BSC.unpack sql) expected (graphHasGlobalBarrier graph)
+            readOnly = ["BEGIN READ ONLY;"]
+        forM_
+            [ "COMMENT ON TABLE memory.main.t IS NULL;"
+            , "COMMENT ON COLUMN memory.main.t.k IS NULL;"
+            , "COMMENT ON TYPE memory.main.mood IS NULL;"
+            ] $ \sql -> do
+            check DuckDB readOnly sql True
+            check DuckDB ["BEGIN READ ONLY;", "ABORT;"] sql False
+        forM_
+            ["COMMENT ON TABLE t IS NULL;", "COMMENT ON COLUMN t.k IS NULL;", "COMMENT ON TYPE mood IS NULL;"] $ \sql -> check DuckDB readOnly sql False
+        check DuckDB [] "COMMENT ON SCHEMA main IS NULL;" True
+        postgres <- analyzeParsed PostgreSQL "COMMENT ON SCHEMA public IS NULL; SELECT 42;"
+        assertBool "PostgreSQL comments retain their scoped model" (not (graphHasGlobalBarrier postgres))
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"

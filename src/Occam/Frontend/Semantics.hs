@@ -622,6 +622,15 @@ commentFacts ctx cmt baseFacts = case AST.commentTargetKind cmt of
         , Just target <- relationRef ctx tblName ->
             scopedRel target [] "COMMENT ON table object"
         | kind == AST.CommentSchema
+        , ctxDialect ctx == DuckDB ->
+            appendFactBarriers
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownDDLBarrier
+                    (Just "DuckDB does not implement COMMENT ON SCHEMA")
+                ]
+                baseFacts
+        | kind == AST.CommentSchema
         , Just (L _ nm) <- AST.commentTarget cmt
         , Just sName <- nameFromAST ctx IdentRelation nm ->
             appendFactBarriers
@@ -634,7 +643,8 @@ commentFacts ctx cmt baseFacts = case AST.commentTargetKind cmt of
         | kind == AST.CommentType
         , Just (L _ nm) <- AST.commentTarget cmt
         , Just tName <- nameFromAST ctx IdentRelation nm ->
-            scopedObj (Core.ObjectType tName) ("COMMENT ON TYPE " <> Core.nameText tName)
+            duckDBWriteCheck (Core.ObjectType tName) $
+                scopedObj (Core.ObjectType tName) ("COMMENT ON TYPE " <> Core.nameText tName)
         | kind == AST.CommentDomain
         , Just (L _ nm) <- AST.commentTarget cmt
         , Just dName <- nameFromAST ctx IdentRelation nm ->
@@ -656,13 +666,17 @@ commentFacts ctx cmt baseFacts = case AST.commentTargetKind cmt of
             appendFactBarriers
                 [Core.ScopedBarrier (Core.ObjectScope objRef) Core.UnknownDDLBarrier (Just detail)]
                 baseFacts
+        duckDBWriteCheck target
+            | ctxDialect ctx == DuckDB = appendFactOps [Core.CheckCatalogWriteOp target]
+            | otherwise = id
         scopedRel target cols detail =
-            appendFactOps
-                [Core.ReadOp (Core.ReadFact target Core.ReadSchema cols False)]
-                ( appendFactBarriers
-                    [Core.ScopedBarrier (Core.RelationScope target) Core.UnknownDDLBarrier (Just detail)]
-                    baseFacts
-                )
+            duckDBWriteCheck (Core.ObjectRelation target) $
+                appendFactOps
+                    [Core.ReadOp (Core.ReadFact target Core.ReadSchema cols False)]
+                    ( appendFactBarriers
+                        [Core.ScopedBarrier (Core.RelationScope target) Core.UnknownDDLBarrier (Just detail)]
+                        baseFacts
+                    )
 
 vacuumFacts ::
     (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
