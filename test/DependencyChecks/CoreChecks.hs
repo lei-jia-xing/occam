@@ -2215,12 +2215,31 @@ checks =
         graph <- analyzeParsed DuckDB (BSC.unlines stmts)
         assertBool "no global fence" (not (graphHasGlobalBarrier graph))
         assertEqual
-            "close has just its opener and the previous close"
-            (Set.fromList [StatementId 11, StatementId 12])
+            "opener has just the previous close"
+            (Set.singleton (StatementId 11))
+            $ dependenciesFor (StatementId 12) graph
+        assertEqual
+            "close has just its own opener"
+            (Set.singleton (StatementId 12))
             $ dependenciesFor (StatementId 14) graph
         let retained = backwardSlice (StatementId 17) graph
         forM_ [6, 8, 9, 11, 12, 14] $ \sid -> assertBool ("retain boundary " <> show sid) (has (StatementId sid) retained)
         forM_ [10, 13, 15, 16] $ \sid -> assertBool ("prune " <> show sid) (not (has (StatementId sid) retained))
+    , testCase "only selected DuckDB openers keep the previous explicit transaction" $ do
+        let stmts = "BEGIN; CREATE TABLE noise(k INT); COMMIT; BEGIN; SELECT 42;"
+        graph <- analyzeParsed DuckDB stmts
+        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        assertEqual
+            "pure SELECT does not need transaction controls"
+            (Set.singleton (StatementId 5))
+            (backwardSlice (StatementId 5) graph)
+        assertEqual
+            "the open transaction can replay without unrelated writes"
+            (Set.singleton (StatementId 3))
+            $ dependenciesFor (StatementId 4) graph
+        sqlite <- analyzeParsed SQLite stmts
+        assertEqual "unrelated dialect does not chain BEGIN" Set.empty $
+            dependenciesFor (StatementId 4) sqlite
     , testCase "DuckDB UPDATE keeps the relevant transaction closures of a dropped index" $ do
         let setup =
                 [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"

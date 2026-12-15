@@ -184,12 +184,6 @@ applyTxEffects sid effects state = foldl' step (state, Set.empty) effects
                     , endsBlock effect =
                         transactionOpener current
                     | otherwise = Nothing
-                -- Only a selected close needs the earlier closed blocks:
-                -- its opener may otherwise nest inside an independently
-                -- retained BEGIN. One predecessor keeps this a linear chain.
-                precedingClose = do
-                    _ <- closedDuckBlock
-                    snd <$> Map.lookupMax (scanDuckDBClosedTransactions current)
                 tracked
                     | closed
                         || (sessDefaultRelationSchema (scanSession current) == Just PostgreSQLPublic && endsBlock effect) =
@@ -201,8 +195,14 @@ applyTxEffects sid effects state = foldl' step (state, Set.empty) effects
                                     Nothing -> scanDuckDBClosedTransactions next
                             }
                     | otherwise = next
-                deps' = maybe deps (`Set.insert` deps) (prerequisite current effect)
-             in (tracked, maybe deps' (`Set.insert` deps') precedingClose)
+             in (tracked, maybe deps (`Set.insert` deps) (prerequisite current effect))
+        -- A selected opener must not nest inside an independently retained
+        -- BEGIN. Select only the previous real close; it selects its own
+        -- opener, so the chain is linear and keeps no transaction bodies.
+        prerequisite current (TxBegin _)
+            | sessDefaultRelationSchema (scanSession current) == Just DuckDBMain
+            , not (transactionActive current) =
+                snd <$> Map.lookupMax (scanDuckDBClosedTransactions current)
         prerequisite current effect = do
             frame <- listToMaybe (scanTransactions current)
             let saved name = savepointStatement <$> find ((== name) . savepointName) (frameSavepoints frame)

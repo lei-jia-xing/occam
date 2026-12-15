@@ -824,6 +824,28 @@ duckdbNativeSliceChecks =
                     all (flip Set.member kept . StatementId) [8, 11, 14]
                 checkDuckDBError "cannot start a transaction within a transaction" $
                     replay (Set.delete (StatementId 8) kept)
+        , testCase "DuckDB replay keeps the close before a selected unfinished transaction" $ do
+            let setup =
+                    [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                    , "INSERT INTO p VALUES(1);"
+                    , "CREATE TABLE p_child(k INT REFERENCES p(k));"
+                    , "CREATE TABLE q(k INT PRIMARY KEY);"
+                    , "INSERT INTO q VALUES(2);"
+                    , "CREATE TABLE q_child(k INT REFERENCES q(k));"
+                    , "BEGIN;"
+                    , "TRUNCATE p;"
+                    ]
+                middle = ["BEGIN;", "CREATE TABLE unused(x INT);", "ROLLBACK;"]
+                terminal = "SELECT (SELECT COUNT(*) FROM p), (SELECT COUNT(*) FROM q);"
+            forM_ ["COMMIT;", "END;"] $ \close ->
+                forM_ ["BEGIN;", "START TRANSACTION;"] $ \opener -> do
+                    let input = setup ++ [close] ++ middle ++ [opener, "TRUNCATE q;", terminal]
+                    checkNativeSlice DuckDB input (BSC.unlines input) [2, 5, 11] []
+                    (kept, replay) <- nativeSlice DuckDB input
+                    assertBool "both independently selected BEGINs retain their preceding closes" $
+                        all (flip Set.member kept . StatementId) [7, 9, 10, 12, 13]
+                    checkDuckDBError "cannot start a transaction within a transaction" $
+                        replay (Set.delete (StatementId 9) kept)
         , testCase "DuckDB index-sensitive writes preserve prior closes, not later irrelevant transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"
