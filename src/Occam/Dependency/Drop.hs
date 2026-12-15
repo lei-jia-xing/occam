@@ -74,6 +74,7 @@ import Occam.Dependency.Query (
     detachedRelationDeps,
     domainStateAllDeps,
     domainStateDeps,
+    duckDBExactReleasedRelationStillVacant,
     duckDBHasBoundForeignKeyChild,
     duckDBReleaseSurvivesCatalogChanges,
     foreignKeyParentKeys,
@@ -106,7 +107,6 @@ import Occam.Dependency.Resolve (
     canonicalSchemaName,
     duckDBTemporarySchemaKey,
     duckDBTemporaryTypeKey,
-    exactReleasedRelationStatement,
     indexLookupPath,
     postgresDomainTarget,
     postgresRowOwner,
@@ -243,8 +243,7 @@ wrongRelationKind _ _ _ = False
 alreadyReleasedRelation :: ScanState -> StatementId -> SessionState -> Catalog -> DropObject -> Bool
 alreadyReleasedRelation scan sid session catalog (DropRelation ref _)
     | sessDefaultRelationSchema session == Just DuckDBMain =
-        any (\released -> released < sid && duckDBReleaseSurvivesCatalogChanges scan released) $
-            exactReleasedRelationStatement session catalog ref
+        duckDBExactReleasedRelationStillVacant scan sid session catalog ref
     | otherwise = relationSlotJustDropped sid session catalog ref
 alreadyReleasedRelation _ _ _ _ _ = False
 

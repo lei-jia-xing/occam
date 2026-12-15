@@ -228,7 +228,10 @@ alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
                 baseFacts
         Just table ->
             let (changes, ops, barriers) = Foldable.foldl' (stepAction table) ([], [], []) (AST.alterActions stmt)
-                alterOp = [Core.AlterTableOp (Core.AlterTable table (AST.alterOnly stmt) changes) | not (null changes)]
+                alterOp =
+                    [ Core.AlterTableOp (Core.AlterTable table (AST.alterOnly stmt) (AST.alterIfExists stmt) changes)
+                    | not (null changes)
+                    ]
                 hasMutation = any (isMutation . locValue) (AST.alterActions stmt)
                 finalFacts
                     | hasMutation =

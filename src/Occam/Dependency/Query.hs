@@ -8,6 +8,7 @@ module Occam.Dependency.Query (
     renameReleaseDeps,
     ownedReleaseDeps,
     duckDBReleaseSurvivesCatalogChanges,
+    duckDBExactReleasedRelationStillVacant,
     indexCreationDeps,
     indexRelationKey,
     relationSlotDeps,
@@ -133,6 +134,7 @@ import Occam.Dependency.Enforcement (
     referencedParentColumns,
  )
 import Occam.Dependency.Resolve (
+    exactReleasedRelationStatement,
     postgresRowOwner,
     postgresRowTypeName,
     releasedRelationName,
@@ -455,6 +457,17 @@ duckDBReleaseSurvivesCatalogChanges scan released =
             | otherwise -> False
     where
         changes = scanCatalogChanges scan
+
+{- | A recorded release of this exact DuckDB relation still proves the
+slot absent for a later catalog mutation.
+-}
+duckDBExactReleasedRelationStillVacant ::
+    ScanState -> StatementId -> SessionState -> Catalog -> NameRef -> Bool
+duckDBExactReleasedRelationStillVacant scan sid session catalog ref
+    | sessDefaultRelationSchema session == Just DuckDBMain
+    , Just released <- exactReleasedRelationStatement session catalog ref =
+        released < sid && duckDBReleaseSurvivesCatalogChanges scan released
+    | otherwise = False
 
 -- PostgreSQL tables and views own a row type. Their names can
 -- conflict with explicit types and domains, but an index or sequence

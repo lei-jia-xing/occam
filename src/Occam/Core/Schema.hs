@@ -758,6 +758,7 @@ data AlterChange
 data AlterTable = AlterTable
     { alterTableTarget :: !NameRef
     , alterTableOnly :: !Bool
+    , alterTableIfExists :: !Bool
     , alterTableChanges :: ![AlterChange]
     }
     deriving (Eq, Show)
