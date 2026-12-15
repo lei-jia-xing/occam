@@ -343,7 +343,7 @@ sqliteColumnAlterFailure session catalog key changes
                 , ordinary == Set.singleton column ->
                     Just "SQLite DROP COLUMN cannot remove the last ordinary column"
                 | Set.member column (relColumns owner)
-                , any (tableOwnedKeyUsesColumn catalog key column) (relConstraints owner) ->
+                , tableOwnedConstraintUsesColumn tableKeyConstraint catalog key owner column ->
                     Just "SQLite DROP COLUMN cannot remove a table-owned key column"
                 | Set.member column (relColumns owner)
                 , any (knownIndex . snd) (dropColumnIndexes catalog key owner column) ->
@@ -354,15 +354,20 @@ sqliteColumnAlterFailure session catalog key changes
             _ -> Nothing
     | otherwise = Nothing
 
--- Test the live table-owned constraint, not a same-named relation's key.
-tableOwnedKeyUsesColumn :: Catalog -> RelationKey -> Ident -> ConstraintKey -> Bool
-tableOwnedKeyUsesColumn catalog key column constraintKey =
-    case Map.lookup constraintKey (catalogConstraints catalog) of
-        Just state
-            | constraintStateTable state == key
-            , let constraint = constraintValue state ->
-                tableKeyConstraint constraint && elem column (constraintColumnsOf constraint)
-        _ -> False
+-- Test a live table-owned constraint, not a same-named relation's constraint.
+-- For a foreign key, constraintColumnsOf returns only the owning child's columns.
+tableOwnedConstraintUsesColumn ::
+    (Constraint -> Bool) -> Catalog -> RelationKey -> RelationState -> Ident -> Bool
+tableOwnedConstraintUsesColumn matches catalog key owner column =
+    any usesColumn (relConstraints owner)
+    where
+        usesColumn constraintKey =
+            case Map.lookup constraintKey (catalogConstraints catalog) of
+                Just state
+                    | constraintStateTable state == key
+                    , let constraint = constraintValue state ->
+                        matches constraint && elem column (constraintColumnsOf constraint)
+                _ -> False
 
 tableKeyConstraint :: Constraint -> Bool
 tableKeyConstraint PrimaryKeyConstraint {} = True
@@ -381,7 +386,7 @@ survivingGeneratedReads owner input =
 
 -- Even an unrelated standalone index depends on this table's catalog
 -- entry. That blocks both DROP of an existing column and a type change.
--- A table-owned key proves rejection only for a member of that key.
+-- Table-owned keys and foreign keys prove rejection only for a local member.
 duckColumnAlterFailure :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Text
 duckColumnAlterFailure session catalog key changes
     | Just DuckDBMain <- sessDefaultRelationSchema session
@@ -396,6 +401,9 @@ duckColumnAlterFailure session catalog key changes
                 | Set.member column (relColumns owner)
                 , keyUsesColumn owner column ->
                     Just "DuckDB cannot drop a column used by a primary or unique key"
+                | Set.member column (relColumns owner)
+                , foreignKeyUsesColumn owner column ->
+                    Just "DuckDB cannot drop a foreign-key child column"
             [AlterColumn column _ _ _ ReplaceColumnType {}]
                 | Set.member column (relColumns owner) ->
                     typeChangeFailure owner column
@@ -403,8 +411,10 @@ duckColumnAlterFailure session catalog key changes
     | otherwise = Nothing
     where
         hasIndex owner = any (knownIndex . snd) (relationOwnedIndexes catalog key owner)
-        keyUsesColumn owner column =
-            any (tableOwnedKeyUsesColumn catalog key column) (relConstraints owner)
+        keyUsesColumn = tableOwnedConstraintUsesColumn tableKeyConstraint catalog key
+        foreignKeyUsesColumn = tableOwnedConstraintUsesColumn isForeignKey catalog key
+        isForeignKey (ForeignKeyConstraint _) = True
+        isForeignKey _ = False
         typeChangeFailure owner column
             | Map.member column (relGeneratedInputs owner) =
                 Just "DuckDB cannot change a generated column's type"
@@ -412,6 +422,8 @@ duckColumnAlterFailure session catalog key changes
                 Just "DuckDB cannot change a column type while a generated column reads it"
             | keyUsesColumn owner column =
                 Just "DuckDB cannot change a column type while a primary or unique key uses it"
+            | foreignKeyUsesColumn owner column =
+                Just "DuckDB cannot change the type of a foreign-key child column"
             | hasIndex owner =
                 Just "DuckDB cannot change a column type while a defined index depends on the table"
             | otherwise = Nothing
