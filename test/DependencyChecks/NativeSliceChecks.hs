@@ -1022,6 +1022,35 @@ duckdbNativeSliceChecks =
                 checkNativeSlice DuckDB stmts "SELECT 42 AS answer;" [3, 4] []
                 (kept, replay) <- nativeSlice DuckDB stmts
                 checkDuckDBError "does not exist in the referenced table" (replay (Set.delete (StatementId 5) kept))
+        , testCase "DuckDB replay keeps native rejections for missing or wrong foreign-key parent keys" $ do
+            let checkError setup ddl = do
+                    let stmts = setup ++ [ddl, "SELECT 42;"]
+                        detail = "Failed to create foreign key"
+                    (kept, replay) <- nativeSlice DuckDB stmts
+                    checkDuckDBError detail (BSC.unlines stmts)
+                    checkDuckDBError detail (replay kept)
+                firstKey = "CREATE TABLE p(a INT,b INT,PRIMARY KEY(a,b));"
+                reversedKey = "CREATE TABLE c(a INT,b INT,FOREIGN KEY(a,b) REFERENCES p(b,a));"
+            checkError
+                ["CREATE TABLE p(k INT);", "CREATE UNIQUE INDEX ix ON p(k);"]
+                "CREATE TABLE c(k INT REFERENCES p(k));"
+            checkError
+                ["CREATE TABLE p(k INT UNIQUE);", "CREATE TABLE c(k INT);"]
+                "CREATE TABLE IF NOT EXISTS c(k INT REFERENCES p);"
+            checkError [firstKey] reversedKey
+            checkError [firstKey] "CREATE TABLE c(k INT REFERENCES p);"
+            forM_
+                [ ["CREATE TABLE p(k INT UNIQUE);", "CREATE TABLE c(k INT REFERENCES p(k));"]
+                ,
+                    [ "CREATE TABLE p(k INT);"
+                    , "ALTER TABLE p ADD PRIMARY KEY(k);"
+                    , "CREATE TABLE c(k INT REFERENCES p);"
+                    ]
+                , ["CREATE TABLE p(a INT,b INT,PRIMARY KEY(a,b),UNIQUE(b,a));", reversedKey]
+                , ["CREATE TABLE p(a INT PRIMARY KEY,b INT REFERENCES p(a));"]
+                ]
+                $ \setup ->
+                    checkNativeSlice DuckDB (setup ++ ["SELECT 42;"]) "SELECT 42;" [1, length setup] []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"

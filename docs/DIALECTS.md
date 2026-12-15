@@ -524,7 +524,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   shadow; `memory.p` selects the catalog and still inherits the child's
   schema. A proven binding needs only the referenced table, not the
   result of a separate session-relative lookup. Unknown parents retain
-  the prior conservative read.
+  the prior conservative read. A known external parent also needs a
+  table-declared key: an omitted reference list uses only its primary
+  key; an explicit list must match an ordered PRIMARY KEY or UNIQUE
+  constraint and the child arity. A standalone UNIQUE INDEX does not
+  qualify. Do not infer key availability for unknown parents,
+  opaque table copies, or self-references in the incoming definition.
 - **ABORT** is a full rollback alias in DuckDB and PostgreSQL, including
   the optional WORK/TRANSACTION suffix. PostgreSQL also allows its
   normal full-rollback completion tail. ABORT is not ROLLBACK TO a
