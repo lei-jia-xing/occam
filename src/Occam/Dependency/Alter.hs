@@ -269,6 +269,15 @@ processAlterTable sid alter = do
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just detail))
                     )
+            | duckIndexedTypeChange session catalog key changes ->
+                modify'
+                    ( addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownAlterBarrier
+                            (Just "DuckDB cannot change a column type while a defined index depends on the table")
+                        )
+                    )
             | Just col <- duplicateColumnAddition session catalog key changes ->
                 modify'
                     ( addBarrier
@@ -359,13 +368,27 @@ sqliteColumnAlterFailure session catalog key changes
         tableKeyConstraint PrimaryKeyConstraint {} = True
         tableKeyConstraint UniqueConstraint {} = True
         tableKeyConstraint _ = False
-        knownIndex index
-            | Just _ <- indexDefinition index = indexStateShape index /= OpaqueIndex
-            | otherwise = False
         generatedInput input owner (output, inputs) =
             output /= input
                 && Set.member output (relColumns owner)
                 && Set.member input inputs
+
+-- Even an index on another column is a catalog dependent of the table
+-- in DuckDB. Table-owned keys are not standalone index definitions here.
+duckIndexedTypeChange :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Bool
+duckIndexedTypeChange session catalog key [AlterColumn column _ _ _ ReplaceColumnType {}]
+    | Just DuckDBMain <- sessDefaultRelationSchema session
+    , Just owner <- lookupRelation catalog key
+    , Just _ <- relDefinition owner
+    , relKind owner == TableRelation
+    , Set.member column (relColumns owner) =
+        any (knownIndex . snd) (relationOwnedIndexes catalog key owner)
+duckIndexedTypeChange _ _ _ _ = False
+
+knownIndex :: IndexState -> Bool
+knownIndex index
+    | Just _ <- indexDefinition index = indexStateShape index /= OpaqueIndex
+    | otherwise = False
 
 -- A known duplicate in a single unconditional ADD must not disappear
 -- when slicing to an unrelated later result. Do not recreate its metadata.
@@ -887,14 +910,17 @@ data DropColumnEffects = DropColumnEffects
     }
 
 -- The index must still be linked to this physical table generation.
-dropColumnIndexes :: Catalog -> RelationKey -> RelationState -> Ident -> [(IndexKey, IndexState)]
-dropColumnIndexes catalog key relation column =
+relationOwnedIndexes :: Catalog -> RelationKey -> RelationState -> [(IndexKey, IndexState)]
+relationOwnedIndexes catalog key relation =
     [ (indexKey, index)
     | indexKey <- Set.toList (relIndexes relation)
     , Just index <- [Map.lookup indexKey (catalogIndexes catalog)]
     , indexStateTable index == Just key
-    , elem column (indexStateColumns index)
     ]
+
+dropColumnIndexes :: Catalog -> RelationKey -> RelationState -> Ident -> [(IndexKey, IndexState)]
+dropColumnIndexes catalog key relation column =
+    filter (elem column . indexStateColumns . snd) (relationOwnedIndexes catalog key relation)
 
 -- | Collect constraints, indexes, and views affected by a column drop.
 dropColumnEffects ::

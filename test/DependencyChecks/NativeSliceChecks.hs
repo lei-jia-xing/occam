@@ -596,6 +596,22 @@ duckdbNativeSliceChecks =
                                 (BSC.unlines (setup ++ [move] ++ queries))
                                 [moveId + 1]
                                 [(moveId, BSC.unlines (setup ++ queries))]
+        , testCase "DuckDB preserves ALTER COLUMN TYPE errors from live standalone indexes" $
+            forM_
+                [ ("CREATE INDEX ix ON t(a);", "an index depends on it")
+                , ("CREATE INDEX ix ON t(b);", "because there are entries that depend on it")
+                ]
+                \(index, diagnostic) -> do
+                    let input =
+                            [ "CREATE TABLE t(a INT,b INT);"
+                            , index
+                            , "ALTER TABLE t ALTER COLUMN a TYPE BIGINT;"
+                            , "SELECT 42;"
+                            ]
+                    (retained, render) <- nativeSlice DuckDB input
+                    assertBool "retain the rejected type change" (Set.member (StatementId 3) retained)
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (render retained)
         , testCase "DuckDB ALTER TYPE to a bound alias preserves the selected comparison peer" $
             forM_
                 [ (["CREATE TYPE fx AS FLOAT;"], "fx", "'0.0'", "'-0.0'")
@@ -1434,16 +1450,20 @@ checkDuplicateColumnError dialect diagnostic = do
             , "SELECT 42;"
             ]
         check sql = case dialect of
-            DuckDB -> do
-                outcome <- executeDuckDBCandidateDetailedTimeout 5000000 sql
-                case outcome of
-                    Left (DuckDBExecutionError msg) | T.isInfixOf diagnostic msg -> pure ()
-                    _ -> assertFailure ("Expected the duplicate DuckDB column error, got " <> show outcome)
+            DuckDB -> checkDuckDBError diagnostic sql
             _ -> checkSQLiteError diagnostic sql
     (retained, render) <- nativeSlice dialect input
     assertBool "retain the rejected ADD" (Set.member (StatementId 2) retained)
     check (BSC.unlines input)
     check (render retained)
+
+checkDuckDBError :: T.Text -> ByteString -> IO ()
+checkDuckDBError diagnostic sql = do
+    outcome <- executeDuckDBCandidateDetailedTimeout 5000000 sql
+    case outcome of
+        Left (DuckDBExecutionError msg) | T.isInfixOf diagnostic msg -> pure ()
+        _ ->
+            assertFailure (BSC.unpack sql <> "\nExpected " <> T.unpack diagnostic <> ", got " <> show outcome)
 
 checkSQLiteError :: T.Text -> ByteString -> IO ()
 checkSQLiteError diagnostic sql = do
