@@ -666,6 +666,41 @@ checks =
         duck
             ["SELECT a COLLATE NOCASE AS x,a COLLATE \"BINARY\" AS y,COUNT(*) FROM t GROUP BY ALL ORDER BY y;"]
             False
+    , testCase "SQLite and DuckDB varying aggregates can observe accumulation order" $ do
+        let sqliteSetup =
+                [ "CREATE TABLE t(a,spare INT);"
+                , "INSERT INTO t VALUES (9223372036854775807,0),(1,0),(-1,0);"
+                , "UPDATE t SET rowid=20 WHERE rowid=1;"
+                , "UPDATE t SET spare=42 WHERE 0;"
+                ]
+            duckSetup =
+                [ "CREATE TABLE t(k INT PRIMARY KEY,a DOUBLE,spare INT);"
+                , "INSERT INTO t VALUES (1,1e308,0),(2,1e308,0),(3,-1e308,0),(4,-1e308,0);"
+                , "UPDATE t SET k=20 WHERE k=1;"
+                , "UPDATE t SET spare=42 WHERE k<0;"
+                ]
+            check dialect setup sql expected = do
+                let stmts = setup ++ sql
+                graph <- analyzeParsed dialect (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show sql) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            checkLiteral dialect setup fn = do
+                let stmts = setup ++ ["SELECT " <> fn <> "(1) FROM t;"]
+                graph <- analyzeParsed dialect (BSC.unlines stmts)
+                let inputReads = [fact | ReadOp fact <- factOps (factsFor (StatementId (length stmts)) graph)]
+                assertBool
+                    (show (dialect, fn))
+                    (not (null inputReads) && all ((/= ReadScanOrder) . readMode) inputReads)
+            testEngine dialect setup names = do
+                mapM_
+                    (\fn -> check dialect setup ["SELECT " <> fn <> "(a) FROM t;"] True >> checkLiteral dialect setup fn)
+                    names
+                check dialect setup ["SELECT COUNT(a) FROM t;"] False
+                check dialect setup ["CREATE VIEW v AS SELECT SUM(a) AS x FROM t;", "SELECT x FROM v;"] True
+        testEngine SQLite sqliteSetup ["SUM", "TOTAL", "AVG"]
+        testEngine DuckDB duckSetup ["SUM", "AVG", "FSUM", "FAVG", "KAHAN_SUM", "SUMKAHAN"]
     , testCase "SQLite non-key bare values observe which row represents a simple group" $ do
         let setup =
                 [ "CREATE TABLE t(k INT,g INT,a TEXT,spare INT);"
@@ -1194,7 +1229,8 @@ checks =
         check "PIVOT t ON g USING FIRST(a) GROUP BY p;" True False
         check "PIVOT t ON g USING LAST(a), LIST(a) GROUP BY p;" True False
         check "PIVOT t ON g IN (0) USING FIRST(a ORDER BY g) + 100 GROUP BY p;" True False
-        check "PIVOT t ON g USING SUM(a), COUNT(a) GROUP BY p;" False False
+        check "PIVOT t ON g USING MIN(a), COUNT(a) GROUP BY p;" False False
+        check "PIVOT t ON g USING SUM(a), COUNT(a) GROUP BY p;" True False
         check "PIVOT t ON g USING SUM(a);" True True
         check "PIVOT t ON g;" True True
         check "UNPIVOT t ON a INTO NAME n VALUE v;" True True
@@ -1282,7 +1318,7 @@ checks =
                 True
             check
                 dialect
-                "SELECT a,SUM(a) OVER(ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"
+                "SELECT a,COUNT(a) OVER(ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"
                 True
             check
                 dialect
@@ -1299,8 +1335,12 @@ checks =
             check dialect "SELECT a,COUNT(a) OVER(ORDER BY g ROWS CURRENT ROW) FROM t ORDER BY a;" False
             check
                 dialect
-                "SELECT a,SUM(a) OVER(ORDER BY g RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"
+                "SELECT a,COUNT(a) OVER(ORDER BY g RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"
                 False
+            check
+                dialect
+                "SELECT a,SUM(a) OVER(ORDER BY g RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"
+                True
             check
                 dialect
                 "SELECT a,COUNT(a) OVER(ORDER BY g GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"

@@ -201,7 +201,11 @@ hasInputOrderObservingCall ctx windows = go
                     fn = Core.identText (canonicalIdent ctx IdentOther name)
                     window = AST.functionOver call
                     over = isJust window
-                    readsSequence = fn `elem` sequenceAggregates && (over || not (all constantArg (AST.functionArgs call)))
+                    varyingArguments = not (all constantArg (AST.functionArgs call))
+                    -- Even compensated accumulation can hit an
+                    -- intermediate overflow or round differently.
+                    arithmetic = varyingArguments && fn `elem` arithmeticAggregates
+                    readsSequence = (fn `elem` sequenceAggregates && (over || varyingArguments)) || arithmetic
                     collatedExtremum = fn `elem` ["min", "max"] && maybe False observesCollatedValue (singleExpressionArgument call)
                  in (over && fn `elem` positionalWindows && isWindowBuiltin dialect Nothing part)
                         || ( isAggregateBuiltin dialect Nothing part
@@ -209,6 +213,10 @@ hasInputOrderObservingCall ctx windows = go
                            )
         observesPosition _ = False
 
+        arithmeticAggregates = case dialect of
+            SQLite -> ["sum", "total", "avg"]
+            DuckDB -> ["sum", "avg", "fsum", "favg", "kahan_sum", "sumkahan"]
+            _ -> []
         positionalWindows = ["first_value", "lag", "last_value", "lead", "nth_value", "ntile", "row_number"]
         sequenceAggregates =
             [ "any_value"
