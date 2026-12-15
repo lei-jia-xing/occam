@@ -53,6 +53,7 @@ import Data.Foldable as Foldable (
 import Data.Functor (($>))
 
 import Data.List.NonEmpty (NonEmpty)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (
     fromMaybe,
     isJust,
@@ -931,22 +932,41 @@ selectScanOrderInputs ctx query =
         setRepresentatives op quantifier left right
             | quantifier /= AST.SetAll
                 || (dialect == DuckDB && op `elem` [AST.SetIntersect, AST.SetExcept])
-            , Just leftExprs <- setProjection left
-            , Just rightExprs <- setProjection right
-            , length leftExprs == length rightExprs =
+            , Just pairs <- pairedSetValues op left right =
                 let tied =
                         [ (leftExpr, rightExpr)
-                        | (leftExpr, rightExpr) <- zip leftExprs rightExprs
+                        | (leftExpr, rightExpr) <- pairs
                         , Just collation <- [setComparisonCollation leftExpr rightExpr]
                         , not (isBinaryTextCollation ctx collation)
                         ]
                     leftInputs = rawSetInput left (map fst tied)
+                    unionInputs = leftInputs ++ rawSetInput right (map snd tied)
                  in case op of
-                        AST.SetUnion -> leftInputs ++ rawSetInput right (map snd tied)
+                        AST.SetUnion -> unionInputs
                         AST.SetIntersect -> leftInputs
                         AST.SetExcept -> leftInputs
-                        AST.SetUnionByName -> []
+                        AST.SetUnionByName -> unionInputs
             | otherwise = []
+        pairedSetValues op left right = do
+            (leftExprs, leftNames) <- setProjection left
+            (rightExprs, rightNames) <- setProjection right
+            case op of
+                AST.SetUnionByName -> do
+                    guard (dialect == DuckDB)
+                    leftValues <- namedSetValues leftExprs leftNames
+                    rightValues <- namedSetValues rightExprs rightNames
+                    -- Only pair common names. A slot padded by NULL
+                    -- is not evidence of a written comparison.
+                    pure (Map.elems (Map.intersectionWith (,) leftValues rightValues))
+                _ -> do
+                    guard (length leftExprs == length rightExprs)
+                    pure (zip leftExprs rightExprs)
+        namedSetValues exprs maybeNames = do
+            names <- maybeNames
+            guard (all fixedSetSlot exprs)
+            let values = Map.fromList (zip names exprs)
+            guard (Map.size values == length exprs)
+            pure values
         setComparisonCollation left right = case dialect of
             SQLite -> snd <$> outerCollation left
             DuckDB ->
@@ -981,9 +1001,10 @@ selectScanOrderInputs ctx query =
                 fixedOutputs sc = do
                     let items = AST.selectItems sc
                     values <- traverse (selectItemNonStarExpr ctx . locValue) items
+                    let projection = (values, selectOutputColumns ctx sc)
                     case values of
-                        [_] -> Just values
-                        _ | not (null values) && all fixedSetSlot values -> Just values
+                        [_] -> Just projection
+                        _ | not (null values) && all fixedSetSlot values -> Just projection
                         _ -> Nothing
         -- Pair only positions whose shape cannot expand. In particular, a
         -- function such as DuckDB's struct UNNEST may contribute extra slots.
