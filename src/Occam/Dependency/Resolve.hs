@@ -187,6 +187,10 @@ childSchemaParent :: SessionState -> NameRef -> ForeignKey -> Maybe NameRef
 childSchemaParent session (NameRef owner temporary) fk =
     case foreignKeyParentBinding fk of
         BindParentAtDefinition
+            | inMemoryCatalog session
+            , Name [schema, _] <- owner
+            , Just resolved <- duckDBForeignKeyParent schema temporary (foreignKeyParent fk) ->
+                Just resolved
             | sessDefaultRelationSchema session /= Just Core.PostgreSQLPublic -> Just parent
         ParentByName
             | Just Core.SQLiteMain <- sessDefaultRelationSchema session
@@ -199,6 +203,20 @@ childSchemaParent session (NameRef owner temporary) fk =
         qualified = case name of
             Name [_] -> qualifyRenameName owner name
             _ -> qualifyRelationDefinitionName session name temporary
+
+-- In the embedded DuckDB catalog, missing qualifiers inherit from the
+-- child, not the current session. Preserve explicitly named catalogs, even
+-- when that names the opposite persistence and will be rejected at binding.
+duckDBForeignKeyParent :: Ident -> Bool -> NameRef -> Maybe NameRef
+duckDBForeignKeyParent childSchema childTemp (NameRef (Name parts) explicitTemp) =
+    case parts of
+        [part] -> inSchema (explicitTemp || childTemp) childSchema part
+        [Ident "memory", part] | not explicitTemp -> inSchema False childSchema part
+        [schema, part] -> inSchema (explicitTemp || childTemp) schema part
+        [Ident "memory", schema, part] | not explicitTemp -> inSchema False schema part
+        _ -> Nothing
+    where
+        inSchema temporary schema part = Just (NameRef (Name [schema, part]) temporary)
 
 -- | Fallback 'RelationKey' derived solely from session rules when no matching catalog entry exists.
 relationFallbackKey :: SessionState -> NameRef -> RelationKey

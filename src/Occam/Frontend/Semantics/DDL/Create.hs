@@ -674,7 +674,7 @@ tableCatalogEffects ::
 tableCatalogEffects ctx createStmt ct sources likes partParent inheritParents =
     case tableDefinition ctx createStmt ct sources likes partParent inheritParents of
         Just tbl ->
-            ( map Core.ReadOp (tableForeignKeyReads tbl)
+            ( [Core.ReadOp readFact | ctxDialect ctx /= DuckDB, readFact <- tableForeignKeyReads tbl]
                 ++ [Core.DefineTableOp tbl]
                 ++ tableTypeRefOps ctx ct
             , []

@@ -517,6 +517,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   when a live, definitely owned table, view, type or sequence remains;
   IF EXISTS only checks the schema's existence. Empty and CASCADE drops
   do not use this test. The built-in main schemas cannot be dropped.
+  A DuckDB foreign key to a known table in a different schema or
+  between the embedded permanent and temporary catalogs is rejected
+  before IF NOT EXISTS can skip the child. Missing parent qualifiers
+  inherit those of the child, not the current schema or a temporary
+  shadow; `memory.p` selects the catalog and still inherits the child's
+  schema. A proven binding needs only the referenced table, not the
+  result of a separate session-relative lookup. Unknown parents retain
+  the prior conservative read.
 - **ABORT** is a full rollback alias in DuckDB and PostgreSQL, including
   the optional WORK/TRANSACTION suffix. PostgreSQL also allows its
   normal full-rollback completion tail. ABORT is not ROLLBACK TO a

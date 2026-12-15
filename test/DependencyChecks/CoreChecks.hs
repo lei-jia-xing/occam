@@ -2317,6 +2317,35 @@ checks =
         forM_ ["main", "memory.main", "temp.main", "system.main"] $ \name ->
             check ["DROP SCHEMA IF EXISTS " <> name <> " CASCADE;"] True
         check ["DROP SCHEMA IF EXISTS missing.main;"] False
+    , testCase "DuckDB foreign-key binding inherits the child's schema and honors explicit catalogs" $ do
+        let setup =
+                [ "CREATE SCHEMA z;"
+                , "CREATE TABLE z.p(k INT PRIMARY KEY);"
+                , "CREATE TABLE main.p(k INT PRIMARY KEY);"
+                , "CREATE TEMP TABLE p(k INT PRIMARY KEY);"
+                ]
+            check declaration rejected = do
+                let stmts = setup ++ [declaration, "SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (BSC.unpack declaration) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root keeps only a rejected unrelated CREATE" rejected $
+                    has (StatementId 5) (backwardSlice (StatementId 6) graph)
+        forM_
+            [ "CREATE TABLE z.c(k INT REFERENCES main.p(k));"
+            , "CREATE TABLE z.c(k INT, FOREIGN KEY(k) REFERENCES memory.main.p(k));"
+            , "CREATE TABLE main.c(k INT REFERENCES temp.p(k));"
+            , "CREATE TABLE z.c(k INT REFERENCES temp.main.p(k));"
+            , "CREATE TEMP TABLE c(k INT REFERENCES memory.p(k));"
+            , "CREATE TEMP TABLE c(k INT REFERENCES memory.z.p(k));"
+            ]
+            $ \declaration -> check declaration True
+        forM_
+            [ "CREATE TABLE z.c(k INT REFERENCES p(k));"
+            , "CREATE TABLE z.c(k INT REFERENCES memory.p(k));"
+            , "CREATE TEMP TABLE c(k INT REFERENCES p(k));"
+            , "CREATE TEMP TABLE c(k INT REFERENCES temp.main.p(k));"
+            ]
+            $ \declaration -> check declaration False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"
