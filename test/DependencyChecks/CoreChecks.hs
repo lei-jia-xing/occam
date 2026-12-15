@@ -1,6 +1,6 @@
 module DependencyChecks.CoreChecks (checks) where
 
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
@@ -547,6 +547,94 @@ checks =
             [ (SQLite, "UPDATE t SET rowid=20 WHERE k=1;")
             , (DuckDB, "UPDATE t SET k=20 WHERE k=1;")
             ]
+    , testCase "scalar subquery slots can leave different payloads among sorted peers" $ do
+        let run (dialect, move) =
+                forM_
+                    [ "(SELECT b)"
+                    , "((SELECT b))"
+                    , "EXISTS(SELECT 1 WHERE b='A')"
+                    , "NOT EXISTS(SELECT 1 WHERE b='A')"
+                    , "b IN (SELECT 'A')"
+                    , "b NOT IN (SELECT 'A')"
+                    ]
+                    $ \payload -> do
+                        let query = "SELECT a," <> payload <> " AS payload FROM t ORDER BY a LIMIT 1;"
+                        graph <-
+                            analyzeParsed dialect $
+                                BSC.unlines
+                                    [ "CREATE TABLE t(k INT PRIMARY KEY,a TEXT,b TEXT,spare INT);"
+                                    , "INSERT INTO t VALUES(1,'same','a',0),(2,'same','A',0);"
+                                    , move
+                                    , "UPDATE t SET spare=10;"
+                                    , query
+                                    ]
+                        let deps = backwardSlice (StatementId 5) graph
+                        assertBool (BSC.unpack query) (has (StatementId 3) deps)
+                        assertBool "no new unrelated dependency" (not (has (StatementId 4) deps))
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        mapM_ run [(SQLite, "UPDATE t SET rowid=20 WHERE k=1;"), (DuckDB, "UPDATE t SET k=20 WHERE k=1;")]
+    , testCase "ordered row choice stays local to its row-producing input" $ do
+        let run (dialect, key) = do
+                let move table = "UPDATE " <> table <> " SET " <> key <> "=20 WHERE k=1;"
+                    check query nestedMove = do
+                        graph <-
+                            analyzeParsed dialect $
+                                BSC.unlines
+                                    [ "CREATE TABLE t(k INT PRIMARY KEY,a TEXT,b TEXT);"
+                                    , "CREATE TABLE u(k INT PRIMARY KEY,g INT,b TEXT);"
+                                    , "INSERT INTO t VALUES(1,'same','a'),(2,'same','A');"
+                                    , "INSERT INTO u VALUES(1,0,'A'),(2,0,'z');"
+                                    , move "t"
+                                    , move "u"
+                                    , query
+                                    ]
+                        let deps = backwardSlice (StatementId 7) graph
+                        assertBool "outer producer row order remains" (has (StatementId 5) deps)
+                        assertEqual (BSC.unpack query) nestedMove (has (StatementId 6) deps)
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                check "SELECT a,EXISTS(SELECT 1 FROM u WHERE u.b=t.b) AS q FROM t ORDER BY a LIMIT 1;" False
+                check "SELECT a,b IN (SELECT b FROM u) AS q FROM t ORDER BY a LIMIT 1;" False
+                check "SELECT a,(SELECT COUNT(b) FROM u) AS n,(SELECT b) AS q FROM t ORDER BY a LIMIT 1;" False
+                check
+                    "SELECT a,(SELECT b FROM u ORDER BY g LIMIT 1) AS n,(SELECT b) AS q FROM t ORDER BY a LIMIT 1;"
+                    True
+                check
+                    "SELECT a,EXISTS(SELECT 1 FROM u WHERE u.b=t.b) AS q FROM t UNION ALL SELECT 'zzz',NULL ORDER BY 1 LIMIT 1;"
+                    False
+                check
+                    "WITH s AS (SELECT a,b FROM t) SELECT a,EXISTS(SELECT 1 FROM u WHERE u.b=s.b) AS q FROM s ORDER BY a LIMIT 1;"
+                    False
+                check
+                    "SELECT a,EXISTS(SELECT 1 FROM u WHERE u.b=s.b) AS q FROM (SELECT a,b FROM t) s ORDER BY a LIMIT 1;"
+                    False
+                when (dialect == DuckDB) $
+                    check "SELECT DISTINCT ON (a) a,EXISTS(SELECT 1 FROM u WHERE u.b=t.b) AS q FROM t ORDER BY a;" False
+        mapM_ run [(SQLite, "rowid"), (DuckDB, "k")]
+    , testCase "a stored page preserves internal row order only for its marked sources" $ do
+        let run (dialect, key) = do
+                let move table = "UPDATE " <> table <> " SET " <> key <> "=20 WHERE k=1;"
+                    check body nestedMove = do
+                        graph <-
+                            analyzeParsed dialect $
+                                BSC.unlines
+                                    [ "CREATE TABLE t(k INT PRIMARY KEY,a TEXT,b TEXT);"
+                                    , "CREATE TABLE u(k INT PRIMARY KEY,g INT,b TEXT);"
+                                    , "INSERT INTO t VALUES(1,'same','a'),(2,'same','A');"
+                                    , "INSERT INTO u VALUES(1,0,'A'),(2,0,'z');"
+                                    , move "t"
+                                    , move "u"
+                                    , "CREATE VIEW v AS " <> body
+                                    , "SELECT * FROM v;"
+                                    ]
+                        let deps = backwardSlice (StatementId 8) graph
+                        assertBool "outer producer row order remains" (has (StatementId 5) deps)
+                        assertEqual (BSC.unpack body) nestedMove (has (StatementId 6) deps)
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                check "SELECT a,EXISTS(SELECT 1 FROM u WHERE u.b=t.b) AS q FROM t ORDER BY a LIMIT 1;" False
+                check
+                    "SELECT a,(SELECT b FROM u ORDER BY g LIMIT 1) AS n,(SELECT b) AS q FROM t ORDER BY a LIMIT 1;"
+                    True
+        mapM_ run [(SQLite, "rowid"), (DuckDB, "k")]
     , testCase "SQLite CTAS rowid allocation follows its unordered source" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

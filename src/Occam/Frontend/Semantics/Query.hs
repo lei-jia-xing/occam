@@ -60,6 +60,7 @@ import Data.Maybe (
     isNothing,
     listToMaybe,
     mapMaybe,
+    maybeToList,
  )
 
 import Data.Sequence qualified as Seq
@@ -765,19 +766,21 @@ recordRowChoiceInputs :: AnalysisContext -> AST.Query -> VisitM ()
 recordRowChoiceInputs ctx q =
     when observesOrder $
         recordScanOrderInputs $
-            if isNothing (AST.queryOrderBy q) || leavesPayload
+            if isNothing (AST.queryOrderBy q)
                 then [locSpan (AST.queryBody q)]
-                else orderedSetInputs ctx (AST.queryBody q) (AST.queryOrderExpressions q)
+                else orderedInputs
     where
         observesOrder = case ctxDialect ctx of
             SQLite -> True
             DuckDB -> not (plainLiteralRows q)
             _ -> False
-        leavesPayload = case locValue (AST.queryBody q) of
-            AST.QueryBodySelect sc -> check sc
-            AST.QueryBodyFrom sc -> check sc
-            _ -> False
-        check sc = simpleOrderLeavesPayload ctx sc (AST.queryOrderExpressions q)
+        orderExprs = AST.queryOrderExpressions q
+        -- The sort chooses from its FROM input. A projected EXISTS/IN
+        -- subquery may only test membership, not its own scan order.
+        orderedInputs = case locValue (AST.queryBody q) of
+            AST.QueryBodySelect sc -> maybeToList (simpleOrderPeerInput ctx sc orderExprs)
+            AST.QueryBodyFrom sc -> maybeToList (simpleOrderPeerInput ctx sc orderExprs)
+            _ -> orderedSetInputs ctx (AST.queryBody q) orderExprs
 
 -- A page of identical literal rows observes cardinality, not row identity.
 -- QUALIFY, grouped output and predicates can also affect the row selection.
@@ -815,22 +818,19 @@ selectScanOrderInputs ctx query =
             _ -> []
             where
                 mark sc
-                    | orderSensitiveDistinctOn sc
-                        || collatedDistinct sc outputs
+                    | collatedDistinct sc outputs
                         || collatedGrouping sc outputs
                         || sqliteBareGrouping sc outputs
                         || bareAggregate sc outputs
                         || orderObservingCall sc outputs =
                         [sp]
+                    | dialect == DuckDB
+                    , AST.SelectDistinctOn _ <- AST.selectQuantifier sc
+                    , not (plainLiteralSelect sc) =
+                        if ordered then maybeToList (simpleOrderPeerInput ctx sc orderExprs) else [sp]
                     | otherwise = []
                     where
                         outputs = map (locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
-                orderSensitiveDistinctOn sc
-                    | dialect == DuckDB
-                    , AST.SelectDistinctOn _ <- AST.selectQuantifier sc =
-                        not (plainLiteralSelect sc)
-                            && (not ordered || simpleOrderLeavesPayload ctx sc orderExprs)
-                    | otherwise = False
                 -- A collation can collapse distinct raw values while retaining
                 -- one of their spellings. ORDER BY here sorts the result; it
                 -- does not choose which spelling survives deduplication.
