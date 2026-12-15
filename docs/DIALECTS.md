@@ -503,7 +503,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   applies to view and sequence declarations, bound index creates and
   drops, bound view and sequence drops, and known permanent sequence
   advances. Use the actual temporary owner, not the input name spelling.
-  A missing IF EXISTS drop is not a proven mutation.
+  A missing IF EXISTS drop of these objects is not a proven mutation.
+  CREATE SCHEMA and DROP SCHEMA in a persistent catalog request a write
+  even when IF NOT EXISTS / IF EXISTS would otherwise skip the operation.
+  Permanent type definitions and drops of bound permanent types also
+  reject; temporary types and a missing DROP TYPE IF EXISTS remain legal.
 - **ABORT** is a full rollback alias in DuckDB and PostgreSQL, including
   the optional WORK/TRANSACTION suffix. PostgreSQL also allows its
   normal full-rollback completion tail. ABORT is not ROLLBACK TO a

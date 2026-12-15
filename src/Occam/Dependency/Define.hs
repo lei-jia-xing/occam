@@ -141,6 +141,8 @@ import Occam.Dependency.Resolve (
     canonicalSchemaName,
     creationCollision,
     creationFallbacks,
+    duckDBTemporarySchemaKey,
+    duckDBTemporaryTypeKey,
     indexOwnerFallbacks,
     postgresRowOwner,
     postgresRowTypeName,
@@ -1481,16 +1483,18 @@ processDefineType sid definition = do
                     then ambiguousMutation eval
                     else eval
             eval1 = addTouches (typeTouchKeys name ++ depTouches) (addDeps deps incoming)
-         in if typeIfNotExists definition && isJust existing
-                then eval1
-                else
-                    modifyCatalog
-                        ( #catalogTypes
-                            %~ Map.insert
-                                name
-                                (TypeState (Just sid) Set.empty Nothing depTypes depDomains fallbacks peerValues Set.empty)
-                        )
-                        eval1
+         in case duckDBReadOnlyCatalogBarrier eval (duckDBTemporaryTypeKey name) of
+                Just barrier -> addBarrier barrier eval1
+                Nothing
+                    | typeIfNotExists definition && isJust existing -> eval1
+                    | otherwise ->
+                        modifyCatalog
+                            ( #catalogTypes
+                                %~ Map.insert
+                                    name
+                                    (TypeState (Just sid) Set.empty Nothing depTypes depDomains fallbacks peerValues Set.empty)
+                            )
+                            eval1
 
 -- | Install a domain definition into the catalog with base-type and dependency tracking.
 processDefineDomain :: StatementId -> DomainDef -> State Eval ()
@@ -1683,6 +1687,8 @@ processDefineSchema sid definition =
                     (\state -> definitionDeps (definitionStatement state) (definitionRestoredBy state))
                     existing
             installSchema
+                | Just barrier <- duckDBReadOnlyCatalogBarrier eval (duckDBTemporarySchemaKey name) =
+                    addBarrier barrier
                 | isJust existing = id
                 | otherwise =
                     modifyCatalog

@@ -99,6 +99,8 @@ import Occam.Dependency.Query (
  )
 import Occam.Dependency.Resolve (
     canonicalSchemaName,
+    duckDBTemporarySchemaKey,
+    duckDBTemporaryTypeKey,
     indexLookupPath,
     postgresDomainTarget,
     postgresRowOwner,
@@ -941,6 +943,11 @@ dropTypeLike sid mode spec = do
         _ : _ : _ -> modify' ambiguousMutation
         _ -> Foldable.traverse_ (modify' . dropEntry) keys
     where
+        dropEntry key eval
+            | Left _ <- typeLikeTag spec key
+            , Just barrier <- duckDBReadOnlyCatalogBarrier eval (duckDBTemporaryTypeKey key)
+            , typeLikeMember spec key (evalCatalog eval) =
+                addBarrier barrier eval
         dropEntry key eval =
             let catalog = evalCatalog eval
                 deps0 =
@@ -1218,9 +1225,13 @@ dropSchema sid mode name =
                 | mode == DropCascade, possibleTypeDrop session catalog dropping typeCandidates = True
                 | otherwise =
                     sessDefaultRelationSchema session == Just PostgreSQLPublic && provisionalSchema catalog key contents
-         in if uncertain
-                then ambiguousMutation eval1
-                else eval1 {evalCatalog = catalog1}
+         in case duckDBReadOnlyCatalogBarrier eval (duckDBTemporarySchemaKey key) of
+                -- Unlike a missing DROP TABLE/TYPE, DuckDB marks a schema
+                -- drop as a catalog write before testing IF EXISTS.
+                Just barrier -> addBarrier barrier eval1
+                Nothing
+                    | uncertain -> ambiguousMutation eval1
+                    | otherwise -> eval1 {evalCatalog = catalog1}
 
 -- A name under the dropped schema might actually live in a later
 -- schema, or a dropped fallback might be the true owner. Neither
