@@ -1018,7 +1018,14 @@ triggerWhenReads :: AnalysisContext -> AST.CreateTrigger -> [Core.ReadFact]
 triggerWhenReads ctx tr = case AST.createTriggerWhen tr of
     Nothing -> []
     Just (L _ cond) ->
-        let visitor = runAnalysisVisitor ctx True [] [] Nothing (wrapCondQuery cond)
+        let visitor =
+                runAnalysisVisitor
+                    ctx {ctxSqliteValidationReads = ctxDialect ctx == SQLite}
+                    True
+                    []
+                    []
+                    Nothing
+                    (wrapCondQuery cond)
          in visitorReads visitor [] Core.ReadData
 
 triggerEvent :: AnalysisContext -> AST.CreateTriggerEvent -> Core.TriggerEvent
@@ -1099,6 +1106,7 @@ triggerBody analyzeStmt ctx tr = case AST.createTriggerAction tr of
                     , ctxUnitTokens = V.empty
                     , ctxColumnIR = False
                     , ctxSyntaxEdits = False
+                    , ctxSqliteValidationReads = ctxDialect ctx == SQLite
                     }
          in either
                 (const Core.TriggerOpaque)

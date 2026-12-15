@@ -40,6 +40,8 @@ module Occam.Dependency.Query (
     typeStateAllDeps,
     domainStateAllDeps,
     relationTriggerDeps,
+    sqliteTriggerNamedColumns,
+    sqliteTriggerColumnValidationDeps,
     childrenOf,
     partitionChildrenOf,
     reachableRelations,
@@ -102,6 +104,8 @@ import Occam.Core.Schema (
  )
 import Occam.Core.Semantics (
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
+    TriggerBody (TriggerInline),
+    TriggerEffect (TriggerRead),
     ViewSourceBinding (BindViewRelations),
  )
 import Occam.Core.Types (StatementId)
@@ -825,10 +829,45 @@ relationTriggerDeps :: Catalog -> RelationState -> Set StatementId
 relationTriggerDeps catalog relation =
     maybe Set.empty Set.singleton (relLastTriggerDrop relation)
         `Set.union` Set.unions
-            [ triggerRewrites trigger
-                `Set.union` Set.fromList (catMaybes [triggerDefinition trigger, triggerRestoredBy trigger])
+            [ triggerStateDeps trigger
             | key <- Set.toList (relTriggers relation)
             , Just trigger <- [Map.lookup key (catalogTriggers catalog)]
+            ]
+
+triggerStateDeps :: TriggerState -> Set StatementId
+triggerStateDeps trigger =
+    triggerRewrites trigger
+        `Set.union` Set.fromList (catMaybes [triggerDefinition trigger, triggerRestoredBy trigger])
+
+{- | Named expression reads that SQLite validates during ALTER TABLE.
+A DML target list and a star do not name an expression input.
+-}
+sqliteTriggerNamedColumns ::
+    SessionState -> Catalog -> TriggerState -> Map.Map RelationKey (Set Ident)
+sqliteTriggerNamedColumns session catalog trigger =
+    Map.fromListWith
+        Set.union
+        [ (owner, Set.fromList columns)
+        | fact <- triggerStateWhenReads trigger ++ bodyReads (triggerStateBody trigger)
+        , let columns = readColumns fact
+        , not (null columns)
+        , owner <- resolveRelationKeys session catalog (readSource fact)
+        ]
+    where
+        bodyReads (TriggerInline effects) = [fact | TriggerRead fact <- effects]
+        bodyReads _ = []
+
+-- | An otherwise idle trigger can reject a column drop on another table.
+sqliteTriggerColumnValidationDeps ::
+    SessionState -> Catalog -> RelationKey -> Set Ident -> Set StatementId
+sqliteTriggerColumnValidationDeps session catalog target columns
+    | sessDefaultRelationSchema session /= Just SQLiteMain || Set.null columns = Set.empty
+    | otherwise =
+        Set.unions
+            [ triggerStateDeps trigger
+            | trigger <- Map.elems (catalogTriggers catalog)
+            , Just inputs <- [Map.lookup target (sqliteTriggerNamedColumns session catalog trigger)]
+            , not (Set.disjoint columns inputs)
             ]
 
 -- | Partition and inheritance children of a parent relation.

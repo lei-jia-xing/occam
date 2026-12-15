@@ -711,6 +711,56 @@ checks =
                 let kept = backwardSliceFast (length script) graph
                 assertBool (show (outer, kept)) (all (`IntSet.member` kept) [7, 9])
         mapM_ check ["a", "b"]
+    , testCase "SQLite column drops retain releases of triggers that read other tables" $ do
+        let check create condition body removed expected = do
+                let script =
+                        [ "CREATE TABLE x(k INT);"
+                        , "CREATE TABLE t(a INT,b INT);"
+                        , "INSERT INTO t VALUES(1,2);"
+                        , "CREATE TABLE result(q INT);"
+                        , create
+                            <> " tr AFTER INSERT ON x "
+                            <> condition
+                            <> " BEGIN "
+                            <> body
+                            <> "; INSERT INTO result VALUES(9); END;"
+                        , "INSERT INTO x VALUES(1);"
+                        , removed
+                        , "ALTER TABLE t DROP COLUMN b;"
+                        , "SELECT t.*,result.q FROM t,result;"
+                        ]
+                graph <- analyze SQLite (BSC.unlines script)
+                let kept = backwardSliceFast (length script) graph
+                assertEqual (show (create, condition, body, removed, kept)) expected (IntSet.member 7 kept)
+        mapM_
+            ( \removed -> do
+                check "CREATE TRIGGER" "" "INSERT INTO result SELECT b FROM t" removed True
+                check "CREATE TRIGGER" "" "SELECT * FROM t WHERE b>0" removed True
+                check "CREATE TEMP TRIGGER" "WHEN EXISTS (SELECT 1 FROM t WHERE b>0)" "SELECT 1" removed True
+                check "CREATE TRIGGER" "" "INSERT INTO result SELECT a FROM t" removed False
+                check "CREATE TRIGGER" "" "SELECT * FROM t WHERE a>0" removed False
+                check "CREATE TRIGGER" "" "UPDATE t SET b=9 WHERE a<0" removed False
+            )
+            ["DROP TRIGGER tr;", "DROP TABLE x;"]
+    , testCase "SQLite column drops retain idle triggers that would reject validation" $ do
+        let check body expected = do
+                graph <-
+                    analyze SQLite $
+                        BSC.unlines
+                            [ "CREATE TABLE x(i INT);"
+                            , "CREATE TABLE t(a INT,b INT);"
+                            , "INSERT INTO t VALUES(1,2);"
+                            , "CREATE TRIGGER tr AFTER INSERT ON x BEGIN " <> body <> "; END;"
+                            , "ALTER TABLE t DROP COLUMN b;"
+                            , "SELECT a FROM t;"
+                            ]
+                let kept = backwardSliceFast 6 graph
+                assertEqual (show (body, kept)) expected (IntSet.member 4 kept)
+        check "SELECT b FROM t" True
+        check "SELECT * FROM t WHERE b>0" True
+        check "UPDATE t SET a=b" True
+        check "SELECT * FROM t WHERE a>0" False
+        check "UPDATE t SET b=9" False
     , testCase "DuckDB schema changes retain index releases on their own table" $ do
         let check unique key alteration target expected = do
                 graph <-
