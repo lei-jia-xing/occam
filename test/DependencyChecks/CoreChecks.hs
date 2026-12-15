@@ -696,6 +696,33 @@ checks =
         check "SELECT a COLLATE \"BINARY\" AS x FROM t UNION SELECT 'b' COLLATE NOCASE" False
         check "SELECT a AS x FROM t UNION SELECT 'b' COLLATE NOCASE" False
         check (left <> "UNION SELECT 'b' COLLATE \"BINARY\"") True
+    , testCase "DuckDB collated compound operations can return a different raw spelling" $ do
+        let setup =
+                [ "CREATE TABLE t(k INT PRIMARY KEY,a TEXT,spare INT);"
+                , "INSERT INTO t VALUES(1,'a',0),(2,'A',0),(3,'z',0);"
+                , "UPDATE t SET k=20 WHERE k=1;"
+                , "UPDATE t SET spare=42 WHERE a IS NULL;"
+                ]
+            check compound expected = do
+                let query = "SELECT x FROM (" <> compound <> ") AS u ORDER BY x COLLATE \"BINARY\";"
+                graph <- analyzeParsed DuckDB (BSC.unlines (setup ++ [query]))
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (BSC.unpack compound) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            left = "SELECT a COLLATE NOCASE AS x FROM t "
+        check (left <> "UNION SELECT ('w')") True
+        check "SELECT a COLLATE \"BINARY\" AS x FROM t UNION SELECT 'w' COLLATE NOCASE" True
+        check "SELECT 'w' COLLATE C AS x UNION SELECT a COLLATE NOCASE FROM t" True
+        check (left <> "UNION SELECT 'w' COLLATE \"BINARY\"") False
+        check (left <> "UNION SELECT 'w' COLLATE POSIX") False
+        check (left <> "UNION ALL SELECT 'w' COLLATE NOCASE") False
+        check (left <> "INTERSECT SELECT 'A' COLLATE NOCASE") True
+        check (left <> "EXCEPT SELECT 'x' COLLATE NOCASE") True
+        check (left <> "INTERSECT SELECT 'A' COLLATE \"BINARY\"") False
+        check (left <> "EXCEPT SELECT 'x' COLLATE C") False
+        check "SELECT 'a' AS x INTERSECT SELECT a COLLATE NOCASE FROM t" False
+        check "SELECT 'a' AS x EXCEPT SELECT a COLLATE NOCASE FROM t" False
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

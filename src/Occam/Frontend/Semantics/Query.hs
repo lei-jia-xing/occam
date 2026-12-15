@@ -86,6 +86,7 @@ import Occam.Frontend.Context (
     relationRef,
     unquoteNamePart,
  )
+import Occam.Frontend.Lexer (LiteralKind (LitString))
 import Occam.Frontend.Semantics.Builtin (
     isExternalIOTableFuncInCtx,
     isNiladicBuiltinName,
@@ -800,7 +801,7 @@ selectScanOrderInputs ctx query =
         dialect = ctxDialect ctx
         go ordered orderExprs (L sp body) = case body of
             AST.QueryBodySet op quantifier left right ->
-                sqliteSetRepresentatives op quantifier left right
+                setRepresentatives op quantifier left right
                     ++ go False [] left
                     ++ go False [] right
             AST.QueryBodySelect sc -> mark sc
@@ -926,15 +927,13 @@ selectScanOrderInputs ctx query =
                             || maybe False (observes . locValue . locValue) (AST.selectQualify sc)
                             || any (observes . locValue) orderExprs
 
-        -- SQLite compares these simple compound outputs using the
-        -- written left collation. UNION can return a spelling from
-        -- either input; INTERSECT and EXCEPT return only left values.
-        sqliteSetRepresentatives op quantifier left right
-            | dialect == SQLite
-            , quantifier /= AST.SetAll
+        -- UNION can return a spelling from either input.
+        -- INTERSECT and EXCEPT return only left values in these forms.
+        setRepresentatives op quantifier left right
+            | quantifier /= AST.SetAll
             , Just leftExpr <- singleSetProjection left
             , Just rightExpr <- singleSetProjection right
-            , Just (_, collation) <- outerCollation leftExpr
+            , Just collation <- setComparisonCollation leftExpr rightExpr
             , not (isBinaryTextCollation ctx collation) =
                 case op of
                     AST.SetUnion -> rawSetInput left leftExpr ++ rawSetInput right rightExpr
@@ -942,6 +941,22 @@ selectScanOrderInputs ctx query =
                     AST.SetExcept -> rawSetInput left leftExpr
                     AST.SetUnionByName -> []
             | otherwise = []
+        setComparisonCollation left right = case dialect of
+            SQLite -> snd <$> outerCollation left
+            DuckDB ->
+                -- The explicit right collation supplies the comparison.
+                -- Otherwise only use the left annotation with a plain
+                -- string literal on the right: a right column can have
+                -- its own bound collation.
+                case outerCollation right of
+                    Just (_, collation) -> Just collation
+                    Nothing
+                        | plainStringLiteral right -> snd <$> outerCollation left
+                    _ -> Nothing
+            _ -> Nothing
+        plainStringLiteral (AST.ExprLiteral (AST.Literal LitString _)) = True
+        plainStringLiteral (AST.ExprParen (L _ inner)) = plainStringLiteral inner
+        plainStringLiteral _ = False
         singleSetProjection (L _ (AST.QueryBodySelect sc))
             | [L _ item] <- AST.selectItems sc = selectItemNonStarExpr ctx item
         singleSetProjection _ = Nothing
