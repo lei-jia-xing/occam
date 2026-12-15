@@ -753,6 +753,35 @@ checks =
         sqlite "SELECT a FROM t ORDER BY '1' LIMIT 1;" True
         sqlite "SELECT a FROM t ORDER BY (1.0) LIMIT 1;" True
         sqlite "SELECT a FROM t ORDER BY NULL,a LIMIT 1;" False
+    , testCase "Qualified sort names use the source rather than an output alias" $ do
+        let check dialect key move rows query expected = do
+                let setup =
+                        [ "CREATE TABLE t(" <> key <> "g INT,a TEXT,spare INT);"
+                        , "INSERT INTO t VALUES " <> rows <> ";"
+                        , move
+                        , "UPDATE t SET spare=42 WHERE g<0;"
+                        ]
+                graph <- analyzeParsed dialect (BSC.unlines (setup ++ [query]))
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (show (dialect, query)) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            sqlite = check SQLite "k INT," "UPDATE t SET rowid=20 WHERE k=1;"
+            duck = check DuckDB "k INT PRIMARY KEY," "UPDATE t SET k=20 WHERE k=1;"
+            ties = "(1,0,'a',0),(2,0,'A',0),(3,1,'z',0)"
+            sameA = "(1,0,'a',0),(2,1,'a',0),(3,2,'z',0)"
+            bodies =
+                [ (ties, "SELECT x.g,x.a FROM t x ORDER BY x.g LIMIT 1;", True)
+                , (ties, "SELECT g,a FROM t x ORDER BY x.g LIMIT 1;", True)
+                , (ties, "SELECT x.g,x.a FROM t x ORDER BY g LIMIT 1;", True)
+                , (ties, "SELECT x.a FROM t x ORDER BY x.a COLLATE NOCASE LIMIT 1;", True)
+                , (ties, "SELECT g AS a,a AS g FROM t x ORDER BY a LIMIT 1;", True)
+                , (sameA, "SELECT g AS a,a AS g FROM t x ORDER BY x.a,g LIMIT 1;", True)
+                , (sameA, "SELECT g AS a,a AS v FROM t x ORDER BY x.a,g LIMIT 1;", False)
+                , (ties, "SELECT x.g,x.a FROM t x ORDER BY x.g,x.a LIMIT 1;", False)
+                ]
+        mapM_ (\(rows, query, expected) -> sqlite rows query expected) bodies
+        mapM_ (\(rows, query, expected) -> duck rows query expected) bodies
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

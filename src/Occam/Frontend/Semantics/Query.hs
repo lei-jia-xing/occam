@@ -895,25 +895,20 @@ selectScanOrderInputs ctx query =
                         keys <-
                             Set.fromList
                                 <$> traverse (\item -> singleGroupExpr (locValue item) >>= groupKey source aliases outputs) items
-                        let observes name = maybe False (`Set.notMember` keys) (localColumn source name)
+                        let observes name = maybe False (`Set.notMember` keys) (sourceColumnIdentifier ctx source name)
                         pure (hasSQLiteBareGroupedRow ctx observes outputs having)
                 writtenAlias item =
                     canonicalIdent ctx IdentColumn . locValue . AST.aliasName . locValue
                         <$> AST.selectItemAlias (locValue item)
                 groupKey source aliases outputs key
                     | Just pos <- simpleProjectionOrdinal key =
-                        projectionAt outputs pos >>= rawColumnName >>= localColumn source
+                        projectionAt outputs pos >>= rawColumnName >>= sourceColumnIdentifier ctx source
                     | otherwise = do
                         raw@(AST.Name parts) <- rawColumnName key
                         case parts of
                             [L _ part]
                                 | Set.member (canonicalIdent ctx IdentColumn part) aliases -> Nothing
-                            _ -> localColumn source raw
-                localColumn source (AST.Name parts) = case reverse parts of
-                    L _ column : qualifiers
-                        | null qualifiers || isJust (findSource ctx (AST.Name (reverse qualifiers)) [source]) ->
-                            Just (canonicalIdent ctx IdentColumn column)
-                    _ -> Nothing
+                            _ -> sourceColumnIdentifier ctx source raw
                 bareAggregate sc outputs =
                     dialect == SQLite
                         && isNothing (AST.selectGrouping sc)
