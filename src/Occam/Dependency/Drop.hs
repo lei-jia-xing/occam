@@ -16,6 +16,7 @@ module Occam.Dependency.Drop (
     schemaContentsEmpty,
     schemaContentsDeps,
     duckDBSchemaHasKnownMembers,
+    duckDBHasProvenTypeDependents,
     indexKeyInSchema,
     triggerKeyInSchema,
     schemaContains,
@@ -964,7 +965,15 @@ dropTypeLike sid mode spec = do
                     _ -> Set.empty
                 eval1 = addTouches (typeLikeTouches spec key) (addDeps (Set.union deps0 detached) eval)
              in if mode == DropRestrict && blocked
-                    then eval1
+                    then case typeLikeTag spec key of
+                        Left k
+                            | sessDefaultRelationSchema (evalSession eval) == Just DuckDBMain
+                            , isJust (Map.lookup k (catalogTypes catalog) >>= typeStateDef)
+                            , duckDBHasProvenTypeDependents k catalog ->
+                                addBarrier
+                                    (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DuckDB DROP TYPE has a bound dependent"))
+                                    eval1
+                        _ -> eval1
                     else
                         let (catalog1, extraTouches, extraDeps) =
                                 cascadeDropItemWithTouches (evalSession eval) (Just sid) (typeLikeTag spec key) catalog
@@ -992,14 +1001,27 @@ dropStatistics name = do
                         & modifyCatalog (deleteStatistics key)
 
 hasTypeDependents :: Name -> Catalog -> Bool
-hasTypeDependents key catalog =
+hasTypeDependents = hasTypeDependentsWhere (const True)
+
+{- | DuckDB can rebuild a table on a column alteration, releasing even
+untouched columns' catalog type dependencies. Use the initial bound
+ownership as proof of rejection only before a tracked schema write.
+A separate type alias remains a bound dependent.
+-}
+duckDBHasProvenTypeDependents :: Name -> Catalog -> Bool
+duckDBHasProvenTypeDependents = hasTypeDependentsWhere (Set.null . relSchemaWrites)
+
+hasTypeDependentsWhere :: (RelationState -> Bool) -> Name -> Catalog -> Bool
+hasTypeDependentsWhere attached key catalog =
     any (Set.member key . typeStateDepTypes) (Map.elems (Map.delete key (catalogTypes catalog)))
         || any (Set.member key . domainStateDepTypes) (Map.elems (catalogDomains catalog))
         || any relUsesType (Map.elems (catalogRelations catalog))
     where
         relUsesType rel =
-            Set.member key (relTableTypes rel)
-                || any (Set.member key) (Map.elems (relColumnTypes rel))
+            attached rel
+                && ( Set.member key (relTableTypes rel)
+                        || any (Set.member key) (Map.elems (relColumnTypes rel))
+                   )
 
 hasDomainDependents :: Name -> Catalog -> Bool
 hasDomainDependents key catalog =

@@ -1259,6 +1259,49 @@ duckdbNativeSliceChecks =
                 "SELECT 9 AS k;"
                 [4]
                 []
+        , testCase "DuckDB replay retains restrictive removal errors of a definitely bound type" $ do
+            let old = "CREATE TYPE m AS ENUM('a');"
+                column = "CREATE TABLE t(k m);"
+                checkError prefix ddl = do
+                    let stmts = old : prefix ++ [ddl, "SELECT 42;"]
+                        diagnostic = "Cannot drop entry \"m\" because there are entries that depend on it"
+                    (kept, replay) <- nativeSlice DuckDB stmts
+                    checkDuckDBError diagnostic (BSC.unlines stmts)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_
+                ["DROP TYPE IF EXISTS memory.main.m RESTRICT;", "CREATE OR REPLACE TYPE m AS ENUM('b');"]
+                $ \mutation -> do
+                    checkError [column] mutation
+                    checkError ["CREATE TABLE t(k STRUCT(v m[]));"] mutation
+                    checkError ["CREATE TYPE n AS m;"] mutation
+                    checkError [column, "BEGIN;", "DROP TABLE t;", "ABORT;"] mutation
+                    checkNativeSlice
+                        DuckDB
+                        [ old
+                        , "CREATE TABLE t(k m, x INT);"
+                        , "ALTER TABLE t RENAME COLUMN x TO y;"
+                        , mutation
+                        , "SELECT 42 AS k;"
+                        ]
+                        "SELECT 42 AS k;"
+                        [4]
+                        []
+            checkNativeSlice
+                DuckDB
+                [ old
+                , "CREATE TABLE t AS SELECT 'a'::m AS k;"
+                , "CREATE OR REPLACE TYPE m AS ENUM('b');"
+                , "SELECT CAST(t.k AS VARCHAR) AS copied, CAST('b'::m AS VARCHAR) AS current_value FROM t;"
+                ]
+                "SELECT 'a' AS copied, 'b' AS current_value;"
+                []
+                []
+            checkNativeSlice
+                DuckDB
+                [old, column, "DROP TYPE m CASCADE;", "SELECT 42 AS k;"]
+                "SELECT 42 AS k;"
+                [3]
+                []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"

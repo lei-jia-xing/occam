@@ -529,7 +529,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   An ordinary DuckDB CREATE TYPE or CREATE SEQUENCE rejects a definite
   object of that kind in its actual destination slot, not a same-name
   object in another namespace. IF NOT EXISTS and OR REPLACE retain
-  their existing behavior. Ordinary CREATE SCHEMA also rejects a
+  their existing behavior except that DuckDB CREATE OR REPLACE TYPE
+  now preserves the same rejection as restrictive DROP TYPE when a
+  still-unmodified table column or another type definitely binds the
+  old definition. A table schema write may remove DuckDB's initial
+  catalog binding without changing the column's stored type, so old
+  column metadata alone no longer proves the removal will fail.
+  Possible reads, such as stored view casts, are not bound owners.
+  Ordinary CREATE SCHEMA also rejects a
   known schema in its actual slot. OR REPLACE SCHEMA is restrictive:
   an internal main schema or a definite surviving member prevents
   replacement, as for restrictive DROP SCHEMA. A legal IF NOT EXISTS

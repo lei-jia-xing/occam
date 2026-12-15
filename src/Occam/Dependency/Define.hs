@@ -99,7 +99,12 @@ import Occam.Dependency.Barrier (
     triggerTouchKeys,
     typeTouchKeys,
  )
-import Occam.Dependency.Drop (duckDBSchemaHasKnownMembers, recordViewTypeReleases, schemaContents)
+import Occam.Dependency.Drop (
+    duckDBHasProvenTypeDependents,
+    duckDBSchemaHasKnownMembers,
+    recordViewTypeReleases,
+    schemaContents,
+ )
 import Occam.Dependency.Query (
     childrenOf,
     constraintIndexDeps,
@@ -1609,6 +1614,18 @@ processDefineType sid definition = do
                 Just BuiltinAliasPeers -> True
                 Just BoundAliasPeers -> boundTypeHasResultPeers catalog depTypes
                 _ -> False
+        creationRejection
+            | Just DuckDBMain <- sessDefaultRelationSchema session
+            , Just old <- existing
+            , isJust (typeStateDef old)
+            , Set.null (typeStateFallbacks old) =
+                case typeOrReplace definition of
+                    False -> Just "DuckDB CREATE TYPE name is already occupied"
+                    True
+                        | duckDBHasProvenTypeDependents name catalog ->
+                            Just "DuckDB CREATE OR REPLACE TYPE has a bound dependent"
+                    _ -> Nothing
+            | otherwise = Nothing
         depTouches =
             concatMap typeTouchKeys (Set.toList depTypes)
                 ++ concatMap domainTouchKeys (Set.toList depDomains)
@@ -1628,14 +1645,8 @@ processDefineType sid definition = do
                 Just barrier -> addBarrier barrier eval1
                 Nothing
                     | typeIfNotExists definition && isJust existing -> eval1
-                    | Just DuckDBMain <- sessDefaultRelationSchema session
-                    , not (typeOrReplace definition)
-                    , Just old <- existing
-                    , isJust (typeStateDef old)
-                    , Set.null (typeStateFallbacks old) ->
-                        addBarrier
-                            (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "DuckDB CREATE TYPE name is already occupied"))
-                            eval1
+                    | Just detail <- creationRejection ->
+                        addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just detail)) eval1
                     | otherwise ->
                         modifyCatalog
                             ( #catalogTypes
