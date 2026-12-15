@@ -5,14 +5,19 @@ module TestSupport (
     testPredicatePool,
     testCountingPool,
     boolObservation,
+    duckDBFixtureTimeoutMicros,
+    executeDuckDBFixture,
 ) where
 
 import Control.Exception (finally)
 import Control.Monad (when)
+import Data.Aeson (Value)
 import Data.ByteString (ByteString)
 import Data.Map.Strict qualified as Map
+import Data.Text (Text)
 import Occam.Core (SemanticFacts (..))
 import Occam.Oracle (OracleObservation (..), OracleObservationDetails)
+import Occam.Oracle.DuckDB (executeDuckDBCandidateTimeout)
 import Occam.Parser (
     ParsedSQL (..),
     SQLDialect,
@@ -24,6 +29,15 @@ import Occam.Pool (OraclePool, PoolConfig (..), newOraclePool, predicateDetails)
 import System.Directory (doesFileExist, getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode (..))
 import System.IO (hClose, openTempFile)
+
+{- | Native semantic assertions are not tests of the reducer's candidate
+time budget. Use the existing oracle-test deadline for these fixtures.
+-}
+duckDBFixtureTimeoutMicros :: Int
+duckDBFixtureTimeoutMicros = 2000000
+
+executeDuckDBFixture :: ByteString -> IO (Either Text [[Value]])
+executeDuckDBFixture = executeDuckDBCandidateTimeout duckDBFixtureTimeoutMicros
 
 emptySemanticFacts :: SemanticFacts
 emptySemanticFacts = SemanticFacts [] [] [] [] [] False

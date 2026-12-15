@@ -21,7 +21,6 @@ import ExtraEngineOracles (
     withExtraOracles,
  )
 import FrontendSeedChecks qualified
-import Occam.Oracle.DuckDB (executeDuckDBCandidate)
 import Occam.Oracle.Sqlite (executeSqliteCandidate)
 import Occam.Parser (SQLDialect (..))
 import PgQueryOracle (pgQuerySplitCheck, pgQueryVersion)
@@ -34,6 +33,7 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
 import Test.Tasty.Ingredients (tryIngredients)
 import Test.Tasty.Runners (consoleTestReporter, installSignalHandlers, testsNames)
+import TestSupport (executeDuckDBFixture)
 
 selectNative :: [String] -> Either String Bool
 selectNative ["--native"] = Right True
@@ -121,7 +121,7 @@ probe oracles dialect = do
                 version <-
                     versionRows "DuckDB"
                         =<< mustSucceed "DuckDB query"
-                        =<< executeDuckDBCandidate "SELECT version(), 4242;"
+                        =<< executeDuckDBFixture "SELECT version(), 4242;"
                 unless (version == "v2.0.1") $
                     fail ("expected DuckDB v2.0.1 for strict conformance, loaded " <> T.unpack version)
                 pure version
