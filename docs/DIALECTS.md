@@ -57,8 +57,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   window function references.
 - **Comparison peers and exact result representation**: SQLite can
   compare an integer and its real counterpart as equal in a BLOB or
-  untyped column; DuckDB floating-point columns can compare signed zeros
-  as equal. The result contracts distinguish those values. A complete sort,
+  untyped column; DuckDB can compare signed zeros as equal in a
+  floating-point field, including inside a declared list, array, struct
+  or map. Later scalar results can distinguish those values. A complete sort,
   DISTINCT, a projected grouping key, or single-argument MIN/MAX can still
   observe which source row supplied the value. This includes the value of
   a MIN/MAX window, not SQLite's separate bare-column rule. Set operations

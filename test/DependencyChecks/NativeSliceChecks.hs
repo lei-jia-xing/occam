@@ -386,6 +386,27 @@ duckdbNativeSliceChecks =
                 "'-0.0'"
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t ORDER BY ALL LIMIT 1;"
+        , testCase "DuckDB declared containers can return distinct signed-zero spellings" $
+            forM_
+                [ ("FLOAT[]", "['0.0'::FLOAT]", "['-0.0'::FLOAT]")
+                , ("DOUBLE[1]", "['0.0'::DOUBLE]", "['-0.0'::DOUBLE]")
+                , ("STRUCT(x FLOAT[],y INT)", "{'x':['0.0'::FLOAT],'y':9}", "{'x':['-0.0'::FLOAT],'y':9}")
+                , ("MAP(INT,DOUBLE)", "MAP([1],['0.0'::DOUBLE])", "MAP([1],['-0.0'::DOUBLE])")
+                ]
+                \(ty, first, second) ->
+                    forM_
+                        [ "CREATE VIEW v AS SELECT DISTINCT a FROM t;"
+                        , "CREATE VIEW v AS SELECT a FROM t ORDER BY g,a LIMIT 1;"
+                        , "CREATE VIEW v AS SELECT a FROM t UNION SELECT NULL;"
+                        ]
+                        \definition ->
+                            checkStoredPeerTailByExecution
+                                DuckDB
+                                ty
+                                first
+                                second
+                                "UPDATE t SET k=20 WHERE k=1;"
+                                [definition, "SELECT CAST(a AS VARCHAR) AS q FROM v ORDER BY q;"]
         , testCase "DuckDB signed zeros differ in DISTINCT, grouped output and extrema" $
             forM_
                 [ "SELECT DISTINCT g,a FROM t;"
