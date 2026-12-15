@@ -46,7 +46,7 @@ module Occam.Dependency.Query (
     relationAndAncestors,
     viewSourceRequirements,
     viewSourceRequirementsIn,
-    viewNamedSourceColumns,
+    viewValidationColumns,
     recordViewBindingReleases,
     fieldReadDeps,
     viewSourcesBound,
@@ -912,20 +912,30 @@ viewSourceRequirements ::
     Map.Map RelationKey (Maybe (Set Ident))
 viewSourceRequirements = viewSourceRequirementsIn Nothing
 
-{- | Written column references survive a simultaneous whole-row read.
-They are evidence of validation prerequisites, not precise projection lineage.
+{- | SQLite validates the complete definition of each stored source
+view, not just the outputs consumed by its caller. Follow only views
+resolved in the supplied catalog. A source without a written column
+(e.g. COUNT(*)) is still a link, not evidence of a specific column.
 -}
-viewNamedSourceColumns ::
-    SessionState -> Catalog -> RelationKey -> RelationState -> Map.Map RelationKey (Set Ident)
-viewNamedSourceColumns session catalog key view =
-    Map.fromListWith
+viewValidationColumns ::
+    SessionState -> Catalog -> RelationKey -> Map.Map RelationKey (Set Ident)
+viewValidationColumns session catalog root =
+    Map.unionsWith
         Set.union
-        [ (source, Set.fromList columns)
-        | readFact <- relSourceReads view
-        , let columns = readColumns readFact
-        , not (null columns)
-        , source <- storedViewSourceKeys session catalog key view (readSource readFact)
+        [ sources owner
+        | owner <- Set.toList (reachableRelations (Map.keys . sources) [root])
         ]
+    where
+        sources key
+            | Just view <- lookupRelation catalog key
+            , relKind view == ViewRelation =
+                Map.fromListWith
+                    Set.union
+                    [ (source, Set.fromList (readColumns readFact))
+                    | readFact <- relSourceReads view
+                    , source <- storedViewSourceKeys session catalog key view (readSource readFact)
+                    ]
+            | otherwise = Map.empty
 
 {- | Record the old bindings that a view removal or replacement may have
 released. A whole relation is released only when the new definition no

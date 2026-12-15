@@ -91,9 +91,9 @@ import Occam.Dependency.Query (
     typeShadowDeps,
     typeStateAllDeps,
     typeStateDeps,
-    viewNamedSourceColumns,
     viewSourceRequirements,
     viewSourcesBound,
+    viewValidationColumns,
  )
 import Occam.Dependency.Resolve (
     canonicalSchemaName,
@@ -416,7 +416,7 @@ hasSupport catalog columns owner
 
 {- | Record releases made by removing a view. Resolve its old
 definition in the pre-change catalog, but annotate only surviving
-sources. SQLite revalidates direct view references on a column drop;
+sources. SQLite revalidates each view and its sources on a column drop;
 it does not need a whole-relation binding release.
 -}
 recordDroppedViewBindings :: StatementId -> Catalog -> Eval -> Eval
@@ -441,7 +441,7 @@ recordDroppedViewBindings sid before eval
                     (recordViewTypeReleases sid session relation catalog)
             | sqliteColumns
             , relKind relation == ViewRelation =
-                Map.foldlWithKey' releaseColumns catalog (viewNamedSourceColumns session before key relation)
+                Map.foldlWithKey' releaseColumns catalog (viewValidationColumns session before key)
             | otherwise = catalog
             where
                 requirements = viewSourceRequirements session before key relation Nothing
