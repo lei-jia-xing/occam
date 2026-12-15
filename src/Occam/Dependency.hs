@@ -343,7 +343,7 @@ processOp scan sid op =
         WriteDataOp write -> processDataWrite scan sid write
         PurgeMariaDBHistoryOp target cutoffReads -> modify' (processHistoryPurge scan target cutoffReads)
         WriteSequenceOp write -> processSequenceWrite sid write
-        AlterTableOp alter -> processAlterTable sid alter
+        AlterTableOp alter -> processAlterTable scan sid alter
         AlterTypeOp alter -> processAlterType sid alter
         AlterDomainOp alter -> processAlterDomain sid alter
         AlterStatisticsOp alter -> processAlterStatistics sid alter

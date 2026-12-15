@@ -1354,6 +1354,42 @@ duckdbNativeSliceChecks =
                     "SELECT 42 AS k;"
                     [length setup + 4]
                     []
+        , testCase "DuckDB replay preserves a rejected ALTER on an explicitly released table" $ do
+            let old = "CREATE TABLE t(k INT);"
+                dropIt = "DROP TABLE memory.main.t;"
+                checkError intervening action = do
+                    let stmts = old : intervening ++ [action, "SELECT 42 AS k;"]
+                        diagnostic = "Table with name t does not exist"
+                    (kept, replay) <- nativeSlice DuckDB stmts
+                    checkDuckDBError diagnostic (BSC.unlines stmts)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_
+                [ "ALTER TABLE memory.main.t ADD COLUMN x INT;"
+                , "ALTER TABLE memory.main.t ADD COLUMN IF NOT EXISTS x INT;"
+                , "ALTER TABLE memory.main.t DROP COLUMN IF EXISTS x;"
+                ]
+                $ \action -> do
+                    checkError [dropIt, "SELECT 1 WHERE false;"] action
+                    checkError ["BEGIN;", dropIt, "COMMIT;"] action
+            checkNativeSlice
+                DuckDB
+                [old, dropIt, "ALTER TABLE IF EXISTS memory.main.t ADD COLUMN x INT;", "SELECT 42 AS k;"]
+                "SELECT 42 AS k;"
+                [3]
+                []
+            checkNativeSlice
+                DuckDB
+                [ old
+                , "INSERT INTO t VALUES (1);"
+                , "BEGIN;"
+                , dropIt
+                , "ROLLBACK;"
+                , "ALTER TABLE memory.main.t ADD COLUMN x INT DEFAULT 7;"
+                , "SELECT k,x FROM t;"
+                ]
+                "SELECT 1 AS k, 7 AS x;"
+                []
+                []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"

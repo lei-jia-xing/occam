@@ -79,6 +79,7 @@ import Occam.Dependency.Query (
     constraintIndexDeps,
     detachedKeyDeps,
     domainStateAllDeps,
+    duckDBExactReleasedRelationStillVacant,
     duckDBForeignKeyReleaseDeps,
     duckDBHasBoundForeignKeyChild,
     duckDBHasBoundStandaloneIndex,
@@ -134,6 +135,7 @@ import Occam.Dependency.State (
     OwnedKey (..),
     RelationKey (..),
     RelationState (..),
+    ScanState,
     SessionState (sessDefaultRelationSchema),
     StatisticsState (..),
     TypeState (..),
@@ -227,8 +229,8 @@ viewTransitiveDependsOn session catalog visited tableKey column currentKey reque
                 viewTransitiveDependsOn session catalog visited' tableKey column sourceKey neededCols
 
 -- | Apply ALTER TABLE changes to each unambiguous target and record dependencies.
-processAlterTable :: StatementId -> AlterTable -> State Eval ()
-processAlterTable sid alter = do
+processAlterTable :: ScanState -> StatementId -> AlterTable -> State Eval ()
+processAlterTable scan sid alter = do
     eval <- get
     let session = evalSession eval
         catalog = evalCatalog eval
@@ -251,6 +253,12 @@ processAlterTable sid alter = do
         _ : _ : _ -> modify' ambiguousMutation
         [] -> pure ()
         [key]
+            | not (alterTableIfExists alter)
+            , duckDBExactReleasedRelationStillVacant scan sid session catalog (alterTableTarget alter) ->
+                modify'
+                    ( addBarrier
+                        (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "DuckDB ALTER TABLE names a released relation"))
+                    )
             | Just barrier <- duckDBReadOnlyRelationBarrier eval key
             , Just TableRelation <- definedRelationKind catalog key ->
                 modify' (addBarrier barrier)

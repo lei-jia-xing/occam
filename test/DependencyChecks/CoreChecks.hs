@@ -2601,6 +2601,32 @@ checks =
             check (setup ++ [dropIt, "SELECT 1 WHERE false;", skip]) False
             check (setup ++ [dropIt, "BEGIN;", "COMMIT;", dropIt]) False
             check (setup ++ [dropIt, "CREATE TABLE unrelated(k INT);", dropIt]) False
+    , testCase "DuckDB ALTER TABLE distinguishes a missing exact relation from optional columns" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root keeps a rejected ALTER TABLE" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            setup = ["CREATE TABLE t(k INT);"]
+            release = ["DROP TABLE memory.main.t;", "SELECT 1 WHERE false;"]
+            alter clause = "ALTER TABLE memory.main.t " <> clause <> ";"
+        forM_
+            [ "ADD COLUMN x INT;"
+            , "ADD COLUMN IF NOT EXISTS x INT;"
+            , "DROP COLUMN IF EXISTS x;"
+            , "ALTER COLUMN k SET DEFAULT 1;"
+            ]
+            $ \action -> check (setup ++ release ++ ["ALTER TABLE memory.main.t " <> action]) True
+        check (setup ++ release ++ ["ALTER TABLE IF EXISTS memory.main.t ADD COLUMN x INT;"]) False
+        check (setup ++ ["BEGIN;", "DROP TABLE memory.main.t;", "COMMIT;", alter "ADD COLUMN x INT"]) True
+        check
+            (setup ++ ["BEGIN;", "DROP TABLE memory.main.t;", "ROLLBACK;", alter "ADD COLUMN x INT"])
+            False
+        check (setup ++ release ++ ["CREATE TABLE other(k INT);", alter "ADD COLUMN x INT"]) False
+        check
+            (setup ++ ["CREATE TEMP TABLE t(k INT);"] ++ release ++ ["ALTER TABLE t ADD COLUMN x INT;"])
+            False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"

@@ -546,7 +546,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   recorded release still proves the slot is vacant. Catalog-transparent
   reads and the actual close of the release's own transaction can
   intervene. Unrelated transaction closes, other catalog changes,
-  search-path lookups and IF EXISTS do not use that proof.
+  search-path lookups and IF EXISTS do not use that proof. Modeled
+  column alterations on an explicitly released DuckDB table also
+  preserve the missing-table error. The statement-level ALTER TABLE
+  IF EXISTS skips that check; an optional column action does not.
   A DuckDB foreign key to a known table in a different schema or
   between the embedded permanent and temporary catalogs is rejected
   before IF NOT EXISTS can skip the child. Missing parent qualifiers
