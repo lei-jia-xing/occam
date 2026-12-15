@@ -371,14 +371,34 @@ unwrapResultOrderBody ::
     AnalysisContext -> PeerSortKeys -> Located AST.QueryBody -> Located AST.QueryBody
 unwrapResultOrderBody ctx outerOrder rootBody = unwrap rootBody
     where
-        positions resolve keys = do
-            slots <- traverse (resolve . locValue) keys
-            guard (not (null slots))
-            pure (Set.fromList slots)
+        positions width resolve = \case
+            ExplicitPeerSortKeys keys -> do
+                slots <- traverse (resolve . locValue) keys
+                guard (not (null slots))
+                pure (Set.fromList slots)
+            AllPeerSortKeys -> do
+                count <- width
+                guard (count > 0)
+                pure (Set.fromDistinctAscList [1 .. count])
         directSelect (L _ body) = case body of
             AST.QueryBodySelect sc -> Just sc
             AST.QueryBodyFrom sc -> Just sc
             _ -> Nothing
+        -- Unlike output aliases, the width does not depend on how DuckDB
+        -- names an anonymous expression. Do not count expanding slots or
+        -- align a set whose positions are built by name.
+        fixedWidth located@(L _ body) = case body of
+            AST.QueryBodyParen (L _ nested) -> fixedWidth (AST.queryBody nested)
+            AST.QueryBodySet op _ left right
+                | op /= AST.SetUnionByName -> do
+                    leftWidth <- fixedWidth left
+                    rightWidth <- fixedWidth right
+                    guard (leftWidth == rightWidth)
+                    pure leftWidth
+            AST.QueryBodyValues rows -> toInteger . length <$> scalarValuesColumns ctx rows
+            _ -> do
+                sc <- directSelect located
+                toInteger . length <$> traverse (selectItemNonStarExpr ctx . locValue) (AST.selectItems sc)
         directNames queryBody = case locValue queryBody of
             AST.QueryBodyParen (L _ nested)
                 | unpagedResultQueryTail nested -> directNames (AST.queryBody nested)
@@ -402,23 +422,24 @@ unwrapResultOrderBody ctx outerOrder rootBody = unwrap rootBody
                 , isJust (sourceColumnIdentifier ctx table name)
                 , Just key <- [nameParts ctx IdentColumn name]
                 ]
-        samePeerKeys inner = case (outerOrder, queryPeerSortKeys inner) of
-            (AllPeerSortKeys, AllPeerSortKeys) -> True
-            (ExplicitPeerSortKeys outerKeys, ExplicitPeerSortKeys innerKeys) ->
-                let qualified = qualifiedSlots inner
-                    match names =
-                        let normal = outputSortPosition ctx names
-                            inside expr = case normal expr of
-                                Just pos -> Just pos
-                                Nothing -> do
-                                    name <- qualifiedName expr >>= nameParts ctx IdentColumn
-                                    [pos] <- pure [slot | (key, slot) <- qualified, key == name]
-                                    pure pos
-                         in case positions normal outerKeys of
-                                Just outer -> positions inside innerKeys == Just outer
-                                Nothing -> False
-                 in match [] || maybe False match namedSlots
-            _ -> False
+        samePeerKeys inner
+            | AllPeerSortKeys <- outerOrder, AllPeerSortKeys <- innerOrder = True
+            | otherwise = match [] || maybe False match namedSlots
+            where
+                innerOrder = queryPeerSortKeys inner
+                width = fixedWidth (AST.queryBody inner)
+                qualified = qualifiedSlots inner
+                match names =
+                    let normal = outputSortPosition ctx names
+                        inside expr = case normal expr of
+                            Just pos -> Just pos
+                            Nothing -> do
+                                name <- qualifiedName expr >>= nameParts ctx IdentColumn
+                                [pos] <- pure [slot | (key, slot) <- qualified, key == name]
+                                pure pos
+                     in case positions width normal outerOrder of
+                            Just outer -> positions width inside innerOrder == Just outer
+                            Nothing -> False
         unwrap (L _ (AST.QueryBodyParen (L _ inner)))
             | bareResultQueryTail inner
                 || (unpagedResultQueryTail inner && samePeerKeys inner) =

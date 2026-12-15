@@ -257,6 +257,16 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "(SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY ALL DESC) ORDER BY ALL LIMIT 1;"
+        , testCase "DuckDB a complete ordinal sort repeats an inner ORDER BY ALL" $
+            checkTiedCompoundByExecution
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "(SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY ALL) ORDER BY 1,2 LIMIT 1;"
+        , testCase "DuckDB ORDER BY ALL repeats a complete named sort" $
+            checkTiedCompoundByExecution
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "(SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY a,g) ORDER BY ALL LIMIT 1;"
         , testCase "DuckDB compound ORDER BY ALL observes a collation supplied by the other arm" $
             checkTiedCompoundByExecution
                 DuckDB
