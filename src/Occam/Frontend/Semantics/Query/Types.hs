@@ -5,6 +5,7 @@ module Occam.Frontend.Semantics.Query.Types (
     CteScope (..),
     RelationBinding (..),
     RelationUse (..),
+    ScanOrderUse (..),
     StoredPeerUse (..),
     TableSource (..),
     VisitM,
@@ -104,6 +105,10 @@ also change which rows survive the query.
 data StoredPeerUse = StoredPeerValue ![Core.Ident] | StoredPeerPredicate ![Core.StoredPredicatePeer]
     deriving (Eq, Show)
 
+-- | Why a query can observe the order of an input.
+data ScanOrderUse = ScanOrderValue | ScanOrderPredicate
+    deriving (Eq, Show)
+
 -- | Accumulated traversal state mirroring Rust @AnalysisVisitor@.
 data VisitorState = VisitorState
     { vsContext :: !AnalysisContext
@@ -118,7 +123,7 @@ data VisitorState = VisitorState
     , vsDuckDBTableSample :: !Bool
     , vsCteCopyTo :: !Bool
     , vsPositionalInputs :: ![ByteSpan]
-    , vsScanOrderInputs :: ![ByteSpan]
+    , vsScanOrderInputs :: ![(ByteSpan, ScanOrderUse)]
     , vsStoredPeerInputs :: ![(ByteSpan, StoredPeerUse)]
     , vsMySQLTableAccess :: ![ByteSpan]
     , vsMariaDBSystemTime :: ![ByteSpan]

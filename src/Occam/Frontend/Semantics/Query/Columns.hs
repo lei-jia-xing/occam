@@ -105,11 +105,12 @@ updateVisitorReads st excluded targetSpans isAll mode =
                     -- A participating CTE can conservatively mark inputs
                     -- outside its own span. Keep a target order dependency
                     -- only when explicitly marked, not just through the CTE.
-                    Core.ReadScanOrder
-                        | isTarget
-                        , relSpan usage `notElem` vsScanOrderInputs st ->
+                    picked
+                        | picked `elem` [Core.ReadScanOrder, Core.ReadScanOrderForPredicate]
+                        , isTarget
+                        , all ((/= relSpan usage) . fst) (vsScanOrderInputs st) ->
                             mode
-                    picked -> picked
+                        | otherwise -> picked
                 isWholeRow = readsWholeHistory readMode || relationWholeRow ref usage wholeRows (vsAliases st)
                 cols = if isWholeRow then [] else relationColumns ref usage columns wholeRows (vsAliases st)
              in if isAll && isTarget && null cols && not isWholeRow
@@ -278,6 +279,7 @@ column it happens to read.
 -}
 data PeerSourceRead
     = ObserveSourceOrder !ByteSpan
+    | ObservePredicateSourceOrder !ByteSpan
     | ObserveStoredPeers !ByteSpan ![Core.Ident]
     | ObserveStoredPredicatePeers !ByteSpan ![Core.StoredPredicatePeer]
 

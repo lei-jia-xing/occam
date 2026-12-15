@@ -374,6 +374,7 @@ visitorReadsKeepingNamedColumns keepSqliteNamedColumns st excluded mode =
         (readMode, inputs)
             : [ (predicateMode, inputs)
               | mode == Core.ReadData
+              , readMode /= Core.ReadScanOrderForPredicate
               , let predicate = storedPeerColumnsFor st usage predicateColumns
                     predicateMode = Core.ReadScanOrderIfStoragePredicatePeers predicate
               , not (null predicate)
@@ -393,7 +394,9 @@ visitorReadsKeepingNamedColumns keepSqliteNamedColumns st excluded mode =
             , ctxDialect (vsContext st) == SQLite =
                 [(Core.ReadSchema, explicit) | not (null explicit)]
             | readMode == Core.ReadData = explicitLocators
-            | Core.scanOrderReadCandidate readMode && readMode /= Core.ReadScanOrder = explicitLocators
+            | Core.scanOrderReadCandidate readMode
+            , readMode `notElem` [Core.ReadScanOrder, Core.ReadScanOrderForPredicate] =
+                explicitLocators
             | otherwise = []
             where
                 explicitLocators = [(readMode, [col]) | col <- locators, col `elem` explicit]
@@ -453,13 +456,14 @@ inputReadMode st mode = pick
     where
         temporal = withinHistoryInputs (vsMariaDBSystemTime st) st
         positional = withinHistoryInputs (vsPositionalInputs st) st
-        scanOrder = withinHistoryInputs (vsScanOrderInputs st) st
+        scanOrder use = withinHistoryInputs [sp | (sp, use') <- vsScanOrderInputs st, use == use'] st
         pick usage
             | mode == Core.ReadSchema = mode
             | temporal usage = Core.ReadMariaDBSystemTime
             | relSpan usage `elem` vsMySQLTableAccess st = Core.ReadMySQLTableAccess
             | positional usage = Core.ReadPositionalInput
-            | mode == Core.ReadData && scanOrder usage = Core.ReadScanOrder
+            | mode == Core.ReadData && scanOrder ScanOrderPredicate usage = Core.ReadScanOrderForPredicate
+            | mode == Core.ReadData && scanOrder ScanOrderValue usage = Core.ReadScanOrder
             | mode == Core.ReadData
             , let values = storedPeerColumnsFor st usage valueColumns
                   predicates = storedPeerColumnsFor st usage predicateColumns

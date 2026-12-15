@@ -214,6 +214,7 @@ readFactJson r =
             ReadRowCount -> "row_count"
             ReadRowExistence -> "row_existence"
             ReadScanOrder -> "scan_order"
+            ReadScanOrderForPredicate -> "scan_order_for_predicate"
             ReadScanOrderIfStoragePeers _ -> "scan_order_if_storage_peers"
             ReadScanOrderIfStoragePredicatePeers _ -> "scan_order_if_storage_predicate_peers"
             ReadPositionalInput -> "positional_input"

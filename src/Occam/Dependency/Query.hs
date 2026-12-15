@@ -1243,6 +1243,7 @@ relationReadDepsIn parent session catalog key mode columns only =
                     _ -> False
                     where
                         affectsMembership = case readMode fact of
+                            ReadScanOrderForPredicate -> True
                             ReadScanOrderIfStoragePredicatePeers _ -> True
                             _ -> False
                 resolveOrderedSource fact =
@@ -1275,6 +1276,7 @@ rather than acquiring facts from a syntactically similar table.
 -}
 readModeForBoundStorage :: RelationState -> ReadMode -> ReadMode
 readModeForBoundStorage relation = \case
+    ReadScanOrderForPredicate -> ReadScanOrder
     ReadScanOrderIfStoragePeers columns -> resolvePeers columns
     ReadScanOrderIfStoragePredicatePeers columns -> resolvePeers (mapMaybe boundPredicateColumn columns)
     mode -> mode
@@ -1318,16 +1320,18 @@ readModeDataDeps session catalog current relation mode cols = case mode of
          in columnWritesFor
                 relation
                 (coupledWriteColumns session catalog current (Set.toList (Set.unions (Map.elems inputs))))
-    ReadScanOrder ->
-        Set.unions
-            [ projectedData
-            , relScanOrderWrites relation
-            , columnWritesFor relation (sqlitePhysicalKeyColumns catalog relation)
-            ]
+    ReadScanOrder -> scanData
+    ReadScanOrderForPredicate -> scanData
     ReadData -> projectedData
     ReadScanOrderIfStoragePeers _ -> projectedData
     ReadScanOrderIfStoragePredicatePeers _ -> projectedData
     where
+        scanData =
+            Set.unions
+                [ projectedData
+                , relScanOrderWrites relation
+                , columnWritesFor relation (sqlitePhysicalKeyColumns catalog relation)
+                ]
         projectedData = case cols of
             Nothing -> allData
             Just cs
