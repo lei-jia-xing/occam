@@ -434,6 +434,13 @@ duckdbNativeSliceChecks =
                     "'-0.0'"
                     "UPDATE t SET k=20 WHERE k=1;"
                 )
+        , testCase "DuckDB PIVOT retains signed-zero extrema and group keys" $
+            forM_
+                [ "PIVOT t ON m USING MIN(a) GROUP BY g;"
+                , "PIVOT t ON m IN (0) USING MAX(a) GROUP BY g;"
+                , "PIVOT t ON m USING COUNT(*) GROUP BY a;"
+                ]
+                (checkStoredPeerByExecution DuckDB "FLOAT" "'0.0'" "'-0.0'" "UPDATE t SET k=20 WHERE k=1;")
         , testCase "DuckDB set operations retain the selected signed zero" $
             forM_
                 [ "SELECT a FROM t UNION SELECT NULL;"

@@ -82,7 +82,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   single-threaded execution. A sort inside the aggregate can leave
   peers, and a sort on the result does not order the aggregate input.
   DuckDB's top-level PIVOT USING applies the same rule to its aggregates.
-  Without a written GROUP BY, PIVOT can group by other source columns;
+  With a single named source, a written PIVOT grouping column or
+  single-argument MIN/MAX can also expose the stored comparison peers
+  described above. Without a written GROUP BY, PIVOT can group by other source columns;
   UNPIVOT can pass them through. Preserve those source reads, without
   broadening explicit GROUP BY. Plain collectors of identical scalar
   arguments do not need the scan order. See [SQLite's aggregate functions](https://sqlite.org/lang_aggfunc.html)
