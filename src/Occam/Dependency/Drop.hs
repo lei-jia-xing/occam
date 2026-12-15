@@ -93,7 +93,7 @@ import Occam.Dependency.Query (
     typeStateDeps,
     viewSourceRequirements,
     viewSourcesBound,
-    viewValidationColumns,
+    viewValidationRequirements,
  )
 import Occam.Dependency.Resolve (
     canonicalSchemaName,
@@ -441,7 +441,8 @@ recordDroppedViewBindings sid before eval
                     (recordViewTypeReleases sid session relation catalog)
             | sqliteColumns
             , relKind relation == ViewRelation =
-                Map.foldlWithKey' releaseColumns catalog (viewValidationColumns session before key)
+                let (columns, priorReleases) = viewValidationRequirements session before key
+                 in carryColumnReleases priorReleases (Map.foldlWithKey' releaseColumns catalog columns)
             | otherwise = catalog
             where
                 requirements = viewSourceRequirements session before key relation Nothing
@@ -453,6 +454,20 @@ recordDroppedViewBindings sid before eval
                 mark relation
                     | relKind relation == TableRelation = recordDetachedColumnDeps sid (Just columns) relation
                     | otherwise = relation
+        -- The removed source already published which columns its drop
+        -- released. Preserve that proof when a surviving reader is later
+        -- removed too, without reconstructing an absent definition.
+        carryColumnReleases prior catalog
+            | Set.null prior = catalog
+            | otherwise = catalog {catalogRelations = Map.map mark (catalogRelations catalog)}
+            where
+                mark relation
+                    | relKind relation == TableRelation =
+                        Map.foldlWithKey' carry relation (relDetachedColumnDeps relation)
+                    | otherwise = relation
+                carry relation (Just columns) releases
+                    | not (Set.disjoint prior releases) = recordDetachedColumnDeps sid (Just columns) relation
+                carry relation _ _ = relation
 
 -- A DROP can remove more than the named owner (bound views or schema
 -- members). Process only actual disappearances, after the ordinary DROP.

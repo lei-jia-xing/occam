@@ -668,6 +668,30 @@ checks =
         check "SELECT a AS y FROM t" "SELECT y AS q FROM mid" [False, False]
         check "SELECT a AS y FROM t" "SELECT COUNT(*) AS q FROM mid" [False, False]
         check "SELECT * FROM t" "SELECT COUNT(*) AS q FROM mid" [False, False]
+    , testCase "SQLite column drops retain releases of view readers removed after the source" $ do
+        let check column order expected = do
+                let prefix =
+                        [ "CREATE TABLE t(a INT,b INT);"
+                        , "INSERT INTO t VALUES(1,2);"
+                        , "CREATE TABLE result(q INT);"
+                        , "CREATE VIEW leaf AS SELECT " <> column <> " AS x,a AS y FROM t;"
+                        , "CREATE VIEW mid AS SELECT y FROM leaf;"
+                        , "CREATE VIEW v AS SELECT COUNT(*) AS q FROM mid;"
+                        , "INSERT INTO result SELECT q FROM v;"
+                        ]
+                    script =
+                        prefix
+                            ++ map (\name -> "DROP VIEW " <> name <> ";") order
+                            ++ ["ALTER TABLE t DROP COLUMN b;", "SELECT t.*,result.q FROM t,result;"]
+                graph <- analyze SQLite (BSC.unlines script)
+                let kept = backwardSliceFast (length script) graph
+                assertEqual
+                    (show (column, order, kept))
+                    (replicate 3 expected)
+                    [IntSet.member n kept | n <- [8 .. 10]]
+        mapM_
+            (\order -> check "b" order True >> check "a" order False)
+            [["leaf", "mid", "v"], ["mid", "leaf", "v"], ["leaf", "v", "mid"]]
     , testCase "DuckDB schema changes retain index releases on their own table" $ do
         let check unique key alteration target expected = do
                 graph <-
