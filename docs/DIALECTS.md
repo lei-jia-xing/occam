@@ -85,7 +85,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   comparison can tie raw values that differ in the result. Such a simple
   collated sort key does not by itself cover the projected value, and an
   explicitly collated one-argument MIN/MAX can expose the chosen raw
-  representative. Ordinary DISTINCT can also expose one raw spelling of
+  representative. A sort alias or position inherits the written
+  projection collation unless the sort key overrides it. A bare key
+  is not assumed to name the source when the output name is unknown.
+  Ordinary DISTINCT can also expose one raw spelling of
   an explicitly collated column, even when ORDER BY sorts the result.
   An explicit binary projection of the same column still separates its
   spellings. Binary comparisons include DuckDB C/POSIX. Nested COLLATE

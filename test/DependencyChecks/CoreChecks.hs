@@ -888,6 +888,37 @@ checks =
         mapM_ (uncurry duck) expressionKeys
         duck "SELECT DISTINCT ON (g) a FROM t ORDER BY LOWER(a);" True
         duck "SELECT DISTINCT ON (g) a FROM t ORDER BY LOWER(a),a COLLATE \"BINARY\";" False
+    , testCase "Sort aliases and positions inherit the projected collation" $ do
+        let check dialect key move query expected = do
+                let setup =
+                        [ "CREATE TABLE t(" <> key <> "g INT,a TEXT,spare INT);"
+                        , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0),(3,1,'z',0);"
+                        , move
+                        , "UPDATE t SET spare=42 WHERE g<0;"
+                        ]
+                graph <- analyzeParsed dialect (BSC.unlines (setup ++ [query]))
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (show (dialect, query)) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            sqlite = check SQLite "k INT," "UPDATE t SET rowid=20 WHERE k=1;"
+            duck = check DuckDB "k INT PRIMARY KEY," "UPDATE t SET k=20 WHERE k=1;"
+            bodies =
+                [ ("SELECT a COLLATE NOCASE AS x FROM t ORDER BY x LIMIT 1;", True)
+                , ("SELECT a COLLATE NOCASE FROM t ORDER BY 1 LIMIT 1;", True)
+                , ("SELECT (a COLLATE \"BINARY\") COLLATE NOCASE AS x FROM t ORDER BY x LIMIT 1;", True)
+                , ("SELECT (a COLLATE NOCASE) COLLATE \"BINARY\" AS x FROM t ORDER BY 1 LIMIT 1;", False)
+                , ("SELECT a COLLATE \"BINARY\" AS x FROM t ORDER BY x COLLATE NOCASE LIMIT 1;", True)
+                , ("SELECT a COLLATE NOCASE AS x FROM t ORDER BY x COLLATE \"BINARY\" LIMIT 1;", False)
+                , ("SELECT a COLLATE NOCASE FROM t ORDER BY 1 COLLATE \"BINARY\" LIMIT 1;", False)
+                , ("SELECT a COLLATE NOCASE FROM t ORDER BY t.a LIMIT 1;", False)
+                , ("SELECT g,a COLLATE NOCASE AS x FROM t ORDER BY 1,2 LIMIT 1;", True)
+                , ("SELECT g,a COLLATE NOCASE AS x FROM t ORDER BY 1,2,t.a COLLATE \"BINARY\" LIMIT 1;", False)
+                ]
+        mapM_ (uncurry sqlite) bodies
+        mapM_ (uncurry duck) bodies
+        duck "SELECT DISTINCT ON (g) a COLLATE NOCASE AS x FROM t ORDER BY x;" True
+        duck "SELECT DISTINCT ON (g) a COLLATE NOCASE AS x FROM t ORDER BY x,t.a COLLATE \"BINARY\";" False
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

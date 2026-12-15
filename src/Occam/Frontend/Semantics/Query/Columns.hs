@@ -108,27 +108,34 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
     let sourceColumn expr = case tableFactorSource ctx source of
             Just table -> rawColumn expr >>= sourceColumnIdentifier ctx table
             Nothing -> bareColumn expr
-    inputs <- traverse (sourceColumn . locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
-    outputs <- selectOutputColumns ctx sc
-    guard (Set.size (Set.fromList outputs) == length outputs)
-    let slots = zip [1 ..] (zip inputs outputs)
-        outSlots = [(output, pos) | (pos, (_, output)) <- slots]
+        projection expr
+            | Just (L _ value, collation) <- outerCollation expr =
+                (,isBinaryTextCollation ctx collation) <$> sourceColumn value
+            | otherwise = (,True) <$> sourceColumn expr
+    inputs <- traverse (projection . locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
+    let outputs = selectOutputColumns ctx sc
+    guard (maybe True (\names -> Set.size (Set.fromList names) == length names) outputs)
+    let slots = zip [1 ..] inputs
+        outSlots = maybe [] (`zip` [1 ..]) outputs
         cover (L _ expr)
             | Just (L _ key, collation) <- outerCollation expr =
-                -- A coarser comparator does not cover the raw output,
-                -- including a key written as its projection position.
-                if isBinaryTextCollation ctx collation then coverKey key else []
-            | otherwise = coverKey expr
-        coverKey (AST.ExprParen (L _ inner)) = coverKey inner
-        coverKey expr
-            | Just pos <- simpleProjectionOrdinal (ctxDialect ctx) expr
-            , pos <= toInteger (length slots) =
+                if isBinaryTextCollation ctx collation then coverKey True key else []
+            | otherwise = coverKey False expr
+        coverSlot explicitBinary pos
+            | Just (_, projectedBinary) <- lookup pos slots
+            , explicitBinary || projectedBinary =
                 [pos]
-            -- Only an unqualified sort name can refer to an output
-            -- alias. A qualified name goes straight to the source.
+            | otherwise = []
+        coverKey explicitBinary (AST.ExprParen (L _ inner)) = coverKey explicitBinary inner
+        coverKey explicitBinary expr
+            | Just pos <- simpleProjectionOrdinal (ctxDialect ctx) expr =
+                coverSlot explicitBinary pos
             | Just alias <- bareColumn expr
             , Just pos <- lookup alias outSlots =
-                [pos]
+                coverSlot explicitBinary pos
+            -- A bare key can bind to the output. When an output
+            -- name is not known, do not guess that it is a source key.
+            | isNothing outputs, isJust (bareColumn expr) = []
             | Just name <- sourceColumn expr =
                 [pos | (pos, (input, _)) <- slots, input == name]
             | otherwise = []
