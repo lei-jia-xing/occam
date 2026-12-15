@@ -312,11 +312,19 @@ parseCreateIndex = do
         _ <- requireSupport (idxUnnamed . gramIndex) sp "unnamed CREATE INDEX"
         pure ()
     name <- if noName then pure Nothing else Just <$> parseName
-    let parseIndexUsing =
+    forM_ name $ \label ->
+        when (length (nameParts (locValue label)) > 1) $
+            void
+                ( requireSupport
+                    (idxNameAllowSchemaQual . gramIndex)
+                    (locSpan label)
+                    "schema-qualified CREATE INDEX name"
+                )
+    let parseIndexUsing gate =
             whenWordTok "USING" \tok ->
-                requireSupport (idxUsingMethod . gramIndex) (locSpan tok) "CREATE INDEX ... USING"
+                requireSupport (gate . gramIndex) (locSpan tok) "CREATE INDEX ... USING"
                     *> parseName
-    mMethodBefore <- parseIndexUsing
+    mMethodBefore <- parseIndexUsing idxUsingOutsideOwner
     _ <- expectWordCI "ON"
     (table, _only) <-
         parseRelationExprIfSupported (qryFromOnly . gramQuery) (qryFromDescendantStar . gramQuery)
@@ -327,7 +335,7 @@ parseCreateIndex = do
                 (locSpan table)
                 "schema-qualified CREATE INDEX owner"
             )
-    mMethod <- parseIndexUsing
+    mMethod <- parseIndexUsing idxUsingMethod
     keys <- parseIndexKeyList
     forM_ keys $ \(L sp key) ->
         when (isJust (indexKeyNulls key)) $
@@ -337,7 +345,7 @@ parseCreateIndex = do
         fromMaybe [] <$> whenWordTok "INCLUDE" \tok -> do
             _ <- requireSupport (idxInclude . gramIndex) (locSpan tok) "CREATE INDEX ... INCLUDE"
             parseParenList parseNamePart
-    mMethodAfter <- parseIndexUsing
+    mMethodAfter <- parseIndexUsing idxUsingOutsideOwner
     whereExpr <- whenWordTok "WHERE" \tok -> do
         _ <- requireSupport (idxWherePredicate . gramIndex) (locSpan tok) "CREATE INDEX ... WHERE"
         parseExpr

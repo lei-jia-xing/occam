@@ -1605,6 +1605,30 @@ duckdbNativeSliceChecks =
                     "SELECT 42 AS k;"
                     []
                     []
+        , testCase "DuckDB replay preserves rejected CREATE INDEX name and USING placement" $ do
+            let table = "CREATE TABLE t(k INT);"
+            forM_ ["CREATE INDEX ", "CREATE UNIQUE INDEX ", "CREATE OR REPLACE INDEX "] $ \header ->
+                forM_
+                    [ "main.i ON t(k);"
+                    , "memory.main.i ON memory.main.t(k);"
+                    , "i USING ART ON memory.main.t(k);"
+                    , "i ON memory.main.t(k) USING ART;"
+                    ]
+                    $ \suffix -> do
+                        let input = [table, header <> suffix, "SELECT 42 AS k;"]
+                        (kept, replay) <- nativeSlice DuckDB input
+                        checkDuckDBError "syntax error" (BSC.unlines input)
+                        checkDuckDBError "syntax error" (replay kept)
+            let valid =
+                    [ table
+                    , "CREATE UNIQUE INDEX \"main.i\" ON memory.main.t USING ART(k);"
+                    , "INSERT INTO t VALUES (5),(5) ON CONFLICT DO NOTHING;"
+                    , "SELECT k FROM t;"
+                    ]
+            checkNativeSlice DuckDB valid "SELECT 5 AS k;" [] []
+            (kept, replay) <- nativeSlice DuckDB valid
+            assertBool "valid quoted index is required" (Set.member (StatementId 2) kept)
+            checkDuckDBError "no UNIQUE/PRIMARY KEY constraints" (replay (Set.delete (StatementId 2) kept))
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"

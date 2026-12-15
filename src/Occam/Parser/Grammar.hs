@@ -268,10 +268,12 @@ Upstream source: REL_18_0 gram.y#L4707; version-3.53.3 parse.y#L211
 data IndexGrammar = IndexGrammar
     { idxUnnamed :: !Support
     , idxIfNotExists :: !Support
+    , idxNameAllowSchemaQual :: !Support
     , idxOwnerAllowSchemaQual :: !Support
     , idxKeyNullsOrder :: !Support
     , idxFulltext :: !Support
     , idxUsingMethod :: !Support
+    , idxUsingOutsideOwner :: !Support
     , idxInclude :: !Support
     , idxNullsNotDistinct :: !Support
     , idxWherePredicate :: !Support
@@ -1088,10 +1090,12 @@ defaultBaseGrammar =
             IndexGrammar
                 { idxUnnamed = Unsupported
                 , idxIfNotExists = Unsupported
+                , idxNameAllowSchemaQual = Native
                 , idxOwnerAllowSchemaQual = Native
                 , idxKeyNullsOrder = Native
                 , idxFulltext = Unsupported
                 , idxUsingMethod = Unsupported
+                , idxUsingOutsideOwner = Unsupported
                 , idxInclude = Unsupported
                 , idxNullsNotDistinct = Unsupported
                 , idxWherePredicate = Unsupported

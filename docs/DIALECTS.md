@@ -594,6 +594,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   spelling-only rename remains legal. SQLite cannot rename columns of a
   known view through ALTER TABLE.
 - **Column-list ALTER on views**: SQLite, DuckDB, and PostgreSQL reject ADD COLUMN and DROP COLUMN on a known ordinary view; PostgreSQL rejects them on materialized views as well. Keep the failure before attempting any subcommand. This does not prohibit the view rename or metadata operations that the engine allows.
+- **DuckDB index syntax**: Give CREATE INDEX an unqualified index name.
+  Qualify the owning table instead; a quoted dot in the index name is
+  literal. Put USING after the table and before the key list.
 - **Index owner kind**: SQLite, DuckDB, and PostgreSQL reject index creation on a known ordinary view, even if an IF NOT EXISTS index already has that name. Keep that error without installing an index in the catalog. PostgreSQL materialized views can own indexes.
 - **SQLite index syntax**: Qualify the index name, not the table after ON.
   An identifier containing a quoted dot is still a single name. Explicit

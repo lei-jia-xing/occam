@@ -25,7 +25,8 @@ duckdbGrammar =
                 }
         , gramIndex =
             (gramIndex defaultBaseGrammar)
-                { idxUsingMethod = Native
+                { idxNameAllowSchemaQual = Unsupported
+                , idxUsingMethod = Native
                 }
         , gramObjects =
             (gramObjects defaultBaseGrammar)
