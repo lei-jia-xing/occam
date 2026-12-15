@@ -405,6 +405,23 @@ nativeSliceChecks =
                     assertBool "retain the rejected DROP" (Set.member (StatementId (length input - 1)) retained)
                     checkSQLiteError diagnostic (BSC.unlines input)
                     checkSQLiteError diagnostic (render retained)
+        , testCase "SQLite preserves native DROP COLUMN errors from the declared column set" $
+            forM_
+                [ (["CREATE TABLE t(a INT);"], "a", "no other columns exist")
+                , (["CREATE TABLE t(a INT,b INT AS (42));"], "a", "must have at least one non-generated column")
+                ,
+                    ( ["CREATE TABLE t(a INT,b INT AS (42) STORED,c INT AS (b+1));"]
+                    , "a"
+                    , "must have at least one non-generated column"
+                    )
+                , (["CREATE TABLE t(a INT,b INT);", "ALTER TABLE t DROP COLUMN b;"], "b", "no such column")
+                ]
+                \(setup, dropped, diagnostic) -> do
+                    let input = setup ++ ["ALTER TABLE t DROP COLUMN " <> dropped <> ";", "SELECT 42;"]
+                    (retained, render) <- nativeSlice SQLite input
+                    assertBool "retain the rejected DROP" (Set.member (StatementId (length input - 1)) retained)
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (render retained)
         , testCase "SQLite duplicate ADD COLUMN rejects the original and its raw slice" $
             checkDuplicateColumnError SQLite "duplicate column name: k"
         , sqliteForeignKeyBoundaryChecks
