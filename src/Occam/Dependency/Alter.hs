@@ -269,14 +269,10 @@ processAlterTable sid alter = do
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just detail))
                     )
-            | duckIndexedTypeChange session catalog key changes ->
+            | Just detail <- duckTypeChangeFailure session catalog key changes ->
                 modify'
                     ( addBarrier
-                        ( ScopedBarrier
-                            GlobalScope
-                            UnknownAlterBarrier
-                            (Just "DuckDB cannot change a column type while a defined index depends on the table")
-                        )
+                        (ScopedBarrier GlobalScope UnknownAlterBarrier (Just detail))
                     )
             | Just col <- duplicateColumnAddition session catalog key changes ->
                 modify'
@@ -353,7 +349,7 @@ sqliteColumnAlterFailure session catalog key changes
                 , any (knownIndex . snd) (dropColumnIndexes catalog key owner column) ->
                     Just "SQLite DROP COLUMN leaves a live index that reads the column"
                 | Set.member column (relColumns owner)
-                , any (generatedInput column owner) (Map.toList (relGeneratedInputs owner)) ->
+                , survivingGeneratedReads owner column ->
                     Just "SQLite DROP COLUMN leaves a generated column that reads the column"
             _ -> Nothing
     | otherwise = Nothing
@@ -368,22 +364,37 @@ sqliteColumnAlterFailure session catalog key changes
         tableKeyConstraint PrimaryKeyConstraint {} = True
         tableKeyConstraint UniqueConstraint {} = True
         tableKeyConstraint _ = False
-        generatedInput input owner (output, inputs) =
+
+-- A generated output still inhabits the current table generation.
+survivingGeneratedReads :: RelationState -> Ident -> Bool
+survivingGeneratedReads owner input =
+    any readsInput (Map.toList (relGeneratedInputs owner))
+    where
+        readsInput (output, inputs) =
             output /= input
                 && Set.member output (relColumns owner)
                 && Set.member input inputs
 
--- Even an index on another column is a catalog dependent of the table
--- in DuckDB. Table-owned keys are not standalone index definitions here.
-duckIndexedTypeChange :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Bool
-duckIndexedTypeChange session catalog key [AlterColumn column _ _ _ ReplaceColumnType {}]
+-- DuckDB rejects altering the type of either a live generated output
+-- or a column named by its expression. Even a standalone index on
+-- another column is a catalog dependent of the bound table.
+duckTypeChangeFailure :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Text
+duckTypeChangeFailure session catalog key [AlterColumn column _ _ _ ReplaceColumnType {}]
     | Just DuckDBMain <- sessDefaultRelationSchema session
     , Just owner <- lookupRelation catalog key
     , Just _ <- relDefinition owner
     , relKind owner == TableRelation
     , Set.member column (relColumns owner) =
-        any (knownIndex . snd) (relationOwnedIndexes catalog key owner)
-duckIndexedTypeChange _ _ _ _ = False
+        case () of
+            _
+                | Map.member column (relGeneratedInputs owner) ->
+                    Just "DuckDB cannot change a generated column's type"
+                | survivingGeneratedReads owner column ->
+                    Just "DuckDB cannot change a column type while a generated column reads it"
+                | any (knownIndex . snd) (relationOwnedIndexes catalog key owner) ->
+                    Just "DuckDB cannot change a column type while a defined index depends on the table"
+                | otherwise -> Nothing
+duckTypeChangeFailure _ _ _ _ = Nothing
 
 knownIndex :: IndexState -> Bool
 knownIndex index
