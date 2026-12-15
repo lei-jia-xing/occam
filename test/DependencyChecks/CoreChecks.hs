@@ -1628,6 +1628,36 @@ checks =
             ["CREATE TABLE p(k INT PRIMARY KEY,x INT REFERENCES p(k),l INT);"]
             "ALTER TABLE p RENAME COLUMN l TO n;"
             False
+    , testCase "DuckDB column changes check known inputs to retained dropped indexes" $ do
+        let permanent = "CREATE TABLE t(k INT,a INT,b INT);"
+            temporary = "CREATE TEMP TABLE t(k INT,a INT,b INT);"
+            index = "CREATE INDEX ix ON t(k);"
+            release = "DROP INDEX ix;"
+            check setup op rejects = do
+                let stmts = setup ++ ["ALTER TABLE t " <> op <> ";", "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    alteration = StatementId (length stmts - 1)
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show (setup, op)) rejects (graphHasGlobalBarrier graph)
+                assertEqual "do not discard the rejected statement" rejects $
+                    has alteration (backwardSlice root graph)
+        forM_
+            [("DROP COLUMN k", "DROP COLUMN a"), ("ALTER COLUMN k TYPE BIGINT", "ALTER COLUMN a TYPE BIGINT")] $ \(input, other) -> do
+            check [permanent, index, "BEGIN;", release] input True
+            check [permanent, index, "BEGIN;", release] other False
+            check [permanent, index, "BEGIN;", release, "COMMIT;"] input False
+            check [temporary, index, "BEGIN;", release, "COMMIT;"] input True
+            check [temporary, index, release, "CREATE OR REPLACE TEMP TABLE t(k INT,a INT,b INT);"] input False
+        check [temporary, index, release, "ALTER TABLE t RENAME COLUMN k TO x;"] "DROP COLUMN x" True
+        check
+            [ temporary
+            , index
+            , release
+            , "ALTER TABLE t RENAME COLUMN k TO x;"
+            , "ALTER TABLE t ADD COLUMN k INT;"
+            ]
+            "ALTER COLUMN k TYPE BIGINT"
+            False
     , testCase "DuckDB key additions observe dropped indexes only on the relevant generation" $ do
         let permanent = "CREATE TABLE t(k INT,a INT,b INT);"
             temporary = "CREATE TEMP TABLE t(k INT,a INT,b INT);"
