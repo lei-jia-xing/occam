@@ -65,6 +65,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   broadening explicit GROUP BY. Plain collectors of identical scalar
   arguments do not need the scan order. See [SQLite's aggregate functions](https://sqlite.org/lang_aggfunc.html)
   and [DuckDB's aggregate functions](https://duckdb.org/docs/stable/sql/functions/aggregates).
+  Arithmetic accumulation over varying arguments can also observe
+  input order: SQLite SUM, TOTAL and AVG, and DuckDB SUM, AVG, FSUM, FAVG
+  and the Kahan SUM aliases. Intermediate overflow or floating-point
+  rounding can change the result even when the mathematical total is
+  unchanged. Identical literal arguments do not add a scan-order read.
 - **Tied simple sorts in SQLite and DuckDB**: an explicit sort can still
   leave different projected values tied. For single-input queries with
   simple projected columns and sort keys, retain scan order when the
