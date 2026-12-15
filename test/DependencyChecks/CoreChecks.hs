@@ -635,6 +635,30 @@ checks =
                     "SELECT a,(SELECT b FROM u ORDER BY g LIMIT 1) AS n,(SELECT b) AS q FROM t ORDER BY a LIMIT 1;"
                     True
         mapM_ run [(SQLite, "rowid"), (DuckDB, "k")]
+    , testCase "a standalone result observes the sequence of explicitly sorted peers without a page" $ do
+        let run (dialect, move) = do
+                let check suffix root expected = do
+                        graph <-
+                            analyzeParsed dialect $
+                                BSC.unlines
+                                    ( [ "CREATE TABLE t(k INT PRIMARY KEY,a INT,b TEXT,spare INT);"
+                                      , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0);"
+                                      , move
+                                      , "UPDATE t SET spare=10;"
+                                      ]
+                                        ++ suffix
+                                    )
+                        let deps = backwardSlice (StatementId root) graph
+                        assertEqual (show suffix) expected (has (StatementId 3) deps)
+                        assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                check ["SELECT a,b FROM t ORDER BY a;"] 5 True
+                check ["SELECT a,b FROM t ORDER BY 1,2;"] 5 False
+                check ["SELECT a,b FROM t;"] 5 False
+                check ["SELECT a,b FROM t UNION ALL SELECT 9,'fixed' ORDER BY 1;"] 5 True
+                check ["SELECT a,b FROM t UNION ALL SELECT 9,'fixed' ORDER BY 1,2;"] 5 False
+                check ["CREATE VIEW v AS SELECT a,b FROM t ORDER BY a;", "SELECT COUNT(b) FROM v;"] 6 False
+        mapM_ run [(SQLite, "UPDATE t SET rowid=20 WHERE k=1;"), (DuckDB, "UPDATE t SET k=20 WHERE k=1;")]
     , testCase "SQLite CTAS rowid allocation follows its unordered source" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"
@@ -1515,7 +1539,7 @@ checks =
                 assertEqual "existing dependency on the direct target" targetKept (has (StatementId 5) deps)
                 assertBool "unrelated source payload remains removable" (not (has (StatementId 7) deps))
                 assertBool "no global fence" (not (graphHasGlobalBarrier graph))
-            target = "SELECT g,a FROM lhs ORDER BY g;"
+            target = "SELECT g,a FROM lhs ORDER BY g,a;"
         check ["SELECT l.g,r.a FROM lhs l ASOF LEFT JOIN rhs r ON l.ts>=r.ts ORDER BY l.g;"] True
         check ["SELECT l.g,r.a FROM lhs l ASOF RIGHT JOIN rhs r ON l.ts>=r.ts ORDER BY l.g,r.a;"] True
         check ["SELECT l.g,r.a FROM lhs l ASOF JOIN rhs r USING (g,ts) ORDER BY l.g;"] True

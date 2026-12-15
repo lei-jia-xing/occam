@@ -13,6 +13,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     selectItemNonStarExpr,
     selectOutputColumns,
     simpleOrderPeerInput,
+    SortObservation (..),
     simpleProjectionOrdinal,
     updateVisitorReads,
 ) where
@@ -181,9 +182,34 @@ writtenSortColumn (AST.ExprColumn (L _ name)) = Just name
 writtenSortColumn (AST.ExprParen (L _ inner)) = writtenSortColumn inner
 writtenSortColumn _ = Nothing
 
-uncoveredSortSlot :: Set.Set Integer -> (Integer, SortSlot) -> Bool
-uncoveredSortSlot _ (_, SortSlot FixedProjection _) = False
-uncoveredSortSlot used (pos, _) = Set.notMember pos used
+data SortObservation = RowSelection | ResultSequence
+
+-- A bare ORDER BY name may refer to an output alias. Do not add a
+-- standalone sequence edge by guessing an incomplete output name list.
+knownResultSortAliases :: SortObservation -> AnalysisContext -> Bool -> [Located AST.Expr] -> Bool
+knownResultSortAliases RowSelection _ _ _ = True
+knownResultSortAliases ResultSequence ctx named keys = named || not (any bareKey keys)
+    where
+        bareKey (L _ expr) =
+            let key = maybe expr (locValue . fst) (outerCollation expr)
+             in isJust (writtenSortColumn key >>= bareSortName ctx)
+
+uncoveredSortPayload :: SortObservation -> Set.Set Integer -> [(Integer, SortSlot)] -> Bool
+uncoveredSortPayload RowSelection used slots = any uncovered slots
+    where
+        uncovered (_, SortSlot FixedProjection _) = False
+        uncovered (pos, _) = Set.notMember pos used
+-- A visible sequence uses only known uncovered raw values as evidence.
+-- A computed value without a comparison proof is not declared invariant;
+-- the page case remains conservative for computed values.
+uncoveredSortPayload ResultSequence used slots =
+    let coveredColumns =
+            Set.fromList
+                [col | (pos, SortSlot (ColumnProjection col) _) <- slots, Set.member pos used]
+     in or
+            [ Set.notMember col coveredColumns
+            | (_, SortSlot (ColumnProjection col) _) <- slots
+            ]
 
 {- | The row-producing input of a simple sort whose peers can differ.
 Use the existing output names for aliases, and handle bare source keys
@@ -191,13 +217,15 @@ and ordinals in a single-input SELECT. Keep literal slots when numbering
 outputs, and do not infer a comparison for a computed value from a
 column it happens to read.
 -}
-simpleOrderPeerInput :: AnalysisContext -> AST.SelectCore -> [Located AST.Expr] -> Maybe ByteSpan
-simpleOrderPeerInput ctx sc keys = do
+simpleOrderPeerInput ::
+    AnalysisContext -> SortObservation -> AST.SelectCore -> [Located AST.Expr] -> Maybe ByteSpan
+simpleOrderPeerInput ctx observation sc keys = do
     AST.FromClause [L sourceSpan source] <- AST.selectFrom sc
     guard (null (AST.tableRefJoins source) && not (null keys))
     slots <- sortSlots ctx (Just source) sc keys
     let outputs = selectOutputColumns ctx sc
     guard (maybe True (\names -> Set.size (Set.fromList names) == length names) outputs)
+    guard (knownResultSortAliases observation ctx (isJust outputs) keys)
     let outSlots = maybe [] (`zip` [1 ..]) outputs
         cover (L _ expr)
             | Just (L _ key, collation) <- outerCollation expr =
@@ -222,7 +250,7 @@ simpleOrderPeerInput ctx sc keys = do
                 [pos | (pos, SortSlot (ColumnProjection input) _) <- slots, input == name]
             | otherwise = []
         used = Set.fromList (concatMap cover keys)
-    guard (any (uncoveredSortSlot used) slots)
+    guard (uncoveredSortPayload observation used slots)
     pure sourceSpan
     where
         bareColumn expr = writtenSortColumn expr >>= bareSortName ctx
@@ -232,8 +260,9 @@ arm. Only report inputs whose projected slots can be inspected. Other arms
 can still have opaque scalars or single-result aggregates; that blocks
 comparison proofs, not the row-order evidence from a known sibling.
 -}
-orderedSetInputs :: AnalysisContext -> Located AST.QueryBody -> [Located AST.Expr] -> [ByteSpan]
-orderedSetInputs ctx body@(L _ AST.QueryBodySet {}) keys = fromMaybe [] $ do
+orderedSetInputs ::
+    AnalysisContext -> SortObservation -> Located AST.QueryBody -> [Located AST.Expr] -> [ByteSpan]
+orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe [] $ do
     arms@((_, firstNames, _) : _) <- collect True body
     let armSlots (_, _, slots) = slots
     firstKnown : remainingKnown <- pure (mapMaybe armSlots arms)
@@ -263,8 +292,11 @@ orderedSetInputs ctx body@(L _ AST.QueryBodySet {}) keys = fromMaybe [] $ do
         positions = map fst (filter suitable (mapMaybe sortKey keys))
         covered slots =
             Set.fromList [pos | pos <- positions, Just (SortSlot (ColumnProjection _) _) <- [lookup pos slots]]
+    guard (knownResultSortAliases observation ctx (not (null names)) keys)
     pure
-        [ sp | (Just sp, _, Just projection) <- arms, any (uncoveredSortSlot (covered projection)) projection
+        [ sp
+        | (Just sp, _, Just projection) <- arms
+        , uncoveredSortPayload observation (covered projection) projection
         ]
     where
         collect observes (L _ (AST.QueryBodySet op quantifier left right))
@@ -294,7 +326,7 @@ orderedSetInputs ctx body@(L _ AST.QueryBodySet {}) keys = fromMaybe [] $ do
             let layout = sortSlots ctx (locValue <$> source) sc []
                 names = layout >> selectOutputColumns ctx sc
             pure [(if observes then locSpan <$> source else Nothing, names, layout)]
-orderedSetInputs _ _ _ = []
+orderedSetInputs _ _ _ _ = []
 
 {- | A written positive projection position, not a folded constant.
 SQLite binds unary plus and positive hexadecimal integer spellings as

@@ -93,6 +93,8 @@ nativeSliceChecks =
                 SQLite
                 "UPDATE t SET rowid=20 WHERE k=1;"
                 "SELECT 9 AS g,TRUE AS a UNION ALL SELECT g,a FROM t ORDER BY 1 LIMIT 1;"
+        , testCase "SQLite preserves the ordered peer sequence without LIMIT" $
+            checkStandaloneOrderedPeers SQLite "UPDATE t SET rowid=20 WHERE k=1;"
         , testCase "SQLite ordered pagination keeps a correlated scalar payload" $
             checkTiedScalarSubqueryPage SQLite "UPDATE t SET rowid=20 WHERE k=1;"
         , testCase "SQLite pagination preserves a computed value from tied rows" $
@@ -179,6 +181,8 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION ALL SELECT 9,(SELECT 'fixed') ORDER BY 1 LIMIT 1;"
+        , testCase "DuckDB preserves the ordered peer sequence without LIMIT" $
+            checkStandaloneOrderedPeers DuckDB "UPDATE t SET k=20 WHERE k=1;"
         , testCase "DuckDB ordered pagination keeps a correlated scalar payload" $
             checkTiedScalarSubqueryPage DuckDB "UPDATE t SET k=20 WHERE k=1;"
         , testCase "DuckDB pagination preserves a computed value from tied rows" $
@@ -420,6 +424,24 @@ checkTiedUnionPage dialect move query =
         "SELECT 0 AS g,'A' AS a;"
         [1]
         [(4, "SELECT 0 AS g,'a' AS a;")]
+
+checkStandaloneOrderedPeers :: SQLDialect -> ByteString -> IO ()
+checkStandaloneOrderedPeers dialect move =
+    checkNativeSlice
+        dialect
+        [ "CREATE TABLE noise(x INT);"
+        , "CREATE TABLE t(k INT PRIMARY KEY,a INT,b TEXT);"
+        , "INSERT INTO t VALUES(1,0,'a'),(2,0,'A'),(3,1,'z');"
+        , move
+        , "SELECT a,b FROM t ORDER BY a;"
+        ]
+        "SELECT a,b FROM (SELECT 1 AS p,0 AS a,'A' AS b UNION ALL SELECT 2,0,'a' UNION ALL SELECT 3,1,'z') ORDER BY p;"
+        [1]
+        [
+            ( 4
+            , "SELECT a,b FROM (SELECT 1 AS p,0 AS a,'a' AS b UNION ALL SELECT 2,0,'A' UNION ALL SELECT 3,1,'z') ORDER BY p;"
+            )
+        ]
 
 checkTiedScalarSubqueryPage :: SQLDialect -> ByteString -> IO ()
 checkTiedScalarSubqueryPage dialect move =
