@@ -106,7 +106,7 @@ data StoredPeerUse = StoredPeerValue ![Core.Ident] | BoundPredicateOrder ![Core.
     deriving (Eq, Show)
 
 -- | Why a query can observe the order of an input.
-data ScanOrderUse = ScanOrderValue | ScanOrderPredicate
+data ScanOrderUse = ScanOrderValue | ScanOrderPredicate | ScanOrderEvaluation
     deriving (Eq, Show)
 
 -- | Accumulated traversal state mirroring Rust @AnalysisVisitor@.

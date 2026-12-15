@@ -98,7 +98,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   order dependency through a view's COUNT or EXISTS. This also applies
   when the predicate uses a unique output alias under the same binding
   rules as stored comparison peers. Do not infer an ambiguous alias
-  or treat every unused output as a predicate.
+  or treat every unused output as a predicate. SQLite can nevertheless
+  evaluate a projected SUM when the caller reads only COUNT or EXISTS.
+  A raw input of SUM, including a window that can accumulate multiple
+  rows, retains scan-order reads to avoid changing intermediate integer
+  overflow. This does not infer the types of computed SUM arguments.
 - **Tied simple sorts in SQLite and DuckDB**: an explicit sort can still
   leave different projected values tied. For single-input queries with
   simple projected columns and sort keys, retain scan order when the

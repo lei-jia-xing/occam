@@ -106,7 +106,7 @@ updateVisitorReads st excluded targetSpans isAll mode =
                     -- outside its own span. Keep a target order dependency
                     -- only when explicitly marked, not just through the CTE.
                     picked
-                        | picked `elem` [Core.ReadScanOrder, Core.ReadScanOrderForPredicate]
+                        | Core.unconditionalScanOrderRead picked
                         , isTarget
                         , all ((/= relSpan usage) . fst) (vsScanOrderInputs st) ->
                             mode
@@ -278,8 +278,7 @@ outputs, and do not infer a comparison for a computed value from a
 column it happens to read.
 -}
 data PeerSourceRead
-    = ObserveSourceOrder !ByteSpan
-    | ObservePredicateSourceOrder !ByteSpan
+    = ObserveSourceOrder !ScanOrderUse !ByteSpan
     | ObserveStoredPeers !ByteSpan ![Core.Ident]
     | ObservePredicateOrderWitnesss !ByteSpan ![Core.PredicateOrderWitness]
 
@@ -299,7 +298,7 @@ simpleOrderPeerRead ctx observation sc AllPeerSortKeys = do
         (storedPeerColumns ctx source covered slots)
 
 peerSourceRead :: ByteSpan -> Bool -> Maybe (ByteSpan, [Core.Ident]) -> Maybe PeerSourceRead
-peerSourceRead span' True _ = Just (ObserveSourceOrder span')
+peerSourceRead span' True _ = Just (ObserveSourceOrder ScanOrderValue span')
 peerSourceRead _ False stored = uncurry ObserveStoredPeers <$> stored
 
 storedPeerColumns ::

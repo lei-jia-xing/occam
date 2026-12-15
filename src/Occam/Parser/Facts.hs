@@ -216,6 +216,7 @@ readFactJson r =
             ReadRowExistence -> "row_existence"
             ReadScanOrder -> "scan_order"
             ReadScanOrderForPredicate -> "scan_order_for_predicate"
+            ReadScanOrderForEvaluation -> "scan_order_for_evaluation"
             ReadScanOrderIfStoragePeers _ -> "scan_order_if_storage_peers"
             ReadScanOrderIfPredicateWitnesses witnesses
                 | any observesAliasOrder witnesses -> "scan_order_if_predicate_peers"

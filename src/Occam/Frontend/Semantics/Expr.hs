@@ -8,6 +8,7 @@ module Occam.Frontend.Semantics.Expr (
     hasLocalAggregateExpr,
     exprWindowRefs,
     hasInputOrderObservingCall,
+    hasSQLiteEagerSumOrder,
     localExtremumArguments,
     localBareColumnNames,
     hasUnknownSQLiteKeyCollation,
@@ -230,6 +231,46 @@ exprWindowRefs expr = visit expr []
         attached (AST.ExprCall (L _ fn)) = AST.functionOver fn
         attached (AST.ExprSpecialFunc fn) = AST.specialFuncOver fn
         attached _ = Nothing
+
+{- | SQLite can evaluate a projected SUM even when the caller asks
+only for the rows of a stored view. A varying raw input may lead to
+intermediate integer overflow in one scan order but not another.
+-}
+hasSQLiteEagerSumOrder :: AnalysisContext -> [Located AST.WindowDef] -> AST.Expr -> Bool
+hasSQLiteEagerSumOrder ctx windows expr =
+    ctxDialect ctx == SQLite && ctxPureTableEnabled ctx && go expr
+    where
+        go e = risky e || foldLocalExprChildren (\child found -> found || go child) e False
+        risky (AST.ExprCall (L _ call))
+            | L _ (AST.Name [L _ name]) <- AST.functionName call
+            , canonicalIdent ctx IdentOther name == Core.Ident "sum"
+            , isAggregateBuiltin SQLite Nothing (AST.namePartQuoted name, unquoteNamePart name)
+            , Just arg <- singleExpressionArgument call
+            , isJust (rawValueColumnName SQLite arg) =
+                maybe True multipleRows (AST.functionOver call)
+        risky _ = False
+
+        multipleRows (AST.WindowRefSpec spec) = not (singleRowFrame spec)
+        multipleRows (AST.WindowRefName (L _ name)) =
+            case [ AST.windowDefSpec def
+                 | L _ def <- windows
+                 , windowName (locValue (AST.windowDefName def)) == windowName name
+                 ] of
+                [spec] -> not (singleRowFrame spec)
+                _ -> False
+        windowName = canonicalIdent ctx IdentOther
+
+        singleRowFrame spec
+            | Just frame <- AST.windowFrame spec
+            , AST.windowFrameUnit frame == AST.FrameRows =
+                samePosition (AST.windowFrameStart frame) (fromMaybe AST.BoundCurrentRow (AST.windowFrameEnd frame))
+        singleRowFrame _ = False
+        samePosition AST.BoundCurrentRow AST.BoundCurrentRow = True
+        samePosition (AST.BoundPreceding a) (AST.BoundPreceding b) = sameLiteral a b
+        samePosition (AST.BoundFollowing a) (AST.BoundFollowing b) = sameLiteral a b
+        samePosition _ _ = False
+        sameLiteral (L _ (AST.ExprLiteral a)) (L _ (AST.ExprLiteral b)) = a == b
+        sameLiteral _ _ = False
 
 {- | A position-based window or aggregate can distinguish tied rows.
 Some aggregates expose input order directly, and a moving ROWS frame

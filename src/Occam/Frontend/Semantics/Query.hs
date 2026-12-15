@@ -104,6 +104,7 @@ import Occam.Frontend.Semantics.Expr (
     hasInputOrderObservingCall,
     hasSQLiteBareAggregateRow,
     hasSQLiteBareGroupedRow,
+    hasSQLiteEagerSumOrder,
     hasUnknownSQLiteKeyCollation,
     isBinaryTextCollation,
     isExpandingProjection,
@@ -843,7 +844,7 @@ selectScanOrderInputs ctx query =
             AST.QueryBodyFrom sc -> mark sc
             _ -> []
             where
-                mark sc = valueReads ++ predicateReads
+                mark sc = valueReads ++ predicateReads ++ evaluationReads
                     where
                         outputs = map (locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
                         valueReads
@@ -852,13 +853,13 @@ selectScanOrderInputs ctx query =
                                 || sqliteBareGrouping sc outputs
                                 || bareAggregate sc outputs
                                 || orderObservingCall sc (localOutputExpressions outputs ++ predicateExpressions sc) =
-                                [ObserveSourceOrder sp]
+                                [ObserveSourceOrder ScanOrderValue sp]
                             | dialect == DuckDB
                             , AST.SelectDistinctOn _ <- AST.selectQuantifier sc
                             , not (plainLiteralSelect sc) =
                                 if ordered
                                     then maybeToList (simpleOrderPeerRead ctx RowSelection sc orderKeys)
-                                    else [ObserveSourceOrder sp]
+                                    else [ObserveSourceOrder ScanOrderValue sp]
                             | dialect `elem` [SQLite, DuckDB] =
                                 maybeToList (boundSourceOrderRead ObserveStoredPeers ctx sc (storedRepresentatives sc outputs))
                             | otherwise = []
@@ -871,10 +872,15 @@ selectScanOrderInputs ctx query =
                         -- observe a predicate selecting different rows.
                         -- Mark its FROM inputs, not sibling subqueries.
                         predicateOrderReads
-                            | orderObservingCall sc (predicateExpressions sc)
-                            , Just from <- AST.selectFrom sc =
-                                [ObservePredicateSourceOrder sp' | L sp' _ <- AST.fromItems from]
+                            | orderObservingCall sc (predicateExpressions sc) = observeFrom ScanOrderPredicate
                             | otherwise = []
+                        evaluationReads
+                            | any (hasSQLiteEagerSumOrder ctx (AST.selectWindows sc)) outputs =
+                                observeFrom ScanOrderEvaluation
+                            | otherwise = []
+                        observeFrom use =
+                            [ ObserveSourceOrder use sp' | from <- maybeToList (AST.selectFrom sc), L sp' _ <- AST.fromItems from
+                            ]
                         predicateColumns source =
                             map Core.StoredPredicateColumn (extremumColumns (predicateExpressions sc))
                                 ++ concat
@@ -1086,10 +1092,12 @@ selectScanOrderInputs ctx query =
                         , Just collation <- [setComparisonCandidate deduplicatesUnmatched (locValue left) leftExpr rightExpr]
                         , not (isBinaryTextCollation ctx collation)
                         ]
-                    leftInputs = map ObserveSourceOrder (rawSetInput leftSpan (map fst tied)) ++ maybeToList leftStored
+                    leftInputs =
+                        map (ObserveSourceOrder ScanOrderValue) (rawSetInput leftSpan (map fst tied))
+                            ++ maybeToList leftStored
                     unionInputs =
                         leftInputs
-                            ++ map ObserveSourceOrder (rawSetInput rightSpan (map snd tied))
+                            ++ map (ObserveSourceOrder ScanOrderValue) (rawSetInput rightSpan (map snd tied))
                             ++ maybeToList rightStored
                  in case op of
                         AST.SetUnion -> unionInputs
@@ -1221,8 +1229,7 @@ selectScanOrderInputs ctx query =
 
 recordPeerSourceRead :: PeerSourceRead -> VisitM ()
 recordPeerSourceRead = \case
-    ObserveSourceOrder span' -> recordScanOrderInputs [span']
-    ObservePredicateSourceOrder span' -> recordScanOrderInputsFor ScanOrderPredicate [span']
+    ObserveSourceOrder use span' -> recordScanOrderInputsFor use [span']
     ObserveStoredPeers span' cols -> recordStoredPeer span' (StoredPeerValue cols)
     ObservePredicateOrderWitnesss span' cols -> recordStoredPeer span' (BoundPredicateOrder cols)
     where

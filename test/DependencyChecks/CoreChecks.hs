@@ -519,6 +519,39 @@ checks =
                 consumer
                 False
             duck "SELECT g,RANK() OVER (ORDER BY g) AS n FROM t QUALIFY n=1 AND a=10" consumer False
+    , testCase "SQLite row-only views evaluate projected SUM before dropping its output" $ do
+        let setup =
+                [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a INT,spare INT);"
+                , "INSERT INTO t VALUES(1,0,9223372036854775807,0),(2,0,1,0),(3,0,-1,0);"
+                , "UPDATE t SET rowid=20 WHERE k=1;"
+                , "UPDATE t SET spare=42 WHERE k<0;"
+                ]
+            check query consumers retain = do
+                let stmts = setup ++ ["CREATE VIEW v AS " <> query <> ";"] ++ consumers
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (BSC.unpack query) retain (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check "SELECT SUM(a) AS n FROM t" [] False
+        forM_ ["SELECT COUNT(*) FROM v;", "SELECT EXISTS(SELECT 1 FROM v);"] \consumer -> do
+            forM_
+                [ "SELECT SUM(a) AS n FROM t"
+                , "SELECT SUM(+a) OVER () AS n FROM t"
+                , "SELECT SUM(a) OVER w AS n FROM t WINDOW w AS (PARTITION BY g)"
+                , "SELECT SUM(a) OVER (ORDER BY g ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM t"
+                , "SELECT SUM(a) FILTER (WHERE g=0) AS n FROM t"
+                ]
+                \query -> check query [consumer] True
+            forM_
+                [ "SELECT SUM(1) AS n FROM t"
+                , "SELECT SUM(CAST(a AS REAL)) AS n FROM t"
+                , "SELECT AVG(a) AS n FROM t"
+                , "SELECT TOTAL(a) AS n FROM t"
+                , "SELECT SUM(a) OVER (ROWS CURRENT ROW) AS n FROM t"
+                , "SELECT SUM(a) OVER (ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) AS n FROM t"
+                ]
+                \query -> check query [consumer] False
     , testCase "SQLite UPDATE FROM depends on the storage keys of matching sources" $ do
         let setup =
                 [ "CREATE TABLE d(k INT,v INT);"
