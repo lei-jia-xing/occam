@@ -87,6 +87,18 @@ duckdbNativeSliceChecks =
     testGroup
         "Execute DuckDB dependency slices"
         [ generatedNativeSliceChecks DuckDB
+        , testCase "DuckDB tied aggregate selections retain the source move" $
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE noise(x INT);"
+                , "CREATE TABLE t(k INT PRIMARY KEY,a INT,g INT);"
+                , "INSERT INTO t VALUES(1,10,7),(2,20,7);"
+                , "UPDATE t SET k=20 WHERE k=1;"
+                , "SELECT ARG_MAX_NULLS_LAST(a,g) AS highval,ARG_MIN_NULLS_LAST(a,g) AS lowval,CAST(APPROX_TOP_K(a,1) AS VARCHAR) AS pick FROM t;"
+                ]
+                "SELECT 20 AS highval,20 AS lowval,'[20]' AS pick;"
+                [1]
+                [(4, "SELECT 10 AS highval,10 AS lowval,'[10]' AS pick;")]
         , testCase "DuckDB transaction rollback retains the committed value" $
             checkNativeSlice
                 DuckDB

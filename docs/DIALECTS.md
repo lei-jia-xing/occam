@@ -57,7 +57,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   window function references.
 - **Sequence-sensitive aggregates in SQLite and DuckDB**: string/list/JSON
   collectors and supported DuckDB first/last or arg-min/arg-max selectors
-  can expose the input sequence. A sort inside the aggregate can leave
+  can expose the input sequence. DuckDB's NULLS LAST arg selectors,
+  approximate top-k and reservoir quantile can do so as well, including
+  single-threaded execution. A sort inside the aggregate can leave
   peers, and a sort on the result does not order the aggregate input.
   DuckDB's top-level PIVOT USING applies the same rule to its aggregates.
   Without a written GROUP BY, PIVOT can group by other source columns;
