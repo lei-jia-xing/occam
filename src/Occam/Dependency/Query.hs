@@ -95,11 +95,13 @@ import Occam.Core.Schema (
     MergeArm (..),
     Name (..),
     NameRef (..),
+    PredicateAliasBinding (..),
     ReadFact (..),
     ReadMode (..),
     RelationKind (..),
     SourceColumn (..),
     SqliteRowLayout (..),
+    StoredPredicatePeer (..),
     UpdateScope (..),
     ViewColumnLineage (..),
     WriteKind (..),
@@ -1274,9 +1276,20 @@ rather than acquiring facts from a syntactically similar table.
 readModeForBoundStorage :: RelationState -> ReadMode -> ReadMode
 readModeForBoundStorage relation = \case
     ReadScanOrderIfStoragePeers columns -> resolvePeers columns
-    ReadScanOrderIfStoragePredicatePeers columns -> resolvePeers columns
+    ReadScanOrderIfStoragePredicatePeers columns -> resolvePeers (mapMaybe boundPredicateColumn columns)
     mode -> mode
     where
+        boundPredicateColumn (StoredPredicateColumn column) = Just column
+        boundPredicateColumn (StoredPredicateAlias alias column binding)
+            -- Except for a proven aggregate alias outside the DuckDB
+            -- HAVING grouping keys, do not resolve a source collision.
+            -- Unknown sources and implicit row locators stay outside.
+            | relKind relation == TableRelation
+            , Just _ <- relDefinition relation
+            , binding == AliasOfDuckHavingOutsideGrouping || Set.notMember alias (relColumns relation)
+            , identText alias `notElem` ["rowid", "_rowid_", "oid"] =
+                Just column
+            | otherwise = Nothing
         resolvePeers columns
             | not
                 (Set.disjoint (Set.fromList columns) (columnsWithStorageFeature relation SortPeersCanDifferInResult)) =

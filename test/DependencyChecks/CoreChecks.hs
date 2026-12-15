@@ -337,8 +337,8 @@ checks =
     , testCase "A complete sort still sees distinct representations of tied stored peers" $ do
         let check dialect decl values move tailSql retain = do
                 let stmts =
-                        [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a" <> decl <> ",spare INT);"
-                        , "INSERT INTO t VALUES(1,0," <> fst values <> ",0),(2,0," <> snd values <> ",0);"
+                        [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a" <> decl <> ",spare INT,m INT DEFAULT 0);"
+                        , "INSERT INTO t(k,g,a,spare) VALUES(1,0," <> fst values <> ",0),(2,0," <> snd values <> ",0);"
                         , move
                         , "UPDATE t SET spare=42 WHERE k<0;"
                         ]
@@ -408,6 +408,47 @@ checks =
             sqlite " BLOB" [valueOnly, consumer] False
             duck " FLOAT" [valueOnly, consumer] False
             sqlite " TEXT" [sqlitePredicate, consumer] False
+        let countView = "SELECT COUNT(*) FROM v;"
+            existsView = "SELECT EXISTS(SELECT 1 FROM v);"
+        forM_ [countView, existsView] \consumer -> do
+            sqlite
+                " BLOB"
+                ["CREATE VIEW v AS SELECT MIN(a) AS n FROM t HAVING typeof(n) = 'real';", consumer]
+                True
+            duck
+                " FLOAT"
+                ["CREATE VIEW v AS SELECT MIN(a) AS n FROM t HAVING signbit(n);", consumer]
+                True
+            sqlite
+                " BLOB"
+                ["CREATE VIEW v AS SELECT MIN(a) AS g FROM t GROUP BY t.g HAVING typeof(g) = 'real';", consumer]
+                False
+            duck
+                " FLOAT"
+                [ "CREATE VIEW v AS SELECT MIN(a) AS g FROM t GROUP BY t.g HAVING signbit(TRY_CAST(g AS DOUBLE));"
+                , consumer
+                ]
+                False
+        duck
+            " FLOAT"
+            ["CREATE VIEW v AS SELECT MIN(a) AS g FROM t HAVING signbit(g);", countView]
+            True
+        duck
+            " FLOAT"
+            ["CREATE VIEW v AS SELECT MIN(a) AS g FROM t HAVING MAX(g)=0;", countView]
+            False
+        duck
+            " FLOAT"
+            ["CREATE VIEW v AS SELECT MIN(a) AS g FROM t HAVING MAX(g)=0 AND signbit(g);", existsView]
+            True
+        sqlite
+            " BLOB"
+            ["CREATE VIEW v AS SELECT MIN(a) AS g FROM t HAVING typeof(g) = 'real';", countView]
+            False
+        duck
+            " FLOAT"
+            ["CREATE VIEW v AS SELECT MIN(a) AS m FROM t GROUP BY t.g HAVING signbit(m);", countView]
+            True
         duck " FLOAT" ["SELECT COUNT(a) FROM t;"] False
     , testCase "SQLite UPDATE FROM depends on the storage keys of matching sources" $ do
         let setup =

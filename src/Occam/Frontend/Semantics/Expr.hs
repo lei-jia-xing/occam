@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.Expr (
     exprWindowRefs,
     hasInputOrderObservingCall,
     localExtremumArguments,
+    localBareColumnNames,
     hasUnknownSQLiteKeyCollation,
     outerCollation,
     rawValueCollation,
@@ -205,6 +206,18 @@ localExtremumArguments ctx expr = go expr []
             , Core.identText (canonicalIdent ctx IdentOther name) `elem` ["min", "max"] =
                 singleExpressionArgument call
         argument _ = Nothing
+
+{- | Predicate references that aren't arguments of an aggregate or
+window. The latter can bind input columns even when a bare sibling
+reference uses an output alias.
+-}
+localBareColumnNames :: AnalysisContext -> AST.Expr -> [AST.Name]
+localBareColumnNames ctx expr = go expr []
+    where
+        go (AST.ExprCall (L _ call)) acc
+            | isLocalAggregateCall ctx call || isJust (AST.functionOver call) = acc
+        go (AST.ExprColumn (L _ name)) acc = name : acc
+        go e acc = foldLocalExprChildren go e acc
 
 -- | Windows evaluated in this expression's SELECT, not subqueries.
 exprWindowRefs :: AST.Expr -> [AST.WindowRef]

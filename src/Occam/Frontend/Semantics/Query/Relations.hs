@@ -374,7 +374,7 @@ visitorReadsKeepingNamedColumns keepSqliteNamedColumns st excluded mode =
         (readMode, inputs)
             : [ (predicateMode, inputs)
               | mode == Core.ReadData
-              , let predicate = storedPeerColumnsFor st usage StoredPeerPredicate
+              , let predicate = storedPeerColumnsFor st usage predicateColumns
                     predicateMode = Core.ReadScanOrderIfStoragePredicatePeers predicate
               , not (null predicate)
               , predicateMode /= readMode
@@ -461,20 +461,29 @@ inputReadMode st mode = pick
             | positional usage = Core.ReadPositionalInput
             | mode == Core.ReadData && scanOrder usage = Core.ReadScanOrder
             | mode == Core.ReadData
-            , let values = storedPeerColumnsFor st usage StoredPeerValue
-                  predicates = storedPeerColumnsFor st usage StoredPeerPredicate
+            , let values = storedPeerColumnsFor st usage valueColumns
+                  predicates = storedPeerColumnsFor st usage predicateColumns
             , not (null values) || not (null predicates) =
                 if null values
                     then Core.ReadScanOrderIfStoragePredicatePeers predicates
-                    else Core.ReadScanOrderIfStoragePeers (dedupPreserve (values ++ predicates))
+                    else
+                        Core.ReadScanOrderIfStoragePeers
+                            (dedupPreserve (values ++ [column | Core.StoredPredicateColumn column <- predicates]))
             | otherwise = mode
 
-storedPeerColumnsFor :: VisitorState -> RelationUse -> StoredPeerUse -> [Core.Ident]
-storedPeerColumnsFor st usage use
+storedPeerColumnsFor :: (Ord a) => VisitorState -> RelationUse -> (StoredPeerUse -> [a]) -> [a]
+storedPeerColumnsFor st usage choose
     | LookupRelation <- relBinding usage =
-        dedupPreserve
-            [c | (sp, observed, cols) <- vsStoredPeerInputs st, sp == relSpan usage, observed == use, c <- cols]
+        dedupPreserve [c | (sp, use) <- vsStoredPeerInputs st, sp == relSpan usage, c <- choose use]
     | otherwise = []
+
+valueColumns :: StoredPeerUse -> [Core.Ident]
+valueColumns (StoredPeerValue columns) = columns
+valueColumns _ = []
+
+predicateColumns :: StoredPeerUse -> [Core.StoredPredicatePeer]
+predicateColumns (StoredPeerPredicate columns) = columns
+predicateColumns _ = []
 
 readsWholeHistory :: Core.ReadMode -> Bool
 readsWholeHistory mode = mode `elem` [Core.ReadMySQLTableAccess, Core.ReadMariaDBSystemTime]

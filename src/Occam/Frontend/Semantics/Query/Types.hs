@@ -101,7 +101,7 @@ data TableSource = TableSource
 {- | Whether choosing a stored representative changes a value or can
 also change which rows survive the query.
 -}
-data StoredPeerUse = StoredPeerValue | StoredPeerPredicate
+data StoredPeerUse = StoredPeerValue ![Core.Ident] | StoredPeerPredicate ![Core.StoredPredicatePeer]
     deriving (Eq, Show)
 
 -- | Accumulated traversal state mirroring Rust @AnalysisVisitor@.
@@ -119,7 +119,7 @@ data VisitorState = VisitorState
     , vsCteCopyTo :: !Bool
     , vsPositionalInputs :: ![ByteSpan]
     , vsScanOrderInputs :: ![ByteSpan]
-    , vsStoredPeerInputs :: ![(ByteSpan, StoredPeerUse, [Core.Ident])]
+    , vsStoredPeerInputs :: ![(ByteSpan, StoredPeerUse)]
     , vsMySQLTableAccess :: ![ByteSpan]
     , vsMariaDBSystemTime :: ![ByteSpan]
     , vsHasFunction :: !Bool
