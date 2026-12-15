@@ -1003,7 +1003,7 @@ selectScanOrderInputs ctx query =
                         | (leftCandidates, rightCandidates) <- pairs
                         , leftExpr <- leftCandidates
                         , rightExpr <- rightCandidates
-                        , Just collation <- [setComparisonCandidate deduplicatesUnmatched leftExpr rightExpr]
+                        , Just collation <- [setComparisonCandidate deduplicatesUnmatched (locValue left) leftExpr rightExpr]
                         , not (isBinaryTextCollation ctx collation)
                         ]
                     leftInputs = rawSetInput leftSpan (map fst tied)
@@ -1035,8 +1035,13 @@ selectScanOrderInputs ctx query =
             let values = Map.fromList (zip names exprs)
             guard (Map.size values == length exprs)
             pure values
-        setComparisonCandidate deduplicatesUnmatched left right = case dialect of
-            SQLite -> snd <$> rawValueCollation SQLite left
+        setComparisonCandidate deduplicatesUnmatched leftArm left right = case dialect of
+            SQLite -> case rawValueCollation SQLite left of
+                Just (_, collation) -> Just collation
+                Nothing
+                    | sqliteLiteralCanUseRight leftArm left ->
+                        snd <$> rawValueCollation SQLite right
+                _ -> Nothing
             DuckDB ->
                 case outerCollation right of
                     Just (_, collation) -> Just collation
@@ -1052,6 +1057,14 @@ selectScanOrderInputs ctx query =
                             )
                         pure collation
             _ -> Nothing
+        -- A direct string literal, including a single VALUES tuple,
+        -- has no column collation of its own. A multi-tuple VALUES
+        -- arm supplies its first tuple's comparison instead.
+        sqliteLiteralCanUseRight (AST.QueryBodyValues (_ : _ : _)) _ = False
+        sqliteLiteralCanUseRight _ expr = plainTextLiteral expr
+        plainTextLiteral (AST.ExprLiteral (AST.Literal LitString _)) = True
+        plainTextLiteral (AST.ExprParen (L _ inner)) = plainTextLiteral inner
+        plainTextLiteral _ = False
         plainSetLiteral (AST.ExprLiteral (AST.Literal LitString _)) = True
         plainSetLiteral (AST.ExprLiteral (AST.Literal LitNumber _)) = True
         plainSetLiteral AST.ExprBoolean {} = True

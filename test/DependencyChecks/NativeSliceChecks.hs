@@ -95,8 +95,13 @@ nativeSliceChecks =
             -- Native SQLite releases can choose opposite spellings;
             -- this reduction must preserve whichever one was chosen.
             checkNativeSlice SQLite input (BSC.unlines input) [1] [(4, BSC.unlines (setup ++ [query]))]
+        , testCase "SQLite a left string literal can use a right set collation" $
+            checkTiedCompoundByExecution
+                SQLite
+                "UPDATE t SET rowid=20 WHERE k=1;"
+                "SELECT g,a FROM (SELECT 9 AS g,'fixed' AS a UNION SELECT g,a COLLATE NOCASE FROM t) ORDER BY g,a COLLATE BINARY LIMIT 1;"
         , testCase "SQLite resolves a named compound sort after VALUES" $
-            checkNamedValuesOrder
+            checkTiedCompoundByExecution
                 SQLite
                 "UPDATE t SET rowid=20 WHERE k=1;"
                 "VALUES (9,'fixed') UNION ALL SELECT g,a FROM t ORDER BY g;"
@@ -211,7 +216,7 @@ duckdbNativeSliceChecks =
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION (VALUES (9,'fixed'),(8,'keep' COLLATE NOCASE)) ORDER BY g,a COLLATE \"C\" LIMIT 1;"
         , testCase "DuckDB generated VALUES names win over competing right aliases" $
-            checkNamedValuesOrder
+            checkTiedCompoundByExecution
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "(VALUES (9,'fixed')) UNION ALL SELECT g,a AS col0 FROM t ORDER BY col0,g;"
@@ -492,8 +497,8 @@ checkDuckDistinctSetPage operator rightValues =
         [1]
         [(6, "SELECT 0 AS g,'a' AS a;")]
 
-checkNamedValuesOrder :: SQLDialect -> ByteString -> ByteString -> IO ()
-checkNamedValuesOrder dialect move query =
+checkTiedCompoundByExecution :: SQLDialect -> ByteString -> ByteString -> IO ()
+checkTiedCompoundByExecution dialect move query =
     let setup =
             [ "CREATE TABLE noise(x INT);"
             , "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT);"
