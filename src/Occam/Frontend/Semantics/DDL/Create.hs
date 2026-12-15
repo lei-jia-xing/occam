@@ -97,6 +97,7 @@ import Occam.Frontend.Semantics.Query (
     visitorTypeNames,
     visitorViewSources,
  )
+import Occam.Frontend.Semantics.Query.Columns (materializedOutputPeerFeatures)
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanStart)
 import Occam.Parser.Dialect (
     DialectProfile (..),
@@ -376,14 +377,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             | otherwise = reverse revCols
         cols =
             if null cols0
-                then
-                    maybe
-                        []
-                        ( map
-                            (\c -> Core.ColumnDef c False Core.NoColumnDefault False [] [] [])
-                            . catalogResultNames ctx
-                        )
-                        (AST.createTableAs ct >>= queryOutputColumns ctx . locValue)
+                then maybe [] (ctasColumns . locValue) (AST.createTableAs ct)
                 else cols0
         rollbackPolicy = case mysqlEngineRollback ctx ct of
             Just NonTransactionalEngine
@@ -412,6 +406,12 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             , Core.tableSqliteStorage = if ctxDialect ctx == SQLite then Just sqliteStorage else Nothing
             }
     where
+        ctasColumns query =
+            let peerFeatures = materializedOutputPeerFeatures ctx query
+                names = maybe [] (catalogResultNames ctx) (queryOutputColumns ctx query)
+             in [ Core.ColumnDef name False Core.NoColumnDefault False [] [] (fromMaybe [] (lookup name peerFeatures))
+                | name <- names
+                ]
         markNotNull required col
             | Set.member (Core.columnName col) required = col {Core.columnNotNull = True}
             | otherwise = col

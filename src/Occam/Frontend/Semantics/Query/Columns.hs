@@ -13,6 +13,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     queryPeerSortKeys,
     queryHasPositiveLimit,
     queryOutputColumns,
+    materializedOutputPeerFeatures,
     queryOutputTypeBindings,
     scalarValuesColumns,
     selectIntoDefinition,
@@ -79,6 +80,7 @@ import Occam.Frontend.Semantics.Expr (
     sqliteBooleanInput,
  )
 import Occam.Frontend.Semantics.Pure (
+    declaredColumnStorageFeatures,
     dedupPreserve,
     isNonNullScalarLiteral,
     isUnconditionalCountExpr,
@@ -732,27 +734,31 @@ selectOutputColumns ctx sc = do
                 | ctxDialect ctx == DuckDB
                 , isExpandingProjection DuckDB (locValue (AST.selectItemExpr si)) ->
                     Nothing
-                | isJust (AST.aliasPrefixColon al), not (knownScalar (locValue (AST.selectItemExpr si))) -> Nothing
+                | isJust (AST.aliasPrefixColon al)
+                , not (knownScalarOutput (locValue (AST.selectItemExpr si))) ->
+                    Nothing
                 | otherwise -> Just (canonicalIdent ctx IdentColumn (locValue (AST.aliasName al)))
             Nothing -> case locValue (AST.selectItemExpr si) of
                 AST.ExprColumn (L _ (AST.Name parts)) ->
                     canonicalIdent ctx IdentColumn . locValue <$> listToMaybe (reverse parts)
                 _ -> Nothing
 
-        -- COLUMNS, UNNEST, and expressions containing them can produce more
-        -- than one output, even though the prefix spells only one name.
-        knownScalar = \case
-            AST.ExprColumn _ -> True
-            AST.ExprLiteral _ -> True
-            AST.ExprNull -> True
-            AST.ExprBoolean _ -> True
-            AST.ExprParam _ _ -> True
-            AST.ExprTypedQueryParam {} -> True
-            AST.ExprUnary _ e -> knownScalar (locValue e)
-            AST.ExprBinary _ a b -> knownScalar (locValue a) && knownScalar (locValue b)
-            AST.ExprCast _ e _ -> knownScalar (locValue e)
-            AST.ExprParen e -> knownScalar (locValue e)
-            _ -> False
+-- COLUMNS, UNNEST, and expressions containing them can produce more
+-- than one output, even though the prefix spells only one name.
+knownScalarOutput :: AST.Expr -> Bool
+knownScalarOutput = \case
+    AST.ExprColumn _ -> True
+    AST.ExprLiteral _ -> True
+    AST.ExprNull -> True
+    AST.ExprBoolean _ -> True
+    AST.ExprParam _ _ -> True
+    AST.ExprTypedQueryParam {} -> True
+    AST.ExprUnary _ e -> knownScalarOutput (locValue e)
+    AST.ExprBinary _ a b -> knownScalarOutput (locValue a) && knownScalarOutput (locValue b)
+    AST.ExprCast _ e _ -> knownScalarOutput (locValue e)
+    AST.ExprParen e -> knownScalarOutput (locValue e)
+    AST.ExprArray values -> all (knownScalarOutput . locValue) values
+    _ -> False
 
 -- | Closed-world output columns of a 'AST.QueryBody'.
 queryBodyOutputColumns :: AnalysisContext -> AST.QueryBody -> Maybe [Core.Ident]
@@ -771,6 +777,37 @@ queryBodyOutputColumns ctx = \case
 -- | Closed-world output columns of a 'AST.Query'.
 queryOutputColumns :: AnalysisContext -> AST.Query -> Maybe [Core.Ident]
 queryOutputColumns ctx = queryBodyOutputColumns ctx . locValue . AST.queryBody
+
+{- | A materialized DuckDB SELECT can expose the guaranteed type of an
+explicit outer cast without inferring expression types. Only a closed
+projection with distinct bound output names may attach storage facts.
+Sets, expansions, and ordinary uncast expressions are not inferred.
+-}
+materializedOutputPeerFeatures ::
+    AnalysisContext -> AST.Query -> [(Core.Ident, [Core.ColumnStorageFeature])]
+materializedOutputPeerFeatures ctx
+    | ctxDialect ctx == DuckDB = go
+    | otherwise = const []
+    where
+        go query = case locValue (AST.queryBody query) of
+            AST.QueryBodyParen (L _ q) -> go q
+            AST.QueryBodySelect sc
+                | Just names <- selectOutputColumns ctx sc
+                , Set.size (Set.fromList names) == length names
+                , let exprs = [locValue (AST.selectItemExpr item) | L _ item <- AST.selectItems sc]
+                , all knownScalarOutput exprs ->
+                    [ (name, [Core.SortPeersCanDifferInResult])
+                    | (name, expr) <- zip names exprs
+                    , Just (style, ty) <- [outerProjectionCast expr]
+                    , style `elem` [AST.CastDoubleColon, AST.CastFunction, AST.CastTryFunction]
+                    , Core.SortPeersCanDifferInResult `elem` declaredColumnStorageFeatures ctx (Just ty)
+                    ]
+            _ -> []
+
+outerProjectionCast :: AST.Expr -> Maybe (AST.CastStyle, AST.TypeName)
+outerProjectionCast (AST.ExprParen (L _ expr)) = outerProjectionCast expr
+outerProjectionCast (AST.ExprCast style _ (L _ ty)) = Just (style, ty)
+outerProjectionCast _ = Nothing
 
 {- | Preserve storage type candidates from explicit outer casts and
 direct projections of physical inputs. With several inputs, only a unique
@@ -812,9 +849,7 @@ queryTypeProjection ctx
                     AST.QueryBodyTable (L _ name) _
                         | direct -> [(True, map Core.QueryWholeColumnTypes (maybeToList (relationRef ctx name)))]
                     _ -> []
-        outputCast (AST.ExprParen (L _ expr)) = outputCast expr
-        outputCast (AST.ExprCast _ _ (L _ ty)) = map Core.QueryCastType (typeNameCoreRefs ctx ty)
-        outputCast _ = []
+        outputCast = maybe [] (map Core.QueryCastType . typeNameCoreRefs ctx . snd) . outerProjectionCast
         outputColumns sc =
             fromMaybe (qualifiedOutput sc) $ do
                 AST.FromClause [L _ tr] <- AST.selectFrom sc

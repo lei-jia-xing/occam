@@ -1278,6 +1278,46 @@ checks =
             ["CREATE TABLE snap(a INT);", "INSERT INTO snap VALUES(17);"]
             "CREATE TABLE IF NOT EXISTS snap AS SELECT a FROM t;"
             False
+    , testCase "DuckDB CTAS can prove comparison peers from explicit outer casts" $ do
+        let create expr =
+                "CREATE TABLE t AS SELECT 0 AS k,0 AS g," <> expr <> " AS a,0 AS spare WHERE FALSE;"
+            test definitions values queries expected = do
+                let setup =
+                        definitions
+                            ++ [ "CREATE UNIQUE INDEX ix ON t(k);"
+                               , "INSERT INTO t VALUES(1,0," <> fst values <> ",0),(2,0," <> snd values <> ",0);"
+                               ]
+                    moveId = length setup + 1
+                    stmts = setup ++ ["UPDATE t SET k=20 WHERE k=1;", "UPDATE t SET spare=42 WHERE k<0;"] ++ queries
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show (definitions, queries)) expected (has (StatementId moveId) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId (moveId + 1)) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            signedZero = ("'0.0'", "'-0.0'")
+            exactDistinct = ["SELECT CAST(a AS VARCHAR) FROM (SELECT DISTINCT a FROM t) v;"]
+        forM_ ["CAST(0 AS FLOAT)", "(0::DOUBLE)", "TRY_CAST('0' AS FLOAT)"] \expr ->
+            test [create expr] signedZero exactDistinct True
+        test
+            [create "CAST([] AS FLOAT[])"]
+            ("['0.0'::FLOAT]", "['-0.0'::FLOAT]")
+            ["CREATE VIEW v AS SELECT a FROM t ORDER BY g,a LIMIT 1;", "SELECT CAST(a AS VARCHAR) FROM v;"]
+            True
+        test
+            [create "CAST('1 day' AS INTERVAL)"]
+            ("INTERVAL '1 month'", "INTERVAL '30 days'")
+            ["SELECT CAST(MIN(a) AS VARCHAR) FROM t;"]
+            True
+        test [create "CAST(0 AS FLOAT)"] signedZero ["SELECT COUNT(DISTINCT a) FROM t;"] False
+        test [create "CAST(0 AS INT)"] ("0", "0") exactDistinct False
+        test [create "1+2"] ("0", "0") exactDistinct False
+        test
+            [ "CREATE TABLE t(k INT,g INT,a INT,spare INT);"
+            , "CREATE TABLE IF NOT EXISTS t AS SELECT 0 AS k,0 AS g,0::FLOAT AS a,0 AS spare WHERE FALSE;"
+            ]
+            ("0", "0")
+            exactDistinct
+            False
     , testCase "DuckDB unordered pages keep indexed row moves at the time of the write" $ do
         let check setup expected = do
                 let n = length setup
