@@ -215,7 +215,40 @@ hasInputOrderObservingCall ctx windows = go
 
         arithmeticAggregates = case dialect of
             SQLite -> ["sum", "total", "avg"]
-            DuckDB -> ["sum", "avg", "fsum", "favg", "kahan_sum", "sumkahan"]
+            DuckDB ->
+                [ "sum"
+                , "avg"
+                , "fsum"
+                , "favg"
+                , "kahan_sum"
+                , "sumkahan"
+                , "product"
+                , "geomean"
+                , "geometric_mean"
+                , "weighted_avg"
+                , "wavg"
+                , "var_pop"
+                , "var_samp"
+                , "variance"
+                , "stddev"
+                , "stddev_pop"
+                , "stddev_samp"
+                , "sem"
+                , "covar_pop"
+                , "covar_samp"
+                , "corr"
+                , "kurtosis"
+                , "kurtosis_pop"
+                , "skewness"
+                , "regr_avgx"
+                , "regr_avgy"
+                , "regr_intercept"
+                , "regr_r2"
+                , "regr_slope"
+                , "regr_sxx"
+                , "regr_sxy"
+                , "regr_syy"
+                ]
             _ -> []
         positionalWindows = ["first_value", "lag", "last_value", "lead", "nth_value", "ntile", "row_number"]
         sequenceAggregates =
