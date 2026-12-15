@@ -1201,6 +1201,11 @@ checks =
         check (left <> "UNION SELECT ('w')") True
         check "SELECT a COLLATE \"BINARY\" AS x FROM t UNION SELECT 'w' COLLATE NOCASE" True
         check "SELECT 'w' COLLATE C AS x UNION SELECT a COLLATE NOCASE FROM t" True
+        check "SELECT 'w' COLLATE NOCASE AS x UNION SELECT a FROM t" True
+        check "SELECT 'w' COLLATE NOCASE AS x UNION BY NAME (SELECT a AS x FROM t ORDER BY 1)" True
+        check "SELECT 'w' COLLATE NOCASE AS x UNION SELECT a COLLATE C FROM t" False
+        check "SELECT 'w' COLLATE NOCASE AS x UNION ALL SELECT a FROM t" False
+        check "SELECT 'a' COLLATE NOCASE AS x INTERSECT SELECT a FROM t" False
         check (left <> "UNION SELECT 'w' COLLATE \"BINARY\"") False
         check (left <> "UNION SELECT 'w' COLLATE POSIX") False
         check (left <> "UNION ALL SELECT 'w' COLLATE NOCASE") False
