@@ -125,7 +125,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationState (..),
     ScanState (scanTransactions),
-    SequenceKey,
+    SequenceKey (sequenceKeyTemp),
     SequenceState (..),
     SessionState (..),
     TriggerKey,
@@ -137,7 +137,8 @@ import Occam.Dependency.State (
     addTouches,
     ambiguousMutation,
     definedRelationKind,
-    duckDBReadOnlyTableBarrier,
+    duckDBReadOnlyCatalogBarrier,
+    duckDBReadOnlyRelationBarrier,
     insertRelation,
     isTableCounter,
     lookupRelation,
@@ -649,7 +650,7 @@ processDataWrite scan sid write = do
         -- views have no ordinary row-write interface in these engines.
         targetBarrier key =
             case (sessDefaultRelationSchema session, definedRelationKind catalog key, dataWriteKind write) of
-                (_, Just TableRelation, _) -> duckDBReadOnlyTableBarrier initial key
+                (_, Just TableRelation, _) -> duckDBReadOnlyRelationBarrier initial key
                 (Just DuckDBMain, Just ViewRelation, _) -> viewBarrier
                 (Just PostgreSQLPublic, Just MaterializedViewRelation, _) -> viewBarrier
                 (Just PostgreSQLPublic, Just ViewRelation, TruncateWrite {}) -> viewBarrier
@@ -1051,10 +1052,15 @@ processSequenceWrite sid write = do
                     state = fromMaybe (SequenceState Nothing Set.empty Set.empty Nothing transactional) existing
                     nextState = recordSequenceWrite sid transactional state
                     deps = sequenceAccessDeps session catalog (sequenceWriteTarget write) key ReadData
-                 in current
-                        & addTouches (sequenceTouchKeys key)
-                        & addDeps deps
-                        & modifyCatalog (#catalogSequences %~ Map.insert key nextState)
+                 in case existing >>= sequenceDefinition of
+                        Just _
+                            | Just barrier <- duckDBReadOnlyCatalogBarrier current (sequenceKeyTemp key) ->
+                                addBarrier barrier (addDeps deps current)
+                        _ ->
+                            current
+                                & addTouches (sequenceTouchKeys key)
+                                & addDeps deps
+                                & modifyCatalog (#catalogSequences %~ Map.insert key nextState)
     when
         (all (\key -> isNothing (Map.lookup key (catalogSequences catalog) >>= sequenceDefinition)) keys)
         $ modify' protectUnboundOwner

@@ -499,7 +499,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   and drops of known permanent tables, and rejected permanent table
   declarations, even for a no-op write or CREATE TABLE IF NOT EXISTS.
   An absent DROP TABLE IF EXISTS does not add a fence. Resolved temporary
-  tables remain writable; a close clears the mode.
+  tables remain writable; a close clears the mode. The same native rule
+  applies to view and sequence declarations, bound index creates and
+  drops, bound view and sequence drops, and known permanent sequence
+  advances. Use the actual temporary owner, not the input name spelling.
+  A missing IF EXISTS drop is not a proven mutation.
 - **ABORT** is a full rollback alias in DuckDB and PostgreSQL, including
   the optional WORK/TRANSACTION suffix. PostgreSQL also allows its
   normal full-rollback completion tail. ABORT is not ROLLBACK TO a

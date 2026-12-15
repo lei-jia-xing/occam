@@ -59,7 +59,8 @@ module Occam.Dependency.State (
     -- Evaluation accumulator
     Eval (..),
     initialEval,
-    duckDBReadOnlyTableBarrier,
+    duckDBReadOnlyRelationBarrier,
+    duckDBReadOnlyCatalogBarrier,
     addDeps,
     recordCopiedInputs,
     recordExternalInputs,
@@ -398,14 +399,20 @@ transactionActive state =
     any (\frame -> frameExplicit frame || not (null (frameSavepoints frame))) (scanTransactions state)
         || not (sessAutocommit (scanSession state))
 
-{- | DuckDB forbids permanent table mutations in an explicit read-only
-transaction, even when no rows would change. Temporary tables live in
-a writable temporary catalog. Call this only for a proven table target
-or a table declaration, not for a guessed relation binding.
+{- | Like 'duckDBReadOnlyCatalogBarrier', for a proven relation target
+or declaration.
 -}
-duckDBReadOnlyTableBarrier :: Eval -> RelationKey -> Maybe ScopedBarrier
-duckDBReadOnlyTableBarrier eval key
-    | not (relationKeyTemp key)
+duckDBReadOnlyRelationBarrier :: Eval -> RelationKey -> Maybe ScopedBarrier
+duckDBReadOnlyRelationBarrier eval = duckDBReadOnlyCatalogBarrier eval . relationKeyTemp
+
+{- | DuckDB can modify its temporary catalog in a read-only transaction,
+but cannot modify a permanent catalog. The argument is the established
+temporary status of a declared or bound object, not a name-spelling
+guess. Apply only to operations that request modification.
+-}
+duckDBReadOnlyCatalogBarrier :: Eval -> Bool -> Maybe ScopedBarrier
+duckDBReadOnlyCatalogBarrier eval temporary
+    | not temporary
     , evalTransactionActive eval
     , Just DuckDBMain <- sessDefaultRelationSchema session
     , Just (SessionBool True) <- Map.lookup "transaction_read_only" (sessTxVariables session) =
@@ -413,7 +420,7 @@ duckDBReadOnlyTableBarrier eval key
             ( ScopedBarrier
                 GlobalScope
                 UnsupportedTransactionBarrier
-                (Just "DuckDB permanent table mutation in a read-only transaction")
+                (Just "DuckDB permanent catalog mutation in a read-only transaction")
             )
     | otherwise = Nothing
     where

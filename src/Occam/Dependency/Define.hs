@@ -185,7 +185,8 @@ import Occam.Dependency.State (
     clearRelationObjects,
     configuredSearchPath,
     definedRelationKind,
-    duckDBReadOnlyTableBarrier,
+    duckDBReadOnlyCatalogBarrier,
+    duckDBReadOnlyRelationBarrier,
     effectiveCurrentUser,
     insertRelation,
     lookupRelation,
@@ -766,7 +767,7 @@ processDefineTable sid definition =
                         (Just "ON COMMIT without a proven temporary PostgreSQL table")
                     )
                     eval3
-         in case (duckDBReadOnlyTableBarrier eval key, postgresOnCommitProblem session key definition) of
+         in case (duckDBReadOnlyRelationBarrier eval key, postgresOnCommitProblem session key definition) of
                 (Just barrier, _) -> addBarrier barrier eval3
                 (_, Just OnCommitNamespaceMismatch) -> checkOnCommit
                 (_, problem)
@@ -961,13 +962,16 @@ processDefineView sid definition =
                             (viewSourceRequirements session replaced key replacement Nothing)
                             (recordViewTypeReleases sid session old replaced)
                 | otherwise = install relation
-         in if viewIfNotExists definition && (isJust existing || not (Set.null occupant))
-                then addDeps occupant eval2
-                else
-                    installInFreeSqliteSlot key eval $
-                        protectSequenceSlot
-                            key
-                            (eval2 {evalCatalog = afterReplacement})
+         in case duckDBReadOnlyRelationBarrier eval key of
+                Just barrier -> addBarrier barrier eval2
+                Nothing
+                    | viewIfNotExists definition && (isJust existing || not (Set.null occupant)) ->
+                        addDeps occupant eval2
+                    | otherwise ->
+                        installInFreeSqliteSlot key eval $
+                            protectSequenceSlot
+                                key
+                                (eval2 {evalCatalog = afterReplacement})
 
 -- | Collect view-source barriers after the definition's read dependencies.
 addUnresolvedSourceBarriers :: Text -> Name -> Set NameRef -> Eval -> Eval
@@ -1014,6 +1018,9 @@ processDefineIndex sid raw = do
     case tableKeys of
         _ : _ : _ -> modify' ambiguousMutation
         [key]
+            | Just barrier <- duckDBReadOnlyRelationBarrier eval key
+            , Just TableRelation <- definedRelationKind catalog key ->
+                modify' (addBarrier barrier)
             | sessDefaultRelationSchema session `elem` [Just SQLiteMain, Just DuckDBMain, Just PostgreSQLPublic]
             , Just ViewRelation <- definedRelationKind catalog key ->
                 modify'
@@ -1367,6 +1374,7 @@ processDefineSequence sid definition =
             slot = RelationKey (sequenceKeyTemp key) (sequenceKeyName key)
             occupant = relationSlotDeps session catalog slot
             install
+                | Just barrier <- duckDBReadOnlyCatalogBarrier eval (sequenceKeyTemp key) = addBarrier barrier
                 | creationCollision SequenceObject session catalog ref (sequenceIfNotExists definition) =
                     ambiguousMutation
                 | sequenceIfNotExists definition

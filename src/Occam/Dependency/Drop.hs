@@ -152,7 +152,8 @@ import Occam.Dependency.State (
     deleteStatistics,
     deleteTrigger,
     deleteType,
-    duckDBReadOnlyTableBarrier,
+    duckDBReadOnlyCatalogBarrier,
+    duckDBReadOnlyRelationBarrier,
     lookupRelation,
     modifyCatalog,
     modifyRelation,
@@ -574,8 +575,9 @@ dropRelation sid mode reference = do
         [] -> modify' (addTouch (RelationBarrierKey (relationFallbackKey session reference)))
         _ : _ : _ -> modify' ambiguousMutation
         [key]
-            | Just barrier <- duckDBReadOnlyTableBarrier eval key
-            , Just TableRelation <- definedRelationKind catalog key ->
+            | Just barrier <- duckDBReadOnlyRelationBarrier eval key
+            , Just kind <- definedRelationKind catalog key
+            , elem kind [TableRelation, ViewRelation] ->
                 modify' (addBarrier barrier)
             | Just rel <- lookupRelation catalog key
             , not (Set.null (relCreationFallbacks rel)) ->
@@ -684,9 +686,19 @@ rememberReleasedIndexColumns session sid index relation
 dropIndex :: StatementId -> IndexRef -> State Eval ()
 dropIndex sid reference = do
     eval <- get
-    if uncertainIndexDrop (evalSession eval) (evalCatalog eval) reference
-        then modify' ambiguousMutation
-        else dropKnownIndex sid reference eval
+    let session = evalSession eval
+        catalog = evalCatalog eval
+    case () of
+        _
+            | uncertainIndexDrop session catalog reference -> modify' ambiguousMutation
+            | Just DuckDBMain <- sessDefaultRelationSchema session
+            , [key] <- resolveIndexKeys session catalog reference
+            , Just index <- Map.lookup key (catalogIndexes catalog)
+            , Just _ <- indexDefinition index
+            , Just owner <- indexStateTable index
+            , Just barrier <- duckDBReadOnlyRelationBarrier eval owner ->
+                modify' (addBarrier barrier)
+            | otherwise -> dropKnownIndex sid reference eval
 
 dropKnownIndex :: StatementId -> IndexRef -> Eval -> State Eval ()
 dropKnownIndex sid reference eval = do
@@ -800,6 +812,9 @@ dropSequence sid reference =
                 _ : _ : _ -> ambiguousMutation eval
                 [key]
                     | Map.member key (catalogSequenceFallbacks catalog) -> ambiguousMutation eval
+                    | Just _ <- Map.lookup key (catalogSequences catalog) >>= sequenceDefinition
+                    , Just barrier <- duckDBReadOnlyCatalogBarrier eval (sequenceKeyTemp key) ->
+                        addBarrier barrier eval
                     | Map.member key (catalogSequences catalog) ->
                         eval
                             & addTouches (sequenceTouchKeys key)

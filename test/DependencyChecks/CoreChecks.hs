@@ -2219,6 +2219,35 @@ checks =
             let stmts = declarations ++ ["BEGIN READ ONLY;", close, "TRUNCATE memory.main.p;", "SELECT 42;"]
             graph <- analyzeParsed DuckDB (BSC.unlines stmts)
             assertBool "explicit close clears read-only mode" (not (graphHasGlobalBarrier graph))
+    , testCase "DuckDB read-only uses the actual catalog of a view, sequence or index" $ do
+        let pairs =
+                [
+                    ( ["CREATE VIEW v AS SELECT 1;", "CREATE TEMP VIEW v AS SELECT 2;"]
+                    , "DROP VIEW IF EXISTS memory.main.v;"
+                    , "DROP VIEW IF EXISTS v;"
+                    )
+                ,
+                    ( ["CREATE SEQUENCE s;", "CREATE TEMP SEQUENCE s;"]
+                    , "SELECT nextval('memory.main.s');"
+                    , "SELECT nextval('s');"
+                    )
+                ,
+                    (
+                        [ "CREATE TABLE t(k INT);"
+                        , "CREATE TEMP TABLE t(k INT);"
+                        , "CREATE INDEX ix ON memory.main.t(k);"
+                        , "CREATE INDEX ix ON t(k);"
+                        ]
+                    , "DROP INDEX IF EXISTS memory.main.ix;"
+                    , "DROP INDEX IF EXISTS ix;"
+                    )
+                ]
+        forM_ pairs $ \(setup, permanent, temporary) -> do
+            let check command = analyzeParsed DuckDB (BSC.unlines (setup ++ ["BEGIN READ ONLY;", command, "SELECT 42;"]))
+            permanentGraph <- check permanent
+            temporaryGraph <- check temporary
+            assertBool (BSC.unpack permanent) (graphHasGlobalBarrier permanentGraph)
+            assertBool (BSC.unpack temporary) (not (graphHasGlobalBarrier temporaryGraph))
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"

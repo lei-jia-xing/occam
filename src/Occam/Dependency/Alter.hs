@@ -145,7 +145,7 @@ import Occam.Dependency.State (
     deleteConstraint,
     deleteIndex,
     deleteStatistics,
-    duckDBReadOnlyTableBarrier,
+    duckDBReadOnlyRelationBarrier,
     insertRelation,
     lookupRelation,
     modifyCatalog,
@@ -251,7 +251,7 @@ processAlterTable sid alter = do
         _ : _ : _ -> modify' ambiguousMutation
         [] -> pure ()
         [key]
-            | Just barrier <- duckDBReadOnlyTableBarrier eval key
+            | Just barrier <- duckDBReadOnlyRelationBarrier eval key
             , Just TableRelation <- definedRelationKind catalog key ->
                 modify' (addBarrier barrier)
             | Just SQLiteMain <- sessDefaultRelationSchema session
