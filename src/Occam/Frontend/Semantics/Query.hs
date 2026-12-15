@@ -803,7 +803,7 @@ recordRowOrderInputs observation ctx q =
             AST.QueryBodyFrom sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderExprs)
             _ -> orderedSetInputs ctx observation observedBody orderExprs
         observedBody
-            | ctxDialect ctx == DuckDB = unwrapResultOrderBody orderExprs (AST.queryBody q)
+            | ctxDialect ctx == DuckDB = unwrapResultOrderBody ctx orderExprs (AST.queryBody q)
             | otherwise = AST.queryBody q
 
 -- A page of identical literal rows observes cardinality, not row identity.
