@@ -660,6 +660,26 @@ duckdbNativeSliceChecks =
                     assertBool "retain the rejected key-column type change" (Set.member (StatementId 2) retained)
                     checkDuckDBError "UNIQUE or PRIMARY KEY constraint" (BSC.unlines input)
                     checkDuckDBError "UNIQUE or PRIMARY KEY constraint" (render retained)
+        , testCase "DuckDB preserves DROP COLUMN errors for declared key members, even with CASCADE" $
+            forM_
+                [ ("a INT PRIMARY KEY,b INT,c INT", "a", "c", "PRIMARY KEY constraint")
+                , ("a INT UNIQUE,b INT,c INT", "a", "b", "UNIQUE constraint")
+                , ("a INT,b INT,c INT,CONSTRAINT pk PRIMARY KEY(a,b)", "b", "c", "primary key constraint")
+                , ("a INT,b INT,c INT,CONSTRAINT uk UNIQUE(a,b)", "b", "c", "unique constraint")
+                ]
+                \(columns, member, unrelated, diagnostic) -> do
+                    let declaration = "CREATE TABLE t(" <> columns <> ");"
+                        input column =
+                            [ declaration
+                            , "ALTER TABLE t DROP COLUMN IF EXISTS " <> column <> " CASCADE;"
+                            , "SELECT 42;"
+                            ]
+                        rejected = input member
+                    (retained, render) <- nativeSlice DuckDB rejected
+                    assertBool "retain the rejected key-column drop" (Set.member (StatementId 2) retained)
+                    checkDuckDBError diagnostic (BSC.unlines rejected)
+                    checkDuckDBError diagnostic (render retained)
+                    checkNativeSlice DuckDB (input unrelated) "SELECT 42;\n" [1, 2] []
         , testCase "DuckDB ALTER TYPE to a bound alias preserves the selected comparison peer" $
             forM_
                 [ (["CREATE TYPE fx AS FLOAT;"], "fx", "'0.0'", "'-0.0'")

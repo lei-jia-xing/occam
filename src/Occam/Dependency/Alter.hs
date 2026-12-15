@@ -381,7 +381,7 @@ survivingGeneratedReads owner input =
 
 -- Even an unrelated standalone index depends on this table's catalog
 -- entry. That blocks both DROP of an existing column and a type change.
--- Inline key constraints are not standalone indexes.
+-- A table-owned key proves rejection only for a member of that key.
 duckColumnAlterFailure :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Text
 duckColumnAlterFailure session catalog key changes
     | Just DuckDBMain <- sessDefaultRelationSchema session
@@ -393,6 +393,9 @@ duckColumnAlterFailure session catalog key changes
                 | Set.member column (relColumns owner)
                 , hasIndex owner ->
                     Just "DuckDB cannot drop a column while a defined index depends on the table"
+                | Set.member column (relColumns owner)
+                , keyUsesColumn owner column ->
+                    Just "DuckDB cannot drop a column used by a primary or unique key"
             [AlterColumn column _ _ _ ReplaceColumnType {}]
                 | Set.member column (relColumns owner) ->
                     typeChangeFailure owner column
@@ -400,12 +403,14 @@ duckColumnAlterFailure session catalog key changes
     | otherwise = Nothing
     where
         hasIndex owner = any (knownIndex . snd) (relationOwnedIndexes catalog key owner)
+        keyUsesColumn owner column =
+            any (tableOwnedKeyUsesColumn catalog key column) (relConstraints owner)
         typeChangeFailure owner column
             | Map.member column (relGeneratedInputs owner) =
                 Just "DuckDB cannot change a generated column's type"
             | survivingGeneratedReads owner column =
                 Just "DuckDB cannot change a column type while a generated column reads it"
-            | any (tableOwnedKeyUsesColumn catalog key column) (relConstraints owner) =
+            | keyUsesColumn owner column =
                 Just "DuckDB cannot change a column type while a primary or unique key uses it"
             | hasIndex owner =
                 Just "DuckDB cannot change a column type while a defined index depends on the table"
