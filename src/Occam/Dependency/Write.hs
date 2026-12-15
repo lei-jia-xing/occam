@@ -1097,8 +1097,16 @@ parentForeignKeyEventMatches catalog parent changed (UpdateWrite _) foreignKey =
     affectsParentKey changed (Set.fromList (referencedParentColumns catalog parent foreignKey))
 parentForeignKeyEventMatches _ _ _ _ _ = False
 
+-- Only the updating and deleting MERGE arms act on existing parent keys.
+-- In particular INSERT values are not assignments to an existing key.
+mergeParentWrites :: [MergeArm Ident] -> [(WriteKind, [Ident])]
+mergeParentWrites = mapMaybe $ \case
+    MergeAdds _ -> Nothing
+    MergeSets columns -> Just (UpdateWrite UpdateFilteredRows, columns)
+    MergeRemoves -> Just (DeleteWrite DeleteFilteredRows, [])
+
 -- DuckDB checks incoming FK entries at TRUNCATE and when an UPDATE
--- replaces a row, even if no referenced value is assigned. Read them
+-- (including a MERGE arm) replaces a row, even without a key assignment. Read them
 -- before replacing the parent frontier (the child can be the same table).
 -- An uncommitted delete or key update can still leave a committed entry
 -- visible; reuse the existing opening snapshot of that child generation.
@@ -1114,18 +1122,22 @@ duckDBParentForeignKeyDeps scan eval parent kind columns output
         catalog = evalCatalog eval
         incoming = referencingForeignKeys session catalog parent
         parentRelation = lookupRelation catalog parent
+        events = case kind of
+            MergeWrite arms -> mergeParentWrites arms
+            _ -> [(kind, columns)]
         reinsertsRows
-            | UpdateWrite _ <- kind
-            , Just relation <- parentRelation
+            | Just relation <- parentRelation
             , not (null incoming) || not (Map.null (relDetachedForeignKeys relation)) =
-                snd (duckDBUpdateOrderImpact session catalog parent relation kind columns output)
+                any (reinserts relation) events
             | otherwise = False
+        reinserts relation (event, inputs) =
+            snd (duckDBUpdateOrderImpact session catalog parent relation event inputs output)
         replacementReleases
             | reinsertsRows =
                 foldMap (flip detachedKeyDeps (const True)) parentRelation
             | otherwise = Set.empty
         rowChecks
-            | observesRows
+            | truncateRows || reinsertsRows || evalTransactionActive eval
             , checks@(_ : _) <- filter matching incoming =
                 Set.fromList (maybeToList (evalTransactionBoundary eval))
                     `Set.union` foldMap readChild checks
@@ -1133,14 +1145,14 @@ duckDBParentForeignKeyDeps scan eval parent kind columns output
         truncateRows = case kind of
             TruncateWrite TruncateRestrict _ -> True
             _ -> False
-        observesRows =
-            truncateRows || reinsertsRows || case kind of
-                DeleteWrite _ -> evalTransactionActive eval
-                UpdateWrite _ -> evalTransactionActive eval
-                _ -> False
-        changed = changedParentColumns session catalog parent columns
+        changedEvents =
+            [ (event, changedParentColumns session catalog parent inputs)
+            | (event, inputs) <- events
+            ]
         matching (_, foreignKey) =
-            truncateRows || reinsertsRows || parentForeignKeyEventMatches catalog parent changed kind foreignKey
+            truncateRows || reinsertsRows || any (checksKey foreignKey) changedEvents
+        checksKey foreignKey (event, changed) =
+            parentForeignKeyEventMatches catalog parent changed event foreignKey
         snapshot
             | evalTransactionActive eval = frameCatalog <$> listToMaybe (scanTransactions scan)
             | otherwise = Nothing
@@ -1235,13 +1247,8 @@ applyChildChecks eval key kind _columns = case kind of
                         ]
 
 applyParentActions :: StatementId -> RelationKey -> WriteKind -> [Ident] -> State Eval ()
--- An inserted column is not an assignment to an existing parent key.
--- Only the actual UPDATE and DELETE arms can propagate to children.
 applyParentActions sid key (MergeWrite arms) _ =
-    forM_ arms $ \case
-        MergeAdds _ -> pure ()
-        MergeSets columns -> applyParentActions sid key (UpdateWrite UpdateFilteredRows) columns
-        MergeRemoves -> applyParentActions sid key (DeleteWrite DeleteFilteredRows) []
+    forM_ (mergeParentWrites arms) (uncurry (applyParentActions sid key))
 applyParentActions sid key kind columns = do
     initial <- get
     let catalog = evalCatalog initial

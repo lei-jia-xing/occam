@@ -552,6 +552,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   without assigning any parent key. Reuse the existing row-replacement
   classification (including bound index inputs, RETURNING and non-in-place
   storage) to retain the matching child rows and their recorded releases.
+  DuckDB MERGE uses the same incoming-key rules for its DELETE and UPDATE
+  actions, including UPDATE reinsertion. Its INSERT action does not take
+  the place of an update to an existing key.
   Unrelated child columns are not inputs to the TRUNCATE check.
 - **PostgreSQL TRUNCATE**: `RESTART IDENTITY` retains the existing table and cascade writes and adds an explicit ordering barrier for the unmodeled owned-sequence reset. The analyzer does not guess the name of a generated sequence or treat the reset as a nontransactional `nextval` write. Default and explicit `CONTINUE IDENTITY` do not add this barrier.
 - **MariaDB system-time reads**: a written `FOR SYSTEM_TIME` selector

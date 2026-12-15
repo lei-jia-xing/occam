@@ -892,6 +892,49 @@ duckdbNativeSliceChecks =
                     assertBool "retain the foreign-key release" (Set.member release retained)
                     checkDuckDBError "still referenced by a foreign key" $
                         render (Set.delete release retained)
+        , testCase "DuckDB MERGE preserves child releases and transactional foreign-key checks" $ do
+            let setup =
+                    [ "CREATE TABLE p(k INT PRIMARY KEY,l INT[],n INT);"
+                    , "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+                    , "INSERT INTO p VALUES(1,[7],7);"
+                    , "INSERT INTO c VALUES(NULL,11);"
+                    , "UPDATE c SET x=1;"
+                    ]
+                merge arm modifier =
+                    "MERGE INTO p USING (VALUES(1),(2)) s(k) ON p.k=s.k " <> arm <> modifier <> ";"
+                end arm modifier = [merge arm modifier, "SELECT k,CAST(l AS VARCHAR),n FROM p ORDER BY k;"]
+                insertArm = " WHEN NOT MATCHED THEN INSERT VALUES(s.k,[9],9)"
+                snapshot = "CREATE TABLE saved AS SELECT x FROM c;"
+                observeSnapshot = "SELECT p.k,CAST(p.l AS VARCHAR),p.n,saved.x FROM p,saved ORDER BY p.k;"
+                checkError = checkDuckDBError "still referenced by a foreign key"
+            forM_
+                [ ("WHEN MATCHED THEN UPDATE SET l=[9]" <> insertArm, "")
+                , ("WHEN MATCHED THEN UPDATE SET n=9", " RETURNING 42")
+                ]
+                \(arm, modifier) ->
+                    forM_ ["TRUNCATE c;", "DROP TABLE c;"] $ \release -> do
+                        let input = setup ++ [snapshot, release, merge arm modifier, observeSnapshot]
+                        checkNativeSlice DuckDB input (BSC.unlines input) [] []
+                        (retained, render) <- nativeSlice DuckDB input
+                        assertBool "retain the child release" (Set.member (StatementId 7) retained)
+                        checkError (render (Set.delete (StatementId 7) retained))
+            forM_
+                [ "WHEN MATCHED THEN DELETE"
+                , "WHEN MATCHED THEN UPDATE SET k=3"
+                , "WHEN MATCHED THEN UPDATE SET l=[9]"
+                ]
+                $ \arm -> do
+                    let input = setup ++ ["BEGIN;", "TRUNCATE c;"] ++ end arm ""
+                    (retained, render) <- nativeSlice DuckDB input
+                    assertBool "retain opening child value, opener and cleanup" $
+                        all (flip Set.member retained . StatementId) [5, 6, 7]
+                    checkError (BSC.unlines input)
+                    checkError (render retained)
+                    let committed = setup ++ ["BEGIN;", "TRUNCATE c;", "COMMIT;"] ++ end arm ""
+                    checkNativeSlice DuckDB committed (BSC.unlines committed) [] []
+            forM_ [("WHEN MATCHED THEN UPDATE SET n=9" <> insertArm, ""), (insertArm, " RETURNING 42")] $ \(arm, modifier) -> do
+                let input = setup ++ ["BEGIN;", "TRUNCATE c;"] ++ end arm modifier
+                checkNativeSlice DuckDB input (BSC.unlines input) [5, 6, 7] []
         , testCase "DuckDB ALTER TYPE to a bound alias preserves the selected comparison peer" $
             forM_
                 [ (["CREATE TYPE fx AS FLOAT;"], "fx", "'0.0'", "'-0.0'")
