@@ -303,8 +303,8 @@ processAlterTable sid alter = do
         cascades _ = False
 
 -- SQLite cannot append a primary/unique key column or drop a column still
--- used by a table-owned key or a live index. Use the same bound index inputs
--- as index release tracking, without guessing inputs of opaque indexes.
+-- used by a table-owned key, live index, or surviving generated column.
+-- These ownership and input facts belong to the current table generation.
 sqliteColumnAlterFailure :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Text
 sqliteColumnAlterFailure session catalog key changes
     | Just SQLiteMain <- sessDefaultRelationSchema session
@@ -323,6 +323,9 @@ sqliteColumnAlterFailure session catalog key changes
                 | Set.member column (relColumns owner)
                 , any (knownIndex . snd) (dropColumnIndexes catalog key owner column) ->
                     Just "SQLite DROP COLUMN leaves a live index that reads the column"
+                | Set.member column (relColumns owner)
+                , any (generatedInput column owner) (Map.toList (relGeneratedInputs owner)) ->
+                    Just "SQLite DROP COLUMN leaves a generated column that reads the column"
             _ -> Nothing
     | otherwise = Nothing
     where
@@ -339,6 +342,10 @@ sqliteColumnAlterFailure session catalog key changes
         knownIndex index
             | Just _ <- indexDefinition index = indexStateShape index /= OpaqueIndex
             | otherwise = False
+        generatedInput input owner (output, inputs) =
+            output /= input
+                && Set.member output (relColumns owner)
+                && Set.member input inputs
 
 -- A known duplicate in a single unconditional ADD must not disappear
 -- when slicing to an unrelated later result. Do not recreate its metadata.
