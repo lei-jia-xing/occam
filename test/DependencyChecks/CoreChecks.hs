@@ -3925,6 +3925,36 @@ checks =
         check "INT" "7" "9" ["CREATE INDEX ix ON p(l);"] "" "DELETE FROM c;" True
         check "INT" "7" "9" ["CREATE INDEX ix ON p(l);", "DROP INDEX ix;"] "" "DELETE FROM c;" False
         check "INT" "7" "9" [] " RETURNING 42" "DELETE FROM c;" True
+    , testCase "DuckDB MERGE checks incoming foreign keys only for existing-row actions" $ do
+        let setup =
+                [ "CREATE TABLE p(k INT PRIMARY KEY,l INT[],n INT);"
+                , "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+                , "INSERT INTO p VALUES(1,[7],7);"
+                , "INSERT INTO c VALUES(NULL,11);"
+                , "UPDATE c SET x=1;"
+                ]
+            check cleanup arm suffix mustKeep mayRemove = do
+                let stmts =
+                        setup
+                            ++ cleanup
+                            ++ [ "MERGE INTO p USING (VALUES(1),(2)) s(k) ON p.k=s.k " <> arm <> suffix <> ";"
+                               , "SELECT k,l,n FROM p ORDER BY k;"
+                               ]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let retained = backwardSlice (StatementId (length stmts)) graph
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                forM_ mustKeep $ \sid -> assertBool ("retain " <> show sid) (has (StatementId sid) retained)
+                forM_ mayRemove $ \sid -> assertBool ("prune " <> show sid) (not (has (StatementId sid) retained))
+            release = ["TRUNCATE c;"]
+            pending = "BEGIN;" : release
+            insertArm = " WHEN NOT MATCHED THEN INSERT VALUES (s.k,[9],9)"
+        check pending "WHEN MATCHED THEN DELETE" "" [5, 6, 7] []
+        check pending "WHEN MATCHED THEN UPDATE SET k=3" "" [5, 6, 7] []
+        check release ("WHEN MATCHED THEN UPDATE SET l=[9]" <> insertArm) "" [6] []
+        check release "WHEN MATCHED THEN UPDATE SET n=9" " RETURNING 42" [6] []
+        check pending ("WHEN MATCHED THEN UPDATE SET n=9" <> insertArm) "" [] [5, 6, 7]
+        check pending insertArm " RETURNING 42" [] [5, 6, 7]
+        check release "WHEN MATCHED THEN DELETE" "" [6] []
     , testCase "TRUNCATE records a table write" $ do
         let sql = BSC.unlines ["CREATE TABLE items (id INT);", "TRUNCATE TABLE items;"]
         graph <- analyze PostgreSQL sql
