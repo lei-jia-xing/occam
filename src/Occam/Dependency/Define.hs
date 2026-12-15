@@ -21,6 +21,7 @@ module Occam.Dependency.Define (
     processDefineSchema,
     processReadType,
     resolveTypeOrDomainDeps,
+    boundTypeHasResultPeers,
 ) where
 
 import Control.Monad (unless)
@@ -1416,6 +1417,15 @@ resolveTypeOrDomainDeps session catalog names =
         domains = Set.fromList (map snd matchedDomains)
         released = foldMap (uncurry (typeShadowDeps session catalog)) (matchedTypes ++ matchedDomains)
 
+{- | Exactly one bound storage type can prove an observable difference
+between comparison peers. Merely reading possible types proves nothing.
+-}
+boundTypeHasResultPeers :: Catalog -> Set Name -> Bool
+boundTypeHasResultPeers catalog candidates =
+    case Set.toList candidates of
+        [bound] -> maybe False typeStatePeerValues (Map.lookup bound (catalogTypes catalog))
+        _ -> False
+
 -- | Install a type definition into the catalog with dependency and touch tracking.
 processDefineType :: StatementId -> TypeDef -> State Eval ()
 processDefineType sid definition = do
@@ -1434,9 +1444,7 @@ processDefineType sid definition = do
             | typeIfNotExists definition = False
             | otherwise = case typePeerSource definition of
                 Just BuiltinAliasPeers -> True
-                Just BoundAliasPeers
-                    | [bound] <- Set.toList depTypes ->
-                        maybe False typeStatePeerValues (Map.lookup bound (catalogTypes catalog))
+                Just BoundAliasPeers -> boundTypeHasResultPeers catalog depTypes
                 _ -> False
         depTouches =
             concatMap typeTouchKeys (Set.toList depTypes)
@@ -1616,10 +1624,9 @@ attachTypeRefOwner sid session op matchedTypes matchedDomains catalog0 =
                 rel {relPossibleTypes = Set.union matchedTypes (relPossibleTypes rel)}
             | otherwise =
                 let typed = attachToRelation op matchedTypes matchedDomains rel
-                 in case (sessDefaultRelationSchema session, typeRefColumn op, Set.toList matchedTypes) of
-                        (Just DuckDBMain, Just col, [bound])
-                            | Just typ <- Map.lookup bound (catalogTypes catalog0)
-                            , typeStatePeerValues typ ->
+                 in case (sessDefaultRelationSchema session, typeRefColumn op) of
+                        (Just DuckDBMain, Just col)
+                            | boundTypeHasResultPeers catalog0 matchedTypes ->
                                 -- Freeze the fact on the bound column generation.
                                 let old = Map.findWithDefault Set.empty col (relColumnStorageFeatures rel)
                                  in setColumnStorageFeatures col (SortPeersCanDifferInResult : Set.toList old) typed

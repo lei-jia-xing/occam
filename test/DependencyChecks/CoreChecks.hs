@@ -1315,6 +1315,70 @@ checks =
         check [float, "CREATE OR REPLACE TYPE fx AS INT;"] "fx" ints page False
         check ["CREATE TYPE IF NOT EXISTS INTEGER AS FLOAT;"] "INTEGER" ints page False
         check [float] "fx" zeros "SELECT COUNT(DISTINCT a) FROM t;" False
+    , testCase "DuckDB ALTER TYPE follows the new bound alias, not the previous storage" $ do
+        let check declarations table previous values target query expected = do
+                let stmts =
+                        declarations
+                            ++ [ "CREATE TABLE " <> table <> "(k INT,g INT,a " <> previous <> ",spare INT);"
+                               , "INSERT INTO " <> table <> " VALUES(1,0," <> fst values <> ",0),(2,0," <> snd values <> ",0);"
+                               , "ALTER TABLE " <> table <> " ALTER COLUMN a TYPE " <> target <> ";"
+                               , "CREATE UNIQUE INDEX uk ON " <> table <> "(k);"
+                               , "UPDATE " <> table <> " SET k=20 WHERE k=1;"
+                               , "UPDATE " <> table <> " SET spare=42 WHERE k<0;"
+                               , query
+                               ]
+                    move = length declarations + 5
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show (declarations, target, query)) expected (has (StatementId move) deps)
+                assertBool "unrelated update remains removable" (not (has (StatementId (move + 1)) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            zeros = ("'0.0'", "'-0.0'")
+            float = "CREATE TYPE fx AS FLOAT;"
+            integer = "CREATE TYPE ix AS INT;"
+            page = "SELECT g,a FROM t ORDER BY g,a LIMIT 1;"
+        check [float] "t" "VARCHAR" zeros "fx" page True
+        check [float] "t" "DOUBLE" zeros "fx" "SELECT COUNT(DISTINCT a) FROM t;" False
+        check [integer] "t" "FLOAT" zeros "ix" page False
+        check [float, "CREATE OR REPLACE TYPE fx AS INT;"] "t" "FLOAT" zeros "fx" page False
+        let setup =
+                [ "CREATE SCHEMA s;"
+                , "CREATE TYPE s.fx AS FLOAT;"
+                , "CREATE TYPE main.fx AS INT;"
+                , "SET search_path='main,s';"
+                ]
+            sPage = "SELECT g,a FROM s.t ORDER BY g,a LIMIT 1;"
+        check setup "s.t" "VARCHAR" zeros "fx" sPage True
+        check setup "s.t" "VARCHAR" zeros "memory.fx" sPage True
+        check setup "main.t" "VARCHAR" zeros "fx" page False
+        check (setup ++ ["CREATE TEMP TYPE fx AS FLOAT;"]) "main.t" "VARCHAR" zeros "fx" page True
+        check (setup ++ ["CREATE TEMP TYPE fx AS FLOAT;"]) "main.t" "VARCHAR" zeros "memory.fx" page False
+    , testCase "DuckDB ALTER TYPE with memory alias from a temporary table uses the catalog default" $ do
+        let setup =
+                [ "CREATE SCHEMA q;"
+                , "CREATE TYPE main.fx AS FLOAT;"
+                , "CREATE TYPE q.fx AS INT;"
+                ]
+            check path alias expected = do
+                let stmts =
+                        setup
+                            ++ [ "SET search_path=" <> path <> ";"
+                               , "CREATE TEMP TABLE t(k INT,g INT,a VARCHAR,spare INT);"
+                               , "INSERT INTO t VALUES(1,0,'0.0',0),(2,0,'-0.0',0);"
+                               , "ALTER TABLE t ALTER COLUMN a TYPE " <> alias <> ";"
+                               , "CREATE UNIQUE INDEX uk ON t(k);"
+                               , "UPDATE t SET k=20 WHERE k=1;"
+                               , "UPDATE t SET spare=42 WHERE k<0;"
+                               , "SELECT g,a FROM t ORDER BY g,a LIMIT 1;"
+                               ]
+                    move = length setup + 6
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (BSC.unpack alias) expected (has (StatementId move) deps)
+                assertBool "unrelated write remains removable" (not (has (StatementId (move + 1)) deps))
+        check "'q,main'" "memory.fx" True
+        check "'q,main'" "fx" False
+        check "'memory.q,memory.main'" "memory.fx" False
     , testCase "DuckDB generated columns with explicit outer casts expose comparison peers" $ do
         let check raw generated values queries retain = do
                 let setup =
