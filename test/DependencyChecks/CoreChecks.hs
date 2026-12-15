@@ -2543,6 +2543,34 @@ checks =
                 check [column, "ALTER TABLE t ADD COLUMN x INT;", mutation] False
         check [column, "DROP TYPE m CASCADE;"] False
         check [column, "CREATE TYPE IF NOT EXISTS m AS ENUM('b');"] False
+    , testCase "DuckDB explicitly repeated DROP checks the preceding release of its own slot" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root retains a repeated DROP in a vacant slot" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            matrix =
+                [ (["CREATE TYPE z AS ENUM('a');"], "TYPE", "memory.main.z")
+                , (["CREATE TEMP TYPE z AS ENUM('a');"], "TYPE", "temp.main.z")
+                , (["CREATE SEQUENCE z;"], "SEQUENCE", "memory.main.z")
+                , (["CREATE TEMP SEQUENCE z;"], "SEQUENCE", "temp.main.z")
+                , (["CREATE TABLE t(k INT);", "CREATE INDEX z ON t(k);"], "INDEX", "memory.main.z")
+                , (["CREATE TEMP TABLE t(k INT);", "CREATE INDEX z ON t(k);"], "INDEX", "temp.main.z")
+                , (["CREATE SCHEMA z;"], "SCHEMA", "memory.z")
+                ]
+        forM_ matrix $ \(setup, kind, slot) -> do
+            let dropIt = "DROP " <> kind <> " " <> slot <> ";"
+            check (setup ++ [dropIt, dropIt]) True
+            check (setup ++ [dropIt, "DROP " <> kind <> " IF EXISTS " <> slot <> ";"]) False
+            check (setup ++ ["BEGIN;", dropIt, "ABORT;", dropIt]) False
+        check
+            [ "CREATE SEQUENCE z;"
+            , "CREATE TEMP SEQUENCE z;"
+            , "DROP SEQUENCE memory.main.z;"
+            , "DROP SEQUENCE z;"
+            ]
+            False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"

@@ -540,7 +540,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   known schema in its actual slot. OR REPLACE SCHEMA is restrictive:
   an internal main schema or a definite surviving member prevents
   replacement, as for restrictive DROP SCHEMA. A legal IF NOT EXISTS
-  leaves the existing schema and its contents alone.
+  leaves the existing schema and its contents alone. A second
+  unconditional DROP of an explicitly qualified type, sequence,
+  index or schema preserves the missing-object error when the
+  immediately preceding statement released that now-vacant slot.
+  Other search-path lookups and IF EXISTS do not use that proof.
   A DuckDB foreign key to a known table in a different schema or
   between the embedded permanent and temporary catalogs is rejected
   before IF NOT EXISTS can skip the child. Missing parent qualifiers

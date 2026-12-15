@@ -56,7 +56,7 @@ import Occam.Core.Semantics (
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
  )
-import Occam.Core.Types (StatementId)
+import Occam.Core.Types (StatementId (..))
 import Occam.Dependency.Barrier (
     domainTouchKeys,
     indexTouchKeys,
@@ -210,6 +210,12 @@ processDrop sid dropOp = do
             , any (alreadyReleasedRelation sid session catalog) objects ->
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP previously released relation")))
+            | not (dropIfExists dropOp)
+            , any (alreadyReleasedDuckDBObject sid session catalog) objects ->
+                modify'
+                    ( addBarrier
+                        (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP previously released DuckDB object"))
+                    )
             | viewSourcesBound session ViewRelation
             , length objects > 1
             , not (all (null . childrenOf session catalog) roots) ->
@@ -235,6 +241,41 @@ alreadyReleasedRelation :: StatementId -> SessionState -> Catalog -> DropObject 
 alreadyReleasedRelation sid session catalog (DropRelation ref _) =
     relationSlotJustDropped sid session catalog ref
 alreadyReleasedRelation _ _ _ _ = False
+
+-- Like relationSlotJustDropped, check only a vacant exact slot and
+-- the immediately preceding statement. A bare name can fall through
+-- to a namesake in another schema; long gaps need their own proof.
+alreadyReleasedDuckDBObject :: StatementId -> SessionState -> Catalog -> DropObject -> Bool
+alreadyReleasedDuckDBObject sid session catalog object
+    | sessDefaultRelationSchema session /= Just DuckDBMain = False
+    | otherwise =
+        case object of
+            DropType name
+                | explicitEmbeddedSlot name
+                , [key] <- resolveTypeKeys session catalog name ->
+                    vacant (Map.member key (catalogTypes catalog)) (OwnedType key)
+            DropSequence ref
+                | nameRefTemp ref || explicitEmbeddedSlot (nameRefName ref)
+                , [key] <- resolveSequenceKeys session catalog ref ->
+                    vacant (Map.member key (catalogSequences catalog)) (OwnedSequence key)
+            DropIndex ref@(NamedIndex name)
+                | explicitEmbeddedSlot name
+                , [key] <- resolveIndexKeys session catalog ref ->
+                    vacant (Map.member key (catalogIndexes catalog)) (OwnedIndex key)
+            DropSchema name@(Name [Ident "memory", _]) ->
+                let key = canonicalSchemaName session name
+                 in vacant (Map.member key (catalogSchemas catalog)) (OwnedSchema key)
+            _ -> False
+    where
+        vacant occupied owner =
+            not occupied
+                && any
+                    (\released -> unStatementId released + 1 == unStatementId sid)
+                    (ownedReleaseDeps session catalog owner)
+        explicitEmbeddedSlot (Name parts) = case parts of
+            [Ident "memory", _, _] -> True
+            [Ident "temp", Ident "main", _] -> True
+            _ -> False
 
 -- | Statement dependencies recorded by a definition and its last rollback.
 definitionDeps :: Maybe StatementId -> Maybe StatementId -> Set StatementId
