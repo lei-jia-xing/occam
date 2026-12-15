@@ -273,7 +273,7 @@ processAlterTable sid alter = do
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just detail))
                     )
-            | Just detail <- duckColumnAlterFailure session catalog key changes ->
+            | Just detail <- duckColumnAlterFailure eval key changes ->
                 modify'
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just detail))
@@ -391,8 +391,8 @@ survivingGeneratedReads owner input =
 -- Even an index on a different column depends on this table's catalog
 -- entry. Table-owned keys and foreign keys can also reject specific
 -- alterations of their local member columns.
-duckColumnAlterFailure :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Text
-duckColumnAlterFailure session catalog key changes
+duckColumnAlterFailure :: Eval -> RelationKey -> [AlterChange] -> Maybe Text
+duckColumnAlterFailure eval key changes
     | Just DuckDBMain <- sessDefaultRelationSchema session
     , Just owner <- lookupRelation catalog key
     , Just _ <- relDefinition owner
@@ -405,6 +405,10 @@ duckColumnAlterFailure session catalog key changes
                 | duckDBKnownCatalogReplacement owner change
                 , duckDBHasBoundStandaloneIndex session catalog key ->
                     Just "DuckDB cannot replace a table while a defined index depends on it"
+            [AddConstraint constraint]
+                | tableKeyConstraint constraint
+                , retainedIndexDrop owner ->
+                    Just "DuckDB cannot add a key while a dropped index still affects the table"
             [DropColumn column _]
                 | Set.member column (relColumns owner)
                 , keyUsesColumn owner column ->
@@ -418,6 +422,20 @@ duckColumnAlterFailure session catalog key changes
             _ -> Nothing
     | otherwise = Nothing
     where
+        session = evalSession eval
+        catalog = evalCatalog eval
+        -- Key additions still consult detached indexes of this table
+        -- generation, unlike many simple catalog edits. TEMP can keep them
+        -- across commit; a persistent table needs a drop in the current
+        -- transaction, not one committed before it opened.
+        retainedIndexDrop owner
+            | relationKeyTemp key = not (Set.null drops)
+            | evalTransactionActive eval
+            , Just opener <- evalTransactionBoundary eval =
+                any (> opener) drops
+            | otherwise = False
+            where
+                drops = duckDBIndexReleaseDeps session owner
         keyUsesColumn = tableOwnedConstraintUsesColumn tableKeyConstraint catalog key
         foreignKeyUsesColumn = tableOwnedConstraintUsesColumn isForeignKey catalog key
         isForeignKey (ForeignKeyConstraint _) = True
