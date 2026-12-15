@@ -5,10 +5,12 @@ module Occam.Frontend.Semantics.Query.Columns (
     clickHouseAllColumn,
     completeExplicitBinaryOrder,
     isMySqlUserVarSelectInto,
+    explicitPeerSortKeys,
     ordinaryResultQueryTail,
     isPlainTableRef,
     orderedSetInputs,
     queryBodyOutputColumns,
+    queryPeerSortKeys,
     queryHasPositiveLimit,
     queryOutputColumns,
     queryOutputTypeBindings,
@@ -18,6 +20,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     selectOutputColumns,
     simpleOrderPeerInput,
     SortObservation (..),
+    PeerSortKeys (..),
     simpleProjectionOrdinal,
     unwrapResultOrderBody,
     updateVisitorReads,
@@ -217,6 +220,19 @@ outputSortPosition ctx slots expr =
 
 data SortObservation = RowSelection | ResultSequence
 
+data PeerSortKeys
+    = ExplicitPeerSortKeys ![Located AST.Expr]
+    | AllPeerSortKeys
+
+queryPeerSortKeys :: AST.Query -> PeerSortKeys
+queryPeerSortKeys query = case locValue <$> AST.queryOrderBy query of
+    Just AST.OrderByAll {} -> AllPeerSortKeys
+    _ -> ExplicitPeerSortKeys (AST.queryOrderExpressions query)
+
+explicitPeerSortKeys :: PeerSortKeys -> [Located AST.Expr]
+explicitPeerSortKeys (ExplicitPeerSortKeys keys) = keys
+explicitPeerSortKeys AllPeerSortKeys = []
+
 -- A bare ORDER BY name may refer to an output alias. Do not add a
 -- standalone sequence edge by guessing an incomplete output name list.
 knownResultSortAliases :: SortObservation -> AnalysisContext -> Bool -> [Located AST.Expr] -> Bool
@@ -236,13 +252,20 @@ uncoveredSortPayload RowSelection used slots = any uncovered slots
 -- A computed value without a comparison proof is not declared invariant;
 -- the page case remains conservative for computed values.
 uncoveredSortPayload ResultSequence used slots =
-    let coveredColumns =
-            Set.fromList
-                [col | (pos, SortSlot (ColumnProjection col) _) <- slots, Set.member pos used]
+    let coveredColumns = coveredRawColumns used slots
      in or
             [ Set.notMember col coveredColumns
             | (_, SortSlot (ColumnProjection col) _) <- slots
             ]
+
+coveredRawColumns :: Set.Set Integer -> [(Integer, SortSlot)] -> Set.Set Core.Ident
+coveredRawColumns used slots =
+    Set.fromList [column | (pos, SortSlot (ColumnProjection column) _) <- slots, Set.member pos used]
+
+coverSameRawValues :: Set.Set Integer -> [(Integer, SortSlot)] -> Set.Set Integer
+coverSameRawValues used slots =
+    let columns = coveredRawColumns used slots
+     in Set.fromList [pos | (pos, SortSlot (ColumnProjection column) _) <- slots, Set.member column columns]
 
 {- | The row-producing input of a simple sort whose peers can differ.
 Use the existing output names for aliases, and handle bare source keys
@@ -251,10 +274,16 @@ outputs, and do not infer a comparison for a computed value from a
 column it happens to read.
 -}
 simpleOrderPeerInput ::
-    AnalysisContext -> SortObservation -> AST.SelectCore -> [Located AST.Expr] -> Maybe ByteSpan
-simpleOrderPeerInput ctx observation sc keys = do
+    AnalysisContext -> SortObservation -> AST.SelectCore -> PeerSortKeys -> Maybe ByteSpan
+simpleOrderPeerInput ctx observation sc (ExplicitPeerSortKeys keys) = do
     (sourceSpan, observesPeers) <- simpleOrderPeerEvidence ctx observation sc keys
     guard observesPeers
+    pure sourceSpan
+simpleOrderPeerInput ctx observation sc AllPeerSortKeys = do
+    (sourceSpan, source) <- simpleSortSource sc
+    slots <- sortSlots ctx (Just source) sc []
+    let binaryPositions = Set.fromList [pos | (pos, slot) <- slots, sortSlotIsBinary slot]
+    guard (uncoveredSortPayload observation (coverSameRawValues binaryPositions slots) slots)
     pure sourceSpan
 
 -- For a stronger pre-order proof, count only written binary comparisons
@@ -339,8 +368,8 @@ ordinaryResultQueryTail query =
 -- through a unique direct output list. An inner qualified key must
 -- repeat an explicitly projected qualified column of its own source.
 unwrapResultOrderBody ::
-    AnalysisContext -> [Located AST.Expr] -> Located AST.QueryBody -> Located AST.QueryBody
-unwrapResultOrderBody ctx outerKeys rootBody = unwrap rootBody
+    AnalysisContext -> PeerSortKeys -> Located AST.QueryBody -> Located AST.QueryBody
+unwrapResultOrderBody ctx outerOrder rootBody = unwrap rootBody
     where
         positions resolve keys = do
             slots <- traverse (resolve . locValue) keys
@@ -373,20 +402,23 @@ unwrapResultOrderBody ctx outerKeys rootBody = unwrap rootBody
                 , isJust (sourceColumnIdentifier ctx table name)
                 , Just key <- [nameParts ctx IdentColumn name]
                 ]
-        samePeerKeys inner =
-            let qualified = qualifiedSlots inner
-                match names =
-                    let normal = outputSortPosition ctx names
-                        inside expr = case normal expr of
-                            Just pos -> Just pos
-                            Nothing -> do
-                                name <- qualifiedName expr >>= nameParts ctx IdentColumn
-                                [pos] <- pure [slot | (key, slot) <- qualified, key == name]
-                                pure pos
-                     in case positions normal outerKeys of
-                            Just outer -> positions inside (AST.queryOrderExpressions inner) == Just outer
-                            Nothing -> False
-             in match [] || maybe False match namedSlots
+        samePeerKeys inner = case (outerOrder, queryPeerSortKeys inner) of
+            (AllPeerSortKeys, AllPeerSortKeys) -> True
+            (ExplicitPeerSortKeys outerKeys, ExplicitPeerSortKeys innerKeys) ->
+                let qualified = qualifiedSlots inner
+                    match names =
+                        let normal = outputSortPosition ctx names
+                            inside expr = case normal expr of
+                                Just pos -> Just pos
+                                Nothing -> do
+                                    name <- qualifiedName expr >>= nameParts ctx IdentColumn
+                                    [pos] <- pure [slot | (key, slot) <- qualified, key == name]
+                                    pure pos
+                         in case positions normal outerKeys of
+                                Just outer -> positions inside innerKeys == Just outer
+                                Nothing -> False
+                 in match [] || maybe False match namedSlots
+            _ -> False
         unwrap (L _ (AST.QueryBodyParen (L _ inner)))
             | bareResultQueryTail inner
                 || (unpagedResultQueryTail inner && samePeerKeys inner) =
@@ -405,13 +437,17 @@ can still have opaque scalars or single-result aggregates; that blocks
 comparison proofs, not the row-order evidence from a known sibling.
 -}
 orderedSetInputs ::
-    AnalysisContext -> SortObservation -> Located AST.QueryBody -> [Located AST.Expr] -> [ByteSpan]
-orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe [] $ do
+    AnalysisContext -> SortObservation -> Located AST.QueryBody -> PeerSortKeys -> [ByteSpan]
+orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) orderKeys = fromMaybe [] $ do
     arms@((_, firstNames, _) : _) <- collect True body
     let armSlots (_, _, slots) = slots
     firstKnown : remainingKnown <- pure (mapMaybe armSlots arms)
     let width = length firstKnown
-    guard (width > 0 && all ((== width) . length) remainingKnown && not (null keys))
+        keys = explicitPeerSortKeys orderKeys
+        allOutputs = case orderKeys of
+            AllPeerSortKeys -> True
+            ExplicitPeerSortKeys _ -> False
+    guard (width > 0 && all ((== width) . length) remainingKnown && (allOutputs || not (null keys)))
     let selectNames maybeColumns = do
             cols <- maybeColumns
             guard (length cols == width && Set.size (Set.fromList cols) == width)
@@ -470,9 +506,14 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
         -- when the left expression supplies no collation. Unless the
         -- sort overrides it, do not choose one arm's comparator here.
         suitable (pos, explicitBinary) = explicitBinary || all (binarySlot pos . armSlots) arms
-        positions = map fst (filter suitable (mapMaybe sortKey keys))
+        positions = map fst (filter suitable candidates)
+        candidates
+            | allOutputs = [(pos, False) | (pos, _) <- firstKnown]
+            | otherwise = mapMaybe sortKey keys
         covered slots =
-            Set.fromList [pos | pos <- positions, Just (SortSlot (ColumnProjection _) _) <- [lookup pos slots]]
+            let raw =
+                    Set.fromList [pos | pos <- positions, Just (SortSlot (ColumnProjection _) _) <- [lookup pos slots]]
+             in if allOutputs then coverSameRawValues raw slots else raw
     guard (knownResultSortAliases observation ctx (isJust namesProof) keys)
     pure
         [ sp

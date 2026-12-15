@@ -795,15 +795,15 @@ recordRowOrderInputs observation ctx q =
             SQLite -> True
             DuckDB -> not (plainLiteralRows q)
             _ -> False
-        orderExprs = AST.queryOrderExpressions q
+        orderKeys = queryPeerSortKeys q
         -- The sort chooses from its FROM input. A projected EXISTS/IN
         -- subquery may only test membership, not its own scan order.
         orderedInputs = case locValue observedBody of
-            AST.QueryBodySelect sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderExprs)
-            AST.QueryBodyFrom sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderExprs)
-            _ -> orderedSetInputs ctx observation observedBody orderExprs
+            AST.QueryBodySelect sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderKeys)
+            AST.QueryBodyFrom sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderKeys)
+            _ -> orderedSetInputs ctx observation observedBody orderKeys
         observedBody
-            | ctxDialect ctx == DuckDB = unwrapResultOrderBody ctx orderExprs (AST.queryBody q)
+            | ctxDialect ctx == DuckDB = unwrapResultOrderBody ctx orderKeys (AST.queryBody q)
             | otherwise = AST.queryBody q
 
 -- A page of identical literal rows observes cardinality, not row identity.
@@ -829,14 +829,14 @@ plainLiteralSelect sc =
 -- In particular, it cannot order the input to a bare aggregate or window.
 selectScanOrderInputs :: AnalysisContext -> AST.Query -> [ByteSpan]
 selectScanOrderInputs ctx query =
-    go (isJust (AST.queryOrderBy query)) (AST.queryOrderExpressions query) (AST.queryBody query)
+    go (isJust (AST.queryOrderBy query)) (queryPeerSortKeys query) (AST.queryBody query)
     where
         dialect = ctxDialect ctx
-        go ordered orderExprs (L sp body) = case body of
+        go ordered orderKeys (L sp body) = case body of
             AST.QueryBodySet op quantifier left right ->
                 setRepresentatives op quantifier left right
-                    ++ go False [] left
-                    ++ go False [] right
+                    ++ go False (ExplicitPeerSortKeys []) left
+                    ++ go False (ExplicitPeerSortKeys []) right
             AST.QueryBodySelect sc -> mark sc
             AST.QueryBodyFrom sc -> mark sc
             _ -> []
@@ -851,7 +851,7 @@ selectScanOrderInputs ctx query =
                     | dialect == DuckDB
                     , AST.SelectDistinctOn _ <- AST.selectQuantifier sc
                     , not (plainLiteralSelect sc) =
-                        if ordered then maybeToList (simpleOrderPeerInput ctx RowSelection sc orderExprs) else [sp]
+                        if ordered then maybeToList (simpleOrderPeerInput ctx RowSelection sc orderKeys) else [sp]
                     | otherwise = []
                     where
                         outputs = map (locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
@@ -983,7 +983,7 @@ selectScanOrderInputs ctx query =
                      in any observes outputs
                             || maybe False (observes . locValue) (AST.selectHaving sc)
                             || maybe False (observes . locValue . locValue) (AST.selectQualify sc)
-                            || any (observes . locValue) orderExprs
+                            || any (observes . locValue) (explicitPeerSortKeys orderKeys)
 
         -- UNION can return a spelling from either input, but UNION ALL
         -- keeps them all. INTERSECT and EXCEPT return left values; DuckDB
