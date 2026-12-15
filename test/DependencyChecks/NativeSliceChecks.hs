@@ -771,6 +771,52 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3, 4]
                         []
+        , testCase "DuckDB index-sensitive writes preserve prior closes, not later irrelevant transactions" $ do
+            let setup =
+                    [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"
+                    , "CREATE INDEX ix ON p(l);"
+                    , "INSERT INTO p VALUES(1,7),(2,8);"
+                    , "CREATE TABLE q(k INT PRIMARY KEY);"
+                    , "CREATE TABLE c(x INT REFERENCES q(k));"
+                    , "INSERT INTO q VALUES(10);"
+                    ]
+                release = "DROP INDEX ix;"
+                side = "TRUNCATE q;"
+                update = "UPDATE p SET l=9 WHERE k=1;"
+                ordered = "SELECT p.l,(SELECT COUNT(*) FROM q) FROM p ORDER BY p.k LIMIT 1;"
+                unordered = "SELECT p.l,(SELECT COUNT(*) FROM q) FROM p LIMIT 1;"
+                check middle query mustKeep mayPrune = do
+                    let input = setup ++ middle ++ [update, query]
+                    (retained, _) <- nativeSlice DuckDB input
+                    assertBool "keep the needed transaction closes" $
+                        all (flip Set.member retained . StatementId) mustKeep
+                    checkNativeSlice DuckDB input (BSC.unlines input) mayPrune []
+            check ["BEGIN;", side, "COMMIT;", "BEGIN;", release] ordered [9, 10, 11] []
+            check ["BEGIN;", side, "COMMIT;", "BEGIN;", release] unordered [9, 10, 11] []
+            check ["BEGIN;", release, side, "COMMIT;", "BEGIN;", "ROLLBACK;"] unordered [7, 8, 10] [11, 12]
+            check ["BEGIN;", side, "COMMIT;", release] unordered [7, 9, 10] []
+            check [release, "BEGIN;", side, "COMMIT;"] unordered [7, 8] [10]
+            let restored =
+                    [ "CREATE TABLE p(k INT PRIMARY KEY,l INT,n INT);"
+                    , "CREATE INDEX ix ON p(l);"
+                    , "CREATE INDEX ino ON p(n);"
+                    , "INSERT INTO p VALUES(1,7,0),(2,8,0);"
+                    ]
+                        ++ drop 3 setup
+                        ++ [ "BEGIN;"
+                           , release
+                           , side
+                           , "COMMIT;"
+                           , "BEGIN;"
+                           , "DROP INDEX ino;"
+                           , "ROLLBACK;"
+                           , "UPDATE p SET n=9 WHERE k=1;"
+                           , "SELECT p.l,p.n,(SELECT COUNT(*) FROM q) FROM p LIMIT 1;"
+                           ]
+            checkNativeSlice DuckDB restored (BSC.unlines restored) [9, 13] []
+            (kept, _) <- nativeSlice DuckDB restored
+            assertBool "keep the close before the rollback-restored index's opener" $
+                all (flip Set.member kept . StatementId) [11, 12, 14]
         , testCase "DuckDB row moves can still use a persistent index dropped in this transaction" $ do
             let table = "CREATE TABLE p(k INT PRIMARY KEY,l INT,n INT);"
                 rows = "INSERT INTO p VALUES(1,7,0),(2,8,0);"

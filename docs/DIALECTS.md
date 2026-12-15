@@ -447,7 +447,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   For UPDATE, writing an input of an index dropped in the current
   explicit transaction can still move rows on a persistent table.
   Keep that transaction opener when replaying the move; otherwise
-  DROP would autocommit. An unrelated input does not imply a move.
+  DROP would autocommit. For an affecting release that is no longer
+  pending, keep the close that made it effective, or the preceding
+  close if the DROP ran between transactions. Preserve earlier
+  transaction closes through the relevant boundary so an independently
+  retained BEGIN cannot absorb the DROP or make the next BEGIN nest.
+  The same applies if a rollback restored an index used by the UPDATE.
+  This keeps transaction controls, not unrelated statements or later
+  transaction blocks. An unrelated index input does not imply a move.
   DuckDB also rejects a type change to a live generated column (even a
   constant) or a column read by a surviving generated expression. Use
   the current table's recorded inputs; do not treat a literal spelling
