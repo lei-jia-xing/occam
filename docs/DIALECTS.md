@@ -60,8 +60,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   untyped column; DuckDB floating-point columns can compare signed zeros
   as equal. The result contracts distinguish those values. A complete sort,
   DISTINCT, a projected grouping key, or single-argument MIN/MAX can still
-  observe which source row supplied the value. Resolve that dependency from
-  the stored column declaration, not from inferred derived-column types.
+  observe which source row supplied the value. Set operations can do the
+  same: deduplicating UNION can return either arm's value, while INTERSECT
+  and EXCEPT return left-side values, including their DuckDB ALL forms.
+  Resolve that dependency from the stored column declaration, not from
+  inferred derived-column types.
 - **Sequence-sensitive aggregates in SQLite and DuckDB**: string/list/JSON
   collectors and supported DuckDB first/last or arg-min/arg-max selectors
   can expose the input sequence. DuckDB's NULLS LAST arg selectors,

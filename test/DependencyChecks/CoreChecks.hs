@@ -378,6 +378,19 @@ checks =
         duck " FLOAT" ["SELECT g,a,COUNT(*) FROM t GROUP BY ALL;"] True
         sqlite " TEXT" ["SELECT MIN(a),MAX(a) FROM t;"] False
         duck " VARCHAR" ["SELECT MIN(a),MAX(a) FROM t;"] False
+        sqlite " BLOB" ["SELECT a FROM t UNION SELECT NULL;"] True
+        sqlite " BLOB" ["SELECT NULL UNION SELECT a FROM t;"] True
+        sqlite " BLOB" ["SELECT a FROM t INTERSECT SELECT 1;"] True
+        sqlite " BLOB" ["SELECT 1 INTERSECT SELECT a FROM t;"] False
+        sqlite " BLOB" ["SELECT a FROM t EXCEPT SELECT NULL;"] True
+        sqlite " BLOB" ["SELECT a FROM t UNION ALL SELECT NULL;"] False
+        duck " FLOAT" ["SELECT a FROM t UNION BY NAME SELECT NULL AS a;"] True
+        duck " FLOAT" ["SELECT NULL AS a UNION BY NAME SELECT a FROM t;"] True
+        duck " FLOAT" ["SELECT a FROM t INTERSECT ALL SELECT 0.0;"] True
+        duck " FLOAT" ["SELECT 0.0 INTERSECT ALL SELECT a FROM t;"] False
+        duck " FLOAT" ["SELECT a FROM t EXCEPT ALL SELECT 0.0;"] True
+        duck " FLOAT" ["SELECT 0.0 EXCEPT ALL SELECT a FROM t;"] False
+        duck " FLOAT" ["SELECT a FROM t UNION ALL SELECT NULL;"] False
         duck " FLOAT" ["SELECT COUNT(a) FROM t;"] False
     , testCase "SQLite UPDATE FROM depends on the storage keys of matching sources" $ do
         let setup =

@@ -100,6 +100,14 @@ nativeSliceChecks =
                 , "SELECT COUNT(*) FROM t HAVING typeof(MIN(a)) = 'real';"
                 ]
                 (checkStoredPeerByExecution SQLite "BLOB" "1" "1.0" "UPDATE t SET rowid=20 WHERE k=1;")
+        , testCase "SQLite set operations retain the selected integer or real representative" $
+            forM_
+                [ "SELECT a FROM t UNION SELECT NULL;"
+                , "SELECT NULL UNION SELECT a FROM t;"
+                , "SELECT a FROM t INTERSECT SELECT 1;"
+                , "SELECT a FROM t EXCEPT SELECT NULL;"
+                ]
+                (checkStoredPeerByExecution SQLite "BLOB" "1" "1.0" "UPDATE t SET rowid=20 WHERE k=1;")
         , testCase "SQLite VALUES comparison determines a set arm's surviving raw spelling" $ do
             let setup =
                     [ "CREATE TABLE noise(x INT);"
@@ -278,6 +286,14 @@ duckdbNativeSliceChecks =
                 , "SELECT g,a,COUNT(*) FROM t GROUP BY ALL;"
                 , "SELECT MIN(a),MAX(a) FROM t;"
                 , "SELECT COUNT(*) FROM t HAVING signbit(MIN(a));"
+                ]
+                (checkStoredPeerByExecution DuckDB "FLOAT" "'0.0'" "'-0.0'" "UPDATE t SET k=20 WHERE k=1;")
+        , testCase "DuckDB set operations retain the selected signed zero" $
+            forM_
+                [ "SELECT a FROM t UNION SELECT NULL;"
+                , "SELECT NULL AS a UNION BY NAME SELECT a FROM t;"
+                , "SELECT a FROM t INTERSECT ALL SELECT 0.0;"
+                , "SELECT a FROM t EXCEPT ALL SELECT 0.0;"
                 ]
                 (checkStoredPeerByExecution DuckDB "FLOAT" "'0.0'" "'-0.0'" "UPDATE t SET k=20 WHERE k=1;")
         , testCase "DuckDB ORDER BY ALL preserves non-binary projected peers" $
