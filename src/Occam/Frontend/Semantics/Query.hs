@@ -786,10 +786,12 @@ recordRowChoiceInputs = recordRowOrderInputs RowSelection
 recordRowOrderInputs :: SortObservation -> AnalysisContext -> AST.Query -> VisitM ()
 recordRowOrderInputs observation ctx q =
     when observesOrder $
-        recordScanOrderInputs $
-            if isNothing (AST.queryOrderBy q)
-                then [locSpan (AST.queryBody q)]
-                else orderedInputs
+        if isNothing (AST.queryOrderBy q)
+            then recordScanOrderInputs [locSpan (AST.queryBody q)]
+            else case locValue observedBody of
+                AST.QueryBodySelect sc -> markPeers sc
+                AST.QueryBodyFrom sc -> markPeers sc
+                _ -> recordScanOrderInputs (orderedSetInputs ctx observation observedBody orderKeys)
     where
         observesOrder = case ctxDialect ctx of
             SQLite -> True
@@ -797,10 +799,10 @@ recordRowOrderInputs observation ctx q =
             _ -> False
         -- The sort chooses from its FROM input. A projected EXISTS/IN
         -- subquery may only test membership, not its own scan order.
-        orderedInputs = case locValue observedBody of
-            AST.QueryBodySelect sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderKeys)
-            AST.QueryBodyFrom sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderKeys)
-            _ -> orderedSetInputs ctx observation observedBody orderKeys
+        markPeers sc = forM_ (simpleOrderPeerRead ctx observation sc orderKeys) \case
+            ObserveSourceOrder span' -> recordScanOrderInputs [span']
+            ObserveStoredPeers span' cols ->
+                modify' (\s -> s {vsStoredPeerInputs = (span', cols) : vsStoredPeerInputs s})
         (observedBody, orderKeys)
             | ctxDialect ctx == DuckDB = unwrapResultPeerOrder ctx (queryPeerSortKeys q) (AST.queryBody q)
             | otherwise = (AST.queryBody q, queryPeerSortKeys q)

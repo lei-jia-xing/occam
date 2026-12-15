@@ -80,6 +80,7 @@ import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
+    ColumnStorageFeature (..),
     Constraint (..),
     DeleteScope (..),
     DmlOutput (..),
@@ -102,6 +103,7 @@ import Occam.Core.Schema (
     UpdateScope (..),
     ViewColumnLineage (..),
     WriteKind (..),
+    scanOrderReadCandidate,
  )
 import Occam.Core.Semantics (
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
@@ -157,6 +159,7 @@ import Occam.Dependency.State (
     StatisticsState (..),
     TriggerState (..),
     TypeState (..),
+    columnsWithStorageFeature,
     insertRelation,
     lookupRelation,
     modifyRelation,
@@ -707,9 +710,8 @@ duckDBUpdateOrderImpact session catalog key relation kind columns output
                     (relDetachedColumnDeps relation)
                 )
         tempRetainedIndex = relationKeyTemp key && not (Set.null releases)
-        typeReinsertsRows =
-            not (Set.null (relReinsertOnUpdate relation))
-                && affected (Just (relReinsertOnUpdate relation))
+        typeReinsertsRows = not (Set.null reinserted) && affected (Just reinserted)
+        reinserted = columnsWithStorageFeature relation ReinsertOnColumnUpdate
         liveInputs =
             mapMaybe constraintInputs constraints
                 ++ [ indexInputs (indexStateShape index) (indexStateColumns index)
@@ -1156,10 +1158,11 @@ relationReadDepsIn parent session catalog key mode columns only =
         initialCols
             | null columns = Nothing
             | otherwise = Just (Set.fromList columns)
-        go enclosing seen current currentMode currentCols
+        go enclosing seen current requestedMode currentCols
             | Set.member current seen = Set.empty
             | Just relation <- lookupRelation catalog current =
                 let seen' = Set.insert current seen
+                    currentMode = readModeForBoundStorage relation requestedMode
                     statsDeps =
                         if currentMode == ReadSchema
                             then Set.empty
@@ -1224,11 +1227,19 @@ relationReadDepsIn parent session catalog key mode columns only =
                 orderedSources =
                     Set.fromList . concat
                         <$> traverse
-                            (resolveOrderedSource . readSource)
-                            (filter ((== ReadScanOrder) . readMode) (relSourceReads relation))
-                resolveOrderedSource reference = case storedViewSourceKeysIn enclosing session catalog viewKey relation reference of
-                    [] -> Nothing
-                    keys -> Just keys
+                            resolveOrderedSource
+                            (filter (scanOrderReadCandidate . readMode) (relSourceReads relation))
+                resolveOrderedSource fact =
+                    let keys = storedViewSourceKeysIn enclosing session catalog viewKey relation (readSource fact)
+                     in case readMode fact of
+                            ReadScanOrderIfStoragePeers _ ->
+                                Just
+                                    [ sourceKey
+                                    | sourceKey <- keys
+                                    , Just bound <- [lookupRelation catalog sourceKey]
+                                    , readModeForBoundStorage bound (readMode fact) == ReadScanOrder
+                                    ]
+                            _ -> if null keys then Nothing else Just keys
                 viewCols
                     | currentMode == ReadPositionalInput = Nothing
                     | otherwise = currentCols
@@ -1238,6 +1249,18 @@ relationReadDepsIn parent session catalog key mode columns only =
             | otherwise =
                 Set.unions
                     [go Nothing seen' child currentMode currentCols | child <- childrenOf session catalog current]
+
+{- | Evaluate a storage candidate only after resolving the actual
+relation generation. Unknown types retain ordinary-read behavior
+rather than acquiring facts from a syntactically similar table.
+-}
+readModeForBoundStorage :: RelationState -> ReadMode -> ReadMode
+readModeForBoundStorage relation (ReadScanOrderIfStoragePeers columns)
+    | not
+        (Set.disjoint (Set.fromList columns) (columnsWithStorageFeature relation SortPeersCanDifferInResult)) =
+        ReadScanOrder
+    | otherwise = ReadData
+readModeForBoundStorage _ mode = mode
 
 readModeDataDeps ::
     SessionState ->
@@ -1268,6 +1291,7 @@ readModeDataDeps session catalog current relation mode cols = case mode of
             , columnWritesFor relation (sqlitePhysicalKeyColumns catalog relation)
             ]
     ReadData -> projectedData
+    ReadScanOrderIfStoragePeers _ -> projectedData
     where
         projectedData = case cols of
             Nothing -> allData

@@ -16,7 +16,7 @@ module Occam.Frontend.Semantics.Pure (
     dedupPreserve,
     collectAstTypeNames,
     typeNameCoreRefs,
-    declaredColumnStorageUpdate,
+    declaredColumnStorageFeatures,
     createViewPopulation,
     hasPostgreSQLPartialConflict,
 ) where
@@ -74,18 +74,32 @@ hasPostgreSQLPartialConflict ctx assignments =
     ctxDialect ctx == PostgreSQL
         && not (all (null . AST.assignmentPartialRoots . locValue) assignments)
 
-{- | DuckDB cannot update certain storage types in place. Only infer
-this property from a directly written shape, not a user type name or an
-inferred query output. In particular not every STRUCT needs replacement.
+{- | Features from a written storage declaration, not an inferred
+query output or a user-defined type. DuckDB cannot update certain
+container types in place. Separately, numeric comparison can tie
+distinct result representations: signed IEEE zeros in DuckDB float
+columns, and an integer with its real counterpart in SQLite BLOB or
+untyped columns.
 -}
-declaredColumnStorageUpdate :: AnalysisContext -> Maybe AST.TypeName -> Core.ColumnStorageUpdate
-declaredColumnStorageUpdate ctx mType
-    | ctxDialect ctx == DuckDB
-    , Just ty <- mType
-    , needsReplacement ty =
-        Core.ReinsertOnColumnUpdate
-    | otherwise = Core.UnspecifiedColumnStorageUpdate
+declaredColumnStorageFeatures ::
+    AnalysisContext -> Maybe AST.TypeName -> [Core.ColumnStorageFeature]
+declaredColumnStorageFeatures ctx mType = case ctxDialect ctx of
+    DuckDB ->
+        [Core.ReinsertOnColumnUpdate | maybe False needsReplacement mType]
+            ++ [Core.SortPeersCanDifferInResult | maybe False duckFloat mType]
+    SQLite -> [Core.SortPeersCanDifferInResult | maybe True ((== Just "blob") . simpleType) mType]
+    _ -> []
     where
+        simpleType ty
+            | AST.typeNameArrayDims ty == 0
+            , [L _ (AST.NamePart raw False)] <- AST.typeNameParts ty =
+                Just (T.toLower (TE.decodeUtf8 raw))
+            | otherwise = Nothing
+        duckFloat ty =
+            maybe
+                False
+                (`elem` ["float", "float4", "float8", "real", "double", "double precision"])
+                (simpleType ty)
         needsReplacement ty
             | AST.typeNameArrayDims ty > 0 = True
             | [L _ (AST.NamePart raw False)] <- AST.typeNameParts ty =

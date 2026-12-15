@@ -7,6 +7,7 @@ module Occam.Core.Schema (
     nameText,
     namePartsText,
     ReadMode (..),
+    scanOrderReadCandidate,
     ReadFact (..),
     RelationKind (..),
     ConstraintValidity (..),
@@ -21,7 +22,7 @@ module Occam.Core.Schema (
     ReferentialAction (..),
     OnCommitAction (..),
     ColumnDef (..),
-    ColumnStorageUpdate (..),
+    ColumnStorageFeature (..),
     ColumnDefault (..),
     TableDef (..),
     SqliteRowLayout (..),
@@ -122,6 +123,10 @@ data ReadMode
     | ReadRowExistence
     | -- | The consumer can observe the physical scan order of matching rows.
       ReadScanOrder
+    | {- | The sort compares these raw values; a bound column may have
+      unequal oracle representations for values that compare equal.
+      -}
+      ReadScanOrderIfStoragePeers ![Ident]
     | ReadPositionalInput
     | ReadMySQLTableAccess
     | ReadMariaDBSystemTime
@@ -132,6 +137,11 @@ data ReadMode
     | -- | Read the row inputs of explicit SET column = DEFAULT assignments.
       ReadColumnDefaults
     deriving (Eq, Ord, Show)
+
+scanOrderReadCandidate :: ReadMode -> Bool
+scanOrderReadCandidate ReadScanOrder = True
+scanOrderReadCandidate ReadScanOrderIfStoragePeers {} = True
+scanOrderReadCandidate _ = False
 
 -- | Relation read observation produced during statement semantic analysis.
 data ReadFact = ReadFact
@@ -219,11 +229,13 @@ later allocations even when the affected rows no longer exist.
 data ColumnDefault = NoColumnDefault | ValueDefault | OwnedSequenceDefault | AutoIncrementDefault
     deriving (Eq, Show)
 
--- | A directly known storage restriction, not an inference about unknown types.
-data ColumnStorageUpdate
-    = UnspecifiedColumnStorageUpdate
-    | ReinsertOnColumnUpdate
-    deriving (Eq, Show)
+{- | Directly known behavior of a stored column. No fact is inferred
+for an unbound, derived, or otherwise unknown type.
+-}
+data ColumnStorageFeature
+    = ReinsertOnColumnUpdate
+    | SortPeersCanDifferInResult
+    deriving (Eq, Ord, Show)
 
 -- | Normalized column metadata tracked inside the catalog.
 data ColumnDef = ColumnDef
@@ -237,7 +249,7 @@ data ColumnDef = ColumnDef
     column, a row-dependent DEFAULT expression.
     -}
     , columnReferences :: ![ForeignKey]
-    , columnStorageUpdate :: !ColumnStorageUpdate
+    , columnStorageFeatures :: ![ColumnStorageFeature]
     }
     deriving (Eq, Show)
 
@@ -635,7 +647,7 @@ data SequenceWrite = SequenceWrite
 
 -- | Which parts of the column definition an ALTER replaces.
 data ColumnAlteration
-    = ReplaceColumnType !ColumnStorageUpdate
+    = ReplaceColumnType ![ColumnStorageFeature]
     | ReplaceColumnDefault
     | ChangeColumnNullability
     | AddColumnIdentity

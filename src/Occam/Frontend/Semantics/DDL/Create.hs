@@ -77,7 +77,7 @@ import Occam.Frontend.Semantics.Facts (
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
 import Occam.Frontend.Semantics.Pure (
     createViewPopulation,
-    declaredColumnStorageUpdate,
+    declaredColumnStorageFeatures,
     decodeStringLiteral,
     dedupPreserve,
     indexColumnIdent,
@@ -258,7 +258,7 @@ columnDefinition ctx col =
             , Core.columnGenerated = generated
             , Core.columnValueInputs = valueInputs
             , Core.columnReferences = reverse refs
-            , Core.columnStorageUpdate = declaredColumnStorageUpdate ctx (locValue <$> AST.columnType col)
+            , Core.columnStorageFeatures = declaredColumnStorageFeatures ctx (locValue <$> AST.columnType col)
             }
         , reverse cons
         )
@@ -379,7 +379,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
                     maybe
                         []
                         ( map
-                            (\c -> Core.ColumnDef c False Core.NoColumnDefault False [] [] Core.UnspecifiedColumnStorageUpdate)
+                            (\c -> Core.ColumnDef c False Core.NoColumnDefault False [] [] [])
                             . catalogResultNames ctx
                         )
                         (AST.createTableAs ct >>= queryOutputColumns ctx . locValue)

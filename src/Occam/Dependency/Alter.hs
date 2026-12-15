@@ -136,7 +136,7 @@ import Occam.Dependency.State (
     nameLast,
     newRelation,
     recordExternalInputs,
-    setColumnStorageUpdate,
+    setColumnStorageFeatures,
  )
 
 -- Constraint columns
@@ -830,7 +830,7 @@ applyDropColumn session key (catalog, relation) column cascade =
         relation1 =
             relation
                 { relColumns = Set.delete column (relColumns relation)
-                , relReinsertOnUpdate = Set.delete column (relReinsertOnUpdate relation)
+                , relColumnStorageFeatures = Map.delete column (relColumnStorageFeatures relation)
                 , relColumnWrites = Map.delete column (relColumnWrites relation)
                 , relGeneratedInputs = Map.delete column (relGeneratedInputs relation)
                 , relDefaultInputs = Map.delete column (relDefaultInputs relation)
@@ -1040,7 +1040,7 @@ applyAlterColumn sid (catalog, relation) column refs effect =
     (catalog, updated {relColumns = Set.insert column (relColumns relation)})
     where
         updated = case effect of
-            ReplaceColumnType storage -> setColumnStorageUpdate column storage withoutType
+            ReplaceColumnType storage -> setColumnStorageFeatures column storage withoutType
             ReplaceColumnDefinition definition -> installColumnInputs sid withoutType definition
             AddColumnIdentity ->
                 relation

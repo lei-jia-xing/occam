@@ -12,7 +12,8 @@ module Occam.Dependency.State.Catalog (
     OwnedKey (..),
     recordOwnedRelease,
     recordDetachedColumnDeps,
-    setColumnStorageUpdate,
+    setColumnStorageFeatures,
+    columnsWithStorageFeature,
     SequenceKey (..),
     AllocationOwner (..),
     isTableCounter,
@@ -65,7 +66,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import GHC.Generics (Generic)
 import Occam.Core.Schema (
-    ColumnStorageUpdate (..),
+    ColumnStorageFeature,
     Constraint (..),
     DeleteScope,
     ForeignKey,
@@ -118,14 +119,18 @@ data OwnedKey
     | OwnedRowType !Name
     deriving (Eq, Ord, Show)
 
--- | Keep the known storage-rewrite inputs of the current table generation.
-setColumnStorageUpdate :: Ident -> ColumnStorageUpdate -> RelationState -> RelationState
-setColumnStorageUpdate column storage relation =
-    relation {relReinsertOnUpdate = change column (relReinsertOnUpdate relation)}
+-- | Replace storage facts on the actual current column generation.
+setColumnStorageFeatures :: Ident -> [ColumnStorageFeature] -> RelationState -> RelationState
+setColumnStorageFeatures column features relation =
+    relation {relColumnStorageFeatures = change (relColumnStorageFeatures relation)}
     where
-        change = case storage of
-            ReinsertOnColumnUpdate -> Set.insert
-            UnspecifiedColumnStorageUpdate -> Set.delete
+        change = case features of
+            [] -> Map.delete column
+            _ -> Map.insert column (Set.fromList features)
+
+columnsWithStorageFeature :: RelationState -> ColumnStorageFeature -> Set Ident
+columnsWithStorageFeature relation feature =
+    Map.keysSet (Map.filter (Set.member feature) (relColumnStorageFeatures relation))
 
 recordDetachedColumnDeps :: StatementId -> Maybe (Set Ident) -> RelationState -> RelationState
 recordDetachedColumnDeps sid inputs relation
@@ -213,7 +218,7 @@ data RelationState = RelationState
     -- ^ Releases of actual SQLite view sources, even after the name is reused.
     , relDuckDBTableSample :: !Bool
     , relColumns :: !(Set Ident)
-    , relReinsertOnUpdate :: !(Set Ident)
+    , relColumnStorageFeatures :: !(Map Ident (Set ColumnStorageFeature))
     , relSqliteRowLayout :: !(Maybe SqliteRowLayout)
     , relOpaqueLike :: !Bool
     -- ^ LIKE copied metadata not represented by the catalog model.
@@ -441,7 +446,7 @@ newRelation kind =
         , relViewSourceReleases = Set.empty
         , relDuckDBTableSample = False
         , relColumns = Set.empty
-        , relReinsertOnUpdate = Set.empty
+        , relColumnStorageFeatures = Map.empty
         , relSqliteRowLayout = Nothing
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty

@@ -19,6 +19,8 @@ module Occam.Frontend.Semantics.Query.Columns (
     selectItemNonStarExpr,
     selectOutputColumns,
     simpleOrderPeerInput,
+    simpleOrderPeerRead,
+    PeerSourceRead (..),
     SortObservation (..),
     PeerSortKeys (..),
     simpleProjectionOrdinal,
@@ -274,18 +276,47 @@ and ordinals in a single-input SELECT. Keep literal slots when numbering
 outputs, and do not infer a comparison for a computed value from a
 column it happens to read.
 -}
+data PeerSourceRead
+    = ObserveSourceOrder !ByteSpan
+    | ObserveStoredPeers !ByteSpan ![Core.Ident]
+
 simpleOrderPeerInput ::
     AnalysisContext -> SortObservation -> AST.SelectCore -> PeerSortKeys -> Maybe ByteSpan
-simpleOrderPeerInput ctx observation sc (ExplicitPeerSortKeys keys) = do
-    (sourceSpan, observesPeers) <- simpleOrderPeerEvidence ctx observation sc keys
-    guard observesPeers
-    pure sourceSpan
-simpleOrderPeerInput ctx observation sc AllPeerSortKeys = do
+simpleOrderPeerInput ctx observation sc order = do
+    ObserveSourceOrder span' <- simpleOrderPeerRead ctx observation sc order
+    pure span'
+
+simpleOrderPeerRead ::
+    AnalysisContext -> SortObservation -> AST.SelectCore -> PeerSortKeys -> Maybe PeerSourceRead
+simpleOrderPeerRead ctx observation sc (ExplicitPeerSortKeys keys) = do
+    (sourceSpan, observesPeers, raw) <- simpleOrderPeerEvidence ctx observation sc keys
+    peerSourceRead sourceSpan observesPeers raw
+simpleOrderPeerRead ctx observation sc AllPeerSortKeys = do
     (sourceSpan, source) <- simpleSortSource sc
     slots <- sortSlots ctx (Just source) sc []
     let binaryPositions = Set.fromList [pos | (pos, slot) <- slots, sortSlotIsBinary slot]
-    guard (uncoveredSortPayload observation (coverSameRawValues binaryPositions slots) slots)
-    pure sourceSpan
+        covered = coverSameRawValues binaryPositions slots
+    peerSourceRead
+        sourceSpan
+        (uncoveredSortPayload observation covered slots)
+        (storedPeerColumns ctx source covered slots)
+
+peerSourceRead :: ByteSpan -> Bool -> Maybe (ByteSpan, [Core.Ident]) -> Maybe PeerSourceRead
+peerSourceRead span' True _ = Just (ObserveSourceOrder span')
+peerSourceRead _ False stored = uncurry ObserveStoredPeers <$> stored
+
+storedPeerColumns ::
+    AnalysisContext ->
+    AST.TableRef ->
+    Set.Set Integer ->
+    [(Integer, SortSlot)] ->
+    Maybe (ByteSpan, [Core.Ident])
+storedPeerColumns ctx source covered slots = do
+    table <- tableFactorSource ctx source
+    guard (not (hasColumnAliases source))
+    let columns = Set.toList (coveredRawColumns covered slots)
+    guard (not (null columns))
+    pure (tsSpan table, columns)
 
 -- For a stronger pre-order proof, count only written binary comparisons
 -- of named values. An implicit source or projection collation is not
@@ -293,7 +324,7 @@ simpleOrderPeerInput ctx observation sc AllPeerSortKeys = do
 completeExplicitBinaryOrder :: AnalysisContext -> AST.SelectCore -> [Located AST.Expr] -> Bool
 completeExplicitBinaryOrder ctx sc keys =
     case simpleOrderPeerEvidence ctx RowSelection sc (filter binaryColumn keys) of
-        Just (_, False) -> True
+        Just (_, False, _) -> True
         _ -> False
     where
         binaryColumn (L _ expr) = case outerCollation expr of
@@ -301,7 +332,11 @@ completeExplicitBinaryOrder ctx sc keys =
             Nothing -> False
 
 simpleOrderPeerEvidence ::
-    AnalysisContext -> SortObservation -> AST.SelectCore -> [Located AST.Expr] -> Maybe (ByteSpan, Bool)
+    AnalysisContext ->
+    SortObservation ->
+    AST.SelectCore ->
+    [Located AST.Expr] ->
+    Maybe (ByteSpan, Bool, Maybe (ByteSpan, [Core.Ident]))
 simpleOrderPeerEvidence ctx observation sc keys = do
     (sourceSpan, source) <- simpleSortSource sc
     guard (not (null keys))
@@ -333,7 +368,8 @@ simpleOrderPeerEvidence ctx observation sc keys = do
                 [pos | (pos, SortSlot (ColumnProjection input) _) <- slots, input == name]
             | otherwise = []
         used = Set.fromList (concatMap cover keys)
-    pure (sourceSpan, uncoveredSortPayload observation used slots)
+    pure
+        (sourceSpan, uncoveredSortPayload observation used slots, storedPeerColumns ctx source used slots)
     where
         bareColumn expr = writtenSortColumn expr >>= bareSortName ctx
 
@@ -901,7 +937,7 @@ selectIntoDefinition ctx query sc
         (name, temporary) <- definitionName ctx declaredTemp targetName
         let cols = fromMaybe [] (selectOutputColumns ctx sc)
             colDefs =
-                [ Core.ColumnDef col False Core.NoColumnDefault False [] [] Core.UnspecifiedColumnStorageUpdate
+                [ Core.ColumnDef col False Core.NoColumnDefault False [] [] []
                 | col <- cols
                 ]
             transactional = semTableTransactional (dialectSemantics (ctxProfile ctx)) temporary
