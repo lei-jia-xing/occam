@@ -795,16 +795,15 @@ recordRowOrderInputs observation ctx q =
             SQLite -> True
             DuckDB -> not (plainLiteralRows q)
             _ -> False
-        orderKeys = queryPeerSortKeys q
         -- The sort chooses from its FROM input. A projected EXISTS/IN
         -- subquery may only test membership, not its own scan order.
         orderedInputs = case locValue observedBody of
             AST.QueryBodySelect sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderKeys)
             AST.QueryBodyFrom sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderKeys)
             _ -> orderedSetInputs ctx observation observedBody orderKeys
-        observedBody
-            | ctxDialect ctx == DuckDB = unwrapResultOrderBody ctx orderKeys (AST.queryBody q)
-            | otherwise = AST.queryBody q
+        (observedBody, orderKeys)
+            | ctxDialect ctx == DuckDB = unwrapResultPeerOrder ctx (queryPeerSortKeys q) (AST.queryBody q)
+            | otherwise = (AST.queryBody q, queryPeerSortKeys q)
 
 -- A page of identical literal rows observes cardinality, not row identity.
 -- QUALIFY, grouped output and predicates can also affect the row selection.
