@@ -29,6 +29,7 @@ module Occam.Dependency.Query (
     relationIndexDeps,
     duckDBIndexReleaseDeps,
     duckDBForeignKeyReleaseDeps,
+    duckDBHasBoundForeignKeyChild,
     duckDBUpdateOrderImpact,
     relationStatisticsDeps,
     relationTypeDomainDeps,
@@ -665,6 +666,31 @@ duckDBForeignKeyReleaseDeps session relation
     | Just DuckDBMain <- sessDefaultRelationSchema session =
         detachedKeyDeps relation (const True)
     | otherwise = Set.empty
+
+{- | Only a live external child with a fixed parent binding proves an
+obstructed DuckDB catalog replacement. Do not re-resolve a spelling
+under the current search path or treat a self-reference as an external edge.
+-}
+duckDBHasBoundForeignKeyChild :: SessionState -> Catalog -> RelationKey -> Bool
+duckDBHasBoundForeignKeyChild session catalog parent
+    | Just DuckDBMain <- sessDefaultRelationSchema session
+    , Just relation <- lookupRelation catalog parent
+    , Just _ <- relDefinition relation
+    , relKind relation == TableRelation =
+        any bindsParent (allForeignKeys catalog)
+    | otherwise = False
+    where
+        target = BoundParent (NameRef (relationKeyName parent) (relationKeyTemp parent))
+        bindsParent (constraintKey, state, fk)
+            | foreignKeyParentBinding fk == target
+            , Just _ <- constraintDefinition state
+            , let child = constraintStateTable state
+            , child /= parent
+            , Just owner <- lookupRelation catalog child
+            , Just _ <- relDefinition owner
+            , relKind owner == TableRelation =
+                Set.member constraintKey (relConstraints owner)
+            | otherwise = False
 
 {- | DuckDB can replace a row when an UPDATE writes an index input. Look at
 the indexes at the write, not at a later reader. A relevant DROP can be

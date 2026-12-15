@@ -743,6 +743,34 @@ duckdbNativeSliceChecks =
                     assertBool "retain the child drop" (Set.member release retained)
                     checkDuckDBError "there are entries that depend on it" $
                         render (Set.delete release retained)
+        , testCase "DuckDB retains parent schema replacement errors with a live external foreign key" $
+            forM_
+                [ ("PRIMARY KEY", "l INT", "DROP COLUMN l CASCADE")
+                , ("PRIMARY KEY", "l INT", "ALTER COLUMN l TYPE BIGINT")
+                , ("PRIMARY KEY", "l INT NOT NULL", "ALTER COLUMN l DROP NOT NULL")
+                , ("PRIMARY KEY", "l INT", "ADD COLUMN n INT NOT NULL DEFAULT 9")
+                , ("PRIMARY KEY", "l INT", "ADD UNIQUE(l)")
+                , ("UNIQUE", "l INT", "ADD PRIMARY KEY(l)")
+                , ("PRIMARY KEY", "l INT", "RENAME COLUMN l TO n")
+                , ("PRIMARY KEY", "l INT", "RENAME TO q")
+                ]
+                \(keySql, column, operation) -> do
+                    let setup =
+                            [ "CREATE TABLE p(k INT " <> keySql <> "," <> column <> ",j INT);"
+                            , "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+                            ]
+                        alteration = "ALTER TABLE p " <> operation <> ";"
+                        rejected = setup ++ [alteration, "SELECT 42;"]
+                    (retained, render) <- nativeSlice DuckDB rejected
+                    assertBool "retain the rejected parent change" (Set.member (StatementId 3) retained)
+                    checkDuckDBError "there are entries that depend on it" (BSC.unlines rejected)
+                    checkDuckDBError "there are entries that depend on it" (render retained)
+                    checkNativeSlice
+                        DuckDB
+                        (setup ++ ["DROP TABLE c;", alteration, "SELECT 42;"])
+                        "SELECT 42;\n"
+                        [1, 2, 3, 4]
+                        []
         , testCase "DuckDB ALTER TYPE to a bound alias preserves the selected comparison peer" $
             forM_
                 [ (["CREATE TYPE fx AS FLOAT;"], "fx", "'0.0'", "'-0.0'")

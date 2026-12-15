@@ -1589,6 +1589,45 @@ checks =
             "ALTER TABLE p DROP COLUMN l;"
             "SELECT p.*,saved.x FROM p,saved;"
             False
+    , testCase "DuckDB parent schema replacement respects live bound external foreign keys" $ do
+        let parent = "CREATE TABLE p(k INT PRIMARY KEY,l INT,j INT);"
+            child = "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+            dropChild = "DROP TABLE c;"
+            mutations =
+                [ "ALTER TABLE p DROP COLUMN l CASCADE;"
+                , "ALTER TABLE p ALTER COLUMN l TYPE BIGINT;"
+                , "ALTER TABLE p ALTER COLUMN l SET NOT NULL;"
+                , "ALTER TABLE p ADD COLUMN n INT NOT NULL DEFAULT 9;"
+                , "ALTER TABLE p ADD UNIQUE(l);"
+                , "ALTER TABLE p RENAME COLUMN l TO n;"
+                , "ALTER TABLE p RENAME TO q;"
+                ]
+            check setup statement raises = do
+                let stmts = setup ++ [statement, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    alteration = StatementId (length stmts - 1)
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show (setup, statement)) raises (graphHasGlobalBarrier graph)
+                assertEqual "cut to an independent result" raises $
+                    has alteration (backwardSlice root graph)
+        forM_ mutations $ \statement -> do
+            check [parent, child] statement True
+            check [parent, child, dropChild] statement False
+        check [parent, child, "BEGIN;", dropChild, "ROLLBACK;"] "ALTER TABLE p ADD UNIQUE(l);" True
+        check [parent, child] "ALTER TABLE p ADD COLUMN n INT;" False
+        check [parent, child] "ALTER TABLE p ALTER COLUMN l SET DEFAULT 9;" False
+        check
+            [parent, child, "CREATE TEMP TABLE p(k INT PRIMARY KEY,l INT,j INT);"]
+            "ALTER TABLE p RENAME COLUMN l TO n;"
+            False
+        check
+            [parent, child, "CREATE TEMP TABLE p(k INT PRIMARY KEY,l INT,j INT);"]
+            "ALTER TABLE memory.main.p RENAME COLUMN l TO n;"
+            True
+        check
+            ["CREATE TABLE p(k INT PRIMARY KEY,x INT REFERENCES p(k),l INT);"]
+            "ALTER TABLE p RENAME COLUMN l TO n;"
+            False
     , testCase "DuckDB ALTER TYPE with memory alias from a temporary table uses the catalog default" $ do
         let setup =
                 [ "CREATE SCHEMA q;"
