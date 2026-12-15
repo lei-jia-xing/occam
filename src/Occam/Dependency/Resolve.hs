@@ -3,6 +3,8 @@ module Occam.Dependency.Resolve (
     qualifyDefinitionName,
     qualifyRelationDefinitionName,
     canonicalSchemaName,
+    duckDBTemporarySchemaKey,
+    duckDBTemporaryTypeKey,
     qualifyObjectName,
     qualifyReferenceName,
     qualifyRenameName,
@@ -131,6 +133,13 @@ canonicalSchemaName :: SessionState -> Name -> Name
 canonicalSchemaName session (Name [Ident "memory", schema])
     | inMemoryCatalog session = Name [schema]
 canonicalSchemaName _ name = name
+
+{- | DuckDB schema keys retain an explicit catalog qualifier except for
+the default memory catalog. A schema named temp is not itself a catalog.
+-}
+duckDBTemporarySchemaKey :: Name -> Bool
+duckDBTemporarySchemaKey (Name [Ident "temp", _]) = True
+duckDBTemporarySchemaKey _ = False
 
 -- Use the same key for a schema and the owner of its objects,
 -- including sequences and types, not only relations.
@@ -798,6 +807,13 @@ qualifyTypeName session name temporary
                 | temporary, Just part <- nameLast name -> Name [part]
                 | otherwise -> qualifyRelationDefinitionName session name False
     | otherwise = qualifyDefinitionName session name temporary
+
+{- | In DuckDB type catalogs, 'qualifyTypeName' stores a temp type
+in its unqualified slot, and a persistent type in its schema slot.
+-}
+duckDBTemporaryTypeKey :: Name -> Bool
+duckDBTemporaryTypeKey (Name [_]) = True
+duckDBTemporaryTypeKey _ = False
 
 -- PostgreSQL shares one search order between types and domains.
 -- Do not claim a known path if a symbolic entry is unresolved.

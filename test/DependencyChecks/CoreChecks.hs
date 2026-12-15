@@ -2248,6 +2248,23 @@ checks =
             temporaryGraph <- check temporary
             assertBool (BSC.unpack permanent) (graphHasGlobalBarrier permanentGraph)
             assertBool (BSC.unpack temporary) (not (graphHasGlobalBarrier temporaryGraph))
+    , testCase "DuckDB read-only distinguishes schema writes from a skipped type drop" $ do
+        let setup = ["CREATE TYPE mood AS ENUM ('a');", "CREATE TEMP TYPE mood AS ENUM ('b');", "BEGIN READ ONLY;"]
+            fenced sql = graphHasGlobalBarrier <$> analyzeParsed DuckDB (BSC.unlines (setup ++ [sql, "SELECT 42;"]))
+            check sql expected = fenced sql >>= assertEqual (BSC.unpack sql) expected
+        forM_
+            [ "CREATE SCHEMA IF NOT EXISTS memory.main;"
+            , "DROP SCHEMA IF EXISTS memory.absent;"
+            , "CREATE TYPE IF NOT EXISTS mood AS ENUM ('x');"
+            , "DROP TYPE IF EXISTS memory.main.mood;"
+            ] $ \sql -> check sql True
+        forM_
+            [ "CREATE SCHEMA IF NOT EXISTS temp.main;"
+            , "DROP SCHEMA IF EXISTS temp.absent;"
+            , "CREATE TEMP TYPE IF NOT EXISTS mood AS ENUM ('x');"
+            , "DROP TYPE IF EXISTS mood;"
+            , "DROP TYPE IF EXISTS memory.main.absent;"
+            ] $ \sql -> check sql False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"
