@@ -716,7 +716,8 @@ data ColumnAlteration
 
 -- | Individual catalog mutation inside an @ALTER TABLE@ statement.
 data AlterChange
-    = AddColumn !ColumnDef ![Constraint]
+    = -- | A written DuckDB alias can be bound for an unconditional addition.
+      AddColumn !ColumnDef ![Constraint] !(Maybe Name)
     | DropColumn !Ident !Bool
     | AddConstraint !Constraint
     | -- | Name, behavior, and IF EXISTS.

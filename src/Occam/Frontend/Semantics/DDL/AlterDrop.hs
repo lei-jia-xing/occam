@@ -377,10 +377,13 @@ alterChange ::
     ([Core.AlterChange], [Core.CatalogOp], [Core.ScopedBarrier])
 alterChange ctx visitor table actionSpan action =
     case action of
-        AST.AlterAddColumn _ cols _ ->
+        AST.AlterAddColumn ifNotExists cols _ ->
             let chs =
                     [ let (col, cons) = columnDefinition ctx cdef
-                       in Core.AddColumn col cons
+                          alias
+                            | ifNotExists = Nothing
+                            | otherwise = (locValue <$> AST.columnType cdef) >>= alterStoragePeerAlias ctx
+                       in Core.AddColumn col cons alias
                     | L _ cdef <- cols
                     ]
                 ops = concatMap (columnDefinitionTypeRefs ctx table . locValue) cols
@@ -422,7 +425,7 @@ alterChange ctx visitor table actionSpan action =
                 typeOps = alterOpTypeOps ctx table col colAct
                 effect = case colAct of
                     AST.AlterType (L _ ty) _ ->
-                        Core.ReplaceColumnType (declaredColumnStorageFeatures ctx (Just ty)) (alterTypePeerAlias ctx ty)
+                        Core.ReplaceColumnType (declaredColumnStorageFeatures ctx (Just ty)) (alterStoragePeerAlias ctx ty)
                     AST.AlterSetNotNull -> Core.ChangeColumnNullability
                     AST.AlterDropNotNull -> Core.ChangeColumnNullability
                     AST.AlterSetStatistics target -> Core.SetColumnStatistics target
@@ -563,10 +566,10 @@ alterOpColumns ctx = \case
             [c | L _ opt <- opts, Just (L _ e) <- [AST.tableOptionValue opt], c <- exprColumns ctx e]
     _ -> []
 
--- USING can read arbitrarily many types. Only a simple declared target
--- is eligible to become the new column's storage comparison evidence.
-alterTypePeerAlias :: AnalysisContext -> AST.TypeName -> Maybe Core.Name
-alterTypePeerAlias ctx ty
+-- Casts in a DEFAULT or USING can read arbitrarily many types. Only a
+-- simple written column type can prove stored comparison peers.
+alterStoragePeerAlias :: AnalysisContext -> AST.TypeName -> Maybe Core.Name
+alterStoragePeerAlias ctx ty
     | ctxDialect ctx == DuckDB
     , null (AST.typeNameArgs ty)
     , null (AST.typeNameSuffix ty)

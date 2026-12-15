@@ -1379,6 +1379,39 @@ checks =
         check "'q,main'" "memory.fx" True
         check "'q,main'" "fx" False
         check "'memory.q,memory.main'" "memory.fx" False
+    , testCase "DuckDB ADD COLUMN picks comparison peers from a bound alias at the actual table" $ do
+        let check declarations create table written query expect = do
+                let setup =
+                        declarations
+                            ++ [ "CREATE " <> create <> "TABLE " <> table <> "(k INT,g INT,spare INT);"
+                               , "ALTER TABLE " <> table <> " ADD COLUMN a " <> written <> ";"
+                               , "INSERT INTO " <> table <> "(k,g,a,spare) VALUES(1,0,'0.0',0),(2,0,'-0.0',0);"
+                               , "CREATE UNIQUE INDEX uk ON " <> table <> "(k);"
+                               ]
+                    script =
+                        setup
+                            ++ [ "UPDATE " <> table <> " SET k=20 WHERE k=1;"
+                               , "UPDATE " <> table <> " SET spare=42 WHERE k<0;"
+                               , query
+                               ]
+                    move = length setup + 1
+                graph <- analyzeParsed DuckDB (BSC.unlines script)
+                let deps = backwardSlice (StatementId (length script)) graph
+                assertEqual (show (create, table, written, query)) expect (has (StatementId move) deps)
+                assertBool "independent spare write remains removable" (not (has (StatementId (move + 1)) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            context =
+                [ "CREATE SCHEMA q;"
+                , "CREATE TYPE main.fx AS FLOAT;"
+                , "CREATE TYPE q.fx AS INT;"
+                , "SET search_path='q,main';"
+                ]
+            page t = "SELECT g,a FROM " <> t <> " ORDER BY g,a LIMIT 1;"
+        check context "" "main.t" "fx" (page "main.t") True
+        check context "" "q.t" "fx" (page "q.t") False
+        check context "TEMP " "t" "memory.fx" (page "t") True
+        check context "TEMP " "t" "fx" (page "t") False
+        check context "" "main.t" "memory.fx" "SELECT COUNT(DISTINCT a) FROM main.t;" False
     , testCase "DuckDB generated columns with explicit outer casts expose comparison peers" $ do
         let check raw generated values queries retain = do
                 let setup =
