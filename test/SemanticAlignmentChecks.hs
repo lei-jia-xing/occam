@@ -5487,6 +5487,90 @@ postgresSemanticTests =
         "PostgreSQL 18 semantic alignment"
         [ updateReturningTests PostgreSQL Nothing
         , conflictReturningTests PostgreSQL Nothing
+        , testCase "PostgreSQL ON COMMIT cannot disappear when creation lacks a temporary owner" $ do
+            let check (prefix, declaration) = do
+                    let sql = prefix ++ [declaration, "SELECT 42;"]
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool (BSC.unpack declaration <> ": possible creation error") (graphHasGlobalBarrier graph)
+                    assertBool
+                        (BSC.unpack declaration <> ": preserve rejected DDL")
+                        (IntSet.member (length sql - 1) deps)
+            forM_ ["DROP", "DELETE ROWS", "PRESERVE ROWS"] $ \action ->
+                forM_
+                    [ ([], "CREATE TABLE t(k INT) ON COMMIT " <> action <> ";")
+                    , ([], "CREATE UNLOGGED TABLE t(k INT) ON COMMIT " <> action <> ";")
+                    , ([], "CREATE TABLE IF NOT EXISTS t(k INT) ON COMMIT " <> action <> ";")
+                    , ([], "CREATE TABLE pg_temp.t ON COMMIT " <> action <> " AS SELECT 1 AS k;")
+                    , ([], "CREATE TABLE pg_temp.t(k) ON COMMIT " <> action <> " AS SELECT 1 WITH NO DATA;")
+                    ,
+                        ( ["CREATE TEMP TABLE t(k INT);"]
+                        , "CREATE UNLOGGED TABLE IF NOT EXISTS pg_temp.t(k INT) ON COMMIT " <> action <> ";"
+                        )
+                    ,
+                        ( ["CREATE TABLE t(k INT);"]
+                        , "CREATE TEMP TABLE IF NOT EXISTS public.t(k INT) ON COMMIT " <> action <> ";"
+                        )
+                    , (["SET search_path=pg_temp,public;"], "CREATE TABLE t ON COMMIT " <> action <> " AS SELECT 1 AS k;")
+                    ,
+                        ( ["CREATE TABLE public.t(k INT);", "CREATE TABLE public.src(k INT);"]
+                        , "CREATE TEMP TABLE IF NOT EXISTS public.t ON COMMIT " <> action <> " AS SELECT missing FROM src;"
+                        )
+                    ]
+                    check
+        , testCase "PostgreSQL ON COMMIT keeps valid temporary bindings and known IF NOT EXISTS skips precise" $ do
+            let check (setup, declaration, observations, expectedCreate) = do
+                    let sql = "CREATE TABLE noise(k INT);" : setup ++ [declaration] ++ observations
+                        dd = length setup + 2
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool (BSC.unpack declaration <> ": no global fence") (not (graphHasGlobalBarrier graph))
+                    assertBool "independent noise can disappear" (IntSet.notMember 1 deps)
+                    assertEqual (BSC.unpack declaration) expectedCreate (IntSet.member dd deps)
+            forM_ ["DROP", "DELETE ROWS", "PRESERVE ROWS"] $ \action ->
+                forM_
+                    [
+                        ( ["CREATE TABLE t(k INT);"]
+                        , "CREATE TABLE IF NOT EXISTS t(k INT) ON COMMIT " <> action <> ";"
+                        , ["SELECT * FROM t;"]
+                        , False
+                        )
+                    ,
+                        ( ["CREATE VIEW t AS SELECT 1 AS k;"]
+                        , "CREATE TABLE IF NOT EXISTS t ON COMMIT " <> action <> " AS SELECT 7 AS k;"
+                        , ["SELECT k FROM t;"]
+                        , False
+                        )
+                    ,
+                        ( ["CREATE TEMP TABLE t(k INT);"]
+                        , "CREATE TABLE IF NOT EXISTS pg_temp.t ON COMMIT " <> action <> " AS SELECT 7 AS k;"
+                        , ["SELECT k FROM pg_temp.t;"]
+                        , False
+                        )
+                    ,
+                        ( ["CREATE TEMP TABLE t(k INT);"]
+                        , "CREATE UNLOGGED TABLE IF NOT EXISTS pg_temp.t ON COMMIT " <> action <> " AS SELECT 7 AS k;"
+                        , ["SELECT k FROM pg_temp.t;"]
+                        , False
+                        )
+                    ,
+                        ( ["BEGIN;"]
+                        , "CREATE TABLE pg_temp.t(k INT) ON COMMIT " <> action <> ";"
+                        , ["SELECT * FROM pg_temp.t;"]
+                        , True
+                        )
+                    ,
+                        ( ["BEGIN;", "SET LOCAL search_path=pg_temp,public;"]
+                        , "CREATE TABLE t(k INT) ON COMMIT " <> action <> ";"
+                        , ["SELECT * FROM pg_temp.t;"]
+                        , True
+                        )
+                    ,
+                        ( ["BEGIN;"]
+                        , "CREATE TEMP TABLE t ON COMMIT " <> action <> " AS SELECT 1 AS k;"
+                        , ["SELECT * FROM pg_temp.t;"]
+                        , True
+                        )
+                    ]
+                    check
         , testCase "PostgreSQL row values and RETURNING aliases retain the right stored fields"
             $ forM_
                 [ ("SELECT t FROM t WHERE k=1;", True, False)

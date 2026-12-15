@@ -263,7 +263,15 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   as FULL JOIN. Unparenthesized SQLite JOIN chains bind left to right, including
   when an earlier join omits ON or USING; explicit grouping still applies.
   Other nonstandard modifier permutations are not added by this rule.
-- **PostgreSQL temporary tables**: ON COMMIT DROP and DELETE ROWS
+- **PostgreSQL temporary tables**: an explicit ON COMMIT clause, including
+  PRESERVE ROWS, requires a temporary table when the statement actually
+  creates it. Ordinary CREATE can acquire a temporary owner in pg_temp;
+  CTAS must say TEMP. Keep possible creation errors and do not install
+  the rejected definition. A known IF NOT EXISTS skip does not validate
+  the clause, but the ordinary CREATE namespace check still runs first.
+  A CTAS declaring TEMP in a non-temporary schema stays conservative:
+  even an existing object would not hide source-query analysis errors.
+  ON COMMIT DROP and DELETE ROWS
   preserve the explicit opener and commit boundary without retaining
   discarded rows by default. Outside explicit transactions, keep possible
   row inputs for clients that submit a single batch. An implicit DROP

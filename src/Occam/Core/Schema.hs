@@ -24,6 +24,7 @@ module Occam.Core.Schema (
     ForeignKeyParentBinding (..),
     ReferentialAction (..),
     OnCommitAction (..),
+    OnCommitClause (..),
     ColumnDef (..),
     ColumnStorageFeature (..),
     ColumnDefault (..),
@@ -257,6 +258,15 @@ data ReferentialAction = NoAction | Restrict | Cascade | SetNull | SetDefault
 data OnCommitAction = OnCommitDeleteRows | OnCommitDrop
     deriving (Eq, Ord, Show)
 
+{- | A written clause still needs a temporary owner even when PRESERVE ROWS
+requests no action. Some declarations cannot acquire that owner by lookup.
+-}
+data OnCommitClause = OnCommitClause
+    { onCommitAction :: !(Maybe OnCommitAction)
+    , onCommitAllowsTempOwner :: !Bool
+    }
+    deriving (Eq, Show)
+
 {- | Unlike a value expression, a sequence-backed default can change
 later allocations even when the affected rows no longer exist.
 -}
@@ -333,7 +343,7 @@ data TableDef = TableDef
     -- ^ PostgreSQL @PARTITION OF@ parent.
     , tableInheritParents :: ![NameRef]
     -- ^ PostgreSQL @INHERITS@ parents.
-    , tableOnCommit :: !(Maybe OnCommitAction)
+    , tableOnCommit :: !(Maybe OnCommitClause)
     , tableIfNotExists :: !Bool
     , tableOrReplace :: !Bool
     , tableSqliteStorage :: !(Maybe SqliteTableStorage)

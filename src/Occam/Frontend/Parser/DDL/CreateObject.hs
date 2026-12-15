@@ -95,6 +95,7 @@ parseCreate = withLocated do
         CreateStmt
             { createOrReplace = isJust (cfOrReplace flags)
             , createTemp = isJust (cfTemp flags)
+            , createUnlogged = isJust (cfUnlogged flags)
             , createUnique = isJust (cfUnique flags)
             , createFulltext = isJust (cfFulltext flags)
             , createAlgorithm = cfAlgorithm flags

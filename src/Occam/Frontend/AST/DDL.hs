@@ -82,6 +82,7 @@ remain independent of the object-specific payload.
 data CreateStmt = CreateStmt
     { createOrReplace :: !Bool
     , createTemp :: !Bool
+    , createUnlogged :: !Bool
     , createUnique :: !Bool
     , createFulltext :: !Bool
     , createAlgorithm :: !(Maybe (Located ByteString))

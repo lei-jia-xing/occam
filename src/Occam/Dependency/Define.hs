@@ -48,6 +48,7 @@ import Occam.Core.Schema (
     Name (..),
     NameRef (..),
     OnCommitAction (..),
+    OnCommitClause (..),
     QueryOutputTypeBinding (..),
     QueryOutputTypeRef (..),
     ReadFact (..),
@@ -363,8 +364,8 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relFromQuery = tableFromQuery definition
         , relPartitionParents = Set.fromList (map bindParent (maybeToList (tablePartitionParent definition)))
         , relInheritParents = Set.fromList (map bindParent (tableInheritParents definition))
-        , relOnCommit = tableOnCommit definition
-        , relOnCommitFrameId = case tableOnCommit definition of
+        , relOnCommit = tableOnCommit definition >>= onCommitAction
+        , relOnCommitFrameId = case tableOnCommit definition >>= onCommitAction of
             Just OnCommitDrop -> frameId
             _ -> Nothing
         , relRollbackPolicy = tableRollbackPolicy definition
@@ -732,41 +733,69 @@ processDefineTable sid definition =
                 resolveOutputTypeDeps session catalog (concatMap outputBindingReferences outputRefs)
             (_, outputColumnTypes, outputColumnDomains) =
                 resolveNamedOutputTypes session catalog outputRefs
-         in if tableIfNotExists definition && (isJust existing || not (Set.null occupant))
-                then
-                    let skipped = addDeps occupant (if checkBeforeSkip then eval3 else eval2)
-                     in if any relImplicitRollback existing
-                            then
-                                addBarrier
-                                    ( ScopedBarrier
-                                        GlobalScope
-                                        PostgreSQLTransactionBoundaryBarrier
-                                        (Just "IF NOT EXISTS after an implicit rollback")
-                                    )
-                                    skipped
-                            else skipped
-                else
-                    let installed =
-                            modifyCatalog
-                                ( carryCopiedRelationName sid (tableOrReplace definition) TableRelation existing
-                                    . installDefinedTable
-                                        sid
-                                        (evalFrameId eval)
-                                        session
-                                        key
-                                        definition
-                                        unresolved
-                                        copies
-                                        opaqueLike
-                                        (Set.union outputTypes outputDomains, outputColumnTypes, outputColumnDomains)
-                                )
-                                (addDeps outputTypeDeps (recordExternalInputs key parentDeps (recordCopiedInputs key eval3)))
-                     in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
-                            then
-                                addBarrier
-                                    (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "unresolved PostgreSQL foreign-key parent"))
-                                    installed
-                            else installInFreeSqliteSlot key eval (protectSequenceSlot key installed)
+            installTable =
+                let installed =
+                        modifyCatalog
+                            ( carryCopiedRelationName sid (tableOrReplace definition) TableRelation existing
+                                . installDefinedTable
+                                    sid
+                                    (evalFrameId eval)
+                                    session
+                                    key
+                                    definition
+                                    unresolved
+                                    copies
+                                    opaqueLike
+                                    (Set.union outputTypes outputDomains, outputColumnTypes, outputColumnDomains)
+                            )
+                            (addDeps outputTypeDeps (recordExternalInputs key parentDeps (recordCopiedInputs key eval3)))
+                 in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
+                        then
+                            addBarrier
+                                (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "unresolved PostgreSQL foreign-key parent"))
+                                installed
+                        else installInFreeSqliteSlot key eval (protectSequenceSlot key installed)
+            checkOnCommit =
+                addBarrier
+                    ( ScopedBarrier
+                        GlobalScope
+                        UnknownDDLBarrier
+                        (Just "ON COMMIT without a proven temporary PostgreSQL table")
+                    )
+                    eval3
+         in case postgresOnCommitProblem session key definition of
+                Just OnCommitNamespaceMismatch -> checkOnCommit
+                problem
+                    | tableIfNotExists definition && (isJust existing || not (Set.null occupant)) ->
+                        let skipped = addDeps occupant (if checkBeforeSkip then eval3 else eval2)
+                         in if any relImplicitRollback existing
+                                then
+                                    addBarrier
+                                        ( ScopedBarrier
+                                            GlobalScope
+                                            PostgreSQLTransactionBoundaryBarrier
+                                            (Just "IF NOT EXISTS after an implicit rollback")
+                                        )
+                                        skipped
+                                else skipped
+                    | isJust problem -> checkOnCommit
+                    | otherwise -> installTable
+
+data OnCommitProblem = OnCommitNamespaceMismatch | OnCommitOwnerUnproven
+
+-- An ordinary CREATE checks namespace/persistence compatibility before
+-- IF NOT EXISTS. The clause itself is checked only when CREATE runs.
+postgresOnCommitProblem :: SessionState -> RelationKey -> TableDef -> Maybe OnCommitProblem
+postgresOnCommitProblem session key definition
+    | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+    , Just clause <- tableOnCommit definition =
+        case key of
+            RelationKey True (Name [_])
+                | onCommitAllowsTempOwner clause -> Nothing
+            RelationKey True _
+                | not (tableFromQuery definition) -> Just OnCommitNamespaceMismatch
+            _ -> Just OnCommitOwnerUnproven
+    | otherwise = Nothing
 
 -- | Install a view definition and its source/lineage metadata.
 processDefineView :: StatementId -> ViewDef -> State Eval ()

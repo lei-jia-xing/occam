@@ -413,7 +413,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             , Core.tableLike = like
             , Core.tablePartitionParent = partitionParent
             , Core.tableInheritParents = inheritParents
-            , Core.tableOnCommit = parseOnCommit (AST.createTableOptions ct)
+            , Core.tableOnCommit = tableOnCommitClause createStmt ct
             , Core.tableIfNotExists = AST.createTableIfNotExists ct
             , Core.tableOrReplace = AST.createOrReplace createStmt
             , Core.tableSqliteStorage = if ctxDialect ctx == SQLite then Just sqliteStorage else Nothing
@@ -511,11 +511,19 @@ mysqlEngineRollback ctx ct
 tableOptionWords :: AST.TableOption -> [Text]
 tableOptionWords = map (T.toUpper . unquoteNamePart . locValue) . AST.tableOptionName
 
-parseOnCommit :: [Located AST.TableOption] -> Maybe Core.OnCommitAction
-parseOnCommit opts = go (concatMap (tableOptionWords . locValue) opts)
+tableOnCommitClause :: AST.CreateStmt -> AST.CreateTable -> Maybe Core.OnCommitClause
+tableOnCommitClause createStmt table =
+    go (concatMap (tableOptionWords . locValue) (AST.createTableOptions table))
     where
-        go ("ON" : "COMMIT" : "DELETE" : "ROWS" : _) = Just Core.OnCommitDeleteRows
-        go ("ON" : "COMMIT" : "DROP" : _) = Just Core.OnCommitDrop
+        -- A normal CREATE can become temporary in pg_temp; CTAS checks
+        -- the written persistence, before creation can promote it.
+        allowsTempOwner =
+            not (AST.createUnlogged createStmt)
+                && (AST.createTemp createStmt || isNothing (AST.createTableAs table))
+        clause action = Just (Core.OnCommitClause action allowsTempOwner)
+        go ("ON" : "COMMIT" : "DELETE" : "ROWS" : _) = clause (Just Core.OnCommitDeleteRows)
+        go ("ON" : "COMMIT" : "DROP" : _) = clause (Just Core.OnCommitDrop)
+        go ("ON" : "COMMIT" : "PRESERVE" : "ROWS" : _) = clause Nothing
         go (_ : rest) = go rest
         go [] = Nothing
 
