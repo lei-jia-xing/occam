@@ -612,6 +612,22 @@ duckdbNativeSliceChecks =
                     assertBool "retain the rejected type change" (Set.member (StatementId 3) retained)
                     checkDuckDBError diagnostic (BSC.unlines input)
                     checkDuckDBError diagnostic (render retained)
+        , testCase "DuckDB preserves ALTER COLUMN TYPE errors for generated columns and their inputs" $
+            forM_
+                [ ("a+1", "a", "referenced by the generated column")
+                , ("CASE WHEN FALSE THEN a ELSE 42 END", "a", "referenced by the generated column")
+                , ("42", "b", "Using generated columns in alter statement not supported")
+                ]
+                \(expression, column, diagnostic) -> do
+                    let input =
+                            [ "CREATE TABLE t(a INT,b INT AS(" <> expression <> "),c INT);"
+                            , "ALTER TABLE t ALTER COLUMN " <> column <> " TYPE BIGINT;"
+                            , "SELECT 42;"
+                            ]
+                    (retained, render) <- nativeSlice DuckDB input
+                    assertBool "retain the rejected type change" (Set.member (StatementId 2) retained)
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (render retained)
         , testCase "DuckDB ALTER TYPE to a bound alias preserves the selected comparison peer" $
             forM_
                 [ (["CREATE TYPE fx AS FLOAT;"], "fx", "'0.0'", "'-0.0'")

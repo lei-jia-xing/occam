@@ -434,6 +434,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   column. Preserve the native error without installing a new type.
   An index on a different table, a released index, and unrelated inline
   keys do not imply this error. Do not guess opaque index definitions.
+  DuckDB also rejects a type change to a live generated column (even a
+  constant) or a column read by a surviving generated expression. Use
+  the current table's recorded inputs; do not treat a literal spelling
+  or a dropped generated column as a reader.
 - **SQLite key-column ALTER**: a standalone ADD COLUMN cannot add an
   inline PRIMARY KEY or UNIQUE constraint. A standalone DROP COLUMN
   cannot remove a column of a table-owned PRIMARY KEY or UNIQUE key.

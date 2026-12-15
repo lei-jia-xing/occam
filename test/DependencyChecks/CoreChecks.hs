@@ -1385,6 +1385,36 @@ checks =
         check [tab, "CREATE TABLE u(a INT,b INT,c INT);", "CREATE INDEX ix ON u(b);"] alter False
         check ["CREATE TABLE t(a INT,b INT PRIMARY KEY,c INT);"] alter False
         check ["CREATE TABLE t(a INT,b INT,c INT,UNIQUE(b));"] alter False
+    , testCase "DuckDB ALTER COLUMN TYPE respects surviving generated outputs and inputs" $ do
+        let check setup statement raises = do
+                let stmts = setup ++ [statement, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    mutation = StatementId (length stmts - 1)
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show (setup, statement)) raises (graphHasGlobalBarrier graph)
+                assertEqual "cut to an independent result" raises $
+                    has mutation (backwardSlice root graph)
+            generated = "CREATE TABLE t(a INT,b INT AS(a+1),c INT);"
+            constant = "CREATE TABLE t(a INT,b INT AS(42),c INT);"
+            temp = "CREATE TEMP TABLE t(a INT,b INT,c INT);"
+            changeA = "ALTER TABLE t ALTER COLUMN a TYPE BIGINT;"
+            changeB = "ALTER TABLE t ALTER COLUMN b TYPE BIGINT;"
+            dropB = "ALTER TABLE t DROP COLUMN b;"
+        check [generated] changeA True
+        check [generated] changeB True
+        check [generated] "ALTER TABLE t ALTER COLUMN c TYPE BIGINT;" False
+        check [constant] changeA False
+        check [constant] changeB True
+        check ["CREATE TABLE t(a INT,b TEXT AS('a'),c INT);"] changeA False
+        check ["CREATE TABLE t(a INT,b INT AS(CASE WHEN FALSE THEN a ELSE 42 END));"] changeA True
+        check [generated, dropB] changeA False
+        check [generated, "BEGIN;", dropB, "ROLLBACK;"] changeA True
+        check [generated, temp] changeA False
+        check [generated, temp] "ALTER TABLE memory.main.t ALTER COLUMN a TYPE BIGINT;" True
+        check
+            [generated, "CREATE TABLE copied AS SELECT * FROM t;"]
+            "ALTER TABLE copied ALTER COLUMN b TYPE BIGINT;"
+            False
     , testCase "DuckDB ALTER TYPE with memory alias from a temporary table uses the catalog default" $ do
         let setup =
                 [ "CREATE SCHEMA q;"
