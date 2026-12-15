@@ -670,6 +670,32 @@ checks =
         check ["SELECT g AS x,COUNT(a) FROM t GROUP BY x ORDER BY x;"] False
         check ["SELECT g,COUNT(*) AS n FROM t GROUP BY g HAVING n>1 ORDER BY g;"] False
         check ["SELECT g,MIN(a) FROM t GROUP BY 1 ORDER BY g;"] False
+    , testCase "SQLite collated compound operations can select a different raw spelling" $ do
+        let setup =
+                [ "CREATE TABLE t(k INT,a TEXT,spare INT);"
+                , "INSERT INTO t VALUES(1,'a',0),(2,'A',0),(3,'z',0);"
+                , "UPDATE t SET rowid=20 WHERE k=1;"
+                , "UPDATE t SET spare=42 WHERE a IS NULL;"
+                ]
+            check compound expected = do
+                let query = "SELECT x FROM (" <> compound <> ") AS u ORDER BY x COLLATE \"BINARY\";"
+                graph <- analyzeParsed SQLite (BSC.unlines (setup ++ [query]))
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (BSC.unpack compound) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            left = "SELECT a COLLATE NOCASE AS x FROM t "
+            right = "SELECT 'a' COLLATE NOCASE AS x "
+        check (left <> "UNION SELECT 'b'") True
+        check (left <> "INTERSECT SELECT 'A'") True
+        check (left <> "EXCEPT SELECT 'x'") True
+        check (left <> "UNION ALL SELECT 'b'") False
+        check (right <> "UNION SELECT a FROM t") True
+        check (right <> "INTERSECT SELECT a FROM t") False
+        check (right <> "EXCEPT SELECT a FROM t") False
+        check "SELECT a COLLATE \"BINARY\" AS x FROM t UNION SELECT 'b' COLLATE NOCASE" False
+        check "SELECT a AS x FROM t UNION SELECT 'b' COLLATE NOCASE" False
+        check (left <> "UNION SELECT 'b' COLLATE \"BINARY\"") True
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

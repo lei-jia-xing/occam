@@ -92,6 +92,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   which source row was chosen, including queries without an aggregate
   call. This rule does not add a scan-order read for references to the
   modeled keys or for aggregate arguments.
+- **SQLite collated compound representatives**: for two SELECT arms
+  with one projected value each and a written non-binary collation
+  on the left, retain input order where UNION, INTERSECT or EXCEPT
+  can select a different spelling of a column. UNION may take it
+  from either arm, while INTERSECT and EXCEPT emit left values.
+  UNION ALL does not deduplicate.
 - **Input history through CTEs**: when a read requires input history,
   follow the actual lexical CTE bindings to the query bodies visited in
   the same analysis. Preserve the conservative all-input fallback when a
