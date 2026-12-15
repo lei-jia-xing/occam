@@ -263,6 +263,40 @@ nativeSliceChecks =
                 "SELECT 7 AS k, 5 AS y;"
                 [1, 2]
                 []
+        , testCase "SQLite replay retains known CREATE TRIGGER owner and duplicate-name errors" $ do
+            let mainTable = "CREATE TABLE main.t(k INT);"
+                tempTable = "CREATE TABLE temp.t(k INT);"
+                trig = "CREATE TRIGGER q AFTER INSERT ON main.t BEGIN SELECT new.k; END;"
+                checkError setup diagnostic = do
+                    let input = setup ++ ["SELECT 42 AS k;"]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (replay kept)
+            checkError [mainTable, "DROP TABLE main.t;", "SELECT 1 WHERE false;", trig] "no such table: main.t"
+            checkError
+                ["CREATE TABLE main.u(k INT);", "CREATE INDEX main.t ON u(k);", tempTable, trig]
+                "no such table: main.t"
+            checkError [mainTable, trig, trig] "trigger q already exists"
+            checkError
+                [ mainTable
+                , trig
+                , "CREATE TABLE main.u(k INT);"
+                , "CREATE TRIGGER q AFTER INSERT ON main.u BEGIN SELECT new.k; END;"
+                ]
+                "trigger q already exists"
+            checkNativeSlice
+                SQLite
+                [ mainTable
+                , trig
+                , "CREATE TABLE main.u(k INT);"
+                , "CREATE TRIGGER IF NOT EXISTS q AFTER INSERT ON main.u BEGIN SELECT new.k; END;"
+                , tempTable
+                , "CREATE TRIGGER q AFTER INSERT ON temp.t BEGIN SELECT new.k; END;"
+                , "SELECT 42 AS k;"
+                ]
+                "SELECT 42 AS k;"
+                [4, 6]
+                []
         , testCase "SQLite preserves the tied payload in an ordered UNION ALL page" $
             checkTiedUnionPage
                 SQLite
