@@ -450,13 +450,24 @@ sequenceAndPureTableTests =
             fPg <- parseSingleFacts PostgreSQL "CREATE SEQUENCE s1;"
             assertEqual
                 "PG sequence def"
-                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True False)]
+                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True False False)]
                 (factOps fPg)
             fMaria <- parseSingleFacts MariaDB "CREATE SEQUENCE s1;"
             assertEqual
                 "MariaDB sequence def"
-                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False False False)]
+                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False False False False)]
                 (factOps fMaria)
+        , testCase "DuckDB CREATE SEQUENCE distinguishes replacement from a skipped name" do
+            skipped <- parseSingleFacts DuckDB "CREATE SEQUENCE IF NOT EXISTS s1;"
+            replaced <- parseSingleFacts DuckDB "CREATE OR REPLACE SEQUENCE s1;"
+            assertEqual
+                "skip does not replace"
+                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True True False)]
+                (factOps skipped)
+            assertEqual
+                "replacement is not a skip"
+                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True False True)]
+                (factOps replaced)
         , testCase "routine DDL disables COUNT(*) pure-table specialization across the script" do
             unitsClean <-
                 parseUnits

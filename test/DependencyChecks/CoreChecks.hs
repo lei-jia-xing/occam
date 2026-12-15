@@ -2468,6 +2468,25 @@ checks =
         check [old, "DROP TYPE m;", new] False
         check [old, "CREATE TYPE IF NOT EXISTS m AS ENUM('b');"] False
         check [old, "CREATE OR REPLACE TYPE m AS ENUM('b');"] False
+    , testCase "DuckDB ordinary CREATE SEQUENCE rejects only a live definition in the actual slot" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root retains an unrelated rejected CREATE SEQUENCE" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            old = "CREATE SEQUENCE s START 10;"
+            new = "CREATE SEQUENCE memory.main.s START 20;"
+            temp = "CREATE TEMP SEQUENCE s START 30;"
+        check [old, new] True
+        check [temp, "CREATE TEMP SEQUENCE temp.main.s START 20;"] True
+        check [old, "BEGIN;", "DROP SEQUENCE s;", "ABORT;", new] True
+        check [old, "DROP SEQUENCE s;", new] False
+        check [temp, new] False
+        check [old, "CREATE SCHEMA z;", "USE memory.z;", "CREATE SEQUENCE s START 20;"] False
+        check ["CREATE TABLE s(k INT);", old] False
+        check [old, "CREATE SEQUENCE IF NOT EXISTS s START 20;"] False
+        check [old, "CREATE OR REPLACE SEQUENCE s START 20;"] False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"
