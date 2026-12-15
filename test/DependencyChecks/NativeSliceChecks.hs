@@ -964,6 +964,31 @@ duckdbNativeSliceChecks =
                 (kept, replay) <- nativeSlice DuckDB stmts
                 checkDuckDBError "Adding comments to schemas is not implemented" (BSC.unlines stmts)
                 checkDuckDBError "Adding comments to schemas is not implemented" (replay kept)
+        , testCase "DuckDB keeps nonempty restricted and internal schema drop errors" $ do
+            let schema = "CREATE SCHEMA z;"
+                members =
+                    [ "CREATE TABLE z.t(k INT);"
+                    , "CREATE VIEW z.v AS SELECT 1;"
+                    , "CREATE SEQUENCE z.s;"
+                    , "CREATE TYPE z.m AS ENUM ('a');"
+                    ]
+                checkError diagnostic statements = do
+                    let stmts = statements ++ ["SELECT 42;"]
+                    (kept, replay) <- nativeSlice DuckDB stmts
+                    checkDuckDBError diagnostic (BSC.unlines stmts)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_ members $ \member -> do
+                forM_ ["DROP SCHEMA z;", "DROP SCHEMA IF EXISTS memory.z RESTRICT;"] $ \dropStmt ->
+                    checkError "there are entries that depend on it" [schema, member, dropStmt]
+                checkNativeSlice
+                    DuckDB
+                    [schema, member, "DROP SCHEMA z CASCADE;", "SELECT 42;"]
+                    "SELECT 42;"
+                    [1, 2, 3]
+                    []
+            forM_ ["main", "memory.main", "temp.main", "system.main"] $ \name ->
+                checkError "it is an internal system entry" ["DROP SCHEMA IF EXISTS " <> name <> " CASCADE;"]
+            checkNativeSlice DuckDB ["DROP SCHEMA IF EXISTS missing.main;", "SELECT 42;"] "SELECT 42;" [1] []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"

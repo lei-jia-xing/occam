@@ -513,6 +513,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   write access, while the established object scope still applies to
   writable targets. DuckDB rejects COMMENT ON SCHEMA even outside an
   explicit transaction, so preserve its native unsupported operation.
+  Outside the read-only rule, a DuckDB restrictive DROP SCHEMA rejects
+  when a live, definitely owned table, view, type or sequence remains;
+  IF EXISTS only checks the schema's existence. Empty and CASCADE drops
+  do not use this test. The built-in main schemas cannot be dropped.
 - **ABORT** is a full rollback alias in DuckDB and PostgreSQL, including
   the optional WORK/TRANSACTION suffix. PostgreSQL also allows its
   normal full-rollback completion tail. ABORT is not ROLLBACK TO a

@@ -760,9 +760,10 @@ tests =
             forM_ ["memory.q", "memory.main.q"] $ \name -> check name ([1 .. 4] ++ [6])
         , testCase "RESTRICT schema release excludes the owner but not its children" $ do
             forM_ [PostgreSQL, DuckDB] $ \dialect -> do
-                let check sql expected = do
+                let check = checkFence False
+                    checkFence fenced sql expected = do
                         (_, graph, deps, _) <- parseAndSlice dialect (BSC.unlines sql) (length sql)
-                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                        assertEqual "only the proven rejected DROP uses a global fence" fenced (graphHasGlobalBarrier graph)
                         assertEqual "the actual schema generation is retained" expected (IntSet.toList deps)
                 check
                     [ "CREATE SCHEMA s;"
@@ -772,7 +773,10 @@ tests =
                     , "SELECT i FROM s.t;"
                     ]
                     [1 .. 5]
-                check ["CREATE SCHEMA s;", "CREATE TABLE s.t(i INT);", "DROP SCHEMA s RESTRICT;"] [1, 2, 3]
+                checkFence
+                    (dialect == DuckDB)
+                    ["CREATE SCHEMA s;", "CREATE TABLE s.t(i INT);", "DROP SCHEMA s RESTRICT;"]
+                    [1, 2, 3]
                 check
                     [ "CREATE SCHEMA s;"
                     , "CREATE TABLE s.t(i INT);"
