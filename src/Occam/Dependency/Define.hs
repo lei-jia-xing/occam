@@ -1256,14 +1256,16 @@ installDefinedTrigger sid definition catalog tableKeys triggerKey =
                     (existing >>= triggerStateTable)
             newState =
                 TriggerState
-                    (Just sid)
-                    (listToMaybe tableKeys)
-                    (triggerTiming definition)
-                    (triggerEvents definition)
-                    (triggerWhenReads definition)
-                    (triggerBody definition)
-                    Set.empty
-                    Nothing
+                    { triggerDefinition = Just sid
+                    , triggerStateTable = listToMaybe tableKeys
+                    , triggerStateTiming = triggerTiming definition
+                    , triggerStateEvents = triggerEvents definition
+                    , triggerStateWhenReads = triggerWhenReads definition
+                    , triggerStateBody = triggerBody definition
+                    , triggerRewrites = Set.empty
+                    , triggerViewSourceReleases = Set.empty
+                    , triggerRestoredBy = Nothing
+                    }
             catalog1 = catalog0 {catalogTriggers = Map.insert triggerKey newState (catalogTriggers catalog0)}
             catalog2 =
                 foldl'
