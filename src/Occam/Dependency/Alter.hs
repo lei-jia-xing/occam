@@ -60,8 +60,8 @@ import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchK
 import Occam.Dependency.Define (installColumnInputs, resolveTypeOrDomainDeps)
 import Occam.Dependency.Drop (
     detachRelationTypes,
-    recordDroppedBoundViewBindings,
     recordDroppedForeignKeys,
+    recordDroppedViewBindings,
     removeRelationCascade,
  )
 import Occam.Dependency.Query (
@@ -245,7 +245,7 @@ processAlterTable sid alter = do
                 alterRelationKey session sid (alterTableOnly alter) changes (foreignKeyDeps key) key
                 when (any cascades changes) do
                     modify' (recordDroppedForeignKeys sid catalog)
-                    modify' (recordDroppedBoundViewBindings sid catalog)
+                    modify' (recordDroppedViewBindings sid catalog)
     where
         changesColumnList AddColumn {} = True
         changesColumnList DropColumn {} = True
@@ -536,7 +536,8 @@ uncertainOnlyConstraintAdd session catalog key = \case
 
 {- | PostgreSQL can require removal of bound views before a restrictive
 column drop or a type change. CASCADE removes those views itself.
-SQLite can require removal of an index before validating a column drop.
+SQLite can require removal of an index or a view's named column
+reference before validating a column drop.
 -}
 columnReleasePrerequisites :: SessionState -> RelationState -> [AlterChange] -> Set StatementId
 columnReleasePrerequisites session relation changes
