@@ -1082,6 +1082,41 @@ duckdbNativeSliceChecks =
                 ]
                 $ \setup ->
                     checkNativeSlice DuckDB (setup ++ ["SELECT 42;"]) "SELECT 42;" [length setup] []
+        , testCase "DuckDB replay retains table and view collision errors without blocking legal replacements" $ do
+            let table = "CREATE TABLE t(k INT);"
+                view = "CREATE VIEW t AS SELECT 9 AS k;"
+                checkError prefix ddl diagnostic = do
+                    let stmts = prefix ++ [ddl, "SELECT 42;"]
+                    (kept, replay) <- nativeSlice DuckDB stmts
+                    checkDuckDBError diagnostic (BSC.unlines stmts)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_ [table, view] $ \existing -> do
+                checkError [existing] table "already exists"
+                checkError [existing] view "already exists"
+            checkError [table] "CREATE OR REPLACE VIEW t AS SELECT 9 AS k;" "trying to replace with type View"
+            checkError [view] "CREATE OR REPLACE TABLE t AS SELECT 4 AS k;" "trying to replace with type Table"
+            checkError [table, "BEGIN;", "DROP TABLE t;", "ABORT;"] view "already exists"
+            checkNativeSlice
+                DuckDB
+                [view, "CREATE TABLE IF NOT EXISTS t(k INT);", "SELECT k AS answer FROM t;"]
+                "SELECT 9 AS answer;"
+                []
+                []
+            checkNativeSlice
+                DuckDB
+                [view, "CREATE OR REPLACE VIEW t AS SELECT 4 AS k;", "SELECT k AS answer FROM t;"]
+                "SELECT 4 AS answer;"
+                []
+                []
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TEMP VIEW t AS SELECT 9 AS k;"
+                , "CREATE TABLE memory.main.t AS SELECT 4 AS k;"
+                , "SELECT k AS answer FROM memory.main.t;"
+                ]
+                "SELECT 4 AS answer;"
+                [1]
+                []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"
