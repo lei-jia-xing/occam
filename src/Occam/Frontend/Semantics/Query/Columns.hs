@@ -80,10 +80,11 @@ import Occam.Frontend.Semantics.Expr (
     sqliteBooleanInput,
  )
 import Occam.Frontend.Semantics.Pure (
-    declaredColumnStorageFeatures,
     dedupPreserve,
+    explicitDuckPeerFeatures,
     isNonNullScalarLiteral,
     isUnconditionalCountExpr,
+    outerWrittenCast,
     typeNameCoreRefs,
  )
 
@@ -796,18 +797,12 @@ materializedOutputPeerFeatures ctx
                 , Set.size (Set.fromList names) == length names
                 , let exprs = [locValue (AST.selectItemExpr item) | L _ item <- AST.selectItems sc]
                 , all knownScalarOutput exprs ->
-                    [ (name, [Core.SortPeersCanDifferInResult])
+                    [ (name, features)
                     | (name, expr) <- zip names exprs
-                    , Just (style, ty) <- [outerProjectionCast expr]
-                    , style `elem` [AST.CastDoubleColon, AST.CastFunction, AST.CastTryFunction]
-                    , Core.SortPeersCanDifferInResult `elem` declaredColumnStorageFeatures ctx (Just ty)
+                    , let features = explicitDuckPeerFeatures ctx expr
+                    , not (null features)
                     ]
             _ -> []
-
-outerProjectionCast :: AST.Expr -> Maybe (AST.CastStyle, AST.TypeName)
-outerProjectionCast (AST.ExprParen (L _ expr)) = outerProjectionCast expr
-outerProjectionCast (AST.ExprCast style _ (L _ ty)) = Just (style, ty)
-outerProjectionCast _ = Nothing
 
 {- | Preserve storage type candidates from explicit outer casts and
 direct projections of physical inputs. With several inputs, only a unique
@@ -849,7 +844,7 @@ queryTypeProjection ctx
                     AST.QueryBodyTable (L _ name) _
                         | direct -> [(True, map Core.QueryWholeColumnTypes (maybeToList (relationRef ctx name)))]
                     _ -> []
-        outputCast = maybe [] (map Core.QueryCastType . typeNameCoreRefs ctx . snd) . outerProjectionCast
+        outputCast = maybe [] (map Core.QueryCastType . typeNameCoreRefs ctx . snd) . outerWrittenCast
         outputColumns sc =
             fromMaybe (qualifiedOutput sc) $ do
                 AST.FromClause [L _ tr] <- AST.selectFrom sc

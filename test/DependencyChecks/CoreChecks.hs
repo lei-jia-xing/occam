@@ -1278,6 +1278,29 @@ checks =
             ["CREATE TABLE snap(a INT);", "INSERT INTO snap VALUES(17);"]
             "CREATE TABLE IF NOT EXISTS snap AS SELECT a FROM t;"
             False
+    , testCase "DuckDB generated columns with explicit outer casts expose comparison peers" $ do
+        let check raw generated values queries retain = do
+                let setup =
+                        [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,raw " <> raw <> ",a " <> generated <> ",spare INT);"
+                        , "INSERT INTO t(k,g,raw,spare) VALUES(1,0," <> fst values <> ",0),(2,0," <> snd values <> ",0);"
+                        , "UPDATE t SET k=20 WHERE k=1;"
+                        , "UPDATE t SET spare=42 WHERE k<0;"
+                        ]
+                    stmts = setup ++ queries
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show (raw, generated, queries)) retain (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            signedZero = ("'0.0'", "'-0.0'")
+            page = ["CREATE VIEW v AS SELECT a FROM t ORDER BY g,a LIMIT 1;", "SELECT CAST(a AS VARCHAR) FROM v;"]
+        check "FLOAT" "AS (CAST(raw AS FLOAT))" signedZero page True
+        check "FLOAT" "GENERATED ALWAYS AS ((raw::FLOAT))" signedZero ["SELECT DISTINCT a FROM t;"] True
+        check "FLOAT" "AS (TRY_CAST(raw AS FLOAT))" signedZero ["SELECT MIN(a) FROM t;"] True
+        check "INTERVAL" "AS (CAST(raw AS INTERVAL))" ("INTERVAL '1 month'", "INTERVAL '30 days'") page True
+        check "FLOAT" "INT GENERATED ALWAYS AS (CAST(raw AS FLOAT))" signedZero page False
+        check "FLOAT" "AS (CAST(raw AS INT))" signedZero page False
+        check "FLOAT" "AS (CAST(raw AS FLOAT))" signedZero ["SELECT COUNT(DISTINCT a) FROM t;"] False
     , testCase "DuckDB CTAS can prove comparison peers from explicit outer casts" $ do
         let create expr =
                 "CREATE TABLE t AS SELECT 0 AS k,0 AS g," <> expr <> " AS a,0 AS spare WHERE FALSE;"
