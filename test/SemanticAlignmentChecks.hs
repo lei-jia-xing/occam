@@ -8002,7 +8002,7 @@ mysqlSemanticTests srv =
             renFacts <- singleUnitFacts parsedRen 6
             assertBool
                 "MySQL RENAME TABLE emits RenamePermanentRelation"
-                (any (\case RenameOp RenamePermanentRelation {} -> True; _ -> False) (factOps renFacts))
+                (any (\case RenameOp _ RenamePermanentRelation {} -> True; _ -> False) (factOps renFacts))
             assertBool "retains permanent r1 DDL" (IntSet.member 1 depsRen)
             assertBool "retains permanent r1 INSERT" (IntSet.member 2 depsRen)
             assertBool "excludes temporary r1 DDL" (not (IntSet.member 3 depsRen))
@@ -8123,7 +8123,7 @@ mariadbSemanticTests srv =
             renFacts <- singleUnitFacts parsed 6
             assertBool
                 "MariaDB RENAME TABLE emits RenameRelation (not RenamePermanentRelation)"
-                (any (\case RenameOp RenameRelation {} -> True; _ -> False) (factOps renFacts))
+                (any (\case RenameOp _ RenameRelation {} -> True; _ -> False) (factOps renFacts))
             assertBool "retains temporary r1 DDL" (IntSet.member 3 deps)
             assertBool "retains temporary r1 INSERT" (IntSet.member 4 deps)
             assertBool "excludes permanent r1 DDL" (not (IntSet.member 1 deps))

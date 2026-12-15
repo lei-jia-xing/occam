@@ -211,7 +211,7 @@ buildScope asm define defineUnit = case buildChain asm define defineUnit of
             Core.AlterTableOp alt
                 | Core.nameRefName (Core.alterTableTarget alt) `elem` chain ->
                     Foldable.foldl' (flip (foldGenerationChange chain implicit)) acc (Core.alterTableChanges alt)
-            Core.RenameOp (Core.RenameColumnOp tbl fromCol toCol _)
+            Core.RenameOp _ (Core.RenameColumnOp tbl fromCol toCol _)
                 | Core.nameRefName tbl `elem` chain ->
                     acc {fsTouched = Set.insert fromCol (Set.insert toCol (fsTouched acc))}
             _ -> acc

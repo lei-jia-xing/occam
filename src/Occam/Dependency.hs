@@ -352,7 +352,7 @@ processOp scan sid op =
         AttachInheritOp link -> processAttachInherit sid link
         DetachInheritOp link -> processDetachInherit sid link
         DropCatalogOp dropOp -> processDrop scan sid dropOp
-        RenameOp renameOp -> modify' (\eval -> processRename scan sid eval renameOp)
+        RenameOp requirement renameOp -> modify' (\eval -> processRename scan sid eval requirement renameOp)
         RefreshCatalogOp refresh -> processRefresh sid refresh
 
 -- ----------------------------------------------------------------------------

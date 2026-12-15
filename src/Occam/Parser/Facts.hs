@@ -196,7 +196,7 @@ opDdl (AlterTableOp a) =
 opDdl (AttachPartitionOp l) = [ddlOpJson "attach-partition" (nameText (nameRefName (linkChild l)))]
 opDdl (DetachPartitionOp l) = [ddlOpJson "detach-partition" (nameText (nameRefName (linkChild l)))]
 opDdl (DropCatalogOp d) = map (dropObjectJson (dropMode d) (dropImplicitDelete d)) (dropObjects d)
-opDdl (RenameOp r) = [renameJson r]
+opDdl (RenameOp _ r) = [renameJson r]
 opDdl (WriteSequenceOp s) = [ddlOpJson "sequence-write" (nameText (nameRefName (sequenceWriteTarget s)))]
 opDdl _ = []
 
