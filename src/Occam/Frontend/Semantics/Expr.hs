@@ -194,16 +194,18 @@ isLocalAggregateCall ctx call
         dialect = ctxDialect ctx
 
 {- | Raw inputs of local single-argument extrema can be observed in
-the selected value, even without a separate bare output column.
+the selected value. Windows can choose the same kind of representative
+without collapsing the input or choosing a separate bare output column.
 -}
 localExtremumArguments :: AnalysisContext -> AST.Expr -> [AST.Expr]
 localExtremumArguments ctx expr = go expr []
     where
         go e acc = foldLocalExprChildren go e (maybe acc (: acc) (argument e))
         argument (AST.ExprCall (L _ call))
-            | isLocalAggregateCall ctx call
-            , L _ (AST.Name [L _ name]) <- AST.functionName call
-            , Core.identText (canonicalIdent ctx IdentOther name) `elem` ["min", "max"] =
+            | L _ (AST.Name [L _ name]) <- AST.functionName call
+            , Core.identText (canonicalIdent ctx IdentOther name) `elem` ["min", "max"]
+            , ctxPureTableEnabled ctx
+            , isAggregateBuiltin (ctxDialect ctx) Nothing (AST.namePartQuoted name, unquoteNamePart name) =
                 singleExpressionArgument call
         argument _ = Nothing
 
