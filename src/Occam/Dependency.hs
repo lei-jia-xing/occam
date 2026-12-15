@@ -329,7 +329,7 @@ processOp scan sid op =
         DefineTableOp definition -> processDefineTable scan sid definition
         DefineViewOp definition -> processDefineView sid definition
         DefineIndexOp definition -> processDefineIndex sid definition
-        DefineTriggerOp definition -> processDefineTrigger sid definition
+        DefineTriggerOp definition -> processDefineTrigger scan sid definition
         DefineSequenceOp definition -> processDefineSequence sid definition
         DefineTypeOp definition -> processDefineType sid definition
         DefineDomainOp definition -> processDefineDomain sid definition

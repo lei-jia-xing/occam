@@ -113,6 +113,7 @@ import Occam.Dependency.Query (
     domainStateDeps,
     duckDBHasBoundForeignKeyChild,
     duckDBReleaseSurvivesCatalogChanges,
+    exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
     indexCreationDeps,
@@ -133,6 +134,7 @@ import Occam.Dependency.Query (
     releaseRelationObjectNames,
     schemaPrefixDeps,
     sequenceAccessDeps,
+    sqliteExactRelationSlotHasIndex,
     statsStateDeps,
     typeDomainDeps,
     typeNameDeps,
@@ -1343,14 +1345,17 @@ scopeTrigger session catalog def
                     }
 
 -- | Install a trigger and record dependencies from its target, conditions, and body.
-processDefineTrigger :: StatementId -> TriggerDef -> State Eval ()
-processDefineTrigger sid rawDefinition = do
+processDefineTrigger :: ScanState -> StatementId -> TriggerDef -> State Eval ()
+processDefineTrigger scan sid rawDefinition = do
     initial <- get
     let session = evalSession initial
         catalog = evalCatalog initial
         definition = scopeTrigger session catalog rawDefinition
         triggerKeys = resolveTriggerKeys session catalog (triggerRef definition)
         tableKeys = resolveRelationKeys session catalog (triggerTable definition)
+        -- Use the written owner for this proof. The stored binding may
+        -- otherwise have qualified a bare name that could find a namesake.
+        writtenOwner = triggerTable rawDefinition
         tableDeps =
             Set.unions
                 [ relationAllDeps session catalog tableKey
@@ -1380,11 +1385,36 @@ processDefineTrigger sid rawDefinition = do
         -- SQLite resolves the ON relation before testing whether the
         -- trigger name already exists. A fallback key is not an owner.
         _
+            | sessDefaultRelationSchema session == Just SQLiteMain
+            , exactReleasedRelationStillVacant scan sid session catalog writtenOwner
+                || sqliteExactRelationSlotHasIndex session catalog writtenOwner ->
+                modify'
+                    ( addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownTriggerBarrier
+                            (Just "SQLite CREATE TRIGGER has a known missing owner")
+                        )
+                    )
             | triggerCreateMode definition == SkipNamedTrigger
             , unresolvedSqliteOwner session catalog tableKeys ->
                 modify'
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownTriggerBarrier (Just "unresolved SQLite trigger owner"))
+                    )
+            | sessDefaultRelationSchema session == Just SQLiteMain
+            , triggerCreateMode definition == NewTrigger
+            , [owner] <- tableKeys
+            , isJust (lookupRelation catalog owner >>= relDefinition)
+            , [key@(NamedTriggerKey (Name [_, _]))] <- triggerKeys
+            , isJust (Map.lookup key (catalogTriggers catalog) >>= triggerDefinition) ->
+                modify'
+                    ( addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownTriggerBarrier
+                            (Just "SQLite CREATE TRIGGER name is already occupied")
+                        )
                     )
         _ -> do
             modify' $ \eval ->

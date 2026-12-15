@@ -2793,6 +2793,34 @@ checks =
             , "ALTER TABLE temp.t RENAME TO moved;"
             ]
             False
+    , testCase "SQLite CREATE TRIGGER preserves a missing exact owner or an occupied trigger name" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root keeps a rejected CREATE TRIGGER" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            mainTable = "CREATE TABLE main.t(k INT);"
+            tempTable = "CREATE TABLE temp.t(k INT);"
+            dropIt = "DROP TABLE main.t;"
+            trig = "CREATE TRIGGER q AFTER INSERT ON main.t BEGIN SELECT new.k; END;"
+            conditional = "CREATE TRIGGER IF NOT EXISTS q AFTER INSERT ON main.t BEGIN SELECT new.k; END;"
+        check [mainTable, dropIt, "SELECT 1 WHERE false;", trig] True
+        check ["CREATE TABLE main.u(k INT);", "CREATE INDEX main.t ON u(k);", tempTable, trig] True
+        check [mainTable, "BEGIN;", dropIt, "ROLLBACK;", trig] False
+        check [mainTable, trig, trig] True
+        check [mainTable, trig, conditional] False
+        check
+            [ mainTable
+            , trig
+            , "CREATE TABLE main.u(k INT);"
+            , "CREATE TRIGGER q AFTER INSERT ON main.u BEGIN SELECT new.k; END;"
+            ]
+            True
+        check
+            [mainTable, trig, tempTable, "CREATE TRIGGER q AFTER INSERT ON temp.t BEGIN SELECT new.k; END;"]
+            False
+        check [mainTable, trig, "DROP TRIGGER main.q;", trig] False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"
