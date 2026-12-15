@@ -355,7 +355,11 @@ visitorWholeRows st = recorded ++ compositeValueRows st ++ grouped ++ unresolved
 
 -- | Convert visited physical relations into 'Core.ReadFact's.
 visitorReads :: VisitorState -> [ByteSpan] -> Core.ReadMode -> [Core.ReadFact]
-visitorReads st excluded mode =
+visitorReads = visitorReadsKeepingViewColumns False
+
+visitorReadsKeepingViewColumns ::
+    Bool -> VisitorState -> [ByteSpan] -> Core.ReadMode -> [Core.ReadFact]
+visitorReadsKeepingViewColumns keepSqliteViewColumns st excluded mode =
     [ Core.ReadFact ref readMode cols (relOnly usage)
     | (ref, usage) <- visitorRelations st excluded
     , let readMode = readModeFor usage
@@ -363,22 +367,23 @@ visitorReads st excluded mode =
             if mode `elem` [Core.ReadRowCount, Core.ReadRowExistence] || readsWholeHistory readMode
                 then []
                 else relationColumns ref usage columns wholeRows (vsAliases st)
-    , -- An explicit locator alongside * still observes row history. Keep
-    -- the whole-row fact as well; the two are not interchangeable.
+    , -- A star does not erase written column references. Retain these
+    -- separately for SQLite view validation, and keep explicit history
+    -- locators for ordinary reads. The whole-row fact still applies.
     cols <-
         inputs
-            : [ [col]
-              | readMode == Core.ReadData
-              , null inputs
-              , let explicit = relationColumns ref usage columns [] (vsAliases st)
-              , col <- locators
-              , col `elem` explicit
-              ]
+            : ( if readMode == Core.ReadData && null inputs
+                    then extraColumns (relationColumns ref usage columns [] (vsAliases st))
+                    else []
+              )
     ]
     where
         wholeRows = visitorWholeRows st
         columns = visitorColumnReads st
         readModeFor = inputReadMode st mode
+        extraColumns explicit
+            | keepSqliteViewColumns, ctxDialect (vsContext st) == SQLite = [explicit | not (null explicit)]
+            | otherwise = [[col] | col <- locators, col `elem` explicit]
         locators = case ctxDialect (vsContext st) of
             PostgreSQL -> Core.Ident "ctid" : Core.postgresHistoryColumns
             DuckDB -> [Core.Ident "rowid"]
@@ -397,7 +402,7 @@ visitorViewSources st excluded =
                ]
         then r
         else r {Core.readMode = Core.ReadSchema}
-    | r <- visitorReads st excluded Core.ReadData
+    | r <- visitorReadsKeepingViewColumns True st excluded Core.ReadData
     ]
 
 {- | Include a marked input's derived reads and the bodies of its

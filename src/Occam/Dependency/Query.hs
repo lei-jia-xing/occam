@@ -46,6 +46,7 @@ module Occam.Dependency.Query (
     relationAndAncestors,
     viewSourceRequirements,
     viewSourceRequirementsIn,
+    viewNamedSourceColumns,
     recordViewBindingReleases,
     fieldReadDeps,
     viewSourcesBound,
@@ -910,6 +911,21 @@ viewSourceRequirements ::
     Maybe (Set Ident) ->
     Map.Map RelationKey (Maybe (Set Ident))
 viewSourceRequirements = viewSourceRequirementsIn Nothing
+
+{- | Written column references survive a simultaneous whole-row read.
+They are evidence of validation prerequisites, not precise projection lineage.
+-}
+viewNamedSourceColumns ::
+    SessionState -> Catalog -> RelationKey -> RelationState -> Map.Map RelationKey (Set Ident)
+viewNamedSourceColumns session catalog key view =
+    Map.fromListWith
+        Set.union
+        [ (source, Set.fromList columns)
+        | readFact <- relSourceReads view
+        , let columns = readColumns readFact
+        , not (null columns)
+        , source <- storedViewSourceKeys session catalog key view (readSource readFact)
+        ]
 
 {- | Record the old bindings that a view removal or replacement may have
 released. A whole relation is released only when the new definition no

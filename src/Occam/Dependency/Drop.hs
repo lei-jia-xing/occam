@@ -91,6 +91,7 @@ import Occam.Dependency.Query (
     typeShadowDeps,
     typeStateAllDeps,
     typeStateDeps,
+    viewNamedSourceColumns,
     viewSourceRequirements,
     viewSourcesBound,
  )
@@ -440,7 +441,7 @@ recordDroppedViewBindings sid before eval
                     (recordViewTypeReleases sid session relation catalog)
             | sqliteColumns
             , relKind relation == ViewRelation =
-                Map.foldlWithKey' releaseColumns catalog (Map.mapMaybe id requirements)
+                Map.foldlWithKey' releaseColumns catalog (viewNamedSourceColumns session before key relation)
             | otherwise = catalog
             where
                 requirements = viewSourceRequirements session before key relation Nothing

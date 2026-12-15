@@ -631,11 +631,17 @@ checks =
         main "CREATE VIEW v AS SELECT a AS q FROM t;" "q" "main.t" False
         main "CREATE VIEW v AS SELECT COUNT(*) AS q FROM t;" "q" "main.t" False
         main "CREATE VIEW v AS SELECT * FROM t;" "a" "main.t" False
+        main "CREATE VIEW v AS SELECT * FROM t WHERE b>0;" "a" "main.t" True
+        main "CREATE VIEW v AS SELECT *,b AS q FROM t;" "q" "main.t" True
+        main "CREATE VIEW v AS SELECT src.* FROM t AS src ORDER BY src.b;" "a" "main.t" True
+        main "CREATE VIEW v AS SELECT * FROM t WHERE a>0;" "a" "main.t" False
         main "CREATE VIEW v AS WITH t(b) AS (VALUES(11)) SELECT b AS q FROM t;" "q" "main.t" False
         withShadow "CREATE VIEW v AS SELECT b AS q FROM t;" "q" "main.t" True
         withShadow "CREATE TEMP VIEW v AS SELECT b AS q FROM main.t;" "q" "main.t" True
         withShadow "CREATE TEMP VIEW v AS SELECT b AS q FROM t;" "q" "main.t" False
         withShadow "CREATE TEMP VIEW v AS SELECT b AS q FROM t;" "q" "temp.t" True
+        withShadow "CREATE TEMP VIEW v AS SELECT * FROM t WHERE b>0;" "a" "temp.t" True
+        withShadow "CREATE TEMP VIEW v AS SELECT * FROM t WHERE b>0;" "a" "main.t" False
     , testCase "DuckDB schema changes retain index releases on their own table" $ do
         let check unique key alteration target expected = do
                 graph <-
