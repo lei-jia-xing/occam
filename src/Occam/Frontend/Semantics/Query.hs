@@ -906,12 +906,24 @@ selectScanOrderInputs ctx query =
                         AST.FromClause [L _ tr] <- AST.selectFrom sc
                         guard (null (AST.tableRefJoins tr) && isPlainTableRef tr)
                         source <- tableFactorSource ctx tr
-                        let aliases = Set.fromList (mapMaybe writtenAlias (AST.selectItems sc))
+                        let aliases =
+                                Map.fromListWith
+                                    (++)
+                                    [ ( alias
+                                      ,
+                                          [ rawValueColumnName dialect (locValue (AST.selectItemExpr item))
+                                                >>= sourceColumnIdentifier ctx source
+                                          ]
+                                      )
+                                    | located <- AST.selectItems sc
+                                    , Just alias <- [writtenAlias located]
+                                    , let item = locValue located
+                                    ]
                             -- An output alias can be shadowed by an input
                             -- column. It does not make HAVING row-invariant.
                             having = locValue <$> AST.selectHaving sc
                         keys <-
-                            Set.fromList
+                            Set.fromList . mapMaybe id
                                 <$> traverse (\item -> singleGroupExpr (locValue item) >>= groupKey source aliases outputs) items
                         let observes name = maybe False (`Set.notMember` keys) (sourceColumnIdentifier ctx source name)
                         pure (hasSQLiteBareGroupedRow ctx observes outputs having)
@@ -920,13 +932,19 @@ selectScanOrderInputs ctx query =
                         <$> AST.selectItemAlias (locValue item)
                 groupKey source aliases outputs key
                     | Just pos <- simpleProjectionOrdinal dialect key =
-                        projectionAt outputs pos >>= rawColumnName >>= sourceColumnIdentifier ctx source
+                        Just <$> (projectionAt outputs pos >>= rawColumnName >>= sourceColumnIdentifier ctx source)
                     | otherwise = do
                         raw@(AST.Name parts) <- rawColumnName key
-                        case parts of
+                        column <- sourceColumnIdentifier ctx source raw
+                        -- A bare key can name either the input or an
+                        -- output alias. It proves no raw column unless
+                        -- those interpretations read the same column.
+                        pure $ case parts of
                             [L _ part]
-                                | Set.member (canonicalIdent ctx IdentColumn part) aliases -> Nothing
-                            _ -> sourceColumnIdentifier ctx source raw
+                                | Just projections <- Map.lookup (canonicalIdent ctx IdentColumn part) aliases
+                                , any (/= Just column) projections ->
+                                    Nothing
+                            _ -> Just column
                 bareAggregate sc outputs =
                     dialect == SQLite
                         && isNothing (AST.selectGrouping sc)

@@ -690,7 +690,11 @@ checks =
         check ["SELECT x.g,COUNT(a) FROM t x GROUP BY g ORDER BY x.g;"] False
         check ["SELECT g,COUNT(a) FROM t x GROUP BY x.g ORDER BY g;"] False
         check ["SELECT g,a,COUNT(*) FROM t GROUP BY g,a ORDER BY g,a;"] False
-        check ["SELECT g AS x,COUNT(a) FROM t GROUP BY x ORDER BY x;"] False
+        check ["SELECT g AS x,COUNT(a) FROM t GROUP BY x ORDER BY x;"] True
+        check ["SELECT g AS x,a,COUNT(*) FROM t GROUP BY x;"] True
+        check ["SELECT g AS g,a,COUNT(*) FROM t GROUP BY g;"] True
+        check ["SELECT g AS g,COUNT(a) FROM t GROUP BY g;"] False
+        check ["SELECT g AS x,COUNT(a) FROM t GROUP BY g,x;"] False
         check ["SELECT g,COUNT(*) AS n FROM t GROUP BY g HAVING a='aa' ORDER BY g;"] True
         check ["SELECT g,COUNT(*) AS a FROM t GROUP BY g HAVING t.a='aa' ORDER BY g;"] True
         check ["SELECT g,COUNT(*) AS n FROM t GROUP BY g HAVING n>1 AND a='aa' ORDER BY g;"] True

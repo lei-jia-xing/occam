@@ -110,7 +110,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   chosen, including queries without an aggregate call. An output alias
   does not prove that a bare HAVING name is not an input column. This
   rule does not add a scan-order read for references to the modeled keys
-  or for aggregate arguments.
+  or for aggregate arguments. When a bare grouping key can name a
+  different projection, it does not prove that a raw column is a key;
+  other written keys and aliases of the same raw column still count.
 - **Collated compound representatives**: examine a written non-binary
   collation across corresponding positions in two fixed SELECT
   projections of a set operation. SQLite takes the written left
