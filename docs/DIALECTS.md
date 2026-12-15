@@ -82,7 +82,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   collectors and supported DuckDB first/last or arg-min/arg-max selectors
   can expose the input sequence. DuckDB's NULLS LAST arg selectors,
   approximate top-k and reservoir quantile can do so as well, including
-  single-threaded execution. DuckDB MODE can select between values tied
+  single-threaded execution. APPROX_QUANTILE can also accumulate a
+  different summary in a different order, even for distinct inputs.
+  DuckDB MODE can select between values tied
   in frequency, except when a window frame proves there is at most one
   candidate. A sort inside the aggregate can leave
   peers, and a sort on the result does not order the aggregate input.

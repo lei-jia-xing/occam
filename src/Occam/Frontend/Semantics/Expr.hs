@@ -316,10 +316,17 @@ hasInputOrderObservingCall ctx windows = go
                     -- Even compensated accumulation can hit an
                     -- intermediate overflow or round differently.
                     arithmetic = varyingArguments && fn `elem` arithmeticAggregates
+                    distributionInputVaries = case fn of
+                        "mode" -> varyingArguments
+                        "approx_quantile" -> case AST.functionArgs call of
+                            value@(L _ (AST.FunctionArgExpr {})) : _ -> not (constantArg value)
+                            _ -> False
+                        _ -> False
                     selectsInOrder =
                         dialect == DuckDB
-                            && varyingArguments
-                            && (fn `elem` duckOrderedSelections || (fn == "mode" && modeCanTie window))
+                            && ( (varyingArguments && fn `elem` duckOrderedSelections)
+                                    || (distributionInputVaries && windowCanAccumulate window)
+                               )
                     readsSequence = (fn `elem` sequenceAggregates && (over || varyingArguments)) || selectsInOrder || arithmetic
                     collatedExtremum = fn `elem` ["min", "max"] && maybe False observesCollatedValue (singleExpressionArgument call)
                  in (over && fn `elem` positionalWindows && isWindowBuiltin dialect Nothing part)
@@ -368,10 +375,10 @@ hasInputOrderObservingCall ctx windows = go
         positionalWindows = ["first_value", "lag", "last_value", "lead", "nth_value", "ntile", "row_number"]
         duckOrderedSelections =
             ["approx_top_k", "arg_max_nulls_last", "arg_min_nulls_last", "reservoir_quantile"]
-        -- The mode can select among values tied in frequency. A known
-        -- single-row frame cannot tie; a displaced frame is still
-        -- covered by the separate position check below.
-        modeCanTie window = case window >>= localWindowSpec ctx windows of
+        -- MODE needs multiple values for a frequency tie; an approximate
+        -- quantile needs multiple values for order-sensitive accumulation.
+        -- A displaced single-row frame is still covered by the position check.
+        windowCanAccumulate window = case window >>= localWindowSpec ctx windows of
             Just spec -> not (singleRowFrame spec)
             Nothing -> True
         sequenceAggregates =
