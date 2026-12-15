@@ -1444,6 +1444,41 @@ checks =
             False
         check [partial, "DROP TABLE t;", tab] cut False
         check [plain, "CREATE INDEX IF NOT EXISTS ix ON t(a);"] cut True
+    , testCase "SQLite DROP COLUMN preserves a surviving generated column's native error" $ do
+        let check setup alter raises = do
+                let stmts = setup ++ [alter, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    mutation = StatementId (length stmts - 1)
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                assertEqual (show (setup, alter)) raises (graphHasGlobalBarrier graph)
+                when raises $
+                    assertBool "keep the rejected alteration" $
+                        has mutation (backwardSlice root graph)
+            generated = "CREATE TABLE t(a INT,b INT AS (a+1),keep INT);"
+            dropInput = "ALTER TABLE t DROP COLUMN a;"
+        check [generated] dropInput True
+        check ["CREATE TABLE t(a INT,b INT GENERATED ALWAYS AS (a+1) STORED,keep INT);"] dropInput True
+        check ["CREATE TABLE t(a INT,b TEXT AS (\"a\"),keep INT);"] dropInput True
+        check ["CREATE TABLE t(a INT,b TEXT AS ('a'),keep INT);"] dropInput False
+        check
+            ["CREATE TABLE t(a INT,b INT AS (a+1),c INT AS (b+1),keep INT);"]
+            "ALTER TABLE t DROP COLUMN b;"
+            True
+        check [generated] "ALTER TABLE t DROP COLUMN b;" False
+        check [generated, "ALTER TABLE t DROP COLUMN b;"] dropInput False
+        check [generated, "BEGIN;", "ALTER TABLE t DROP COLUMN b;", "ROLLBACK;"] dropInput True
+        check [generated, "ALTER TABLE t RENAME COLUMN a TO moved;"] "ALTER TABLE t DROP COLUMN moved;" True
+        check
+            [generated, "ALTER TABLE t RENAME COLUMN a TO moved;", "ALTER TABLE t ADD COLUMN a INT;"]
+            dropInput
+            False
+        check
+            ["CREATE TABLE t(a INT,keep INT);", "ALTER TABLE t ADD COLUMN b INT AS (a+1) VIRTUAL;"]
+            dropInput
+            True
+        check [generated, "CREATE TEMP TABLE t(a INT,keep INT);"] dropInput False
+        check [generated, "CREATE TEMP TABLE t(a INT,keep INT);"] "ALTER TABLE main.t DROP COLUMN a;" True
+        check [generated, "DROP TABLE t;", "CREATE TABLE t(a INT,keep INT);"] dropInput False
     , testCase "SQLite, DuckDB and PostgreSQL preserve a known duplicate ADD COLUMN error" $ do
         let check dialect setup alter throws = do
                 let script = setup ++ [alter, "SELECT 42;"]
