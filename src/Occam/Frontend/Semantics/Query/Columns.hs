@@ -262,11 +262,15 @@ The parser's WITH bindings still belong to the original visited scope.
 -}
 bareResultQueryTail :: AST.Query -> Bool
 bareResultQueryTail query =
-    isNothing (AST.queryOrderBy query)
+    ordinaryResultQueryTail query
+        && isNothing (AST.queryOrderBy query)
         && isNothing (AST.queryLimit query)
-        && isNothing (AST.queryLimitBy query)
         && isNothing (AST.queryOffset query)
         && isNothing (AST.queryFetch query)
+
+ordinaryResultQueryTail :: AST.Query -> Bool
+ordinaryResultQueryTail query =
+    isNothing (AST.queryLimitBy query)
         && null (AST.queryFor query)
         && isNothing (AST.querySettings query)
         && isNothing (AST.queryFormat query)
@@ -323,9 +327,11 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
         collect observes (L _ (AST.QueryBodySet op quantifier left right))
             | Just observesRight <- rightInputOrder op quantifier =
                 (++) <$> collect observes left <*> collect (observes && observesRight) right
+        -- An arm's own sort/page changes its rows, not its output slots.
+        -- Its page is analyzed separately by the ordinary query visitor.
         collect observes (L _ (AST.QueryBodyParen (L _ inner)))
             | ctxDialect ctx == DuckDB
-            , bareResultQueryTail inner =
+            , ordinaryResultQueryTail inner =
                 collect observes (AST.queryBody inner)
         collect observes (L _ (AST.QueryBodySelect sc)) = arm observes sc
         collect observes (L _ (AST.QueryBodyFrom sc))
