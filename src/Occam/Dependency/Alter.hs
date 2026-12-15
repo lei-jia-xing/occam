@@ -147,6 +147,7 @@ import Occam.Dependency.State (
     newRelation,
     recordExternalInputs,
     setColumnStorageFeatures,
+    sqliteDeclaredColumns,
  )
 
 -- Constraint columns
@@ -318,11 +319,11 @@ sqliteColumnAlterFailure session catalog key changes
                 , any tableKeyConstraint (columnAdditionConstraints addition) ->
                     Just "SQLite ADD COLUMN cannot introduce a primary or unique key"
             [DropColumn column _]
-                | completeColumns owner
-                , Set.notMember column (relColumns owner) ->
+                | Just columns <- sqliteDeclaredColumns owner
+                , Set.notMember column columns ->
                     Just "SQLite DROP COLUMN names no declared column"
-                | completeColumns owner
-                , let ordinary = Set.difference (relColumns owner) (Map.keysSet (relGeneratedInputs owner))
+                | Just columns <- sqliteDeclaredColumns owner
+                , let ordinary = Set.difference columns (Map.keysSet (relGeneratedInputs owner))
                 , ordinary == Set.singleton column ->
                     Just "SQLite DROP COLUMN cannot remove the last ordinary column"
                 | Set.member column (relColumns owner)
@@ -337,9 +338,6 @@ sqliteColumnAlterFailure session catalog key changes
             _ -> Nothing
     | otherwise = Nothing
     where
-        completeColumns owner
-            | Just _ <- relSqliteStorage owner = not (relFromQuery owner)
-            | otherwise = False
         usesColumn column constraintKey =
             case Map.lookup constraintKey (catalogConstraints catalog) of
                 Just state

@@ -40,6 +40,7 @@ module Occam.Dependency.State (
     newRelation,
     setColumnStorageFeatures,
     columnsWithStorageFeature,
+    sqliteDeclaredColumns,
     -- Session and transaction state
     SessionState (..),
     sessionFromInit,

@@ -422,6 +422,22 @@ nativeSliceChecks =
                     assertBool "retain the rejected DROP" (Set.member (StatementId (length input - 1)) retained)
                     checkSQLiteError diagnostic (BSC.unlines input)
                     checkSQLiteError diagnostic (render retained)
+        , testCase "SQLite preserves native RENAME COLUMN errors from declarations and views" $
+            forM_
+                [ (["CREATE TABLE t(a INT,b INT);"], "missing TO c", "no such column")
+                , (["CREATE TABLE t(a INT,b INT);"], "a TO b", "duplicate column name")
+                ,
+                    ( ["CREATE TABLE source(a INT);", "CREATE VIEW t AS SELECT a FROM source;"]
+                    , "a TO b"
+                    , "cannot rename columns of view"
+                    )
+                ]
+                \(setup, columns, diagnostic) -> do
+                    let input = setup ++ ["ALTER TABLE t RENAME COLUMN " <> columns <> ";", "SELECT 42;"]
+                    (retained, render) <- nativeSlice SQLite input
+                    assertBool "retain the rejected rename" (Set.member (StatementId (length input - 1)) retained)
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (render retained)
         , testCase "SQLite duplicate ADD COLUMN rejects the original and its raw slice" $
             checkDuplicateColumnError SQLite "duplicate column name: k"
         , sqliteForeignKeyBoundaryChecks
