@@ -5,6 +5,7 @@ module Occam.Frontend.Semantics.Expr (
     hasSQLiteRepresentativeExtremum,
     hasSQLiteBareAggregateRow,
     hasSQLiteBareGroupedRow,
+    hasLocalAggregateExpr,
     exprWindowRefs,
     hasInputOrderObservingCall,
     hasUnknownSQLiteKeyCollation,
@@ -160,19 +161,29 @@ hasSQLiteBareRepresentative ctx grouped observes observeStars exprs having =
     where
         visit _ flags@(True, True) = flags
         visit (AST.ExprCall (L _ call)) (_, bare)
-            | isLocalAggregate call = (True, bare)
+            | isLocalAggregateCall ctx call = (True, bare)
         visit (AST.ExprColumn (L _ name)) (aggregate, bare) = (aggregate, bare || observes name)
         visit AST.ExprStar (aggregate, bare) = (aggregate, bare || observeStars)
         visit AST.ExprQualifiedStar {} (aggregate, bare) = (aggregate, bare || observeStars)
         visit expr flags = foldLocalExprChildren visit expr flags
 
-        isLocalAggregate call
-            | Nothing <- AST.functionOver call
-            , L _ (AST.Name [L _ name]) <- AST.functionName call
-            , ctxPureTableEnabled ctx
-            , isAggregateBuiltin SQLite Nothing (AST.namePartQuoted name, unquoteNamePart name) =
-                not (isSQLiteExtremumName ctx name) || isSQLiteAggregateExtremum ctx call
-            | otherwise = False
+-- | An unwindowed aggregate can collapse the local input to one row.
+hasLocalAggregateExpr :: AnalysisContext -> AST.Expr -> Bool
+hasLocalAggregateExpr ctx = go
+    where
+        go (AST.ExprCall (L _ call)) | isLocalAggregateCall ctx call = True
+        go expr = foldLocalExprChildren (\child found -> found || go child) expr False
+
+isLocalAggregateCall :: AnalysisContext -> AST.FunctionCall -> Bool
+isLocalAggregateCall ctx call
+    | Nothing <- AST.functionOver call
+    , L _ (AST.Name [L _ name]) <- AST.functionName call
+    , ctxPureTableEnabled ctx
+    , isAggregateBuiltin dialect Nothing (AST.namePartQuoted name, unquoteNamePart name) =
+        dialect /= SQLite || not (isSQLiteExtremumName ctx name) || isSQLiteAggregateExtremum ctx call
+    | otherwise = False
+    where
+        dialect = ctxDialect ctx
 
 -- | Windows evaluated in this expression's SELECT, not subqueries.
 exprWindowRefs :: AST.Expr -> [AST.WindowRef]
