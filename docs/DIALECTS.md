@@ -116,10 +116,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   choose which left values survive even though they track multiplicity.
   UNION ALL keeps every value. Multiple positions are paired only
   for direct columns and scalar literals, not expanding projections.
-  DuckDB UNION BY NAME instead pairs common known, unique output names;
-  it does not infer a comparison at a NULL-padded position.
-  DuckDB FROM-first SELECT and parentheses without CTEs, ordering
-  or paging are included.
+  DuckDB UNION BY NAME pairs known, unique output names and pads a
+  missing position with NULL. A bare right NULL can use the written
+  left collation when unmatched values are deduplicated (distinct
+  UNION or EXCEPT), not when INTERSECT only matches NULL or ALL keeps
+  unmatched copies. DuckDB FROM-first SELECT and parentheses without
+  CTEs, ordering or paging are included.
 - **Input history through CTEs**: when a read requires input history,
   follow the actual lexical CTE bindings to the query bodies visited in
   the same analysis. Preserve the conservative all-input fallback when a

@@ -933,10 +933,11 @@ selectScanOrderInputs ctx query =
             | quantifier /= AST.SetAll
                 || (dialect == DuckDB && op `elem` [AST.SetIntersect, AST.SetExcept])
             , Just pairs <- pairedSetValues op left right =
-                let tied =
+                let deduplicatesUnmatched = quantifier /= AST.SetAll && op /= AST.SetIntersect
+                    tied =
                         [ (leftExpr, rightExpr)
                         | (leftExpr, rightExpr) <- pairs
-                        , Just collation <- [setComparisonCollation leftExpr rightExpr]
+                        , Just collation <- [setComparisonCollation deduplicatesUnmatched leftExpr rightExpr]
                         , not (isBinaryTextCollation ctx collation)
                         ]
                     leftInputs = rawSetInput left (map fst tied)
@@ -955,9 +956,12 @@ selectScanOrderInputs ctx query =
                     guard (dialect == DuckDB)
                     leftValues <- namedSetValues leftExprs leftNames
                     rightValues <- namedSetValues rightExprs rightNames
-                    -- Only pair common names. A slot padded by NULL
-                    -- is not evidence of a written comparison.
-                    pure (Map.elems (Map.intersectionWith (,) leftValues rightValues))
+                    -- With complete name lists, an absent slot is
+                    -- padded with NULL, not an unknown source value.
+                    let leftPadded = Map.map (,AST.ExprNull) leftValues
+                        rightPadded = Map.map (AST.ExprNull,) rightValues
+                        combine (l, _) (_, r) = (l, r)
+                    pure (Map.elems (Map.unionWith combine leftPadded rightPadded))
                 _ -> do
                     guard (length leftExprs == length rightExprs)
                     pure (zip leftExprs rightExprs)
@@ -967,22 +971,28 @@ selectScanOrderInputs ctx query =
             let values = Map.fromList (zip names exprs)
             guard (Map.size values == length exprs)
             pure values
-        setComparisonCollation left right = case dialect of
+        setComparisonCollation deduplicatesUnmatched left right = case dialect of
             SQLite -> snd <$> outerCollation left
             DuckDB ->
                 -- The explicit right collation supplies the comparison.
-                -- Otherwise only use the left annotation with a plain
-                -- string literal on the right: a right column can have
-                -- its own bound collation.
+                -- Otherwise use the left annotation with a plain
+                -- string, or a NULL that still permits unmatched values
+                -- to be deduplicated. Do not infer a right column's
+                -- bound collation.
                 case outerCollation right of
                     Just (_, collation) -> Just collation
                     Nothing
-                        | plainStringLiteral right -> snd <$> outerCollation left
+                        | plainStringLiteral right
+                            || (deduplicatesUnmatched && plainNullLiteral right) ->
+                            snd <$> outerCollation left
                     _ -> Nothing
             _ -> Nothing
         plainStringLiteral (AST.ExprLiteral (AST.Literal LitString _)) = True
         plainStringLiteral (AST.ExprParen (L _ inner)) = plainStringLiteral inner
         plainStringLiteral _ = False
+        plainNullLiteral AST.ExprNull = True
+        plainNullLiteral (AST.ExprParen (L _ inner)) = plainNullLiteral inner
+        plainNullLiteral _ = False
         setProjection (L _ body) = case body of
             AST.QueryBodySelect sc -> fixedOutputs sc
             AST.QueryBodyFrom sc
