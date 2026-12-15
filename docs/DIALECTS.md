@@ -106,10 +106,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   compare equal. Bare grouping names are not assumed to resolve to aliases.
 - **SQLite bare values in a group**: with one named input and simple
   written grouping columns or projection positions, a bare non-key value
-  in a projection or a HAVING clause without output aliases may observe
-  which source row was chosen, including queries without an aggregate
-  call. This rule does not add a scan-order read for references to the
-  modeled keys or for aggregate arguments.
+  in a projection or a HAVING clause may observe which source row was
+  chosen, including queries without an aggregate call. An output alias
+  does not prove that a bare HAVING name is not an input column. This
+  rule does not add a scan-order read for references to the modeled keys
+  or for aggregate arguments.
 - **Collated compound representatives**: examine a written non-binary
   collation across corresponding positions in two fixed SELECT
   projections of a set operation. SQLite takes the written left

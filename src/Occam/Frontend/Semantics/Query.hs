@@ -907,8 +907,9 @@ selectScanOrderInputs ctx query =
                         guard (null (AST.tableRefJoins tr) && isPlainTableRef tr)
                         source <- tableFactorSource ctx tr
                         let aliases = Set.fromList (mapMaybe writtenAlias (AST.selectItems sc))
-                            -- A HAVING name can refer to an output alias.
-                            having = if Set.null aliases then locValue <$> AST.selectHaving sc else Nothing
+                            -- An output alias can be shadowed by an input
+                            -- column. It does not make HAVING row-invariant.
+                            having = locValue <$> AST.selectHaving sc
                         keys <-
                             Set.fromList
                                 <$> traverse (\item -> singleGroupExpr (locValue item) >>= groupKey source aliases outputs) items
