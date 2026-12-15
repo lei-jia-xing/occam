@@ -3878,6 +3878,25 @@ checks =
             ]
             [5]
             []
+    , testCase "DuckDB transactional parent key writes retain opening foreign-key values" $ do
+        let setup =
+                [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"
+                , "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+                , "INSERT INTO p VALUES(1,7);"
+                , "INSERT INTO c VALUES(NULL,11);"
+                , "UPDATE c SET x=1;"
+                , "BEGIN;"
+                , "UPDATE c SET x=NULL;"
+                ]
+            check statement keeps avoids = do
+                let stmts = setup ++ [statement, "SELECT * FROM p;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let retained = backwardSlice (StatementId (length stmts)) graph
+                forM_ keeps $ \sid -> assertBool ("retain " <> show sid) (has (StatementId sid) retained)
+                forM_ avoids $ \sid -> assertBool ("prune " <> show sid) (not (has (StatementId sid) retained))
+        forM_ ["DELETE FROM p;", "DELETE FROM p WHERE k=1;", "UPDATE p SET k=3;"] $ \statement ->
+            check statement [5, 6, 7] []
+        check "UPDATE p SET l=3;" [] [5, 6, 7]
     , testCase "TRUNCATE records a table write" $ do
         let sql = BSC.unlines ["CREATE TABLE items (id INT);", "TRUNCATE TABLE items;"]
         graph <- analyze PostgreSQL sql

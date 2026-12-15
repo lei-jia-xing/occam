@@ -545,8 +545,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   columns, and the relevant transaction boundary. Read self-references
   before the reset. In an explicit transaction also use the opening
   snapshot of the same child generation: a pending delete or key update
-  can leave a committed reference visible. Unrelated child columns are
-  not inputs to this check.
+  can leave a committed reference visible. Transactional parent DELETE
+  and referenced-key UPDATE use the same opening snapshot; updates to
+  unrelated parent columns do not add this read. Unrelated child columns
+  are not inputs to the TRUNCATE check.
 - **PostgreSQL TRUNCATE**: `RESTART IDENTITY` retains the existing table and cascade writes and adds an explicit ordering barrier for the unmodeled owned-sequence reset. The analyzer does not guess the name of a generated sequence or treat the reset as a nontransactional `nextval` write. Default and explicit `CONTINUE IDENTITY` do not add this barrier.
 - **MariaDB system-time reads**: a written `FOR SYSTEM_TIME` selector
   retains earlier relation history, including overwritten values and
