@@ -2282,14 +2282,41 @@ checks =
             [ "COMMENT ON TABLE memory.main.t IS NULL;"
             , "COMMENT ON COLUMN memory.main.t.k IS NULL;"
             , "COMMENT ON TYPE memory.main.mood IS NULL;"
-            ] $ \sql -> do
-            check DuckDB readOnly sql True
-            check DuckDB ["BEGIN READ ONLY;", "ABORT;"] sql False
+            ]
+            $ \sql -> do
+                check DuckDB readOnly sql True
+                check DuckDB ["BEGIN READ ONLY;", "ABORT;"] sql False
         forM_
-            ["COMMENT ON TABLE t IS NULL;", "COMMENT ON COLUMN t.k IS NULL;", "COMMENT ON TYPE mood IS NULL;"] $ \sql -> check DuckDB readOnly sql False
+            ["COMMENT ON TABLE t IS NULL;", "COMMENT ON COLUMN t.k IS NULL;", "COMMENT ON TYPE mood IS NULL;"]
+            $ \sql -> check DuckDB readOnly sql False
         check DuckDB [] "COMMENT ON SCHEMA main IS NULL;" True
         postgres <- analyzeParsed PostgreSQL "COMMENT ON SCHEMA public IS NULL; SELECT 42;"
         assertBool "PostgreSQL comments retain their scoped model" (not (graphHasGlobalBarrier postgres))
+    , testCase "DuckDB rejects dropping its internal schema or a nonempty restricted schema" $ do
+        let check statements expected = do
+                let stmts = statements ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show statements) expected (graphHasGlobalBarrier graph)
+                assertEqual "root retains the rejected drop" expected $
+                    has (StatementId (length stmts - 1)) (backwardSlice (StatementId (length stmts)) graph)
+            schema = ["CREATE SCHEMA z;"]
+            table = schema ++ ["CREATE TABLE z.t(k INT);"]
+        forM_
+            [ "CREATE TABLE z.t(k INT);"
+            , "CREATE VIEW z.v AS SELECT 1;"
+            , "CREATE SEQUENCE z.s;"
+            , "CREATE TYPE z.m AS ENUM ('a');"
+            ] $ \member -> do
+            check (schema ++ [member, "DROP SCHEMA IF EXISTS memory.z RESTRICT;"]) True
+            check (schema ++ [member, "DROP SCHEMA memory.z CASCADE;"]) False
+        check (table ++ ["BEGIN;", "DROP TABLE z.t;", "ABORT;", "DROP SCHEMA z;"]) True
+        check (table ++ ["DROP TABLE z.t;", "DROP SCHEMA z;"]) False
+        check
+            (schema ++ ["CREATE TABLE t(k INT);", "CREATE TEMP TABLE other(k INT);", "DROP SCHEMA z;"])
+            False
+        forM_ ["main", "memory.main", "temp.main", "system.main"] $ \name ->
+            check ["DROP SCHEMA IF EXISTS " <> name <> " CASCADE;"] True
+        check ["DROP SCHEMA IF EXISTS missing.main;"] False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"

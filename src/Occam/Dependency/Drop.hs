@@ -22,10 +22,12 @@ module Occam.Dependency.Drop (
 
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
+import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Occam.Core.Schema (
     Constraint (..),
     DeleteScope (..),
@@ -1230,8 +1232,46 @@ dropSchema sid mode name =
                 -- drop as a catalog write before testing IF EXISTS.
                 Just barrier -> addBarrier barrier eval1
                 Nothing
+                    | Just DuckDBMain <- sessDefaultRelationSchema session
+                    , Just detail <- duckDBSchemaDropFailure catalog key contents mode ->
+                        addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just detail)) eval1
                     | uncertain -> ambiguousMutation eval1
                     | otherwise -> eval1 {evalCatalog = catalog1}
+
+-- DuckDB refuses to drop built-in schemas or a nonempty schema under
+-- RESTRICT. A potential owner or a placeholder from a prior write is
+-- not evidence of a surviving schema member.
+duckDBSchemaDropFailure :: Catalog -> Name -> SchemaContents -> DropMode -> Maybe Text
+duckDBSchemaDropFailure catalog schema contents mode
+    | schema == Name [Ident "main"]
+        || elem schema [Name [Ident "temp", Ident "main"], Name [Ident "system", Ident "main"]] =
+        Just "DuckDB cannot drop an internal schema"
+    | mode == DropRestrict
+    , any knownRelation (contentsRelations contents)
+        || any knownSequence (contentsSequences contents)
+        || any knownType (contentsTypes contents) =
+        Just "DuckDB cannot drop a nonempty schema with RESTRICT"
+    | otherwise = Nothing
+    where
+        -- A prefix match also includes objects from a different catalog
+        -- of the same name. Compare the canonical owner, not that prefix.
+        exactOwner (Name parts) = (Name . fst <$> unsnoc parts) == Just schema
+        knownRelation key =
+            exactOwner (relationKeyName key)
+                && maybe
+                    False
+                    (\rel -> isJust (relDefinition rel) && Set.null (relCreationFallbacks rel))
+                    (lookupRelation catalog key)
+        knownSequence key =
+            exactOwner (sequenceKeyName key)
+                && isJust (Map.lookup key (catalogSequences catalog) >>= sequenceDefinition)
+                && Map.notMember key (catalogSequenceFallbacks catalog)
+        knownType key =
+            exactOwner key
+                && maybe
+                    False
+                    (\ty -> isJust (typeStateDef ty) && Set.null (typeStateFallbacks ty))
+                    (Map.lookup key (catalogTypes catalog))
 
 -- A name under the dropped schema might actually live in a later
 -- schema, or a dropped fallback might be the true owner. Neither
