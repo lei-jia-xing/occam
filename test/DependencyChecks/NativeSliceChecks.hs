@@ -108,6 +108,17 @@ nativeSliceChecks =
                 , "SELECT a FROM t EXCEPT SELECT NULL;"
                 ]
                 (checkStoredPeerByExecution SQLite "BLOB" "1" "1.0" "UPDATE t SET rowid=20 WHERE k=1;")
+        , testCase "SQLite a view count observes the stored representative used by HAVING" $
+            forM_ ["SELECT COUNT(*) FROM v;", "SELECT EXISTS(SELECT 1 FROM v);"] \consumer ->
+                checkStoredPeerTailByExecution
+                    SQLite
+                    "BLOB"
+                    "1"
+                    "1.0"
+                    "UPDATE t SET rowid=20 WHERE k=1;"
+                    [ "CREATE VIEW v AS SELECT COUNT(*) AS n FROM t HAVING typeof(MIN(a)) = 'real';"
+                    , consumer
+                    ]
         , testCase "SQLite sorted UNION ALL keeps equal numeric keys with different result storage" $
             forM_
                 [ "SELECT g,a FROM t UNION ALL SELECT 9,NULL ORDER BY 1,2 LIMIT 1;"
@@ -302,6 +313,17 @@ duckdbNativeSliceChecks =
                 , "SELECT a FROM t EXCEPT ALL SELECT 0.0;"
                 ]
                 (checkStoredPeerByExecution DuckDB "FLOAT" "'0.0'" "'-0.0'" "UPDATE t SET k=20 WHERE k=1;")
+        , testCase "DuckDB a view count observes the stored representative used by HAVING" $
+            forM_ ["SELECT COUNT(*) FROM v;", "SELECT EXISTS(SELECT 1 FROM v);"] \consumer ->
+                checkStoredPeerTailByExecution
+                    DuckDB
+                    "FLOAT"
+                    "'0.0'"
+                    "'-0.0'"
+                    "UPDATE t SET k=20 WHERE k=1;"
+                    [ "CREATE VIEW v AS SELECT COUNT(*) AS n FROM t HAVING signbit(MIN(a));"
+                    , consumer
+                    ]
         , testCase "DuckDB sorted UNION ALL keeps signed zeros among complete sort peers" $
             forM_
                 [ "SELECT g,a FROM t UNION ALL SELECT 9,NULL ORDER BY ALL LIMIT 1;"
@@ -626,13 +648,18 @@ checkDuckDistinctSetPage operator rightValues =
 checkStoredPeerByExecution ::
     SQLDialect -> ByteString -> ByteString -> ByteString -> ByteString -> ByteString -> IO ()
 checkStoredPeerByExecution dialect ty first second move query =
+    checkStoredPeerTailByExecution dialect ty first second move [query]
+
+checkStoredPeerTailByExecution ::
+    SQLDialect -> ByteString -> ByteString -> ByteString -> ByteString -> [ByteString] -> IO ()
+checkStoredPeerTailByExecution dialect ty first second move queries =
     let setup =
             [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a " <> ty <> ",spare INT);"
             , "INSERT INTO t VALUES(1,0," <> first <> ",0),(2,0," <> second <> ",0);"
             ]
-        reference = setup ++ [move, query]
-        input = setup ++ [move, "UPDATE t SET spare=42 WHERE k<0;", query]
-     in checkNativeSlice dialect input (BSC.unlines reference) [4] [(3, BSC.unlines (setup ++ [query]))]
+        reference = setup ++ [move] ++ queries
+        input = setup ++ [move, "UPDATE t SET spare=42 WHERE k<0;"] ++ queries
+     in checkNativeSlice dialect input (BSC.unlines reference) [4] [(3, BSC.unlines (setup ++ queries))]
 
 checkTiedCompoundByExecution :: SQLDialect -> ByteString -> ByteString -> IO ()
 checkTiedCompoundByExecution dialect move query =

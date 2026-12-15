@@ -127,6 +127,8 @@ data ReadMode
       unequal oracle representations for values that compare equal.
       -}
       ReadScanOrderIfStoragePeers ![Ident]
+    | -- | A stored peer can change a row predicate, not just its value.
+      ReadScanOrderIfStoragePredicatePeers ![Ident]
     | ReadPositionalInput
     | ReadMySQLTableAccess
     | ReadMariaDBSystemTime
@@ -141,6 +143,7 @@ data ReadMode
 scanOrderReadCandidate :: ReadMode -> Bool
 scanOrderReadCandidate ReadScanOrder = True
 scanOrderReadCandidate ReadScanOrderIfStoragePeers {} = True
+scanOrderReadCandidate ReadScanOrderIfStoragePredicatePeers {} = True
 scanOrderReadCandidate _ = False
 
 -- | Relation read observation produced during statement semantic analysis.

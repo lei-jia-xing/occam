@@ -279,6 +279,7 @@ column it happens to read.
 data PeerSourceRead
     = ObserveSourceOrder !ByteSpan
     | ObserveStoredPeers !ByteSpan ![Core.Ident]
+    | ObserveStoredPredicatePeers !ByteSpan ![Core.Ident]
 
 simpleOrderPeerRead ::
     AnalysisContext -> SortObservation -> AST.SelectCore -> PeerSortKeys -> Maybe PeerSourceRead
@@ -324,11 +325,15 @@ single named source. As for sorting, the catalog decides which of
 those columns may compare equal with different result representations.
 -}
 storedComparisonPeerRead ::
-    AnalysisContext -> AST.SelectCore -> (TableSource -> [Core.Ident]) -> Maybe PeerSourceRead
-storedComparisonPeerRead ctx sc choose = do
+    (ByteSpan -> [Core.Ident] -> PeerSourceRead) ->
+    AnalysisContext ->
+    AST.SelectCore ->
+    (TableSource -> [Core.Ident]) ->
+    Maybe PeerSourceRead
+storedComparisonPeerRead classify ctx sc choose = do
     (_, source) <- simpleSortSource sc
     table <- storedPeerSource ctx source
-    uncurry ObserveStoredPeers <$> nonemptyStoredPeers table (choose table)
+    uncurry classify <$> nonemptyStoredPeers table (choose table)
 
 -- For a stronger pre-order proof, count only written binary comparisons
 -- of named values. An implicit source or projection collation is not

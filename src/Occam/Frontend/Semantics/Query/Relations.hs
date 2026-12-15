@@ -372,10 +372,17 @@ visitorReadsKeepingNamedColumns keepSqliteNamedColumns st excluded mode =
     -- locators for ordinary reads. The whole-row fact still applies.
     (resolvedMode, cols) <-
         (readMode, inputs)
-            : [ extra
-              | null inputs
-              , extra <- extraReads readMode (relationColumns ref usage columns [] (vsAliases st))
+            : [ (predicateMode, inputs)
+              | mode == Core.ReadData
+              , let predicate = storedPeerColumnsFor st usage StoredPeerPredicate
+                    predicateMode = Core.ReadScanOrderIfStoragePredicatePeers predicate
+              , not (null predicate)
+              , predicateMode /= readMode
               ]
+            ++ [ extra
+               | null inputs
+               , extra <- extraReads readMode (relationColumns ref usage columns [] (vsAliases st))
+               ]
     ]
     where
         wholeRows = visitorWholeRows st
@@ -386,7 +393,7 @@ visitorReadsKeepingNamedColumns keepSqliteNamedColumns st excluded mode =
             , ctxDialect (vsContext st) == SQLite =
                 [(Core.ReadSchema, explicit) | not (null explicit)]
             | readMode == Core.ReadData = explicitLocators
-            | Core.ReadScanOrderIfStoragePeers _ <- readMode = explicitLocators
+            | Core.scanOrderReadCandidate readMode && readMode /= Core.ReadScanOrder = explicitLocators
             | otherwise = []
             where
                 explicitLocators = [(readMode, [col]) | col <- locators, col `elem` explicit]
@@ -454,12 +461,20 @@ inputReadMode st mode = pick
             | positional usage = Core.ReadPositionalInput
             | mode == Core.ReadData && scanOrder usage = Core.ReadScanOrder
             | mode == Core.ReadData
-            , LookupRelation <- relBinding usage
-            , let columns =
-                    dedupPreserve [c | (sp, cols) <- vsStoredPeerInputs st, sp == relSpan usage, c <- cols]
-            , not (null columns) =
-                Core.ReadScanOrderIfStoragePeers columns
+            , let values = storedPeerColumnsFor st usage StoredPeerValue
+                  predicates = storedPeerColumnsFor st usage StoredPeerPredicate
+            , not (null values) || not (null predicates) =
+                if null values
+                    then Core.ReadScanOrderIfStoragePredicatePeers predicates
+                    else Core.ReadScanOrderIfStoragePeers (dedupPreserve (values ++ predicates))
             | otherwise = mode
+
+storedPeerColumnsFor :: VisitorState -> RelationUse -> StoredPeerUse -> [Core.Ident]
+storedPeerColumnsFor st usage use
+    | LookupRelation <- relBinding usage =
+        dedupPreserve
+            [c | (sp, observed, cols) <- vsStoredPeerInputs st, sp == relSpan usage, observed == use, c <- cols]
+    | otherwise = []
 
 readsWholeHistory :: Core.ReadMode -> Bool
 readsWholeHistory mode = mode `elem` [Core.ReadMySQLTableAccess, Core.ReadMariaDBSystemTime]

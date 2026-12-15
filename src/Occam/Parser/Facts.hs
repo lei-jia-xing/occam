@@ -215,6 +215,7 @@ readFactJson r =
             ReadRowExistence -> "row_existence"
             ReadScanOrder -> "scan_order"
             ReadScanOrderIfStoragePeers _ -> "scan_order_if_storage_peers"
+            ReadScanOrderIfStoragePredicatePeers _ -> "scan_order_if_storage_predicate_peers"
             ReadPositionalInput -> "positional_input"
             ReadMySQLTableAccess -> "mysql_table_access"
             ReadMariaDBSystemTime -> "mariadb_system_time"
