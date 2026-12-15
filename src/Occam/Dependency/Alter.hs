@@ -407,9 +407,12 @@ duckColumnAlterFailure eval key changes
                     Just "DuckDB cannot replace a table while a defined index depends on it"
             [AddConstraint constraint]
                 | tableKeyConstraint constraint
-                , retainedIndexDrop owner ->
+                , not (Set.null (retainedIndexDrops owner)) ->
                     Just "DuckDB cannot add a key while a dropped index still affects the table"
             [DropColumn column _]
+                | Set.member column (relColumns owner)
+                , retainedIndexUses owner column ->
+                    Just "DuckDB cannot drop a column still used by a dropped index"
                 | Set.member column (relColumns owner)
                 , keyUsesColumn owner column ->
                     Just "DuckDB cannot drop a column used by a primary or unique key"
@@ -424,18 +427,27 @@ duckColumnAlterFailure eval key changes
     where
         session = evalSession eval
         catalog = evalCatalog eval
-        -- Key additions still consult detached indexes of this table
-        -- generation, unlike many simple catalog edits. TEMP can keep them
-        -- across commit; a persistent table needs a drop in the current
-        -- transaction, not one committed before it opened.
-        retainedIndexDrop owner
-            | relationKeyTemp key = not (Set.null drops)
+        -- TEMP can keep detached indexes of this generation across commit.
+        -- A persistent table needs a drop in the current transaction, not
+        -- one committed before it opened.
+        retainedIndexDrops owner
+            | relationKeyTemp key = drops
             | evalTransactionActive eval
             , Just opener <- evalTransactionBoundary eval =
-                any (> opener) drops
-            | otherwise = False
+                Set.dropWhileAntitone (<= opener) drops
+            | otherwise = Set.empty
             where
                 drops = duckDBIndexReleaseDeps session owner
+        -- A recorded input proves column membership; an opaque index or
+        -- a release of a different kind does not prove it.
+        retainedIndexUses owner column
+            | let retained = retainedIndexDrops owner
+            , not (Set.null retained) =
+                any
+                    ( \(inputs, releases) -> maybe False (Set.member column) inputs && not (Set.disjoint retained releases)
+                    )
+                    (Map.toList (relDetachedColumnDeps owner))
+            | otherwise = False
         keyUsesColumn = tableOwnedConstraintUsesColumn tableKeyConstraint catalog key
         foreignKeyUsesColumn = tableOwnedConstraintUsesColumn isForeignKey catalog key
         isForeignKey (ForeignKeyConstraint _) = True
@@ -449,6 +461,8 @@ duckColumnAlterFailure eval key changes
                 Just "DuckDB cannot change a column type while a primary or unique key uses it"
             | foreignKeyUsesColumn owner column =
                 Just "DuckDB cannot change the type of a foreign-key child column"
+            | retainedIndexUses owner column =
+                Just "DuckDB cannot change the type of a column still used by a dropped index"
             | otherwise = Nothing
 
 -- A known duplicate in a single unconditional ADD must not disappear

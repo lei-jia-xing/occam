@@ -771,6 +771,36 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3, 4]
                         []
+        , testCase "DuckDB retains DROP COLUMN and TYPE errors for inputs of dropped indexes" $ do
+            let permanent = "CREATE TABLE t(k INT,a INT,b INT,tail INT);"
+                temporary = "CREATE TEMP TABLE t(k INT,a INT,b INT,tail INT);"
+                release = "DROP INDEX ix;"
+                checkError = checkDuckDBError "an index depends on it"
+            forM_ [("CREATE INDEX ix ON t(k);", "k"), ("CREATE INDEX ix ON t((k+b));", "b")] $ \(index, member) ->
+                forM_ [("DROP COLUMN ", ""), ("ALTER COLUMN ", " TYPE BIGINT")] $ \(prefix, suffix) -> do
+                    let check setup column = do
+                            let operation = "ALTER TABLE t " <> prefix <> column <> suffix <> ";"
+                                input = setup ++ [operation, "SELECT 42;"]
+                            (retained, render) <- nativeSlice DuckDB input
+                            assertBool
+                                "retain the rejected column operation"
+                                (Set.member (StatementId (length setup + 1)) retained)
+                            checkError (BSC.unlines input)
+                            checkError (render retained)
+                        allowed setup column = do
+                            let operation = "ALTER TABLE t " <> prefix <> column <> suffix <> ";"
+                            checkNativeSlice
+                                DuckDB
+                                (setup ++ [operation, "SELECT 42;"])
+                                "SELECT 42;\n"
+                                [1 .. length setup + 1]
+                                []
+                    check [permanent, index, "BEGIN;", release] member
+                    check [temporary, index, "BEGIN;", release, "COMMIT;"] member
+                    check [temporary, index, release, "ALTER TABLE t RENAME COLUMN " <> member <> " TO moved;"] "moved"
+                    allowed [permanent, index, release, "BEGIN;"] member
+                    allowed [temporary, index, release, "DROP TABLE t;", temporary] member
+                    allowed [temporary, index, release] "tail"
         , testCase "DuckDB retains key addition errors from a table's dropped index" $ do
             let permanent = "CREATE TABLE t(k INT,a INT,b INT);"
                 temporary = "CREATE TEMP TABLE t(k INT,a INT,b INT);"
