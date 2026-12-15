@@ -828,8 +828,52 @@ duckdbNativeSliceChecks =
                 forM_
                     ( writes "p"
                         ++ ["CREATE TEMP TABLE IF NOT EXISTS p(k INT);", "DROP TABLE IF EXISTS no_such_relation;"]
-                    ) $ \cmd ->
-                    checkNativeSlice DuckDB (declarations ++ [begin, cmd, "SELECT 42;"]) "SELECT 42;" [6] []
+                    )
+                    $ \cmd ->
+                        checkNativeSlice DuckDB (declarations ++ [begin, cmd, "SELECT 42;"]) "SELECT 42;" [6] []
+        , testCase "DuckDB read-only rejects known permanent view, sequence and index mutations" $ do
+            let fixtures =
+                    [
+                        ( ["CREATE VIEW v AS SELECT 1;", "CREATE TEMP VIEW v AS SELECT 2;"]
+                        , ["CREATE VIEW IF NOT EXISTS v AS SELECT 1;", "DROP VIEW IF EXISTS memory.main.v;"]
+                        ,
+                            [ "CREATE TEMP VIEW IF NOT EXISTS v AS SELECT 1;"
+                            , "DROP VIEW IF EXISTS v;"
+                            , "DROP VIEW IF EXISTS missing;"
+                            ]
+                        )
+                    ,
+                        ( ["CREATE SEQUENCE s;", "CREATE TEMP SEQUENCE s;"]
+                        ,
+                            [ "CREATE SEQUENCE IF NOT EXISTS s;"
+                            , "DROP SEQUENCE IF EXISTS memory.main.s;"
+                            , "SELECT nextval('memory.main.s');"
+                            ]
+                        ,
+                            [ "CREATE TEMP SEQUENCE IF NOT EXISTS s;"
+                            , "DROP SEQUENCE IF EXISTS s;"
+                            , "DROP SEQUENCE IF EXISTS missing;"
+                            ]
+                        )
+                    ,
+                        (
+                            [ "CREATE TABLE t(k INT);"
+                            , "CREATE TEMP TABLE t(k INT);"
+                            , "CREATE INDEX ix ON memory.main.t(k);"
+                            , "CREATE INDEX ix ON t(k);"
+                            ]
+                        , ["CREATE INDEX new_ix ON memory.main.t(k);", "DROP INDEX IF EXISTS memory.main.ix;"]
+                        , ["CREATE INDEX new_ix ON t(k);", "DROP INDEX IF EXISTS ix;", "DROP INDEX IF EXISTS missing;"]
+                        )
+                    ]
+            forM_ fixtures $ \(setup, rejected, allowed) -> do
+                let input command = setup ++ ["BEGIN READ ONLY;", command, "SELECT 42;"]
+                forM_ rejected $ \cmd -> do
+                    let stmts = input cmd
+                    (kept, replay) <- nativeSlice DuckDB stmts
+                    checkDuckDBError "transaction is launched in read-only mode" (BSC.unlines stmts)
+                    checkDuckDBError "transaction is launched in read-only mode" (replay kept)
+                forM_ allowed $ \cmd -> checkNativeSlice DuckDB (input cmd) "SELECT 42;" [length setup + 2] []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"
