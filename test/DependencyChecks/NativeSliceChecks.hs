@@ -297,6 +297,27 @@ nativeSliceChecks =
                 "SELECT 42 AS k;"
                 [4, 6]
                 []
+        , testCase "SQLite replay retains invalid CREATE INDEX owner qualification and key NULL ordering" $ do
+            let setup = ["CREATE TABLE main.t(k INT);", "CREATE TABLE temp.t(k INT);"]
+            forM_ ["CREATE INDEX ", "CREATE INDEX IF NOT EXISTS "] $ \header -> do
+                let checkError suffix diagnostic = do
+                        let input = setup ++ [header <> suffix, "SELECT 42 AS k;"]
+                        (kept, replay) <- nativeSlice SQLite input
+                        checkSQLiteError diagnostic (BSC.unlines input)
+                        checkSQLiteError diagnostic (replay kept)
+                checkError "i ON main.t(k);" "syntax error"
+                checkError "temp.i ON temp.t(k);" "syntax error"
+                checkError "main.i ON t(k NULLS FIRST);" "unsupported use of NULLS FIRST"
+                checkError "temp.i ON t(k DESC NULLS LAST);" "unsupported use of NULLS LAST"
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE main.[main.t](k INT);"
+                , "CREATE INDEX main.i ON [main.t](k COLLATE BINARY DESC);"
+                , "SELECT 42 AS k;"
+                ]
+                "SELECT 42 AS k;"
+                [2]
+                []
         , testCase "SQLite preserves the tied payload in an ordered UNION ALL page" $
             checkTiedUnionPage
                 SQLite

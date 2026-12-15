@@ -595,6 +595,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   known view through ALTER TABLE.
 - **Column-list ALTER on views**: SQLite, DuckDB, and PostgreSQL reject ADD COLUMN and DROP COLUMN on a known ordinary view; PostgreSQL rejects them on materialized views as well. Keep the failure before attempting any subcommand. This does not prohibit the view rename or metadata operations that the engine allows.
 - **Index owner kind**: SQLite, DuckDB, and PostgreSQL reject index creation on a known ordinary view, even if an IF NOT EXISTS index already has that name. Keep that error without installing an index in the catalog. PostgreSQL materialized views can own indexes.
+- **SQLite index syntax**: Qualify the index name, not the table after ON.
+  An identifier containing a quoted dot is still a single name. Explicit
+  NULLS FIRST/LAST is not valid on index keys, with or without IF NOT EXISTS.
 - **SQLite conditional indexes**: CREATE INDEX IF NOT EXISTS checks the
   table before skipping an existing index in its database. An existing
   index keeps its original owner, keys and uniqueness. Expression keys
