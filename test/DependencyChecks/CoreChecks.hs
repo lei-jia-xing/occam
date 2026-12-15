@@ -763,11 +763,25 @@ checks =
         sqlite
             "VALUES (9,'fixed'),(8,'keep') UNION ALL SELECT g AS column2,a AS column1 FROM t ORDER BY column2;"
             True
+        sqlite "VALUES (9,'fixed') UNION ALL SELECT 8,'keep' UNION ALL SELECT g,a FROM t ORDER BY g;" True
+        sqlite
+            "VALUES (9,'fixed') UNION ALL SELECT g,a FROM t UNION ALL SELECT 8 AS g,'keep' AS a ORDER BY g,a;"
+            False
+        sqlite
+            "VALUES (9,'fixed') UNION ALL SELECT g,a FROM t UNION ALL SELECT 8 AS a,'keep' AS g ORDER BY g,a;"
+            True
         duck "(VALUES (9,'fixed')) UNION ALL SELECT g,a FROM t ORDER BY g;" True
         duck "(VALUES (9,'fixed')) UNION ALL SELECT g,a FROM t ORDER BY g,a;" False
         duck "(VALUES (9,'fixed')) UNION ALL SELECT g,a FROM t ORDER BY g,a LIMIT 1;" True
         duck "(VALUES (9,'fixed')) UNION ALL SELECT g,a AS col0 FROM t ORDER BY col0,g;" True
         duck "(VALUES (9,'fixed')) UNION ALL SELECT g,a AS col0 FROM t ORDER BY col1,col0;" False
+        duck "(VALUES (9,'fixed')) UNION ALL SELECT 8,'keep' UNION ALL SELECT g,a FROM t ORDER BY g;" True
+        duck
+            "(VALUES (9,'fixed')) UNION ALL SELECT g,a FROM t UNION ALL SELECT 8 AS g,'keep' AS a ORDER BY g,a;"
+            False
+        duck
+            "(VALUES (9,'fixed')) UNION ALL SELECT g,a FROM t UNION ALL SELECT 8 AS a,'keep' AS g ORDER BY g,a;"
+            True
     , testCase "SQLite and DuckDB ordered compounds keep row peers beside VALUES" $ do
         let check dialect move query retain = do
                 graph <-

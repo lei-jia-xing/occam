@@ -105,6 +105,11 @@ nativeSliceChecks =
                 SQLite
                 "UPDATE t SET rowid=20 WHERE k=1;"
                 "VALUES (9,'fixed') UNION ALL SELECT g,a FROM t ORDER BY g;"
+        , testCase "SQLite named result order observes raw peers through a VALUES chain" $
+            checkTiedCompoundByExecution
+                SQLite
+                "UPDATE t SET rowid=20 WHERE k=1;"
+                "VALUES (9,'fixed') UNION ALL SELECT 8,'keep' UNION ALL SELECT g,a FROM t ORDER BY g;"
         , testCase "SQLite UNION ALL VALUES keeps the tied payload of a paged sibling" $
             checkNativeSlice
                 SQLite
@@ -220,6 +225,11 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "(VALUES (9,'fixed')) UNION ALL SELECT g,a AS col0 FROM t ORDER BY col0,g;"
+        , testCase "DuckDB named result order observes raw peers through a VALUES chain" $
+            checkTiedCompoundByExecution
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "(VALUES (9,'fixed')) UNION ALL SELECT g,a FROM t UNION ALL SELECT 8 AS g,'keep' AS a ORDER BY g;"
         , testCase "DuckDB VALUES participates in an ordered set comparison" $
             checkTiedUnionPage
                 DuckDB

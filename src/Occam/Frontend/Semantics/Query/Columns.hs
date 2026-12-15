@@ -29,6 +29,7 @@ import Control.Monad (
 
 import Data.ByteString.Char8 qualified as BSC
 import Data.List (transpose, unsnoc)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (
     fromMaybe,
     isJust,
@@ -346,6 +347,8 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
             cols <- maybeColumns
             guard (length cols == width && Set.size (Set.fromList cols) == width)
             pure (zip cols [1 ..])
+        generated prefix start =
+            zip [Core.Ident (prefix <> T.pack (show n)) | n <- [start .. start + width - 1]] [1 ..]
         names = fromMaybe [] namesProof
         namesProof = case firstNames of
             SelectArmNames columns -> selectNames columns
@@ -356,8 +359,6 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
             ValuesArmNames extent -> case (observation, arms) of
                 (ResultSequence, [_, (_, SelectArmNames columns, _)]) -> do
                     namedRight <- selectNames columns
-                    let generated prefix start =
-                            zip [Core.Ident (prefix <> T.pack (show n)) | n <- [start .. start + width - 1]] [1 ..]
                     pure $ case (ctxDialect ctx, extent) of
                         -- DuckDB binds its VALUES colN names first.
                         (DuckDB, _) -> generated "col" 0 ++ namedRight
@@ -369,6 +370,25 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
                             let possibleLeft = generated "column" 1
                              in [(name, pos) | (name, pos) <- namedRight, maybe True (== pos) (lookup name possibleLeft)]
                         _ -> namedRight
+                (ResultSequence, _ : right@(_ : _ : _))
+                    | flatUnionAll body -> do
+                        let rightNames (_, SelectArmNames columns, Just _) = Just (selectNames columns)
+                            rightNames _ = Nothing
+                        namesByArm <- traverse rightNames right
+                        -- An unnamed output does not prevent observing
+                        -- order, but its binding cannot prove coverage.
+                        pure $ case sequence namesByArm of
+                            Nothing -> []
+                            Just namedArms ->
+                                let namedRight = concat namedArms
+                                    rightLabels = Set.fromList (map fst namedRight)
+                                    possibleLeft = case (ctxDialect ctx, extent) of
+                                        (DuckDB, _) -> generated "col" 0
+                                        (SQLite, ManyTuples) -> filter ((`Set.member` rightLabels) . fst) (generated "column" 1)
+                                        _ -> []
+                                    possibleSlots =
+                                        Map.fromListWith Set.union [(name, Set.singleton pos) | (name, pos) <- possibleLeft ++ namedRight]
+                                 in [(name, pos) | (name, slots) <- Map.toList possibleSlots, [pos] <- [Set.toList slots]]
                 _ -> Nothing
         position expr =
             case simpleProjectionOrdinal (ctxDialect ctx) expr of
@@ -394,6 +414,19 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
         , uncoveredSortPayload observation (covered projection) projection
         ]
     where
+        flatUnionAll (L _ (AST.QueryBodySet AST.SetUnion AST.SetAll left right)) =
+            flatUnionAll left && terminalArm right
+        flatUnionAll queryBody = terminalArm queryBody
+        terminalArm (L _ value) = case value of
+            AST.QueryBodyParen (L _ inner)
+                | ctxDialect ctx == DuckDB
+                , ordinaryResultQueryTail inner ->
+                    terminalArm (AST.queryBody inner)
+            AST.QueryBodyValues {} -> True
+            AST.QueryBodySelect {} -> True
+            AST.QueryBodyFrom {} -> ctxDialect ctx == DuckDB
+            _ -> False
+
         collect observes (L _ (AST.QueryBodySet op quantifier left right))
             | Just observesRight <- rightInputOrder op quantifier =
                 (++) <$> collect observes left <*> collect (observes && observesRight) right
