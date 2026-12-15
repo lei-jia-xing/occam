@@ -87,7 +87,7 @@ import Occam.Frontend.Context (
     relationRef,
     unquoteNamePart,
  )
-import Occam.Frontend.Lexer (LiteralKind (LitString))
+import Occam.Frontend.Lexer (LiteralKind (LitNumber, LitString))
 import Occam.Frontend.Semantics.Builtin (
     isExternalIOTableFuncInCtx,
     isNiladicBuiltinName,
@@ -975,21 +975,23 @@ selectScanOrderInputs ctx query =
             SQLite -> snd <$> outerCollation left
             DuckDB ->
                 -- The explicit right collation supplies the comparison.
-                -- Otherwise use the left annotation with a plain
-                -- string, or a NULL that still permits unmatched values
+                -- Otherwise use the left annotation with a primitive
+                -- literal, or a NULL that still permits unmatched values
                 -- to be deduplicated. Do not infer a right column's
                 -- bound collation.
                 case outerCollation right of
                     Just (_, collation) -> Just collation
                     Nothing
-                        | plainStringLiteral right
+                        | plainSetLiteral right
                             || (deduplicatesUnmatched && plainNullLiteral right) ->
                             snd <$> outerCollation left
                     _ -> Nothing
             _ -> Nothing
-        plainStringLiteral (AST.ExprLiteral (AST.Literal LitString _)) = True
-        plainStringLiteral (AST.ExprParen (L _ inner)) = plainStringLiteral inner
-        plainStringLiteral _ = False
+        plainSetLiteral (AST.ExprLiteral (AST.Literal LitString _)) = True
+        plainSetLiteral (AST.ExprLiteral (AST.Literal LitNumber _)) = True
+        plainSetLiteral AST.ExprBoolean {} = True
+        plainSetLiteral (AST.ExprParen (L _ inner)) = plainSetLiteral inner
+        plainSetLiteral _ = False
         plainNullLiteral AST.ExprNull = True
         plainNullLiteral (AST.ExprParen (L _ inner)) = plainNullLiteral inner
         plainNullLiteral _ = False
