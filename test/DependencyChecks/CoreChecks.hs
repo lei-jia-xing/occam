@@ -1385,6 +1385,34 @@ checks =
         check [tab, "CREATE TABLE u(a INT,b INT,c INT);", "CREATE INDEX ix ON u(b);"] alter False
         check ["CREATE TABLE t(a INT,b INT PRIMARY KEY,c INT);"] alter False
         check ["CREATE TABLE t(a INT,b INT,c INT,UNIQUE(b));"] alter False
+    , testCase "DuckDB DROP COLUMN preserves rejection from live standalone indexes on its owner" $ do
+        let check setup statement raises = do
+                let stmts = setup ++ [statement, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    mutation = StatementId (length stmts - 1)
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show (setup, statement)) raises (graphHasGlobalBarrier graph)
+                assertEqual "cut to an independent result" raises $
+                    has mutation (backwardSlice root graph)
+            tab = "CREATE TABLE t(a INT,b INT,c INT);"
+            temp = "CREATE TEMP TABLE t(a INT,b INT,c INT);"
+            idx = "CREATE INDEX ix ON t(b);"
+            dropA = "ALTER TABLE t DROP COLUMN a;"
+            dropB = "ALTER TABLE t DROP COLUMN b;"
+            dropC = "ALTER TABLE t DROP COLUMN c;"
+        check [tab, idx] dropA True
+        check [tab, idx] dropB True
+        check [tab, idx] dropC True
+        check [tab, "CREATE INDEX ix ON t((b+1));"] dropC True
+        check [tab, idx, "DROP INDEX ix;"] dropA False
+        check [tab, idx, "BEGIN;", "DROP INDEX ix;", "ROLLBACK;"] dropA True
+        check [tab, "BEGIN;", idx, "ROLLBACK;"] dropB False
+        check [tab, idx, temp] dropB False
+        check [tab, idx, temp] "ALTER TABLE memory.main.t DROP COLUMN b;" True
+        check [tab, temp, idx] "ALTER TABLE memory.main.t DROP COLUMN b;" False
+        check [tab, temp, idx] "ALTER TABLE temp.main.t DROP COLUMN b;" True
+        check ["CREATE TABLE t(a INT PRIMARY KEY,b INT,c INT);"] dropB False
+        check [tab, idx] "ALTER TABLE t ADD COLUMN d INT;" False
     , testCase "DuckDB ALTER COLUMN TYPE respects surviving generated outputs and inputs" $ do
         let check setup statement raises = do
                 let stmts = setup ++ [statement, "SELECT 42;"]

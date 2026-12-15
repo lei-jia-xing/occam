@@ -612,6 +612,23 @@ duckdbNativeSliceChecks =
                     assertBool "retain the rejected type change" (Set.member (StatementId 3) retained)
                     checkDuckDBError diagnostic (BSC.unlines input)
                     checkDuckDBError diagnostic (render retained)
+        , testCase "DuckDB preserves DROP COLUMN errors for linked standalone indexes" $
+            forM_
+                [ ("a", "an index depends on a column after it")
+                , ("b", "an index depends on it")
+                , ("c", "because there are entries that depend on it")
+                ]
+                \(column, diagnostic) -> do
+                    let input =
+                            [ "CREATE TABLE t(a INT,b INT,c INT);"
+                            , "CREATE INDEX ix ON t(b);"
+                            , "ALTER TABLE t DROP COLUMN " <> column <> ";"
+                            , "SELECT 42;"
+                            ]
+                    (retained, render) <- nativeSlice DuckDB input
+                    assertBool "retain the rejected drop" (Set.member (StatementId 3) retained)
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (render retained)
         , testCase "DuckDB preserves ALTER COLUMN TYPE errors for generated columns and their inputs" $
             forM_
                 [ ("a+1", "a", "referenced by the generated column")

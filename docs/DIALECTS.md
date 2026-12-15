@@ -429,7 +429,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   definition of a proven existing column. A simple built-in or bound alias
   without constraints can skip; retain the statement when its early
   validation is not proven (for example, an unresolved type).
-- **DuckDB column-type ALTER**: a known live standalone index
+- **DuckDB column ALTER**: a known live standalone index
   prevents a type change on its bound table, even if it reads a different
   column. Preserve the native error without installing a new type.
   An index on a different table, a released index, and unrelated inline
@@ -442,6 +442,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   constraint also fails, including when the requested type is unchanged.
   Unlike a standalone index, an unrelated declaration key does not
   prove that error.
+  A known live standalone index also prevents DuckDB from dropping an
+  existing column on its actual owner, even when the index only
+  references other columns. A dropped index, a different owner or an
+  inline key does not prove this table-level dependency. An index dropped
+  in the current uncommitted transaction can still cause a storage-level
+  error; this rule does not model that case.
 - **SQLite key-column ALTER**: a standalone ADD COLUMN cannot add an
   inline PRIMARY KEY or UNIQUE constraint. A standalone DROP COLUMN
   cannot remove a column of a table-owned PRIMARY KEY or UNIQUE key.
