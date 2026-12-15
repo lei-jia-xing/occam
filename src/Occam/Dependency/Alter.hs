@@ -103,6 +103,7 @@ import Occam.Dependency.Query (
     releaseGeneratedObjects,
     releaseNamedObject,
     schemaPrefixDeps,
+    sqliteExactRelationSlotHasIndex,
     sqliteTriggerColumnValidationDeps,
     sqliteValidationDepsAfterReleases,
     statsStateDeps,
@@ -263,13 +264,14 @@ processAlterTable scan sid alter = do
             , Just TableRelation <- definedRelationKind catalog key ->
                 modify' (addBarrier barrier)
             | Just SQLiteMain <- sessDefaultRelationSchema session
-            , exactReleasedRelationStillVacant scan sid session catalog (alterTableTarget alter) ->
+            , exactReleasedRelationStillVacant scan sid session catalog (alterTableTarget alter)
+                || sqliteExactRelationSlotHasIndex session catalog (alterTableTarget alter) ->
                 modify'
                     ( addBarrier
                         ( ScopedBarrier
                             GlobalScope
                             UnknownAlterBarrier
-                            (Just "SQLite ALTER TABLE names a released relation")
+                            (Just "SQLite ALTER TABLE names a known missing relation")
                         )
                     )
             | any changesColumnList changes

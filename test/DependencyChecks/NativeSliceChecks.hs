@@ -238,6 +238,31 @@ nativeSliceChecks =
                     "SELECT 42 AS k;"
                     [length setup + 1]
                     []
+        , testCase "SQLite replay preserves table alterations rejected by an exact index slot" $ do
+            forM_
+                [ (["CREATE TABLE main.u(k INT);", "CREATE INDEX main.t ON u(k);"], "main.t")
+                , (["CREATE TABLE temp.u(k INT);", "CREATE INDEX temp.t ON u(k);"], "temp.t")
+                ]
+                $ \(setup, slot) ->
+                    forM_ ["ADD COLUMN x INT", "DROP COLUMN k", "RENAME TO moved", "RENAME COLUMN k TO x"] $ \change -> do
+                        let input = setup ++ ["ALTER TABLE " <> slot <> " " <> change <> ";", "SELECT 42 AS k;"]
+                            diagnostic = "no such table: " <> T.pack (BSC.unpack slot)
+                        (kept, replay) <- nativeSlice SQLite input
+                        checkSQLiteError diagnostic (BSC.unlines input)
+                        checkSQLiteError diagnostic (replay kept)
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE main.u(k INT);"
+                , "CREATE INDEX main.t ON u(k);"
+                , "CREATE TEMP TABLE t(k INT);"
+                , "INSERT INTO temp.t VALUES (7);"
+                , "ALTER TABLE t ADD COLUMN x INT DEFAULT 5;"
+                , "ALTER TABLE temp.t RENAME COLUMN x TO y;"
+                , "SELECT k,y FROM temp.t;"
+                ]
+                "SELECT 7 AS k, 5 AS y;"
+                [1, 2]
+                []
         , testCase "SQLite preserves the tied payload in an ordered UNION ALL page" $
             checkTiedUnionPage
                 SQLite

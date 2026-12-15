@@ -2765,6 +2765,34 @@ checks =
             , "DROP TRIGGER main.t;"
             ]
             False
+    , testCase "SQLite ALTER TABLE rejects a live index in its exact table slot" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root keeps a rejected ALTER TABLE" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+        forM_
+            [ (["CREATE TABLE main.u(k INT);", "CREATE INDEX main.t ON u(k);"], "main.t")
+            , (["CREATE TABLE temp.u(k INT);", "CREATE INDEX temp.t ON u(k);"], "temp.t")
+            ]
+            $ \(setup, slot) ->
+                forM_ ["ADD COLUMN x INT", "DROP COLUMN k", "RENAME TO moved", "RENAME COLUMN k TO x"] $ \change ->
+                    check (setup ++ ["ALTER TABLE " <> slot <> " " <> change <> ";"]) True
+        check
+            [ "CREATE TABLE main.u(k INT);"
+            , "CREATE INDEX main.t ON u(k);"
+            , "CREATE TEMP TABLE t(k INT);"
+            , "ALTER TABLE t ADD COLUMN x INT;"
+            ]
+            False
+        check
+            [ "CREATE TABLE main.u(k INT);"
+            , "CREATE INDEX main.t ON u(k);"
+            , "CREATE TEMP TABLE t(k INT);"
+            , "ALTER TABLE temp.t RENAME TO moved;"
+            ]
+            False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"

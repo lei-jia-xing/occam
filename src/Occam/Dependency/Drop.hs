@@ -95,6 +95,7 @@ import Occam.Dependency.Query (
     releaseRelationObjectNames,
     releaseRowType,
     sequenceAccessDeps,
+    sqliteExactRelationSlotHasIndex,
     sqliteExplicitSlot,
     sqliteTriggerValidationSources,
     statsStateDeps,
@@ -124,7 +125,6 @@ import Occam.Dependency.Resolve (
     resolveTriggerKeys,
     resolveTypeKeys,
     resolveViewSourceKeys,
-    tableSchemaIndexKey,
     tableSequenceOwner,
     uncertainIndexDrop,
     uncertainTypeOwner,
@@ -263,12 +263,8 @@ sqliteDropSlotHasOtherClass session catalog object
     | sessDefaultRelationSchema session /= Just SQLiteMain = False
     | otherwise = case object of
         DropRelation ref expected
-            | elem expected [TableRelation, ViewRelation]
-            , nameRefTemp ref || sqliteExplicitSlot (nameRefName ref)
-            , [key] <- resolveRelationKeys session catalog ref
-            , not (isJust (definedRelationKind catalog key))
-            , Just part <- nameLast (relationKeyName key) ->
-                knownIndexSlot (tableSchemaIndexKey session key part)
+            | elem expected [TableRelation, ViewRelation] ->
+                sqliteExactRelationSlotHasIndex session catalog ref
         DropIndex ref@(NamedIndex name)
             | sqliteExplicitSlot name
             , [key] <- resolveIndexKeys session catalog ref
