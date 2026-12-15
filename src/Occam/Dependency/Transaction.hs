@@ -174,22 +174,31 @@ applyTxEffects sid effects state = foldl' step (state, Set.empty) effects
         step (current, deps) effect =
             let next = applyTxEffect sid current effect
                 closed = transactionActive current && not (transactionActive next)
+                closedDuckBlock
+                    | closed
+                    , sessDefaultRelationSchema (scanSession current) == Just DuckDBMain
+                    , endsBlock effect =
+                        transactionOpener current
+                    | otherwise = Nothing
+                -- Only a selected close needs the earlier closed blocks:
+                -- its opener may otherwise nest inside an independently
+                -- retained BEGIN. One predecessor keeps this a linear chain.
+                precedingClose = do
+                    _ <- closedDuckBlock
+                    snd <$> Map.lookupMax (scanDuckDBClosedTransactions current)
                 tracked
                     | closed
                         || (sessDefaultRelationSchema (scanSession current) == Just PostgreSQLPublic && endsBlock effect) =
                         next
                             { scanLastTransactionExit = Just sid
                             , scanDuckDBClosedTransactions =
-                                case transactionOpener current of
-                                    Just opener
-                                        | closed
-                                        , sessDefaultRelationSchema (scanSession current) == Just DuckDBMain
-                                        , endsBlock effect ->
-                                            Map.insert opener sid (scanDuckDBClosedTransactions next)
-                                    _ -> scanDuckDBClosedTransactions next
+                                case closedDuckBlock of
+                                    Just opener -> Map.insert opener sid (scanDuckDBClosedTransactions next)
+                                    Nothing -> scanDuckDBClosedTransactions next
                             }
                     | otherwise = next
-             in (tracked, maybe deps (`Set.insert` deps) (prerequisite current effect))
+                deps' = maybe deps (`Set.insert` deps) (prerequisite current effect)
+             in (tracked, maybe deps' (`Set.insert` deps') precedingClose)
         prerequisite current effect = do
             frame <- listToMaybe (scanTransactions current)
             let saved name = savepointStatement <$> find ((== name) . savepointName) (frameSavepoints frame)

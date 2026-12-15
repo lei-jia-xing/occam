@@ -833,15 +833,13 @@ duckDBUpdateOrderImpact eval key relation kind columns output
             | relationKeyTemp key = Set.empty
             | retainedIndex
             , Just opener <- evalTransactionBoundary eval =
-                Set.insert opener (closedThrough opener)
+                Set.insert opener (closeAtOrBefore opener)
             | Just latest <- latestRelevantBlock =
-                closedThrough latest
+                closeAtOrBefore latest
             | otherwise = Set.empty
         -- An earlier BEGIN can already be required by another input to the
-        -- slice. Keep preceding closes through the relevant block: adding an
-        -- isolated later BEGIN would create a nested transaction. A DROP
-        -- between blocks needs the preceding close to replay outside it.
-        -- Keep the controls, not the bodies of those transactions.
+        -- slice. Select the relevant close; the previous-close chain keeps
+        -- earlier controls, not the bodies of those transactions.
         closedTransactions = evalDuckDBClosedTransactions eval
         latestRelevantBlock =
             max
@@ -857,8 +855,8 @@ duckDBUpdateOrderImpact eval key relation kind columns output
             , close == rollback =
                 Just opener
             | otherwise = Nothing
-        closedThrough begin =
-            Set.fromList (Map.elems (Map.takeWhileAntitone (<= begin) closedTransactions))
+        closeAtOrBefore begin =
+            foldMap (Set.singleton . snd) (Map.lookupLE begin closedTransactions)
         typeReinsertsRows = not (Set.null reinserted) && affected (Just reinserted)
         reinserted = columnsWithStorageFeature relation ReinsertOnColumnUpdate
         liveInputs = mapMaybe constraintInputs constraints ++ map standaloneInputs liveIndexes
