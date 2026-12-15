@@ -1162,6 +1162,23 @@ processDefineIndex sid raw = do
                 , let incoming = foldMap (maybe Set.empty relCreationFallbacks . lookupRelation catalog) tableKeys
                 , not (Set.null prior && Set.null incoming) ->
                     modify' ambiguousMutation
+                -- DuckDB names the index in the actual table's namespace,
+                -- even if a same-name index in that schema belongs to a
+                -- different table. OR REPLACE still rejects a duplicate.
+                | Just DuckDBMain <- sessDefaultRelationSchema session
+                , NamedIndex (Name [_]) <- indexRef definition
+                , indexSchemaPlacement definition == IndexTableSchema
+                , [owner] <- tableKeys
+                , Just TableRelation <- definedRelationKind catalog owner
+                , not (indexIfNotExists definition)
+                , Just existing <- Map.lookup indexKey (catalogIndexes catalog)
+                , isJust (indexDefinition existing)
+                , Just indexed <- indexStateTable existing
+                , Just TableRelation <- definedRelationKind catalog indexed ->
+                    modify'
+                        ( addBarrier
+                            (ScopedBarrier GlobalScope UnknownIndexBarrier (Just "DuckDB CREATE INDEX name is already occupied"))
+                        )
                 | sessDefaultRelationSchema session == Just SQLiteMain
                 , indexIfNotExists definition
                 , not (knownConditionalIndex session catalog definition tableKeys indexKey) ->

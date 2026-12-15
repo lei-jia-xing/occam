@@ -521,7 +521,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   table or view in its actual destination slot. OR REPLACE allows
   replacement of the same kind only; IF NOT EXISTS skips either kind.
   A same-name object in an unrelated namespace or a separate catalog
-  class, such as a sequence, does not prove a conflict.
+  class, such as a sequence, does not prove a conflict. A DuckDB
+  standalone index name is occupied in its actual table's namespace
+  even when the existing index belongs to another table. Both ordinary
+  CREATE INDEX and OR REPLACE INDEX reject that collision; an index
+  in another schema or the temporary catalog does not prove one.
   A DuckDB foreign key to a known table in a different schema or
   between the embedded permanent and temporary catalogs is rejected
   before IF NOT EXISTS can skip the child. Missing parent qualifiers

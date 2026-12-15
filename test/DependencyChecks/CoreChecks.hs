@@ -2425,6 +2425,30 @@ checks =
         check ["CREATE SEQUENCE t;", table] False
         check ["BEGIN;", table, "ABORT;", view] False
         check [table, "BEGIN;", "DROP TABLE t;", "ABORT;", view] True
+    , testCase "DuckDB CREATE INDEX checks its actual table namespace for both CREATE modes" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root retains an unrelated rejected CREATE INDEX" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            tables =
+                [ "CREATE SCHEMA z;"
+                , "CREATE TABLE u(k INT);"
+                , "CREATE TABLE v(k INT);"
+                , "CREATE TABLE z.v(k INT);"
+                , "CREATE TEMP TABLE v(k INT);"
+                , "CREATE UNIQUE INDEX ix ON memory.main.u(k);"
+                ]
+        forM_ ["CREATE INDEX ix", "CREATE OR REPLACE INDEX ix"] $ \prefix -> do
+            check (tables ++ [prefix <> " ON memory.main.u(k);"]) True
+            check (tables ++ [prefix <> " ON memory.main.v(k);"]) True
+            check (tables ++ [prefix <> " ON z.v(k);"]) False
+            check (tables ++ [prefix <> " ON temp.main.v(k);"]) False
+            check (tables ++ ["DROP INDEX memory.main.ix;", prefix <> " ON memory.main.v(k);"]) False
+            check
+                (tables ++ ["BEGIN;", "DROP INDEX memory.main.ix;", "ABORT;", prefix <> " ON memory.main.v(k);"])
+                True
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"
@@ -4589,9 +4613,10 @@ checks =
         assertBool
             "write still sees the original index"
             (has (StatementId 3) (dependenciesFor (StatementId 5) graph))
+        assertBool "the native duplicate error is a barrier" (graphHasGlobalBarrier graph)
         assertBool
-            "duplicate did not replace the index"
-            (not (has (StatementId 4) (dependenciesFor (StatementId 5) graph)))
+            "a later observation cannot skip the rejected duplicate"
+            (has (StatementId 4) (dependenciesFor (StatementId 5) graph))
     , testCase "table writes retain related indexes, triggers, and column definitions" $ do
         let table =
                 TableDef
