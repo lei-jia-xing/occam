@@ -59,7 +59,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   window function references.
 - **Comparison peers and exact result representation**: SQLite can
   compare an integer and its real counterpart as equal in a BLOB or
-  untyped column; DuckDB can compare signed zeros as equal in a
+  untyped column, or in an ANY column in a STRICT table. Ordinary
+  non-STRICT ANY instead applies numeric affinity. DuckDB can compare
+  signed zeros as equal in a
   floating-point field, including inside a declared list, array, struct,
   map or tagged UNION. A VARIANT can hold such a value without declaring
   a floating-point child. DuckDB can also compare differently stored

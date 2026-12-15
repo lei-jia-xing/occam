@@ -100,6 +100,41 @@ nativeSliceChecks =
                 , "SELECT COUNT(*) FROM t HAVING typeof(MIN(a)) = 'real';"
                 ]
                 (checkStoredPeerByExecution SQLite "BLOB" "1" "1.0" "UPDATE t SET rowid=20 WHERE k=1;")
+        , testCase "SQLite quoted BLOB and STRICT ANY preserve the storage class of numeric peers" $
+            forM_
+                [ ("CREATE TABLE t(k INT PRIMARY KEY,g INT,a ANY,spare INT) STRICT;", [], "rowid")
+                , ("CREATE TABLE t(k INT PRIMARY KEY,g INT,a [BLOB],spare INT);", [], "rowid")
+                , ("CREATE TABLE t(k INT PRIMARY KEY,g INT,a \"ANY\",spare INT) WITHOUT ROWID, STRICT;", [], "k")
+                ,
+                    ( "CREATE TABLE t(k INT PRIMARY KEY,g INT,spare INT) STRICT;"
+                    , ["ALTER TABLE t ADD COLUMN a ANY;"]
+                    , "rowid"
+                    )
+                ]
+                \(definition, extra, key) ->
+                    forM_
+                        [ ["SELECT g,a FROM t ORDER BY g,a LIMIT 1;"]
+                        ,
+                            [ "CREATE VIEW v AS SELECT DISTINCT a FROM t;"
+                            , "SELECT typeof(a),CAST(a AS TEXT) FROM v;"
+                            ]
+                        ,
+                            [ "CREATE VIEW v AS SELECT MIN(a) AS n FROM t HAVING typeof(n)='real';"
+                            , "SELECT COUNT(*) FROM v;"
+                            ]
+                        ]
+                        \queries -> do
+                            let setup =
+                                    [definition] ++ extra ++ ["INSERT INTO t(k,g,a,spare) VALUES(1,0,1,0),(2,0,1.0,0);"]
+                                move = "UPDATE t SET " <> key <> "=20 WHERE k=1;"
+                                moveId = length setup + 1
+                                input = setup ++ [move, "UPDATE t SET spare=42 WHERE k<0;"] ++ queries
+                            checkNativeSlice
+                                SQLite
+                                input
+                                (BSC.unlines (setup ++ [move] ++ queries))
+                                [moveId + 1]
+                                [(moveId, BSC.unlines (setup ++ queries))]
         , testCase "SQLite window extrema retain the chosen integer or real value" $
             forM_
                 [ ["SELECT MIN(a) OVER () AS q FROM t ORDER BY q;"]

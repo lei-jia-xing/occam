@@ -997,7 +997,7 @@ selectIntoDefinition ctx query sc
                 , Core.tablePartitionParent = Nothing
                 , Core.tableInheritParents = []
                 , Core.tableOnCommit = Nothing
-                , Core.tableSqliteRowLayout = Nothing
+                , Core.tableSqliteStorage = Nothing
                 , Core.tableIfNotExists = False
                 , Core.tableOrReplace = False
                 }

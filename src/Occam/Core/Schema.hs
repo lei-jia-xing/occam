@@ -29,6 +29,7 @@ module Occam.Core.Schema (
     ColumnDefault (..),
     TableDef (..),
     SqliteRowLayout (..),
+    SqliteTableStorage (..),
     QueryOutputTypeRef (..),
     QueryOutputTypeBinding (..),
     TableRollbackPolicy (..),
@@ -267,6 +268,7 @@ for an unbound, derived, or otherwise unknown type.
 data ColumnStorageFeature
     = ReinsertOnColumnUpdate
     | SortPeersCanDifferInResult
+    | SortPeersCanDifferInSqliteStrictTable
     deriving (Eq, Ord, Show)
 
 -- | Normalized column metadata tracked inside the catalog.
@@ -306,6 +308,13 @@ data SqliteRowLayout
     | SqliteWithoutRowidTable
     deriving (Eq, Show)
 
+-- | Known storage options of an ordinary SQLite table.
+data SqliteTableStorage = SqliteTableStorage
+    { sqliteStorageRowLayout :: !SqliteRowLayout
+    , sqliteStorageStrict :: !Bool
+    }
+    deriving (Eq, Show)
+
 -- | Normalized table creation metadata extracted from @CREATE TABLE@ or @SELECT ... INTO@.
 data TableDef = TableDef
     { tableName :: !Name
@@ -326,7 +335,7 @@ data TableDef = TableDef
     , tableOnCommit :: !(Maybe OnCommitAction)
     , tableIfNotExists :: !Bool
     , tableOrReplace :: !Bool
-    , tableSqliteRowLayout :: !(Maybe SqliteRowLayout)
+    , tableSqliteStorage :: !(Maybe SqliteTableStorage)
     }
     deriving (Eq, Show)
 

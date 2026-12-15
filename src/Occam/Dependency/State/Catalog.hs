@@ -79,7 +79,7 @@ import Occam.Core.Schema (
     ReadFact,
     RelationKind,
     SourceColumn (..),
-    SqliteRowLayout,
+    SqliteTableStorage,
     TableRollbackPolicy (..),
     ViewColumnLineage (..),
     WriteKind (..),
@@ -219,7 +219,7 @@ data RelationState = RelationState
     , relDuckDBTableSample :: !Bool
     , relColumns :: !(Set Ident)
     , relColumnStorageFeatures :: !(Map Ident (Set ColumnStorageFeature))
-    , relSqliteRowLayout :: !(Maybe SqliteRowLayout)
+    , relSqliteStorage :: !(Maybe SqliteTableStorage)
     , relOpaqueLike :: !Bool
     -- ^ LIKE copied metadata not represented by the catalog model.
     , relGeneratedInputs :: !(Map Ident (Set Ident))
@@ -447,7 +447,7 @@ newRelation kind =
         , relDuckDBTableSample = False
         , relColumns = Set.empty
         , relColumnStorageFeatures = Map.empty
-        , relSqliteRowLayout = Nothing
+        , relSqliteStorage = Nothing
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty
         , relDefaultInputs = Map.empty

@@ -87,11 +87,18 @@ declaredColumnStorageFeatures ctx mType = case ctxDialect ctx of
     DuckDB ->
         [Core.ReinsertOnColumnUpdate | maybe False needsReplacement mType]
             ++ [Core.SortPeersCanDifferInResult | maybe False duckPeerStorage mType]
-    SQLite -> [Core.SortPeersCanDifferInResult | maybe True ((== Just "blob") . simpleType) mType]
+    SQLite ->
+        [Core.SortPeersCanDifferInResult | maybe True ((== Just "blob") . sqliteType) mType]
+            ++ [Core.SortPeersCanDifferInSqliteStrictTable | (mType >>= sqliteType) == Just "any"]
     _ -> []
     where
-        simpleType ty
-            | AST.typeNameArrayDims ty == 0 = builtinTypeName ty
+        -- SQLite's simple declaration names have the same meaning when
+        -- quoted. ANY keeps input storage classes only in a STRICT table,
+        -- unlike the numeric affinity used for ordinary ANY columns.
+        sqliteType ty
+            | AST.typeNameArrayDims ty == 0
+            , [L _ part] <- AST.typeNameParts ty =
+                Just (T.toLower (unquoteNamePart part))
             | otherwise = Nothing
         builtinTypeName ty
             | [L _ (AST.NamePart raw False)] <- AST.typeNameParts ty =
