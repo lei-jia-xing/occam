@@ -70,7 +70,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   simple projected columns and sort keys, retain scan order when the
   keys leave a projected column uncovered by a name, alias, or ordinal.
   This matters for pagination, first-row and materialization consumers,
-  and DuckDB DISTINCT ON. It does not infer a total order for other shapes.
+  and DuckDB DISTINCT ON. Parentheses do not change simple key coverage,
+  and constant keys (including casts of NULL) do not separate rows.
+  It does not infer a total order for other shapes.
   See [SQLite SELECT](https://www.sqlite.org/lang_select.html#orderby)
   and [DuckDB order preservation](https://duckdb.org/docs/stable/sql/dialect/order_preservation).
 - **Explicit text collations and representative values**: a non-binary
