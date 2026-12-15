@@ -783,7 +783,7 @@ applyRelationWrite origin sid key kind columns only = do
         output = case origin of
             SqlWrite dmlOutput -> dmlOutput
             ForeignKeyAction -> NoDmlOutput
-        (orderReleaseDeps, movesRows) = duckDBUpdateOrderImpact session catalog key relation kind columns output
+        (orderReleaseDeps, movesRows) = duckDBUpdateOrderImpact eval key relation kind columns output
         written =
             let result = applyWriteState sid kind columns relation
              in if movesRows
@@ -1131,7 +1131,7 @@ duckDBParentForeignKeyDeps scan eval parent kind columns output
                 any (reinserts relation) events
             | otherwise = False
         reinserts relation (event, inputs) =
-            snd (duckDBUpdateOrderImpact session catalog parent relation event inputs output)
+            snd (duckDBUpdateOrderImpact eval parent relation event inputs output)
         replacementReleases
             | reinsertsRows =
                 foldMap (flip detachedKeyDeps (const True)) parentRelation

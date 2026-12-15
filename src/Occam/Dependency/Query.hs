@@ -31,6 +31,7 @@ module Occam.Dependency.Query (
     knownIndex,
     duckDBHasBoundStandaloneIndex,
     duckDBIndexReleaseDeps,
+    duckDBRetainedIndexDrops,
     duckDBForeignKeyReleaseDeps,
     duckDBHasBoundForeignKeyChild,
     duckDBHasOwnedForeignKeyColumn,
@@ -150,6 +151,7 @@ import Occam.Dependency.State (
     ConstraintState (..),
     DefinitionState (..),
     DomainState (..),
+    Eval (evalCatalog, evalSession, evalTransactionActive, evalTransactionBoundary),
     IndexKey (..),
     IndexState (..),
     OwnedKey (..),
@@ -711,6 +713,20 @@ duckDBIndexReleaseDeps session relation
         relDroppedCheckingIndexes relation `Set.union` relDroppedOtherIndexes relation
     | otherwise = Set.empty
 
+{- | TEMP can keep detached indexes of this generation across commit.
+A persistent table needs a drop in the current transaction, not one
+committed before it opened.
+-}
+duckDBRetainedIndexDrops :: Eval -> RelationKey -> RelationState -> Set StatementId
+duckDBRetainedIndexDrops eval key relation
+    | relationKeyTemp key = drops
+    | evalTransactionActive eval
+    , Just opener <- evalTransactionBoundary eval =
+        Set.dropWhileAntitone (<= opener) drops
+    | otherwise = Set.empty
+    where
+        drops = duckDBIndexReleaseDeps (evalSession eval) relation
+
 {- | A DuckDB alteration can be blocked by any remaining foreign-key child,
 even when the altered parent column is not a referenced key member. Reuse
 the releases already recorded when a snapshot can retain the old child.
@@ -748,24 +764,27 @@ duckDBHasBoundForeignKeyChild session catalog parent
 
 {- | DuckDB can replace a row when an UPDATE writes an index input. Look at
 the indexes at the write, not at a later reader. A relevant DROP can be
-what made an UPDATE in-place; temporary tables can also retain an old
-index's update behavior after DROP.
+what made an UPDATE in-place. A dropped index can still cause a row
+move on TEMP, or on a persistent table before that DROP commits.
 -}
 duckDBUpdateOrderImpact ::
-    SessionState ->
-    Catalog ->
+    Eval ->
     RelationKey ->
     RelationState ->
     WriteKind ->
     [Ident] ->
     DmlOutput ->
     (Set StatementId, Bool)
-duckDBUpdateOrderImpact session catalog key relation kind columns output
+duckDBUpdateOrderImpact eval key relation kind columns output
     | Just DuckDBMain <- sessDefaultRelationSchema session
     , not (null writes) =
-        (releases, isUpdate && (any affected liveInputs || tempRetainedIndex || typeReinsertsRows))
+        ( releases `Set.union` pendingBoundary
+        , isUpdate && (any affected liveInputs || retainedIndex || typeReinsertsRows)
+        )
     | otherwise = (Set.empty, False)
     where
+        session = evalSession eval
+        catalog = evalCatalog eval
         writes = case kind of
             UpdateWrite _ -> [columns]
             MergeWrite arms -> [cs | MergeSets cs <- arms]
@@ -803,7 +822,14 @@ duckDBUpdateOrderImpact session catalog key relation kind columns output
                     (\inputs ids -> if affected inputs then ids else Set.empty)
                     (relDetachedColumnDeps relation)
                 )
-        tempRetainedIndex = relationKeyTemp key && not (Set.null releases)
+        retainedIndex = not (Set.disjoint releases (duckDBRetainedIndexDrops eval key relation))
+        -- If the opener is cut, replay treats DROP as autocommitted and the
+        -- kept UPDATE can stop moving rows.
+        pendingBoundary
+            | not (relationKeyTemp key)
+            , retainedIndex =
+                foldMap Set.singleton (evalTransactionBoundary eval)
+            | otherwise = Set.empty
         typeReinsertsRows = not (Set.null reinserted) && affected (Just reinserted)
         reinserted = columnsWithStorageFeature relation ReinsertOnColumnUpdate
         liveInputs =
