@@ -152,6 +152,7 @@ import Occam.Dependency.State (
     deleteStatistics,
     deleteTrigger,
     deleteType,
+    duckDBReadOnlyTableBarrier,
     lookupRelation,
     modifyCatalog,
     modifyRelation,
@@ -573,6 +574,9 @@ dropRelation sid mode reference = do
         [] -> modify' (addTouch (RelationBarrierKey (relationFallbackKey session reference)))
         _ : _ : _ -> modify' ambiguousMutation
         [key]
+            | Just barrier <- duckDBReadOnlyTableBarrier eval key
+            , Just TableRelation <- definedRelationKind catalog key ->
+                modify' (addBarrier barrier)
             | Just rel <- lookupRelation catalog key
             , not (Set.null (relCreationFallbacks rel)) ->
                 modify' ambiguousMutation

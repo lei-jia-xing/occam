@@ -137,6 +137,7 @@ import Occam.Dependency.State (
     addTouches,
     ambiguousMutation,
     definedRelationKind,
+    duckDBReadOnlyTableBarrier,
     insertRelation,
     isTableCounter,
     lookupRelation,
@@ -645,13 +646,15 @@ processDataWrite scan sid write = do
                         filter (\col -> Set.member col knownColumns || Set.member col possibleRowidNames) unqualified
              in dataWriteColumns write ++ resolved
         -- Updatable PostgreSQL views still reject TRUNCATE. The other
-        -- cases have no ordinary row-write interface in these engines.
-        rejectsTarget key =
+        -- views have no ordinary row-write interface in these engines.
+        targetBarrier key =
             case (sessDefaultRelationSchema session, definedRelationKind catalog key, dataWriteKind write) of
-                (Just DuckDBMain, Just ViewRelation, _) -> True
-                (Just PostgreSQLPublic, Just MaterializedViewRelation, _) -> True
-                (Just PostgreSQLPublic, Just ViewRelation, TruncateWrite {}) -> True
-                _ -> False
+                (_, Just TableRelation, _) -> duckDBReadOnlyTableBarrier initial key
+                (Just DuckDBMain, Just ViewRelation, _) -> viewBarrier
+                (Just PostgreSQLPublic, Just MaterializedViewRelation, _) -> viewBarrier
+                (Just PostgreSQLPublic, Just ViewRelation, TruncateWrite {}) -> viewBarrier
+                _ -> Nothing
+        viewBarrier = Just (ScopedBarrier GlobalScope UnknownDMLBarrier (Just "write is rejected for this view kind"))
         applyTarget key =
             let columns = writeColumns key
              in -- An unqualified assignment that names none of this target's
@@ -671,13 +674,9 @@ processDataWrite scan sid write = do
                                         (dataWriteOutput write)
                                 )
                             )
-                        if rejectsTarget key
-                            then
-                                modify'
-                                    ( addBarrier
-                                        (ScopedBarrier GlobalScope UnknownDMLBarrier (Just "write is rejected for this view kind"))
-                                    )
-                            else
+                        case targetBarrier key of
+                            Just barrier -> modify' (addBarrier barrier)
+                            Nothing ->
                                 writeRelationWithOutput
                                     (dataWriteOutput write)
                                     sid

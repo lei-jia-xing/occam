@@ -494,7 +494,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   chain retains control statements, not unrelated bodies or later blocks;
   a read with no transaction dependency does not start this chain.
   DuckDB errors for close without a transaction or a nested BEGIN remain
-  fenced; PostgreSQL warnings do not use this error rule.
+  fenced; PostgreSQL warnings do not use this error rule. In an explicit
+  DuckDB READ ONLY block, keep rejected row writes, alterations, renames,
+  and drops of known permanent tables, and rejected permanent table
+  declarations, even for a no-op write or CREATE TABLE IF NOT EXISTS.
+  An absent DROP TABLE IF EXISTS does not add a fence. Resolved temporary
+  tables remain writable; a close clears the mode.
 - **ABORT** is a full rollback alias in DuckDB and PostgreSQL, including
   the optional WORK/TRANSACTION suffix. PostgreSQL also allows its
   normal full-rollback completion tail. ABORT is not ROLLBACK TO a

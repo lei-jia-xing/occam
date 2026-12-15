@@ -59,6 +59,7 @@ module Occam.Dependency.State (
     -- Evaluation accumulator
     Eval (..),
     initialEval,
+    duckDBReadOnlyTableBarrier,
     addDeps,
     recordCopiedInputs,
     recordExternalInputs,
@@ -396,6 +397,27 @@ transactionActive :: ScanState -> Bool
 transactionActive state =
     any (\frame -> frameExplicit frame || not (null (frameSavepoints frame))) (scanTransactions state)
         || not (sessAutocommit (scanSession state))
+
+{- | DuckDB forbids permanent table mutations in an explicit read-only
+transaction, even when no rows would change. Temporary tables live in
+a writable temporary catalog. Call this only for a proven table target
+or a table declaration, not for a guessed relation binding.
+-}
+duckDBReadOnlyTableBarrier :: Eval -> RelationKey -> Maybe ScopedBarrier
+duckDBReadOnlyTableBarrier eval key
+    | not (relationKeyTemp key)
+    , evalTransactionActive eval
+    , Just DuckDBMain <- sessDefaultRelationSchema session
+    , Just (SessionBool True) <- Map.lookup "transaction_read_only" (sessTxVariables session) =
+        Just
+            ( ScopedBarrier
+                GlobalScope
+                UnsupportedTransactionBarrier
+                (Just "DuckDB permanent table mutation in a read-only transaction")
+            )
+    | otherwise = Nothing
+    where
+        session = evalSession eval
 
 -- | Union statement dependencies into the evaluation accumulator.
 addDeps :: Set StatementId -> Eval -> Eval
