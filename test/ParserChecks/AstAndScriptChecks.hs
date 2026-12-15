@@ -4975,6 +4975,22 @@ grammarGapTests =
                 other -> assertFailure ("expected DeleteStmt, got " <> show other)
             assertRejected postgresqlProfile "UPDATE t SET a = 1 LIMIT 1"
             assertRejected postgresqlProfile "DELETE FROM t ORDER BY id LIMIT 5"
+        , testCase
+            "SQLite CREATE INDEX qualifies the index, not its owner, and cannot spell key NULL ordering"
+            $ do
+                forM_ ["", "IF NOT EXISTS "] $ \conditional -> do
+                    assertRejected sqliteProfile ("CREATE INDEX " <> conditional <> "i ON main.t(k)")
+                    assertRejected sqliteProfile ("CREATE INDEX " <> conditional <> "main.i ON t(k NULLS FIRST)")
+                    assertRejected sqliteProfile ("CREATE INDEX " <> conditional <> "temp.i ON t(k DESC NULLS LAST)")
+                    _ <-
+                        parseSingleChecked
+                            sqliteProfile
+                            ("CREATE INDEX " <> conditional <> "main.i ON t(k COLLATE BINARY DESC)")
+                    _ <- parseSingleChecked sqliteProfile ("CREATE INDEX " <> conditional <> "temp.i ON [main.t](k)")
+                    pure ()
+                _ <- parseSingleChecked postgresqlProfile "CREATE INDEX i ON main.t(k DESC NULLS FIRST)"
+                _ <- parseSingleChecked duckdbProfile "CREATE INDEX i ON memory.main.t(k)"
+                pure ()
         , testCase "PostgreSQL CREATE AGGREGATE and CREATE INDEX function call vs MySQL prefix" $ do
             agg <-
                 parseSingleChecked postgresqlProfile "CREATE AGGREGATE count(int) (SFUNC = int4pl, STYPE = int)"
