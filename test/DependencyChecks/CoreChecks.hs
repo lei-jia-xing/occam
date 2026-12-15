@@ -2378,7 +2378,7 @@ checks =
             ]
             False
         check ["CREATE TABLE p(a INT PRIMARY KEY,b INT REFERENCES p(a));"] False
-    , testCase "DuckDB foreign keys reject bound views and immediately released parent slots" $ do
+    , testCase "DuckDB foreign keys reject bound views and parents still known dropped" $ do
         let check input rejected = do
                 let stmts = input ++ ["SELECT 42;"]
                 graph <- analyzeParsed DuckDB (BSC.unlines stmts)
@@ -2393,6 +2393,12 @@ checks =
         check [view, "CREATE TABLE c(k INT);", "CREATE TABLE IF NOT EXISTS c(k INT REFERENCES p(k));"] True
         check [declared, dropTable, child] True
         check [view, dropView, child] True
+        check [declared, dropTable, "SELECT 1 WHERE false;", child] True
+        check
+            [declared, "BEGIN;", dropTable, "SELECT 1 WHERE false;", "COMMIT;", "SELECT 2 WHERE false;", child]
+            True
+        check [declared, "BEGIN;", dropTable, "COMMIT;", declared, child] False
+        check [declared, dropTable, "CREATE TABLE unrelated(k INT);", child] False
         check [view, dropView, declared, child] False
         check [declared, "BEGIN;", dropTable, "ABORT;", child] False
         check [declared, "CREATE TEMP VIEW p AS SELECT 4 AS k;", child] False

@@ -1051,7 +1051,7 @@ duckdbNativeSliceChecks =
                 ]
                 $ \setup ->
                     checkNativeSlice DuckDB (setup ++ ["SELECT 42;"]) "SELECT 42;" [1, length setup] []
-        , testCase "DuckDB replay keeps rejected references to live views and just-dropped parent slots" $ do
+        , testCase "DuckDB replay keeps rejected references to live views and known dropped parent slots" $ do
             let view = "CREATE VIEW memory.main.p AS SELECT 9 AS k;"
                 parent = "CREATE TABLE memory.main.p(k INT PRIMARY KEY);"
                 dropTable = "DROP TABLE memory.main.p;"
@@ -1069,6 +1069,11 @@ duckdbNativeSliceChecks =
                 "cannot reference a VIEW with a FOREIGN KEY"
             checkError [parent, dropTable] child "Table with name p does not exist"
             checkError [view, dropView] child "Table with name p does not exist"
+            checkError [parent, dropTable, "SELECT 1 WHERE false;"] child "Table with name p does not exist"
+            checkError
+                [parent, "CREATE TABLE c(k INT);", "BEGIN;", dropTable, "SELECT 1 WHERE false;", "COMMIT;"]
+                "CREATE TABLE IF NOT EXISTS c(k INT REFERENCES p(k));"
+                "Table with name p does not exist"
             forM_
                 [ [view, dropView, parent, child]
                 , [parent, "BEGIN;", dropTable, "ABORT;", child]
