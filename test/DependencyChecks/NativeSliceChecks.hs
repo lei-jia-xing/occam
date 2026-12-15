@@ -377,6 +377,20 @@ nativeSliceChecks =
                     assertBool "keep rejected key mutation" (Set.member (StatementId 2) retained)
                     checkSQLiteError diagnostic (BSC.unlines input)
                     checkSQLiteError diagnostic (render retained)
+        , testCase "SQLite preserves native DROP COLUMN errors from live index inputs" $
+            forM_
+                [ ["CREATE INDEX ix ON t(b);"]
+                , ["CREATE INDEX ix ON t(abs(b));"]
+                , ["CREATE UNIQUE INDEX ix ON t(a) WHERE b > 0;"]
+                , ["CREATE INDEX ix ON t(a) WHERE b > 0;", "BEGIN;", "DROP INDEX ix;", "ROLLBACK;"]
+                ]
+                \setup -> do
+                    let input = "CREATE TABLE t(a INT,b INT,c INT);" : setup ++ ["ALTER TABLE t DROP COLUMN b;", "SELECT 42;"]
+                        diagnostic = "error in index ix after drop column"
+                    (retained, render) <- nativeSlice SQLite input
+                    assertBool "retain rejected DROP" (Set.member (StatementId (length input - 1)) retained)
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (render retained)
         , testCase "SQLite duplicate ADD COLUMN rejects the original and its raw slice" $
             checkDuplicateColumnError SQLite "duplicate column name: k"
         , sqliteForeignKeyBoundaryChecks

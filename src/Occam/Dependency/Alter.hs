@@ -46,6 +46,7 @@ import Occam.Core.Schema (
     DuckColumnAddTypeCheck (..),
     ForeignKey (..),
     Ident (..),
+    IndexShape (OpaqueIndex),
     Name (..),
     NameRef (..),
     PartitionLink (..),
@@ -251,7 +252,7 @@ processAlterTable sid alter = do
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "cannot add or drop columns on a view"))
                     )
-            | Just detail <- sqliteKeyColumnAlterFailure session catalog key changes ->
+            | Just detail <- sqliteColumnAlterFailure session catalog key changes ->
                 modify'
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just detail))
@@ -301,11 +302,11 @@ processAlterTable sid alter = do
         cascades (DropConstraint _ mode _) = mode == DropCascade
         cascades _ = False
 
--- SQLite cannot append a column with a PRIMARY KEY or UNIQUE declaration,
--- or drop a column used by a table-owned key. Separate indexes have their
--- own lifetime and release dependencies; they are not table constraints.
-sqliteKeyColumnAlterFailure :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Text
-sqliteKeyColumnAlterFailure session catalog key changes
+-- SQLite cannot append a primary/unique key column or drop a column still
+-- used by a table-owned key or a live index. Use the same bound index inputs
+-- as index release tracking, without guessing inputs of opaque indexes.
+sqliteColumnAlterFailure :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Text
+sqliteColumnAlterFailure session catalog key changes
     | Just SQLiteMain <- sessDefaultRelationSchema session
     , Just owner <- lookupRelation catalog key
     , Just _ <- relDefinition owner
@@ -319,6 +320,9 @@ sqliteKeyColumnAlterFailure session catalog key changes
                 | Set.member column (relColumns owner)
                 , any (usesColumn column) (Set.toList (relConstraints owner)) ->
                     Just "SQLite DROP COLUMN cannot remove a table-owned key column"
+                | Set.member column (relColumns owner)
+                , any (knownIndex . snd) (dropColumnIndexes catalog key owner column) ->
+                    Just "SQLite DROP COLUMN leaves a live index that reads the column"
             _ -> Nothing
     | otherwise = Nothing
     where
@@ -332,6 +336,9 @@ sqliteKeyColumnAlterFailure session catalog key changes
         tableKeyConstraint PrimaryKeyConstraint {} = True
         tableKeyConstraint UniqueConstraint {} = True
         tableKeyConstraint _ = False
+        knownIndex index
+            | Just _ <- indexDefinition index = indexStateShape index /= OpaqueIndex
+            | otherwise = False
 
 -- A known duplicate in a single unconditional ADD must not disappear
 -- when slicing to an unrelated later result. Do not recreate its metadata.
@@ -852,6 +859,16 @@ data DropColumnEffects = DropColumnEffects
     , dceHasExternalDependents :: !Bool
     }
 
+-- The index must still be linked to this physical table generation.
+dropColumnIndexes :: Catalog -> RelationKey -> RelationState -> Ident -> [(IndexKey, IndexState)]
+dropColumnIndexes catalog key relation column =
+    [ (indexKey, index)
+    | indexKey <- Set.toList (relIndexes relation)
+    , Just index <- [Map.lookup indexKey (catalogIndexes catalog)]
+    , indexStateTable index == Just key
+    , elem column (indexStateColumns index)
+    ]
+
 -- | Collect constraints, indexes, and views affected by a column drop.
 dropColumnEffects ::
     SessionState -> Catalog -> RelationKey -> RelationState -> Ident -> DropColumnEffects
@@ -875,13 +892,7 @@ dropColumnEffects session catalog key relation column =
             , Just state <- [Map.lookup statsName (catalogStatistics catalog)]
             , any (\col -> lowerIdent col == lowerIdent column) (statsStateColumns state)
             ]
-        sameTableIndexes =
-            [ indexKey
-            | indexKey <- Set.toList (relIndexes relation)
-            , Just state <- [Map.lookup indexKey (catalogIndexes catalog)]
-            , indexStateTable state == Just key
-            , column `elem` indexStateColumns state
-            ]
+        sameTableIndexes = map fst (dropColumnIndexes catalog key relation column)
         crossTableKeys =
             [ constraintKey
             | (constraintKey, state, foreignKey) <- allForeignKeys catalog

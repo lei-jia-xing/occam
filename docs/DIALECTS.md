@@ -433,7 +433,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   inline PRIMARY KEY or UNIQUE constraint. A standalone DROP COLUMN
   cannot remove a column of a table-owned PRIMARY KEY or UNIQUE key.
   Preserve the native rejection without changing the tracked definition.
-  Explicit index objects still use their own release dependencies.
+  SQLite also rejects DROP COLUMN while an attached index still has a
+  known key, expression or predicate read of that column. Use the live,
+  bound index after drops, renames and rollback; do not guess opaque
+  index inputs. Released indexes still use their own dependency history.
 - **Column-list ALTER on views**: SQLite, DuckDB, and PostgreSQL reject ADD COLUMN and DROP COLUMN on a known ordinary view; PostgreSQL rejects them on materialized views as well. Keep the failure before attempting any subcommand. This does not prohibit the view rename or metadata operations that the engine allows.
 - **Index owner kind**: SQLite, DuckDB, and PostgreSQL reject index creation on a known ordinary view, even if an IF NOT EXISTS index already has that name. Keep that error without installing an index in the catalog. PostgreSQL materialized views can own indexes.
 - **SQLite conditional indexes**: CREATE INDEX IF NOT EXISTS checks the
