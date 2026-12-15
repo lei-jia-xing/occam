@@ -3849,6 +3849,35 @@ checks =
         assertBool
             "both relation definitions are necessary"
             (has (StatementId 1) deps && has (StatementId 2) deps)
+    , testCase "DuckDB TRUNCATE observes incoming foreign-key rows before replacement" $ do
+        let setup =
+                [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"
+                , "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+                , "INSERT INTO p VALUES(1,7);"
+                , "INSERT INTO c VALUES(1,11);"
+                , "CREATE TABLE saved AS SELECT x FROM c;"
+                ]
+            tailSql = ["TRUNCATE p;", "SELECT (SELECT COUNT(*) FROM p),saved.x FROM saved;"]
+            check prefix mustKeep mayRemove = do
+                let stmts = prefix ++ tailSql
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                let retained = backwardSlice (StatementId (length stmts)) graph
+                forM_ mustKeep $ \sid -> assertBool ("keep " <> show sid) (has (StatementId sid) retained)
+                forM_ mayRemove $ \sid -> assertBool ("drop " <> show sid) (not (has (StatementId sid) retained))
+        forM_ ["DELETE FROM c;", "TRUNCATE c;", "UPDATE c SET x=NULL;"] $ \cleanup ->
+            check (setup ++ [cleanup, "UPDATE c SET z=999;"]) [6] [7]
+        check (setup ++ ["BEGIN;", "DELETE FROM c;"]) [6, 7] []
+        check (setup ++ ["BEGIN;", "DELETE FROM c;", "COMMIT;"]) [6, 7, 8] []
+        check
+            [ "CREATE TABLE p(k INT PRIMARY KEY,x INT REFERENCES p(k));"
+            , "INSERT INTO p VALUES(1,NULL);"
+            , "INSERT INTO p VALUES(2,1);"
+            , "CREATE TABLE saved AS SELECT x FROM p WHERE k=2;"
+            , "UPDATE p SET x=NULL WHERE k=2;"
+            ]
+            [5]
+            []
     , testCase "TRUNCATE records a table write" $ do
         let sql = BSC.unlines ["CREATE TABLE items (id INT);", "TRUNCATE TABLE items;"]
         graph <- analyze PostgreSQL sql

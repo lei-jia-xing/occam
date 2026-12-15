@@ -124,12 +124,13 @@ import Occam.Dependency.State (
     Eval (..),
     RelationKey (..),
     RelationState (..),
-    ScanState,
+    ScanState (scanTransactions),
     SequenceKey,
     SequenceState (..),
     SessionState (..),
     TriggerKey,
     TriggerState (..),
+    TxFrame (frameCatalog),
     addBarrier,
     addDeps,
     addTouch,
@@ -615,8 +616,8 @@ matchingTriggers catalog key tag =
                 || relKind relation `elem` [ViewRelation, MaterializedViewRelation]
             ]
 
-processDataWrite :: StatementId -> DataWrite -> State Eval ()
-processDataWrite sid write = do
+processDataWrite :: ScanState -> StatementId -> DataWrite -> State Eval ()
+processDataWrite scan sid write = do
     initial <- get
     let session = evalSession initial
         catalog = evalCatalog initial
@@ -659,7 +660,11 @@ processDataWrite sid write = do
                     then pure ()
                     else do
                         modify'
-                            (addDeps (relationTargetDeps session catalog key (dataWriteTarget write)))
+                            ( addDeps
+                                ( relationTargetDeps session catalog key (dataWriteTarget write)
+                                    `Set.union` duckDBTruncateForeignKeyDeps scan initial key (dataWriteKind write)
+                                )
+                            )
                         if rejectsTarget key
                             then
                                 modify'
@@ -1062,6 +1067,69 @@ processSequenceWrite sid write = do
             )
 
 -- Foreign keys
+referencingForeignKeys :: SessionState -> Catalog -> RelationKey -> [(ConstraintState, ForeignKey)]
+referencingForeignKeys session catalog parent =
+    [ (state, foreignKey)
+    | (_, state, foreignKey) <- allForeignKeys catalog
+    , parent `elem` foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey
+    ]
+
+duckDBTruncateChecksRows :: SessionState -> WriteKind -> Bool
+duckDBTruncateChecksRows session (TruncateWrite TruncateRestrict _) =
+    sessDefaultRelationSchema session == Just DuckDBMain
+duckDBTruncateChecksRows _ _ = False
+
+-- DuckDB checks incoming FK entries at TRUNCATE, not just declarations.
+-- Read them before overwriting the parent (which may itself be the child).
+-- An uncommitted delete or key update can leave an old committed entry
+-- visible; reuse the transaction's existing snapshot for the same child
+-- generation rather than assuming the current row frontier is enough.
+duckDBTruncateForeignKeyDeps :: ScanState -> Eval -> RelationKey -> WriteKind -> Set StatementId
+duckDBTruncateForeignKeyDeps scan eval parent kind
+    | duckDBTruncateChecksRows session kind
+    , sessForeignKeyChecks session
+    , checks@(_ : _) <- referencingForeignKeys session catalog parent =
+        Set.fromList (maybeToList (evalTransactionBoundary eval))
+            `Set.union` foldMap readChild checks
+    | otherwise = Set.empty
+    where
+        session = evalSession eval
+        catalog = evalCatalog eval
+        snapshot
+            | evalTransactionActive eval = frameCatalog <$> listToMaybe (scanTransactions scan)
+            | otherwise = Nothing
+
+        readChild (state, foreignKey) =
+            readKeys catalog child columns `Set.union` fromMaybe Set.empty oldValues
+            where
+                child = constraintStateTable state
+                columns = foreignKeyChildColumns foreignKey
+                oldValues = do
+                    old <- snapshot
+                    generation <- lookupRelation catalog child >>= relDefinition
+                    previous <- findGeneration old child generation
+                    pure (readKeys old previous columns)
+
+        readKeys source child columns = relationReadDeps session source child ReadData columns False
+
+        -- A rename keeps the generation, while a fresh same-name table
+        -- has no committed entries in this transaction's opening catalog.
+        findGeneration old child generation
+            | Just relation <- lookupRelation old child
+            , relDefinition relation == Just generation =
+                Just child
+            | [previous] <-
+                [ key
+                | (key, relation) <- Map.toList (catalogRelations old)
+                , relDefinition relation == Just generation
+                ] =
+                Just previous
+            | otherwise = Nothing
+
+foreignKeyConstraintDeps :: ConstraintState -> Set StatementId
+foreignKeyConstraintDeps state =
+    Set.fromList (catMaybes [constraintDefinition state, constraintRestoredBy state])
+
 applyForeignKeys :: StatementId -> RelationKey -> WriteKind -> [Ident] -> State Eval ()
 applyForeignKeys sid key kind columns = do
     eval <- get
@@ -1132,9 +1200,7 @@ applyParentActions sid key kind columns = do
     initial <- get
     let catalog = evalCatalog initial
         session = evalSession initial
-        fks = allForeignKeys catalog
-        parentMatches state foreignKey =
-            key `elem` foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey
+        fks = referencingForeignKeys session catalog key
         parent = lookupRelation catalog key
         changed = case parent of
             Nothing -> Set.fromList columns
@@ -1193,21 +1259,14 @@ applyParentActions sid key kind columns = do
             modify' $ \current ->
                 addDeps (relationReadDeps session catalog childKey ReadData [] False) $
                     current {evalDropForeignKeyCheck = True <$ evalDropForeignKeyCheck current}
-        parentAction (_, state, foreignKey)
-            | not (parentMatches state foreignKey) = pure ()
+        parentAction (state, foreignKey)
             | not (foreignKeyEventMatches kind foreignKey) = pure ()
             | otherwise = applyReferentialAction kind (constraintStateTable state) foreignKey
-        cascadeTruncate (_, state, foreignKey)
-            | parentMatches state foreignKey =
-                writeChild (constraintStateTable state) (TruncateWrite TruncateCascade ContinueIdentity) []
-            | otherwise = pure ()
-        addForeignKeyDep (_, state, foreignKey)
-            | parentMatches state foreignKey =
-                let childKey = constraintStateTable state
-                    constraintDeps = Set.fromList (catMaybes [constraintDefinition state, constraintRestoredBy state])
-                    childDeps = relationReadDeps session catalog childKey ReadSchema [] False
-                 in modify' (addDeps (childDeps `Set.union` constraintDeps))
-            | otherwise = pure ()
+        cascadeTruncate (state, _) =
+            writeChild (constraintStateTable state) (TruncateWrite TruncateCascade ContinueIdentity) []
+        addForeignKeyDep (state, _) =
+            let childDeps = relationReadDeps session catalog (constraintStateTable state) ReadSchema [] False
+             in modify' (addDeps (childDeps `Set.union` foreignKeyConstraintDeps state))
         foldActions = Foldable.traverse_ parentAction fks
         foldForeignKeyDeps = Foldable.traverse_ addForeignKeyDep fks
     case kind of
