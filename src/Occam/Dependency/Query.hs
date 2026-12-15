@@ -833,7 +833,7 @@ duckDBUpdateOrderImpact eval key relation kind columns output
             | relationKeyTemp key = Set.empty
             | retainedIndex
             , Just opener <- evalTransactionBoundary eval =
-                Set.insert opener (closeAtOrBefore opener)
+                Set.singleton opener
             | Just latest <- latestRelevantBlock =
                 closeAtOrBefore latest
             | otherwise = Set.empty

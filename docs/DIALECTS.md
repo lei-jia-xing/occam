@@ -453,19 +453,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   transaction closes through the relevant boundary so an independently
   retained BEGIN cannot absorb the DROP or make the next BEGIN nest.
   The same applies if a rollback restored an index used by the UPDATE.
-  Each retained DuckDB COMMIT or ROLLBACK uses the preceding close
-  as a single dependency, so this also protects a rollback kept for
-  an independently restored table. It does not make every BEGIN
-  depend on older transactions or retain unrelated transaction bodies
-  or later blocks. An unrelated index input does not imply a move.
-- **ABORT** is a full rollback alias in DuckDB and PostgreSQL, including
-  the optional WORK/TRANSACTION suffix. PostgreSQL also allows its
-  normal full-rollback completion tail. ABORT is not ROLLBACK TO a
-  savepoint and is not treated as transaction control in other dialects.
-  DuckDB errors when closing a transaction without an active block or
-  starting a second transaction inside one; slicing preserves those
-  errors. PostgreSQL's warnings do not use this error rule. This does not reserve ABORT in
-  expressions or change SQLite's conflict-action syntax.
+  An unrelated index input does not imply a move.
   DuckDB also rejects a type change to a live generated column (even a
   constant) or a column read by a surviving generated expression. Use
   the current table's recorded inputs; do not treat a literal spelling
@@ -499,6 +487,19 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   inline key does not prove this table-level dependency. An index dropped
   in the current uncommitted transaction can still cause a storage-level
   error; this rule does not model that case.
+- **DuckDB transaction boundaries**: a selected BEGIN or START TRANSACTION
+  keeps the latest preceding explicit close. A close then keeps its own
+  opener. This prevents nesting when independently selected writes need
+  two transaction openers, even if the last block is still open. The
+  chain retains control statements, not unrelated bodies or later blocks;
+  a read with no transaction dependency does not start this chain.
+  DuckDB errors for close without a transaction or a nested BEGIN remain
+  fenced; PostgreSQL warnings do not use this error rule.
+- **ABORT** is a full rollback alias in DuckDB and PostgreSQL, including
+  the optional WORK/TRANSACTION suffix. PostgreSQL also allows its
+  normal full-rollback completion tail. ABORT is not ROLLBACK TO a
+  savepoint and is not treated as transaction control in other dialects.
+  It is not reserved in expressions or changed in SQLite conflict actions.
 - **SQLite key-column ALTER**: a standalone ADD COLUMN cannot add an
   inline PRIMARY KEY or UNIQUE constraint. A standalone DROP COLUMN
   cannot remove a column of a table-owned PRIMARY KEY or UNIQUE key.
