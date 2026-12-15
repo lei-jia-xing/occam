@@ -716,7 +716,7 @@ checks =
                 assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
                 assertBool "no global fence" (not (graphHasGlobalBarrier graph))
         mapM_
-            (\expr -> check expr True)
+            (`check` True)
             [ "PRODUCT(a)"
             , "GEOMEAN(a)"
             , "WEIGHTED_AVG(a,b)"

@@ -78,6 +78,44 @@ nativeSliceChecks =
                 "SELECT 0 AS answer WHERE 0;"
                 [1]
                 [(4, "SELECT 42 AS answer;"), (7, "SELECT 42 AS answer;")]
+        , testCase "SQLite integer SUM observes a row move before intermediate overflow" $ do
+            let input =
+                    [ "CREATE TABLE noise(x INT);"
+                    , "CREATE TABLE t(a INTEGER);"
+                    , "INSERT INTO t VALUES (9223372036854775807),(1),(-1);"
+                    , "UPDATE t SET rowid=20 WHERE rowid=1;"
+                    , "SELECT SUM(a) AS answer FROM t;"
+                    ]
+            checkNativeSlice SQLite input "SELECT 9223372036854775807 AS answer;" [1] []
+            (retained, render) <- nativeSlice SQLite input
+            assertBool "necessary physical move" (Set.member (StatementId 4) retained)
+            checkSQLiteError "integer overflow" (render (Set.delete (StatementId 4) retained))
+        , testCase "SQLite refuses a column drop while the released view has a live reader" $ do
+            let input =
+                    [ "CREATE TABLE noise(x INT);"
+                    , "CREATE TABLE t(a INT,b INT);"
+                    , "INSERT INTO t VALUES(1,2);"
+                    , "CREATE VIEW src AS SELECT a,b FROM t;"
+                    , "CREATE VIEW reader AS SELECT a FROM src;"
+                    , "DROP VIEW src;"
+                    , "ALTER TABLE t DROP COLUMN b;"
+                    , "SELECT a FROM t;"
+                    ]
+                diagnostic = "error in view reader: no such table: main.src"
+            (retained, render) <- nativeSlice SQLite input
+            assertBool "irrelevant statement retained" (Set.notMember (StatementId 1) retained)
+            assertBool
+                "live reader and source release remain"
+                (all ((`Set.member` retained) . StatementId) [5, 6])
+            checkSQLiteError diagnostic (BSC.unlines input)
+            checkSQLiteError diagnostic (render retained)
+            withoutReader <-
+                executeSqliteCandidateDetailedTimeout 5000000 (render (Set.delete (StatementId 5) retained))
+            case withoutReader of
+                Right _ -> pure ()
+                _ ->
+                    assertFailure
+                        ("Dropping the live reader should remove the native error, got " <> show withoutReader)
         , sqliteForeignKeyBoundaryChecks
         , generatedNativeSliceChecks SQLite
         ]
@@ -99,6 +137,20 @@ duckdbNativeSliceChecks =
                 "SELECT 20 AS highval,20 AS lowval,'[20]' AS pick;"
                 [1]
                 [(4, "SELECT 10 AS highval,10 AS lowval,'[10]' AS pick;")]
+        , testCase "DuckDB SUM observes floating-point cancellation order" $
+            checkDuckDBPhysicalMove
+                [ "CREATE TABLE t(k INT PRIMARY KEY,a DOUBLE);"
+                , "INSERT INTO t VALUES(1,1.0),(2,1e16),(3,-1e16);"
+                ]
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT SUM(a) AS answer FROM t;"
+        , testCase "DuckDB variance observes running accumulation order" $
+            checkDuckDBPhysicalMove
+                [ "CREATE TABLE t(k INT PRIMARY KEY,a DOUBLE);"
+                , "INSERT INTO t VALUES(1,1e12),(2,1e12+1),(3,1e12+2),(4,1e12+8);"
+                ]
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT VAR_POP(a) AS answer FROM t;"
         , testCase "DuckDB transaction rollback retains the committed value" $
             checkNativeSlice
                 DuckDB
@@ -285,6 +337,25 @@ sqliteForeignKeyBoundaryChecks =
                 "cascade diagnostics agree with enforcement"
                 expected
                 (Map.member (StatementId sid) cascades)
+
+checkDuckDBPhysicalMove :: [ByteString] -> ByteString -> ByteString -> IO ()
+checkDuckDBPhysicalMove setup move query =
+    let prefix = "CREATE TABLE noise(x INT);" : setup
+        input = prefix ++ [move, query]
+     in checkNativeSlice
+            DuckDB
+            input
+            (BSC.unlines input)
+            [1]
+            [(length prefix + 1, BSC.unlines (prefix ++ [query]))]
+
+checkSQLiteError :: T.Text -> ByteString -> IO ()
+checkSQLiteError diagnostic sql = do
+    outcome <- executeSqliteCandidateDetailedTimeout 5000000 sql
+    case outcome of
+        Left (SqliteExecutionError msg) | diagnostic `T.isInfixOf` msg -> pure ()
+        _ ->
+            assertFailure (BSC.unpack sql <> "\nExpected " <> T.unpack diagnostic <> ", got " <> show outcome)
 
 -- The native APIs currently expose execution errors as text. Match the
 -- constraint diagnostic locally so an unrelated SQL error cannot pass.
