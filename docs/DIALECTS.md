@@ -445,6 +445,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   DROP COLUMN cannot remove an actual member of such a key, even with
   CASCADE or IF EXISTS. Use the same current, bound key membership;
   do not infer storage index effects on earlier non-member columns.
+  A bound foreign key on the altered table also rejects dropping or
+  changing the type of an actual child column. Use its current child
+  membership, not the parent column list or a different table's key.
   A known live standalone index also prevents DuckDB from dropping an
   existing column on its actual owner, even when the index only
   references other columns. A dropped index, a different owner or an

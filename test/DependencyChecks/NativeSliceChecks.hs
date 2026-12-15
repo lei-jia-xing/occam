@@ -680,6 +680,28 @@ duckdbNativeSliceChecks =
                     checkDuckDBError diagnostic (BSC.unlines rejected)
                     checkDuckDBError diagnostic (render retained)
                     checkNativeSlice DuckDB (input unrelated) "SELECT 42;\n" [1, 2] []
+        , testCase "DuckDB preserves column ALTER errors on bound foreign-key child members" $
+            forM_
+                [ ("CREATE TABLE p(k INT PRIMARY KEY);", "CREATE TABLE c(x INT REFERENCES p(k),z INT);", "x")
+                ,
+                    ( "CREATE TABLE p(x INT,y INT,PRIMARY KEY(x,y));"
+                    , "CREATE TABLE c(x INT,y INT,z INT,CONSTRAINT fk FOREIGN KEY(x,y) REFERENCES p(x,y));"
+                    , "y"
+                    )
+                ]
+                \(parent, child, member) ->
+                    forM_
+                        [ ("DROP COLUMN IF EXISTS " <> member <> " CASCADE", "DROP COLUMN z")
+                        , ("ALTER COLUMN " <> member <> " TYPE INT", "ALTER COLUMN z TYPE BIGINT")
+                        ]
+                        \(blocked, allowed) -> do
+                            let input statement = [parent, child, "ALTER TABLE c " <> statement <> ";", "SELECT 42;"]
+                                rejected = input blocked
+                            (retained, render) <- nativeSlice DuckDB rejected
+                            assertBool "retain the rejected foreign-key alteration" (Set.member (StatementId 3) retained)
+                            checkDuckDBError "FOREIGN KEY constraint" (BSC.unlines rejected)
+                            checkDuckDBError "FOREIGN KEY constraint" (render retained)
+                            checkNativeSlice DuckDB (input allowed) "SELECT 42;\n" [1, 2, 3] []
         , testCase "DuckDB ALTER TYPE to a bound alias preserves the selected comparison peer" $
             forM_
                 [ (["CREATE TYPE fx AS FLOAT;"], "fx", "'0.0'", "'-0.0'")

@@ -1509,6 +1509,37 @@ checks =
             "ALTER TABLE t DROP COLUMN moved;"
             True
         check [pk, "ALTER TABLE t RENAME COLUMN a TO moved;", "ALTER TABLE t ADD COLUMN a INT;"] dropA False
+    , testCase "DuckDB column ALTER preserves rejection for live foreign-key child members" $ do
+        let check setup statement raises = do
+                let stmts = setup ++ [statement, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    mutation = StatementId (length stmts - 1)
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show (setup, statement)) raises (graphHasGlobalBarrier graph)
+                assertEqual "cut to an independent result" raises $
+                    has mutation (backwardSlice root graph)
+            parent = "CREATE TABLE p(x INT,y INT,PRIMARY KEY(x,y));"
+            child = "CREATE TABLE c(x INT,y INT,z INT,FOREIGN KEY(x,y) REFERENCES p(x,y));"
+            unrelated = "CREATE TABLE u(x INT,y INT,z INT);"
+            tmp = "CREATE TEMP TABLE c(x INT,y INT,z INT);"
+            plain = "CREATE TABLE c(x INT,y INT,z INT);"
+            replace = "CREATE OR REPLACE TABLE c(x INT,y INT,z INT);"
+            dropY = "ALTER TABLE c DROP COLUMN IF EXISTS y CASCADE;"
+            typeX = "ALTER TABLE c ALTER COLUMN x TYPE INT;"
+        check [parent, child] dropY True
+        check [parent, child] typeX True
+        check [parent, child] "ALTER TABLE c DROP COLUMN z;" False
+        check [parent, child] "ALTER TABLE c ALTER COLUMN z TYPE BIGINT;" False
+        check [parent, child, unrelated] "ALTER TABLE u ALTER COLUMN x TYPE INT;" False
+        check [parent, child, tmp] typeX False
+        check [parent, child, tmp] "ALTER TABLE memory.main.c ALTER COLUMN x TYPE INT;" True
+        check [parent, child, replace] dropY False
+        check [parent, child, "BEGIN;", "DROP TABLE c;", plain, "ROLLBACK;"] dropY True
+        check [parent, child, "BEGIN;", "DROP TABLE c;", plain, "COMMIT;"] typeX False
+        check
+            ["CREATE TABLE c(k INT PRIMARY KEY,x INT REFERENCES c(k),z INT);"]
+            "ALTER TABLE c DROP COLUMN x CASCADE;"
+            True
     , testCase "DuckDB ALTER TYPE with memory alias from a temporary table uses the catalog default" $ do
         let setup =
                 [ "CREATE SCHEMA q;"
