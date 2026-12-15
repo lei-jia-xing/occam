@@ -343,7 +343,7 @@ sqliteColumnAlterFailure session catalog key changes
                 , ordinary == Set.singleton column ->
                     Just "SQLite DROP COLUMN cannot remove the last ordinary column"
                 | Set.member column (relColumns owner)
-                , any (usesColumn column) (Set.toList (relConstraints owner)) ->
+                , any (tableOwnedKeyUsesColumn catalog key column) (relConstraints owner) ->
                     Just "SQLite DROP COLUMN cannot remove a table-owned key column"
                 | Set.member column (relColumns owner)
                 , any (knownIndex . snd) (dropColumnIndexes catalog key owner column) ->
@@ -353,17 +353,21 @@ sqliteColumnAlterFailure session catalog key changes
                     Just "SQLite DROP COLUMN leaves a generated column that reads the column"
             _ -> Nothing
     | otherwise = Nothing
-    where
-        usesColumn column constraintKey =
-            case Map.lookup constraintKey (catalogConstraints catalog) of
-                Just state
-                    | constraintStateTable state == key
-                    , let constraint = constraintValue state ->
-                        tableKeyConstraint constraint && elem column (constraintColumnsOf constraint)
-                _ -> False
-        tableKeyConstraint PrimaryKeyConstraint {} = True
-        tableKeyConstraint UniqueConstraint {} = True
-        tableKeyConstraint _ = False
+
+-- Test the live table-owned constraint, not a same-named relation's key.
+tableOwnedKeyUsesColumn :: Catalog -> RelationKey -> Ident -> ConstraintKey -> Bool
+tableOwnedKeyUsesColumn catalog key column constraintKey =
+    case Map.lookup constraintKey (catalogConstraints catalog) of
+        Just state
+            | constraintStateTable state == key
+            , let constraint = constraintValue state ->
+                tableKeyConstraint constraint && elem column (constraintColumnsOf constraint)
+        _ -> False
+
+tableKeyConstraint :: Constraint -> Bool
+tableKeyConstraint PrimaryKeyConstraint {} = True
+tableKeyConstraint UniqueConstraint {} = True
+tableKeyConstraint _ = False
 
 -- A generated output still inhabits the current table generation.
 survivingGeneratedReads :: RelationState -> Ident -> Bool
@@ -391,6 +395,8 @@ duckTypeChangeFailure session catalog key [AlterColumn column _ _ _ ReplaceColum
                     Just "DuckDB cannot change a generated column's type"
                 | survivingGeneratedReads owner column ->
                     Just "DuckDB cannot change a column type while a generated column reads it"
+                | any (tableOwnedKeyUsesColumn catalog key column) (relConstraints owner) ->
+                    Just "DuckDB cannot change a column type while a primary or unique key uses it"
                 | any (knownIndex . snd) (relationOwnedIndexes catalog key owner) ->
                     Just "DuckDB cannot change a column type while a defined index depends on the table"
                 | otherwise -> Nothing
