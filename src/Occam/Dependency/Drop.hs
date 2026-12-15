@@ -15,6 +15,7 @@ module Occam.Dependency.Drop (
     schemaContents,
     schemaContentsEmpty,
     schemaContentsDeps,
+    duckDBSchemaHasKnownMembers,
     indexKeyInSchema,
     triggerKeyInSchema,
     schemaContains,
@@ -1239,19 +1240,24 @@ dropSchema sid mode name =
                     | otherwise -> eval1 {evalCatalog = catalog1}
 
 -- DuckDB refuses to drop built-in schemas or a nonempty schema under
--- RESTRICT. A potential owner or a placeholder from a prior write is
--- not evidence of a surviving schema member.
+-- RESTRICT.
 duckDBSchemaDropFailure :: Catalog -> Name -> SchemaContents -> DropMode -> Maybe Text
 duckDBSchemaDropFailure catalog schema contents mode
     | schema == Name [Ident "main"]
         || elem schema [Name [Ident "temp", Ident "main"], Name [Ident "system", Ident "main"]] =
         Just "DuckDB cannot drop an internal schema"
     | mode == DropRestrict
-    , any knownRelation (contentsRelations contents)
-        || any knownSequence (contentsSequences contents)
-        || any knownType (contentsTypes contents) =
+    , duckDBSchemaHasKnownMembers catalog schema contents =
         Just "DuckDB cannot drop a nonempty schema with RESTRICT"
     | otherwise = Nothing
+
+-- A potential owner or a placeholder from a prior write is not evidence
+-- of a surviving schema member. CREATE OR REPLACE checks the same members.
+duckDBSchemaHasKnownMembers :: Catalog -> Name -> SchemaContents -> Bool
+duckDBSchemaHasKnownMembers catalog schema contents =
+    any knownRelation (contentsRelations contents)
+        || any knownSequence (contentsSequences contents)
+        || any knownType (contentsTypes contents)
     where
         -- A prefix match also includes objects from a different catalog
         -- of the same name. Compare the canonical owner, not that prefix.

@@ -529,7 +529,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   An ordinary DuckDB CREATE TYPE or CREATE SEQUENCE rejects a definite
   object of that kind in its actual destination slot, not a same-name
   object in another namespace. IF NOT EXISTS and OR REPLACE retain
-  their existing behavior.
+  their existing behavior. Ordinary CREATE SCHEMA also rejects a
+  known schema in its actual slot. OR REPLACE SCHEMA is restrictive:
+  an internal main schema or a definite surviving member prevents
+  replacement, as for restrictive DROP SCHEMA. A legal IF NOT EXISTS
+  leaves the existing schema and its contents alone.
   A DuckDB foreign key to a known table in a different schema or
   between the embedded permanent and temporary catalogs is rejected
   before IF NOT EXISTS can skip the child. Missing parent qualifiers

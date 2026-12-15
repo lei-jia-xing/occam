@@ -2487,6 +2487,37 @@ checks =
         check ["CREATE TABLE s(k INT);", old] False
         check [old, "CREATE SEQUENCE IF NOT EXISTS s START 20;"] False
         check [old, "CREATE OR REPLACE SEQUENCE s START 20;"] False
+    , testCase "DuckDB CREATE SCHEMA preserves known collisions and restrictive replacement" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root retains an unrelated rejected CREATE SCHEMA" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            old = "CREATE SCHEMA z;"
+            qualified = "CREATE SCHEMA memory.z;"
+            replace = "CREATE OR REPLACE SCHEMA memory.z;"
+        check [old, qualified] True
+        check [old, "BEGIN;", "DROP SCHEMA z;", "ABORT;", qualified] True
+        check [old, "DROP SCHEMA z;", qualified] False
+        check ["BEGIN;", old, "ABORT;", qualified] False
+        check [old, replace] False
+        forM_
+            [ "CREATE TABLE z.t(k INT);"
+            , "CREATE VIEW z.v AS SELECT 1;"
+            , "CREATE TYPE z.m AS ENUM('a');"
+            , "CREATE SEQUENCE z.s;"
+            ]
+            $ \member -> do
+                check [old, member, replace] True
+                check [old, member, "CREATE SCHEMA IF NOT EXISTS memory.z;"] False
+        check [old, "CREATE TABLE main.t(k INT);", replace] False
+        check [old, "CREATE TEMP TABLE t(k INT);", replace] False
+        check [old, "CREATE TABLE z.t(k INT);", "DROP TABLE z.t;", replace] False
+        forM_ ["main", "memory.main", "temp.main"] $ \internal -> do
+            check ["CREATE SCHEMA " <> internal <> ";"] True
+            check ["CREATE OR REPLACE SCHEMA " <> internal <> ";"] True
+            check ["CREATE SCHEMA IF NOT EXISTS " <> internal <> ";"] False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"

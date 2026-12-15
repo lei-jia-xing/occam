@@ -635,8 +635,12 @@ data TypeRefOp = TypeRefOp
     }
     deriving (Eq, Ord, Show)
 
--- | Wrapper naming a schema declared by @CREATE SCHEMA@.
-newtype SchemaDef = SchemaDef {schemaName :: Name}
+-- | Metadata from @CREATE SCHEMA@ or a database definition with schema scope.
+data SchemaDef = SchemaDef
+    { schemaName :: !Name
+    , schemaIfNotExists :: !Bool
+    , schemaOrReplace :: !Bool
+    }
     deriving (Eq, Show)
 
 -- | Conflict-handling policy on @INSERT@ or SQLite\/MySQL @REPLACE@ \/ @ON CONFLICT@.
