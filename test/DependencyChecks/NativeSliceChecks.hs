@@ -1051,6 +1051,32 @@ duckdbNativeSliceChecks =
                 ]
                 $ \setup ->
                     checkNativeSlice DuckDB (setup ++ ["SELECT 42;"]) "SELECT 42;" [1, length setup] []
+        , testCase "DuckDB replay keeps rejected references to live views and just-dropped parent slots" $ do
+            let view = "CREATE VIEW memory.main.p AS SELECT 9 AS k;"
+                parent = "CREATE TABLE memory.main.p(k INT PRIMARY KEY);"
+                dropTable = "DROP TABLE memory.main.p;"
+                dropView = "DROP VIEW memory.main.p;"
+                child = "CREATE TABLE c(k INT REFERENCES p(k));"
+                checkError prefix ddl errorText = do
+                    let stmts = prefix ++ [ddl, "SELECT 42;"]
+                    (kept, replay) <- nativeSlice DuckDB stmts
+                    checkDuckDBError errorText (BSC.unlines stmts)
+                    checkDuckDBError errorText (replay kept)
+            checkError [view] child "cannot reference a VIEW with a FOREIGN KEY"
+            checkError
+                [view, "CREATE TABLE c(k INT);"]
+                "CREATE TABLE IF NOT EXISTS c(k INT REFERENCES p(k));"
+                "cannot reference a VIEW with a FOREIGN KEY"
+            checkError [parent, dropTable] child "Table with name p does not exist"
+            checkError [view, dropView] child "Table with name p does not exist"
+            forM_
+                [ [view, dropView, parent, child]
+                , [parent, "BEGIN;", dropTable, "ABORT;", child]
+                , [parent, "CREATE TEMP VIEW p AS SELECT 4 AS k;", child]
+                , [parent, dropTable, "CREATE TABLE p(k INT PRIMARY KEY,j INT REFERENCES p(k));"]
+                ]
+                $ \setup ->
+                    checkNativeSlice DuckDB (setup ++ ["SELECT 42;"]) "SELECT 42;" [length setup] []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"

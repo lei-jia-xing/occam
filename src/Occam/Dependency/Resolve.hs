@@ -10,6 +10,7 @@ module Occam.Dependency.Resolve (
     qualifyRenameName,
     relationFallbackKey,
     relationSlotJustDropped,
+    relationKeyJustDropped,
     creationFallbacks,
     CreationObject (..),
     creationCollision,
@@ -497,12 +498,8 @@ intervening statements need not be transparent to this catalog.
 relationSlotJustDropped :: StatementId -> SessionState -> Catalog -> NameRef -> Bool
 relationSlotJustDropped sid session catalog ref@(NameRef (Name parts) temporary)
     | exactNamespace
-    , [key] <- resolveRelationKeys session catalog ref
-    , Map.notMember key (catalogRelations catalog)
-    , Just part <- nameLast (relationKeyName key)
-    , Just events <- Map.lookup part (catalogNameHistory catalog)
-    , Just (DropOnly released) <- Map.lookup key events =
-        unStatementId sid == unStatementId released + 1
+    , [key] <- resolveRelationKeys session catalog ref =
+        relationKeyJustDropped sid catalog key
     | otherwise = False
     where
         exactNamespace =
@@ -517,6 +514,16 @@ relationSlotJustDropped sid session catalog ref@(NameRef (Name parts) temporary)
                         _ -> False
                 Just Core.PostgreSQLPublic -> temporary || length parts == 2
                 _ -> False
+
+-- | Check an already bound catalog slot without looking up its name again.
+relationKeyJustDropped :: StatementId -> Catalog -> RelationKey -> Bool
+relationKeyJustDropped sid catalog key
+    | Map.notMember key (catalogRelations catalog)
+    , Just part <- nameLast (relationKeyName key)
+    , Just events <- Map.lookup part (catalogNameHistory catalog)
+    , Just (DropOnly released) <- Map.lookup key events =
+        unStatementId sid == unStatementId released + 1
+    | otherwise = False
 
 {- | PostgreSQL stored definitions bind an existing relation in the active path;
 suffix matches in unrelated schemas are not evidence of a binding.

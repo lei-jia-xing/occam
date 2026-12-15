@@ -149,6 +149,7 @@ import Occam.Dependency.Resolve (
     qualifyObjectName,
     qualifyTypeName,
     relationFallbackKey,
+    relationKeyJustDropped,
     resolveDomainKeys,
     resolveIndexKeys,
     resolvePostgresRelationAtDefinition,
@@ -710,21 +711,26 @@ processDefineTable sid definition =
                     (concatMap snd parents)
             duckParents
                 | Just DuckDBMain <- sessDefaultRelationSchema session =
-                    [(foreignKey, knownDuckDBForeignKeyParent catalog keys) | (foreignKey, keys) <- parents]
+                    [(foreignKey, keys, knownDuckDBForeignKeyParent catalog keys) | (foreignKey, keys) <- parents]
                 | otherwise = []
             -- Do not perform a second, session-relative lookup of a bound
             -- parent. Keep the former read for cases we cannot prove.
             duckParentFallbackReads =
                 [ ReadFact (foreignKeyParent foreignKey) ReadSchema (foreignKeyParentColumns foreignKey) False
-                | (foreignKey, Nothing) <- duckParents
+                | (foreignKey, _, Nothing) <- duckParents
                 ]
-            boundDuckParents = mapMaybe (fmap fst . snd) duckParents
+            boundDuckParents = [parent | (_, _, Just (parent, _)) <- duckParents]
             rejectedForeignKey =
-                listToMaybe
+                listToMaybe $
                     [ detail
-                    | (foreignKey, Just parent) <- duckParents
+                    | (foreignKey, _, Just parent) <- duckParents
                     , Just detail <- [duckDBForeignKeyProblem catalog key parent foreignKey]
                     ]
+                        ++ [ "DuckDB foreign key names a just-dropped parent"
+                           | (_, [parent@(RelationKey _ (Name [_, _]))], Nothing) <- duckParents
+                           , parent /= key
+                           , relationKeyJustDropped sid catalog parent
+                           ]
             deps =
                 tableDefinitionDeps session catalog key definition existing
                     `Set.union` droppedKeys
@@ -819,7 +825,7 @@ knownDuckDBForeignKeyParent :: Catalog -> [RelationKey] -> Maybe (RelationKey, R
 knownDuckDBForeignKeyParent catalog [parent@(RelationKey _ (Name [_, _]))]
     | Just relation <- lookupRelation catalog parent
     , isJust (relDefinition relation)
-    , relKind relation == TableRelation
+    , relKind relation `elem` [TableRelation, ViewRelation]
     , Set.null (relCreationFallbacks relation) =
         Just (parent, relation)
 knownDuckDBForeignKeyParent _ _ = Nothing
@@ -827,6 +833,9 @@ knownDuckDBForeignKeyParent _ _ = Nothing
 duckDBForeignKeyProblem ::
     Catalog -> RelationKey -> (RelationKey, RelationState) -> ForeignKey -> Maybe Text
 duckDBForeignKeyProblem catalog child (parent, relation) foreignKey
+    | child /= parent
+    , relKind relation == ViewRelation =
+        Just "DuckDB foreign key references a view, not a table"
     | duckDBForeignKeyCrossesNamespace child parent =
         Just "DuckDB foreign key crosses table namespaces"
     -- A self-reference binds the incoming declaration, not the old
