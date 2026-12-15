@@ -355,12 +355,12 @@ visitorWholeRows st = recorded ++ compositeValueRows st ++ grouped ++ unresolved
 
 -- | Convert visited physical relations into 'Core.ReadFact's.
 visitorReads :: VisitorState -> [ByteSpan] -> Core.ReadMode -> [Core.ReadFact]
-visitorReads = visitorReadsKeepingViewColumns False
+visitorReads st = visitorReadsKeepingNamedColumns (ctxSqliteValidationReads (vsContext st)) st
 
-visitorReadsKeepingViewColumns ::
+visitorReadsKeepingNamedColumns ::
     Bool -> VisitorState -> [ByteSpan] -> Core.ReadMode -> [Core.ReadFact]
-visitorReadsKeepingViewColumns keepSqliteViewColumns st excluded mode =
-    [ Core.ReadFact ref readMode cols (relOnly usage)
+visitorReadsKeepingNamedColumns keepSqliteNamedColumns st excluded mode =
+    [ Core.ReadFact ref resolvedMode cols (relOnly usage)
     | (ref, usage) <- visitorRelations st excluded
     , let readMode = readModeFor usage
           inputs =
@@ -368,22 +368,25 @@ visitorReadsKeepingViewColumns keepSqliteViewColumns st excluded mode =
                 then []
                 else relationColumns ref usage columns wholeRows (vsAliases st)
     , -- A star does not erase written column references. Retain these
-    -- separately for SQLite view validation, and keep explicit history
+    -- separately for SQLite stored SQL validation, and keep explicit history
     -- locators for ordinary reads. The whole-row fact still applies.
-    cols <-
-        inputs
-            : ( if readMode == Core.ReadData && null inputs
-                    then extraColumns (relationColumns ref usage columns [] (vsAliases st))
-                    else []
-              )
+    (resolvedMode, cols) <-
+        (readMode, inputs)
+            : [ extra
+              | null inputs
+              , extra <- extraReads readMode (relationColumns ref usage columns [] (vsAliases st))
+              ]
     ]
     where
         wholeRows = visitorWholeRows st
         columns = visitorColumnReads st
         readModeFor = inputReadMode st mode
-        extraColumns explicit
-            | keepSqliteViewColumns, ctxDialect (vsContext st) == SQLite = [explicit | not (null explicit)]
-            | otherwise = [[col] | col <- locators, col `elem` explicit]
+        extraReads readMode explicit
+            | keepSqliteNamedColumns
+            , ctxDialect (vsContext st) == SQLite =
+                [(Core.ReadSchema, explicit) | not (null explicit)]
+            | readMode == Core.ReadData = [(readMode, [col]) | col <- locators, col `elem` explicit]
+            | otherwise = []
         locators = case ctxDialect (vsContext st) of
             PostgreSQL -> Core.Ident "ctid" : Core.postgresHistoryColumns
             DuckDB -> [Core.Ident "rowid"]
@@ -402,7 +405,7 @@ visitorViewSources st excluded =
                ]
         then r
         else r {Core.readMode = Core.ReadSchema}
-    | r <- visitorReadsKeepingViewColumns True st excluded Core.ReadData
+    | r <- visitorReadsKeepingNamedColumns True st excluded Core.ReadData
     ]
 
 {- | Include a marked input's derived reads and the bodies of its

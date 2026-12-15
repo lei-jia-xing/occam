@@ -86,6 +86,7 @@ import Occam.Dependency.Query (
     releaseRelationObjectNames,
     releaseRowType,
     sequenceAccessDeps,
+    sqliteTriggerNamedColumns,
     statsStateDeps,
     typeDomainNames,
     typeShadowDeps,
@@ -192,7 +193,9 @@ processDrop sid dropOp = do
             , length objects > 1
             , not (all (null . childrenOf session catalog) roots) ->
                 modify' ambiguousMutation
-            | otherwise -> Foldable.traverse_ dropTarget objects
+            | otherwise -> do
+                Foldable.traverse_ dropTarget objects
+                modify' (recordDroppedSqliteTriggerBindings sid catalog)
     where
         dropTarget (DropRelation reference TableRelation)
             | dropImplicitDelete dropOp = dropSqliteTable sid reference
@@ -451,18 +454,12 @@ recordDroppedViewBindings sid before eval
             | sqliteColumns
             , relKind relation == ViewRelation =
                 let (columns, priorReleases) = viewValidationRequirements session before key
-                 in carryColumnReleases priorReleases (Map.foldlWithKey' releaseColumns catalog columns)
+                 in carryColumnReleases
+                        priorReleases
+                        (Map.foldlWithKey' (recordSqliteColumnRelease sid) catalog columns)
             | otherwise = catalog
             where
                 requirements = viewSourceRequirements session before key relation Nothing
-        -- Dynamic or opaque view output is not evidence of a named
-        -- column reference. Do not treat star expansion as such a ref.
-        releaseColumns catalog owner columns =
-            modifyRelation owner mark catalog
-            where
-                mark relation
-                    | relKind relation == TableRelation = recordDetachedColumnDeps sid (Just columns) relation
-                    | otherwise = relation
         -- The removed source already published which columns its drop
         -- released. Preserve that proof when a surviving reader is later
         -- removed too, without reconstructing an absent definition.
@@ -477,6 +474,35 @@ recordDroppedViewBindings sid before eval
                 carry relation (Just columns) releases
                     | not (Set.disjoint prior releases) = recordDetachedColumnDeps sid (Just columns) relation
                 carry relation _ _ = relation
+
+{- | A removed trigger, including one dropped with its owner, can
+free columns named by its WHEN condition or inline reads. Its DML
+target lists and a whole-row read are not bound expression inputs.
+-}
+recordDroppedSqliteTriggerBindings :: StatementId -> Catalog -> Eval -> Eval
+recordDroppedSqliteTriggerBindings sid before eval
+    | sessDefaultRelationSchema session == Just SQLiteMain
+    , Map.size previous > Map.size remaining =
+        eval {evalCatalog = Map.foldl' remember current (Map.difference previous remaining)}
+    | otherwise = eval
+    where
+        session = evalSession eval
+        current = evalCatalog eval
+        previous = catalogTriggers before
+        remaining = catalogTriggers current
+        remember catalog trigger =
+            Map.foldlWithKey'
+                (recordSqliteColumnRelease sid)
+                catalog
+                (sqliteTriggerNamedColumns session before trigger)
+
+recordSqliteColumnRelease :: StatementId -> Catalog -> RelationKey -> Set Ident -> Catalog
+recordSqliteColumnRelease sid catalog owner columns =
+    modifyRelation owner mark catalog
+    where
+        mark relation
+            | relKind relation == TableRelation = recordDetachedColumnDeps sid (Just columns) relation
+            | otherwise = relation
 
 -- A DROP can remove more than the named owner (bound views or schema
 -- members). Process only actual disappearances, after the ordinary DROP.

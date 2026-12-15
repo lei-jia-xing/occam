@@ -213,6 +213,8 @@ data AnalysisContext = AnalysisContext
     -- ^ Emit per-edit intra-statement syntax IR.
     , ctxSyntaxOnly :: !Bool
     -- ^ Skip semantic dependency extraction when only syntax edits are needed (ignored when 'ctxColumnIR' is True).
+    , ctxSqliteValidationReads :: !Bool
+    -- ^ Keep written column references in stored SQLite trigger reads, even alongside a whole-row read.
     , ctxPureTableEnabled :: !Bool
     -- ^ Whether pure built-in functions may lift routine fences; disabled script-wide on any routine DDL or parse error.
     }
@@ -238,6 +240,7 @@ makeAnalysisContext options source unitSpan tokens pureTableEnabled =
         , ctxEnclosingWith = []
         , ctxChunkEdits = parseChunkEdits options
         , ctxColumnIR = parseColumnIR options || parseColumnBundles options
+        , ctxSqliteValidationReads = False
         , ctxSyntaxEdits = parseSyntaxEdits options
         , ctxSyntaxOnly = parseSyntaxOnly options
         , ctxPureTableEnabled = pureTableEnabled

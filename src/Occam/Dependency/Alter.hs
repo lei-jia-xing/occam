@@ -88,6 +88,7 @@ import Occam.Dependency.Query (
     releaseGeneratedObjects,
     releaseNamedObject,
     schemaPrefixDeps,
+    sqliteTriggerColumnValidationDeps,
     statsStateDeps,
     typeNameDeps,
     typeShadowDeps,
@@ -329,6 +330,7 @@ alterRelationKey session sid only changes foreignKeyDeps key =
                     `Set.union` foreignKeyDeps
                     `Set.union` validationDeps
                     `Set.union` dropColumnViewDeps
+                    `Set.union` sqliteTriggerColumnValidationDeps session currentCatalog key (Set.fromList droppedColumns)
                     `Set.union` columnReleasePrerequisites session relation changes
                     `Set.union` (if any needsIndexRelease changes then duckDBIndexReleaseDeps session relation else Set.empty)
                     `Set.union` constraintIndexDeps session currentCatalog key newConstraints
