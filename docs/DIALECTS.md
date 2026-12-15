@@ -109,8 +109,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **Collated compound representatives**: examine a written non-binary
   collation across corresponding positions in two fixed SELECT
   projections of a set operation. SQLite takes the written left
-  collation. DuckDB takes the written right collation; a written
-  left collation suffices here only with a plain right string literal.
+  collation. DuckDB takes the written right collation; a plain right
+  string, number, or Boolean literal has no bound collation and can
+  use the written left comparison. A cast or other expression is
+  not assumed to be such a literal.
   UNION may emit a raw value from either arm, while INTERSECT and
   EXCEPT emit left values. DuckDB INTERSECT ALL and EXCEPT ALL can
   choose which left values survive even though they track multiplicity.
