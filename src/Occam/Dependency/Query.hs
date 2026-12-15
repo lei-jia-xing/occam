@@ -11,6 +11,7 @@ module Occam.Dependency.Query (
     exactReleasedRelationStillVacant,
     exactReleasedObjectStillVacant,
     sqliteExplicitSlot,
+    sqliteExactRelationSlotHasIndex,
     indexCreationDeps,
     indexRelationKey,
     relationSlotDeps,
@@ -538,6 +539,20 @@ exactReleasedObjectStillVacant scan sid session catalog object =
 sqliteExplicitSlot :: Name -> Bool
 sqliteExplicitSlot (Name [schema, _]) = schema == Ident "main" || schema == Ident "temp"
 sqliteExplicitSlot _ = False
+
+{- | A live SQLite index excludes a table or view in the same exact
+embedded slot. It does not prove that a bare lookup has no namesake.
+-}
+sqliteExactRelationSlotHasIndex :: SessionState -> Catalog -> NameRef -> Bool
+sqliteExactRelationSlotHasIndex session catalog ref
+    | sessDefaultRelationSchema session == Just SQLiteMain
+    , nameRefTemp ref || sqliteExplicitSlot (nameRefName ref)
+    , [key] <- resolveRelationKeys session catalog ref
+    , not (isJust (lookupRelation catalog key >>= relDefinition))
+    , Just part <- nameLast (relationKeyName key) =
+        isJust
+            (Map.lookup (tableSchemaIndexKey session key part) (catalogIndexes catalog) >>= indexDefinition)
+    | otherwise = False
 
 -- PostgreSQL tables and views own a row type. Their names can
 -- conflict with explicit types and domains, but an index or sequence

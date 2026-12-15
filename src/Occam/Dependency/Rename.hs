@@ -74,6 +74,7 @@ import Occam.Dependency.Query (
     renameReleaseDeps,
     schemaPrefixDeps,
     sequenceAccessDeps,
+    sqliteExactRelationSlotHasIndex,
     storedViewSourceKeys,
     viewSourcesBound,
  )
@@ -151,12 +152,13 @@ renameConstraintChildColumns rename constraint =
 processRename :: ScanState -> StatementId -> Eval -> RenameOp -> Eval
 processRename scan sid eval operation
     | Just SQLiteMain <- sessDefaultRelationSchema session
-    , exactReleasedRelationStillVacant scan sid session (evalCatalog eval) source =
+    , exactReleasedRelationStillVacant scan sid session (evalCatalog eval) source
+        || sqliteExactRelationSlotHasIndex session (evalCatalog eval) source =
         addBarrier
             ( ScopedBarrier
                 GlobalScope
                 UnknownDDLBarrier
-                (Just "SQLite ALTER TABLE names a released relation")
+                (Just "SQLite ALTER TABLE names a known missing relation")
             )
             eval
     where
