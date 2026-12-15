@@ -21,6 +21,7 @@ import Control.Monad (
  )
 
 import Data.ByteString.Char8 qualified as BSC
+import Data.Char (isDigit)
 import Data.List (unsnoc)
 import Data.Maybe (
     fromMaybe,
@@ -35,6 +36,7 @@ import Data.Set qualified as Set
 
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Numeric (readHex)
 import Occam.Core.Schema qualified as Core
 
 import Occam.Frontend.AST.Expr qualified as AST
@@ -120,7 +122,7 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
             | otherwise = coverKey expr
         coverKey (AST.ExprParen (L _ inner)) = coverKey inner
         coverKey expr
-            | Just pos <- simpleProjectionOrdinal expr
+            | Just pos <- simpleProjectionOrdinal (ctxDialect ctx) expr
             , pos <= toInteger (length slots) =
                 Just [pos]
             | constantSortKey expr = Just []
@@ -148,21 +150,51 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
         constantSortKey AST.ExprNull = ctxDialect ctx == SQLite
         constantSortKey (AST.ExprLiteral (AST.Literal LitString _)) = ctxDialect ctx == SQLite
         constantSortKey (AST.ExprLiteral (AST.Literal LitNumber raw)) =
-            ctxDialect ctx == SQLite && BSC.elem '.' raw
+            ctxDialect ctx == SQLite
+                && BSC.take 2 raw `notElem` ["0x", "0X"]
+                && BSC.any (\c -> c == '.' || c == 'e' || c == 'E') raw
+        constantSortKey (AST.ExprUnary AST.UnaryPositive (L _ inner)) =
+            ctxDialect ctx == DuckDB && unsignedDecimal inner
         constantSortKey (AST.ExprCast _ (L _ inner) _) = nullLiteral inner
         constantSortKey _ = False
+        unsignedDecimal (AST.ExprParen (L _ inner)) = unsignedDecimal inner
+        unsignedDecimal (AST.ExprUnary AST.UnaryPositive (L _ inner)) = unsignedDecimal inner
+        unsignedDecimal (AST.ExprLiteral (AST.Literal LitNumber raw)) =
+            not (BSC.null raw) && BSC.all isDigit raw
+        unsignedDecimal _ = False
         nullLiteral AST.ExprNull = True
         nullLiteral (AST.ExprParen (L _ inner)) = nullLiteral inner
         nullLiteral _ = False
 
--- | Parse just an integer projection position, not a general constant expression.
-simpleProjectionOrdinal :: AST.Expr -> Maybe Integer
-simpleProjectionOrdinal (AST.ExprLiteral (AST.Literal LitNumber raw))
-    | Just (pos, rest) <- BSC.readInteger raw
-    , BSC.null rest
+{- | A written positive projection position, not a folded constant.
+SQLite binds unary plus and positive hexadecimal integer spellings as
+positions; DuckDB does not treat a unary-plus expression as a position.
+-}
+simpleProjectionOrdinal :: SQLDialect -> AST.Expr -> Maybe Integer
+simpleProjectionOrdinal dialect (AST.ExprParen (L _ inner)) =
+    simpleProjectionOrdinal dialect inner
+simpleProjectionOrdinal SQLite (AST.ExprUnary AST.UnaryPositive (L _ inner)) =
+    simpleProjectionOrdinal SQLite inner
+simpleProjectionOrdinal dialect (AST.ExprLiteral (AST.Literal LitNumber raw))
+    | Just pos <- readPosition token
     , 1 <= pos =
         Just pos
-simpleProjectionOrdinal _ = Nothing
+    where
+        token
+            | dialect == SQLite = BSC.filter (/= '_') raw
+            | otherwise = raw
+        readPosition bytes
+            | dialect == SQLite
+            , BSC.take 2 bytes `elem` ["0x", "0X"] =
+                let digits = BSC.drop 2 bytes
+                 in case readHex (BSC.unpack digits) of
+                        [(pos, "")] | BSC.length digits <= 16 && pos <= 0x7fffffffffffffff -> Just pos
+                        _ -> Nothing
+            | Just (pos, rest) <- BSC.readInteger bytes
+            , BSC.null rest =
+                Just pos
+            | otherwise = Nothing
+simpleProjectionOrdinal _ _ = Nothing
 
 -- | Closed-world output columns of a single @SELECT@ projection, or 'Nothing' on wildcards/expressions without alias.
 selectOutputColumns :: AnalysisContext -> AST.SelectCore -> Maybe [Core.Ident]

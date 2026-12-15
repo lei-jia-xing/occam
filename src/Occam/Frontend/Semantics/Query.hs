@@ -848,7 +848,7 @@ selectScanOrderInputs ctx query =
                 -- direct evidence. A bare name may bind to an input instead
                 -- of an output alias; do not resolve that choice here.
                 collatedGroupKey outputs key
-                    | Just pos <- simpleProjectionOrdinal key =
+                    | Just pos <- simpleProjectionOrdinal dialect key =
                         case projectionAt outputs pos >>= collatedColumn of
                             Just (_, False) -> True
                             _ -> False
@@ -901,7 +901,7 @@ selectScanOrderInputs ctx query =
                     canonicalIdent ctx IdentColumn . locValue . AST.aliasName . locValue
                         <$> AST.selectItemAlias (locValue item)
                 groupKey source aliases outputs key
-                    | Just pos <- simpleProjectionOrdinal key =
+                    | Just pos <- simpleProjectionOrdinal dialect key =
                         projectionAt outputs pos >>= rawColumnName >>= sourceColumnIdentifier ctx source
                     | otherwise = do
                         raw@(AST.Name parts) <- rawColumnName key
