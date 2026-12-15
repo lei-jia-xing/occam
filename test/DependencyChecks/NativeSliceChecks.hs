@@ -771,6 +771,33 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3, 4]
                         []
+        , testCase "DuckDB RENAME COLUMN keeps errors for owned foreign-key constraints" $ do
+            let parent = "CREATE TABLE p(k INT PRIMARY KEY);"
+                child = "CREATE TABLE t(k INT PRIMARY KEY,x INT REFERENCES p(k),z INT);"
+                self = "CREATE TABLE t(k INT PRIMARY KEY,x INT REFERENCES t,z INT);"
+                distinctKey = "CREATE TABLE t(k INT PRIMARY KEY,x INT UNIQUE,y INT REFERENCES t(x),z INT);"
+                composite =
+                    "CREATE TABLE t(k INT,m INT,x INT,y INT,z INT,PRIMARY KEY(k,m),FOREIGN KEY (x,y) REFERENCES t(k,m));"
+                shadow = "CREATE TEMP TABLE t(k INT,x INT,z INT);"
+                rename target old new = "ALTER TABLE " <> target <> " RENAME COLUMN " <> old <> " TO " <> new <> ";"
+                check setup target old new = do
+                    let input = setup ++ [rename target old new, "SELECT 42;"]
+                    (retained, render) <- nativeSlice DuckDB input
+                    assertBool "retain the rejected rename" (Set.member (StatementId (length setup + 1)) retained)
+                    checkDuckDBError "involved in the foreign key constraint" (BSC.unlines input)
+                    checkDuckDBError "involved in the foreign key constraint" (render retained)
+                allowed setup target old = do
+                    let input = setup ++ [rename target old "n", "SELECT 42;"]
+                    checkNativeSlice DuckDB input "SELECT 42;\n" [1 .. length setup + 1] []
+            check [parent, child, shadow] "memory.main.t" "x" "X"
+            check [self, "ALTER TABLE t RENAME TO u;"] "u" "k" "n"
+            check [distinctKey] "t" "x" "n"
+            check [composite] "t" "m" "n"
+            check [composite] "t" "y" "n"
+            allowed [parent, child, shadow] "t" "x"
+            allowed [distinctKey] "t" "k"
+            allowed [composite] "t" "z"
+            allowed [parent, child, "DROP TABLE t;", "CREATE TABLE t(k INT,x INT,z INT);"] "t" "x"
         , testCase "DuckDB keeps a live foreign-key parent's DROP or replacement rejection" $
             forM_
                 [ "DROP TABLE p"

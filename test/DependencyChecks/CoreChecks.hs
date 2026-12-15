@@ -1628,6 +1628,32 @@ checks =
             ["CREATE TABLE p(k INT PRIMARY KEY,x INT REFERENCES p(k),l INT);"]
             "ALTER TABLE p RENAME COLUMN l TO n;"
             False
+    , testCase "DuckDB column rename preserves rejection of owned foreign-key members" $ do
+        let parent = "CREATE TABLE p(k INT PRIMARY KEY);"
+            child = "CREATE TABLE t(k INT PRIMARY KEY,x INT REFERENCES p(k),z INT);"
+            self = "CREATE TABLE t(k INT PRIMARY KEY,x INT REFERENCES t,z INT);"
+            uniqueSelf = "CREATE TABLE t(k INT PRIMARY KEY,x INT UNIQUE,y INT REFERENCES t(x),z INT);"
+            shadow = "CREATE TEMP TABLE t(k INT,x INT,z INT);"
+            check setup target old new rejects = do
+                let stmts =
+                        setup
+                            ++ ["ALTER TABLE " <> target <> " RENAME COLUMN " <> old <> " TO " <> new <> ";", "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    alteration = StatementId (length stmts - 1)
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show (setup, target, old, new)) rejects (graphHasGlobalBarrier graph)
+                assertEqual "rename needed at an unrelated root" rejects $
+                    has alteration (backwardSlice root graph)
+        check [parent, child] "t" "x" "X" True
+        check [parent, child] "t" "k" "n" False
+        check [parent, child, shadow] "t" "x" "n" False
+        check [parent, child, shadow] "memory.main.t" "x" "n" True
+        check [parent, child, "DROP TABLE t;", "CREATE TABLE t(k INT,x INT,z INT);"] "t" "x" "n" False
+        check [self] "t" "k" "n" True
+        check [self, "ALTER TABLE t RENAME TO u;"] "u" "k" "n" True
+        check [self] "t" "z" "n" False
+        check [uniqueSelf] "t" "x" "n" True
+        check [uniqueSelf] "t" "k" "n" False
     , testCase "DuckDB parent DROP and REPLACE preserve live external foreign-key errors" $ do
         let parent = "CREATE TABLE p(k INT PRIMARY KEY,l INT);"
             child = "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
