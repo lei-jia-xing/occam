@@ -273,8 +273,8 @@ completeExplicitBinaryOrder ctx sc keys =
 simpleOrderPeerEvidence ::
     AnalysisContext -> SortObservation -> AST.SelectCore -> [Located AST.Expr] -> Maybe (ByteSpan, Bool)
 simpleOrderPeerEvidence ctx observation sc keys = do
-    AST.FromClause [L sourceSpan source] <- AST.selectFrom sc
-    guard (null (AST.tableRefJoins source) && not (null keys))
+    (sourceSpan, source) <- simpleSortSource sc
+    guard (not (null keys))
     slots <- sortSlots ctx (Just source) sc keys
     let outputs = selectOutputColumns ctx sc
     guard (maybe True (\names -> Set.size (Set.fromList names) == length names) outputs)
@@ -307,6 +307,12 @@ simpleOrderPeerEvidence ctx observation sc keys = do
     where
         bareColumn expr = writtenSortColumn expr >>= bareSortName ctx
 
+simpleSortSource :: AST.SelectCore -> Maybe (ByteSpan, AST.TableRef)
+simpleSortSource sc = do
+    AST.FromClause [L sourceSpan source] <- AST.selectFrom sc
+    guard (null (AST.tableRefJoins source))
+    pure (sourceSpan, source)
+
 {- | A wrapper without a tail does not replace the ordering of its body.
 The parser's WITH bindings still belong to the original visited scope.
 -}
@@ -329,35 +335,61 @@ ordinaryResultQueryTail query =
         && isNothing (AST.queryFormat query)
 
 -- For DuckDB, an unpaged inner sort and an outer sort on the
--- same output slots still leave the same peers. Resolve bare names only through a unique
--- direct output list, not through an assumed source binding.
+-- same output slots still leave the same peers. Bind bare names
+-- through a unique direct output list. An inner qualified key must
+-- repeat an explicitly projected qualified column of its own source.
 unwrapResultOrderBody ::
     AnalysisContext -> [Located AST.Expr] -> Located AST.QueryBody -> Located AST.QueryBody
 unwrapResultOrderBody ctx outerKeys rootBody = unwrap rootBody
     where
-        positions names keys = do
-            slots <- traverse (outputSortPosition ctx names . locValue) keys
+        positions resolve keys = do
+            slots <- traverse (resolve . locValue) keys
             guard (not (null slots))
             pure (Set.fromList slots)
-        matches inner names =
-            case positions names outerKeys of
-                Just outer -> positions names (AST.queryOrderExpressions inner) == Just outer
-                Nothing -> False
-        directNames (L _ body) = case body of
-            AST.QueryBodySelect sc -> selectOutputColumns ctx sc
-            AST.QueryBodyFrom sc -> selectOutputColumns ctx sc
+        directSelect (L _ body) = case body of
+            AST.QueryBodySelect sc -> Just sc
+            AST.QueryBodyFrom sc -> Just sc
+            _ -> Nothing
+        directNames queryBody = case locValue queryBody of
             AST.QueryBodyParen (L _ nested)
                 | unpagedResultQueryTail nested -> directNames (AST.queryBody nested)
-            _ -> Nothing
+            _ -> directSelect queryBody >>= selectOutputColumns ctx
         namedSlots = do
             names <- directNames rootBody
             guard (Set.size (Set.fromList names) == length names)
             pure (zip names [1 ..])
+        qualifiedName expr = do
+            name@(AST.Name (_ : _ : _)) <- writtenSortColumn expr
+            pure name
+        qualifiedSlots inner = fromMaybe [] $ do
+            sc <- directSelect (AST.queryBody inner)
+            (_, source) <- simpleSortSource sc
+            table <- tableFactorSource ctx source
+            exprs <- traverse (selectItemNonStarExpr ctx . locValue) (AST.selectItems sc)
+            pure
+                [ (key, pos)
+                | (pos, expr) <- zip [1 ..] exprs
+                , Just name <- [qualifiedName expr]
+                , isJust (sourceColumnIdentifier ctx table name)
+                , Just key <- [nameParts ctx IdentColumn name]
+                ]
+        samePeerKeys inner =
+            let qualified = qualifiedSlots inner
+                match names =
+                    let normal = outputSortPosition ctx names
+                        inside expr = case normal expr of
+                            Just pos -> Just pos
+                            Nothing -> do
+                                name <- qualifiedName expr >>= nameParts ctx IdentColumn
+                                [pos] <- pure [slot | (key, slot) <- qualified, key == name]
+                                pure pos
+                     in case positions normal outerKeys of
+                            Just outer -> positions inside (AST.queryOrderExpressions inner) == Just outer
+                            Nothing -> False
+             in match [] || maybe False match namedSlots
         unwrap (L _ (AST.QueryBodyParen (L _ inner)))
             | bareResultQueryTail inner
-                || ( unpagedResultQueryTail inner
-                        && (matches inner [] || maybe False (matches inner) namedSlots)
-                   ) =
+                || (unpagedResultQueryTail inner && samePeerKeys inner) =
                 unwrap (AST.queryBody inner)
         unwrap body = body
 
