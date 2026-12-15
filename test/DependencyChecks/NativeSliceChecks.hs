@@ -1117,6 +1117,35 @@ duckdbNativeSliceChecks =
                 "SELECT 4 AS answer;"
                 [1]
                 []
+        , testCase "DuckDB replay retains index collisions even when OR REPLACE names a different owner" $ do
+            let tables =
+                    [ "CREATE SCHEMA z;"
+                    , "CREATE TABLE u(k INT);"
+                    , "CREATE TABLE v(k INT);"
+                    , "CREATE TABLE z.v(k INT);"
+                    , "CREATE TEMP TABLE v(k INT);"
+                    , "CREATE INDEX ix ON memory.main.u(k);"
+                    ]
+                checkError prefix ddl = do
+                    let stmts = prefix ++ [ddl, "SELECT 42;"]
+                        detail = "Index with name \"ix\" already exists"
+                    (kept, replay) <- nativeSlice DuckDB stmts
+                    checkDuckDBError detail (BSC.unlines stmts)
+                    checkDuckDBError detail (replay kept)
+            forM_ ["CREATE UNIQUE INDEX ix", "CREATE OR REPLACE INDEX ix"] $ \prefix -> do
+                checkError tables (prefix <> " ON memory.main.u(k);")
+                checkError tables (prefix <> " ON memory.main.v(k);")
+                checkError
+                    (tables ++ ["BEGIN;", "DROP INDEX memory.main.ix;", "ABORT;"])
+                    (prefix <> " ON memory.main.v(k);")
+                forM_ [" ON z.v(k);", " ON temp.main.v(k);"] $ \target ->
+                    checkNativeSlice DuckDB (tables ++ [prefix <> target, "SELECT 42;"]) "SELECT 42;" [7] []
+                checkNativeSlice
+                    DuckDB
+                    (tables ++ ["DROP INDEX memory.main.ix;", prefix <> " ON memory.main.v(k);", "SELECT 42;"])
+                    "SELECT 42;"
+                    [8]
+                    []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"
