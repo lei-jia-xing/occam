@@ -213,16 +213,18 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
     where
         bareColumn expr = writtenSortColumn expr >>= bareSortName ctx
 
-{- | A sorted compound page can choose among peers inside an input arm.
-Only pair fixed-width positional SELECTs. A complete sort by raw output
-positions still makes the scan order of an input unnecessary.
+{- | A sorted positional compound can choose among peers inside an input
+arm. Only report inputs whose projected slots can be inspected. Other arms
+can still have opaque scalars or single-result aggregates; that blocks
+comparison proofs, not the row-order evidence from a known sibling.
 -}
 orderedSetInputs :: AnalysisContext -> Located AST.QueryBody -> [Located AST.Expr] -> [ByteSpan]
 orderedSetInputs ctx body@(L _ AST.QueryBodySet {}) keys = fromMaybe [] $ do
-    arms@((_, firstNames, first) : _) <- collect True body
-    let width = length first
-        armSlots (_, _, slots) = slots
-    guard (width > 0 && all ((== width) . length . armSlots) arms && not (null keys))
+    arms@((_, firstNames, _) : _) <- collect True body
+    let armSlots (_, _, slots) = slots
+    firstKnown : remainingKnown <- pure (mapMaybe armSlots arms)
+    let width = length firstKnown
+    guard (width > 0 && all ((== width) . length) remainingKnown && not (null keys))
     let names = fromMaybe [] $ do
             cols <- firstNames
             guard (length cols == width && Set.size (Set.fromList cols) == width)
@@ -235,7 +237,7 @@ orderedSetInputs ctx body@(L _ AST.QueryBodySet {}) keys = fromMaybe [] $ do
             | Just (L _ key, collation) <- outerCollation expr =
                 if isBinaryTextCollation ctx collation then (,True) <$> position key else Nothing
             | otherwise = (,False) <$> position expr
-        binarySlot pos slots = case lookup pos slots of
+        binarySlot pos layout = case layout >>= lookup pos of
             Just (SortSlot ComputedProjection _) -> False
             Just (SortSlot _ binary) -> binary
             Nothing -> False
@@ -247,7 +249,9 @@ orderedSetInputs ctx body@(L _ AST.QueryBodySet {}) keys = fromMaybe [] $ do
         positions = map fst (filter suitable (mapMaybe sortKey keys))
         covered slots =
             Set.fromList [pos | pos <- positions, Just (SortSlot (ColumnProjection _) _) <- [lookup pos slots]]
-    pure [sp | (Just sp, _, slots) <- arms, any (uncoveredSortSlot (covered slots)) slots]
+    pure
+        [ sp | (Just sp, _, Just projection) <- arms, any (uncoveredSortSlot (covered projection)) projection
+        ]
     where
         collect observes (L _ (AST.QueryBodySet op quantifier left right))
             | Just observesRight <- rightInputOrder op quantifier =
@@ -273,8 +277,9 @@ orderedSetInputs ctx body@(L _ AST.QueryBodySet {}) keys = fromMaybe [] $ do
                 Nothing -> Just Nothing
                 Just (AST.FromClause [L _ src]) | null (AST.tableRefJoins src) -> Just (Just src)
                 _ -> Nothing
-            slots <- sortSlots ctx source sc []
-            pure [(if observes then sp <$ source else Nothing, selectOutputColumns ctx sc, slots)]
+            let layout = sortSlots ctx source sc []
+                names = layout >> selectOutputColumns ctx sc
+            pure [(if observes then sp <$ source else Nothing, names, layout)]
 orderedSetInputs _ _ _ = []
 
 {- | A written positive projection position, not a folded constant.

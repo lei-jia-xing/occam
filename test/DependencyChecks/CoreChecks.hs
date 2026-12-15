@@ -464,6 +464,36 @@ checks =
         mapM_ (\op -> check DuckDB op "1,2" [False, False]) ["UNION", "INTERSECT", "EXCEPT"]
         mapM_ (\op -> check DuckDB op "1" [False, False]) ["INTERSECT ALL", "EXCEPT ALL"]
         mapM_ (\op -> check SQLite op "1" [False, False]) ["UNION", "INTERSECT", "EXCEPT"]
+    , testCase "an opaque compound arm does not hide a known sibling's row choice" $ do
+        let run (dialect, key) = do
+                let move table = "UPDATE " <> table <> " SET " <> key <> "=20 WHERE k=1;"
+                    check query needed = do
+                        graph <-
+                            analyzeParsed dialect $
+                                BSC.unlines
+                                    [ "CREATE TABLE t(k INT PRIMARY KEY,g TEXT,a TEXT,spare INT);"
+                                    , "CREATE TABLE u(k INT PRIMARY KEY,a TEXT);"
+                                    , "INSERT INTO t VALUES(1,'0','a',0),(2,'0','A',0);"
+                                    , "INSERT INTO u VALUES(1,'fixed');"
+                                    , move "t"
+                                    , move "u"
+                                    , "UPDATE t SET spare=10;"
+                                    , query
+                                    ]
+                        let deps = backwardSlice (StatementId 8) graph
+                        assertEqual (BSC.unpack query) needed (has (StatementId 5) deps)
+                        assertBool "no row-choice edge for the opaque aggregation" (not (has (StatementId 6) deps))
+                        assertBool "unrelated payload remains removable" (not (has (StatementId 7) deps))
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                check "SELECT g,a FROM t UNION ALL SELECT '9',(SELECT 'fixed') ORDER BY 1 LIMIT 1;" True
+                check "SELECT g,a FROM t UNION ALL SELECT '9',UPPER('fixed') ORDER BY 1 LIMIT 1;" True
+                check
+                    "SELECT CAST(COUNT(a) AS TEXT),'fixed' FROM u UNION ALL SELECT g,a FROM t ORDER BY 1 LIMIT 1;"
+                    True
+                check
+                    "SELECT g,a FROM t UNION ALL SELECT CAST(COUNT(a) AS TEXT),'fixed' FROM u ORDER BY 1 COLLATE \"BINARY\",2 COLLATE \"BINARY\" LIMIT 1;"
+                    False
+        mapM_ run [(SQLite, "rowid"), (DuckDB, "k")]
     , testCase "SQLite CTAS rowid allocation follows its unordered source" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"
