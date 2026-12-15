@@ -80,6 +80,7 @@ import Occam.Dependency.Query (
     constraintIndexDeps,
     detachedKeyDeps,
     domainStateAllDeps,
+    duckDBForeignKeyReleaseDeps,
     duckDBIndexReleaseDeps,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
@@ -1106,11 +1107,18 @@ constraintDropTarget state =
 keyReleaseDeps ::
     SessionState -> Catalog -> RelationKey -> RelationState -> [AlterChange] -> Set StatementId
 keyReleaseDeps session catalog key relation changes
+    | Just DuckDBMain <- sessDefaultRelationSchema session
+    , any altersExistingColumn changes =
+        duckDBForeignKeyReleaseDeps session relation
     | Just PostgreSQLPublic <- sessDefaultRelationSchema session
     , not (Map.null (relDetachedForeignKeys relation)) =
         foldMap affected changes
     | otherwise = Set.empty
     where
+        altersExistingColumn (DropColumn column _) = Set.member column (relColumns relation)
+        altersExistingColumn (AlterColumn column _ _ _ ReplaceColumnType {}) =
+            Set.member column (relColumns relation)
+        altersExistingColumn _ = False
         columnDeps column = detachedKeyDeps relation (Set.member column)
         affected (DropColumn column False) = columnDeps column
         affected (AlterColumn column _ _ _ (ReplaceColumnType _ _)) = columnDeps column
