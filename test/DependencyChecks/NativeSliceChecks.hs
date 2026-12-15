@@ -83,6 +83,18 @@ nativeSliceChecks =
                 SQLite
                 "UPDATE t SET rowid=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION ALL SELECT 9,'z' ORDER BY 1 LIMIT 1;"
+        , testCase "SQLite VALUES comparison determines a set arm's surviving raw spelling" $ do
+            let setup =
+                    [ "CREATE TABLE noise(x INT);"
+                    , "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT);"
+                    , "INSERT INTO t VALUES(1,0,'a'),(2,0,'A'),(3,1,'z');"
+                    ]
+                query =
+                    "SELECT column1 AS g,column2 AS a FROM (VALUES (9,'fixed' COLLATE NOCASE) UNION SELECT g,a FROM t) ORDER BY g,a COLLATE BINARY LIMIT 1;"
+                input = setup ++ ["UPDATE t SET rowid=20 WHERE k=1;", query]
+            -- Native SQLite releases can choose opposite spellings;
+            -- this reduction must preserve whichever one was chosen.
+            checkNativeSlice SQLite input (BSC.unlines input) [1] [(4, BSC.unlines (setup ++ [query]))]
         , testCase "SQLite UNION ALL VALUES keeps the tied payload of a paged sibling" $
             checkNativeSlice
                 SQLite
@@ -188,6 +200,11 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION ALL SELECT 9,'z' ORDER BY 1 LIMIT 1;"
+        , testCase "DuckDB a later VALUES tuple can choose a set arm's comparison" $
+            checkTiedUnionPage
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT g,a FROM t UNION (VALUES (9,'fixed'),(8,'keep' COLLATE NOCASE)) ORDER BY g,a COLLATE \"C\" LIMIT 1;"
         , testCase "DuckDB VALUES participates in an ordered set comparison" $
             checkTiedUnionPage
                 DuckDB

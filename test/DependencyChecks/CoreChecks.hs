@@ -689,6 +689,44 @@ checks =
         check
             "SELECT g,a FROM t UNION ALL (SELECT 9,'fixed' COLLATE NOCASE ORDER BY 1 LIMIT 1) ORDER BY g,a COLLATE \"C\";"
             False
+    , testCase "SQLite and DuckDB VALUES can choose a non-binary set comparison" $ do
+        let check dialect move query retain = do
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT,spare INT);"
+                            , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0);"
+                            , move
+                            , "UPDATE t SET spare=8;"
+                            , query
+                            ]
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (BSC.unpack query) retain (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            sqlite = check SQLite "UPDATE t SET rowid=20 WHERE k=1;"
+            duck = check DuckDB "UPDATE t SET k=20 WHERE k=1;"
+        sqlite
+            "SELECT column1,column2 FROM (VALUES (9,'fixed' COLLATE NOCASE) UNION SELECT g,a FROM t) ORDER BY column1,column2 COLLATE BINARY;"
+            True
+        sqlite
+            "SELECT column1,column2 FROM (VALUES (9,'fixed' COLLATE BINARY) UNION SELECT g,a FROM t) ORDER BY column1,column2 COLLATE BINARY;"
+            False
+        sqlite
+            "SELECT column1,column2 FROM (VALUES (9,'fixed'),(8,'keep' COLLATE NOCASE) UNION SELECT g,a FROM t) ORDER BY column1,column2 COLLATE BINARY;"
+            False
+        sqlite
+            "SELECT column1,column2 FROM (VALUES (9,'fixed' COLLATE NOCASE),(8,'keep' COLLATE BINARY) UNION SELECT g,a FROM t) ORDER BY column1,column2 COLLATE BINARY;"
+            True
+        duck
+            "SELECT g,a FROM t UNION (VALUES (9,'fixed'),(8,'keep' COLLATE NOCASE)) ORDER BY g,a COLLATE \"C\";"
+            True
+        duck "SELECT g,a FROM t EXCEPT (VALUES (9,'fixed' COLLATE NOCASE)) ORDER BY g,a COLLATE \"C\";" True
+        duck "SELECT g,a FROM t INTERSECT (VALUES (0,'a' COLLATE NOCASE)) ORDER BY g,a COLLATE \"C\";" True
+        duck "SELECT g,a FROM t UNION (VALUES (9,'fixed' COLLATE \"C\")) ORDER BY g,a COLLATE \"C\";" False
+        duck
+            "SELECT g,a FROM t UNION ALL (VALUES (9,'fixed' COLLATE NOCASE)) ORDER BY g,a COLLATE \"C\";"
+            False
     , testCase "SQLite and DuckDB ordered compounds keep row peers beside VALUES" $ do
         let check dialect move query retain = do
                 graph <-

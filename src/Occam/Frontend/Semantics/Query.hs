@@ -993,11 +993,16 @@ selectScanOrderInputs ctx query =
                 || (dialect == DuckDB && op `elem` [AST.SetIntersect, AST.SetExcept])
             , Just (leftSpan, leftOutput) <- setProjection left
             , Just (rightSpan, rightOutput) <- setProjection right
+            , -- Without a physical supplier, nothing is observed and
+              -- two multi-row VALUES arms need not be cross-checked.
+              isJust leftSpan || isJust rightSpan
             , Just pairs <- pairedSetValues op leftOutput rightOutput =
                 let deduplicatesUnmatched = quantifier /= AST.SetAll && op /= AST.SetIntersect
                     tied =
                         [ (leftExpr, rightExpr)
-                        | (leftExpr, rightExpr) <- pairs
+                        | (leftCandidates, rightCandidates) <- pairs
+                        , leftExpr <- leftCandidates
+                        , rightExpr <- rightCandidates
                         , Just collation <- [setComparisonCandidate deduplicatesUnmatched leftExpr rightExpr]
                         , not (isBinaryTextCollation ctx collation)
                         ]
@@ -1017,8 +1022,8 @@ selectScanOrderInputs ctx query =
                     rightValues <- namedSetValues rightExprs rightNames
                     -- With complete name lists, an absent slot is
                     -- padded with NULL, not an unknown source value.
-                    let leftPadded = Map.map (,AST.ExprNull) leftValues
-                        rightPadded = Map.map (AST.ExprNull,) rightValues
+                    let leftPadded = Map.map (,[AST.ExprNull]) leftValues
+                        rightPadded = Map.map ([AST.ExprNull],) rightValues
                         combine (l, _) (_, r) = (l, r)
                     pure (Map.elems (Map.unionWith combine leftPadded rightPadded))
                 _ -> do
@@ -1026,7 +1031,7 @@ selectScanOrderInputs ctx query =
                     pure (zip leftExprs rightExprs)
         namedSetValues exprs maybeNames = do
             names <- maybeNames
-            guard (all fixedSetSlot exprs)
+            guard (all (all fixedSetSlot) exprs)
             let values = Map.fromList (zip names exprs)
             guard (Map.size values == length exprs)
             pure values
@@ -1056,6 +1061,14 @@ selectScanOrderInputs ctx query =
         plainNullLiteral (AST.ExprParen (L _ inner)) = plainNullLiteral inner
         plainNullLiteral _ = False
         setProjection (L bodySpan body) = case body of
+            AST.QueryBodyValues rows -> do
+                columns <- scalarValuesColumns ctx rows
+                guard (all (all fixedSetSlot) columns)
+                -- SQLite takes the comparison from the first tuple.
+                -- DuckDB can pick up an annotation from a later tuple.
+                -- Neither VALUES arm supplies a physical scan input.
+                let compared = if dialect == SQLite then map (take 1) columns else columns
+                pure (Nothing, (compared, Nothing))
             AST.QueryBodySelect sc -> fixedOutputs sc
             AST.QueryBodyFrom sc
                 | dialect == DuckDB -> fixedOutputs sc
@@ -1078,7 +1091,7 @@ selectScanOrderInputs ctx query =
                 fixedOutputs sc = do
                     let items = AST.selectItems sc
                     values <- traverse (selectItemNonStarExpr ctx . locValue) items
-                    let projection = (Just bodySpan, (values, selectOutputColumns ctx sc))
+                    let projection = (Just bodySpan, (map (: []) values, selectOutputColumns ctx sc))
                     case values of
                         [_] -> Just projection
                         _ | not (null values) && all fixedSetSlot values -> Just projection

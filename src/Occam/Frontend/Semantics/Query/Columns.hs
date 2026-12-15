@@ -12,6 +12,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     queryHasPositiveLimit,
     queryOutputColumns,
     queryOutputTypeBindings,
+    scalarValuesColumns,
     selectIntoDefinition,
     selectItemNonStarExpr,
     selectOutputColumns,
@@ -180,12 +181,18 @@ sortSlotIsBinary (SortSlot _ binary) = binary
 -- comparison of another corresponding arm. Demand binary evidence from
 -- every written value at that position, not just the first tuple.
 valuesComparisonSlots :: AnalysisContext -> [[Located AST.Expr]] -> Maybe [(Integer, SortSlot)]
-valuesComparisonSlots ctx rows@(firstRow : restRows) = do
+valuesComparisonSlots ctx rows = do
+    columns <- scalarValuesColumns ctx rows
+    let binary value = maybe False sortSlotIsBinary (sortProjectionSlot ctx Nothing value)
+    pure (zip [1 ..] [SortSlot FixedProjection (all binary column) | column <- columns])
+
+scalarValuesColumns :: AnalysisContext -> [[Located AST.Expr]] -> Maybe [[AST.Expr]]
+scalarValuesColumns ctx rows@(firstRow : restRows) = do
     guard (not (null firstRow) && all ((== length firstRow) . length) restRows)
-    guard (not (any (any (isExpandingProjection (ctxDialect ctx) . locValue)) rows))
-    let binary value = maybe False sortSlotIsBinary (sortProjectionSlot ctx Nothing (locValue value))
-    pure (zip [1 ..] [SortSlot FixedProjection (all binary column) | column <- transpose rows])
-valuesComparisonSlots _ [] = Nothing
+    let columns = transpose (map (map locValue) rows)
+    guard (not (any (any (isExpandingProjection (ctxDialect ctx))) columns))
+    pure columns
+scalarValuesColumns _ [] = Nothing
 
 sortSourceColumn :: AnalysisContext -> AST.TableRef -> AST.Name -> Maybe Core.Ident
 sortSourceColumn ctx source name = case tableFactorSource ctx source of
