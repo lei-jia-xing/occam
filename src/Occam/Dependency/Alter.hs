@@ -269,7 +269,7 @@ processAlterTable sid alter = do
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just detail))
                     )
-            | Just detail <- duckTypeChangeFailure session catalog key changes ->
+            | Just detail <- duckColumnAlterFailure session catalog key changes ->
                 modify'
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just detail))
@@ -379,28 +379,37 @@ survivingGeneratedReads owner input =
                 && Set.member output (relColumns owner)
                 && Set.member input inputs
 
--- DuckDB rejects altering the type of either a live generated output
--- or a column named by its expression. Even a standalone index on
--- another column is a catalog dependent of the bound table.
-duckTypeChangeFailure :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Text
-duckTypeChangeFailure session catalog key [AlterColumn column _ _ _ ReplaceColumnType {}]
+-- Even an unrelated standalone index depends on this table's catalog
+-- entry. That blocks both DROP of an existing column and a type change.
+-- Inline key constraints are not standalone indexes.
+duckColumnAlterFailure :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Text
+duckColumnAlterFailure session catalog key changes
     | Just DuckDBMain <- sessDefaultRelationSchema session
     , Just owner <- lookupRelation catalog key
     , Just _ <- relDefinition owner
-    , relKind owner == TableRelation
-    , Set.member column (relColumns owner) =
-        case () of
-            _
-                | Map.member column (relGeneratedInputs owner) ->
-                    Just "DuckDB cannot change a generated column's type"
-                | survivingGeneratedReads owner column ->
-                    Just "DuckDB cannot change a column type while a generated column reads it"
-                | any (tableOwnedKeyUsesColumn catalog key column) (relConstraints owner) ->
-                    Just "DuckDB cannot change a column type while a primary or unique key uses it"
-                | any (knownIndex . snd) (relationOwnedIndexes catalog key owner) ->
-                    Just "DuckDB cannot change a column type while a defined index depends on the table"
-                | otherwise -> Nothing
-duckTypeChangeFailure _ _ _ _ = Nothing
+    , relKind owner == TableRelation =
+        case changes of
+            [DropColumn column _]
+                | Set.member column (relColumns owner)
+                , hasIndex owner ->
+                    Just "DuckDB cannot drop a column while a defined index depends on the table"
+            [AlterColumn column _ _ _ ReplaceColumnType {}]
+                | Set.member column (relColumns owner) ->
+                    typeChangeFailure owner column
+            _ -> Nothing
+    | otherwise = Nothing
+    where
+        hasIndex owner = any (knownIndex . snd) (relationOwnedIndexes catalog key owner)
+        typeChangeFailure owner column
+            | Map.member column (relGeneratedInputs owner) =
+                Just "DuckDB cannot change a generated column's type"
+            | survivingGeneratedReads owner column =
+                Just "DuckDB cannot change a column type while a generated column reads it"
+            | any (tableOwnedKeyUsesColumn catalog key column) (relConstraints owner) =
+                Just "DuckDB cannot change a column type while a primary or unique key uses it"
+            | hasIndex owner =
+                Just "DuckDB cannot change a column type while a defined index depends on the table"
+            | otherwise = Nothing
 
 knownIndex :: IndexState -> Bool
 knownIndex index
