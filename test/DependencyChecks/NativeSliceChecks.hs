@@ -771,6 +771,39 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3, 4]
                         []
+        , testCase "DuckDB retains catalog replacement errors for a live standalone index" $ do
+            let table = "CREATE TABLE t(k INT,a INT,b INT);"
+                indexes = ["CREATE INDEX ix ON t((k+1));", "CREATE UNIQUE INDEX ix ON t(k);"]
+                mutations =
+                    [ "RENAME TO u"
+                    , "RENAME COLUMN a TO n"
+                    , "ALTER COLUMN a SET NOT NULL"
+                    , "ALTER COLUMN a DROP NOT NULL"
+                    , "ADD UNIQUE(a)"
+                    , "ADD PRIMARY KEY(a)"
+                    , "ADD COLUMN n INT NOT NULL DEFAULT 1"
+                    ]
+            forM_ indexes $ \index -> do
+                forM_ mutations $ \operation -> do
+                    let alteration = "ALTER TABLE t " <> operation <> ";"
+                        rejected = [table, index, alteration, "SELECT 42;"]
+                    (retained, render) <- nativeSlice DuckDB rejected
+                    assertBool "retain the rejected catalog replacement" (Set.member (StatementId 3) retained)
+                    checkDuckDBError "there are entries that depend on it" (BSC.unlines rejected)
+                    checkDuckDBError "there are entries that depend on it" (render retained)
+                    checkNativeSlice
+                        DuckDB
+                        [table, index, "DROP INDEX ix;", alteration, "SELECT 42;"]
+                        "SELECT 42;\n"
+                        [1, 2, 3, 4]
+                        []
+                forM_ ["ADD COLUMN n INT", "ALTER COLUMN a SET DEFAULT 1"] $ \op ->
+                    checkNativeSlice
+                        DuckDB
+                        [table, index, "ALTER TABLE t " <> op <> ";", "SELECT 42;"]
+                        "SELECT 42;\n"
+                        [1, 2, 3]
+                        []
         , testCase "DuckDB RENAME COLUMN keeps errors for owned foreign-key constraints" $ do
             let parent = "CREATE TABLE p(k INT PRIMARY KEY);"
                 child = "CREATE TABLE t(k INT PRIMARY KEY,x INT REFERENCES p(k),z INT);"

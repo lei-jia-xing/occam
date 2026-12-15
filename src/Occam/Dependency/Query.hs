@@ -27,6 +27,9 @@ module Occam.Dependency.Query (
     constraintColumnsOf,
     referencedParentColumns,
     relationIndexDeps,
+    relationOwnedIndexes,
+    knownIndex,
+    duckDBHasBoundStandaloneIndex,
     duckDBIndexReleaseDeps,
     duckDBForeignKeyReleaseDeps,
     duckDBHasBoundForeignKeyChild,
@@ -670,6 +673,33 @@ duckDBHasOwnedForeignKeyColumn session catalog key column
                 column `elem` foreignKeyChildColumns fk
                     || (foreignKeyParentBinding fk == self && column `elem` referencedParentColumns catalog key fk)
             | otherwise = False
+
+-- The index must still be linked to this physical table generation.
+relationOwnedIndexes :: Catalog -> RelationKey -> RelationState -> [(IndexKey, IndexState)]
+relationOwnedIndexes catalog key relation =
+    [ (indexKey, index)
+    | indexKey <- Set.toList (relIndexes relation)
+    , Just index <- [Map.lookup indexKey (catalogIndexes catalog)]
+    , indexStateTable index == Just key
+    ]
+
+knownIndex :: IndexState -> Bool
+knownIndex index
+    | Just _ <- indexDefinition index = indexStateShape index /= OpaqueIndex
+    | otherwise = False
+
+{- | Replacement of a DuckDB table's catalog entry can be blocked by
+a live standalone index on that table. Declaration keys and detached
+indexes are not evidence of this catalog dependency.
+-}
+duckDBHasBoundStandaloneIndex :: SessionState -> Catalog -> RelationKey -> Bool
+duckDBHasBoundStandaloneIndex session catalog key
+    | Just DuckDBMain <- sessDefaultRelationSchema session
+    , Just owner <- lookupRelation catalog key
+    , Just _ <- relDefinition owner
+    , relKind owner == TableRelation =
+        any (knownIndex . snd) (relationOwnedIndexes catalog key owner)
+    | otherwise = False
 
 {- | Some DuckDB schema changes need an earlier index release even
 when the index was on a different column. The engine decides whether

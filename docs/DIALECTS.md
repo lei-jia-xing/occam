@@ -429,11 +429,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   definition of a proven existing column. A simple built-in or bound alias
   without constraints can skip; retain the statement when its early
   validation is not proven (for example, an unresolved type).
-- **DuckDB column ALTER**: a known live standalone index
-  prevents a type change on its bound table, even if it reads a different
-  column. Preserve the native error without installing a new type.
-  An index on a different table, a released index, and unrelated inline
-  keys do not imply this error. Do not guess opaque index definitions.
+- **DuckDB column ALTER**: a known live standalone index can block
+  replacing its bound table's catalog entry, even when it reads a
+  different column. Preserve the native rejection for a rename, column
+  drop, type or nullability change, key addition, or addition of a NOT NULL
+  column. Plain column additions and default changes do not use this
+  rule. An index on a different table, a released index, and unrelated
+  inline keys do not prove this error. Do not guess opaque definitions
+  or whether a pending drop has detached the physical index.
   DuckDB also rejects a type change to a live generated column (even a
   constant) or a column read by a surviving generated expression. Use
   the current table's recorded inputs; do not treat a literal spelling
