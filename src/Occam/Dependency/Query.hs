@@ -7,6 +7,7 @@ module Occam.Dependency.Query (
     createReleaseDeps,
     renameReleaseDeps,
     ownedReleaseDeps,
+    duckDBReleaseSurvivesCatalogChanges,
     indexCreationDeps,
     indexRelationKey,
     relationSlotDeps,
@@ -165,6 +166,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
+    ScanState (scanCatalogChanges, scanDuckDBClosedTransactions),
     SequenceKey (..),
     SequenceState (..),
     SessionState (
@@ -435,6 +437,24 @@ ownedReleaseDeps :: SessionState -> Catalog -> OwnedKey -> Set StatementId
 ownedReleaseDeps session catalog owner = case sharedRelationKey session owner of
     Just key -> renameReleaseDeps catalog key
     Nothing -> maybe Set.empty Set.singleton (Map.lookup owner (catalogOwnedReleases catalog))
+
+{- | Check whether a recorded DuckDB release still proves vacancy, after
+the caller confirms the slot is absent. Catalog-transparent reads
+and the actual close of the release's own transaction are allowed.
+Rollback that restored the object also restores its release record.
+-}
+duckDBReleaseSurvivesCatalogChanges :: ScanState -> StatementId -> Bool
+duckDBReleaseSurvivesCatalogChanges scan released =
+    case Set.lookupMax changes of
+        Nothing -> True
+        Just latest
+            | latest <= released -> True
+            | Just (_, close) <- Map.lookupLT released (scanDuckDBClosedTransactions scan)
+            , latest == close ->
+                maybe True (<= released) (Set.lookupLT close changes)
+            | otherwise -> False
+    where
+        changes = scanCatalogChanges scan
 
 -- PostgreSQL tables and views own a row type. Their names can
 -- conflict with explicit types and domains, but an index or sequence

@@ -112,6 +112,7 @@ import Occam.Dependency.Query (
     detachedRelationDeps,
     domainStateDeps,
     duckDBHasBoundForeignKeyChild,
+    duckDBReleaseSurvivesCatalogChanges,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
     indexCreationDeps,
@@ -180,7 +181,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (DropOnly),
     RelationState (..),
-    ScanState (scanCatalogChanges, scanDuckDBClosedTransactions),
+    ScanState,
     SequenceKey (..),
     SequenceState (..),
     SessionState (sessDefaultRelationSchema, sessSequenceTables),
@@ -849,24 +850,12 @@ duckDBRelationCreationConflict session requested replace existing
             | replace = "DuckDB cannot replace a relation with another kind"
             | otherwise = "DuckDB CREATE relation name is already occupied"
 
--- An absent slot alone may belong to an untracked catalog. A recorded
--- DROP proves it only across catalog-transparent statements. A real
--- close of the DROP's own frame is also transparent here: if a rollback
--- restored the parent, the current catalog would no longer have the release.
+-- An absent slot alone may belong to an untracked catalog.
 duckDBDroppedParentStillAbsent :: ScanState -> Catalog -> RelationKey -> Bool
 duckDBDroppedParentStillAbsent scan catalog parent
     | Just (DropOnly dropped) <- releasedRelationName catalog parent =
-        case Set.lookupMax changes of
-            Nothing -> True
-            Just latest
-                | latest <= dropped -> True
-                | Just (_, close) <- Map.lookupLT dropped (scanDuckDBClosedTransactions scan)
-                , latest == close ->
-                    maybe True (<= dropped) (Set.lookupLT close changes)
-                | otherwise -> False
+        duckDBReleaseSurvivesCatalogChanges scan dropped
     | otherwise = False
-    where
-        changes = scanCatalogChanges scan
 
 -- Use the same resolved parent as dependency collection and installation.
 knownDuckDBForeignKeyParent :: Catalog -> [RelationKey] -> Maybe (RelationKey, RelationState)
