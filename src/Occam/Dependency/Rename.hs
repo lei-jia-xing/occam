@@ -101,6 +101,7 @@ import Occam.Dependency.State (
     addDeps,
     addTouches,
     ambiguousMutation,
+    definedRelationKind,
     deleteRelation,
     insertRelation,
     lookupRelation,
@@ -304,16 +305,17 @@ renameRelationWith sid resolveFn eval from to placement =
                     (addTouches (relationTouchKeys newKey ++ relationTouchKeys oldKey) (addDeps deps current))
                         { evalCatalog = catalog2
                         }
-             in if blocked relation oldKey newKey
-                    then
-                        addBarrier
-                            ( ScopedBarrier
-                                GlobalScope
-                                UnknownDDLBarrier
-                                (Just "cross-database move of a view or table with triggers")
-                            )
-                            current
-                    else
+                failure
+                    | Just SQLiteMain <- sessDefaultRelationSchema session
+                    , Just ViewRelation <- definedRelationKind currentCatalog oldKey =
+                        Just "SQLite cannot rename a view with ALTER TABLE"
+                    | blocked relation oldKey newKey =
+                        Just "cross-database move of a view or table with triggers"
+                    | otherwise = Nothing
+             in case failure of
+                    Just detail ->
+                        addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just detail)) current
+                    Nothing ->
                         installInFreeSqliteSlot newKey current $
                             if not (Set.null (relCreationFallbacks relation)) || shadowsTriggerOwner session currentCatalog oldKey
                                 then ambiguousMutation result

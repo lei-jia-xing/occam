@@ -79,6 +79,39 @@ nativeSliceChecks =
                 "SELECT 0 AS answer WHERE 0;"
                 [1]
                 [(4, "SELECT 42 AS answer;"), (7, "SELECT 42 AS answer;")]
+        , testCase "SQLite preserves native ALTER TABLE RENAME TO errors on views" $
+            forM_
+                [ (["CREATE TABLE src(a INT);", "CREATE VIEW t AS SELECT a FROM src;"], "t")
+                ,
+                    ( ["CREATE TABLE src(a INT);", "CREATE VIEW t AS SELECT a FROM src;", "CREATE TEMP TABLE t(a INT);"]
+                    , "main.t"
+                    )
+                ,
+                    ( ["CREATE TABLE src(a INT);", "CREATE TABLE t(a INT);", "CREATE TEMP VIEW t AS SELECT a FROM src;"]
+                    , "temp.t"
+                    )
+                ]
+                \(setup, target) -> do
+                    let input = setup ++ ["ALTER TABLE " <> target <> " RENAME TO moved;", "SELECT 42;"]
+                        diagnostic = "may not be altered"
+                    (retained, render) <- nativeSlice SQLite input
+                    assertBool "retain the rejected rename" (Set.member (StatementId (length input - 1)) retained)
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (render retained)
+        , testCase "SQLite table rename ignores the same-named view in a different namespace" $
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE noise(x INT);"
+                , "CREATE TABLE src(a INT);"
+                , "CREATE VIEW t AS SELECT a FROM src;"
+                , "CREATE TEMP TABLE t(a INT);"
+                , "INSERT INTO temp.t VALUES(42);"
+                , "ALTER TABLE temp.t RENAME TO moved;"
+                , "SELECT a AS answer FROM temp.moved;"
+                ]
+                "SELECT 42 AS answer;"
+                [1]
+                [(5, "SELECT 0 AS answer WHERE 0;")]
         , testCase "SQLite preserves the tied payload in an ordered UNION ALL page" $
             checkTiedUnionPage
                 SQLite
