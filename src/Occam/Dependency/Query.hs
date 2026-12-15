@@ -1201,21 +1201,34 @@ relationReadDepsIn parent session catalog key mode columns only =
             | relKind relation /= ViewRelation = Set.empty
             | otherwise =
                 Set.unions
-                    [ go scope seen' sourceKey sourceMode neededCols
+                    [ go scope seen' sourceKey (sourceMode sourceKey) neededCols
                     | (sourceKey, neededCols) <-
                         Map.toList (viewSourceRequirementsIn enclosing session catalog viewKey relation viewCols)
                     , Map.member sourceKey (catalogRelations catalog)
                     ]
             where
                 scope = viewScope enclosing viewKey
-                sourceMode
+                sourceMode sourceKey
                     | currentMode == ReadSchema && viewSourcesBound session (relKind relation) = ReadSchema
                     | currentMode == ReadPositionalInput = ReadPositionalInput
                     | currentMode == ReadScanOrder = ReadScanOrder
                     | currentMode == ReadData
-                    , any ((== ReadScanOrder) . readMode) (relSourceReads relation) =
+                    , maybe True (Set.member sourceKey) orderedSources =
                         ReadScanOrder
                     | otherwise = ReadData
+                -- Keep a view's internal order demand on the sources
+                -- marked by its own row consumers. A different source
+                -- can be read by a scalar or membership subquery.
+                -- If a marked binding cannot be attributed, fall back
+                -- to the existing all-source order dependency.
+                orderedSources =
+                    Set.fromList . concat
+                        <$> traverse
+                            (resolveOrderedSource . readSource)
+                            (filter ((== ReadScanOrder) . readMode) (relSourceReads relation))
+                resolveOrderedSource reference = case storedViewSourceKeysIn enclosing session catalog viewKey relation reference of
+                    [] -> Nothing
+                    keys -> Just keys
                 viewCols
                     | currentMode == ReadPositionalInput = Nothing
                     | otherwise = currentCols

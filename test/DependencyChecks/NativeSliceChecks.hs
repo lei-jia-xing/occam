@@ -93,6 +93,8 @@ nativeSliceChecks =
                 SQLite
                 "UPDATE t SET rowid=20 WHERE k=1;"
                 "SELECT 9 AS g,TRUE AS a UNION ALL SELECT g,a FROM t ORDER BY 1 LIMIT 1;"
+        , testCase "SQLite ordered pagination keeps a correlated scalar payload" $
+            checkTiedScalarSubqueryPage SQLite "UPDATE t SET rowid=20 WHERE k=1;"
         , testCase "SQLite pagination preserves a computed value from tied rows" $
             checkTiedProjectedPage SQLite "UPDATE t SET rowid=20 WHERE k=1;" "a||''" "'fixed'"
         , testCase "SQLite keeps the comparison implied by a constant UNION ALL arm" $
@@ -177,6 +179,8 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION ALL SELECT 9,(SELECT 'fixed') ORDER BY 1 LIMIT 1;"
+        , testCase "DuckDB ordered pagination keeps a correlated scalar payload" $
+            checkTiedScalarSubqueryPage DuckDB "UPDATE t SET k=20 WHERE k=1;"
         , testCase "DuckDB pagination preserves a computed value from tied rows" $
             checkTiedProjectedPage DuckDB "UPDATE t SET k=20 WHERE k=1;" "a||''" "'fixed'"
         , testCase "DuckDB keeps the comparison implied by a constant UNION ALL arm" $
@@ -416,6 +420,20 @@ checkTiedUnionPage dialect move query =
         "SELECT 0 AS g,'A' AS a;"
         [1]
         [(4, "SELECT 0 AS g,'a' AS a;")]
+
+checkTiedScalarSubqueryPage :: SQLDialect -> ByteString -> IO ()
+checkTiedScalarSubqueryPage dialect move =
+    checkNativeSlice
+        dialect
+        [ "CREATE TABLE noise(x INT);"
+        , "CREATE TABLE t(k INT PRIMARY KEY,a TEXT,b TEXT);"
+        , "INSERT INTO t VALUES(1,'same','a'),(2,'same','A');"
+        , move
+        , "SELECT a,(SELECT b) AS payload FROM t ORDER BY a LIMIT 1;"
+        ]
+        "SELECT 'same' AS a,'A' AS payload;"
+        [1]
+        [(4, "SELECT 'same' AS a,'a' AS payload;")]
 
 checkTiedProjectedPage :: SQLDialect -> ByteString -> ByteString -> ByteString -> IO ()
 checkTiedProjectedPage dialect move payload fixed =

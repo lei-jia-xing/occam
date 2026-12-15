@@ -12,7 +12,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     selectIntoDefinition,
     selectItemNonStarExpr,
     selectOutputColumns,
-    simpleOrderLeavesPayload,
+    simpleOrderPeerInput,
     simpleProjectionOrdinal,
     updateVisitorReads,
 ) where
@@ -142,6 +142,7 @@ sortSlots ctx source sc keys = do
                 slot (ColumnProjection name)
             -- A source-free arm can still carry a correlated expression.
             -- SQLite TRUE/FALSE also have a possible column binding.
+            | singleSlotSubquery value = slot ComputedProjection
             | Just (_ : _) <- collectExprColParts ctx value = slot ComputedProjection
             -- Constant values do not prove binary comparison. A scalar
             -- can inherit a collation from an operand inside the value.
@@ -150,6 +151,14 @@ sortSlots ctx source sc keys = do
             where
                 (value, binary) = comparisonValue expr
                 slot projected = Just (SortSlot projected binary)
+        -- These are scalar projection slots even though their inputs
+        -- cannot be determined by the local column collector.
+        singleSlotSubquery AST.ExprSubquery {} = True
+        singleSlotSubquery AST.ExprExists {} = True
+        singleSlotSubquery AST.ExprInSubquery {} = True
+        singleSlotSubquery (AST.ExprParen (L _ inner)) = singleSlotSubquery inner
+        singleSlotSubquery (AST.ExprUnary AST.UnaryNot (L _ inner)) = singleSlotSubquery inner
+        singleSlotSubquery _ = False
         literalSlot expr
             | isJust (sqliteBooleanInput ctx expr) = False
         literalSlot AST.ExprNull = True
@@ -176,15 +185,15 @@ uncoveredSortSlot :: Set.Set Integer -> (Integer, SortSlot) -> Bool
 uncoveredSortSlot _ (_, SortSlot FixedProjection _) = False
 uncoveredSortSlot used (pos, _) = Set.notMember pos used
 
-{- | A simple sort can leave ties that differ in a projected value.
+{- | The row-producing input of a simple sort whose peers can differ.
 Use the existing output names for aliases, and handle bare source keys
 and ordinals in a single-input SELECT. Keep literal slots when numbering
 outputs, and do not infer a comparison for a computed value from a
 column it happens to read.
 -}
-simpleOrderLeavesPayload :: AnalysisContext -> AST.SelectCore -> [Located AST.Expr] -> Bool
-simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
-    AST.FromClause [L _ source] <- AST.selectFrom sc
+simpleOrderPeerInput :: AnalysisContext -> AST.SelectCore -> [Located AST.Expr] -> Maybe ByteSpan
+simpleOrderPeerInput ctx sc keys = do
+    AST.FromClause [L sourceSpan source] <- AST.selectFrom sc
     guard (null (AST.tableRefJoins source) && not (null keys))
     slots <- sortSlots ctx (Just source) sc keys
     let outputs = selectOutputColumns ctx sc
@@ -213,7 +222,8 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
                 [pos | (pos, SortSlot (ColumnProjection input) _) <- slots, input == name]
             | otherwise = []
         used = Set.fromList (concatMap cover keys)
-    pure (any (uncoveredSortSlot used) slots)
+    guard (any (uncoveredSortSlot used) slots)
+    pure sourceSpan
     where
         bareColumn expr = writtenSortColumn expr >>= bareSortName ctx
 
@@ -260,9 +270,9 @@ orderedSetInputs ctx body@(L _ AST.QueryBodySet {}) keys = fromMaybe [] $ do
         collect observes (L _ (AST.QueryBodySet op quantifier left right))
             | Just observesRight <- rightInputOrder op quantifier =
                 (++) <$> collect observes left <*> collect (observes && observesRight) right
-        collect observes (L sp (AST.QueryBodySelect sc)) = arm observes sp sc
-        collect observes (L sp (AST.QueryBodyFrom sc))
-            | ctxDialect ctx == DuckDB = arm observes sp sc
+        collect observes (L _ (AST.QueryBodySelect sc)) = arm observes sc
+        collect observes (L _ (AST.QueryBodyFrom sc))
+            | ctxDialect ctx == DuckDB = arm observes sc
         collect _ _ = Nothing
 
         -- DuckDB's distinct INTERSECT and EXCEPT select left rows by
@@ -276,14 +286,14 @@ orderedSetInputs ctx body@(L _ AST.QueryBodySet {}) keys = fromMaybe [] $ do
             , op `elem` [AST.SetIntersect, AST.SetExcept] =
                 Just False
         rightInputOrder _ _ = Nothing
-        arm observes sp sc = do
+        arm observes sc = do
             source <- case AST.selectFrom sc of
                 Nothing -> Just Nothing
-                Just (AST.FromClause [L _ src]) | null (AST.tableRefJoins src) -> Just (Just src)
+                Just (AST.FromClause [ref@(L _ src)]) | null (AST.tableRefJoins src) -> Just (Just ref)
                 _ -> Nothing
-            let layout = sortSlots ctx source sc []
+            let layout = sortSlots ctx (locValue <$> source) sc []
                 names = layout >> selectOutputColumns ctx sc
-            pure [(if observes then sp <$ source else Nothing, names, layout)]
+            pure [(if observes then locSpan <$> source else Nothing, names, layout)]
 orderedSetInputs _ _ _ = []
 
 {- | A written positive projection position, not a folded constant.
