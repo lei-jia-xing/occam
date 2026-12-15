@@ -183,6 +183,16 @@ duckdbNativeSliceChecks =
                 "SELECT g,a FROM t UNION ALL SELECT 9,(SELECT 'fixed') ORDER BY 1 LIMIT 1;"
         , testCase "DuckDB preserves the ordered peer sequence without LIMIT" $
             checkStandaloneOrderedPeers DuckDB "UPDATE t SET k=20 WHERE k=1;"
+        , testCase "DuckDB exposes the ordered result of a parenthesized SELECT" $
+            checkOrderedPeerResult
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "((SELECT a,b FROM t ORDER BY a));"
+        , testCase "DuckDB observes the tied payload in a paged compound with a bare wrapper" $
+            checkTiedUnionPage
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "(SELECT g,a FROM t) UNION ALL SELECT 9,'fixed' ORDER BY 1 LIMIT 1;"
         , testCase "DuckDB ordered pagination keeps a correlated scalar payload" $
             checkTiedScalarSubqueryPage DuckDB "UPDATE t SET k=20 WHERE k=1;"
         , testCase "DuckDB pagination preserves a computed value from tied rows" $
@@ -427,13 +437,17 @@ checkTiedUnionPage dialect move query =
 
 checkStandaloneOrderedPeers :: SQLDialect -> ByteString -> IO ()
 checkStandaloneOrderedPeers dialect move =
+    checkOrderedPeerResult dialect move "SELECT a,b FROM t ORDER BY a;"
+
+checkOrderedPeerResult :: SQLDialect -> ByteString -> ByteString -> IO ()
+checkOrderedPeerResult dialect move query =
     checkNativeSlice
         dialect
         [ "CREATE TABLE noise(x INT);"
         , "CREATE TABLE t(k INT PRIMARY KEY,a INT,b TEXT);"
         , "INSERT INTO t VALUES(1,0,'a'),(2,0,'A'),(3,1,'z');"
         , move
-        , "SELECT a,b FROM t ORDER BY a;"
+        , query
         ]
         "SELECT a,b FROM (SELECT 1 AS p,0 AS a,'A' AS b UNION ALL SELECT 2,0,'a' UNION ALL SELECT 3,1,'z') ORDER BY p;"
         [1]

@@ -659,6 +659,35 @@ checks =
                 check ["SELECT a,b FROM t UNION ALL SELECT 9,'fixed' ORDER BY 1,2;"] 5 False
                 check ["CREATE VIEW v AS SELECT a,b FROM t ORDER BY a;", "SELECT COUNT(b) FROM v;"] 6 False
         mapM_ run [(SQLite, "UPDATE t SET rowid=20 WHERE k=1;"), (DuckDB, "UPDATE t SET k=20 WHERE k=1;")]
+    , testCase "DuckDB visible result ordering survives transparent query parentheses" $ do
+        let check query retain = do
+                graph <-
+                    analyzeParsed DuckDB $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,a INT,b TEXT,spare INT);"
+                            , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0);"
+                            , "UPDATE t SET k=20 WHERE k=1;"
+                            , "UPDATE t SET spare=8;"
+                            , query
+                            ]
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (BSC.unpack query) retain (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check "(SELECT a,b FROM t ORDER BY a);" True
+        check "((SELECT a,b FROM t ORDER BY a));" True
+        check "((SELECT a,b FROM t ORDER BY a,b));" False
+        check "(SELECT a,b FROM t) ORDER BY 1;" True
+        check "(SELECT a,b FROM t) ORDER BY 1,2;" False
+        check "(SELECT a,b FROM t) ORDER BY 1 LIMIT 1;" True
+        check "(SELECT a,b FROM t) ORDER BY 1,2 LIMIT 1;" False
+        check "WITH s AS (SELECT a,b FROM t) (SELECT a,b FROM s ORDER BY a);" True
+        check "(SELECT a,b FROM t ORDER BY a) ORDER BY a,b;" False
+        check "(SELECT a,b FROM t) UNION ALL SELECT 9,'fixed' ORDER BY 1;" True
+        check "SELECT 9,'fixed' UNION ALL (SELECT a,b FROM t) ORDER BY 1;" True
+        check "SELECT 9,'fixed' UNION ALL (SELECT a,b FROM t) ORDER BY 1,2;" False
+        check "(SELECT a,b FROM t) UNION ALL SELECT 9,'fixed' ORDER BY 1 LIMIT 1;" True
+        check "SELECT 9,'fixed' UNION ALL (SELECT a,b FROM t) ORDER BY 1,2 LIMIT 1;" False
     , testCase "SQLite CTAS rowid allocation follows its unordered source" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

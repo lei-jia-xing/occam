@@ -1,5 +1,6 @@
 -- | Output-column and read-mode classification for query analysis.
 module Occam.Frontend.Semantics.Query.Columns (
+    bareResultQueryTail,
     classifyQueryReadMode,
     clickHouseAllColumn,
     isMySqlUserVarSelectInto,
@@ -15,6 +16,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     simpleOrderPeerInput,
     SortObservation (..),
     simpleProjectionOrdinal,
+    unwrapBareResultBody,
     updateVisitorReads,
 ) where
 
@@ -255,6 +257,25 @@ simpleOrderPeerInput ctx observation sc keys = do
     where
         bareColumn expr = writtenSortColumn expr >>= bareSortName ctx
 
+{- | A wrapper without a tail does not replace the ordering of its body.
+The parser's WITH bindings still belong to the original visited scope.
+-}
+bareResultQueryTail :: AST.Query -> Bool
+bareResultQueryTail query =
+    isNothing (AST.queryOrderBy query)
+        && isNothing (AST.queryLimit query)
+        && isNothing (AST.queryLimitBy query)
+        && isNothing (AST.queryOffset query)
+        && isNothing (AST.queryFetch query)
+        && null (AST.queryFor query)
+        && isNothing (AST.querySettings query)
+        && isNothing (AST.queryFormat query)
+
+unwrapBareResultBody :: Located AST.QueryBody -> Located AST.QueryBody
+unwrapBareResultBody (L _ (AST.QueryBodyParen (L _ inner)))
+    | bareResultQueryTail inner = unwrapBareResultBody (AST.queryBody inner)
+unwrapBareResultBody body = body
+
 {- | A sorted positional compound can choose among peers inside an input
 arm. Only report inputs whose projected slots can be inspected. Other arms
 can still have opaque scalars or single-result aggregates; that blocks
@@ -302,6 +323,10 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
         collect observes (L _ (AST.QueryBodySet op quantifier left right))
             | Just observesRight <- rightInputOrder op quantifier =
                 (++) <$> collect observes left <*> collect (observes && observesRight) right
+        collect observes (L _ (AST.QueryBodyParen (L _ inner)))
+            | ctxDialect ctx == DuckDB
+            , bareResultQueryTail inner =
+                collect observes (AST.queryBody inner)
         collect observes (L _ (AST.QueryBodySelect sc)) = arm observes sc
         collect observes (L _ (AST.QueryBodyFrom sc))
             | ctxDialect ctx == DuckDB = arm observes sc
