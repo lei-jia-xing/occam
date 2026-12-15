@@ -86,7 +86,7 @@ import Occam.Dependency.Query (
     releaseRelationObjectNames,
     releaseRowType,
     sequenceAccessDeps,
-    sqliteTriggerNamedColumns,
+    sqliteTriggerValidationSources,
     statsStateDeps,
     typeDomainNames,
     typeShadowDeps,
@@ -294,11 +294,21 @@ markResolutionChange session sid dropped catalog =
         release
         released
             { catalogRelations = Map.mapWithKey adjust (catalogRelations catalog)
+            , catalogTriggers = triggers
             }
     where
         released = releaseRelationObjectNames session sid dropped catalog
         droppedName = relationKeyName dropped
         release = relationReleaseEvent session sid catalog dropped
+        triggers
+            | sessDefaultRelationSchema session == Just SQLiteMain
+            , Just ViewRelation <- definedRelationKind catalog dropped =
+                Map.map markTrigger (catalogTriggers released)
+            | otherwise = catalogTriggers released
+        markTrigger trigger
+            | Map.member dropped (sqliteTriggerValidationSources session catalog trigger) =
+                trigger {triggerViewSourceReleases = Set.insert sid (triggerViewSourceReleases trigger)}
+            | otherwise = trigger
         adjust key relation
             | key /= dropped
             , nameLast droppedName == nameLast (relationKeyName key)
@@ -453,27 +463,11 @@ recordDroppedViewBindings sid before eval
                     (recordViewTypeReleases sid session relation catalog)
             | sqliteColumns
             , relKind relation == ViewRelation =
-                let (columns, priorReleases) = viewValidationRequirements session before key
-                 in carryColumnReleases
-                        priorReleases
-                        (Map.foldlWithKey' (recordSqliteColumnRelease sid) catalog columns)
+                let (columns, priorReleases) = viewValidationRequirements session before [key]
+                 in recordSqliteValidationRelease sid columns priorReleases catalog
             | otherwise = catalog
             where
                 requirements = viewSourceRequirements session before key relation Nothing
-        -- The removed source already published which columns its drop
-        -- released. Preserve that proof when a surviving reader is later
-        -- removed too, without reconstructing an absent definition.
-        carryColumnReleases prior catalog
-            | Set.null prior = catalog
-            | otherwise = catalog {catalogRelations = Map.map mark (catalogRelations catalog)}
-            where
-                mark relation
-                    | relKind relation == TableRelation =
-                        Map.foldlWithKey' carry relation (relDetachedColumnDeps relation)
-                    | otherwise = relation
-                carry relation (Just columns) releases
-                    | not (Set.disjoint prior releases) = recordDetachedColumnDeps sid (Just columns) relation
-                carry relation _ _ = relation
 
 {- | A removed trigger, including one dropped with its owner, can
 free columns named by its WHEN condition or inline reads. Its DML
@@ -491,18 +485,39 @@ recordDroppedSqliteTriggerBindings sid before eval
         previous = catalogTriggers before
         remaining = catalogTriggers current
         remember catalog trigger =
-            Map.foldlWithKey'
-                (recordSqliteColumnRelease sid)
-                catalog
-                (sqliteTriggerNamedColumns session before trigger)
+            let direct = sqliteTriggerValidationSources session before trigger
+                (nested, prior) = viewValidationRequirements session before (Map.keys direct)
+                columns = Map.unionWith Set.union direct nested
+                releases = Set.union prior (triggerViewSourceReleases trigger)
+             in recordSqliteValidationRelease sid columns releases catalog
 
-recordSqliteColumnRelease :: StatementId -> Catalog -> RelationKey -> Set Ident -> Catalog
-recordSqliteColumnRelease sid catalog owner columns =
-    modifyRelation owner mark catalog
+-- A removed source already published the columns it released. Reuse
+-- that proof for its removed reader without reconstructing the source.
+recordSqliteValidationRelease ::
+    StatementId -> Map.Map RelationKey (Set Ident) -> Set StatementId -> Catalog -> Catalog
+recordSqliteValidationRelease sid columns prior catalog
+    | Set.null prior = marked
+    | otherwise = marked {catalogRelations = Map.map inherit (catalogRelations marked)}
     where
-        mark relation
-            | relKind relation == TableRelation = recordDetachedColumnDeps sid (Just columns) relation
+        marked = Map.foldlWithKey' record catalog columns
+        record cat owner names
+            | Set.null names = cat
+            | otherwise =
+                modifyRelation
+                    owner
+                    ( \relation ->
+                        if relKind relation == TableRelation
+                            then recordDetachedColumnDeps sid (Just names) relation
+                            else relation
+                    )
+                    cat
+        inherit relation
+            | relKind relation == TableRelation =
+                Map.foldlWithKey' carry relation (relDetachedColumnDeps relation)
             | otherwise = relation
+        carry relation (Just names) releases
+            | not (Set.disjoint prior releases) = recordDetachedColumnDeps sid (Just names) relation
+        carry relation _ _ = relation
 
 -- A DROP can remove more than the named owner (bound views or schema
 -- members). Process only actual disappearances, after the ordinary DROP.

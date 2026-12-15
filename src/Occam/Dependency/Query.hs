@@ -40,7 +40,7 @@ module Occam.Dependency.Query (
     typeStateAllDeps,
     domainStateAllDeps,
     relationTriggerDeps,
-    sqliteTriggerNamedColumns,
+    sqliteTriggerValidationSources,
     sqliteTriggerColumnValidationDeps,
     childrenOf,
     partitionChildrenOf,
@@ -839,20 +839,15 @@ triggerStateDeps trigger =
     triggerRewrites trigger
         `Set.union` Set.fromList (catMaybes [triggerDefinition trigger, triggerRestoredBy trigger])
 
-{- | Named expression reads that SQLite validates during ALTER TABLE.
-A DML target list and a star do not name an expression input.
+{- | Sources that SQLite validates when altering a table. A DML target
+list is not a read, and a star names no particular source column.
 -}
-sqliteTriggerNamedColumns ::
+sqliteTriggerValidationSources ::
     SessionState -> Catalog -> TriggerState -> Map.Map RelationKey (Set Ident)
-sqliteTriggerNamedColumns session catalog trigger =
-    Map.fromListWith
-        Set.union
-        [ (owner, Set.fromList columns)
-        | fact <- triggerStateWhenReads trigger ++ bodyReads (triggerStateBody trigger)
-        , let columns = readColumns fact
-        , not (null columns)
-        , owner <- resolveRelationKeys session catalog (readSource fact)
-        ]
+sqliteTriggerValidationSources session catalog trigger =
+    validationSourceColumns
+        (resolveRelationKeys session catalog)
+        (triggerStateWhenReads trigger ++ bodyReads (triggerStateBody trigger))
     where
         bodyReads (TriggerInline effects) = [fact | TriggerRead fact <- effects]
         bodyReads _ = []
@@ -866,7 +861,7 @@ sqliteTriggerColumnValidationDeps session catalog target columns
         Set.unions
             [ triggerStateDeps trigger
             | trigger <- Map.elems (catalogTriggers catalog)
-            , Just inputs <- [Map.lookup target (sqliteTriggerNamedColumns session catalog trigger)]
+            , Just inputs <- [Map.lookup target (sqliteTriggerValidationSources session catalog trigger)]
             , not (Set.disjoint columns inputs)
             ]
 
@@ -957,30 +952,32 @@ resolved in the supplied catalog. A source without a written column
 (e.g. COUNT(*)) is still a link, not evidence of a specific column.
 -}
 viewValidationRequirements ::
-    SessionState -> Catalog -> RelationKey -> (Map.Map RelationKey (Set Ident), Set StatementId)
-viewValidationRequirements session catalog root =
+    SessionState -> Catalog -> [RelationKey] -> (Map.Map RelationKey (Set Ident), Set StatementId)
+viewValidationRequirements session catalog roots =
     (Map.unionsWith Set.union (map sources reachable), foldMap removedSources reachable)
     where
-        reachable = Set.toList (reachableRelations (Map.keys . sources) [root])
-        inputs key view =
-            [ (readFact, storedViewSourceKeys session catalog key view (readSource readFact))
-            | readFact <- relSourceReads view
-            ]
+        reachable = Set.toList (reachableRelations (Map.keys . sources) roots)
         sources key
             | Just view <- lookupRelation catalog key
             , relKind view == ViewRelation =
-                Map.fromListWith
-                    Set.union
-                    [ (source, Set.fromList (readColumns readFact))
-                    | (readFact, owners) <- inputs key view
-                    , source <- owners
-                    ]
+                validationSourceColumns (storedViewSourceKeys session catalog key view) (relSourceReads view)
             | otherwise = Map.empty
         -- A same-named replacement can itself disappear from a slice.
         -- Consume the exact source releases observed by this live view,
         -- not a generic schema write or the latest owner of that name.
         removedSources key =
             maybe Set.empty relViewSourceReleases (lookupRelation catalog key)
+
+-- Keep the source key even when the read names no specific column.
+validationSourceColumns ::
+    (NameRef -> [RelationKey]) -> [ReadFact] -> Map.Map RelationKey (Set Ident)
+validationSourceColumns resolve facts =
+    Map.fromListWith
+        Set.union
+        [ (source, Set.fromList (readColumns fact))
+        | fact <- facts
+        , source <- resolve (readSource fact)
+        ]
 
 {- | Record the old bindings that a view removal or replacement may have
 released. A whole relation is released only when the new definition no

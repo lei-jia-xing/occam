@@ -298,6 +298,8 @@ data TriggerState = TriggerState
     , triggerStateBody :: !TriggerBody
     , triggerRewrites :: !(Set StatementId)
     -- ^ Renames can redirect bare references independently of the final target.
+    , triggerViewSourceReleases :: !(Set StatementId)
+    -- ^ Releases of SQLite views bound by this trigger's stored reads.
     , triggerRestoredBy :: !(Maybe StatementId)
     }
     deriving (Eq, Show)

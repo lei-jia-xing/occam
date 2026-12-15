@@ -761,6 +761,34 @@ checks =
         check "UPDATE t SET a=b" True
         check "SELECT * FROM t WHERE a>0" False
         check "UPDATE t SET b=9" False
+    , testCase "SQLite column drops retain releases of triggers through ordinary views" $ do
+        let check inner outer order expected = do
+                let script =
+                        [ "CREATE TABLE x(k INT);"
+                        , "CREATE TABLE t(a INT,b INT);"
+                        , "INSERT INTO t VALUES(1,2);"
+                        , "CREATE TABLE result(q INT);"
+                        , "CREATE VIEW v AS " <> inner <> ";"
+                        , "CREATE TRIGGER tr AFTER INSERT ON x BEGIN INSERT INTO result " <> outer <> "; END;"
+                        , "INSERT INTO x VALUES(1);"
+                        ]
+                            ++ order
+                            ++ ["ALTER TABLE t DROP COLUMN b;", "SELECT t.*,result.q FROM t,result;"]
+                graph <- analyze SQLite (BSC.unlines script)
+                let kept = backwardSliceFast (length script) graph
+                assertEqual (show (inner, outer, order, kept)) expected [IntSet.member n kept | n <- [8, 9]]
+        mapM_
+            ( \order -> do
+                check "SELECT b AS q FROM t" "SELECT q FROM v" order [True, True]
+                check "SELECT a AS q FROM t WHERE b>0" "SELECT COUNT(*) FROM v" order [True, True]
+                check "SELECT a AS q FROM t" "SELECT COUNT(*) FROM v" order [False, False]
+                check "SELECT * FROM t" "SELECT COUNT(*) FROM v" order [False, False]
+            )
+            [ ["DROP TRIGGER tr;", "DROP VIEW v;"]
+            , ["DROP VIEW v;", "DROP TRIGGER tr;"]
+            , ["DROP TABLE x;", "DROP VIEW v;"]
+            , ["DROP VIEW v;", "DROP TABLE x;"]
+            ]
     , testCase "DuckDB schema changes retain index releases on their own table" $ do
         let check unique key alteration target expected = do
                 graph <-
