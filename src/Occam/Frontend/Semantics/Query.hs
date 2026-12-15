@@ -851,7 +851,7 @@ selectScanOrderInputs ctx query =
                                 || collatedGrouping sc outputs
                                 || sqliteBareGrouping sc outputs
                                 || bareAggregate sc outputs
-                                || orderObservingCall sc outputs =
+                                || orderObservingCall sc (localOutputExpressions outputs ++ predicateExpressions sc) =
                                 [ObserveSourceOrder sp]
                             | dialect == DuckDB
                             , AST.SelectDistinctOn _ <- AST.selectQuantifier sc
@@ -864,7 +864,16 @@ selectScanOrderInputs ctx query =
                             | otherwise = []
                         predicateReads
                             | dialect `elem` [SQLite, DuckDB] =
-                                maybeToList (storedComparisonPeerRead ObserveStoredPredicatePeers ctx sc predicateColumns)
+                                predicateOrderReads
+                                    ++ maybeToList (storedComparisonPeerRead ObserveStoredPredicatePeers ctx sc predicateColumns)
+                            | otherwise = []
+                        -- Even a caller that reads no output columns can
+                        -- observe a predicate selecting different rows.
+                        -- Mark its FROM inputs, not sibling subqueries.
+                        predicateOrderReads
+                            | orderObservingCall sc (predicateExpressions sc)
+                            , Just from <- AST.selectFrom sc =
+                                [ObservePredicateSourceOrder sp' | L sp' _ <- AST.fromItems from]
                             | otherwise = []
                         predicateColumns source =
                             map Core.StoredPredicateColumn (extremumColumns (predicateExpressions sc))
@@ -1048,10 +1057,7 @@ selectScanOrderInputs ctx query =
                         && hasSQLiteBareAggregateRow ctx outputs (locValue <$> AST.selectHaving sc)
                 -- An aggregate or window sort can still leave peers.
                 -- No uniqueness of its ordering keys is assumed here.
-                orderObservingCall sc outputs =
-                    any
-                        (hasInputOrderObservingCall ctx (AST.selectWindows sc))
-                        (localOutputExpressions outputs ++ predicateExpressions sc)
+                orderObservingCall sc = any (hasInputOrderObservingCall ctx (AST.selectWindows sc))
                 localOutputExpressions outputs = outputs ++ map locValue (explicitPeerSortKeys orderKeys)
                 predicateExpressions sc =
                     maybeToList (locValue <$> AST.selectHaving sc)
@@ -1214,6 +1220,7 @@ selectScanOrderInputs ctx query =
 recordPeerSourceRead :: PeerSourceRead -> VisitM ()
 recordPeerSourceRead = \case
     ObserveSourceOrder span' -> recordScanOrderInputs [span']
+    ObservePredicateSourceOrder span' -> recordScanOrderInputsFor ScanOrderPredicate [span']
     ObserveStoredPeers span' cols -> recordStoredPeer span' (StoredPeerValue cols)
     ObserveStoredPredicatePeers span' cols -> recordStoredPeer span' (StoredPeerPredicate cols)
     where
@@ -1221,9 +1228,12 @@ recordPeerSourceRead = \case
             modify' (\s -> s {vsStoredPeerInputs = (span', use) : vsStoredPeerInputs s})
 
 recordScanOrderInputs :: [ByteSpan] -> VisitM ()
-recordScanOrderInputs [] = pure ()
-recordScanOrderInputs spans =
-    modify' (\s -> s {vsScanOrderInputs = spans ++ vsScanOrderInputs s})
+recordScanOrderInputs = recordScanOrderInputsFor ScanOrderValue
+
+recordScanOrderInputsFor :: ScanOrderUse -> [ByteSpan] -> VisitM ()
+recordScanOrderInputsFor _ [] = pure ()
+recordScanOrderInputsFor use spans =
+    modify' (\s -> s {vsScanOrderInputs = [(sp, use) | sp <- spans] ++ vsScanOrderInputs s})
 
 -- A single plain aggregate count observes nullness, not the first input row.
 singleCountProjection :: AnalysisContext -> AST.Query -> Bool

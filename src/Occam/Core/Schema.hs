@@ -141,6 +141,8 @@ data ReadMode
     | ReadRowExistence
     | -- | The consumer can observe the physical scan order of matching rows.
       ReadScanOrder
+    | -- | A row predicate can observe the physical scan order.
+      ReadScanOrderForPredicate
     | {- | The sort compares these raw values; a bound column may have
       unequal oracle representations for values that compare equal.
       -}
@@ -160,6 +162,7 @@ data ReadMode
 
 scanOrderReadCandidate :: ReadMode -> Bool
 scanOrderReadCandidate ReadScanOrder = True
+scanOrderReadCandidate ReadScanOrderForPredicate = True
 scanOrderReadCandidate ReadScanOrderIfStoragePeers {} = True
 scanOrderReadCandidate ReadScanOrderIfStoragePredicatePeers {} = True
 scanOrderReadCandidate _ = False
