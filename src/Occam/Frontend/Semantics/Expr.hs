@@ -17,6 +17,7 @@ module Occam.Frontend.Semantics.Expr (
     conflictExprColumns,
     duplicateExprColumns,
     collectExprColParts,
+    isRowInvariantScalar,
     indexExprColumns,
     queryHasNestedQualifiedStar,
     ProjectionStar (..),
@@ -44,7 +45,12 @@ import Occam.Frontend.Context (
     isVariableIdent,
     unquoteNamePart,
  )
-import Occam.Frontend.Semantics.Builtin (isUnshadowableNiladic)
+import Occam.Frontend.Semantics.Builtin (
+    isPureDeterministicCallInCtx,
+    isSpecialFuncPureDeterministic,
+    isUnmodifiedCall,
+    isUnshadowableNiladic,
+ )
 import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
     isNonNullScalarLiteral,
@@ -465,6 +471,33 @@ collectExprColParts ctx = fmap reverse . go []
                 -- WITHIN GROUP and LIKE ESCAPE. Only descend through the
                 -- supported shapes above, never through another query scope.
                 descend = foldExprChildren (\child cols -> cols >>= (`go` child)) expr (Just acc)
+
+{- | Prove that a scalar expression's value cannot distinguish two input
+rows. Reuse the local column collector (including SQLite TRUE/FALSE);
+an empty set of column inputs alone does not make a call deterministic.
+-}
+isRowInvariantScalar :: AnalysisContext -> AST.Expr -> Bool
+isRowInvariantScalar ctx expr =
+    ctxDialect ctx `elem` [SQLite, DuckDB]
+        && ctxPureTableEnabled ctx
+        && collectExprColParts ctx expr == Just []
+        && deterministic expr
+    where
+        deterministic value =
+            locallyPure value && foldLocalExprChildren (\child ok -> ok && deterministic child) value True
+
+        locallyPure AST.ExprColumn {} = False
+        locallyPure (AST.ExprBinary (AST.OpCustom _) _ _) = False
+        -- A plain target name is bound once, not computed from a row.
+        -- Leave parameterized or qualified casts outside this proof.
+        locallyPure (AST.ExprCast _ _ (L _ ty)) =
+            null (AST.typeNameArgs ty) && length (AST.typeNameParts ty) == 1
+        locallyPure (AST.ExprCall (L _ fn))
+            | L _ (AST.Name [_]) <- AST.functionName fn =
+                isUnmodifiedCall fn && not (isLocalAggregateCall ctx fn) && isPureDeterministicCallInCtx ctx fn
+            | otherwise = False
+        locallyPure (AST.ExprSpecialFunc fn) = isSpecialFuncPureDeterministic ctx fn
+        locallyPure _ = True
 
 {- | Only accept unqualified inputs from a single expression scope.
 SQLite can rebind TRUE/FALSE to columns added or renamed *after*

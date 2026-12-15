@@ -494,6 +494,59 @@ checks =
                     "SELECT g,a FROM t UNION ALL SELECT CAST(COUNT(a) AS TEXT),'fixed' FROM u ORDER BY 1 COLLATE \"BINARY\",2 COLLATE \"BINARY\" LIMIT 1;"
                     False
         mapM_ run [(SQLite, "rowid"), (DuckDB, "k")]
+    , testCase "pure row-invariant scalars keep their slot without hiding a varying payload" $ do
+        let check dialect move scalar order retain = do
+                let query = "SELECT a," <> scalar <> " AS extra FROM t ORDER BY " <> order <> " LIMIT 1;"
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT,spare INT,\"TRUE\" INT);"
+                            , "INSERT INTO t VALUES(1,0,'a',0,1),(2,0,'A',0,2);"
+                            , move
+                            , "UPDATE t SET spare=10;"
+                            , query
+                            ]
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (BSC.unpack query) retain (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            run (dialect, move) =
+                forM_
+                    [ "1+2"
+                    , "CAST(7 AS TEXT)"
+                    , "'fi'||'xed'"
+                    , "UPPER('fixed')"
+                    , "COALESCE(NULL,'fixed')"
+                    , "CASE WHEN 1=1 THEN 'a' ELSE 'b' END"
+                    ]
+                    $ \scalar -> do
+                        check dialect move scalar "g" True
+                        check dialect move scalar "1" False
+        mapM_
+            run
+            [ (SQLite, "UPDATE t SET rowid=20 WHERE k=1;")
+            , (DuckDB, "UPDATE t SET k=20 WHERE k=1;")
+            ]
+        check SQLite "UPDATE t SET rowid=20 WHERE k=1;" "TRUE+1" "1" True
+    , testCase "a constant compound projection does not prove a binary comparison" $ do
+        let run (dialect, move) =
+                forM_ [("1,2", True), ("1,2 COLLATE \"BINARY\"", False)] $ \(order, needed) -> do
+                    graph <-
+                        analyzeParsed dialect $
+                            BSC.unlines
+                                [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT);"
+                                , "INSERT INTO t VALUES(1,0,'a'),(2,0,'A');"
+                                , move
+                                , "SELECT 9 AS g,UPPER('z' COLLATE NOCASE) AS q UNION ALL SELECT g,a FROM t ORDER BY "
+                                    <> order
+                                    <> " LIMIT 1;"
+                                ]
+                    assertEqual (BSC.unpack order) needed (has (StatementId 3) (backwardSlice (StatementId 4) graph))
+        mapM_
+            run
+            [ (SQLite, "UPDATE t SET rowid=20 WHERE k=1;")
+            , (DuckDB, "UPDATE t SET k=20 WHERE k=1;")
+            ]
     , testCase "SQLite CTAS rowid allocation follows its unordered source" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"
