@@ -541,8 +541,8 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   an internal main schema or a definite surviving member prevents
   replacement, as for restrictive DROP SCHEMA. A legal IF NOT EXISTS
   leaves the existing schema and its contents alone. A second
-  unconditional DROP of an explicitly qualified type, sequence,
-  index or schema preserves the missing-object error while its
+  unconditional DROP of an explicitly qualified table, view, type,
+  sequence, index or schema preserves the missing-object error while its
   recorded release still proves the slot is vacant. Catalog-transparent
   reads and the actual close of the release's own transaction can
   intervene. Unrelated transaction closes, other catalog changes,
