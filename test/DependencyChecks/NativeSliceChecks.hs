@@ -989,6 +989,39 @@ duckdbNativeSliceChecks =
             forM_ ["main", "memory.main", "temp.main", "system.main"] $ \name ->
                 checkError "it is an internal system entry" ["DROP SCHEMA IF EXISTS " <> name <> " CASCADE;"]
             checkNativeSlice DuckDB ["DROP SCHEMA IF EXISTS missing.main;", "SELECT 42;"] "SELECT 42;" [1] []
+        , testCase "DuckDB replay preserves cross-namespace foreign-key binding errors before CREATE skips" $ do
+            let diagnostic = "Creating foreign keys across different schemas or catalogs is not supported"
+                setup =
+                    [ "CREATE SCHEMA z;"
+                    , "CREATE TABLE z.p(k INT PRIMARY KEY);"
+                    , "CREATE TABLE main.p(k INT PRIMARY KEY);"
+                    , "CREATE TEMP TABLE p(k INT PRIMARY KEY);"
+                    ]
+                checkError statements = do
+                    let stmts = setup ++ statements ++ ["SELECT 42;"]
+                    (kept, replay) <- nativeSlice DuckDB stmts
+                    checkDuckDBError diagnostic (BSC.unlines stmts)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_
+                [ ["CREATE TABLE z.c(k INT REFERENCES main.p(k));"]
+                , ["CREATE TABLE z.c(k INT, FOREIGN KEY(k) REFERENCES memory.main.p(k));"]
+                , ["CREATE TABLE main.c(k INT REFERENCES temp.p(k));"]
+                , ["CREATE TEMP TABLE c(k INT REFERENCES memory.z.p(k));"]
+                , ["CREATE TABLE z.c(k INT);", "CREATE TABLE IF NOT EXISTS z.c(k INT REFERENCES main.p(k));"]
+                , ["CREATE TABLE z.c(k INT);", "CREATE OR REPLACE TABLE z.c(k INT REFERENCES main.p(k));"]
+                ]
+                checkError
+            forM_ ["p", "z.p", "memory.p", "memory.z.p"] $ \parent -> do
+                let stmts =
+                        setup
+                            ++ [ "INSERT INTO z.p VALUES(42);"
+                               , "CREATE TABLE z.c(k INT REFERENCES " <> parent <> "(k));"
+                               , "INSERT INTO z.c VALUES(42);"
+                               , "SELECT k AS answer FROM z.c;"
+                               ]
+                checkNativeSlice DuckDB stmts "SELECT 42 AS answer;" [3, 4] []
+                (kept, replay) <- nativeSlice DuckDB stmts
+                checkDuckDBError "does not exist in the referenced table" (replay (Set.delete (StatementId 5) kept))
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"

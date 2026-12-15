@@ -4,7 +4,6 @@
 module Occam.Dependency.Define (
     tableConstraintValues,
     installColumnInputs,
-    foreignKeyParentDeps,
     resolvedSourceKeys,
     unresolvedSourceRefs,
     installInFreeSqliteSlot,
@@ -40,6 +39,7 @@ import Occam.Core.Schema (
     ColumnStorageFeature (..),
     Constraint (..),
     DomainDef (..),
+    ForeignKey (foreignKeyParent, foreignKeyParentColumns),
     Ident (..),
     IndexDef (..),
     IndexRef (..),
@@ -217,15 +217,6 @@ tableConstraintValues definition =
            | column <- tableColumns definition
            , foreignKey <- columnReferences column
            ]
-
--- | Collect catalog dependencies required to resolve foreign-key parent tables.
-foreignKeyParentDeps :: SessionState -> Catalog -> RelationKey -> [Constraint] -> Set StatementId
-foreignKeyParentDeps session catalog child constraints =
-    Set.unions
-        [ relationReadDeps session catalog parentKey ReadSchema [] False
-        | ForeignKeyConstraint foreignKey <- constraints
-        , parentKey <- foreignKeyParentKeys session catalog child foreignKey
-        ]
 
 resolvedSourceKeysWith ::
     (SessionState -> Catalog -> NameRef -> [RelationKey]) ->
@@ -672,7 +663,7 @@ processDefineTable sid definition =
             withoutScanOrder readFact
                 | scanOrderReadCandidate (readMode readFact) = readFact {readMode = ReadData}
                 | otherwise = readFact
-            evalReads = foldl' processRead incoming (sourceReads ++ likeReads)
+            evalReads = foldl' processRead incoming (duckParentFallbackReads ++ sourceReads ++ likeReads)
             unknownParent ref = case resolvePostgresRelationAtDefinition session catalog ref of
                 [_] -> False
                 _ -> True
@@ -709,14 +700,33 @@ processDefineTable sid definition =
                     ]
             -- REFERENCES can keep an old parent generation alive even
             -- without a data read, just as ALTER TABLE ADD FOREIGN KEY can.
-            parentDeps = foreignKeyParentDeps session catalog key (tableConstraintValues definition)
+            parents =
+                [ (foreignKey, foreignKeyParentKeys session catalog key foreignKey)
+                | ForeignKeyConstraint foreignKey <- tableConstraintValues definition
+                ]
+            parentDeps =
+                foldMap
+                    (\parent -> relationReadDeps session catalog parent ReadSchema [] False)
+                    (concatMap snd parents)
+            duckParents
+                | Just DuckDBMain <- sessDefaultRelationSchema session =
+                    [(foreignKey, knownDuckDBForeignKeyParent catalog keys) | (foreignKey, keys) <- parents]
+                | otherwise = []
+            -- Do not perform a second, session-relative lookup of a bound
+            -- parent. Keep the former read for cases we cannot prove.
+            duckParentFallbackReads =
+                [ ReadFact (foreignKeyParent foreignKey) ReadSchema (foreignKeyParentColumns foreignKey) False
+                | (foreignKey, Nothing) <- duckParents
+                ]
+            boundDuckParents = mapMaybe snd duckParents
+            rejectedForeignKey = any (duckDBForeignKeyCrossesNamespace key) boundDuckParents
             deps =
                 tableDefinitionDeps session catalog key definition existing
                     `Set.union` droppedKeys
                     `Set.union` parentDeps
             eval1 =
                 addTouches
-                    (relationTouchKeys key)
+                    (concatMap relationTouchKeys (key : boundDuckParents))
                     (addDeps deps evalReads)
             unresolved = unresolvedSourceRefs session catalog (tableSources definition)
             missingLikeSources = unresolvedSourceRefs session catalog likeReads
@@ -773,6 +783,10 @@ processDefineTable sid definition =
                 (Just barrier, _) -> addBarrier barrier eval3
                 (_, Just OnCommitNamespaceMismatch) -> checkOnCommit
                 (_, problem)
+                    | rejectedForeignKey ->
+                        addBarrier
+                            (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "DuckDB foreign key crosses table namespaces"))
+                            eval3
                     | tableIfNotExists definition && (isJust existing || not (Set.null occupant)) ->
                         let skipped = addDeps occupant (if checkBeforeSkip then eval3 else eval2)
                          in if any relImplicitRollback existing
@@ -796,6 +810,23 @@ processDefineTable sid definition =
                             eval3
                     | isJust problem -> checkOnCommit
                     | otherwise -> installTable
+
+-- Use the same resolved parent as dependency collection and installation.
+knownDuckDBForeignKeyParent :: Catalog -> [RelationKey] -> Maybe RelationKey
+knownDuckDBForeignKeyParent catalog [parent@(RelationKey _ (Name [_, _]))]
+    | Just relation <- lookupRelation catalog parent
+    , isJust (relDefinition relation)
+    , relKind relation == TableRelation
+    , Set.null (relCreationFallbacks relation) =
+        Just parent
+knownDuckDBForeignKeyParent _ _ = Nothing
+
+-- The native binder rejects a live parent table outside the child's
+-- namespace even when CREATE TABLE IF NOT EXISTS would skip the child.
+duckDBForeignKeyCrossesNamespace :: RelationKey -> RelationKey -> Bool
+duckDBForeignKeyCrossesNamespace (RelationKey childTemp (Name [childSchema, _])) (RelationKey parentTemp (Name [parentSchema, _])) =
+    (childTemp, childSchema) /= (parentTemp, parentSchema)
+duckDBForeignKeyCrossesNamespace _ _ = False
 
 data OnCommitProblem = OnCommitNamespaceMismatch | OnCommitOwnerUnproven
 
