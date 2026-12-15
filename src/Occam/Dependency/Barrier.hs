@@ -29,7 +29,7 @@ import Occam.Core.Semantics (
     ScopedBarrier (..),
  )
 import Occam.Core.Types (StatementId)
-import Occam.Dependency.Query (duckDBExactReleasedObjectStillVacant)
+import Occam.Dependency.Query (exactReleasedObjectStillVacant)
 import Occam.Dependency.Resolve (duckDBTemporaryTypeKey, resolveObjectKeys, resolveRelationKeys)
 import Occam.Dependency.State (
     BarrierKey (..),
@@ -124,7 +124,7 @@ or a write to a bound permanent owner in a read-only transaction.
 -}
 preserveCatalogWriteAccess :: ScanState -> StatementId -> ObjectRef -> Eval -> Eval
 preserveCatalogWriteAccess scan sid target eval
-    | duckDBExactReleasedObjectStillVacant scan sid session catalog target =
+    | exactReleasedObjectStillVacant scan sid session catalog target =
         addBarrier
             (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "DuckDB metadata write names a released object"))
             eval

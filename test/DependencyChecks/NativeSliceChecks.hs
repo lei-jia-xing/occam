@@ -183,6 +183,38 @@ nativeSliceChecks =
                         "SELECT 42 AS k;"
                         [6]
                         []
+        , testCase "SQLite replay retains missing exact indexes and triggers across ordinary reads" $ do
+            let matrix =
+                    [ ("CREATE TABLE main.t(k INT);", "CREATE INDEX main.z ON t(k);", "INDEX", "main.z", "no such index")
+                    , ("CREATE TABLE temp.t(k INT);", "CREATE INDEX temp.z ON t(k);", "INDEX", "temp.z", "no such index")
+                    ,
+                        ( "CREATE TABLE main.t(k INT);"
+                        , "CREATE TRIGGER main.z AFTER INSERT ON main.t BEGIN SELECT new.k; END;"
+                        , "TRIGGER"
+                        , "main.z"
+                        , "no such trigger"
+                        )
+                    ,
+                        ( "CREATE TABLE temp.t(k INT);"
+                        , "CREATE TEMP TRIGGER z AFTER INSERT ON temp.t BEGIN SELECT new.k; END;"
+                        , "TRIGGER"
+                        , "temp.z"
+                        , "no such trigger"
+                        )
+                    ]
+            forM_ matrix $ \(table, define, kind, slot, diagnostic) -> do
+                let dropIt = "DROP " <> kind <> " " <> slot <> ";"
+                    before = [table, define, dropIt, "SELECT 1 WHERE false;"]
+                    input = before ++ [dropIt, "SELECT 42 AS k;"]
+                (kept, replay) <- nativeSlice SQLite input
+                checkSQLiteError diagnostic (BSC.unlines input)
+                checkSQLiteError diagnostic (replay kept)
+                checkNativeSlice
+                    SQLite
+                    (before ++ ["DROP " <> kind <> " IF EXISTS " <> slot <> ";", "SELECT 42 AS k;"])
+                    "SELECT 42 AS k;"
+                    [5]
+                    []
         , testCase "SQLite preserves the tied payload in an ordered UNION ALL page" $
             checkTiedUnionPage
                 SQLite
