@@ -46,7 +46,7 @@ module Occam.Dependency.Query (
     relationAndAncestors,
     viewSourceRequirements,
     viewSourceRequirementsIn,
-    viewValidationColumns,
+    viewValidationRequirements,
     recordViewBindingReleases,
     fieldReadDeps,
     viewSourcesBound,
@@ -917,25 +917,31 @@ view, not just the outputs consumed by its caller. Follow only views
 resolved in the supplied catalog. A source without a written column
 (e.g. COUNT(*)) is still a link, not evidence of a specific column.
 -}
-viewValidationColumns ::
-    SessionState -> Catalog -> RelationKey -> Map.Map RelationKey (Set Ident)
-viewValidationColumns session catalog root =
-    Map.unionsWith
-        Set.union
-        [ sources owner
-        | owner <- Set.toList (reachableRelations (Map.keys . sources) [root])
-        ]
+viewValidationRequirements ::
+    SessionState -> Catalog -> RelationKey -> (Map.Map RelationKey (Set Ident), Set StatementId)
+viewValidationRequirements session catalog root =
+    (Map.unionsWith Set.union (map sources reachable), foldMap removedSources reachable)
     where
+        reachable = Set.toList (reachableRelations (Map.keys . sources) [root])
+        inputs key view =
+            [ (readFact, storedViewSourceKeys session catalog key view (readSource readFact))
+            | readFact <- relSourceReads view
+            ]
         sources key
             | Just view <- lookupRelation catalog key
             , relKind view == ViewRelation =
                 Map.fromListWith
                     Set.union
                     [ (source, Set.fromList (readColumns readFact))
-                    | readFact <- relSourceReads view
-                    , source <- storedViewSourceKeys session catalog key view (readSource readFact)
+                    | (readFact, owners) <- inputs key view
+                    , source <- owners
                     ]
             | otherwise = Map.empty
+        -- A same-named replacement can itself disappear from a slice.
+        -- Consume the exact source releases observed by this live view,
+        -- not a generic schema write or the latest owner of that name.
+        removedSources key =
+            maybe Set.empty relViewSourceReleases (lookupRelation catalog key)
 
 {- | Record the old bindings that a view removal or replacement may have
 released. A whole relation is released only when the new definition no

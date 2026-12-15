@@ -93,7 +93,7 @@ import Occam.Dependency.Query (
     typeStateDeps,
     viewSourceRequirements,
     viewSourcesBound,
-    viewValidationColumns,
+    viewValidationRequirements,
  )
 import Occam.Dependency.Resolve (
     canonicalSchemaName,
@@ -262,8 +262,14 @@ markViewSourceRelease ::
 markViewSourceRelease sid session before source viewKey relation
     | relKind relation == ViewRelation
     , not (viewSourcesBound session ViewRelation)
-    , Set.member source (relSources relation) || captured || any readsSource (relSourceReads relation) =
-        relation {relSchemaWrites = Set.insert sid (relSchemaWrites relation)}
+    , Set.member source (relSources relation) || captured || boundHere =
+        relation
+            { relSchemaWrites = Set.insert sid (relSchemaWrites relation)
+            , relViewSourceReleases =
+                if sessDefaultRelationSchema session == Just SQLiteMain && boundHere
+                    then Set.insert sid (relViewSourceReleases relation)
+                    else relViewSourceReleases relation
+            }
     | otherwise = relation
     where
         -- A DuckDB view can capture a different generation through
@@ -274,6 +280,7 @@ markViewSourceRelease sid session before source viewKey relation
             Nothing -> False
         -- A nested reader may have retained a temporary shadow that
         -- was not present when this view was created.
+        boundHere = any readsSource (relSourceReads relation)
         readsSource fact = source `elem` resolveViewSourceKeys viewKey session before (readSource fact)
 
 -- | Record a schema write on relations whose resolution might be affected by the drop.
@@ -294,8 +301,10 @@ markResolutionChange session sid dropped catalog =
             , nameLast droppedName == nameLast (relationKeyName key)
                 || nameSuffix droppedName (relationKeyName key)
                 || nameSuffix (relationKeyName key) droppedName =
-                relation {relSchemaWrites = Set.insert sid (relSchemaWrites relation)}
-            | otherwise = markViewSourceRelease sid session catalog dropped key relation
+                marked {relSchemaWrites = Set.insert sid (relSchemaWrites marked)}
+            | otherwise = marked
+            where
+                marked = markViewSourceRelease sid session catalog dropped key relation
 
 relationReleaseEvent :: SessionState -> StatementId -> Catalog -> RelationKey -> RelationNameEvent
 relationReleaseEvent session sid catalog key
@@ -441,7 +450,8 @@ recordDroppedViewBindings sid before eval
                     (recordViewTypeReleases sid session relation catalog)
             | sqliteColumns
             , relKind relation == ViewRelation =
-                Map.foldlWithKey' releaseColumns catalog (viewValidationColumns session before key)
+                let (columns, priorReleases) = viewValidationRequirements session before key
+                 in carryColumnReleases priorReleases (Map.foldlWithKey' releaseColumns catalog columns)
             | otherwise = catalog
             where
                 requirements = viewSourceRequirements session before key relation Nothing
@@ -453,6 +463,20 @@ recordDroppedViewBindings sid before eval
                 mark relation
                     | relKind relation == TableRelation = recordDetachedColumnDeps sid (Just columns) relation
                     | otherwise = relation
+        -- The removed source already published which columns its drop
+        -- released. Preserve that proof when a surviving reader is later
+        -- removed too, without reconstructing an absent definition.
+        carryColumnReleases prior catalog
+            | Set.null prior = catalog
+            | otherwise = catalog {catalogRelations = Map.map mark (catalogRelations catalog)}
+            where
+                mark relation
+                    | relKind relation == TableRelation =
+                        Map.foldlWithKey' carry relation (relDetachedColumnDeps relation)
+                    | otherwise = relation
+                carry relation (Just columns) releases
+                    | not (Set.disjoint prior releases) = recordDetachedColumnDeps sid (Just columns) relation
+                carry relation _ _ = relation
 
 -- A DROP can remove more than the named owner (bound views or schema
 -- members). Process only actual disappearances, after the ordinary DROP.
