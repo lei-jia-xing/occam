@@ -474,11 +474,11 @@ checks =
                 ["CREATE VIEW v AS SELECT MAX(a) OVER (PARTITION BY g) AS n FROM t QUALIFY signbit(n);", consumer]
                 False
         duck " FLOAT" ["SELECT COUNT(a) FROM t;"] False
-    , testCase "View row counts and existence retain order read by direct predicates" $ do
-        let check dialect move query consumer retain = do
+    , testCase "View row counts and existence retain order read by predicates and bound aliases" $ do
+        let check dialect move aliasColumn query consumer retain = do
                 let stmts =
-                        [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a INT,spare INT);"
-                        , "INSERT INTO t VALUES(1,0,10,0),(2,0,20,0),(3,1,30,0);"
+                        [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a INT,spare INT" <> aliasColumn <> ");"
+                        , "INSERT INTO t(k,g,a,spare) VALUES(1,0,10,0),(2,0,20,0),(3,1,30,0);"
                         , move
                         , "UPDATE t SET spare=42 WHERE a<0;"
                         , "CREATE VIEW v AS " <> query <> ";"
@@ -489,8 +489,10 @@ checks =
                 assertEqual (BSC.unpack query) retain (has (StatementId 3) deps)
                 assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
                 assertBool "no global fence" (not (graphHasGlobalBarrier graph))
-            sqlite = check SQLite "UPDATE t SET rowid=20 WHERE k=1;"
-            duck = check DuckDB "UPDATE t SET k=20 WHERE k=1;"
+            sqlite = check SQLite "UPDATE t SET rowid=20 WHERE k=1;" ""
+            sqliteShadow = check SQLite "UPDATE t SET rowid=20 WHERE k=1;" ",n TEXT DEFAULT '20,30,10'"
+            duck = check DuckDB "UPDATE t SET k=20 WHERE k=1;" ""
+            duckShadow = check DuckDB "UPDATE t SET k=20 WHERE k=1;" ",n INT DEFAULT 1"
         forM_ ["SELECT COUNT(*) FROM v;", "SELECT EXISTS(SELECT 1 FROM v);"] \consumer -> do
             sqlite "SELECT COUNT(*) AS n FROM t HAVING GROUP_CONCAT(a)='20,30,10'" consumer True
             sqlite "SELECT GROUP_CONCAT(a) AS n FROM t HAVING COUNT(a)>0" consumer False
@@ -500,6 +502,23 @@ checks =
             duck "SELECT g FROM t WINDOW w AS (ORDER BY g) QUALIFY LAG(a) OVER w=10" consumer True
             duck "SELECT g FROM t QUALIFY RANK() OVER (ORDER BY g)=1 AND a=10" consumer False
             duck "SELECT g,ROW_NUMBER() OVER (ORDER BY g) AS n FROM t" consumer False
+            sqlite "SELECT GROUP_CONCAT(a) AS n FROM t HAVING n='20,30,10'" consumer True
+            sqliteShadow "SELECT GROUP_CONCAT(a) AS n FROM t HAVING n='20,30,10'" consumer False
+            duck "SELECT SUM(a) AS n FROM t HAVING n>0" consumer True
+            duckShadow "SELECT SUM(a) AS n FROM t HAVING n>0" consumer True
+            duckShadow "SELECT SUM(a) AS n FROM t GROUP BY t.n HAVING n>0" consumer False
+            duckShadow "SELECT SUM(a) AS n FROM t HAVING MAX(n)>0" consumer False
+            duck "SELECT g,ROW_NUMBER() OVER (ORDER BY g) AS n FROM t QUALIFY n=1 AND a=10" consumer True
+            duck
+                "SELECT g,LAG(a) OVER w AS n FROM t WINDOW w AS (ORDER BY g) QUALIFY n=10 AND a=20"
+                consumer
+                True
+            duckShadow "SELECT g,ROW_NUMBER() OVER (ORDER BY g) AS n FROM t QUALIFY n=1 AND a=10" consumer False
+            duckShadow
+                "SELECT g,ROW_NUMBER() OVER (ORDER BY g) AS n FROM t QUALIFY t.n=1 AND a=10"
+                consumer
+                False
+            duck "SELECT g,RANK() OVER (ORDER BY g) AS n FROM t QUALIFY n=1 AND a=10" consumer False
     , testCase "SQLite UPDATE FROM depends on the storage keys of matching sources" $ do
         let setup =
                 [ "CREATE TABLE d(k INT,v INT);"

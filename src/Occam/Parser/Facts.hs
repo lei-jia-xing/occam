@@ -29,6 +29,7 @@ import Occam.Core.Schema (
     Name,
     NameRef (..),
     PartitionLink (..),
+    PredicateOrderWitness (PredicateOrderAlias),
     ReadFact (..),
     ReadMode (..),
     RefreshOp (..),
@@ -216,7 +217,9 @@ readFactJson r =
             ReadScanOrder -> "scan_order"
             ReadScanOrderForPredicate -> "scan_order_for_predicate"
             ReadScanOrderIfStoragePeers _ -> "scan_order_if_storage_peers"
-            ReadScanOrderIfStoragePredicatePeers _ -> "scan_order_if_storage_predicate_peers"
+            ReadScanOrderIfPredicateWitnesses witnesses
+                | any observesAliasOrder witnesses -> "scan_order_if_predicate_peers"
+                | otherwise -> "scan_order_if_storage_predicate_peers"
             ReadPositionalInput -> "positional_input"
             ReadMySQLTableAccess -> "mysql_table_access"
             ReadMariaDBSystemTime -> "mariadb_system_time"
@@ -224,6 +227,9 @@ readFactJson r =
             ReadSQLiteConflictKeys -> "sqlite_conflict_keys"
             ReadColumnDefaults -> "column_defaults"
         ]
+    where
+        observesAliasOrder PredicateOrderAlias {} = True
+        observesAliasOrder _ = False
 
 dataWriteJson :: DataWrite -> Value
 dataWriteJson w =

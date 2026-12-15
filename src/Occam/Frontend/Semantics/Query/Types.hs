@@ -99,10 +99,10 @@ data TableSource = TableSource
     }
     deriving (Eq, Show)
 
-{- | Whether choosing a stored representative changes a value or can
-also change which rows survive the query.
+{- | Conditional source-order evidence needs storage facts for a value,
+or name and storage facts for a row predicate.
 -}
-data StoredPeerUse = StoredPeerValue ![Core.Ident] | StoredPeerPredicate ![Core.StoredPredicatePeer]
+data StoredPeerUse = StoredPeerValue ![Core.Ident] | BoundPredicateOrder ![Core.PredicateOrderWitness]
     deriving (Eq, Show)
 
 -- | Why a query can observe the order of an input.

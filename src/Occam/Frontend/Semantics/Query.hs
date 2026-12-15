@@ -860,12 +860,12 @@ selectScanOrderInputs ctx query =
                                     then maybeToList (simpleOrderPeerRead ctx RowSelection sc orderKeys)
                                     else [ObserveSourceOrder sp]
                             | dialect `elem` [SQLite, DuckDB] =
-                                maybeToList (storedComparisonPeerRead ObserveStoredPeers ctx sc (storedRepresentatives sc outputs))
+                                maybeToList (boundSourceOrderRead ObserveStoredPeers ctx sc (storedRepresentatives sc outputs))
                             | otherwise = []
                         predicateReads
                             | dialect `elem` [SQLite, DuckDB] =
                                 predicateOrderReads
-                                    ++ maybeToList (storedComparisonPeerRead ObserveStoredPredicatePeers ctx sc predicateColumns)
+                                    ++ maybeToList (boundSourceOrderRead ObservePredicateOrderWitnesss ctx sc predicateColumns)
                             | otherwise = []
                         -- Even a caller that reads no output columns can
                         -- observe a predicate selecting different rows.
@@ -877,16 +877,18 @@ selectScanOrderInputs ctx query =
                             | otherwise = []
                         predicateColumns source =
                             map Core.StoredPredicateColumn (extremumColumns (predicateExpressions sc))
-                                ++ [ Core.StoredPredicateAlias alias column binding
-                                   | (isHaving, expr) <- aliasPredicates
-                                   , isJust (collectExprColParts ctx expr)
-                                   , AST.Name [L _ part] <- localBareColumnNames ctx expr
-                                   , let alias = canonicalIdent ctx IdentColumn part
-                                   , Just [value] <- [Map.lookup alias aliases]
-                                   , column <- extremumColumns [value]
-                                   , let binding = predicateAliasBinding isHaving alias
-                                   ]
+                                ++ concat
+                                    [ aliasOrderWitnesses alias (predicateAliasBinding isHaving alias) value
+                                    | (isHaving, expr) <- aliasPredicates
+                                    , isJust (collectExprColParts ctx expr)
+                                    , AST.Name [L _ part] <- localBareColumnNames ctx expr
+                                    , let alias = canonicalIdent ctx IdentColumn part
+                                    , Just [value] <- [Map.lookup alias aliases]
+                                    ]
                             where
+                                aliasOrderWitnesses alias binding value =
+                                    [Core.PredicateOrderAlias alias binding | orderObservingCall sc [value]]
+                                        ++ map (\column -> Core.StoredPredicateAlias alias column binding) (extremumColumns [value])
                                 extremumColumns = mapMaybe (rawStoredColumn source) . concatMap (localExtremumArguments ctx)
                                 aliases = Map.fromListWith (++) [(name, [value]) | (name, value) <- namedOutputs sc]
                                 aliasPredicates =
@@ -1189,7 +1191,7 @@ selectScanOrderInputs ctx query =
                     values <- traverse (selectItemNonStarExpr ctx . locValue) items
                     let stored
                             | dialect `elem` [SQLite, DuckDB] =
-                                storedComparisonPeerRead
+                                boundSourceOrderRead
                                     ObserveStoredPeers
                                     ctx
                                     sc
@@ -1222,7 +1224,7 @@ recordPeerSourceRead = \case
     ObserveSourceOrder span' -> recordScanOrderInputs [span']
     ObservePredicateSourceOrder span' -> recordScanOrderInputsFor ScanOrderPredicate [span']
     ObserveStoredPeers span' cols -> recordStoredPeer span' (StoredPeerValue cols)
-    ObserveStoredPredicatePeers span' cols -> recordStoredPeer span' (StoredPeerPredicate cols)
+    ObservePredicateOrderWitnesss span' cols -> recordStoredPeer span' (BoundPredicateOrder cols)
     where
         recordStoredPeer span' use =
             modify' (\s -> s {vsStoredPeerInputs = (span', use) : vsStoredPeerInputs s})

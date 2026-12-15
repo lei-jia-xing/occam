@@ -93,11 +93,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   unchanged. DuckDB products, geometric and weighted means, and the
   modeled running dispersion, covariance, moment and regression
   aggregates have the same order dependency. Identical literal
-  arguments do not add a scan-order read. When an order-sensitive call is
-  written directly in HAVING or QUALIFY, preserve its order dependency
-  through a view's COUNT or EXISTS consumer: the predicate can retain
-  different rows or the call can fail. This does not treat every unused
-  view output as a predicate or infer what an ambiguous alias denotes.
+  arguments do not add a scan-order read. An order-sensitive call in
+  HAVING or QUALIFY can retain different rows or fail, so preserve its
+  order dependency through a view's COUNT or EXISTS. This also applies
+  when the predicate uses a unique output alias under the same binding
+  rules as stored comparison peers. Do not infer an ambiguous alias
+  or treat every unused output as a predicate.
 - **Tied simple sorts in SQLite and DuckDB**: an explicit sort can still
   leave different projected values tied. For single-input queries with
   simple projected columns and sort keys, retain scan order when the

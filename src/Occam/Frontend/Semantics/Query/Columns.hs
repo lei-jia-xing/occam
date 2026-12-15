@@ -19,7 +19,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     selectItemNonStarExpr,
     selectOutputColumns,
     simpleOrderPeerRead,
-    storedComparisonPeerRead,
+    boundSourceOrderRead,
     PeerSourceRead (..),
     SortObservation (..),
     PeerSortKeys (..),
@@ -281,7 +281,7 @@ data PeerSourceRead
     = ObserveSourceOrder !ByteSpan
     | ObservePredicateSourceOrder !ByteSpan
     | ObserveStoredPeers !ByteSpan ![Core.Ident]
-    | ObserveStoredPredicatePeers !ByteSpan ![Core.StoredPredicatePeer]
+    | ObservePredicateOrderWitnesss !ByteSpan ![Core.PredicateOrderWitness]
 
 simpleOrderPeerRead ::
     AnalysisContext -> SortObservation -> AST.SelectCore -> PeerSortKeys -> Maybe PeerSourceRead
@@ -322,18 +322,17 @@ nonemptyStoredPeers table columns = do
     guard (not (null columns))
     pure (tsSpan table, dedupPreserve columns)
 
-{- | Compare raw values only when the original column names belong to a
-single named source. As for sorting, the catalog decides which of
-those columns may compare equal with different result representations.
+{- | Attach order evidence to a single named source. The catalog can
+then check a stored comparison or whether a column shadows an alias.
 -}
-storedComparisonPeerRead ::
+boundSourceOrderRead ::
     (Ord a) =>
     (ByteSpan -> [a] -> PeerSourceRead) ->
     AnalysisContext ->
     AST.SelectCore ->
     (TableSource -> [a]) ->
     Maybe PeerSourceRead
-storedComparisonPeerRead classify ctx sc choose = do
+boundSourceOrderRead classify ctx sc choose = do
     (_, source) <- simpleSortSource sc
     table <- storedPeerSource ctx source
     uncurry classify <$> nonemptyStoredPeers table (choose table)

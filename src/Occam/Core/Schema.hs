@@ -7,7 +7,7 @@ module Occam.Core.Schema (
     nameText,
     namePartsText,
     ReadMode (..),
-    StoredPredicatePeer (..),
+    PredicateOrderWitness (..),
     PredicateAliasBinding (..),
     scanOrderReadCandidate,
     ReadFact (..),
@@ -127,10 +127,11 @@ data PredicateAliasBinding
     | AliasOfDuckHavingOutsideGrouping
     deriving (Eq, Ord, Show)
 
--- | A written source column or a possible output-alias binding.
-data StoredPredicatePeer
+-- | Which late-bound fact can make the row predicate observe source order.
+data PredicateOrderWitness
     = StoredPredicateColumn !Ident
     | StoredPredicateAlias !Ident !Ident !PredicateAliasBinding
+    | PredicateOrderAlias !Ident !PredicateAliasBinding
     deriving (Eq, Ord, Show)
 
 -- | Kind of table read performed by a statement, determining whether data writes or only schema\/cardinality affect it.
@@ -147,8 +148,8 @@ data ReadMode
       unequal oracle representations for values that compare equal.
       -}
       ReadScanOrderIfStoragePeers ![Ident]
-    | -- | A stored peer can change a row predicate, not just its value.
-      ReadScanOrderIfStoragePredicatePeers ![StoredPredicatePeer]
+    | -- | A bound stored value or output alias can make a row predicate order-sensitive.
+      ReadScanOrderIfPredicateWitnesses ![PredicateOrderWitness]
     | ReadPositionalInput
     | ReadMySQLTableAccess
     | ReadMariaDBSystemTime
@@ -164,7 +165,7 @@ scanOrderReadCandidate :: ReadMode -> Bool
 scanOrderReadCandidate ReadScanOrder = True
 scanOrderReadCandidate ReadScanOrderForPredicate = True
 scanOrderReadCandidate ReadScanOrderIfStoragePeers {} = True
-scanOrderReadCandidate ReadScanOrderIfStoragePredicatePeers {} = True
+scanOrderReadCandidate ReadScanOrderIfPredicateWitnesses {} = True
 scanOrderReadCandidate _ = False
 
 -- | Relation read observation produced during statement semantic analysis.
