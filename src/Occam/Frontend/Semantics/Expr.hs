@@ -316,12 +316,17 @@ hasInputOrderObservingCall ctx windows = go
                     -- Even compensated accumulation can hit an
                     -- intermediate overflow or round differently.
                     arithmetic = varyingArguments && fn `elem` arithmeticAggregates
+                    firstInputVaries = case AST.functionArgs call of
+                        value@(L _ (AST.FunctionArgExpr {})) : _ -> not (constantArg value)
+                        _ -> False
                     distributionInputVaries = case fn of
                         "mode" -> varyingArguments
-                        "approx_quantile" -> case AST.functionArgs call of
-                            value@(L _ (AST.FunctionArgExpr {})) : _ -> not (constantArg value)
-                            _ -> False
+                        "approx_quantile" -> firstInputVaries
                         _ -> False
+                    -- FILL can use a neighbour outside even a current-row
+                    -- frame. A tied interpolation key need not choose the
+                    -- same neighbour after the input is reordered.
+                    interpolatesByPosition = dialect == DuckDB && fn == "fill" && firstInputVaries
                     selectsInOrder =
                         dialect == DuckDB
                             && ( (varyingArguments && fn `elem` duckOrderedSelections)
@@ -329,7 +334,10 @@ hasInputOrderObservingCall ctx windows = go
                                )
                     readsSequence = (fn `elem` sequenceAggregates && (over || varyingArguments)) || selectsInOrder || arithmetic
                     collatedExtremum = fn `elem` ["min", "max"] && maybe False observesCollatedValue (singleExpressionArgument call)
-                 in (over && fn `elem` positionalWindows && isWindowBuiltin dialect Nothing part)
+                 in ( over
+                        && (fn `elem` positionalWindows || interpolatesByPosition)
+                        && isWindowBuiltin dialect Nothing part
+                    )
                         || ( isAggregateBuiltin dialect Nothing part
                                 && (readsSequence || collatedExtremum || maybe False readsFramePosition window)
                            )

@@ -51,7 +51,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   LEAD, FIRST_VALUE, LAST_VALUE and NTH_VALUE can distinguish the sequence
   of rows within a window, including peers tied on all window sort keys.
   Retain source-order dependencies even if the outer result is sorted.
-  This is not the peer-ranking rule for RANK or DENSE_RANK. See the
+  DuckDB FILL can also choose a different interpolation neighbour when
+  its ordering key ties. A current-row frame does not prevent this use
+  of neighbours. This is not the peer-ranking rule for RANK or DENSE_RANK. See
   [SQLite](https://www.sqlite.org/windowfunctions.html) and
   [DuckDB](https://duckdb.org/docs/stable/sql/functions/window_functions)
   window function references.
