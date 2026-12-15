@@ -2449,6 +2449,25 @@ checks =
             check
                 (tables ++ ["BEGIN;", "DROP INDEX memory.main.ix;", "ABORT;", prefix <> " ON memory.main.v(k);"])
                 True
+    , testCase "DuckDB ordinary CREATE TYPE rejects only the known actual slot" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root retains an unrelated rejected type declaration" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            old = "CREATE TYPE m AS ENUM('a');"
+            new = "CREATE TYPE memory.main.m AS ENUM('b');"
+            temp = "CREATE TEMP TYPE m AS ENUM('t');"
+        check [old, new] True
+        check [temp, "CREATE TEMP TYPE temp.main.m AS ENUM('b');"] True
+        check [old, "CREATE TYPE m AS INTEGER;"] True
+        check [old, "BEGIN;", "DROP TYPE m;", "ABORT;", new] True
+        check [temp, new] False
+        check [old, "CREATE SCHEMA z;", "CREATE TYPE memory.z.m AS ENUM('b');"] False
+        check [old, "DROP TYPE m;", new] False
+        check [old, "CREATE TYPE IF NOT EXISTS m AS ENUM('b');"] False
+        check [old, "CREATE OR REPLACE TYPE m AS ENUM('b');"] False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"

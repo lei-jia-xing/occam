@@ -526,6 +526,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   even when the existing index belongs to another table. Both ordinary
   CREATE INDEX and OR REPLACE INDEX reject that collision; an index
   in another schema or the temporary catalog does not prove one.
+  An ordinary DuckDB CREATE TYPE rejects a known type in its actual
+  destination slot, not a same-name temporary or other schema type.
+  IF NOT EXISTS and OR REPLACE retain their existing behavior.
   A DuckDB foreign key to a known table in a different schema or
   between the embedded permanent and temporary catalogs is rejected
   before IF NOT EXISTS can skip the child. Missing parent qualifiers
