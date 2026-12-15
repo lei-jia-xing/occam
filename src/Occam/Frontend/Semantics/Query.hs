@@ -925,10 +925,12 @@ selectScanOrderInputs ctx query =
                             || maybe False (observes . locValue . locValue) (AST.selectQualify sc)
                             || any (observes . locValue) orderExprs
 
-        -- UNION can return a spelling from either input.
-        -- INTERSECT and EXCEPT return only left values in these forms.
+        -- UNION can return a spelling from either input, but UNION ALL
+        -- keeps them all. INTERSECT and EXCEPT return left values; DuckDB
+        -- ALL can still choose which left spellings survive multiplicity.
         setRepresentatives op quantifier left right
             | quantifier /= AST.SetAll
+                || (dialect == DuckDB && op `elem` [AST.SetIntersect, AST.SetExcept])
             , Just leftExprs <- setProjection left
             , Just rightExprs <- setProjection right
             , length leftExprs == length rightExprs =
