@@ -82,7 +82,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   INTERSECT and EXCEPT return left-side values, including their DuckDB ALL forms.
   A sorted UNION ALL can still expose peers through its sequence or page
   even though no row is deduplicated. Resolve that dependency from the
-  stored column declaration, not from inferred derived-column types.
+  stored column declaration. A closed DuckDB CTAS projection can also
+  prove a column's storage from an explicit outer cast. Do not infer
+  types of computed outputs, set-operation results, or expansions.
   A view predicate can directly test a selected representative and change
   whether the view returns a row. COUNT and EXISTS preserve that predicate's
   order dependency, but not a value-only order dependency. A bare reference

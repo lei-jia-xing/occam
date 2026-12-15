@@ -423,6 +423,32 @@ duckdbNativeSliceChecks =
                 "'-0.0'"
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t ORDER BY ALL LIMIT 1;"
+        , testCase "DuckDB CTAS with explicit casts retains the chosen comparison peer" $
+            forM_
+                [ ("CAST(0 AS FLOAT)", "'0.0'", "'-0.0'")
+                , ("(0::DOUBLE)", "'0.0'", "'-0.0'")
+                , ("CAST([] AS FLOAT[])", "['0.0'::FLOAT]", "['-0.0'::FLOAT]")
+                , ("CAST('1 day' AS INTERVAL)", "INTERVAL '1 month'", "INTERVAL '30 days'")
+                ]
+                \(expr, first, second) ->
+                    forM_
+                        [ ["SELECT CAST(a AS VARCHAR) FROM (SELECT DISTINCT a FROM t) v;"]
+                        , ["CREATE VIEW v AS SELECT a FROM t ORDER BY g,a LIMIT 1;", "SELECT CAST(a AS VARCHAR) FROM v;"]
+                        ]
+                        \queries -> do
+                            let setup =
+                                    [ "CREATE TABLE t AS SELECT 0 AS k,0 AS g," <> expr <> " AS a,0 AS spare WHERE FALSE;"
+                                    , "CREATE UNIQUE INDEX ix ON t(k);"
+                                    , "INSERT INTO t VALUES(1,0," <> first <> ",0),(2,0," <> second <> ",0);"
+                                    ]
+                                move = "UPDATE t SET k=20 WHERE k=1;"
+                                input = setup ++ [move, "UPDATE t SET spare=42 WHERE k<0;"] ++ queries
+                            checkNativeSlice
+                                DuckDB
+                                input
+                                (BSC.unlines (setup ++ [move] ++ queries))
+                                [5]
+                                [(4, BSC.unlines (setup ++ queries))]
         , testCase "DuckDB declared storage can return distinct representations of comparison peers" $
             forM_
                 [ ("FLOAT[]", "['0.0'::FLOAT]", "['-0.0'::FLOAT]")
