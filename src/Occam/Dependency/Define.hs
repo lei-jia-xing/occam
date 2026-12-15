@@ -1622,6 +1622,14 @@ processDefineType sid definition = do
                 Just barrier -> addBarrier barrier eval1
                 Nothing
                     | typeIfNotExists definition && isJust existing -> eval1
+                    | Just DuckDBMain <- sessDefaultRelationSchema session
+                    , not (typeOrReplace definition)
+                    , Just old <- existing
+                    , isJust (typeStateDef old)
+                    , Set.null (typeStateFallbacks old) ->
+                        addBarrier
+                            (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "DuckDB CREATE TYPE name is already occupied"))
+                            eval1
                     | otherwise ->
                         modifyCatalog
                             ( #catalogTypes

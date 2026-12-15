@@ -1146,6 +1146,40 @@ duckdbNativeSliceChecks =
                     "SELECT 42;"
                     [8]
                     []
+        , testCase "DuckDB replay preserves type name collisions without fencing legal skips and replacements" $ do
+            let old = "CREATE TYPE m AS ENUM('a');"
+                new = "CREATE TYPE memory.main.m AS ENUM('b');"
+                temp = "CREATE TEMP TYPE m AS ENUM('t');"
+                checkError prefix ddl = do
+                    let stmts = prefix ++ [ddl, "SELECT 42;"]
+                        diagnostic = "Type with name \"m\" already exists"
+                    (kept, replay) <- nativeSlice DuckDB stmts
+                    checkDuckDBError diagnostic (BSC.unlines stmts)
+                    checkDuckDBError diagnostic (replay kept)
+            checkError [old] new
+            checkError [old] "CREATE TYPE m AS INTEGER;"
+            checkError [old, "BEGIN;", "DROP TYPE m;", "ABORT;"] new
+            checkError [temp] "CREATE TEMP TYPE temp.main.m AS ENUM('b');"
+            forM_
+                [ ("CREATE TYPE IF NOT EXISTS m AS ENUM('b');", "a")
+                , ("CREATE OR REPLACE TYPE m AS ENUM('b');", "b")
+                ]
+                $ \(ddl, value) ->
+                    checkNativeSlice
+                        DuckDB
+                        [old, ddl, "SELECT CAST(CAST('" <> value <> "' AS m) AS VARCHAR) AS answer;"]
+                        ("SELECT '" <> value <> "' AS answer;")
+                        []
+                        []
+            checkNativeSlice
+                DuckDB
+                [ temp
+                , new
+                , "SELECT CAST(CAST('t' AS m) AS VARCHAR) AS temp_value, CAST(CAST('b' AS memory.main.m) AS VARCHAR) AS permanent_value;"
+                ]
+                "SELECT 't' AS temp_value, 'b' AS permanent_value;"
+                []
+                []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"
