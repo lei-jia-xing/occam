@@ -169,11 +169,17 @@ runAnalysisVisitor ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq stmt =
             -- peers even without a page. An internal sort is observed
             -- only by its own page or an existing ordered consumer.
             case stmt of
-                AST.StatementQuery (L _ q)
-                    | isJust (AST.queryOrderBy q)
-                    , null (AST.queryLimitExpressions q) ->
-                        recordRowOrderInputs ResultSequence ctx q
+                AST.StatementQuery (L _ q) -> observeVisibleOrder q
                 _ -> pure ()
+        observeVisibleOrder q
+            | isJust (AST.queryOrderBy q)
+            , null (AST.queryLimitExpressions q) =
+                recordRowOrderInputs ResultSequence ctx q
+            | ctxDialect ctx == DuckDB
+            , bareResultQueryTail q
+            , AST.QueryBodyParen (L _ inner) <- locValue (AST.queryBody q) =
+                observeVisibleOrder inner
+            | otherwise = pure ()
 
 visitStatement :: AST.Statement -> VisitM ()
 visitStatement stmt = do
@@ -792,10 +798,13 @@ recordRowOrderInputs observation ctx q =
         orderExprs = AST.queryOrderExpressions q
         -- The sort chooses from its FROM input. A projected EXISTS/IN
         -- subquery may only test membership, not its own scan order.
-        orderedInputs = case locValue (AST.queryBody q) of
+        orderedInputs = case locValue observedBody of
             AST.QueryBodySelect sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderExprs)
             AST.QueryBodyFrom sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderExprs)
-            _ -> orderedSetInputs ctx observation (AST.queryBody q) orderExprs
+            _ -> orderedSetInputs ctx observation observedBody orderExprs
+        observedBody
+            | ctxDialect ctx == DuckDB = unwrapBareResultBody (AST.queryBody q)
+            | otherwise = AST.queryBody q
 
 -- A page of identical literal rows observes cardinality, not row identity.
 -- QUALIFY, grouped output and predicates can also affect the row selection.
