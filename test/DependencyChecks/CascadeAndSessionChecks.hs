@@ -642,6 +642,32 @@ checks =
         withShadow "CREATE TEMP VIEW v AS SELECT b AS q FROM t;" "q" "temp.t" True
         withShadow "CREATE TEMP VIEW v AS SELECT * FROM t WHERE b>0;" "a" "temp.t" True
         withShadow "CREATE TEMP VIEW v AS SELECT * FROM t WHERE b>0;" "a" "main.t" False
+    , testCase "SQLite column drops retain releases of nested view validations" $ do
+        let check middle outer releases = do
+                let script =
+                        [ "CREATE TABLE t(a INT,b INT);"
+                        , "INSERT INTO t VALUES(1,2);"
+                        , "CREATE TABLE result(q INT);"
+                        , "CREATE VIEW mid AS " <> middle <> ";"
+                        , "CREATE VIEW v AS " <> outer <> ";"
+                        , "INSERT INTO result SELECT q FROM v;"
+                        , "DROP VIEW v;"
+                        , "DROP VIEW mid;"
+                        , "ALTER TABLE t DROP COLUMN b;"
+                        , "SELECT t.*,result.q FROM t,result;"
+                        ]
+                graph <- analyze SQLite (BSC.unlines script)
+                let kept = backwardSliceFast (length script) graph
+                assertEqual (show (middle, outer, kept)) releases [IntSet.member n kept | n <- [7, 8]]
+        let middle = "SELECT b AS x,a AS y FROM t"
+        check middle "SELECT x AS q FROM mid" [True, True]
+        check middle "SELECT y AS q FROM mid" [True, True]
+        check middle "SELECT COUNT(*) AS q FROM mid" [True, True]
+        check middle "SELECT 1 AS q WHERE EXISTS (SELECT 1 FROM mid)" [True, True]
+        check middle "WITH mid(y) AS (VALUES(11)) SELECT y AS q FROM mid" [False, True]
+        check "SELECT a AS y FROM t" "SELECT y AS q FROM mid" [False, False]
+        check "SELECT a AS y FROM t" "SELECT COUNT(*) AS q FROM mid" [False, False]
+        check "SELECT * FROM t" "SELECT COUNT(*) AS q FROM mid" [False, False]
     , testCase "DuckDB schema changes retain index releases on their own table" $ do
         let check unique key alteration target expected = do
                 graph <-
