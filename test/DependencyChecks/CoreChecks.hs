@@ -2403,6 +2403,28 @@ checks =
         check [declared, "BEGIN;", dropTable, "ABORT;", child] False
         check [declared, "CREATE TEMP VIEW p AS SELECT 4 AS k;", child] False
         check [declared, dropTable, "CREATE TABLE p(k INT PRIMARY KEY,j INT REFERENCES p(k));"] False
+    , testCase "DuckDB CREATE checks table and view collisions in the actual destination slot" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root retains an unrelated rejected CREATE" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            table = "CREATE TABLE t(k INT);"
+            view = "CREATE VIEW t AS SELECT 9 AS k;"
+        forM_ [table, view] $ \existing -> do
+            check [existing, table] True
+            check [existing, view] True
+            check [existing, "CREATE TABLE IF NOT EXISTS t(k INT);"] False
+            check [existing, "CREATE VIEW IF NOT EXISTS t AS SELECT 9 AS k;"] False
+        check [table, "CREATE OR REPLACE VIEW t AS SELECT 9 AS k;"] True
+        check [view, "CREATE OR REPLACE TABLE t(k INT);"] True
+        check [table, "CREATE OR REPLACE TABLE t(k INT);"] False
+        check [view, "CREATE OR REPLACE VIEW t AS SELECT 9 AS k;"] False
+        check ["CREATE TEMP VIEW t AS SELECT 9 AS k;", "CREATE TABLE memory.main.t(k INT);"] False
+        check ["CREATE SEQUENCE t;", table] False
+        check ["BEGIN;", table, "ABORT;", view] False
+        check [table, "BEGIN;", "DROP TABLE t;", "ABORT;", view] True
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"

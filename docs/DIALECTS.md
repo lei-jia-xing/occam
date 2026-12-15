@@ -517,6 +517,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   when a live, definitely owned table, view, type or sequence remains;
   IF EXISTS only checks the schema's existence. Empty and CASCADE drops
   do not use this test. The built-in main schemas cannot be dropped.
+  An ordinary DuckDB CREATE TABLE or CREATE VIEW rejects a definite
+  table or view in its actual destination slot. OR REPLACE allows
+  replacement of the same kind only; IF NOT EXISTS skips either kind.
+  A same-name object in an unrelated namespace or a separate catalog
+  class, such as a sequence, does not prove a conflict.
   A DuckDB foreign key to a known table in a different schema or
   between the embedded permanent and temporary catalogs is rejected
   before IF NOT EXISTS can skip the child. Missing parent qualifiers

@@ -810,6 +810,9 @@ processDefineTable scan sid definition =
                                         )
                                         skipped
                                 else skipped
+                    | Just barrier <-
+                        duckDBRelationCreationConflict session TableRelation (tableOrReplace definition) existing ->
+                        addBarrier barrier eval3
                     | tableOrReplace definition
                     , duckDBHasBoundForeignKeyChild session catalog key ->
                         addBarrier
@@ -821,6 +824,25 @@ processDefineTable scan sid definition =
                             eval3
                     | isJust problem -> checkOnCommit
                     | otherwise -> installTable
+
+-- Only definite occupants of the actual CREATE slot count. Ordinary
+-- CREATE rejects either kind; OR REPLACE can replace only its own kind.
+-- Both callers handle IF NOT EXISTS before checking the conflict.
+duckDBRelationCreationConflict ::
+    SessionState -> RelationKind -> Bool -> Maybe RelationState -> Maybe ScopedBarrier
+duckDBRelationCreationConflict session requested replace existing
+    | Just DuckDBMain <- sessDefaultRelationSchema session
+    , Just old <- existing
+    , isJust (relDefinition old)
+    , Set.null (relCreationFallbacks old)
+    , relKind old `elem` [TableRelation, ViewRelation]
+    , not replace || relKind old /= requested =
+        Just (ScopedBarrier GlobalScope UnknownDDLBarrier (Just detail))
+    | otherwise = Nothing
+    where
+        detail
+            | replace = "DuckDB cannot replace a relation with another kind"
+            | otherwise = "DuckDB CREATE relation name is already occupied"
 
 -- An absent slot alone may belong to an untracked catalog. A recorded
 -- DROP proves it only across catalog-transparent statements. A real
@@ -1063,6 +1085,8 @@ processDefineView sid definition =
                 Nothing
                     | viewIfNotExists definition && (isJust existing || not (Set.null occupant)) ->
                         addDeps occupant eval2
+                    | Just barrier <- duckDBRelationCreationConflict session kind (viewOrReplace definition) existing ->
+                        addBarrier barrier eval2
                     | otherwise ->
                         installInFreeSqliteSlot key eval $
                             protectSequenceSlot
