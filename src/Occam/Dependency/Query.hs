@@ -9,7 +9,7 @@ module Occam.Dependency.Query (
     ownedReleaseDeps,
     duckDBReleaseSurvivesCatalogChanges,
     exactReleasedRelationStillVacant,
-    duckDBExactReleasedObjectStillVacant,
+    exactReleasedObjectStillVacant,
     indexCreationDeps,
     indexRelationKey,
     relationSlotDeps,
@@ -113,6 +113,7 @@ import Occam.Core.Schema (
     SourceColumn (..),
     SqliteRowLayout (..),
     SqliteTableStorage (..),
+    TriggerRef (..),
     UpdateScope (..),
     ViewColumnLineage (..),
     WriteKind (..),
@@ -144,6 +145,7 @@ import Occam.Dependency.Resolve (
     resolveIndexKeys,
     resolveRelationKeys,
     resolveSequenceKeys,
+    resolveTriggerKeys,
     resolveTypeKeys,
     resolveViewSourceKeysIn,
     tableSchemaIndexKey,
@@ -484,12 +486,15 @@ exactReleasedRelationStillVacant scan sid session catalog ref
 {- | Check a catalog-writing statement's exact object, without treating
 a bare spelling as proof that another namespace has no namesake.
 -}
-duckDBExactReleasedObjectStillVacant ::
+exactReleasedObjectStillVacant ::
     ScanState -> StatementId -> SessionState -> Catalog -> ObjectRef -> Bool
-duckDBExactReleasedObjectStillVacant scan sid session catalog object
-    | sessDefaultRelationSchema session /= Just DuckDBMain = False
-    | otherwise =
-        case object of
+exactReleasedObjectStillVacant scan sid session catalog object =
+    case sessDefaultRelationSchema session of
+        Just DuckDBMain -> duckDBTarget object
+        Just SQLiteMain -> sqliteTarget object
+        _ -> False
+    where
+        duckDBTarget = \case
             ObjectRelation ref -> exactReleasedRelationStillVacant scan sid session catalog ref
             ObjectType name
                 | explicitEmbeddedSlot name
@@ -507,12 +512,24 @@ duckDBExactReleasedObjectStillVacant scan sid session catalog object
                 let key = canonicalSchemaName session name
                  in vacant (Map.member key (catalogSchemas catalog)) (OwnedSchema key)
             _ -> False
-    where
+        sqliteTarget = \case
+            ObjectIndex ref@(NamedIndex name)
+                | explicitSQLiteSlot name
+                , [key] <- resolveIndexKeys session catalog ref ->
+                    vacant (Map.member key (catalogIndexes catalog)) (OwnedIndex key)
+            ObjectTrigger ref@(NamedTrigger name)
+                | explicitSQLiteSlot name
+                , [key] <- resolveTriggerKeys session catalog ref ->
+                    vacant (Map.member key (catalogTriggers catalog)) (OwnedTrigger key)
+            _ -> False
         vacant occupied owner =
             not occupied
                 && any
-                    (\released -> released < sid && duckDBReleaseSurvivesCatalogChanges scan released)
+                    (\released -> released < sid && releaseSurvivesCatalogChanges allowOwnClose scan released)
                     (ownedReleaseDeps session catalog owner)
+        allowOwnClose = sessDefaultRelationSchema session == Just DuckDBMain
+        explicitSQLiteSlot (Name [schema, _]) = schema == Ident "main" || schema == Ident "temp"
+        explicitSQLiteSlot _ = False
         explicitEmbeddedSlot (Name parts) = case parts of
             [Ident "memory", _, _] -> True
             [Ident "temp", Ident "main", _] -> True

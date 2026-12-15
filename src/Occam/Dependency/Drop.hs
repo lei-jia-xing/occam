@@ -75,8 +75,8 @@ import Occam.Dependency.Query (
     detachedRelationDeps,
     domainStateAllDeps,
     domainStateDeps,
-    duckDBExactReleasedObjectStillVacant,
     duckDBHasBoundForeignKeyChild,
+    exactReleasedObjectStillVacant,
     exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
     mayDisambiguateGeneratedName,
@@ -215,10 +215,10 @@ processDrop scan sid dropOp = do
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP previously released relation")))
             | not (dropIfExists dropOp)
-            , any (alreadyReleasedDuckDBObject scan sid session catalog) objects ->
+            , any (alreadyReleasedOwnedObject scan sid session catalog) objects ->
                 modify'
                     ( addBarrier
-                        (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP previously released DuckDB object"))
+                        (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP previously released catalog object"))
                     )
             | viewSourcesBound session ViewRelation
             , length objects > 1
@@ -248,16 +248,17 @@ alreadyReleasedRelation scan sid session catalog (DropRelation ref _)
     | otherwise = relationSlotJustDropped sid session catalog ref
 alreadyReleasedRelation _ _ _ _ _ = False
 
-alreadyReleasedDuckDBObject ::
+alreadyReleasedOwnedObject ::
     ScanState -> StatementId -> SessionState -> Catalog -> DropObject -> Bool
-alreadyReleasedDuckDBObject scan sid session catalog object = case object of
+alreadyReleasedOwnedObject scan sid session catalog object = case object of
     DropType name -> vacant (ObjectType name)
     DropSequence ref -> vacant (ObjectSequence ref)
     DropIndex ref -> vacant (ObjectIndex ref)
+    DropTrigger ref -> vacant (ObjectTrigger ref)
     DropSchema name -> vacant (ObjectSchema name)
     _ -> False
     where
-        vacant = duckDBExactReleasedObjectStillVacant scan sid session catalog
+        vacant = exactReleasedObjectStillVacant scan sid session catalog
 
 -- | Statement dependencies recorded by a definition and its last rollback.
 definitionDeps :: Maybe StatementId -> Maybe StatementId -> Set StatementId
