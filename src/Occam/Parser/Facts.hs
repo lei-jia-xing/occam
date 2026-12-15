@@ -257,7 +257,7 @@ writeKindName MergeWrite {} = "merge"
 writeKindName (TruncateWrite _ _) = "truncate"
 
 alterChangeName :: AlterChange -> T.Text
-alterChangeName (AddColumn _ _ _) = "add-column"
+alterChangeName (AddColumn _) = "add-column"
 alterChangeName (DropColumn _ _) = "drop-column"
 alterChangeName (AddConstraint _) = "add-constraint"
 alterChangeName DropConstraint {} = "drop-constraint"

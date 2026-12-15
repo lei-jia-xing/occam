@@ -351,6 +351,8 @@ nativeSliceChecks =
                 _ ->
                     assertFailure
                         ("Dropping the live reader should remove the native error, got " <> show withoutReader)
+        , testCase "SQLite duplicate ADD COLUMN rejects the original and its raw slice" $
+            checkDuplicateColumnError SQLite "duplicate column name: k"
         , sqliteForeignKeyBoundaryChecks
         , generatedNativeSliceChecks SQLite
         ]
@@ -487,6 +489,8 @@ duckdbNativeSliceChecks =
                                 (BSC.unlines (setup ++ [move] ++ queries))
                                 [moveId + 1]
                                 [(moveId, BSC.unlines (setup ++ queries))]
+        , testCase "DuckDB duplicate ADD COLUMN rejects the original and its raw slice" $
+            checkDuplicateColumnError DuckDB "Column with name \"k\" already exists"
         , testCase "DuckDB ADD COLUMN with a bound alias retains observable sort peers" $
             forM_
                 [ (["CREATE TYPE fx AS FLOAT;"], "", "t", "fx", "'0.0'", "'-0.0'")
@@ -1253,6 +1257,25 @@ checkDuckDBPhysicalMove setup move query =
             (BSC.unlines input)
             [1]
             [(length prefix + 1, BSC.unlines (prefix ++ [query]))]
+
+checkDuplicateColumnError :: SQLDialect -> T.Text -> IO ()
+checkDuplicateColumnError dialect diagnostic = do
+    let input =
+            [ "CREATE TABLE t(k INT);"
+            , "ALTER TABLE t ADD COLUMN k FLOAT;"
+            , "SELECT 42;"
+            ]
+        check sql = case dialect of
+            DuckDB -> do
+                outcome <- executeDuckDBCandidateDetailedTimeout 5000000 sql
+                case outcome of
+                    Left (DuckDBExecutionError msg) | T.isInfixOf diagnostic msg -> pure ()
+                    _ -> assertFailure ("Expected the duplicate DuckDB column error, got " <> show outcome)
+            _ -> checkSQLiteError diagnostic sql
+    (retained, render) <- nativeSlice dialect input
+    assertBool "retain the rejected ADD" (Set.member (StatementId 2) retained)
+    check (BSC.unlines input)
+    check (render retained)
 
 checkSQLiteError :: T.Text -> ByteString -> IO ()
 checkSQLiteError diagnostic sql = do

@@ -75,6 +75,7 @@ module Occam.Core.Schema (
     SequenceWrite (..),
     ColumnAlteration (..),
     AlterChange (..),
+    ColumnAddition (..),
     AlterTable (..),
     PartitionLink (..),
     DropMode (..),
@@ -714,10 +715,19 @@ data ColumnAlteration
     | OtherColumnAlteration
     deriving (Eq, Show)
 
+-- | The written declaration, constraints and conditionality of a column addition.
+data ColumnAddition = ColumnAddition
+    { columnAdditionDefinition :: !ColumnDef
+    , columnAdditionConstraints :: ![Constraint]
+    , columnAdditionAlias :: !(Maybe Name)
+    -- ^ A written DuckDB alias can be bound for an unconditional addition.
+    , columnAdditionIfNotExists :: !Bool
+    }
+    deriving (Eq, Show)
+
 -- | Individual catalog mutation inside an @ALTER TABLE@ statement.
 data AlterChange
-    = -- | A written DuckDB alias can be bound for an unconditional addition.
-      AddColumn !ColumnDef ![Constraint] !(Maybe Name)
+    = AddColumn !ColumnAddition
     | DropColumn !Ident !Bool
     | AddConstraint !Constraint
     | -- | Name, behavior, and IF EXISTS.
