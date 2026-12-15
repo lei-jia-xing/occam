@@ -20,6 +20,8 @@ module Occam.Frontend.Semantics.Query.Columns (
     selectOutputColumns,
     simpleOrderPeerRead,
     boundSourceOrderRead,
+    boundTableOrderRead,
+    boundRawSourceColumn,
     PeerSourceRead (..),
     SortObservation (..),
     PeerSortKeys (..),
@@ -333,8 +335,24 @@ boundSourceOrderRead ::
     Maybe PeerSourceRead
 boundSourceOrderRead classify ctx sc choose = do
     (_, source) <- simpleSortSource sc
+    boundTableOrderRead classify ctx source choose
+
+-- | Other SELECT-like column consumers, such as PIVOT, share the same source proof.
+boundTableOrderRead ::
+    (Ord a) =>
+    (ByteSpan -> [a] -> PeerSourceRead) ->
+    AnalysisContext ->
+    AST.TableRef ->
+    (TableSource -> [a]) ->
+    Maybe PeerSourceRead
+boundTableOrderRead classify ctx source choose = do
+    guard (null (AST.tableRefJoins source))
     table <- storedPeerSource ctx source
     uncurry classify <$> nonemptyStoredPeers table (choose table)
+
+boundRawSourceColumn :: AnalysisContext -> TableSource -> AST.Expr -> Maybe Core.Ident
+boundRawSourceColumn ctx source expr =
+    rawValueColumnName (ctxDialect ctx) expr >>= sourceColumnIdentifier ctx source
 
 -- For a stronger pre-order proof, count only written binary comparisons
 -- of named values. An implicit source or projection collation is not

@@ -674,12 +674,18 @@ visitPivot piv = do
     -- implicit grouping keys or unpivot passthrough outputs.
     when (ctxDialect ctx == DuckDB && (AST.pivotIsUnpivot piv || null (AST.pivotGroupBy piv))) $
         recordStars ctx [StarAll]
-    when
-        ( ctxDialect ctx == DuckDB
-            && not (AST.pivotIsUnpivot piv)
-            && any (hasInputOrderObservingCall ctx [] . locValue) usingExprs
-        )
-        $ recordScanOrderInputs [locSpan source]
+    when (ctxDialect ctx == DuckDB && not (AST.pivotIsUnpivot piv)) $ do
+        when (any (hasInputOrderObservingCall ctx [] . locValue) usingExprs) $
+            recordScanOrderInputs [locSpan source]
+        -- Explicit PIVOT grouping keys are outputs as well. Like SELECT,
+        -- their chosen representation and that of a raw extremum can
+        -- distinguish peers that compare equal.
+        let projectedPeers =
+                map locValue (AST.pivotGroupBy piv)
+                    ++ concatMap (localExtremumArguments ctx . locValue) usingExprs
+        traverse_ recordPeerSourceRead $
+            boundTableOrderRead ObserveStoredPeers ctx (locValue source) $
+                \table -> mapMaybe (boundRawSourceColumn ctx table) projectedPeers
     traverse_ visitLocatedExpr (AST.pivotOn piv)
     traverse_ visitLocatedExpr (AST.pivotIn piv)
     traverse_ visitLocatedExpr usingExprs
@@ -1221,8 +1227,7 @@ selectScanOrderInputs ctx query =
             | any (isJust . rawValueColumnName dialect . rawComparedValue) exprs = maybeToList producer
             | otherwise = []
         rawComparedValue expr = maybe expr (locValue . fst) (rawValueCollation dialect expr)
-        rawStoredColumn source expr =
-            rawValueColumnName dialect (rawComparedValue expr) >>= sourceColumnIdentifier ctx source
+        rawStoredColumn = boundRawSourceColumn ctx
         rawColumnName (AST.ExprColumn (L _ name)) = Just name
         rawColumnName (AST.ExprParen (L _ inner)) = rawColumnName inner
         rawColumnName _ = Nothing

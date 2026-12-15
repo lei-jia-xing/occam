@@ -2058,14 +2058,15 @@ checks =
             True
         checkWithTarget ["DELETE FROM lhs USING rhs r WHERE lhs.g=r.g;", target] False True
     , testCase "DuckDB PIVOT and UNPIVOT read their actual source inputs" $ do
-        let setup =
-                [ "CREATE TABLE t(k INT PRIMARY KEY,p INT,g INT,a INT,spare INT);"
+        let setup ty =
+                [ "CREATE TABLE t(k INT PRIMARY KEY,p INT,g INT,a " <> ty <> ",spare INT);"
                 , "INSERT INTO t VALUES(1,1,0,7,0),(2,1,0,8,0);"
                 , "UPDATE t SET k=20 WHERE k=1;"
                 , "UPDATE t SET spare=42;"
                 ]
-            check pivot keepsKey keepsPayload = do
-                graph <- analyzeParsed DuckDB (BSC.unlines (setup ++ [pivot]))
+            check = checkType "INT"
+            checkType ty pivot keepsKey keepsPayload = do
+                graph <- analyzeParsed DuckDB (BSC.unlines (setup ty ++ [pivot]))
                 let deps = backwardSlice (StatementId 5) graph
                 assertEqual (show pivot) keepsKey (has (StatementId 3) deps)
                 assertEqual "implicit grouping or passthrough payload" keepsPayload (has (StatementId 4) deps)
@@ -2078,6 +2079,10 @@ checks =
         check "PIVOT t ON g USING SUM(a);" True True
         check "PIVOT t ON g;" True True
         check "UNPIVOT t ON a INTO NAME n VALUE v;" True True
+        checkType "FLOAT" "PIVOT t ON g USING MIN(a),MAX(a) GROUP BY p;" True False
+        checkType "FLOAT" "PIVOT t ON g IN (0) USING COUNT(*) GROUP BY a;" True False
+        checkType "FLOAT" "PIVOT t ON g USING COUNT(*) GROUP BY p;" False False
+        checkType "FLOAT" "PIVOT t ON a USING COUNT(*) GROUP BY p;" False False
     , testCase "Scan-order reads follow only the CTE bodies bound at the source" $ do
         let setup =
                 [ "CREATE TABLE l(k INT PRIMARY KEY,ts INT);"
