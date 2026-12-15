@@ -4515,6 +4515,13 @@ checks =
         check [tab, "SAVEPOINT r;", dropMain, "ROLLBACK TO r;", "RELEASE r;"] addMain False
         check [tab, dropMain, "SELECT 0;"] addMain True
         check [tab, dropMain, "CREATE TABLE unrelated(k INT);"] addMain False
+        check [tab, dropMain, "SELECT 0;"] "ALTER TABLE main.t RENAME COLUMN a TO c;" True
+        check [temp, dropTemp, "SELECT 0;"] "ALTER TABLE temp.t RENAME TO moved;" True
+        check [tab, dropMain, "CREATE TABLE unrelated(k INT);"] "ALTER TABLE main.t RENAME TO moved;" False
+        check
+            [temp, "BEGIN;", dropTemp, "ROLLBACK;", "SELECT 0;"]
+            "ALTER TABLE temp.t RENAME COLUMN a TO c;"
+            False
     , testCase "table rename preserves its schema and generation" $ do
         let sql =
                 BSC.unlines

@@ -164,6 +164,25 @@ nativeSliceChecks =
                 "DROP TABLE temp.t;"
                 "ALTER TABLE temp.t DROP COLUMN x;"
                 "no such table: temp.t"
+        , testCase "SQLite replay keeps exact table and column rename errors across ordinary reads"
+            $ forM_
+                [ ("CREATE TABLE t(k INT);", "main.t")
+                , ("CREATE TEMP TABLE t(k INT);", "temp.t")
+                ]
+            $ \(setup, slot) ->
+                forM_ ["RENAME TO moved", "RENAME COLUMN k TO x"] $ \action -> do
+                    let dropIt = "DROP TABLE " <> slot <> ";"
+                        rename = "ALTER TABLE " <> slot <> " " <> action <> ";"
+                        input = [setup, dropIt, "SELECT 1 WHERE false;", rename, "SELECT 42 AS k;"]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError "no such table" (BSC.unlines input)
+                    checkSQLiteError "no such table" (replay kept)
+                    checkNativeSlice
+                        SQLite
+                        [setup, "BEGIN;", dropIt, "ROLLBACK;", "SELECT 1 WHERE false;", rename, "SELECT 42 AS k;"]
+                        "SELECT 42 AS k;"
+                        [6]
+                        []
         , testCase "SQLite preserves the tied payload in an ordered UNION ALL page" $
             checkTiedUnionPage
                 SQLite
