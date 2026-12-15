@@ -57,6 +57,7 @@ import Occam.Frontend.Semantics.Expr (
     hasLocalAggregateExpr,
     isBinaryTextCollation,
     isExpandingProjection,
+    isRowInvariantScalar,
     outerCollation,
     rawValueCollation,
     rawValueColumnName,
@@ -142,6 +143,9 @@ sortSlots ctx source sc keys = do
             -- A source-free arm can still carry a correlated expression.
             -- SQLite TRUE/FALSE also have a possible column binding.
             | Just (_ : _) <- collectExprColParts ctx value = slot ComputedProjection
+            -- Constant values do not prove binary comparison. A scalar
+            -- can inherit a collation from an operand inside the value.
+            | isRowInvariantScalar ctx value = Just (SortSlot FixedProjection False)
             | otherwise = Nothing
             where
                 (value, binary) = comparisonValue expr

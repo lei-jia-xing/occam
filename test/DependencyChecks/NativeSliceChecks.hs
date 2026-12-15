@@ -94,7 +94,14 @@ nativeSliceChecks =
                 "UPDATE t SET rowid=20 WHERE k=1;"
                 "SELECT 9 AS g,TRUE AS a UNION ALL SELECT g,a FROM t ORDER BY 1 LIMIT 1;"
         , testCase "SQLite pagination preserves a computed value from tied rows" $
-            checkTiedComputedPage SQLite "UPDATE t SET rowid=20 WHERE k=1;"
+            checkTiedProjectedPage SQLite "UPDATE t SET rowid=20 WHERE k=1;" "a||''" "'fixed'"
+        , testCase "SQLite keeps the comparison implied by a constant UNION ALL arm" $
+            checkTiedUnionPage
+                SQLite
+                "UPDATE t SET rowid=20 WHERE k=1;"
+                "SELECT 9 AS g,UPPER('z' COLLATE NOCASE) AS a UNION ALL SELECT g,a FROM t ORDER BY 1,2 LIMIT 1;"
+        , testCase "SQLite pagination keeps row choice beside a pure constant expression" $
+            checkTiedProjectedPage SQLite "UPDATE t SET rowid=20 WHERE k=1;" "a" "UPPER('fixed')"
         , testCase "SQLite integer SUM observes a row move before intermediate overflow" $ do
             let input =
                     [ "CREATE TABLE noise(x INT);"
@@ -171,7 +178,14 @@ duckdbNativeSliceChecks =
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION ALL SELECT 9,(SELECT 'fixed') ORDER BY 1 LIMIT 1;"
         , testCase "DuckDB pagination preserves a computed value from tied rows" $
-            checkTiedComputedPage DuckDB "UPDATE t SET k=20 WHERE k=1;"
+            checkTiedProjectedPage DuckDB "UPDATE t SET k=20 WHERE k=1;" "a||''" "'fixed'"
+        , testCase "DuckDB keeps the comparison implied by a constant UNION ALL arm" $
+            checkTiedUnionPage
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT 9 AS g,UPPER('z' COLLATE NOCASE) AS a UNION ALL SELECT g,a FROM t ORDER BY 1,2 LIMIT 1;"
+        , testCase "DuckDB pagination keeps row choice beside a pure constant expression" $
+            checkTiedProjectedPage DuckDB "UPDATE t SET k=20 WHERE k=1;" "a" "UPPER('fixed')"
         , testCase "DuckDB SUM observes floating-point cancellation order" $
             checkDuckDBPhysicalMove
                 [ "CREATE TABLE t(k INT PRIMARY KEY,a DOUBLE);"
@@ -403,19 +417,19 @@ checkTiedUnionPage dialect move query =
         [1]
         [(4, "SELECT 0 AS g,'a' AS a;")]
 
-checkTiedComputedPage :: SQLDialect -> ByteString -> IO ()
-checkTiedComputedPage dialect move =
+checkTiedProjectedPage :: SQLDialect -> ByteString -> ByteString -> ByteString -> IO ()
+checkTiedProjectedPage dialect move payload fixed =
     checkNativeSlice
         dialect
         [ "CREATE TABLE noise(x INT);"
         , "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT);"
         , "INSERT INTO t VALUES(1,0,'a'),(2,0,'A'),(3,1,'z');"
         , move
-        , "SELECT a||'' AS q,'fixed' AS label FROM t ORDER BY g LIMIT 1;"
+        , "SELECT " <> payload <> " AS q," <> fixed <> " AS label FROM t ORDER BY g LIMIT 1;"
         ]
-        "SELECT 'A' AS q,'fixed' AS label;"
+        ("SELECT 'A' AS q," <> fixed <> " AS label;")
         [1]
-        [(4, "SELECT 'a' AS q,'fixed' AS label;")]
+        [(4, "SELECT 'a' AS q," <> fixed <> " AS label;")]
 
 checkDuckDBPhysicalMove :: [ByteString] -> ByteString -> ByteString -> IO ()
 checkDuckDBPhysicalMove setup move query =
