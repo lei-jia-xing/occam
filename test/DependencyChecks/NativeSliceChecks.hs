@@ -628,6 +628,21 @@ duckdbNativeSliceChecks =
                     assertBool "retain the rejected type change" (Set.member (StatementId 2) retained)
                     checkDuckDBError diagnostic (BSC.unlines input)
                     checkDuckDBError diagnostic (render retained)
+        , testCase "DuckDB preserves ALTER COLUMN TYPE errors for declared key members" $
+            forM_
+                [ ("CREATE TABLE t(a INT PRIMARY KEY,b INT);", "a", "BIGINT")
+                , ("CREATE TABLE t(a INT,b INT,CONSTRAINT uk UNIQUE(a,b));", "b", "INT")
+                ]
+                \(declaration, column, targetType) -> do
+                    let input =
+                            [ declaration
+                            , "ALTER TABLE t ALTER COLUMN " <> column <> " TYPE " <> targetType <> ";"
+                            , "SELECT 42;"
+                            ]
+                    (retained, render) <- nativeSlice DuckDB input
+                    assertBool "retain the rejected key-column type change" (Set.member (StatementId 2) retained)
+                    checkDuckDBError "UNIQUE or PRIMARY KEY constraint" (BSC.unlines input)
+                    checkDuckDBError "UNIQUE or PRIMARY KEY constraint" (render retained)
         , testCase "DuckDB ALTER TYPE to a bound alias preserves the selected comparison peer" $
             forM_
                 [ (["CREATE TYPE fx AS FLOAT;"], "fx", "'0.0'", "'-0.0'")
