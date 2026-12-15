@@ -819,6 +819,34 @@ checks =
                 ]
         mapM_ (uncurry sqlite) both
         mapM_ (uncurry duck) both
+    , testCase "SQLite positions and DuckDB unary-plus constants are distinct sort keys" $ do
+        let check dialect key move query expected = do
+                let setup =
+                        [ "CREATE TABLE t(" <> key <> "g INT,a TEXT,spare INT);"
+                        , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0),(3,1,'z',0);"
+                        , move
+                        , "UPDATE t SET spare=42 WHERE g<0;"
+                        ]
+                graph <- analyzeParsed dialect (BSC.unlines (setup ++ [query]))
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (show (dialect, query)) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            sqlite = check SQLite "k INT," "UPDATE t SET rowid=20 WHERE k=1;"
+            duck = check DuckDB "k INT PRIMARY KEY," "UPDATE t SET k=20 WHERE k=1;"
+        sqlite "SELECT g,a FROM t ORDER BY +1 LIMIT 1;" True
+        sqlite "SELECT a FROM t ORDER BY +1 LIMIT 1;" False
+        sqlite "SELECT g,a FROM t ORDER BY 0x0_1 LIMIT 1;" True
+        sqlite "SELECT g,a FROM t ORDER BY 0x00000000000000001 LIMIT 1;" True
+        sqlite "SELECT a FROM t ORDER BY +0X0000000000000000_1 LIMIT 1;" False
+        sqlite "SELECT a FROM t ORDER BY 0_1 LIMIT 1;" False
+        sqlite "SELECT a FROM t ORDER BY 1e0 LIMIT 1;" True
+        sqlite "SELECT g,a,COUNT(*) FROM t GROUP BY ++1 ORDER BY g;" True
+        sqlite "SELECT g,a,COUNT(*) FROM t GROUP BY 0x00000000000000001 ORDER BY g;" True
+        sqlite "SELECT a COLLATE NOCASE AS x,COUNT(*) FROM t GROUP BY 0x1 ORDER BY x;" True
+        duck "SELECT a FROM t ORDER BY +1 LIMIT 1;" True
+        duck "SELECT a FROM t ORDER BY ++1 LIMIT 1;" True
+        duck "SELECT a FROM t ORDER BY +1,a COLLATE \"BINARY\" LIMIT 1;" False
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

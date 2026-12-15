@@ -73,7 +73,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   and DuckDB DISTINCT ON. A qualified name matching the single named
   source refers to that source, not an output alias. Parentheses do
   not change simple key coverage, and constant keys (including casts
-  of NULL) do not separate rows.
+  of NULL) do not separate rows. SQLite treats positive integer
+  positions written with unary plus or hexadecimal digits as positions;
+  the corresponding DuckDB unary-plus sort expression is constant.
   It does not infer a total order for other shapes.
   See [SQLite SELECT](https://www.sqlite.org/lang_select.html#orderby)
   and [DuckDB order preservation](https://duckdb.org/docs/stable/sql/dialect/order_preservation).
