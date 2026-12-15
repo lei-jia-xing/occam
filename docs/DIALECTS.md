@@ -85,7 +85,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   stored column declaration. A closed DuckDB CTAS projection or a
   generator for a DuckDB column without a declared type can also prove
   this feature with an explicit outer cast. Do not infer types of other
-  computed outputs, set-operation results, or expansions.
+  computed outputs, set-operation results, or expansions. A known DuckDB
+  type alias can transfer this feature when its definition and the column
+  declaration each resolve to one bound type at creation time. Unknown
+  IF NOT EXISTS definitions, ambiguous bindings, and ALTER are unchanged.
   A view predicate can directly test a selected representative and change
   whether the view returns a row. COUNT and EXISTS preserve that predicate's
   order dependency, but not a value-only order dependency. A bare reference

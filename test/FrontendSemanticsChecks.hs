@@ -1687,7 +1687,7 @@ phase4And5ScopedBarrierTests =
                 assertEqual "CREATE TYPE ENUM barriers" [] (factBarriers fType)
                 assertEqual
                     "CREATE TYPE ENUM ops"
-                    [DefineTypeOp (TypeDef (Name [Ident "mood"]) False False False [] [])]
+                    [DefineTypeOp (TypeDef (Name [Ident "mood"]) False False False [] Nothing [])]
                     (factOps fType)
 
                 fTypeOpaque <- parseSingleFacts PostgreSQL "CREATE TYPE box (INPUT = box_in, OUTPUT = box_out);"

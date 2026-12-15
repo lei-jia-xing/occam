@@ -340,6 +340,7 @@ data TypeState = TypeState
     , typeStateDepTypes :: !(Set Name)
     , typeStateDepDomains :: !(Set Name)
     , typeStateFallbacks :: !(Set Name)
+    , typeStatePeerValues :: !Bool
     , typeStateDetached :: !(Set StatementId)
     -- ^ Releases required by DROP RESTRICT, not by ordinary type reads.
     }
