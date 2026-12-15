@@ -771,6 +771,30 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3, 4]
                         []
+        , testCase "DuckDB keeps a live foreign-key parent's DROP or replacement rejection" $
+            forM_
+                [ "DROP TABLE p"
+                , "DROP TABLE IF EXISTS p CASCADE"
+                , "CREATE OR REPLACE TABLE p(k INT PRIMARY KEY,l INT)"
+                , "CREATE OR REPLACE TABLE p AS SELECT 7 AS l"
+                ]
+                \operation -> do
+                    let setup =
+                            [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"
+                            , "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+                            ]
+                        replacement = operation <> ";"
+                        rejected = setup ++ [replacement, "SELECT 42;"]
+                    (retained, render) <- nativeSlice DuckDB rejected
+                    assertBool "retain the rejected DROP or replacement" (Set.member (StatementId 3) retained)
+                    checkDuckDBError "main key table" (BSC.unlines rejected)
+                    checkDuckDBError "main key table" (render retained)
+                    checkNativeSlice
+                        DuckDB
+                        (setup ++ ["DROP TABLE c;", replacement, "SELECT 42;"])
+                        "SELECT 42;\n"
+                        [1, 2, 3, 4]
+                        []
         , testCase "DuckDB ALTER TYPE to a bound alias preserves the selected comparison peer" $
             forM_
                 [ (["CREATE TYPE fx AS FLOAT;"], "fx", "'0.0'", "'-0.0'")
