@@ -78,6 +78,16 @@ nativeSliceChecks =
                 "SELECT 0 AS answer WHERE 0;"
                 [1]
                 [(4, "SELECT 42 AS answer;"), (7, "SELECT 42 AS answer;")]
+        , testCase "SQLite preserves the tied payload in an ordered UNION ALL page" $
+            checkTiedUnionPage
+                SQLite
+                "UPDATE t SET rowid=20 WHERE k=1;"
+                "SELECT g,a FROM t UNION ALL SELECT 9,'z' ORDER BY 1 LIMIT 1;"
+        , testCase "SQLite leaves room for a source-free TRUE in an ordered UNION ALL page" $
+            checkTiedUnionPage
+                SQLite
+                "UPDATE t SET rowid=20 WHERE k=1;"
+                "SELECT 9 AS g,TRUE AS a UNION ALL SELECT g,a FROM t ORDER BY 1 LIMIT 1;"
         , testCase "SQLite pagination preserves a computed value from tied rows" $
             checkTiedComputedPage SQLite "UPDATE t SET rowid=20 WHERE k=1;"
         , testCase "SQLite integer SUM observes a row move before intermediate overflow" $ do
@@ -139,6 +149,11 @@ duckdbNativeSliceChecks =
                 "SELECT 20 AS highval,20 AS lowval,'[20]' AS pick;"
                 [1]
                 [(4, "SELECT 10 AS highval,10 AS lowval,'[10]' AS pick;")]
+        , testCase "DuckDB preserves the tied payload in an ordered UNION ALL page" $
+            checkTiedUnionPage
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT g,a FROM t UNION ALL SELECT 9,'z' ORDER BY 1 LIMIT 1;"
         , testCase "DuckDB pagination preserves a computed value from tied rows" $
             checkTiedComputedPage DuckDB "UPDATE t SET k=20 WHERE k=1;"
         , testCase "DuckDB SUM observes floating-point cancellation order" $
@@ -341,6 +356,20 @@ sqliteForeignKeyBoundaryChecks =
                 "cascade diagnostics agree with enforcement"
                 expected
                 (Map.member (StatementId sid) cascades)
+
+checkTiedUnionPage :: SQLDialect -> ByteString -> ByteString -> IO ()
+checkTiedUnionPage dialect move query =
+    checkNativeSlice
+        dialect
+        [ "CREATE TABLE noise(x INT);"
+        , "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT);"
+        , "INSERT INTO t VALUES(1,0,'a'),(2,0,'A'),(3,1,'z');"
+        , move
+        , query
+        ]
+        "SELECT 0 AS g,'A' AS a;"
+        [1]
+        [(4, "SELECT 0 AS g,'a' AS a;")]
 
 checkTiedComputedPage :: SQLDialect -> ByteString -> IO ()
 checkTiedComputedPage dialect move =
