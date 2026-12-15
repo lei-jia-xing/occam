@@ -110,7 +110,7 @@ import Occam.Frontend.Semantics.Expr (
     isExpandingProjection,
     isRowInvariantScalar,
     localBareColumnNames,
-    localExtremumArguments,
+    localRepresentativeArguments,
     orderStars,
     outerCollation,
     projectionStar,
@@ -678,11 +678,11 @@ visitPivot piv = do
         when (any (hasInputOrderObservingCall ctx [] . locValue) usingExprs) $
             recordScanOrderInputs [locSpan source]
         -- Explicit PIVOT grouping keys are outputs as well. Like SELECT,
-        -- their chosen representation and that of a raw extremum can
+        -- their chosen representation and raw aggregate results can
         -- distinguish peers that compare equal.
         let projectedPeers =
                 map locValue (AST.pivotGroupBy piv)
-                    ++ concatMap (localExtremumArguments ctx . locValue) usingExprs
+                    ++ concatMap (localRepresentativeArguments ctx . locValue) usingExprs
         traverse_ recordPeerSourceRead $
             boundTableOrderRead ObserveStoredPeers ctx (locValue source) $
                 \table -> mapMaybe (boundRawSourceColumn ctx table) projectedPeers
@@ -888,7 +888,7 @@ selectScanOrderInputs ctx query =
                             [ ObserveSourceOrder use sp' | from <- maybeToList (AST.selectFrom sc), L sp' _ <- AST.fromItems from
                             ]
                         predicateColumns source =
-                            map Core.StoredPredicateColumn (extremumColumns (predicateExpressions sc))
+                            map Core.StoredPredicateColumn (representativeColumns (predicateExpressions sc))
                                 ++ concat
                                     [ aliasOrderWitnesses alias (predicateAliasBinding isHaving alias) value
                                     | (isHaving, expr) <- aliasPredicates
@@ -900,8 +900,8 @@ selectScanOrderInputs ctx query =
                             where
                                 aliasOrderWitnesses alias binding value =
                                     [Core.PredicateOrderAlias alias binding | orderObservingCall sc [value]]
-                                        ++ map (\column -> Core.StoredPredicateAlias alias column binding) (extremumColumns [value])
-                                extremumColumns = mapMaybe (rawStoredColumn source) . concatMap (localExtremumArguments ctx)
+                                        ++ map (\column -> Core.StoredPredicateAlias alias column binding) (representativeColumns [value])
+                                representativeColumns = mapMaybe (rawStoredColumn source) . concatMap (localRepresentativeArguments ctx)
                                 aliases = Map.fromListWith (++) [(name, [value]) | (name, value) <- namedOutputs sc]
                                 aliasPredicates =
                                     [(True, locValue e) | e <- maybeToList (AST.selectHaving sc)]
@@ -921,7 +921,7 @@ selectScanOrderInputs ctx query =
                                         columns <- groupingColumnWitnesses id sc outputs source items >>= sequence
                                         pure (Set.fromList columns)
                 storedRepresentatives sc outputs source =
-                    distinctProjected ++ groupedProjected ++ extrema
+                    distinctProjected ++ groupedProjected ++ aggregateRepresentatives
                     where
                         rawSourceColumn = rawStoredColumn source
                         raw = mapMaybe rawSourceColumn outputs
@@ -942,8 +942,10 @@ selectScanOrderInputs ctx query =
                                          in filter (`Set.member` keys) raw
                                     _ -> []
                             _ -> []
-                        extrema =
-                            mapMaybe rawSourceColumn (concatMap (localExtremumArguments ctx) (localOutputExpressions outputs))
+                        aggregateRepresentatives =
+                            mapMaybe
+                                rawSourceColumn
+                                (concatMap (localRepresentativeArguments ctx) (localOutputExpressions outputs))
                 -- A collation can collapse distinct raw values while retaining
                 -- one of their spellings. ORDER BY here sorts the result; it
                 -- does not choose which spelling survives deduplication.

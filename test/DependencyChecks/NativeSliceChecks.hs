@@ -434,6 +434,32 @@ duckdbNativeSliceChecks =
                     "'-0.0'"
                     "UPDATE t SET k=20 WHERE k=1;"
                 )
+        , testCase "DuckDB exact ranks and inferred histogram keys retain signed zeros" $
+            forM_
+                [ ["SELECT QUANTILE_DISC(a,0.0) AS q FROM t;"]
+                , ["SELECT QUANTILE(a,0.0) AS q FROM t;"]
+                , ["SELECT QUANTILE_CONT(a,0.0) OVER () AS q FROM t ORDER BY q;"]
+                , ["SELECT MEDIAN(a) AS q FROM t;"]
+                , ["SELECT CAST(QUANTILE_DISC(a,[0.0,0.5,1.0]) AS VARCHAR) AS q FROM t;"]
+                , ["SELECT CAST(HISTOGRAM(a) AS VARCHAR) AS q FROM t;"]
+                ,
+                    [ "CREATE VIEW v AS SELECT QUANTILE_DISC(a,0.0) AS n FROM t HAVING signbit(n);"
+                    , "SELECT EXISTS(SELECT 1 FROM v) AS q;"
+                    ]
+                ]
+                \queries -> do
+                    let setup =
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,a FLOAT,spare INT);"
+                            , "INSERT INTO t VALUES(1,'0.0',0),(2,'-0.0',0),(3,'1.0',0);"
+                            ]
+                        move = "UPDATE t SET k=20 WHERE k=1;"
+                        input = setup ++ [move, "UPDATE t SET spare=42 WHERE k<0;"] ++ queries
+                    checkNativeSlice
+                        DuckDB
+                        input
+                        (BSC.unlines (setup ++ [move] ++ queries))
+                        [4]
+                        [(3, BSC.unlines (setup ++ queries))]
         , testCase "DuckDB ties in MODE observe physical input order" $
             forM_
                 [ ["SELECT MODE(a) FILTER (WHERE g=0) AS answer FROM t;"]
