@@ -1204,6 +1204,19 @@ checks =
         check SQLite ["SELECT JSON_ARRAY(a) FROM t ORDER BY a;"] False
         check SQLite ["SELECT GROUP_CONCAT(+TRUE) FROM t;"] True
         check DuckDB ["SELECT FIRST(a),LAST(a),ARRAY_AGG(a ORDER BY g),ARG_MAX(a,g) FROM t;"] True
+        check DuckDB ["SELECT ARG_MAX_NULLS_LAST(a,g),ARG_MIN_NULLS_LAST(a,g) FROM t;"] True
+        check DuckDB ["SELECT APPROX_TOP_K(a,1) FROM t;"] True
+        check DuckDB ["SELECT RESERVOIR_QUANTILE(a,0.5,2) FROM t;"] True
+        check DuckDB ["SELECT APPROX_TOP_K(42,1),RESERVOIR_QUANTILE(42,0.5,2),COUNT(a) FROM t;"] False
+        check
+            DuckDB
+            ["SELECT APPROX_TOP_K(42,1) OVER(),RESERVOIR_QUANTILE(42,0.5,2) OVER(),COUNT(a) OVER() FROM t;"]
+            False
+        check
+            DuckDB
+            [ "SELECT a,APPROX_TOP_K(42,1) OVER(ORDER BY g ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY a;"
+            ]
+            True
         check DuckDB ["SELECT LIST_VALUE(a) FROM t ORDER BY a;"] False
     , testCase "DuckDB match selection and RETURNING preserve their input orders" $ do
         let setup =

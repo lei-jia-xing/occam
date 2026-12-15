@@ -205,7 +205,8 @@ hasInputOrderObservingCall ctx windows = go
                     -- Even compensated accumulation can hit an
                     -- intermediate overflow or round differently.
                     arithmetic = varyingArguments && fn `elem` arithmeticAggregates
-                    readsSequence = (fn `elem` sequenceAggregates && (over || varyingArguments)) || arithmetic
+                    selectsInOrder = dialect == DuckDB && varyingArguments && fn `elem` duckOrderedSelections
+                    readsSequence = (fn `elem` sequenceAggregates && (over || varyingArguments)) || selectsInOrder || arithmetic
                     collatedExtremum = fn `elem` ["min", "max"] && maybe False observesCollatedValue (singleExpressionArgument call)
                  in (over && fn `elem` positionalWindows && isWindowBuiltin dialect Nothing part)
                         || ( isAggregateBuiltin dialect Nothing part
@@ -251,6 +252,8 @@ hasInputOrderObservingCall ctx windows = go
                 ]
             _ -> []
         positionalWindows = ["first_value", "lag", "last_value", "lead", "nth_value", "ntile", "row_number"]
+        duckOrderedSelections =
+            ["approx_top_k", "arg_max_nulls_last", "arg_min_nulls_last", "reservoir_quantile"]
         sequenceAggregates =
             [ "any_value"
             , "arbitrary"
