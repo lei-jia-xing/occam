@@ -452,7 +452,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   release before a parent's catalog-replacing alteration: DROP COLUMN,
   type or nullability changes, key additions, additions of a NOT NULL
   column, and column or table renames. Even a non-key parent column can
-  be blocked by that child. Plain column additions and default changes
+  be blocked by that child. Preserve the rejection when a live external
+  child is already bound to this parent; do not infer it from unresolved
+  names or a self-reference. Plain column additions and default changes
   do not require this release.
   A known live standalone index also prevents DuckDB from dropping an
   existing column on its actual owner, even when the index only

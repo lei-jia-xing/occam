@@ -81,6 +81,7 @@ import Occam.Dependency.Query (
     detachedKeyDeps,
     domainStateAllDeps,
     duckDBForeignKeyReleaseDeps,
+    duckDBHasBoundForeignKeyChild,
     duckDBIndexReleaseDeps,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
@@ -395,6 +396,10 @@ duckColumnAlterFailure session catalog key changes
     , Just _ <- relDefinition owner
     , relKind owner == TableRelation =
         case changes of
+            [change]
+                | duckDBForeignKeyReplacement owner change
+                , duckDBHasBoundForeignKeyChild session catalog key ->
+                    Just "DuckDB cannot replace a table with a live foreign-key child"
             [DropColumn column _]
                 | Set.member column (relColumns owner)
                 , hasIndex owner ->
@@ -791,6 +796,13 @@ duckDBCatalogReplacingAlter columnExists = \case
 needsIndexRelease :: AlterChange -> Bool
 needsIndexRelease = duckDBCatalogReplacingAlter (const True)
 
+-- A conditional NOT NULL addition is rejected before replacement.
+duckDBForeignKeyReplacement :: RelationState -> AlterChange -> Bool
+duckDBForeignKeyReplacement _ (AddColumn addition)
+    | columnAdditionIfNotExists addition = False
+duckDBForeignKeyReplacement relation change =
+    duckDBCatalogReplacingAlter (flip Set.member (relColumns relation)) change
+
 -- | Process @ALTER TABLE ... ATTACH PARTITION@.
 processAttachPartition :: StatementId -> PartitionLink -> State Eval ()
 processAttachPartition sid link = attachDetachPartition sid link True
@@ -1112,18 +1124,13 @@ keyReleaseDeps ::
     SessionState -> Catalog -> RelationKey -> RelationState -> [AlterChange] -> Set StatementId
 keyReleaseDeps session catalog key relation changes
     | Just DuckDBMain <- sessDefaultRelationSchema session
-    , any needsForeignKeyRelease changes =
+    , any (duckDBForeignKeyReplacement relation) changes =
         duckDBForeignKeyReleaseDeps session relation
     | Just PostgreSQLPublic <- sessDefaultRelationSchema session
     , not (Map.null (relDetachedForeignKeys relation)) =
         foldMap affected changes
     | otherwise = Set.empty
     where
-        -- Conditional NOT NULL additions are rejected before replacement.
-        needsForeignKeyRelease (AddColumn addition)
-            | columnAdditionIfNotExists addition = False
-        needsForeignKeyRelease change =
-            duckDBCatalogReplacingAlter (flip Set.member (relColumns relation)) change
         columnDeps column = detachedKeyDeps relation (Set.member column)
         affected (DropColumn column False) = columnDeps column
         affected (AlterColumn column _ _ _ (ReplaceColumnType _ _)) = columnDeps column

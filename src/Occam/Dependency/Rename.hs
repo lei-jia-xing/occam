@@ -56,6 +56,7 @@ import Occam.Dependency.Drop (markViewSourceRelease)
 import Occam.Dependency.Query (
     childrenOf,
     duckDBForeignKeyReleaseDeps,
+    duckDBHasBoundForeignKeyChild,
     duckDBIndexReleaseDeps,
     foreignKeyParentKeys,
     reachableRelations,
@@ -215,6 +216,9 @@ processRename sid eval (RenameColumnOp table from to only) =
                 problem
                     | Just SQLiteMain <- sessDefaultRelationSchema session =
                         sqliteColumnRenameFailure relation from to
+                    | Set.member from (relColumns relation)
+                    , duckDBHasBoundForeignKeyChild session currentCatalog key =
+                        Just "DuckDB cannot rename a column while the table has a live foreign-key child"
                     | uncertain = Just "blocked or unresolved PostgreSQL inherited column rename"
                     | otherwise = Nothing
              in case problem of
@@ -333,6 +337,8 @@ renameRelationWith sid resolveFn eval from to placement =
                     | Just SQLiteMain <- sessDefaultRelationSchema session
                     , Just ViewRelation <- definedRelationKind currentCatalog oldKey =
                         Just "SQLite cannot rename a view with ALTER TABLE"
+                    | duckDBHasBoundForeignKeyChild session currentCatalog oldKey =
+                        Just "DuckDB cannot rename a table with a live foreign-key child"
                     | blocked relation oldKey newKey =
                         Just "cross-database move of a view or table with triggers"
                     | otherwise = Nothing
