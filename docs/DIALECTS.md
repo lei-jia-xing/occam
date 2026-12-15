@@ -550,6 +550,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   column alterations on an explicitly released DuckDB table also
   preserve the missing-table error. The statement-level ALTER TABLE
   IF EXISTS skips that check; an optional column action does not.
+  DuckDB CREATE INDEX uses the same exact release proof for its owner.
   DuckDB COMMENT ON table, view, column or type preserves a
   missing-target error using that same exact released slot proof.
   A DuckDB foreign key to a known table in a different schema or
