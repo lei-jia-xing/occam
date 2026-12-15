@@ -43,6 +43,7 @@ mysqlFamilyGrammar =
             (gramIndex defaultBaseGrammar)
                 { idxFulltext = Native
                 , idxUsingMethod = Native
+                , idxUsingOutsideOwner = Native
                 , idxPrefixLength = Native
                 }
         , gramObjects =

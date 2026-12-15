@@ -4991,6 +4991,19 @@ grammarGapTests =
                 _ <- parseSingleChecked postgresqlProfile "CREATE INDEX i ON main.t(k DESC NULLS FIRST)"
                 _ <- parseSingleChecked duckdbProfile "CREATE INDEX i ON memory.main.t(k)"
                 pure ()
+        , testCase "DuckDB CREATE INDEX uses an unqualified name and places USING after the owner" $ do
+            assertRejected duckdbProfile "CREATE INDEX main.i ON t(k)"
+            assertRejected duckdbProfile "CREATE UNIQUE INDEX memory.main.i ON t(k)"
+            assertRejected duckdbProfile "CREATE OR REPLACE INDEX i USING ART ON t(k)"
+            assertRejected duckdbProfile "CREATE INDEX i ON t(k) USING ART"
+            _ <-
+                parseSingleChecked
+                    duckdbProfile
+                    "CREATE UNIQUE INDEX \"main.i\" ON memory.main.t USING ART(k DESC NULLS FIRST)"
+            _ <- parseSingleChecked sqliteProfile "CREATE INDEX main.i ON t(k)"
+            _ <- parseSingleChecked mysqlProfile "CREATE INDEX i USING BTREE ON t(k)"
+            _ <- parseSingleChecked mysqlProfile "CREATE INDEX i ON t(k) USING BTREE"
+            pure ()
         , testCase "PostgreSQL CREATE AGGREGATE and CREATE INDEX function call vs MySQL prefix" $ do
             agg <-
                 parseSingleChecked postgresqlProfile "CREATE AGGREGATE count(int) (SFUNC = int4pl, STYPE = int)"

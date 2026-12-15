@@ -40,6 +40,7 @@ postgresqlGrammar =
             (gramIndex defaultBaseGrammar)
                 { idxUnnamed = Native
                 , idxUsingMethod = Native
+                , idxUsingOutsideOwner = Native
                 , idxInclude = Native
                 , idxNullsNotDistinct = Native
                 , idxWherePredicate = Native
