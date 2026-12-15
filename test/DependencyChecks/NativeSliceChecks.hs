@@ -800,6 +800,39 @@ duckdbNativeSliceChecks =
                 assertBool "keep the rollback opener and alias" $
                     all (flip Set.member retained . StatementId) [3, 5]
                 checkDuckDBError "no transaction is active" (render (Set.delete (StatementId 3) retained))
+        , testCase "DuckDB START and START WORK share BEGIN boundaries and read-only checks" $ do
+            let setup = ["CREATE TABLE start(k INT);", "INSERT INTO start VALUES(7);", "CREATE TABLE noise(x INT);"]
+            forM_ ["START;", "START WORK;", "START READ WRITE;", "START WORK READ WRITE;"] $ \opener -> do
+                let input = setup ++ [opener, "UPDATE start SET k=99;", "ABORT;", "SELECT k FROM start;"]
+                checkNativeSlice DuckDB input "SELECT 7::INTEGER AS k;" [3, 5] []
+                (kept, _) <- nativeSlice DuckDB input
+                assertBool "keep the opener and rollback" $
+                    all (flip Set.member kept . StatementId) [4, 6]
+            let rejected =
+                    [ "DELETE FROM start WHERE FALSE;"
+                    , "CREATE VIEW v AS SELECT 1;"
+                    , "CREATE SEQUENCE s;"
+                    , "CREATE TYPE mood AS ENUM ('ok');"
+                    , "DROP SCHEMA IF EXISTS absent;"
+                    , "COMMENT ON TABLE start IS NULL;"
+                    ]
+            forM_ ["START READ ONLY;", "START WORK READ ONLY;"] $ \opener -> do
+                forM_ rejected $ \command -> do
+                    let input = setup ++ [opener, command, "SELECT 42;"]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError "transaction is launched in read-only mode" (BSC.unlines input)
+                    checkDuckDBError "transaction is launched in read-only mode" (replay kept)
+                checkNativeSlice
+                    DuckDB
+                    (setup ++ [opener, "CREATE TEMP TABLE unused(k INT);", "SELECT 42;"])
+                    "SELECT 42;"
+                    [3, 5]
+                    []
+            forM_ ["START;", "START WORK;"] $ \opener -> do
+                let input = setup ++ ["BEGIN;", opener, "ABORT;", "SELECT 42;"]
+                (kept, replay) <- nativeSlice DuckDB input
+                checkDuckDBError "cannot start a transaction within a transaction" (BSC.unlines input)
+                checkDuckDBError "cannot start a transaction within a transaction" (replay kept)
         , testCase "DuckDB read-only transactions preserve rejected permanent but not temporary writes" $ do
             let declarations =
                     [ "CREATE TABLE p(k INT PRIMARY KEY);"

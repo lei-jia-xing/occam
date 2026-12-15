@@ -487,8 +487,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   inline key does not prove this table-level dependency. An index dropped
   in the current uncommitted transaction can still cause a storage-level
   error; this rule does not model that case.
-- **DuckDB transaction boundaries**: a selected BEGIN or START TRANSACTION
-  keeps the latest preceding explicit close. A close then keeps its own
+- **DuckDB transaction boundaries**: BEGIN and START both accept an
+  optional WORK or TRANSACTION suffix before the READ ONLY/WRITE mode.
+  A selected opener keeps the latest preceding explicit close. A close keeps its own
   opener. This prevents nesting when independently selected writes need
   two transaction openers, even if the last block is still open. The
   chain retains control statements, not unrelated bodies or later blocks;

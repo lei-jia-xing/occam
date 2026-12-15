@@ -546,29 +546,13 @@ parseTransaction = withLocated $ evalContT do
         beginStyle <- asksGrammar (txBeginStyle . gramTx)
         allowBeginModes <- asksGrammar (txBeginModes . gramTx)
         modeStyle <- asksGrammar (txModes . gramTx)
-        modes <- case beginStyle of
-            TxBeginSqliteLocks -> do
-                mode <- matchAnyWordCI ["DEFERRED", "IMMEDIATE", "EXCLUSIVE"]
-                _ <- matchWordCI "TRANSACTION"
-                pure (maybeToList (TransactionBeginLock . asciiUpperBS . snd <$> mode))
-            TxBeginPgModes -> do
-                _ <- matchAnyWordCI ["WORK", "TRANSACTION"]
-                parseTransactionModes TxModePg
-            TxBeginStandard -> do
-                _ <- matchAnyWordCI ["WORK", "TRANSACTION"]
-                if allowBeginModes then parseTransactionModes modeStyle else pure []
-            TxBeginWorkOnly -> do
-                _ <- matchWordCI "WORK"
-                if allowBeginModes then parseTransactionModes modeStyle else pure []
-            TxBeginRequireTransaction -> do
-                _ <- expectWordCI "TRANSACTION"
-                if allowBeginModes then parseTransactionModes modeStyle else pure []
+        modes <- parseTransactionOpener beginStyle (if allowBeginModes then modeStyle else TxModeNone)
         pure (TransactionStmt TransactionBegin Nothing modes noTransactionCompletion)
     onWordTok "START" \tok -> do
         _ <- requireSupport (txStart . gramTx) (locSpan tok) "START TRANSACTION"
-        _ <- expectWordCI "TRANSACTION"
+        style <- asksGrammar (txStartStyle . gramTx)
         modeStyle <- asksGrammar (txModes . gramTx)
-        modes <- parseTransactionModes modeStyle
+        modes <- parseTransactionOpener style modeStyle
         pure (TransactionStmt TransactionStart Nothing modes noTransactionCompletion)
     onWord "COMMIT" do
         parseCommitRollbackSuffix
@@ -603,6 +587,23 @@ parseTransaction = withLocated $ evalContT do
         namePart <- parseNamePart
         pure (TransactionStmt TransactionReleaseSavepoint (Just namePart) [] noTransactionCompletion)
     lift (unexpectedHere "expected a transaction command")
+
+-- BEGIN and START may differ in their allowed opener spellings, not
+-- in how the selected dialect parses the following modes.
+parseTransactionOpener :: TxBeginStyle -> TxModeStyle -> P [TransactionMode]
+parseTransactionOpener style modeStyle = case style of
+    TxBeginSqliteLocks -> do
+        mode <- matchAnyWordCI ["DEFERRED", "IMMEDIATE", "EXCLUSIVE"]
+        _ <- matchWordCI "TRANSACTION"
+        pure (maybeToList (TransactionBeginLock . asciiUpperBS . snd <$> mode))
+    TxBeginPgModes ->
+        matchAnyWordCI ["WORK", "TRANSACTION"] *> parseTransactionModes TxModePg
+    TxBeginStandard ->
+        matchAnyWordCI ["WORK", "TRANSACTION"] *> parseTransactionModes modeStyle
+    TxBeginWorkOnly ->
+        matchWordCI "WORK" *> parseTransactionModes modeStyle
+    TxBeginRequireTransaction ->
+        expectWordCI "TRANSACTION" *> parseTransactionModes modeStyle
 
 requireSavepointSupport :: ByteSpan -> P ()
 requireSavepointSupport sp =
