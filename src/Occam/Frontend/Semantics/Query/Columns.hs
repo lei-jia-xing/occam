@@ -323,6 +323,12 @@ unwrapBareResultBody (L _ (AST.QueryBodyParen (L _ inner)))
     | bareResultQueryTail inner = unwrapBareResultBody (AST.queryBody inner)
 unwrapBareResultBody body = body
 
+data CompoundArmNames
+    = SelectArmNames !(Maybe [Core.Ident])
+    | ValuesArmNames !ValuesTupleExtent
+
+data ValuesTupleExtent = OneTuple | ManyTuples
+
 {- | A sorted positional compound can choose among peers inside an input
 arm. Only report inputs whose projected slots can be inspected. Other arms
 can still have opaque scalars or single-result aggregates; that blocks
@@ -336,10 +342,34 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
     firstKnown : remainingKnown <- pure (mapMaybe armSlots arms)
     let width = length firstKnown
     guard (width > 0 && all ((== width) . length) remainingKnown && not (null keys))
-    let names = fromMaybe [] $ do
-            cols <- firstNames
+    let selectNames maybeColumns = do
+            cols <- maybeColumns
             guard (length cols == width && Set.size (Set.fromList cols) == width)
             pure (zip cols [1 ..])
+        names = fromMaybe [] namesProof
+        namesProof = case firstNames of
+            SelectArmNames columns -> selectNames columns
+            -- Scoped to standalone result sequences. A page already
+            -- retains unresolved peer moves; binding the name here would
+            -- otherwise turn a declared, unknown collation into proof
+            -- that a complete page key is binary.
+            ValuesArmNames extent -> case (observation, arms) of
+                (ResultSequence, [_, (_, SelectArmNames columns, _)]) -> do
+                    namedRight <- selectNames columns
+                    let generated prefix start =
+                            zip [Core.Ident (prefix <> T.pack (show n)) | n <- [start .. start + width - 1]] [1 ..]
+                    pure $ case (ctxDialect ctx, extent) of
+                        -- DuckDB binds its VALUES colN names first.
+                        (DuckDB, _) -> generated "col" 0 ++ namedRight
+                        -- SQLite multi-tuple VALUES may bind columnN on
+                        -- the left instead of the right alias. Either
+                        -- interpretation must identify the same slot
+                        -- before the name can prove coverage.
+                        (SQLite, ManyTuples) ->
+                            let possibleLeft = generated "column" 1
+                             in [(name, pos) | (name, pos) <- namedRight, maybe True (== pos) (lookup name possibleLeft)]
+                        _ -> namedRight
+                _ -> Nothing
         position expr =
             case simpleProjectionOrdinal (ctxDialect ctx) expr of
                 Just pos -> Just pos
@@ -357,7 +387,7 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
         positions = map fst (filter suitable (mapMaybe sortKey keys))
         covered slots =
             Set.fromList [pos | pos <- positions, Just (SortSlot (ColumnProjection _) _) <- [lookup pos slots]]
-    guard (knownResultSortAliases observation ctx (not (null names)) keys)
+    guard (knownResultSortAliases observation ctx (isJust namesProof) keys)
     pure
         [ sp
         | (Just sp, _, Just projection) <- arms
@@ -376,7 +406,10 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
         collect _ (L _ (AST.QueryBodyValues rows))
             | ctxDialect ctx `elem` [SQLite, DuckDB] = do
                 layout <- valuesComparisonSlots ctx rows
-                pure [(Nothing, Nothing, Just layout)]
+                let extent = case rows of
+                        [_] -> OneTuple
+                        _ -> ManyTuples
+                pure [(Nothing, ValuesArmNames extent, Just layout)]
         collect observes (L _ (AST.QueryBodySelect sc)) = arm observes sc
         collect observes (L _ (AST.QueryBodyFrom sc))
             | ctxDialect ctx == DuckDB = arm observes sc
@@ -400,7 +433,7 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
                 _ -> Nothing
             let layout = sortSlots ctx (locValue <$> source) sc []
                 names = layout >> selectOutputColumns ctx sc
-            pure [(if observes then locSpan <$> source else Nothing, names, layout)]
+            pure [(if observes then locSpan <$> source else Nothing, SelectArmNames names, layout)]
 orderedSetInputs _ _ _ _ = []
 
 {- | A written positive projection position, not a folded constant.
