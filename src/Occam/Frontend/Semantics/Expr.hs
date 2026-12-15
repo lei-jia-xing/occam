@@ -102,6 +102,19 @@ singleExpressionArgument call = case (AST.functionParamArgs call, AST.functionAr
     ([], [L _ (AST.FunctionArgExpr (L _ value))]) -> Just value
     _ -> Nothing
 
+firstOfTwoExpressionArguments :: AST.FunctionCall -> Maybe AST.Expr
+firstOfTwoExpressionArguments call = case (AST.functionParamArgs call, AST.functionArgs call) of
+    ([], [L _ (AST.FunctionArgExpr (L _ value)), L _ (AST.FunctionArgExpr _)]) -> Just value
+    _ -> Nothing
+
+-- DuckDB's two-argument MIN/MAX still compares the first argument and
+-- returns its actual values. SQLite's multiargument form is scalar.
+extremumValueArgument :: SQLDialect -> AST.FunctionCall -> Maybe AST.Expr
+extremumValueArgument dialect call
+    | Just value <- singleExpressionArgument call = Just value
+    | dialect == DuckDB = firstOfTwoExpressionArguments call
+    | otherwise = Nothing
+
 {- | The written outer comparator and the value it compares. Parentheses
 and inner COLLATE annotations do not change that raw value.
 -}
@@ -208,17 +221,15 @@ localRepresentativeArguments ctx expr = go expr []
             , ctxPureTableEnabled ctx
             , isAggregateBuiltin dialect Nothing (AST.namePartQuoted name, unquoteNamePart name) =
                 case Core.identText (canonicalIdent ctx IdentOther name) of
-                    "min" -> singleExpressionArgument call
-                    "max" -> singleExpressionArgument call
+                    "min" -> extremumValueArgument dialect call
+                    "max" -> extremumValueArgument dialect call
                     f
                         | dialect == DuckDB
                         , f `elem` ["median", "histogram"] ->
                             singleExpressionArgument call
                         | dialect == DuckDB
-                        , f `elem` ["quantile", "quantile_disc", "quantile_cont"]
-                        , ([], [L _ (AST.FunctionArgExpr (L _ value)), L _ (AST.FunctionArgExpr _)]) <-
-                            (AST.functionParamArgs call, AST.functionArgs call) ->
-                            Just value
+                        , f `elem` ["quantile", "quantile_disc", "quantile_cont"] ->
+                            firstOfTwoExpressionArguments call
                     _ -> Nothing
         argument _ = Nothing
 
@@ -333,7 +344,8 @@ hasInputOrderObservingCall ctx windows = go
                                     || (distributionInputVaries && windowCanAccumulate window)
                                )
                     readsSequence = (fn `elem` sequenceAggregates && (over || varyingArguments)) || selectsInOrder || arithmetic
-                    collatedExtremum = fn `elem` ["min", "max"] && maybe False observesCollatedValue (singleExpressionArgument call)
+                    collatedExtremum =
+                        fn `elem` ["min", "max"] && maybe False observesCollatedValue (extremumValueArgument dialect call)
                  in ( over
                         && (fn `elem` positionalWindows || interpolatesByPosition)
                         && isWindowBuiltin dialect Nothing part

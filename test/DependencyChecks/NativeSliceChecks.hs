@@ -460,6 +460,24 @@ duckdbNativeSliceChecks =
                         (BSC.unlines (setup ++ [move] ++ queries))
                         [4]
                         [(3, BSC.unlines (setup ++ queries))]
+        , testCase "DuckDB bounded MIN and MAX retain the representation of tied values" $ do
+            let move = "UPDATE t SET k=20 WHERE k=1;"
+            forM_
+                [ ["SELECT CAST(MIN(a,1) AS VARCHAR) AS q FROM t;"]
+                , ["SELECT CAST(MAX(a,2) OVER () AS VARCHAR) AS q FROM t ORDER BY q;"]
+                ,
+                    [ "CREATE VIEW v AS SELECT MIN(a,1) AS n FROM t HAVING CAST(n AS VARCHAR) = '[-0.0]';"
+                    , "SELECT EXISTS(SELECT 1 FROM v) AS q;"
+                    ]
+                ]
+                (checkStoredPeerTailByExecution DuckDB "FLOAT" "'0.0'" "'-0.0'" move)
+            checkStoredPeerTailByExecution
+                DuckDB
+                "VARCHAR"
+                "'a'"
+                "'A'"
+                move
+                ["SELECT CAST(MIN(a COLLATE NOCASE,1) AS VARCHAR) AS q FROM t;"]
         , testCase "DuckDB FILL interpolation observes ties beyond the current-row frame" $
             forM_
                 [ ["SELECT id,FILL(a) OVER (ORDER BY x) AS n FROM t;"]

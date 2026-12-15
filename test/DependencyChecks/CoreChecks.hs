@@ -514,6 +514,22 @@ checks =
             True
         duck " FLOAT" ["CREATE VIEW v AS SELECT MEDIAN(a) AS n FROM t;", countView] False
         duck " FLOAT" ["SELECT COUNT(a) FROM t;"] False
+        forM_
+            [ "SELECT CAST(MIN(a,1) AS VARCHAR) FROM t;"
+            , "SELECT CAST(MAX(a,2) OVER () AS VARCHAR) FROM t;"
+            , "PIVOT t ON g USING MIN(a,1) GROUP BY m;"
+            ]
+            \query -> do
+                duck " FLOAT" [query] True
+                duck " INT" [query] False
+        duck
+            " FLOAT"
+            ["CREATE VIEW v AS SELECT MIN(a,1) AS n FROM t HAVING CAST(n AS VARCHAR) = '[-0.0]';", existsView]
+            True
+        duck " FLOAT" ["CREATE VIEW v AS SELECT MIN(a,1) AS n FROM t;", countView] False
+        duck " VARCHAR" ["SELECT CAST(MIN(a COLLATE NOCASE,1) AS VARCHAR) FROM t;"] True
+        duck " VARCHAR" ["SELECT CAST(MIN(a COLLATE \"C\",1) AS VARCHAR) FROM t;"] False
+        sqlite " BLOB" ["SELECT MIN(a,2) FROM t;"] False
     , testCase "View row counts and existence retain order read by predicates and bound aliases" $ do
         let check dialect move aliasColumn query consumer retain = do
                 let stmts =

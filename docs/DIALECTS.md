@@ -65,8 +65,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   DISTINCT, a projected grouping key, or single-argument MIN/MAX can still
   observe which source row supplied the value. This includes the value of
   a MIN/MAX window, not SQLite's separate bare-column rule. DuckDB's
-  exact quantiles, MEDIAN, and one-argument HISTOGRAM can likewise expose
-  a raw field's selected representation; explicitly binned histogram
+  bounded MIN/MAX(value, n), exact quantiles, MEDIAN, and one-argument
+  HISTOGRAM can likewise expose a raw field's selected representation.
+  SQLite's multiargument MIN/MAX remains scalar. Explicitly binned histogram
   keys are not inferred from the observed field. Set operations can
   do the same: deduplicating UNION can return either arm's value, while
   INTERSECT and EXCEPT return left-side values, including their DuckDB ALL forms.
@@ -134,9 +135,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **Explicit text collations and representative values**: a non-binary
   comparison can tie raw values that differ in the result. Such a simple
   collated sort key does not by itself cover the projected value, and an
-  explicitly collated one-argument MIN/MAX can expose the chosen raw
-  representative. A sort alias or position inherits the written
-  projection collation unless the sort key overrides it. A bare key
+  explicitly collated MIN/MAX can expose the chosen raw representative:
+  one argument in SQLite, or one or two in DuckDB. A sort alias or
+  position inherits the written projection collation unless the sort
+  key overrides it. A bare key
   is not assumed to name the source when the output name is unknown.
   Ordinary DISTINCT can also expose one raw spelling of
   an explicitly collated column, even when ORDER BY sorts the result.
