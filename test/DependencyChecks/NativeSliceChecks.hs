@@ -112,6 +112,26 @@ nativeSliceChecks =
                 "SELECT 42 AS answer;"
                 [1]
                 [(5, "SELECT 0 AS answer WHERE 0;")]
+        , testCase "SQLite ALTER TABLE keeps the native error after a qualified source is dropped" $
+            forM_
+                [ ("CREATE TABLE t(a INT,b INT);", "main.t")
+                , ("CREATE TEMP TABLE t(a INT,b INT);", "temp.t")
+                ]
+                \(create, target) ->
+                    forM_
+                        ["ADD COLUMN c INT", "DROP COLUMN b", "RENAME COLUMN a TO c", "RENAME TO moved"]
+                        \change -> do
+                            let input =
+                                    [ create
+                                    , "DROP TABLE " <> target <> ";"
+                                    , "ALTER TABLE " <> target <> " " <> change <> ";"
+                                    , "SELECT 42;"
+                                    ]
+                                diagnostic = "no such table"
+                            (retained, render) <- nativeSlice SQLite input
+                            assertBool "retain the rejected statement" (Set.member (StatementId 3) retained)
+                            checkSQLiteError diagnostic (BSC.unlines input)
+                            checkSQLiteError diagnostic (render retained)
         , testCase "SQLite preserves the tied payload in an ordered UNION ALL page" $
             checkTiedUnionPage
                 SQLite
