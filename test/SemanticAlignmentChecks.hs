@@ -74,7 +74,6 @@ import Occam.Dependency (
  )
 import Occam.Facts (ParserEdit (..), StatementFacts (..), StatementUnit (..))
 import Occam.Frontend.Pipeline (parseFrontend)
-import Occam.Oracle.DuckDB (executeDuckDBCandidate)
 import Occam.Oracle.Sqlite (executeSqliteCandidate)
 import Occam.Parser (
     ParseOptions (..),
@@ -88,6 +87,7 @@ import Occam.Parser (
 import Occam.Slicer (backwardSliceFast)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
+import TestSupport (executeDuckDBFixture)
 
 tests :: TestTree
 tests =
@@ -2127,7 +2127,7 @@ execSqliteOrFail sql = do
 
 execDuckOrFail :: ByteString -> IO [[Value]]
 execDuckOrFail sql = do
-    res <- executeDuckDBCandidate sql
+    res <- executeDuckDBFixture sql
     case res of
         Left err -> assertFailure ("DuckDB execution failed: " <> show err <> "\nSQL:\n" <> BSC.unpack sql)
         Right rows -> pure rows
@@ -4575,7 +4575,7 @@ duckdbSemanticTests =
             let plain = prefix <> "INSERT INTO u VALUES(42,3); SELECT p FROM u;"
             (_, _, _, plainCut) <- parseAndSlice DuckDB plain 7
             forM_ [plain, plainCut] $
-                executeDuckDBCandidate >=> \case
+                executeDuckDBFixture >=> \case
                     Left err -> assertBool (show err) ("Duplicate key" `T.isInfixOf` err)
                     Right rows -> assertFailure ("duplicate unexpectedly accepted: " <> show rows)
         , testCase "DuckDB INSERT OR keeps the key update and omitted stored values" $
@@ -4616,7 +4616,7 @@ duckdbSemanticTests =
                 , "SELECT * FROM range(1) INTO dst;"
                 , "FROM range(1) SELECT 1 INTO dst;"
                 ]
-                ( executeDuckDBCandidate >=> \case
+                ( executeDuckDBFixture >=> \case
                     Left err ->
                         assertBool (show err) ("Parser Error" `T.isInfixOf` err && "INTO" `T.isInfixOf` err)
                     Right rows -> assertFailure ("unexpected native SELECT INTO result: " <> show rows)
@@ -4637,11 +4637,11 @@ duckdbSemanticTests =
         , testCase "DuckDB lambda keyword form binds while legacy arrow form is disabled by default" $ do
             let sql = "SELECT list_transform([1, 2], lambda x, i: x + i) = [2, 4];"
             assertEqual "lambda binds list item and index" [[Bool True]] =<< execDuckOrFail sql
-            executeDuckDBCandidate "SELECT list_transform([1, 2], x -> x + 1);" >>= \case
+            executeDuckDBFixture "SELECT list_transform([1, 2], x -> x + 1);" >>= \case
                 Left err -> assertBool (show err) ("lambda arrow" `T.isInfixOf` err)
                 Right rows -> assertFailure ("unexpected legacy lambda result: " <> show rows)
         , testCase "DuckDB temporary schemas parse but are rejected before catalog mutation" $ do
-            executeDuckDBCandidate "CREATE TEMP SCHEMA s_new;" >>= \case
+            executeDuckDBFixture "CREATE TEMP SCHEMA s_new;" >>= \case
                 Left err ->
                     assertBool (show err) ("Binder Error" `T.isInfixOf` err && "Temporary schemas" `T.isInfixOf` err)
                 Right rows -> assertFailure ("unexpected temporary schema: " <> show rows)
@@ -4650,7 +4650,7 @@ duckdbSemanticTests =
                 definition = "CREATE OR REPLACE INDEX ix ON t(b); "
             assertEqual "fresh index exists" [[String "ix"]]
                 =<< execDuckOrFail (prefix <> definition <> "SELECT index_name FROM duckdb_indexes();")
-            executeDuckDBCandidate (prefix <> "CREATE INDEX ix ON t(a); " <> definition) >>= \case
+            executeDuckDBFixture (prefix <> "CREATE INDEX ix ON t(a); " <> definition) >>= \case
                 Left err -> assertBool (show err) ("Catalog Error" `T.isInfixOf` err && "already exists" `T.isInfixOf` err)
                 Right rows -> assertFailure ("unexpected successful replacement: " <> show rows)
         , testCase "DuckDB OVERLAY positional and keyword arguments return the same value" $ do
@@ -4960,7 +4960,7 @@ duckdbSemanticTests =
             let expected = [[Number 1], [Number 2]]
             assertEqual "native original" expected =<< execDuckOrFail sql
             assertEqual "native slice" expected =<< execDuckOrFail sliceSql
-            executeDuckDBCandidate "SELECT 1 ORDER BY 1 FETCH NEXT ROW WITH TIES;" >>= \case
+            executeDuckDBFixture "SELECT 1 ORDER BY 1 FETCH NEXT ROW WITH TIES;" >>= \case
                 Left err -> assertBool (show err) ("at or near \"WITH\"" `T.isInfixOf` err)
                 Right rows -> assertFailure ("unexpected native WITH TIES result: " <> show rows)
         , testCase "DuckDB percentage LIMIT preserves reads in its operand and the live slice" $ do
