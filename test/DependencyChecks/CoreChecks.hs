@@ -433,6 +433,37 @@ checks =
             [ (SQLite, "UPDATE t SET rowid=20 WHERE k=1;", "UPDATE u SET rowid=20 WHERE k=1;")
             , (DuckDB, "UPDATE t SET k=20 WHERE k=1;", "UPDATE u SET k=20 WHERE k=1;")
             ]
+    , testCase "DuckDB ordered distinct set pages distinguish row suppliers from membership" $ do
+        let check dialect operator order expected = do
+                let move table =
+                        "UPDATE "
+                            <> table
+                            <> (if dialect == SQLite then " SET rowid=20" else " SET k=20")
+                            <> " WHERE k=1;"
+                    query = "SELECT g,a FROM t " <> operator <> " SELECT g,a FROM u ORDER BY " <> order <> " LIMIT 1;"
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT,spare INT);"
+                            , "CREATE TABLE u(k INT PRIMARY KEY,g INT,a TEXT,spare INT);"
+                            , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0);"
+                            , "INSERT INTO u VALUES(1,0,'a',0),(2,0,'A',0);"
+                            , move "t"
+                            , move "u"
+                            , "UPDATE t SET spare=10;"
+                            , query
+                            ]
+                let deps = backwardSlice (StatementId 8) graph
+                assertEqual (BSC.unpack query) expected (map ((`has` deps) . StatementId) [5, 6])
+                assertBool "unrelated payload remains removable" (not (has (StatementId 7) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        mapM_ (\op -> check DuckDB op "1" [True, True]) ["UNION", "UNION DISTINCT"]
+        mapM_
+            (\op -> check DuckDB op "1" [True, False])
+            ["INTERSECT", "INTERSECT DISTINCT", "EXCEPT", "EXCEPT DISTINCT"]
+        mapM_ (\op -> check DuckDB op "1,2" [False, False]) ["UNION", "INTERSECT", "EXCEPT"]
+        mapM_ (\op -> check DuckDB op "1" [False, False]) ["INTERSECT ALL", "EXCEPT ALL"]
+        mapM_ (\op -> check SQLite op "1" [False, False]) ["UNION", "INTERSECT", "EXCEPT"]
     , testCase "SQLite CTAS rowid allocation follows its unordered source" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

@@ -767,7 +767,7 @@ recordRowChoiceInputs ctx q =
         recordScanOrderInputs $
             if isNothing (AST.queryOrderBy q) || leavesPayload
                 then [locSpan (AST.queryBody q)]
-                else unionAllOrderInputs ctx (AST.queryBody q) (AST.queryOrderExpressions q)
+                else orderedSetInputs ctx (AST.queryBody q) (AST.queryOrderExpressions q)
     where
         observesOrder = case ctxDialect ctx of
             SQLite -> True

@@ -4,6 +4,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     clickHouseAllColumn,
     isMySqlUserVarSelectInto,
     isPlainTableRef,
+    orderedSetInputs,
     queryBodyOutputColumns,
     queryHasPositiveLimit,
     queryOutputColumns,
@@ -12,7 +13,6 @@ module Occam.Frontend.Semantics.Query.Columns (
     selectItemNonStarExpr,
     selectOutputColumns,
     simpleOrderLeavesPayload,
-    unionAllOrderInputs,
     simpleProjectionOrdinal,
     updateVisitorReads,
 ) where
@@ -213,13 +213,13 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
     where
         bareColumn expr = writtenSortColumn expr >>= bareSortName ctx
 
-{- | A sorted UNION ALL page can choose among peers inside an input arm.
+{- | A sorted compound page can choose among peers inside an input arm.
 Only pair fixed-width positional SELECTs. A complete sort by raw output
 positions still makes the scan order of an input unnecessary.
 -}
-unionAllOrderInputs :: AnalysisContext -> Located AST.QueryBody -> [Located AST.Expr] -> [ByteSpan]
-unionAllOrderInputs ctx body@(L _ (AST.QueryBodySet AST.SetUnion AST.SetAll _ _)) keys = fromMaybe [] $ do
-    arms@((_, firstNames, first) : _) <- collect body
+orderedSetInputs :: AnalysisContext -> Located AST.QueryBody -> [Located AST.Expr] -> [ByteSpan]
+orderedSetInputs ctx body@(L _ AST.QueryBodySet {}) keys = fromMaybe [] $ do
+    arms@((_, firstNames, first) : _) <- collect True body
     let width = length first
         armSlots (_, _, slots) = slots
     guard (width > 0 && all ((== width) . length . armSlots) arms && not (null keys))
@@ -249,20 +249,33 @@ unionAllOrderInputs ctx body@(L _ (AST.QueryBodySet AST.SetUnion AST.SetAll _ _)
             Set.fromList [pos | pos <- positions, Just (SortSlot (ColumnProjection _) _) <- [lookup pos slots]]
     pure [sp | (Just sp, _, slots) <- arms, any (uncoveredSortSlot (covered slots)) slots]
     where
-        collect (L _ (AST.QueryBodySet AST.SetUnion AST.SetAll left right)) =
-            (++) <$> collect left <*> collect right
-        collect (L sp (AST.QueryBodySelect sc)) = arm sp sc
-        collect (L sp (AST.QueryBodyFrom sc))
-            | ctxDialect ctx == DuckDB = arm sp sc
-        collect _ = Nothing
-        arm sp sc = do
+        collect observes (L _ (AST.QueryBodySet op quantifier left right))
+            | Just observesRight <- rightInputOrder op quantifier =
+                (++) <$> collect observes left <*> collect (observes && observesRight) right
+        collect observes (L sp (AST.QueryBodySelect sc)) = arm observes sp sc
+        collect observes (L sp (AST.QueryBodyFrom sc))
+            | ctxDialect ctx == DuckDB = arm observes sp sc
+        collect _ _ = Nothing
+
+        -- DuckDB's distinct INTERSECT and EXCEPT select left rows by
+        -- right-side membership; the right scan is not a row supplier.
+        rightInputOrder AST.SetUnion AST.SetAll = Just True
+        rightInputOrder AST.SetUnion _
+            | ctxDialect ctx == DuckDB = Just True
+        rightInputOrder op quantifier
+            | ctxDialect ctx == DuckDB
+            , quantifier /= AST.SetAll
+            , op `elem` [AST.SetIntersect, AST.SetExcept] =
+                Just False
+        rightInputOrder _ _ = Nothing
+        arm observes sp sc = do
             source <- case AST.selectFrom sc of
                 Nothing -> Just Nothing
                 Just (AST.FromClause [L _ src]) | null (AST.tableRefJoins src) -> Just (Just src)
                 _ -> Nothing
             slots <- sortSlots ctx source sc []
-            pure [(sp <$ source, selectOutputColumns ctx sc, slots)]
-unionAllOrderInputs _ _ _ = []
+            pure [(if observes then sp <$ source else Nothing, selectOutputColumns ctx sc, slots)]
+orderedSetInputs _ _ _ = []
 
 {- | A written positive projection position, not a folded constant.
 SQLite binds unary plus and positive hexadecimal integer spellings as
