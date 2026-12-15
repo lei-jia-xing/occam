@@ -41,6 +41,7 @@ module Occam.Dependency.State (
     setColumnStorageFeatures,
     columnsWithStorageFeature,
     sqliteDeclaredColumns,
+    duckDBDeclaredColumns,
     -- Session and transaction state
     SessionState (..),
     sessionFromInit,
