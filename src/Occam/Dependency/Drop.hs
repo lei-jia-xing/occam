@@ -54,6 +54,7 @@ import Occam.Core.Semantics (
     BarrierReason (UnknownDropBarrier),
     BarrierScope (GlobalScope),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
+    ObjectRef (..),
     ScopedBarrier (..),
  )
 import Occam.Core.Types (StatementId)
@@ -74,9 +75,9 @@ import Occam.Dependency.Query (
     detachedRelationDeps,
     domainStateAllDeps,
     domainStateDeps,
+    duckDBExactReleasedObjectStillVacant,
     duckDBExactReleasedRelationStillVacant,
     duckDBHasBoundForeignKeyChild,
-    duckDBReleaseSurvivesCatalogChanges,
     foreignKeyParentKeys,
     mayDisambiguateGeneratedName,
     ownedReleaseDeps,
@@ -247,40 +248,16 @@ alreadyReleasedRelation scan sid session catalog (DropRelation ref _)
     | otherwise = relationSlotJustDropped sid session catalog ref
 alreadyReleasedRelation _ _ _ _ _ = False
 
--- A bare name can fall through to another schema. A vacant exact
--- slot can use the same release proof as a missing DuckDB FK parent.
 alreadyReleasedDuckDBObject ::
     ScanState -> StatementId -> SessionState -> Catalog -> DropObject -> Bool
-alreadyReleasedDuckDBObject scan sid session catalog object
-    | sessDefaultRelationSchema session /= Just DuckDBMain = False
-    | otherwise =
-        case object of
-            DropType name
-                | explicitEmbeddedSlot name
-                , [key] <- resolveTypeKeys session catalog name ->
-                    vacant (Map.member key (catalogTypes catalog)) (OwnedType key)
-            DropSequence ref
-                | nameRefTemp ref || explicitEmbeddedSlot (nameRefName ref)
-                , [key] <- resolveSequenceKeys session catalog ref ->
-                    vacant (Map.member key (catalogSequences catalog)) (OwnedSequence key)
-            DropIndex ref@(NamedIndex name)
-                | explicitEmbeddedSlot name
-                , [key] <- resolveIndexKeys session catalog ref ->
-                    vacant (Map.member key (catalogIndexes catalog)) (OwnedIndex key)
-            DropSchema name@(Name [Ident "memory", _]) ->
-                let key = canonicalSchemaName session name
-                 in vacant (Map.member key (catalogSchemas catalog)) (OwnedSchema key)
-            _ -> False
+alreadyReleasedDuckDBObject scan sid session catalog object = case object of
+    DropType name -> vacant (ObjectType name)
+    DropSequence ref -> vacant (ObjectSequence ref)
+    DropIndex ref -> vacant (ObjectIndex ref)
+    DropSchema name -> vacant (ObjectSchema name)
+    _ -> False
     where
-        vacant occupied owner =
-            not occupied
-                && any
-                    (\released -> released < sid && duckDBReleaseSurvivesCatalogChanges scan released)
-                    (ownedReleaseDeps session catalog owner)
-        explicitEmbeddedSlot (Name parts) = case parts of
-            [Ident "memory", _, _] -> True
-            [Ident "temp", Ident "main", _] -> True
-            _ -> False
+        vacant = duckDBExactReleasedObjectStillVacant scan sid session catalog
 
 -- | Statement dependencies recorded by a definition and its last rollback.
 definitionDeps :: Maybe StatementId -> Maybe StatementId -> Set StatementId

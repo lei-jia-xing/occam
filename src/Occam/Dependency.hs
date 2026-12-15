@@ -339,7 +339,7 @@ processOp scan sid op =
         ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
         ReadTypeOp typeRef -> processReadType sid typeRef
-        CheckCatalogWriteOp target -> modify' (preserveCatalogWriteAccess target)
+        CheckCatalogWriteOp target -> modify' (preserveCatalogWriteAccess scan sid target)
         WriteDataOp write -> processDataWrite scan sid write
         PurgeMariaDBHistoryOp target cutoffReads -> modify' (processHistoryPurge scan target cutoffReads)
         WriteSequenceOp write -> processSequenceWrite sid write
