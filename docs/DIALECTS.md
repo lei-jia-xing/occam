@@ -109,7 +109,8 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   in DuckDB, the written right collation controls the comparison.
   A written left collation suffices here only when the right
   operand is a plain string literal; the bound collation of a
-  right-hand column is not inferred.
+  right-hand column is not inferred. Single DuckDB projections include
+  FROM-first SELECT and parentheses without CTEs, ordering or paging.
 - **Input history through CTEs**: when a read requires input history,
   follow the actual lexical CTE bindings to the query bodies visited in
   the same analysis. Preserve the conservative all-input fallback when a

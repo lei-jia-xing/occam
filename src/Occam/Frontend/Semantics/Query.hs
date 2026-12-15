@@ -952,9 +952,24 @@ selectScanOrderInputs ctx query =
         plainStringLiteral (AST.ExprLiteral (AST.Literal LitString _)) = True
         plainStringLiteral (AST.ExprParen (L _ inner)) = plainStringLiteral inner
         plainStringLiteral _ = False
-        singleSetProjection (L _ (AST.QueryBodySelect sc))
-            | [L _ item] <- AST.selectItems sc = selectItemNonStarExpr ctx item
-        singleSetProjection _ = Nothing
+        singleSetProjection (L _ body) = case body of
+            AST.QueryBodySelect sc -> singleOutput sc
+            AST.QueryBodyFrom sc
+                | dialect == DuckDB -> singleOutput sc
+            -- A bare wrapper does not introduce a new comparison or scan order.
+            AST.QueryBodyParen (L _ inner)
+                | dialect == DuckDB
+                , isNothing (AST.queryWith inner)
+                , isNothing (AST.queryOrderBy inner)
+                , isNothing (AST.queryLimit inner)
+                , isNothing (AST.queryOffset inner)
+                , isNothing (AST.queryFetch inner) ->
+                    singleSetProjection (AST.queryBody inner)
+            _ -> Nothing
+            where
+                singleOutput sc
+                    | [L _ item] <- AST.selectItems sc = selectItemNonStarExpr ctx item
+                    | otherwise = Nothing
         rawSetInput arm expr =
             [locSpan arm | isJust (rawColumnName (maybe expr (locValue . fst) (outerCollation expr)))]
         rawColumnName (AST.ExprColumn (L _ name)) = Just name
