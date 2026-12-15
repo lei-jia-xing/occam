@@ -53,6 +53,7 @@ import Occam.Core.Schema (
     ReadFact,
     RefreshOp,
     RenameOp,
+    RenameSourceRequirement,
     SchemaDef,
     SequenceDef,
     SequenceWrite,
@@ -234,7 +235,7 @@ data CatalogOp
     | AttachInheritOp !PartitionLink
     | DetachInheritOp !PartitionLink
     | DropCatalogOp !DropOp
-    | RenameOp !RenameOp
+    | RenameOp !RenameSourceRequirement !RenameOp
     | RefreshCatalogOp !RefreshOp
     deriving (Eq, Show)
 

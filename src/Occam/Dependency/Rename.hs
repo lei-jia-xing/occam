@@ -32,13 +32,14 @@ import Occam.Core.Schema (
     RelationKind (..),
     RenameOp (..),
     RenamePlacement (..),
+    RenameSourceRequirement (..),
     SourceColumn (..),
     ViewColumnLineage (..),
  )
 import Occam.Core.Semantics (
     BarrierReason (UnknownDDLBarrier),
     BarrierScope (GlobalScope),
-    DefaultRelationSchema (PostgreSQLPublic, SQLiteMain),
+    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
     TriggerBody (..),
     TriggerEffect (..),
@@ -149,25 +150,24 @@ renameConstraintChildColumns rename constraint =
 -- RENAME
 
 -- | Apply a 'RenameOp' (@RENAME TABLE@, @RENAME PERMANENT TABLE@, or @RENAME COLUMN@) to the catalog and graph.
-processRename :: ScanState -> StatementId -> Eval -> RenameOp -> Eval
-processRename scan sid eval operation
+processRename :: ScanState -> StatementId -> Eval -> RenameSourceRequirement -> RenameOp -> Eval
+processRename scan sid eval RequireRenameSource operation
+    | Just DuckDBMain <- sessDefaultRelationSchema session
+    , released =
+        missingSource "DuckDB ALTER TABLE names a released relation"
     | Just SQLiteMain <- sessDefaultRelationSchema session
-    , exactReleasedRelationStillVacant scan sid session (evalCatalog eval) source
-        || sqliteExactRelationSlotHasIndex session (evalCatalog eval) source =
-        addBarrier
-            ( ScopedBarrier
-                GlobalScope
-                UnknownDDLBarrier
-                (Just "SQLite ALTER TABLE names a known missing relation")
-            )
-            eval
+    , released || sqliteExactRelationSlotHasIndex session (evalCatalog eval) source =
+        missingSource "SQLite ALTER TABLE names a known missing relation"
     where
         session = evalSession eval
+        released = exactReleasedRelationStillVacant scan sid session (evalCatalog eval) source
+        missingSource message =
+            addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just message)) eval
         source = case operation of
             RenameRelation from _ _ -> from
             RenamePermanentRelation from _ _ -> from
             RenameColumnOp from _ _ _ -> from
-processRename _ sid eval (RenameRelation from to placement)
+processRename _ sid eval _ (RenameRelation from to placement)
     | Just old <- tableSequenceOwner session catalog from
     , Just state <- Map.lookup old (catalogSequences catalog) =
         let name = relationRenameDestination session placement (sequenceKeyTemp old) (sequenceKeyName old) to
@@ -186,9 +186,9 @@ processRename _ sid eval (RenameRelation from to placement)
     where
         session = evalSession eval
         catalog = evalCatalog eval
-processRename _ sid eval (RenamePermanentRelation from to placement) =
+processRename _ sid eval _ (RenamePermanentRelation from to placement) =
     renameRelationWith sid resolvePermanentRelationKeys eval from to placement
-processRename _ sid eval (RenameColumnOp table from to only) =
+processRename _ sid eval _ (RenameColumnOp table from to only) =
     mutateResolved stepKey eval keys
     where
         session = evalSession eval

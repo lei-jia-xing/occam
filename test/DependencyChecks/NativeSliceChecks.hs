@@ -1664,6 +1664,42 @@ duckdbNativeSliceChecks =
                 terminal
                 [4]
                 []
+        , testCase "DuckDB replay keeps required renames of released tables without fencing IF EXISTS" $ do
+            let terminal = "SELECT 42 AS k;"
+            forM_ [("", "memory.main."), ("TEMP ", "temp.main.")] $ \(prefix, scope) -> do
+                let target = scope <> "t"
+                    table = "CREATE " <> prefix <> "TABLE t(k INT);"
+                    dropTable = "DROP TABLE " <> target <> ";"
+                    rename condition action = "ALTER TABLE " <> condition <> target <> " " <> action
+                    cases =
+                        [ ("RENAME TO moved;", "SELECT k FROM " <> scope <> "moved;")
+                        , ("RENAME COLUMN k TO moved;", "SELECT moved AS k FROM " <> target <> ";")
+                        ]
+                forM_ cases $ \(action, readRenamed) -> do
+                    forM_ [[dropTable, "SELECT 1 WHERE false;"], ["BEGIN;", dropTable, "COMMIT;"]] $ \release -> do
+                        let input = table : release ++ [rename "" action, terminal]
+                        (kept, replay) <- nativeSlice DuckDB input
+                        checkDuckDBError "with name t does not exist" (BSC.unlines input)
+                        checkDuckDBError "with name t does not exist" (replay kept)
+                        checkNativeSlice
+                            DuckDB
+                            (table : release ++ [rename "IF EXISTS " action, terminal])
+                            terminal
+                            [length release + 2]
+                            []
+                    checkNativeSlice
+                        DuckDB
+                        [ table
+                        , "INSERT INTO " <> target <> " VALUES(7);"
+                        , "BEGIN;"
+                        , dropTable
+                        , "ROLLBACK;"
+                        , rename "IF EXISTS " action
+                        , readRenamed
+                        ]
+                        "SELECT 7 AS k;"
+                        []
+                        []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"

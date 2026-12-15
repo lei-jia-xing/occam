@@ -305,9 +305,9 @@ opRelations = \case
     AttachInheritOp pl -> [canonName (nameRefName (linkChild pl))]
     DetachInheritOp pl -> [canonName (nameRefName (linkChild pl))]
     DropCatalogOp dropOp -> [canonName (nameRefName nr) | DropRelation nr _ <- dropObjects dropOp]
-    RenameOp (RenameRelation nr newName _) -> [canonName (nameRefName nr), canonName newName]
-    RenameOp (RenamePermanentRelation nr newName _) -> [canonName (nameRefName nr), canonName newName]
-    RenameOp (RenameColumnOp nr _ _ _) -> [canonName (nameRefName nr)]
+    RenameOp _ (RenameRelation nr newName _) -> [canonName (nameRefName nr), canonName newName]
+    RenameOp _ (RenamePermanentRelation nr newName _) -> [canonName (nameRefName nr), canonName newName]
+    RenameOp _ (RenameColumnOp nr _ _ _) -> [canonName (nameRefName nr)]
     RefreshCatalogOp rf -> [canonName (nameRefName (refreshTarget rf))]
     _ -> []
 

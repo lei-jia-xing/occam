@@ -109,7 +109,7 @@ hasStatementRead parts sid graph =
         (allReadFacts sid graph)
 
 renamesFor :: StatementId -> DependencyGraph -> [RenameOp]
-renamesFor sid graph = [rename | RenameOp rename <- opsFor sid graph]
+renamesFor sid graph = [rename | RenameOp _ rename <- opsFor sid graph]
 isAttach :: CatalogOp -> Bool
 isAttach (AttachPartitionOp _) = True
 isAttach _ = False

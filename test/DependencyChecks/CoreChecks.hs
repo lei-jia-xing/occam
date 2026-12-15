@@ -53,6 +53,7 @@ import Occam.Core (
     ReadMode (..),
     RenameOp (..),
     RenamePlacement (..),
+    RenameSourceRequirement (..),
     ScopedBarrier (..),
     SemanticFacts (..),
     StatementId (..),
@@ -4643,6 +4644,14 @@ checks =
             [temp, "BEGIN;", dropTemp, "ROLLBACK;", "SELECT 0;"]
             "ALTER TABLE temp.t RENAME COLUMN a TO c;"
             False
+    , testCase "Table rename facts carry statement-level IF EXISTS into both rename forms" $ do
+        forM_ [("ALTER TABLE ", RequireRenameSource), ("ALTER TABLE IF EXISTS ", RenameSourceIfExists)] $ \(prefix, requirement) ->
+            forM_ ["RENAME TO u;", "RENAME COLUMN k TO moved;"] $ \action -> do
+                graph <- analyze DuckDB (prefix <> "memory.main.t " <> action)
+                assertEqual
+                    "missing source policy"
+                    [requirement]
+                    [policy | RenameOp policy _ <- opsFor (StatementId 1) graph]
     , testCase "table rename preserves its schema and generation" $ do
         let sql =
                 BSC.unlines

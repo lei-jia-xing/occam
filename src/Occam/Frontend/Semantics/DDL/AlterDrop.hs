@@ -247,16 +247,21 @@ alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
             , not (AST.alterOnly stmt)
             , isJust (Core.typeRefColumn ref) =
                 Core.ReadTypeOp ref {Core.typeRefIncludeInherited = True}
-        applyTableScope (Core.RenameOp (Core.RenameColumnOp ref old new _)) =
-            Core.RenameOp (Core.RenameColumnOp ref old new (AST.alterOnly stmt))
+        applyTableScope (Core.RenameOp requirement (Core.RenameColumnOp ref old new _)) =
+            Core.RenameOp requirement (Core.RenameColumnOp ref old new (AST.alterOnly stmt))
         applyTableScope op = op
         isMutation = \case
             AST.AlterUpdate {} -> True
             AST.AlterDelete {} -> True
             _ -> False
         stepAction table (chAcc, opAcc, bAcc) (L sp action) =
-            let (chs, ops, bs) = alterChange ctx visitor table sp action
+            let (chs, ops, bs) = alterChange ctx visitor table sp (renameSourceRequirement stmt) action
              in (chAcc ++ chs, opAcc ++ ops, bAcc ++ bs)
+
+renameSourceRequirement :: AST.AlterStmt -> Core.RenameSourceRequirement
+renameSourceRequirement stmt
+    | AST.alterIfExists stmt = Core.RenameSourceIfExists
+    | otherwise = Core.RequireRenameSource
 
 alterViewFacts ::
     AnalysisContext -> VisitorState -> AST.AlterStmt -> Core.SemanticFacts -> Core.SemanticFacts
@@ -343,6 +348,7 @@ alterViewRenameFacts ctx stmt newName =
             toName <- nameFromAST ctx IdentRelation newName
             pure
                 ( Core.RenameOp
+                    (renameSourceRequirement stmt)
                     (Core.RenameRelation fromRef toName (Core.RenameInSourceSchema (indexSchemaPlacement ctx)))
                 )
 
@@ -360,6 +366,7 @@ alterViewRenameColumnFacts ctx stmt oldPart newPart =
             table <- relationRef ctx (locValue (AST.alterTable stmt))
             pure
                 ( Core.RenameOp
+                    (renameSourceRequirement stmt)
                     ( Core.RenameColumnOp
                         table
                         (canonicalIdent ctx IdentColumn oldPart)
@@ -377,9 +384,10 @@ alterChange ::
     VisitorState ->
     Core.NameRef ->
     ByteSpan ->
+    Core.RenameSourceRequirement ->
     AST.AlterAction ->
     ([Core.AlterChange], [Core.CatalogOp], [Core.ScopedBarrier])
-alterChange ctx visitor table actionSpan action =
+alterChange ctx visitor table actionSpan renameRequirement action =
     case action of
         AST.AlterAddColumn ifNotExists cols position ->
             let chs =
@@ -409,6 +417,7 @@ alterChange ctx visitor table actionSpan action =
             ( []
             ,
                 [ Core.RenameOp
+                    renameRequirement
                     ( Core.RenameColumnOp
                         table
                         (canonicalIdent ctx IdentColumn oldPart)
@@ -453,7 +462,7 @@ alterChange ctx visitor table actionSpan action =
             let oldName = canonicalIdent ctx IdentColumn oldPart
                 newName = canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef))
                 renameOps =
-                    [ Core.RenameOp (Core.RenameColumnOp table oldName newName False)
+                    [ Core.RenameOp renameRequirement (Core.RenameColumnOp table oldName newName False)
                     | oldName /= newName
                     ]
                 typeOps = columnDefinitionTypeRefs ctx table cdef
@@ -471,7 +480,7 @@ alterChange ctx visitor table actionSpan action =
             case nameFromAST ctx IdentRelation newName of
                 Just n ->
                     let (target, placement) = tableRenameTarget ctx table n
-                     in resolvedRelationOp (Core.RenameOp (Core.RenameRelation table target placement))
+                     in resolvedRelationOp (Core.RenameOp renameRequirement (Core.RenameRelation table target placement))
                 Nothing -> unknownAlter
         AST.AlterAttachPartition (L _ partName) bound ->
             case relationRef ctx partName of
@@ -734,7 +743,7 @@ renameTableFacts ctx renames baseFacts = Foldable.foldl' step baseFacts renames
                                 then Core.RenamePermanentRelation
                                 else Core.RenameRelation
                         (target, placement) = tableRenameTarget ctx fromRef toName
-                     in appendFactOps [Core.RenameOp (mkRename fromRef target placement)] acc
+                     in appendFactOps [Core.RenameOp Core.RequireRenameSource (mkRename fromRef target placement)] acc
                 _ ->
                     let detail =
                             TE.decodeUtf8 (unsafeSliceSource ctx spOld)

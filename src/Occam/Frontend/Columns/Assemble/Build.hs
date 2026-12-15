@@ -191,21 +191,21 @@ stepOp unitIdx acc = \case
          in Foldable.foldl' recordParentFk acc' parents
     Core.DropCatalogOp dr ->
         Foldable.foldl' recordDrop acc (Core.dropObjects dr)
-    Core.RenameOp (Core.RenameRelation fromRef toName _) ->
+    Core.RenameOp _ (Core.RenameRelation fromRef toName _) ->
         let fromName = Core.nameRefName fromRef
          in acc
                 { baRelNames = Set.insert fromName (Set.insert toName (baRelNames acc))
                 , baDdlNames = Set.insert fromName (Set.insert toName (baDdlNames acc))
                 , baRenamesRev = RelRename unitIdx fromRef toName : baRenamesRev acc
                 }
-    Core.RenameOp (Core.RenamePermanentRelation fromRef toName _) ->
+    Core.RenameOp _ (Core.RenamePermanentRelation fromRef toName _) ->
         let fromName = Core.nameRefName fromRef
          in acc
                 { baRelNames = Set.insert fromName (Set.insert toName (baRelNames acc))
                 , baDdlNames = Set.insert fromName (Set.insert toName (baDdlNames acc))
                 , baRenamesRev = RelRename unitIdx (fromRef {Core.nameRefTemp = False}) toName : baRenamesRev acc
                 }
-    Core.RenameOp (Core.RenameColumnOp tbl _ _ _) ->
+    Core.RenameOp _ (Core.RenameColumnOp tbl _ _ _) ->
         let tName = Core.nameRefName tbl
          in acc
                 { baRelNames = Set.insert tName (baRelNames acc)
@@ -281,9 +281,9 @@ collectTouched facts readsList =
             Core.WriteDataOp w -> [Core.nameRefName (Core.dataWriteTarget w)]
             Core.AlterTableOp a -> [Core.nameRefName (Core.alterTableTarget a)]
             Core.DefineTriggerOp tr -> [Core.nameRefName (Core.triggerTable tr)]
-            Core.RenameOp (Core.RenameRelation from to _) -> [Core.nameRefName from, to]
-            Core.RenameOp (Core.RenamePermanentRelation from to _) -> [Core.nameRefName from, to]
-            Core.RenameOp (Core.RenameColumnOp tbl _ _ _) -> [Core.nameRefName tbl]
+            Core.RenameOp _ (Core.RenameRelation from to _) -> [Core.nameRefName from, to]
+            Core.RenameOp _ (Core.RenamePermanentRelation from to _) -> [Core.nameRefName from, to]
+            Core.RenameOp _ (Core.RenameColumnOp tbl _ _ _) -> [Core.nameRefName tbl]
             Core.DropCatalogOp d -> [Core.nameRefName nr | Core.DropRelation nr _ <- Core.dropObjects d]
             _ -> []
         barrierName = \case

@@ -83,6 +83,7 @@ module Occam.Core.Schema (
     DropObject (..),
     DropOp (..),
     RenameOp (..),
+    RenameSourceRequirement (..),
     RenamePlacement (..),
     RefreshOp (..),
     DmlEvent (..),
@@ -804,6 +805,12 @@ indexes is independent of how the destination database is selected.
 data RenamePlacement
     = RenameInSourceSchema {renameIndexPlacement :: !IndexSchemaPlacement}
     | RenameInCurrentDatabase {renameIndexPlacement :: !IndexSchemaPlacement}
+    deriving (Eq, Show)
+
+{- | Whether a missing relation fails a rename. IF EXISTS never
+suppresses an error in the rename action on an existing relation.
+-}
+data RenameSourceRequirement = RequireRenameSource | RenameSourceIfExists
     deriving (Eq, Show)
 
 -- | Catalog rename operation for a relation or table column.
