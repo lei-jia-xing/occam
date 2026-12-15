@@ -1192,8 +1192,8 @@ duckdbSemanticsTests =
             facts <- parseSingleFacts DuckDB "SELECT a FROM t GROUP BY ALL;"
             assertEqual "no barriers" [] (factBarriers facts)
             assertEqual
-                "only column a"
-                [ReadFact (plainRef [Ident "t"]) ReadData [Ident "a"] False]
+                "only column a can supply a stored representative"
+                [ReadFact (plainRef [Ident "t"]) (ReadScanOrderIfStoragePeers [Ident "a"]) [Ident "a"] False]
                 (readFacts facts)
         , testCase "USE catalog.schema emits two-part SetNamespace" do
             facts <- parseSingleFacts DuckDB "USE cat.sch;"

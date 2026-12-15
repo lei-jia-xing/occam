@@ -55,13 +55,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   [SQLite](https://www.sqlite.org/windowfunctions.html) and
   [DuckDB](https://duckdb.org/docs/stable/sql/functions/window_functions)
   window function references.
-- **Complete sorting keys and exact result representation**: SQLite can
+- **Comparison peers and exact result representation**: SQLite can
   compare an integer and its real counterpart as equal in a BLOB or
   untyped column; DuckDB floating-point columns can compare signed zeros
-  as equal. The result contracts distinguish those values. A complete sort
-  of the raw columns can therefore still need the original scan order.
-  Resolve that dependency from the actual stored column declaration, not
-  from a projected alias spelling or from inferred derived-column types.
+  as equal. The result contracts distinguish those values. A complete sort,
+  DISTINCT, a projected grouping key, or single-argument MIN/MAX can still
+  observe which source row supplied the value. Resolve that dependency from
+  the stored column declaration, not from inferred derived-column types.
 - **Sequence-sensitive aggregates in SQLite and DuckDB**: string/list/JSON
   collectors and supported DuckDB first/last or arg-min/arg-max selectors
   can expose the input sequence. DuckDB's NULLS LAST arg selectors,

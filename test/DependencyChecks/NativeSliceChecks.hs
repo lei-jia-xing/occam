@@ -1,5 +1,6 @@
 module DependencyChecks.NativeSliceChecks (nativeSliceChecks, duckdbNativeSliceChecks) where
 
+import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Map.Strict qualified as Map
@@ -91,6 +92,14 @@ nativeSliceChecks =
                 "1.0"
                 "UPDATE t SET rowid=20 WHERE k=1;"
                 "SELECT g,a FROM t ORDER BY 1,2 LIMIT 1;"
+        , testCase "SQLite representations differ in DISTINCT, grouped output and extrema" $
+            forM_
+                [ "SELECT DISTINCT g,a FROM t;"
+                , "SELECT a,COUNT(*) FROM t GROUP BY a COLLATE BINARY;"
+                , "SELECT MIN(a),MAX(a) FROM t;"
+                , "SELECT COUNT(*) FROM t HAVING typeof(MIN(a)) = 'real';"
+                ]
+                (checkStoredPeerByExecution SQLite "BLOB" "1" "1.0" "UPDATE t SET rowid=20 WHERE k=1;")
         , testCase "SQLite VALUES comparison determines a set arm's surviving raw spelling" $ do
             let setup =
                     [ "CREATE TABLE noise(x INT);"
@@ -263,6 +272,14 @@ duckdbNativeSliceChecks =
                 "'-0.0'"
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t ORDER BY ALL LIMIT 1;"
+        , testCase "DuckDB signed zeros differ in DISTINCT, grouped output and extrema" $
+            forM_
+                [ "SELECT DISTINCT g,a FROM t;"
+                , "SELECT g,a,COUNT(*) FROM t GROUP BY ALL;"
+                , "SELECT MIN(a),MAX(a) FROM t;"
+                , "SELECT COUNT(*) FROM t HAVING signbit(MIN(a));"
+                ]
+                (checkStoredPeerByExecution DuckDB "FLOAT" "'0.0'" "'-0.0'" "UPDATE t SET k=20 WHERE k=1;")
         , testCase "DuckDB ORDER BY ALL preserves non-binary projected peers" $
             checkTiedCompoundByExecution
                 DuckDB

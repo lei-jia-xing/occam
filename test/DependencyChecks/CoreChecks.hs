@@ -361,6 +361,23 @@ checks =
         duck " FLOAT" ["SELECT q.g AS x,q.a AS y FROM t AS q ORDER BY x,y LIMIT 1;"] True
         duck " DOUBLE" ["SELECT g,a FROM t ORDER BY ALL LIMIT 1;"] True
         duck " VARCHAR" ordinals False
+        let representatives =
+                [ "SELECT DISTINCT g,a FROM t;"
+                , "SELECT DISTINCT a,42 FROM t;"
+                , "SELECT a,COUNT(*) FROM t GROUP BY a;"
+                , "SELECT a,COUNT(*) FROM t GROUP BY 1;"
+                , "SELECT MIN(a),MAX(a) FROM t;"
+                ]
+        mapM_ (\q -> sqlite " BLOB" [q] True >> duck " FLOAT" [q] True) representatives
+        sqlite " BLOB" ["SELECT a,COUNT(*) FROM t GROUP BY a COLLATE BINARY;"] True
+        sqlite " BLOB" ["SELECT a COLLATE BINARY AS a,COUNT(*) FROM t GROUP BY 1;"] True
+        sqlite " BLOB" ["SELECT COUNT(*) FROM t HAVING typeof(MIN(a)) = 'real';"] True
+        duck " FLOAT" ["SELECT COUNT(*) FROM t HAVING signbit(MIN(a));"] True
+        sqlite " BLOB" ["SELECT COUNT(*) FROM t GROUP BY a;"] False
+        duck " FLOAT" ["SELECT COUNT(*) FROM t GROUP BY a;"] False
+        duck " FLOAT" ["SELECT g,a,COUNT(*) FROM t GROUP BY ALL;"] True
+        sqlite " TEXT" ["SELECT MIN(a),MAX(a) FROM t;"] False
+        duck " VARCHAR" ["SELECT MIN(a),MAX(a) FROM t;"] False
         duck " FLOAT" ["SELECT COUNT(a) FROM t;"] False
     , testCase "SQLite UPDATE FROM depends on the storage keys of matching sources" $ do
         let setup =

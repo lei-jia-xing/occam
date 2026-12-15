@@ -18,8 +18,8 @@ module Occam.Frontend.Semantics.Query.Columns (
     selectIntoDefinition,
     selectItemNonStarExpr,
     selectOutputColumns,
-    simpleOrderPeerInput,
     simpleOrderPeerRead,
+    storedComparisonPeerRead,
     PeerSourceRead (..),
     SortObservation (..),
     PeerSortKeys (..),
@@ -280,12 +280,6 @@ data PeerSourceRead
     = ObserveSourceOrder !ByteSpan
     | ObserveStoredPeers !ByteSpan ![Core.Ident]
 
-simpleOrderPeerInput ::
-    AnalysisContext -> SortObservation -> AST.SelectCore -> PeerSortKeys -> Maybe ByteSpan
-simpleOrderPeerInput ctx observation sc order = do
-    ObserveSourceOrder span' <- simpleOrderPeerRead ctx observation sc order
-    pure span'
-
 simpleOrderPeerRead ::
     AnalysisContext -> SortObservation -> AST.SelectCore -> PeerSortKeys -> Maybe PeerSourceRead
 simpleOrderPeerRead ctx observation sc (ExplicitPeerSortKeys keys) = do
@@ -312,11 +306,29 @@ storedPeerColumns ::
     [(Integer, SortSlot)] ->
     Maybe (ByteSpan, [Core.Ident])
 storedPeerColumns ctx source covered slots = do
-    table <- tableFactorSource ctx source
+    table <- storedPeerSource ctx source
+    nonemptyStoredPeers table (Set.toList (coveredRawColumns covered slots))
+
+storedPeerSource :: AnalysisContext -> AST.TableRef -> Maybe TableSource
+storedPeerSource ctx source = do
     guard (not (hasColumnAliases source))
-    let columns = Set.toList (coveredRawColumns covered slots)
+    tableFactorSource ctx source
+
+nonemptyStoredPeers :: TableSource -> [Core.Ident] -> Maybe (ByteSpan, [Core.Ident])
+nonemptyStoredPeers table columns = do
     guard (not (null columns))
-    pure (tsSpan table, columns)
+    pure (tsSpan table, dedupPreserve columns)
+
+{- | Compare raw values only when the original column names belong to a
+single named source. As for sorting, the catalog decides which of
+those columns may compare equal with different result representations.
+-}
+storedComparisonPeerRead ::
+    AnalysisContext -> AST.SelectCore -> (TableSource -> [Core.Ident]) -> Maybe PeerSourceRead
+storedComparisonPeerRead ctx sc choose = do
+    (_, source) <- simpleSortSource sc
+    table <- storedPeerSource ctx source
+    uncurry ObserveStoredPeers <$> nonemptyStoredPeers table (choose table)
 
 -- For a stronger pre-order proof, count only written binary comparisons
 -- of named values. An implicit source or projection collation is not

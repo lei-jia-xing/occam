@@ -8,6 +8,7 @@ module Occam.Frontend.Semantics.Expr (
     hasLocalAggregateExpr,
     exprWindowRefs,
     hasInputOrderObservingCall,
+    localExtremumArguments,
     hasUnknownSQLiteKeyCollation,
     outerCollation,
     rawValueCollation,
@@ -190,6 +191,20 @@ isLocalAggregateCall ctx call
     | otherwise = False
     where
         dialect = ctxDialect ctx
+
+{- | Raw inputs of local single-argument extrema can be observed in
+the selected value, even without a separate bare output column.
+-}
+localExtremumArguments :: AnalysisContext -> AST.Expr -> [AST.Expr]
+localExtremumArguments ctx expr = go expr []
+    where
+        go e acc = foldLocalExprChildren go e (maybe acc (: acc) (argument e))
+        argument (AST.ExprCall (L _ call))
+            | isLocalAggregateCall ctx call
+            , L _ (AST.Name [L _ name]) <- AST.functionName call
+            , Core.identText (canonicalIdent ctx IdentOther name) `elem` ["min", "max"] =
+                singleExpressionArgument call
+        argument _ = Nothing
 
 -- | Windows evaluated in this expression's SELECT, not subqueries.
 exprWindowRefs :: AST.Expr -> [AST.WindowRef]
