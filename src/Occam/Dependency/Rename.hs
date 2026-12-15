@@ -111,6 +111,7 @@ import Occam.Dependency.State (
     ambiguousMutation,
     definedRelationKind,
     deleteRelation,
+    duckDBDeclaredColumns,
     duckDBReadOnlyRelationBarrier,
     insertRelation,
     lookupRelation,
@@ -226,6 +227,9 @@ processRename _ sid eval _ (RenameColumnOp table from to only) =
                 problem
                     | Just SQLiteMain <- sessDefaultRelationSchema session =
                         sqliteColumnRenameFailure relation from to
+                    | Just DuckDBMain <- sessDefaultRelationSchema session
+                    , Just detail <- declaredColumnRenameFailure (duckDBDeclaredColumns relation) from to =
+                        Just ("DuckDB " <> detail)
                     | Set.member from (relColumns relation)
                     , duckDBHasBoundForeignKeyChild session currentCatalog key =
                         Just "DuckDB cannot rename a column while the table has a live foreign-key child"
@@ -249,14 +253,18 @@ sqliteColumnRenameFailure relation from to
     | Just _ <- relDefinition relation
     , ViewRelation <- relKind relation =
         Just "SQLite cannot rename columns of a view"
-    | Just columns <- sqliteDeclaredColumns relation
-    , Set.notMember from columns =
-        Just "SQLite RENAME COLUMN names no declared column"
-    | Just columns <- sqliteDeclaredColumns relation
-    , from /= to
+    | otherwise =
+        ("SQLite " <>) <$> declaredColumnRenameFailure (sqliteDeclaredColumns relation) from to
+
+-- Compare canonical identifiers in the actual owner's complete list.
+-- A case-only or identity rename is not a destination collision.
+declaredColumnRenameFailure :: Maybe (Set.Set Ident) -> Ident -> Ident -> Maybe Text
+declaredColumnRenameFailure (Just columns) from to
+    | Set.notMember from columns = Just "RENAME COLUMN names no declared column"
+    | from /= to
     , Set.member to columns =
-        Just "SQLite RENAME COLUMN names an existing destination column"
-    | otherwise = Nothing
+        Just "RENAME COLUMN names an existing destination column"
+declaredColumnRenameFailure _ _ _ = Nothing
 
 -- PostgreSQL renames an inherited column with its descendants, not
 -- with unrelated parents of a multiply inherited child. A blocked

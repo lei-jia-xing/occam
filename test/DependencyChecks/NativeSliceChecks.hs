@@ -1958,6 +1958,55 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB RENAME COLUMN preserves missing source columns and occupied destinations" $ do
+            let terminal = "SELECT 42 AS k;"
+                mainDef = "CREATE TABLE t(k INT,v INT);"
+                tempDef = "CREATE TEMP TABLE t(next INT,v INT);"
+                checkError setup rename diagnostic = do
+                    let input = setup ++ [rename, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            checkError
+                [mainDef, tempDef]
+                "ALTER TABLE t RENAME COLUMN k TO next;"
+                "does not have a column with name"
+            checkError
+                [mainDef]
+                "ALTER TABLE IF EXISTS memory.main.t RENAME COLUMN missing TO next;"
+                "does not have a column with name"
+            checkError
+                [mainDef]
+                "ALTER TABLE memory.main.t RENAME COLUMN k TO \"V\";"
+                "already exists"
+            checkError
+                [mainDef, "ALTER TABLE t DROP COLUMN v;"]
+                "ALTER TABLE t RENAME COLUMN v TO next;"
+                "does not have a column with name"
+            checkNativeSlice
+                DuckDB
+                [ mainDef
+                , tempDef
+                , "INSERT INTO memory.main.t VALUES(7,0);"
+                , "ALTER TABLE memory.main.t RENAME COLUMN k TO next;"
+                , "SELECT next AS k FROM memory.main.t;"
+                ]
+                "SELECT 7 AS k;"
+                [2]
+                []
+            checkNativeSlice
+                DuckDB
+                [ mainDef
+                , "INSERT INTO t VALUES(7,0);"
+                , "BEGIN;"
+                , "ALTER TABLE t DROP COLUMN k;"
+                , "ROLLBACK;"
+                , "ALTER TABLE t RENAME COLUMN k TO \"K\";"
+                , "SELECT \"K\" AS k FROM t;"
+                ]
+                "SELECT 7 AS k;"
+                []
+                []
         , testCase "DuckDB RENAME COLUMN keeps errors for owned foreign-key constraints" $ do
             let parent = "CREATE TABLE p(k INT PRIMARY KEY);"
                 child = "CREATE TABLE t(k INT PRIMARY KEY,x INT REFERENCES p(k),z INT);"

@@ -15,6 +15,7 @@ module Occam.Dependency.State.Catalog (
     setColumnStorageFeatures,
     columnsWithStorageFeature,
     sqliteDeclaredColumns,
+    duckDBDeclaredColumns,
     SequenceKey (..),
     AllocationOwner (..),
     isTableCounter,
@@ -138,9 +139,25 @@ complete modeled column list. CTAS output can be partial or unnamed.
 -}
 sqliteDeclaredColumns :: RelationState -> Maybe (Set Ident)
 sqliteDeclaredColumns relation
+    | Just _ <- relSqliteStorage relation = ordinaryDeclaredColumns relation
+    | otherwise = Nothing
+
+-- Only a definitely bound, explicitly declared table gives a complete
+-- DuckDB column list. CTAS, opaque copies and possible schema bindings
+-- are not evidence that a source column is missing.
+duckDBDeclaredColumns :: RelationState -> Maybe (Set Ident)
+duckDBDeclaredColumns relation
+    | Set.null (relCreationFallbacks relation)
+    , Set.null (relPartitionParents relation)
+    , Set.null (relInheritParents relation)
+    , not (relOpaqueLike relation) =
+        ordinaryDeclaredColumns relation
+    | otherwise = Nothing
+
+ordinaryDeclaredColumns :: RelationState -> Maybe (Set Ident)
+ordinaryDeclaredColumns relation
     | Just _ <- relDefinition relation
     , TableRelation <- relKind relation
-    , Just _ <- relSqliteStorage relation
     , not (relFromQuery relation) =
         Just (relColumns relation)
     | otherwise = Nothing

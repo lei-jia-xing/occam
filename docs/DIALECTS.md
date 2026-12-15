@@ -594,6 +594,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   missing-source and occupied-destination RENAME COLUMN errors; a
   spelling-only rename remains legal. SQLite cannot rename columns of a
   known view through ALTER TABLE.
+- **DuckDB column rename names**: With a complete declared column list on
+  the resolved table, retain errors for an absent source column or an
+  occupied destination. Identical and case-only names are legal. Table-level
+  IF EXISTS cannot suppress a missing column on a surviving table. Do not
+  infer missing columns from CTAS or a possible schema binding.
 - **Column-list ALTER on views**: SQLite, DuckDB, and PostgreSQL reject ADD COLUMN and DROP COLUMN on a known ordinary view; PostgreSQL rejects them on materialized views as well. Keep the failure before attempting any subcommand. This does not prohibit the view rename or metadata operations that the engine allows.
 - **DuckDB index syntax**: Give CREATE INDEX an unqualified index name.
   Qualify the owning table instead; a quoted dot in the index name is
