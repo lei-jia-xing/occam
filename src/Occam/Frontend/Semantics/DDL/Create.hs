@@ -1220,18 +1220,20 @@ createSequenceFacts ::
     AnalysisContext -> AST.CreateStmt -> AST.CreateSequence -> Core.SemanticFacts -> Core.SemanticFacts
 createSequenceFacts ctx createStmt cs =
     defineOrBarrier
-        ( Core.DefineSequenceOp . sequenceDefinition ctx cs
+        ( Core.DefineSequenceOp . sequenceDefinition ctx createStmt cs
             <$> definitionName ctx (AST.createTemp createStmt) (locValue (AST.createSequenceName cs))
         )
         (unknownDDLBarrier ctx)
 
-sequenceDefinition :: AnalysisContext -> AST.CreateSequence -> (Core.Name, Bool) -> Core.SequenceDef
-sequenceDefinition ctx cs (name, temporary) =
+sequenceDefinition ::
+    AnalysisContext -> AST.CreateStmt -> AST.CreateSequence -> (Core.Name, Bool) -> Core.SequenceDef
+sequenceDefinition ctx createStmt cs (name, temporary) =
     Core.SequenceDef
         { Core.sequenceName = name
         , Core.sequenceTemporary = temporary
         , Core.sequenceTransactional = ctxDialect ctx `notElem` [MySQL, MariaDB, ClickHouse]
         , Core.sequenceIfNotExists = AST.createSequenceIfNotExists cs
+        , Core.sequenceOrReplace = AST.createOrReplace createStmt
         }
 
 -- | Record a schema definition or a conservative barrier for an unknown name.

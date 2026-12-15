@@ -1517,6 +1517,12 @@ processDefineSequence sid definition =
                 | sequenceIfNotExists definition
                 , isJust (existing >>= sequenceDefinition) || not (Set.null occupant) =
                     addDeps occupant
+                | Just DuckDBMain <- sessDefaultRelationSchema session
+                , not (sequenceOrReplace definition)
+                , isJust (existing >>= sequenceDefinition)
+                , Map.notMember key (catalogSequenceFallbacks catalog) =
+                    addBarrier
+                        (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "DuckDB CREATE SEQUENCE name is already occupied"))
                 | otherwise = protectSequenceSlot slot . modifyCatalog remember
             remember cat =
                 cat

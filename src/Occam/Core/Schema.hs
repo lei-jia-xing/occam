@@ -529,6 +529,7 @@ data SequenceDef = SequenceDef
     , sequenceTemporary :: !Bool
     , sequenceTransactional :: !Bool
     , sequenceIfNotExists :: !Bool
+    , sequenceOrReplace :: !Bool
     }
     deriving (Eq, Show)
 

@@ -1180,6 +1180,38 @@ duckdbNativeSliceChecks =
                 "SELECT 't' AS temp_value, 'b' AS permanent_value;"
                 []
                 []
+        , testCase
+            "DuckDB replay retains sequence collisions while allowing legal skips and replacements"
+            $ do
+                let old = "CREATE SEQUENCE s START 10;"
+                    new = "CREATE SEQUENCE memory.main.s START 20;"
+                    temp = "CREATE TEMP SEQUENCE s START 30;"
+                    checkError prefix ddl = do
+                        let stmts = prefix ++ [ddl, "SELECT 42;"]
+                            diagnostic = "Sequence with name \"s\" already exists"
+                        (kept, replay) <- nativeSlice DuckDB stmts
+                        checkDuckDBError diagnostic (BSC.unlines stmts)
+                        checkDuckDBError diagnostic (replay kept)
+                checkError [old] new
+                checkError [old, "BEGIN;", "DROP SEQUENCE s;", "ABORT;"] new
+                checkError [temp] "CREATE TEMP SEQUENCE temp.main.s START 20;"
+                forM_
+                    [ ("CREATE SEQUENCE IF NOT EXISTS s START 20;", "10", [2])
+                    , ("CREATE OR REPLACE SEQUENCE s START 20;", "20", [])
+                    ]
+                    $ \(ddl, value, pruned) ->
+                        checkNativeSlice
+                            DuckDB
+                            [old, ddl, "SELECT nextval('s') AS n;"]
+                            ("SELECT " <> value <> "::BIGINT AS n;")
+                            pruned
+                            []
+                checkNativeSlice
+                    DuckDB
+                    [temp, new, "SELECT nextval('s') AS temp_value, nextval('memory.main.s') AS permanent_value;"]
+                    "SELECT 30::BIGINT AS temp_value, 20::BIGINT AS permanent_value;"
+                    []
+                    []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"
