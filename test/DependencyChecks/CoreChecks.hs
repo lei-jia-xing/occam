@@ -701,6 +701,35 @@ checks =
                 check dialect setup ["CREATE VIEW v AS SELECT SUM(a) AS x FROM t;", "SELECT x FROM v;"] True
         testEngine SQLite sqliteSetup ["SUM", "TOTAL", "AVG"]
         testEngine DuckDB duckSetup ["SUM", "AVG", "FSUM", "FAVG", "KAHAN_SUM", "SUMKAHAN"]
+    , testCase "DuckDB running statistics keep physical-order writes" $ do
+        let setup =
+                [ "CREATE TABLE t(k INT PRIMARY KEY,a DOUBLE,b DOUBLE,spare INT);"
+                , "INSERT INTO t VALUES(1,1e12,1e9+3,0),(2,1e12+1,1e9+1,0),(3,1e12+2,1e9+5,0),(4,1e12+8,1e9+4,0);"
+                , "UPDATE t SET k=20 WHERE k=1;"
+                , "UPDATE t SET spare=42 WHERE k<0;"
+                ]
+            check expr expected = do
+                let stmts = setup ++ ["SELECT " <> expr <> " FROM t;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show expr) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        mapM_
+            (\expr -> check expr True)
+            [ "PRODUCT(a)"
+            , "GEOMEAN(a)"
+            , "WEIGHTED_AVG(a,b)"
+            , "VAR_POP(a)"
+            , "STDDEV_SAMP(a)"
+            , "SEM(a)"
+            , "COVAR_POP(a,b)"
+            , "KURTOSIS(a)"
+            , "CORR(a,b)"
+            , "REGR_SLOPE(a,b)"
+            ]
+        check "REGR_COUNT(a,b)" False
+        check "COUNT(a)" False
     , testCase "SQLite non-key bare values observe which row represents a simple group" $ do
         let setup =
                 [ "CREATE TABLE t(k INT,g INT,a TEXT,spare INT);"

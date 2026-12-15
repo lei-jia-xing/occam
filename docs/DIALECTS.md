@@ -69,7 +69,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   input order: SQLite SUM, TOTAL and AVG, and DuckDB SUM, AVG, FSUM, FAVG
   and the Kahan SUM aliases. Intermediate overflow or floating-point
   rounding can change the result even when the mathematical total is
-  unchanged. Identical literal arguments do not add a scan-order read.
+  unchanged. DuckDB products, geometric and weighted means, and the
+  modeled running dispersion, covariance, moment and regression
+  aggregates have the same order dependency. Identical literal
+  arguments do not add a scan-order read.
 - **Tied simple sorts in SQLite and DuckDB**: an explicit sort can still
   leave different projected values tied. For single-input queries with
   simple projected columns and sort keys, retain scan order when the
