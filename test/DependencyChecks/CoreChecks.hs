@@ -1353,6 +1353,38 @@ checks =
         check setup "main.t" "VARCHAR" zeros "fx" page False
         check (setup ++ ["CREATE TEMP TYPE fx AS FLOAT;"]) "main.t" "VARCHAR" zeros "fx" page True
         check (setup ++ ["CREATE TEMP TYPE fx AS FLOAT;"]) "main.t" "VARCHAR" zeros "memory.fx" page False
+    , testCase "DuckDB ALTER COLUMN TYPE respects live standalone index ownership" $ do
+        let check setup statement raises = do
+                let stmts = setup ++ [statement, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    mutation = StatementId (length stmts - 1)
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show (setup, statement)) raises (graphHasGlobalBarrier graph)
+                assertEqual "cut to an independent result" raises $
+                    has mutation (backwardSlice root graph)
+            tab = "CREATE TABLE t(a INT,b INT,c INT);"
+            temp = "CREATE TEMP TABLE t(a INT,b INT,c INT);"
+            idx = "CREATE INDEX ix ON t(b);"
+            alter = "ALTER TABLE t ALTER COLUMN a SET DATA TYPE BIGINT;"
+            qualified = "ALTER TABLE memory.main.t ALTER COLUMN a SET DATA TYPE BIGINT;"
+        check [tab, idx] alter True
+        check [tab, "CREATE UNIQUE INDEX ix ON t(a);"] alter True
+        check [tab, "CREATE INDEX ix ON t((b+1));"] alter True
+        check [tab, idx] "ALTER TABLE t ALTER COLUMN c TYPE BIGINT;" True
+        check
+            [tab, idx, "ALTER TABLE t RENAME TO moved;"]
+            "ALTER TABLE moved ALTER COLUMN a TYPE BIGINT;"
+            True
+        check [tab, idx, "DROP INDEX ix;"] alter False
+        check [tab, idx, "BEGIN;", "DROP INDEX ix;", "ROLLBACK;"] alter True
+        check [tab, "BEGIN;", idx, "ROLLBACK;"] alter False
+        check [tab, idx, temp] alter False
+        check [tab, idx, temp] qualified True
+        check [tab, temp, idx] qualified False
+        check [tab, temp, idx] "ALTER TABLE temp.main.t ALTER COLUMN a TYPE BIGINT;" True
+        check [tab, "CREATE TABLE u(a INT,b INT,c INT);", "CREATE INDEX ix ON u(b);"] alter False
+        check ["CREATE TABLE t(a INT,b INT PRIMARY KEY,c INT);"] alter False
+        check ["CREATE TABLE t(a INT,b INT,c INT,UNIQUE(b));"] alter False
     , testCase "DuckDB ALTER TYPE with memory alias from a temporary table uses the catalog default" $ do
         let setup =
                 [ "CREATE SCHEMA q;"
