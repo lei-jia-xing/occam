@@ -894,6 +894,7 @@ data TransactionGrammar = TransactionGrammar
     , txSavepoint :: !Support
     , txReleaseRequireSavepoint :: !Bool
     , txStart :: !Support
+    , txStartStyle :: !TxBeginStyle
     , txEnd :: !Support
     , txAbort :: !Support
     , txCompletionStyle :: !TxCompletionStyle
@@ -1406,6 +1407,7 @@ defaultBaseGrammar =
                 , txSavepoint = Unsupported
                 , txReleaseRequireSavepoint = False
                 , txStart = Native
+                , txStartStyle = TxBeginRequireTransaction
                 , txEnd = Native
                 , txAbort = Unsupported
                 , txCompletionStyle = TxCompletionPlain

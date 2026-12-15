@@ -1391,8 +1391,8 @@ phase4GrammarParserTests =
                     , "ABORT WORK;"
                     , "ABORT TRANSACTION;"
                     , "CREATE TABLE abort(k INT); SELECT k AS abort FROM abort;"
-                    ] $
-                    accepts dialect
+                    ]
+                    $ accepts dialect
                 for_ ["ABORT TO SAVEPOINT s;", "ABORT WORK TRANSACTION;", "ABORT AND RELEASE;"] $
                     rejects dialect
             accepts PostgreSQL "ABORT AND CHAIN;"
@@ -1401,6 +1401,28 @@ phase4GrammarParserTests =
             rejects DuckDB "ABORT AND NO CHAIN;"
             for_ [SQLite, MySQL, MariaDB, ClickHouse] $ \dialect -> rejects dialect "ABORT;"
             accepts SQLite "INSERT OR ABORT INTO t VALUES(1);"
+        , testCase "DuckDB START uses the same optional spelling as BEGIN" $ do
+            let accepts dialect sql = not (isLeft (parseScript (dialectProfile dialect) sql))
+            for_
+                [ "START;"
+                , "START WORK;"
+                , "START TRANSACTION;"
+                , "START READ ONLY;"
+                , "START WORK READ WRITE;"
+                , "CREATE TABLE start(k INT); SELECT k AS start FROM start;"
+                ] $ \sql ->
+                assertBool (BSC.unpack sql) (accepts DuckDB sql)
+            for_
+                [ "START TRANSACTION WORK;"
+                , "START IMMEDIATE;"
+                , "START WITH CONSISTENT SNAPSHOT;"
+                , "START READ ONLY READ WRITE;"
+                ] $ \sql ->
+                assertBool (BSC.unpack sql) (not (accepts DuckDB sql))
+            for_ [PostgreSQL, MySQL, MariaDB] $ \dialect -> do
+                assertBool "existing START TRANSACTION" (accepts dialect "START TRANSACTION;")
+                for_ ["START;", "START WORK;", "START READ ONLY;"] $ \sql ->
+                    assertBool "other dialects still require TRANSACTION" (not (accepts dialect sql))
         , testCase
             "wildcard modifiers, list comprehensions, LIMIT BY, and WITH TOTALS parse and gate strictly"
             do

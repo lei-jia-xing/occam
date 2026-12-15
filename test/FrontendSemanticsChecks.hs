@@ -109,6 +109,15 @@ tests =
                     facts <- parseSingleFacts dialect sql
                     assertEqual "transaction effects" expected (factPostTx facts)
                     assertEqual "no barrier" [] (factBarriers facts)
+        , testCase "DuckDB START aliases share BEGIN and transaction-mode facts" $ do
+            forM_ [("", []), (" READ ONLY", [TxSetReadOnly True]), (" READ WRITE", [TxSetReadOnly False])] $ \(suffix, post) ->
+                forM_ ["", " WORK", " TRANSACTION"] $ \middle -> do
+                    let tailSql = middle <> suffix <> ";"
+                    facts <- parseSingleFacts DuckDB ("START" <> tailSql)
+                    begin <- parseSingleFacts DuckDB ("BEGIN" <> tailSql)
+                    assertEqual "same transaction opener" (factPreTx begin) (factPreTx facts)
+                    assertEqual "access mode" post (factPostTx facts)
+                    assertEqual "no barrier" [] (factBarriers facts)
         , sqlitePragmaAndVirtualTableTests
         , postgresRulePartitionAndOnlyTests
         , postgresAssignmentTargetTests
