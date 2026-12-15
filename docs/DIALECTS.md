@@ -86,6 +86,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   directly or specified by a positive projection ordinal. DuckDB's
   projection-based GROUP BY ALL uses the same comparison rule. Bare
   grouping names are not assumed to resolve to projection aliases.
+- **SQLite bare values in a group**: with one named input and simple
+  written grouping columns or projection positions, a bare non-key value
+  in a projection or a HAVING clause without output aliases may observe
+  which source row was chosen, including queries without an aggregate
+  call. This rule does not add a scan-order read for references to the
+  modeled keys or for aggregate arguments.
 - **Input history through CTEs**: when a read requires input history,
   follow the actual lexical CTE bindings to the query bodies visited in
   the same analysis. Preserve the conservative all-input fallback when a
