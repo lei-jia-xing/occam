@@ -442,6 +442,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   constraint also fails, including when the requested type is unchanged.
   Unlike a standalone index, an unrelated declaration key does not
   prove that error.
+  DROP COLUMN cannot remove an actual member of such a key, even with
+  CASCADE or IF EXISTS. Use the same current, bound key membership;
+  do not infer storage index effects on earlier non-member columns.
   A known live standalone index also prevents DuckDB from dropping an
   existing column on its actual owner, even when the index only
   references other columns. A dropped index, a different owner or an

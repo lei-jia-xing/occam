@@ -1479,6 +1479,36 @@ checks =
             [pk, "CREATE TABLE copied AS SELECT * FROM t;"]
             "ALTER TABLE copied ALTER COLUMN a TYPE BIGINT;"
             False
+    , testCase "DuckDB DROP COLUMN retains a known table-owned key rejection without guessing ownership" $ do
+        let check setup statement raises = do
+                let stmts = setup ++ [statement, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    mutation = StatementId (length stmts - 1)
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show (setup, statement)) raises (graphHasGlobalBarrier graph)
+                assertEqual "cut to an independent result" raises $
+                    has mutation (backwardSlice root graph)
+            pk = "CREATE TABLE t(a INT PRIMARY KEY,b INT,c INT);"
+            uq = "CREATE TABLE t(a INT,b INT,c INT,CONSTRAINT uk UNIQUE(a,b));"
+            tab = "CREATE TABLE t(a INT,b INT,c INT);"
+            tmp = "CREATE TEMP TABLE t(a INT,b INT,c INT);"
+            attach = "ALTER TABLE t ADD PRIMARY KEY(a);"
+            dropA = "ALTER TABLE t DROP COLUMN a;"
+            dropC = "ALTER TABLE t DROP COLUMN c;"
+        check [pk] dropA True
+        check [uq] "ALTER TABLE t DROP COLUMN IF EXISTS b CASCADE;" True
+        check [pk] dropC False
+        check [uq] dropC False
+        check [tab, attach] dropA True
+        check [tab, "BEGIN;", attach, "ROLLBACK;"] dropA False
+        check [pk, tmp] dropA False
+        check [pk, tmp] "ALTER TABLE memory.main.t DROP COLUMN a;" True
+        check [pk, "CREATE OR REPLACE TABLE t(a INT,b INT,c INT);"] dropA False
+        check
+            [pk, "ALTER TABLE t RENAME COLUMN a TO moved;", "ALTER TABLE t ADD COLUMN a INT;"]
+            "ALTER TABLE t DROP COLUMN moved;"
+            True
+        check [pk, "ALTER TABLE t RENAME COLUMN a TO moved;", "ALTER TABLE t ADD COLUMN a INT;"] dropA False
     , testCase "DuckDB ALTER TYPE with memory alias from a temporary table uses the catalog default" $ do
         let setup =
                 [ "CREATE SCHEMA q;"
