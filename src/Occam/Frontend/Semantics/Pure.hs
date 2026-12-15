@@ -17,13 +17,14 @@ module Occam.Frontend.Semantics.Pure (
     collectAstTypeNames,
     typeNameCoreRefs,
     declaredColumnStorageFeatures,
+    sqliteDeclaredTypeName,
     createViewPopulation,
     hasPostgreSQLPartialConflict,
 ) where
 
 import Control.Monad (guard)
 import Data.ByteString qualified as BS
-import Data.Char (isDigit)
+import Data.Char (isAsciiUpper, isDigit, toLower)
 import Data.Foldable qualified as Foldable
 import Data.Maybe (mapMaybe)
 import Data.Set qualified as Set
@@ -46,7 +47,7 @@ import Occam.Frontend.Context (
     unquoteNamePart,
     unsafeSliceSource,
  )
-import Occam.Frontend.Lexer (LiteralKind (..))
+import Occam.Frontend.Lexer (LiteralKind (..), asciiEqCI)
 import Occam.Frontend.Semantics.Builtin (isUnmodifiedCall)
 import Occam.Frontend.Span (Located (..))
 import Occam.Parser.Dialect (DialectProfile (dialectGrammar))
@@ -88,18 +89,17 @@ declaredColumnStorageFeatures ctx mType = case ctxDialect ctx of
         [Core.ReinsertOnColumnUpdate | maybe False needsReplacement mType]
             ++ [Core.SortPeersCanDifferInResult | maybe False duckPeerStorage mType]
     SQLite ->
-        [Core.SortPeersCanDifferInResult | maybe True ((== Just "blob") . sqliteType) mType]
-            ++ [Core.SortPeersCanDifferInSqliteStrictTable | (mType >>= sqliteType) == Just "any"]
+        [Core.SortPeersCanDifferInResult | maybe True sqliteBlobAffinity mType]
+            ++ [Core.SortPeersCanDifferInSqliteStrictTable | (mType >>= sqliteDeclaredTypeName) == Just "any"]
     _ -> []
     where
-        -- SQLite's simple declaration names have the same meaning when
-        -- quoted. ANY keeps input storage classes only in a STRICT table,
-        -- unlike the numeric affinity used for ordinary ANY columns.
-        sqliteType ty
-            | AST.typeNameArrayDims ty == 0
-            , [L _ part] <- AST.typeNameParts ty =
-                Just (T.toLower (unquoteNamePart part))
-            | otherwise = Nothing
+        -- SQLite checks INTEGER and TEXT affinity before BLOB. Restrict
+        -- this proof to the declared type name already extracted.
+        sqliteBlobAffinity ty
+            | Just name <- sqliteDeclaredTypeName ty =
+                "blob" `T.isInfixOf` name
+                    && not (any (`T.isInfixOf` name) ["int", "char", "clob", "text"])
+            | otherwise = False
         builtinTypeName ty
             | [L _ (AST.NamePart raw False)] <- AST.typeNameParts ty =
                 Just (T.toLower (TE.decodeUtf8 raw))
@@ -132,6 +132,23 @@ declaredColumnStorageFeatures ctx mType = case ctxDialect ctx of
             AST.TypeArgType (L _ ty) -> test ty
             AST.TypeArgField _ (L _ ty) -> test ty
             _ -> False
+
+{- | The written SQLite declaration represented by one base name and
+recognized type suffixes. The frontend also places COLLATE/name pairs
+in the suffix; those are not part of the declared type.
+-}
+sqliteDeclaredTypeName :: AST.TypeName -> Maybe Text
+sqliteDeclaredTypeName ty
+    | AST.typeNameArrayDims ty == 0
+    , [part] <- AST.typeNameParts ty =
+        Just (T.unwords (map normalized (part : withoutCollations (AST.typeNameSuffix ty))))
+    | otherwise = Nothing
+    where
+        normalized (L _ part) = T.map (\c -> if isAsciiUpper c then toLower c else c) (unquoteNamePart part)
+        withoutCollations (L _ (AST.NamePart word False) : _ : rest)
+            | asciiEqCI word "COLLATE" = withoutCollations rest
+        withoutCollations (part : rest) = part : withoutCollations rest
+        withoutCollations [] = []
 
 -- | Classification of a table-valued function in @FROM@.
 data TableFunctionKind

@@ -104,6 +104,8 @@ nativeSliceChecks =
             forM_
                 [ ("CREATE TABLE t(k INT PRIMARY KEY,g INT,a ANY,spare INT) STRICT;", [], "rowid")
                 , ("CREATE TABLE t(k INT PRIMARY KEY,g INT,a [BLOB],spare INT);", [], "rowid")
+                , ("CREATE TABLE t(k INT PRIMARY KEY,g INT,a VARBLOB,spare INT);", [], "rowid")
+                , ("CREATE TABLE t(k INT PRIMARY KEY,g INT,a \"FLOAT BLOB\",spare INT);", [], "rowid")
                 , ("CREATE TABLE t(k INT PRIMARY KEY,g INT,a \"ANY\",spare INT) WITHOUT ROWID, STRICT;", [], "k")
                 ,
                     ( "CREATE TABLE t(k INT PRIMARY KEY,g INT,spare INT) STRICT;"
