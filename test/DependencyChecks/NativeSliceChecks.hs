@@ -423,6 +423,37 @@ duckdbNativeSliceChecks =
                 "'-0.0'"
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t ORDER BY ALL LIMIT 1;"
+        , testCase "DuckDB bound type aliases retain observable comparison peers" $
+            forM_
+                [ (["CREATE TYPE fx AS FLOAT;"], "fx", "'0.0'", "'-0.0'")
+                , (["CREATE TYPE f0 AS FLOAT;", "CREATE TYPE fx AS f0;"], "fx[]", "['0.0'::FLOAT]", "['-0.0'::FLOAT]")
+                ,
+                    ( ["CREATE SCHEMA sch;", "CREATE TYPE sch.fx AS INTERVAL;"]
+                    , "sch.fx"
+                    , "INTERVAL '1 month'"
+                    , "INTERVAL '30 days'"
+                    )
+                ]
+                \(definitions, typ, first, second) ->
+                    forM_
+                        [ ["SELECT CAST(a AS VARCHAR) FROM (SELECT DISTINCT a FROM t) v;"]
+                        , ["CREATE VIEW v AS SELECT a FROM t ORDER BY g,a LIMIT 1;", "SELECT CAST(a AS VARCHAR) FROM v;"]
+                        ]
+                        \queries -> do
+                            let setup =
+                                    definitions
+                                        ++ [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a " <> typ <> ",spare INT);"
+                                           , "INSERT INTO t VALUES(1,0," <> first <> ",0),(2,0," <> second <> ",0);"
+                                           ]
+                                move = "UPDATE t SET k=20 WHERE k=1;"
+                                moveId = length setup + 1
+                                input = setup ++ [move, "UPDATE t SET spare=42 WHERE k<0;"] ++ queries
+                            checkNativeSlice
+                                DuckDB
+                                input
+                                (BSC.unlines (setup ++ [move] ++ queries))
+                                [moveId + 1]
+                                [(moveId, BSC.unlines (setup ++ queries))]
         , testCase "DuckDB generated outputs with explicit casts retain the chosen comparison peer" $
             forM_
                 [ ("FLOAT", "AS (CAST(raw AS FLOAT))", "'0.0'", "'-0.0'")

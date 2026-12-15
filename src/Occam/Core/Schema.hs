@@ -50,6 +50,7 @@ module Occam.Core.Schema (
     ConstraintRef (..),
     SequenceDef (..),
     TypeDef (..),
+    TypePeerSource (..),
     DomainDef (..),
     StatisticsDef (..),
     SchemaDef (..),
@@ -519,6 +520,10 @@ data SequenceDef = SequenceDef
     }
     deriving (Eq, Show)
 
+-- | Comparison-peer evidence from a written DuckDB storage type alias.
+data TypePeerSource = BuiltinAliasPeers | BoundAliasPeers
+    deriving (Eq, Show)
+
 -- | Wrapper naming a user-defined SQL type declared by @CREATE TYPE@ \/ @CREATE DOMAIN@.
 data TypeDef = TypeDef
     { typeName :: !Name
@@ -526,6 +531,7 @@ data TypeDef = TypeDef
     , typeOrReplace :: !Bool
     , typeIfNotExists :: !Bool
     , typeReferencedTypes :: ![Name]
+    , typePeerSource :: !(Maybe TypePeerSource)
     , typeSources :: ![ReadFact]
     }
     deriving (Eq, Show)

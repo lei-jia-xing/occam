@@ -36,6 +36,7 @@ import Data.Text qualified as T
 import Occam.Core.Schema (
     ColumnDef (..),
     ColumnDefault (..),
+    ColumnStorageFeature (..),
     Constraint (..),
     DomainDef (..),
     Ident (..),
@@ -63,6 +64,7 @@ import Occam.Core.Schema (
     TableRollbackPolicy (..),
     TriggerRef (..),
     TypeDef (..),
+    TypePeerSource (..),
     TypeRefOp (..),
     ViewColumnLineage (..),
     ViewDef (..),
@@ -1398,6 +1400,15 @@ processDefineType sid definition = do
         fallbacks = creationFallbacks session catalog (NameRef (typeName definition) (typeTemporary definition))
         (refDeps, depTypes, depDomains) =
             resolveTypeOrDomainDeps session catalog (typeReferencedTypes definition)
+        peerValues
+            -- An untracked IF NOT EXISTS name can still be a built-in.
+            | typeIfNotExists definition = False
+            | otherwise = case typePeerSource definition of
+                Just BuiltinAliasPeers -> True
+                Just BoundAliasPeers
+                    | [bound] <- Set.toList depTypes ->
+                        maybe False typeStatePeerValues (Map.lookup bound (catalogTypes catalog))
+                _ -> False
         depTouches =
             concatMap typeTouchKeys (Set.toList depTypes)
                 ++ concatMap domainTouchKeys (Set.toList depDomains)
@@ -1418,7 +1429,9 @@ processDefineType sid definition = do
                 else
                     modifyCatalog
                         ( #catalogTypes
-                            %~ Map.insert name (TypeState (Just sid) Set.empty Nothing depTypes depDomains fallbacks Set.empty)
+                            %~ Map.insert
+                                name
+                                (TypeState (Just sid) Set.empty Nothing depTypes depDomains fallbacks peerValues Set.empty)
                         )
                         eval1
 
@@ -1572,7 +1585,16 @@ attachTypeRefOwner sid session op matchedTypes matchedDomains catalog0 =
             | sessDefaultRelationSchema session == Just DuckDBMain
             , Set.size matchedTypes > 1 || relDefinition rel /= Just sid =
                 rel {relPossibleTypes = Set.union matchedTypes (relPossibleTypes rel)}
-            | otherwise = attachToRelation op matchedTypes matchedDomains rel
+            | otherwise =
+                let typed = attachToRelation op matchedTypes matchedDomains rel
+                 in case (sessDefaultRelationSchema session, typeRefColumn op, Set.toList matchedTypes) of
+                        (Just DuckDBMain, Just col, [bound])
+                            | Just typ <- Map.lookup bound (catalogTypes catalog0)
+                            , typeStatePeerValues typ ->
+                                -- Freeze the fact on the bound column generation.
+                                let old = Map.findWithDefault Set.empty col (relColumnStorageFeatures rel)
+                                 in setColumnStorageFeatures col (SortPeersCanDifferInResult : Set.toList old) typed
+                        _ -> typed
 
 attachToRelation :: TypeRefOp -> Set Name -> Set Name -> RelationState -> RelationState
 attachToRelation op matchedTypes matchedDomains rel =

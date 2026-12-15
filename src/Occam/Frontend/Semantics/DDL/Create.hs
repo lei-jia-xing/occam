@@ -1512,6 +1512,16 @@ createTypeFacts ctx visitor cr ct baseFacts =
                         visitorTypeNames visitor
                     AST.CreateTypeShell -> []
                     AST.CreateTypeOpaque _ -> []
+                peerSource = case kind of
+                    AST.CreateTypeAlias (L _ ty)
+                        | ctxDialect ctx == DuckDB
+                        , Core.SortPeersCanDifferInResult `elem` declaredColumnStorageFeatures ctx (Just ty) ->
+                            Just Core.BuiltinAliasPeers
+                        | ctxDialect ctx == DuckDB
+                        , null (AST.typeNameArgs ty)
+                        , null (AST.typeNameSuffix ty) ->
+                            Just Core.BoundAliasPeers
+                    _ -> Nothing
                 sources = case kind of
                     AST.CreateTypeEnumQuery _ -> visitorReads visitor excluded Core.ReadData
                     _ -> []
@@ -1522,6 +1532,7 @@ createTypeFacts ctx visitor cr ct baseFacts =
                         , Core.typeOrReplace = AST.createOrReplace cr
                         , Core.typeIfNotExists = AST.createTypeIfNotExists ct
                         , Core.typeReferencedTypes = refTypes
+                        , Core.typePeerSource = peerSource
                         , Core.typeSources = sources
                         }
                 opaqueBarriers = case kind of

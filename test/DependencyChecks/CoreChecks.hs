@@ -1278,6 +1278,43 @@ checks =
             ["CREATE TABLE snap(a INT);", "INSERT INTO snap VALUES(17);"]
             "CREATE TABLE IF NOT EXISTS snap AS SELECT a FROM t;"
             False
+    , testCase "DuckDB bound aliases preserve representative reads without assuming skipped types" $ do
+        let check declarations typ values query expect = do
+                let stmts =
+                        declarations
+                            ++ [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a " <> typ <> ",spare INT);"
+                               , "INSERT INTO t VALUES(1,0," <> fst values <> ",0),(2,0," <> snd values <> ",0);"
+                               , "UPDATE t SET k=20 WHERE k=1;"
+                               , "UPDATE t SET spare=42 WHERE k<0;"
+                               , query
+                               ]
+                    move = length declarations + 3
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show (declarations, query)) expect (has (StatementId move) deps)
+                assertBool "unrelated write stays removable" (not (has (StatementId (move + 1)) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            zeros = ("'0.0'", "'-0.0'")
+            ints = ("0", "0")
+            float = "CREATE TYPE fx AS FLOAT;"
+            page = "SELECT g,a FROM t ORDER BY g,a LIMIT 1;"
+        check [float] "fx" zeros page True
+        check
+            ["CREATE TYPE f0 AS DOUBLE;", "CREATE TYPE fx AS f0;"]
+            "fx"
+            zeros
+            "SELECT DISTINCT a FROM t;"
+            True
+        check
+            ["CREATE SCHEMA sch;", "CREATE TYPE sch.fx AS INTERVAL;"]
+            "sch.fx"
+            ("INTERVAL '1 month'", "INTERVAL '30 days'")
+            page
+            True
+        check [float, "CREATE TYPE IF NOT EXISTS fx AS INT;"] "fx" zeros page True
+        check [float, "CREATE OR REPLACE TYPE fx AS INT;"] "fx" ints page False
+        check ["CREATE TYPE IF NOT EXISTS INTEGER AS FLOAT;"] "INTEGER" ints page False
+        check [float] "fx" zeros "SELECT COUNT(DISTINCT a) FROM t;" False
     , testCase "DuckDB generated columns with explicit outer casts expose comparison peers" $ do
         let check raw generated values queries retain = do
                 let setup =
