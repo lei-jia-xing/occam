@@ -28,6 +28,7 @@ module Occam.Dependency.Resolve (
     resolveTriggerKeys,
     resolveSchemaObjectName,
     resolveTypeKeys,
+    resolveDuckAlterTypeKeys,
     uncertainTypeOwner,
     qualifyTypeName,
     typeLookupPath,
@@ -815,9 +816,33 @@ tableTypePath session catalog owner name
             let path = drop 1 (typeLookupPath session (Name [part]))
                 (prior, matches) = break (`Map.member` catalogTypes catalog) path
              in prior ++ take 1 matches
-        local part =
-            [Name [schema, part] | RelationKey False (Name [schema, _]) <- [owner]]
-                ++ [Name [Ident "main", part]]
+        local part = tableOwnedDuckTypeKeys owner part ++ [Name [Ident "main", part]]
+
+tableOwnedDuckTypeKeys :: RelationKey -> Ident -> [Name]
+tableOwnedDuckTypeKeys (RelationKey False (Name [schema, _])) part = [Name [schema, part]]
+tableOwnedDuckTypeKeys _ _ = []
+
+{- | DuckDB ALTER COLUMN binds a written type in the target table's context.
+A temporary type wins for a bare spelling, then the owner's schema,
+then the usual path. The explicit memory catalog skips temporary types
+and uses the ordinary catalog-only default when the owner is temporary.
+-}
+resolveDuckAlterTypeKeys :: SessionState -> Catalog -> RelationKey -> Name -> [Name]
+resolveDuckAlterTypeKeys session catalog owner name
+    | not (inMemoryCatalog session) = []
+    | otherwise = case name of
+        Name [part]
+            | present name -> [name]
+            | local@(_ : _) <- owned part -> local
+        Name [Ident "memory", part]
+            | relationKeyTemp owner ->
+                [qualifyTypeName session name False]
+            | local@(_ : _) <- owned part -> local
+            | otherwise -> take 1 (filter present (drop 1 (typeLookupPath session (Name [part]))))
+        _ -> resolveTypeKeys session catalog name
+    where
+        present key = Map.member key (catalogTypes catalog)
+        owned = filter present . tableOwnedDuckTypeKeys owner
 
 -- Like table sources, a stored DuckDB cast drops its own catalog
 -- qualifier. A permanent view tries temp, its schema and main before

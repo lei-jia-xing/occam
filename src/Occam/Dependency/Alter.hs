@@ -37,6 +37,7 @@ import Occam.Core.Schema (
     AlterTypeDef (..),
     ColumnAlteration (..),
     ColumnDef (..),
+    ColumnStorageFeature (SortPeersCanDifferInResult),
     Constraint (..),
     ConstraintValidity (..),
     DropMode (..),
@@ -57,7 +58,11 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchKeys, typeTouchKeys)
-import Occam.Dependency.Define (installColumnInputs, resolveTypeOrDomainDeps)
+import Occam.Dependency.Define (
+    boundTypeHasResultPeers,
+    installColumnInputs,
+    resolveTypeOrDomainDeps,
+ )
 import Occam.Dependency.Drop (
     detachRelationTypes,
     recordDroppedForeignKeys,
@@ -100,6 +105,7 @@ import Occam.Dependency.Query (
 import Occam.Dependency.Resolve (
     postgresDomainTarget,
     resolveDomainKeys,
+    resolveDuckAlterTypeKeys,
     resolveRelationKeys,
     resolveStatisticsKeys,
     resolveTypeKeys,
@@ -441,7 +447,7 @@ schemaChangeDescendants session catalog key only changes
         propagation DropColumn {} = InheritedChange
         propagation (AlterColumn _ _ _ _ effect) = case effect of
             ChangeColumnNullability -> InheritedChange
-            ReplaceColumnType _ -> InheritedChange
+            ReplaceColumnType _ _ -> InheritedChange
             ReplaceColumnDefault -> InheritedChange
             _ -> LocalChange
         propagation _ = LocalChange
@@ -472,7 +478,7 @@ uncertainInheritedColumnChange session catalog key relation only descendants = \
         | otherwise ->
             any (childEffects col) descendants
                 || (hasPartitions && ownsClonedObjects (effects key relation col))
-    AlterColumn col _ _ _ (ReplaceColumnType _)
+    AlterColumn col _ _ _ (ReplaceColumnType _ _)
         | only -> hasChildren
         | otherwise ->
             any (\child -> hasBoundViews col child || childUsesGenerated col child) descendants
@@ -560,7 +566,7 @@ columnReleasePrerequisites session relation changes
             _ -> []
         postgresColumns = \case
             DropColumn column False -> [column]
-            AlterColumn column _ _ _ (ReplaceColumnType _) -> [column]
+            AlterColumn column _ _ _ (ReplaceColumnType _ _) -> [column]
             _ -> []
 
 {- | Alterations for which DuckDB may require earlier index releases.
@@ -569,7 +575,7 @@ Plain additions and default changes do not need them.
 needsIndexRelease :: AlterChange -> Bool
 needsIndexRelease = \case
     DropColumn {} -> True
-    AlterColumn _ _ _ _ (ReplaceColumnType _) -> True
+    AlterColumn _ _ _ _ (ReplaceColumnType _ _) -> True
     AlterColumn _ _ _ _ ChangeColumnNullability -> True
     AddConstraint (PrimaryKeyConstraint {}) -> True
     AddConstraint (UniqueConstraint {}) -> True
@@ -699,7 +705,7 @@ applyAlterChange session sid key current change =
         DropIndexChange name ->
             applyDropIndexChange current name
         AlterColumn column _ refs _ effect ->
-            applyAlterColumn sid current column refs effect
+            applyAlterColumn session key sid current column refs effect
         OtherChange _ -> current
 
 applyAddColumn ::
@@ -887,7 +893,7 @@ keyReleaseDeps session catalog key relation changes
     where
         columnDeps column = detachedKeyDeps relation (Set.member column)
         affected (DropColumn column False) = columnDeps column
-        affected (AlterColumn column _ _ _ (ReplaceColumnType _)) = columnDeps column
+        affected (AlterColumn column _ _ _ (ReplaceColumnType _ _)) = columnDeps column
         affected (DropConstraint name DropRestrict _)
             | Just state <- Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog)
             , Just (_, columns) <- constraintDropTarget state =
@@ -1029,18 +1035,27 @@ applyDropIndexChange (catalog, relation) name =
         )
 
 applyAlterColumn ::
+    SessionState ->
+    RelationKey ->
     StatementId ->
     (Catalog, RelationState) ->
     Ident ->
     [Ident] ->
     ColumnAlteration ->
     (Catalog, RelationState)
-applyAlterColumn _ current _ _ (SetColumnStatistics _) = current
-applyAlterColumn sid (catalog, relation) column refs effect =
+applyAlterColumn _ _ _ current _ _ (SetColumnStatistics _) = current
+applyAlterColumn session key sid (catalog, relation) column refs effect =
     (catalog, updated {relColumns = Set.insert column (relColumns relation)})
     where
         updated = case effect of
-            ReplaceColumnType storage -> setColumnStorageFeatures column storage withoutType
+            ReplaceColumnType storage alias ->
+                let provenPeers =
+                        [ SortPeersCanDifferInResult
+                        | Just name <- [alias]
+                        , let types = resolveDuckAlterTypeKeys session catalog key name
+                        , boundTypeHasResultPeers catalog (Set.fromList types)
+                        ]
+                 in setColumnStorageFeatures column (storage ++ provenPeers) withoutType
             ReplaceColumnDefinition definition -> installColumnInputs sid withoutType definition
             AddColumnIdentity ->
                 relation

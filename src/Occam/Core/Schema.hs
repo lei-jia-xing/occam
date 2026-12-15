@@ -704,7 +704,8 @@ data SequenceWrite = SequenceWrite
 
 -- | Which parts of the column definition an ALTER replaces.
 data ColumnAlteration
-    = ReplaceColumnType ![ColumnStorageFeature]
+    = -- | Direct features and a written DuckDB alias to bind at the mutation.
+      ReplaceColumnType ![ColumnStorageFeature] !(Maybe Name)
     | ReplaceColumnDefault
     | ChangeColumnNullability
     | AddColumnIdentity

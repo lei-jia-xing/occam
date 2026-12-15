@@ -421,7 +421,8 @@ alterChange ctx visitor table actionSpan action =
                 refs = alterOpColumns ctx colAct
                 typeOps = alterOpTypeOps ctx table col colAct
                 effect = case colAct of
-                    AST.AlterType (L _ ty) _ -> Core.ReplaceColumnType (declaredColumnStorageFeatures ctx (Just ty))
+                    AST.AlterType (L _ ty) _ ->
+                        Core.ReplaceColumnType (declaredColumnStorageFeatures ctx (Just ty)) (alterTypePeerAlias ctx ty)
                     AST.AlterSetNotNull -> Core.ChangeColumnNullability
                     AST.AlterDropNotNull -> Core.ChangeColumnNullability
                     AST.AlterSetStatistics target -> Core.SetColumnStatistics target
@@ -561,6 +562,18 @@ alterOpColumns ctx = \case
         dedupPreserve
             [c | L _ opt <- opts, Just (L _ e) <- [AST.tableOptionValue opt], c <- exprColumns ctx e]
     _ -> []
+
+-- USING can read arbitrarily many types. Only a simple declared target
+-- is eligible to become the new column's storage comparison evidence.
+alterTypePeerAlias :: AnalysisContext -> AST.TypeName -> Maybe Core.Name
+alterTypePeerAlias ctx ty
+    | ctxDialect ctx == DuckDB
+    , null (AST.typeNameArgs ty)
+    , null (AST.typeNameSuffix ty)
+    , AST.typeNameArrayDims ty == 0
+    , [name] <- typeNameCoreRefs ctx ty =
+        Just name
+    | otherwise = Nothing
 
 alterOpTypeOps ::
     AnalysisContext -> Core.NameRef -> Core.Ident -> AST.AlterColumnAction -> [Core.CatalogOp]
