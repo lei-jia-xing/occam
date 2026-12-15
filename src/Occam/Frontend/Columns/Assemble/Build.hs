@@ -214,7 +214,12 @@ stepOp unitIdx acc = \case
     _ -> acc
     where
         changeParents = \case
-            Core.AddColumn (Core.ColumnAddition col constraints _ _) ->
+            Core.AddColumn
+                ( Core.ColumnAddition
+                        { Core.columnAdditionDefinition = col
+                        , Core.columnAdditionConstraints = constraints
+                        }
+                    ) ->
                 Core.columnReferences col
                     ++ [fk | Core.ForeignKeyConstraint fk <- constraints]
             Core.AddConstraint (Core.ForeignKeyConstraint fk) -> [fk]

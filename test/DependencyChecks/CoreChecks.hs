@@ -1451,6 +1451,44 @@ checks =
         check context "TEMP " "t" "memory.fx" (page "t") True
         check context "TEMP " "t" "fx" (page "t") False
         check context "" "main.t" "memory.fx" "SELECT COUNT(DISTINCT a) FROM main.t;" False
+    , testCase "DuckDB skipped conditional ADD leaves prior column storage unchanged" $ do
+        let check extra written precheck = do
+                let setup =
+                        extra
+                            ++ [ "CREATE TABLE t(k INT,a FLOAT,spare INT);"
+                               , "INSERT INTO t VALUES(1,'0.0',0),(2,'-0.0',0);"
+                               , "ALTER TABLE t ADD COLUMN IF NOT EXISTS a " <> written <> ";"
+                               , "CREATE UNIQUE INDEX uk ON t(k);"
+                               , "UPDATE t SET k=20 WHERE k=1;"
+                               , "UPDATE t SET spare=42 WHERE k<0;"
+                               , "SELECT a FROM t ORDER BY a LIMIT 1;"
+                               ]
+                    added = length extra + 3
+                    move = length extra + 5
+                graph <- analyzeParsed DuckDB (BSC.unlines setup)
+                let cut = backwardSlice (StatementId (length setup)) graph
+                assertEqual (BSC.unpack written) (not precheck) (graphHasGlobalBarrier graph)
+                assertBool "retain original FLOAT representation" (has (StatementId move) cut)
+                assertEqual
+                    "unproven precheck retains rejected or unknown ADD"
+                    (not precheck)
+                    (has (StatementId added) cut)
+                when precheck $
+                    assertBool "unrelated update remains removable" (not (has (StatementId (move + 1)) cut))
+        check [] "INT" True
+        check ["CREATE TYPE known AS INT;"] "known" True
+        check [] "missing_type" False
+        check [] "INT NOT NULL" False
+        check [] "INT DEFAULT missing_col" False
+        graph <-
+            analyzeParsed DuckDB $
+                BSC.unlines
+                    [ "CREATE TABLE t(k INT);"
+                    , "ALTER TABLE t ADD COLUMN a FLOAT;"
+                    , "ALTER TABLE t ADD COLUMN IF NOT EXISTS a INT;"
+                    ]
+        let kept = backwardSlice (StatementId 3) graph
+        assertBool "a retained skip still needs the original column addition" (has (StatementId 2) kept)
     , testCase "DuckDB generated columns with explicit outer casts expose comparison peers" $ do
         let check raw generated values queries retain = do
                 let setup =

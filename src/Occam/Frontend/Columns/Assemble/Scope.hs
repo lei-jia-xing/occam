@@ -121,7 +121,12 @@ buildChain asm define = go [define] [] (Set.singleton define)
 
 foldGenerationChange :: [Core.Name] -> Bool -> Core.AlterChange -> FenceSet -> FenceSet
 foldGenerationChange chain implicit change gen = case change of
-    Core.AddColumn (Core.ColumnAddition col constraints _ _) ->
+    Core.AddColumn
+        ( Core.ColumnAddition
+                { Core.columnAdditionDefinition = col
+                , Core.columnAdditionConstraints = constraints
+                }
+            ) ->
         let gen1 =
                 gen
                     { fsTouched =

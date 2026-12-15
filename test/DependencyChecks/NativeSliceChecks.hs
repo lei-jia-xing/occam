@@ -489,6 +489,34 @@ duckdbNativeSliceChecks =
                                 (BSC.unlines (setup ++ [move] ++ queries))
                                 [moveId + 1]
                                 [(moveId, BSC.unlines (setup ++ queries))]
+        , testCase "DuckDB skipped conditional ADD cannot change signed-zero storage" $ do
+            let setup = ["CREATE TABLE t(k INT,a FLOAT,spare INT);", "INSERT INTO t VALUES(1,'0.0',0),(2,'-0.0',0);"]
+                add = "ALTER TABLE t ADD COLUMN IF NOT EXISTS a INT;"
+                idx = "CREATE UNIQUE INDEX uk ON t(k);"
+                move = "UPDATE t SET k=20 WHERE k=1;"
+                root = "SELECT a FROM t ORDER BY a LIMIT 1;"
+                input = setup ++ [add, idx, move, root]
+            checkNativeSlice
+                DuckDB
+                input
+                (BSC.unlines (setup ++ [idx, move, root]))
+                [3]
+                [(5, BSC.unlines (setup ++ [idx, root]))]
+        , testCase "DuckDB validates the declared type before skipping an existing column" $ do
+            let input =
+                    [ "CREATE TABLE t(k INT);"
+                    , "ALTER TABLE t ADD COLUMN IF NOT EXISTS k missing_type;"
+                    , "SELECT 42;"
+                    ]
+                check sql = do
+                    outcome <- executeDuckDBCandidateDetailedTimeout 5000000 sql
+                    case outcome of
+                        Left (DuckDBExecutionError msg) | T.isInfixOf "Type with name missing_type does not exist" msg -> pure ()
+                        _ -> assertFailure ("Expected the early type-binding error, got " <> show outcome)
+            (retained, render) <- nativeSlice DuckDB input
+            assertBool "preserve the rejected declaration" (Set.member (StatementId 2) retained)
+            check (BSC.unlines input)
+            check (render retained)
         , testCase "DuckDB duplicate ADD COLUMN rejects the original and its raw slice" $
             checkDuplicateColumnError DuckDB "Column with name \"k\" already exists"
         , testCase "DuckDB ADD COLUMN with a bound alias retains observable sort peers" $

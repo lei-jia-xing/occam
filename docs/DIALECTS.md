@@ -425,6 +425,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   has that column. Keep the error and do not install a new definition.
   Matching uses each dialect's name folding and temporary-table scope.
   Conditional and compound ADD do not use this error proof.
+  DuckDB's standalone ADD COLUMN IF NOT EXISTS does not replace the
+  definition of a proven existing column. A simple built-in or bound alias
+  without constraints can skip; retain the statement when its early
+  validation is not proven (for example, an unresolved type).
 - **Column-list ALTER on views**: SQLite, DuckDB, and PostgreSQL reject ADD COLUMN and DROP COLUMN on a known ordinary view; PostgreSQL rejects them on materialized views as well. Keep the failure before attempting any subcommand. This does not prohibit the view rename or metadata operations that the engine allows.
 - **Index owner kind**: SQLite, DuckDB, and PostgreSQL reject index creation on a known ordinary view, even if an IF NOT EXISTS index already has that name. Keep that error without installing an index in the catalog. PostgreSQL materialized views can own indexes.
 - **SQLite conditional indexes**: CREATE INDEX IF NOT EXISTS checks the

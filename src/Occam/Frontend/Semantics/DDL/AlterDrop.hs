@@ -7,7 +7,7 @@ module Occam.Frontend.Semantics.DDL.AlterDrop (
 ) where
 
 import Data.Foldable qualified as Foldable
-import Data.Maybe (fromMaybe, isJust, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -31,6 +31,7 @@ import Occam.Frontend.Context (
     unquoteNamePart,
     unsafeSliceSource,
  )
+import Occam.Frontend.Lexer (asciiUpperBS)
 import Occam.Frontend.Semantics.DDL.Create (
     columnDefinition,
     columnDefinitionTypeRefs,
@@ -377,7 +378,7 @@ alterChange ::
     ([Core.AlterChange], [Core.CatalogOp], [Core.ScopedBarrier])
 alterChange ctx visitor table actionSpan action =
     case action of
-        AST.AlterAddColumn ifNotExists cols _ ->
+        AST.AlterAddColumn ifNotExists cols position ->
             let chs =
                     [ let (col, cons) = columnDefinition ctx cdef
                           alias
@@ -389,6 +390,8 @@ alterChange ctx visitor table actionSpan action =
                                 , Core.columnAdditionConstraints = cons
                                 , Core.columnAdditionAlias = alias
                                 , Core.columnAdditionIfNotExists = ifNotExists
+                                , Core.columnAdditionDuckSkipCheck =
+                                    if ifNotExists && isNothing position then duckColumnAddTypeCheck ctx cdef else Nothing
                                 }
                     | L _ cdef <- cols
                     ]
@@ -582,6 +585,33 @@ alterStoragePeerAlias ctx ty
     , AST.typeNameArrayDims ty == 0
     , [name] <- typeNameCoreRefs ctx ty =
         Just name
+    | otherwise = Nothing
+
+-- Only prove simple ADD forms without constraints. DuckDB can reject
+-- constraints or bind an invalid type before its name-collision check.
+duckColumnAddTypeCheck :: AnalysisContext -> AST.ColumnDef -> Maybe Core.DuckColumnAddTypeCheck
+duckColumnAddTypeCheck ctx column
+    | null (AST.columnConstraints column)
+    , Just (L _ ty) <- AST.columnType column
+    , Just name <- alterStoragePeerAlias ctx ty =
+        case AST.typeNameParts ty of
+            [L _ (AST.NamePart raw False)]
+                | elem
+                    (asciiUpperBS raw)
+                    [ "BIGINT"
+                    , "BOOL"
+                    , "BOOLEAN"
+                    , "DOUBLE"
+                    , "FLOAT"
+                    , "INT"
+                    , "INTEGER"
+                    , "INTERVAL"
+                    , "REAL"
+                    , "TEXT"
+                    , "VARCHAR"
+                    ] ->
+                    Just Core.DuckAddBuiltinType
+            _ -> Just (Core.DuckAddBoundType name)
     | otherwise = Nothing
 
 alterOpTypeOps ::
