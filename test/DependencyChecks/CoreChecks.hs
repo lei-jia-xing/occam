@@ -837,9 +837,12 @@ checks =
         sqlite "SELECT g,a FROM t ORDER BY +1 LIMIT 1;" True
         sqlite "SELECT a FROM t ORDER BY +1 LIMIT 1;" False
         sqlite "SELECT g,a FROM t ORDER BY 0x0_1 LIMIT 1;" True
+        sqlite "SELECT g,a FROM t ORDER BY 0x00000000000000001 LIMIT 1;" True
+        sqlite "SELECT a FROM t ORDER BY +0X0000000000000000_1 LIMIT 1;" False
         sqlite "SELECT a FROM t ORDER BY 0_1 LIMIT 1;" False
         sqlite "SELECT a FROM t ORDER BY 1e0 LIMIT 1;" True
         sqlite "SELECT g,a,COUNT(*) FROM t GROUP BY ++1 ORDER BY g;" True
+        sqlite "SELECT g,a,COUNT(*) FROM t GROUP BY 0x00000000000000001 ORDER BY g;" True
         sqlite "SELECT a COLLATE NOCASE AS x,COUNT(*) FROM t GROUP BY 0x1 ORDER BY x;" True
         duck "SELECT a FROM t ORDER BY +1 LIMIT 1;" True
         duck "SELECT a FROM t ORDER BY ++1 LIMIT 1;" True

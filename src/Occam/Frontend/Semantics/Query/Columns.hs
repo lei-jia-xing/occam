@@ -186,10 +186,13 @@ simpleProjectionOrdinal dialect (AST.ExprLiteral (AST.Literal LitNumber raw))
         readPosition bytes
             | dialect == SQLite
             , BSC.take 2 bytes `elem` ["0x", "0X"] =
-                let digits = BSC.drop 2 bytes
-                 in case readHex (BSC.unpack digits) of
-                        [(pos, "")] | BSC.length digits <= 16 && pos <= 0x7fffffffffffffff -> Just pos
-                        _ -> Nothing
+                -- SQLite counts significant digits for its 64-bit limit.
+                let digits = BSC.dropWhile (== '0') (BSC.drop 2 bytes)
+                 in do
+                        guard (BSC.length digits <= 16)
+                        case readHex (BSC.unpack digits) of
+                            [(pos, "")] | pos <= 0x7fffffffffffffff -> Just pos
+                            _ -> Nothing
             | Just (pos, rest) <- BSC.readInteger bytes
             , BSC.null rest =
                 Just pos
