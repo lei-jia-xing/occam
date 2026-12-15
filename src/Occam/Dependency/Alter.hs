@@ -26,6 +26,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Occam.Core.Schema (
     AlterChange (..),
     AlterDomainAction (..),
@@ -158,8 +159,8 @@ introducedForeignKeysOf change =
         AddConstraint (ForeignKeyConstraint foreignKey) -> [foreignKey]
         AddColumn
             (ColumnAddition {columnAdditionDefinition = column, columnAdditionConstraints = constraints}) ->
-            [foreignKey | ForeignKeyConstraint foreignKey <- constraints]
-                ++ columnReferences column
+                [foreignKey | ForeignKeyConstraint foreignKey <- constraints]
+                    ++ columnReferences column
         _ -> []
 
 -- | Find views dependent on the dropped column via column lineage.
@@ -250,6 +251,11 @@ processAlterTable sid alter = do
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "cannot add or drop columns on a view"))
                     )
+            | Just detail <- sqliteKeyColumnAlterFailure session catalog key changes ->
+                modify'
+                    ( addBarrier
+                        (ScopedBarrier GlobalScope UnknownAlterBarrier (Just detail))
+                    )
             | Just col <- duplicateColumnAddition session catalog key changes ->
                 modify'
                     ( addBarrier
@@ -294,6 +300,38 @@ processAlterTable sid alter = do
         cascades (DropColumn _ cascade) = cascade
         cascades (DropConstraint _ mode _) = mode == DropCascade
         cascades _ = False
+
+-- SQLite cannot append a column with a PRIMARY KEY or UNIQUE declaration,
+-- or drop a column used by a table-owned key. Separate indexes have their
+-- own lifetime and release dependencies; they are not table constraints.
+sqliteKeyColumnAlterFailure :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Text
+sqliteKeyColumnAlterFailure session catalog key changes
+    | Just SQLiteMain <- sessDefaultRelationSchema session
+    , Just owner <- lookupRelation catalog key
+    , Just _ <- relDefinition owner
+    , relKind owner == TableRelation =
+        case changes of
+            [AddColumn addition]
+                | not (columnAdditionIfNotExists addition)
+                , any tableKeyConstraint (columnAdditionConstraints addition) ->
+                    Just "SQLite ADD COLUMN cannot introduce a primary or unique key"
+            [DropColumn column _]
+                | Set.member column (relColumns owner)
+                , any (usesColumn column) (Set.toList (relConstraints owner)) ->
+                    Just "SQLite DROP COLUMN cannot remove a table-owned key column"
+            _ -> Nothing
+    | otherwise = Nothing
+    where
+        usesColumn column constraintKey =
+            case Map.lookup constraintKey (catalogConstraints catalog) of
+                Just state
+                    | constraintStateTable state == key
+                    , let constraint = constraintValue state ->
+                        tableKeyConstraint constraint && elem column (constraintColumnsOf constraint)
+                _ -> False
+        tableKeyConstraint PrimaryKeyConstraint {} = True
+        tableKeyConstraint UniqueConstraint {} = True
+        tableKeyConstraint _ = False
 
 -- A known duplicate in a single unconditional ADD must not disappear
 -- when slicing to an unrelated later result. Do not recreate its metadata.
