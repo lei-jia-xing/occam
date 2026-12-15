@@ -704,20 +704,37 @@ duckdbNativeSliceChecks =
                             checkNativeSlice DuckDB (input allowed) "SELECT 42;\n" [1, 2, 3] []
         , testCase "DuckDB retains a copied foreign-key child's release before parent schema replacement" $
             forM_
-                [ ("ALTER TABLE p DROP COLUMN l;", "SELECT p.*,saved.x FROM p,saved;")
-                , ("ALTER TABLE p ALTER COLUMN l TYPE BIGINT;", "SELECT typeof(p.l),saved.x FROM p,saved;")
-                , ("ALTER TABLE p RENAME COLUMN l TO n;", "SELECT p.n,saved.x FROM p,saved;")
-                , ("ALTER TABLE p RENAME TO q;", "SELECT q.l,saved.x FROM q,saved;")
+                [ ("k INT PRIMARY KEY,l INT", "DROP COLUMN l", "SELECT p.*,saved.x FROM p,saved;")
+                ,
+                    ( "k INT PRIMARY KEY,l INT"
+                    , "ALTER COLUMN l TYPE BIGINT"
+                    , "SELECT typeof(p.l),saved.x FROM p,saved;"
+                    )
+                , ("k INT PRIMARY KEY,l INT", "RENAME COLUMN l TO n", "SELECT p.n,saved.x FROM p,saved;")
+                , ("k INT PRIMARY KEY,l INT", "RENAME TO q", "SELECT q.l,saved.x FROM q,saved;")
+                , ("k INT PRIMARY KEY,l INT", "ALTER COLUMN l SET NOT NULL", "SELECT p.l,saved.x FROM p,saved;")
+                ,
+                    ( "k INT PRIMARY KEY,l INT NOT NULL"
+                    , "ALTER COLUMN l DROP NOT NULL"
+                    , "SELECT p.l,saved.x FROM p,saved;"
+                    )
+                ,
+                    ( "k INT PRIMARY KEY,l INT"
+                    , "ADD COLUMN n INT NOT NULL DEFAULT 9"
+                    , "SELECT p.n,saved.x FROM p,saved;"
+                    )
+                , ("k INT PRIMARY KEY,l INT", "ADD UNIQUE(l)", "SELECT p.l,saved.x FROM p,saved;")
+                , ("k INT UNIQUE,l INT", "ADD PRIMARY KEY(l)", "SELECT p.l,saved.x FROM p,saved;")
                 ]
-                \(operation, readSql) -> do
+                \(parentColumns, operation, readSql) -> do
                     let input =
-                            [ "CREATE TABLE p(k INT PRIMARY KEY,l INT,j INT);"
+                            [ "CREATE TABLE p(" <> parentColumns <> ",j INT);"
                             , "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
                             , "INSERT INTO p VALUES(1,7,8);"
                             , "INSERT INTO c VALUES(1,11);"
                             , "CREATE TABLE saved AS SELECT x FROM c;"
                             , "DROP TABLE c;"
-                            , operation
+                            , "ALTER TABLE p " <> operation <> ";"
                             , readSql
                             ]
                     checkNativeSlice DuckDB input (BSC.unlines input) [] []

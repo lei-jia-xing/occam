@@ -774,18 +774,22 @@ columnReleasePrerequisites session relation changes
             AlterColumn column _ _ _ (ReplaceColumnType _ _) -> [column]
             _ -> []
 
-{- | Alterations for which DuckDB may require earlier index releases.
-Plain additions and default changes do not need them.
+{- | Alterations for which DuckDB may replace the table's catalog entry.
+Such a replacement can require a prior index or foreign-key release.
+Plain column additions and default changes do not replace the entry.
 -}
-needsIndexRelease :: AlterChange -> Bool
-needsIndexRelease = \case
-    DropColumn {} -> True
-    AlterColumn _ _ _ _ (ReplaceColumnType _ _) -> True
-    AlterColumn _ _ _ _ ChangeColumnNullability -> True
+duckDBCatalogReplacingAlter :: (Ident -> Bool) -> AlterChange -> Bool
+duckDBCatalogReplacingAlter columnExists = \case
+    DropColumn column _ -> columnExists column
+    AlterColumn column _ _ _ (ReplaceColumnType _ _) -> columnExists column
+    AlterColumn column _ _ _ ChangeColumnNullability -> columnExists column
     AddConstraint (PrimaryKeyConstraint {}) -> True
     AddConstraint (UniqueConstraint {}) -> True
     AddColumn addition -> columnNotNull (columnAdditionDefinition addition)
     _ -> False
+
+needsIndexRelease :: AlterChange -> Bool
+needsIndexRelease = duckDBCatalogReplacingAlter (const True)
 
 -- | Process @ALTER TABLE ... ATTACH PARTITION@.
 processAttachPartition :: StatementId -> PartitionLink -> State Eval ()
@@ -1108,17 +1112,18 @@ keyReleaseDeps ::
     SessionState -> Catalog -> RelationKey -> RelationState -> [AlterChange] -> Set StatementId
 keyReleaseDeps session catalog key relation changes
     | Just DuckDBMain <- sessDefaultRelationSchema session
-    , any altersExistingColumn changes =
+    , any needsForeignKeyRelease changes =
         duckDBForeignKeyReleaseDeps session relation
     | Just PostgreSQLPublic <- sessDefaultRelationSchema session
     , not (Map.null (relDetachedForeignKeys relation)) =
         foldMap affected changes
     | otherwise = Set.empty
     where
-        altersExistingColumn (DropColumn column _) = Set.member column (relColumns relation)
-        altersExistingColumn (AlterColumn column _ _ _ ReplaceColumnType {}) =
-            Set.member column (relColumns relation)
-        altersExistingColumn _ = False
+        -- Conditional NOT NULL additions are rejected before replacement.
+        needsForeignKeyRelease (AddColumn addition)
+            | columnAdditionIfNotExists addition = False
+        needsForeignKeyRelease change =
+            duckDBCatalogReplacingAlter (flip Set.member (relColumns relation)) change
         columnDeps column = detachedKeyDeps relation (Set.member column)
         affected (DropColumn column False) = columnDeps column
         affected (AlterColumn column _ _ _ (ReplaceColumnType _ _)) = columnDeps column
