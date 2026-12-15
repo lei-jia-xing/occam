@@ -713,6 +713,12 @@ checks =
             "SELECT column1,column2 FROM (VALUES (9,'fixed' COLLATE BINARY) UNION SELECT g,a FROM t) ORDER BY column1,column2 COLLATE BINARY;"
             False
         sqlite
+            "SELECT column1,column2 FROM (VALUES (9,'fixed') UNION SELECT g,a COLLATE NOCASE FROM t) ORDER BY column1,column2 COLLATE BINARY;"
+            True
+        sqlite
+            "SELECT column1,column2 FROM (VALUES (9,'fixed'),(8,'keep') UNION SELECT g,a COLLATE NOCASE FROM t) ORDER BY column1,column2 COLLATE BINARY;"
+            False
+        sqlite
             "SELECT column1,column2 FROM (VALUES (9,'fixed'),(8,'keep' COLLATE NOCASE) UNION SELECT g,a FROM t) ORDER BY column1,column2 COLLATE BINARY;"
             False
         sqlite
@@ -1275,6 +1281,9 @@ checks =
         check (right <> "EXCEPT SELECT a FROM t") False
         check "SELECT a COLLATE \"BINARY\" AS x FROM t UNION SELECT 'b' COLLATE NOCASE" False
         check "SELECT a AS x FROM t UNION SELECT 'b' COLLATE NOCASE" False
+        check "SELECT 'b' AS x UNION SELECT a COLLATE NOCASE FROM t" True
+        check "SELECT ('b') AS x UNION SELECT a COLLATE NOCASE FROM t" True
+        check "SELECT 'b' COLLATE BINARY AS x UNION SELECT a COLLATE NOCASE FROM t" False
         check (left <> "UNION SELECT 'b' COLLATE \"BINARY\"") True
         check "SELECT 0,a COLLATE NOCASE AS x FROM t UNION SELECT 0,'w'" True
         check "SELECT a COLLATE NOCASE AS x,0 FROM t INTERSECT SELECT 'A',0" True
