@@ -28,6 +28,7 @@ module Occam.Dependency.Query (
     referencedParentColumns,
     relationIndexDeps,
     duckDBIndexReleaseDeps,
+    duckDBForeignKeyReleaseDeps,
     duckDBUpdateOrderImpact,
     relationStatisticsDeps,
     relationTypeDomainDeps,
@@ -653,6 +654,16 @@ duckDBIndexReleaseDeps :: SessionState -> RelationState -> Set StatementId
 duckDBIndexReleaseDeps session relation
     | Just DuckDBMain <- sessDefaultRelationSchema session =
         relDroppedCheckingIndexes relation `Set.union` relDroppedOtherIndexes relation
+    | otherwise = Set.empty
+
+{- | A DuckDB alteration can be blocked by any remaining foreign-key child,
+even when the altered parent column is not a referenced key member. Reuse
+the releases already recorded when a snapshot can retain the old child.
+-}
+duckDBForeignKeyReleaseDeps :: SessionState -> RelationState -> Set StatementId
+duckDBForeignKeyReleaseDeps session relation
+    | Just DuckDBMain <- sessDefaultRelationSchema session =
+        detachedKeyDeps relation (const True)
     | otherwise = Set.empty
 
 {- | DuckDB can replace a row when an UPDATE writes an index input. Look at

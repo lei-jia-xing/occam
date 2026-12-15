@@ -1540,6 +1540,42 @@ checks =
             ["CREATE TABLE c(k INT PRIMARY KEY,x INT REFERENCES c(k),z INT);"]
             "ALTER TABLE c DROP COLUMN x CASCADE;"
             True
+    , testCase "DuckDB parent schema changes keep only relevant snapshot foreign-key releases" $ do
+        let parent = "CREATE TABLE p(k INT PRIMARY KEY,l INT,j INT);"
+            child = "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+            copy = "CREATE TABLE saved AS SELECT x FROM c;"
+            release = "DROP TABLE c;"
+            changes =
+                [ ("ALTER TABLE p DROP COLUMN l;", "SELECT p.*,saved.x FROM p,saved;")
+                , ("ALTER TABLE p ALTER COLUMN l TYPE BIGINT;", "SELECT typeof(p.l),saved.x FROM p,saved;")
+                , ("ALTER TABLE p RENAME COLUMN l TO n;", "SELECT p.n,saved.x FROM p,saved;")
+                , ("ALTER TABLE p RENAME TO q;", "SELECT q.l,saved.x FROM q,saved;")
+                ]
+            check setup target readSql expected = do
+                let stmts = setup ++ [release, target, readSql]
+                    root = StatementId (length stmts)
+                    releaseId = StatementId (length setup + 1)
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertBool "the release is not an opaque barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual (show target) expected (has releaseId (backwardSlice root graph))
+        forM_ changes $ \(target, readSql) ->
+            check [parent, child, copy] target readSql True
+        check [parent, child] "ALTER TABLE p DROP COLUMN l;" "SELECT * FROM p;" False
+        check
+            [parent, child, copy]
+            "ALTER TABLE p ADD COLUMN n INT;"
+            "SELECT p.n,saved.x FROM p,saved;"
+            False
+        check
+            [parent, child, copy]
+            "ALTER TABLE p ALTER COLUMN l SET DEFAULT 1;"
+            "SELECT p.l,saved.x FROM p,saved;"
+            False
+        check
+            [parent, child, copy, "CREATE TEMP TABLE p(k INT,l INT,j INT);"]
+            "ALTER TABLE p DROP COLUMN l;"
+            "SELECT p.*,saved.x FROM p,saved;"
+            False
     , testCase "DuckDB ALTER TYPE with memory alias from a temporary table uses the catalog default" $ do
         let setup =
                 [ "CREATE SCHEMA q;"
