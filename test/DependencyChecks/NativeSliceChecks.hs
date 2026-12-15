@@ -215,6 +215,29 @@ nativeSliceChecks =
                     "SELECT 42 AS k;"
                     [5]
                     []
+        , testCase "SQLite replay keeps wrong-class DROP errors in table/view/index slots" $ do
+            let matrix =
+                    [ (["CREATE TABLE main.t(k INT);"], "INDEX", "main.t", "no such index")
+                    , (["CREATE TEMP VIEW t AS SELECT 1;"], "INDEX", "temp.t", "no such index")
+                    ,
+                        ( ["CREATE TABLE main.u(k INT);", "CREATE INDEX main.t ON u(k);"]
+                        , "TABLE"
+                        , "main.t"
+                        , "no such table"
+                        )
+                    , (["CREATE TABLE temp.u(k INT);", "CREATE INDEX temp.t ON u(k);"], "VIEW", "temp.t", "no such view")
+                    ]
+            forM_ matrix $ \(setup, kind, slot, diagnostic) -> do
+                let input = setup ++ ["DROP " <> kind <> " " <> slot <> ";", "SELECT 42 AS k;"]
+                (kept, replay) <- nativeSlice SQLite input
+                checkSQLiteError diagnostic (BSC.unlines input)
+                checkSQLiteError diagnostic (replay kept)
+                checkNativeSlice
+                    SQLite
+                    (setup ++ ["DROP " <> kind <> " IF EXISTS " <> slot <> ";", "SELECT 42 AS k;"])
+                    "SELECT 42 AS k;"
+                    [length setup + 1]
+                    []
         , testCase "SQLite preserves the tied payload in an ordered UNION ALL page" $
             checkTiedUnionPage
                 SQLite

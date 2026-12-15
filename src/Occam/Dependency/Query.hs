@@ -10,6 +10,7 @@ module Occam.Dependency.Query (
     duckDBReleaseSurvivesCatalogChanges,
     exactReleasedRelationStillVacant,
     exactReleasedObjectStillVacant,
+    sqliteExplicitSlot,
     indexCreationDeps,
     indexRelationKey,
     relationSlotDeps,
@@ -514,11 +515,11 @@ exactReleasedObjectStillVacant scan sid session catalog object =
             _ -> False
         sqliteTarget = \case
             ObjectIndex ref@(NamedIndex name)
-                | explicitSQLiteSlot name
+                | sqliteExplicitSlot name
                 , [key] <- resolveIndexKeys session catalog ref ->
                     vacant (Map.member key (catalogIndexes catalog)) (OwnedIndex key)
             ObjectTrigger ref@(NamedTrigger name)
-                | explicitSQLiteSlot name
+                | sqliteExplicitSlot name
                 , [key] <- resolveTriggerKeys session catalog ref ->
                     vacant (Map.member key (catalogTriggers catalog)) (OwnedTrigger key)
             _ -> False
@@ -528,12 +529,15 @@ exactReleasedObjectStillVacant scan sid session catalog object =
                     (\released -> released < sid && releaseSurvivesCatalogChanges allowOwnClose scan released)
                     (ownedReleaseDeps session catalog owner)
         allowOwnClose = sessDefaultRelationSchema session == Just DuckDBMain
-        explicitSQLiteSlot (Name [schema, _]) = schema == Ident "main" || schema == Ident "temp"
-        explicitSQLiteSlot _ = False
         explicitEmbeddedSlot (Name parts) = case parts of
             [Ident "memory", _, _] -> True
             [Ident "temp", Ident "main", _] -> True
             _ -> False
+
+-- | An explicitly named slot in a known embedded SQLite catalog.
+sqliteExplicitSlot :: Name -> Bool
+sqliteExplicitSlot (Name [schema, _]) = schema == Ident "main" || schema == Ident "temp"
+sqliteExplicitSlot _ = False
 
 -- PostgreSQL tables and views own a row type. Their names can
 -- conflict with explicit types and domains, but an index or sequence

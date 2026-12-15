@@ -2710,16 +2710,61 @@ checks =
             matrix =
                 [ (["CREATE TABLE main.t(k INT);", "CREATE INDEX main.z ON t(k);"], "INDEX", "main.z")
                 , (["CREATE TABLE temp.t(k INT);", "CREATE INDEX temp.z ON t(k);"], "INDEX", "temp.z")
-                , (["CREATE TABLE main.t(k INT);", "CREATE TRIGGER main.z AFTER INSERT ON main.t BEGIN SELECT new.k; END;"], "TRIGGER", "main.z")
-                , (["CREATE TABLE temp.t(k INT);", "CREATE TEMP TRIGGER z AFTER INSERT ON temp.t BEGIN SELECT new.k; END;"], "TRIGGER", "temp.z")
+                ,
+                    (
+                        [ "CREATE TABLE main.t(k INT);"
+                        , "CREATE TRIGGER main.z AFTER INSERT ON main.t BEGIN SELECT new.k; END;"
+                        ]
+                    , "TRIGGER"
+                    , "main.z"
+                    )
+                ,
+                    (
+                        [ "CREATE TABLE temp.t(k INT);"
+                        , "CREATE TEMP TRIGGER z AFTER INSERT ON temp.t BEGIN SELECT new.k; END;"
+                        ]
+                    , "TRIGGER"
+                    , "temp.z"
+                    )
                 ]
         forM_ matrix $ \(setup, kind, slot) -> do
             let dropIt = "DROP " <> kind <> " " <> slot <> ";"
             check (setup ++ [dropIt, dropIt]) True
             check (setup ++ [dropIt, "SELECT 1 WHERE false;", dropIt]) True
-            check (setup ++ [dropIt, "SELECT 1 WHERE false;", "DROP " <> kind <> " IF EXISTS " <> slot <> ";"]) False
+            check
+                (setup ++ [dropIt, "SELECT 1 WHERE false;", "DROP " <> kind <> " IF EXISTS " <> slot <> ";"])
+                False
             check (setup ++ ["BEGIN;", dropIt, "ROLLBACK;", dropIt]) False
             check (setup ++ [dropIt, "CREATE TABLE other(k INT);", dropIt]) False
+    , testCase "SQLite unconditional DROP distinguishes the other class in a shared explicit slot" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root keeps a missing SQLite object rejection" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            matrix =
+                [ (["CREATE TABLE main.t(k INT);"], "INDEX", "main.t")
+                , (["CREATE TEMP VIEW t AS SELECT 1;"], "INDEX", "temp.t")
+                , (["CREATE TABLE main.u(k INT);", "CREATE INDEX main.t ON u(k);"], "TABLE", "main.t")
+                , (["CREATE TABLE temp.u(k INT);", "CREATE INDEX temp.t ON u(k);"], "VIEW", "temp.t")
+                ]
+        forM_ matrix $ \(setup, kind, slot) -> do
+            check (setup ++ ["DROP " <> kind <> " " <> slot <> ";"]) True
+            check (setup ++ ["DROP " <> kind <> " IF EXISTS " <> slot <> ";"]) False
+        check
+            [ "CREATE TABLE main.t(k INT);"
+            , "CREATE TABLE temp.u(k INT);"
+            , "CREATE INDEX temp.t ON u(k);"
+            , "DROP INDEX temp.t;"
+            ]
+            False
+        check
+            [ "CREATE TABLE main.t(k INT);"
+            , "CREATE TRIGGER main.t AFTER INSERT ON main.t BEGIN SELECT new.k; END;"
+            , "DROP TRIGGER main.t;"
+            ]
+            False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"
