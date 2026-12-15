@@ -42,6 +42,7 @@ import Occam.Core.Schema (
     Constraint (..),
     ConstraintValidity (..),
     DropMode (..),
+    DuckColumnAddTypeCheck (..),
     ForeignKey (..),
     Ident (..),
     Name (..),
@@ -155,7 +156,8 @@ introducedForeignKeysOf :: AlterChange -> [ForeignKey]
 introducedForeignKeysOf change =
     case change of
         AddConstraint (ForeignKeyConstraint foreignKey) -> [foreignKey]
-        AddColumn (ColumnAddition column constraints _ _) ->
+        AddColumn
+            (ColumnAddition {columnAdditionDefinition = column, columnAdditionConstraints = constraints}) ->
             [foreignKey | ForeignKeyConstraint foreignKey <- constraints]
                 ++ columnReferences column
         _ -> []
@@ -257,6 +259,27 @@ processAlterTable sid alter = do
                             (Just ("ADD COLUMN " <> identText col <> " already exists"))
                         )
                     )
+            | Just DuckDBMain <- sessDefaultRelationSchema session
+            , Just addition <- existingColumnAddition catalog key changes
+            , columnAdditionIfNotExists addition ->
+                let keepOwner =
+                        addTouches (relationTouchKeys key)
+                            . addDeps
+                                ( relationTargetDeps session catalog key (alterTableTarget alter)
+                                    `Set.union` relationDefinitionDeps catalog key
+                                )
+                 in if duckConditionalAddValidated session catalog key addition
+                        then modify' keepOwner
+                        else
+                            modify'
+                                ( addBarrier
+                                    ( ScopedBarrier
+                                        GlobalScope
+                                        UnknownAlterBarrier
+                                        (Just "unproven validation before DuckDB conditional ADD COLUMN")
+                                    )
+                                    . keepOwner
+                                )
             | otherwise -> do
                 modify'
                     (addDeps (relationTargetDeps session catalog key (alterTableTarget alter)))
@@ -276,15 +299,33 @@ processAlterTable sid alter = do
 -- when slicing to an unrelated later result. Do not recreate its metadata.
 -- Compound ALTER and IF NOT EXISTS have other ordering/validation rules.
 duplicateColumnAddition :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Ident
-duplicateColumnAddition session catalog key [AddColumn addition]
+duplicateColumnAddition session catalog key changes
     | elem (sessDefaultRelationSchema session) [Just SQLiteMain, Just DuckDBMain, Just PostgreSQLPublic]
-    , not (columnAdditionIfNotExists addition)
-    , Just relation <- lookupRelation catalog key
+    , Just addition <- existingColumnAddition catalog key changes
+    , not (columnAdditionIfNotExists addition) =
+        Just (columnName (columnAdditionDefinition addition))
+    | otherwise = Nothing
+
+existingColumnAddition :: Catalog -> RelationKey -> [AlterChange] -> Maybe ColumnAddition
+existingColumnAddition catalog key [AddColumn addition]
+    | Just relation <- lookupRelation catalog key
     , Just _ <- relDefinition relation
     , let col = columnName (columnAdditionDefinition addition)
     , Set.member col (relColumns relation) =
-        Just col
-duplicateColumnAddition _ _ _ _ = Nothing
+        Just addition
+existingColumnAddition _ _ _ = Nothing
+
+-- A checked duplicate is a no-op; otherwise it may raise an error before
+-- the native skip. Neither outcome installs a new definition for the column.
+duckConditionalAddValidated :: SessionState -> Catalog -> RelationKey -> ColumnAddition -> Bool
+duckConditionalAddValidated session catalog key addition =
+    case columnAdditionDuckSkipCheck addition of
+        Just DuckAddBuiltinType -> True
+        Just (DuckAddBoundType name) ->
+            case resolveDuckAlterTypeKeys session catalog key name of
+                [bound] -> Map.member bound (catalogTypes catalog)
+                _ -> False
+        Nothing -> False
 
 -- Installing NOT VALID skips old rows, not type/operator checks or
 -- enforcement on later writes. Only a standalone validation of a
@@ -740,8 +781,11 @@ applyAddColumn ::
     (Catalog, RelationState) ->
     ColumnAddition ->
     (Catalog, RelationState)
-applyAddColumn session sid key (catalog, relation) (ColumnAddition column constraints alias _) =
-    let allConstraints =
+applyAddColumn session sid key (catalog, relation) addition =
+    let column = columnAdditionDefinition addition
+        constraints = columnAdditionConstraints addition
+        alias = columnAdditionAlias addition
+        allConstraints =
             constraints
                 ++ [ForeignKeyConstraint foreignKey | foreignKey <- columnReferences column]
         (catalog1, keys) = installConstraints session sid key allConstraints catalog

@@ -76,6 +76,7 @@ module Occam.Core.Schema (
     ColumnAlteration (..),
     AlterChange (..),
     ColumnAddition (..),
+    DuckColumnAddTypeCheck (..),
     AlterTable (..),
     PartitionLink (..),
     DropMode (..),
@@ -715,6 +716,12 @@ data ColumnAlteration
     | OtherColumnAlteration
     deriving (Eq, Show)
 
+{- | Before skipping an existing column, DuckDB first binds the declared
+type. A simple built-in or a uniquely bound alias can satisfy that check.
+-}
+data DuckColumnAddTypeCheck = DuckAddBuiltinType | DuckAddBoundType !Name
+    deriving (Eq, Show)
+
 -- | The written declaration, constraints and conditionality of a column addition.
 data ColumnAddition = ColumnAddition
     { columnAdditionDefinition :: !ColumnDef
@@ -722,6 +729,8 @@ data ColumnAddition = ColumnAddition
     , columnAdditionAlias :: !(Maybe Name)
     -- ^ A written DuckDB alias can be bound for an unconditional addition.
     , columnAdditionIfNotExists :: !Bool
+    , columnAdditionDuckSkipCheck :: !(Maybe DuckColumnAddTypeCheck)
+    -- ^ Nothing leaves DuckDB's early validation unproven.
     }
     deriving (Eq, Show)
 
