@@ -3417,6 +3417,34 @@ checks =
                 , "SELECT next_not_cached_value FROM b.u;"
                 )
             ]
+    , testCase "SQLite ALTER TABLE RENAME TO rejects the resolved view, not an unbound namesake" $ do
+        let check setup alter raises = do
+                let stmts = setup ++ [alter, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    mutation = StatementId (length stmts - 1)
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                assertEqual (show (setup, alter)) raises (graphHasGlobalBarrier graph)
+                assertEqual "the independent result keeps only a rejected rename" raises $
+                    has mutation (backwardSlice root graph)
+            source = "CREATE TABLE src(a INT);"
+            view = "CREATE VIEW t AS SELECT a FROM src;"
+            tempView = "CREATE TEMP VIEW t AS SELECT a FROM src;"
+            table = "CREATE TABLE t(a INT);"
+            tempTable = "CREATE TEMP TABLE t(a INT);"
+            rename = "ALTER TABLE t RENAME TO moved;"
+            mainRename = "ALTER TABLE main.t RENAME TO moved;"
+            tempRename = "ALTER TABLE temp.t RENAME TO moved;"
+        check [source, view] rename True
+        check [source, view, tempTable] rename False
+        check [source, view, tempTable] mainRename True
+        check [source, table, tempView] rename True
+        check [source, table, tempView] mainRename False
+        check [source, table, tempView] tempRename True
+        check [source, view, "DROP VIEW t;", table] rename False
+        check
+            [source, view, "SAVEPOINT s;", "DROP VIEW t;", table, "ROLLBACK TO s;", "RELEASE s;"]
+            rename
+            True
     , testCase "table rename preserves its schema and generation" $ do
         let sql =
                 BSC.unlines

@@ -461,6 +461,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   fence rather than replacing the occupant. A snapshot can retain an old definition, so
   keep the drop or rename that freed a reused name. Main and temporary
   databases are independent; triggers do not occupy these slots.
+- **SQLite table renames**: ALTER TABLE ... RENAME TO cannot rename a known
+  ordinary view. Preserve that native error without moving the binding.
+  A bound table can still be renamed if a different namespace has a
+  same-named view.
 - **PostgreSQL shared names**: tables, views, sequences and named indexes compete for the same name within a schema. Reusing a name across those kinds retains the corresponding release, including in the temporary schema. Conditional table, view and sequence definitions do not install a second owner over a known object.
 - **DuckDB table casts**: Keep casts in stored defaults, checks and generated expressions separate from declared column types. Writes can rebind an expression against a new temporary type or search path. Reads of virtual generated values can do so again, including through an enclosing view; stored defaults on their own do not re-evaluate on a scan.
 - **DuckDB nested views**: A temporary view can inherit an outer permanent view's schema for its table sources. Even a constant projection depends on the rows from the current binding. An explicit `memory` catalog in the temporary view still bypasses temporary tables. Follow the same scope for `rowid` and sampling, and keep releases of sources captured by the enclosing view.
