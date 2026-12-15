@@ -7,6 +7,8 @@ module Occam.Core.Schema (
     nameText,
     namePartsText,
     ReadMode (..),
+    StoredPredicatePeer (..),
+    PredicateAliasBinding (..),
     scanOrderReadCandidate,
     ReadFact (..),
     RelationKind (..),
@@ -115,6 +117,22 @@ data NameRef = NameRef
     deriving (Eq, Ord, Show, Generic)
     deriving anyclass (FromJSON, ToJSON)
 
+{- | Most alias candidates require an absent source name. DuckDB
+HAVING can instead use a unique aggregate output alias when the
+same-named input is not grouped, outside aggregate arguments
+where the input column remains visible.
+-}
+data PredicateAliasBinding
+    = AliasRequiresNoSourceColumn
+    | AliasOfDuckHavingOutsideGrouping
+    deriving (Eq, Ord, Show)
+
+-- | A written source column or a possible output-alias binding.
+data StoredPredicatePeer
+    = StoredPredicateColumn !Ident
+    | StoredPredicateAlias !Ident !Ident !PredicateAliasBinding
+    deriving (Eq, Ord, Show)
+
 -- | Kind of table read performed by a statement, determining whether data writes or only schema\/cardinality affect it.
 data ReadMode
     = ReadData
@@ -128,7 +146,7 @@ data ReadMode
       -}
       ReadScanOrderIfStoragePeers ![Ident]
     | -- | A stored peer can change a row predicate, not just its value.
-      ReadScanOrderIfStoragePredicatePeers ![Ident]
+      ReadScanOrderIfStoragePredicatePeers ![StoredPredicatePeer]
     | ReadPositionalInput
     | ReadMySQLTableAccess
     | ReadMariaDBSystemTime

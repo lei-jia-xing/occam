@@ -99,6 +99,7 @@ import Occam.Frontend.Semantics.Builtin (
 
 import Occam.Frontend.Semantics.Expr (
     ProjectionStar (..),
+    collectExprColParts,
     duckDBSelector,
     hasInputOrderObservingCall,
     hasSQLiteBareAggregateRow,
@@ -107,6 +108,7 @@ import Occam.Frontend.Semantics.Expr (
     isBinaryTextCollation,
     isExpandingProjection,
     isRowInvariantScalar,
+    localBareColumnNames,
     localExtremumArguments,
     orderStars,
     outerCollation,
@@ -865,7 +867,36 @@ selectScanOrderInputs ctx query =
                                 maybeToList (storedComparisonPeerRead ObserveStoredPredicatePeers ctx sc predicateColumns)
                             | otherwise = []
                         predicateColumns source =
-                            mapMaybe (rawStoredColumn source) (concatMap (localExtremumArguments ctx) (predicateExpressions sc))
+                            map Core.StoredPredicateColumn (extremumColumns (predicateExpressions sc))
+                                ++ [ Core.StoredPredicateAlias alias column binding
+                                   | (isHaving, expr) <- aliasPredicates
+                                   , isJust (collectExprColParts ctx expr)
+                                   , AST.Name [L _ part] <- localBareColumnNames ctx expr
+                                   , let alias = canonicalIdent ctx IdentColumn part
+                                   , Just [value] <- [Map.lookup alias aliases]
+                                   , column <- extremumColumns [value]
+                                   , let binding = predicateAliasBinding isHaving alias
+                                   ]
+                            where
+                                extremumColumns = mapMaybe (rawStoredColumn source) . concatMap (localExtremumArguments ctx)
+                                aliases = Map.fromListWith (++) [(name, [value]) | (name, value) <- namedOutputs sc]
+                                aliasPredicates =
+                                    [(True, locValue e) | e <- maybeToList (AST.selectHaving sc)]
+                                        ++ [(False, locValue (locValue e)) | e <- maybeToList (AST.selectQualify sc)]
+                                predicateAliasBinding isHaving alias
+                                    | dialect == DuckDB
+                                    , isHaving
+                                    , Just keys <- duckGroupingKeys
+                                    , Set.notMember alias keys =
+                                        Core.AliasOfDuckHavingOutsideGrouping
+                                    | otherwise = Core.AliasRequiresNoSourceColumn
+                                duckGroupingKeys = case AST.selectGrouping sc of
+                                    Nothing -> Just Set.empty
+                                    Just (L _ grouping) -> do
+                                        guard (not (AST.groupByHasModifiers grouping))
+                                        AST.GroupByExpressions _ items <- pure (AST.groupByKeys grouping)
+                                        columns <- groupingColumnWitnesses id sc outputs source items >>= sequence
+                                        pure (Set.fromList columns)
                 storedRepresentatives sc outputs source =
                     distinctProjected ++ groupedProjected ++ extrema
                     where
@@ -975,25 +1006,24 @@ selectScanOrderInputs ctx query =
                             observes name = maybe False (`Set.notMember` keys) (sourceColumnIdentifier ctx source name)
                         pure (hasSQLiteBareGroupedRow ctx observes outputs having)
                 resolvedGroupingColumns normalize sc outputs source items =
-                    Set.fromList . mapMaybe id
-                        <$> traverse
-                            (\item -> singleGroupExpr (locValue item) >>= groupKey source aliases normalized . normalize)
-                            items
+                    Set.fromList . mapMaybe id <$> groupingColumnWitnesses normalize sc outputs source items
+                groupingColumnWitnesses normalize sc outputs source items =
+                    traverse
+                        (\item -> singleGroupExpr (locValue item) >>= groupKey source aliases normalized . normalize)
+                        items
                     where
                         normalized = map normalize outputs
                         aliases =
                             Map.fromListWith
                                 (++)
-                                [ ( alias
-                                  ,
-                                      [ rawValueColumnName dialect (normalize (locValue (AST.selectItemExpr item)))
-                                            >>= sourceColumnIdentifier ctx source
-                                      ]
-                                  )
-                                | located <- AST.selectItems sc
-                                , Just alias <- [writtenAlias located]
-                                , let item = locValue located
+                                [ (alias, [rawValueColumnName dialect (normalize value) >>= sourceColumnIdentifier ctx source])
+                                | (alias, value) <- namedOutputs sc
                                 ]
+                namedOutputs sc =
+                    [ (alias, locValue (AST.selectItemExpr (locValue located)))
+                    | located <- AST.selectItems sc
+                    , Just alias <- [writtenAlias located]
+                    ]
                 writtenAlias item =
                     canonicalIdent ctx IdentColumn . locValue . AST.aliasName . locValue
                         <$> AST.selectItemAlias (locValue item)
@@ -1184,11 +1214,11 @@ selectScanOrderInputs ctx query =
 recordPeerSourceRead :: PeerSourceRead -> VisitM ()
 recordPeerSourceRead = \case
     ObserveSourceOrder span' -> recordScanOrderInputs [span']
-    ObserveStoredPeers span' cols -> recordStoredPeer span' StoredPeerValue cols
-    ObserveStoredPredicatePeers span' cols -> recordStoredPeer span' StoredPeerPredicate cols
+    ObserveStoredPeers span' cols -> recordStoredPeer span' (StoredPeerValue cols)
+    ObserveStoredPredicatePeers span' cols -> recordStoredPeer span' (StoredPeerPredicate cols)
     where
-        recordStoredPeer span' use cols =
-            modify' (\s -> s {vsStoredPeerInputs = (span', use, cols) : vsStoredPeerInputs s})
+        recordStoredPeer span' use =
+            modify' (\s -> s {vsStoredPeerInputs = (span', use) : vsStoredPeerInputs s})
 
 recordScanOrderInputs :: [ByteSpan] -> VisitM ()
 recordScanOrderInputs [] = pure ()

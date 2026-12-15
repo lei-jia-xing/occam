@@ -279,7 +279,7 @@ column it happens to read.
 data PeerSourceRead
     = ObserveSourceOrder !ByteSpan
     | ObserveStoredPeers !ByteSpan ![Core.Ident]
-    | ObserveStoredPredicatePeers !ByteSpan ![Core.Ident]
+    | ObserveStoredPredicatePeers !ByteSpan ![Core.StoredPredicatePeer]
 
 simpleOrderPeerRead ::
     AnalysisContext -> SortObservation -> AST.SelectCore -> PeerSortKeys -> Maybe PeerSourceRead
@@ -315,7 +315,7 @@ storedPeerSource ctx source = do
     guard (not (hasColumnAliases source))
     tableFactorSource ctx source
 
-nonemptyStoredPeers :: TableSource -> [Core.Ident] -> Maybe (ByteSpan, [Core.Ident])
+nonemptyStoredPeers :: (Ord a) => TableSource -> [a] -> Maybe (ByteSpan, [a])
 nonemptyStoredPeers table columns = do
     guard (not (null columns))
     pure (tsSpan table, dedupPreserve columns)
@@ -325,10 +325,11 @@ single named source. As for sorting, the catalog decides which of
 those columns may compare equal with different result representations.
 -}
 storedComparisonPeerRead ::
-    (ByteSpan -> [Core.Ident] -> PeerSourceRead) ->
+    (Ord a) =>
+    (ByteSpan -> [a] -> PeerSourceRead) ->
     AnalysisContext ->
     AST.SelectCore ->
-    (TableSource -> [Core.Ident]) ->
+    (TableSource -> [a]) ->
     Maybe PeerSourceRead
 storedComparisonPeerRead classify ctx sc choose = do
     (_, source) <- simpleSortSource sc

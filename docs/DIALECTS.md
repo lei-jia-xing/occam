@@ -68,7 +68,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   stored column declaration, not from inferred derived-column types.
   A view predicate can directly test a selected representative and change
   whether the view returns a row. COUNT and EXISTS preserve that predicate's
-  order dependency, but not a value-only order dependency.
+  order dependency, but not a value-only order dependency. A bare reference
+  to a unique output alias can provide the same evidence when the bound
+  source has no matching column, or a proved grouping list lets DuckDB
+  HAVING use the aggregate alias instead. Inside aggregate arguments and
+  for unproved or duplicate bindings, do not infer this alias dependency.
 - **Sequence-sensitive aggregates in SQLite and DuckDB**: string/list/JSON
   collectors and supported DuckDB first/last or arg-min/arg-max selectors
   can expose the input sequence. DuckDB's NULLS LAST arg selectors,

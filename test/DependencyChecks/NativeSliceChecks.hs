@@ -119,6 +119,16 @@ nativeSliceChecks =
                     [ "CREATE VIEW v AS SELECT COUNT(*) AS n FROM t HAVING typeof(MIN(a)) = 'real';"
                     , consumer
                     ]
+        , testCase "SQLite a view count observes an unshadowed HAVING output alias" $
+            checkStoredPeerTailByExecution
+                SQLite
+                "BLOB"
+                "1"
+                "1.0"
+                "UPDATE t SET rowid=20 WHERE k=1;"
+                [ "CREATE VIEW v AS SELECT MIN(a) AS n FROM t HAVING typeof(n) = 'real';"
+                , "SELECT COUNT(*) FROM v;"
+                ]
         , testCase "SQLite sorted UNION ALL keeps equal numeric keys with different result storage" $
             forM_
                 [ "SELECT g,a FROM t UNION ALL SELECT 9,NULL ORDER BY 1,2 LIMIT 1;"
@@ -324,6 +334,30 @@ duckdbNativeSliceChecks =
                     [ "CREATE VIEW v AS SELECT COUNT(*) AS n FROM t HAVING signbit(MIN(a));"
                     , consumer
                     ]
+        , testCase "DuckDB view existence observes an unshadowed HAVING output alias" $
+            checkStoredPeerTailByExecution
+                DuckDB
+                "FLOAT"
+                "'0.0'"
+                "'-0.0'"
+                "UPDATE t SET k=20 WHERE k=1;"
+                [ "CREATE VIEW v AS SELECT MIN(a) AS n FROM t HAVING signbit(n);"
+                , "SELECT EXISTS(SELECT 1 FROM v);"
+                ]
+        , testCase "DuckDB HAVING can use an aggregate alias over an ungrouped source column" $
+            forM_
+                [ "CREATE VIEW v AS SELECT MIN(a) AS g FROM t HAVING MAX(g)=0 AND signbit(g);"
+                , "CREATE VIEW v AS SELECT MIN(a) AS m FROM t GROUP BY t.g HAVING signbit(m);"
+                ]
+                ( \definition ->
+                    checkStoredPeerTailByExecution
+                        DuckDB
+                        "FLOAT"
+                        "'0.0'"
+                        "'-0.0'"
+                        "UPDATE t SET k=20 WHERE k=1;"
+                        [definition, "SELECT COUNT(*) FROM v;"]
+                )
         , testCase "DuckDB sorted UNION ALL keeps signed zeros among complete sort peers" $
             forM_
                 [ "SELECT g,a FROM t UNION ALL SELECT 9,NULL ORDER BY ALL LIMIT 1;"
@@ -654,8 +688,8 @@ checkStoredPeerTailByExecution ::
     SQLDialect -> ByteString -> ByteString -> ByteString -> ByteString -> [ByteString] -> IO ()
 checkStoredPeerTailByExecution dialect ty first second move queries =
     let setup =
-            [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a " <> ty <> ",spare INT);"
-            , "INSERT INTO t VALUES(1,0," <> first <> ",0),(2,0," <> second <> ",0);"
+            [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a " <> ty <> ",spare INT,m INT DEFAULT 0);"
+            , "INSERT INTO t(k,g,a,spare) VALUES(1,0," <> first <> ",0),(2,0," <> second <> ",0);"
             ]
         reference = setup ++ [move] ++ queries
         input = setup ++ [move, "UPDATE t SET spare=42 WHERE k<0;"] ++ queries
