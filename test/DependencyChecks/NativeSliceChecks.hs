@@ -247,6 +247,26 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "((SELECT a,b FROM t ORDER BY a));"
+        , testCase "DuckDB ORDER BY ALL preserves non-binary projected peers" $
+            checkTiedCompoundByExecution
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY ALL LIMIT 1;"
+        , testCase "DuckDB repeated ORDER BY ALL preserves projected peers across query parentheses" $
+            checkTiedCompoundByExecution
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "(SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY ALL DESC) ORDER BY ALL LIMIT 1;"
+        , testCase "DuckDB compound ORDER BY ALL observes a collation supplied by the other arm" $
+            checkTiedCompoundByExecution
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT g,a FROM t UNION ALL SELECT 9,'fixed' COLLATE NOCASE ORDER BY ALL;"
+        , testCase "DuckDB DISTINCT ON observes projected peers under ORDER BY ALL" $
+            checkTiedCompoundByExecution
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT DISTINCT ON (g) g,a COLLATE NOCASE AS a FROM t ORDER BY ALL;"
         , testCase "DuckDB a named sort can repeat an explicitly qualified projected key" $
             checkOrderedPeerResult
                 DuckDB

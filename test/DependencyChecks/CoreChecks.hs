@@ -830,6 +830,32 @@ checks =
         check
             "(SELECT 9 AS g,'fixed' AS a ORDER BY g LIMIT 1) UNION ALL SELECT g,a FROM t ORDER BY g,a;"
             False
+    , testCase "DuckDB ORDER BY ALL compares projected peers" $ do
+        let check query retain = do
+                graph <-
+                    analyzeParsed DuckDB $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT,spare INT);"
+                            , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0);"
+                            , "UPDATE t SET k=20 WHERE k=1;"
+                            , "UPDATE t SET spare=8;"
+                            , query
+                            ]
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (BSC.unpack query) retain (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check "SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY ALL;" True
+        check "(SELECT g,a COLLATE NOCASE AS a FROM t) ORDER BY ALL LIMIT 1;" True
+        check "(SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY ALL DESC) ORDER BY ALL LIMIT 1;" True
+        check "(SELECT g,a FROM t ORDER BY ALL) ORDER BY ALL;" False
+        check "FROM t SELECT g,a COLLATE NOCASE AS a ORDER BY ALL;" True
+        check "SELECT DISTINCT ON (g) g,a COLLATE NOCASE AS a FROM t ORDER BY ALL;" True
+        check "SELECT g,a FROM t UNION ALL SELECT 9,'fixed' COLLATE NOCASE ORDER BY ALL OFFSET 1;" True
+        check "SELECT g,a FROM t ORDER BY ALL LIMIT 1;" False
+        check "SELECT DISTINCT ON (g) g,a FROM t ORDER BY ALL;" False
+        check "SELECT g,a FROM t UNION ALL SELECT 9,'fixed' ORDER BY ALL;" False
+        check "SELECT g,a COLLATE NOCASE AS x,a COLLATE C AS y FROM t ORDER BY ALL LIMIT 1;" False
     , testCase "DuckDB visible result ordering survives transparent query parentheses" $ do
         let check query retain = do
                 graph <-
