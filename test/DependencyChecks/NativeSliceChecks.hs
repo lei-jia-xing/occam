@@ -95,6 +95,11 @@ nativeSliceChecks =
             -- Native SQLite releases can choose opposite spellings;
             -- this reduction must preserve whichever one was chosen.
             checkNativeSlice SQLite input (BSC.unlines input) [1] [(4, BSC.unlines (setup ++ [query]))]
+        , testCase "SQLite resolves a named compound sort after VALUES" $
+            checkNamedValuesOrder
+                SQLite
+                "UPDATE t SET rowid=20 WHERE k=1;"
+                "VALUES (9,'fixed') UNION ALL SELECT g,a FROM t ORDER BY g;"
         , testCase "SQLite UNION ALL VALUES keeps the tied payload of a paged sibling" $
             checkNativeSlice
                 SQLite
@@ -205,6 +210,11 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION (VALUES (9,'fixed'),(8,'keep' COLLATE NOCASE)) ORDER BY g,a COLLATE \"C\" LIMIT 1;"
+        , testCase "DuckDB generated VALUES names win over competing right aliases" $
+            checkNamedValuesOrder
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "(VALUES (9,'fixed')) UNION ALL SELECT g,a AS col0 FROM t ORDER BY col0,g;"
         , testCase "DuckDB VALUES participates in an ordered set comparison" $
             checkTiedUnionPage
                 DuckDB
@@ -481,6 +491,16 @@ checkDuckDistinctSetPage operator rightValues =
         "SELECT 0 AS g,'A' AS a;"
         [1]
         [(6, "SELECT 0 AS g,'a' AS a;")]
+
+checkNamedValuesOrder :: SQLDialect -> ByteString -> ByteString -> IO ()
+checkNamedValuesOrder dialect move query =
+    let setup =
+            [ "CREATE TABLE noise(x INT);"
+            , "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT);"
+            , "INSERT INTO t VALUES(1,0,'a'),(2,0,'A'),(3,1,'z');"
+            ]
+        input = setup ++ [move, query]
+     in checkNativeSlice dialect input (BSC.unlines input) [1] [(4, BSC.unlines (setup ++ [query]))]
 
 checkTiedUnionPage :: SQLDialect -> ByteString -> ByteString -> IO ()
 checkTiedUnionPage dialect move query =
