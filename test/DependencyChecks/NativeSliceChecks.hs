@@ -460,6 +460,28 @@ duckdbNativeSliceChecks =
                         (BSC.unlines (setup ++ [move] ++ queries))
                         [4]
                         [(3, BSC.unlines (setup ++ queries))]
+        , testCase "DuckDB FILL interpolation observes ties beyond the current-row frame" $
+            forM_
+                [ ["SELECT id,FILL(a) OVER (ORDER BY x) AS n FROM t;"]
+                , ["SELECT id,FILL(a) OVER (ORDER BY x ROWS CURRENT ROW) AS n FROM t;"]
+                ,
+                    [ "CREATE VIEW v AS SELECT id,FILL(a) OVER (ORDER BY x ROWS CURRENT ROW) AS n FROM t QUALIFY n>=3 AND id=3;"
+                    , "SELECT COUNT(*) FROM v;"
+                    ]
+                ]
+                \queries -> do
+                    let setup =
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,id INT,x INT,a DOUBLE,spare INT);"
+                            , "INSERT INTO t VALUES(1,1,0,1.0,0),(2,2,0,2.0,0),(3,3,1,NULL,0),(4,4,2,4.0,0);"
+                            ]
+                        move = "UPDATE t SET k=20 WHERE k=1;"
+                        input = setup ++ [move, "UPDATE t SET spare=42 WHERE id<0;"] ++ queries
+                    checkNativeSlice
+                        DuckDB
+                        input
+                        (BSC.unlines (setup ++ [move] ++ queries))
+                        [4]
+                        [(3, BSC.unlines (setup ++ queries))]
         , testCase "DuckDB approximate quantiles observe the input order of distinct values" $
             forM_
                 [ ["SELECT APPROX_QUANTILE(a,0.503) AS q FROM t;"]

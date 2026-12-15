@@ -2158,6 +2158,35 @@ checks =
         check
             ["CREATE VIEW v AS SELECT APPROX_QUANTILE(a,0.5) AS n FROM t;", "SELECT COUNT(*) FROM v;"]
             False
+    , testCase "DuckDB FILL can read tied neighbours outside a single-row frame" $ do
+        let setup =
+                [ "CREATE TABLE t(k INT PRIMARY KEY,id INT,x INT,a DOUBLE,spare INT);"
+                , "INSERT INTO t VALUES(1,1,0,1.0,0),(2,2,0,2.0,0),(3,3,1,NULL,0),(4,4,2,4.0,0);"
+                , "UPDATE t SET k=20 WHERE k=1;"
+                , "UPDATE t SET spare=42 WHERE id<0;"
+                ]
+            check tailSql retain = do
+                let stmts = setup ++ tailSql
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show tailSql) retain (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        forM_
+            [ "SELECT id,FILL(a) OVER (ORDER BY x) AS n FROM t;"
+            , "SELECT id,FILL(a) OVER (ORDER BY x ROWS CURRENT ROW) AS n FROM t;"
+            , "SELECT id,FILL(a) OVER w AS n FROM t WINDOW w AS (ORDER BY x);"
+            ]
+            \query -> check [query] True
+        check
+            [ "CREATE VIEW v AS SELECT id,FILL(a) OVER (ORDER BY x ROWS CURRENT ROW) AS n FROM t QUALIFY n>=3 AND id=3;"
+            , "SELECT COUNT(*) FROM v;"
+            ]
+            True
+        check ["SELECT id,FILL(7) OVER (ORDER BY x) AS n FROM t;"] False
+        check
+            ["CREATE VIEW v AS SELECT FILL(a) OVER (ORDER BY x) AS n FROM t;", "SELECT COUNT(*) FROM v;"]
+            False
     , testCase "Scan-order reads follow only the CTE bodies bound at the source" $ do
         let setup =
                 [ "CREATE TABLE l(k INT PRIMARY KEY,ts INT);"
