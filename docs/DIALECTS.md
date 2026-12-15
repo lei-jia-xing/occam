@@ -60,11 +60,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **Comparison peers and exact result representation**: SQLite can
   compare an integer and its real counterpart as equal in a BLOB or
   untyped column; DuckDB can compare signed zeros as equal in a
-  floating-point field, including inside a declared list, array, struct
-  or map. Later scalar results can distinguish those values. A complete sort,
-  DISTINCT, a projected grouping key, or single-argument MIN/MAX can still
-  observe which source row supplied the value. This includes the value of
-  a MIN/MAX window, not SQLite's separate bare-column rule. DuckDB's
+  floating-point field, including inside a declared list, array, struct,
+  map or tagged UNION. A VARIANT can hold such a value without declaring
+  a floating-point child. DuckDB can also compare differently stored
+  intervals (such as one month and 30 days) as equal, including inside
+  these containers. Later scalar results can distinguish such values.
+  A complete sort, DISTINCT, a projected grouping key, or single-argument
+  MIN/MAX can still observe which source row supplied the value. This
+  includes MIN/MAX windows, not SQLite's separate bare-column rule. DuckDB's
   bounded MIN/MAX(value, n), exact quantiles, MEDIAN, and one-argument
   HISTOGRAM can likewise expose a raw field's selected representation.
   SQLite's multiargument MIN/MAX remains scalar. Explicitly binned histogram

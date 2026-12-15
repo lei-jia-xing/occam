@@ -479,6 +479,11 @@ checks =
                 , (" DOUBLE[1]", ("['0.0'::DOUBLE]", "['-0.0'::DOUBLE]"))
                 , (" STRUCT(x FLOAT[],y INT)", ("{'x':['0.0'::FLOAT],'y':9}", "{'x':['-0.0'::FLOAT],'y':9}"))
                 , (" MAP(INT,DOUBLE)", ("MAP([1],['0.0'::DOUBLE])", "MAP([1],['-0.0'::DOUBLE])"))
+                , (" UNION(x FLOAT,y INT)", ("UNION_VALUE(x:='0.0'::FLOAT)", "UNION_VALUE(x:='-0.0'::FLOAT)"))
+                , (" VARIANT", ("'0.0'::FLOAT::VARIANT", "'-0.0'::FLOAT::VARIANT"))
+                , (" STRUCT(x VARIANT)", ("{'x':'0.0'::FLOAT::VARIANT}", "{'x':'-0.0'::FLOAT::VARIANT}"))
+                , (" INTERVAL", ("INTERVAL '1 month'", "INTERVAL '30 days'"))
+                , (" INTERVAL[]", ("[INTERVAL '1 day']", "[INTERVAL '24 hours']"))
                 ]
         forM_ nestedContracts \(decl, values) -> do
             let nested = check DuckDB decl values nestedMove
@@ -491,6 +496,14 @@ checks =
                 True
             nested ["CREATE VIEW v AS SELECT a FROM t;", "SELECT COUNT(*) FROM v;"] False
         check DuckDB " INT[]" ("[1]", "[1]") nestedMove ["SELECT DISTINCT a FROM t;"] False
+        check
+            DuckDB
+            " UNION(x INT,y INT)"
+            ("UNION_VALUE(x:=0)", "UNION_VALUE(x:=0)")
+            nestedMove
+            ["CREATE VIEW v AS SELECT a FROM t ORDER BY g,a LIMIT 1;", "SELECT CAST(a AS VARCHAR) FROM v;"]
+            False
+        duck " VARIANT" ["SELECT COUNT(DISTINCT a) FROM t;"] False
         check DuckDB " STRUCT(x INT)" ("{'x':1}", "{'x':1}") nestedMove ["SELECT DISTINCT a FROM t;"] False
         forM_
             [ "SELECT QUANTILE_DISC(a,0.0) FROM t;"

@@ -386,12 +386,17 @@ duckdbNativeSliceChecks =
                 "'-0.0'"
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t ORDER BY ALL LIMIT 1;"
-        , testCase "DuckDB declared containers can return distinct signed-zero spellings" $
+        , testCase "DuckDB declared storage can return distinct representations of comparison peers" $
             forM_
                 [ ("FLOAT[]", "['0.0'::FLOAT]", "['-0.0'::FLOAT]")
                 , ("DOUBLE[1]", "['0.0'::DOUBLE]", "['-0.0'::DOUBLE]")
                 , ("STRUCT(x FLOAT[],y INT)", "{'x':['0.0'::FLOAT],'y':9}", "{'x':['-0.0'::FLOAT],'y':9}")
                 , ("MAP(INT,DOUBLE)", "MAP([1],['0.0'::DOUBLE])", "MAP([1],['-0.0'::DOUBLE])")
+                , ("UNION(x FLOAT,y INT)", "UNION_VALUE(x:='0.0'::FLOAT)", "UNION_VALUE(x:='-0.0'::FLOAT)")
+                , ("VARIANT", "'0.0'::FLOAT::VARIANT", "'-0.0'::FLOAT::VARIANT")
+                , ("STRUCT(x VARIANT)", "{'x':'0.0'::FLOAT::VARIANT}", "{'x':'-0.0'::FLOAT::VARIANT}")
+                , ("INTERVAL", "INTERVAL '1 month'", "INTERVAL '30 days'")
+                , ("INTERVAL[]", "[INTERVAL '1 day']", "[INTERVAL '24 hours']")
                 ]
                 \(ty, first, second) ->
                     forM_
