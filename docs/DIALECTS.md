@@ -60,9 +60,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   untyped column; DuckDB floating-point columns can compare signed zeros
   as equal. The result contracts distinguish those values. A complete sort,
   DISTINCT, a projected grouping key, or single-argument MIN/MAX can still
-  observe which source row supplied the value. Set operations can do the
-  same: deduplicating UNION can return either arm's value, while INTERSECT
-  and EXCEPT return left-side values, including their DuckDB ALL forms.
+  observe which source row supplied the value. This includes the value of
+  a MIN/MAX window, not SQLite's separate bare-column rule. Set operations
+  can do the same: deduplicating UNION can return either arm's value, while
+  INTERSECT and EXCEPT return left-side values, including their DuckDB ALL forms.
   A sorted UNION ALL can still expose peers through its sequence or page
   even though no row is deduplicated. Resolve that dependency from the
   stored column declaration, not from inferred derived-column types.

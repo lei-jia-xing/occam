@@ -449,6 +449,30 @@ checks =
             " FLOAT"
             ["CREATE VIEW v AS SELECT MIN(a) AS m FROM t GROUP BY t.g HAVING signbit(m);", countView]
             True
+        forM_
+            ["SELECT MIN(a) OVER () FROM t;", "SELECT MAX(a) OVER w FROM t WINDOW w AS (PARTITION BY g);"]
+            \q -> do
+                sqlite " BLOB" [q] True
+                duck " FLOAT" [q] True
+                sqlite " NUMERIC" [q] False
+                duck " INT" [q] False
+        sqlite " BLOB" ["SELECT MIN(a, 7) FROM t;"] False
+        let windowValue = "CREATE VIEW v AS SELECT MIN(a) OVER () AS n FROM t;"
+        forM_ [countView, existsView] \consumer -> do
+            sqlite " BLOB" [windowValue, consumer] False
+            duck " FLOAT" [windowValue, consumer] False
+            duck
+                " FLOAT"
+                ["CREATE VIEW v AS SELECT g FROM t QUALIFY signbit(MIN(a) OVER ());", consumer]
+                True
+            duck
+                " FLOAT"
+                ["CREATE VIEW v AS SELECT MAX(a) OVER (PARTITION BY g) AS n FROM t QUALIFY signbit(n);", consumer]
+                True
+            duck
+                " INT"
+                ["CREATE VIEW v AS SELECT MAX(a) OVER (PARTITION BY g) AS n FROM t QUALIFY signbit(n);", consumer]
+                False
         duck " FLOAT" ["SELECT COUNT(a) FROM t;"] False
     , testCase "SQLite UPDATE FROM depends on the storage keys of matching sources" $ do
         let setup =

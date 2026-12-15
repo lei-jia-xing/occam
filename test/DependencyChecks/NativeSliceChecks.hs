@@ -100,6 +100,21 @@ nativeSliceChecks =
                 , "SELECT COUNT(*) FROM t HAVING typeof(MIN(a)) = 'real';"
                 ]
                 (checkStoredPeerByExecution SQLite "BLOB" "1" "1.0" "UPDATE t SET rowid=20 WHERE k=1;")
+        , testCase "SQLite window extrema retain the chosen integer or real value" $
+            forM_
+                [ ["SELECT MIN(a) OVER () AS q FROM t ORDER BY q;"]
+                ,
+                    [ "CREATE VIEW v AS SELECT MAX(a) OVER w AS q FROM t WINDOW w AS (PARTITION BY g);"
+                    , "SELECT q FROM v ORDER BY q;"
+                    ]
+                ]
+                ( checkStoredPeerTailByExecution
+                    SQLite
+                    "BLOB"
+                    "1"
+                    "1.0"
+                    "UPDATE t SET rowid=20 WHERE k=1;"
+                )
         , testCase "SQLite set operations retain the selected integer or real representative" $
             forM_
                 [ "SELECT a FROM t UNION SELECT NULL;"
@@ -315,6 +330,25 @@ duckdbNativeSliceChecks =
                 , "SELECT COUNT(*) FROM t HAVING signbit(MIN(a));"
                 ]
                 (checkStoredPeerByExecution DuckDB "FLOAT" "'0.0'" "'-0.0'" "UPDATE t SET k=20 WHERE k=1;")
+        , testCase "DuckDB window extrema retain signed zeros in values and QUALIFY" $
+            forM_
+                [ ["SELECT MIN(a) OVER () AS q FROM t ORDER BY q;"]
+                ,
+                    [ "CREATE VIEW v AS SELECT g FROM t QUALIFY signbit(MIN(a) OVER ());"
+                    , "SELECT COUNT(*) FROM v;"
+                    ]
+                ,
+                    [ "CREATE VIEW v AS SELECT MAX(a) OVER (PARTITION BY g) AS n FROM t QUALIFY signbit(n);"
+                    , "SELECT EXISTS(SELECT 1 FROM v);"
+                    ]
+                ]
+                ( checkStoredPeerTailByExecution
+                    DuckDB
+                    "FLOAT"
+                    "'0.0'"
+                    "'-0.0'"
+                    "UPDATE t SET k=20 WHERE k=1;"
+                )
         , testCase "DuckDB set operations retain the selected signed zero" $
             forM_
                 [ "SELECT a FROM t UNION SELECT NULL;"
