@@ -2179,6 +2179,31 @@ checks =
         assertBool
             "the earlier DROP kept the UPDATE in place"
             (has (StatementId 4) (backwardSlice (StatementId 6) released))
+    , testCase "DuckDB UPDATE keeps the relevant transaction closures of a dropped index" $ do
+        let setup =
+                [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"
+                , "CREATE INDEX ix ON p(l);"
+                , "INSERT INTO p VALUES(1,7),(2,8);"
+                , "CREATE TABLE q(k INT PRIMARY KEY);"
+                , "CREATE TABLE c(x INT REFERENCES q(k));"
+                , "INSERT INTO q VALUES(10);"
+                ]
+            ending =
+                ["UPDATE p SET l=9 WHERE k=1;", "SELECT p.l,(SELECT COUNT(*) FROM q) FROM p ORDER BY p.k LIMIT 1;"]
+            check middle required unused = do
+                let stmts = setup ++ middle ++ ending
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let retained = backwardSlice (StatementId (length stmts)) graph
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                forM_ required $ \sid -> assertBool ("retain boundary " <> show sid) (has (StatementId sid) retained)
+                forM_ unused $ \sid -> assertBool ("prune " <> show sid) (not (has (StatementId sid) retained))
+            release = "DROP INDEX ix;"
+            side = "TRUNCATE q;"
+        check ["BEGIN;", side, "COMMIT;", "BEGIN;", release] [7, 9, 10, 11] []
+        check ["BEGIN;", release, side, "COMMIT;", "BEGIN;", "ROLLBACK;"] [7, 8, 10] [11, 12]
+        check ["BEGIN;", side, "COMMIT;", release] [7, 9, 10] []
+        check [release, "BEGIN;", side, "COMMIT;"] [7, 8] [10]
+        check ["BEGIN;", side, "ROLLBACK;", "BEGIN;", release, "COMMIT;"] [9, 10, 11, 12] [8]
     , testCase "DuckDB table materialization preserves the delivered row order" $ do
         let setup =
                 [ "CREATE TABLE t(id INT PRIMARY KEY,a INT,spare INT);"

@@ -151,7 +151,13 @@ import Occam.Dependency.State (
     ConstraintState (..),
     DefinitionState (..),
     DomainState (..),
-    Eval (evalCatalog, evalSession, evalTransactionActive, evalTransactionBoundary),
+    Eval (
+        evalCatalog,
+        evalDuckDBClosedTransactions,
+        evalSession,
+        evalTransactionActive,
+        evalTransactionBoundary
+    ),
     IndexKey (..),
     IndexState (..),
     OwnedKey (..),
@@ -778,7 +784,7 @@ duckDBUpdateOrderImpact ::
 duckDBUpdateOrderImpact eval key relation kind columns output
     | Just DuckDBMain <- sessDefaultRelationSchema session
     , not (null writes) =
-        ( releases `Set.union` pendingBoundary
+        ( releases `Set.union` releaseBoundaries
         , isUpdate && (any affected liveInputs || retainedIndex || typeReinsertsRows)
         )
     | otherwise = (Set.empty, False)
@@ -823,21 +829,45 @@ duckDBUpdateOrderImpact eval key relation kind columns output
                     (relDetachedColumnDeps relation)
                 )
         retainedIndex = not (Set.disjoint releases (duckDBRetainedIndexDrops eval key relation))
-        -- If the opener is cut, replay treats DROP as autocommitted and the
-        -- kept UPDATE can stop moving rows.
-        pendingBoundary
-            | not (relationKeyTemp key)
-            , retainedIndex =
-                foldMap Set.singleton (evalTransactionBoundary eval)
+        releaseBoundaries
+            | relationKeyTemp key = Set.empty
+            | retainedIndex
+            , Just opener <- evalTransactionBoundary eval =
+                Set.insert opener (closedThrough opener)
+            | Just latest <- latestRelevantBlock =
+                closedThrough latest
             | otherwise = Set.empty
+        -- An earlier BEGIN can already be required by another input to the
+        -- slice. Keep preceding closes through the relevant block: adding an
+        -- isolated later BEGIN would create a nested transaction. A DROP
+        -- between blocks needs the preceding close to replay outside it.
+        -- Keep the controls, not the bodies of those transactions.
+        closedTransactions = evalDuckDBClosedTransactions eval
+        latestRelevantBlock =
+            max
+                (foldr (max . precedingBlock) Nothing releases)
+                (foldr (max . restoredBlock) Nothing liveIndexes)
+        precedingBlock release = fst <$> Map.lookupLT release closedTransactions
+        -- A rollback that restored a live index is already needed for that
+        -- definition. Keep the preceding closes before replaying its opener.
+        restoredBlock index
+            | affected (standaloneInputs index)
+            , Just rollback <- indexRestoredBy index
+            , Just (opener, close) <- Map.lookupLT rollback closedTransactions
+            , close == rollback =
+                Just opener
+            | otherwise = Nothing
+        closedThrough begin =
+            Set.fromList (Map.elems (Map.takeWhileAntitone (<= begin) closedTransactions))
         typeReinsertsRows = not (Set.null reinserted) && affected (Just reinserted)
         reinserted = columnsWithStorageFeature relation ReinsertOnColumnUpdate
-        liveInputs =
-            mapMaybe constraintInputs constraints
-                ++ [ indexInputs (indexStateShape index) (indexStateColumns index)
-                   | indexKey <- Set.toList (relIndexes relation)
-                   , Just index <- [Map.lookup indexKey (catalogIndexes catalog)]
-                   ]
+        liveInputs = mapMaybe constraintInputs constraints ++ map standaloneInputs liveIndexes
+        liveIndexes =
+            [ index
+            | indexKey <- Set.toList (relIndexes relation)
+            , Just index <- [Map.lookup indexKey (catalogIndexes catalog)]
+            ]
+        standaloneInputs index = indexInputs (indexStateShape index) (indexStateColumns index)
         constraintInputs = \case
             PrimaryKeyConstraint _ cs -> Just (knownInputs cs)
             UniqueConstraint _ cs -> Just (knownInputs cs)

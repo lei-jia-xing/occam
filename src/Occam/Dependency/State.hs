@@ -288,6 +288,8 @@ data ScanState = ScanState
     , scanTransactions :: ![TxFrame]
     , scanNextFrameId :: !Int
     , scanLastTransactionExit :: !(Maybe StatementId)
+    , scanDuckDBClosedTransactions :: !(Map StatementId StatementId)
+    -- ^ Explicit DuckDB BEGIN to its actual COMMIT or ROLLBACK.
     , scanLastBarriers :: !(Map BarrierKey StatementId)
     , scanTouchers :: !(Map BarrierKey (Set StatementId))
     , scanSchemaTouchersByLast :: !(Map Ident (Map Name (Set StatementId)))
@@ -307,6 +309,7 @@ initialScanState initSession =
                 , scanTransactions = []
                 , scanNextFrameId = 1
                 , scanLastTransactionExit = Nothing
+                , scanDuckDBClosedTransactions = Map.empty
                 , scanLastBarriers = Map.empty
                 , scanTouchers = Map.empty
                 , scanSchemaTouchersByLast = Map.empty
@@ -353,6 +356,7 @@ data Eval = Eval
     , evalTransactionActive :: !Bool
     , evalTransactionBoundary :: Maybe StatementId
     -- ^ Transaction boundary used for SQLite foreign-key PRAGMA semantics.
+    , evalDuckDBClosedTransactions :: !(Map StatementId StatementId)
     }
     deriving (Generic)
 
@@ -373,6 +377,7 @@ initialEval _ state =
         , evalDeferredCheck = False
         , evalTransactionActive = active
         , evalTransactionBoundary = if active then transactionOpener state else scanLastTransactionExit state
+        , evalDuckDBClosedTransactions = scanDuckDBClosedTransactions state
         , evalSessionTouched = False
         }
     where

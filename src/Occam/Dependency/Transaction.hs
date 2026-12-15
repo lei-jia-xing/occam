@@ -63,7 +63,7 @@ import Occam.Core.Semantics (
     BarrierReason (DeferredForeignKeyBarrier, PostgreSQLTransactionBoundaryBarrier),
     BarrierScope (GlobalScope, TransactionStateScope),
     BeginPolicy (..),
-    DefaultRelationSchema (PostgreSQLPublic),
+    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic),
     ScopedBarrier (..),
     SessionValue (..),
     TxEffect (..),
@@ -173,10 +173,21 @@ applyTxEffects sid effects state = foldl' step (state, Set.empty) effects
     where
         step (current, deps) effect =
             let next = applyTxEffect sid current effect
+                closed = transactionActive current && not (transactionActive next)
                 tracked
-                    | (transactionActive current && not (transactionActive next))
+                    | closed
                         || (sessDefaultRelationSchema (scanSession current) == Just PostgreSQLPublic && endsBlock effect) =
-                        next {scanLastTransactionExit = Just sid}
+                        next
+                            { scanLastTransactionExit = Just sid
+                            , scanDuckDBClosedTransactions =
+                                case transactionOpener current of
+                                    Just opener
+                                        | closed
+                                        , sessDefaultRelationSchema (scanSession current) == Just DuckDBMain
+                                        , endsBlock effect ->
+                                            Map.insert opener sid (scanDuckDBClosedTransactions next)
+                                    _ -> scanDuckDBClosedTransactions next
+                            }
                     | otherwise = next
              in (tracked, maybe deps (`Set.insert` deps) (prerequisite current effect))
         prerequisite current effect = do
