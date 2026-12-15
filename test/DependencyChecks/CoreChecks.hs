@@ -2378,6 +2378,25 @@ checks =
             ]
             False
         check ["CREATE TABLE p(a INT PRIMARY KEY,b INT REFERENCES p(a));"] False
+    , testCase "DuckDB foreign keys reject bound views and immediately released parent slots" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root retains a definite invalid foreign-key declaration" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            declared = "CREATE TABLE memory.main.p(k INT PRIMARY KEY);"
+            view = "CREATE VIEW memory.main.p AS SELECT 9 AS k;"
+            dropTable = "DROP TABLE memory.main.p;"
+            dropView = "DROP VIEW memory.main.p;"
+            child = "CREATE TABLE c(k INT REFERENCES p(k));"
+        check [view, "CREATE TABLE c(k INT);", "CREATE TABLE IF NOT EXISTS c(k INT REFERENCES p(k));"] True
+        check [declared, dropTable, child] True
+        check [view, dropView, child] True
+        check [view, dropView, declared, child] False
+        check [declared, "BEGIN;", dropTable, "ABORT;", child] False
+        check [declared, "CREATE TEMP VIEW p AS SELECT 4 AS k;", child] False
+        check [declared, dropTable, "CREATE TABLE p(k INT PRIMARY KEY,j INT REFERENCES p(k));"] False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"

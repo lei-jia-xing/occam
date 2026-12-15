@@ -528,8 +528,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   table-declared key: an omitted reference list uses only its primary
   key; an explicit list must match an ordered PRIMARY KEY or UNIQUE
   constraint and the child arity. A standalone UNIQUE INDEX does not
-  qualify. Do not infer key availability for unknown parents,
-  opaque table copies, or self-references in the incoming definition.
+  qualify. An actually bound view or a parent slot dropped by the
+  immediately preceding statement also rejects the declaration before
+  IF NOT EXISTS skips. A same-name object in another namespace is not
+  evidence of either error, and a self-reference binds the incoming
+  definition. Do not infer key availability for unknown parents or
+  opaque table copies.
 - **ABORT** is a full rollback alias in DuckDB and PostgreSQL, including
   the optional WORK/TRANSACTION suffix. PostgreSQL also allows its
   normal full-rollback completion tail. ABORT is not ROLLBACK TO a
