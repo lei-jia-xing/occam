@@ -76,7 +76,7 @@ module Occam.Dependency.Query (
 
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
@@ -96,12 +96,12 @@ import Occam.Core.Schema (
     Name (..),
     NameRef (..),
     PredicateAliasBinding (..),
+    PredicateOrderWitness (..),
     ReadFact (..),
     ReadMode (..),
     RelationKind (..),
     SourceColumn (..),
     SqliteRowLayout (..),
-    StoredPredicatePeer (..),
     UpdateScope (..),
     ViewColumnLineage (..),
     WriteKind (..),
@@ -1244,13 +1244,13 @@ relationReadDepsIn parent session catalog key mode columns only =
                     where
                         affectsMembership = case readMode fact of
                             ReadScanOrderForPredicate -> True
-                            ReadScanOrderIfStoragePredicatePeers _ -> True
+                            ReadScanOrderIfPredicateWitnesses _ -> True
                             _ -> False
                 resolveOrderedSource fact =
                     let keys = storedViewSourceKeysIn enclosing session catalog viewKey relation (readSource fact)
                      in case readMode fact of
                             ReadScanOrderIfStoragePeers _ -> typedSources keys
-                            ReadScanOrderIfStoragePredicatePeers _ -> typedSources keys
+                            ReadScanOrderIfPredicateWitnesses _ -> typedSources keys
                             _ -> if null keys then Nothing else Just keys
                     where
                         typedSources keys =
@@ -1270,32 +1270,33 @@ relationReadDepsIn parent session catalog key mode columns only =
                 Set.unions
                     [go Nothing seen' child currentMode currentCols | child <- childrenOf session catalog current]
 
-{- | Evaluate a storage candidate only after resolving the actual
-relation generation. Unknown types retain ordinary-read behavior
-rather than acquiring facts from a syntactically similar table.
+{- | Evaluate conditional order evidence only after resolving the actual
+source generation. Do not borrow storage or name facts from a different table.
 -}
 readModeForBoundStorage :: RelationState -> ReadMode -> ReadMode
 readModeForBoundStorage relation = \case
     ReadScanOrderForPredicate -> ReadScanOrder
     ReadScanOrderIfStoragePeers columns -> resolvePeers columns
-    ReadScanOrderIfStoragePredicatePeers columns -> resolvePeers (mapMaybe boundPredicateColumn columns)
+    ReadScanOrderIfPredicateWitnesses witnesses
+        | any observesOrder witnesses -> ReadScanOrder
+        | otherwise -> ReadData
     mode -> mode
     where
-        boundPredicateColumn (StoredPredicateColumn column) = Just column
-        boundPredicateColumn (StoredPredicateAlias alias column binding)
-            -- Except for a proven aggregate alias outside the DuckDB
-            -- HAVING grouping keys, do not resolve a source collision.
-            -- Unknown sources and implicit row locators stay outside.
-            | relKind relation == TableRelation
-            , Just _ <- relDefinition relation
-            , binding == AliasOfDuckHavingOutsideGrouping || Set.notMember alias (relColumns relation)
-            , identText alias `notElem` ["rowid", "_rowid_", "oid"] =
-                Just column
-            | otherwise = Nothing
+        observesOrder (StoredPredicateColumn column) = Set.member column comparisonPeers
+        observesOrder (StoredPredicateAlias alias column binding) =
+            aliasBinds alias binding && Set.member column comparisonPeers
+        observesOrder (PredicateOrderAlias alias binding) = aliasBinds alias binding
+        -- DuckDB can bind a HAVING alias when no grouping key has that
+        -- name. Otherwise keep source collisions, unknown definitions
+        -- and the implicit row locators outside the alias proof.
+        aliasBinds alias binding =
+            relKind relation == TableRelation
+                && isJust (relDefinition relation)
+                && (binding == AliasOfDuckHavingOutsideGrouping || Set.notMember alias (relColumns relation))
+                && identText alias `notElem` ["rowid", "_rowid_", "oid"]
+        comparisonPeers = columnsWithStorageFeature relation SortPeersCanDifferInResult
         resolvePeers columns
-            | not
-                (Set.disjoint (Set.fromList columns) (columnsWithStorageFeature relation SortPeersCanDifferInResult)) =
-                ReadScanOrder
+            | not (Set.disjoint (Set.fromList columns) comparisonPeers) = ReadScanOrder
             | otherwise = ReadData
 
 readModeDataDeps ::
@@ -1324,7 +1325,7 @@ readModeDataDeps session catalog current relation mode cols = case mode of
     ReadScanOrderForPredicate -> scanData
     ReadData -> projectedData
     ReadScanOrderIfStoragePeers _ -> projectedData
-    ReadScanOrderIfStoragePredicatePeers _ -> projectedData
+    ReadScanOrderIfPredicateWitnesses _ -> projectedData
     where
         scanData =
             Set.unions

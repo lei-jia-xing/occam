@@ -146,6 +146,16 @@ nativeSliceChecks =
             (retained, render) <- nativeSlice SQLite input
             assertBool "necessary physical move" (Set.member (StatementId 3) retained)
             checkSQLiteError "integer overflow" (render (Set.delete (StatementId 3) retained))
+        , testCase "SQLite view membership observes physical order through a HAVING alias" $ do
+            let input =
+                    [ "CREATE TABLE t(k INT PRIMARY KEY,a INT,spare INT);"
+                    , "INSERT INTO t VALUES(1,10,0),(2,20,0),(3,30,0);"
+                    , "UPDATE t SET rowid=20 WHERE k=1;"
+                    , "UPDATE t SET spare=42 WHERE a<0;"
+                    , "CREATE VIEW v AS SELECT GROUP_CONCAT(a) AS n FROM t HAVING n='20,30,10';"
+                    , "SELECT COUNT(*) AS answer FROM v;"
+                    ]
+            checkNativeSlice SQLite input "SELECT 1 AS answer;" [4] [(3, "SELECT 0 AS answer;")]
         , testCase "SQLite a view count observes the stored representative used by HAVING" $
             forM_ ["SELECT COUNT(*) FROM v;", "SELECT EXISTS(SELECT 1 FROM v);"] \consumer ->
                 checkStoredPeerTailByExecution
@@ -405,6 +415,27 @@ duckdbNativeSliceChecks =
                             , "SELECT COUNT(*) AS answer FROM v;"
                             ]
                     checkNativeSlice DuckDB input "SELECT 0::BIGINT AS answer;" [4] [(3, "SELECT 1::BIGINT AS answer;")]
+        , testCase "DuckDB view membership observes a HAVING aggregate alias over an ungrouped source" $
+            forM_ ["", ",n INT DEFAULT 1"] \shadow -> do
+                let input =
+                        [ "CREATE TABLE t(k INT PRIMARY KEY,a DOUBLE,spare INT" <> shadow <> ");"
+                        , "INSERT INTO t(k,a,spare) VALUES(1,1.0,0),(2,1e16,0),(3,-1e16,0);"
+                        , "UPDATE t SET k=20 WHERE k=1;"
+                        , "UPDATE t SET spare=42 WHERE k<0;"
+                        , "CREATE VIEW v AS SELECT SUM(a) AS n FROM t HAVING n>0;"
+                        , "SELECT COUNT(*) AS answer FROM v;"
+                        ]
+                checkNativeSlice DuckDB input "SELECT 1::BIGINT AS answer;" [4] [(3, "SELECT 0::BIGINT AS answer;")]
+        , testCase "DuckDB view existence observes a QUALIFY window alias" $ do
+            let input =
+                    [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a INT,spare INT);"
+                    , "INSERT INTO t VALUES(1,0,10,0),(2,0,20,0),(3,1,30,0);"
+                    , "UPDATE t SET k=20 WHERE k=1;"
+                    , "UPDATE t SET spare=42 WHERE a<0;"
+                    , "CREATE VIEW v AS SELECT g,ROW_NUMBER() OVER w AS n FROM t WINDOW w AS (ORDER BY g) QUALIFY n=1 AND a=10;"
+                    , "SELECT EXISTS(SELECT 1 FROM v) AS answer;"
+                    ]
+            checkNativeSlice DuckDB input "SELECT FALSE AS answer;" [4] [(3, "SELECT TRUE AS answer;")]
         , testCase "DuckDB a view count observes the stored representative used by HAVING" $
             forM_ ["SELECT COUNT(*) FROM v;", "SELECT EXISTS(SELECT 1 FROM v);"] \consumer ->
                 checkStoredPeerTailByExecution

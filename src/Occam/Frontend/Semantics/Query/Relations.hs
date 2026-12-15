@@ -376,7 +376,7 @@ visitorReadsKeepingNamedColumns keepSqliteNamedColumns st excluded mode =
               | mode == Core.ReadData
               , readMode /= Core.ReadScanOrderForPredicate
               , let predicate = storedPeerColumnsFor st usage predicateColumns
-                    predicateMode = Core.ReadScanOrderIfStoragePredicatePeers predicate
+                    predicateMode = Core.ReadScanOrderIfPredicateWitnesses predicate
               , not (null predicate)
               , predicateMode /= readMode
               ]
@@ -456,20 +456,22 @@ inputReadMode st mode = pick
     where
         temporal = withinHistoryInputs (vsMariaDBSystemTime st) st
         positional = withinHistoryInputs (vsPositionalInputs st) st
+        predicateOrder = scanOrder ScanOrderPredicate
+        valueOrder = scanOrder ScanOrderValue
         scanOrder use = withinHistoryInputs [sp | (sp, use') <- vsScanOrderInputs st, use == use'] st
         pick usage
             | mode == Core.ReadSchema = mode
             | temporal usage = Core.ReadMariaDBSystemTime
             | relSpan usage `elem` vsMySQLTableAccess st = Core.ReadMySQLTableAccess
             | positional usage = Core.ReadPositionalInput
-            | mode == Core.ReadData && scanOrder ScanOrderPredicate usage = Core.ReadScanOrderForPredicate
-            | mode == Core.ReadData && scanOrder ScanOrderValue usage = Core.ReadScanOrder
+            | mode == Core.ReadData && predicateOrder usage = Core.ReadScanOrderForPredicate
+            | mode == Core.ReadData && valueOrder usage = Core.ReadScanOrder
             | mode == Core.ReadData
             , let values = storedPeerColumnsFor st usage valueColumns
                   predicates = storedPeerColumnsFor st usage predicateColumns
             , not (null values) || not (null predicates) =
                 if null values
-                    then Core.ReadScanOrderIfStoragePredicatePeers predicates
+                    then Core.ReadScanOrderIfPredicateWitnesses predicates
                     else
                         Core.ReadScanOrderIfStoragePeers
                             (dedupPreserve (values ++ [column | Core.StoredPredicateColumn column <- predicates]))
@@ -485,8 +487,8 @@ valueColumns :: StoredPeerUse -> [Core.Ident]
 valueColumns (StoredPeerValue columns) = columns
 valueColumns _ = []
 
-predicateColumns :: StoredPeerUse -> [Core.StoredPredicatePeer]
-predicateColumns (StoredPeerPredicate columns) = columns
+predicateColumns :: StoredPeerUse -> [Core.PredicateOrderWitness]
+predicateColumns (BoundPredicateOrder columns) = columns
 predicateColumns _ = []
 
 readsWholeHistory :: Core.ReadMode -> Bool
