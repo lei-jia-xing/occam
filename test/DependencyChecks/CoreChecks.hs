@@ -3897,6 +3897,34 @@ checks =
         forM_ ["DELETE FROM p;", "DELETE FROM p WHERE k=1;", "UPDATE p SET k=3;"] $ \statement ->
             check statement [5, 6, 7] []
         check "UPDATE p SET l=3;" [] [5, 6, 7]
+    , testCase "DuckDB parent UPDATE reinsertion observes child keys without assigning the parent key" $ do
+        let check payload first assigned extra updateSuffix cleanup expected = do
+                let setup =
+                        [ "CREATE TABLE p(k INT PRIMARY KEY,l " <> payload <> ");"
+                        , "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+                        ]
+                            ++ extra
+                            ++ [ "INSERT INTO p VALUES(1," <> first <> ");"
+                               , "INSERT INTO c VALUES(1,11);"
+                               , "CREATE TABLE saved AS SELECT x FROM c;"
+                               ]
+                    stmts =
+                        setup
+                            ++ [ cleanup
+                               , "UPDATE p SET l=" <> assigned <> updateSuffix <> ";"
+                               , "SELECT CAST(p.l AS VARCHAR),saved.x FROM p,saved;"
+                               ]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let cut = backwardSlice (StatementId (length stmts)) graph
+                assertBool "no global barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual (show (payload, extra, updateSuffix, cleanup)) expected $
+                    has (StatementId (length setup + 1)) cut
+        check "INT[]" "[7]" "[9]" [] "" "DELETE FROM c;" True
+        check "INT[1]" "[7]" "[9]" [] "" "DROP TABLE c;" True
+        check "INT" "7" "9" [] "" "DELETE FROM c;" False
+        check "INT" "7" "9" ["CREATE INDEX ix ON p(l);"] "" "DELETE FROM c;" True
+        check "INT" "7" "9" ["CREATE INDEX ix ON p(l);", "DROP INDEX ix;"] "" "DELETE FROM c;" False
+        check "INT" "7" "9" [] " RETURNING 42" "DELETE FROM c;" True
     , testCase "TRUNCATE records a table write" $ do
         let sql = BSC.unlines ["CREATE TABLE items (id INT);", "TRUNCATE TABLE items;"]
         graph <- analyze PostgreSQL sql

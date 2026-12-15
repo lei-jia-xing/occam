@@ -867,6 +867,31 @@ duckdbNativeSliceChecks =
                     checkNativeSlice DuckDB committed (BSC.unlines committed) [] []
             let control = setup ++ ["UPDATE c SET x=NULL;", "UPDATE p SET l=3;", "SELECT * FROM p;"]
             checkNativeSlice DuckDB control (BSC.unlines control) [5, 6, 7] []
+        , testCase "DuckDB parent UPDATE reinsertion retains child-row and schema releases" $
+            forM_
+                [ ("INT[]", "[7]", "[9]", "", "DELETE FROM c;")
+                , ("INT[1]", "[7]", "[9]", "", "DROP TABLE c;")
+                , ("STRUCT(x INT[])", "{'x':[7]}", "{'x':[9]}", "", "UPDATE c SET x=NULL;")
+                , ("UNION(n INT,s VARCHAR)", "7", "'new'", "", "DELETE FROM c;")
+                , ("INT", "7", "9", " RETURNING 42", "DELETE FROM c;")
+                ]
+                \(payload, first, replacement, modifier, cleanup) -> do
+                    let input =
+                            [ "CREATE TABLE p(k INT PRIMARY KEY,l " <> payload <> ");"
+                            , "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+                            , "INSERT INTO p VALUES(1," <> first <> ");"
+                            , "INSERT INTO c VALUES(1,11);"
+                            , "CREATE TABLE saved AS SELECT x FROM c;"
+                            , cleanup
+                            , "UPDATE p SET l=" <> replacement <> modifier <> ";"
+                            , "SELECT CAST(p.l AS VARCHAR),saved.x FROM p,saved;"
+                            ]
+                    checkNativeSlice DuckDB input (BSC.unlines input) [] []
+                    (retained, render) <- nativeSlice DuckDB input
+                    let release = StatementId 6
+                    assertBool "retain the foreign-key release" (Set.member release retained)
+                    checkDuckDBError "still referenced by a foreign key" $
+                        render (Set.delete release retained)
         , testCase "DuckDB ALTER TYPE to a bound alias preserves the selected comparison peer" $
             forM_
                 [ (["CREATE TYPE fx AS FLOAT;"], "fx", "'0.0'", "'-0.0'")

@@ -547,8 +547,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   snapshot of the same child generation: a pending delete or key update
   can leave a committed reference visible. Transactional parent DELETE
   and referenced-key UPDATE use the same opening snapshot; updates to
-  unrelated parent columns do not add this read. Unrelated child columns
-  are not inputs to the TRUNCATE check.
+  unrelated parent columns do not add this read when updated in place.
+  A DuckDB UPDATE that reinserts rows can check all incoming keys, even
+  without assigning any parent key. Reuse the existing row-replacement
+  classification (including bound index inputs, RETURNING and non-in-place
+  storage) to retain the matching child rows and their recorded releases.
+  Unrelated child columns are not inputs to the TRUNCATE check.
 - **PostgreSQL TRUNCATE**: `RESTART IDENTITY` retains the existing table and cascade writes and adds an explicit ordering barrier for the unmodeled owned-sequence reset. The analyzer does not guess the name of a generated sequence or treat the reset as a nontransactional `nextval` write. Default and explicit `CONTINUE IDENTITY` do not add this barrier.
 - **MariaDB system-time reads**: a written `FOR SYSTEM_TIME` selector
   retains earlier relation history, including overwritten values and

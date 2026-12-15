@@ -662,7 +662,13 @@ processDataWrite scan sid write = do
                         modify'
                             ( addDeps
                                 ( relationTargetDeps session catalog key (dataWriteTarget write)
-                                    `Set.union` duckDBParentForeignKeyDeps scan initial key (dataWriteKind write) columns
+                                    `Set.union` duckDBParentForeignKeyDeps
+                                        scan
+                                        initial
+                                        key
+                                        (dataWriteKind write)
+                                        columns
+                                        (dataWriteOutput write)
                                 )
                             )
                         if rejectsTarget key
@@ -1091,36 +1097,50 @@ parentForeignKeyEventMatches catalog parent changed (UpdateWrite _) foreignKey =
     affectsParentKey changed (Set.fromList (referencedParentColumns catalog parent foreignKey))
 parentForeignKeyEventMatches _ _ _ _ _ = False
 
--- DuckDB checks incoming FK entries at TRUNCATE, not just declarations.
--- The same entries matter for DELETE and key UPDATE inside a transaction.
--- Read them before overwriting the parent (which may itself be the child).
--- An uncommitted delete or key update can leave an old committed entry
--- visible; reuse the transaction's existing snapshot for the same child
--- generation rather than assuming the current row frontier is enough.
+-- DuckDB checks incoming FK entries at TRUNCATE and when an UPDATE
+-- replaces a row, even if no referenced value is assigned. Read them
+-- before replacing the parent frontier (the child can be the same table).
+-- An uncommitted delete or key update can still leave a committed entry
+-- visible; reuse the existing opening snapshot of that child generation.
 duckDBParentForeignKeyDeps ::
-    ScanState -> Eval -> RelationKey -> WriteKind -> [Ident] -> Set StatementId
-duckDBParentForeignKeyDeps scan eval parent kind columns
+    ScanState -> Eval -> RelationKey -> WriteKind -> [Ident] -> DmlOutput -> Set StatementId
+duckDBParentForeignKeyDeps scan eval parent kind columns output
     | Just DuckDBMain <- sessDefaultRelationSchema session
-    , sessForeignKeyChecks session
-    , observesRows
-    , checks@(_ : _) <- filter matching (referencingForeignKeys session catalog parent) =
-        Set.fromList (maybeToList (evalTransactionBoundary eval))
-            `Set.union` foldMap readChild checks
+    , sessForeignKeyChecks session =
+        replacementReleases `Set.union` rowChecks
     | otherwise = Set.empty
     where
         session = evalSession eval
         catalog = evalCatalog eval
+        incoming = referencingForeignKeys session catalog parent
+        parentRelation = lookupRelation catalog parent
+        reinsertsRows
+            | UpdateWrite _ <- kind
+            , Just relation <- parentRelation
+            , not (null incoming) || not (Map.null (relDetachedForeignKeys relation)) =
+                snd (duckDBUpdateOrderImpact session catalog parent relation kind columns output)
+            | otherwise = False
+        replacementReleases
+            | reinsertsRows =
+                foldMap (flip detachedKeyDeps (const True)) parentRelation
+            | otherwise = Set.empty
+        rowChecks
+            | observesRows
+            , checks@(_ : _) <- filter matching incoming =
+                Set.fromList (maybeToList (evalTransactionBoundary eval))
+                    `Set.union` foldMap readChild checks
+            | otherwise = Set.empty
         truncateRows = case kind of
             TruncateWrite TruncateRestrict _ -> True
             _ -> False
         observesRows =
-            truncateRows || case kind of
+            truncateRows || reinsertsRows || case kind of
                 DeleteWrite _ -> evalTransactionActive eval
                 UpdateWrite _ -> evalTransactionActive eval
                 _ -> False
         changed = changedParentColumns session catalog parent columns
         matching (_, foreignKey) =
-            truncateRows || parentForeignKeyEventMatches catalog parent changed kind foreignKey
+            truncateRows || reinsertsRows || parentForeignKeyEventMatches catalog parent changed kind foreignKey
         snapshot
             | evalTransactionActive eval = frameCatalog <$> listToMaybe (scanTransactions scan)
             | otherwise = Nothing
