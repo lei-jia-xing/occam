@@ -254,6 +254,7 @@ postgresqlGrammar =
                 , txSavepoint = Native
                 , txStart = Native
                 , txEnd = Native
+                , txAbort = Native
                 , txCompletionStyle = TxCompletionChain
                 , txCommitRollbackWork = Native
                 , txCommitRollbackTransaction = Native

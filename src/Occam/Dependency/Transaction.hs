@@ -9,7 +9,7 @@ module Occam.Dependency.Transaction (
     settleAutocommit,
     applyTxEffects,
     preserveDeferredChecks,
-    preservePostgresBoundaries,
+    preserveTransactionBoundaries,
     applyTxEffect,
     savepoint,
     rollbackTo,
@@ -60,7 +60,11 @@ import Occam.Core.Schema (
     TableRollbackPolicy (..),
  )
 import Occam.Core.Semantics (
-    BarrierReason (DeferredForeignKeyBarrier, PostgreSQLTransactionBoundaryBarrier),
+    BarrierReason (
+        DeferredForeignKeyBarrier,
+        PostgreSQLTransactionBoundaryBarrier,
+        UnsupportedTransactionBarrier
+    ),
     BarrierScope (GlobalScope, TransactionStateScope),
     BeginPolicy (..),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic),
@@ -341,14 +345,23 @@ preserveDeferredChecks before after eval
                 (addDeps (Set.insert opener changes) eval)
     | otherwise = eval
 
-{- | An ON COMMIT table must stay within its transaction even if a
-different statement (e.g. CTAS) is the only consumer of its old rows.
+{- | Preserve a known DuckDB error or the boundary needed by a PostgreSQL
+ON COMMIT table. Such a table must stay within its transaction even
+if another statement (e.g. CTAS) only consumes its old rows.
 An explicit COMMIT orders later statements, not the discarded data.
 Without an explicit opener, the client may send several statements
 as a single query; a dropped name can then resolve differently.
 -}
-preservePostgresBoundaries :: ScanState -> [TxEffect] -> Eval -> Eval
-preservePostgresBoundaries scan effects eval
+preserveTransactionBoundaries :: ScanState -> ScanState -> [TxEffect] -> [TxEffect] -> Eval -> Eval
+preserveTransactionBoundaries before scan preEffects effects eval
+    | duckDB
+    , transactionActive before
+    , any beginsBlock preEffects =
+        invalid "DuckDB cannot start a transaction within a transaction"
+    | duckDB
+    , not (evalTransactionActive eval)
+    , any endsBlock effects =
+        invalid "DuckDB cannot close a transaction when none is active"
     | sessDefaultRelationSchema (evalSession eval) /= Just PostgreSQLPublic = eval
     -- A later ROLLBACK can consume all statements in its batch since
     -- the last close, even ones preceding BEGIN. Keep only the two
@@ -376,6 +389,10 @@ preservePostgresBoundaries scan effects eval
         addDeps (Set.singleton prerequisite) eval
     | otherwise = eval
     where
+        duckDB = sessDefaultRelationSchema (evalSession eval) == Just DuckDBMain
+        beginsBlock (TxBegin _) = True
+        beginsBlock _ = False
+        invalid detail = addBarrier (ScopedBarrier GlobalScope UnsupportedTransactionBarrier (Just detail)) eval
         catalog = evalCatalog eval
         boundary = addBarrier (ScopedBarrier TransactionStateScope PostgreSQLTransactionBoundaryBarrier Nothing)
         touched = mapMaybe action (Set.toList (evalTouches eval))

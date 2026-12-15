@@ -2179,6 +2179,19 @@ checks =
         assertBool
             "the earlier DROP kept the UPDATE in place"
             (has (StatementId 4) (backwardSlice (StatementId 6) released))
+    , testCase "DuckDB cannot slice away a known transaction context error" $ do
+        forM_ ["ABORT;", "ABORT WORK;", "ROLLBACK;", "COMMIT;", "END;"] $ \command ->
+            forM_ [[], ["BEGIN;", "COMMIT;"]] $ \prefix -> do
+                let stmts = prefix ++ [command, "SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertBool "known transaction error fences" (graphHasGlobalBarrier graph)
+                assertBool "keep the rejected rollback" $
+                    has (StatementId (length stmts - 1)) (backwardSlice (StatementId (length stmts)) graph)
+        nested <- analyzeParsed DuckDB "BEGIN; BEGIN; ABORT; SELECT 42;"
+        assertBool "nested BEGIN error fences" (graphHasGlobalBarrier nested)
+        assertBool "keep the rejected BEGIN" (has (StatementId 2) (backwardSlice (StatementId 4) nested))
+        postgres <- analyzeParsed PostgreSQL "ABORT; SELECT 42;"
+        assertBool "PostgreSQL only warns without a transaction" (not (graphHasGlobalBarrier postgres))
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"
@@ -2203,8 +2216,8 @@ checks =
         assertBool "no global fence" (not (graphHasGlobalBarrier graph))
         assertEqual
             "close has just its opener and the previous close"
-            (Set.fromList [StatementId 11, StatementId 12]) $
-            dependenciesFor (StatementId 14) graph
+            (Set.fromList [StatementId 11, StatementId 12])
+            $ dependenciesFor (StatementId 14) graph
         let retained = backwardSlice (StatementId 17) graph
         forM_ [6, 8, 9, 11, 12, 14] $ \sid -> assertBool ("retain boundary " <> show sid) (has (StatementId sid) retained)
         forM_ [10, 13, 15, 16] $ \sid -> assertBool ("prune " <> show sid) (not (has (StatementId sid) retained))

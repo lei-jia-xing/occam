@@ -165,6 +165,7 @@ duckdbGrammar =
             (gramTx defaultBaseGrammar)
                 { txModes = TxModeReadOnlyWrite
                 , txBeginModes = True
+                , txAbort = Native
                 }
         , gramBuiltins =
             (gramBuiltins defaultBaseGrammar)

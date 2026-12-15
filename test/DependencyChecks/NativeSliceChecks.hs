@@ -771,6 +771,35 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3, 4]
                         []
+        , testCase "DuckDB ABORT restores the table and discards rolled-back writes" $ do
+            forM_ ["ABORT;", "ABORT WORK;", "ROLLBACK;", "COMMIT;", "END;"] $ \command ->
+                forM_ [[], ["BEGIN;", "COMMIT;"]] $ \prefix -> do
+                    let input = prefix ++ [command, "SELECT 42;"]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    assertBool "retain rejected rollback without a transaction" $
+                        Set.member (StatementId (length prefix + 1)) kept
+                    checkDuckDBError "no transaction is active" (BSC.unlines input)
+                    checkDuckDBError "no transaction is active" (replay kept)
+            forM_ ["BEGIN;", "START TRANSACTION;"] $ \opener -> do
+                let nested = ["BEGIN;", opener, "ABORT;", "SELECT 42;"]
+                (kept, replay) <- nativeSlice DuckDB nested
+                assertBool "retain rejected nested BEGIN" (Set.member (StatementId 2) kept)
+                checkDuckDBError "cannot start a transaction within a transaction" (BSC.unlines nested)
+                checkDuckDBError "cannot start a transaction within a transaction" (replay kept)
+            forM_ ["ABORT;", "ABORT WORK;", "ABORT TRANSACTION;"] $ \abort -> do
+                let input =
+                        [ "CREATE TABLE abort(k INT);"
+                        , "INSERT INTO abort VALUES(7);"
+                        , "BEGIN;"
+                        , "TRUNCATE abort;"
+                        , abort
+                        , "SELECT k FROM abort;"
+                        ]
+                checkNativeSlice DuckDB input (BSC.unlines input) [4] []
+                (retained, render) <- nativeSlice DuckDB input
+                assertBool "keep the rollback opener and alias" $
+                    all (flip Set.member retained . StatementId) [3, 5]
+                checkDuckDBError "no transaction is active" (render (Set.delete (StatementId 3) retained))
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"
