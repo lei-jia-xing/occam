@@ -1113,8 +1113,8 @@ resolveIndexInputs catalog keys def
     | otherwise = def {indexShape = OpaqueIndex}
 
 -- | Install an index and associate it with its resolved table.
-processDefineIndex :: StatementId -> IndexDef -> State Eval ()
-processDefineIndex sid raw = do
+processDefineIndex :: ScanState -> StatementId -> IndexDef -> State Eval ()
+processDefineIndex scan sid raw = do
     eval <- get
     let session = evalSession eval
         catalog = evalCatalog eval
@@ -1134,6 +1134,12 @@ processDefineIndex sid raw = do
     case tableKeys of
         _ : _ : _ -> modify' ambiguousMutation
         [key]
+            | Just DuckDBMain <- sessDefaultRelationSchema session
+            , exactReleasedRelationStillVacant scan sid session catalog (indexTable raw) ->
+                modify'
+                    ( addBarrier
+                        (ScopedBarrier GlobalScope UnknownIndexBarrier (Just "DuckDB CREATE INDEX names a released relation"))
+                    )
             | Just barrier <- duckDBReadOnlyRelationBarrier eval key
             , Just TableRelation <- definedRelationKind catalog key ->
                 modify' (addBarrier barrier)

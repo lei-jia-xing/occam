@@ -1629,6 +1629,41 @@ duckdbNativeSliceChecks =
             (kept, replay) <- nativeSlice DuckDB valid
             assertBool "valid quoted index is required" (Set.member (StatementId 2) kept)
             checkDuckDBError "no UNIQUE/PRIMARY KEY constraints" (replay (Set.delete (StatementId 2) kept))
+        , testCase "DuckDB replay preserves CREATE INDEX errors after releasing an exact owner" $ do
+            let terminal = "SELECT 42 AS k;"
+            forM_ [("", "memory.main."), ("TEMP ", "temp.main.")] $ \(prefix, scope) -> do
+                let target = scope <> "t"
+                    create = "CREATE " <> prefix <> "TABLE t(k INT);"
+                    dropTable = "DROP TABLE " <> target <> ";"
+                    view = "CREATE " <> prefix <> "VIEW t AS SELECT 1 AS k;"
+                forM_ ["CREATE INDEX i", "CREATE UNIQUE INDEX i", "CREATE OR REPLACE INDEX i"] $ \header -> do
+                    let index = header <> " ON " <> target <> " USING ART(k);"
+                        checkError first release = do
+                            let input = first : release ++ [index, terminal]
+                            (kept, replay) <- nativeSlice DuckDB input
+                            checkDuckDBError "with name t does not exist" (BSC.unlines input)
+                            checkDuckDBError "with name t does not exist" (replay kept)
+                    checkError create [dropTable, "SELECT 1 WHERE false;"]
+                    checkError create ["BEGIN;", dropTable, "COMMIT;"]
+                    checkError view ["DROP VIEW " <> target <> ";"]
+                    checkNativeSlice
+                        DuckDB
+                        [create, "BEGIN;", dropTable, "ROLLBACK;", index, terminal]
+                        terminal
+                        [5]
+                        []
+                    checkNativeSlice DuckDB [create, dropTable, create, index, terminal] terminal [4] []
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE t(k INT);"
+                , "CREATE TEMP TABLE t(k INT);"
+                , "DROP TABLE memory.main.t;"
+                , "CREATE INDEX i ON t(k);"
+                , terminal
+                ]
+                terminal
+                [4]
+                []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"

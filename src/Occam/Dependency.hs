@@ -328,7 +328,7 @@ processOp scan sid op =
     case op of
         DefineTableOp definition -> processDefineTable scan sid definition
         DefineViewOp definition -> processDefineView sid definition
-        DefineIndexOp definition -> processDefineIndex sid definition
+        DefineIndexOp definition -> processDefineIndex scan sid definition
         DefineTriggerOp definition -> processDefineTrigger scan sid definition
         DefineSequenceOp definition -> processDefineSequence sid definition
         DefineTypeOp definition -> processDefineType sid definition
