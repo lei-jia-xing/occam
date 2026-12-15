@@ -946,7 +946,7 @@ createFacts ctx visitor deferredSequences cr baseFacts = case locValue (AST.crea
                     (Just "DuckDB temporary schemas are not supported")
                 ]
                 baseFacts
-        | otherwise -> createSchemaFacts ctx cs baseFacts
+        | otherwise -> createSchemaFacts ctx cr cs baseFacts
     AST.CreateDatabaseObject db -> createDatabaseFacts ctx cr db baseFacts
     AST.CreateMacroObject cm -> createMacroFacts ctx visitor cm baseFacts
     AST.CreateVirtualTableObject cvt -> createVirtualTableFacts ctx visitor cvt baseFacts

@@ -99,7 +99,7 @@ import Occam.Dependency.Barrier (
     triggerTouchKeys,
     typeTouchKeys,
  )
-import Occam.Dependency.Drop (recordViewTypeReleases)
+import Occam.Dependency.Drop (duckDBSchemaHasKnownMembers, recordViewTypeReleases, schemaContents)
 import Occam.Dependency.Query (
     childrenOf,
     constraintIndexDeps,
@@ -1828,8 +1828,15 @@ processDefineSchema :: StatementId -> SchemaDef -> State Eval ()
 processDefineSchema sid definition =
     modify' $ \eval ->
         let catalog = evalCatalog eval
-            name = canonicalSchemaName (evalSession eval) (schemaName definition)
+            session = evalSession eval
+            name = canonicalSchemaName session (schemaName definition)
             existing = Map.lookup name (catalogSchemas catalog)
+            duckDB = sessDefaultRelationSchema session == Just DuckDBMain
+            internalMain =
+                name == Name [Ident "main"]
+                    || elem name [Name [Ident "memory", Ident "main"], Name [Ident "temp", Ident "main"]]
+            occupied = internalMain || isJust (existing >>= definitionStatement)
+            creationError detail = addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just detail))
             existingDeps =
                 maybe
                     Set.empty
@@ -1838,6 +1845,18 @@ processDefineSchema sid definition =
             installSchema
                 | Just barrier <- duckDBReadOnlyCatalogBarrier eval (duckDBTemporarySchemaKey name) =
                     addBarrier barrier
+                | duckDB
+                , schemaIfNotExists definition
+                , occupied =
+                    id
+                | duckDB
+                , not (schemaOrReplace definition)
+                , occupied =
+                    creationError "DuckDB CREATE SCHEMA name is already occupied"
+                | duckDB
+                , schemaOrReplace definition
+                , internalMain || duckDBSchemaHasKnownMembers catalog name (schemaContents catalog name) =
+                    creationError "DuckDB CREATE OR REPLACE SCHEMA cannot drop its existing schema"
                 | isJust existing = id
                 | otherwise =
                     modifyCatalog

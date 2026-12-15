@@ -1237,10 +1237,14 @@ sequenceDefinition ctx createStmt cs (name, temporary) =
         }
 
 -- | Record a schema definition or a conservative barrier for an unknown name.
-createSchemaFacts :: AnalysisContext -> AST.CreateSchema -> Core.SemanticFacts -> Core.SemanticFacts
-createSchemaFacts ctx cs =
+createSchemaFacts ::
+    AnalysisContext -> AST.CreateStmt -> AST.CreateSchema -> Core.SemanticFacts -> Core.SemanticFacts
+createSchemaFacts ctx createStmt cs =
     defineOrBarrier
-        ( Core.DefineSchemaOp . Core.SchemaDef
+        ( ( \name ->
+                Core.DefineSchemaOp
+                    (Core.SchemaDef name (AST.createSchemaIfNotExists cs) (AST.createOrReplace createStmt))
+          )
             <$> (AST.createSchemaName cs >>= nameFromAST ctx IdentRelation . locValue)
         )
         (unknownDDLBarrier ctx)
@@ -1253,7 +1257,7 @@ createDatabaseFacts ctx createStmt db baseFacts
     , not (AST.createOrReplace createStmt)
     , null (AST.createDatabaseOptions db) =
         defineOrBarrier
-            ( Core.DefineSchemaOp . Core.SchemaDef
+            ( (\name -> Core.DefineSchemaOp (Core.SchemaDef name (AST.createDatabaseIfNotExists db) False))
                 <$> nameFromAST ctx IdentRelation (locValue (AST.createDatabaseName db))
             )
             (unknownDDLBarrier ctx)

@@ -1212,6 +1212,53 @@ duckdbNativeSliceChecks =
                     "SELECT 30::BIGINT AS temp_value, 20::BIGINT AS permanent_value;"
                     []
                     []
+        , testCase "DuckDB replay retains schema collisions and rejected restrictive replacements" $ do
+            let old = "CREATE SCHEMA z;"
+                qualified = "CREATE SCHEMA memory.z;"
+                replace = "CREATE OR REPLACE SCHEMA memory.z;"
+                checkError prefix ddl diagnostic = do
+                    let stmts = prefix ++ [ddl, "SELECT 42;"]
+                    (kept, replay) <- nativeSlice DuckDB stmts
+                    checkDuckDBError diagnostic (BSC.unlines stmts)
+                    checkDuckDBError diagnostic (replay kept)
+            checkError [old] qualified "Schema with name \"z\" already exists"
+            checkError
+                [old, "BEGIN;", "DROP SCHEMA z;", "ABORT;"]
+                qualified
+                "Schema with name \"z\" already exists"
+            checkError [] "CREATE SCHEMA temp.main;" "Schema with name \"main\" already exists"
+            checkError [] "CREATE OR REPLACE SCHEMA memory.main;" "because it is an internal system entry"
+            forM_
+                [ "CREATE TABLE z.t(k INT);"
+                , "CREATE VIEW z.v AS SELECT 1;"
+                , "CREATE TYPE z.m AS ENUM('a');"
+                , "CREATE SEQUENCE z.s;"
+                ]
+                $ \member -> checkError [old, member] replace "because there are entries that depend on it"
+            checkNativeSlice
+                DuckDB
+                [ old
+                , "CREATE TABLE z.t(k INT);"
+                , "INSERT INTO z.t VALUES (7);"
+                , "CREATE SCHEMA IF NOT EXISTS memory.z;"
+                , "SELECT k FROM z.t;"
+                ]
+                "SELECT 7 AS k;"
+                [4]
+                []
+            checkNativeSlice
+                DuckDB
+                [ old
+                , "CREATE TABLE z.t(k INT);"
+                , "DROP TABLE z.t;"
+                , replace
+                , "CREATE TABLE z.t(k INT);"
+                , "INSERT INTO z.t VALUES (9);"
+                , "SELECT k FROM z.t;"
+                ]
+                "SELECT 9 AS k;"
+                [4]
+                []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"
