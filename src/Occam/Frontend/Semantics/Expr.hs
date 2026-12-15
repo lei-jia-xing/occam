@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.Expr (
     hasInputOrderObservingCall,
     hasUnknownSQLiteKeyCollation,
     outerCollation,
+    rawValueColumnName,
     isBinaryTextCollation,
     exprTypeNames,
     conflictExprColumns,
@@ -101,6 +102,16 @@ outerCollation (AST.ExprCollate value (L _ collation)) = Just (rawValue value, c
         rawValue inner = inner
 outerCollation (AST.ExprParen (L _ inner)) = outerCollation inner
 outerCollation _ = Nothing
+
+{- | Find the column supplying an unchanged projected value. SQLite
+unary plus leaves the value intact, but can change expression affinity.
+This does not prove a binding or comparison for the wrapped expression.
+-}
+rawValueColumnName :: SQLDialect -> AST.Expr -> Maybe AST.Name
+rawValueColumnName _ (AST.ExprColumn (L _ name)) = Just name
+rawValueColumnName dialect (AST.ExprParen (L _ inner)) = rawValueColumnName dialect inner
+rawValueColumnName SQLite (AST.ExprUnary AST.UnaryPositive (L _ inner)) = rawValueColumnName SQLite inner
+rawValueColumnName _ _ = Nothing
 
 {- | The written binary comparisons preserve distinctions between text
 values. Do not infer this for other collation names.

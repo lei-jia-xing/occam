@@ -93,7 +93,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   An explicit binary projection of the same column still separates its
   spellings. Binary comparisons include DuckDB C/POSIX. Nested COLLATE
   annotations do not change the raw value: use the written outer
-  comparator. This does not infer column or session collations. A
+  comparator. SQLite unary plus also preserves a projected value;
+  this does not prove its affinity or how a comparison binds. The
+  analysis does not infer column or session collations. A
   GROUP BY key with an explicit non-binary collation can expose a chosen
   raw value. The key can be written directly or specified by a positive
   projection ordinal. DuckDB's projection-based GROUP BY ALL uses the

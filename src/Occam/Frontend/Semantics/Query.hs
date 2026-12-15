@@ -108,6 +108,7 @@ import Occam.Frontend.Semantics.Expr (
     orderStars,
     outerCollation,
     projectionStar,
+    rawValueColumnName,
     selectStars,
     sqliteBooleanInput,
  )
@@ -860,7 +861,7 @@ selectScanOrderInputs ctx query =
                         Just pair
                     | otherwise = Nothing
                 projectedColumn expr
-                    | Just (name, _) <- collatedColumn expr = Just name
+                    | Just (L _ value, _) <- outerCollation expr = columnName value
                     | dialect == SQLite = columnName expr
                     | otherwise = Nothing
                 singleGroupExpr (AST.GroupByExpr (L _ expr)) = Just expr
@@ -872,15 +873,22 @@ selectScanOrderInputs ctx query =
                      in any (\(name, binary) -> not binary && Set.notMember name binaryKeys) keys
                 collatedColumn expr = do
                     (L _ value, collation) <- outerCollation expr
-                    name <- columnName value
-                    pure (name, isBinaryTextCollation ctx collation)
+                    let binary = isBinaryTextCollation ctx collation
+                    -- A new raw-value wrapper can expose a representative,
+                    -- but is not a stronger proof that a binary co-key
+                    -- separates SQLite's dynamically typed values.
+                    name <-
+                        if binary
+                            then rawColumnName value >>= nameParts ctx IdentColumn
+                            else columnName value
+                    pure (name, binary)
                 projectionAt outputs pos
                     | pos <= toInteger (length outputs)
                     , (earlier, projected : _) <- splitAt (fromInteger pos - 1) outputs
                     , not (any (isExpandingProjection dialect) earlier) =
                         Just projected
                     | otherwise = Nothing
-                columnName expr = rawColumnName expr >>= nameParts ctx IdentColumn
+                columnName expr = rawValueColumnName dialect expr >>= nameParts ctx IdentColumn
                 -- A simple SQLite group can return a non-key value from a
                 -- selected row, even without an aggregate call. Limit key
                 -- comparison to one named source and keys bound by syntax.
@@ -1024,9 +1032,9 @@ selectScanOrderInputs ctx query =
             | Just (L _ value, _) <- outerCollation expr = fixedSetSlot value
         fixedSetSlot (AST.ExprParen (L _ value)) = fixedSetSlot value
         fixedSetSlot AST.ExprNull = True
-        fixedSetSlot expr = isJust (rawColumnName expr) || isNonNullScalarLiteral expr
+        fixedSetSlot expr = isJust (rawValueColumnName dialect expr) || isNonNullScalarLiteral expr
         rawSetInput arm exprs =
-            [locSpan arm | any (isJust . rawColumnName . uncollatedSetValue) exprs]
+            [locSpan arm | any (isJust . rawValueColumnName dialect . uncollatedSetValue) exprs]
         uncollatedSetValue expr = maybe expr (locValue . fst) (outerCollation expr)
         rawColumnName (AST.ExprColumn (L _ name)) = Just name
         rawColumnName (AST.ExprParen (L _ inner)) = rawColumnName inner
