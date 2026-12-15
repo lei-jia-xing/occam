@@ -1413,6 +1413,37 @@ checks =
         check [unique] "ALTER TABLE t DROP COLUMN p;" False
         check [table] "ALTER TABLE t ADD COLUMN q INT CHECK(q>0);" False
         check [table] "ALTER TABLE t ADD COLUMN q INT NOT NULL DEFAULT 1;" False
+    , testCase "SQLite DROP COLUMN preserves failure from a live bound index" $ do
+        let tab = "CREATE TABLE t(a INT,b INT,c INT);"
+            check setup alter raises = do
+                let stmts = tab : setup ++ [alter, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    mutation = StatementId (length stmts - 1)
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                assertEqual (show (setup, alter)) raises (graphHasGlobalBarrier graph)
+                when raises $
+                    assertBool "keep native index validation error" $
+                        has mutation (backwardSlice root graph)
+            plain = "CREATE INDEX ix ON t(b);"
+            partial = "CREATE UNIQUE INDEX ix ON t(a) WHERE b > 0;"
+            comp = "CREATE INDEX ix ON t(abs(b));"
+            cut = "ALTER TABLE t DROP COLUMN b;"
+        check [plain] cut True
+        check [partial] cut True
+        check [comp] cut True
+        check [partial] "ALTER TABLE t DROP COLUMN c;" False
+        check [partial, "DROP INDEX ix;"] cut False
+        check [partial, "DROP INDEX ix;", "CREATE INDEX ix ON t(a);"] cut False
+        check [partial, "BEGIN;", "DROP INDEX ix;", "ROLLBACK;"] cut True
+        check [partial, "CREATE TEMP TABLE t(a INT,b INT,c INT);"] cut False
+        check [partial, "CREATE TEMP TABLE t(a INT,b INT,c INT);"] "ALTER TABLE main.t DROP COLUMN b;" True
+        check [partial, "ALTER TABLE t RENAME COLUMN b TO moved;"] "ALTER TABLE t DROP COLUMN moved;" True
+        check
+            [partial, "ALTER TABLE t RENAME COLUMN b TO moved;", "ALTER TABLE t ADD COLUMN b INT;"]
+            cut
+            False
+        check [partial, "DROP TABLE t;", tab] cut False
+        check [plain, "CREATE INDEX IF NOT EXISTS ix ON t(a);"] cut True
     , testCase "SQLite, DuckDB and PostgreSQL preserve a known duplicate ADD COLUMN error" $ do
         let check dialect setup alter throws = do
                 let script = setup ++ [alter, "SELECT 42;"]
