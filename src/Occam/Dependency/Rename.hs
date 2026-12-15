@@ -17,6 +17,7 @@ import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Occam.Core.Schema (
     Constraint (..),
     DmlEvent (..),
@@ -108,6 +109,7 @@ import Occam.Dependency.State (
     newRelation,
     rebuildForeignKeys,
     recordRelationNameEvent,
+    sqliteDeclaredColumns,
  )
 import Optics.Core ((&))
 
@@ -186,16 +188,32 @@ processRename sid eval (RenameColumnOp table from to only) =
                         (lookupRelation cat member)
                 renamed =
                     Set.foldl' renameOwn (renameCatalogColumns sid session currentCatalog group renameColumn) group
-             in if uncertain
-                    then
-                        addBarrier
-                            ( ScopedBarrier
-                                GlobalScope
-                                UnknownDDLBarrier
-                                (Just "blocked or unresolved PostgreSQL inherited column rename")
-                            )
-                            current1
-                    else current1 {evalCatalog = renamed}
+                problem
+                    | Just SQLiteMain <- sessDefaultRelationSchema session =
+                        sqliteColumnRenameFailure relation from to
+                    | uncertain = Just "blocked or unresolved PostgreSQL inherited column rename"
+                    | otherwise = Nothing
+             in case problem of
+                    Just detail ->
+                        addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just detail)) current1
+                    Nothing ->
+                        current1 {evalCatalog = renamed}
+
+-- SQLite cannot rename a view's columns with ALTER TABLE or move a
+-- declared column onto a different one. A case-only rename is allowed.
+sqliteColumnRenameFailure :: RelationState -> Ident -> Ident -> Maybe Text
+sqliteColumnRenameFailure relation from to
+    | Just _ <- relDefinition relation
+    , ViewRelation <- relKind relation =
+        Just "SQLite cannot rename columns of a view"
+    | Just columns <- sqliteDeclaredColumns relation
+    , Set.notMember from columns =
+        Just "SQLite RENAME COLUMN names no declared column"
+    | Just columns <- sqliteDeclaredColumns relation
+    , from /= to
+    , Set.member to columns =
+        Just "SQLite RENAME COLUMN names an existing destination column"
+    | otherwise = Nothing
 
 -- PostgreSQL renames an inherited column with its descendants, not
 -- with unrelated parents of a multiply inherited child. A blocked

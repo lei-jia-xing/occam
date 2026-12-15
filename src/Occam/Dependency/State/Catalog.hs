@@ -14,6 +14,7 @@ module Occam.Dependency.State.Catalog (
     recordDetachedColumnDeps,
     setColumnStorageFeatures,
     columnsWithStorageFeature,
+    sqliteDeclaredColumns,
     SequenceKey (..),
     AllocationOwner (..),
     isTableCounter,
@@ -77,7 +78,7 @@ import Occam.Core.Schema (
     NameRef,
     OnCommitAction,
     ReadFact,
-    RelationKind,
+    RelationKind (TableRelation),
     SourceColumn (..),
     SqliteTableStorage,
     TableRollbackPolicy (..),
@@ -131,6 +132,18 @@ setColumnStorageFeatures column features relation =
 columnsWithStorageFeature :: RelationState -> ColumnStorageFeature -> Set Ident
 columnsWithStorageFeature relation feature =
     Map.keysSet (Map.filter (Set.member feature) (relColumnStorageFeatures relation))
+
+{- | A live, ordinary SQLite table with an explicit declaration has a
+complete modeled column list. CTAS output can be partial or unnamed.
+-}
+sqliteDeclaredColumns :: RelationState -> Maybe (Set Ident)
+sqliteDeclaredColumns relation
+    | Just _ <- relDefinition relation
+    , TableRelation <- relKind relation
+    , Just _ <- relSqliteStorage relation
+    , not (relFromQuery relation) =
+        Just (relColumns relation)
+    | otherwise = Nothing
 
 recordDetachedColumnDeps :: StatementId -> Maybe (Set Ident) -> RelationState -> RelationState
 recordDetachedColumnDeps sid inputs relation

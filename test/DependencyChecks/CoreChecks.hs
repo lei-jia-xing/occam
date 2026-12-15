@@ -1513,6 +1513,35 @@ checks =
             False
         check ["CREATE TABLE t ([a] INT,B INT);"] "ALTER TABLE t DROP COLUMN [A];" False
         check ["CREATE TABLE s(a,b);", "CREATE TABLE t AS SELECT * FROM s;"] dropA False
+    , testCase "SQLite RENAME COLUMN checks the live declaration and rejects views" $ do
+        let check setup alter raises = do
+                let stmts = setup ++ [alter, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    mutation = StatementId (length stmts - 1)
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                assertEqual (show (setup, alter)) raises (graphHasGlobalBarrier graph)
+                assertEqual "cut to an independent result" raises $
+                    has mutation (backwardSlice root graph)
+            tab = "CREATE TABLE t(a INT,b INT);"
+            temp = "CREATE TEMP TABLE t(a INT,c INT);"
+            view = "CREATE VIEW t AS SELECT a FROM source;"
+            source = "CREATE TABLE source(a INT);"
+            change = "ALTER TABLE t RENAME COLUMN a TO b;"
+            prior = "ALTER TABLE t RENAME COLUMN a TO c;"
+        check [tab] change True
+        check [tab] "ALTER TABLE t RENAME COLUMN missing TO c;" True
+        check [tab] "ALTER TABLE t RENAME COLUMN [a] TO [A];" False
+        check [tab, "ALTER TABLE t DROP COLUMN b;"] change False
+        check [tab, prior] change True
+        check [tab, "BEGIN;", prior, "ROLLBACK;"] "ALTER TABLE t RENAME COLUMN a TO c;" False
+        check [tab, temp] change False
+        check [tab, temp] "ALTER TABLE main.t RENAME COLUMN a TO b;" True
+        check [source, view] change True
+        check [source, view, temp] change False
+        check
+            [source, "CREATE TABLE t AS SELECT *,42 AS b FROM source;"]
+            "ALTER TABLE t RENAME COLUMN a TO c;"
+            False
     , testCase "SQLite, DuckDB and PostgreSQL preserve a known duplicate ADD COLUMN error" $ do
         let check dialect setup alter throws = do
                 let script = setup ++ [alter, "SELECT 42;"]
