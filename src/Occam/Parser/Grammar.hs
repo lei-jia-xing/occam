@@ -895,6 +895,7 @@ data TransactionGrammar = TransactionGrammar
     , txReleaseRequireSavepoint :: !Bool
     , txStart :: !Support
     , txEnd :: !Support
+    , txAbort :: !Support
     , txCompletionStyle :: !TxCompletionStyle
     , txCommitRollbackWork :: !Support
     , txCommitRollbackTransaction :: !Support
@@ -1406,6 +1407,7 @@ defaultBaseGrammar =
                 , txReleaseRequireSavepoint = False
                 , txStart = Native
                 , txEnd = Native
+                , txAbort = Unsupported
                 , txCompletionStyle = TxCompletionPlain
                 , txCommitRollbackWork = Native
                 , txCommitRollbackTransaction = Native

@@ -577,6 +577,10 @@ parseTransaction = withLocated $ evalContT do
         _ <- requireSupport (txEnd . gramTx) (locSpan tok) "END transaction"
         parseCommitRollbackSuffix
         TransactionStmt TransactionEnd Nothing [] <$> parseTransactionCompletion
+    onWordTok "ABORT" \tok -> do
+        _ <- requireSupport (txAbort . gramTx) (locSpan tok) "ABORT transaction"
+        parseCommitRollbackSuffix
+        TransactionStmt TransactionRollback Nothing [] <$> parseTransactionCompletion
     onWord "ROLLBACK" do
         parseCommitRollbackSuffix
         evalContT do

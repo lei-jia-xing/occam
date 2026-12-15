@@ -97,6 +97,18 @@ tests =
         , mysqlAndMariaDbTests
         , mysqlFamilyWithPlacementTests
         , mysqlFamilyTransactionCompletionTests
+        , testCase "ABORT shares the native full rollback effect" $ do
+            forM_
+                [ (DuckDB, "ABORT;", [TxRollbackAll])
+                , (DuckDB, "ABORT TRANSACTION;", [TxRollbackAll])
+                , (PostgreSQL, "ABORT WORK;", [TxRollbackAll])
+                , (PostgreSQL, "ABORT AND NO CHAIN;", [TxRollbackAll])
+                , (PostgreSQL, "ABORT WORK AND CHAIN;", [TxRollbackAll, TxBegin BeginIgnore])
+                ]
+                $ \(dialect, sql, expected) -> do
+                    facts <- parseSingleFacts dialect sql
+                    assertEqual "transaction effects" expected (factPostTx facts)
+                    assertEqual "no barrier" [] (factBarriers facts)
         , sqlitePragmaAndVirtualTableTests
         , postgresRulePartitionAndOnlyTests
         , postgresAssignmentTargetTests

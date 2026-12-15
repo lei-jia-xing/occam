@@ -73,7 +73,7 @@ import Occam.Dependency.Transaction (
     ensureFrameForOps,
     finishStatement,
     preserveDeferredChecks,
-    preservePostgresBoundaries,
+    preserveTransactionBoundaries,
     settleAutocommit,
  )
 import Occam.Dependency.Write (
@@ -250,8 +250,10 @@ scanStatement capture priorState details (sid, facts) =
             | capture == CaptureCascades = (initialEval sid state3) {evalCapturedCascades = Just []}
             | otherwise = initialEval sid state3
         eval1 =
-            preservePostgresBoundaries
+            preserveTransactionBoundaries
+                state1
                 state3
+                (factPreTx facts)
                 (factPostTx facts)
                 (recordWriteInputs (execState (processOps state3 sid (factOps facts)) eval0))
         eval1' = foldl' (flip addBarrier) eval1 (factBarriers facts)

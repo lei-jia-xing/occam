@@ -201,6 +201,7 @@ parseNoWithStatement = do
             , ("START", tx)
             , ("COMMIT", tx)
             , ("ROLLBACK", tx)
+            , ("ABORT", tx)
             , ("SAVEPOINT", tx)
             , ("RELEASE", tx)
             , ("END", tx)

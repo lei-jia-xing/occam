@@ -1378,7 +1378,30 @@ phase4GrammarParserTests :: TestTree
 phase4GrammarParserTests =
     testGroup
         "Phase 4 grammar alignment and AST invariants"
-        [ testCase
+        [ testCase "ABORT accepts only the dialect's full rollback forms" $ do
+            let accepts dialect sql =
+                    assertBool (show dialect <> " accepts " <> BSC.unpack sql) $
+                        not (isLeft (parseScript (dialectProfile dialect) sql))
+                rejects dialect sql =
+                    assertBool (show dialect <> " rejects " <> BSC.unpack sql) $
+                        isLeft (parseScript (dialectProfile dialect) sql)
+            for_ [DuckDB, PostgreSQL] $ \dialect -> do
+                for_
+                    [ "ABORT;"
+                    , "ABORT WORK;"
+                    , "ABORT TRANSACTION;"
+                    , "CREATE TABLE abort(k INT); SELECT k AS abort FROM abort;"
+                    ] $
+                    accepts dialect
+                for_ ["ABORT TO SAVEPOINT s;", "ABORT WORK TRANSACTION;", "ABORT AND RELEASE;"] $
+                    rejects dialect
+            accepts PostgreSQL "ABORT AND CHAIN;"
+            accepts PostgreSQL "ABORT WORK AND NO CHAIN;"
+            rejects DuckDB "ABORT AND CHAIN;"
+            rejects DuckDB "ABORT AND NO CHAIN;"
+            for_ [SQLite, MySQL, MariaDB, ClickHouse] $ \dialect -> rejects dialect "ABORT;"
+            accepts SQLite "INSERT OR ABORT INTO t VALUES(1);"
+        , testCase
             "wildcard modifiers, list comprehensions, LIMIT BY, and WITH TOTALS parse and gate strictly"
             do
                 let acceptValid d sql =

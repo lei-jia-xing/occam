@@ -458,6 +458,14 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   an independently restored table. It does not make every BEGIN
   depend on older transactions or retain unrelated transaction bodies
   or later blocks. An unrelated index input does not imply a move.
+- **ABORT** is a full rollback alias in DuckDB and PostgreSQL, including
+  the optional WORK/TRANSACTION suffix. PostgreSQL also allows its
+  normal full-rollback completion tail. ABORT is not ROLLBACK TO a
+  savepoint and is not treated as transaction control in other dialects.
+  DuckDB errors when closing a transaction without an active block or
+  starting a second transaction inside one; slicing preserves those
+  errors. PostgreSQL's warnings do not use this error rule. This does not reserve ABORT in
+  expressions or change SQLite's conflict-action syntax.
   DuckDB also rejects a type change to a live generated column (even a
   constant) or a column read by a surviving generated expression. Use
   the current table's recorded inputs; do not treat a literal spelling
