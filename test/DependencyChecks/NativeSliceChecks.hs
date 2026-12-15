@@ -771,6 +771,30 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3, 4]
                         []
+        , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
+            let setup =
+                    [ "CREATE TABLE p(k INT,l INT);"
+                    , "INSERT INTO p VALUES(1,7),(2,8);"
+                    , "CREATE TABLE q(k INT PRIMARY KEY);"
+                    , "CREATE TABLE c(x INT REFERENCES q(k));"
+                    , "INSERT INTO q VALUES(10);"
+                    , "BEGIN;"
+                    , "TRUNCATE q;"
+                    , "COMMIT;"
+                    , "BEGIN;"
+                    , "CREATE TABLE unused(x INT);"
+                    , "COMMIT;"
+                    , "BEGIN;"
+                    ]
+                terminal = "SELECT p.l,(SELECT COUNT(*) FROM q) FROM p ORDER BY k;"
+            forM_ ["DROP TABLE p;", "ALTER TABLE p RENAME TO pp;", "UPDATE p SET l=9;", "TRUNCATE p;"] $ \change -> do
+                let input = setup ++ [change, "ROLLBACK;", "BEGIN;", "COMMIT;", terminal]
+                checkNativeSlice DuckDB input (BSC.unlines input) [10, 13, 15, 16] []
+                (kept, replay) <- nativeSlice DuckDB input
+                assertBool "keep the paired closes" $
+                    all (flip Set.member kept . StatementId) [8, 11, 14]
+                checkDuckDBError "cannot start a transaction within a transaction" $
+                    replay (Set.delete (StatementId 8) kept)
         , testCase "DuckDB index-sensitive writes preserve prior closes, not later irrelevant transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"

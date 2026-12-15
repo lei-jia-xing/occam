@@ -453,8 +453,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   transaction closes through the relevant boundary so an independently
   retained BEGIN cannot absorb the DROP or make the next BEGIN nest.
   The same applies if a rollback restored an index used by the UPDATE.
-  This keeps transaction controls, not unrelated statements or later
-  transaction blocks. An unrelated index input does not imply a move.
+  Each retained DuckDB COMMIT or ROLLBACK uses the preceding close
+  as a single dependency, so this also protects a rollback kept for
+  an independently restored table. It does not make every BEGIN
+  depend on older transactions or retain unrelated transaction bodies
+  or later blocks. An unrelated index input does not imply a move.
   DuckDB also rejects a type change to a live generated column (even a
   constant) or a column read by a surviving generated expression. Use
   the current table's recorded inputs; do not treat a literal spelling
