@@ -134,6 +134,7 @@ import Occam.Dependency.Enforcement (
 import Occam.Dependency.Resolve (
     postgresRowOwner,
     postgresRowTypeName,
+    releasedRelationName,
     resolveIndexKeys,
     resolveRelationKeys,
     resolveSequenceKeys,
@@ -252,27 +253,19 @@ nameEventStatement :: RelationNameEvent -> StatementId
 nameEventStatement (DropOnly sid) = sid
 nameEventStatement (CoupledName sid) = sid
 
-lastRelease :: Catalog -> RelationKey -> Maybe RelationNameEvent
-lastRelease catalog key
-    | Map.member key (catalogRelations catalog) = Nothing
-    | otherwise = do
-        ident <- nameLast (relationKeyName key)
-        releases <- Map.lookup ident (catalogNameHistory catalog)
-        Map.lookup key releases
-
 {- | Reuse must keep an earlier release if another relation can retain
 the old generation, even when the release itself was an ordinary DROP.
 -}
 createReleaseDeps :: Catalog -> RelationKey -> Set StatementId
 createReleaseDeps catalog key =
-    generatedReleaseDeps catalog key `Set.union` case lastRelease catalog key of
+    generatedReleaseDeps catalog key `Set.union` case releasedRelationName catalog key of
         Just (CoupledName sid) -> Set.singleton sid
         _ -> Set.empty
 
 renameReleaseDeps :: Catalog -> RelationKey -> Set StatementId
 renameReleaseDeps catalog key =
     generatedReleaseDeps catalog key
-        `Set.union` maybe Set.empty (Set.singleton . nameEventStatement) (lastRelease catalog key)
+        `Set.union` maybe Set.empty (Set.singleton . nameEventStatement) (releasedRelationName catalog key)
 
 classNamespace :: RelationKey -> (Bool, [Ident])
 classNamespace (RelationKey temporary (Name parts)) = (temporary, maybe [] fst (unsnoc parts))

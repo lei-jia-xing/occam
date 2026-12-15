@@ -326,7 +326,7 @@ processOps scan sid ops =
 processOp :: ScanState -> StatementId -> CatalogOp -> State Eval ()
 processOp scan sid op =
     case op of
-        DefineTableOp definition -> processDefineTable sid definition
+        DefineTableOp definition -> processDefineTable scan sid definition
         DefineViewOp definition -> processDefineView sid definition
         DefineIndexOp definition -> processDefineIndex sid definition
         DefineTriggerOp definition -> processDefineTrigger sid definition

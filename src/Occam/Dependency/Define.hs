@@ -149,7 +149,7 @@ import Occam.Dependency.Resolve (
     qualifyObjectName,
     qualifyTypeName,
     relationFallbackKey,
-    relationKeyJustDropped,
+    releasedRelationName,
     resolveDomainKeys,
     resolveIndexKeys,
     resolvePostgresRelationAtDefinition,
@@ -173,7 +173,9 @@ import Occam.Dependency.State (
     IndexState (..),
     OwnedKey (..),
     RelationKey (..),
+    RelationNameEvent (DropOnly),
     RelationState (..),
+    ScanState (scanCatalogChanges, scanDuckDBClosedTransactions),
     SequenceKey (..),
     SequenceState (..),
     SessionState (sessDefaultRelationSchema, sessSequenceTables),
@@ -642,8 +644,8 @@ resolveNamedOutputTypes session catalog bindings =
             ]
 
 -- | Install a table definition, its constraints, source links, and dependencies.
-processDefineTable :: StatementId -> TableDef -> State Eval ()
-processDefineTable sid definition =
+processDefineTable :: ScanState -> StatementId -> TableDef -> State Eval ()
+processDefineTable scan sid definition =
     modify' $ \eval ->
         let session = evalSession eval
             catalog = evalCatalog eval
@@ -726,10 +728,10 @@ processDefineTable sid definition =
                     | (foreignKey, _, Just parent) <- duckParents
                     , Just detail <- [duckDBForeignKeyProblem catalog key parent foreignKey]
                     ]
-                        ++ [ "DuckDB foreign key names a just-dropped parent"
+                        ++ [ "DuckDB foreign key names a dropped parent"
                            | (_, [parent@(RelationKey _ (Name [_, _]))], Nothing) <- duckParents
                            , parent /= key
-                           , relationKeyJustDropped sid catalog parent
+                           , duckDBDroppedParentStillAbsent scan catalog parent
                            ]
             deps =
                 tableDefinitionDeps session catalog key definition existing
@@ -819,6 +821,25 @@ processDefineTable sid definition =
                             eval3
                     | isJust problem -> checkOnCommit
                     | otherwise -> installTable
+
+-- An absent slot alone may belong to an untracked catalog. A recorded
+-- DROP proves it only across catalog-transparent statements. A real
+-- close of the DROP's own frame is also transparent here: if a rollback
+-- restored the parent, the current catalog would no longer have the release.
+duckDBDroppedParentStillAbsent :: ScanState -> Catalog -> RelationKey -> Bool
+duckDBDroppedParentStillAbsent scan catalog parent
+    | Just (DropOnly dropped) <- releasedRelationName catalog parent =
+        case Set.lookupMax changes of
+            Nothing -> True
+            Just latest
+                | latest <= dropped -> True
+                | Just (_, close) <- Map.lookupLT dropped (scanDuckDBClosedTransactions scan)
+                , latest == close ->
+                    maybe True (<= dropped) (Set.lookupLT close changes)
+                | otherwise -> False
+    | otherwise = False
+    where
+        changes = scanCatalogChanges scan
 
 -- Use the same resolved parent as dependency collection and installation.
 knownDuckDBForeignKeyParent :: Catalog -> [RelationKey] -> Maybe (RelationKey, RelationState)
