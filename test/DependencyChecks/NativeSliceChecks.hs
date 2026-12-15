@@ -108,6 +108,12 @@ nativeSliceChecks =
                 , "SELECT a FROM t EXCEPT SELECT NULL;"
                 ]
                 (checkStoredPeerByExecution SQLite "BLOB" "1" "1.0" "UPDATE t SET rowid=20 WHERE k=1;")
+        , testCase "SQLite sorted UNION ALL keeps equal numeric keys with different result storage" $
+            forM_
+                [ "SELECT g,a FROM t UNION ALL SELECT 9,NULL ORDER BY 1,2 LIMIT 1;"
+                , "SELECT 9,NULL UNION ALL SELECT g,a FROM t ORDER BY 1,2;"
+                ]
+                (checkStoredPeerByExecution SQLite "BLOB" "1" "1.0" "UPDATE t SET rowid=20 WHERE k=1;")
         , testCase "SQLite VALUES comparison determines a set arm's surviving raw spelling" $ do
             let setup =
                     [ "CREATE TABLE noise(x INT);"
@@ -294,6 +300,12 @@ duckdbNativeSliceChecks =
                 , "SELECT NULL AS a UNION BY NAME SELECT a FROM t;"
                 , "SELECT a FROM t INTERSECT ALL SELECT 0.0;"
                 , "SELECT a FROM t EXCEPT ALL SELECT 0.0;"
+                ]
+                (checkStoredPeerByExecution DuckDB "FLOAT" "'0.0'" "'-0.0'" "UPDATE t SET k=20 WHERE k=1;")
+        , testCase "DuckDB sorted UNION ALL keeps signed zeros among complete sort peers" $
+            forM_
+                [ "SELECT g,a FROM t UNION ALL SELECT 9,NULL ORDER BY ALL LIMIT 1;"
+                , "SELECT 9,NULL UNION ALL SELECT g,a FROM t ORDER BY 1,2 OFFSET 1;"
                 ]
                 (checkStoredPeerByExecution DuckDB "FLOAT" "'0.0'" "'-0.0'" "UPDATE t SET k=20 WHERE k=1;")
         , testCase "DuckDB ORDER BY ALL preserves non-binary projected peers" $

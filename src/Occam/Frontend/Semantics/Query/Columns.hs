@@ -515,7 +515,7 @@ can still have opaque scalars or single-result aggregates; that blocks
 comparison proofs, not the row-order evidence from a known sibling.
 -}
 orderedSetInputs ::
-    AnalysisContext -> SortObservation -> Located AST.QueryBody -> PeerSortKeys -> [ByteSpan]
+    AnalysisContext -> SortObservation -> Located AST.QueryBody -> PeerSortKeys -> [PeerSourceRead]
 orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) orderKeys = fromMaybe [] $ do
     arms@((_, firstNames, _) : _) <- collect True body
     let armSlots (_, _, slots) = slots
@@ -594,9 +594,15 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) orderKeys = from
              in if allOutputs then coverSameRawValues raw slots else raw
     guard (knownResultSortAliases observation ctx (isJust namesProof) keys)
     pure
-        [ sp
-        | (Just sp, _, Just projection) <- arms
-        , uncoveredSortPayload observation (covered projection) projection
+        [ readUse
+        | (Just source, _, Just projection) <- arms
+        , let slots = covered projection
+        , Just readUse <-
+            [ peerSourceRead
+                (locSpan source)
+                (uncoveredSortPayload observation slots projection)
+                (storedPeerColumns ctx (locValue source) slots projection)
+            ]
         ]
     where
         flatUnionAll (L _ (AST.QueryBodySet AST.SetUnion AST.SetAll left right)) =
@@ -651,7 +657,7 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) orderKeys = from
                 _ -> Nothing
             let layout = sortSlots ctx (locValue <$> source) sc []
                 names = layout >> selectOutputColumns ctx sc
-            pure [(if observes then locSpan <$> source else Nothing, SelectArmNames names, layout)]
+            pure [(if observes then source else Nothing, SelectArmNames names, layout)]
 orderedSetInputs _ _ _ _ = []
 
 {- | A written positive projection position, not a folded constant.
