@@ -27,7 +27,7 @@ import Control.Monad (
  )
 
 import Data.ByteString.Char8 qualified as BSC
-import Data.List (unsnoc)
+import Data.List (transpose, unsnoc)
 import Data.Maybe (
     fromMaybe,
     isJust,
@@ -135,27 +135,27 @@ sortSlots ctx source sc keys = do
         ( isNothing (AST.selectGrouping sc)
             && not (any (hasLocalAggregateExpr ctx) (exprs ++ map locValue keys))
         )
-    zip [1 ..] <$> traverse project exprs
+    zip [1 ..] <$> traverse (sortProjectionSlot ctx source) exprs
+
+sortProjectionSlot :: AnalysisContext -> Maybe AST.TableRef -> AST.Expr -> Maybe SortSlot
+sortProjectionSlot ctx source projectedExpr
+    | literalSlot value = slot FixedProjection
+    | Just table <- source
+    , Just name <- rawValueColumnName (ctxDialect ctx) value >>= sortSourceColumn ctx table =
+        slot (ColumnProjection name)
+    -- A source-free arm can still carry a correlated expression.
+    -- SQLite TRUE/FALSE also have a possible column binding.
+    | singleSlotSubquery value = slot ComputedProjection
+    | Just (_ : _) <- collectExprColParts ctx value = slot ComputedProjection
+    -- Constant values do not prove binary comparison. A scalar
+    -- can inherit a collation from an operand inside the value.
+    | isRowInvariantScalar ctx value = Just (SortSlot FixedProjection False)
+    | otherwise = Nothing
     where
-        comparisonValue expr = case rawValueCollation (ctxDialect ctx) expr of
-            Just (L _ value, collation) -> (value, isBinaryTextCollation ctx collation)
-            Nothing -> (expr, True)
-        project expr
-            | literalSlot value = slot FixedProjection
-            | Just table <- source
-            , Just name <- rawValueColumnName (ctxDialect ctx) value >>= sortSourceColumn ctx table =
-                slot (ColumnProjection name)
-            -- A source-free arm can still carry a correlated expression.
-            -- SQLite TRUE/FALSE also have a possible column binding.
-            | singleSlotSubquery value = slot ComputedProjection
-            | Just (_ : _) <- collectExprColParts ctx value = slot ComputedProjection
-            -- Constant values do not prove binary comparison. A scalar
-            -- can inherit a collation from an operand inside the value.
-            | isRowInvariantScalar ctx value = Just (SortSlot FixedProjection False)
-            | otherwise = Nothing
-            where
-                (value, binary) = comparisonValue expr
-                slot projected = Just (SortSlot projected binary)
+        (value, binary) = case rawValueCollation (ctxDialect ctx) projectedExpr of
+            Just (L _ bare, collation) -> (bare, isBinaryTextCollation ctx collation)
+            Nothing -> (projectedExpr, True)
+        slot projected = Just (SortSlot projected binary)
         -- These are scalar projection slots even though their inputs
         -- cannot be determined by the local column collector.
         singleSlotSubquery AST.ExprSubquery {} = True
@@ -171,6 +171,21 @@ sortSlots ctx source sc keys = do
         literalSlot (AST.ExprUnary op (L _ inner))
             | op `elem` [AST.UnaryNegate, AST.UnaryPositive] = literalSlot inner
         literalSlot expr = isNonNullScalarLiteral expr
+
+sortSlotIsBinary :: SortSlot -> Bool
+sortSlotIsBinary (SortSlot ComputedProjection _) = False
+sortSlotIsBinary (SortSlot _ binary) = binary
+
+-- VALUES has no local FROM rows to mark. It can still supply the
+-- comparison of another corresponding arm. Demand binary evidence from
+-- every written value at that position, not just the first tuple.
+valuesComparisonSlots :: AnalysisContext -> [[Located AST.Expr]] -> Maybe [(Integer, SortSlot)]
+valuesComparisonSlots ctx rows@(firstRow : restRows) = do
+    guard (not (null firstRow) && all ((== length firstRow) . length) restRows)
+    guard (not (any (any (isExpandingProjection (ctxDialect ctx) . locValue)) rows))
+    let binary value = maybe False sortSlotIsBinary (sortProjectionSlot ctx Nothing (locValue value))
+    pure (zip [1 ..] [SortSlot FixedProjection (all binary column) | column <- transpose rows])
+valuesComparisonSlots _ [] = Nothing
 
 sortSourceColumn :: AnalysisContext -> AST.TableRef -> AST.Name -> Maybe Core.Ident
 sortSourceColumn ctx source name = case tableFactorSource ctx source of
@@ -326,10 +341,7 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
             | Just (L _ key, collation) <- outerCollation expr =
                 if isBinaryTextCollation ctx collation then (,True) <$> position key else Nothing
             | otherwise = (,False) <$> position expr
-        binarySlot pos layout = case layout >>= lookup pos of
-            Just (SortSlot ComputedProjection _) -> False
-            Just (SortSlot _ binary) -> binary
-            Nothing -> False
+        binarySlot pos layout = maybe False sortSlotIsBinary (layout >>= lookup pos)
         -- A result slot can inherit a nonbinary collation from another
         -- arm, including a literal in DuckDB or an SQLite right arm
         -- when the left expression supplies no collation. Unless the
@@ -354,6 +366,10 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
             | ctxDialect ctx == DuckDB
             , ordinaryResultQueryTail inner =
                 collect observes (AST.queryBody inner)
+        collect _ (L _ (AST.QueryBodyValues rows))
+            | ctxDialect ctx `elem` [SQLite, DuckDB] = do
+                layout <- valuesComparisonSlots ctx rows
+                pure [(Nothing, Nothing, Just layout)]
         collect observes (L _ (AST.QueryBodySelect sc)) = arm observes sc
         collect observes (L _ (AST.QueryBodyFrom sc))
             | ctxDialect ctx == DuckDB = arm observes sc

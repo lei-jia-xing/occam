@@ -689,6 +689,31 @@ checks =
         check
             "SELECT g,a FROM t UNION ALL (SELECT 9,'fixed' COLLATE NOCASE ORDER BY 1 LIMIT 1) ORDER BY g,a COLLATE \"C\";"
             False
+    , testCase "SQLite and DuckDB ordered compounds keep row peers beside VALUES" $ do
+        let check dialect move query retain = do
+                graph <-
+                    analyzeParsed dialect $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT,spare INT);"
+                            , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0);"
+                            , move
+                            , "UPDATE t SET spare=8;"
+                            , query
+                            ]
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (BSC.unpack query) retain (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            sqlite = check SQLite "UPDATE t SET rowid=20 WHERE k=1;"
+            duck = check DuckDB "UPDATE t SET k=20 WHERE k=1;"
+        sqlite "VALUES (9,'fixed'),(8,'keep') UNION ALL SELECT g,a FROM t ORDER BY 1 LIMIT 1;" True
+        sqlite "VALUES (9,'fixed'),(8,'keep') UNION ALL SELECT g,a FROM t ORDER BY 1,2 LIMIT 1;" False
+        sqlite "VALUES (9,'fixed' COLLATE NOCASE) UNION ALL SELECT g,a FROM t ORDER BY 1,2 LIMIT 1;" True
+        duck "SELECT g,a FROM t UNION ALL (VALUES (9,'fixed'),(8,'keep')) ORDER BY 1;" True
+        duck "(VALUES (9,'fixed'),(8,'keep')) UNION ALL SELECT g,a FROM t ORDER BY 1,2;" False
+        duck
+            "SELECT g,a FROM t UNION ALL ((VALUES (9,'fixed' COLLATE NOCASE)) LIMIT 1) ORDER BY 1,2 LIMIT 1;"
+            True
     , testCase "DuckDB compound sort observes peers across an independently paged arm" $ do
         let check query retain = do
                 graph <-

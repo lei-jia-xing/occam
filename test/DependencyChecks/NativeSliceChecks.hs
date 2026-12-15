@@ -83,6 +83,18 @@ nativeSliceChecks =
                 SQLite
                 "UPDATE t SET rowid=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION ALL SELECT 9,'z' ORDER BY 1 LIMIT 1;"
+        , testCase "SQLite UNION ALL VALUES keeps the tied payload of a paged sibling" $
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE noise(x INT);"
+                , "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT);"
+                , "INSERT INTO t VALUES(1,0,'a'),(2,0,'A'),(3,1,'z');"
+                , "UPDATE t SET rowid=20 WHERE k=1;"
+                , "VALUES (9,'fixed'),(8,'keep') UNION ALL SELECT g,a FROM t ORDER BY 1 LIMIT 1;"
+                ]
+                "SELECT 0 AS column1,'A' AS column2;"
+                [1]
+                [(4, "SELECT 0 AS column1,'a' AS column2;")]
         , testCase "SQLite keeps a UNION ALL peer move beside a scalar-only arm" $
             checkTiedUnionPage
                 SQLite
@@ -176,6 +188,11 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION ALL SELECT 9,'z' ORDER BY 1 LIMIT 1;"
+        , testCase "DuckDB VALUES participates in an ordered set comparison" $
+            checkTiedUnionPage
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT g,a FROM t UNION ALL (VALUES (9,'fixed' COLLATE NOCASE)) ORDER BY 1,2 LIMIT 1;"
         , testCase "DuckDB keeps a UNION ALL peer move beside a scalar-only arm" $
             checkTiedUnionPage
                 DuckDB
