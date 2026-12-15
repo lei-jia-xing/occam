@@ -354,7 +354,7 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relColumnDomains = Map.unionsWith Set.union (map relColumnDomains copies)
         , relPossibleTypes = inheritedTypes
         , relOpaqueLike = opaqueLike
-        , relSqliteRowLayout = tableSqliteRowLayout definition
+        , relSqliteStorage = tableSqliteStorage definition
         , relSources = resolvedSourceKeys session catalog (tableSources definition)
         , relUnresolvedSources = unresolved
         , relSourceReads = tableSources definition

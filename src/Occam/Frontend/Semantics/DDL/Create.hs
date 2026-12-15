@@ -369,7 +369,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
         definitionName ctx (AST.createTemp createStmt) (locValue (AST.createTableName ct))
     let (revCols, revCons) = Foldable.foldl' stepElem ([], []) (AST.createTableElements ct)
         cons = reverse revCons
-        (sqliteLayout, required) = sqlitePrimaryKeyLayout ctx ct cons
+        (sqliteStorage, required) = sqliteTableStorage ctx ct cons
         cols0
             | ctxDialect ctx == SQLite = map (markNotNull required) (reverse revCols)
             | otherwise = reverse revCols
@@ -408,7 +408,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             , Core.tableOnCommit = parseOnCommit (AST.createTableOptions ct)
             , Core.tableIfNotExists = AST.createTableIfNotExists ct
             , Core.tableOrReplace = AST.createOrReplace createStmt
-            , Core.tableSqliteRowLayout = if ctxDialect ctx == SQLite then Just sqliteLayout else Nothing
+            , Core.tableSqliteStorage = if ctxDialect ctx == SQLite then Just sqliteStorage else Nothing
             }
     where
         markNotNull required col
@@ -426,15 +426,16 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
 except when a single INTEGER key is an alias for the rowid.
 https://www.sqlite.org/lang_createtable.html#rowid
 -}
-sqlitePrimaryKeyLayout ::
+sqliteTableStorage ::
     AnalysisContext ->
     AST.CreateTable ->
     [Core.Constraint] ->
-    (Core.SqliteRowLayout, Set.Set Core.Ident)
-sqlitePrimaryKeyLayout ctx table constraints = (layout, required)
+    (Core.SqliteTableStorage, Set.Set Core.Ident)
+sqliteTableStorage ctx table constraints = (Core.SqliteTableStorage layout strict, required)
     where
         primaryKeys = [keys | Core.PrimaryKeyConstraint _ keys <- constraints]
         options = map (tableOptionWords . locValue) (AST.createTableOptions table)
+        strict = ["STRICT"] `elem` options
         layout
             | ["WITHOUT", "ROWID"] `elem` options = Core.SqliteWithoutRowidTable
             | [[key]] <- primaryKeys
@@ -443,7 +444,7 @@ sqlitePrimaryKeyLayout ctx table constraints = (layout, required)
             | otherwise = Core.SqliteRowidTable
         required = case primaryKeys of
             [keys]
-                | ["STRICT"] `elem` options || layout /= Core.SqliteRowidTable -> Set.fromList keys
+                | strict || layout /= Core.SqliteRowidTable -> Set.fromList keys
             _ -> Set.empty
         isRowidAlias key (AST.TableElementColumn (L _ col)) =
             canonicalIdent ctx IdentColumn (locValue (AST.columnName col)) == key
@@ -1311,7 +1312,7 @@ virtualTableDefinition ctx cvt name temporary =
         , Core.tablePartitionParent = Nothing
         , Core.tableInheritParents = []
         , Core.tableOnCommit = Nothing
-        , Core.tableSqliteRowLayout = Nothing
+        , Core.tableSqliteStorage = Nothing
         , Core.tableIfNotExists = AST.createVirtualTableIfNotExists cvt
         , Core.tableOrReplace = False
         }

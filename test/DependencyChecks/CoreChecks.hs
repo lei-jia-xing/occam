@@ -543,6 +543,49 @@ checks =
         duck " VARCHAR" ["SELECT CAST(MIN(a COLLATE NOCASE,1) AS VARCHAR) FROM t;"] True
         duck " VARCHAR" ["SELECT CAST(MIN(a COLLATE \"C\",1) AS VARCHAR) FROM t;"] False
         sqlite " BLOB" ["SELECT MIN(a,2) FROM t;"] False
+    , testCase "SQLite BLOB and STRICT ANY preserve their declared numeric peers" $ do
+        forM_
+            [ ("ANY", " STRICT", "", "rowid", True)
+            , ("\"ANY\"", " STRICT, WITHOUT ROWID", "", "k", True)
+            , ("ANY", "", "", "rowid", False)
+            , ("\"BLOB\"", "", "", "rowid", True)
+            , ("[BLOB]", "", "", "rowid", True)
+            , ("\"ANY\"", "", "", "rowid", False)
+            , ("ANY", " STRICT", "ALTER TABLE t ADD COLUMN a ANY;", "rowid", True)
+            , ("ANY", "", "ALTER TABLE t ADD COLUMN a ANY;", "rowid", False)
+            , ("INT", " STRICT", "", "rowid", False)
+            ]
+            \(decl, options, alter, key, expected) -> do
+                let setup =
+                        [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,spare INT"
+                            <> (if BSC.null alter then ",a " <> decl else "")
+                            <> ")"
+                            <> options
+                            <> ";"
+                        ]
+                            ++ [alter | not (BSC.null alter)]
+                            ++ ["INSERT INTO t(k,g,a,spare) VALUES(1,0,1,0),(2,0,1.0,0);"]
+                    source = setup ++ ["UPDATE t SET " <> key <> "=20 WHERE k=1;", "UPDATE t SET spare=42 WHERE k<0;"]
+                    check tailSql retain = do
+                        let stmts = source ++ tailSql
+                        graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                        let deps = backwardSlice (StatementId (length stmts)) graph
+                        assertEqual (show (options, alter, tailSql)) retain (has (StatementId (length setup + 1)) deps)
+                        assertBool "unrelated payload remains removable" (not (has (StatementId (length setup + 2)) deps))
+                        assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                forM_
+                    [ "SELECT g,a FROM t ORDER BY 1,2 LIMIT 1;"
+                    , "SELECT DISTINCT a FROM t;"
+                    , "SELECT MIN(a) FROM t;"
+                    , "SELECT a FROM t UNION SELECT NULL;"
+                    ]
+                    \query -> check [query] expected
+                check ["SELECT COUNT(DISTINCT a) FROM t;"] False
+                check
+                    [ "CREATE VIEW v AS SELECT MIN(a) AS n FROM t HAVING typeof(n)='real';"
+                    , "SELECT EXISTS(SELECT 1 FROM v);"
+                    ]
+                    expected
     , testCase "View row counts and existence retain order read by predicates and bound aliases" $ do
         let check dialect move aliasColumn query consumer retain = do
                 let stmts =

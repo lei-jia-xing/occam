@@ -102,6 +102,7 @@ import Occam.Core.Schema (
     RelationKind (..),
     SourceColumn (..),
     SqliteRowLayout (..),
+    SqliteTableStorage (..),
     UpdateScope (..),
     ViewColumnLineage (..),
     WriteKind (..),
@@ -589,7 +590,7 @@ possibleRowidAliases session catalog relation
 other values and the row count are unchanged.
 -}
 sqlitePhysicalKeyColumns :: Catalog -> RelationState -> Set Ident
-sqlitePhysicalKeyColumns catalog relation = case relSqliteRowLayout relation of
+sqlitePhysicalKeyColumns catalog relation = case sqliteStorageRowLayout <$> relSqliteStorage relation of
     Just SqliteRowidTable -> sqliteRowidNames relation
     Just SqliteRowidAliasTable -> sqliteRowidNames relation `Set.union` keyColumns
     Just SqliteWithoutRowidTable -> keyColumns
@@ -1296,7 +1297,13 @@ readModeForBoundStorage relation = \case
                 && isJust (relDefinition relation)
                 && (binding == AliasOfDuckHavingOutsideGrouping || Set.notMember alias (relColumns relation))
                 && identText alias `notElem` ["rowid", "_rowid_", "oid"]
-        comparisonPeers = columnsWithStorageFeature relation SortPeersCanDifferInResult
+        comparisonPeers =
+            columnsWithStorageFeature relation SortPeersCanDifferInResult `Set.union` strictPeers
+        strictPeers
+            | Just storage <- relSqliteStorage relation
+            , sqliteStorageStrict storage =
+                columnsWithStorageFeature relation SortPeersCanDifferInSqliteStrictTable
+            | otherwise = Set.empty
         resolvePeers columns
             | not (Set.disjoint (Set.fromList columns) comparisonPeers) = ReadScanOrder
             | otherwise = ReadData

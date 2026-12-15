@@ -76,7 +76,7 @@ factOp fact =
                     , tablePartitionParent = Nothing
                     , tableInheritParents = []
                     , tableOnCommit = Nothing
-                    , tableSqliteRowLayout = Nothing
+                    , tableSqliteStorage = Nothing
                     , tableIfNotExists = False
                     , tableOrReplace = False
                     }
