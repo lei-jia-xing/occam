@@ -304,7 +304,8 @@ processAlterTable sid alter = do
 
 -- SQLite cannot append a primary/unique key column or drop a column still
 -- used by a table-owned key, live index, or surviving generated column.
--- These ownership and input facts belong to the current table generation.
+-- Column existence and the last ordinary column also require a complete
+-- declared column list, not the possibly partial output of a CTAS.
 sqliteColumnAlterFailure :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Text
 sqliteColumnAlterFailure session catalog key changes
     | Just SQLiteMain <- sessDefaultRelationSchema session
@@ -317,6 +318,13 @@ sqliteColumnAlterFailure session catalog key changes
                 , any tableKeyConstraint (columnAdditionConstraints addition) ->
                     Just "SQLite ADD COLUMN cannot introduce a primary or unique key"
             [DropColumn column _]
+                | completeColumns owner
+                , Set.notMember column (relColumns owner) ->
+                    Just "SQLite DROP COLUMN names no declared column"
+                | completeColumns owner
+                , let ordinary = Set.difference (relColumns owner) (Map.keysSet (relGeneratedInputs owner))
+                , ordinary == Set.singleton column ->
+                    Just "SQLite DROP COLUMN cannot remove the last ordinary column"
                 | Set.member column (relColumns owner)
                 , any (usesColumn column) (Set.toList (relConstraints owner)) ->
                     Just "SQLite DROP COLUMN cannot remove a table-owned key column"
@@ -329,6 +337,9 @@ sqliteColumnAlterFailure session catalog key changes
             _ -> Nothing
     | otherwise = Nothing
     where
+        completeColumns owner
+            | Just _ <- relSqliteStorage owner = not (relFromQuery owner)
+            | otherwise = False
         usesColumn column constraintKey =
             case Map.lookup constraintKey (catalogConstraints catalog) of
                 Just state
