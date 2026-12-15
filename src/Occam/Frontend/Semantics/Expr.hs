@@ -250,27 +250,38 @@ hasSQLiteEagerSumOrder ctx windows expr =
                 maybe True multipleRows (AST.functionOver call)
         risky _ = False
 
-        multipleRows (AST.WindowRefSpec spec) = not (singleRowFrame spec)
-        multipleRows (AST.WindowRefName (L _ name)) =
-            case [ AST.windowDefSpec def
-                 | L _ def <- windows
-                 , windowName (locValue (AST.windowDefName def)) == windowName name
-                 ] of
-                [spec] -> not (singleRowFrame spec)
-                _ -> False
+        multipleRows = maybe False (not . singleRowFrame) . localWindowSpec ctx windows
+
+-- | Use only a written local specification or a unique local name.
+localWindowSpec ::
+    AnalysisContext -> [Located AST.WindowDef] -> AST.WindowRef -> Maybe AST.WindowSpec
+localWindowSpec _ _ (AST.WindowRefSpec spec) = Just spec
+localWindowSpec ctx windows (AST.WindowRefName (L _ name)) =
+    case [ AST.windowDefSpec def
+         | L _ def <- windows
+         , windowName (locValue (AST.windowDefName def)) == windowName name
+         ] of
+        [spec] -> Just spec
+        _ -> Nothing
+    where
         windowName = canonicalIdent ctx IdentOther
 
-        singleRowFrame spec
-            | Just frame <- AST.windowFrame spec
-            , AST.windowFrameUnit frame == AST.FrameRows =
-                samePosition (AST.windowFrameStart frame) (fromMaybe AST.BoundCurrentRow (AST.windowFrameEnd frame))
-        singleRowFrame _ = False
+{- | The same ROWS position at both endpoints has at most one value.
+An offset to another row can nevertheless observe position.
+-}
+singleRowFrame :: AST.WindowSpec -> Bool
+singleRowFrame spec
+    | Just frame <- AST.windowFrame spec
+    , AST.windowFrameUnit frame == AST.FrameRows =
+        samePosition (AST.windowFrameStart frame) (fromMaybe AST.BoundCurrentRow (AST.windowFrameEnd frame))
+    where
         samePosition AST.BoundCurrentRow AST.BoundCurrentRow = True
         samePosition (AST.BoundPreceding a) (AST.BoundPreceding b) = sameLiteral a b
         samePosition (AST.BoundFollowing a) (AST.BoundFollowing b) = sameLiteral a b
         samePosition _ _ = False
         sameLiteral (L _ (AST.ExprLiteral a)) (L _ (AST.ExprLiteral b)) = a == b
         sameLiteral _ _ = False
+singleRowFrame _ = False
 
 {- | A position-based window or aggregate can distinguish tied rows.
 Some aggregates expose input order directly, and a moving ROWS frame
@@ -293,7 +304,10 @@ hasInputOrderObservingCall ctx windows = go
                     -- Even compensated accumulation can hit an
                     -- intermediate overflow or round differently.
                     arithmetic = varyingArguments && fn `elem` arithmeticAggregates
-                    selectsInOrder = dialect == DuckDB && varyingArguments && fn `elem` duckOrderedSelections
+                    selectsInOrder =
+                        dialect == DuckDB
+                            && varyingArguments
+                            && (fn `elem` duckOrderedSelections || (fn == "mode" && modeCanTie window))
                     readsSequence = (fn `elem` sequenceAggregates && (over || varyingArguments)) || selectsInOrder || arithmetic
                     collatedExtremum = fn `elem` ["min", "max"] && maybe False observesCollatedValue (singleExpressionArgument call)
                  in (over && fn `elem` positionalWindows && isWindowBuiltin dialect Nothing part)
@@ -342,6 +356,12 @@ hasInputOrderObservingCall ctx windows = go
         positionalWindows = ["first_value", "lag", "last_value", "lead", "nth_value", "ntile", "row_number"]
         duckOrderedSelections =
             ["approx_top_k", "arg_max_nulls_last", "arg_min_nulls_last", "reservoir_quantile"]
+        -- The mode can select among values tied in frequency. A known
+        -- single-row frame cannot tie; a displaced frame is still
+        -- covered by the separate position check below.
+        modeCanTie window = case window >>= localWindowSpec ctx windows of
+            Just spec -> not (singleRowFrame spec)
+            Nothing -> True
         sequenceAggregates =
             [ "any_value"
             , "arbitrary"

@@ -2083,6 +2083,39 @@ checks =
         checkType "FLOAT" "PIVOT t ON g IN (0) USING COUNT(*) GROUP BY a;" True False
         checkType "FLOAT" "PIVOT t ON g USING COUNT(*) GROUP BY p;" False False
         checkType "FLOAT" "PIVOT t ON a USING COUNT(*) GROUP BY p;" False False
+    , testCase "DuckDB MODE observes physical order when frequencies can tie" $ do
+        let setup =
+                [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,p INT,a INT,spare INT);"
+                , "INSERT INTO t VALUES(1,0,0,10,0),(2,0,0,20,0),(3,1,1,30,0);"
+                , "UPDATE t SET k=20 WHERE k=1;"
+                , "UPDATE t SET spare=42 WHERE k<0;"
+                ]
+            check tailSql retain = do
+                let stmts = setup ++ tailSql
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show tailSql) retain (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        forM_
+            [ "SELECT MODE(a) FILTER (WHERE g=0) FROM t;"
+            , "SELECT MODE(a) OVER (PARTITION BY g) FROM t;"
+            , "SELECT MODE(a) OVER (ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) FROM t;"
+            , "PIVOT t ON g USING MODE(a) GROUP BY p;"
+            ]
+            \query -> check [query] True
+        forM_
+            [ "SELECT MODE(7),COUNT(a) FROM t;"
+            , "SELECT MODE(a) OVER (ROWS CURRENT ROW) FROM t;"
+            , "SELECT MODE(a) OVER w FROM t WINDOW w AS (ROWS CURRENT ROW);"
+            ]
+            \query -> check [query] False
+        check
+            [ "CREATE VIEW v AS SELECT MODE(a) FILTER (WHERE g=0) AS n FROM t HAVING n=20;"
+            , "SELECT EXISTS(SELECT 1 FROM v);"
+            ]
+            True
+        check ["CREATE VIEW v AS SELECT MODE(a) AS n FROM t;", "SELECT COUNT(*) FROM v;"] False
     , testCase "Scan-order reads follow only the CTE bodies bound at the source" $ do
         let setup =
                 [ "CREATE TABLE l(k INT PRIMARY KEY,ts INT);"
