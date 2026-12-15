@@ -131,10 +131,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   A raw input of SUM, including a window that can accumulate multiple
   rows, retains scan-order reads to avoid changing intermediate integer
   overflow. This does not infer the types of computed SUM arguments.
-- **DuckDB changing a column to a type alias**: an explicit ALTER COLUMN
-  TYPE to a single bound type can keep observable comparison peers, like a
-  FLOAT alias's signed zeros. Replace, rather than inherit, the old column's
-  comparison evidence. For a bare alias, DuckDB checks temporary types
+- **DuckDB storing a column with a type alias**: an explicit ALTER COLUMN
+  TYPE or unconditional ADD COLUMN to a single bound type can keep
+  observable comparison peers, like a FLOAT alias's signed zeros.
+  A type change replaces, rather than inherits, old comparison evidence. For a bare alias, DuckDB checks temporary types
   and the target table's schema before the session path; an explicit
   memory catalog bypasses temporary types. From a temporary table, it
   uses the ordinary catalog-only default (main unless the active path

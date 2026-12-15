@@ -487,6 +487,52 @@ duckdbNativeSliceChecks =
                                 (BSC.unlines (setup ++ [move] ++ queries))
                                 [moveId + 1]
                                 [(moveId, BSC.unlines (setup ++ queries))]
+        , testCase "DuckDB ADD COLUMN with a bound alias retains observable sort peers" $
+            forM_
+                [ (["CREATE TYPE fx AS FLOAT;"], "", "t", "fx", "'0.0'", "'-0.0'")
+                ,
+                    (
+                        [ "CREATE SCHEMA q;"
+                        , "CREATE TYPE main.fx AS FLOAT;"
+                        , "CREATE TYPE q.fx AS INT;"
+                        , "SET search_path='q,main';"
+                        ]
+                    , "TEMP "
+                    , "t"
+                    , "memory.fx"
+                    , "'0.0'"
+                    , "'-0.0'"
+                    )
+                ,
+                    ( ["CREATE SCHEMA sch;", "CREATE TYPE sch.fx AS INTERVAL;"]
+                    , ""
+                    , "t"
+                    , "sch.fx"
+                    , "'1 month'"
+                    , "'30 days'"
+                    )
+                ]
+                \(definitions, modifier, table, alias, first, second) -> do
+                    let setup =
+                            definitions
+                                ++ [ "CREATE " <> modifier <> "TABLE " <> table <> "(k INT,g INT,spare INT);"
+                                   , "ALTER TABLE " <> table <> " ADD COLUMN a " <> alias <> ";"
+                                   , "INSERT INTO " <> table <> "(k,g,a,spare) VALUES(1,0," <> first <> ",0),(2,0," <> second <> ",0);"
+                                   , "CREATE UNIQUE INDEX uk ON " <> table <> "(k);"
+                                   ]
+                        move = "UPDATE " <> table <> " SET k=20 WHERE k=1;"
+                        moveId = length setup + 1
+                        queries =
+                            [ "CREATE VIEW v AS SELECT g,a FROM " <> table <> " ORDER BY g,a LIMIT 1;"
+                            , "SELECT CAST(a AS VARCHAR) FROM v;"
+                            ]
+                        input = setup ++ [move, "UPDATE " <> table <> " SET spare=42 WHERE k<0;"] ++ queries
+                    checkNativeSlice
+                        DuckDB
+                        input
+                        (BSC.unlines (setup ++ [move] ++ queries))
+                        [moveId + 1]
+                        [(moveId, BSC.unlines (setup ++ queries))]
         , testCase "DuckDB generated outputs with explicit casts retain the chosen comparison peer" $
             forM_
                 [ ("FLOAT", "AS (CAST(raw AS FLOAT))", "'0.0'", "'-0.0'")

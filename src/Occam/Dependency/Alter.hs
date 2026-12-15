@@ -154,7 +154,7 @@ introducedForeignKeysOf :: AlterChange -> [ForeignKey]
 introducedForeignKeysOf change =
     case change of
         AddConstraint (ForeignKeyConstraint foreignKey) -> [foreignKey]
-        AddColumn column constraints ->
+        AddColumn column constraints _ ->
             [foreignKey | ForeignKeyConstraint foreignKey <- constraints]
                 ++ columnReferences column
         _ -> []
@@ -471,7 +471,7 @@ uncertainInheritedColumnChange ::
     AlterChange ->
     Bool
 uncertainInheritedColumnChange session catalog key relation only descendants = \case
-    AddColumn col _
+    AddColumn col _ _
         | only -> Set.notMember (columnName col) (relColumns relation) && hasChildren
     DropColumn col _
         | only -> hasPartitions
@@ -579,7 +579,7 @@ needsIndexRelease = \case
     AlterColumn _ _ _ _ ChangeColumnNullability -> True
     AddConstraint (PrimaryKeyConstraint {}) -> True
     AddConstraint (UniqueConstraint {}) -> True
-    AddColumn column _ -> columnNotNull column
+    AddColumn column _ _ -> columnNotNull column
     _ -> False
 
 -- | Process @ALTER TABLE ... ATTACH PARTITION@.
@@ -690,8 +690,8 @@ applyAlterChange ::
     (Catalog, RelationState)
 applyAlterChange session sid key current change =
     case change of
-        AddColumn column constraints ->
-            applyAddColumn session sid key current column constraints
+        AddColumn column constraints alias ->
+            applyAddColumn session sid key current column constraints alias
         DropColumn column cascade ->
             applyDropColumn session key current column cascade
         AddConstraint constraint ->
@@ -715,14 +715,22 @@ applyAddColumn ::
     (Catalog, RelationState) ->
     ColumnDef ->
     [Constraint] ->
+    Maybe Name ->
     (Catalog, RelationState)
-applyAddColumn session sid key (catalog, relation) column constraints =
+applyAddColumn session sid key (catalog, relation) column constraints alias =
     let allConstraints =
             constraints
                 ++ [ForeignKeyConstraint foreignKey | foreignKey <- columnReferences column]
         (catalog1, keys) = installConstraints session sid key allConstraints catalog
+        stored
+            | Set.member (columnName column) (relColumns relation) = column
+            | otherwise =
+                column
+                    { columnStorageFeatures =
+                        columnStorageFeatures column ++ alterAliasPeerFeatures session catalog key alias
+                    }
      in ( catalog1
-        , (installColumnInputs sid relation column)
+        , (installColumnInputs sid relation stored)
             { relColumns = Set.insert (columnName column) (relColumns relation)
             , relConstraints = Set.union keys (relConstraints relation)
             }
@@ -1034,6 +1042,15 @@ applyDropIndexChange (catalog, relation) name =
             }
         )
 
+alterAliasPeerFeatures ::
+    SessionState -> Catalog -> RelationKey -> Maybe Name -> [ColumnStorageFeature]
+alterAliasPeerFeatures session catalog key alias =
+    [ SortPeersCanDifferInResult
+    | Just name <- [alias]
+    , let types = resolveDuckAlterTypeKeys session catalog key name
+    , boundTypeHasResultPeers catalog (Set.fromList types)
+    ]
+
 applyAlterColumn ::
     SessionState ->
     RelationKey ->
@@ -1049,13 +1066,10 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
     where
         updated = case effect of
             ReplaceColumnType storage alias ->
-                let provenPeers =
-                        [ SortPeersCanDifferInResult
-                        | Just name <- [alias]
-                        , let types = resolveDuckAlterTypeKeys session catalog key name
-                        , boundTypeHasResultPeers catalog (Set.fromList types)
-                        ]
-                 in setColumnStorageFeatures column (storage ++ provenPeers) withoutType
+                setColumnStorageFeatures
+                    column
+                    (storage ++ alterAliasPeerFeatures session catalog key alias)
+                    withoutType
             ReplaceColumnDefinition definition -> installColumnInputs sid withoutType definition
             AddColumnIdentity ->
                 relation
