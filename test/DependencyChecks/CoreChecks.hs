@@ -782,6 +782,43 @@ checks =
                 ]
         mapM_ (\(rows, query, expected) -> sqlite rows query expected) bodies
         mapM_ (\(rows, query, expected) -> duck rows query expected) bodies
+    , testCase "Nested COLLATE annotations preserve the raw input beneath the outer comparator" $ do
+        let check dialect key move query expected = do
+                let setup =
+                        [ "CREATE TABLE t(" <> key <> "a TEXT,spare INT);"
+                        , "INSERT INTO t VALUES(1,'a',0),(2,'A',0),(3,'z',0);"
+                        , move
+                        , "UPDATE t SET spare=42 WHERE a IS NULL;"
+                        ]
+                graph <- analyzeParsed dialect (BSC.unlines (setup ++ [query]))
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (show (dialect, query)) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            sqlite = check SQLite "k INT," "UPDATE t SET rowid=20 WHERE k=1;"
+            duck = check DuckDB "k INT PRIMARY KEY," "UPDATE t SET k=20 WHERE k=1;"
+            both =
+                [ ("SELECT a FROM t ORDER BY (a COLLATE \"BINARY\") COLLATE NOCASE LIMIT 1;", True)
+                , ("SELECT a FROM t ORDER BY (a COLLATE NOCASE) COLLATE \"BINARY\" LIMIT 1;", False)
+                ,
+                    ( "SELECT DISTINCT (a COLLATE \"BINARY\") COLLATE NOCASE AS x FROM t ORDER BY x COLLATE \"BINARY\";"
+                    , True
+                    )
+                ,
+                    ( "SELECT DISTINCT (a COLLATE NOCASE) COLLATE \"BINARY\" AS x FROM t ORDER BY x COLLATE \"BINARY\";"
+                    , False
+                    )
+                ,
+                    ( "SELECT (a COLLATE \"BINARY\") COLLATE NOCASE AS x,COUNT(*) FROM t GROUP BY 1 ORDER BY x COLLATE \"BINARY\";"
+                    , True
+                    )
+                ,
+                    ( "SELECT MIN(('fixed' COLLATE \"BINARY\") COLLATE NOCASE) FILTER (WHERE a IS NOT NULL) FROM t;"
+                    , False
+                    )
+                ]
+        mapM_ (uncurry sqlite) both
+        mapM_ (uncurry duck) both
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

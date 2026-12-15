@@ -84,9 +84,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   representative. Ordinary DISTINCT can also expose one raw spelling of
   an explicitly collated column, even when ORDER BY sorts the result.
   An explicit binary projection of the same column still separates its
-  spellings. Binary comparisons include DuckDB C/POSIX. This does not
-  infer column or session collations. A single explicitly collated grouping
-  key can also expose its chosen raw spelling: the key can be written
+  spellings. Binary comparisons include DuckDB C/POSIX. Nested COLLATE
+  annotations do not change the raw value: use the written outer
+  comparator. This does not infer column or session collations. A single
+  explicitly collated grouping key can expose its chosen raw spelling:
+  the key can be written
   directly or specified by a positive projection ordinal. DuckDB's
   projection-based GROUP BY ALL uses the same comparison rule. Bare
   grouping names are not assumed to resolve to projection aliases.

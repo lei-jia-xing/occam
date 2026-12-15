@@ -90,9 +90,15 @@ singleExpressionArgument call = case (AST.functionParamArgs call, AST.functionAr
     ([], [L _ (AST.FunctionArgExpr (L _ value))]) -> Just value
     _ -> Nothing
 
--- | An explicit comparison annotation, ignoring only outer parentheses.
+{- | The written outer comparator and the value it compares. Parentheses
+and inner COLLATE annotations do not change that raw value.
+-}
 outerCollation :: AST.Expr -> Maybe (Located AST.Expr, AST.Name)
-outerCollation (AST.ExprCollate value (L _ collation)) = Just (value, collation)
+outerCollation (AST.ExprCollate value (L _ collation)) = Just (rawValue value, collation)
+    where
+        rawValue (L _ (AST.ExprCollate inner _)) = rawValue inner
+        rawValue (L _ (AST.ExprParen inner)) = rawValue inner
+        rawValue inner = inner
 outerCollation (AST.ExprParen (L _ inner)) = outerCollation inner
 outerCollation _ = Nothing
 
