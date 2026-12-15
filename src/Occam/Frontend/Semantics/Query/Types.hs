@@ -5,6 +5,7 @@ module Occam.Frontend.Semantics.Query.Types (
     CteScope (..),
     RelationBinding (..),
     RelationUse (..),
+    StoredPeerUse (..),
     TableSource (..),
     VisitM,
     VisitorState (..),
@@ -97,6 +98,12 @@ data TableSource = TableSource
     }
     deriving (Eq, Show)
 
+{- | Whether choosing a stored representative changes a value or can
+also change which rows survive the query.
+-}
+data StoredPeerUse = StoredPeerValue | StoredPeerPredicate
+    deriving (Eq, Show)
+
 -- | Accumulated traversal state mirroring Rust @AnalysisVisitor@.
 data VisitorState = VisitorState
     { vsContext :: !AnalysisContext
@@ -112,7 +119,7 @@ data VisitorState = VisitorState
     , vsCteCopyTo :: !Bool
     , vsPositionalInputs :: ![ByteSpan]
     , vsScanOrderInputs :: ![ByteSpan]
-    , vsStoredPeerInputs :: ![(ByteSpan, [Core.Ident])]
+    , vsStoredPeerInputs :: ![(ByteSpan, StoredPeerUse, [Core.Ident])]
     , vsMySQLTableAccess :: ![ByteSpan]
     , vsMariaDBSystemTime :: ![ByteSpan]
     , vsHasFunction :: !Bool

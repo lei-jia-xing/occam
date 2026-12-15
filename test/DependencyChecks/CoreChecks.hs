@@ -397,6 +397,17 @@ checks =
         duck " FLOAT" ["SELECT g,a FROM t UNION ALL SELECT 9,NULL ORDER BY ALL LIMIT 1;"] True
         duck " FLOAT" ["SELECT 9,NULL UNION ALL SELECT g,a FROM t ORDER BY 1,2 OFFSET 1;"] True
         duck " VARCHAR" ["SELECT g,a FROM t UNION ALL SELECT 9,NULL ORDER BY ALL LIMIT 1;"] False
+        let sqlitePredicate =
+                "CREATE VIEW v AS SELECT COUNT(*) AS n FROM t HAVING typeof(MIN(a)) = 'real';"
+            duckPredicate =
+                "CREATE VIEW v AS SELECT COUNT(*) AS n FROM t HAVING signbit(MIN(a));"
+            valueOnly = "CREATE VIEW v AS SELECT MIN(a) AS m FROM t;"
+        forM_ ["SELECT COUNT(*) FROM v;", "SELECT EXISTS(SELECT 1 FROM v);"] \consumer -> do
+            sqlite " BLOB" [sqlitePredicate, consumer] True
+            duck " FLOAT" [duckPredicate, consumer] True
+            sqlite " BLOB" [valueOnly, consumer] False
+            duck " FLOAT" [valueOnly, consumer] False
+            sqlite " TEXT" [sqlitePredicate, consumer] False
         duck " FLOAT" ["SELECT COUNT(a) FROM t;"] False
     , testCase "SQLite UPDATE FROM depends on the storage keys of matching sources" $ do
         let setup =

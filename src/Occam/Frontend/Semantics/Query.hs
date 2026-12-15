@@ -841,24 +841,31 @@ selectScanOrderInputs ctx query =
             AST.QueryBodyFrom sc -> mark sc
             _ -> []
             where
-                mark sc
-                    | collatedDistinct sc outputs
-                        || collatedGrouping sc outputs
-                        || sqliteBareGrouping sc outputs
-                        || bareAggregate sc outputs
-                        || orderObservingCall sc outputs =
-                        [ObserveSourceOrder sp]
-                    | dialect == DuckDB
-                    , AST.SelectDistinctOn _ <- AST.selectQuantifier sc
-                    , not (plainLiteralSelect sc) =
-                        if ordered
-                            then maybeToList (simpleOrderPeerRead ctx RowSelection sc orderKeys)
-                            else [ObserveSourceOrder sp]
-                    | dialect `elem` [SQLite, DuckDB] =
-                        maybeToList (storedComparisonPeerRead ctx sc (storedRepresentatives sc outputs))
-                    | otherwise = []
+                mark sc = valueReads ++ predicateReads
                     where
                         outputs = map (locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
+                        valueReads
+                            | collatedDistinct sc outputs
+                                || collatedGrouping sc outputs
+                                || sqliteBareGrouping sc outputs
+                                || bareAggregate sc outputs
+                                || orderObservingCall sc outputs =
+                                [ObserveSourceOrder sp]
+                            | dialect == DuckDB
+                            , AST.SelectDistinctOn _ <- AST.selectQuantifier sc
+                            , not (plainLiteralSelect sc) =
+                                if ordered
+                                    then maybeToList (simpleOrderPeerRead ctx RowSelection sc orderKeys)
+                                    else [ObserveSourceOrder sp]
+                            | dialect `elem` [SQLite, DuckDB] =
+                                maybeToList (storedComparisonPeerRead ObserveStoredPeers ctx sc (storedRepresentatives sc outputs))
+                            | otherwise = []
+                        predicateReads
+                            | dialect `elem` [SQLite, DuckDB] =
+                                maybeToList (storedComparisonPeerRead ObserveStoredPredicatePeers ctx sc predicateColumns)
+                            | otherwise = []
+                        predicateColumns source =
+                            mapMaybe (rawStoredColumn source) (concatMap (localExtremumArguments ctx) (predicateExpressions sc))
                 storedRepresentatives sc outputs source =
                     distinctProjected ++ groupedProjected ++ extrema
                     where
@@ -882,7 +889,7 @@ selectScanOrderInputs ctx query =
                                     _ -> []
                             _ -> []
                         extrema =
-                            mapMaybe rawSourceColumn (concatMap (localExtremumArguments ctx) (localOrderExpressions sc outputs))
+                            mapMaybe rawSourceColumn (concatMap (localExtremumArguments ctx) (localOutputExpressions outputs))
                 -- A collation can collapse distinct raw values while retaining
                 -- one of their spellings. ORDER BY here sorts the result; it
                 -- does not choose which spelling survives deduplication.
@@ -1012,12 +1019,13 @@ selectScanOrderInputs ctx query =
                 -- An aggregate or window sort can still leave peers.
                 -- No uniqueness of its ordering keys is assumed here.
                 orderObservingCall sc outputs =
-                    any (hasInputOrderObservingCall ctx (AST.selectWindows sc)) (localOrderExpressions sc outputs)
-                localOrderExpressions sc outputs =
-                    outputs
-                        ++ maybeToList (locValue <$> AST.selectHaving sc)
+                    any
+                        (hasInputOrderObservingCall ctx (AST.selectWindows sc))
+                        (localOutputExpressions outputs ++ predicateExpressions sc)
+                localOutputExpressions outputs = outputs ++ map locValue (explicitPeerSortKeys orderKeys)
+                predicateExpressions sc =
+                    maybeToList (locValue <$> AST.selectHaving sc)
                         ++ maybeToList (locValue . locValue <$> AST.selectQualify sc)
-                        ++ map locValue (explicitPeerSortKeys orderKeys)
 
         -- UNION can return a spelling from either input, but UNION ALL
         -- keeps them all. INTERSECT and EXCEPT return left values; DuckDB
@@ -1145,7 +1153,11 @@ selectScanOrderInputs ctx query =
                     values <- traverse (selectItemNonStarExpr ctx . locValue) items
                     let stored
                             | dialect `elem` [SQLite, DuckDB] =
-                                storedComparisonPeerRead ctx sc (\source -> mapMaybe (rawStoredColumn source) values)
+                                storedComparisonPeerRead
+                                    ObserveStoredPeers
+                                    ctx
+                                    sc
+                                    (\source -> mapMaybe (rawStoredColumn source) values)
                             | otherwise = Nothing
                         projection = (Just bodySpan, stored, (map (: []) values, selectOutputColumns ctx sc))
                     case values of
@@ -1172,8 +1184,11 @@ selectScanOrderInputs ctx query =
 recordPeerSourceRead :: PeerSourceRead -> VisitM ()
 recordPeerSourceRead = \case
     ObserveSourceOrder span' -> recordScanOrderInputs [span']
-    ObserveStoredPeers span' cols ->
-        modify' (\s -> s {vsStoredPeerInputs = (span', cols) : vsStoredPeerInputs s})
+    ObserveStoredPeers span' cols -> recordStoredPeer span' StoredPeerValue cols
+    ObserveStoredPredicatePeers span' cols -> recordStoredPeer span' StoredPeerPredicate cols
+    where
+        recordStoredPeer span' use cols =
+            modify' (\s -> s {vsStoredPeerInputs = (span', use, cols) : vsStoredPeerInputs s})
 
 recordScanOrderInputs :: [ByteSpan] -> VisitM ()
 recordScanOrderInputs [] = pure ()

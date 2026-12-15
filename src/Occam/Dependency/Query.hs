@@ -1218,6 +1218,9 @@ relationReadDepsIn parent session catalog key mode columns only =
                     | currentMode == ReadData
                     , maybe True (Set.member sourceKey) orderedSources =
                         ReadScanOrder
+                    | currentMode `elem` [ReadRowCount, ReadRowExistence]
+                    , maybe False (Set.member sourceKey) orderedSources =
+                        ReadScanOrder
                     | otherwise = ReadData
                 -- Keep a view's internal order demand on the sources
                 -- marked by its own row consumers. A different source
@@ -1228,18 +1231,32 @@ relationReadDepsIn parent session catalog key mode columns only =
                     Set.fromList . concat
                         <$> traverse
                             resolveOrderedSource
-                            (filter (scanOrderReadCandidate . readMode) (relSourceReads relation))
+                            (filter observesStoredOrder (relSourceReads relation))
+                -- Choosing only a displayed value cannot change a
+                -- count or EXISTS result. A stored row predicate can.
+                observesStoredOrder fact = case currentMode of
+                    ReadData -> scanOrderReadCandidate (readMode fact)
+                    ReadRowCount -> affectsMembership
+                    ReadRowExistence -> affectsMembership
+                    _ -> False
+                    where
+                        affectsMembership = case readMode fact of
+                            ReadScanOrderIfStoragePredicatePeers _ -> True
+                            _ -> False
                 resolveOrderedSource fact =
                     let keys = storedViewSourceKeysIn enclosing session catalog viewKey relation (readSource fact)
                      in case readMode fact of
-                            ReadScanOrderIfStoragePeers _ ->
-                                Just
-                                    [ sourceKey
-                                    | sourceKey <- keys
-                                    , Just bound <- [lookupRelation catalog sourceKey]
-                                    , readModeForBoundStorage bound (readMode fact) == ReadScanOrder
-                                    ]
+                            ReadScanOrderIfStoragePeers _ -> typedSources keys
+                            ReadScanOrderIfStoragePredicatePeers _ -> typedSources keys
                             _ -> if null keys then Nothing else Just keys
+                    where
+                        typedSources keys =
+                            Just
+                                [ sourceKey
+                                | sourceKey <- keys
+                                , Just bound <- [lookupRelation catalog sourceKey]
+                                , readModeForBoundStorage bound (readMode fact) == ReadScanOrder
+                                ]
                 viewCols
                     | currentMode == ReadPositionalInput = Nothing
                     | otherwise = currentCols
@@ -1255,12 +1272,16 @@ relation generation. Unknown types retain ordinary-read behavior
 rather than acquiring facts from a syntactically similar table.
 -}
 readModeForBoundStorage :: RelationState -> ReadMode -> ReadMode
-readModeForBoundStorage relation (ReadScanOrderIfStoragePeers columns)
-    | not
-        (Set.disjoint (Set.fromList columns) (columnsWithStorageFeature relation SortPeersCanDifferInResult)) =
-        ReadScanOrder
-    | otherwise = ReadData
-readModeForBoundStorage _ mode = mode
+readModeForBoundStorage relation = \case
+    ReadScanOrderIfStoragePeers columns -> resolvePeers columns
+    ReadScanOrderIfStoragePredicatePeers columns -> resolvePeers columns
+    mode -> mode
+    where
+        resolvePeers columns
+            | not
+                (Set.disjoint (Set.fromList columns) (columnsWithStorageFeature relation SortPeersCanDifferInResult)) =
+                ReadScanOrder
+            | otherwise = ReadData
 
 readModeDataDeps ::
     SessionState ->
@@ -1292,6 +1313,7 @@ readModeDataDeps session catalog current relation mode cols = case mode of
             ]
     ReadData -> projectedData
     ReadScanOrderIfStoragePeers _ -> projectedData
+    ReadScanOrderIfStoragePredicatePeers _ -> projectedData
     where
         projectedData = case cols of
             Nothing -> allData

@@ -66,6 +66,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   A sorted UNION ALL can still expose peers through its sequence or page
   even though no row is deduplicated. Resolve that dependency from the
   stored column declaration, not from inferred derived-column types.
+  A view predicate can directly test a selected representative and change
+  whether the view returns a row. COUNT and EXISTS preserve that predicate's
+  order dependency, but not a value-only order dependency.
 - **Sequence-sensitive aggregates in SQLite and DuckDB**: string/list/JSON
   collectors and supported DuckDB first/last or arg-min/arg-max selectors
   can expose the input sequence. DuckDB's NULLS LAST arg selectors,
