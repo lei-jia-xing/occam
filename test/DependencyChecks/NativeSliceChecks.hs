@@ -1302,6 +1302,30 @@ duckdbNativeSliceChecks =
                 "SELECT 42 AS k;"
                 [3]
                 []
+        , testCase
+            "DuckDB replay retains errors from immediately dropping an explicitly released object again" $ do
+            let matrix =
+                    [ (["CREATE TYPE z AS ENUM('a');"], "TYPE", "memory.main.z", "Type")
+                    , (["CREATE TEMP TYPE z AS ENUM('a');"], "TYPE", "temp.main.z", "Type")
+                    , (["CREATE SEQUENCE z;"], "SEQUENCE", "memory.main.z", "Sequence")
+                    , (["CREATE TEMP SEQUENCE z;"], "SEQUENCE", "temp.main.z", "Sequence")
+                    , (["CREATE TABLE t(k INT);", "CREATE INDEX z ON t(k);"], "INDEX", "memory.main.z", "Index")
+                    , (["CREATE TEMP TABLE t(k INT);", "CREATE INDEX z ON t(k);"], "INDEX", "temp.main.z", "Index")
+                    , (["CREATE SCHEMA z;"], "SCHEMA", "memory.z", "Schema")
+                    ]
+            forM_ matrix $ \(setup, kind, slot, capitalized) -> do
+                let dropIt = "DROP " <> kind <> " " <> slot <> ";"
+                    stmts = setup ++ [dropIt, dropIt, "SELECT 42 AS k;"]
+                    diagnostic = capitalized <> " with name z does not exist"
+                (kept, replay) <- nativeSlice DuckDB stmts
+                checkDuckDBError diagnostic (BSC.unlines stmts)
+                checkDuckDBError diagnostic (replay kept)
+                checkNativeSlice
+                    DuckDB
+                    (setup ++ [dropIt, "DROP " <> kind <> " IF EXISTS " <> slot <> ";", "SELECT 42 AS k;"])
+                    "SELECT 42 AS k;"
+                    [length setup + 2]
+                    []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"
