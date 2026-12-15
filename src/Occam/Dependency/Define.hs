@@ -185,6 +185,7 @@ import Occam.Dependency.State (
     clearRelationObjects,
     configuredSearchPath,
     definedRelationKind,
+    duckDBReadOnlyTableBarrier,
     effectiveCurrentUser,
     insertRelation,
     lookupRelation,
@@ -765,9 +766,10 @@ processDefineTable sid definition =
                         (Just "ON COMMIT without a proven temporary PostgreSQL table")
                     )
                     eval3
-         in case postgresOnCommitProblem session key definition of
-                Just OnCommitNamespaceMismatch -> checkOnCommit
-                problem
+         in case (duckDBReadOnlyTableBarrier eval key, postgresOnCommitProblem session key definition) of
+                (Just barrier, _) -> addBarrier barrier eval3
+                (_, Just OnCommitNamespaceMismatch) -> checkOnCommit
+                (_, problem)
                     | tableIfNotExists definition && (isJust existing || not (Set.null occupant)) ->
                         let skipped = addDeps occupant (if checkBeforeSkip then eval3 else eval2)
                          in if any relImplicitRollback existing

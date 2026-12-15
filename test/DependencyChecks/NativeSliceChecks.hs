@@ -800,6 +800,36 @@ duckdbNativeSliceChecks =
                 assertBool "keep the rollback opener and alias" $
                     all (flip Set.member retained . StatementId) [3, 5]
                 checkDuckDBError "no transaction is active" (render (Set.delete (StatementId 3) retained))
+        , testCase "DuckDB read-only transactions preserve rejected permanent but not temporary writes" $ do
+            let declarations =
+                    [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                    , "INSERT INTO p VALUES(1);"
+                    , "CREATE TEMP TABLE p(k INT PRIMARY KEY);"
+                    , "INSERT INTO p VALUES(1);"
+                    ]
+                writes name =
+                    [ "INSERT INTO " <> name <> " VALUES(1) ON CONFLICT DO NOTHING;"
+                    , "UPDATE " <> name <> " SET k=2 WHERE FALSE;"
+                    , "DELETE FROM " <> name <> " WHERE FALSE;"
+                    , "TRUNCATE " <> name <> ";"
+                    , "MERGE INTO " <> name <> " USING (VALUES (1)) s(k) USING(k) WHEN MATCHED AND FALSE THEN DELETE;"
+                    , "ALTER TABLE " <> name <> " ADD COLUMN IF NOT EXISTS k INT;"
+                    , "ALTER TABLE " <> name <> " RENAME TO moved;"
+                    , "ALTER TABLE " <> name <> " RENAME COLUMN k TO moved;"
+                    , "DROP TABLE IF EXISTS " <> name <> ";"
+                    ]
+            forM_ ["BEGIN READ ONLY;", "START TRANSACTION READ ONLY;"] $ \begin -> do
+                forM_ (writes "memory.main.p" ++ ["CREATE TABLE IF NOT EXISTS p(k INT);"]) $ \cmd -> do
+                    let input = declarations ++ [begin, cmd, "SELECT 42;"]
+                    (kept, render) <- nativeSlice DuckDB input
+                    assertBool "keep rejected permanent write" (Set.member (StatementId 6) kept)
+                    checkDuckDBError "transaction is launched in read-only mode" (BSC.unlines input)
+                    checkDuckDBError "transaction is launched in read-only mode" (render kept)
+                forM_
+                    ( writes "p"
+                        ++ ["CREATE TEMP TABLE IF NOT EXISTS p(k INT);", "DROP TABLE IF EXISTS no_such_relation;"]
+                    ) $ \cmd ->
+                    checkNativeSlice DuckDB (declarations ++ [begin, cmd, "SELECT 42;"]) "SELECT 42;" [6] []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"

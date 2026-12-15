@@ -108,6 +108,7 @@ import Occam.Dependency.State (
     ambiguousMutation,
     definedRelationKind,
     deleteRelation,
+    duckDBReadOnlyTableBarrier,
     insertRelation,
     lookupRelation,
     mutateResolved,
@@ -193,6 +194,10 @@ processRename sid eval (RenameColumnOp table from to only) =
         renameColumn column
             | column == from = to
             | otherwise = column
+        stepKey current key
+            | Just barrier <- duckDBReadOnlyTableBarrier current key
+            , Just TableRelation <- definedRelationKind (evalCatalog current) key =
+                addBarrier barrier current
         stepKey current key =
             let currentCatalog = evalCatalog current
                 relation = fromMaybe (newRelation TableRelation) (lookupRelation currentCatalog key)
@@ -306,6 +311,10 @@ renameRelationWith sid resolveFn eval from to placement =
                     database old /= database new
                         && (relKind relation == ViewRelation || not (Set.null (relTriggers relation)))
         database = fmap fst . unsnoc . nameParts . relationKeyName
+        stepKey current oldKey
+            | Just barrier <- duckDBReadOnlyTableBarrier current oldKey
+            , Just TableRelation <- definedRelationKind (evalCatalog current) oldKey =
+                addBarrier barrier current
         stepKey current oldKey =
             let currentCatalog = evalCatalog current
                 relation = fromMaybe (newRelation TableRelation) (lookupRelation currentCatalog oldKey)

@@ -2192,6 +2192,33 @@ checks =
         assertBool "keep the rejected BEGIN" (has (StatementId 2) (backwardSlice (StatementId 4) nested))
         postgres <- analyzeParsed PostgreSQL "ABORT; SELECT 42;"
         assertBool "PostgreSQL only warns without a transaction" (not (graphHasGlobalBarrier postgres))
+    , testCase "DuckDB preserves read-only transaction errors only for proven permanent table mutations" $ do
+        let declarations = ["CREATE TABLE p(k INT PRIMARY KEY);", "CREATE TEMP TABLE p(k INT PRIMARY KEY);"]
+            check begin command shouldFence = do
+                let stmts = declarations ++ [begin, command, "SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual "read-only mutation fence" shouldFence (graphHasGlobalBarrier graph)
+                assertEqual "root retains rejected mutation" shouldFence $
+                    has (StatementId 4) (backwardSlice (StatementId 5) graph)
+        forM_ ["BEGIN READ ONLY;", "START TRANSACTION READ ONLY;"] $ \begin -> do
+            forM_
+                [ "DELETE FROM memory.main.p WHERE FALSE;"
+                , "ALTER TABLE memory.main.p ADD COLUMN IF NOT EXISTS k INT;"
+                , "CREATE TABLE IF NOT EXISTS p(k INT);"
+                ]
+                $ \cmd -> check begin cmd True
+            forM_
+                [ "DELETE FROM p WHERE FALSE;"
+                , "ALTER TABLE p ADD COLUMN IF NOT EXISTS k INT;"
+                , "CREATE TEMP TABLE IF NOT EXISTS p(k INT);"
+                , "DROP TABLE IF EXISTS no_such_relation;"
+                ]
+                $ \cmd -> check begin cmd False
+        check "BEGIN READ WRITE;" "DELETE FROM memory.main.p WHERE FALSE;" False
+        forM_ ["COMMIT;", "ROLLBACK;", "ABORT;"] $ \close -> do
+            let stmts = declarations ++ ["BEGIN READ ONLY;", close, "TRUNCATE memory.main.p;", "SELECT 42;"]
+            graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+            assertBool "explicit close clears read-only mode" (not (graphHasGlobalBarrier graph))
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"
