@@ -637,6 +637,29 @@ checks =
         mapM_ (uncurry sqlite) both
         mapM_ (uncurry duck) both
         sqlite ["SELECT a,COUNT(*) FROM t GROUP BY a COLLATE NOCASE ORDER BY a COLLATE \"BINARY\";"] True
+        sqlite ["SELECT g,a,COUNT(*) FROM t GROUP BY g,a COLLATE NOCASE ORDER BY g;"] True
+        let multi =
+                [ ("SELECT g,a COLLATE NOCASE,COUNT(*) FROM t GROUP BY g,a COLLATE NOCASE ORDER BY g;", True)
+                , ("SELECT g,a COLLATE NOCASE,COUNT(*) FROM t GROUP BY 1,2 ORDER BY g;", True)
+                , ("SELECT g,COUNT(*) FROM t GROUP BY g,a COLLATE NOCASE ORDER BY g;", False)
+                , ("SELECT g,a COLLATE \"BINARY\",COUNT(*) FROM t GROUP BY 1,2 ORDER BY g;", False)
+                ]
+        mapM_ (\(sql, expected) -> sqlite [sql] expected >> duck [sql] expected) multi
+        let withBinary = "SELECT g,a COLLATE NOCASE,COUNT(*) FROM t GROUP BY 1,2,a COLLATE \"BINARY\" ORDER BY g;"
+        duck [withBinary] False
+        sqlite [withBinary] True
+        mixed <-
+            analyzeParsed
+                SQLite
+                ( BSC.unlines
+                    [ "CREATE TABLE t(k INT,g INT,a BLOB);"
+                    , "INSERT INTO t VALUES(1,0,1),(2,0,1.0);"
+                    , "UPDATE t SET rowid=20 WHERE k=1;"
+                    , withBinary
+                    ]
+                )
+        assertBool "SQLite binary collation also ties integer and real values" $
+            has (StatementId 3) (backwardSlice (StatementId 4) mixed)
         duck
             ["SELECT a COLLATE NOCASE AS x,COUNT(*) FROM t GROUP BY ALL ORDER BY x COLLATE \"BINARY\";"]
             True

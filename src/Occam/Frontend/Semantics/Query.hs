@@ -831,7 +831,7 @@ selectScanOrderInputs ctx query =
                 collatedDistinct sc outputs
                     | dialect `elem` [SQLite, DuckDB]
                     , AST.SelectDistinct <- AST.selectQuantifier sc =
-                        collatedKeysCanChooseSpelling outputs
+                        collatedProjectionCanChooseSpelling outputs
                     | otherwise = False
                 collatedGrouping sc outputs
                     | dialect `elem` [SQLite, DuckDB]
@@ -839,22 +839,25 @@ selectScanOrderInputs ctx query =
                     , not (AST.groupByHasModifiers grouping) =
                         case AST.groupByKeys grouping of
                             AST.GroupByAllProjection ->
-                                dialect == DuckDB && collatedKeysCanChooseSpelling outputs
-                            AST.GroupByExpressions _ [L _ item] ->
-                                maybe False (collatedGroupKey outputs) (singleGroupExpr item)
-                            _ -> False
+                                dialect == DuckDB && collatedProjectionCanChooseSpelling outputs
+                            AST.GroupByExpressions _ items ->
+                                let keys = mapMaybe (\(L _ item) -> singleGroupExpr item >>= collatedGroupKey outputs) items
+                                 in case dialect of
+                                        -- Binary text comparison does not split SQLite's
+                                        -- equal integer and real values (e.g. 1 and 1.0).
+                                        SQLite -> not (all snd keys)
+                                        _ -> collatedKeysCanChooseSpelling keys
                     | otherwise = False
                 -- Projection ordinals and a written column expression have
                 -- direct evidence. A bare name may bind to an input instead
                 -- of an output alias; do not resolve that choice here.
                 collatedGroupKey outputs key
                     | Just pos <- simpleProjectionOrdinal dialect key =
-                        case projectionAt outputs pos >>= collatedColumn of
-                            Just (_, False) -> True
-                            _ -> False
-                    | Just (name, False) <- collatedColumn key =
-                        any ((== Just name) . projectedColumn) outputs
-                    | otherwise = False
+                        projectionAt outputs pos >>= collatedColumn
+                    | Just pair@(name, binary) <- collatedColumn key
+                    , binary || any ((== Just name) . projectedColumn) outputs =
+                        Just pair
+                    | otherwise = Nothing
                 projectedColumn expr
                     | Just (name, _) <- collatedColumn expr = Just name
                     | dialect == SQLite = columnName expr
@@ -862,9 +865,9 @@ selectScanOrderInputs ctx query =
                 singleGroupExpr (AST.GroupByExpr (L _ expr)) = Just expr
                 singleGroupExpr (AST.GroupByParens [L _ item]) = singleGroupExpr item
                 singleGroupExpr _ = Nothing
-                collatedKeysCanChooseSpelling outputs =
-                    let keys = mapMaybe collatedColumn outputs
-                        binaryKeys = Set.fromList [name | (name, True) <- keys]
+                collatedProjectionCanChooseSpelling = collatedKeysCanChooseSpelling . mapMaybe collatedColumn
+                collatedKeysCanChooseSpelling keys =
+                    let binaryKeys = Set.fromList [name | (name, True) <- keys]
                      in any (\(name, binary) -> not binary && Set.notMember name binaryKeys) keys
                 collatedColumn expr = do
                     (L _ value, collation) <- outerCollation expr
