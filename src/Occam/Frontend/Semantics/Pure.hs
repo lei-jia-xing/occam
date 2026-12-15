@@ -77,17 +77,16 @@ hasPostgreSQLPartialConflict ctx assignments =
 {- | Features from a written storage declaration, not an inferred
 query output or a user-defined type. DuckDB cannot update certain
 container types in place. Separately, numeric comparison can tie
-distinct result representations: signed IEEE zeros in DuckDB float
-values (including in known containers), and an integer versus its real
-counterpart in a SQLite BLOB or
-untyped columns.
+distinct result representations: signed zeros and normalized intervals in
+DuckDB (including known containers and dynamically typed VARIANT), and
+an integer versus its real counterpart in SQLite BLOB or untyped columns.
 -}
 declaredColumnStorageFeatures ::
     AnalysisContext -> Maybe AST.TypeName -> [Core.ColumnStorageFeature]
 declaredColumnStorageFeatures ctx mType = case ctxDialect ctx of
     DuckDB ->
         [Core.ReinsertOnColumnUpdate | maybe False needsReplacement mType]
-            ++ [Core.SortPeersCanDifferInResult | maybe False duckFloat mType]
+            ++ [Core.SortPeersCanDifferInResult | maybe False duckPeerStorage mType]
     SQLite -> [Core.SortPeersCanDifferInResult | maybe True ((== Just "blob") . simpleType) mType]
     _ -> []
     where
@@ -99,12 +98,14 @@ declaredColumnStorageFeatures ctx mType = case ctxDialect ctx of
                 Just (T.toLower (TE.decodeUtf8 raw))
             | otherwise = Nothing
         -- Postfix array dimensions preserve the leaf's peer behavior.
-        -- Recurse only through written built-in container declarations.
-        duckFloat ty
+        -- A VARIANT can hold values such as signed zeros without a declared type
+        -- argument. Otherwise recurse only through known containers.
+        duckPeerStorage ty
             | Just name <- builtinTypeName ty =
-                name `elem` ["float", "float4", "float8", "real", "double", "double precision"]
-                    || ( name `elem` ["array", "list", "struct", "map"]
-                            && any (nestedTypeHas duckFloat . locValue) (AST.typeNameArgs ty)
+                name
+                    `elem` ["float", "float4", "float8", "real", "double", "double precision", "interval", "variant"]
+                    || ( name `elem` ["array", "list", "struct", "map", "union"]
+                            && any (nestedTypeHas duckPeerStorage . locValue) (AST.typeNameArgs ty)
                        )
             | otherwise = False
         needsReplacement ty
