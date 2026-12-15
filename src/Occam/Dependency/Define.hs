@@ -106,6 +106,7 @@ import Occam.Dependency.Query (
     createReleaseDeps,
     detachedRelationDeps,
     domainStateDeps,
+    duckDBHasBoundForeignKeyChild,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
     indexCreationDeps,
@@ -779,6 +780,15 @@ processDefineTable sid definition =
                                         )
                                         skipped
                                 else skipped
+                    | tableOrReplace definition
+                    , duckDBHasBoundForeignKeyChild session catalog key ->
+                        addBarrier
+                            ( ScopedBarrier
+                                GlobalScope
+                                UnknownDDLBarrier
+                                (Just "DuckDB cannot replace a table with a live foreign-key child")
+                            )
+                            eval3
                     | isJust problem -> checkOnCommit
                     | otherwise -> installTable
 

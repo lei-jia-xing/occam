@@ -1628,6 +1628,36 @@ checks =
             ["CREATE TABLE p(k INT PRIMARY KEY,x INT REFERENCES p(k),l INT);"]
             "ALTER TABLE p RENAME COLUMN l TO n;"
             False
+    , testCase "DuckDB parent DROP and REPLACE preserve live external foreign-key errors" $ do
+        let parent = "CREATE TABLE p(k INT PRIMARY KEY,l INT);"
+            child = "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+            mutations =
+                [ "DROP TABLE p;"
+                , "DROP TABLE IF EXISTS p CASCADE;"
+                , "CREATE OR REPLACE TABLE p(k INT PRIMARY KEY,l INT);"
+                , "CREATE OR REPLACE TABLE p AS SELECT 7 AS l;"
+                ]
+            check setup statement raises = do
+                let stmts = setup ++ [statement, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    lastMutation = StatementId (length stmts - 1)
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show (setup, statement)) raises (graphHasGlobalBarrier graph)
+                assertEqual "cut to an independent result" raises $
+                    has lastMutation (backwardSlice root graph)
+        forM_ mutations $ \statement -> do
+            check [parent, child] statement True
+            check [parent, child, "DROP TABLE c;"] statement False
+        check [parent, child] "CREATE TABLE IF NOT EXISTS p(k INT PRIMARY KEY,l INT);" False
+        let shadow = [parent, child, "CREATE TEMP TABLE p(k INT PRIMARY KEY,l INT);"]
+        check shadow "DROP TABLE p;" False
+        check shadow "DROP TABLE memory.main.p;" True
+        check shadow "CREATE OR REPLACE TABLE p(k INT PRIMARY KEY,l INT);" True
+        check shadow "CREATE OR REPLACE TEMP TABLE p(k INT PRIMARY KEY,l INT);" False
+        check
+            ["CREATE TABLE p(k INT PRIMARY KEY,x INT REFERENCES p(k),l INT);"]
+            "DROP TABLE p CASCADE;"
+            False
     , testCase "DuckDB ALTER TYPE with memory alias from a temporary table uses the catalog default" $ do
         let setup =
                 [ "CREATE SCHEMA q;"

@@ -70,6 +70,7 @@ import Occam.Dependency.Query (
     detachedRelationDeps,
     domainStateAllDeps,
     domainStateDeps,
+    duckDBHasBoundForeignKeyChild,
     foreignKeyParentKeys,
     mayDisambiguateGeneratedName,
     ownedReleaseDeps,
@@ -186,6 +187,17 @@ processDrop sid dropOp = do
             , any (wrongRelationKind session catalog) objects ->
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP relation target kind")))
+            | [DropRelation _ TableRelation] <- objects
+            , [key] <- filter (flip Map.member (catalogRelations catalog)) roots
+            , duckDBHasBoundForeignKeyChild session catalog key ->
+                modify'
+                    ( addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownDropBarrier
+                            (Just "DuckDB cannot drop a table with a live foreign-key child")
+                        )
+                    )
             | not (dropIfExists dropOp)
             , any (alreadyReleasedRelation sid session catalog) objects ->
                 modify'

@@ -454,8 +454,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   column, and column or table renames. Even a non-key parent column can
   be blocked by that child. Preserve the rejection when a live external
   child is already bound to this parent; do not infer it from unresolved
-  names or a self-reference. Plain column additions and default changes
-  do not require this release.
+  names or a self-reference. The same live child prevents a single-table
+  DROP (including CASCADE) or CREATE OR REPLACE TABLE. Skipped CREATE
+  TABLE IF NOT EXISTS does not remove the parent. Plain column additions
+  and default changes do not require this release.
   A known live standalone index also prevents DuckDB from dropping an
   existing column on its actual owner, even when the index only
   references other columns. A dropped index, a different owner or an
