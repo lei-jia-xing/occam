@@ -247,6 +247,11 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "((SELECT a,b FROM t ORDER BY a));"
+        , testCase "DuckDB a named sort can repeat an inner ordinal peer key" $
+            checkOrderedPeerResult
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "(SELECT a AS a,b AS b FROM t ORDER BY 1 DESC) ORDER BY a;"
         , testCase "DuckDB repeated ordinal sorts still expose the physical peer sequence" $
             checkOrderedPeerResult
                 DuckDB

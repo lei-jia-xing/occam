@@ -209,6 +209,12 @@ writtenSortColumn (AST.ExprColumn (L _ name)) = Just name
 writtenSortColumn (AST.ExprParen (L _ inner)) = writtenSortColumn inner
 writtenSortColumn _ = Nothing
 
+outputSortPosition :: AnalysisContext -> [(Core.Ident, Integer)] -> AST.Expr -> Maybe Integer
+outputSortPosition ctx slots expr =
+    case simpleProjectionOrdinal (ctxDialect ctx) expr of
+        Just pos -> Just pos
+        Nothing -> writtenSortColumn expr >>= bareSortName ctx >>= (`lookup` slots)
+
 data SortObservation = RowSelection | ResultSequence
 
 -- A bare ORDER BY name may refer to an output alias. Do not add a
@@ -322,23 +328,35 @@ ordinaryResultQueryTail query =
         && isNothing (AST.querySettings query)
         && isNothing (AST.queryFormat query)
 
--- For DuckDB, two unpaged sorts on the same written positions
--- still leave the same peers. Directions and NULL placement cannot
--- distinguish equal keys. Do not combine aliases, collations, or
--- different sort keys from competing scopes.
-unwrapResultOrderBody :: [Located AST.Expr] -> Located AST.QueryBody -> Located AST.QueryBody
-unwrapResultOrderBody outerKeys = unwrap
+-- For DuckDB, an unpaged inner sort and an outer sort on the
+-- same output slots still leave the same peers. Resolve bare names only through a unique
+-- direct output list, not through an assumed source binding.
+unwrapResultOrderBody ::
+    AnalysisContext -> [Located AST.Expr] -> Located AST.QueryBody -> Located AST.QueryBody
+unwrapResultOrderBody ctx outerKeys rootBody = unwrap rootBody
     where
-        ordinals keys = do
-            positions <- traverse (simpleProjectionOrdinal DuckDB . locValue) keys
-            guard (not (null positions))
-            pure (Set.fromList positions)
-        outerOrdinals = ordinals outerKeys
+        positions names keys = do
+            slots <- traverse (outputSortPosition ctx names . locValue) keys
+            guard (not (null slots))
+            pure (Set.fromList slots)
+        matches inner names =
+            case positions names outerKeys of
+                Just outer -> positions names (AST.queryOrderExpressions inner) == Just outer
+                Nothing -> False
+        directNames (L _ body) = case body of
+            AST.QueryBodySelect sc -> selectOutputColumns ctx sc
+            AST.QueryBodyFrom sc -> selectOutputColumns ctx sc
+            AST.QueryBodyParen (L _ nested)
+                | unpagedResultQueryTail nested -> directNames (AST.queryBody nested)
+            _ -> Nothing
+        namedSlots = do
+            names <- directNames rootBody
+            guard (Set.size (Set.fromList names) == length names)
+            pure (zip names [1 ..])
         unwrap (L _ (AST.QueryBodyParen (L _ inner)))
             | bareResultQueryTail inner
                 || ( unpagedResultQueryTail inner
-                        && isJust outerOrdinals
-                        && ordinals (AST.queryOrderExpressions inner) == outerOrdinals
+                        && (matches inner [] || maybe False (matches inner) namedSlots)
                    ) =
                 unwrap (AST.queryBody inner)
         unwrap body = body
@@ -409,10 +427,7 @@ orderedSetInputs ctx observation body@(L _ AST.QueryBodySet {}) keys = fromMaybe
                                         Map.fromListWith Set.union [(name, Set.singleton pos) | (name, pos) <- possibleLeft ++ namedRight]
                                  in [(name, pos) | (name, slots) <- Map.toList possibleSlots, [pos] <- [Set.toList slots]]
                 _ -> Nothing
-        position expr =
-            case simpleProjectionOrdinal (ctxDialect ctx) expr of
-                Just pos -> Just pos
-                Nothing -> writtenSortColumn expr >>= bareSortName ctx >>= (`lookup` names)
+        position = outputSortPosition ctx names
         sortKey (L _ expr)
             | Just (L _ key, collation) <- outerCollation expr =
                 if isBinaryTextCollation ctx collation then (,True) <$> position key else Nothing
