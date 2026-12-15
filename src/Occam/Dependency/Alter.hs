@@ -46,7 +46,6 @@ import Occam.Core.Schema (
     DuckColumnAddTypeCheck (..),
     ForeignKey (..),
     Ident (..),
-    IndexShape (OpaqueIndex),
     Name (..),
     NameRef (..),
     PartitionLink (..),
@@ -82,10 +81,12 @@ import Occam.Dependency.Query (
     domainStateAllDeps,
     duckDBForeignKeyReleaseDeps,
     duckDBHasBoundForeignKeyChild,
+    duckDBHasBoundStandaloneIndex,
     duckDBIndexReleaseDeps,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
     installConstraints,
+    knownIndex,
     partitionChildrenOf,
     reachableRelations,
     recordForeignKeyRemovals,
@@ -94,6 +95,7 @@ import Occam.Dependency.Query (
     relationAndAncestors,
     relationConstraintDeps,
     relationDefinitionDeps,
+    relationOwnedIndexes,
     relationReadDeps,
     relationTargetDeps,
     releaseGeneratedObjects,
@@ -386,9 +388,9 @@ survivingGeneratedReads owner input =
                 && Set.member output (relColumns owner)
                 && Set.member input inputs
 
--- Even an unrelated standalone index depends on this table's catalog
--- entry. That blocks both DROP of an existing column and a type change.
--- Table-owned keys and foreign keys prove rejection only for a local member.
+-- Even an index on a different column depends on this table's catalog
+-- entry. Table-owned keys and foreign keys can also reject specific
+-- alterations of their local member columns.
 duckColumnAlterFailure :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Text
 duckColumnAlterFailure session catalog key changes
     | Just DuckDBMain <- sessDefaultRelationSchema session
@@ -397,13 +399,13 @@ duckColumnAlterFailure session catalog key changes
     , relKind owner == TableRelation =
         case changes of
             [change]
-                | duckDBForeignKeyReplacement owner change
+                | duckDBKnownCatalogReplacement owner change
                 , duckDBHasBoundForeignKeyChild session catalog key ->
                     Just "DuckDB cannot replace a table with a live foreign-key child"
+                | duckDBKnownCatalogReplacement owner change
+                , duckDBHasBoundStandaloneIndex session catalog key ->
+                    Just "DuckDB cannot replace a table while a defined index depends on it"
             [DropColumn column _]
-                | Set.member column (relColumns owner)
-                , hasIndex owner ->
-                    Just "DuckDB cannot drop a column while a defined index depends on the table"
                 | Set.member column (relColumns owner)
                 , keyUsesColumn owner column ->
                     Just "DuckDB cannot drop a column used by a primary or unique key"
@@ -416,7 +418,6 @@ duckColumnAlterFailure session catalog key changes
             _ -> Nothing
     | otherwise = Nothing
     where
-        hasIndex owner = any (knownIndex . snd) (relationOwnedIndexes catalog key owner)
         keyUsesColumn = tableOwnedConstraintUsesColumn tableKeyConstraint catalog key
         foreignKeyUsesColumn = tableOwnedConstraintUsesColumn isForeignKey catalog key
         isForeignKey (ForeignKeyConstraint _) = True
@@ -430,14 +431,7 @@ duckColumnAlterFailure session catalog key changes
                 Just "DuckDB cannot change a column type while a primary or unique key uses it"
             | foreignKeyUsesColumn owner column =
                 Just "DuckDB cannot change the type of a foreign-key child column"
-            | hasIndex owner =
-                Just "DuckDB cannot change a column type while a defined index depends on the table"
             | otherwise = Nothing
-
-knownIndex :: IndexState -> Bool
-knownIndex index
-    | Just _ <- indexDefinition index = indexStateShape index /= OpaqueIndex
-    | otherwise = False
 
 -- A known duplicate in a single unconditional ADD must not disappear
 -- when slicing to an unrelated later result. Do not recreate its metadata.
@@ -797,10 +791,10 @@ needsIndexRelease :: AlterChange -> Bool
 needsIndexRelease = duckDBCatalogReplacingAlter (const True)
 
 -- A conditional NOT NULL addition is rejected before replacement.
-duckDBForeignKeyReplacement :: RelationState -> AlterChange -> Bool
-duckDBForeignKeyReplacement _ (AddColumn addition)
+duckDBKnownCatalogReplacement :: RelationState -> AlterChange -> Bool
+duckDBKnownCatalogReplacement _ (AddColumn addition)
     | columnAdditionIfNotExists addition = False
-duckDBForeignKeyReplacement relation change =
+duckDBKnownCatalogReplacement relation change =
     duckDBCatalogReplacingAlter (flip Set.member (relColumns relation)) change
 
 -- | Process @ALTER TABLE ... ATTACH PARTITION@.
@@ -969,15 +963,6 @@ data DropColumnEffects = DropColumnEffects
     , dceHasExternalDependents :: !Bool
     }
 
--- The index must still be linked to this physical table generation.
-relationOwnedIndexes :: Catalog -> RelationKey -> RelationState -> [(IndexKey, IndexState)]
-relationOwnedIndexes catalog key relation =
-    [ (indexKey, index)
-    | indexKey <- Set.toList (relIndexes relation)
-    , Just index <- [Map.lookup indexKey (catalogIndexes catalog)]
-    , indexStateTable index == Just key
-    ]
-
 dropColumnIndexes :: Catalog -> RelationKey -> RelationState -> Ident -> [(IndexKey, IndexState)]
 dropColumnIndexes catalog key relation column =
     filter (elem column . indexStateColumns . snd) (relationOwnedIndexes catalog key relation)
@@ -1124,7 +1109,7 @@ keyReleaseDeps ::
     SessionState -> Catalog -> RelationKey -> RelationState -> [AlterChange] -> Set StatementId
 keyReleaseDeps session catalog key relation changes
     | Just DuckDBMain <- sessDefaultRelationSchema session
-    , any (duckDBForeignKeyReplacement relation) changes =
+    , any (duckDBKnownCatalogReplacement relation) changes =
         duckDBForeignKeyReleaseDeps session relation
     | Just PostgreSQLPublic <- sessDefaultRelationSchema session
     , not (Map.null (relDetachedForeignKeys relation)) =

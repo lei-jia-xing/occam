@@ -1628,6 +1628,34 @@ checks =
             ["CREATE TABLE p(k INT PRIMARY KEY,x INT REFERENCES p(k),l INT);"]
             "ALTER TABLE p RENAME COLUMN l TO n;"
             False
+    , testCase "DuckDB uses one live index owner for catalog-replacing ALTER and RENAME" $ do
+        let table = "CREATE TABLE t(k INT,a INT,b INT);"
+            index = "CREATE INDEX ix ON t((k+1));"
+            mutations =
+                [ "RENAME TO u"
+                , "RENAME COLUMN a TO n"
+                , "ALTER COLUMN a SET NOT NULL"
+                , "ALTER COLUMN a DROP NOT NULL"
+                , "ADD UNIQUE(a)"
+                , "ADD PRIMARY KEY(a)"
+                , "ADD COLUMN n INT NOT NULL DEFAULT 1"
+                ]
+            check setup op rejects = do
+                let stmts = setup ++ ["ALTER TABLE t " <> op <> ";", "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    alteration = StatementId (length stmts - 1)
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show (setup, op)) rejects (graphHasGlobalBarrier graph)
+                assertEqual "alteration needed at an unrelated root" rejects $
+                    has alteration (backwardSlice root graph)
+        forM_ mutations $ \op -> do
+            check [table, index] op True
+            check [table, index, "DROP INDEX ix;"] op False
+        check [table, index, "BEGIN;", "DROP INDEX ix;", "ROLLBACK;"] "RENAME COLUMN a TO n" True
+        check [table, index, "CREATE TEMP TABLE t(k INT,a INT,b INT);"] "RENAME COLUMN a TO n" False
+        check [table, "CREATE TABLE u(k INT,a INT);", "CREATE INDEX ix ON u(k);"] "ADD UNIQUE(a)" False
+        check [table, index] "ADD COLUMN n INT" False
+        check [table, index] "ALTER COLUMN a SET DEFAULT 1" False
     , testCase "DuckDB column rename preserves rejection of owned foreign-key members" $ do
         let parent = "CREATE TABLE p(k INT PRIMARY KEY);"
             child = "CREATE TABLE t(k INT PRIMARY KEY,x INT REFERENCES p(k),z INT);"

@@ -57,6 +57,7 @@ import Occam.Dependency.Query (
     childrenOf,
     duckDBForeignKeyReleaseDeps,
     duckDBHasBoundForeignKeyChild,
+    duckDBHasBoundStandaloneIndex,
     duckDBHasOwnedForeignKeyColumn,
     duckDBIndexReleaseDeps,
     foreignKeyParentKeys,
@@ -222,6 +223,9 @@ processRename sid eval (RenameColumnOp table from to only) =
                         Just "DuckDB cannot rename a column while the table has a live foreign-key child"
                     | duckDBHasOwnedForeignKeyColumn session currentCatalog key from =
                         Just "DuckDB cannot rename a column used by a table-owned foreign key"
+                    | Set.member from (relColumns relation)
+                    , duckDBHasBoundStandaloneIndex session currentCatalog key =
+                        Just "DuckDB cannot rename a column while a defined index depends on the table"
                     | uncertain = Just "blocked or unresolved PostgreSQL inherited column rename"
                     | otherwise = Nothing
              in case problem of
@@ -342,6 +346,8 @@ renameRelationWith sid resolveFn eval from to placement =
                         Just "SQLite cannot rename a view with ALTER TABLE"
                     | duckDBHasBoundForeignKeyChild session currentCatalog oldKey =
                         Just "DuckDB cannot rename a table with a live foreign-key child"
+                    | duckDBHasBoundStandaloneIndex session currentCatalog oldKey =
+                        Just "DuckDB cannot rename a table while a defined index depends on it"
                     | blocked relation oldKey newKey =
                         Just "cross-database move of a view or table with triggers"
                     | otherwise = Nothing
