@@ -473,6 +473,25 @@ checks =
                 " INT"
                 ["CREATE VIEW v AS SELECT MAX(a) OVER (PARTITION BY g) AS n FROM t QUALIFY signbit(n);", consumer]
                 False
+        let nestedMove = "UPDATE t SET k=20 WHERE k=1;"
+            nestedContracts =
+                [ (" FLOAT[]", ("['0.0'::FLOAT]", "['-0.0'::FLOAT]"))
+                , (" DOUBLE[1]", ("['0.0'::DOUBLE]", "['-0.0'::DOUBLE]"))
+                , (" STRUCT(x FLOAT[],y INT)", ("{'x':['0.0'::FLOAT],'y':9}", "{'x':['-0.0'::FLOAT],'y':9}"))
+                , (" MAP(INT,DOUBLE)", ("MAP([1],['0.0'::DOUBLE])", "MAP([1],['-0.0'::DOUBLE])"))
+                ]
+        forM_ nestedContracts \(decl, values) -> do
+            let nested = check DuckDB decl values nestedMove
+            nested ["CREATE VIEW v AS SELECT DISTINCT a FROM t;", "SELECT CAST(a AS VARCHAR) FROM v;"] True
+            nested
+                ["CREATE VIEW v AS SELECT a FROM t ORDER BY g,a LIMIT 1;", "SELECT CAST(a AS VARCHAR) FROM v;"]
+                True
+            nested
+                ["CREATE VIEW v AS SELECT a FROM t UNION SELECT NULL;", "SELECT CAST(a AS VARCHAR) FROM v;"]
+                True
+            nested ["CREATE VIEW v AS SELECT a FROM t;", "SELECT COUNT(*) FROM v;"] False
+        check DuckDB " INT[]" ("[1]", "[1]") nestedMove ["SELECT DISTINCT a FROM t;"] False
+        check DuckDB " STRUCT(x INT)" ("{'x':1}", "{'x':1}") nestedMove ["SELECT DISTINCT a FROM t;"] False
         duck " FLOAT" ["SELECT COUNT(a) FROM t;"] False
     , testCase "View row counts and existence retain order read by predicates and bound aliases" $ do
         let check dialect move aliasColumn query consumer retain = do

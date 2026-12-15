@@ -78,7 +78,8 @@ hasPostgreSQLPartialConflict ctx assignments =
 query output or a user-defined type. DuckDB cannot update certain
 container types in place. Separately, numeric comparison can tie
 distinct result representations: signed IEEE zeros in DuckDB float
-columns, and an integer with its real counterpart in SQLite BLOB or
+values (including in known containers), and an integer versus its real
+counterpart in a SQLite BLOB or
 untyped columns.
 -}
 declaredColumnStorageFeatures ::
@@ -91,15 +92,21 @@ declaredColumnStorageFeatures ctx mType = case ctxDialect ctx of
     _ -> []
     where
         simpleType ty
-            | AST.typeNameArrayDims ty == 0
-            , [L _ (AST.NamePart raw False)] <- AST.typeNameParts ty =
+            | AST.typeNameArrayDims ty == 0 = builtinTypeName ty
+            | otherwise = Nothing
+        builtinTypeName ty
+            | [L _ (AST.NamePart raw False)] <- AST.typeNameParts ty =
                 Just (T.toLower (TE.decodeUtf8 raw))
             | otherwise = Nothing
-        duckFloat ty =
-            maybe
-                False
-                (`elem` ["float", "float4", "float8", "real", "double", "double precision"])
-                (simpleType ty)
+        -- Postfix array dimensions preserve the leaf's peer behavior.
+        -- Recurse only through written built-in container declarations.
+        duckFloat ty
+            | Just name <- builtinTypeName ty =
+                name `elem` ["float", "float4", "float8", "real", "double", "double precision"]
+                    || ( name `elem` ["array", "list", "struct", "map"]
+                            && any (nestedTypeHas duckFloat . locValue) (AST.typeNameArgs ty)
+                       )
+            | otherwise = False
         needsReplacement ty
             | AST.typeNameArrayDims ty > 0 = True
             | [L _ (AST.NamePart raw False)] <- AST.typeNameParts ty =
@@ -109,13 +116,13 @@ declaredColumnStorageFeatures ctx mType = case ctxDialect ctx of
                     "array" -> hasArgs ty
                     "map" -> hasArgs ty
                     "union" -> hasArgs ty
-                    "struct" -> any (nested . locValue) (AST.typeNameArgs ty)
+                    "struct" -> any (nestedTypeHas needsReplacement . locValue) (AST.typeNameArgs ty)
                     _ -> False
             | otherwise = False
         hasArgs = not . null . AST.typeNameArgs
-        nested = \case
-            AST.TypeArgType (L _ ty) -> needsReplacement ty
-            AST.TypeArgField _ (L _ ty) -> needsReplacement ty
+        nestedTypeHas test = \case
+            AST.TypeArgType (L _ ty) -> test ty
+            AST.TypeArgField _ (L _ ty) -> test ty
             _ -> False
 
 -- | Classification of a table-valued function in @FROM@.
