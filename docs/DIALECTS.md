@@ -63,8 +63,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   observe which source row supplied the value. Set operations can do the
   same: deduplicating UNION can return either arm's value, while INTERSECT
   and EXCEPT return left-side values, including their DuckDB ALL forms.
-  Resolve that dependency from the stored column declaration, not from
-  inferred derived-column types.
+  A sorted UNION ALL can still expose peers through its sequence or page
+  even though no row is deduplicated. Resolve that dependency from the
+  stored column declaration, not from inferred derived-column types.
 - **Sequence-sensitive aggregates in SQLite and DuckDB**: string/list/JSON
   collectors and supported DuckDB first/last or arg-min/arg-max selectors
   can expose the input sequence. DuckDB's NULLS LAST arg selectors,

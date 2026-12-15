@@ -391,6 +391,12 @@ checks =
         duck " FLOAT" ["SELECT a FROM t EXCEPT ALL SELECT 0.0;"] True
         duck " FLOAT" ["SELECT 0.0 EXCEPT ALL SELECT a FROM t;"] False
         duck " FLOAT" ["SELECT a FROM t UNION ALL SELECT NULL;"] False
+        sqlite " BLOB" ["SELECT g,a FROM t UNION ALL SELECT 9,NULL ORDER BY 1,2 LIMIT 1;"] True
+        sqlite " BLOB" ["SELECT 9,NULL UNION ALL SELECT g,a FROM t ORDER BY 1,2;"] True
+        sqlite " TEXT" ["SELECT g,a FROM t UNION ALL SELECT 9,NULL ORDER BY 1,2 LIMIT 1;"] False
+        duck " FLOAT" ["SELECT g,a FROM t UNION ALL SELECT 9,NULL ORDER BY ALL LIMIT 1;"] True
+        duck " FLOAT" ["SELECT 9,NULL UNION ALL SELECT g,a FROM t ORDER BY 1,2 OFFSET 1;"] True
+        duck " VARCHAR" ["SELECT g,a FROM t UNION ALL SELECT 9,NULL ORDER BY ALL LIMIT 1;"] False
         duck " FLOAT" ["SELECT COUNT(a) FROM t;"] False
     , testCase "SQLite UPDATE FROM depends on the storage keys of matching sources" $ do
         let setup =

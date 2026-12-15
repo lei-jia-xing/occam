@@ -793,7 +793,7 @@ recordRowOrderInputs observation ctx q =
             else case locValue observedBody of
                 AST.QueryBodySelect sc -> markPeers sc
                 AST.QueryBodyFrom sc -> markPeers sc
-                _ -> recordScanOrderInputs (orderedSetInputs ctx observation observedBody orderKeys)
+                _ -> traverse_ recordPeerSourceRead (orderedSetInputs ctx observation observedBody orderKeys)
     where
         observesOrder = case ctxDialect ctx of
             SQLite -> True
