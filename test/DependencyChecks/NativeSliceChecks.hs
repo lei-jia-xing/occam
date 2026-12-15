@@ -846,6 +846,30 @@ duckdbNativeSliceChecks =
                         all (flip Set.member kept . StatementId) [7, 9, 10, 12, 13]
                     checkDuckDBError "cannot start a transaction within a transaction" $
                         replay (Set.delete (StatementId 9) kept)
+        , testCase "DuckDB autocommit parent DELETE and MERGE keep a committed child release" $ do
+            let setup =
+                    [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                    , "INSERT INTO p VALUES(7);"
+                    , "CREATE TABLE p_child(k INT REFERENCES p(k));"
+                    , "CREATE TABLE q(k INT PRIMARY KEY);"
+                    , "CREATE TABLE q_child(k INT REFERENCES q(k));"
+                    , "INSERT INTO q VALUES(9);"
+                    , "INSERT INTO q_child VALUES(9);"
+                    , "CREATE TABLE saved AS SELECT k FROM q_child;"
+                    , "BEGIN;"
+                    , "TRUNCATE p;"
+                    ]
+                terminal = "SELECT (SELECT COUNT(*) FROM p), (SELECT COUNT(*) FROM q), saved.k FROM saved;"
+            forM_ ["COMMIT;", "END;"] $ \close ->
+                forM_ ["DELETE FROM q_child;", "UPDATE q_child SET k=NULL;", "TRUNCATE q_child;"] $ \release ->
+                    forM_ ["DELETE FROM q;", "MERGE INTO q USING (VALUES (9)) s(k) USING(k) WHEN MATCHED THEN DELETE;"] $ \write -> do
+                        let input = setup ++ [close, "CREATE TABLE noise(x INT);", release, write, terminal]
+                        checkNativeSlice DuckDB input (BSC.unlines input) [2, 12] []
+                        (kept, replay) <- nativeSlice DuckDB input
+                        assertBool "replay both parent writes, the commit, and the autocommit release" $
+                            all (flip Set.member kept . StatementId) [9, 10, 11, 13, 14]
+                        checkDuckDBError "still referenced by a foreign key" $
+                            replay (Set.delete (StatementId 11) kept)
         , testCase "DuckDB index-sensitive writes preserve prior closes, not later irrelevant transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"

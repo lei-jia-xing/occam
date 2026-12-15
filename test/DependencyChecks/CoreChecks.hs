@@ -2240,6 +2240,32 @@ checks =
         sqlite <- analyzeParsed SQLite stmts
         assertEqual "unrelated dialect does not chain BEGIN" Set.empty $
             dependenciesFor (StatementId 4) sqlite
+    , testCase "DuckDB autocommit parent deletes depend on the previous close only for incoming keys" $ do
+        let setup child =
+                [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                , "CREATE TABLE p_child(k INT REFERENCES p(k));"
+                , "CREATE TABLE q(k INT PRIMARY KEY);"
+                , child
+                , "BEGIN;"
+                , "TRUNCATE p;"
+                , "COMMIT;"
+                , "DELETE FROM q_child;"
+                ]
+            result = "SELECT (SELECT COUNT(*) FROM p),(SELECT COUNT(*) FROM q);"
+            check child write needsClose = do
+                graph <- analyzeParsed DuckDB (BSC.unlines (setup child ++ [write, result]))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual "parent write depends on the previous close" needsClose $
+                    has (StatementId 7) (dependenciesFor (StatementId 9) graph)
+            referencing = "CREATE TABLE q_child(k INT REFERENCES q(k));"
+            unrelated = "CREATE TABLE q_child(k INT);"
+            delete = "DELETE FROM q;"
+            merge = "MERGE INTO q USING (VALUES (9)) s(k) USING(k) WHEN MATCHED THEN DELETE;"
+            insertOnly = "MERGE INTO q USING (VALUES (9)) s(k) USING(k) WHEN NOT MATCHED THEN INSERT VALUES (s.k);"
+        forM_ [delete, merge] $ \write -> do
+            check referencing write True
+            check unrelated write False
+        check referencing insertOnly False
     , testCase "DuckDB UPDATE keeps the relevant transaction closures of a dropped index" $ do
         let setup =
                 [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"

@@ -581,9 +581,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   columns, and the relevant transaction boundary. Read self-references
   before the reset. In an explicit transaction also use the opening
   snapshot of the same child generation: a pending delete or key update
-  can leave a committed reference visible. Transactional parent DELETE
-  and referenced-key UPDATE use the same opening snapshot; updates to
-  unrelated parent columns do not add this read when updated in place.
+  can leave a committed reference visible. Parent DELETE and referenced-key
+  UPDATE use the same boundary. In autocommit, retain the last explicit
+  close so an independently selected earlier BEGIN cannot turn the child
+  change into an uncommitted release. An in-place update to an unrelated
+  parent column does not add this dependency.
   A DuckDB UPDATE that reinserts rows can check all incoming keys, even
   without assigning any parent key. Reuse the existing row-replacement
   classification (including bound index inputs, RETURNING and non-in-place

@@ -1105,11 +1105,11 @@ mergeParentWrites = mapMaybe $ \case
     MergeSets columns -> Just (UpdateWrite UpdateFilteredRows, columns)
     MergeRemoves -> Just (DeleteWrite DeleteFilteredRows, [])
 
--- DuckDB checks incoming FK entries at TRUNCATE and when an UPDATE
--- (including a MERGE arm) replaces a row, even without a key assignment. Read them
--- before replacing the parent frontier (the child can be the same table).
--- An uncommitted delete or key update can still leave a committed entry
--- visible; reuse the existing opening snapshot of that child generation.
+-- DuckDB checks incoming FK entries for DELETE, TRUNCATE and UPDATE
+-- (including MERGE arms), even without a key assignment when replacing a
+-- row. Read the child before replacing the parent frontier (they may be
+-- the same table). A pending child change can leave committed entries
+-- visible; use the opening snapshot of the same child generation.
 duckDBParentForeignKeyDeps ::
     ScanState -> Eval -> RelationKey -> WriteKind -> [Ident] -> DmlOutput -> Set StatementId
 duckDBParentForeignKeyDeps scan eval parent kind columns output
@@ -1137,8 +1137,9 @@ duckDBParentForeignKeyDeps scan eval parent kind columns output
                 foldMap (flip detachedKeyDeps (const True)) parentRelation
             | otherwise = Set.empty
         rowChecks
-            | truncateRows || reinsertsRows || evalTransactionActive eval
-            , checks@(_ : _) <- filter matching incoming =
+            | checks@(_ : _) <- filter matching incoming =
+                -- In autocommit, the preceding close keeps child changes
+                -- out of an independently retained earlier transaction.
                 Set.fromList (maybeToList (evalTransactionBoundary eval))
                     `Set.union` foldMap readChild checks
             | otherwise = Set.empty
