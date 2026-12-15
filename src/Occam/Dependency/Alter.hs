@@ -89,6 +89,7 @@ import Occam.Dependency.Query (
     releaseNamedObject,
     schemaPrefixDeps,
     sqliteTriggerColumnValidationDeps,
+    sqliteValidationDepsAfterReleases,
     statsStateDeps,
     typeNameDeps,
     typeShadowDeps,
@@ -315,6 +316,7 @@ alterRelationKey session sid only changes foreignKeyDeps key =
                     , parentKey <- foreignKeyParentKeys session currentCatalog key foreignKey
                     ]
             droppedColumns = [column | DropColumn column _ <- changes]
+            columnReleases = columnReleasePrerequisites session relation changes
             dropColumnViewDeps =
                 Set.unions
                     [ relationAllDeps session currentCatalog viewKey
@@ -331,7 +333,8 @@ alterRelationKey session sid only changes foreignKeyDeps key =
                     `Set.union` validationDeps
                     `Set.union` dropColumnViewDeps
                     `Set.union` sqliteTriggerColumnValidationDeps session currentCatalog key (Set.fromList droppedColumns)
-                    `Set.union` columnReleasePrerequisites session relation changes
+                    `Set.union` sqliteValidationDepsAfterReleases session currentCatalog columnReleases
+                    `Set.union` columnReleases
                     `Set.union` (if any needsIndexRelease changes then duckDBIndexReleaseDeps session relation else Set.empty)
                     `Set.union` constraintIndexDeps session currentCatalog key newConstraints
             newConstraints =

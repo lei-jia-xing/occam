@@ -789,6 +789,29 @@ checks =
             , ["DROP TABLE x;", "DROP VIEW v;"]
             , ["DROP VIEW v;", "DROP TABLE x;"]
             ]
+    , testCase "SQLite column drops validate surviving readers after a source release" $ do
+        let check reader replacement = do
+                let prefix =
+                        [ "CREATE TABLE x(k INT);"
+                        , "CREATE TABLE t(a INT,b INT);"
+                        , "INSERT INTO t VALUES(1,2);"
+                        , "CREATE VIEW src AS SELECT b AS q,a AS spare FROM t;"
+                        , reader
+                        , "DROP VIEW src;"
+                        ]
+                    script =
+                        prefix
+                            ++ ["CREATE VIEW src AS " <> expr <> ";" | Just expr <- [replacement]]
+                            ++ ["ALTER TABLE t DROP COLUMN b;", "SELECT a FROM t;"]
+                graph <- analyze SQLite (BSC.unlines script)
+                let kept = backwardSliceFast (length script) graph
+                    needed = [5, 6] ++ [7 | Just _ <- [replacement]]
+                assertBool (show (reader, replacement, kept)) (all (`IntSet.member` kept) needed)
+        mapM_
+            (\reader -> mapM_ (check reader) [Nothing, Just "SELECT a AS q FROM t", Just "SELECT a FROM t"])
+            [ "CREATE VIEW v AS SELECT q FROM src;"
+            , "CREATE TRIGGER tr AFTER INSERT ON x BEGIN SELECT q FROM src; END;"
+            ]
     , testCase "DuckDB schema changes retain index releases on their own table" $ do
         let check unique key alteration target expected = do
                 graph <-

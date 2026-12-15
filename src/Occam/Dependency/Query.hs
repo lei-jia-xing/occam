@@ -42,6 +42,7 @@ module Occam.Dependency.Query (
     relationTriggerDeps,
     sqliteTriggerValidationSources,
     sqliteTriggerColumnValidationDeps,
+    sqliteValidationDepsAfterReleases,
     childrenOf,
     partitionChildrenOf,
     reachableRelations,
@@ -967,6 +968,32 @@ viewValidationRequirements session catalog roots =
         -- not a generic schema write or the latest owner of that name.
         removedSources key =
             maybe Set.empty relViewSourceReleases (lookupRelation catalog key)
+
+{- | A stored reader may still be present after one of its view sources
+was released. Keep it and its live bindings when this column drop needs
+that release; SQLite validates the reader even if nothing ever runs it.
+-}
+sqliteValidationDepsAfterReleases :: SessionState -> Catalog -> Set StatementId -> Set StatementId
+sqliteValidationDepsAfterReleases session catalog releases
+    | sessDefaultRelationSchema session /= Just SQLiteMain || Set.null releases = Set.empty
+    | otherwise =
+        Set.unions
+            ( [ definitionDeps (Set.insert key (Map.keysSet sources))
+              | (key, view) <- Map.toList (catalogRelations catalog)
+              , relKind view == ViewRelation
+              , let (sources, prior) = viewValidationRequirements session catalog [key]
+              , not (Set.disjoint releases prior)
+              ]
+                ++ [ triggerStateDeps trigger
+                        `Set.union` definitionDeps (Map.keysSet direct `Set.union` Map.keysSet sources)
+                   | trigger <- Map.elems (catalogTriggers catalog)
+                   , let direct = sqliteTriggerValidationSources session catalog trigger
+                         (sources, prior) = viewValidationRequirements session catalog (Map.keys direct)
+                   , not (Set.disjoint releases (triggerViewSourceReleases trigger `Set.union` prior))
+                   ]
+            )
+    where
+        definitionDeps = foldMap (relationDefinitionDeps catalog)
 
 -- Keep the source key even when the read names no specific column.
 validationSourceColumns ::
