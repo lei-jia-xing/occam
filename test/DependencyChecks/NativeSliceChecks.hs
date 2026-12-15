@@ -149,6 +149,12 @@ duckdbNativeSliceChecks =
                 "SELECT 20 AS highval,20 AS lowval,'[20]' AS pick;"
                 [1]
                 [(4, "SELECT 10 AS highval,10 AS lowval,'[10]' AS pick;")]
+        , testCase "DuckDB UNION DISTINCT observes the selected tied row" $
+            checkDuckDistinctSetPage "UNION DISTINCT" "(9,'x')"
+        , testCase "DuckDB INTERSECT observes the selected tied left row" $
+            checkDuckDistinctSetPage "INTERSECT" "(0,'a'),(0,'A'),(9,'x')"
+        , testCase "DuckDB EXCEPT observes the selected tied left row" $
+            checkDuckDistinctSetPage "EXCEPT" "(1,'z')"
         , testCase "DuckDB preserves the tied payload in an ordered UNION ALL page" $
             checkTiedUnionPage
                 DuckDB
@@ -356,6 +362,22 @@ sqliteForeignKeyBoundaryChecks =
                 "cascade diagnostics agree with enforcement"
                 expected
                 (Map.member (StatementId sid) cascades)
+
+checkDuckDistinctSetPage :: ByteString -> ByteString -> IO ()
+checkDuckDistinctSetPage operator rightValues =
+    checkNativeSlice
+        DuckDB
+        [ "CREATE TABLE noise(x INT);"
+        , "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT);"
+        , "CREATE TABLE u(g INT,a TEXT);"
+        , "INSERT INTO t VALUES(1,0,'a'),(2,0,'A'),(3,1,'z');"
+        , "INSERT INTO u VALUES " <> rightValues <> ";"
+        , "UPDATE t SET k=20 WHERE k=1;"
+        , "SELECT g,a FROM t " <> operator <> " SELECT g,a FROM u ORDER BY 1 LIMIT 1;"
+        ]
+        "SELECT 0 AS g,'A' AS a;"
+        [1]
+        [(6, "SELECT 0 AS g,'a' AS a;")]
 
 checkTiedUnionPage :: SQLDialect -> ByteString -> ByteString -> IO ()
 checkTiedUnionPage dialect move query =
