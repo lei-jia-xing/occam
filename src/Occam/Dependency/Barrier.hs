@@ -11,22 +11,24 @@ module Occam.Dependency.Barrier (
     statsTouchKeys,
     schemaTouchKeys,
     barrierKeysForScope,
+    preserveCatalogWriteAccess,
     lastBarrierDeps,
     touchersForBarrier,
 ) where
 
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (maybeToList)
+import Data.Maybe (isJust, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (Name (..))
-import Occam.Core.Semantics (BarrierScope (..))
+import Occam.Core.Semantics (BarrierScope (..), ObjectRef)
 import Occam.Core.Types (StatementId)
-import Occam.Dependency.Resolve (resolveObjectKeys, resolveRelationKeys)
+import Occam.Dependency.Resolve (duckDBTemporaryTypeKey, resolveObjectKeys, resolveRelationKeys)
 import Occam.Dependency.State (
     BarrierKey (..),
-    Catalog,
+    Catalog (catalogTypes),
+    Eval (..),
     IndexKey,
     ObjectKey (..),
     RelationKey (..),
@@ -34,6 +36,9 @@ import Occam.Dependency.State (
     SequenceKey,
     SessionState,
     TriggerKey,
+    addBarrier,
+    definedRelationKind,
+    duckDBReadOnlyCatalogBarrier,
     nameLast,
     nameSuffix,
  )
@@ -106,6 +111,25 @@ barrierKeysForScope session catalog scope =
         ObjectScope objectRef ->
             map ObjectBarrierKey (resolveObjectKeys session catalog objectRef)
         UserVariableScope ident -> [UserVariableBarrierKey ident]
+
+{- | A scoped metadata write can reject in a read-only transaction even
+when no later read touches that object's metadata. Check only a bound
+owner and keep declarations or absent names on their normal paths.
+-}
+preserveCatalogWriteAccess :: ObjectRef -> Eval -> Eval
+preserveCatalogWriteAccess target eval
+    | Just barrier <- duckDBReadOnlyCatalogBarrier eval False
+    , [owner] <- resolveObjectKeys (evalSession eval) catalog target
+    , permanentOwner owner =
+        addBarrier barrier eval
+    | otherwise = eval
+    where
+        catalog = evalCatalog eval
+        permanentOwner (BarrierRelationKey key) =
+            not (relationKeyTemp key) && isJust (definedRelationKind catalog key)
+        permanentOwner (BarrierTypeKey key) =
+            not (duckDBTemporaryTypeKey key) && Map.member key (catalogTypes catalog)
+        permanentOwner _ = False
 
 -- | Collect the statement IDs of the most recent barriers matching any key in the supplied list.
 lastBarrierDeps :: ScanState -> [BarrierKey] -> Set StatementId

@@ -508,6 +508,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   even when IF NOT EXISTS / IF EXISTS would otherwise skip the operation.
   Permanent type definitions and drops of bound permanent types also
   reject; temporary types and a missing DROP TYPE IF EXISTS remain legal.
+  COMMENT ON a bound permanent table, view, column or type also checks
+  write access, while the established object scope still applies to
+  writable targets. DuckDB rejects COMMENT ON SCHEMA even outside an
+  explicit transaction, so preserve its native unsupported operation.
 - **ABORT** is a full rollback alias in DuckDB and PostgreSQL, including
   the optional WORK/TRANSACTION suffix. PostgreSQL also allows its
   normal full-rollback completion tail. ABORT is not ROLLBACK TO a

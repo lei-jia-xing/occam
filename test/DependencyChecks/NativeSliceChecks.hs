@@ -875,32 +875,62 @@ duckdbNativeSliceChecks =
                     checkDuckDBError "transaction is launched in read-only mode" (replay kept)
                 forM_ allowed $ \cmd -> checkNativeSlice DuckDB (input cmd) "SELECT 42;" [length setup + 2] []
         , testCase
-            "DuckDB read-only preserves schema and bound type errors without fencing temporary catalogs" $ do
-            let setup = ["CREATE TYPE mood AS ENUM ('a');", "CREATE TEMP TYPE mood AS ENUM ('b');"]
-                denied =
-                    [ "CREATE SCHEMA IF NOT EXISTS memory.main;"
-                    , "CREATE SCHEMA fresh;"
-                    , "DROP SCHEMA IF EXISTS absent;"
-                    , "DROP SCHEMA IF EXISTS memory.absent;"
-                    , "CREATE TYPE IF NOT EXISTS mood AS ENUM ('x');"
-                    , "DROP TYPE IF EXISTS memory.main.mood;"
+            "DuckDB read-only preserves schema and bound type errors without fencing temporary catalogs"
+            $ do
+                let setup = ["CREATE TYPE mood AS ENUM ('a');", "CREATE TEMP TYPE mood AS ENUM ('b');"]
+                    denied =
+                        [ "CREATE SCHEMA IF NOT EXISTS memory.main;"
+                        , "CREATE SCHEMA fresh;"
+                        , "DROP SCHEMA IF EXISTS absent;"
+                        , "DROP SCHEMA IF EXISTS memory.absent;"
+                        , "CREATE TYPE IF NOT EXISTS mood AS ENUM ('x');"
+                        , "DROP TYPE IF EXISTS memory.main.mood;"
+                        ]
+                    allowed =
+                        [ "CREATE SCHEMA IF NOT EXISTS temp.main;"
+                        , "DROP SCHEMA IF EXISTS temp.absent;"
+                        , "CREATE TEMP TYPE IF NOT EXISTS mood AS ENUM ('x');"
+                        , "DROP TYPE IF EXISTS mood;"
+                        , "DROP TYPE IF EXISTS temp.main.mood;"
+                        , "DROP TYPE IF EXISTS memory.main.absent;"
+                        ]
+                    input command = setup ++ ["BEGIN READ ONLY;", command, "SELECT 42;"]
+                forM_ denied $ \cmd -> do
+                    let stmts = input cmd
+                    (retained, replay) <- nativeSlice DuckDB stmts
+                    assertBool "retain rejected DDL" (Set.member (StatementId 4) retained)
+                    checkDuckDBError "transaction is launched in read-only mode" (BSC.unlines stmts)
+                    checkDuckDBError "transaction is launched in read-only mode" (replay retained)
+                forM_ allowed $ \cmd -> checkNativeSlice DuckDB (input cmd) "SELECT 42;" [4] []
+        , testCase "DuckDB comments distinguish read-only permanent targets from writable temporary ones" $ do
+            let setup =
+                    [ "CREATE TABLE t(k INT);"
+                    , "CREATE TEMP TABLE t(k INT);"
+                    , "CREATE VIEW v AS SELECT 1 AS k;"
+                    , "CREATE TEMP VIEW v AS SELECT 2 AS k;"
+                    , "CREATE TYPE mood AS ENUM ('a');"
+                    , "CREATE TEMP TYPE mood AS ENUM ('b');"
                     ]
-                allowed =
-                    [ "CREATE SCHEMA IF NOT EXISTS temp.main;"
-                    , "DROP SCHEMA IF EXISTS temp.absent;"
-                    , "CREATE TEMP TYPE IF NOT EXISTS mood AS ENUM ('x');"
-                    , "DROP TYPE IF EXISTS mood;"
-                    , "DROP TYPE IF EXISTS temp.main.mood;"
-                    , "DROP TYPE IF EXISTS memory.main.absent;"
-                    ]
-                input command = setup ++ ["BEGIN READ ONLY;", command, "SELECT 42;"]
-            forM_ denied $ \cmd -> do
-                let stmts = input cmd
-                (retained, replay) <- nativeSlice DuckDB stmts
-                assertBool "retain rejected DDL" (Set.member (StatementId 4) retained)
-                checkDuckDBError "transaction is launched in read-only mode" (BSC.unlines stmts)
-                checkDuckDBError "transaction is launched in read-only mode" (replay retained)
-            forM_ allowed $ \cmd -> checkNativeSlice DuckDB (input cmd) "SELECT 42;" [4] []
+                targets = ["TABLE ", "VIEW ", "COLUMN ", "TYPE "]
+                names = ["t", "v", "t.k", "mood"]
+                input pre target = setup ++ pre ++ ["COMMENT ON " <> target <> " IS NULL;", "SELECT 42;"]
+            forM_ (zip targets names) $ \(kind, name) -> do
+                let denied = input ["BEGIN READ ONLY;"] (kind <> "memory.main." <> name)
+                (kept, replay) <- nativeSlice DuckDB denied
+                checkDuckDBError "transaction is launched in read-only mode" (BSC.unlines denied)
+                checkDuckDBError "transaction is launched in read-only mode" (replay kept)
+                checkNativeSlice DuckDB (input ["BEGIN READ ONLY;"] (kind <> name)) "SELECT 42;" [8] []
+                checkNativeSlice
+                    DuckDB
+                    (input ["BEGIN READ ONLY;", "ABORT;"] (kind <> "memory.main." <> name))
+                    "SELECT 42;"
+                    [9]
+                    []
+            forM_ ["main", "temp.main", "missing"] $ \name -> do
+                let stmts = input [] ("SCHEMA " <> name)
+                (kept, replay) <- nativeSlice DuckDB stmts
+                checkDuckDBError "Adding comments to schemas is not implemented" (BSC.unlines stmts)
+                checkDuckDBError "Adding comments to schemas is not implemented" (replay kept)
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"
