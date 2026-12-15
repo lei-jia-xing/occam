@@ -351,6 +351,32 @@ nativeSliceChecks =
                 _ ->
                     assertFailure
                         ("Dropping the live reader should remove the native error, got " <> show withoutReader)
+        , testCase "SQLite retains native failures when ADD/DROP would change table keys" $
+            forM_
+                [
+                    ( "CREATE TABLE t(k INT);"
+                    , "ALTER TABLE t ADD COLUMN q INTEGER PRIMARY KEY;"
+                    , "Cannot add a PRIMARY KEY column"
+                    )
+                , ("CREATE TABLE t(k INT);", "ALTER TABLE t ADD COLUMN q TEXT UNIQUE;", "Cannot add a UNIQUE column")
+                ,
+                    ( "CREATE TABLE t(k INTEGER PRIMARY KEY,p INT);"
+                    , "ALTER TABLE t DROP COLUMN k;"
+                    , "cannot drop PRIMARY KEY column"
+                    )
+                , ("CREATE TABLE t(k INT UNIQUE,p INT);", "ALTER TABLE t DROP COLUMN k;", "cannot drop UNIQUE column")
+                ,
+                    ( "CREATE TABLE t(k INT,p INT,q INT,UNIQUE(k,p));"
+                    , "ALTER TABLE t DROP COLUMN k;"
+                    , "after drop column"
+                    )
+                ]
+                \(definition, alter, diagnostic) -> do
+                    let input = [definition, alter, "SELECT 42;"]
+                    (retained, render) <- nativeSlice SQLite input
+                    assertBool "keep rejected key mutation" (Set.member (StatementId 2) retained)
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (render retained)
         , testCase "SQLite duplicate ADD COLUMN rejects the original and its raw slice" $
             checkDuplicateColumnError SQLite "duplicate column name: k"
         , sqliteForeignKeyBoundaryChecks

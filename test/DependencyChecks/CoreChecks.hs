@@ -1379,6 +1379,40 @@ checks =
         check "'q,main'" "memory.fx" True
         check "'q,main'" "fx" False
         check "'memory.q,memory.main'" "memory.fx" False
+    , testCase "SQLite retains rejected key-column ALTER operations without fencing unrelated additions" $ do
+        let check setup alter expected = do
+                let stmts = setup ++ [alter, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    mutation = StatementId (length stmts - 1)
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                assertEqual (show (setup, alter)) expected (graphHasGlobalBarrier graph)
+                when expected $
+                    assertBool "keep native error before the unrelated result" $
+                        has mutation (backwardSlice root graph)
+            table = "CREATE TABLE t(k INT,p INT);"
+            unique = "CREATE TABLE t(k INT UNIQUE,p INT);"
+            tempShadow = [unique, "CREATE TEMP TABLE t(k INT,p INT);"]
+        check [table] "ALTER TABLE t ADD COLUMN q INTEGER PRIMARY KEY;" True
+        check [table] "ALTER TABLE t ADD COLUMN q TEXT UNIQUE;" True
+        check
+            ["CREATE TABLE t(k INTEGER PRIMARY KEY,p INT) WITHOUT ROWID;"]
+            "ALTER TABLE t ADD COLUMN q INT UNIQUE;"
+            True
+        check
+            ["CREATE TABLE t(k INTEGER PRIMARY KEY,p INT);"]
+            "ALTER TABLE t DROP COLUMN k;"
+            True
+        check [unique] "ALTER TABLE t DROP COLUMN k;" True
+        check ["CREATE TABLE t(k INT,p INT,q INT,UNIQUE(k,p));"] "ALTER TABLE t DROP COLUMN k;" True
+        check tempShadow "ALTER TABLE t DROP COLUMN k;" False
+        check tempShadow "ALTER TABLE main.t DROP COLUMN k;" True
+        check
+            [table, "CREATE UNIQUE INDEX uk ON t(k);", "DROP INDEX uk;"]
+            "ALTER TABLE t DROP COLUMN k;"
+            False
+        check [unique] "ALTER TABLE t DROP COLUMN p;" False
+        check [table] "ALTER TABLE t ADD COLUMN q INT CHECK(q>0);" False
+        check [table] "ALTER TABLE t ADD COLUMN q INT NOT NULL DEFAULT 1;" False
     , testCase "SQLite, DuckDB and PostgreSQL preserve a known duplicate ADD COLUMN error" $ do
         let check dialect setup alter throws = do
                 let script = setup ++ [alter, "SELECT 42;"]
