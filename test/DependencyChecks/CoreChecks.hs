@@ -37,7 +37,6 @@ import Occam.Core (
     ColumnAlteration (SetColumnStatistics),
     ColumnDef (..),
     ColumnDefault (NoColumnDefault),
-    ColumnStorageUpdate (..),
     ConflictAction (..),
     Constraint (..),
     ConstraintValidity (..),
@@ -335,6 +334,34 @@ checks =
             physical
             "SELECT (SELECT COUNT(a) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t);"
             True
+    , testCase "A complete sort still sees distinct representations of tied stored peers" $ do
+        let check dialect decl values move tailSql retain = do
+                let stmts =
+                        [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a" <> decl <> ",spare INT);"
+                        , "INSERT INTO t VALUES(1,0," <> fst values <> ",0),(2,0," <> snd values <> ",0);"
+                        , move
+                        , "UPDATE t SET spare=42 WHERE k<0;"
+                        ]
+                            ++ tailSql
+                graph <- analyzeParsed dialect (BSC.unlines stmts)
+                let deps = backwardSlice (StatementId (length stmts)) graph
+                assertEqual (show (decl, tailSql)) retain (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            sqlite decl = check SQLite decl ("1", "1.0") "UPDATE t SET rowid=20 WHERE k=1;"
+            duck decl = check DuckDB decl ("'0.0'", "'-0.0'") "UPDATE t SET k=20 WHERE k=1;"
+            ordinals = ["SELECT g,a FROM t ORDER BY 1,2 LIMIT 1;"]
+        sqlite " BLOB" ordinals True
+        sqlite "" ordinals True
+        sqlite " TEXT" ordinals False
+        sqlite " NUMERIC" ordinals False
+        sqlite " BLOB" ["SELECT g,a FROM t ORDER BY g,a COLLATE BINARY;"] True
+        sqlite " BLOB" ["CREATE VIEW v AS SELECT g,a FROM t ORDER BY 1,2 LIMIT 1;", "SELECT a FROM v;"] True
+        duck " FLOAT" ordinals True
+        duck " FLOAT" ["SELECT q.g AS x,q.a AS y FROM t AS q ORDER BY x,y LIMIT 1;"] True
+        duck " DOUBLE" ["SELECT g,a FROM t ORDER BY ALL LIMIT 1;"] True
+        duck " VARCHAR" ordinals False
+        duck " FLOAT" ["SELECT COUNT(a) FROM t;"] False
     , testCase "SQLite UPDATE FROM depends on the storage keys of matching sources" $ do
         let setup =
                 [ "CREATE TABLE d(k INT,v INT);"
@@ -2805,7 +2832,7 @@ checks =
                     (objectName ["t"])
                     False
                     RollbackDefinitionAndRows
-                    [ColumnDef (Ident "id") False NoColumnDefault False [] [] UnspecifiedColumnStorageUpdate]
+                    [ColumnDef (Ident "id") False NoColumnDefault False [] [] []]
                     []
                     []
                     False

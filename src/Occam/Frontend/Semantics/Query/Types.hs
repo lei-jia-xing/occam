@@ -112,6 +112,7 @@ data VisitorState = VisitorState
     , vsCteCopyTo :: !Bool
     , vsPositionalInputs :: ![ByteSpan]
     , vsScanOrderInputs :: ![ByteSpan]
+    , vsStoredPeerInputs :: ![(ByteSpan, [Core.Ident])]
     , vsMySQLTableAccess :: ![ByteSpan]
     , vsMariaDBSystemTime :: ![ByteSpan]
     , vsHasFunction :: !Bool

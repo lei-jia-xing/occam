@@ -1120,7 +1120,7 @@ removeDroppedColsStats mSid droppedCols hadTableRef relKey rel catalog =
         rel1 =
             rel
                 { relColumns = relColumns rel `Set.difference` droppedCols
-                , relReinsertOnUpdate = relReinsertOnUpdate rel `Set.difference` droppedCols
+                , relColumnStorageFeatures = Map.withoutKeys (relColumnStorageFeatures rel) droppedCols
                 , relColumnWrites = Map.withoutKeys (relColumnWrites rel) droppedCols
                 , relColumnTypes = Map.withoutKeys (relColumnTypes rel) droppedCols
                 , relColumnDomains = Map.withoutKeys (relColumnDomains rel) droppedCols

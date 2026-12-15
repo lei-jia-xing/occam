@@ -83,6 +83,14 @@ nativeSliceChecks =
                 SQLite
                 "UPDATE t SET rowid=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION ALL SELECT 9,'z' ORDER BY 1 LIMIT 1;"
+        , testCase "SQLite complete sort keeps distinct integer and real result values in BLOB" $
+            checkStoredPeerByExecution
+                SQLite
+                "BLOB"
+                "1"
+                "1.0"
+                "UPDATE t SET rowid=20 WHERE k=1;"
+                "SELECT g,a FROM t ORDER BY 1,2 LIMIT 1;"
         , testCase "SQLite VALUES comparison determines a set arm's surviving raw spelling" $ do
             let setup =
                     [ "CREATE TABLE noise(x INT);"
@@ -247,6 +255,14 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "((SELECT a,b FROM t ORDER BY a));"
+        , testCase "DuckDB complete sort keeps the sign of a tied floating zero" $
+            checkStoredPeerByExecution
+                DuckDB
+                "FLOAT"
+                "'0.0'"
+                "'-0.0'"
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT g,a FROM t ORDER BY ALL LIMIT 1;"
         , testCase "DuckDB ORDER BY ALL preserves non-binary projected peers" $
             checkTiedCompoundByExecution
                 DuckDB
@@ -561,6 +577,17 @@ checkDuckDistinctSetPage operator rightValues =
         "SELECT 0 AS g,'A' AS a;"
         [1]
         [(6, "SELECT 0 AS g,'a' AS a;")]
+
+checkStoredPeerByExecution ::
+    SQLDialect -> ByteString -> ByteString -> ByteString -> ByteString -> ByteString -> IO ()
+checkStoredPeerByExecution dialect ty first second move query =
+    let setup =
+            [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a " <> ty <> ",spare INT);"
+            , "INSERT INTO t VALUES(1,0," <> first <> ",0),(2,0," <> second <> ",0);"
+            ]
+        reference = setup ++ [move, query]
+        input = setup ++ [move, "UPDATE t SET spare=42 WHERE k<0;", query]
+     in checkNativeSlice dialect input (BSC.unlines reference) [4] [(3, BSC.unlines (setup ++ [query]))]
 
 checkTiedCompoundByExecution :: SQLDialect -> ByteString -> ByteString -> IO ()
 checkTiedCompoundByExecution dialect move query =

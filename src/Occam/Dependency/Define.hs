@@ -67,6 +67,7 @@ import Occam.Core.Schema (
     ViewColumnLineage (..),
     ViewDef (..),
     nameText,
+    scanOrderReadCandidate,
     tableLikeReads,
  )
 import Occam.Core.Semantics (
@@ -188,7 +189,7 @@ import Occam.Dependency.State (
     newRelation,
     recordCopiedInputs,
     recordExternalInputs,
-    setColumnStorageUpdate,
+    setColumnStorageFeatures,
  )
 import Occam.Dependency.Write (processRead, processReadWith)
 import Optics.Core ((%~), (&))
@@ -306,7 +307,7 @@ expression reads them only when the assignment asks for the default.
 -}
 installColumnInputs :: StatementId -> RelationState -> ColumnDef -> RelationState
 installColumnInputs sid relation column =
-    (setColumnStorageUpdate (columnName column) (columnStorageUpdate column) relation)
+    (setColumnStorageFeatures (columnName column) (columnStorageFeatures column) relation)
         { relGeneratedInputs = install (columnGenerated column) (relGeneratedInputs relation)
         , relDefaultInputs = install (not (columnGenerated column)) (relDefaultInputs relation)
         , relOwnedSequenceColumns =
@@ -660,7 +661,7 @@ processDefineTable sid definition =
                     map withoutScanOrder (tableSources definition)
                 | otherwise = tableSources definition
             withoutScanOrder readFact
-                | readMode readFact == ReadScanOrder = readFact {readMode = ReadData}
+                | scanOrderReadCandidate (readMode readFact) = readFact {readMode = ReadData}
                 | otherwise = readFact
             evalReads = foldl' processRead incoming (sourceReads ++ likeReads)
             unknownParent ref = case resolvePostgresRelationAtDefinition session catalog ref of
@@ -838,7 +839,8 @@ processDefineView sid definition =
             -- Keep the original markers for reads of the view.
             definingRead readFact
                 | kind == ViewRelation
-                , readMode readFact `elem` [ReadPositionalInput, ReadScanOrder, ReadMariaDBSystemTime] =
+                , scanOrderReadCandidate (readMode readFact)
+                    || readMode readFact `elem` [ReadPositionalInput, ReadMariaDBSystemTime] =
                     readFact {readMode = ReadSchema}
                 | otherwise = readFact
             existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing

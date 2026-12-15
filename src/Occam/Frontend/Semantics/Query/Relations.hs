@@ -385,8 +385,11 @@ visitorReadsKeepingNamedColumns keepSqliteNamedColumns st excluded mode =
             | keepSqliteNamedColumns
             , ctxDialect (vsContext st) == SQLite =
                 [(Core.ReadSchema, explicit) | not (null explicit)]
-            | readMode == Core.ReadData = [(readMode, [col]) | col <- locators, col `elem` explicit]
+            | readMode == Core.ReadData = explicitLocators
+            | Core.ReadScanOrderIfStoragePeers _ <- readMode = explicitLocators
             | otherwise = []
+            where
+                explicitLocators = [(readMode, [col]) | col <- locators, col `elem` explicit]
         locators = case ctxDialect (vsContext st) of
             PostgreSQL -> Core.Ident "ctid" : Core.postgresHistoryColumns
             DuckDB -> [Core.Ident "rowid"]
@@ -398,11 +401,8 @@ MySQL table modifiers can also bind a partition or index during definition.
 visitorViewSources :: VisitorState -> [ByteSpan] -> [Core.ReadFact]
 visitorViewSources st excluded =
     [ if Core.readMode r
-        `elem` [ Core.ReadPositionalInput
-               , Core.ReadScanOrder
-               , Core.ReadMySQLTableAccess
-               , Core.ReadMariaDBSystemTime
-               ]
+        `elem` [Core.ReadPositionalInput, Core.ReadMySQLTableAccess, Core.ReadMariaDBSystemTime]
+        || Core.scanOrderReadCandidate (Core.readMode r)
         then r
         else r {Core.readMode = Core.ReadSchema}
     | r <- visitorReadsKeepingNamedColumns True st excluded Core.ReadData
@@ -453,6 +453,12 @@ inputReadMode st mode = pick
             | relSpan usage `elem` vsMySQLTableAccess st = Core.ReadMySQLTableAccess
             | positional usage = Core.ReadPositionalInput
             | mode == Core.ReadData && scanOrder usage = Core.ReadScanOrder
+            | mode == Core.ReadData
+            , LookupRelation <- relBinding usage
+            , let columns =
+                    dedupPreserve [c | (sp, cols) <- vsStoredPeerInputs st, sp == relSpan usage, c <- cols]
+            , not (null columns) =
+                Core.ReadScanOrderIfStoragePeers columns
             | otherwise = mode
 
 readsWholeHistory :: Core.ReadMode -> Bool

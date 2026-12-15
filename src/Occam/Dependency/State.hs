@@ -38,7 +38,8 @@ module Occam.Dependency.State (
     emptyCatalog,
     -- | Create an empty relation-state record for the supplied relation kind.
     newRelation,
-    setColumnStorageUpdate,
+    setColumnStorageFeatures,
+    columnsWithStorageFeature,
     -- Session and transaction state
     SessionState (..),
     sessionFromInit,

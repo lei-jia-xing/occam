@@ -61,6 +61,7 @@ import Occam.Core.Schema (
     nameParts,
     nameText,
     populationReadMode,
+    scanOrderReadCandidate,
     usesDeclaredConflicts,
  )
 import Occam.Core.Semantics (
@@ -629,7 +630,7 @@ processDataWrite sid write = do
             _ -> False
         hasOwner key = maybe False (not . Map.null . relSequenceDefaults) (lookupRelation catalog key)
         readInput current input
-            | orderedSource && readMode input `elem` [ReadData, ReadScanOrder] =
+            | orderedSource && (readMode input == ReadData || scanOrderReadCandidate (readMode input)) =
                 processRead current input {readMode = ReadPositionalInput}
             | otherwise = processRead current input
         unqualified = dataWriteUnqualifiedColumns write
