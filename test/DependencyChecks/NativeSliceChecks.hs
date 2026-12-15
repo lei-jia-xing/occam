@@ -193,6 +193,11 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "(SELECT g,a FROM t) UNION ALL SELECT 9,'fixed' ORDER BY 1 LIMIT 1;"
+        , testCase "DuckDB compound pagination retains peers beside a separately paged arm" $
+            checkTiedUnionPage
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT g,a FROM t UNION ALL (SELECT 9,'fixed' ORDER BY 1 LIMIT 1) ORDER BY 1 LIMIT 1;"
         , testCase "DuckDB ordered pagination keeps a correlated scalar payload" $
             checkTiedScalarSubqueryPage DuckDB "UPDATE t SET k=20 WHERE k=1;"
         , testCase "DuckDB pagination preserves a computed value from tied rows" $
