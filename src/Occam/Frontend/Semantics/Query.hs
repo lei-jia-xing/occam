@@ -799,7 +799,10 @@ selectScanOrderInputs ctx query =
     where
         dialect = ctxDialect ctx
         go ordered orderExprs (L sp body) = case body of
-            AST.QueryBodySet _ _ left right -> go False [] left ++ go False [] right
+            AST.QueryBodySet op quantifier left right ->
+                sqliteSetRepresentatives op quantifier left right
+                    ++ go False [] left
+                    ++ go False [] right
             AST.QueryBodySelect sc -> mark sc
             AST.QueryBodyFrom sc -> mark sc
             _ -> []
@@ -873,9 +876,6 @@ selectScanOrderInputs ctx query =
                         Just projected
                     | otherwise = Nothing
                 columnName expr = rawColumnName expr >>= nameParts ctx IdentColumn
-                rawColumnName (AST.ExprColumn (L _ name)) = Just name
-                rawColumnName (AST.ExprParen (L _ inner)) = rawColumnName inner
-                rawColumnName _ = Nothing
                 -- A simple SQLite group can return a non-key value from a
                 -- selected row, even without an aggregate call. Limit key
                 -- comparison to one named source and keys bound by syntax.
@@ -925,6 +925,31 @@ selectScanOrderInputs ctx query =
                             || maybe False (observes . locValue) (AST.selectHaving sc)
                             || maybe False (observes . locValue . locValue) (AST.selectQualify sc)
                             || any (observes . locValue) orderExprs
+
+        -- SQLite compares these simple compound outputs using the
+        -- written left collation. UNION can return a spelling from
+        -- either input; INTERSECT and EXCEPT return only left values.
+        sqliteSetRepresentatives op quantifier left right
+            | dialect == SQLite
+            , quantifier /= AST.SetAll
+            , Just leftExpr <- singleSetProjection left
+            , Just rightExpr <- singleSetProjection right
+            , Just (_, collation) <- outerCollation leftExpr
+            , not (isBinaryTextCollation ctx collation) =
+                case op of
+                    AST.SetUnion -> rawSetInput left leftExpr ++ rawSetInput right rightExpr
+                    AST.SetIntersect -> rawSetInput left leftExpr
+                    AST.SetExcept -> rawSetInput left leftExpr
+                    AST.SetUnionByName -> []
+            | otherwise = []
+        singleSetProjection (L _ (AST.QueryBodySelect sc))
+            | [L _ item] <- AST.selectItems sc = selectItemNonStarExpr ctx item
+        singleSetProjection _ = Nothing
+        rawSetInput arm expr =
+            [locSpan arm | isJust (rawColumnName (maybe expr (locValue . fst) (outerCollation expr)))]
+        rawColumnName (AST.ExprColumn (L _ name)) = Just name
+        rawColumnName (AST.ExprParen (L _ inner)) = rawColumnName inner
+        rawColumnName _ = Nothing
 
 recordScanOrderInputs :: [ByteSpan] -> VisitM ()
 recordScanOrderInputs [] = pure ()
