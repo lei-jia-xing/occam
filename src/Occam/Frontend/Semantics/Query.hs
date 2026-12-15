@@ -929,15 +929,21 @@ selectScanOrderInputs ctx query =
         -- INTERSECT and EXCEPT return only left values in these forms.
         setRepresentatives op quantifier left right
             | quantifier /= AST.SetAll
-            , Just leftExpr <- singleSetProjection left
-            , Just rightExpr <- singleSetProjection right
-            , Just collation <- setComparisonCollation leftExpr rightExpr
-            , not (isBinaryTextCollation ctx collation) =
-                case op of
-                    AST.SetUnion -> rawSetInput left leftExpr ++ rawSetInput right rightExpr
-                    AST.SetIntersect -> rawSetInput left leftExpr
-                    AST.SetExcept -> rawSetInput left leftExpr
-                    AST.SetUnionByName -> []
+            , Just leftExprs <- setProjection left
+            , Just rightExprs <- setProjection right
+            , length leftExprs == length rightExprs =
+                let tied =
+                        [ (leftExpr, rightExpr)
+                        | (leftExpr, rightExpr) <- zip leftExprs rightExprs
+                        , Just collation <- [setComparisonCollation leftExpr rightExpr]
+                        , not (isBinaryTextCollation ctx collation)
+                        ]
+                    leftInputs = rawSetInput left (map fst tied)
+                 in case op of
+                        AST.SetUnion -> leftInputs ++ rawSetInput right (map snd tied)
+                        AST.SetIntersect -> leftInputs
+                        AST.SetExcept -> leftInputs
+                        AST.SetUnionByName -> []
             | otherwise = []
         setComparisonCollation left right = case dialect of
             SQLite -> snd <$> outerCollation left
@@ -955,10 +961,10 @@ selectScanOrderInputs ctx query =
         plainStringLiteral (AST.ExprLiteral (AST.Literal LitString _)) = True
         plainStringLiteral (AST.ExprParen (L _ inner)) = plainStringLiteral inner
         plainStringLiteral _ = False
-        singleSetProjection (L _ body) = case body of
-            AST.QueryBodySelect sc -> singleOutput sc
+        setProjection (L _ body) = case body of
+            AST.QueryBodySelect sc -> fixedOutputs sc
             AST.QueryBodyFrom sc
-                | dialect == DuckDB -> singleOutput sc
+                | dialect == DuckDB -> fixedOutputs sc
             -- A bare wrapper does not introduce a new comparison or scan order.
             AST.QueryBodyParen (L _ inner)
                 | dialect == DuckDB
@@ -967,14 +973,26 @@ selectScanOrderInputs ctx query =
                 , isNothing (AST.queryLimit inner)
                 , isNothing (AST.queryOffset inner)
                 , isNothing (AST.queryFetch inner) ->
-                    singleSetProjection (AST.queryBody inner)
+                    setProjection (AST.queryBody inner)
             _ -> Nothing
             where
-                singleOutput sc
-                    | [L _ item] <- AST.selectItems sc = selectItemNonStarExpr ctx item
-                    | otherwise = Nothing
-        rawSetInput arm expr =
-            [locSpan arm | isJust (rawColumnName (maybe expr (locValue . fst) (outerCollation expr)))]
+                fixedOutputs sc = do
+                    let items = AST.selectItems sc
+                    values <- traverse (selectItemNonStarExpr ctx . locValue) items
+                    case values of
+                        [_] -> Just values
+                        _ | not (null values) && all fixedSetSlot values -> Just values
+                        _ -> Nothing
+        -- Pair only positions whose shape cannot expand. In particular, a
+        -- function such as DuckDB's struct UNNEST may contribute extra slots.
+        fixedSetSlot expr
+            | Just (L _ value, _) <- outerCollation expr = fixedSetSlot value
+        fixedSetSlot (AST.ExprParen (L _ value)) = fixedSetSlot value
+        fixedSetSlot AST.ExprNull = True
+        fixedSetSlot expr = isJust (rawColumnName expr) || isNonNullScalarLiteral expr
+        rawSetInput arm exprs =
+            [locSpan arm | any (isJust . rawColumnName . uncollatedSetValue) exprs]
+        uncollatedSetValue expr = maybe expr (locValue . fst) (outerCollation expr)
         rawColumnName (AST.ExprColumn (L _ name)) = Just name
         rawColumnName (AST.ExprParen (L _ inner)) = rawColumnName inner
         rawColumnName _ = Nothing
