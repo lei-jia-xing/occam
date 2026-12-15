@@ -247,6 +247,11 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "((SELECT a,b FROM t ORDER BY a));"
+        , testCase "DuckDB repeated ordinal sorts still expose the physical peer sequence" $
+            checkOrderedPeerResult
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "(SELECT a,b FROM t ORDER BY 1 DESC) ORDER BY 1;"
         , testCase "DuckDB observes the tied payload in a paged compound with a bare wrapper" $
             checkTiedUnionPage
                 DuckDB

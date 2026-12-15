@@ -19,7 +19,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     simpleOrderPeerInput,
     SortObservation (..),
     simpleProjectionOrdinal,
-    unwrapBareResultBody,
+    unwrapResultOrderBody,
     updateVisitorReads,
 ) where
 
@@ -306,8 +306,11 @@ The parser's WITH bindings still belong to the original visited scope.
 -}
 bareResultQueryTail :: AST.Query -> Bool
 bareResultQueryTail query =
+    unpagedResultQueryTail query && isNothing (AST.queryOrderBy query)
+
+unpagedResultQueryTail :: AST.Query -> Bool
+unpagedResultQueryTail query =
     ordinaryResultQueryTail query
-        && isNothing (AST.queryOrderBy query)
         && isNothing (AST.queryLimit query)
         && isNothing (AST.queryOffset query)
         && isNothing (AST.queryFetch query)
@@ -319,10 +322,26 @@ ordinaryResultQueryTail query =
         && isNothing (AST.querySettings query)
         && isNothing (AST.queryFormat query)
 
-unwrapBareResultBody :: Located AST.QueryBody -> Located AST.QueryBody
-unwrapBareResultBody (L _ (AST.QueryBodyParen (L _ inner)))
-    | bareResultQueryTail inner = unwrapBareResultBody (AST.queryBody inner)
-unwrapBareResultBody body = body
+-- For DuckDB, two unpaged sorts on the same written positions
+-- still leave the same peers. Directions and NULL placement cannot
+-- distinguish equal keys. Do not combine aliases, collations, or
+-- different sort keys from competing scopes.
+unwrapResultOrderBody :: [Located AST.Expr] -> Located AST.QueryBody -> Located AST.QueryBody
+unwrapResultOrderBody outerKeys = unwrap
+    where
+        ordinals keys = do
+            positions <- traverse (simpleProjectionOrdinal DuckDB . locValue) keys
+            guard (not (null positions))
+            pure (Set.fromList positions)
+        outerOrdinals = ordinals outerKeys
+        unwrap (L _ (AST.QueryBodyParen (L _ inner)))
+            | bareResultQueryTail inner
+                || ( unpagedResultQueryTail inner
+                        && isJust outerOrdinals
+                        && ordinals (AST.queryOrderExpressions inner) == outerOrdinals
+                   ) =
+                unwrap (AST.queryBody inner)
+        unwrap body = body
 
 data CompoundArmNames
     = SelectArmNames !(Maybe [Core.Ident])

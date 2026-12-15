@@ -852,6 +852,12 @@ checks =
         check "(SELECT a,b FROM t) ORDER BY 1,2;" False
         check "(SELECT a,b FROM t) ORDER BY 1 LIMIT 1;" True
         check "(SELECT a,b FROM t) ORDER BY 1,2 LIMIT 1;" False
+        check "(SELECT a,b FROM t ORDER BY 1) ORDER BY 1;" True
+        check "(SELECT a,b FROM t ORDER BY 1 DESC,1) ORDER BY 1 LIMIT 1;" True
+        check "((SELECT a,b FROM t ORDER BY 1)) ORDER BY 1 OFFSET 1;" True
+        check "(SELECT a,b FROM t ORDER BY 1,2) ORDER BY 2,1;" False
+        check "(SELECT a,b FROM t ORDER BY 2) ORDER BY 1 LIMIT 1;" False
+        check "(SELECT a,b FROM t ORDER BY 1) ORDER BY 1,2 LIMIT 1;" False
         check "WITH s AS (SELECT a,b FROM t) (SELECT a,b FROM s ORDER BY a);" True
         check "(SELECT a,b FROM t ORDER BY a) ORDER BY a,b;" False
         check "(SELECT a,b FROM t) UNION ALL SELECT 9,'fixed' ORDER BY 1;" True
