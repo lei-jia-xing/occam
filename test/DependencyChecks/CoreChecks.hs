@@ -1628,6 +1628,29 @@ checks =
             ["CREATE TABLE p(k INT PRIMARY KEY,x INT REFERENCES p(k),l INT);"]
             "ALTER TABLE p RENAME COLUMN l TO n;"
             False
+    , testCase "DuckDB key additions observe dropped indexes only on the relevant generation" $ do
+        let permanent = "CREATE TABLE t(k INT,a INT,b INT);"
+            temporary = "CREATE TEMP TABLE t(k INT,a INT,b INT);"
+            index = "CREATE INDEX ix ON t(k);"
+            release = "DROP INDEX ix;"
+            check setup op rejects = do
+                let stmts = setup ++ ["ALTER TABLE t " <> op <> ";", "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    alteration = StatementId (length stmts - 1)
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show (setup, op)) rejects (graphHasGlobalBarrier graph)
+                assertEqual "do not discard the rejected statement" rejects $
+                    has alteration (backwardSlice root graph)
+        forM_ ["ADD UNIQUE(a)", "ADD PRIMARY KEY(a)"] $ \op -> do
+            check [permanent, index, "BEGIN;", release] op True
+            check [permanent, index, release, "BEGIN;"] op False
+            check [permanent, index, "BEGIN;", release, "COMMIT;"] op False
+            check [temporary, index, release] op True
+            check [temporary, index, "BEGIN;", release, "COMMIT;"] op True
+            check [temporary, index, release, "DROP TABLE t;", temporary] op False
+            check [temporary, index, release, permanent] op True
+        check [temporary, index, release] "RENAME COLUMN a TO z" False
+        check [temporary, index, release] "ALTER COLUMN a SET DEFAULT 1" False
     , testCase "DuckDB uses one live index owner for catalog-replacing ALTER and RENAME" $ do
         let table = "CREATE TABLE t(k INT,a INT,b INT);"
             index = "CREATE INDEX ix ON t((k+1));"

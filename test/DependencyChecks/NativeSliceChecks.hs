@@ -771,6 +771,38 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3, 4]
                         []
+        , testCase "DuckDB retains key addition errors from a table's dropped index" $ do
+            let permanent = "CREATE TABLE t(k INT,a INT,b INT);"
+                temporary = "CREATE TEMP TABLE t(k INT,a INT,b INT);"
+                release = "DROP INDEX ix;"
+            forM_ ["CREATE INDEX ix ON t((k+1));", "CREATE UNIQUE INDEX ix ON t(k);"] $ \index ->
+                forM_ ["ADD UNIQUE(a)", "ADD PRIMARY KEY(a)"] $ \op -> do
+                    let operation = "ALTER TABLE t " <> op <> ";"
+                    forM_
+                        [ [permanent, index, "BEGIN;", release]
+                        , ["BEGIN;", permanent, index, release]
+                        , [temporary, index, release]
+                        , [temporary, index, "BEGIN;", release, "COMMIT;"]
+                        ]
+                        \setup -> do
+                            let input = setup ++ [operation, "SELECT 42;"]
+                            (retained, render) <- nativeSlice DuckDB input
+                            assertBool "retain the rejected key addition" (Set.member (StatementId (length setup + 1)) retained)
+                            checkDuckDBError "there are entries that depend on it" (BSC.unlines input)
+                            checkDuckDBError "there are entries that depend on it" (render retained)
+                    forM_
+                        [ [permanent, index, release, "BEGIN;"]
+                        , [permanent, index, "BEGIN;", release, "COMMIT;"]
+                        , [temporary, index, release, "DROP TABLE t;", temporary]
+                        , [temporary, index, release, "CREATE OR REPLACE TEMP TABLE t(k INT,a INT,b INT);"]
+                        ]
+                        \setup ->
+                            checkNativeSlice
+                                DuckDB
+                                (setup ++ [operation, "SELECT 42;"])
+                                "SELECT 42;\n"
+                                [1 .. length setup + 1]
+                                []
         , testCase "DuckDB retains catalog replacement errors for a live standalone index" $ do
             let table = "CREATE TABLE t(k INT,a INT,b INT);"
                 indexes = ["CREATE INDEX ix ON t((k+1));", "CREATE UNIQUE INDEX ix ON t(k);"]

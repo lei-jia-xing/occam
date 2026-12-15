@@ -435,8 +435,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   drop, type or nullability change, key addition, or addition of a NOT NULL
   column. Plain column additions and default changes do not use this
   rule. An index on a different table, a released index, and unrelated
-  inline keys do not prove this error. Do not guess opaque definitions
-  or whether a pending drop has detached the physical index.
+  inline keys do not prove this live-index error. Do not guess opaque
+  definitions. DuckDB can also reject adding a primary or unique key
+  after a DROP INDEX on the same existing table generation: a TEMP
+  table can retain the effect across commit, and a persistent table can
+  retain a drop made in the current transaction. This rule does not
+  apply to a fresh table, an earlier committed permanent drop, or other
+  edits such as RENAME.
   DuckDB also rejects a type change to a live generated column (even a
   constant) or a column read by a surviving generated expression. Use
   the current table's recorded inputs; do not treat a literal spelling
