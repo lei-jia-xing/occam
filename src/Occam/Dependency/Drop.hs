@@ -106,6 +106,7 @@ import Occam.Dependency.Resolve (
     canonicalSchemaName,
     duckDBTemporarySchemaKey,
     duckDBTemporaryTypeKey,
+    exactReleasedRelationStatement,
     indexLookupPath,
     postgresDomainTarget,
     postgresRowOwner,
@@ -209,7 +210,7 @@ processDrop scan sid dropOp = do
                         )
                     )
             | not (dropIfExists dropOp)
-            , any (alreadyReleasedRelation sid session catalog) objects ->
+            , any (alreadyReleasedRelation scan sid session catalog) objects ->
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP previously released relation")))
             | not (dropIfExists dropOp)
@@ -239,10 +240,13 @@ wrongRelationKind session catalog (DropRelation reference expected)
         actual /= expected
 wrongRelationKind _ _ _ = False
 
-alreadyReleasedRelation :: StatementId -> SessionState -> Catalog -> DropObject -> Bool
-alreadyReleasedRelation sid session catalog (DropRelation ref _) =
-    relationSlotJustDropped sid session catalog ref
-alreadyReleasedRelation _ _ _ _ = False
+alreadyReleasedRelation :: ScanState -> StatementId -> SessionState -> Catalog -> DropObject -> Bool
+alreadyReleasedRelation scan sid session catalog (DropRelation ref _)
+    | sessDefaultRelationSchema session == Just DuckDBMain =
+        any (\released -> released < sid && duckDBReleaseSurvivesCatalogChanges scan released) $
+            exactReleasedRelationStatement session catalog ref
+    | otherwise = relationSlotJustDropped sid session catalog ref
+alreadyReleasedRelation _ _ _ _ _ = False
 
 -- A bare name can fall through to another schema. A vacant exact
 -- slot can use the same release proof as a missing DuckDB FK parent.

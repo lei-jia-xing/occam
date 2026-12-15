@@ -2577,6 +2577,30 @@ checks =
             , "DROP SEQUENCE z;"
             ]
             False
+    , testCase "DuckDB table and view re-drops accept the same catalog-transparent gaps" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root retains the rejected relation re-drop" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            matrix =
+                [ (["CREATE TABLE t(k INT);"], "TABLE", "memory.main.t")
+                , (["CREATE VIEW t AS SELECT 1 AS k;"], "VIEW", "memory.main.t")
+                , (["CREATE TEMP TABLE t(k INT);"], "TABLE", "temp.main.t")
+                , (["CREATE TEMP VIEW t AS SELECT 1 AS k;"], "VIEW", "temp.main.t")
+                , (["CREATE SCHEMA z;", "CREATE TABLE z.t(k INT);"], "TABLE", "memory.z.t")
+                ]
+        forM_ matrix $ \(setup, kind, slot) -> do
+            let dropIt = "DROP " <> kind <> " " <> slot <> ";"
+                skip = "DROP " <> kind <> " IF EXISTS " <> slot <> ";"
+            check (setup ++ [dropIt, dropIt]) True
+            check (setup ++ [dropIt, "SELECT 1 WHERE false;", dropIt]) True
+            check (setup ++ ["BEGIN;", dropIt, "SELECT 1 WHERE false;", "COMMIT;", dropIt]) True
+            check (setup ++ ["BEGIN;", dropIt, "ABORT;", dropIt]) False
+            check (setup ++ [dropIt, "SELECT 1 WHERE false;", skip]) False
+            check (setup ++ [dropIt, "BEGIN;", "COMMIT;", dropIt]) False
+            check (setup ++ [dropIt, "CREATE TABLE unrelated(k INT);", dropIt]) False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"

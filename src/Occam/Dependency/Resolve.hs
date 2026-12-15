@@ -10,6 +10,7 @@ module Occam.Dependency.Resolve (
     qualifyRenameName,
     relationFallbackKey,
     relationSlotJustDropped,
+    exactReleasedRelationStatement,
     releasedRelationName,
     creationFallbacks,
     CreationObject (..),
@@ -491,17 +492,25 @@ resolveRelationKeys session catalog ref =
             catalog
             ref
 
-{- | Only an exact vacant slot released by the preceding statement is
-known absent. Bare references may fall back to another database, and
-intervening statements need not be transparent to this catalog.
+{- | Without a catalog history proof, require an immediately preceding
+release of the exact relation slot.
 -}
 relationSlotJustDropped :: StatementId -> SessionState -> Catalog -> NameRef -> Bool
-relationSlotJustDropped sid session catalog ref@(NameRef (Name parts) temporary)
+relationSlotJustDropped sid session catalog ref
+    | Just released <- exactReleasedRelationStatement session catalog ref =
+        unStatementId sid == unStatementId released + 1
+    | otherwise = False
+
+{- | A release for a vacant exact relation slot, not a bare spelling
+that could fall through to a namesake in another namespace.
+-}
+exactReleasedRelationStatement :: SessionState -> Catalog -> NameRef -> Maybe StatementId
+exactReleasedRelationStatement session catalog ref@(NameRef (Name parts) temporary)
     | exactNamespace
     , [key] <- resolveRelationKeys session catalog ref
     , Just (DropOnly released) <- releasedRelationName catalog key =
-        unStatementId sid == unStatementId released + 1
-    | otherwise = False
+        Just released
+    | otherwise = Nothing
     where
         exactNamespace =
             case sessDefaultRelationSchema session of

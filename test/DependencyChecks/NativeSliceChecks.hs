@@ -1331,6 +1331,29 @@ duckdbNativeSliceChecks =
                         "SELECT 42 AS k;"
                         [length setup + 2]
                         []
+        , testCase "DuckDB replay retains exact table and view re-drop errors across reads and commit" $ do
+            let matrix =
+                    [ (["CREATE TABLE t(k INT);"], "TABLE", "memory.main.t")
+                    , (["CREATE VIEW t AS SELECT 1 AS k;"], "VIEW", "memory.main.t")
+                    , (["CREATE TEMP TABLE t(k INT);"], "TABLE", "temp.main.t")
+                    , (["CREATE TEMP VIEW t AS SELECT 1 AS k;"], "VIEW", "temp.main.t")
+                    , (["CREATE SCHEMA z;", "CREATE TABLE z.t(k INT);"], "TABLE", "memory.z.t")
+                    ]
+            forM_ matrix $ \(setup, kind, slot) -> do
+                let dropIt = "DROP " <> kind <> " " <> slot <> ";"
+                    checkError release = do
+                        let stmts = setup ++ release ++ [dropIt, "SELECT 42 AS k;"]
+                        (kept, replay) <- nativeSlice DuckDB stmts
+                        checkDuckDBError "does not exist" (BSC.unlines stmts)
+                        checkDuckDBError "does not exist" (replay kept)
+                checkError [dropIt, "SELECT 1 WHERE false;"]
+                checkError ["BEGIN;", dropIt, "COMMIT;", "SELECT 2 WHERE false;"]
+                checkNativeSlice
+                    DuckDB
+                    (setup ++ ["BEGIN;", dropIt, "ABORT;", dropIt, "SELECT 42 AS k;"])
+                    "SELECT 42 AS k;"
+                    [length setup + 4]
+                    []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"
