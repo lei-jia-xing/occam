@@ -79,6 +79,7 @@ import Occam.Dependency.Query (
     exactReleasedObjectStillVacant,
     exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
+    indexRelationKey,
     mayDisambiguateGeneratedName,
     ownedReleaseDeps,
     partitionChildrenOf,
@@ -94,6 +95,7 @@ import Occam.Dependency.Query (
     releaseRelationObjectNames,
     releaseRowType,
     sequenceAccessDeps,
+    sqliteExplicitSlot,
     sqliteTriggerValidationSources,
     statsStateDeps,
     typeDomainNames,
@@ -122,6 +124,7 @@ import Occam.Dependency.Resolve (
     resolveTriggerKeys,
     resolveTypeKeys,
     resolveViewSourceKeys,
+    tableSchemaIndexKey,
     tableSequenceOwner,
     uncertainIndexDrop,
     uncertainTypeOwner,
@@ -211,6 +214,16 @@ processDrop scan sid dropOp = do
                         )
                     )
             | not (dropIfExists dropOp)
+            , any (sqliteDropSlotHasOtherClass session catalog) objects ->
+                modify'
+                    ( addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownDropBarrier
+                            (Just "SQLite DROP target's shared slot holds another object class")
+                        )
+                    )
+            | not (dropIfExists dropOp)
             , any (alreadyReleasedRelation scan sid session catalog) objects ->
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP previously released relation")))
@@ -240,6 +253,31 @@ wrongRelationKind session catalog (DropRelation reference expected)
     , Just actual <- definedRelationKind catalog key =
         actual /= expected
 wrongRelationKind _ _ _ = False
+
+-- SQLite's table/view and index names share a creation slot. A known
+-- occupant in the other class proves the requested object absent only
+-- in that exact database. Unlike a table/view kind mismatch, this
+-- absence is suppressed by IF EXISTS. Trigger names are separate.
+sqliteDropSlotHasOtherClass :: SessionState -> Catalog -> DropObject -> Bool
+sqliteDropSlotHasOtherClass session catalog object
+    | sessDefaultRelationSchema session /= Just SQLiteMain = False
+    | otherwise = case object of
+        DropRelation ref expected
+            | elem expected [TableRelation, ViewRelation]
+            , nameRefTemp ref || sqliteExplicitSlot (nameRefName ref)
+            , [key] <- resolveRelationKeys session catalog ref
+            , not (isJust (definedRelationKind catalog key))
+            , Just part <- nameLast (relationKeyName key) ->
+                knownIndexSlot (tableSchemaIndexKey session key part)
+        DropIndex ref@(NamedIndex name)
+            | sqliteExplicitSlot name
+            , [key] <- resolveIndexKeys session catalog ref
+            , not (knownIndexSlot key)
+            , Just occupant <- definedRelationKind catalog (indexRelationKey session name) ->
+                elem occupant [TableRelation, ViewRelation]
+        _ -> False
+    where
+        knownIndexSlot key = isJust (Map.lookup key (catalogIndexes catalog) >>= indexDefinition)
 
 alreadyReleasedRelation :: ScanState -> StatementId -> SessionState -> Catalog -> DropObject -> Bool
 alreadyReleasedRelation scan sid session catalog (DropRelation ref _)
