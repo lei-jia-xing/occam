@@ -959,6 +959,50 @@ checks =
         mapM_ (uncurry duck) bodies
         duck "SELECT DISTINCT ON (g) a COLLATE NOCASE AS x FROM t ORDER BY x;" True
         duck "SELECT DISTINCT ON (g) a COLLATE NOCASE AS x FROM t ORDER BY x,t.a COLLATE \"BINARY\";" False
+    , testCase "SQLite unary plus still projects the original collated value" $ do
+        let setup =
+                [ "CREATE TABLE t(k INT,g INT,a TEXT,spare INT);"
+                , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0),(3,1,'z',0);"
+                , "UPDATE t SET rowid=20 WHERE k=1;"
+                , "UPDATE t SET spare=42 WHERE g<0;"
+                ]
+            check query expected = do
+                graph <- analyzeParsed SQLite (BSC.unlines (setup ++ [query]))
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (BSC.unpack query) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check "SELECT DISTINCT (+a) COLLATE NOCASE AS x FROM t ORDER BY x COLLATE \"BINARY\";" True
+        check "SELECT DISTINCT (+a) COLLATE \"BINARY\" AS x FROM t ORDER BY x;" False
+        check "SELECT (+a) COLLATE NOCASE AS x FROM t ORDER BY x LIMIT 1;" True
+        check "SELECT (+a) COLLATE NOCASE AS x FROM t ORDER BY x COLLATE \"BINARY\" LIMIT 1;" False
+        check "SELECT (+a) AS x FROM t ORDER BY g LIMIT 1;" True
+        check "SELECT (+a) COLLATE NOCASE AS x,COUNT(*) FROM t GROUP BY 1 ORDER BY x;" True
+        check "SELECT g,(+a) COLLATE NOCASE AS x,COUNT(*) FROM t GROUP BY 1,2 ORDER BY g,x;" True
+        check
+            "SELECT x FROM (SELECT (+a) COLLATE NOCASE AS x FROM t UNION SELECT 'w') ORDER BY x COLLATE \"BINARY\";"
+            True
+        check
+            "SELECT x FROM (SELECT (+a) COLLATE NOCASE AS x,g FROM t INTERSECT SELECT 'A',0) ORDER BY x COLLATE \"BINARY\";"
+            True
+        check "SELECT DISTINCT +a COLLATE NOCASE AS x FROM t ORDER BY x COLLATE \"BINARY\";" True
+        check "SELECT ++a COLLATE NOCASE AS x FROM t ORDER BY x LIMIT 1;" True
+        check "SELECT +a COLLATE NOCASE AS x FROM t ORDER BY x COLLATE \"BINARY\" LIMIT 1;" False
+        check "SELECT +a COLLATE NOCASE AS x,COUNT(*) FROM t GROUP BY 1 ORDER BY x;" True
+        check "SELECT x FROM (SELECT +a COLLATE NOCASE AS x FROM t UNION SELECT NULL) ORDER BY x;" True
+        let mixed =
+                [ "CREATE TABLE t(k INT,a BLOB);"
+                , "INSERT INTO t VALUES (1,1),(2,1.0);"
+                , "UPDATE t SET rowid=20 WHERE k=1;"
+                ]
+        forM_
+            [ "SELECT DISTINCT a COLLATE NOCASE AS x,(+a) COLLATE \"BINARY\" AS y FROM t ORDER BY x,y;"
+            , "SELECT DISTINCT (+a) COLLATE NOCASE AS x,a COLLATE \"BINARY\" AS y FROM t ORDER BY x,y;"
+            ]
+            $ \query -> do
+                graph <- analyzeParsed SQLite (BSC.unlines (mixed ++ [query]))
+                assertBool "a binary sibling does not disprove a wrapped dynamically typed value" $
+                    has (StatementId 3) (backwardSlice (StatementId 4) graph)
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

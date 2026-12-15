@@ -108,6 +108,8 @@ import Occam.Frontend.Semantics.Expr (
     orderStars,
     outerCollation,
     projectionStar,
+    rawValueCollation,
+    rawValueColumnName,
     selectStars,
     sqliteBooleanInput,
  )
@@ -860,27 +862,38 @@ selectScanOrderInputs ctx query =
                         Just pair
                     | otherwise = Nothing
                 projectedColumn expr
-                    | Just (name, _) <- collatedColumn expr = Just name
+                    | Just (L _ value, _) <- rawValueCollation dialect expr = columnName value
                     | dialect == SQLite = columnName expr
                     | otherwise = Nothing
                 singleGroupExpr (AST.GroupByExpr (L _ expr)) = Just expr
                 singleGroupExpr (AST.GroupByParens [L _ item]) = singleGroupExpr item
                 singleGroupExpr _ = Nothing
-                collatedProjectionCanChooseSpelling = collatedKeysCanChooseSpelling . mapMaybe collatedColumn
+                collatedProjectionCanChooseSpelling outputs =
+                    collatedKeysCanChooseSpelling (mapMaybe collatedColumn outputs)
+                        || (dialect == SQLite && any wrappedNonBinary outputs)
+                -- Do not prove equal raw values from a binary sibling of
+                -- a newly recognized SQLite wrapper. BINARY can still
+                -- tie distinct stored representations such as 1 and 1.0.
+                wrappedNonBinary expr = case collatedColumn expr of
+                    Just (_, False) -> isNothing (writtenDirectColumn expr)
+                    _ -> False
+                writtenDirectColumn expr =
+                    (outerCollation expr >>= rawColumnName . locValue . fst) >>= nameParts ctx IdentColumn
                 collatedKeysCanChooseSpelling keys =
                     let binaryKeys = Set.fromList [name | (name, True) <- keys]
                      in any (\(name, binary) -> not binary && Set.notMember name binaryKeys) keys
                 collatedColumn expr = do
-                    (L _ value, collation) <- outerCollation expr
-                    name <- columnName value
-                    pure (name, isBinaryTextCollation ctx collation)
+                    (L _ value, collation) <- rawValueCollation dialect expr
+                    let binary = isBinaryTextCollation ctx collation
+                    name <- if binary then writtenDirectColumn expr else columnName value
+                    pure (name, binary)
                 projectionAt outputs pos
                     | pos <= toInteger (length outputs)
                     , (earlier, projected : _) <- splitAt (fromInteger pos - 1) outputs
                     , not (any (isExpandingProjection dialect) earlier) =
                         Just projected
                     | otherwise = Nothing
-                columnName expr = rawColumnName expr >>= nameParts ctx IdentColumn
+                columnName expr = rawValueColumnName dialect expr >>= nameParts ctx IdentColumn
                 -- A simple SQLite group can return a non-key value from a
                 -- selected row, even without an aggregate call. Limit key
                 -- comparison to one named source and keys bound by syntax.
@@ -972,7 +985,7 @@ selectScanOrderInputs ctx query =
             guard (Map.size values == length exprs)
             pure values
         setComparisonCollation deduplicatesUnmatched left right = case dialect of
-            SQLite -> snd <$> outerCollation left
+            SQLite -> snd <$> rawValueCollation SQLite left
             DuckDB ->
                 -- The explicit right collation supplies the comparison.
                 -- Otherwise use the left annotation with a primitive
@@ -1021,13 +1034,13 @@ selectScanOrderInputs ctx query =
         -- Pair only positions whose shape cannot expand. In particular, a
         -- function such as DuckDB's struct UNNEST may contribute extra slots.
         fixedSetSlot expr
-            | Just (L _ value, _) <- outerCollation expr = fixedSetSlot value
+            | Just (L _ value, _) <- rawValueCollation dialect expr = fixedSetSlot value
         fixedSetSlot (AST.ExprParen (L _ value)) = fixedSetSlot value
         fixedSetSlot AST.ExprNull = True
-        fixedSetSlot expr = isJust (rawColumnName expr) || isNonNullScalarLiteral expr
+        fixedSetSlot expr = isJust (rawValueColumnName dialect expr) || isNonNullScalarLiteral expr
         rawSetInput arm exprs =
-            [locSpan arm | any (isJust . rawColumnName . uncollatedSetValue) exprs]
-        uncollatedSetValue expr = maybe expr (locValue . fst) (outerCollation expr)
+            [locSpan arm | any (isJust . rawValueColumnName dialect . uncollatedSetValue) exprs]
+        uncollatedSetValue expr = maybe expr (locValue . fst) (rawValueCollation dialect expr)
         rawColumnName (AST.ExprColumn (L _ name)) = Just name
         rawColumnName (AST.ExprParen (L _ inner)) = rawColumnName inner
         rawColumnName _ = Nothing

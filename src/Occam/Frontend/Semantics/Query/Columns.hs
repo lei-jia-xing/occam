@@ -51,7 +51,13 @@ import Occam.Frontend.Context (
  )
 
 import Occam.Frontend.Lexer (LiteralKind (LitNumber))
-import Occam.Frontend.Semantics.Expr (isBinaryTextCollation, isExpandingProjection, outerCollation)
+import Occam.Frontend.Semantics.Expr (
+    isBinaryTextCollation,
+    isExpandingProjection,
+    outerCollation,
+    rawValueCollation,
+    rawValueColumnName,
+ )
 import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
     isNonNullScalarLiteral,
@@ -105,13 +111,14 @@ simpleOrderLeavesPayload :: AnalysisContext -> AST.SelectCore -> [Located AST.Ex
 simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
     AST.FromClause [L _ source] <- AST.selectFrom sc
     guard (null (AST.tableRefJoins source) && isNothing (AST.selectGrouping sc) && not (null keys))
-    let sourceColumn expr = case tableFactorSource ctx source of
-            Just table -> rawColumn expr >>= sourceColumnIdentifier ctx table
-            Nothing -> bareColumn expr
+    let sourceColumn columnName expr = case tableFactorSource ctx source of
+            Just table -> columnName expr >>= sourceColumnIdentifier ctx table
+            Nothing -> columnName expr >>= bareName
+        projectedSource = sourceColumn (rawValueColumnName (ctxDialect ctx))
         projection expr
-            | Just (L _ value, collation) <- outerCollation expr =
-                (,isBinaryTextCollation ctx collation) <$> sourceColumn value
-            | otherwise = (,True) <$> sourceColumn expr
+            | Just (L _ value, collation) <- rawValueCollation (ctxDialect ctx) expr =
+                (,isBinaryTextCollation ctx collation) <$> projectedSource value
+            | otherwise = (,True) <$> projectedSource expr
     inputs <- traverse (projection . locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
     let outputs = selectOutputColumns ctx sc
     guard (maybe True (\names -> Set.size (Set.fromList names) == length names) outputs)
@@ -136,15 +143,15 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
             -- A bare key can bind to the output. When an output
             -- name is not known, do not guess that it is a source key.
             | isNothing outputs, isJust (bareColumn expr) = []
-            | Just name <- sourceColumn expr =
+            | Just name <- sourceColumn rawColumn expr =
                 [pos | (pos, (input, _)) <- slots, input == name]
             | otherwise = []
         used = Set.fromList (concatMap cover keys)
     pure (any ((`Set.notMember` used) . fst) slots)
     where
-        bareColumn expr
-            | Just (AST.Name [L _ name]) <- rawColumn expr = Just (canonicalIdent ctx IdentColumn name)
-            | otherwise = Nothing
+        bareColumn expr = rawColumn expr >>= bareName
+        bareName (AST.Name [L _ name]) = Just (canonicalIdent ctx IdentColumn name)
+        bareName _ = Nothing
         rawColumn (AST.ExprColumn (L _ name)) = Just name
         rawColumn (AST.ExprParen (L _ inner)) = rawColumn inner
         rawColumn _ = Nothing
