@@ -434,6 +434,17 @@ duckdbNativeSliceChecks =
                     "'-0.0'"
                     "UPDATE t SET k=20 WHERE k=1;"
                 )
+        , testCase "DuckDB ties in MODE observe physical input order" $
+            forM_
+                [ ["SELECT MODE(a) FILTER (WHERE g=0) AS answer FROM t;"]
+                , ["SELECT MODE(a) OVER (PARTITION BY g) AS answer FROM t ORDER BY answer;"]
+                , ["PIVOT t ON m USING MODE(a) GROUP BY g;"]
+                ,
+                    [ "CREATE VIEW v AS SELECT MODE(a) FILTER (WHERE g=0) AS n FROM t HAVING n=20;"
+                    , "SELECT EXISTS(SELECT 1 FROM v) AS answer;"
+                    ]
+                ]
+                (checkStoredPeerTailByExecution DuckDB "INT" "10" "20" "UPDATE t SET k=20 WHERE k=1;")
         , testCase "DuckDB PIVOT retains signed-zero extrema and group keys" $
             forM_
                 [ "PIVOT t ON m USING MIN(a) GROUP BY g;"
