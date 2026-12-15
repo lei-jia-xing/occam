@@ -8,7 +8,7 @@ module Occam.Dependency.Query (
     renameReleaseDeps,
     ownedReleaseDeps,
     duckDBReleaseSurvivesCatalogChanges,
-    duckDBExactReleasedRelationStillVacant,
+    exactReleasedRelationStillVacant,
     duckDBExactReleasedObjectStillVacant,
     indexCreationDeps,
     indexRelationKey,
@@ -450,27 +450,35 @@ and the actual close of the release's own transaction are allowed.
 Rollback that restored the object also restores its release record.
 -}
 duckDBReleaseSurvivesCatalogChanges :: ScanState -> StatementId -> Bool
-duckDBReleaseSurvivesCatalogChanges scan released =
+duckDBReleaseSurvivesCatalogChanges = releaseSurvivesCatalogChanges True
+
+releaseSurvivesCatalogChanges :: Bool -> ScanState -> StatementId -> Bool
+releaseSurvivesCatalogChanges allowOwnClose scan released =
     case Set.lookupMax changes of
         Nothing -> True
         Just latest
             | latest <= released -> True
-            | Just (_, close) <- Map.lookupLT released (scanDuckDBClosedTransactions scan)
+            | allowOwnClose
+            , Just (_, close) <- Map.lookupLT released (scanDuckDBClosedTransactions scan)
             , latest == close ->
                 maybe True (<= released) (Set.lookupLT close changes)
             | otherwise -> False
     where
         changes = scanCatalogChanges scan
 
-{- | A recorded release of this exact DuckDB relation still proves the
-slot absent for a later catalog mutation.
+{- | A recorded release of this exact relation still proves vacancy
+through catalog-transparent reads. Only DuckDB currently tracks the
+close of the release's own transaction for this proof.
 -}
-duckDBExactReleasedRelationStillVacant ::
+exactReleasedRelationStillVacant ::
     ScanState -> StatementId -> SessionState -> Catalog -> NameRef -> Bool
-duckDBExactReleasedRelationStillVacant scan sid session catalog ref
-    | sessDefaultRelationSchema session == Just DuckDBMain
-    , Just released <- exactReleasedRelationStatement session catalog ref =
-        released < sid && duckDBReleaseSurvivesCatalogChanges scan released
+exactReleasedRelationStillVacant scan sid session catalog ref
+    | Just released <- exactReleasedRelationStatement session catalog ref
+    , released < sid =
+        case sessDefaultRelationSchema session of
+            Just DuckDBMain -> duckDBReleaseSurvivesCatalogChanges scan released
+            Just SQLiteMain -> releaseSurvivesCatalogChanges False scan released
+            _ -> False
     | otherwise = False
 
 {- | Check a catalog-writing statement's exact object, without treating
@@ -482,7 +490,7 @@ duckDBExactReleasedObjectStillVacant scan sid session catalog object
     | sessDefaultRelationSchema session /= Just DuckDBMain = False
     | otherwise =
         case object of
-            ObjectRelation ref -> duckDBExactReleasedRelationStillVacant scan sid session catalog ref
+            ObjectRelation ref -> exactReleasedRelationStillVacant scan sid session catalog ref
             ObjectType name
                 | explicitEmbeddedSlot name
                 , [key] <- resolveTypeKeys session catalog name ->

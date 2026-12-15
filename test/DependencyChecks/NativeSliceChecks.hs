@@ -132,6 +132,38 @@ nativeSliceChecks =
                             assertBool "retain the rejected statement" (Set.member (StatementId 3) retained)
                             checkSQLiteError diagnostic (BSC.unlines input)
                             checkSQLiteError diagnostic (render retained)
+        , testCase "SQLite replay preserves exact released-relation errors across ordinary reads" $ do
+            let readOnly = "SELECT 1 WHERE false;"
+                checkError setup release action diagnostic = do
+                    let input = [setup, release, readOnly, action, "SELECT 42 AS k;"]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (replay kept)
+            forM_
+                [ ("CREATE TABLE t(k INT);", "TABLE", "main.t", "no such table: main.t")
+                , ("CREATE TEMP TABLE t(k INT);", "TABLE", "temp.t", "no such table: temp.t")
+                , ("CREATE VIEW t AS SELECT 1 AS k;", "VIEW", "main.t", "no such view: main.t")
+                , ("CREATE TEMP VIEW t AS SELECT 1 AS k;", "VIEW", "temp.t", "no such view: temp.t")
+                ]
+                $ \(setup, kind, slot, diagnostic) -> do
+                    let d = "DROP " <> kind <> " " <> slot <> ";"
+                    checkError setup d d diagnostic
+                    checkNativeSlice
+                        SQLite
+                        [setup, d, readOnly, "DROP " <> kind <> " IF EXISTS " <> slot <> ";", "SELECT 42 AS k;"]
+                        "SELECT 42 AS k;"
+                        [4]
+                        []
+            checkError
+                "CREATE TABLE t(k INT);"
+                "DROP TABLE main.t;"
+                "ALTER TABLE main.t ADD COLUMN x INT;"
+                "no such table: main.t"
+            checkError
+                "CREATE TEMP TABLE t(k INT,x INT);"
+                "DROP TABLE temp.t;"
+                "ALTER TABLE temp.t DROP COLUMN x;"
+                "no such table: temp.t"
         , testCase "SQLite preserves the tied payload in an ordered UNION ALL page" $
             checkTiedUnionPage
                 SQLite

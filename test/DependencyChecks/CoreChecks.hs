@@ -2661,6 +2661,45 @@ checks =
             , "COMMENT ON TABLE temp.main.t IS 'x';"
             ]
             False
+    , testCase "SQLite exact released relation slots remain vacant across catalog reads" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root keeps the rejected SQLite statement" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            readOnly = "SELECT 1 WHERE false;"
+        forM_
+            [ ("CREATE TABLE t(k INT);", "TABLE", "main.t")
+            , ("CREATE TEMP TABLE t(k INT);", "TABLE", "temp.t")
+            , ("CREATE VIEW t AS SELECT 1 AS k;", "VIEW", "main.t")
+            , ("CREATE TEMP VIEW t AS SELECT 1 AS k;", "VIEW", "temp.t")
+            ]
+            $ \(setup, kind, slot) -> do
+                let d = "DROP " <> kind <> " " <> slot <> ";"
+                check [setup, d, readOnly, d] True
+                check [setup, d, readOnly, "DROP " <> kind <> " IF EXISTS " <> slot <> ";"] False
+                check [setup, "BEGIN;", d, "ROLLBACK;", readOnly, d] False
+                check [setup, "BEGIN;", d, "COMMIT;", readOnly, d] False
+                check [setup, d, "CREATE TABLE other(k INT);", d] False
+        check
+            ["CREATE TABLE t(k INT);", "DROP TABLE main.t;", readOnly, "ALTER TABLE main.t ADD COLUMN x INT;"]
+            True
+        check
+            [ "CREATE TEMP TABLE t(k INT, x INT);"
+            , "DROP TABLE temp.t;"
+            , readOnly
+            , "ALTER TABLE temp.t DROP COLUMN x;"
+            ]
+            True
+        check
+            [ "CREATE TABLE t(k INT);"
+            , "CREATE TEMP TABLE t(k INT);"
+            , "DROP TABLE main.t;"
+            , readOnly
+            , "ALTER TABLE temp.t ADD COLUMN x INT;"
+            ]
+            False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"
@@ -4474,7 +4513,8 @@ checks =
         check [tab, temp, dropTemp] addBare False
         check [tab, dropMain, tab] addMain False
         check [tab, "SAVEPOINT r;", dropMain, "ROLLBACK TO r;", "RELEASE r;"] addMain False
-        check [tab, dropMain, "SELECT 0;"] addMain False
+        check [tab, dropMain, "SELECT 0;"] addMain True
+        check [tab, dropMain, "CREATE TABLE unrelated(k INT);"] addMain False
     , testCase "table rename preserves its schema and generation" $ do
         let sql =
                 BSC.unlines
