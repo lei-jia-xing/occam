@@ -2518,6 +2518,31 @@ checks =
             check ["CREATE SCHEMA " <> internal <> ";"] True
             check ["CREATE OR REPLACE SCHEMA " <> internal <> ";"] True
             check ["CREATE SCHEMA IF NOT EXISTS " <> internal <> ";"] False
+    , testCase "DuckDB preserves bound type removal errors but does not make casts owners" $ do
+        let old = "CREATE TYPE m AS ENUM('a');"
+            column = "CREATE TABLE t(k m);"
+            check input rejected = do
+                let stmts = old : input ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root retains the rejected type mutation" rejected $
+                    has (StatementId (length input + 1)) (backwardSlice (StatementId (length stmts)) graph)
+        forM_
+            [ "DROP TYPE m;"
+            , "DROP TYPE IF EXISTS memory.main.m RESTRICT;"
+            , "CREATE OR REPLACE TYPE memory.main.m AS ENUM('b');"
+            ]
+            $ \mutation -> do
+                check [column, mutation] True
+                check ["CREATE TABLE t(k STRUCT(v m[]));", mutation] True
+                check ["CREATE TYPE n AS m;", mutation] True
+                check [column, "BEGIN;", "DROP TABLE t;", "ABORT;", mutation] True
+                check [column, "DROP TABLE t;", mutation] False
+                check ["CREATE TABLE t AS SELECT 'a'::m AS k;", mutation] False
+                check ["CREATE TABLE t(k m, x INT);", "ALTER TABLE t RENAME COLUMN x TO y;", mutation] False
+                check [column, "ALTER TABLE t ADD COLUMN x INT;", mutation] False
+        check [column, "DROP TYPE m CASCADE;"] False
+        check [column, "CREATE TYPE IF NOT EXISTS m AS ENUM('b');"] False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"
