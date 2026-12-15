@@ -56,7 +56,7 @@ import Occam.Core.Semantics (
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
  )
-import Occam.Core.Types (StatementId (..))
+import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
     domainTouchKeys,
     indexTouchKeys,
@@ -75,6 +75,7 @@ import Occam.Dependency.Query (
     domainStateAllDeps,
     domainStateDeps,
     duckDBHasBoundForeignKeyChild,
+    duckDBReleaseSurvivesCatalogChanges,
     foreignKeyParentKeys,
     mayDisambiguateGeneratedName,
     ownedReleaseDeps,
@@ -137,6 +138,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
+    ScanState,
     SequenceKey (..),
     SequenceState (..),
     SessionState (sessDefaultRelationSchema, sessForeignKeyChecks),
@@ -176,8 +178,8 @@ import Optics.Core ((%~), (&))
 {- | Apply a DROP operation to each object in source order. PostgreSQL
 checks a multi-target hierarchy drop atomically, not one subtree at a time.
 -}
-processDrop :: StatementId -> DropOp -> State Eval ()
-processDrop sid dropOp = do
+processDrop :: ScanState -> StatementId -> DropOp -> State Eval ()
+processDrop scan sid dropOp = do
     eval <- get
     let session = evalSession eval
         catalog = evalCatalog eval
@@ -211,7 +213,7 @@ processDrop sid dropOp = do
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP previously released relation")))
             | not (dropIfExists dropOp)
-            , any (alreadyReleasedDuckDBObject sid session catalog) objects ->
+            , any (alreadyReleasedDuckDBObject scan sid session catalog) objects ->
                 modify'
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP previously released DuckDB object"))
@@ -242,11 +244,11 @@ alreadyReleasedRelation sid session catalog (DropRelation ref _) =
     relationSlotJustDropped sid session catalog ref
 alreadyReleasedRelation _ _ _ _ = False
 
--- Like relationSlotJustDropped, check only a vacant exact slot and
--- the immediately preceding statement. A bare name can fall through
--- to a namesake in another schema; long gaps need their own proof.
-alreadyReleasedDuckDBObject :: StatementId -> SessionState -> Catalog -> DropObject -> Bool
-alreadyReleasedDuckDBObject sid session catalog object
+-- A bare name can fall through to another schema. A vacant exact
+-- slot can use the same release proof as a missing DuckDB FK parent.
+alreadyReleasedDuckDBObject ::
+    ScanState -> StatementId -> SessionState -> Catalog -> DropObject -> Bool
+alreadyReleasedDuckDBObject scan sid session catalog object
     | sessDefaultRelationSchema session /= Just DuckDBMain = False
     | otherwise =
         case object of
@@ -270,7 +272,7 @@ alreadyReleasedDuckDBObject sid session catalog object
         vacant occupied owner =
             not occupied
                 && any
-                    (\released -> unStatementId released + 1 == unStatementId sid)
+                    (\released -> released < sid && duckDBReleaseSurvivesCatalogChanges scan released)
                     (ownedReleaseDeps session catalog owner)
         explicitEmbeddedSlot (Name parts) = case parts of
             [Ident "memory", _, _] -> True

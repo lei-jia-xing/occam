@@ -2543,7 +2543,7 @@ checks =
                 check [column, "ALTER TABLE t ADD COLUMN x INT;", mutation] False
         check [column, "DROP TYPE m CASCADE;"] False
         check [column, "CREATE TYPE IF NOT EXISTS m AS ENUM('b');"] False
-    , testCase "DuckDB explicitly repeated DROP checks the preceding release of its own slot" $ do
+    , testCase "DuckDB explicitly repeated DROP checks a current release of its own slot" $ do
         let check input rejected = do
                 let stmts = input ++ ["SELECT 42;"]
                 graph <- analyzeParsed DuckDB (BSC.unlines stmts)
@@ -2562,8 +2562,14 @@ checks =
         forM_ matrix $ \(setup, kind, slot) -> do
             let dropIt = "DROP " <> kind <> " " <> slot <> ";"
             check (setup ++ [dropIt, dropIt]) True
+            check (setup ++ [dropIt, "SELECT 1 WHERE false;", dropIt]) True
+            check
+                (setup ++ ["BEGIN;", dropIt, "SELECT 1 WHERE false;", "COMMIT;", "SELECT 2 WHERE false;", dropIt])
+                True
             check (setup ++ [dropIt, "DROP " <> kind <> " IF EXISTS " <> slot <> ";"]) False
             check (setup ++ ["BEGIN;", dropIt, "ABORT;", dropIt]) False
+            check (setup ++ [dropIt, "BEGIN;", "COMMIT;", dropIt]) False
+            check (setup ++ [dropIt, "CREATE TABLE unrelated(k INT);", dropIt]) False
         check
             [ "CREATE SEQUENCE z;"
             , "CREATE TEMP SEQUENCE z;"
