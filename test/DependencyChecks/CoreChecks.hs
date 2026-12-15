@@ -985,18 +985,24 @@ checks =
         check
             "SELECT x FROM (SELECT (+a) COLLATE NOCASE AS x,g FROM t INTERSECT SELECT 'A',0) ORDER BY x COLLATE \"BINARY\";"
             True
-        mixed <-
-            analyzeParsed
-                SQLite
-                ( BSC.unlines
-                    [ "CREATE TABLE t(k INT,a BLOB);"
-                    , "INSERT INTO t VALUES (1,1),(2,1.0);"
-                    , "UPDATE t SET rowid=20 WHERE k=1;"
-                    , "SELECT DISTINCT a COLLATE NOCASE AS x,(+a) COLLATE \"BINARY\" AS y FROM t ORDER BY x,y;"
-                    ]
-                )
-        assertBool "a wrapped binary projection does not disprove a chosen raw value" $
-            has (StatementId 3) (backwardSlice (StatementId 4) mixed)
+        check "SELECT DISTINCT +a COLLATE NOCASE AS x FROM t ORDER BY x COLLATE \"BINARY\";" True
+        check "SELECT ++a COLLATE NOCASE AS x FROM t ORDER BY x LIMIT 1;" True
+        check "SELECT +a COLLATE NOCASE AS x FROM t ORDER BY x COLLATE \"BINARY\" LIMIT 1;" False
+        check "SELECT +a COLLATE NOCASE AS x,COUNT(*) FROM t GROUP BY 1 ORDER BY x;" True
+        check "SELECT x FROM (SELECT +a COLLATE NOCASE AS x FROM t UNION SELECT NULL) ORDER BY x;" True
+        let mixed =
+                [ "CREATE TABLE t(k INT,a BLOB);"
+                , "INSERT INTO t VALUES (1,1),(2,1.0);"
+                , "UPDATE t SET rowid=20 WHERE k=1;"
+                ]
+        forM_
+            [ "SELECT DISTINCT a COLLATE NOCASE AS x,(+a) COLLATE \"BINARY\" AS y FROM t ORDER BY x,y;"
+            , "SELECT DISTINCT (+a) COLLATE NOCASE AS x,a COLLATE \"BINARY\" AS y FROM t ORDER BY x,y;"
+            ]
+            $ \query -> do
+                graph <- analyzeParsed SQLite (BSC.unlines (mixed ++ [query]))
+                assertBool "a binary sibling does not disprove a wrapped dynamically typed value" $
+                    has (StatementId 3) (backwardSlice (StatementId 4) graph)
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

@@ -55,6 +55,7 @@ import Occam.Frontend.Semantics.Expr (
     isBinaryTextCollation,
     isExpandingProjection,
     outerCollation,
+    rawValueCollation,
     rawValueColumnName,
  )
 import Occam.Frontend.Semantics.Pure (
@@ -115,7 +116,7 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
             Nothing -> columnName expr >>= bareName
         projectedSource = sourceColumn (rawValueColumnName (ctxDialect ctx))
         projection expr
-            | Just (L _ value, collation) <- outerCollation expr =
+            | Just (L _ value, collation) <- rawValueCollation (ctxDialect ctx) expr =
                 (,isBinaryTextCollation ctx collation) <$> projectedSource value
             | otherwise = (,True) <$> projectedSource expr
     inputs <- traverse (projection . locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)

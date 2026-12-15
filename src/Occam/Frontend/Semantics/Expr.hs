@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.Expr (
     hasInputOrderObservingCall,
     hasUnknownSQLiteKeyCollation,
     outerCollation,
+    rawValueCollation,
     rawValueColumnName,
     isBinaryTextCollation,
     exprTypeNames,
@@ -103,6 +104,14 @@ outerCollation (AST.ExprCollate value (L _ collation)) = Just (rawValue value, c
 outerCollation (AST.ExprParen (L _ inner)) = outerCollation inner
 outerCollation _ = Nothing
 
+{- | A written comparator on a projected value remains visible through
+SQLite's value-preserving unary plus. This is not a binding or affinity rule.
+-}
+rawValueCollation :: SQLDialect -> AST.Expr -> Maybe (Located AST.Expr, AST.Name)
+rawValueCollation SQLite (AST.ExprUnary AST.UnaryPositive (L _ inner)) = rawValueCollation SQLite inner
+rawValueCollation dialect (AST.ExprParen (L _ inner)) = rawValueCollation dialect inner
+rawValueCollation _ expr = outerCollation expr
+
 {- | Find the column supplying an unchanged projected value. SQLite
 unary plus leaves the value intact, but can change expression affinity.
 This does not prove a binding or comparison for the wrapped expression.
@@ -110,6 +119,7 @@ This does not prove a binding or comparison for the wrapped expression.
 rawValueColumnName :: SQLDialect -> AST.Expr -> Maybe AST.Name
 rawValueColumnName _ (AST.ExprColumn (L _ name)) = Just name
 rawValueColumnName dialect (AST.ExprParen (L _ inner)) = rawValueColumnName dialect inner
+rawValueColumnName dialect (AST.ExprCollate (L _ inner) _) = rawValueColumnName dialect inner
 rawValueColumnName SQLite (AST.ExprUnary AST.UnaryPositive (L _ inner)) = rawValueColumnName SQLite inner
 rawValueColumnName _ _ = Nothing
 
