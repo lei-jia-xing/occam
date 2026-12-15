@@ -850,7 +850,7 @@ checks =
                 ]
         mapM_ (uncurry sqlite) both
         mapM_ (uncurry duck) both
-    , testCase "SQLite positions and DuckDB unary-plus constants are distinct sort keys" $ do
+    , testCase "Known raw sort keys and positions preserve coverage through other expressions" $ do
         let check dialect key move query expected = do
                 let setup =
                         [ "CREATE TABLE t(" <> key <> "g INT,a TEXT,spare INT);"
@@ -878,6 +878,16 @@ checks =
         duck "SELECT a FROM t ORDER BY +1 LIMIT 1;" True
         duck "SELECT a FROM t ORDER BY ++1 LIMIT 1;" True
         duck "SELECT a FROM t ORDER BY +1,a COLLATE \"BINARY\" LIMIT 1;" False
+        let expressionKeys =
+                [ ("SELECT a FROM t ORDER BY LOWER(a) LIMIT 1;", True)
+                , ("SELECT a FROM t ORDER BY LOWER(a),a COLLATE \"BINARY\" LIMIT 1;", False)
+                , ("SELECT g,a FROM t ORDER BY ABS(g) LIMIT 1;", True)
+                , ("SELECT g,a FROM t ORDER BY ABS(g),g,a COLLATE \"BINARY\" LIMIT 1;", False)
+                ]
+        mapM_ (uncurry sqlite) expressionKeys
+        mapM_ (uncurry duck) expressionKeys
+        duck "SELECT DISTINCT ON (g) a FROM t ORDER BY LOWER(a);" True
+        duck "SELECT DISTINCT ON (g) a FROM t ORDER BY LOWER(a),a COLLATE \"BINARY\";" False
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

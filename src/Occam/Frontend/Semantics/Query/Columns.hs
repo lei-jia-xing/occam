@@ -21,7 +21,6 @@ import Control.Monad (
  )
 
 import Data.ByteString.Char8 qualified as BSC
-import Data.Char (isDigit)
 import Data.List (unsnoc)
 import Data.Maybe (
     fromMaybe,
@@ -51,7 +50,7 @@ import Occam.Frontend.Context (
     relationRef,
  )
 
-import Occam.Frontend.Lexer (LiteralKind (LitNumber, LitString))
+import Occam.Frontend.Lexer (LiteralKind (LitNumber))
 import Occam.Frontend.Semantics.Expr (isBinaryTextCollation, isExpandingProjection, outerCollation)
 import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
@@ -99,8 +98,8 @@ updateVisitorReads st excluded targetSpans isAll mode =
 
 {- | A simple sort can leave ties that differ in a projected column.
 Use the existing output names for aliases, and handle bare source keys
-and ordinals in a single-input SELECT. Other shapes keep their existing
-policy: this is not a proof that a sort is total.
+and ordinals in a single-input SELECT. A key with unknown coverage does
+not prove anything about the raw output or cancel another key's proof.
 -}
 simpleOrderLeavesPayload :: AnalysisContext -> AST.SelectCore -> [Located AST.Expr] -> Bool
 simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
@@ -118,23 +117,22 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
             | Just (L _ key, collation) <- outerCollation expr =
                 -- A coarser comparator does not cover the raw output,
                 -- including a key written as its projection position.
-                if isBinaryTextCollation ctx collation then coverKey key else [] <$ coverKey key
+                if isBinaryTextCollation ctx collation then coverKey key else []
             | otherwise = coverKey expr
         coverKey (AST.ExprParen (L _ inner)) = coverKey inner
         coverKey expr
             | Just pos <- simpleProjectionOrdinal (ctxDialect ctx) expr
             , pos <= toInteger (length slots) =
-                Just [pos]
-            | constantSortKey expr = Just []
+                [pos]
             -- Only an unqualified sort name can refer to an output
             -- alias. A qualified name goes straight to the source.
             | Just alias <- bareColumn expr
             , Just pos <- lookup alias outSlots =
-                Just [pos]
-            | otherwise = do
-                name <- sourceColumn expr
-                pure [pos | (pos, (input, _)) <- slots, input == name]
-    used <- Set.fromList . concat <$> traverse cover keys
+                [pos]
+            | Just name <- sourceColumn expr =
+                [pos | (pos, (input, _)) <- slots, input == name]
+            | otherwise = []
+        used = Set.fromList (concatMap cover keys)
     pure (any ((`Set.notMember` used) . fst) slots)
     where
         bareColumn expr
@@ -143,28 +141,6 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
         rawColumn (AST.ExprColumn (L _ name)) = Just name
         rawColumn (AST.ExprParen (L _ inner)) = rawColumn inner
         rawColumn _ = Nothing
-
-        -- SQLite admits these literal keys as constants, not positions.
-        -- DuckDB rejects bare non-integer literals by default. A cast
-        -- of syntactic NULL is a constant expression in both dialects.
-        constantSortKey AST.ExprNull = ctxDialect ctx == SQLite
-        constantSortKey (AST.ExprLiteral (AST.Literal LitString _)) = ctxDialect ctx == SQLite
-        constantSortKey (AST.ExprLiteral (AST.Literal LitNumber raw)) =
-            ctxDialect ctx == SQLite
-                && BSC.take 2 raw `notElem` ["0x", "0X"]
-                && BSC.any (\c -> c == '.' || c == 'e' || c == 'E') raw
-        constantSortKey (AST.ExprUnary AST.UnaryPositive (L _ inner)) =
-            ctxDialect ctx == DuckDB && unsignedDecimal inner
-        constantSortKey (AST.ExprCast _ (L _ inner) _) = nullLiteral inner
-        constantSortKey _ = False
-        unsignedDecimal (AST.ExprParen (L _ inner)) = unsignedDecimal inner
-        unsignedDecimal (AST.ExprUnary AST.UnaryPositive (L _ inner)) = unsignedDecimal inner
-        unsignedDecimal (AST.ExprLiteral (AST.Literal LitNumber raw)) =
-            not (BSC.null raw) && BSC.all isDigit raw
-        unsignedDecimal _ = False
-        nullLiteral AST.ExprNull = True
-        nullLiteral (AST.ExprParen (L _ inner)) = nullLiteral inner
-        nullLiteral _ = False
 
 {- | A written positive projection position, not a folded constant.
 SQLite binds unary plus and positive hexadecimal integer spellings as
