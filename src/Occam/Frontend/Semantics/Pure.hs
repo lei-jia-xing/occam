@@ -17,6 +17,8 @@ module Occam.Frontend.Semantics.Pure (
     collectAstTypeNames,
     typeNameCoreRefs,
     declaredColumnStorageFeatures,
+    explicitDuckPeerFeatures,
+    outerWrittenCast,
     sqliteDeclaredTypeName,
     createViewPopulation,
     hasPostgreSQLPartialConflict,
@@ -149,6 +151,27 @@ sqliteDeclaredTypeName ty
             | asciiEqCI word "COLLATE" = withoutCollations rest
         withoutCollations (part : rest) = part : withoutCollations rest
         withoutCollations [] = []
+
+{- | The outer written cast, ignoring parentheses but never selecting a
+cast from a subexpression.
+-}
+outerWrittenCast :: AST.Expr -> Maybe (AST.CastStyle, AST.TypeName)
+outerWrittenCast (AST.ExprParen (L _ expr)) = outerWrittenCast expr
+outerWrittenCast (AST.ExprCast style _ (L _ ty)) = Just (style, ty)
+outerWrittenCast _ = Nothing
+
+{- | A known scalar DuckDB output can use an explicit cast to prove only
+its comparison-peer feature, not a storage mutation or a wider type
+environment.
+-}
+explicitDuckPeerFeatures :: AnalysisContext -> AST.Expr -> [Core.ColumnStorageFeature]
+explicitDuckPeerFeatures ctx expr =
+    [ Core.SortPeersCanDifferInResult
+    | ctxDialect ctx == DuckDB
+    , Just (style, ty) <- [outerWrittenCast expr]
+    , style `elem` [AST.CastDoubleColon, AST.CastFunction, AST.CastTryFunction]
+    , Core.SortPeersCanDifferInResult `elem` declaredColumnStorageFeatures ctx (Just ty)
+    ]
 
 -- | Classification of a table-valued function in @FROM@.
 data TableFunctionKind

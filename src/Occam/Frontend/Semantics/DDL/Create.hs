@@ -80,6 +80,7 @@ import Occam.Frontend.Semantics.Pure (
     declaredColumnStorageFeatures,
     decodeStringLiteral,
     dedupPreserve,
+    explicitDuckPeerFeatures,
     indexColumnIdent,
     sqliteDeclaredTypeName,
     typeNameCoreRefs,
@@ -260,11 +261,23 @@ columnDefinition ctx col =
             , Core.columnGenerated = generated
             , Core.columnValueInputs = valueInputs
             , Core.columnReferences = reverse refs
-            , Core.columnStorageFeatures = declaredColumnStorageFeatures ctx (locValue <$> AST.columnType col)
+            , Core.columnStorageFeatures = storageFeatures
             }
         , reverse cons
         )
     where
+        storageFeatures
+            | ctxDialect ctx == DuckDB
+            , Nothing <- AST.columnType col
+            , [expr] <- mapMaybe (generatedExpression . locValue) (AST.columnConstraints col) =
+                explicitDuckPeerFeatures ctx expr
+            | otherwise = declaredColumnStorageFeatures ctx (locValue <$> AST.columnType col)
+        generatedExpression = \case
+            AST.ColumnConstraintNamed _ inner -> generatedExpression inner
+            AST.ColumnConstraintOnConflict inner _ -> generatedExpression inner
+            AST.ColumnConstraintGenerated _ (L _ expr) -> Just expr
+            _ -> Nothing
+
         -- Only unqualified shorthands allocate. MySQL-family SERIAL
         -- owns a table counter, not a PostgreSQL sequence.
         typeDefault = case locValue <$> AST.columnType col of

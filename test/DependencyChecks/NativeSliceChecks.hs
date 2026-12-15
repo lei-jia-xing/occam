@@ -423,6 +423,30 @@ duckdbNativeSliceChecks =
                 "'-0.0'"
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t ORDER BY ALL LIMIT 1;"
+        , testCase "DuckDB generated outputs with explicit casts retain the chosen comparison peer" $
+            forM_
+                [ ("FLOAT", "AS (CAST(raw AS FLOAT))", "'0.0'", "'-0.0'")
+                , ("FLOAT", "GENERATED ALWAYS AS ((raw::FLOAT))", "'0.0'", "'-0.0'")
+                , ("INTERVAL", "AS (CAST(raw AS INTERVAL))", "INTERVAL '1 month'", "INTERVAL '30 days'")
+                ]
+                \(raw, generated, first, second) ->
+                    forM_
+                        [ ["SELECT CAST(a AS VARCHAR) FROM (SELECT DISTINCT a FROM t) v;"]
+                        , ["CREATE VIEW v AS SELECT a FROM t ORDER BY g,a LIMIT 1;", "SELECT CAST(a AS VARCHAR) FROM v;"]
+                        ]
+                        \queries -> do
+                            let setup =
+                                    [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,raw " <> raw <> ",a " <> generated <> ",spare INT);"
+                                    , "INSERT INTO t(k,g,raw,spare) VALUES(1,0," <> first <> ",0),(2,0," <> second <> ",0);"
+                                    ]
+                                move = "UPDATE t SET k=20 WHERE k=1;"
+                                input = setup ++ [move, "UPDATE t SET spare=42 WHERE k<0;"] ++ queries
+                            checkNativeSlice
+                                DuckDB
+                                input
+                                (BSC.unlines (setup ++ [move] ++ queries))
+                                [4]
+                                [(3, BSC.unlines (setup ++ queries))]
         , testCase "DuckDB CTAS with explicit casts retains the chosen comparison peer" $
             forM_
                 [ ("CAST(0 AS FLOAT)", "'0.0'", "'-0.0'")
