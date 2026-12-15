@@ -723,6 +723,14 @@ checks =
         check (left <> "EXCEPT SELECT 'x' COLLATE C") False
         check "SELECT 'a' AS x INTERSECT SELECT a COLLATE NOCASE FROM t" False
         check "SELECT 'a' AS x EXCEPT SELECT a COLLATE NOCASE FROM t" False
+        check ("(" <> left <> ") UNION (SELECT 'w')") True
+        check ("((" <> left <> ")) INTERSECT (SELECT 'A')") True
+        check ("(" <> left <> ") EXCEPT (SELECT 'x' COLLATE NOCASE)") True
+        check "FROM t SELECT a COLLATE NOCASE AS x UNION (SELECT 'w')" True
+        check "SELECT 'w' COLLATE C AS x UNION (FROM t SELECT a COLLATE NOCASE)" True
+        check ("(" <> left <> ") UNION ALL (SELECT 'w' COLLATE NOCASE)") False
+        check ("(" <> left <> ") INTERSECT (SELECT 'A' COLLATE C)") False
+        check ("(" <> left <> " ORDER BY a COLLATE \"BINARY\") UNION (SELECT 'w')") False
     , testCase "Parenthesized and constant sort keys can leave raw payload tied" $ do
         let check dialect key move query expected = do
                 let setup =
