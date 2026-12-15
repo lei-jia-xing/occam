@@ -1642,12 +1642,13 @@ checks =
                 assertEqual "do not discard the rejected statement" rejects $
                     has alteration (backwardSlice root graph)
         forM_
-            [("DROP COLUMN k", "DROP COLUMN a"), ("ALTER COLUMN k TYPE BIGINT", "ALTER COLUMN a TYPE BIGINT")] $ \(input, other) -> do
-            check [permanent, index, "BEGIN;", release] input True
-            check [permanent, index, "BEGIN;", release] other False
-            check [permanent, index, "BEGIN;", release, "COMMIT;"] input False
-            check [temporary, index, "BEGIN;", release, "COMMIT;"] input True
-            check [temporary, index, release, "CREATE OR REPLACE TEMP TABLE t(k INT,a INT,b INT);"] input False
+            [("DROP COLUMN k", "DROP COLUMN a"), ("ALTER COLUMN k TYPE BIGINT", "ALTER COLUMN a TYPE BIGINT")]
+            $ \(input, other) -> do
+                check [permanent, index, "BEGIN;", release] input True
+                check [permanent, index, "BEGIN;", release] other False
+                check [permanent, index, "BEGIN;", release, "COMMIT;"] input False
+                check [temporary, index, "BEGIN;", release, "COMMIT;"] input True
+                check [temporary, index, release, "CREATE OR REPLACE TEMP TABLE t(k INT,a INT,b INT);"] input False
         check [temporary, index, release, "ALTER TABLE t RENAME COLUMN k TO x;"] "DROP COLUMN x" True
         check
             [ temporary
@@ -2153,7 +2154,17 @@ checks =
         check [table, index, rows, move] True
         check [table, "CREATE INDEX ix ON t(a);", rows, move] False
         check [table, index, rows, dropIndex, move] False
+        check [table, index, rows, "BEGIN;", dropIndex, move] True
+        check [table, index, rows, "BEGIN;", dropIndex, "COMMIT;", move] False
+        check [table, index, rows, dropIndex, "BEGIN;", move] False
+        check [table, "CREATE INDEX ix ON t(a);", rows, "BEGIN;", dropIndex, move] False
         check ["CREATE TEMP TABLE t(id INT,a INT);", index, rows, dropIndex, move] True
+        pending <-
+            analyzeParsed DuckDB $
+                BSC.unlines
+                    [table, index, rows, "BEGIN;", dropIndex, move, "SELECT a FROM t LIMIT 1;"]
+        assertBool "retain both BEGIN and DROP for the selected physical move" $
+            all (\sid -> has (StatementId sid) (backwardSlice (StatementId 7) pending)) [4, 5, 6]
         graph <-
             analyzeParsed DuckDB $
                 BSC.unlines

@@ -83,6 +83,7 @@ import Occam.Dependency.Query (
     duckDBHasBoundForeignKeyChild,
     duckDBHasBoundStandaloneIndex,
     duckDBIndexReleaseDeps,
+    duckDBRetainedIndexDrops,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
     installConstraints,
@@ -427,17 +428,7 @@ duckColumnAlterFailure eval key changes
     where
         session = evalSession eval
         catalog = evalCatalog eval
-        -- TEMP can keep detached indexes of this generation across commit.
-        -- A persistent table needs a drop in the current transaction, not
-        -- one committed before it opened.
-        retainedIndexDrops owner
-            | relationKeyTemp key = drops
-            | evalTransactionActive eval
-            , Just opener <- evalTransactionBoundary eval =
-                Set.dropWhileAntitone (<= opener) drops
-            | otherwise = Set.empty
-            where
-                drops = duckDBIndexReleaseDeps session owner
+        retainedIndexDrops = duckDBRetainedIndexDrops eval key
         -- A recorded input proves column membership; an opaque index or
         -- a release of a different kind does not prove it.
         retainedIndexUses owner column

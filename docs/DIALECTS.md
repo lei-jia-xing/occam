@@ -444,6 +444,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   Do not infer this from an opaque index, physical column positions,
   a fresh table, or an earlier committed permanent drop. RENAME and
   changes to defaults or nullability do not use this retained-index rule.
+  For UPDATE, writing an input of an index dropped in the current
+  explicit transaction can still move rows on a persistent table.
+  Keep that transaction opener when replaying the move; otherwise
+  DROP would autocommit. An unrelated input does not imply a move.
   DuckDB also rejects a type change to a live generated column (even a
   constant) or a column read by a surviving generated expression. Use
   the current table's recorded inputs; do not treat a literal spelling

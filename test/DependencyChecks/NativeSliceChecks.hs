@@ -771,6 +771,53 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3, 4]
                         []
+        , testCase "DuckDB row moves can still use a persistent index dropped in this transaction" $ do
+            let table = "CREATE TABLE p(k INT PRIMARY KEY,l INT,n INT);"
+                rows = "INSERT INTO p VALUES(1,7,0),(2,8,0);"
+                release = "DROP INDEX ix;"
+                move = "UPDATE p SET l=9 WHERE k=1;"
+                terminal = "SELECT k FROM p LIMIT 1;"
+            forM_
+                ["CREATE INDEX ix ON p(l);", "CREATE UNIQUE INDEX ix ON p(l);", "CREATE INDEX ix ON p((l+n));"]
+                $ \index -> do
+                    let active = [table, index, rows, "BEGIN;", release, move, terminal]
+                    -- Without BEGIN the same UPDATE edits in place.
+                    let noBegin = BSC.unlines (take 3 active ++ drop 4 active)
+                    checkNativeSlice DuckDB active (BSC.unlines active) [] [(4, noBegin)]
+                    (retained, _) <- nativeSlice DuckDB active
+                    assertBool "retain BEGIN, DROP and UPDATE" $
+                        all (flip Set.member retained . StatementId) [4, 5, 6]
+                    forM_ [[release, "BEGIN;"], ["BEGIN;", release, "COMMIT;"]] $ \boundary -> do
+                        let committed = [table, index, rows] ++ boundary ++ [move, terminal]
+                        checkNativeSlice DuckDB committed (BSC.unlines committed) [length committed - 1] []
+                    let sorted = init active ++ ["SELECT k FROM p ORDER BY k LIMIT 1;"]
+                    checkNativeSlice DuckDB sorted (BSC.unlines sorted) [4, 5, 6] []
+            let parent =
+                    [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"
+                    , "CREATE INDEX ix ON p(l);"
+                    , "CREATE TABLE c(x INT REFERENCES p(k));"
+                    , "INSERT INTO p VALUES(1,7);"
+                    , "INSERT INTO c VALUES(1);"
+                    ]
+                update = "UPDATE p SET l=9;"
+                checkError = checkDuckDBError "still referenced by a foreign key"
+                rejected = parent ++ ["BEGIN;", release, "TRUNCATE c;", update, "SELECT l FROM p;"]
+                allowed =
+                    parent
+                        ++ [ "CREATE TABLE saved AS SELECT x FROM c;"
+                           , "DELETE FROM c;"
+                           , "BEGIN;"
+                           , release
+                           , update
+                           , "SELECT p.l,saved.x FROM p,saved;"
+                           ]
+            (kept, replay) <- nativeSlice DuckDB rejected
+            checkError (BSC.unlines rejected)
+            checkError (replay kept)
+            checkNativeSlice DuckDB allowed (BSC.unlines allowed) [] []
+            (keptAllowed, _) <- nativeSlice DuckDB allowed
+            assertBool "retain the necessary child release and the opener" $
+                all (flip Set.member keptAllowed . StatementId) [7, 8, 9]
         , testCase "DuckDB retains DROP COLUMN and TYPE errors for inputs of dropped indexes" $ do
             let permanent = "CREATE TABLE t(k INT,a INT,b INT,tail INT);"
                 temporary = "CREATE TEMP TABLE t(k INT,a INT,b INT,tail INT);"
