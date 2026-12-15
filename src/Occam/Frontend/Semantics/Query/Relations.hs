@@ -19,6 +19,7 @@ module Occam.Frontend.Semantics.Query.Relations (
     relationVisible,
     relationWholeRow,
     resolveAlias,
+    sourceColumnIdentifier,
     sourceFromName,
     tableFactorSource,
     tableWithJoinsSources,
@@ -40,6 +41,7 @@ import Data.Foldable as Foldable (
 import Data.List (inits, isSuffixOf)
 
 import Data.Maybe (
+    isJust,
     isNothing,
     listToMaybe,
     maybeToList,
@@ -58,6 +60,7 @@ import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.Context (
     AnalysisContext (..),
     IdentifierClass (..),
+    canonicalIdent,
     canonicalIdentText,
     nameParts,
  )
@@ -498,6 +501,17 @@ sourceFromName :: AnalysisContext -> ByteSpan -> AST.Name -> Maybe TableSource
 sourceFromName ctx sp name = do
     parts <- nameParts ctx IdentRelation name
     pure (TableSource name sp Nothing (map Core.identText parts) False)
+
+{- | Recognize a column of the caller's single named source. A qualifier
+must match that source; unqualified output-alias lookup is the caller's
+responsibility.
+-}
+sourceColumnIdentifier :: AnalysisContext -> TableSource -> AST.Name -> Maybe Core.Ident
+sourceColumnIdentifier ctx source (AST.Name parts) = case reverse parts of
+    L _ column : qualifiers
+        | null qualifiers || isJust (findSource ctx (AST.Name (reverse qualifiers)) [source]) ->
+            Just (canonicalIdent ctx IdentColumn column)
+    _ -> Nothing
 
 -- | Resolve a target name against physical factors, preferring aliases.
 findSource :: AnalysisContext -> AST.Name -> [TableSource] -> Maybe TableSource

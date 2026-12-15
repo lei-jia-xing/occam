@@ -104,7 +104,10 @@ simpleOrderLeavesPayload :: AnalysisContext -> AST.SelectCore -> [Located AST.Ex
 simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
     AST.FromClause [L _ source] <- AST.selectFrom sc
     guard (null (AST.tableRefJoins source) && isNothing (AST.selectGrouping sc) && not (null keys))
-    inputs <- traverse (bareColumn . locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
+    let sourceColumn expr = case tableFactorSource ctx source of
+            Just table -> rawColumn expr >>= sourceColumnIdentifier ctx table
+            Nothing -> bareColumn expr
+    inputs <- traverse (sourceColumn . locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
     outputs <- selectOutputColumns ctx sc
     guard (Set.size (Set.fromList outputs) == length outputs)
     let slots = zip [1 ..] (zip inputs outputs)
@@ -121,17 +124,23 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
             , pos <= toInteger (length slots) =
                 Just [pos]
             | constantSortKey expr = Just []
+            -- Only an unqualified sort name can refer to an output
+            -- alias. A qualified name goes straight to the source.
+            | Just alias <- bareColumn expr
+            , Just pos <- lookup alias outSlots =
+                Just [pos]
             | otherwise = do
-                name <- bareColumn expr
-                pure $ case lookup name outSlots of
-                    Just pos -> [pos]
-                    Nothing -> [pos | (pos, (input, _)) <- slots, input == name]
+                name <- sourceColumn expr
+                pure [pos | (pos, (input, _)) <- slots, input == name]
     used <- Set.fromList . concat <$> traverse cover keys
     pure (any ((`Set.notMember` used) . fst) slots)
     where
-        bareColumn (AST.ExprColumn (L _ (AST.Name [L _ name]))) = Just (canonicalIdent ctx IdentColumn name)
-        bareColumn (AST.ExprParen (L _ inner)) = bareColumn inner
-        bareColumn _ = Nothing
+        bareColumn expr
+            | Just (AST.Name [L _ name]) <- rawColumn expr = Just (canonicalIdent ctx IdentColumn name)
+            | otherwise = Nothing
+        rawColumn (AST.ExprColumn (L _ name)) = Just name
+        rawColumn (AST.ExprParen (L _ inner)) = rawColumn inner
+        rawColumn _ = Nothing
 
         -- SQLite admits these literal keys as constants, not positions.
         -- DuckDB rejects bare non-integer literals by default. A cast
