@@ -39,7 +39,7 @@ import Occam.Core.Schema (
     ColumnStorageFeature (..),
     Constraint (..),
     DomainDef (..),
-    ForeignKey (foreignKeyParent, foreignKeyParentColumns),
+    ForeignKey (foreignKeyChildColumns, foreignKeyParent, foreignKeyParentColumns),
     Ident (..),
     IndexDef (..),
     IndexRef (..),
@@ -718,8 +718,13 @@ processDefineTable sid definition =
                 [ ReadFact (foreignKeyParent foreignKey) ReadSchema (foreignKeyParentColumns foreignKey) False
                 | (foreignKey, Nothing) <- duckParents
                 ]
-            boundDuckParents = mapMaybe snd duckParents
-            rejectedForeignKey = any (duckDBForeignKeyCrossesNamespace key) boundDuckParents
+            boundDuckParents = mapMaybe (fmap fst . snd) duckParents
+            rejectedForeignKey =
+                listToMaybe
+                    [ detail
+                    | (foreignKey, Just parent) <- duckParents
+                    , Just detail <- [duckDBForeignKeyProblem catalog key parent foreignKey]
+                    ]
             deps =
                 tableDefinitionDeps session catalog key definition existing
                     `Set.union` droppedKeys
@@ -783,10 +788,8 @@ processDefineTable sid definition =
                 (Just barrier, _) -> addBarrier barrier eval3
                 (_, Just OnCommitNamespaceMismatch) -> checkOnCommit
                 (_, problem)
-                    | rejectedForeignKey ->
-                        addBarrier
-                            (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "DuckDB foreign key crosses table namespaces"))
-                            eval3
+                    | Just detail <- rejectedForeignKey ->
+                        addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just detail)) eval3
                     | tableIfNotExists definition && (isJust existing || not (Set.null occupant)) ->
                         let skipped = addDeps occupant (if checkBeforeSkip then eval3 else eval2)
                          in if any relImplicitRollback existing
@@ -812,14 +815,44 @@ processDefineTable sid definition =
                     | otherwise -> installTable
 
 -- Use the same resolved parent as dependency collection and installation.
-knownDuckDBForeignKeyParent :: Catalog -> [RelationKey] -> Maybe RelationKey
+knownDuckDBForeignKeyParent :: Catalog -> [RelationKey] -> Maybe (RelationKey, RelationState)
 knownDuckDBForeignKeyParent catalog [parent@(RelationKey _ (Name [_, _]))]
     | Just relation <- lookupRelation catalog parent
     , isJust (relDefinition relation)
     , relKind relation == TableRelation
     , Set.null (relCreationFallbacks relation) =
-        Just parent
+        Just (parent, relation)
 knownDuckDBForeignKeyParent _ _ = Nothing
+
+duckDBForeignKeyProblem ::
+    Catalog -> RelationKey -> (RelationKey, RelationState) -> ForeignKey -> Maybe Text
+duckDBForeignKeyProblem catalog child (parent, relation) foreignKey
+    | duckDBForeignKeyCrossesNamespace child parent =
+        Just "DuckDB foreign key crosses table namespaces"
+    -- A self-reference binds the incoming declaration, not the old
+    -- generation that happens to occupy this name before CREATE.
+    | child /= parent
+    , not (relOpaqueLike relation)
+    , not (any requiredKey constraints) =
+        Just "DuckDB foreign key has no matching declared parent key"
+    | otherwise = Nothing
+    where
+        constraints =
+            [ constraintValue state
+            | key <- Set.toList (relConstraints relation)
+            , Just state <- [Map.lookup key (catalogConstraints catalog)]
+            ]
+        columns = foreignKeyParentColumns foreignKey
+        arity = length (foreignKeyChildColumns foreignKey)
+        -- Without an explicit column list DuckDB uses only the primary
+        -- key. Explicit lists match a declared key in order. A standalone
+        -- unique index enforces local writes but is not a referenced key.
+        requiredKey (PrimaryKeyConstraint _ keyColumns)
+            | null columns = length keyColumns == arity
+            | otherwise = explicitKey keyColumns
+        requiredKey (UniqueConstraint _ keyColumns) = explicitKey keyColumns
+        requiredKey _ = False
+        explicitKey keyColumns = not (null columns) && length columns == arity && columns == keyColumns
 
 -- The native binder rejects a live parent table outside the child's
 -- namespace even when CREATE TABLE IF NOT EXISTS would skip the child.

@@ -2346,6 +2346,38 @@ checks =
             , "CREATE TEMP TABLE c(k INT REFERENCES temp.main.p(k));"
             ]
             $ \declaration -> check declaration False
+    , testCase "DuckDB foreign keys require a matching declared parent key" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "an unrelated query must retain the rejected CREATE" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+        check
+            [ "CREATE TABLE p(k INT);"
+            , "CREATE UNIQUE INDEX ix ON p(k);"
+            , "CREATE TABLE c(k INT REFERENCES p(k));"
+            ]
+            True
+        check
+            [ "CREATE TABLE p(k INT UNIQUE);"
+            , "CREATE TABLE c(k INT);"
+            , "CREATE TABLE IF NOT EXISTS c(k INT REFERENCES p);"
+            ]
+            True
+        check ["CREATE TABLE p(k INT UNIQUE);", "CREATE TABLE c(k INT REFERENCES p(k));"] False
+        check ["CREATE TABLE p(k INT PRIMARY KEY);", "CREATE TABLE c(k INT REFERENCES p);"] False
+        check
+            [ "CREATE TABLE p(a INT,b INT,PRIMARY KEY(a,b));"
+            , "CREATE TABLE c(a INT,b INT,FOREIGN KEY(a,b) REFERENCES p(b,a));"
+            ]
+            True
+        check
+            [ "CREATE TABLE p(a INT,b INT,PRIMARY KEY(a,b),UNIQUE(b,a));"
+            , "CREATE TABLE c(a INT,b INT,FOREIGN KEY(a,b) REFERENCES p(b,a));"
+            ]
+            False
+        check ["CREATE TABLE p(a INT PRIMARY KEY,b INT REFERENCES p(a));"] False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"
