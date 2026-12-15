@@ -849,6 +849,13 @@ checks =
         check "(SELECT g,a COLLATE NOCASE AS a FROM t) ORDER BY ALL LIMIT 1;" True
         check "(SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY ALL DESC) ORDER BY ALL LIMIT 1;" True
         check "(SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY ALL) ORDER BY 1,2 LIMIT 1;" True
+        check "(SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY ALL) ORDER BY 1 OFFSET 1;" True
+        check "(SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY 1) ORDER BY ALL LIMIT 1;" True
+        check "(SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY 1,2) ORDER BY g;" True
+        check "(SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY 1) ORDER BY 1,2;" True
+        check "((SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY ALL) ORDER BY 1) ORDER BY g;" True
+        check "(SELECT g,a FROM t ORDER BY ALL) ORDER BY 1 LIMIT 1;" False
+        check "(SELECT g,a FROM t ORDER BY 1) ORDER BY ALL LIMIT 1;" False
         check "(SELECT g,a COLLATE NOCASE AS a FROM t ORDER BY a,g) ORDER BY ALL LIMIT 1;" True
         check
             "(SELECT g,a COLLATE NOCASE AS a FROM t UNION ALL SELECT 9,'fixed' ORDER BY ALL) ORDER BY 1,2;"

@@ -22,7 +22,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     SortObservation (..),
     PeerSortKeys (..),
     simpleProjectionOrdinal,
-    unwrapResultOrderBody,
+    unwrapResultPeerOrder,
     updateVisitorReads,
 ) where
 
@@ -30,6 +30,7 @@ import Control.Monad (
     guard,
  )
 
+import Control.Applicative ((<|>))
 import Data.ByteString.Char8 qualified as BSC
 import Data.List (transpose, unsnoc)
 import Data.Map.Strict qualified as Map
@@ -363,13 +364,14 @@ ordinaryResultQueryTail query =
         && isNothing (AST.querySettings query)
         && isNothing (AST.queryFormat query)
 
--- For DuckDB, an unpaged inner sort and an outer sort on the
--- same output slots still leave the same peers. Bind bare names
--- through a unique direct output list. An inner qualified key must
--- repeat an explicitly projected qualified column of its own source.
-unwrapResultOrderBody ::
-    AnalysisContext -> PeerSortKeys -> Located AST.QueryBody -> Located AST.QueryBody
-unwrapResultOrderBody ctx outerOrder rootBody = unwrap rootBody
+-- For DuckDB, an unpaged sort on a subset of the same projected
+-- comparisons cannot split peers left by the stronger sort. Keep
+-- that stronger key set when observing the source. Bare names use
+-- a unique direct output list, and an inner qualified key must be
+-- an explicitly projected qualified column of its own source.
+unwrapResultPeerOrder ::
+    AnalysisContext -> PeerSortKeys -> Located AST.QueryBody -> (Located AST.QueryBody, PeerSortKeys)
+unwrapResultPeerOrder ctx rootOrder rootBody = unwrap rootOrder rootBody
     where
         positions width resolve = \case
             ExplicitPeerSortKeys keys -> do
@@ -422,9 +424,9 @@ unwrapResultOrderBody ctx outerOrder rootBody = unwrap rootBody
                 , isJust (sourceColumnIdentifier ctx table name)
                 , Just key <- [nameParts ctx IdentColumn name]
                 ]
-        samePeerKeys inner
-            | AllPeerSortKeys <- outerOrder, AllPeerSortKeys <- innerOrder = True
-            | otherwise = match [] || maybe False match namedSlots
+        refinedPeerKeys outerOrder inner
+            | AllPeerSortKeys <- outerOrder, AllPeerSortKeys <- innerOrder = Just outerOrder
+            | otherwise = match [] <|> (namedSlots >>= match)
             where
                 innerOrder = queryPeerSortKeys inner
                 width = fixedWidth (AST.queryBody inner)
@@ -437,14 +439,21 @@ unwrapResultOrderBody ctx outerOrder rootBody = unwrap rootBody
                                 name <- qualifiedName expr >>= nameParts ctx IdentColumn
                                 [pos] <- pure [slot | (key, slot) <- qualified, key == name]
                                 pure pos
-                     in case positions width normal outerOrder of
-                            Just outer -> positions width inside innerOrder == Just outer
-                            Nothing -> False
-        unwrap (L _ (AST.QueryBodyParen (L _ inner)))
-            | bareResultQueryTail inner
-                || (unpagedResultQueryTail inner && samePeerKeys inner) =
-                unwrap (AST.queryBody inner)
-        unwrap body = body
+                     in do
+                            outer <- positions width normal outerOrder
+                            nested <- positions width inside innerOrder
+                            if nested `Set.isSubsetOf` outer
+                                then Just outerOrder
+                                else
+                                    if outer `Set.isSubsetOf` nested
+                                        then Just innerOrder
+                                        else Nothing
+        unwrap order (L _ (AST.QueryBodyParen (L _ inner)))
+            | bareResultQueryTail inner = unwrap order (AST.queryBody inner)
+            | unpagedResultQueryTail inner
+            , Just refined <- refinedPeerKeys order inner =
+                unwrap refined (AST.queryBody inner)
+        unwrap order body = (body, order)
 
 data CompoundArmNames
     = SelectArmNames !(Maybe [Core.Ident])
