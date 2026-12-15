@@ -151,7 +151,7 @@ runAnalysisVisitor ::
 runAnalysisVisitor ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq stmt =
     let st =
             execState
-                (visitStatement stmt)
+                visitOutputStatement
                 (initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq)
      in st
             { vsRelations = reverse (vsRelations st)
@@ -162,6 +162,18 @@ runAnalysisVisitor ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq stmt =
             , vsTypeNames = reverse (vsTypeNames st)
             , vsUnmodeledRelationSpans = reverse (vsUnmodeledRelationSpans st)
             }
+    where
+        visitOutputStatement = do
+            visitStatement stmt
+            -- The standalone result exposes the sequence of sorted
+            -- peers even without a page. An internal sort is observed
+            -- only by its own page or an existing ordered consumer.
+            case stmt of
+                AST.StatementQuery (L _ q)
+                    | isJust (AST.queryOrderBy q)
+                    , null (AST.queryLimitExpressions q) ->
+                        recordRowOrderInputs ResultSequence ctx q
+                _ -> pure ()
 
 visitStatement :: AST.Statement -> VisitM ()
 visitStatement stmt = do
@@ -763,7 +775,10 @@ visitOrderObservingQuery ctx q = do
         $ recordRowChoiceInputs ctx q
 
 recordRowChoiceInputs :: AnalysisContext -> AST.Query -> VisitM ()
-recordRowChoiceInputs ctx q =
+recordRowChoiceInputs = recordRowOrderInputs RowSelection
+
+recordRowOrderInputs :: SortObservation -> AnalysisContext -> AST.Query -> VisitM ()
+recordRowOrderInputs observation ctx q =
     when observesOrder $
         recordScanOrderInputs $
             if isNothing (AST.queryOrderBy q)
@@ -778,9 +793,9 @@ recordRowChoiceInputs ctx q =
         -- The sort chooses from its FROM input. A projected EXISTS/IN
         -- subquery may only test membership, not its own scan order.
         orderedInputs = case locValue (AST.queryBody q) of
-            AST.QueryBodySelect sc -> maybeToList (simpleOrderPeerInput ctx sc orderExprs)
-            AST.QueryBodyFrom sc -> maybeToList (simpleOrderPeerInput ctx sc orderExprs)
-            _ -> orderedSetInputs ctx (AST.queryBody q) orderExprs
+            AST.QueryBodySelect sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderExprs)
+            AST.QueryBodyFrom sc -> maybeToList (simpleOrderPeerInput ctx observation sc orderExprs)
+            _ -> orderedSetInputs ctx observation (AST.queryBody q) orderExprs
 
 -- A page of identical literal rows observes cardinality, not row identity.
 -- QUALIFY, grouped output and predicates can also affect the row selection.
@@ -827,7 +842,7 @@ selectScanOrderInputs ctx query =
                     | dialect == DuckDB
                     , AST.SelectDistinctOn _ <- AST.selectQuantifier sc
                     , not (plainLiteralSelect sc) =
-                        if ordered then maybeToList (simpleOrderPeerInput ctx sc orderExprs) else [sp]
+                        if ordered then maybeToList (simpleOrderPeerInput ctx RowSelection sc orderExprs) else [sp]
                     | otherwise = []
                     where
                         outputs = map (locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
