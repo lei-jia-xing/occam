@@ -198,6 +198,23 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION ALL (SELECT 9,'fixed' ORDER BY 1 LIMIT 1) ORDER BY 1 LIMIT 1;"
+        , testCase "DuckDB set deduplication precedes a complete binary result order" $
+            checkTiedUnionPage
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT g,a FROM t UNION (SELECT 9,'fixed' COLLATE NOCASE ORDER BY 1 LIMIT 1) ORDER BY g,a COLLATE \"C\" LIMIT 1;"
+        , testCase "DuckDB complete inner binary order fixes a collated set representative" $
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE noise(x INT);"
+                , "CREATE TABLE t(k INT PRIMARY KEY,a TEXT);"
+                , "INSERT INTO t VALUES(1,'a'),(2,'A'),(3,'z');"
+                , "UPDATE t SET k=20 WHERE k=1;"
+                , "(SELECT a COLLATE NOCASE AS x FROM t ORDER BY a COLLATE \"C\") UNION (SELECT 'w') ORDER BY x COLLATE \"C\";"
+                ]
+                "SELECT x FROM (VALUES ('A'),('w'),('z')) v(x) ORDER BY x;"
+                [1, 4]
+                []
         , testCase "DuckDB ordered pagination keeps a correlated scalar payload" $
             checkTiedScalarSubqueryPage DuckDB "UPDATE t SET k=20 WHERE k=1;"
         , testCase "DuckDB pagination preserves a computed value from tied rows" $
