@@ -2104,7 +2104,7 @@ checks =
         checkType "FLOAT" "PIVOT t ON g IN (0) USING COUNT(*) GROUP BY a;" True False
         checkType "FLOAT" "PIVOT t ON g USING COUNT(*) GROUP BY p;" False False
         checkType "FLOAT" "PIVOT t ON a USING COUNT(*) GROUP BY p;" False False
-    , testCase "DuckDB MODE observes physical order when frequencies can tie" $ do
+    , testCase "DuckDB MODE and APPROX_QUANTILE can observe physical input order" $ do
         let setup =
                 [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,p INT,a INT,spare INT);"
                 , "INSERT INTO t VALUES(1,0,0,10,0),(2,0,0,20,0),(3,1,1,30,0);"
@@ -2137,6 +2137,27 @@ checks =
             ]
             True
         check ["CREATE VIEW v AS SELECT MODE(a) AS n FROM t;", "SELECT COUNT(*) FROM v;"] False
+        forM_
+            [ "SELECT APPROX_QUANTILE(a,0.5) FROM t;"
+            , "SELECT APPROX_QUANTILE(a,0.5) OVER () FROM t;"
+            , "SELECT APPROX_QUANTILE(a,0.5) OVER (ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) FROM t;"
+            , "PIVOT t ON g USING APPROX_QUANTILE(a,0.5) GROUP BY p;"
+            ]
+            \query -> check [query] True
+        forM_
+            [ "SELECT APPROX_QUANTILE(7,CAST(0.5 AS FLOAT)),COUNT(a) FROM t;"
+            , "SELECT APPROX_QUANTILE(a,0.5) OVER (ROWS CURRENT ROW) FROM t;"
+            , "SELECT APPROX_QUANTILE(a,0.5) OVER w FROM t WINDOW w AS (ROWS CURRENT ROW);"
+            ]
+            \query -> check [query] False
+        check
+            [ "CREATE VIEW v AS SELECT APPROX_QUANTILE(a,0.5) AS n FROM t HAVING n>15;"
+            , "SELECT COUNT(*) FROM v;"
+            ]
+            True
+        check
+            ["CREATE VIEW v AS SELECT APPROX_QUANTILE(a,0.5) AS n FROM t;", "SELECT COUNT(*) FROM v;"]
+            False
     , testCase "Scan-order reads follow only the CTE bodies bound at the source" $ do
         let setup =
                 [ "CREATE TABLE l(k INT PRIMARY KEY,ts INT);"

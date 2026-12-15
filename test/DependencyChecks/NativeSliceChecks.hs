@@ -460,6 +460,29 @@ duckdbNativeSliceChecks =
                         (BSC.unlines (setup ++ [move] ++ queries))
                         [4]
                         [(3, BSC.unlines (setup ++ queries))]
+        , testCase "DuckDB approximate quantiles observe the input order of distinct values" $
+            forM_
+                [ ["SELECT APPROX_QUANTILE(a,0.503) AS q FROM t;"]
+                , ["SELECT APPROX_QUANTILE(a,0.503) OVER () AS q FROM t ORDER BY q;"]
+                , ["PIVOT t ON g USING APPROX_QUANTILE(a,0.503) GROUP BY p;"]
+                ,
+                    [ "CREATE VIEW v AS SELECT APPROX_QUANTILE(a,0.503) AS n FROM t HAVING n<515.0;"
+                    , "SELECT COUNT(*) AS q FROM v;"
+                    ]
+                ]
+                \queries -> do
+                    let setup =
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,p INT,a DOUBLE,spare INT);"
+                            , "INSERT INTO t SELECT i,0,0,i::DOUBLE+1.0,0 FROM range(1,1022) AS r(i);"
+                            ]
+                        move = "UPDATE t SET k=k+2042 WHERE k<=510;"
+                        input = setup ++ [move, "UPDATE t SET spare=42 WHERE k<0;"] ++ queries
+                    checkNativeSlice
+                        DuckDB
+                        input
+                        (BSC.unlines (setup ++ [move] ++ queries))
+                        [4]
+                        [(3, BSC.unlines (setup ++ queries))]
         , testCase "DuckDB ties in MODE observe physical input order" $
             forM_
                 [ ["SELECT MODE(a) FILTER (WHERE g=0) AS answer FROM t;"]
