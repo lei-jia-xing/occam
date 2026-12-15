@@ -35,6 +35,7 @@ import Occam.Core.Schema (
     AlterTable (..),
     AlterTypeAction (..),
     AlterTypeDef (..),
+    ColumnAddition (..),
     ColumnAlteration (..),
     ColumnDef (..),
     ColumnStorageFeature (SortPeersCanDifferInResult),
@@ -154,7 +155,7 @@ introducedForeignKeysOf :: AlterChange -> [ForeignKey]
 introducedForeignKeysOf change =
     case change of
         AddConstraint (ForeignKeyConstraint foreignKey) -> [foreignKey]
-        AddColumn column constraints _ ->
+        AddColumn (ColumnAddition column constraints _ _) ->
             [foreignKey | ForeignKeyConstraint foreignKey <- constraints]
                 ++ columnReferences column
         _ -> []
@@ -247,6 +248,15 @@ processAlterTable sid alter = do
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "cannot add or drop columns on a view"))
                     )
+            | Just col <- duplicateColumnAddition session catalog key changes ->
+                modify'
+                    ( addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownAlterBarrier
+                            (Just ("ADD COLUMN " <> identText col <> " already exists"))
+                        )
+                    )
             | otherwise -> do
                 modify'
                     (addDeps (relationTargetDeps session catalog key (alterTableTarget alter)))
@@ -261,6 +271,20 @@ processAlterTable sid alter = do
         cascades (DropColumn _ cascade) = cascade
         cascades (DropConstraint _ mode _) = mode == DropCascade
         cascades _ = False
+
+-- A known duplicate in a single unconditional ADD must not disappear
+-- when slicing to an unrelated later result. Do not recreate its metadata.
+-- Compound ALTER and IF NOT EXISTS have other ordering/validation rules.
+duplicateColumnAddition :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Ident
+duplicateColumnAddition session catalog key [AddColumn addition]
+    | elem (sessDefaultRelationSchema session) [Just SQLiteMain, Just DuckDBMain, Just PostgreSQLPublic]
+    , not (columnAdditionIfNotExists addition)
+    , Just relation <- lookupRelation catalog key
+    , Just _ <- relDefinition relation
+    , let col = columnName (columnAdditionDefinition addition)
+    , Set.member col (relColumns relation) =
+        Just col
+duplicateColumnAddition _ _ _ _ = Nothing
 
 -- Installing NOT VALID skips old rows, not type/operator checks or
 -- enforcement on later writes. Only a standalone validation of a
@@ -471,8 +495,9 @@ uncertainInheritedColumnChange ::
     AlterChange ->
     Bool
 uncertainInheritedColumnChange session catalog key relation only descendants = \case
-    AddColumn col _ _
-        | only -> Set.notMember (columnName col) (relColumns relation) && hasChildren
+    AddColumn addition
+        | only ->
+            Set.notMember (columnName (columnAdditionDefinition addition)) (relColumns relation) && hasChildren
     DropColumn col _
         | only -> hasPartitions
         | otherwise ->
@@ -579,7 +604,7 @@ needsIndexRelease = \case
     AlterColumn _ _ _ _ ChangeColumnNullability -> True
     AddConstraint (PrimaryKeyConstraint {}) -> True
     AddConstraint (UniqueConstraint {}) -> True
-    AddColumn column _ _ -> columnNotNull column
+    AddColumn addition -> columnNotNull (columnAdditionDefinition addition)
     _ -> False
 
 -- | Process @ALTER TABLE ... ATTACH PARTITION@.
@@ -690,8 +715,8 @@ applyAlterChange ::
     (Catalog, RelationState)
 applyAlterChange session sid key current change =
     case change of
-        AddColumn column constraints alias ->
-            applyAddColumn session sid key current column constraints alias
+        AddColumn addition ->
+            applyAddColumn session sid key current addition
         DropColumn column cascade ->
             applyDropColumn session key current column cascade
         AddConstraint constraint ->
@@ -713,11 +738,9 @@ applyAddColumn ::
     StatementId ->
     RelationKey ->
     (Catalog, RelationState) ->
-    ColumnDef ->
-    [Constraint] ->
-    Maybe Name ->
+    ColumnAddition ->
     (Catalog, RelationState)
-applyAddColumn session sid key (catalog, relation) column constraints alias =
+applyAddColumn session sid key (catalog, relation) (ColumnAddition column constraints alias _) =
     let allConstraints =
             constraints
                 ++ [ForeignKeyConstraint foreignKey | foreignKey <- columnReferences column]

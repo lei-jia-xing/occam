@@ -1379,6 +1379,45 @@ checks =
         check "'q,main'" "memory.fx" True
         check "'q,main'" "fx" False
         check "'memory.q,memory.main'" "memory.fx" False
+    , testCase "SQLite, DuckDB and PostgreSQL preserve a known duplicate ADD COLUMN error" $ do
+        let check dialect setup alter throws = do
+                let script = setup ++ [alter, "SELECT 42;"]
+                    root = StatementId (length script)
+                    addition = StatementId (length script - 1)
+                graph <- analyzeParsed dialect (BSC.unlines script)
+                assertEqual (show (dialect, setup, alter)) throws (graphHasGlobalBarrier graph)
+                when throws $
+                    assertBool "the native failure remains before the unrelated result" $
+                        has addition (backwardSlice root graph)
+            mainTable = "CREATE TABLE t(k INT);"
+            temps = [mainTable, "CREATE TEMP TABLE t(p INT);"]
+        forM_ [SQLite, DuckDB, PostgreSQL] $ \dialect -> do
+            check dialect [mainTable] "ALTER TABLE t ADD COLUMN k FLOAT;" True
+            check dialect ["CREATE TABLE t(\"K\" INT);"] "ALTER TABLE t ADD COLUMN \"K\" FLOAT;" True
+            check dialect [mainTable] "ALTER TABLE t ADD COLUMN \"K\" FLOAT;" (dialect /= PostgreSQL)
+            check dialect [mainTable] "ALTER TABLE t ADD COLUMN z FLOAT;" False
+            check dialect temps "ALTER TABLE t ADD COLUMN k FLOAT;" False
+            check
+                dialect
+                ["CREATE TABLE t(p INT);", "CREATE TEMP TABLE t(k INT);"]
+                "ALTER TABLE t ADD COLUMN k FLOAT;"
+                True
+            check
+                dialect
+                ["CREATE TABLE t(k INT,p INT);", "ALTER TABLE t DROP COLUMN k;"]
+                "ALTER TABLE t ADD COLUMN k FLOAT;"
+                False
+            check
+                dialect
+                ["CREATE TABLE t(k INT,p INT);", "BEGIN;", "ALTER TABLE t DROP COLUMN k;", "ROLLBACK;"]
+                "ALTER TABLE t ADD COLUMN k FLOAT;"
+                True
+        check SQLite temps "ALTER TABLE main.t ADD COLUMN k FLOAT;" True
+        check DuckDB temps "ALTER TABLE main.t ADD COLUMN k FLOAT;" False
+        check DuckDB temps "ALTER TABLE memory.main.t ADD COLUMN k FLOAT;" True
+        check PostgreSQL temps "ALTER TABLE public.t ADD COLUMN k FLOAT;" True
+        forM_ [DuckDB, PostgreSQL] $ \dialect ->
+            check dialect [mainTable] "ALTER TABLE t ADD COLUMN IF NOT EXISTS k FLOAT;" False
     , testCase "DuckDB ADD COLUMN picks comparison peers from a bound alias at the actual table" $ do
         let check declarations create table written query expect = do
                 let setup =

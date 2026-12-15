@@ -420,6 +420,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   trigger names owned by the replaced table, just like DROP TABLE.
   A prior snapshot or trigger write can keep the old definition, so a
   later reuse of the same slot must retain the replacement.
+- **Duplicate column additions**: SQLite, DuckDB and PostgreSQL reject a
+  single unconditional ADD COLUMN when the actually bound table already
+  has that column. Keep the error and do not install a new definition.
+  Matching uses each dialect's name folding and temporary-table scope.
+  Conditional and compound ADD do not use this error proof.
 - **Column-list ALTER on views**: SQLite, DuckDB, and PostgreSQL reject ADD COLUMN and DROP COLUMN on a known ordinary view; PostgreSQL rejects them on materialized views as well. Keep the failure before attempting any subcommand. This does not prohibit the view rename or metadata operations that the engine allows.
 - **Index owner kind**: SQLite, DuckDB, and PostgreSQL reject index creation on a known ordinary view, even if an IF NOT EXISTS index already has that name. Keep that error without installing an index in the catalog. PostgreSQL materialized views can own indexes.
 - **SQLite conditional indexes**: CREATE INDEX IF NOT EXISTS checks the

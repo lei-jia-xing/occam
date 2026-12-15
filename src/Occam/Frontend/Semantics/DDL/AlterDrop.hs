@@ -383,7 +383,13 @@ alterChange ctx visitor table actionSpan action =
                           alias
                             | ifNotExists = Nothing
                             | otherwise = (locValue <$> AST.columnType cdef) >>= alterStoragePeerAlias ctx
-                       in Core.AddColumn col cons alias
+                       in Core.AddColumn
+                            Core.ColumnAddition
+                                { Core.columnAdditionDefinition = col
+                                , Core.columnAdditionConstraints = cons
+                                , Core.columnAdditionAlias = alias
+                                , Core.columnAdditionIfNotExists = ifNotExists
+                                }
                     | L _ cdef <- cols
                     ]
                 ops = concatMap (columnDefinitionTypeRefs ctx table . locValue) cols
