@@ -691,7 +691,14 @@ checks =
         check ["SELECT g,COUNT(a) FROM t x GROUP BY x.g ORDER BY g;"] False
         check ["SELECT g,a,COUNT(*) FROM t GROUP BY g,a ORDER BY g,a;"] False
         check ["SELECT g AS x,COUNT(a) FROM t GROUP BY x ORDER BY x;"] False
-        check ["SELECT g,COUNT(*) AS n FROM t GROUP BY g HAVING n>1 ORDER BY g;"] False
+        check ["SELECT g,COUNT(*) AS n FROM t GROUP BY g HAVING a='aa' ORDER BY g;"] True
+        check ["SELECT g,COUNT(*) AS a FROM t GROUP BY g HAVING t.a='aa' ORDER BY g;"] True
+        check ["SELECT g,COUNT(*) AS n FROM t GROUP BY g HAVING n>1 AND a='aa' ORDER BY g;"] True
+        -- Without binding, a bare HAVING name might be an input that
+        -- shadows the output alias. The aggregate spelling is definitive.
+        check ["SELECT g,COUNT(*) AS n FROM t GROUP BY g HAVING n>1 ORDER BY g;"] True
+        check ["SELECT g,COUNT(*) AS n FROM t GROUP BY g HAVING COUNT(*)>1 ORDER BY g;"] False
+        check ["SELECT g,COUNT(*) AS n FROM t GROUP BY g HAVING t.g=0 ORDER BY g;"] False
         check ["SELECT g,MIN(a) FROM t GROUP BY 1 ORDER BY g;"] False
     , testCase "SQLite collated compound operations can select a different raw spelling" $ do
         let setup =
