@@ -723,6 +723,36 @@ checks =
         check (left <> "EXCEPT SELECT 'x' COLLATE C") False
         check "SELECT 'a' AS x INTERSECT SELECT a COLLATE NOCASE FROM t" False
         check "SELECT 'a' AS x EXCEPT SELECT a COLLATE NOCASE FROM t" False
+    , testCase "Parenthesized and constant sort keys can leave raw payload tied" $ do
+        let check dialect key move query expected = do
+                let setup =
+                        [ "CREATE TABLE t(" <> key <> "g INT,a TEXT,spare INT);"
+                        , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0),(3,1,'z',0);"
+                        , move
+                        , "UPDATE t SET spare=42 WHERE g<0;"
+                        ]
+                graph <- analyzeParsed dialect (BSC.unlines (setup ++ [query]))
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (show (dialect, query)) expected (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+            sqlite = check SQLite "k INT," "UPDATE t SET rowid=20 WHERE k=1;"
+            duck = check DuckDB "k INT PRIMARY KEY," "UPDATE t SET k=20 WHERE k=1;"
+            both =
+                [ ("SELECT g,a FROM t ORDER BY (1) LIMIT 1;", True)
+                , ("SELECT g,a FROM t ORDER BY (g) LIMIT 1;", True)
+                , ("SELECT a FROM t ORDER BY (a) COLLATE NOCASE LIMIT 1;", True)
+                , ("SELECT a FROM t ORDER BY (1) COLLATE NOCASE LIMIT 1;", True)
+                , ("SELECT a FROM t ORDER BY (1) COLLATE \"BINARY\" LIMIT 1;", False)
+                , ("SELECT a FROM t ORDER BY CAST(NULL AS VARCHAR) LIMIT 1;", True)
+                , ("SELECT a FROM t ORDER BY CAST(NULL AS VARCHAR),a LIMIT 1;", False)
+                ]
+        mapM_ (uncurry sqlite) both
+        mapM_ (uncurry duck) both
+        sqlite "SELECT a FROM t ORDER BY (NULL) LIMIT 1;" True
+        sqlite "SELECT a FROM t ORDER BY '1' LIMIT 1;" True
+        sqlite "SELECT a FROM t ORDER BY (1.0) LIMIT 1;" True
+        sqlite "SELECT a FROM t ORDER BY NULL,a LIMIT 1;" False
     , testCase "SQLite INSERT SELECT can observe the delivered source order" $ do
         let setup =
                 [ "CREATE TABLE t(a INT,spare INT);"

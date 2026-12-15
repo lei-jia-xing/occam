@@ -49,7 +49,7 @@ import Occam.Frontend.Context (
     relationRef,
  )
 
-import Occam.Frontend.Lexer (LiteralKind (LitNumber))
+import Occam.Frontend.Lexer (LiteralKind (LitNumber, LitString))
 import Occam.Frontend.Semantics.Expr (isBinaryTextCollation, isExpandingProjection, outerCollation)
 import Occam.Frontend.Semantics.Pure (
     dedupPreserve,
@@ -110,14 +110,17 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
     let slots = zip [1 ..] (zip inputs outputs)
         outSlots = [(output, pos) | (pos, (_, output)) <- slots]
         cover (L _ expr)
-            | Just (input@(L _ bare), collation) <- outerCollation expr
-            , Just _ <- bareColumn bare =
-                -- A coarser comparator does not cover the raw output
-                -- value, even when computed from the same column.
-                if isBinaryTextCollation ctx collation then cover input else Just []
+            | Just (L _ key, collation) <- outerCollation expr =
+                -- A coarser comparator does not cover the raw output,
+                -- including a key written as its projection position.
+                if isBinaryTextCollation ctx collation then coverKey key else [] <$ coverKey key
+            | otherwise = coverKey expr
+        coverKey (AST.ExprParen (L _ inner)) = coverKey inner
+        coverKey expr
             | Just pos <- simpleProjectionOrdinal expr
             , pos <= toInteger (length slots) =
                 Just [pos]
+            | constantSortKey expr = Just []
             | otherwise = do
                 name <- bareColumn expr
                 pure $ case lookup name outSlots of
@@ -127,7 +130,21 @@ simpleOrderLeavesPayload ctx sc keys = fromMaybe False $ do
     pure (any ((`Set.notMember` used) . fst) slots)
     where
         bareColumn (AST.ExprColumn (L _ (AST.Name [L _ name]))) = Just (canonicalIdent ctx IdentColumn name)
+        bareColumn (AST.ExprParen (L _ inner)) = bareColumn inner
         bareColumn _ = Nothing
+
+        -- SQLite admits these literal keys as constants, not positions.
+        -- DuckDB rejects bare non-integer literals by default. A cast
+        -- of syntactic NULL is a constant expression in both dialects.
+        constantSortKey AST.ExprNull = ctxDialect ctx == SQLite
+        constantSortKey (AST.ExprLiteral (AST.Literal LitString _)) = ctxDialect ctx == SQLite
+        constantSortKey (AST.ExprLiteral (AST.Literal LitNumber raw)) =
+            ctxDialect ctx == SQLite && BSC.elem '.' raw
+        constantSortKey (AST.ExprCast _ (L _ inner) _) = nullLiteral inner
+        constantSortKey _ = False
+        nullLiteral AST.ExprNull = True
+        nullLiteral (AST.ExprParen (L _ inner)) = nullLiteral inner
+        nullLiteral _ = False
 
 -- | Parse just an integer projection position, not a general constant expression.
 simpleProjectionOrdinal :: AST.Expr -> Maybe Integer
