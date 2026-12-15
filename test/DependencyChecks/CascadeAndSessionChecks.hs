@@ -599,6 +599,43 @@ checks =
                 check "(j) WHERE k>0" renamed True
             )
             [False, True]
+    , testCase "SQLite column drops retain releases of direct named view references" $ do
+        let mainTable =
+                [ "CREATE TABLE main.t(a INT,b INT);"
+                , "INSERT INTO main.t VALUES(1,2);"
+                ]
+            shadow =
+                [ "CREATE TEMP TABLE t(a INT,b INT);"
+                , "INSERT INTO temp.t VALUES(9,8);"
+                ]
+            check prefix view output target expected = do
+                let beforeDrop =
+                        prefix
+                            ++ [ "CREATE TABLE result(q INT);"
+                               , view
+                               , "INSERT INTO result SELECT " <> output <> " FROM v;"
+                               ]
+                    script =
+                        beforeDrop
+                            ++ [ "DROP VIEW v;"
+                               , "ALTER TABLE " <> target <> " DROP COLUMN b;"
+                               , "SELECT src.*,result.q FROM " <> target <> " AS src,result;"
+                               ]
+                graph <- analyze SQLite (BSC.unlines script)
+                let kept = backwardSliceFast (length script) graph
+                assertEqual (show (view, target, kept)) expected (IntSet.member (length beforeDrop + 1) kept)
+            main = check mainTable
+            withShadow = check (mainTable ++ shadow)
+        main "CREATE VIEW v AS SELECT b AS q FROM t;" "q" "main.t" True
+        main "CREATE VIEW v AS SELECT a AS q FROM t WHERE b>0;" "q" "main.t" True
+        main "CREATE VIEW v AS SELECT a AS q FROM t;" "q" "main.t" False
+        main "CREATE VIEW v AS SELECT COUNT(*) AS q FROM t;" "q" "main.t" False
+        main "CREATE VIEW v AS SELECT * FROM t;" "a" "main.t" False
+        main "CREATE VIEW v AS WITH t(b) AS (VALUES(11)) SELECT b AS q FROM t;" "q" "main.t" False
+        withShadow "CREATE VIEW v AS SELECT b AS q FROM t;" "q" "main.t" True
+        withShadow "CREATE TEMP VIEW v AS SELECT b AS q FROM main.t;" "q" "main.t" True
+        withShadow "CREATE TEMP VIEW v AS SELECT b AS q FROM t;" "q" "main.t" False
+        withShadow "CREATE TEMP VIEW v AS SELECT b AS q FROM t;" "q" "temp.t" True
     , testCase "DuckDB schema changes retain index releases on their own table" $ do
         let check unique key alteration target expected = do
                 graph <-

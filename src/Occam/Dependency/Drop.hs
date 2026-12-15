@@ -7,7 +7,7 @@ module Occam.Dependency.Drop (
     markViewSourceRelease,
     dropOne,
     recordDroppedForeignKeys,
-    recordDroppedBoundViewBindings,
+    recordDroppedViewBindings,
     recordViewTypeReleases,
     removeRelationCascade,
     detachRelationTypes,
@@ -323,7 +323,7 @@ dropOne sid mode object = do
         DropStatistics name -> dropStatistics name
         DropSchema name -> dropSchema sid mode name
     modify' (finishRemovedRelations sid mode (evalCatalog before))
-    modify' (recordDroppedBoundViewBindings sid (evalCatalog before))
+    modify' (recordDroppedViewBindings sid (evalCatalog before))
     case mode of
         DropCascade -> modify' (recordDroppedForeignKeys sid (evalCatalog before))
         DropRestrict -> pure ()
@@ -413,13 +413,16 @@ hasSupport catalog columns owner
                 indexStateShape index == OpaqueIndex || Set.fromList (indexStateColumns index) == columns
             | otherwise = False
 
-{- | Record binding releases for views removed by DROP or ALTER CASCADE.
-Resolve the old definition in the pre-change catalog, but annotate only
-surviving sources.
+{- | Record releases made by removing a view. Resolve its old
+definition in the pre-change catalog, but annotate only surviving
+sources. SQLite revalidates direct view references on a column drop;
+it does not need a whole-relation binding release.
 -}
-recordDroppedBoundViewBindings :: StatementId -> Catalog -> Eval -> Eval
-recordDroppedBoundViewBindings sid before eval
-    | not (viewSourcesBound session ViewRelation) || Map.size previous <= Map.size remaining = eval
+recordDroppedViewBindings :: StatementId -> Catalog -> Eval -> Eval
+recordDroppedViewBindings sid before eval
+    | not (sqliteColumns || viewSourcesBound session ViewRelation)
+        || Map.size previous <= Map.size remaining =
+        eval
     | otherwise =
         eval {evalCatalog = Map.foldlWithKey' remember current (Map.difference previous remaining)}
     where
@@ -427,14 +430,28 @@ recordDroppedBoundViewBindings sid before eval
         previous = catalogRelations before
         remaining = catalogRelations current
         session = evalSession eval
+        sqliteColumns = sessDefaultRelationSchema session == Just SQLiteMain
         remember catalog key relation
             | viewSourcesBound session (relKind relation) =
                 recordViewBindingReleases
                     sid
-                    (viewSourceRequirements session before key relation Nothing)
+                    requirements
                     Map.empty
                     (recordViewTypeReleases sid session relation catalog)
+            | sqliteColumns
+            , relKind relation == ViewRelation =
+                Map.foldlWithKey' releaseColumns catalog (Map.mapMaybe id requirements)
             | otherwise = catalog
+            where
+                requirements = viewSourceRequirements session before key relation Nothing
+        -- Dynamic or opaque view output is not evidence of a named
+        -- column reference. Do not treat star expansion as such a ref.
+        releaseColumns catalog owner columns =
+            modifyRelation owner mark catalog
+            where
+                mark relation
+                    | relKind relation == TableRelation = recordDetachedColumnDeps sid (Just columns) relation
+                    | otherwise = relation
 
 -- A DROP can remove more than the named owner (bound views or schema
 -- members). Process only actual disappearances, after the ordinary DROP.
