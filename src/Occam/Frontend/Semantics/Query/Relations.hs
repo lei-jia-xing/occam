@@ -374,7 +374,7 @@ visitorReadsKeepingNamedColumns keepSqliteNamedColumns st excluded mode =
         (readMode, inputs)
             : [ (predicateMode, inputs)
               | mode == Core.ReadData
-              , readMode /= Core.ReadScanOrderForPredicate
+              , readMode `notElem` [Core.ReadScanOrderForPredicate, Core.ReadScanOrderForEvaluation]
               , let predicate = storedPeerColumnsFor st usage predicateColumns
                     predicateMode = Core.ReadScanOrderIfPredicateWitnesses predicate
               , not (null predicate)
@@ -395,7 +395,7 @@ visitorReadsKeepingNamedColumns keepSqliteNamedColumns st excluded mode =
                 [(Core.ReadSchema, explicit) | not (null explicit)]
             | readMode == Core.ReadData = explicitLocators
             | Core.scanOrderReadCandidate readMode
-            , readMode `notElem` [Core.ReadScanOrder, Core.ReadScanOrderForPredicate] =
+            , not (Core.unconditionalScanOrderRead readMode) =
                 explicitLocators
             | otherwise = []
             where
@@ -456,6 +456,7 @@ inputReadMode st mode = pick
     where
         temporal = withinHistoryInputs (vsMariaDBSystemTime st) st
         positional = withinHistoryInputs (vsPositionalInputs st) st
+        evaluationOrder = scanOrder ScanOrderEvaluation
         predicateOrder = scanOrder ScanOrderPredicate
         valueOrder = scanOrder ScanOrderValue
         scanOrder use = withinHistoryInputs [sp | (sp, use') <- vsScanOrderInputs st, use == use'] st
@@ -464,6 +465,7 @@ inputReadMode st mode = pick
             | temporal usage = Core.ReadMariaDBSystemTime
             | relSpan usage `elem` vsMySQLTableAccess st = Core.ReadMySQLTableAccess
             | positional usage = Core.ReadPositionalInput
+            | mode == Core.ReadData && evaluationOrder usage = Core.ReadScanOrderForEvaluation
             | mode == Core.ReadData && predicateOrder usage = Core.ReadScanOrderForPredicate
             | mode == Core.ReadData && valueOrder usage = Core.ReadScanOrder
             | mode == Core.ReadData

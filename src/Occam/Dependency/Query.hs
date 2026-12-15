@@ -1234,15 +1234,16 @@ relationReadDepsIn parent session catalog key mode columns only =
                         <$> traverse
                             resolveOrderedSource
                             (filter observesStoredOrder (relSourceReads relation))
-                -- Choosing only a displayed value cannot change a
-                -- count or EXISTS result. A stored row predicate can.
+                -- With no requested output, a predicate can still
+                -- choose different rows, or eager evaluation can fail.
                 observesStoredOrder fact = case currentMode of
                     ReadData -> scanOrderReadCandidate (readMode fact)
-                    ReadRowCount -> affectsMembership
-                    ReadRowExistence -> affectsMembership
+                    ReadRowCount -> observedWithoutProjection
+                    ReadRowExistence -> observedWithoutProjection
                     _ -> False
                     where
-                        affectsMembership = case readMode fact of
+                        observedWithoutProjection = case readMode fact of
+                            ReadScanOrderForEvaluation -> True
                             ReadScanOrderForPredicate -> True
                             ReadScanOrderIfPredicateWitnesses _ -> True
                             _ -> False
@@ -1276,6 +1277,7 @@ source generation. Do not borrow storage or name facts from a different table.
 readModeForBoundStorage :: RelationState -> ReadMode -> ReadMode
 readModeForBoundStorage relation = \case
     ReadScanOrderForPredicate -> ReadScanOrder
+    ReadScanOrderForEvaluation -> ReadScanOrder
     ReadScanOrderIfStoragePeers columns -> resolvePeers columns
     ReadScanOrderIfPredicateWitnesses witnesses
         | any observesOrder witnesses -> ReadScanOrder
@@ -1323,6 +1325,7 @@ readModeDataDeps session catalog current relation mode cols = case mode of
                 (coupledWriteColumns session catalog current (Set.toList (Set.unions (Map.elems inputs))))
     ReadScanOrder -> scanData
     ReadScanOrderForPredicate -> scanData
+    ReadScanOrderForEvaluation -> scanData
     ReadData -> projectedData
     ReadScanOrderIfStoragePeers _ -> projectedData
     ReadScanOrderIfPredicateWitnesses _ -> projectedData

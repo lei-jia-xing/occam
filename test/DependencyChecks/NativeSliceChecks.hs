@@ -156,6 +156,37 @@ nativeSliceChecks =
                     , "SELECT COUNT(*) AS answer FROM v;"
                     ]
             checkNativeSlice SQLite input "SELECT 1 AS answer;" [4] [(3, "SELECT 0 AS answer;")]
+        , testCase "SQLite an unused projected SUM can still overflow in a view" $
+            forM_
+                [
+                    ( "CREATE VIEW v AS SELECT SUM(a) AS n FROM t;"
+                    , "SELECT COUNT(*) AS answer FROM v;"
+                    , "SELECT 1 AS answer;"
+                    )
+                ,
+                    ( "CREATE VIEW v AS SELECT SUM(a) OVER w AS n FROM t WINDOW w AS (PARTITION BY g);"
+                    , "SELECT EXISTS(SELECT 1 FROM v) AS answer;"
+                    , "SELECT 1 AS answer;"
+                    )
+                ,
+                    ( "CREATE VIEW v AS SELECT SUM(a) OVER (ORDER BY g ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM t;"
+                    , "SELECT COUNT(*) AS answer FROM v;"
+                    , "SELECT 3 AS answer;"
+                    )
+                ]
+                \(definition, consumer, reference) -> do
+                    let input =
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a INTEGER,spare INT);"
+                            , "INSERT INTO t VALUES(1,0,9223372036854775807,0),(2,0,1,0),(3,0,-1,0);"
+                            , "UPDATE t SET rowid=20 WHERE k=1;"
+                            , "UPDATE t SET spare=42 WHERE k<0;"
+                            , definition
+                            , consumer
+                            ]
+                    checkNativeSlice SQLite input reference [4] []
+                    (retained, render) <- nativeSlice SQLite input
+                    assertBool "necessary physical move" (Set.member (StatementId 3) retained)
+                    checkSQLiteError "integer overflow" (render (Set.delete (StatementId 3) retained))
         , testCase "SQLite a view count observes the stored representative used by HAVING" $
             forM_ ["SELECT COUNT(*) FROM v;", "SELECT EXISTS(SELECT 1 FROM v);"] \consumer ->
                 checkStoredPeerTailByExecution

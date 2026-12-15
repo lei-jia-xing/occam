@@ -10,6 +10,7 @@ module Occam.Core.Schema (
     PredicateOrderWitness (..),
     PredicateAliasBinding (..),
     scanOrderReadCandidate,
+    unconditionalScanOrderRead,
     ReadFact (..),
     RelationKind (..),
     ConstraintValidity (..),
@@ -144,6 +145,8 @@ data ReadMode
       ReadScanOrder
     | -- | A row predicate can observe the physical scan order.
       ReadScanOrderForPredicate
+    | -- | Eager evaluation can fail in a different input order, even without a projected value.
+      ReadScanOrderForEvaluation
     | {- | The sort compares these raw values; a bound column may have
       unequal oracle representations for values that compare equal.
       -}
@@ -162,11 +165,15 @@ data ReadMode
     deriving (Eq, Ord, Show)
 
 scanOrderReadCandidate :: ReadMode -> Bool
-scanOrderReadCandidate ReadScanOrder = True
-scanOrderReadCandidate ReadScanOrderForPredicate = True
 scanOrderReadCandidate ReadScanOrderIfStoragePeers {} = True
 scanOrderReadCandidate ReadScanOrderIfPredicateWitnesses {} = True
-scanOrderReadCandidate _ = False
+scanOrderReadCandidate mode = unconditionalScanOrderRead mode
+
+unconditionalScanOrderRead :: ReadMode -> Bool
+unconditionalScanOrderRead ReadScanOrder = True
+unconditionalScanOrderRead ReadScanOrderForPredicate = True
+unconditionalScanOrderRead ReadScanOrderForEvaluation = True
+unconditionalScanOrderRead _ = False
 
 -- | Relation read observation produced during statement semantic analysis.
 data ReadFact = ReadFact
