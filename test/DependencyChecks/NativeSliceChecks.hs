@@ -83,6 +83,11 @@ nativeSliceChecks =
                 SQLite
                 "UPDATE t SET rowid=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION ALL SELECT 9,'z' ORDER BY 1 LIMIT 1;"
+        , testCase "SQLite keeps a UNION ALL peer move beside a scalar-only arm" $
+            checkTiedUnionPage
+                SQLite
+                "UPDATE t SET rowid=20 WHERE k=1;"
+                "SELECT g,a FROM t UNION ALL SELECT 9,(SELECT 'fixed') ORDER BY 1 LIMIT 1;"
         , testCase "SQLite leaves room for a source-free TRUE in an ordered UNION ALL page" $
             checkTiedUnionPage
                 SQLite
@@ -160,6 +165,11 @@ duckdbNativeSliceChecks =
                 DuckDB
                 "UPDATE t SET k=20 WHERE k=1;"
                 "SELECT g,a FROM t UNION ALL SELECT 9,'z' ORDER BY 1 LIMIT 1;"
+        , testCase "DuckDB keeps a UNION ALL peer move beside a scalar-only arm" $
+            checkTiedUnionPage
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "SELECT g,a FROM t UNION ALL SELECT 9,(SELECT 'fixed') ORDER BY 1 LIMIT 1;"
         , testCase "DuckDB pagination preserves a computed value from tied rows" $
             checkTiedComputedPage DuckDB "UPDATE t SET k=20 WHERE k=1;"
         , testCase "DuckDB SUM observes floating-point cancellation order" $
