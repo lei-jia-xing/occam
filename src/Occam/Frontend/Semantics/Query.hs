@@ -998,7 +998,7 @@ selectScanOrderInputs ctx query =
                     tied =
                         [ (leftExpr, rightExpr)
                         | (leftExpr, rightExpr) <- pairs
-                        , Just collation <- [setComparisonCollation deduplicatesUnmatched leftExpr rightExpr]
+                        , Just collation <- [setComparisonCandidate deduplicatesUnmatched leftExpr rightExpr]
                         , not (isBinaryTextCollation ctx collation)
                         ]
                     leftInputs = rawSetInput leftSpan (map fst tied)
@@ -1030,21 +1030,22 @@ selectScanOrderInputs ctx query =
             let values = Map.fromList (zip names exprs)
             guard (Map.size values == length exprs)
             pure values
-        setComparisonCollation deduplicatesUnmatched left right = case dialect of
+        setComparisonCandidate deduplicatesUnmatched left right = case dialect of
             SQLite -> snd <$> rawValueCollation SQLite left
             DuckDB ->
-                -- The explicit right collation supplies the comparison.
-                -- Otherwise use the left annotation with a primitive
-                -- literal, or a NULL that still permits unmatched values
-                -- to be deduplicated. Do not infer a right column's
-                -- bound collation.
                 case outerCollation right of
                     Just (_, collation) -> Just collation
-                    Nothing
-                        | plainSetLiteral right
-                            || (deduplicatesUnmatched && plainNullLiteral right) ->
-                            snd <$> outerCollation left
-                    _ -> Nothing
+                    Nothing -> do
+                        (_, collation) <- outerCollation left
+                        -- A bare right column can inherit the left annotation.
+                        -- It can also carry its own bound collation. Keep the
+                        -- written candidate, without claiming which one bound.
+                        guard
+                            ( plainSetLiteral right
+                                || (deduplicatesUnmatched && plainNullLiteral right)
+                                || isJust (rawValueColumnName DuckDB right)
+                            )
+                        pure collation
             _ -> Nothing
         plainSetLiteral (AST.ExprLiteral (AST.Literal LitString _)) = True
         plainSetLiteral (AST.ExprLiteral (AST.Literal LitNumber _)) = True

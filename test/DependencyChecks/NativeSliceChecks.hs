@@ -215,6 +215,11 @@ duckdbNativeSliceChecks =
                 "SELECT x FROM (VALUES ('A'),('w'),('z')) v(x) ORDER BY x;"
                 [1, 4]
                 []
+        , testCase "DuckDB a bare right set column can inherit a left collation" $
+            checkTiedUnionPage
+                DuckDB
+                "UPDATE t SET k=20 WHERE k=1;"
+                "(SELECT 9 AS g,'fixed' COLLATE NOCASE AS a ORDER BY 1 LIMIT 1) UNION BY NAME (SELECT g,a FROM t ORDER BY 1) ORDER BY g,a COLLATE \"C\" LIMIT 1;"
         , testCase "DuckDB ordered pagination keeps a correlated scalar payload" $
             checkTiedScalarSubqueryPage DuckDB "UPDATE t SET k=20 WHERE k=1;"
         , testCase "DuckDB pagination preserves a computed value from tied rows" $
