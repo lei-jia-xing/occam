@@ -2627,6 +2627,40 @@ checks =
         check
             (setup ++ ["CREATE TEMP TABLE t(k INT);"] ++ release ++ ["ALTER TABLE t ADD COLUMN x INT;"])
             False
+    , testCase "DuckDB COMMENT ON checks an exact released metadata target" $ do
+        let check input rejected = do
+                let stmts = input ++ ["SELECT 42;"]
+                graph <- analyzeParsed DuckDB (BSC.unlines stmts)
+                assertEqual (show input) rejected (graphHasGlobalBarrier graph)
+                assertEqual "root keeps a rejected comment" rejected $
+                    has (StatementId (length input)) (backwardSlice (StatementId (length stmts)) graph)
+            matrix =
+                [ ("CREATE TABLE t(k INT);", "DROP TABLE memory.main.t;", "COMMENT ON TABLE memory.main.t IS 'x';")
+                , ("CREATE TABLE t(k INT);", "DROP TABLE memory.main.t;", "COMMENT ON COLUMN memory.main.t.k IS 'x';")
+                ,
+                    ( "CREATE TEMP TABLE t(k INT);"
+                    , "DROP TABLE temp.main.t;"
+                    , "COMMENT ON COLUMN temp.main.t.k IS 'x';"
+                    )
+                ,
+                    ( "CREATE VIEW t AS SELECT 1 AS k;"
+                    , "DROP VIEW memory.main.t;"
+                    , "COMMENT ON VIEW memory.main.t IS 'x';"
+                    )
+                , ("CREATE TYPE t AS ENUM('v');", "DROP TYPE memory.main.t;", "COMMENT ON TYPE memory.main.t IS 'x';")
+                ]
+        forM_ matrix $ \(setup, dropIt, target) -> do
+            check [setup, dropIt, "SELECT 1 WHERE false;", target] True
+            check [setup, "BEGIN;", dropIt, "COMMIT;", target] True
+            check [setup, "BEGIN;", dropIt, "ABORT;", target] False
+            check [setup, dropIt, "CREATE TABLE other(k INT);", target] False
+        check
+            [ "CREATE TABLE t(k INT);"
+            , "CREATE TEMP TABLE t(k INT);"
+            , "DROP TABLE memory.main.t;"
+            , "COMMENT ON TABLE temp.main.t IS 'x';"
+            ]
+            False
     , testCase "DuckDB rollback keeps earlier transaction closes without their bodies" $ do
         let stmts =
                 [ "CREATE TABLE p(k INT,l INT);"

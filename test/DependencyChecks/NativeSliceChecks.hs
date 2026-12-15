@@ -1390,6 +1390,35 @@ duckdbNativeSliceChecks =
                 "SELECT 1 AS k, 7 AS x;"
                 []
                 []
+        , testCase "DuckDB replay retains COMMENT ON errors for an exact released target" $ do
+            let matrix =
+                    [ ("CREATE TABLE t(k INT);", "DROP TABLE memory.main.t;", "COMMENT ON TABLE memory.main.t IS 'x';")
+                    ,
+                        ( "CREATE TEMP TABLE t(k INT);"
+                        , "DROP TABLE temp.main.t;"
+                        , "COMMENT ON COLUMN temp.main.t.k IS 'x';"
+                        )
+                    ,
+                        ( "CREATE VIEW t AS SELECT 1 AS k;"
+                        , "DROP VIEW memory.main.t;"
+                        , "COMMENT ON VIEW memory.main.t IS 'x';"
+                        )
+                    , ("CREATE TYPE t AS ENUM('v');", "DROP TYPE memory.main.t;", "COMMENT ON TYPE memory.main.t IS 'x';")
+                    ]
+            forM_ matrix $ \(setup, dropIt, target) -> do
+                let checkError release = do
+                        let stmts = setup : release ++ [target, "SELECT 42 AS k;"]
+                        (kept, replay) <- nativeSlice DuckDB stmts
+                        checkDuckDBError "with name t does not exist" (BSC.unlines stmts)
+                        checkDuckDBError "with name t does not exist" (replay kept)
+                checkError [dropIt, "SELECT 1 WHERE false;"]
+                checkError ["BEGIN;", dropIt, "COMMIT;"]
+                checkNativeSlice
+                    DuckDB
+                    [setup, "BEGIN;", dropIt, "ABORT;", target, "SELECT 42 AS k;"]
+                    "SELECT 42 AS k;"
+                    []
+                    []
         , testCase "DuckDB replay restores a table without nesting two independently selected transactions" $ do
             let setup =
                     [ "CREATE TABLE p(k INT,l INT);"

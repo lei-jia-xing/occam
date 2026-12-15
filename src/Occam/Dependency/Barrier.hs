@@ -22,8 +22,14 @@ import Data.Maybe (isJust, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (Name (..))
-import Occam.Core.Semantics (BarrierScope (..), ObjectRef)
+import Occam.Core.Semantics (
+    BarrierReason (UnknownDDLBarrier),
+    BarrierScope (..),
+    ObjectRef,
+    ScopedBarrier (..),
+ )
 import Occam.Core.Types (StatementId)
+import Occam.Dependency.Query (duckDBExactReleasedObjectStillVacant)
 import Occam.Dependency.Resolve (duckDBTemporaryTypeKey, resolveObjectKeys, resolveRelationKeys)
 import Occam.Dependency.State (
     BarrierKey (..),
@@ -112,18 +118,23 @@ barrierKeysForScope session catalog scope =
             map ObjectBarrierKey (resolveObjectKeys session catalog objectRef)
         UserVariableScope ident -> [UserVariableBarrierKey ident]
 
-{- | A scoped metadata write can reject in a read-only transaction even
-when no later read touches that object's metadata. Check only a bound
-owner and keep declarations or absent names on their normal paths.
+{- | A scoped metadata write can reject even when no later read
+touches the object. Keep a DuckDB failure on a proven released target
+or a write to a bound permanent owner in a read-only transaction.
 -}
-preserveCatalogWriteAccess :: ObjectRef -> Eval -> Eval
-preserveCatalogWriteAccess target eval
+preserveCatalogWriteAccess :: ScanState -> StatementId -> ObjectRef -> Eval -> Eval
+preserveCatalogWriteAccess scan sid target eval
+    | duckDBExactReleasedObjectStillVacant scan sid session catalog target =
+        addBarrier
+            (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "DuckDB metadata write names a released object"))
+            eval
     | Just barrier <- duckDBReadOnlyCatalogBarrier eval False
-    , [owner] <- resolveObjectKeys (evalSession eval) catalog target
+    , [owner] <- resolveObjectKeys session catalog target
     , permanentOwner owner =
         addBarrier barrier eval
     | otherwise = eval
     where
+        session = evalSession eval
         catalog = evalCatalog eval
         permanentOwner (BarrierRelationKey key) =
             not (relationKeyTemp key) && isJust (definedRelationKind catalog key)

@@ -9,6 +9,7 @@ module Occam.Dependency.Query (
     ownedReleaseDeps,
     duckDBReleaseSurvivesCatalogChanges,
     duckDBExactReleasedRelationStillVacant,
+    duckDBExactReleasedObjectStillVacant,
     indexCreationDeps,
     indexRelationKey,
     relationSlotDeps,
@@ -119,6 +120,7 @@ import Occam.Core.Schema (
  )
 import Occam.Core.Semantics (
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
+    ObjectRef (..),
     TriggerBody (TriggerInline),
     TriggerEffect (TriggerRead),
     ViewSourceBinding (BindViewRelations),
@@ -134,6 +136,7 @@ import Occam.Dependency.Enforcement (
     referencedParentColumns,
  )
 import Occam.Dependency.Resolve (
+    canonicalSchemaName,
     exactReleasedRelationStatement,
     postgresRowOwner,
     postgresRowTypeName,
@@ -141,6 +144,7 @@ import Occam.Dependency.Resolve (
     resolveIndexKeys,
     resolveRelationKeys,
     resolveSequenceKeys,
+    resolveTypeKeys,
     resolveViewSourceKeysIn,
     tableSchemaIndexKey,
     tableTypePath,
@@ -468,6 +472,43 @@ duckDBExactReleasedRelationStillVacant scan sid session catalog ref
     , Just released <- exactReleasedRelationStatement session catalog ref =
         released < sid && duckDBReleaseSurvivesCatalogChanges scan released
     | otherwise = False
+
+{- | Check a catalog-writing statement's exact object, without treating
+a bare spelling as proof that another namespace has no namesake.
+-}
+duckDBExactReleasedObjectStillVacant ::
+    ScanState -> StatementId -> SessionState -> Catalog -> ObjectRef -> Bool
+duckDBExactReleasedObjectStillVacant scan sid session catalog object
+    | sessDefaultRelationSchema session /= Just DuckDBMain = False
+    | otherwise =
+        case object of
+            ObjectRelation ref -> duckDBExactReleasedRelationStillVacant scan sid session catalog ref
+            ObjectType name
+                | explicitEmbeddedSlot name
+                , [key] <- resolveTypeKeys session catalog name ->
+                    vacant (Map.member key (catalogTypes catalog)) (OwnedType key)
+            ObjectSequence ref
+                | nameRefTemp ref || explicitEmbeddedSlot (nameRefName ref)
+                , [key] <- resolveSequenceKeys session catalog ref ->
+                    vacant (Map.member key (catalogSequences catalog)) (OwnedSequence key)
+            ObjectIndex ref@(NamedIndex name)
+                | explicitEmbeddedSlot name
+                , [key] <- resolveIndexKeys session catalog ref ->
+                    vacant (Map.member key (catalogIndexes catalog)) (OwnedIndex key)
+            ObjectSchema name@(Name [Ident "memory", _]) ->
+                let key = canonicalSchemaName session name
+                 in vacant (Map.member key (catalogSchemas catalog)) (OwnedSchema key)
+            _ -> False
+    where
+        vacant occupied owner =
+            not occupied
+                && any
+                    (\released -> released < sid && duckDBReleaseSurvivesCatalogChanges scan released)
+                    (ownedReleaseDeps session catalog owner)
+        explicitEmbeddedSlot (Name parts) = case parts of
+            [Ident "memory", _, _] -> True
+            [Ident "temp", Ident "main", _] -> True
+            _ -> False
 
 -- PostgreSQL tables and views own a row type. Their names can
 -- conflict with explicit types and domains, but an index or sequence
