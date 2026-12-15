@@ -62,8 +62,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   or map. Later scalar results can distinguish those values. A complete sort,
   DISTINCT, a projected grouping key, or single-argument MIN/MAX can still
   observe which source row supplied the value. This includes the value of
-  a MIN/MAX window, not SQLite's separate bare-column rule. Set operations
-  can do the same: deduplicating UNION can return either arm's value, while
+  a MIN/MAX window, not SQLite's separate bare-column rule. DuckDB's
+  exact quantiles, MEDIAN, and one-argument HISTOGRAM can likewise expose
+  a raw field's selected representation; explicitly binned histogram
+  keys are not inferred from the observed field. Set operations can
+  do the same: deduplicating UNION can return either arm's value, while
   INTERSECT and EXCEPT return left-side values, including their DuckDB ALL forms.
   A sorted UNION ALL can still expose peers through its sequence or page
   even though no row is deduplicated. Resolve that dependency from the
@@ -85,7 +88,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   peers, and a sort on the result does not order the aggregate input.
   DuckDB's top-level PIVOT USING applies the same rule to its aggregates.
   With a single named source, a written PIVOT grouping column or
-  single-argument MIN/MAX can also expose the stored comparison peers
+  aggregate with a raw representative input can also expose the stored comparison peers
   described above. Without a written GROUP BY, PIVOT can group by other source columns;
   UNPIVOT can pass them through. Preserve those source reads, without
   broadening explicit GROUP BY. Plain collectors of identical scalar

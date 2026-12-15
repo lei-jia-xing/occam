@@ -9,7 +9,7 @@ module Occam.Frontend.Semantics.Expr (
     exprWindowRefs,
     hasInputOrderObservingCall,
     hasSQLiteEagerSumOrder,
-    localExtremumArguments,
+    localRepresentativeArguments,
     localBareColumnNames,
     hasUnknownSQLiteKeyCollation,
     outerCollation,
@@ -194,20 +194,32 @@ isLocalAggregateCall ctx call
     where
         dialect = ctxDialect ctx
 
-{- | Raw inputs of local single-argument extrema can be observed in
-the selected value. Windows can choose the same kind of representative
-without collapsing the input or choosing a separate bare output column.
+{- | Inputs whose comparison peers may have distinct representations
+in an aggregate or window result. This does not imply that an aggregate
+chooses the source row of a separate bare output.
 -}
-localExtremumArguments :: AnalysisContext -> AST.Expr -> [AST.Expr]
-localExtremumArguments ctx expr = go expr []
+localRepresentativeArguments :: AnalysisContext -> AST.Expr -> [AST.Expr]
+localRepresentativeArguments ctx expr = go expr []
     where
+        dialect = ctxDialect ctx
         go e acc = foldLocalExprChildren go e (maybe acc (: acc) (argument e))
         argument (AST.ExprCall (L _ call))
             | L _ (AST.Name [L _ name]) <- AST.functionName call
-            , Core.identText (canonicalIdent ctx IdentOther name) `elem` ["min", "max"]
             , ctxPureTableEnabled ctx
-            , isAggregateBuiltin (ctxDialect ctx) Nothing (AST.namePartQuoted name, unquoteNamePart name) =
-                singleExpressionArgument call
+            , isAggregateBuiltin dialect Nothing (AST.namePartQuoted name, unquoteNamePart name) =
+                case Core.identText (canonicalIdent ctx IdentOther name) of
+                    "min" -> singleExpressionArgument call
+                    "max" -> singleExpressionArgument call
+                    f
+                        | dialect == DuckDB
+                        , f `elem` ["median", "histogram"] ->
+                            singleExpressionArgument call
+                        | dialect == DuckDB
+                        , f `elem` ["quantile", "quantile_disc", "quantile_cont"]
+                        , ([], [L _ (AST.FunctionArgExpr (L _ value)), L _ (AST.FunctionArgExpr _)]) <-
+                            (AST.functionParamArgs call, AST.functionArgs call) ->
+                            Just value
+                    _ -> Nothing
         argument _ = Nothing
 
 {- | Predicate references that aren't arguments of an aggregate or

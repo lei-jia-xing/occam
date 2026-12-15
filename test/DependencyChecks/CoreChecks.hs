@@ -492,6 +492,27 @@ checks =
             nested ["CREATE VIEW v AS SELECT a FROM t;", "SELECT COUNT(*) FROM v;"] False
         check DuckDB " INT[]" ("[1]", "[1]") nestedMove ["SELECT DISTINCT a FROM t;"] False
         check DuckDB " STRUCT(x INT)" ("{'x':1}", "{'x':1}") nestedMove ["SELECT DISTINCT a FROM t;"] False
+        forM_
+            [ "SELECT QUANTILE_DISC(a,0.0) FROM t;"
+            , "SELECT QUANTILE(a,0.0) FROM t;"
+            , "SELECT QUANTILE_CONT(a,0.0) OVER () FROM t;"
+            , "SELECT MEDIAN(a) FROM t;"
+            , "SELECT CAST(HISTOGRAM(a) AS VARCHAR) FROM t;"
+            , "PIVOT t ON g USING QUANTILE_DISC(a,0.0) GROUP BY m;"
+            ]
+            \query -> do
+                duck " FLOAT" [query] True
+                duck " INT" [query] False
+        duck " FLOAT" ["SELECT CAST(HISTOGRAM(a,[0.0,1.0]) AS VARCHAR) FROM t;"] False
+        duck
+            " FLOAT"
+            ["CREATE VIEW v AS SELECT COUNT(*) AS n FROM t HAVING signbit(QUANTILE_DISC(a,0.0));", countView]
+            True
+        duck
+            " FLOAT"
+            ["CREATE VIEW v AS SELECT QUANTILE_DISC(a,0.0) AS n FROM t HAVING signbit(n);", existsView]
+            True
+        duck " FLOAT" ["CREATE VIEW v AS SELECT MEDIAN(a) AS n FROM t;", countView] False
         duck " FLOAT" ["SELECT COUNT(a) FROM t;"] False
     , testCase "View row counts and existence retain order read by predicates and bound aliases" $ do
         let check dialect move aliasColumn query consumer retain = do
