@@ -937,24 +937,11 @@ viewValidationRequirements session catalog root =
                     , source <- owners
                     ]
             | otherwise = Map.empty
-        -- An absent source still has a name-release event. Resolve it
-        -- through the original view's namespace and require a matching
-        -- write on that view; a live replacement is not a missing source.
-        removedSources key
-            | Just view <- lookupRelation catalog key
-            , relKind view == ViewRelation
-            , not (Set.null (relSchemaWrites view)) =
-                Set.intersection (relSchemaWrites view) $
-                    Set.unions
-                        [ relationNameDeps
-                            (\cat -> storedViewSourceKeys session cat key view)
-                            catalog
-                            key
-                            (readSource readFact)
-                        | (readFact, owners) <- inputs key view
-                        , all (\source -> Map.notMember source (catalogRelations catalog)) owners
-                        ]
-            | otherwise = Set.empty
+        -- A same-named replacement can itself disappear from a slice.
+        -- Consume the exact source releases observed by this live view,
+        -- not a generic schema write or the latest owner of that name.
+        removedSources key =
+            maybe Set.empty relViewSourceReleases (lookupRelation catalog key)
 
 {- | Record the old bindings that a view removal or replacement may have
 released. A whole relation is released only when the new definition no

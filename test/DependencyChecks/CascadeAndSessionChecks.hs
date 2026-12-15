@@ -692,6 +692,25 @@ checks =
         mapM_
             (\order -> check "b" order True >> check "a" order False)
             [["leaf", "mid", "v"], ["mid", "leaf", "v"], ["leaf", "v", "mid"]]
+    , testCase "SQLite retains the old view reader drop even with a replacement source" $ do
+        let check outer = do
+                let script =
+                        [ "CREATE TABLE t(a INT,b INT);"
+                        , "INSERT INTO t VALUES(1,2);"
+                        , "CREATE TABLE result(q INT);"
+                        , "CREATE VIEW src AS SELECT a,b FROM t;"
+                        , "CREATE VIEW v AS SELECT " <> outer <> " AS q FROM src;"
+                        , "INSERT INTO result SELECT q FROM v;"
+                        , "DROP VIEW src;"
+                        , "CREATE VIEW src AS SELECT a FROM t;"
+                        , "DROP VIEW v;"
+                        , "ALTER TABLE t DROP COLUMN b;"
+                        , "SELECT t.*,result.q FROM t,result;"
+                        ]
+                graph <- analyze SQLite (BSC.unlines script)
+                let kept = backwardSliceFast (length script) graph
+                assertBool (show (outer, kept)) (all (`IntSet.member` kept) [7, 9])
+        mapM_ check ["a", "b"]
     , testCase "DuckDB schema changes retain index releases on their own table" $ do
         let check unique key alteration target expected = do
                 graph <-

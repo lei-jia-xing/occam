@@ -209,6 +209,8 @@ data RelationState = RelationState
     , relViewTypeNames :: ![Name]
     , relViewBindDeps :: !(Set StatementId)
     -- ^ Dependencies of binding the stored DuckDB query, including nested sources.
+    , relViewSourceReleases :: !(Set StatementId)
+    -- ^ Releases of actual SQLite view sources, even after the name is reused.
     , relDuckDBTableSample :: !Bool
     , relColumns :: !(Set Ident)
     , relReinsertOnUpdate :: !(Set Ident)
@@ -434,6 +436,7 @@ newRelation kind =
         , relDeferredSequenceEffects = False
         , relViewTypeNames = []
         , relViewBindDeps = Set.empty
+        , relViewSourceReleases = Set.empty
         , relDuckDBTableSample = False
         , relColumns = Set.empty
         , relReinsertOnUpdate = Set.empty
