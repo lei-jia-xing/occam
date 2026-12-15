@@ -106,6 +106,8 @@ import Occam.Frontend.Semantics.Expr (
     hasUnknownSQLiteKeyCollation,
     isBinaryTextCollation,
     isExpandingProjection,
+    isRowInvariantScalar,
+    localExtremumArguments,
     orderStars,
     outerCollation,
     projectionStar,
@@ -743,7 +745,7 @@ visitQuery q = do
     unless (null (AST.queryLimitExpressions q)) $
         recordRowChoiceInputs ctx q
     when (ctxDialect ctx `elem` [SQLite, DuckDB]) $
-        recordScanOrderInputs (selectScanOrderInputs ctx q)
+        traverse_ recordPeerSourceRead (selectScanOrderInputs ctx q)
     traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
     -- The native parser normalizes the disabled-mode sort key to lowercase.
     -- No session value is assumed: keep this read as well as the projection.
@@ -799,10 +801,7 @@ recordRowOrderInputs observation ctx q =
             _ -> False
         -- The sort chooses from its FROM input. A projected EXISTS/IN
         -- subquery may only test membership, not its own scan order.
-        markPeers sc = forM_ (simpleOrderPeerRead ctx observation sc orderKeys) \case
-            ObserveSourceOrder span' -> recordScanOrderInputs [span']
-            ObserveStoredPeers span' cols ->
-                modify' (\s -> s {vsStoredPeerInputs = (span', cols) : vsStoredPeerInputs s})
+        markPeers sc = traverse_ recordPeerSourceRead (simpleOrderPeerRead ctx observation sc orderKeys)
         (observedBody, orderKeys)
             | ctxDialect ctx == DuckDB = unwrapResultPeerOrder ctx (queryPeerSortKeys q) (AST.queryBody q)
             | otherwise = (AST.queryBody q, queryPeerSortKeys q)
@@ -828,14 +827,14 @@ plainLiteralSelect sc =
 
 -- Result ordering belongs to this SELECT, not to a compound arm.
 -- In particular, it cannot order the input to a bare aggregate or window.
-selectScanOrderInputs :: AnalysisContext -> AST.Query -> [ByteSpan]
+selectScanOrderInputs :: AnalysisContext -> AST.Query -> [PeerSourceRead]
 selectScanOrderInputs ctx query =
     go (isJust (AST.queryOrderBy query)) (queryPeerSortKeys query) (AST.queryBody query)
     where
         dialect = ctxDialect ctx
         go ordered orderKeys (L sp body) = case body of
             AST.QueryBodySet op quantifier left right ->
-                setRepresentatives op quantifier left right
+                map ObserveSourceOrder (setRepresentatives op quantifier left right)
                     ++ go False (ExplicitPeerSortKeys []) left
                     ++ go False (ExplicitPeerSortKeys []) right
             AST.QueryBodySelect sc -> mark sc
@@ -848,14 +847,44 @@ selectScanOrderInputs ctx query =
                         || sqliteBareGrouping sc outputs
                         || bareAggregate sc outputs
                         || orderObservingCall sc outputs =
-                        [sp]
+                        [ObserveSourceOrder sp]
                     | dialect == DuckDB
                     , AST.SelectDistinctOn _ <- AST.selectQuantifier sc
                     , not (plainLiteralSelect sc) =
-                        if ordered then maybeToList (simpleOrderPeerInput ctx RowSelection sc orderKeys) else [sp]
+                        if ordered
+                            then maybeToList (simpleOrderPeerRead ctx RowSelection sc orderKeys)
+                            else [ObserveSourceOrder sp]
+                    | dialect `elem` [SQLite, DuckDB] =
+                        maybeToList (storedComparisonPeerRead ctx sc (storedRepresentatives sc outputs))
                     | otherwise = []
                     where
                         outputs = map (locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
+                storedRepresentatives sc outputs source =
+                    distinctProjected ++ groupedProjected ++ extrema
+                    where
+                        rawSourceColumn expr =
+                            rawValueColumnName dialect (withoutCollation expr) >>= sourceColumnIdentifier ctx source
+                        withoutCollation expr = maybe expr (locValue . fst) (rawValueCollation dialect expr)
+                        raw = mapMaybe rawSourceColumn outputs
+                        rawOrFixed expr =
+                            isJust (rawSourceColumn expr)
+                                || (not (isExpandingProjection dialect expr) && isRowInvariantScalar ctx expr)
+                        distinctProjected
+                            | AST.SelectDistinct <- AST.selectQuantifier sc
+                            , all rawOrFixed outputs =
+                                raw
+                            | otherwise = []
+                        groupedProjected = case locValue <$> AST.selectGrouping sc of
+                            Just grouping
+                                | not (AST.groupByHasModifiers grouping) -> case AST.groupByKeys grouping of
+                                    AST.GroupByAllProjection | dialect == DuckDB -> raw
+                                    AST.GroupByExpressions _ items ->
+                                        let keys = fromMaybe Set.empty (resolvedGroupingColumns withoutCollation sc outputs source items)
+                                         in filter (`Set.member` keys) raw
+                                    _ -> []
+                            _ -> []
+                        extrema =
+                            mapMaybe rawSourceColumn (concatMap (localExtremumArguments ctx) (localOrderExpressions sc outputs))
                 -- A collation can collapse distinct raw values while retaining
                 -- one of their spellings. ORDER BY here sorts the result; it
                 -- does not choose which spelling survives deduplication.
@@ -934,27 +963,32 @@ selectScanOrderInputs ctx query =
                         AST.FromClause [L _ tr] <- AST.selectFrom sc
                         guard (null (AST.tableRefJoins tr) && isPlainTableRef tr)
                         source <- tableFactorSource ctx tr
-                        let aliases =
-                                Map.fromListWith
-                                    (++)
-                                    [ ( alias
-                                      ,
-                                          [ rawValueColumnName dialect (locValue (AST.selectItemExpr item))
-                                                >>= sourceColumnIdentifier ctx source
-                                          ]
-                                      )
-                                    | located <- AST.selectItems sc
-                                    , Just alias <- [writtenAlias located]
-                                    , let item = locValue located
-                                    ]
-                            -- An output alias can be shadowed by an input
-                            -- column. It does not make HAVING row-invariant.
-                            having = locValue <$> AST.selectHaving sc
-                        keys <-
-                            Set.fromList . mapMaybe id
-                                <$> traverse (\item -> singleGroupExpr (locValue item) >>= groupKey source aliases outputs) items
-                        let observes name = maybe False (`Set.notMember` keys) (sourceColumnIdentifier ctx source name)
+                        keys <- resolvedGroupingColumns id sc outputs source items
+                        -- An output alias can be shadowed by an input
+                        -- column. It does not make HAVING row-invariant.
+                        let having = locValue <$> AST.selectHaving sc
+                            observes name = maybe False (`Set.notMember` keys) (sourceColumnIdentifier ctx source name)
                         pure (hasSQLiteBareGroupedRow ctx observes outputs having)
+                resolvedGroupingColumns normalize sc outputs source items =
+                    Set.fromList . mapMaybe id
+                        <$> traverse
+                            (\item -> singleGroupExpr (locValue item) >>= groupKey source aliases normalized . normalize)
+                            items
+                    where
+                        normalized = map normalize outputs
+                        aliases =
+                            Map.fromListWith
+                                (++)
+                                [ ( alias
+                                  ,
+                                      [ rawValueColumnName dialect (normalize (locValue (AST.selectItemExpr item)))
+                                            >>= sourceColumnIdentifier ctx source
+                                      ]
+                                  )
+                                | located <- AST.selectItems sc
+                                , Just alias <- [writtenAlias located]
+                                , let item = locValue located
+                                ]
                 writtenAlias item =
                     canonicalIdent ctx IdentColumn . locValue . AST.aliasName . locValue
                         <$> AST.selectItemAlias (locValue item)
@@ -980,11 +1014,12 @@ selectScanOrderInputs ctx query =
                 -- An aggregate or window sort can still leave peers.
                 -- No uniqueness of its ordering keys is assumed here.
                 orderObservingCall sc outputs =
-                    let observes = hasInputOrderObservingCall ctx (AST.selectWindows sc)
-                     in any observes outputs
-                            || maybe False (observes . locValue) (AST.selectHaving sc)
-                            || maybe False (observes . locValue . locValue) (AST.selectQualify sc)
-                            || any (observes . locValue) (explicitPeerSortKeys orderKeys)
+                    any (hasInputOrderObservingCall ctx (AST.selectWindows sc)) (localOrderExpressions sc outputs)
+                localOrderExpressions sc outputs =
+                    outputs
+                        ++ maybeToList (locValue <$> AST.selectHaving sc)
+                        ++ maybeToList (locValue . locValue <$> AST.selectQualify sc)
+                        ++ map locValue (explicitPeerSortKeys orderKeys)
 
         -- UNION can return a spelling from either input, but UNION ALL
         -- keeps them all. INTERSECT and EXCEPT return left values; DuckDB
@@ -1124,6 +1159,12 @@ selectScanOrderInputs ctx query =
         rawColumnName (AST.ExprColumn (L _ name)) = Just name
         rawColumnName (AST.ExprParen (L _ inner)) = rawColumnName inner
         rawColumnName _ = Nothing
+
+recordPeerSourceRead :: PeerSourceRead -> VisitM ()
+recordPeerSourceRead = \case
+    ObserveSourceOrder span' -> recordScanOrderInputs [span']
+    ObserveStoredPeers span' cols ->
+        modify' (\s -> s {vsStoredPeerInputs = (span', cols) : vsStoredPeerInputs s})
 
 recordScanOrderInputs :: [ByteSpan] -> VisitM ()
 recordScanOrderInputs [] = pure ()
