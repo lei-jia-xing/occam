@@ -3,7 +3,9 @@ module Occam.Frontend.Semantics.Query.Columns (
     bareResultQueryTail,
     classifyQueryReadMode,
     clickHouseAllColumn,
+    completeExplicitBinaryOrder,
     isMySqlUserVarSelectInto,
+    ordinaryResultQueryTail,
     isPlainTableRef,
     orderedSetInputs,
     queryBodyOutputColumns,
@@ -222,6 +224,26 @@ column it happens to read.
 simpleOrderPeerInput ::
     AnalysisContext -> SortObservation -> AST.SelectCore -> [Located AST.Expr] -> Maybe ByteSpan
 simpleOrderPeerInput ctx observation sc keys = do
+    (sourceSpan, observesPeers) <- simpleOrderPeerEvidence ctx observation sc keys
+    guard observesPeers
+    pure sourceSpan
+
+-- For a stronger pre-order proof, count only written binary comparisons
+-- of named values. An implicit source or projection collation is not
+-- evidence that this earlier sort fixed the raw order of the arm.
+completeExplicitBinaryOrder :: AnalysisContext -> AST.SelectCore -> [Located AST.Expr] -> Bool
+completeExplicitBinaryOrder ctx sc keys =
+    case simpleOrderPeerEvidence ctx RowSelection sc (filter binaryColumn keys) of
+        Just (_, False) -> True
+        _ -> False
+    where
+        binaryColumn (L _ expr) = case outerCollation expr of
+            Just (L _ key, collation) -> isBinaryTextCollation ctx collation && isJust (writtenSortColumn key)
+            Nothing -> False
+
+simpleOrderPeerEvidence ::
+    AnalysisContext -> SortObservation -> AST.SelectCore -> [Located AST.Expr] -> Maybe (ByteSpan, Bool)
+simpleOrderPeerEvidence ctx observation sc keys = do
     AST.FromClause [L sourceSpan source] <- AST.selectFrom sc
     guard (null (AST.tableRefJoins source) && not (null keys))
     slots <- sortSlots ctx (Just source) sc keys
@@ -252,8 +274,7 @@ simpleOrderPeerInput ctx observation sc keys = do
                 [pos | (pos, SortSlot (ColumnProjection input) _) <- slots, input == name]
             | otherwise = []
         used = Set.fromList (concatMap cover keys)
-    guard (uncoveredSortPayload observation used slots)
-    pure sourceSpan
+    pure (sourceSpan, uncoveredSortPayload observation used slots)
     where
         bareColumn expr = writtenSortColumn expr >>= bareSortName ctx
 

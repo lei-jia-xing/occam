@@ -659,6 +659,36 @@ checks =
                 check ["SELECT a,b FROM t UNION ALL SELECT 9,'fixed' ORDER BY 1,2;"] 5 False
                 check ["CREATE VIEW v AS SELECT a,b FROM t ORDER BY a;", "SELECT COUNT(b) FROM v;"] 6 False
         mapM_ run [(SQLite, "UPDATE t SET rowid=20 WHERE k=1;"), (DuckDB, "UPDATE t SET k=20 WHERE k=1;")]
+    , testCase "DuckDB keeps a collated set representative chosen before a complete outer order" $ do
+        let check query retain = do
+                graph <-
+                    analyzeParsed DuckDB $
+                        BSC.unlines
+                            [ "CREATE TABLE t(k INT PRIMARY KEY,g INT,a TEXT,spare INT);"
+                            , "INSERT INTO t VALUES(1,0,'a',0),(2,0,'A',0);"
+                            , "UPDATE t SET k=20 WHERE k=1;"
+                            , "UPDATE t SET spare=8;"
+                            , query
+                            ]
+                let deps = backwardSlice (StatementId 5) graph
+                assertEqual (BSC.unpack query) retain (has (StatementId 3) deps)
+                assertBool "unrelated payload remains removable" (not (has (StatementId 4) deps))
+                assertBool "no global fence" (not (graphHasGlobalBarrier graph))
+        check
+            "SELECT g,a FROM t UNION (SELECT 9,'fixed' COLLATE NOCASE ORDER BY 1 LIMIT 1) ORDER BY g,a COLLATE \"C\";"
+            True
+        check
+            "(WITH s AS (SELECT g,a FROM t) SELECT g,a FROM s ORDER BY g) EXCEPT (SELECT 9,'fixed' COLLATE NOCASE LIMIT 1) ORDER BY g,a COLLATE \"C\";"
+            True
+        check
+            "(SELECT g,a FROM t ORDER BY g) INTERSECT (SELECT 0,'a' COLLATE NOCASE LIMIT 1) ORDER BY g,a COLLATE \"C\";"
+            True
+        check
+            "SELECT g,a FROM t UNION (SELECT 9,'fixed' COLLATE \"C\" ORDER BY 1 LIMIT 1) ORDER BY g,a COLLATE \"C\";"
+            False
+        check
+            "SELECT g,a FROM t UNION ALL (SELECT 9,'fixed' COLLATE NOCASE ORDER BY 1 LIMIT 1) ORDER BY g,a COLLATE \"C\";"
+            False
     , testCase "DuckDB compound sort observes peers across an independently paged arm" $ do
         let check query retain = do
                 graph <-

@@ -991,7 +991,9 @@ selectScanOrderInputs ctx query =
         setRepresentatives op quantifier left right
             | quantifier /= AST.SetAll
                 || (dialect == DuckDB && op `elem` [AST.SetIntersect, AST.SetExcept])
-            , Just pairs <- pairedSetValues op left right =
+            , Just (leftSpan, leftOutput) <- setProjection left
+            , Just (rightSpan, rightOutput) <- setProjection right
+            , Just pairs <- pairedSetValues op leftOutput rightOutput =
                 let deduplicatesUnmatched = quantifier /= AST.SetAll && op /= AST.SetIntersect
                     tied =
                         [ (leftExpr, rightExpr)
@@ -999,17 +1001,15 @@ selectScanOrderInputs ctx query =
                         , Just collation <- [setComparisonCollation deduplicatesUnmatched leftExpr rightExpr]
                         , not (isBinaryTextCollation ctx collation)
                         ]
-                    leftInputs = rawSetInput left (map fst tied)
-                    unionInputs = leftInputs ++ rawSetInput right (map snd tied)
+                    leftInputs = rawSetInput leftSpan (map fst tied)
+                    unionInputs = leftInputs ++ rawSetInput rightSpan (map snd tied)
                  in case op of
                         AST.SetUnion -> unionInputs
                         AST.SetIntersect -> leftInputs
                         AST.SetExcept -> leftInputs
                         AST.SetUnionByName -> unionInputs
             | otherwise = []
-        pairedSetValues op left right = do
-            (leftExprs, leftNames) <- setProjection left
-            (rightExprs, rightNames) <- setProjection right
+        pairedSetValues op (leftExprs, leftNames) (rightExprs, rightNames) =
             case op of
                 AST.SetUnionByName -> do
                     guard (dialect == DuckDB)
@@ -1054,25 +1054,30 @@ selectScanOrderInputs ctx query =
         plainNullLiteral AST.ExprNull = True
         plainNullLiteral (AST.ExprParen (L _ inner)) = plainNullLiteral inner
         plainNullLiteral _ = False
-        setProjection (L _ body) = case body of
+        setProjection (L bodySpan body) = case body of
             AST.QueryBodySelect sc -> fixedOutputs sc
             AST.QueryBodyFrom sc
                 | dialect == DuckDB -> fixedOutputs sc
-            -- A bare wrapper does not introduce a new comparison or scan order.
+            -- A query-local ORDER or page does not change the arm's
+            -- projection comparator. Only mark the producing body, not
+            -- the surrounding WITH declarations or sort expressions.
             AST.QueryBodyParen (L _ inner)
                 | dialect == DuckDB
-                , isNothing (AST.queryWith inner)
-                , isNothing (AST.queryOrderBy inner)
-                , isNothing (AST.queryLimit inner)
-                , isNothing (AST.queryOffset inner)
-                , isNothing (AST.queryFetch inner) ->
-                    setProjection (AST.queryBody inner)
+                , ordinaryResultQueryTail inner -> do
+                    (producer, projection) <- setProjection (AST.queryBody inner)
+                    pure (if explicitlyOrdered inner then Nothing else producer, projection)
             _ -> Nothing
             where
+                explicitlyOrdered inner = case locValue (AST.queryBody inner) of
+                    AST.QueryBodySelect sc -> complete sc
+                    AST.QueryBodyFrom sc -> complete sc
+                    _ -> False
+                    where
+                        complete sc = completeExplicitBinaryOrder ctx sc (AST.queryOrderExpressions inner)
                 fixedOutputs sc = do
                     let items = AST.selectItems sc
                     values <- traverse (selectItemNonStarExpr ctx . locValue) items
-                    let projection = (values, selectOutputColumns ctx sc)
+                    let projection = (Just bodySpan, (values, selectOutputColumns ctx sc))
                     case values of
                         [_] -> Just projection
                         _ | not (null values) && all fixedSetSlot values -> Just projection
@@ -1084,8 +1089,9 @@ selectScanOrderInputs ctx query =
         fixedSetSlot (AST.ExprParen (L _ value)) = fixedSetSlot value
         fixedSetSlot AST.ExprNull = True
         fixedSetSlot expr = isJust (rawValueColumnName dialect expr) || isNonNullScalarLiteral expr
-        rawSetInput arm exprs =
-            [locSpan arm | any (isJust . rawValueColumnName dialect . uncollatedSetValue) exprs]
+        rawSetInput producer exprs
+            | any (isJust . rawValueColumnName dialect . uncollatedSetValue) exprs = maybeToList producer
+            | otherwise = []
         uncollatedSetValue expr = maybe expr (locValue . fst) (rawValueCollation dialect expr)
         rawColumnName (AST.ExprColumn (L _ name)) = Just name
         rawColumnName (AST.ExprParen (L _ inner)) = rawColumnName inner
