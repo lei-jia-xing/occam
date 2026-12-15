@@ -76,8 +76,8 @@ import Occam.Dependency.Query (
     domainStateAllDeps,
     domainStateDeps,
     duckDBExactReleasedObjectStillVacant,
-    duckDBExactReleasedRelationStillVacant,
     duckDBHasBoundForeignKeyChild,
+    exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
     mayDisambiguateGeneratedName,
     ownedReleaseDeps,
@@ -243,8 +243,8 @@ wrongRelationKind _ _ _ = False
 
 alreadyReleasedRelation :: ScanState -> StatementId -> SessionState -> Catalog -> DropObject -> Bool
 alreadyReleasedRelation scan sid session catalog (DropRelation ref _)
-    | sessDefaultRelationSchema session == Just DuckDBMain =
-        duckDBExactReleasedRelationStillVacant scan sid session catalog ref
+    | elem (sessDefaultRelationSchema session) [Just DuckDBMain, Just SQLiteMain] =
+        exactReleasedRelationStillVacant scan sid session catalog ref
     | otherwise = relationSlotJustDropped sid session catalog ref
 alreadyReleasedRelation _ _ _ _ _ = False
 

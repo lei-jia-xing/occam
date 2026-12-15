@@ -79,12 +79,12 @@ import Occam.Dependency.Query (
     constraintIndexDeps,
     detachedKeyDeps,
     domainStateAllDeps,
-    duckDBExactReleasedRelationStillVacant,
     duckDBForeignKeyReleaseDeps,
     duckDBHasBoundForeignKeyChild,
     duckDBHasBoundStandaloneIndex,
     duckDBIndexReleaseDeps,
     duckDBRetainedIndexDrops,
+    exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
     installConstraints,
@@ -114,7 +114,6 @@ import Occam.Dependency.Query (
  )
 import Occam.Dependency.Resolve (
     postgresDomainTarget,
-    relationSlotJustDropped,
     resolveDomainKeys,
     resolveDuckAlterTypeKeys,
     resolveRelationKeys,
@@ -253,8 +252,9 @@ processAlterTable scan sid alter = do
         _ : _ : _ -> modify' ambiguousMutation
         [] -> pure ()
         [key]
-            | not (alterTableIfExists alter)
-            , duckDBExactReleasedRelationStillVacant scan sid session catalog (alterTableTarget alter) ->
+            | Just DuckDBMain <- sessDefaultRelationSchema session
+            , not (alterTableIfExists alter)
+            , exactReleasedRelationStillVacant scan sid session catalog (alterTableTarget alter) ->
                 modify'
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "DuckDB ALTER TABLE names a released relation"))
@@ -263,13 +263,13 @@ processAlterTable scan sid alter = do
             , Just TableRelation <- definedRelationKind catalog key ->
                 modify' (addBarrier barrier)
             | Just SQLiteMain <- sessDefaultRelationSchema session
-            , relationSlotJustDropped sid session catalog (alterTableTarget alter) ->
+            , exactReleasedRelationStillVacant scan sid session catalog (alterTableTarget alter) ->
                 modify'
                     ( addBarrier
                         ( ScopedBarrier
                             GlobalScope
                             UnknownAlterBarrier
-                            (Just "SQLite ALTER TABLE names a just-dropped relation")
+                            (Just "SQLite ALTER TABLE names a released relation")
                         )
                     )
             | any changesColumnList changes
