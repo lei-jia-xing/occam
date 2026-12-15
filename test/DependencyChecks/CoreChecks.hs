@@ -3445,6 +3445,32 @@ checks =
             [source, view, "SAVEPOINT s;", "DROP VIEW t;", table, "ROLLBACK TO s;", "RELEASE s;"]
             rename
             True
+    , testCase "SQLite ALTER TABLE preserves errors at a just-dropped exact source" $ do
+        let check setup alter raises = do
+                let stmts = setup ++ [alter, "SELECT 42;"]
+                    root = StatementId (length stmts)
+                    mutation = StatementId (length stmts - 1)
+                graph <- analyzeParsed SQLite (BSC.unlines stmts)
+                assertEqual (show (setup, alter)) raises (graphHasGlobalBarrier graph)
+                assertEqual "cut to an independent result" raises $
+                    has mutation (backwardSlice root graph)
+            tab = "CREATE TABLE t(a INT,b INT);"
+            temp = "CREATE TEMP TABLE t(a INT,b INT);"
+            dropMain = "DROP TABLE main.t;"
+            dropTemp = "DROP TABLE temp.t;"
+            addMain = "ALTER TABLE main.t ADD COLUMN c INT;"
+            addTemp = "ALTER TABLE temp.t ADD COLUMN c INT;"
+            addBare = "ALTER TABLE t ADD COLUMN c INT;"
+        check [tab, dropMain] addMain True
+        check [temp, dropTemp] addTemp True
+        check [tab, dropMain] "ALTER TABLE main.t DROP COLUMN b;" True
+        check [tab, dropMain] "ALTER TABLE main.t RENAME COLUMN a TO c;" True
+        check [temp, dropTemp] "ALTER TABLE temp.t RENAME TO moved;" True
+        check [tab, temp, dropMain] addBare False
+        check [tab, temp, dropTemp] addBare False
+        check [tab, dropMain, tab] addMain False
+        check [tab, "SAVEPOINT r;", dropMain, "ROLLBACK TO r;", "RELEASE r;"] addMain False
+        check [tab, dropMain, "SELECT 0;"] addMain False
     , testCase "table rename preserves its schema and generation" $ do
         let sql =
                 BSC.unlines

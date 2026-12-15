@@ -7,6 +7,7 @@ module Occam.Dependency.Resolve (
     qualifyReferenceName,
     qualifyRenameName,
     relationFallbackKey,
+    relationSlotJustDropped,
     creationFallbacks,
     CreationObject (..),
     creationCollision,
@@ -60,6 +61,7 @@ import Occam.Core.Schema (
     TriggerRef (..),
  )
 import Occam.Core.Semantics qualified as Core
+import Occam.Core.Types (StatementId (..))
 import Occam.Dependency.State (
     Catalog (..),
     ConstraintIdentity (..),
@@ -69,6 +71,7 @@ import Occam.Dependency.State (
     IndexState (indexStateTable),
     ObjectKey (..),
     RelationKey (..),
+    RelationNameEvent (DropOnly),
     RelationState (relCreationFallbacks, relDefinition),
     SequenceKey (..),
     SequenceState (sequenceDefinition),
@@ -459,6 +462,34 @@ resolveRelationKeys session catalog ref =
             session
             catalog
             ref
+
+{- | Only an exact vacant slot released by the preceding statement is
+known absent. Bare references may fall back to another database, and
+intervening statements need not be transparent to this catalog.
+-}
+relationSlotJustDropped :: StatementId -> SessionState -> Catalog -> NameRef -> Bool
+relationSlotJustDropped sid session catalog ref@(NameRef (Name parts) temporary)
+    | exactNamespace
+    , [key] <- resolveRelationKeys session catalog ref
+    , Map.notMember key (catalogRelations catalog)
+    , Just part <- nameLast (relationKeyName key)
+    , Just events <- Map.lookup part (catalogNameHistory catalog)
+    , Just (DropOnly released) <- Map.lookup key events =
+        unStatementId sid == unStatementId released + 1
+    | otherwise = False
+    where
+        exactNamespace =
+            case sessDefaultRelationSchema session of
+                Just Core.SQLiteMain ->
+                    temporary || case parts of
+                        [Ident "main", _] -> True
+                        _ -> False
+                Just Core.DuckDBMain ->
+                    temporary || case parts of
+                        [Ident "memory", _, _] -> True
+                        _ -> False
+                Just Core.PostgreSQLPublic -> temporary || length parts == 2
+                _ -> False
 
 {- | PostgreSQL stored definitions bind an existing relation in the active path;
 suffix matches in unrelated schemas are not evidence of a binding.

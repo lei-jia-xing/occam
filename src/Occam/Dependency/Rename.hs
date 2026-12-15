@@ -76,6 +76,7 @@ import Occam.Dependency.Resolve (
     postgresRowTypeName,
     qualifyRelationDefinitionName,
     qualifyRenameName,
+    relationSlotJustDropped,
     resolvePermanentRelationKeys,
     resolveRelationKeys,
     tableSequenceOwner,
@@ -142,6 +143,22 @@ renameConstraintChildColumns rename constraint =
 
 -- | Apply a 'RenameOp' (@RENAME TABLE@, @RENAME PERMANENT TABLE@, or @RENAME COLUMN@) to the catalog and graph.
 processRename :: StatementId -> Eval -> RenameOp -> Eval
+processRename sid eval operation
+    | Just SQLiteMain <- sessDefaultRelationSchema session
+    , relationSlotJustDropped sid session (evalCatalog eval) source =
+        addBarrier
+            ( ScopedBarrier
+                GlobalScope
+                UnknownDDLBarrier
+                (Just "SQLite ALTER TABLE names a just-dropped relation")
+            )
+            eval
+    where
+        session = evalSession eval
+        source = case operation of
+            RenameRelation from _ _ -> from
+            RenamePermanentRelation from _ _ -> from
+            RenameColumnOp from _ _ _ -> from
 processRename sid eval (RenameRelation from to placement)
     | Just old <- tableSequenceOwner session catalog from
     , Just state <- Map.lookup old (catalogSequences catalog) =

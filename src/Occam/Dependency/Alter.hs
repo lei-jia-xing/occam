@@ -108,6 +108,7 @@ import Occam.Dependency.Query (
  )
 import Occam.Dependency.Resolve (
     postgresDomainTarget,
+    relationSlotJustDropped,
     resolveDomainKeys,
     resolveDuckAlterTypeKeys,
     resolveRelationKeys,
@@ -244,6 +245,16 @@ processAlterTable sid alter = do
         _ : _ : _ -> modify' ambiguousMutation
         [] -> pure ()
         [key]
+            | Just SQLiteMain <- sessDefaultRelationSchema session
+            , relationSlotJustDropped sid session catalog (alterTableTarget alter) ->
+                modify'
+                    ( addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownAlterBarrier
+                            (Just "SQLite ALTER TABLE names a just-dropped relation")
+                        )
+                    )
             | any changesColumnList changes
             , Just kind <- definedRelationKind catalog key
             , let dialect = sessDefaultRelationSchema session
