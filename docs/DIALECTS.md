@@ -106,14 +106,16 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   which source row was chosen, including queries without an aggregate
   call. This rule does not add a scan-order read for references to the
   modeled keys or for aggregate arguments.
-- **Collated compound representatives**: for a distinct set operation,
-  examine a written non-binary collation across corresponding positions
-  in two fixed SELECT projections. SQLite takes the written left
+- **Collated compound representatives**: examine a written non-binary
+  collation across corresponding positions in two fixed SELECT
+  projections of a set operation. SQLite takes the written left
   collation. DuckDB takes the written right collation; a written
   left collation suffices here only with a plain right string literal.
   UNION may emit a raw value from either arm, while INTERSECT and
-  EXCEPT emit left values. UNION ALL does not deduplicate. Multiple
-  positions are paired only for direct columns and scalar literals,
+  EXCEPT emit left values. DuckDB INTERSECT ALL and EXCEPT ALL can
+  choose which left values survive even though they track multiplicity.
+  UNION ALL keeps every value. Multiple positions are paired only
+  for direct columns and scalar literals,
   not expanding projections. DuckDB FROM-first SELECT and parentheses
   without CTEs, ordering or paging are included.
 - **Input history through CTEs**: when a read requires input history,
