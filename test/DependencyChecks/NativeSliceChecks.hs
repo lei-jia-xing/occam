@@ -795,6 +795,56 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3, 4]
                         []
+        , testCase "DuckDB TRUNCATE retains row-dependent foreign-key releases" $ do
+            let external =
+                    [ "CREATE TABLE p(k INT PRIMARY KEY,l INT);"
+                    , "CREATE TABLE c(x INT REFERENCES p(k),z INT);"
+                    , "INSERT INTO p VALUES(1,7);"
+                    , "INSERT INTO c VALUES(1,11);"
+                    , "CREATE TABLE saved AS SELECT x FROM c;"
+                    ]
+                self =
+                    [ "CREATE TABLE p(k INT PRIMARY KEY,x INT REFERENCES p(k));"
+                    , "INSERT INTO p VALUES(1,NULL);"
+                    , "INSERT INTO p VALUES(2,1);"
+                    , "CREATE TABLE saved AS SELECT x FROM p WHERE k=2;"
+                    ]
+                tailSql = ["TRUNCATE p;", "SELECT (SELECT COUNT(*) FROM p),saved.x FROM saved;"]
+                check setup cleanup noise = do
+                    let needed = StatementId (length setup + 1)
+                        input = setup ++ [cleanup] ++ noise ++ tailSql
+                        noiseIds = if null noise then [] else [length setup + 2]
+                    checkNativeSlice DuckDB input (BSC.unlines (setup ++ [cleanup] ++ tailSql)) noiseIds []
+                    (retained, render) <- nativeSlice DuckDB input
+                    assertBool "retain the row-level release" (Set.member needed retained)
+                    checkDuckDBError "still referenced by a foreign key" $
+                        render (Set.delete needed retained)
+            forM_ ["DELETE FROM c;", "TRUNCATE c;", "UPDATE c SET x=NULL;"] $ \cleanup ->
+                check external cleanup ["UPDATE c SET z=999;"]
+            check self "UPDATE p SET x=NULL WHERE k=2;" []
+            let open = external ++ ["BEGIN;", "DELETE FROM c;"] ++ tailSql
+                committed = external ++ ["BEGIN;", "DELETE FROM c;", "COMMIT;"] ++ tailSql
+            (retained, render) <- nativeSlice DuckDB open
+            assertBool "retain the opener and uncommitted child delete" $
+                all (flip Set.member retained . StatementId) [6, 7]
+            checkDuckDBError "still referenced by a foreign key" (BSC.unlines open)
+            checkDuckDBError "still referenced by a foreign key" (render retained)
+            checkNativeSlice DuckDB committed (BSC.unlines committed) [] []
+            let withoutSnapshot = take 4 external
+                withCommittedKey =
+                    take 3 external ++ ["INSERT INTO c VALUES(NULL,11);", "UPDATE c SET x=1;"]
+                end = ["TRUNCATE p;", "SELECT COUNT(*) FROM p;"]
+            forM_
+                [ (withoutSnapshot, "TRUNCATE c;", 4)
+                , (withCommittedKey, "UPDATE c SET x=NULL;", 5)
+                ]
+                \(setup, cleanup, committedKey) -> do
+                    let input = setup ++ ["BEGIN;", cleanup] ++ end
+                    (kept, replay) <- nativeSlice DuckDB input
+                    assertBool "retain the committed value before the pending cleanup" $
+                        Set.member (StatementId committedKey) kept
+                    checkDuckDBError "still referenced by a foreign key" (BSC.unlines input)
+                    checkDuckDBError "still referenced by a foreign key" (replay kept)
         , testCase "DuckDB ALTER TYPE to a bound alias preserves the selected comparison peer" $
             forM_
                 [ (["CREATE TYPE fx AS FLOAT;"], "fx", "'0.0'", "'-0.0'")

@@ -540,6 +540,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   release the owned sequence. A later owner can also require an earlier table
   or view to occupy a name while PostgreSQL disambiguates its generated name.
 - **PostgreSQL owned defaults**: For explicitly declared `serial` variants and identity columns, possible allocations depend on the preceding allocation for the same owner, even after renames, row deletion, truncation or rollback. Insertions and assignments targeting those columns may allocate; reassignments and INSERT … SELECT also retain target or source heap history because scan order can determine which row receives each value. Unresolved accesses that may reference an implicit owner fence instead of guessing a sequence name.
+- **DuckDB TRUNCATE**: checks existing incoming foreign-key rows, not
+  just the child declaration. Keep row presence, the referenced child
+  columns, and the relevant transaction boundary. Read self-references
+  before the reset. In an explicit transaction also use the opening
+  snapshot of the same child generation: a pending delete or key update
+  can leave a committed reference visible. Unrelated child columns are
+  not inputs to this check.
 - **PostgreSQL TRUNCATE**: `RESTART IDENTITY` retains the existing table and cascade writes and adds an explicit ordering barrier for the unmodeled owned-sequence reset. The analyzer does not guess the name of a generated sequence or treat the reset as a nontransactional `nextval` write. Default and explicit `CONTINUE IDENTITY` do not add this barrier.
 - **MariaDB system-time reads**: a written `FOR SYSTEM_TIME` selector
   retains earlier relation history, including overwritten values and
