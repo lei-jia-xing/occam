@@ -1550,6 +1550,9 @@ checks =
                 , ("ALTER TABLE p ALTER COLUMN l TYPE BIGINT;", "SELECT typeof(p.l),saved.x FROM p,saved;")
                 , ("ALTER TABLE p RENAME COLUMN l TO n;", "SELECT p.n,saved.x FROM p,saved;")
                 , ("ALTER TABLE p RENAME TO q;", "SELECT q.l,saved.x FROM q,saved;")
+                , ("ALTER TABLE p ALTER COLUMN l SET NOT NULL;", "SELECT p.l,saved.x FROM p,saved;")
+                , ("ALTER TABLE p ADD COLUMN n INT NOT NULL DEFAULT 9;", "SELECT p.n,saved.x FROM p,saved;")
+                , ("ALTER TABLE p ADD UNIQUE(l);", "SELECT p.l,saved.x FROM p,saved;")
                 ]
             check setup target readSql expected = do
                 let stmts = setup ++ [release, target, readSql]
@@ -1560,6 +1563,16 @@ checks =
                 assertEqual (show target) expected (has releaseId (backwardSlice root graph))
         forM_ changes $ \(target, readSql) ->
             check [parent, child, copy] target readSql True
+        check
+            ["CREATE TABLE p(k INT UNIQUE,l INT,j INT);", child, copy]
+            "ALTER TABLE p ADD PRIMARY KEY(l);"
+            "SELECT p.l,saved.x FROM p,saved;"
+            True
+        check
+            ["CREATE TABLE p(k INT PRIMARY KEY,l INT NOT NULL,j INT);", child, copy]
+            "ALTER TABLE p ALTER COLUMN l DROP NOT NULL;"
+            "SELECT p.l,saved.x FROM p,saved;"
+            True
         check [parent, child] "ALTER TABLE p DROP COLUMN l;" "SELECT * FROM p;" False
         check
             [parent, child, copy]
