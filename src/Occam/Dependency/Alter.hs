@@ -147,6 +147,7 @@ import Occam.Dependency.State (
     deleteConstraint,
     deleteIndex,
     deleteStatistics,
+    duckDBDeclaredColumns,
     duckDBReadOnlyRelationBarrier,
     insertRelation,
     lookupRelation,
@@ -434,8 +435,15 @@ duckColumnAlterFailure eval key changes
                 | Set.member column (relColumns owner)
                 , foreignKeyUsesColumn owner column ->
                     Just "DuckDB cannot drop a foreign-key child column"
-            [AlterColumn column _ _ _ ReplaceColumnType {}]
-                | Set.member column (relColumns owner) ->
+            -- A named ALTER COLUMN binds the target even for actions
+            -- whose catalog effect is opaque (for example, DuckDB
+            -- defaults). DROP COLUMN has its own, separate optionality.
+            [AlterColumn column _ _ _ alteration]
+                | Just columns <- duckDBDeclaredColumns owner
+                , Set.notMember column columns ->
+                    Just "DuckDB ALTER COLUMN names no declared column"
+                | ReplaceColumnType {} <- alteration
+                , Set.member column (relColumns owner) ->
                     typeChangeFailure owner column
             _ -> Nothing
     | otherwise = Nothing

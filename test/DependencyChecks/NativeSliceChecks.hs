@@ -1958,6 +1958,61 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB ALTER COLUMN preserves a missing declared column on a live table" $ do
+            let terminal = "SELECT 42 AS k;"
+                table = "CREATE TABLE t(k INT,v INT);"
+                temp = "CREATE TEMP TABLE t(k INT,other INT);"
+                checkError setup alter = do
+                    let input = setup ++ [alter, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError "does not have a column with name" (BSC.unlines input)
+                    checkDuckDBError "does not have a column with name" (replay kept)
+            forM_
+                [ "TYPE BIGINT;"
+                , "SET DEFAULT 7;"
+                , "DROP DEFAULT;"
+                , "SET NOT NULL;"
+                , "DROP NOT NULL;"
+                ]
+                $ \action -> do
+                    let make prefix = prefix <> " ALTER COLUMN v " <> action
+                    checkError [table, temp] (make "ALTER TABLE t")
+                    checkError [table, temp] (make "ALTER TABLE IF EXISTS temp.main.t")
+                    checkError
+                        [table, "ALTER TABLE t DROP COLUMN v;"]
+                        (make "ALTER TABLE IF EXISTS memory.main.t")
+                    checkNativeSlice
+                        DuckDB
+                        [table, temp, make "ALTER TABLE IF EXISTS memory.main.t", terminal]
+                        terminal
+                        [2, 3]
+                        []
+            checkError
+                ["CREATE TABLE t(k INT);", "CREATE TEMP TABLE t(k INT,rowid INT);"]
+                "ALTER TABLE memory.main.t ALTER COLUMN rowid SET DEFAULT 7;"
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE t(k INT,rowid INT);"
+                , "ALTER TABLE memory.main.t ALTER COLUMN rowid SET DEFAULT 7;"
+                , "INSERT INTO t(k) VALUES(1);"
+                , "SELECT rowid AS k FROM t;"
+                ]
+                "SELECT 7 AS k;"
+                []
+                []
+            checkNativeSlice
+                DuckDB
+                [ table
+                , "BEGIN;"
+                , "ALTER TABLE t DROP COLUMN v;"
+                , "ROLLBACK;"
+                , "ALTER TABLE IF EXISTS t ALTER COLUMN v SET DEFAULT 7;"
+                , "INSERT INTO t(k) VALUES(1);"
+                , "SELECT v FROM t;"
+                ]
+                "SELECT 7 AS v;"
+                []
+                []
         , testCase "DuckDB RENAME COLUMN preserves missing source columns and occupied destinations" $ do
             let terminal = "SELECT 42 AS k;"
                 mainDef = "CREATE TABLE t(k INT,v INT);"
