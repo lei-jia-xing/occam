@@ -203,6 +203,40 @@ nativeSliceChecks =
                 "SELECT 1 AS a,1 AS g;"
                 [1]
                 []
+        , testCase "SQLite view writes require a matching INSTEAD OF event" $ do
+            let setup =
+                    [ "CREATE TABLE t(a INT,b INT);"
+                    , "INSERT INTO t VALUES(1,2);"
+                    , "CREATE VIEW main.v AS SELECT a,b FROM t;"
+                    , "CREATE TRIGGER vi INSTEAD OF INSERT ON main.v BEGIN INSERT INTO t VALUES(NEW.a,NEW.b); END;"
+                    , "CREATE TRIGGER vu INSTEAD OF UPDATE OF b ON main.v BEGIN UPDATE t SET b=NEW.b WHERE a=OLD.a; END;"
+                    ]
+                checkError prior dml = do
+                    let input = prior ++ ["SELECT 17 WHERE FALSE;", dml, "SELECT 42;"]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError "cannot modify v because it is a view" (BSC.unlines input)
+                    checkSQLiteError "cannot modify v because it is a view" (replay kept)
+            checkError setup "UPDATE main.v SET a=9 WHERE FALSE;"
+            checkError setup "DELETE FROM main.v;"
+            checkError
+                ( take 2 setup
+                    ++ [ "CREATE TEMP VIEW v AS SELECT a,b FROM main.t;"
+                       , "CREATE TEMP TRIGGER vu INSTEAD OF UPDATE OF b ON temp.v BEGIN SELECT NEW.b; END;"
+                       ]
+                )
+                "INSERT INTO temp.v VALUES(7,8);"
+            checkNativeSlice
+                SQLite
+                ( ["CREATE TABLE noise(spare INT);"]
+                    ++ setup
+                    ++ [ "REPLACE INTO main.v VALUES(7,8);"
+                       , "UPDATE main.v SET b=9 WHERE a=7;"
+                       , "SELECT a,b FROM t ORDER BY a;"
+                       ]
+                )
+                "SELECT 1 AS a,2 AS b UNION ALL SELECT 7,9 ORDER BY a;"
+                [1]
+                [(7, "SELECT 1 AS a,2 AS b;"), (8, "SELECT 1 AS a,2 AS b UNION ALL SELECT 7,8 ORDER BY a;")]
         , testCase "SQLite freshly defined views without triggers reject writes" $ do
             let terminal = "SELECT 42 AS result;"
                 setup = ["CREATE TABLE t(a INT);", "INSERT INTO t VALUES(1);"]
