@@ -6,8 +6,16 @@ import Data.ByteString.Char8 qualified as BSC
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
-import Occam.Core (OracleOutcome (..), StatementId (..))
+import Occam.Core (
+    CatalogOp (WriteDataOp),
+    DataWrite (dataWriteExplicitTargetGroups),
+    Ident (Ident),
+    OracleOutcome (..),
+    SemanticFacts (factOps),
+    StatementId (..),
+ )
 import Occam.Dependency (analyzeStatements, cascadeWrites)
+import Occam.Facts (StatementFacts (factSemantics))
 import Occam.Oracle.DuckDB (
     DuckDBError (..),
     duckdbContractOracleTimeout,
@@ -1968,6 +1976,19 @@ duckdbNativeSliceChecks =
                     (kept, replay) <- nativeSlice DuckDB input
                     checkDuckDBError diagnostic (BSC.unlines input)
                     checkDuckDBError diagnostic (replay kept)
+            parsed <-
+                parseSQL
+                    (defaultParseOptions DuckDB)
+                    (insertAt "1" <> "ON CONFLICT(k) DO UPDATE SET missing=excluded.v;")
+                    >>= either (assertFailure . show) pure
+            let groups = [[Ident "k", Ident "v"], [Ident "missing"]]
+                phaseTargets =
+                    [ dataWriteExplicitTargetGroups write
+                    | unit <- parsedUnits parsed
+                    , Just facts <- [unitFacts unit]
+                    , WriteDataOp write <- factOps (factSemantics facts)
+                    ]
+            assertEqual "both possible writes bind the same authored groups" [groups, groups] phaseTargets
             checkError "1" "ON CONFLICT(k) DO UPDATE SET missing=excluded.v" "not found in table"
             checkError "2" "ON CONFLICT(k) DO UPDATE SET g=DEFAULT" "because it is a generated column"
             checkError "2" "ON CONFLICT DO UPDATE SET rowid=10 WHERE false" "not found in table"

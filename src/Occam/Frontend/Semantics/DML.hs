@@ -338,12 +338,14 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                     updateScope
                         | ctxDialect ctx == SQLite = Core.UpdateSqliteUpsertRows
                         | otherwise = Core.UpdateFilteredRows
+                    -- Carry the same authored groups into this possible
+                    -- write. A rejected INSERT phase must not leave a
+                    -- synthetic UPDATE recorded as if it could execute.
                     updates =
                         [ Core.WriteDataOp
                             dw
                                 { Core.dataWriteKind = Core.UpdateWrite updateScope
                                 , Core.dataWriteColumns = columns
-                                , Core.dataWriteExplicitTargetGroups = []
                                 , Core.dataWriteReads = []
                                 }
                         | Just columns <- [updateColumns]
