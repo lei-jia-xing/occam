@@ -11,7 +11,7 @@ module Occam.Dependency.Resolve (
     relationFallbackKey,
     relationSlotJustDropped,
     exactReleasedRelationStatement,
-    duckDBVacantRelationRelease,
+    vacantRelationRelease,
     releasedRelationName,
     creationFallbacks,
     CreationObject (..),
@@ -509,8 +509,8 @@ exactReleasedRelationStatement :: SessionState -> Catalog -> NameRef -> Maybe St
 exactReleasedRelationStatement session catalog ref@(NameRef (Name parts) temporary)
     | exactNamespace
     , [key] <- resolveRelationKeys session catalog ref =
-        if sessDefaultRelationSchema session == Just Core.DuckDBMain
-            then duckDBVacantRelationRelease catalog key
+        if sessDefaultRelationSchema session `elem` [Just Core.DuckDBMain, Just Core.SQLiteMain]
+            then vacantRelationRelease catalog key
             else case releasedRelationName catalog key of
                 Just (DropOnly released) -> Just released
                 _ -> Nothing
@@ -529,12 +529,12 @@ exactReleasedRelationStatement session catalog ref@(NameRef (Name parts) tempora
                 Just Core.PostgreSQLPublic -> temporary || length parts == 2
                 _ -> False
 
-{- | For an already resolved DuckDB slot, a rename or coupled drop
-is also a release. Both rename endpoints have an event, but
-'releasedRelationName' excludes the occupied endpoint.
+{- | A rename or coupled drop also releases an already resolved slot.
+Both rename endpoints have an event, but 'releasedRelationName'
+excludes the occupied endpoint.
 -}
-duckDBVacantRelationRelease :: Catalog -> RelationKey -> Maybe StatementId
-duckDBVacantRelationRelease catalog key = case releasedRelationName catalog key of
+vacantRelationRelease :: Catalog -> RelationKey -> Maybe StatementId
+vacantRelationRelease catalog key = case releasedRelationName catalog key of
     Just (DropOnly released) -> Just released
     Just (CoupledName released) -> Just released
     Nothing -> Nothing

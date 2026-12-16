@@ -153,7 +153,6 @@ import Occam.Dependency.Resolve (
     creationFallbacks,
     duckDBTemporarySchemaKey,
     duckDBTemporaryTypeKey,
-    duckDBVacantRelationRelease,
     indexOwnerFallbacks,
     postgresRowOwner,
     postgresRowTypeName,
@@ -171,6 +170,7 @@ import Occam.Dependency.Resolve (
     sequenceFallbackKey,
     tableSchemaIndexKey,
     tableTypePath,
+    vacantRelationRelease,
  )
 import Occam.Dependency.State (
     AllocationOwner (..),
@@ -882,7 +882,7 @@ duckDBRelationCreationConflict session requested replace existing
 -- An absent slot alone may belong to an untracked catalog.
 duckDBReleasedParentStillAbsent :: ScanState -> Catalog -> RelationKey -> Bool
 duckDBReleasedParentStillAbsent scan catalog parent
-    | Just released <- duckDBVacantRelationRelease catalog parent =
+    | Just released <- vacantRelationRelease catalog parent =
         duckDBReleaseSurvivesCatalogChanges scan released
     | otherwise = False
 
