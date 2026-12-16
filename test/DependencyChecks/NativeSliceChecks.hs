@@ -120,6 +120,37 @@ nativeSliceChecks =
                 "SELECT 42 AS answer;"
                 [1]
                 [(5, "SELECT 0 AS answer WHERE 0;")]
+        , testCase "SQLite requires a primary key on tables actually created WITHOUT ROWID" $ do
+            let terminal = "SELECT 42 AS result;"
+                checkError setup ddl = do
+                    let input = setup ++ [ddl, terminal]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError "PRIMARY KEY missing" (BSC.unlines input)
+                    checkSQLiteError "PRIMARY KEY missing" (replay kept)
+            checkError [] "CREATE TABLE t(a INT) WITHOUT ROWID;"
+            checkError [] "CREATE TABLE IF NOT EXISTS t(a INT UNIQUE) WITHOUT ROWID, STRICT;"
+            checkError
+                ["CREATE TEMP TABLE t(k INT);"]
+                "CREATE TABLE IF NOT EXISTS main.t(a INT UNIQUE) WITHOUT ROWID;"
+            checkNativeSlice
+                SQLite
+                [ "CREATE VIEW t AS SELECT 3 AS old;"
+                , "CREATE TABLE IF NOT EXISTS t(a INT) WITHOUT ROWID;"
+                , terminal
+                ]
+                terminal
+                [1, 2]
+                []
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE noise(spare INT);"
+                , "CREATE TABLE t(k INT,a INT,PRIMARY KEY(k,a)) WITHOUT ROWID;"
+                , "INSERT INTO t VALUES (2,7);"
+                , "SELECT k,a FROM t;"
+                ]
+                "SELECT 2 AS k,7 AS a;"
+                [1]
+                []
         , testCase "SQLite binds CREATE TABLE columns and keys only after a conditional skip" $ do
             let terminal = "SELECT 42 AS result;"
                 checkError prior ddl diagnostic = do

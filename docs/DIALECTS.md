@@ -696,7 +696,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   declaration. When it actually creates a table, preserve errors for
   duplicate column names, a second primary key, key members missing from
   the new table, a generated primary-key member, or a table with no
-  physical column. A UNIQUE key may contain generated or repeated columns.
+  physical column. WITHOUT ROWID needs a declared primary key; UNIQUE
+  does not satisfy this requirement. A UNIQUE key may contain generated
+  or repeated columns.
   Do not validate derived CTAS output names as written columns.
 - **SQLite shared names**: tables, views and indexes share names within
   one database. A live index blocks even CREATE TABLE or VIEW IF NOT
