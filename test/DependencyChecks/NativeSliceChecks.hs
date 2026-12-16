@@ -120,6 +120,45 @@ nativeSliceChecks =
                 "SELECT 42 AS answer;"
                 [1]
                 [(5, "SELECT 0 AS answer WHERE 0;")]
+        , testCase "SQLite binds CREATE TABLE columns and keys only after a conditional skip" $ do
+            let terminal = "SELECT 42 AS result;"
+                checkError prior ddl diagnostic = do
+                    let input = prior ++ [ddl, terminal]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (replay kept)
+            checkError [] "CREATE TABLE t(a INT,\"A\" INT);" "duplicate column name"
+            checkError
+                []
+                "CREATE TABLE IF NOT EXISTS t(a INT PRIMARY KEY,b INT PRIMARY KEY);"
+                "more than one primary key"
+            checkError [] "CREATE TABLE t(a INT,UNIQUE(missing));" "no such column: missing"
+            checkError
+                []
+                "CREATE TABLE t(a INT,b INT AS(a+1),PRIMARY KEY(b));"
+                "generated columns cannot be part of the PRIMARY KEY"
+            checkError [] "CREATE TABLE t(g AS(1));" "must have at least one non-generated column"
+            checkError
+                ["CREATE TEMP TABLE t(ok INT);"]
+                "CREATE TABLE IF NOT EXISTS main.t(a INT,\"A\" INT);"
+                "duplicate column name"
+            forM_ ["CREATE TABLE t(ok INT);", "CREATE VIEW t AS SELECT 3 AS ok;"] $ \prior ->
+                checkNativeSlice
+                    SQLite
+                    [prior, "CREATE TABLE IF NOT EXISTS t(a INT,\"A\" INT);", terminal]
+                    terminal
+                    [1, 2]
+                    []
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE noise(spare INT);"
+                , "CREATE TABLE t(a INT,b INT AS(a+1) STORED,UNIQUE(b,b));"
+                , "INSERT INTO t(a) VALUES(3);"
+                , "SELECT a,b FROM t;"
+                ]
+                "SELECT 3 AS a,4 AS b;"
+                [1]
+                []
         , testCase "SQLite ALTER TABLE keeps the native error after a qualified source is dropped" $
             forM_
                 [ ("CREATE TABLE t(a INT,b INT);", "main.t")

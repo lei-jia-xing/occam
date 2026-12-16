@@ -691,6 +691,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   and partial predicates stay fenced even for a duplicate: SQLite parses
   them before skipping. A new index also fences on unknown inputs,
   CTAS targets or uniqueness checks on existing rows.
+- **SQLite CREATE TABLE declarations**: unlike DuckDB, SQLite skips an
+  existing table or view in the CREATE slot before binding a conditional
+  declaration. When it actually creates a table, preserve errors for
+  duplicate column names, a second primary key, key members missing from
+  the new table, a generated primary-key member, or a table with no
+  physical column. A UNIQUE key may contain generated or repeated columns.
+  Do not validate derived CTAS output names as written columns.
 - **SQLite shared names**: tables, views and indexes share names within
   one database. A live index blocks even CREATE TABLE or VIEW IF NOT
   EXISTS. Tables and views can skip each other with IF NOT EXISTS, and
