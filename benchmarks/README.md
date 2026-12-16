@@ -502,6 +502,36 @@ The oracle requires `--log-file` or `--container-name`; client stderr is not
 accepted as crash evidence. Use `--jobs 1` because the harness shares one
 `occam_test` database.
 
+## Stateful static-slice audit (SQLite)
+
+Use the normal Occam CLI and the chosen SQLite baseline, with no extra
+dependencies. Every input runs in a fresh database, and the tool compares the
+original against the exact backward slice, including the first failing
+statement and its diagnostic. The starting fixtures exercise view/trigger and
+stored-view/DDL transitions with main/TEMP names and transaction close/rollback.
+This is a local discovery aid, not part of the default test gate.
+
+```sh
+python3 benchmarks/stateful_slices/run.py --occam "$(cabal list-bin exe:occam)" \
+  --sqlite /path/to/sqlite3 --budget 240 --seed 7 > round-7.json
+python3 benchmarks/stateful_slices/run.py --occam "$(cabal list-bin exe:occam)" \
+  --sqlite /path/to/sqlite3 --budget 240 --seed 19 \
+  --previous round-7.json > round-19.json
+```
+
+Read the coverage, actual cuts, no-cut and inconclusive counts separately.
+A difference is in the static graph, not a claim that the final reducer's
+runtime oracle accepted a bad output. The tool groups matching
+family/failing-step/diagnostic signatures and tries bounded statement
+deletions. Treat these as leads, not confirmed common causes. Keep one small
+native regression per actionable cause; leave data-dependent enforcement
+to the runtime oracle instead of reproducing DBMS state logic here.
+
+Start with a fixed budget. After two differently sampled rounds cover the
+relevant transition strata without new actionable causes, stop expanding
+those fixtures. Repeat only for new changes or a new independently motivated
+family. A no-cut or inconclusive script is not evidence of equivalence.
+
 ## Unit & Contract Tests
 
 ```bash
