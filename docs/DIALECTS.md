@@ -650,7 +650,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   exactly resolved slot and the existing visibility window suffice:
   ordinary lookups need explicit qualification, while foreign keys
   reuse their already resolved parent slot. An occupied endpoint is
-  not a release.
+  not a release. INSERT, UPDATE, DELETE, MERGE and TRUNCATE use the
+  same exact-slot and visibility proof after a DROP or rename. A known
+  missing write target retains the native error without recording a write.
 - **DuckDB index syntax**: Give CREATE INDEX an unqualified index name.
   Qualify the owning table instead; a quoted dot in the index name is
   literal. Put USING after the table and before the key list.

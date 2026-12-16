@@ -89,6 +89,7 @@ import Occam.Dependency.Query (
     coupledWriteColumns,
     detachedKeyDeps,
     duckDBUpdateOrderImpact,
+    exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
     partitionChildrenOf,
     possibleRowidAliases,
@@ -692,6 +693,13 @@ processDataWrite scan sid write = do
     case tableSequenceOwner session catalog (dataWriteTarget write) of
         Just _ -> processSequenceWrite sid (SequenceWrite (dataWriteTarget write) False)
         Nothing -> case targetKeys of
+            [_]
+                | Just DuckDBMain <- sessDefaultRelationSchema session
+                , exactReleasedRelationStillVacant scan sid session catalog (dataWriteTarget write) ->
+                    modify'
+                        ( addBarrier
+                            (ScopedBarrier GlobalScope UnknownDMLBarrier (Just "DuckDB write names a released relation"))
+                        )
             _ : _ : _ -> modify' ambiguousMutation
             _ -> Foldable.traverse_ applyTarget targetKeys
 
