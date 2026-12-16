@@ -120,6 +120,47 @@ nativeSliceChecks =
                 "SELECT 42 AS answer;"
                 [1]
                 [(5, "SELECT 0 AS answer WHERE 0;")]
+        , testCase "SQLite rejects missing written columns but retains real rowid aliases" $ do
+            let table = "CREATE TABLE t(k INT PRIMARY KEY,a INT);"
+                seed = "INSERT INTO t(k,a) VALUES (1,2);"
+                terminal = "SELECT 42 AS result;"
+                checkError declaration dml diagnostic = do
+                    let input = [declaration, seed, dml, terminal]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (replay kept)
+            checkError table "INSERT OR REPLACE INTO t(k,missing) VALUES (1,5);" "has no column named missing"
+            checkError table "UPDATE t SET (a,missing)=(9,7) WHERE FALSE;" "no such column: missing"
+            checkError
+                table
+                "INSERT INTO t(k,a) VALUES(2,7) ON CONFLICT(k) DO UPDATE SET missing=9 WHERE FALSE;"
+                "no such column: missing"
+            checkError
+                "CREATE TABLE t(k INT PRIMARY KEY,a INT) WITHOUT ROWID;"
+                "UPDATE t SET rowid=9 WHERE FALSE;"
+                "no such column: rowid"
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE noise(spare INT);"
+                , table
+                , seed
+                , "UPDATE t SET _rowid_=8 WHERE k=1;"
+                , "INSERT INTO t(oid,k,a) VALUES (9,2,4);"
+                , "SELECT rowid,k,a FROM t ORDER BY rowid;"
+                ]
+                "SELECT 8 AS rowid,1 AS k,2 AS a UNION ALL SELECT 9,2,4 ORDER BY rowid;"
+                [1]
+                []
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE t(k INT PRIMARY KEY,rowid INT) WITHOUT ROWID;"
+                , "INSERT INTO t(k,rowid) VALUES (1,5);"
+                , "UPDATE t SET rowid=7 WHERE k=1;"
+                , "SELECT rowid FROM t;"
+                ]
+                "SELECT 7 AS rowid;"
+                []
+                []
         , testCase "SQLite rejects authored generated write targets before any mutation" $ do
             let table = "CREATE TABLE t(k INTEGER PRIMARY KEY,a INT,g INT AS(a+1) STORED,UNIQUE(g));"
                 seed = "INSERT INTO t(k,a) VALUES (1,2);"
