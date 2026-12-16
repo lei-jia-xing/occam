@@ -657,7 +657,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   including case-equivalent spellings. Target columns must also exist on
   the bound declared table and cannot be generated columns. Pseudo-rowid is not a
   declared target. Do not use inferred BY NAME output names or synthesize
-  a complete CTAS column list for these rejection proofs.
+  a complete CTAS column list for these rejection proofs. MERGE checks
+  the written columns of each arm separately, including arms with a
+  false condition. Reusing a target column in more than one arm is legal;
+  do not infer target columns for the implicit UPDATE or INSERT forms.
 - **DuckDB index syntax**: Give CREATE INDEX an unqualified index name.
   Qualify the owning table instead; a quoted dot in the index name is
   literal. Put USING after the table and before the key list.

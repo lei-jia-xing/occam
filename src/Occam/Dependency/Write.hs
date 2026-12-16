@@ -662,11 +662,7 @@ processDataWrite scan sid write = do
         duckDBTargetColumnBarrier key
             | Just DuckDBMain <- sessDefaultRelationSchema session
             , Just owner <- lookupRelation catalog key
-            , let explicit = dataWriteExplicitTargetColumns write
-            , not (null explicit)
-            , Set.size (Set.fromList explicit) /= length explicit
-                || any (flip Map.member (relGeneratedInputs owner)) explicit
-                || maybe False (\declared -> any (flip Set.notMember declared) explicit) (duckDBDeclaredColumns owner) =
+            , any (invalidTargetColumns owner) bindingColumnGroups =
                 Just
                     ( ScopedBarrier
                         GlobalScope
@@ -674,6 +670,15 @@ processDataWrite scan sid write = do
                         (Just "DuckDB writes a repeated, missing or generated target column")
                     )
             | otherwise = Nothing
+        -- MERGE binds each arm, even an arm whose condition is false.
+        -- The same target column in different arms is not a duplicate.
+        bindingColumnGroups = case dataWriteKind write of
+            MergeWrite arms -> map Foldable.toList arms
+            _ -> [dataWriteExplicitTargetColumns write]
+        invalidTargetColumns owner explicit =
+            Set.size (Set.fromList explicit) /= length explicit
+                || any (flip Map.member (relGeneratedInputs owner)) explicit
+                || maybe False (\declared -> any (flip Set.notMember declared) explicit) (duckDBDeclaredColumns owner)
         applyTarget key =
             let columns = writeColumns key
              in -- An unqualified assignment that names none of this target's

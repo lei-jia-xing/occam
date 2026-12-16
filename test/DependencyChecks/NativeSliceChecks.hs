@@ -1958,6 +1958,38 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB validates explicit MERGE write columns per arm" $ do
+            let table = "CREATE TABLE t(k INT,v INT,g INT GENERATED ALWAYS AS (v+1));"
+                seed = "INSERT INTO t(k,v) VALUES(1,2),(2,3);"
+                merge = "MERGE INTO t AS d USING (VALUES (1,7),(2,8),(3,9)) AS s(k,z) ON d.k=s.k "
+                terminal = "SELECT 42 AS result;"
+                checkError arm diagnostic = do
+                    let input = [table, seed, merge <> arm <> ";", terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            checkError "WHEN MATCHED AND FALSE THEN UPDATE SET missing=DEFAULT" "not found in table"
+            checkError "WHEN MATCHED THEN UPDATE SET g=s.z" "because it is a generated column"
+            checkError "WHEN MATCHED THEN UPDATE SET v=s.z,\"V\"=s.z" "Multiple assignments to same column"
+            checkError "WHEN NOT MATCHED THEN INSERT (rowid) VALUES(s.z)" "does not have a column with name"
+            checkError
+                "WHEN NOT MATCHED AND FALSE THEN INSERT (g) VALUES(DEFAULT)"
+                "Cannot insert into a generated column"
+            checkError "WHEN NOT MATCHED THEN INSERT (v,v) VALUES(s.z,s.z)" "Duplicate column name"
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE noise(spare INT);"
+                , table
+                , seed
+                , merge
+                    <> "WHEN MATCHED AND d.k=1 THEN UPDATE SET v=s.z "
+                    <> "WHEN MATCHED THEN UPDATE SET v=s.z+1 "
+                    <> "WHEN NOT MATCHED THEN INSERT (k,v) VALUES(s.k,s.z);"
+                , "SELECT k,v,g FROM t ORDER BY k;"
+                ]
+                "SELECT 1 AS k,7 AS v,8 AS g UNION ALL SELECT 2,9,10 UNION ALL SELECT 3,9,10 ORDER BY k;"
+                [1]
+                []
         , testCase "DuckDB preserves duplicate explicit write targets without guessing source names" $ do
             let table = "CREATE TABLE t(a INT,b INT);"
                 terminal = "SELECT 42 AS result;"
