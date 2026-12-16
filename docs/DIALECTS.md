@@ -530,6 +530,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   column. DuckDB also rejects STORED generated columns and an explicit
   NOT NULL or DEFAULT declaration on a generated column. These checks
   do not infer references inside generated or CHECK expressions.
+  A column also rejects a second DEFAULT or a subquery written inside
+  its default expression, even under a cast, call or unused CASE arm.
+  Do not infer binder rewrites or classify text literals as queries.
   A same-name object in an unrelated namespace or a separate catalog
   class, such as a sequence, does not prove a conflict. A DuckDB
   standalone index name is occupied in its actual table's namespace

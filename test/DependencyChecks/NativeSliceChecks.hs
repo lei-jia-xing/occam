@@ -1966,6 +1966,31 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB checks written default clauses before conditional skip" $ do
+            let prior = "CREATE TABLE t(ok INT);"
+                create = "CREATE TABLE IF NOT EXISTS t"
+                terminal = "SELECT 42 AS result;"
+                checkError ddl diagnostic = do
+                    let input = [prior, create <> ddl <> ";", terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            checkError "(a INT CONSTRAINT d1 DEFAULT 1 CONSTRAINT d2 DEFAULT 2)" "define a default value twice"
+            checkError "(a INT DEFAULT CAST((SELECT 7) AS INT))" "DEFAULT value cannot contain subqueries"
+            checkError
+                "(a INT DEFAULT (CASE WHEN FALSE THEN (SELECT 7) ELSE 1 END))"
+                "DEFAULT value cannot contain subqueries"
+            checkError "(a BOOLEAN DEFAULT (1 IN (VALUES (1))))" "DEFAULT value cannot contain subqueries"
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE noise(spare INT);"
+                , "CREATE TABLE t(a INT DEFAULT 3,b VARCHAR DEFAULT 'SELECT 1',c INT DEFAULT CAST('4' AS INT));"
+                , "INSERT INTO t DEFAULT VALUES;"
+                , "SELECT a,b,c FROM t;"
+                ]
+                "SELECT 3 AS a,'SELECT 1' AS b,4 AS c;"
+                [1]
+                []
         , testCase "DuckDB checks generated column declarations before conditional skip" $ do
             let prior = "CREATE TABLE t(ok INT);"
                 create = "CREATE TABLE IF NOT EXISTS t"
