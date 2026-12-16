@@ -430,6 +430,10 @@ duckColumnAlterFailure eval key changes
                 , duckDBHasBoundStandaloneIndex session catalog key ->
                     Just "DuckDB cannot replace a table while a defined index depends on it"
             [AddConstraint constraint]
+                | CheckConstraint {} <- constraint ->
+                    Just "DuckDB cannot add a CHECK constraint to a live table"
+                | ForeignKeyConstraint {} <- constraint ->
+                    Just "DuckDB cannot add a foreign-key constraint to a live table"
                 | tableKeyConstraint constraint
                 , not (Set.null (retainedIndexDrops owner)) ->
                     Just "DuckDB cannot add a key while a dropped index still affects the table"
