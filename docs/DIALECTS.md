@@ -626,6 +626,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   ADD FOREIGN KEY instead fail on a live table after the existing owner
   and read-only checks, so ALTER TABLE IF EXISTS skips an absent owner.
   Do not install or release constraints on these rejected paths.
+  ADD PRIMARY KEY and ADD UNIQUE keep native errors for repeated members,
+  generated members and members absent from a fully declared table.
+  The live table may own only one primary key, and an identical ordered
+  UNIQUE tuple cannot be added again. Names alone and reversed UNIQUE
+  tuples are not duplicates. Do not infer missing CTAS members or model
+  validation of current row values.
 - **Column-list ALTER on views**: SQLite, DuckDB, and PostgreSQL reject ADD COLUMN and DROP COLUMN on a known ordinary view; PostgreSQL rejects them on materialized views as well. Keep the failure before attempting any subcommand. This does not prohibit the view rename or metadata operations that the engine allows.
 - **DuckDB index syntax**: Give CREATE INDEX an unqualified index name.
   Qualify the owning table instead; a quoted dot in the index name is

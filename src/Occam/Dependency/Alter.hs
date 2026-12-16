@@ -381,14 +381,20 @@ sqliteColumnAlterFailure session catalog key changes
 tableOwnedConstraintUsesColumn ::
     (Constraint -> Bool) -> Catalog -> RelationKey -> RelationState -> Ident -> Bool
 tableOwnedConstraintUsesColumn matches catalog key owner column =
-    any usesColumn (relConstraints owner)
+    tableOwnedConstraintMatches usesColumn catalog key owner
     where
-        usesColumn constraintKey =
+        usesColumn constraint = matches constraint && elem column (constraintColumnsOf constraint)
+
+tableOwnedConstraintMatches ::
+    (Constraint -> Bool) -> Catalog -> RelationKey -> RelationState -> Bool
+tableOwnedConstraintMatches matches catalog key owner =
+    any matchesKey (relConstraints owner)
+    where
+        matchesKey constraintKey =
             case Map.lookup constraintKey (catalogConstraints catalog) of
                 Just state
-                    | constraintStateTable state == key
-                    , let constraint = constraintValue state ->
-                        matches constraint && elem column (constraintColumnsOf constraint)
+                    | constraintStateTable state == key ->
+                        matches (constraintValue state)
                 _ -> False
 
 tableKeyConstraint :: Constraint -> Bool
@@ -437,6 +443,8 @@ duckColumnAlterFailure eval key changes
                 | tableKeyConstraint constraint
                 , not (Set.null (retainedIndexDrops owner)) ->
                     Just "DuckDB cannot add a key while a dropped index still affects the table"
+                | tableKeyConstraint constraint ->
+                    keyAddFailure owner constraint
             [DropColumn (ColumnDrop column _ ifExists)]
                 | not ifExists
                 , Just columns <- duckDBDeclaredColumns owner
@@ -497,6 +505,25 @@ duckColumnAlterFailure eval key changes
         isPrimaryKey _ = False
         isForeignKey (ForeignKeyConstraint _) = True
         isForeignKey _ = False
+        keyAddFailure owner constraint
+            | Just declared <- duckDBDeclaredColumns owner
+            , any (flip Set.notMember declared) columns =
+                Just "DuckDB cannot add a key with a missing column"
+            | Set.size (Set.fromList columns) /= length columns =
+                Just "DuckDB cannot add a key that repeats a column"
+            | any (flip Map.member (relGeneratedInputs owner)) columns =
+                Just "DuckDB cannot add a key on a generated column"
+            | tableOwnedConstraintMatches (sameDuckKey constraint) catalog key owner =
+                Just "DuckDB cannot add a duplicate table-owned key"
+            | otherwise = Nothing
+            where
+                columns = constraintColumnsOf constraint
+
+        -- A second primary key is invalid regardless of columns. UNIQUE
+        -- duplicates compare the ordered tuple, not its set or its name.
+        sameDuckKey PrimaryKeyConstraint {} PrimaryKeyConstraint {} = True
+        sameDuckKey (UniqueConstraint _ columns) (UniqueConstraint _ existing) = columns == existing
+        sameDuckKey _ _ = False
         typeChangeFailure owner column
             | Map.member column (relGeneratedInputs owner) =
                 Just "DuckDB cannot change a generated column's type"
