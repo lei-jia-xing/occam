@@ -519,7 +519,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   do not use this test. The built-in main schemas cannot be dropped.
   An ordinary DuckDB CREATE TABLE or CREATE VIEW rejects a definite
   table or view in its actual destination slot. OR REPLACE allows
-  replacement of the same kind only; IF NOT EXISTS skips either kind.
+  replacement of the same kind only; IF NOT EXISTS skips either kind
+  after a valid declaration. DuckDB binds the ordinary table's declared
+  names and keys before that skip: no duplicate columns or second primary
+  key, and no repeated, missing or generated members within a declared
+  primary or unique key. Separate UNIQUE declarations can repeat the
+  same valid key. CTAS also rejects duplicate written column names but
+  may disambiguate duplicate names derived solely from the query.
   A same-name object in an unrelated namespace or a separate catalog
   class, such as a sequence, does not prove a conflict. A DuckDB
   standalone index name is occupied in its actual table's namespace

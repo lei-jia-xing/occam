@@ -1966,6 +1966,38 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB rejects invalid ordinary table names and keys before conditional skip" $ do
+            let terminal = "SELECT 42 AS result;"
+                existing = "CREATE TABLE t(ok INT);"
+                checkError ddl diagnostic = do
+                    let input = [existing, "CREATE TABLE IF NOT EXISTS t" <> ddl <> ";", terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            checkError "(a INT,\"A\" INT)" "already exists"
+            checkError "(a INT PRIMARY KEY,b INT PRIMARY KEY)" "more than one primary key"
+            checkError "(a INT,UNIQUE(a,\"A\"))" "appears twice"
+            checkError "(a INT,PRIMARY KEY(rowid))" "does not have a column named"
+            checkError "(a INT,b INT GENERATED ALWAYS AS (a+1),UNIQUE(b))" "Constraints on generated columns"
+            checkError "(a,\"A\") AS SELECT 1,2" "already exists"
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE noise(spare INT);"
+                , "CREATE TABLE t(rowid INT,a INT,UNIQUE(a),UNIQUE(a),PRIMARY KEY(rowid));"
+                , "INSERT INTO t VALUES(3,7);"
+                , "SELECT rowid,a FROM t;"
+                ]
+                "SELECT 3 AS rowid,7 AS a;"
+                [1]
+                []
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE t AS SELECT 1 AS a,2 AS a;"
+                , "SELECT * FROM t;"
+                ]
+                "SELECT 1 AS a,2 AS a_1;"
+                []
+                []
         , testCase "DuckDB binds explicit conflict assignments before either write effect" $ do
             let table = "CREATE TABLE t(k INT PRIMARY KEY,v INT DEFAULT 13,g INT GENERATED ALWAYS AS (v+1));"
                 seed = "INSERT INTO t(k,v) VALUES (1,2);"
