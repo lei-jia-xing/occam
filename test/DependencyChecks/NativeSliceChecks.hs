@@ -1958,6 +1958,54 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB relation rename checks the destination and view write mode" $ do
+            let terminal = "SELECT 42 AS result;"
+                table = "CREATE TABLE v(a INT);"
+                view = "CREATE VIEW v AS SELECT 7 AS a;"
+                checkError setup alter diagnostic = do
+                    let input = setup ++ [alter, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_ [table, view] $ \source ->
+                forM_ ["CREATE TABLE w(x INT);", "CREATE VIEW w AS SELECT 8 AS x;"] $ \target -> do
+                    checkError
+                        [source, target]
+                        "ALTER TABLE memory.main.v RENAME TO w;"
+                        "another entry with this name already exists"
+                    checkError
+                        [source, target]
+                        "ALTER TABLE IF EXISTS memory.main.v RENAME TO w;"
+                        "another entry with this name already exists"
+            forM_ ["w", "v"] $ \dest ->
+                checkError
+                    [view, "BEGIN TRANSACTION READ ONLY;"]
+                    ("ALTER TABLE v RENAME TO " <> dest <> ";")
+                    "read-only mode"
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TEMP VIEW v AS SELECT 7 AS a;"
+                , "BEGIN TRANSACTION READ ONLY;"
+                , "ALTER TABLE temp.main.v RENAME TO w;"
+                , "SELECT a FROM temp.main.w;"
+                ]
+                "SELECT 7 AS a;"
+                []
+                []
+            forM_ ["CREATE TEMP TABLE w(x INT);", "CREATE SEQUENCE w;", "CREATE TYPE w AS ENUM ('x');"] $ \otherObject ->
+                checkNativeSlice
+                    DuckDB
+                    [view, otherObject, "ALTER TABLE memory.main.v RENAME TO w;", "SELECT a FROM memory.main.w;"]
+                    "SELECT 7 AS a;"
+                    []
+                    []
+            checkNativeSlice
+                DuckDB
+                [view, "CREATE SEQUENCE w;", "ALTER TABLE v RENAME TO w;", terminal]
+                terminal
+                [1, 2, 3]
+                []
+            checkNativeSlice DuckDB [view, "ALTER TABLE v RENAME TO V;", terminal] terminal [1, 2] []
         , testCase "DuckDB ALTER TABLE preserves table-only metadata errors on bound views" $ do
             let terminal = "SELECT 42 AS result;"
                 permanent = "CREATE VIEW v AS SELECT 7 AS a;"
