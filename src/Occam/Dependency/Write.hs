@@ -682,8 +682,22 @@ processDataWrite scan sid write = do
             | relationKeyTemp key || sqliteExplicitSlot (relationKeyName key)
             , Just relation <- lookupRelation catalog key
             , Just created <- relDefinition relation
-            , Set.null (relTriggers relation) =
-                maybe True (<= created) (Set.lookupMax (scanCatalogChanges scan))
+            , Just attached <-
+                traverse (flip Map.lookup (catalogTriggers catalog)) (Set.toList (relTriggers relation))
+            , let triggerDefinitions = Set.fromList (mapMaybe triggerDefinition attached)
+            , -- Only definitions of still-attached triggers explain any
+              -- intervening changes. Never infer across an unmodeled change.
+              snd (Set.split created (scanCatalogChanges scan)) `Set.isSubsetOf` triggerDefinitions =
+                let kind = dataWriteKind write
+                 in if kind == DeleteWrite DeleteReplaceConflictRows
+                        -- A synthetic delete in REPLACE does not bind a
+                        -- separate DELETE on a view accepting the INSERT.
+                        then null attached
+                        else
+                            not $
+                                any
+                                    ((== TriggerInsteadOf) . triggerStateTiming . snd)
+                                    (matchingTriggers catalog key (dmlTagFor kind (writeColumns key)))
             | otherwise = False
         targetColumnBarrier key = do
             owner <- lookupRelation catalog key

@@ -714,17 +714,19 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   rename vacates its source within the existing catalog visibility
   window, or when a live index occupies that exact slot. As with ALTER TABLE, do not extend either proof to a
   bare name that could resolve in another namespace.
-- **SQLite read-only views**: preserve a write error on a freshly bound
-  main or TEMP view with no attached triggers when only catalog-transparent
-  reads intervene. SQLite can route writes through INSTEAD OF triggers, so
-  do not infer absence of a compatible trigger after a later catalog change.
-  A written ON CONFLICT clause still rejects a view even with INSTEAD OF
-  triggers, including DO NOTHING and statements with a separate OR
-  policy. Ordinary INSERT OR IGNORE and REPLACE are not UPSERT clauses.
   A plain unquoted arbiter name absent from the resolved ordinary table,
   including its implicit rowid names, preserves the write error. Generated
   columns may be arbiters; expression, quoted-name and unique-key matching
   are not inferred by this check.
+- **SQLite view write binding**: preserve a write error on a freshly
+  bound main or TEMP view without a matching INSTEAD OF trigger. Checks
+  use the actual event and the written UPDATE OF intersection. Only
+  catalog-transparent reads and definitions of still-attached triggers
+  may intervene; other changes are not proof of trigger absence.
+  A written ON CONFLICT clause still rejects a view even with INSTEAD OF
+  triggers, including DO NOTHING and statements with a separate OR
+  policy. Ordinary INSERT OR IGNORE and REPLACE are not UPSERT clauses;
+  a possible internal REPLACE delete does not bind a second view write.
 - **SQLite shared names**: tables, views and indexes share names within
   one database. A live index blocks even CREATE TABLE or VIEW IF NOT
   EXISTS. Tables and views can skip each other with IF NOT EXISTS, and
