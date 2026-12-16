@@ -706,6 +706,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   same statement share the authored evidence, including REPLACE's
   implicit delete. A generated UNIQUE column can still be an arbiter;
   do not treat repeated ordinary target names as DuckDB errors.
+  For a definitely declared table, also retain a write naming a missing
+  column. An actual rowid alias is writable on a rowid table and a
+  declared column may shadow it. WITHOUT ROWID has no implicit
+  alias. Do not infer a complete column list for CTAS or a virtual table.
 - **SQLite shared names**: tables, views and indexes share names within
   one database. A live index blocks even CREATE TABLE or VIEW IF NOT
   EXISTS. Tables and views can skip each other with IF NOT EXISTS, and

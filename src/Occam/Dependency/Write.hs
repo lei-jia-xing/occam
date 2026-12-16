@@ -103,6 +103,7 @@ import Occam.Dependency.Query (
     relationTargetDeps,
     relationWriteDeps,
     sequenceAccessDeps,
+    sqlitePhysicalKeyColumns,
     storedViewSourceKeys,
     storedViewSourceKeysIn,
     storedWriteColumns,
@@ -146,6 +147,7 @@ import Occam.Dependency.State (
     lookupRelation,
     modifyCatalog,
     newRelation,
+    sqliteDeclaredColumns,
     writeSignature,
  )
 import Optics.Core ((%~), (&))
@@ -668,6 +670,10 @@ processDataWrite scan sid write = do
                 Just SQLiteMain
                     | any (generatedTargetColumns owner) bindingColumnGroups ->
                         Just "SQLite writes a generated target column"
+                    | Just declared <- sqliteDeclaredColumns owner
+                    , let writableNames = Set.union declared (sqlitePhysicalKeyColumns catalog owner)
+                    , any (any (flip Set.notMember writableNames)) bindingColumnGroups ->
+                        Just "SQLite writes a missing target column"
                 _ -> Nothing
             pure (ScopedBarrier GlobalScope UnknownDMLBarrier (Just detail))
         -- MERGE binds each arm, even an arm whose condition is false.
