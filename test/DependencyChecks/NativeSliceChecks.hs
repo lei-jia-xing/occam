@@ -120,6 +120,37 @@ nativeSliceChecks =
                 "SELECT 42 AS answer;"
                 [1]
                 [(5, "SELECT 0 AS answer WHERE 0;")]
+        , testCase "SQLite writes preserve errors in an exact known-missing relation slot" $ do
+            let terminal = "SELECT 42 AS result;"
+                checkError setup dml diagnostic = do
+                    let input = setup ++ ["SELECT 17 WHERE FALSE;", dml, terminal]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (replay kept)
+            checkError
+                ["CREATE TABLE t(a INT);", "DROP TABLE main.t;"]
+                "INSERT INTO main.t VALUES(7);"
+                "no such table: main.t"
+            checkError
+                ["CREATE TABLE main.t(a INT);", "CREATE TEMP TABLE t(a INT);", "DROP TABLE temp.t;"]
+                "UPDATE temp.t SET a=8 WHERE FALSE;"
+                "no such table: temp.t"
+            checkError
+                ["CREATE TABLE owner(a INT);", "CREATE INDEX main.t ON owner(a);"]
+                "DELETE FROM main.t WHERE FALSE;"
+                "no such table: main.t"
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE noise(spare INT);"
+                , "CREATE TABLE main.t(a INT);"
+                , "CREATE TEMP TABLE t(a INT);"
+                , "DROP TABLE main.t;"
+                , "INSERT INTO t VALUES(7);"
+                , "SELECT a FROM temp.t;"
+                ]
+                "SELECT 7 AS a;"
+                [1]
+                []
         , testCase "SQLite rejects missing written columns but retains real rowid aliases" $ do
             let table = "CREATE TABLE t(k INT PRIMARY KEY,a INT);"
                 seed = "INSERT INTO t(k,a) VALUES (1,2);"
