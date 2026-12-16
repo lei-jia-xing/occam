@@ -664,13 +664,14 @@ processDataWrite scan sid write = do
             , Just owner <- lookupRelation catalog key
             , let explicit = dataWriteExplicitTargetColumns write
             , not (null explicit)
-            , any (flip Map.member (relGeneratedInputs owner)) explicit
+            , Set.size (Set.fromList explicit) /= length explicit
+                || any (flip Map.member (relGeneratedInputs owner)) explicit
                 || maybe False (\declared -> any (flip Set.notMember declared) explicit) (duckDBDeclaredColumns owner) =
                 Just
                     ( ScopedBarrier
                         GlobalScope
                         UnknownDMLBarrier
-                        (Just "DuckDB writes a missing or generated target column")
+                        (Just "DuckDB writes a repeated, missing or generated target column")
                     )
             | otherwise = Nothing
         applyTarget key =

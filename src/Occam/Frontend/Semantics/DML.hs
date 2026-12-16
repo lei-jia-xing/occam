@@ -402,13 +402,13 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
         assignments = targetsOf (AST.updateAssignments upd)
         defaults = targetsOf (defaultAssignments ctx (AST.updateAssignments upd))
         attributed =
-            [ (src, mDesig, cols, unqualCols)
+            [ (src, mDesig, dedupPreserve cols, dedupPreserve unqualCols, cols)
             | (src, mDesig) <- initialTargets
             , let (cols, unqualCols) = splitCols src assignments
             , not (null cols && null unqualCols)
             ]
         nested = analyzeNested analyzeStmt ctx True (AST.StatementUpdate (L stmtSpan upd))
-        excluded = mapMaybe (\(_, mD, _, _) -> mD) attributed
+        excluded = mapMaybe (\(_, mD, _, _, _) -> mD) attributed
      in case attributed of
             _
                 | ctxDialect ctx == DuckDB
@@ -420,7 +420,7 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                     [Core.ScopedBarrier Core.GlobalScope Core.UnknownDMLBarrier (Just (TE.decodeUtf8 (unitSource ctx)))]
                     baseFacts
             _ ->
-                let targetSpans = [tsSpan src | (src, _, _, _) <- attributed]
+                let targetSpans = [tsSpan src | (src, _, _, _, _) <- attributed]
                     isAll =
                         not maySkip
                             && isNothing (AST.dmlFilterWhere (AST.updateFilter upd))
@@ -447,16 +447,17 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                                 , Core.dataWriteKind = Core.UpdateWrite scope
                                 , Core.dataWriteColumns = cols
                                 , Core.dataWriteUnqualifiedColumns = unqualCols
-                                , Core.dataWriteExplicitTargetColumns = cols
+                                , Core.dataWriteExplicitTargetColumns = explicitColumns
                                 , Core.dataWriteReads =
                                     ignoreReads ref onlyFlag
-                                        ++ defaultReads ref (uncurry (++) (splitCols src defaults))
+                                        ++ defaultReads ref (dedupPreserve writtenDefaults ++ dedupPreserve unqualifiedDefaults)
                                         ++ readPartialAssignmentRoots ctx ref onlyFlag (AST.updateAssignments upd) readFacts
                                 , Core.dataWriteOnly = onlyFlag
                                 , Core.dataWriteOutput = returningOutput (AST.updateReturning upd)
                                 }
-                        | (src, _, cols, unqualCols) <- attributed
+                        | (src, _, cols, unqualCols, explicitColumns) <- attributed
                         , let onlyFlag = tsOnly src
+                              (writtenDefaults, unqualifiedDefaults) = splitCols src defaults
                         , Just ref <- [relationRef ctx (tsName src)]
                         ]
                  in mergeNestedWithWrites
@@ -471,18 +472,18 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
             (qualParts, _) <- unsnoc (AST.nameParts astName)
             let qual = [canonicalIdentText ctx IdentRelation (locValue p) | p <- qualParts]
             pure (if null qual then Nothing else Just qual, colIdent)
-        splitCols src = foldl' step ([], [])
+        -- Resolve each written target once, retaining repeats for binder
+        -- checks. The effective write/default footprints deduplicate them.
+        splitCols src = foldr step ([], [])
             where
-                step (cs, ucs) (Nothing, c)
+                step (Nothing, c) (cs, ucs)
                     -- With a single writable target, FROM sources do not
                     -- compete for SET. A partial column list (for example
                     -- an inherited or CTAS table) must not discard a write.
-                    | singleWritableTarget =
-                        (if c `elem` cs then cs else cs ++ [c], ucs)
-                    | otherwise =
-                        if c `elem` ucs then (cs, ucs) else (cs, ucs ++ [c])
-                step (cs, ucs) (Just qual, c)
-                    | sourceMatchesQualifier src qual && c `notElem` cs = (cs ++ [c], ucs)
+                    | singleWritableTarget = (c : cs, ucs)
+                    | otherwise = (cs, c : ucs)
+                step (Just qual, c) (cs, ucs)
+                    | sourceMatchesQualifier src qual = (c : cs, ucs)
                     | otherwise = (cs, ucs)
 
         singleWritableTarget =
