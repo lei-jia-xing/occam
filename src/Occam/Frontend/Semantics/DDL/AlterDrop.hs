@@ -376,9 +376,12 @@ alterViewRenameFacts ctx stmt newName =
         renameOp = do
             fromRef <- relationRef ctx (locValue (AST.alterTable stmt))
             toName <- nameFromAST ctx IdentRelation newName
+            let requirement
+                    | ctxDialect ctx == DuckDB = Core.RequireProvenRenameSource Core.ViewRelation
+                    | otherwise = renameSourceRequirement stmt
             pure
                 ( Core.RenameOp
-                    (renameSourceRequirement stmt)
+                    requirement
                     (Core.RenameRelation fromRef toName (Core.RenameInSourceSchema (indexSchemaPlacement ctx)))
                 )
 

@@ -349,6 +349,7 @@ Upstream source: REL_18_0 gram.y#L2094,#L3265,#L4775,#L6583,#L10381,#L11630; mys
 data AlterGrammar = AlterGrammar
     { alterView :: !Support
     , alterViewRename :: !Support
+    , alterViewRenameLocalOnly :: !Bool
     , alterViewAlterColumn :: !Support
     , alterViewSet :: !Support
     , alterViewReset :: !Support
@@ -1136,6 +1137,7 @@ defaultBaseGrammar =
             AlterGrammar
                 { alterView = Unsupported
                 , alterViewRename = Unsupported
+                , alterViewRenameLocalOnly = False
                 , alterViewAlterColumn = Unsupported
                 , alterViewSet = Unsupported
                 , alterViewReset = Unsupported

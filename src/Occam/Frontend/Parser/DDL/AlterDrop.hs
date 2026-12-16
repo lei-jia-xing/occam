@@ -542,9 +542,12 @@ parseAlterViewAction :: P (Located AlterAction)
 parseAlterViewAction = withLocated $ evalContT do
     onWordTok "RENAME" \tok -> do
         _ <- requireSupport (alterViewRename . gramAlter) (locSpan tok) "ALTER VIEW ... RENAME"
-        evalContT do
-            onWord "COLUMN" (AlterRenameColumn <$> parseNamePart <*> (expectWordCI "TO" *> parseNamePart))
-            lift (expectWordCI "TO" *> (AlterRenameTable <$> parseName))
+        localOnly <- asksGrammar (alterViewRenameLocalOnly . gramAlter)
+        if localOnly
+            then expectWordCI "TO" *> (AlterRenameTable <$> withLocated (Name . (: []) <$> parseNamePart))
+            else evalContT do
+                onWord "COLUMN" (AlterRenameColumn <$> parseNamePart <*> (expectWordCI "TO" *> parseNamePart))
+                lift (expectWordCI "TO" *> (AlterRenameTable <$> parseName))
     onWordTok "ALTER" \tok -> do
         _ <- requireSupport (alterViewAlterColumn . gramAlter) (locSpan tok) "ALTER VIEW ... ALTER COLUMN"
         _ <- matchWordCI "COLUMN"

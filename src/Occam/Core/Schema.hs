@@ -825,10 +825,14 @@ data RenamePlacement
     | RenameInCurrentDatabase {renameIndexPlacement :: !IndexSchemaPlacement}
     deriving (Eq, Show)
 
-{- | Whether a missing relation fails a rename. IF EXISTS never
-suppresses an error in the rename action on an existing relation.
+{- | The source check for a rename. IF EXISTS never suppresses an
+error on an existing relation. A kind-specific path may require a
+proven source before installing a move; leave unresolved paths fenced.
 -}
-data RenameSourceRequirement = RequireRenameSource | RenameSourceIfExists
+data RenameSourceRequirement
+    = RequireRenameSource
+    | RenameSourceIfExists
+    | RequireProvenRenameSource !RelationKind
     deriving (Eq, Show)
 
 -- | Catalog rename operation for a relation or table column.

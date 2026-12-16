@@ -633,6 +633,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   tuples are not duplicates. Do not infer missing CTAS members or model
   validation of current row values.
 - **Column-list ALTER on views**: SQLite, DuckDB, and PostgreSQL reject ADD COLUMN and DROP COLUMN on a known ordinary view; PostgreSQL rejects them on materialized views as well. Keep the failure before attempting any subcommand. DuckDB also rejects column attribute changes, column renames and ADD CONSTRAINT on an actually bound view, without changing the stored view. A whole-view rename remains legal, including DuckDB's ALTER TABLE spelling.
+- **DuckDB ALTER VIEW**: Accept RENAME TO with a single destination
+  identifier, including a quoted literal dot. Reuse the existing
+  source-relative rename only after binding a proven view, not a
+  same-name table. Leave unknown sources behind a barrier even with
+  IF EXISTS. Column renames and qualified destinations are not accepted.
 - **DuckDB relation renames**: A table or view cannot take another
   table or view's name in its actual destination namespace. Use the
   source-relative catalog and schema. A same-name object in the other
