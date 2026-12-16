@@ -13,10 +13,9 @@ from itertools import product
 from pathlib import Path
 from time import monotonic
 
-
 # Use the real frontend/graph, not an independent parser or binder. Match
 # source offsets too so missing/split statements do not become false witnesses.
-NODE = re.compile(rb'^  s(\d+) \[label="#\d+ \[(\d+),', re.M)
+NODE = re.compile(rb'^  s(\d+) \[label="#\d+ \[(\d+),', re.MULTILINE)
 ERROR_LINE = re.compile(rb" near line (\d+):")
 
 
