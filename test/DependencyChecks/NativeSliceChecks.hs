@@ -1992,6 +1992,47 @@ duckdbNativeSliceChecks =
                 terminal
                 [3]
                 []
+        , testCase "DuckDB DROP COLUMN preserves required storage and generated readers" $ do
+            let terminal = "SELECT 42 AS k;"
+                checkError setup alter diagnostic = do
+                    let input = setup ++ [alter, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_ ["DROP COLUMN ", "DROP COLUMN IF EXISTS "] $ \dropPrefix -> do
+                let dropA = "ALTER TABLE t " <> dropPrefix <> "a;"
+                    dropB = "ALTER TABLE t " <> dropPrefix <> "b;"
+                checkError ["CREATE TABLE t(a INT);"] dropA "one column remaining"
+                checkError
+                    ["CREATE TABLE t(a INT,b INT);", "ALTER TABLE t DROP COLUMN b;"]
+                    dropA
+                    "one column remaining"
+                checkError
+                    ["CREATE TABLE t(a INT,b INT GENERATED ALWAYS AS (1));"]
+                    dropA
+                    "without physical (non-generated) columns"
+                checkError
+                    ["CREATE TABLE t(a INT,b INT GENERATED ALWAYS AS (a+1));"]
+                    dropA
+                    "dependency of 1 or more generated column"
+                checkError
+                    ["CREATE TABLE t(a INT,b INT GENERATED ALWAYS AS (a+1),c INT GENERATED ALWAYS AS (b+1));"]
+                    dropB
+                    "dependency of 1 or more generated column"
+                checkNativeSlice
+                    DuckDB
+                    [ "CREATE TABLE t(a INT,b INT GENERATED ALWAYS AS (a+1),k INT);"
+                    , "ALTER TABLE t DROP COLUMN b;"
+                    , dropA
+                    , "INSERT INTO t VALUES(7);"
+                    , "SELECT k FROM t;"
+                    ]
+                    "SELECT 7 AS k;"
+                    []
+                    []
+                if dropPrefix == "DROP COLUMN "
+                    then checkError ["CREATE TABLE t(a INT);"] dropB "does not have a column with name"
+                    else checkNativeSlice DuckDB ["CREATE TABLE t(a INT);", dropB, terminal] terminal [1, 2] []
         , testCase "DuckDB ALTER COLUMN preserves a missing declared column on a live table" $ do
             let terminal = "SELECT 42 AS k;"
                 table = "CREATE TABLE t(k INT,v INT);"

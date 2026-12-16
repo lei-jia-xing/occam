@@ -360,8 +360,7 @@ sqliteColumnAlterFailure session catalog key changes
                 , Set.notMember column columns ->
                     Just "SQLite DROP COLUMN names no declared column"
                 | Just columns <- sqliteDeclaredColumns owner
-                , let ordinary = Set.difference columns (Map.keysSet (relGeneratedInputs owner))
-                , ordinary == Set.singleton column ->
+                , lastOrdinaryColumn owner columns column ->
                     Just "SQLite DROP COLUMN cannot remove the last ordinary column"
                 | Set.member column (relColumns owner)
                 , tableOwnedConstraintUsesColumn tableKeyConstraint catalog key owner column ->
@@ -394,6 +393,12 @@ tableKeyConstraint :: Constraint -> Bool
 tableKeyConstraint PrimaryKeyConstraint {} = True
 tableKeyConstraint UniqueConstraint {} = True
 tableKeyConstraint _ = False
+
+-- Only use a complete column list. A generated constant has an empty
+-- input set, but is still not an ordinary stored column.
+lastOrdinaryColumn :: RelationState -> Set Ident -> Ident -> Bool
+lastOrdinaryColumn owner columns column =
+    Set.difference columns (Map.keysSet (relGeneratedInputs owner)) == Set.singleton column
 
 -- A generated output still inhabits the current table generation.
 survivingGeneratedReads :: RelationState -> Ident -> Bool
@@ -431,6 +436,12 @@ duckColumnAlterFailure eval key changes
                 , Just columns <- duckDBDeclaredColumns owner
                 , Set.notMember column columns ->
                     Just "DuckDB DROP COLUMN names no declared column"
+                | Set.member column (relColumns owner)
+                , survivingGeneratedReads owner column ->
+                    Just "DuckDB cannot drop a column still used by a generated column"
+                | Just columns <- duckDBDeclaredColumns owner
+                , lastOrdinaryColumn owner columns column ->
+                    Just "DuckDB cannot drop the last non-generated column"
                 | Set.member column (relColumns owner)
                 , retainedIndexUses owner column ->
                     Just "DuckDB cannot drop a column still used by a dropped index"
