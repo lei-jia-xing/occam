@@ -604,6 +604,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   DROP COLUMN of an absent name uses the same proof. Only action-level
   DROP COLUMN IF EXISTS suppresses this error on a live table; the
   table-level condition does not. Read-only checks still apply first.
+  On an existing column, either spelling of DROP also preserves native
+  rejection if a surviving generated column reads it, or a complete
+  column list proves it is the last non-generated column. A generated
+  constant is not a stored column, and a generated column that was
+  already removed is not a surviving reader.
 - **Column-list ALTER on views**: SQLite, DuckDB, and PostgreSQL reject ADD COLUMN and DROP COLUMN on a known ordinary view; PostgreSQL rejects them on materialized views as well. Keep the failure before attempting any subcommand. This does not prohibit the view rename or metadata operations that the engine allows.
 - **DuckDB index syntax**: Give CREATE INDEX an unqualified index name.
   Qualify the owning table instead; a quoted dot in the index name is
