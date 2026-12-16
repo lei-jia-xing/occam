@@ -1958,6 +1958,47 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB ADD keys preserve bound-member and duplicate errors" $ do
+            let terminal = "SELECT 42 AS result;"
+                table = "CREATE TABLE t(a INT,b INT);"
+                primary = "CREATE TABLE t(a INT,b INT,PRIMARY KEY(a,b));"
+                unique = "CREATE TABLE t(a INT,b INT,CONSTRAINT one UNIQUE(a,b));"
+                generated = "CREATE TABLE t(a INT,b INT GENERATED ALWAYS AS (a+1));"
+                checkError setup alter diagnostic = do
+                    let input = setup ++ [alter, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_ ["PRIMARY KEY", "UNIQUE"] $ \key -> do
+                let alter cols = "ALTER TABLE IF EXISTS t ADD " <> key <> "(" <> cols <> ");"
+                checkError [table] (alter "a,missing") "does not have a column named"
+                checkError [table] (alter "rowid") "does not have a column named"
+                checkError [table] (alter "a,\"A\"") "appears twice in primary key constraint"
+                checkError [generated] (alter "a,b") "on a generated column"
+                checkNativeSlice DuckDB [alter "a,a", terminal] terminal [1] []
+            checkError [primary] "ALTER TABLE t ADD PRIMARY KEY(b);" "can have only one primary key"
+            checkError
+                [unique]
+                "ALTER TABLE t ADD CONSTRAINT other UNIQUE(a,b);"
+                "already has the constraint UNIQUE"
+            checkError
+                [unique, "ALTER TABLE t RENAME COLUMN a TO aa;"]
+                "ALTER TABLE t ADD UNIQUE(aa,b);"
+                "already has the constraint UNIQUE"
+            checkNativeSlice DuckDB [unique, "ALTER TABLE t ADD UNIQUE(b,a);", terminal] terminal [1, 2] []
+            checkNativeSlice DuckDB [unique, "ALTER TABLE t ADD PRIMARY KEY(a,b);", terminal] terminal [1, 2] []
+            checkNativeSlice
+                DuckDB
+                [ table
+                , "BEGIN;"
+                , "ALTER TABLE t ADD PRIMARY KEY(a);"
+                , "ROLLBACK;"
+                , "ALTER TABLE t ADD PRIMARY KEY(b);"
+                , terminal
+                ]
+                terminal
+                [5]
+                []
         , testCase "DuckDB constraint ALTER distinguishes declaration and bound-table rejection" $ do
             let terminal = "SELECT 42 AS result;"
                 table = "CREATE TABLE t(a INT,b INT,CONSTRAINT c UNIQUE(a));"
