@@ -74,6 +74,8 @@ module Occam.Core.Schema (
     DmlOutput (..),
     SequenceWrite (..),
     ColumnAlteration (..),
+    ColumnDefaultTracking (..),
+    ColumnNullabilityChange (..),
     AlterChange (..),
     ColumnAddition (..),
     ColumnDrop (..),
@@ -711,12 +713,19 @@ data SequenceWrite = SequenceWrite
     }
     deriving (Eq, Show)
 
+-- | Whether this path already models replacement of default lineage.
+data ColumnDefaultTracking = TrackDefaultChange | UntrackedDefaultChange
+    deriving (Eq, Show)
+
+data ColumnNullabilityChange = SetColumnNotNull | DropColumnNotNull
+    deriving (Eq, Show)
+
 -- | Which parts of the column definition an ALTER replaces.
 data ColumnAlteration
     = -- | Direct features and a written DuckDB alias to bind at the mutation.
       ReplaceColumnType ![ColumnStorageFeature] !(Maybe Name)
-    | ReplaceColumnDefault
-    | ChangeColumnNullability
+    | ReplaceColumnDefault !ColumnDefaultTracking
+    | ChangeColumnNullability !ColumnNullabilityChange
     | AddColumnIdentity
     | SetColumnStatistics !(Maybe Int)
     | ReplaceColumnDefinition !ColumnDef
