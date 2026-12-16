@@ -114,10 +114,9 @@ insertConflict ctx ins
     | not (null (AST.insertOnConflict ins)) = Core.ConflictIgnore
     | otherwise = Core.ConflictError
 
-insertColumns :: AnalysisContext -> AST.InsertStmt -> [Core.Ident]
-insertColumns ctx ins =
-    let explicit = insertInputColumns ctx ins
-        namedSource = case (locValue <$> AST.insertColumnOrder ins, AST.insertSource ins) of
+insertColumns :: AnalysisContext -> AST.InsertStmt -> [Core.Ident] -> [Core.Ident]
+insertColumns ctx ins explicit =
+    let namedSource = case (locValue <$> AST.insertColumnOrder ins, AST.insertSource ins) of
             (Just AST.InsertByName, AST.InsertQuery (L _ query)) -> fromMaybe [] (queryOutputColumns ctx query)
             _ -> []
      in dedupPreserve (explicit ++ namedSource)
@@ -301,13 +300,15 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                               hidden = filter (`elem` columns) (Core.Ident "ctid" : Core.postgresHistoryColumns)
                         , not (null hidden)
                         ]
-                    insertedColumns = insertColumns ctx ins
+                    explicitColumns = insertInputColumns ctx ins
+                    insertedColumns = insertColumns ctx ins explicitColumns
                     dw =
                         Core.DataWrite
                             { Core.dataWriteTarget = target
                             , Core.dataWriteKind = Core.InsertWrite (insertConflict ctx ins)
                             , Core.dataWriteColumns = insertedColumns
                             , Core.dataWriteUnqualifiedColumns = []
+                            , Core.dataWriteExplicitTargetColumns = explicitColumns
                             , Core.dataWriteReads =
                                 keyReads
                                     ++ returningReads
@@ -333,6 +334,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                             dw
                                 { Core.dataWriteKind = Core.UpdateWrite updateScope
                                 , Core.dataWriteColumns = columns
+                                , Core.dataWriteExplicitTargetColumns = []
                                 , Core.dataWriteReads = []
                                 }
                         | Just columns <- [updateColumns]
@@ -346,6 +348,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                                 dw
                                     { Core.dataWriteKind = Core.DeleteWrite Core.DeleteReplaceConflictRows
                                     , Core.dataWriteColumns = []
+                                    , Core.dataWriteExplicitTargetColumns = []
                                     }
                             , Core.WriteDataOp dw {Core.dataWriteReads = []}
                             ]
@@ -444,6 +447,7 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                                 , Core.dataWriteKind = Core.UpdateWrite scope
                                 , Core.dataWriteColumns = cols
                                 , Core.dataWriteUnqualifiedColumns = unqualCols
+                                , Core.dataWriteExplicitTargetColumns = cols
                                 , Core.dataWriteReads =
                                     ignoreReads ref onlyFlag
                                         ++ defaultReads ref (uncurry (++) (splitCols src defaults))
@@ -548,6 +552,7 @@ deleteFacts analyzeStmt ctx visitor stmtSpan del baseFacts =
                                 , Core.dataWriteKind = Core.DeleteWrite delScope
                                 , Core.dataWriteColumns = []
                                 , Core.dataWriteUnqualifiedColumns = []
+                                , Core.dataWriteExplicitTargetColumns = []
                                 , Core.dataWriteReads = readFacts
                                 , Core.dataWriteOnly = onlyFlag
                                 , Core.dataWriteOutput = returningOutput (AST.deleteReturning del)
@@ -614,6 +619,7 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                             , Core.dataWriteKind = Core.MergeWrite arms
                             , Core.dataWriteColumns = Core.mergeArmColumns arms
                             , Core.dataWriteUnqualifiedColumns = []
+                            , Core.dataWriteExplicitTargetColumns = []
                             , Core.dataWriteReads =
                                 insertKeys ++ readPartialAssignmentRoots ctx target (AST.mergeOnly m) assigns readFacts
                             , Core.dataWriteOnly = AST.mergeOnly m
@@ -677,6 +683,7 @@ truncateFacts ctx tr baseFacts
                                     , Core.dataWriteKind = Core.TruncateWrite behavior identity
                                     , Core.dataWriteColumns = []
                                     , Core.dataWriteUnqualifiedColumns = []
+                                    , Core.dataWriteExplicitTargetColumns = []
                                     , Core.dataWriteReads = []
                                     , Core.dataWriteOnly = AST.truncateTargetOnly targetItem
                                     , Core.dataWriteOutput = Core.NoDmlOutput
@@ -752,6 +759,7 @@ copyTableWriteFacts ctx (L sp tblName) cols acc =
                             , Core.dataWriteKind = Core.InsertWrite Core.ConflictError
                             , Core.dataWriteColumns = colIdents
                             , Core.dataWriteUnqualifiedColumns = []
+                            , Core.dataWriteExplicitTargetColumns = []
                             , Core.dataWriteReads = []
                             , Core.dataWriteOnly = False
                             , Core.dataWriteOutput = Core.NoDmlOutput

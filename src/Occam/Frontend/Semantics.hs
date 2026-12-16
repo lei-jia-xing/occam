@@ -513,6 +513,7 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
                                 , Core.dataWriteKind = Core.DeleteWrite Core.DeleteFilteredRows
                                 , Core.dataWriteColumns = []
                                 , Core.dataWriteUnqualifiedColumns = []
+                                , Core.dataWriteExplicitTargetColumns = []
                                 , Core.dataWriteReads = inputs
                                 , Core.dataWriteOnly = False
                                 , Core.dataWriteOutput = Core.NoDmlOutput

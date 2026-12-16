@@ -138,6 +138,7 @@ import Occam.Dependency.State (
     addTouches,
     ambiguousMutation,
     definedRelationKind,
+    duckDBDeclaredColumns,
     duckDBReadOnlyCatalogBarrier,
     duckDBReadOnlyRelationBarrier,
     insertRelation,
@@ -651,12 +652,27 @@ processDataWrite scan sid write = do
         -- views have no ordinary row-write interface in these engines.
         targetBarrier key =
             case (sessDefaultRelationSchema session, definedRelationKind catalog key, dataWriteKind write) of
-                (_, Just TableRelation, _) -> duckDBReadOnlyRelationBarrier initial key
+                (_, Just TableRelation, _) ->
+                    duckDBReadOnlyRelationBarrier initial key <|> duckDBTargetColumnBarrier key
                 (Just DuckDBMain, Just ViewRelation, _) -> viewBarrier
                 (Just PostgreSQLPublic, Just MaterializedViewRelation, _) -> viewBarrier
                 (Just PostgreSQLPublic, Just ViewRelation, TruncateWrite {}) -> viewBarrier
                 _ -> Nothing
         viewBarrier = Just (ScopedBarrier GlobalScope UnknownDMLBarrier (Just "write is rejected for this view kind"))
+        duckDBTargetColumnBarrier key
+            | Just DuckDBMain <- sessDefaultRelationSchema session
+            , Just owner <- lookupRelation catalog key
+            , let explicit = dataWriteExplicitTargetColumns write
+            , not (null explicit)
+            , any (flip Map.member (relGeneratedInputs owner)) explicit
+                || maybe False (\declared -> any (flip Set.notMember declared) explicit) (duckDBDeclaredColumns owner) =
+                Just
+                    ( ScopedBarrier
+                        GlobalScope
+                        UnknownDMLBarrier
+                        (Just "DuckDB writes a missing or generated target column")
+                    )
+            | otherwise = Nothing
         applyTarget key =
             let columns = writeColumns key
              in -- An unqualified assignment that names none of this target's
@@ -1296,7 +1312,17 @@ applyParentActions sid key kind columns = do
                                         Name [Ident "temp", part]
                                     | otherwise = relationKeyName childKey
                                 target = NameRef name (relationKeyTemp childKey)
-                                effect = DataWrite target childKind childColumns [] [] False NoDmlOutput
+                                effect =
+                                    DataWrite
+                                        { dataWriteTarget = target
+                                        , dataWriteKind = childKind
+                                        , dataWriteColumns = childColumns
+                                        , dataWriteUnqualifiedColumns = []
+                                        , dataWriteExplicitTargetColumns = []
+                                        , dataWriteReads = []
+                                        , dataWriteOnly = False
+                                        , dataWriteOutput = NoDmlOutput
+                                        }
                              in
                                 modify' (\eval -> eval {evalCapturedCascades = Just (effect : captured)})
                     writeRelationFrom ForeignKeyAction sid childKey childKind childColumns False

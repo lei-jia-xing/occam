@@ -87,6 +87,7 @@ factOp fact =
                     , dataWriteKind = InsertWrite ConflictError
                     , dataWriteColumns = []
                     , dataWriteUnqualifiedColumns = []
+                    , dataWriteExplicitTargetColumns = []
                     , dataWriteReads = []
                     , dataWriteOnly = False
                     , dataWriteOutput = NoDmlOutput
