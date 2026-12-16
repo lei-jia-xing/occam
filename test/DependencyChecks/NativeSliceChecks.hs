@@ -1958,6 +1958,49 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB ALTER TABLE preserves table-only metadata errors on bound views" $ do
+            let terminal = "SELECT 42 AS result;"
+                permanent = "CREATE VIEW v AS SELECT 7 AS a;"
+                temporary = "CREATE TEMP VIEW v AS SELECT 7 AS a;"
+                parent = "CREATE TABLE p(k INT PRIMARY KEY);"
+                checkError setup alter diagnostic = do
+                    let input = setup ++ [alter, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_ [[permanent], ["CREATE TABLE v(a INT);", temporary]] $ \setup ->
+                forM_ ["ALTER TABLE ", "ALTER TABLE IF EXISTS "] $ \prefix -> do
+                    forM_
+                        [ "ALTER COLUMN a TYPE BIGINT"
+                        , "ALTER COLUMN a SET DEFAULT 8"
+                        , "ALTER COLUMN a DROP DEFAULT"
+                        , "ALTER COLUMN a SET NOT NULL"
+                        , "ALTER COLUMN a DROP NOT NULL"
+                        , "RENAME COLUMN a TO b"
+                        , "ADD CHECK (a>0)"
+                        , "ADD FOREIGN KEY(a) REFERENCES p(k)"
+                        ]
+                        $ \action ->
+                            checkError (parent : setup) (prefix <> "v " <> action <> ";") "Can only modify view"
+                    forM_ ["ADD UNIQUE(a)", "ADD PRIMARY KEY(a)"] $ \action ->
+                        checkError setup (prefix <> "v " <> action <> ";") "entries are accepted"
+            checkNativeSlice
+                DuckDB
+                [permanent, "ALTER TABLE v RENAME TO w;", "SELECT a FROM w;"]
+                "SELECT 7 AS a;"
+                []
+                []
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE v(a INT);"
+                , temporary
+                , "ALTER TABLE memory.main.v ALTER COLUMN a SET DEFAULT 8;"
+                , "INSERT INTO memory.main.v DEFAULT VALUES;"
+                , "SELECT a FROM memory.main.v;"
+                ]
+                "SELECT 8 AS a;"
+                [2]
+                []
         , testCase "DuckDB ADD keys preserve bound-member and duplicate errors" $ do
             let terminal = "SELECT 42 AS result;"
                 table = "CREATE TABLE t(a INT,b INT);"

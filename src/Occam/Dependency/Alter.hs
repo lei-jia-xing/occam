@@ -287,6 +287,17 @@ processAlterTable scan sid alter = do
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "cannot add or drop columns on a view"))
                     )
+            | Just DuckDBMain <- sessDefaultRelationSchema session
+            , Just ViewRelation <- definedRelationKind catalog key
+            , any tableOnlyMetadata changes ->
+                modify'
+                    ( addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownAlterBarrier
+                            (Just "DuckDB cannot change column attributes or add constraints on a view")
+                        )
+                    )
             | Just detail <- sqliteColumnAlterFailure session catalog key changes ->
                 modify'
                     ( addBarrier
@@ -338,6 +349,9 @@ processAlterTable scan sid alter = do
         changesColumnList AddColumn {} = True
         changesColumnList DropColumn {} = True
         changesColumnList _ = False
+        tableOnlyMetadata AlterColumn {} = True
+        tableOnlyMetadata AddConstraint {} = True
+        tableOnlyMetadata _ = False
         cascades (DropColumn dropRequest) = columnDropMode dropRequest == DropCascade
         cascades (DropConstraint _ mode _) = mode == DropCascade
         cascades _ = False

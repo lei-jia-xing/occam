@@ -632,7 +632,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   UNIQUE tuple cannot be added again. Names alone and reversed UNIQUE
   tuples are not duplicates. Do not infer missing CTAS members or model
   validation of current row values.
-- **Column-list ALTER on views**: SQLite, DuckDB, and PostgreSQL reject ADD COLUMN and DROP COLUMN on a known ordinary view; PostgreSQL rejects them on materialized views as well. Keep the failure before attempting any subcommand. This does not prohibit the view rename or metadata operations that the engine allows.
+- **Column-list ALTER on views**: SQLite, DuckDB, and PostgreSQL reject ADD COLUMN and DROP COLUMN on a known ordinary view; PostgreSQL rejects them on materialized views as well. Keep the failure before attempting any subcommand. DuckDB also rejects column attribute changes, column renames and ADD CONSTRAINT on an actually bound view, without changing the stored view. A whole-view rename remains legal, including DuckDB's ALTER TABLE spelling.
 - **DuckDB index syntax**: Give CREATE INDEX an unqualified index name.
   Qualify the owning table instead; a quoted dot in the index name is
   literal. Put USING after the table and before the key list.
