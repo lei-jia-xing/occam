@@ -240,13 +240,13 @@ alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
                                 addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts ++ barriers)
                             }
                     | otherwise = appendFactBarriers barriers baseFacts
-             in if ctxDialect ctx == DuckDB && any unsupportedDuckColumnAddition changes
+             in if ctxDialect ctx == DuckDB && any unsupportedDuckAlterDeclaration changes
                     then
                         appendFactBarriers
                             [ Core.ScopedBarrier
                                 Core.GlobalScope
                                 Core.UnknownAlterBarrier
-                                (Just "DuckDB rejects this ADD COLUMN definition before relation lookup")
+                                (Just "DuckDB rejects this ALTER TABLE declaration before relation lookup")
                             ]
                             finalFacts
                     else appendFactOps (alterOp ++ map applyTableScope ops) finalFacts
@@ -267,10 +267,10 @@ alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
             let (chs, ops, bs) = alterChange ctx visitor table sp (renameSourceRequirement stmt) action
              in (chAcc ++ chs, opAcc ++ ops, bAcc ++ bs)
 
--- DuckDB rejects these ADD COLUMN shapes even if ALTER TABLE IF EXISTS
--- would otherwise skip a missing table, so do not install catalog effects.
-unsupportedDuckColumnAddition :: Core.AlterChange -> Bool
-unsupportedDuckColumnAddition (Core.AddColumn addition) =
+-- DuckDB rejects these ALTER declarations even if ALTER TABLE IF EXISTS
+-- would otherwise skip a missing table. Do not install catalog effects.
+unsupportedDuckAlterDeclaration :: Core.AlterChange -> Bool
+unsupportedDuckAlterDeclaration (Core.AddColumn addition) =
     Core.columnGenerated column
         || not (null (Core.columnReferences column))
         || any unsupportedConstraint constraints
@@ -285,7 +285,8 @@ unsupportedDuckColumnAddition (Core.AddColumn addition) =
         unsupportedConstraint _ = False
         uniqueConstraint Core.UniqueConstraint {} = True
         uniqueConstraint _ = False
-unsupportedDuckColumnAddition _ = False
+unsupportedDuckAlterDeclaration Core.DropConstraint {} = True
+unsupportedDuckAlterDeclaration _ = False
 
 renameSourceRequirement :: AST.AlterStmt -> Core.RenameSourceRequirement
 renameSourceRequirement stmt

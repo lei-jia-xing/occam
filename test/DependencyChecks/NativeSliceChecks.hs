@@ -1958,6 +1958,38 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB constraint ALTER distinguishes declaration and bound-table rejection" $ do
+            let terminal = "SELECT 42 AS result;"
+                table = "CREATE TABLE t(a INT,b INT,CONSTRAINT c UNIQUE(a));"
+                parent = "CREATE TABLE p(k INT PRIMARY KEY);"
+                checkError setup alter diagnostic = do
+                    let input = setup ++ [alter, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_ ["ALTER TABLE ", "ALTER TABLE IF EXISTS "] $ \prefix ->
+                forM_ ["DROP CONSTRAINT c;", "DROP CONSTRAINT IF EXISTS c CASCADE;"] $ \action ->
+                    forM_ [[], [table], [table, "BEGIN TRANSACTION READ ONLY;"]] $ \setup ->
+                        checkError setup (prefix <> "t " <> action) "No support for that ALTER TABLE option"
+            forM_
+                [ ("ADD CONSTRAINT ck CHECK (a>b);", "No support for adding CHECK constraints")
+                ,
+                    ( "ADD CONSTRAINT fk FOREIGN KEY(b) REFERENCES p(k);"
+                    , "No support for adding FOREIGN_KEY constraints"
+                    )
+                ]
+                $ \(action, diagnostic) -> do
+                    let alter = "ALTER TABLE IF EXISTS t " <> action
+                    checkError [parent, table] alter diagnostic
+                    checkError [parent, table, "BEGIN TRANSACTION READ ONLY;"] alter "read-only mode"
+                    checkNativeSlice DuckDB [parent, alter, terminal] terminal [1, 2] []
+            forM_ ["ADD UNIQUE(b);", "ADD PRIMARY KEY(b);"] $ \action ->
+                checkNativeSlice
+                    DuckDB
+                    ["CREATE TABLE t(a INT,b INT);", "ALTER TABLE t " <> action, terminal]
+                    terminal
+                    [1, 2]
+                    []
         , testCase "DuckDB ADD COLUMN rejects unsupported declarations before table lookup" $ do
             let terminal = "SELECT 42 AS result;"
                 table = "CREATE TABLE t(a INT);"
