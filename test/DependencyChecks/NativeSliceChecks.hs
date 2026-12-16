@@ -1958,6 +1958,45 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB preserves explicit INSERT and UPDATE column-binding errors" $ do
+            let terminal = "SELECT 42 AS result;"
+                table = "CREATE TABLE t(a INT,g INT GENERATED ALWAYS AS (a+1));"
+                checkError setup operation diagnostic = do
+                    let input = setup ++ [operation, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_ ["missing", "rowid"] $ \column -> do
+                checkError
+                    [table]
+                    ("INSERT INTO memory.main.t(" <> column <> ") VALUES(7);")
+                    "does not have a column with name"
+                checkError [table] ("UPDATE t SET " <> column <> "=7 WHERE FALSE;") "not found in table"
+            checkError [table] "INSERT INTO t(g) SELECT 7;" "Cannot insert into a generated column"
+            checkError
+                [table]
+                "UPDATE t AS x SET g=7 FROM (VALUES (1)) s(k) WHERE x.a=s.k;"
+                "because it is a generated column"
+            checkError
+                ["CREATE TABLE t(a INT,rowid INT);", "CREATE TEMP TABLE t(a INT);"]
+                "INSERT INTO t(rowid) VALUES(7);"
+                "does not have a column with name"
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE t(rowid INT,a INT);"
+                , "INSERT INTO t(rowid) VALUES(7);"
+                , "UPDATE t SET rowid=8;"
+                , "SELECT rowid FROM t;"
+                ]
+                "SELECT 8 AS rowid;"
+                []
+                []
+            checkNativeSlice
+                DuckDB
+                [table, "INSERT INTO t BY NAME SELECT 7 AS a;", "UPDATE t SET a=9;", "SELECT g FROM t;"]
+                "SELECT 10 AS g;"
+                []
+                []
         , testCase "DuckDB writes preserve errors on a proven vacant target" $ do
             let terminal = "SELECT 42 AS result;"
                 table = "CREATE TABLE t(k INT PRIMARY KEY,v INT);"

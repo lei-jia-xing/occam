@@ -2307,9 +2307,10 @@ checks =
             , "CREATE VIEW z.v AS SELECT 1;"
             , "CREATE SEQUENCE z.s;"
             , "CREATE TYPE z.m AS ENUM ('a');"
-            ] $ \member -> do
-            check (schema ++ [member, "DROP SCHEMA IF EXISTS memory.z RESTRICT;"]) True
-            check (schema ++ [member, "DROP SCHEMA memory.z CASCADE;"]) False
+            ]
+            $ \member -> do
+                check (schema ++ [member, "DROP SCHEMA IF EXISTS memory.z RESTRICT;"]) True
+                check (schema ++ [member, "DROP SCHEMA memory.z CASCADE;"]) False
         check (table ++ ["BEGIN;", "DROP TABLE z.t;", "ABORT;", "DROP SCHEMA z;"]) True
         check (table ++ ["DROP TABLE z.t;", "DROP SCHEMA z;"]) False
         check
@@ -5058,7 +5059,17 @@ checks =
                         , emptySemanticFacts
                             { factOps =
                                 [ WriteDataOp
-                                    (DataWrite (ref ["t"]) (InsertWrite ConflictError) [Ident "id"] [] [] False NoDmlOutput)
+                                    ( DataWrite
+                                        { dataWriteTarget = ref ["t"]
+                                        , dataWriteKind = InsertWrite ConflictError
+                                        , dataWriteColumns = [Ident "id"]
+                                        , dataWriteUnqualifiedColumns = []
+                                        , dataWriteExplicitTargetColumns = []
+                                        , dataWriteReads = []
+                                        , dataWriteOnly = False
+                                        , dataWriteOutput = NoDmlOutput
+                                        }
+                                    )
                                 ]
                             }
                         )
