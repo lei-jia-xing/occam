@@ -1958,6 +1958,42 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB writes preserve errors on a proven vacant target" $ do
+            let terminal = "SELECT 42 AS result;"
+                table = "CREATE TABLE t(k INT PRIMARY KEY,v INT);"
+                mainName = "memory.main.t"
+                tempName = "temp.main.t"
+                writes target =
+                    [ "INSERT INTO " <> target <> " VALUES(1,7);"
+                    , "UPDATE " <> target <> " SET v=7 WHERE k=1;"
+                    , "DELETE FROM " <> target <> " WHERE k=1;"
+                    , "TRUNCATE TABLE " <> target <> ";"
+                    , "MERGE INTO "
+                        <> target
+                        <> " AS d USING (VALUES(1,7)) AS s(k,v) ON d.k=s.k WHEN MATCHED THEN UPDATE SET v=s.v;"
+                    ]
+                checkError prefix operation = do
+                    let input = prefix ++ [operation, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError "Table with name t does not exist" (BSC.unlines input)
+                    checkDuckDBError "Table with name t does not exist" (replay kept)
+            forM_ ["DROP TABLE " <> mainName <> ";", "ALTER TABLE " <> mainName <> " RENAME TO moved;"] $ \release ->
+                forM_ (writes mainName) (checkError [table, release, "SELECT 1 WHERE FALSE;"])
+            checkError
+                [table, "CREATE TEMP TABLE t(k INT PRIMARY KEY,v INT);", "DROP TABLE temp.main.t;"]
+                ("INSERT INTO " <> tempName <> " VALUES(1,7);")
+            checkNativeSlice
+                DuckDB
+                [ table
+                , "BEGIN;"
+                , "DROP TABLE memory.main.t;"
+                , "ROLLBACK;"
+                , "INSERT INTO memory.main.t VALUES(1,7);"
+                , "SELECT v FROM t;"
+                ]
+                "SELECT 7 AS v;"
+                []
+                []
         , testCase "DuckDB ALTER VIEW RENAME TO reuses a proven view binding" $ do
             let terminal = "SELECT 42 AS result;"
                 view = "CREATE VIEW v AS SELECT 7 AS a;"
