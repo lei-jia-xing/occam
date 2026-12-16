@@ -168,6 +168,8 @@ processRename scan sid eval RequireRenameSource operation
             RenameRelation from _ _ -> from
             RenamePermanentRelation from _ _ -> from
             RenameColumnOp from _ _ _ -> from
+processRename _ sid eval (RequireProvenRenameSource kind) (RenameRelation from to placement) =
+    renameRelationWith sid resolveRelationKeys (Just kind) eval from to placement
 processRename _ sid eval _ (RenameRelation from to placement)
     | Just old <- tableSequenceOwner session catalog from
     , Just state <- Map.lookup old (catalogSequences catalog) =
@@ -183,12 +185,12 @@ processRename _ sid eval _ (RenameRelation from to placement)
             released = releaseNamedObject session sid (OwnedSequence old) (catalog {catalogSequences = moved})
             touched = sequenceTouchKeys old ++ sequenceTouchKeys new
          in (addTouches touched (addDeps deps eval)) {evalCatalog = released}
-    | otherwise = renameRelationWith sid resolveRelationKeys eval from to placement
+    | otherwise = renameRelationWith sid resolveRelationKeys Nothing eval from to placement
     where
         session = evalSession eval
         catalog = evalCatalog eval
 processRename _ sid eval _ (RenamePermanentRelation from to placement) =
-    renameRelationWith sid resolvePermanentRelationKeys eval from to placement
+    renameRelationWith sid resolvePermanentRelationKeys Nothing eval from to placement
 processRename _ sid eval _ (RenameColumnOp table from to only) =
     mutateResolved stepKey eval keys
     where
@@ -304,17 +306,32 @@ relationRenameDestination session placement temporary old to = case (placement, 
 renameRelationWith ::
     StatementId ->
     (SessionState -> Catalog -> NameRef -> [RelationKey]) ->
+    Maybe RelationKind ->
     Eval ->
     NameRef ->
     Name ->
     RenamePlacement ->
     Eval
-renameRelationWith sid resolveFn eval from to placement =
-    mutateResolved stepKey eval keys
+renameRelationWith sid resolveFn requiredKind eval from to placement =
+    case requiredKind of
+        Just kind
+            | not (provenSourceKind kind) ->
+                addBarrier
+                    (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "rename source kind is not proven"))
+                    eval
+        _ -> mutateResolved stepKey eval keys
     where
         session = evalSession eval
         catalog = evalCatalog eval
-        keys = filter (`Map.member` catalogRelations catalog) (resolveFn session catalog from)
+        resolved = resolveFn session catalog from
+        keys = filter (`Map.member` catalogRelations catalog) resolved
+        provenSourceKind kind
+            | [key] <- resolved
+            , Just relation <- lookupRelation catalog key
+            , Just _ <- relDefinition relation
+            , Set.null (relCreationFallbacks relation) =
+                relKind relation == kind
+            | otherwise = False
         -- Both MySQL-family engines reject a cross-database view (1450)
         -- or a table that still owns triggers (1435). A qualified name
         -- can cross databases too. Do not install a fictitious move.

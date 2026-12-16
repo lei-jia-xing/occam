@@ -1958,6 +1958,44 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB ALTER VIEW RENAME TO reuses a proven view binding" $ do
+            let terminal = "SELECT 42 AS result;"
+                view = "CREATE VIEW v AS SELECT 7 AS a;"
+                table = "CREATE TABLE v(a INT);"
+                checkError setup alter diagnostic = do
+                    let input = setup ++ [alter, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE noise(k INT);"
+                , view
+                , "ALTER VIEW IF EXISTS memory.main.v RENAME TO \"w.x\";"
+                , "SELECT a FROM \"w.x\";"
+                ]
+                "SELECT 7 AS a;"
+                [1]
+                []
+            checkNativeSlice
+                DuckDB
+                [ table
+                , "CREATE TEMP VIEW v AS SELECT 7 AS a;"
+                , "ALTER VIEW v RENAME TO w;"
+                , "SELECT a FROM temp.main.w;"
+                ]
+                "SELECT 7 AS a;"
+                [1]
+                []
+            checkError [table] "ALTER VIEW IF EXISTS v RENAME TO w;" "Can only modify table"
+            checkError [view, "CREATE TEMP TABLE v(a INT);"] "ALTER VIEW v RENAME TO w;" "Can only modify table"
+            checkError [] "ALTER VIEW v RENAME TO w;" "View with name v does not exist"
+            checkError [view] "ALTER VIEW v RENAME COLUMN a TO b;" "syntax error"
+            checkError [view] "ALTER VIEW v RENAME TO main.w;" "syntax error"
+            checkError
+                [view, "CREATE TABLE w(a INT);"]
+                "ALTER VIEW v RENAME TO w;"
+                "another entry with this name already exists"
         , testCase "DuckDB exact vacant rename sources preserve later catalog binding errors" $ do
             let terminal = "SELECT 42 AS result;"
                 setup =

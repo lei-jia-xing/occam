@@ -44,6 +44,12 @@ duckdbGrammar =
                 , objTypeStyle = TypeDdlDuckDB
                 , objTypeIfNotExists = Native
                 }
+        , gramAlter =
+            (gramAlter defaultBaseGrammar)
+                { alterView = Native
+                , alterViewRename = Native
+                , alterViewRenameLocalOnly = True
+                }
         , gramDrop =
             (gramDrop defaultBaseGrammar)
                 { dropSpecs =
