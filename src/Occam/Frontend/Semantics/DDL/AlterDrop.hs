@@ -408,8 +408,15 @@ alterChange ctx visitor table actionSpan renameRequirement action =
                     ]
                 ops = concatMap (columnDefinitionTypeRefs ctx table . locValue) cols
              in (chs, ops, [])
-        AST.AlterDropColumn _ (L _ part) mBehavior ->
-            ( [Core.DropColumn (canonicalIdent ctx IdentColumn part) (mBehavior == Just AST.DropCascade)]
+        AST.AlterDropColumn ifExists (L _ part) mBehavior ->
+            (
+                [ Core.DropColumn
+                    Core.ColumnDrop
+                        { Core.columnDropName = canonicalIdent ctx IdentColumn part
+                        , Core.columnDropMode = dropBeh mBehavior
+                        , Core.columnDropIfExists = ifExists
+                        }
+                ]
             , []
             , []
             )
