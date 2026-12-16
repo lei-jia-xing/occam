@@ -673,6 +673,10 @@ tableCatalogEffects ::
     ([Core.CatalogOp], [Core.ScopedBarrier])
 tableCatalogEffects ctx createStmt ct sources likes partParent inheritParents =
     case tableDefinition ctx createStmt ct sources likes partParent inheritParents of
+        Just tbl
+            | ctxDialect ctx == DuckDB
+            , Just problem <- duckDBDeclaredTableProblem (AST.createTableElements ct) tbl ->
+                ([], [Core.ScopedBarrier Core.GlobalScope Core.UnknownDDLBarrier (Just problem)])
         Just tbl ->
             ( [Core.ReadOp readFact | ctxDialect ctx /= DuckDB, readFact <- tableForeignKeyReads tbl]
                 ++ [Core.DefineTableOp tbl]
@@ -688,6 +692,29 @@ tableCatalogEffects ctx createStmt ct sources likes partParent inheritParents =
                     (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.createTableName ct)))))
                 ]
             )
+
+-- DuckDB binds an ordinary declaration before deciding whether an
+-- existing destination makes IF NOT EXISTS a no-op. Check only the
+-- table's own columns and keys; CTAS can disambiguate derived names.
+duckDBDeclaredTableProblem :: [Located AST.TableElement] -> Core.TableDef -> Maybe Text
+duckDBDeclaredTableProblem elements tbl
+    | hasWrittenColumns && repeated columns = Just "DuckDB table declaration repeats a column"
+    | Core.tableFromQuery tbl || not (null (Core.tableLike tbl)) = Nothing
+    | length primary > 1 = Just "DuckDB table declaration repeats the primary key"
+    | any repeated keys = Just "DuckDB table key repeats a column"
+    | any (any (flip Set.notMember declared)) keys = Just "DuckDB table key names a missing column"
+    | any (any (flip Set.member generated)) keys = Just "DuckDB table key names a generated column"
+    | otherwise = Nothing
+    where
+        hasWrittenColumns = not (null [() | L _ (AST.TableElementColumn _) <- elements])
+        names = Core.tableColumns tbl
+        columns = map Core.columnName names
+        declared = Set.fromList columns
+        generated = Set.fromList [Core.columnName col | col <- names, Core.columnGenerated col]
+        constraints = Core.tableConstraints tbl
+        primary = [members | Core.PrimaryKeyConstraint _ members <- constraints]
+        keys = primary ++ [members | Core.UniqueConstraint _ members <- constraints]
+        repeated cols = Set.size (Set.fromList cols) /= length cols
 
 tableTypeRefOps :: AnalysisContext -> AST.CreateTable -> [Core.CatalogOp]
 tableTypeRefOps ctx ct = case relationRef ctx (locValue (AST.createTableName ct)) of
