@@ -149,11 +149,11 @@ nativeSliceChecks =
             phaseGroups replace
                 >>= assertEqual
                     "each possible replacement and conflict effect has the original binding groups"
-                    (replicate 3 [inputColumns, ConflictAssignmentColumns [Ident "b"]])
+                    (replicate 3 [inputColumns, ConflictColumns [Ident "b"] [Ident "a"]])
             phaseGroups doNothing
                 >>= assertEqual
                     "DO NOTHING still has an authored conflict group"
-                    [[inputColumns, ConflictAssignmentColumns []]]
+                    [[inputColumns, ConflictColumns [] []]]
             checkNativeSlice
                 SQLite
                 ( ["CREATE TABLE noise(spare INT);"]
@@ -161,6 +161,46 @@ nativeSliceChecks =
                     ++ ["INSERT OR REPLACE INTO v VALUES(7,8);", "SELECT a,b FROM t;"]
                 )
                 "SELECT 7 AS a,8 AS b;"
+                [1]
+                []
+        , testCase "SQLite rejects a missing plain UPSERT arbiter on the bound table" $ do
+            let terminal = "SELECT 42 AS result;"
+                checkError setup dml diagnostic = do
+                    let input = setup ++ [dml, terminal]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (replay kept)
+            checkError
+                [ "CREATE TABLE main.t(a INT PRIMARY KEY,b INT);"
+                , "CREATE TEMP TABLE t(a INT PRIMARY KEY,b INT,absent INT UNIQUE);"
+                ]
+                "INSERT OR IGNORE INTO main.t VALUES(1,2) ON CONFLICT(absent) DO UPDATE SET b=9;"
+                "no such column: absent"
+            checkError
+                ["CREATE TABLE t(a INT PRIMARY KEY,b INT) WITHOUT ROWID;"]
+                "INSERT INTO t VALUES(1,2) ON CONFLICT(rowid) DO NOTHING;"
+                "no such column: rowid"
+            forM_ ["TRUE", "FALSE", "NULL"] $ \literal ->
+                checkNativeSlice
+                    SQLite
+                    [ "CREATE TABLE t(a INT);"
+                    , "CREATE UNIQUE INDEX i ON t(" <> literal <> ");"
+                    , "INSERT INTO t VALUES(1) ON CONFLICT(" <> literal <> ") DO NOTHING;"
+                    , terminal
+                    ]
+                    terminal
+                    [1, 2, 3]
+                    []
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE noise(spare INT);"
+                , "CREATE TABLE t(a INTEGER PRIMARY KEY, g INT GENERATED ALWAYS AS (a % 10) UNIQUE);"
+                , "INSERT INTO t(a) VALUES(1);"
+                , "INSERT INTO t(a) VALUES(11) ON CONFLICT(g) DO NOTHING;"
+                , "INSERT INTO t(a) VALUES(1) ON CONFLICT(rowid) DO NOTHING;"
+                , "SELECT a,g FROM t;"
+                ]
+                "SELECT 1 AS a,1 AS g;"
                 [1]
                 []
         , testCase "SQLite freshly defined views without triggers reject writes" $ do
@@ -2351,7 +2391,7 @@ duckdbNativeSliceChecks =
                     (defaultParseOptions DuckDB)
                     (insertAt "1" <> "ON CONFLICT(k) DO UPDATE SET missing=excluded.v;")
                     >>= either (assertFailure . show) pure
-            let groups = [ExplicitTargetColumns [Ident "k", Ident "v"], ConflictAssignmentColumns [Ident "missing"]]
+            let groups = [ExplicitTargetColumns [Ident "k", Ident "v"], ConflictColumns [Ident "missing"] []]
                 phaseTargets =
                     [ dataWriteExplicitTargetGroups write
                     | unit <- parsedUnits parsed

@@ -721,6 +721,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   A written ON CONFLICT clause still rejects a view even with INSTEAD OF
   triggers, including DO NOTHING and statements with a separate OR
   policy. Ordinary INSERT OR IGNORE and REPLACE are not UPSERT clauses.
+  A plain unquoted arbiter name absent from the resolved ordinary table,
+  including its implicit rowid names, preserves the write error. Generated
+  columns may be arbiters; expression, quoted-name and unique-key matching
+  are not inferred by this check.
 - **SQLite shared names**: tables, views and indexes share names within
   one database. A live index blocks even CREATE TABLE or VIEW IF NOT
   EXISTS. Tables and views can skip each other with IF NOT EXISTS, and
