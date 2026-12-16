@@ -157,6 +157,23 @@ hasConflictUpdate = any (isUpdate . AST.onConflictAction . locValue) . AST.inser
         isUpdate (AST.OnConflictDoUpdate _ _) = True
         isUpdate AST.OnConflictDoNothing = False
 
+-- Only unquoted simple SQLite names prove a column binding. Double-quoted
+-- names can instead resolve as strings, and booleans, expressions, collations,
+-- and other dialects do not use this check.
+sqliteNamedConflictArbiters :: AnalysisContext -> AST.OnConflictClause -> [Core.Ident]
+sqliteNamedConflictArbiters ctx clause =
+    [ column
+    | ctxDialect ctx == SQLite
+    , L _ key <- AST.onConflictKeys clause
+    , Nothing <- [AST.indexKeyPrefixLength key]
+    , AST.ExprColumn (L _ (AST.Name [L _ part@(AST.NamePart _ False)])) <-
+        [locValue (AST.indexKeyExpr key)]
+    , let column = canonicalIdent ctx IdentColumn part
+    , -- Index-key grammar also puts bare literal keywords in ExprColumn.
+    column
+        `notElem` map Core.Ident ["true", "false", "null", "current_time", "current_date", "current_timestamp"]
+    ]
+
 conflictReadColumns :: AnalysisContext -> AST.OnConflictClause -> [Core.Ident]
 conflictReadColumns ctx occ =
     let keyColumns (L _ key) = case locValue (AST.indexKeyExpr key) of
@@ -306,10 +323,11 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                     -- the same authored input and assignment groups.
                     explicitGroups =
                         Core.ExplicitTargetColumns explicitColumns
-                            : [ Core.ConflictAssignmentColumns $ case AST.onConflictAction clause of
-                                    AST.OnConflictDoUpdate assigns _ -> assignmentColumns ctx assigns
-                                    AST.OnConflictDoNothing -> []
+                            : [ Core.ConflictColumns assignmentTargets (sqliteNamedConflictArbiters ctx clause)
                               | L _ clause <- AST.insertOnConflict ins
+                              , let assignmentTargets = case AST.onConflictAction clause of
+                                        AST.OnConflictDoUpdate assigns _ -> assignmentColumns ctx assigns
+                                        AST.OnConflictDoNothing -> []
                               ]
                     insertedColumns = insertColumns ctx ins explicitColumns
                     dw =

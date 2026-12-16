@@ -698,6 +698,10 @@ processDataWrite scan sid write = do
                     , let writableNames = Set.union declared (sqlitePhysicalKeyColumns catalog owner)
                     , any (any (flip Set.notMember writableNames)) bindingColumnGroups ->
                         Just "SQLite writes a missing target column"
+                    | Just declared <- sqliteDeclaredColumns owner
+                    , let names = Set.union declared (sqlitePhysicalKeyColumns catalog owner)
+                    , any (flip Set.notMember names) conflictArbiters ->
+                        Just "SQLite UPSERT names a missing target column"
                 _ -> Nothing
             pure (ScopedBarrier GlobalScope UnknownDMLBarrier (Just detail))
         -- MERGE binds each arm, even an arm whose condition is false.
@@ -707,9 +711,12 @@ processDataWrite scan sid write = do
             _ -> map bindingColumns (dataWriteExplicitTargetGroups write)
         bindingColumns = \case
             ExplicitTargetColumns columns -> columns
-            ConflictAssignmentColumns columns -> columns
+            ConflictColumns assignments _ -> assignments
+        conflictArbiters =
+            concat
+                [arbiters | ConflictColumns _ arbiters <- dataWriteExplicitTargetGroups write]
         conflictBinding = \case
-            ConflictAssignmentColumns {} -> True
+            ConflictColumns {} -> True
             _ -> False
         generatedTargetColumns owner = any (flip Map.member (relGeneratedInputs owner))
         invalidDuckTargetColumns owner explicit =

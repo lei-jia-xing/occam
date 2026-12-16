@@ -695,11 +695,13 @@ data DmlOutput = NoDmlOutput | DmlReturning
     deriving (Eq, Show)
 
 {- | Written binding groups, not inferred columns from a possible write.
-An empty conflict group represents an authored ON CONFLICT DO NOTHING.
+A conflict group exists even for ON CONFLICT DO NOTHING. Its named
+arbiters are read bindings, not writable target columns.
 -}
 data ExplicitWriteTargetGroup
     = ExplicitTargetColumns ![Ident]
-    | ConflictAssignmentColumns ![Ident]
+    | -- | Authored assignment targets, then plain named arbiter reads.
+      ConflictColumns ![Ident] ![Ident]
     deriving (Eq, Show)
 
 -- | Full DML write fact including target relation, written columns, and embedded read facts.
