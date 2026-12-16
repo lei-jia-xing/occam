@@ -327,7 +327,8 @@ renameRelationWith sid resolveFn eval from to placement =
         database = fmap fst . unsnoc . nameParts . relationKeyName
         stepKey current oldKey
             | Just barrier <- duckDBReadOnlyRelationBarrier current oldKey
-            , Just TableRelation <- definedRelationKind (evalCatalog current) oldKey =
+            , Just kind <- definedRelationKind (evalCatalog current) oldKey
+            , kind == TableRelation || kind == ViewRelation =
                 addBarrier barrier current
         stepKey current oldKey =
             let currentCatalog = evalCatalog current
@@ -367,6 +368,11 @@ renameRelationWith sid resolveFn eval from to placement =
                     | Just SQLiteMain <- sessDefaultRelationSchema session
                     , Just ViewRelation <- definedRelationKind currentCatalog oldKey =
                         Just "SQLite cannot rename a view with ALTER TABLE"
+                    | Just DuckDBMain <- sessDefaultRelationSchema session
+                    , oldKey /= newKey
+                    , Just _ <- definedRelationKind currentCatalog oldKey
+                    , Just _ <- definedRelationKind currentCatalog newKey =
+                        Just "DuckDB cannot rename a relation onto an occupied table or view"
                     | duckDBHasBoundForeignKeyChild session currentCatalog oldKey =
                         Just "DuckDB cannot rename a table with a live foreign-key child"
                     | duckDBHasBoundStandaloneIndex session currentCatalog oldKey =
