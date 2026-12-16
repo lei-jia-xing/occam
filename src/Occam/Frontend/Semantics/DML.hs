@@ -301,14 +301,15 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         , not (null hidden)
                         ]
                     explicitColumns = insertInputColumns ctx ins
-                    -- Bind the written conflict assignments on the INSERT,
-                    -- before recording any possible insert or update effects.
-                    -- A column can occur in both the input and the SET list.
+                    -- Keep written ON CONFLICT distinct from an OR policy
+                    -- even for DO NOTHING. Each possible mutation binds
+                    -- the same authored input and assignment groups.
                     explicitGroups =
-                        explicitColumns
-                            : [ assignmentColumns ctx assigns
+                        Core.ExplicitTargetColumns explicitColumns
+                            : [ Core.ConflictAssignmentColumns $ case AST.onConflictAction clause of
+                                    AST.OnConflictDoUpdate assigns _ -> assignmentColumns ctx assigns
+                                    AST.OnConflictDoNothing -> []
                               | L _ clause <- AST.insertOnConflict ins
-                              , AST.OnConflictDoUpdate assigns _ <- [AST.onConflictAction clause]
                               ]
                     insertedColumns = insertColumns ctx ins explicitColumns
                     dw =
@@ -459,7 +460,7 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                                 , Core.dataWriteKind = Core.UpdateWrite scope
                                 , Core.dataWriteColumns = cols
                                 , Core.dataWriteUnqualifiedColumns = unqualCols
-                                , Core.dataWriteExplicitTargetGroups = [explicitColumns]
+                                , Core.dataWriteExplicitTargetGroups = [Core.ExplicitTargetColumns explicitColumns]
                                 , Core.dataWriteReads =
                                     ignoreReads ref onlyFlag
                                         ++ defaultReads ref (dedupPreserve writtenDefaults ++ dedupPreserve unqualifiedDefaults)

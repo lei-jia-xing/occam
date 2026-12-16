@@ -71,6 +71,7 @@ module Occam.Core.Schema (
     mergeArmColumns,
     WriteKind (..),
     DataWrite (..),
+    ExplicitWriteTargetGroup (..),
     DmlOutput (..),
     SequenceWrite (..),
     ColumnAlteration (..),
@@ -693,13 +694,21 @@ usesDeclaredConflicts _ = False
 data DmlOutput = NoDmlOutput | DmlReturning
     deriving (Eq, Show)
 
+{- | Written binding groups, not inferred columns from a possible write.
+An empty conflict group represents an authored ON CONFLICT DO NOTHING.
+-}
+data ExplicitWriteTargetGroup
+    = ExplicitTargetColumns ![Ident]
+    | ConflictAssignmentColumns ![Ident]
+    deriving (Eq, Show)
+
 -- | Full DML write fact including target relation, written columns, and embedded read facts.
 data DataWrite = DataWrite
     { dataWriteTarget :: !NameRef
     , dataWriteKind :: !WriteKind
     , dataWriteColumns :: ![Ident]
     , dataWriteUnqualifiedColumns :: ![Ident]
-    , dataWriteExplicitTargetGroups :: ![[Ident]]
+    , dataWriteExplicitTargetGroups :: ![ExplicitWriteTargetGroup]
     {- ^ Explicit target names per binding group. Do not infer them from
     input projections or synthetic write phases, or combine groups.
     -}

@@ -41,6 +41,7 @@ import Occam.Core.Schema (
     DeleteScope (..),
     DmlEvent (..),
     DmlOutput (..),
+    ExplicitWriteTargetGroup (..),
     ForeignKey (..),
     Ident (..),
     MaterializedViewPopulation (..),
@@ -670,6 +671,8 @@ processDataWrite scan sid write = do
                     duckDBReadOnlyRelationBarrier initial key <|> targetColumnBarrier key
                 (Just DuckDBMain, Just ViewRelation, _) -> viewBarrier
                 (Just SQLiteMain, Just ViewRelation, _)
+                    | any conflictBinding (dataWriteExplicitTargetGroups write) ->
+                        Just (ScopedBarrier GlobalScope UnknownDMLBarrier (Just "SQLite UPSERT cannot target a view"))
                     | sqliteFreshReadOnlyView key -> viewBarrier
                 (Just PostgreSQLPublic, Just MaterializedViewRelation, _) -> viewBarrier
                 (Just PostgreSQLPublic, Just ViewRelation, TruncateWrite {}) -> viewBarrier
@@ -701,7 +704,13 @@ processDataWrite scan sid write = do
         -- The same target column in different arms is not a duplicate.
         bindingColumnGroups = case dataWriteKind write of
             MergeWrite arms -> map Foldable.toList arms
-            _ -> dataWriteExplicitTargetGroups write
+            _ -> map bindingColumns (dataWriteExplicitTargetGroups write)
+        bindingColumns = \case
+            ExplicitTargetColumns columns -> columns
+            ConflictAssignmentColumns columns -> columns
+        conflictBinding = \case
+            ConflictAssignmentColumns {} -> True
+            _ -> False
         generatedTargetColumns owner = any (flip Map.member (relGeneratedInputs owner))
         invalidDuckTargetColumns owner explicit =
             Set.size (Set.fromList explicit) /= length explicit

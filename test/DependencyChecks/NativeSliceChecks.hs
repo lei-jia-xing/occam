@@ -9,6 +9,7 @@ import Data.Text qualified as T
 import Occam.Core (
     CatalogOp (WriteDataOp),
     DataWrite (dataWriteExplicitTargetGroups),
+    ExplicitWriteTargetGroup (..),
     Ident (Ident),
     OracleOutcome (..),
     SemanticFacts (factOps),
@@ -120,6 +121,48 @@ nativeSliceChecks =
                 "SELECT 42 AS answer;"
                 [1]
                 [(5, "SELECT 0 AS answer WHERE 0;")]
+        , testCase "SQLite ON CONFLICT cannot target a view even with INSTEAD OF triggers" $ do
+            let setup =
+                    [ "CREATE TABLE t(a INT,b INT);"
+                    , "CREATE VIEW v AS SELECT a,b FROM t;"
+                    , "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES(NEW.a,NEW.b); END;"
+                    , "CREATE TRIGGER vu INSTEAD OF UPDATE ON v BEGIN UPDATE t SET b=NEW.b WHERE a=OLD.a; END;"
+                    ]
+                terminal = "SELECT 42 AS result;"
+                replace = "INSERT OR REPLACE INTO v(a,b) VALUES(1,2) ON CONFLICT(a) DO UPDATE SET b=9;"
+                doNothing = "INSERT INTO v(a,b) SELECT 1,2 WHERE FALSE ON CONFLICT DO NOTHING;"
+                checkError dml = do
+                    let input = setup ++ [dml, terminal]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError "cannot UPSERT a view" (BSC.unlines input)
+                    checkSQLiteError "cannot UPSERT a view" (replay kept)
+                phaseGroups dml = do
+                    parsed <- parseSQL (defaultParseOptions SQLite) dml >>= either (assertFailure . show) pure
+                    pure
+                        [ dataWriteExplicitTargetGroups write
+                        | unit <- parsedUnits parsed
+                        , Just facts <- [unitFacts unit]
+                        , WriteDataOp write <- factOps (factSemantics facts)
+                        ]
+                inputColumns = ExplicitTargetColumns [Ident "a", Ident "b"]
+            forM_ [replace, doNothing, "REPLACE INTO v VALUES(1,2) ON CONFLICT(a) DO NOTHING;"] checkError
+            phaseGroups replace
+                >>= assertEqual
+                    "each possible replacement and conflict effect has the original binding groups"
+                    (replicate 3 [inputColumns, ConflictAssignmentColumns [Ident "b"]])
+            phaseGroups doNothing
+                >>= assertEqual
+                    "DO NOTHING still has an authored conflict group"
+                    [[inputColumns, ConflictAssignmentColumns []]]
+            checkNativeSlice
+                SQLite
+                ( ["CREATE TABLE noise(spare INT);"]
+                    ++ setup
+                    ++ ["INSERT OR REPLACE INTO v VALUES(7,8);", "SELECT a,b FROM t;"]
+                )
+                "SELECT 7 AS a,8 AS b;"
+                [1]
+                []
         , testCase "SQLite freshly defined views without triggers reject writes" $ do
             let terminal = "SELECT 42 AS result;"
                 setup = ["CREATE TABLE t(a INT);", "INSERT INTO t VALUES(1);"]
@@ -272,7 +315,7 @@ nativeSliceChecks =
                 "INSERT INTO t(k,a) VALUES(2,7) ON CONFLICT(k) DO UPDATE SET g=9 WHERE FALSE;"
                 "cannot UPDATE generated column"
             parsed <- parseSQL (defaultParseOptions SQLite) replace >>= either (assertFailure . show) pure
-            let explicit = [[Ident "k", Ident "g"]]
+            let explicit = [ExplicitTargetColumns [Ident "k", Ident "g"]]
                 phaseTargets =
                     [ dataWriteExplicitTargetGroups write
                     | unit <- parsedUnits parsed
@@ -2308,7 +2351,7 @@ duckdbNativeSliceChecks =
                     (defaultParseOptions DuckDB)
                     (insertAt "1" <> "ON CONFLICT(k) DO UPDATE SET missing=excluded.v;")
                     >>= either (assertFailure . show) pure
-            let groups = [[Ident "k", Ident "v"], [Ident "missing"]]
+            let groups = [ExplicitTargetColumns [Ident "k", Ident "v"], ConflictAssignmentColumns [Ident "missing"]]
                 phaseTargets =
                     [ dataWriteExplicitTargetGroups write
                     | unit <- parsedUnits parsed
