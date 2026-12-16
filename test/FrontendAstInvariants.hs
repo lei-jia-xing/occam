@@ -184,6 +184,7 @@ deriving instance Data SkippingIndex
 deriving instance Data ProjectionDef
 deriving instance Data ColumnDef
 deriving instance Data ColumnConstraint
+deriving instance Data GeneratedColumnStorage
 deriving instance Data ColumnConflictAction
 deriving instance Data TableConstraint
 deriving instance Data ConstraintIndexOptions

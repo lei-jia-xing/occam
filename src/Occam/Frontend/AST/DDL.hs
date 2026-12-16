@@ -19,6 +19,7 @@ module Occam.Frontend.AST.DDL (
     ProjectionDef (..),
     ColumnDef (..),
     ColumnConstraint (..),
+    GeneratedColumnStorage (..),
     ColumnConflictAction (..),
     TableConstraint (..),
     ConstraintIndexOptions (..),
@@ -254,6 +255,15 @@ data ColumnDef = ColumnDef
     }
     deriving (Eq, Show)
 
+{- | Written generated-column storage. The omitted form is not a
+synonym for either explicit mode across dialects.
+-}
+data GeneratedColumnStorage
+    = GeneratedStorageOmitted
+    | GeneratedStorageStored
+    | GeneratedStorageVirtual
+    deriving (Eq, Show)
+
 -- | Column constraint, optionally named.
 data ColumnConstraint
     = ColumnConstraintNamed !(Located NamePart) !ColumnConstraint
@@ -268,7 +278,7 @@ data ColumnConstraint
     | ColumnConstraintKey
     | ColumnConstraintBinary
     | ColumnConstraintAutoIncrement
-    | ColumnConstraintGenerated !Bool !(Located Expr)
+    | ColumnConstraintGenerated !GeneratedColumnStorage !(Located Expr)
     | ColumnConstraintGeneratedRow !Bool
     | ColumnConstraintIdentity !Bool ![Located TableOption]
     | ColumnConstraintOnConflict !ColumnConstraint !(Located ColumnConflictAction)

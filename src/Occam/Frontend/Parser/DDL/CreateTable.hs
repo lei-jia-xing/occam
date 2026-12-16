@@ -748,11 +748,11 @@ parseNameOrLiteralRaw =
         Just (L sp (TokLiteral _ raw)) -> advanceTok $> L sp raw
         _ -> unexpectedHere "expected a name or string value"
 
-parseGeneratedStorage :: P Bool
+parseGeneratedStorage :: P GeneratedColumnStorage
 parseGeneratedStorage = evalContT do
-    onWord "STORED" (pure True)
-    onWord "VIRTUAL" (pure False)
-    pure True
+    onWord "STORED" (pure GeneratedStorageStored)
+    onWord "VIRTUAL" (pure GeneratedStorageVirtual)
+    pure GeneratedStorageOmitted
 
 parseForeignKeyRef :: P (Located ForeignKeyRef)
 parseForeignKeyRef = withLocated (expectWordCI "REFERENCES" *> parseForeignKeyRefAfter)

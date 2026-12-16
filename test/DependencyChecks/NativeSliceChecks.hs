@@ -1966,6 +1966,30 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB checks generated column declarations before conditional skip" $ do
+            let prior = "CREATE TABLE t(ok INT);"
+                create = "CREATE TABLE IF NOT EXISTS t"
+                terminal = "SELECT 42 AS result;"
+                checkError ddl diagnostic = do
+                    let input = [prior, create <> ddl <> ";", terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            checkError "(g AS (1),h AS (g+1))" "without physical (non-generated) columns"
+            checkError "(a INT,g AS (a+1) STORED)" "STORED generated column"
+            checkError "(a INT,g AS (a+1) CONSTRAINT nn NOT NULL)" "Constraints on generated columns"
+            checkError "(a INT,g AS (a+1) CONSTRAINT d DEFAULT 3)" "default on a generated column"
+            checkNativeSlice DuckDB ["CREATE TABLE t(a INT,g AS (a+1));", terminal] terminal [1] []
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE noise(spare INT);"
+                , "CREATE TABLE t(a INT DEFAULT 1,g AS (a+1) VIRTUAL NULL CHECK(a>0),h AS (g+1));"
+                , "INSERT INTO t DEFAULT VALUES;"
+                , "SELECT a,g,h FROM t;"
+                ]
+                "SELECT 1 AS a,2 AS g,3 AS h;"
+                [1]
+                []
         , testCase "DuckDB rejects invalid ordinary table names and keys before conditional skip" $ do
             let terminal = "SELECT 42 AS result;"
                 existing = "CREATE TABLE t(ok INT);"
