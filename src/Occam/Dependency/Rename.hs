@@ -228,6 +228,9 @@ processRename _ sid eval _ (RenameColumnOp table from to only) =
                     | Just SQLiteMain <- sessDefaultRelationSchema session =
                         sqliteColumnRenameFailure relation from to
                     | Just DuckDBMain <- sessDefaultRelationSchema session
+                    , Just ViewRelation <- definedRelationKind currentCatalog key =
+                        Just "DuckDB cannot rename columns of a view"
+                    | Just DuckDBMain <- sessDefaultRelationSchema session
                     , Just detail <- declaredColumnRenameFailure (duckDBDeclaredColumns relation) from to =
                         Just ("DuckDB " <> detail)
                     | Set.member from (relColumns relation)
