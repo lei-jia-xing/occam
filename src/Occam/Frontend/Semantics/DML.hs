@@ -352,6 +352,8 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         ]
                     -- REPLACE can delete conflicting rows before inserting. Keep
                     -- source and conflict reads before either possible mutation.
+                    -- Both effects retain the authored groups: a binding
+                    -- rejection happens before the implicit deletion, too.
                     insertEffects
                         | ctxDialect ctx `elem` [SQLite, MySQL, MariaDB]
                         , Core.dataWriteKind dw == Core.InsertWrite Core.ConflictReplace =
@@ -359,7 +361,6 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                                 dw
                                     { Core.dataWriteKind = Core.DeleteWrite Core.DeleteReplaceConflictRows
                                     , Core.dataWriteColumns = []
-                                    , Core.dataWriteExplicitTargetGroups = []
                                     }
                             , Core.WriteDataOp dw {Core.dataWriteReads = []}
                             ]
