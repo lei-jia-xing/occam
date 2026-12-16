@@ -727,6 +727,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   triggers, including DO NOTHING and statements with a separate OR
   policy. Ordinary INSERT OR IGNORE and REPLACE are not UPSERT clauses;
   a possible internal REPLACE delete does not bind a second view write.
+- **SQLite DROP COLUMN validation**: a view with a just-released source
+  can reject the change even on another table. Use the stored resolved
+  source, its tracked release and the existing catalog visibility window.
+  Only the target database and TEMP are validated here. Keep the reader
+  definitions and observed releases, not unrelated prior writes. Do not
+  assume invalidity for a rebound source or a bare TEMP reader; databases
+  with live triggers stay outside this view-only proof.
 - **SQLite shared names**: tables, views and indexes share names within
   one database. A live index blocks even CREATE TABLE or VIEW IF NOT
   EXISTS. Tables and views can skip each other with IF NOT EXISTS, and

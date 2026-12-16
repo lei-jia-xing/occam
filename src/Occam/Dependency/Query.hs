@@ -55,6 +55,7 @@ module Occam.Dependency.Query (
     sqliteTriggerValidationSources,
     sqliteTriggerColumnValidationDeps,
     sqliteValidationDepsAfterReleases,
+    sqliteDropColumnDanglingViewDeps,
     childrenOf,
     partitionChildrenOf,
     reachableRelations,
@@ -1255,6 +1256,56 @@ sqliteValidationDepsAfterReleases session catalog releases
             )
     where
         definitionDeps = foldMap (relationDefinitionDeps catalog)
+
+{- | SQLite reparses stored views in the altered table's database and
+in TEMP. A live reader with a definitively released source prevents a
+column drop even when the altered table does not feed the reader.
+-}
+sqliteDropColumnDanglingViewDeps ::
+    ScanState -> StatementId -> SessionState -> Catalog -> RelationKey -> Set StatementId
+sqliteDropColumnDanglingViewDeps scan sid session catalog target
+    | sessDefaultRelationSchema session == Just SQLiteMain
+    , knownSqliteSlot target
+    , -- Trigger validation can report a competing error. This view-only
+      -- proof does not claim to model that ordering.
+      Map.null (catalogTriggers catalog)
+    , any dangling readers =
+        let (sources, releases) = viewValidationRequirements session catalog (map fst readers)
+         in Set.union
+                releases
+                (foldMap (relationDefinitionDeps catalog) (target : map fst readers ++ Map.keys sources))
+    | otherwise = Set.empty
+    where
+        readers =
+            [ (key, view)
+            | (key, view) <- Map.toList (catalogRelations catalog)
+            , relKind view == ViewRelation
+            , knownSqliteSlot key
+            , relationKeyTemp key || not (relationKeyTemp target)
+            ]
+        -- Even if the most recent release proves failure, another live
+        -- view can be the first error. Keep its real bindings as well.
+        dangling (key, view) =
+            not (Set.null (relViewSourceReleases view))
+                && any
+                    (missingSource view)
+                    (Map.keys (validationSourceColumns (resolveExact key view) (relSourceReads view)))
+        knownSqliteSlot key = relationKeyTemp key || sqliteExplicitSlot (relationKeyName key)
+        -- A permanent main view cannot fall through to TEMP; a bare
+        -- reference in a TEMP view can change databases when dropped.
+        resolveExact key view ref
+            | not (relationKeyTemp key) || nameRefTemp ref || sqliteExplicitSlot (nameRefName ref)
+            , [source] <- storedViewSourceKeys session catalog key view ref
+            , knownSqliteSlot source =
+                [source]
+            | otherwise = []
+        missingSource view source
+            | Just event <- releasedRelationName catalog source
+            , let release = nameEventStatement event
+            , release < sid
+            , Set.member release (relViewSourceReleases view) =
+                releaseSurvivesCatalogChanges False scan release
+            | otherwise = False
 
 -- Keep the source key even when the read names no specific column.
 validationSourceColumns ::

@@ -58,7 +58,7 @@ import Occam.Core.Schema (
  )
 import Occam.Core.Semantics (
     BarrierReason (UnknownAlterBarrier),
-    BarrierScope (GlobalScope),
+    BarrierScope (GlobalScope, SessionStateScope),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
  )
@@ -106,6 +106,7 @@ import Occam.Dependency.Query (
     releaseGeneratedObjects,
     releaseNamedObject,
     schemaPrefixDeps,
+    sqliteDropColumnDanglingViewDeps,
     sqliteExactRelationSlotHasIndex,
     sqliteTriggerColumnValidationDeps,
     sqliteValidationDepsAfterReleases,
@@ -302,6 +303,21 @@ processAlterTable scan sid alter = do
                 modify'
                     ( addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just detail))
+                    )
+            | [DropColumn {}] <- changes
+            , Just TableRelation <- definedRelationKind catalog key
+            , let deps = sqliteDropColumnDanglingViewDeps scan sid session catalog key
+            , not (Set.null deps) ->
+                -- Later statements require this observable error, but
+                -- unrelated earlier data and DDL do not cause it.
+                modify'
+                    ( addBarrier
+                        ( ScopedBarrier
+                            SessionStateScope
+                            UnknownAlterBarrier
+                            (Just "SQLite DROP COLUMN validates a view with a released source")
+                        )
+                        . addDeps (Set.union deps (relationTargetDeps session catalog key (alterTableTarget alter)))
                     )
             | Just detail <- duckColumnAlterFailure eval key changes ->
                 modify'

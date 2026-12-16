@@ -203,6 +203,46 @@ nativeSliceChecks =
                 "SELECT 1 AS a,1 AS g;"
                 [1]
                 []
+        , testCase "SQLite DROP COLUMN rejects a live view of a just-dropped source" $ do
+            let input =
+                    [ "CREATE TABLE main.t(a INT,b INT);"
+                    , "CREATE VIEW main.inner_v AS SELECT 1 AS a;"
+                    , "CREATE VIEW main.outer_v AS SELECT a FROM main.inner_v;"
+                    , "DROP VIEW main.inner_v;"
+                    , "SELECT 17 WHERE FALSE;"
+                    , "ALTER TABLE main.t DROP COLUMN b;"
+                    , "SELECT 42;"
+                    ]
+                diagnostic = "error in view outer_v: no such table: main.inner_v"
+            (kept, replay) <- nativeSlice SQLite input
+            assertBool "prune the unrelated read before the error" (Set.notMember (StatementId 5) kept)
+            checkSQLiteError diagnostic (BSC.unlines input)
+            checkSQLiteError diagnostic (replay kept)
+            let earlier =
+                    [ "CREATE VIEW first_src AS SELECT 3 AS a;"
+                    , "CREATE VIEW first_reader AS SELECT a FROM first_src;"
+                    , "DROP VIEW first_src;"
+                    ]
+                        ++ input
+                firstError = "error in view first_reader: no such table: main.first_src"
+            (earlierKept, earlierReplay) <- nativeSlice SQLite earlier
+            checkSQLiteError firstError (BSC.unlines earlier)
+            checkSQLiteError firstError (earlierReplay earlierKept)
+            checkNativeSlice
+                SQLite
+                ( "CREATE TEMP TABLE t(a INT,b INT);"
+                    : take 4 (drop 1 input)
+                    ++ ["ALTER TABLE temp.t DROP COLUMN b;", "SELECT 42;"]
+                )
+                "SELECT 42;"
+                [1, 2, 3, 4, 5, 6]
+                []
+            checkNativeSlice
+                SQLite
+                (take 5 input ++ ["CREATE VIEW main.inner_v AS SELECT 2 AS a;"] ++ drop 5 input)
+                "SELECT 42;"
+                [1, 2, 3, 4, 5, 6, 7]
+                []
         , testCase "SQLite view writes require a matching INSTEAD OF event" $ do
             let setup =
                     [ "CREATE TABLE t(a INT,b INT);"
