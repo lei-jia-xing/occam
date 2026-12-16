@@ -240,7 +240,16 @@ alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
                                 addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts ++ barriers)
                             }
                     | otherwise = appendFactBarriers barriers baseFacts
-             in appendFactOps (alterOp ++ map applyTableScope ops) finalFacts
+             in if ctxDialect ctx == DuckDB && any unsupportedDuckColumnAddition changes
+                    then
+                        appendFactBarriers
+                            [ Core.ScopedBarrier
+                                Core.GlobalScope
+                                Core.UnknownAlterBarrier
+                                (Just "DuckDB rejects this ADD COLUMN definition before relation lookup")
+                            ]
+                            finalFacts
+                    else appendFactOps (alterOp ++ map applyTableScope ops) finalFacts
     where
         applyTableScope (Core.ReadTypeOp ref)
             | ctxDialect ctx == PostgreSQL
@@ -257,6 +266,26 @@ alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
         stepAction table (chAcc, opAcc, bAcc) (L sp action) =
             let (chs, ops, bs) = alterChange ctx visitor table sp (renameSourceRequirement stmt) action
              in (chAcc ++ chs, opAcc ++ ops, bAcc ++ bs)
+
+-- DuckDB rejects these ADD COLUMN shapes even if ALTER TABLE IF EXISTS
+-- would otherwise skip a missing table, so do not install catalog effects.
+unsupportedDuckColumnAddition :: Core.AlterChange -> Bool
+unsupportedDuckColumnAddition (Core.AddColumn addition) =
+    Core.columnGenerated column
+        || not (null (Core.columnReferences column))
+        || any unsupportedConstraint constraints
+        || ( Core.columnAdditionIfNotExists addition
+                && (Core.columnNotNull column || any uniqueConstraint constraints)
+           )
+    where
+        column = Core.columnAdditionDefinition addition
+        constraints = Core.columnAdditionConstraints addition
+        unsupportedConstraint Core.PrimaryKeyConstraint {} = True
+        unsupportedConstraint Core.CheckConstraint {} = True
+        unsupportedConstraint _ = False
+        uniqueConstraint Core.UniqueConstraint {} = True
+        uniqueConstraint _ = False
+unsupportedDuckColumnAddition _ = False
 
 renameSourceRequirement :: AST.AlterStmt -> Core.RenameSourceRequirement
 renameSourceRequirement stmt

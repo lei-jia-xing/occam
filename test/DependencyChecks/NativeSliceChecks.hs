@@ -1958,6 +1958,38 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB ADD COLUMN rejects unsupported declarations before table lookup" $ do
+            let terminal = "SELECT 42 AS result;"
+                table = "CREATE TABLE t(a INT);"
+                parent = "CREATE TABLE parent(k INT PRIMARY KEY);"
+                declarations =
+                    [ ("b INT PRIMARY KEY", "Adding columns with PRIMARY KEY constraints")
+                    , ("b INT CHECK (b>0)", "Adding columns with CHECK constraints")
+                    , ("b INT REFERENCES parent(k)", "Adding columns with FOREIGN KEY constraints")
+                    , ("b INT GENERATED ALWAYS AS (a+1)", "Adding generated columns after table creation")
+                    , ("IF NOT EXISTS b INT UNIQUE", "Adding a UNIQUE column with IF NOT EXISTS")
+                    , ("IF NOT EXISTS b INT NOT NULL DEFAULT 7", "Adding a NOT NULL column with IF NOT EXISTS")
+                    ]
+            forM_ declarations $ \(declaration, diagnostic) ->
+                forM_ [[], [table], [table, "BEGIN TRANSACTION READ ONLY;"]] $ \setup -> do
+                    let altered = "ALTER TABLE IF EXISTS t ADD COLUMN " <> declaration <> ";"
+                        input = parent : setup ++ [altered, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_ ["b INT UNIQUE", "b INT NOT NULL DEFAULT 7", "IF NOT EXISTS b INT DEFAULT 7"] $ \declaration ->
+                checkNativeSlice
+                    DuckDB
+                    [table, "ALTER TABLE IF EXISTS t ADD COLUMN " <> declaration <> ";", terminal]
+                    terminal
+                    [1, 2]
+                    []
+            checkNativeSlice
+                DuckDB
+                ["ALTER TABLE IF EXISTS t ADD COLUMN IF NOT EXISTS b INT DEFAULT 7;", terminal]
+                terminal
+                [1]
+                []
         , testCase "DuckDB DROP COLUMN distinguishes a missing column from IF EXISTS" $ do
             let terminal = "SELECT 42 AS k;"
                 table = "CREATE TABLE t(k INT,v INT);"
