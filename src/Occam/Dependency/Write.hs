@@ -674,7 +674,7 @@ processDataWrite scan sid write = do
         -- The same target column in different arms is not a duplicate.
         bindingColumnGroups = case dataWriteKind write of
             MergeWrite arms -> map Foldable.toList arms
-            _ -> [dataWriteExplicitTargetColumns write]
+            _ -> dataWriteExplicitTargetGroups write
         invalidTargetColumns owner explicit =
             Set.size (Set.fromList explicit) /= length explicit
                 || any (flip Map.member (relGeneratedInputs owner)) explicit
@@ -1324,7 +1324,7 @@ applyParentActions sid key kind columns = do
                                         , dataWriteKind = childKind
                                         , dataWriteColumns = childColumns
                                         , dataWriteUnqualifiedColumns = []
-                                        , dataWriteExplicitTargetColumns = []
+                                        , dataWriteExplicitTargetGroups = []
                                         , dataWriteReads = []
                                         , dataWriteOnly = False
                                         , dataWriteOutput = NoDmlOutput

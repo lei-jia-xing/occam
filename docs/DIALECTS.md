@@ -661,6 +661,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   the written columns of each arm separately, including arms with a
   false condition. Reusing a target column in more than one arm is legal;
   do not infer target columns for the implicit UPDATE or INSERT forms.
+  INSERT checks explicit ON CONFLICT DO UPDATE assignments before
+  recording either write effect, even if no row conflicts or the update
+  filter is false. The input list and the SET list are separate groups.
+  These column proofs do not infer which conflict arbiter is accepted.
 - **DuckDB index syntax**: Give CREATE INDEX an unqualified index name.
   Qualify the owning table instead; a quoted dot in the index name is
   literal. Put USING after the table and before the key list.

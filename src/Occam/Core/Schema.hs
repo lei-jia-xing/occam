@@ -699,8 +699,10 @@ data DataWrite = DataWrite
     , dataWriteKind :: !WriteKind
     , dataWriteColumns :: ![Ident]
     , dataWriteUnqualifiedColumns :: ![Ident]
-    , dataWriteExplicitTargetColumns :: ![Ident]
-    -- ^ Column names written in the target list, not inferred from input projections or synthetic write phases.
+    , dataWriteExplicitTargetGroups :: ![[Ident]]
+    {- ^ Explicit target names per binding group. Do not infer them from
+    input projections or synthetic write phases, or combine groups.
+    -}
     , dataWriteReads :: ![ReadFact]
     , dataWriteOnly :: !Bool
     -- ^ PostgreSQL @ONLY@ on the target: skip routing into children.
