@@ -640,6 +640,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   and neither is a same-name type, sequence or index. Same-name and case-only renames are legal in a
   writable catalog. A read-only transaction also rejects permanent
   view renames, even for the same name; renaming a TEMP view is allowed.
+  A source slot vacated by a real rename is available to the existing
+  exact-slot release proof, just like a dropped relation. Only a vacant,
+  exactly resolved slot and the existing visibility window suffice:
+  ordinary lookups need explicit qualification, while foreign keys
+  reuse their already resolved parent slot. An occupied endpoint is
+  not a release.
 - **DuckDB index syntax**: Give CREATE INDEX an unqualified index name.
   Qualify the owning table instead; a quoted dot in the index name is
   literal. Put USING after the table and before the key list.

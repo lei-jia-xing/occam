@@ -1958,6 +1958,53 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB exact vacant rename sources preserve later catalog binding errors" $ do
+            let terminal = "SELECT 42 AS result;"
+                setup =
+                    [ "CREATE TABLE t(k INT PRIMARY KEY,v INT);"
+                    , "ALTER TABLE memory.main.t RENAME TO moved;"
+                    , "SELECT 10 WHERE FALSE;"
+                    ]
+                checkError prefix operation = do
+                    let input = prefix ++ [operation, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError "Table with name t does not exist" (BSC.unlines input)
+                    checkDuckDBError "Table with name t does not exist" (replay kept)
+            forM_
+                [ "ALTER TABLE memory.main.t RENAME TO later;"
+                , "ALTER TABLE memory.main.t ALTER COLUMN v SET DEFAULT 7;"
+                , "CREATE INDEX ix ON memory.main.t(v);"
+                , "DROP TABLE memory.main.t;"
+                , "CREATE TABLE child(k INT REFERENCES memory.main.t(k));"
+                , "CREATE TABLE child(k INT REFERENCES t(k));"
+                ]
+                (checkError setup)
+            checkError
+                [ "CREATE TEMP TABLE t(k INT,v INT);"
+                , "BEGIN;"
+                , "ALTER TABLE temp.main.t RENAME TO moved;"
+                , "COMMIT;"
+                ]
+                "ALTER TABLE temp.main.t RENAME TO later;"
+            checkNativeSlice
+                DuckDB
+                (setup ++ ["ALTER TABLE IF EXISTS memory.main.t RENAME TO later;", terminal])
+                terminal
+                [4]
+                []
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE t(k INT);"
+                , "INSERT INTO t VALUES(7);"
+                , "BEGIN;"
+                , "ALTER TABLE memory.main.t RENAME TO moved;"
+                , "ROLLBACK;"
+                , "ALTER TABLE memory.main.t RENAME TO later;"
+                , "SELECT k FROM later;"
+                ]
+                "SELECT 7 AS k;"
+                []
+                []
         , testCase "DuckDB relation rename checks the destination and view write mode" $ do
             let terminal = "SELECT 42 AS result;"
                 table = "CREATE TABLE v(a INT);"

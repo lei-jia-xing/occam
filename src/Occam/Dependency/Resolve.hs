@@ -11,6 +11,7 @@ module Occam.Dependency.Resolve (
     relationFallbackKey,
     relationSlotJustDropped,
     exactReleasedRelationStatement,
+    duckDBVacantRelationRelease,
     releasedRelationName,
     creationFallbacks,
     CreationObject (..),
@@ -75,7 +76,7 @@ import Occam.Dependency.State (
     IndexState (indexStateTable),
     ObjectKey (..),
     RelationKey (..),
-    RelationNameEvent (DropOnly),
+    RelationNameEvent (CoupledName, DropOnly),
     RelationState (relCreationFallbacks, relDefinition),
     SequenceKey (..),
     SequenceState (sequenceDefinition),
@@ -507,9 +508,12 @@ that could fall through to a namesake in another namespace.
 exactReleasedRelationStatement :: SessionState -> Catalog -> NameRef -> Maybe StatementId
 exactReleasedRelationStatement session catalog ref@(NameRef (Name parts) temporary)
     | exactNamespace
-    , [key] <- resolveRelationKeys session catalog ref
-    , Just (DropOnly released) <- releasedRelationName catalog key =
-        Just released
+    , [key] <- resolveRelationKeys session catalog ref =
+        if sessDefaultRelationSchema session == Just Core.DuckDBMain
+            then duckDBVacantRelationRelease catalog key
+            else case releasedRelationName catalog key of
+                Just (DropOnly released) -> Just released
+                _ -> Nothing
     | otherwise = Nothing
     where
         exactNamespace =
@@ -524,6 +528,16 @@ exactReleasedRelationStatement session catalog ref@(NameRef (Name parts) tempora
                         _ -> False
                 Just Core.PostgreSQLPublic -> temporary || length parts == 2
                 _ -> False
+
+{- | For an already resolved DuckDB slot, a rename or coupled drop
+is also a release. Both rename endpoints have an event, but
+'releasedRelationName' excludes the occupied endpoint.
+-}
+duckDBVacantRelationRelease :: Catalog -> RelationKey -> Maybe StatementId
+duckDBVacantRelationRelease catalog key = case releasedRelationName catalog key of
+    Just (DropOnly released) -> Just released
+    Just (CoupledName released) -> Just released
+    Nothing -> Nothing
 
 -- | Latest release of an exact slot that is still vacant.
 releasedRelationName :: Catalog -> RelationKey -> Maybe RelationNameEvent

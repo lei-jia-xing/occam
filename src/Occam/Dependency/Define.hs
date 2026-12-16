@@ -151,13 +151,13 @@ import Occam.Dependency.Resolve (
     creationFallbacks,
     duckDBTemporarySchemaKey,
     duckDBTemporaryTypeKey,
+    duckDBVacantRelationRelease,
     indexOwnerFallbacks,
     postgresRowOwner,
     postgresRowTypeName,
     qualifyObjectName,
     qualifyTypeName,
     relationFallbackKey,
-    releasedRelationName,
     resolveDomainKeys,
     resolveIndexKeys,
     resolvePostgresRelationAtDefinition,
@@ -181,7 +181,6 @@ import Occam.Dependency.State (
     IndexState (..),
     OwnedKey (..),
     RelationKey (..),
-    RelationNameEvent (DropOnly),
     RelationState (..),
     ScanState,
     SequenceKey (..),
@@ -736,10 +735,10 @@ processDefineTable scan sid definition =
                     | (foreignKey, _, Just parent) <- duckParents
                     , Just detail <- [duckDBForeignKeyProblem catalog key parent foreignKey]
                     ]
-                        ++ [ "DuckDB foreign key names a dropped parent"
+                        ++ [ "DuckDB foreign key names a released parent"
                            | (_, [parent@(RelationKey _ (Name [_, _]))], Nothing) <- duckParents
                            , parent /= key
-                           , duckDBDroppedParentStillAbsent scan catalog parent
+                           , duckDBReleasedParentStillAbsent scan catalog parent
                            ]
             deps =
                 tableDefinitionDeps session catalog key definition existing
@@ -853,10 +852,10 @@ duckDBRelationCreationConflict session requested replace existing
             | otherwise = "DuckDB CREATE relation name is already occupied"
 
 -- An absent slot alone may belong to an untracked catalog.
-duckDBDroppedParentStillAbsent :: ScanState -> Catalog -> RelationKey -> Bool
-duckDBDroppedParentStillAbsent scan catalog parent
-    | Just (DropOnly dropped) <- releasedRelationName catalog parent =
-        duckDBReleaseSurvivesCatalogChanges scan dropped
+duckDBReleasedParentStillAbsent :: ScanState -> Catalog -> RelationKey -> Bool
+duckDBReleasedParentStillAbsent scan catalog parent
+    | Just released <- duckDBVacantRelationRelease catalog parent =
+        duckDBReleaseSurvivesCatalogChanges scan released
     | otherwise = False
 
 -- Use the same resolved parent as dependency collection and installation.
