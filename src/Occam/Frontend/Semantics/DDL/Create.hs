@@ -67,7 +67,12 @@ import Occam.Frontend.Lexer (
     lexSQL,
  )
 import Occam.Frontend.Parser (ParsedScript (parsedScriptStatements), parseScript)
-import Occam.Frontend.Semantics.Expr (exprColumns, exprTypeNames, indexExprColumns)
+import Occam.Frontend.Semantics.Expr (
+    exprColumns,
+    exprTypeNames,
+    hasSyntacticSubquery,
+    indexExprColumns,
+ )
 import Occam.Frontend.Semantics.Facts (
     appendFactBarriers,
     appendFactOps,
@@ -704,8 +709,11 @@ duckDBDeclaredTableProblem elements tbl
     | not (null names) && all Core.columnGenerated names = Just "DuckDB table needs a physical column"
     | any (\column -> Core.columnGenerated column && Core.columnNotNull column) names =
         Just "DuckDB generated columns cannot be declared NOT NULL"
-    | any (\clauses -> any isGenerated clauses && any isDefault clauses) written =
+    | any (\clauses -> any isGenerated clauses && not (null (defaults clauses))) written =
         Just "DuckDB generated columns cannot have a written DEFAULT"
+    | any ((> 1) . length . defaults) written = Just "DuckDB column declares DEFAULT more than once"
+    | any (any hasSyntacticSubquery . defaults) written =
+        Just "DuckDB column DEFAULT contains a subquery"
     | length primary > 1 = Just "DuckDB table declaration repeats the primary key"
     | any repeated keys = Just "DuckDB table key repeats a column"
     | any (any (flip Set.notMember declared)) keys = Just "DuckDB table key names a missing column"
@@ -727,9 +735,7 @@ duckDBDeclaredTableProblem elements tbl
         isGenerated = \case
             AST.ColumnConstraintGenerated {} -> True
             _ -> False
-        isDefault = \case
-            AST.ColumnConstraintDefault {} -> True
-            _ -> False
+        defaults clauses = [expr | AST.ColumnConstraintDefault (L _ expr) <- clauses]
         names = Core.tableColumns tbl
         columns = map Core.columnName names
         declared = Set.fromList columns

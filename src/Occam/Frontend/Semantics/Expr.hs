@@ -6,6 +6,7 @@ module Occam.Frontend.Semantics.Expr (
     hasSQLiteBareAggregateRow,
     hasSQLiteBareGroupedRow,
     hasLocalAggregateExpr,
+    hasSyntacticSubquery,
     exprWindowRefs,
     hasInputOrderObservingCall,
     hasSQLiteEagerSumOrder,
@@ -717,6 +718,18 @@ queryHasNestedQualifiedStar query = foldQueryExprs visitRoot query False
         visitNested e found = found || foldExprChildren visitNested e False
 
 -- Do not attribute expressions evaluated by another SELECT to this group.
+
+{- | Recognize a written query node without binding names or examining
+a query's internals. An enclosing call, CASE arm or cast still counts.
+-}
+hasSyntacticSubquery :: AST.Expr -> Bool
+hasSyntacticSubquery = go
+    where
+        go AST.ExprExists {} = True
+        go AST.ExprSubquery {} = True
+        go AST.ExprInSubquery {} = True
+        go expr = foldLocalExprChildren (\child found -> found || go child) expr False
+
 foldLocalExprChildren :: (AST.Expr -> s -> s) -> AST.Expr -> s -> s
 foldLocalExprChildren step expr acc = case expr of
     AST.ExprExists {} -> acc
