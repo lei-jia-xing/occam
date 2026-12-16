@@ -817,6 +817,9 @@ processDefineTable scan sid definition =
                                         )
                                         skipped
                                 else skipped
+                    | Just SQLiteMain <- sessDefaultRelationSchema session
+                    , Just detail <- sqliteTableDeclarationProblem definition ->
+                        addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just detail)) eval3
                     | Just barrier <-
                         duckDBRelationCreationConflict session TableRelation (tableOrReplace definition) existing ->
                         addBarrier barrier eval3
@@ -831,6 +834,25 @@ processDefineTable scan sid definition =
                             eval3
                     | isJust problem -> checkOnCommit
                     | otherwise -> installTable
+
+-- SQLite skips a same-slot conditional table declaration before binding
+-- its columns and keys. Derived CTAS names are not written declarations.
+sqliteTableDeclarationProblem :: TableDef -> Maybe Text
+sqliteTableDeclarationProblem definition
+    | tableFromQuery definition || isNothing (tableSqliteStorage definition) = Nothing
+    | Set.size declared /= length columns = Just "SQLite table declaration repeats a column"
+    | length primary > 1 = Just "SQLite table declaration repeats the primary key"
+    | any (any (flip Set.notMember declared)) keys = Just "SQLite table key names a missing column"
+    | any (any (flip Set.member generated)) primary = Just "SQLite primary key names a generated column"
+    | not (null columns) && all columnGenerated columns = Just "SQLite table needs a physical column"
+    | otherwise = Nothing
+    where
+        columns = tableColumns definition
+        declared = Set.fromList (map columnName columns)
+        generated = Set.fromList [columnName col | col <- columns, columnGenerated col]
+        constraints = tableConstraints definition
+        primary = [members | PrimaryKeyConstraint _ members <- constraints]
+        keys = primary ++ [members | UniqueConstraint _ members <- constraints]
 
 -- Only definite occupants of the actual CREATE slot count. Ordinary
 -- CREATE rejects either kind; OR REPLACE can replace only its own kind.
