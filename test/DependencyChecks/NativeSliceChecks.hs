@@ -1958,6 +1958,32 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB preserves duplicate explicit write targets without guessing source names" $ do
+            let table = "CREATE TABLE t(a INT,b INT);"
+                terminal = "SELECT 42 AS result;"
+                checkError setup operation diagnostic = do
+                    let input = setup ++ [operation, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            checkError [table] "INSERT INTO t(a,a) VALUES(1,2);" "Duplicate column name"
+            checkError [table] "INSERT INTO t(a,\"A\") SELECT 1,2;" "Duplicate column name"
+            checkError [table] "UPDATE t SET a=1,\"A\"=2 WHERE FALSE;" "Multiple assignments to same column"
+            checkError [table] "UPDATE t SET (a,a)=(1,2);" "Multiple assignments to same column"
+            checkError
+                ["CREATE TABLE t AS SELECT 1 AS a;"]
+                "UPDATE t SET a=1,a=2;"
+                "Multiple assignments to same column"
+            checkNativeSlice
+                DuckDB
+                [ table
+                , "INSERT INTO t(a,b) SELECT 7 AS x,8 AS x;"
+                , "UPDATE t SET (a,b)=(9,10);"
+                , "SELECT a,b FROM t;"
+                ]
+                "SELECT 9 AS a,10 AS b;"
+                []
+                []
         , testCase "DuckDB preserves explicit INSERT and UPDATE column-binding errors" $ do
             let terminal = "SELECT 42 AS result;"
                 table = "CREATE TABLE t(a INT,g INT GENERATED ALWAYS AS (a+1));"

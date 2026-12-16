@@ -653,8 +653,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   not a release. INSERT, UPDATE, DELETE, MERGE and TRUNCATE use the
   same exact-slot and visibility proof after a DROP or rename. A known
   missing write target retains the native error without recording a write.
-  Explicit INSERT and UPDATE target columns must also exist on the bound
-  declared table and cannot be generated columns. Pseudo-rowid is not a
+  Explicit INSERT and UPDATE target lists cannot repeat a bound name,
+  including case-equivalent spellings. Target columns must also exist on
+  the bound declared table and cannot be generated columns. Pseudo-rowid is not a
   declared target. Do not use inferred BY NAME output names or synthesize
   a complete CTAS column list for these rejection proofs.
 - **DuckDB index syntax**: Give CREATE INDEX an unqualified index name.
