@@ -104,6 +104,7 @@ import Occam.Dependency.Query (
     relationWriteDeps,
     sequenceAccessDeps,
     sqliteExactRelationSlotHasIndex,
+    sqliteExplicitSlot,
     sqlitePhysicalKeyColumns,
     storedViewSourceKeys,
     storedViewSourceKeysIn,
@@ -127,7 +128,7 @@ import Occam.Dependency.State (
     Eval (..),
     RelationKey (..),
     RelationState (..),
-    ScanState (scanTransactions),
+    ScanState (scanCatalogChanges, scanTransactions),
     SequenceKey (sequenceKeyTemp),
     SequenceState (..),
     SessionState (..),
@@ -660,17 +661,27 @@ processDataWrite scan sid write = do
                     | otherwise =
                         filter (\col -> Set.member col knownColumns || Set.member col possibleRowidNames) unqualified
              in dataWriteColumns write ++ resolved
-        -- Updatable PostgreSQL views still reject TRUNCATE. The other
-        -- views have no ordinary row-write interface in these engines.
+        -- Updatable PostgreSQL views still reject TRUNCATE. DuckDB
+        -- views have no ordinary row-write interface; SQLite views can
+        -- use an INSTEAD OF trigger but do not normally store rows.
         targetBarrier key =
             case (sessDefaultRelationSchema session, definedRelationKind catalog key, dataWriteKind write) of
                 (_, Just TableRelation, _) ->
                     duckDBReadOnlyRelationBarrier initial key <|> targetColumnBarrier key
                 (Just DuckDBMain, Just ViewRelation, _) -> viewBarrier
+                (Just SQLiteMain, Just ViewRelation, _)
+                    | sqliteFreshReadOnlyView key -> viewBarrier
                 (Just PostgreSQLPublic, Just MaterializedViewRelation, _) -> viewBarrier
                 (Just PostgreSQLPublic, Just ViewRelation, TruncateWrite {}) -> viewBarrier
                 _ -> Nothing
         viewBarrier = Just (ScopedBarrier GlobalScope UnknownDMLBarrier (Just "write is rejected for this view kind"))
+        sqliteFreshReadOnlyView key
+            | relationKeyTemp key || sqliteExplicitSlot (relationKeyName key)
+            , Just relation <- lookupRelation catalog key
+            , Just created <- relDefinition relation
+            , Set.null (relTriggers relation) =
+                maybe True (<= created) (Set.lookupMax (scanCatalogChanges scan))
+            | otherwise = False
         targetColumnBarrier key = do
             owner <- lookupRelation catalog key
             detail <- case sessDefaultRelationSchema session of

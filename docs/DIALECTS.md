@@ -714,6 +714,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   rename vacates its source within the existing catalog visibility
   window, or when a live index occupies that exact slot. As with ALTER TABLE, do not extend either proof to a
   bare name that could resolve in another namespace.
+- **SQLite read-only views**: preserve a write error on a freshly bound
+  main or TEMP view with no attached triggers when only catalog-transparent
+  reads intervene. SQLite can route writes through INSTEAD OF triggers, so
+  do not infer absence of a compatible trigger after a later catalog change.
 - **SQLite shared names**: tables, views and indexes share names within
   one database. A live index blocks even CREATE TABLE or VIEW IF NOT
   EXISTS. Tables and views can skip each other with IF NOT EXISTS, and

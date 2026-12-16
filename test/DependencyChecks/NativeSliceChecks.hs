@@ -120,6 +120,33 @@ nativeSliceChecks =
                 "SELECT 42 AS answer;"
                 [1]
                 [(5, "SELECT 0 AS answer WHERE 0;")]
+        , testCase "SQLite freshly defined views without triggers reject writes" $ do
+            let terminal = "SELECT 42 AS result;"
+                setup = ["CREATE TABLE t(a INT);", "INSERT INTO t VALUES(1);"]
+                checkError viewDef dml diagnostic = do
+                    let input = setup ++ [viewDef, "SELECT 17 WHERE FALSE;", dml, terminal]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (replay kept)
+                view = "CREATE VIEW v AS SELECT a FROM t;"
+            checkError view "INSERT OR REPLACE INTO v VALUES(7);" "cannot modify v because it is a view"
+            checkError view "UPDATE main.v SET a=8 WHERE FALSE;" "because it is a view"
+            checkError
+                "CREATE TEMP VIEW v AS SELECT a FROM main.t;"
+                "DELETE FROM temp.v;"
+                "because it is a view"
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE noise(spare INT);"
+                , "CREATE TABLE t(a INT);"
+                , view
+                , "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES(NEW.a); END;"
+                , "INSERT INTO v VALUES(7);"
+                , "SELECT a FROM t;"
+                ]
+                "SELECT 7 AS a;"
+                [1]
+                []
         , testCase "SQLite preserves errors on a qualified name vacated by a rename" $ do
             let terminal = "SELECT 42 AS result;"
                 checkError setup sql diagnostic = do
