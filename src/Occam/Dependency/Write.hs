@@ -653,31 +653,32 @@ processDataWrite scan sid write = do
         targetBarrier key =
             case (sessDefaultRelationSchema session, definedRelationKind catalog key, dataWriteKind write) of
                 (_, Just TableRelation, _) ->
-                    duckDBReadOnlyRelationBarrier initial key <|> duckDBTargetColumnBarrier key
+                    duckDBReadOnlyRelationBarrier initial key <|> targetColumnBarrier key
                 (Just DuckDBMain, Just ViewRelation, _) -> viewBarrier
                 (Just PostgreSQLPublic, Just MaterializedViewRelation, _) -> viewBarrier
                 (Just PostgreSQLPublic, Just ViewRelation, TruncateWrite {}) -> viewBarrier
                 _ -> Nothing
         viewBarrier = Just (ScopedBarrier GlobalScope UnknownDMLBarrier (Just "write is rejected for this view kind"))
-        duckDBTargetColumnBarrier key
-            | Just DuckDBMain <- sessDefaultRelationSchema session
-            , Just owner <- lookupRelation catalog key
-            , any (invalidTargetColumns owner) bindingColumnGroups =
-                Just
-                    ( ScopedBarrier
-                        GlobalScope
-                        UnknownDMLBarrier
-                        (Just "DuckDB writes a repeated, missing or generated target column")
-                    )
-            | otherwise = Nothing
+        targetColumnBarrier key = do
+            owner <- lookupRelation catalog key
+            detail <- case sessDefaultRelationSchema session of
+                Just DuckDBMain
+                    | any (invalidDuckTargetColumns owner) bindingColumnGroups ->
+                        Just "DuckDB writes a repeated, missing or generated target column"
+                Just SQLiteMain
+                    | any (generatedTargetColumns owner) bindingColumnGroups ->
+                        Just "SQLite writes a generated target column"
+                _ -> Nothing
+            pure (ScopedBarrier GlobalScope UnknownDMLBarrier (Just detail))
         -- MERGE binds each arm, even an arm whose condition is false.
         -- The same target column in different arms is not a duplicate.
         bindingColumnGroups = case dataWriteKind write of
             MergeWrite arms -> map Foldable.toList arms
             _ -> dataWriteExplicitTargetGroups write
-        invalidTargetColumns owner explicit =
+        generatedTargetColumns owner = any (flip Map.member (relGeneratedInputs owner))
+        invalidDuckTargetColumns owner explicit =
             Set.size (Set.fromList explicit) /= length explicit
-                || any (flip Map.member (relGeneratedInputs owner)) explicit
+                || generatedTargetColumns owner explicit
                 || maybe False (\declared -> any (flip Set.notMember declared) explicit) (duckDBDeclaredColumns owner)
         applyTarget key =
             let columns = writeColumns key

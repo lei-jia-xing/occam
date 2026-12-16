@@ -700,6 +700,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   does not satisfy this requirement. A UNIQUE key may contain generated
   or repeated columns.
   Do not validate derived CTAS output names as written columns.
+- **SQLite generated write targets**: an explicitly written generated
+  column rejects INSERT or UPDATE, including a conflict SET list, even
+  if the statement would change no rows. All potential effects of the
+  same statement share the authored evidence, including REPLACE's
+  implicit delete. A generated UNIQUE column can still be an arbiter;
+  do not treat repeated ordinary target names as DuckDB errors.
 - **SQLite shared names**: tables, views and indexes share names within
   one database. A live index blocks even CREATE TABLE or VIEW IF NOT
   EXISTS. Tables and views can skip each other with IF NOT EXISTS, and

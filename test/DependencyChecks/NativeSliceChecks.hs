@@ -120,6 +120,47 @@ nativeSliceChecks =
                 "SELECT 42 AS answer;"
                 [1]
                 [(5, "SELECT 0 AS answer WHERE 0;")]
+        , testCase "SQLite rejects authored generated write targets before any mutation" $ do
+            let table = "CREATE TABLE t(k INTEGER PRIMARY KEY,a INT,g INT AS(a+1) STORED,UNIQUE(g));"
+                seed = "INSERT INTO t(k,a) VALUES (1,2);"
+                terminal = "SELECT 42 AS result;"
+                checkError dml diagnostic = do
+                    let input = [table, seed, dml, terminal]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (replay kept)
+                replace = "INSERT OR REPLACE INTO t(k,g) VALUES (1,5);"
+            checkError "INSERT OR IGNORE INTO t(g) SELECT 9 WHERE FALSE;" "cannot INSERT into generated column"
+            checkError replace "cannot INSERT into generated column"
+            checkError "UPDATE t SET (g,a)=(9,7) WHERE FALSE;" "cannot UPDATE generated column"
+            checkError
+                "INSERT INTO t(k,a) VALUES(2,7) ON CONFLICT(k) DO UPDATE SET g=9 WHERE FALSE;"
+                "cannot UPDATE generated column"
+            parsed <- parseSQL (defaultParseOptions SQLite) replace >>= either (assertFailure . show) pure
+            let explicit = [[Ident "k", Ident "g"]]
+                phaseTargets =
+                    [ dataWriteExplicitTargetGroups write
+                    | unit <- parsedUnits parsed
+                    , Just facts <- [unitFacts unit]
+                    , WriteDataOp write <- factOps (factSemantics facts)
+                    ]
+            assertEqual
+                "replacement's deleting and inserting phases bind the same written columns"
+                [explicit, explicit]
+                phaseTargets
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE noise(spare INT);"
+                , table
+                , seed
+                , "INSERT OR REPLACE INTO t(k,a,a) VALUES (1,8,9);"
+                , "UPDATE t SET a=10,a=11 WHERE k=1;"
+                , "INSERT INTO t(k,a) VALUES(2,11) ON CONFLICT(g) DO UPDATE SET a=13;"
+                , "SELECT k,a,g FROM t;"
+                ]
+                "SELECT 1 AS k,13 AS a,14 AS g;"
+                [1]
+                []
         , testCase "SQLite requires a primary key on tables actually created WITHOUT ROWID" $ do
             let terminal = "SELECT 42 AS result;"
                 checkError setup ddl = do
