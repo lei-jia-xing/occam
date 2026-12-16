@@ -301,6 +301,15 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         , not (null hidden)
                         ]
                     explicitColumns = insertInputColumns ctx ins
+                    -- Bind the written conflict assignments on the INSERT,
+                    -- before recording any possible insert or update effects.
+                    -- A column can occur in both the input and the SET list.
+                    explicitGroups =
+                        explicitColumns
+                            : [ assignmentColumns ctx assigns
+                              | L _ clause <- AST.insertOnConflict ins
+                              , AST.OnConflictDoUpdate assigns _ <- [AST.onConflictAction clause]
+                              ]
                     insertedColumns = insertColumns ctx ins explicitColumns
                     dw =
                         Core.DataWrite
@@ -308,7 +317,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                             , Core.dataWriteKind = Core.InsertWrite (insertConflict ctx ins)
                             , Core.dataWriteColumns = insertedColumns
                             , Core.dataWriteUnqualifiedColumns = []
-                            , Core.dataWriteExplicitTargetColumns = explicitColumns
+                            , Core.dataWriteExplicitTargetGroups = explicitGroups
                             , Core.dataWriteReads =
                                 keyReads
                                     ++ returningReads
@@ -334,7 +343,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                             dw
                                 { Core.dataWriteKind = Core.UpdateWrite updateScope
                                 , Core.dataWriteColumns = columns
-                                , Core.dataWriteExplicitTargetColumns = []
+                                , Core.dataWriteExplicitTargetGroups = []
                                 , Core.dataWriteReads = []
                                 }
                         | Just columns <- [updateColumns]
@@ -348,7 +357,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                                 dw
                                     { Core.dataWriteKind = Core.DeleteWrite Core.DeleteReplaceConflictRows
                                     , Core.dataWriteColumns = []
-                                    , Core.dataWriteExplicitTargetColumns = []
+                                    , Core.dataWriteExplicitTargetGroups = []
                                     }
                             , Core.WriteDataOp dw {Core.dataWriteReads = []}
                             ]
@@ -447,7 +456,7 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                                 , Core.dataWriteKind = Core.UpdateWrite scope
                                 , Core.dataWriteColumns = cols
                                 , Core.dataWriteUnqualifiedColumns = unqualCols
-                                , Core.dataWriteExplicitTargetColumns = explicitColumns
+                                , Core.dataWriteExplicitTargetGroups = [explicitColumns]
                                 , Core.dataWriteReads =
                                     ignoreReads ref onlyFlag
                                         ++ defaultReads ref (dedupPreserve writtenDefaults ++ dedupPreserve unqualifiedDefaults)
@@ -553,7 +562,7 @@ deleteFacts analyzeStmt ctx visitor stmtSpan del baseFacts =
                                 , Core.dataWriteKind = Core.DeleteWrite delScope
                                 , Core.dataWriteColumns = []
                                 , Core.dataWriteUnqualifiedColumns = []
-                                , Core.dataWriteExplicitTargetColumns = []
+                                , Core.dataWriteExplicitTargetGroups = []
                                 , Core.dataWriteReads = readFacts
                                 , Core.dataWriteOnly = onlyFlag
                                 , Core.dataWriteOutput = returningOutput (AST.deleteReturning del)
@@ -620,7 +629,7 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                             , Core.dataWriteKind = Core.MergeWrite arms
                             , Core.dataWriteColumns = Core.mergeArmColumns arms
                             , Core.dataWriteUnqualifiedColumns = []
-                            , Core.dataWriteExplicitTargetColumns = []
+                            , Core.dataWriteExplicitTargetGroups = []
                             , Core.dataWriteReads =
                                 insertKeys ++ readPartialAssignmentRoots ctx target (AST.mergeOnly m) assigns readFacts
                             , Core.dataWriteOnly = AST.mergeOnly m
@@ -684,7 +693,7 @@ truncateFacts ctx tr baseFacts
                                     , Core.dataWriteKind = Core.TruncateWrite behavior identity
                                     , Core.dataWriteColumns = []
                                     , Core.dataWriteUnqualifiedColumns = []
-                                    , Core.dataWriteExplicitTargetColumns = []
+                                    , Core.dataWriteExplicitTargetGroups = []
                                     , Core.dataWriteReads = []
                                     , Core.dataWriteOnly = AST.truncateTargetOnly targetItem
                                     , Core.dataWriteOutput = Core.NoDmlOutput
@@ -760,7 +769,7 @@ copyTableWriteFacts ctx (L sp tblName) cols acc =
                             , Core.dataWriteKind = Core.InsertWrite Core.ConflictError
                             , Core.dataWriteColumns = colIdents
                             , Core.dataWriteUnqualifiedColumns = []
-                            , Core.dataWriteExplicitTargetColumns = []
+                            , Core.dataWriteExplicitTargetGroups = []
                             , Core.dataWriteReads = []
                             , Core.dataWriteOnly = False
                             , Core.dataWriteOutput = Core.NoDmlOutput

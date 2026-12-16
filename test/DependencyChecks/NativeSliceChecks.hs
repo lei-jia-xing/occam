@@ -1958,6 +1958,32 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB binds explicit conflict assignments before either write effect" $ do
+            let table = "CREATE TABLE t(k INT PRIMARY KEY,v INT DEFAULT 13,g INT GENERATED ALWAYS AS (v+1));"
+                seed = "INSERT INTO t(k,v) VALUES (1,2);"
+                insertAt key = "INSERT INTO t(k,v) VALUES (" <> key <> ",7) "
+                terminal = "SELECT 42 AS result;"
+                checkError key clause diagnostic = do
+                    let input = [table, seed, insertAt key <> clause <> ";", terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            checkError "1" "ON CONFLICT(k) DO UPDATE SET missing=excluded.v" "not found in table"
+            checkError "2" "ON CONFLICT(k) DO UPDATE SET g=DEFAULT" "because it is a generated column"
+            checkError "2" "ON CONFLICT DO UPDATE SET rowid=10 WHERE false" "not found in table"
+            checkError "1" "ON CONFLICT(k) DO UPDATE SET (v,\"V\")=(1,2)" "Multiple assignments to same column"
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE noise(spare INT);"
+                , table
+                , seed
+                , insertAt "1" <> "ON CONFLICT(k) DO UPDATE SET v=excluded.v;"
+                , insertAt "2" <> "ON CONFLICT(k) DO UPDATE SET v=DEFAULT;"
+                , "SELECT k,v,g FROM t ORDER BY k;"
+                ]
+                "SELECT 1 AS k,7 AS v,8 AS g UNION ALL SELECT 2,7,8 ORDER BY k;"
+                [1]
+                []
         , testCase "DuckDB validates explicit MERGE write columns per arm" $ do
             let table = "CREATE TABLE t(k INT,v INT,g INT GENERATED ALWAYS AS (v+1));"
                 seed = "INSERT INTO t(k,v) VALUES(1,2),(2,3);"
