@@ -710,9 +710,9 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   column. An actual rowid alias is writable on a rowid table and a
   declared column may shadow it. WITHOUT ROWID has no implicit
   alias. Do not infer a complete column list for CTAS or a virtual table.
-  A qualified write target is known missing after an exact DROP within
-  the existing catalog visibility window, or when a live index occupies
-  that exact slot. As with ALTER TABLE, do not extend either proof to a
+  A qualified write target is known missing after an exact DROP or a
+  rename vacates its source within the existing catalog visibility
+  window, or when a live index occupies that exact slot. As with ALTER TABLE, do not extend either proof to a
   bare name that could resolve in another namespace.
 - **SQLite shared names**: tables, views and indexes share names within
   one database. A live index blocks even CREATE TABLE or VIEW IF NOT

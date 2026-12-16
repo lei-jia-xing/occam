@@ -120,6 +120,42 @@ nativeSliceChecks =
                 "SELECT 42 AS answer;"
                 [1]
                 [(5, "SELECT 0 AS answer WHERE 0;")]
+        , testCase "SQLite preserves errors on a qualified name vacated by a rename" $ do
+            let terminal = "SELECT 42 AS result;"
+                checkError setup sql diagnostic = do
+                    let input = setup ++ ["SELECT 17 WHERE FALSE;", sql, terminal]
+                    (kept, replay) <- nativeSlice SQLite input
+                    checkSQLiteError diagnostic (BSC.unlines input)
+                    checkSQLiteError diagnostic (replay kept)
+            checkError
+                ["CREATE TABLE t(a INT);", "ALTER TABLE main.t RENAME TO moved;"]
+                "INSERT INTO main.t VALUES(7);"
+                "no such table: main.t"
+            checkError
+                ["CREATE TEMP TABLE t(a INT);", "ALTER TABLE temp.t RENAME TO moved;"]
+                "UPDATE temp.t SET a=8 WHERE FALSE;"
+                "no such table: temp.t"
+            checkError
+                ["CREATE TABLE t(a INT);", "ALTER TABLE main.t RENAME TO moved;"]
+                "DROP TABLE main.t;"
+                "no such table: main.t"
+            checkError
+                ["CREATE TABLE t(a INT);", "ALTER TABLE main.t RENAME TO moved;"]
+                "ALTER TABLE main.t RENAME COLUMN a TO b;"
+                "no such table: main.t"
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE noise(spare INT);"
+                , "CREATE TABLE t(a INT);"
+                , "ALTER TABLE main.t RENAME TO moved;"
+                , "INSERT INTO main.moved VALUES(4);"
+                , "CREATE TABLE main.t(a INT);"
+                , "INSERT INTO main.t VALUES(7);"
+                , "SELECT moved.a,t.a AS b FROM main.moved,main.t;"
+                ]
+                "SELECT 4 AS a,7 AS b;"
+                [1]
+                []
         , testCase "SQLite writes preserve errors in an exact known-missing relation slot" $ do
             let terminal = "SELECT 42 AS result;"
                 checkError setup dml diagnostic = do
