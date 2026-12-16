@@ -614,6 +614,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   column list proves it is the last non-generated column. A generated
   constant is not a stored column, and a generated column that was
   already removed is not a surviving reader.
+- **DuckDB ADD COLUMN declarations**: The engine rejects adding generated
+  columns and adding inline PRIMARY KEY, CHECK or REFERENCES constraints.
+  UNIQUE and NOT NULL are allowed on a regular ADD COLUMN where their
+  existing data and catalog conditions permit, but neither is supported
+  with ADD COLUMN IF NOT EXISTS. Preserve these declaration errors
+  before table lookup, even under ALTER TABLE IF EXISTS, without
+  installing a column or its constraints.
 - **Column-list ALTER on views**: SQLite, DuckDB, and PostgreSQL reject ADD COLUMN and DROP COLUMN on a known ordinary view; PostgreSQL rejects them on materialized views as well. Keep the failure before attempting any subcommand. This does not prohibit the view rename or metadata operations that the engine allows.
 - **DuckDB index syntax**: Give CREATE INDEX an unqualified index name.
   Qualify the owning table instead; a quoted dot in the index name is
