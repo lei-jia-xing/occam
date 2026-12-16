@@ -103,6 +103,7 @@ import Occam.Dependency.Query (
     relationTargetDeps,
     relationWriteDeps,
     sequenceAccessDeps,
+    sqliteExactRelationSlotHasIndex,
     sqlitePhysicalKeyColumns,
     storedViewSourceKeys,
     storedViewSourceKeysIn,
@@ -627,7 +628,16 @@ processDataWrite scan sid write = do
     initial <- get
     let session = evalSession initial
         catalog = evalCatalog initial
-        targetKeys = resolveRelationKeys session catalog (dataWriteTarget write)
+        target = dataWriteTarget write
+        targetKeys = resolveRelationKeys session catalog target
+        releasedTarget = exactReleasedRelationStillVacant scan sid session catalog target
+        missingTarget = case sessDefaultRelationSchema session of
+            Just DuckDBMain
+                | releasedTarget -> Just "DuckDB write names a released relation"
+            Just SQLiteMain
+                | releasedTarget || sqliteExactRelationSlotHasIndex session catalog target ->
+                    Just "SQLite write names a known missing relation"
+            _ -> Nothing
         -- For INSERT ... SELECT the order of the source can decide
         -- which row receives each allocated value. Reuse the positional
         -- read path so this also follows an ordinary view to its inputs.
@@ -719,16 +729,12 @@ processDataWrite scan sid write = do
     -- MariaDB permits an INSERT or REPLACE of the sequence's entire
     -- state row. The write survives ROLLBACK and follows the sequence
     -- through RENAME; do not create a separate table placeholder.
-    case tableSequenceOwner session catalog (dataWriteTarget write) of
+    case tableSequenceOwner session catalog target of
         Just _ -> processSequenceWrite sid (SequenceWrite (dataWriteTarget write) False)
         Nothing -> case targetKeys of
             [_]
-                | Just DuckDBMain <- sessDefaultRelationSchema session
-                , exactReleasedRelationStillVacant scan sid session catalog (dataWriteTarget write) ->
-                    modify'
-                        ( addBarrier
-                            (ScopedBarrier GlobalScope UnknownDMLBarrier (Just "DuckDB write names a released relation"))
-                        )
+                | Just detail <- missingTarget ->
+                    modify' (addBarrier (ScopedBarrier GlobalScope UnknownDMLBarrier (Just detail)))
             _ : _ : _ -> modify' ambiguousMutation
             _ -> Foldable.traverse_ applyTarget targetKeys
 
