@@ -59,6 +59,8 @@ import Occam.Core.Schema (
     SequenceDef (..),
     SequenceWrite (..),
     SourceColumn (..),
+    SqliteRowLayout (SqliteWithoutRowidTable),
+    SqliteTableStorage (sqliteStorageRowLayout),
     StatisticsDef (..),
     TableDef (..),
     TableLike (..),
@@ -842,6 +844,10 @@ sqliteTableDeclarationProblem definition
     | tableFromQuery definition || isNothing (tableSqliteStorage definition) = Nothing
     | Set.size declared /= length columns = Just "SQLite table declaration repeats a column"
     | length primary > 1 = Just "SQLite table declaration repeats the primary key"
+    | Just storage <- tableSqliteStorage definition
+    , sqliteStorageRowLayout storage == SqliteWithoutRowidTable
+    , null primary =
+        Just "SQLite WITHOUT ROWID table needs a primary key"
     | any (any (flip Set.notMember declared)) keys = Just "SQLite table key names a missing column"
     | any (any (flip Set.member generated)) primary = Just "SQLite primary key names a generated column"
     | not (null columns) && all columnGenerated columns = Just "SQLite table needs a physical column"
