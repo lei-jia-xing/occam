@@ -451,15 +451,20 @@ alterChange ctx visitor table actionSpan renameRequirement action =
             let col = canonicalIdent ctx IdentColumn colPart
                 refs = alterOpColumns ctx colAct
                 typeOps = alterOpTypeOps ctx table col colAct
+                defaultChange
+                    | ctxDialect ctx == DuckDB = Core.ReplaceColumnDefault Core.UntrackedDefaultChange
+                    | ctxDialect ctx `elem` [MySQL, MariaDB, PostgreSQL] =
+                        Core.ReplaceColumnDefault Core.TrackDefaultChange
+                    | otherwise = Core.OtherColumnAlteration
                 effect = case colAct of
                     AST.AlterType (L _ ty) _ ->
                         Core.ReplaceColumnType (declaredColumnStorageFeatures ctx (Just ty)) (alterStoragePeerAlias ctx ty)
-                    AST.AlterSetNotNull -> Core.ChangeColumnNullability
-                    AST.AlterDropNotNull -> Core.ChangeColumnNullability
+                    AST.AlterSetNotNull -> Core.ChangeColumnNullability Core.SetColumnNotNull
+                    AST.AlterDropNotNull -> Core.ChangeColumnNullability Core.DropColumnNotNull
                     AST.AlterSetStatistics target -> Core.SetColumnStatistics target
                     AST.AlterAddIdentity {} | ctxDialect ctx == PostgreSQL -> Core.AddColumnIdentity
-                    AST.AlterSetDefault {} | ctxDialect ctx `elem` [MySQL, MariaDB, PostgreSQL] -> Core.ReplaceColumnDefault
-                    AST.AlterDropDefault | ctxDialect ctx `elem` [MySQL, MariaDB, PostgreSQL] -> Core.ReplaceColumnDefault
+                    AST.AlterSetDefault {} -> defaultChange
+                    AST.AlterDropDefault -> defaultChange
                     _ -> Core.OtherColumnAlteration
                 opDetail =
                     let sliced = T.strip (TE.decodeUtf8 (unsafeSliceSource ctx (ByteSpan (spanEnd colSp) (spanEnd actionSpan))))

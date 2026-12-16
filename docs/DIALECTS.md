@@ -596,7 +596,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   known view through ALTER TABLE.
 - **DuckDB column names**: With a complete declared column list on the
   resolved table, retain missing-column errors for ALTER COLUMN type,
-  default and nullability actions. The same proof retains rename errors
+  default and nullability actions. Also retain native rejection of
+  SET NOT NULL, SET DEFAULT and DROP DEFAULT on generated columns, or
+  DROP NOT NULL on a table-owned primary key column. DROP NOT NULL on a
+  generated column and ordinary attribute changes retain their existing
+  paths; this is not row-level NOT NULL validation or default lineage.
+  The same declared-column proof retains rename errors
   for an absent source column or an occupied destination. Identical and
   case-only names are legal. Table-level
   IF EXISTS cannot suppress a missing column on a surviving table. Do not

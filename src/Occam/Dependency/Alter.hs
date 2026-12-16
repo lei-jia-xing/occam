@@ -39,7 +39,9 @@ import Occam.Core.Schema (
     ColumnAddition (..),
     ColumnAlteration (..),
     ColumnDef (..),
+    ColumnDefaultTracking (..),
     ColumnDrop (..),
+    ColumnNullabilityChange (..),
     ColumnStorageFeature (SortPeersCanDifferInResult),
     Constraint (..),
     ConstraintValidity (..),
@@ -451,13 +453,21 @@ duckColumnAlterFailure eval key changes
                 | Set.member column (relColumns owner)
                 , foreignKeyUsesColumn owner column ->
                     Just "DuckDB cannot drop a foreign-key child column"
-            -- A named ALTER COLUMN binds the target even for actions
-            -- whose catalog effect is opaque (for example, DuckDB
-            -- defaults). DROP COLUMN has its own, separate optionality.
+            -- Binding and validation precede catalog mutation, even
+            -- for defaults whose DuckDB lineage is not yet modeled.
             [AlterColumn column _ _ _ alteration]
                 | Just columns <- duckDBDeclaredColumns owner
                 , Set.notMember column columns ->
                     Just "DuckDB ALTER COLUMN names no declared column"
+                | ChangeColumnNullability SetColumnNotNull <- alteration
+                , Map.member column (relGeneratedInputs owner) ->
+                    Just "DuckDB cannot set NOT NULL on a generated column"
+                | ChangeColumnNullability DropColumnNotNull <- alteration
+                , tableOwnedConstraintUsesColumn isPrimaryKey catalog key owner column ->
+                    Just "DuckDB cannot drop NOT NULL on a primary key column"
+                | ReplaceColumnDefault {} <- alteration
+                , Map.member column (relGeneratedInputs owner) ->
+                    Just "DuckDB cannot change the default of a generated column"
                 | ReplaceColumnType {} <- alteration
                 , Set.member column (relColumns owner) ->
                     typeChangeFailure owner column
@@ -479,6 +489,8 @@ duckColumnAlterFailure eval key changes
             | otherwise = False
         keyUsesColumn = tableOwnedConstraintUsesColumn tableKeyConstraint catalog key
         foreignKeyUsesColumn = tableOwnedConstraintUsesColumn isForeignKey catalog key
+        isPrimaryKey PrimaryKeyConstraint {} = True
+        isPrimaryKey _ = False
         isForeignKey (ForeignKeyConstraint _) = True
         isForeignKey _ = False
         typeChangeFailure owner column
@@ -710,9 +722,9 @@ schemaChangeDescendants session catalog key only changes
         propagation AddColumn {} = InheritedChange
         propagation DropColumn {} = InheritedChange
         propagation (AlterColumn _ _ _ _ effect) = case effect of
-            ChangeColumnNullability -> InheritedChange
+            ChangeColumnNullability _ -> InheritedChange
             ReplaceColumnType _ _ -> InheritedChange
-            ReplaceColumnDefault -> InheritedChange
+            ReplaceColumnDefault TrackDefaultChange -> InheritedChange
             _ -> LocalChange
         propagation _ = LocalChange
         scope CheckConstraint {} = InheritedChange
@@ -842,7 +854,7 @@ duckDBCatalogReplacingAlter :: (Ident -> Bool) -> AlterChange -> Bool
 duckDBCatalogReplacingAlter columnExists = \case
     DropColumn dropRequest -> columnExists (columnDropName dropRequest)
     AlterColumn column _ _ _ (ReplaceColumnType _ _) -> columnExists column
-    AlterColumn column _ _ _ ChangeColumnNullability -> columnExists column
+    AlterColumn column _ _ _ (ChangeColumnNullability _) -> columnExists column
     AddConstraint (PrimaryKeyConstraint {}) -> True
     AddConstraint (UniqueConstraint {}) -> True
     AddColumn addition -> columnNotNull (columnAdditionDefinition addition)
@@ -1354,7 +1366,7 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                     { relOwnedSequenceColumns = Set.insert column (relOwnedSequenceColumns relation)
                     , relSequenceDefaults = Map.insert column (ColumnSequence sid column) (relSequenceDefaults relation)
                     }
-            ReplaceColumnDefault ->
+            ReplaceColumnDefault TrackDefaultChange ->
                 relation
                     { relSequenceDefaults =
                         Map.update keepCounter column (relSequenceDefaults relation)
@@ -1363,7 +1375,8 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                             then Map.delete column (relDefaultInputs relation)
                             else Map.insert column (Set.fromList refs) (relDefaultInputs relation)
                     }
-            ChangeColumnNullability -> relation
+            ReplaceColumnDefault UntrackedDefaultChange -> relation
+            ChangeColumnNullability _ -> relation
             OtherColumnAlteration -> relation
         keepCounter owner@TableCounter {} = Just owner
         keepCounter ColumnSequence {} = Nothing

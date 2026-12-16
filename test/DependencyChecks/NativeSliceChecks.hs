@@ -2033,6 +2033,42 @@ duckdbNativeSliceChecks =
                 if dropPrefix == "DROP COLUMN "
                     then checkError ["CREATE TABLE t(a INT);"] dropB "does not have a column with name"
                     else checkNativeSlice DuckDB ["CREATE TABLE t(a INT);", dropB, terminal] terminal [1, 2] []
+        , testCase "DuckDB ALTER COLUMN preserves invalid generated and primary-key attributes" $ do
+            let terminal = "SELECT 42 AS result;"
+                generated = "CREATE TABLE t(a INT,g INT GENERATED ALWAYS AS (a+1));"
+                primary = "CREATE TABLE t(a INT,b INT,PRIMARY KEY(a,b));"
+                unique = "CREATE TABLE t(a INT UNIQUE,b INT);"
+                checkError setup alter diagnostic = do
+                    let input = setup ++ [alter, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_ ["ALTER TABLE ", "ALTER TABLE IF EXISTS "] $ \prefix -> do
+                let alterG suffix = prefix <> "t ALTER COLUMN g " <> suffix <> ";"
+                    alterA suffix = prefix <> "t ALTER COLUMN a " <> suffix <> ";"
+                checkError [generated] (alterG "SET NOT NULL") "Unsupported constraint for generated column"
+                checkError [generated] (alterG "SET DEFAULT 7") "Cannot SET DEFAULT for generated column"
+                checkError [generated] (alterG "DROP DEFAULT") "Cannot SET DEFAULT for generated column"
+                checkError [primary] (alterA "DROP NOT NULL") "is in a primary key"
+                checkNativeSlice DuckDB [generated, alterG "DROP NOT NULL", terminal] terminal [1, 2] []
+                checkNativeSlice DuckDB [primary, alterA "SET NOT NULL", terminal] terminal [1, 2] []
+                checkNativeSlice DuckDB [unique, alterA "DROP NOT NULL", terminal] terminal [1, 2] []
+            checkError
+                [ "CREATE TABLE t(a INT,g INT);"
+                , "CREATE TEMP TABLE t(a INT,g INT GENERATED ALWAYS AS (a+1));"
+                ]
+                "ALTER TABLE t ALTER COLUMN g SET DEFAULT 7;"
+                "Cannot SET DEFAULT for generated column"
+            checkNativeSlice
+                DuckDB
+                [ generated
+                , "DROP TABLE memory.main.t;"
+                , "ALTER TABLE IF EXISTS memory.main.t ALTER COLUMN g SET NOT NULL;"
+                , terminal
+                ]
+                terminal
+                [3]
+                []
         , testCase "DuckDB ALTER COLUMN preserves a missing declared column on a live table" $ do
             let terminal = "SELECT 42 AS k;"
                 table = "CREATE TABLE t(k INT,v INT);"
