@@ -135,9 +135,9 @@ foldGenerationChange chain implicit change gen = case change of
                     }
             gen2 = Foldable.foldl' (flip (foldConstraint chain)) gen1 constraints
          in Foldable.foldl' addSelfFk gen2 (Core.columnReferences col)
-    Core.DropColumn col _ ->
+    Core.DropColumn dropRequest ->
         gen
-            { fsTouched = Set.insert col (fsTouched gen)
+            { fsTouched = Set.insert (Core.columnDropName dropRequest) (fsTouched gen)
             , fsAll = fsAll gen || implicit
             }
     Core.AddConstraint c -> foldConstraint chain c gen

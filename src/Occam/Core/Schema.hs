@@ -76,6 +76,7 @@ module Occam.Core.Schema (
     ColumnAlteration (..),
     AlterChange (..),
     ColumnAddition (..),
+    ColumnDrop (..),
     DuckColumnAddTypeCheck (..),
     AlterTable (..),
     PartitionLink (..),
@@ -740,10 +741,18 @@ data ColumnAddition = ColumnAddition
     }
     deriving (Eq, Show)
 
+-- | A column drop's own IF EXISTS is separate from ALTER TABLE IF EXISTS.
+data ColumnDrop = ColumnDrop
+    { columnDropName :: !Ident
+    , columnDropMode :: !DropMode
+    , columnDropIfExists :: !Bool
+    }
+    deriving (Eq, Show)
+
 -- | Individual catalog mutation inside an @ALTER TABLE@ statement.
 data AlterChange
     = AddColumn !ColumnAddition
-    | DropColumn !Ident !Bool
+    | DropColumn !ColumnDrop
     | AddConstraint !Constraint
     | -- | Name, behavior, and IF EXISTS.
       DropConstraint !Ident !DropMode !Bool

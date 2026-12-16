@@ -1958,6 +1958,40 @@ duckdbNativeSliceChecks =
                         "SELECT 42;\n"
                         [1, 2, 3]
                         []
+        , testCase "DuckDB DROP COLUMN distinguishes a missing column from IF EXISTS" $ do
+            let terminal = "SELECT 42 AS k;"
+                table = "CREATE TABLE t(k INT,v INT);"
+                temp = "CREATE TEMP TABLE t(k INT,other INT);"
+                checkError setup alter diagnostic = do
+                    let input = setup ++ [alter, terminal]
+                    (kept, replay) <- nativeSlice DuckDB input
+                    checkDuckDBError diagnostic (BSC.unlines input)
+                    checkDuckDBError diagnostic (replay kept)
+            forM_ ["ALTER TABLE ", "ALTER TABLE IF EXISTS "] $ \tablePrefix -> do
+                let required = tablePrefix <> "t DROP COLUMN missing;"
+                    optional = tablePrefix <> "t DROP COLUMN IF EXISTS missing;"
+                checkError [table] required "does not have a column with name"
+                checkError [table, "CREATE INDEX i ON t(v);"] required "does not have a column with name"
+                checkError [table, "BEGIN TRANSACTION READ ONLY;"] optional "read-only mode"
+                checkNativeSlice DuckDB [table, optional, terminal] terminal [2] []
+            checkError [table, temp] "ALTER TABLE IF EXISTS t DROP COLUMN v;" "does not have a column with name"
+            checkNativeSlice
+                DuckDB
+                [ table
+                , temp
+                , "ALTER TABLE IF EXISTS memory.main.t DROP COLUMN IF EXISTS v;"
+                , "INSERT INTO memory.main.t VALUES(7);"
+                , "SELECT k FROM memory.main.t;"
+                ]
+                "SELECT 7 AS k;"
+                [2]
+                []
+            checkNativeSlice
+                DuckDB
+                [table, "DROP TABLE memory.main.t;", "ALTER TABLE IF EXISTS memory.main.t DROP COLUMN v;", terminal]
+                terminal
+                [3]
+                []
         , testCase "DuckDB ALTER COLUMN preserves a missing declared column on a live table" $ do
             let terminal = "SELECT 42 AS k;"
                 table = "CREATE TABLE t(k INT,v INT);"

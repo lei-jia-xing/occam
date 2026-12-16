@@ -39,6 +39,7 @@ import Occam.Core.Schema (
     ColumnAddition (..),
     ColumnAlteration (..),
     ColumnDef (..),
+    ColumnDrop (..),
     ColumnStorageFeature (SortPeersCanDifferInResult),
     Constraint (..),
     ConstraintValidity (..),
@@ -335,7 +336,7 @@ processAlterTable scan sid alter = do
         changesColumnList AddColumn {} = True
         changesColumnList DropColumn {} = True
         changesColumnList _ = False
-        cascades (DropColumn _ cascade) = cascade
+        cascades (DropColumn dropRequest) = columnDropMode dropRequest == DropCascade
         cascades (DropConstraint _ mode _) = mode == DropCascade
         cascades _ = False
 
@@ -354,7 +355,7 @@ sqliteColumnAlterFailure session catalog key changes
                 | not (columnAdditionIfNotExists addition)
                 , any tableKeyConstraint (columnAdditionConstraints addition) ->
                     Just "SQLite ADD COLUMN cannot introduce a primary or unique key"
-            [DropColumn column _]
+            [DropColumn (ColumnDrop column _ _)]
                 | Just columns <- sqliteDeclaredColumns owner
                 , Set.notMember column columns ->
                     Just "SQLite DROP COLUMN names no declared column"
@@ -425,7 +426,11 @@ duckColumnAlterFailure eval key changes
                 | tableKeyConstraint constraint
                 , not (Set.null (retainedIndexDrops owner)) ->
                     Just "DuckDB cannot add a key while a dropped index still affects the table"
-            [DropColumn column _]
+            [DropColumn (ColumnDrop column _ ifExists)]
+                | not ifExists
+                , Just columns <- duckDBDeclaredColumns owner
+                , Set.notMember column columns ->
+                    Just "DuckDB DROP COLUMN names no declared column"
                 | Set.member column (relColumns owner)
                 , retainedIndexUses owner column ->
                     Just "DuckDB cannot drop a column still used by a dropped index"
@@ -569,7 +574,7 @@ alterRelationKey session sid only changes foreignKeyDeps key =
                     , ForeignKeyConstraint foreignKey <- [constraintValue state]
                     , parentKey <- foreignKeyParentKeys session currentCatalog key foreignKey
                     ]
-            droppedColumns = [column | DropColumn column _ <- changes]
+            droppedColumns = [columnDropName dropRequest | DropColumn dropRequest <- changes]
             columnReleases = columnReleasePrerequisites session relation changes
             dropColumnViewDeps =
                 Set.unions
@@ -722,7 +727,7 @@ uncertainInheritedColumnChange session catalog key relation only descendants = \
     AddColumn addition
         | only ->
             Set.notMember (columnName (columnAdditionDefinition addition)) (relColumns relation) && hasChildren
-    DropColumn col _
+    DropColumn (ColumnDrop col _ _)
         | only -> hasPartitions
         | otherwise ->
             any (childEffects col) descendants
@@ -810,11 +815,11 @@ columnReleasePrerequisites session relation changes
             ]
     where
         columns = Set.fromList $ case sessDefaultRelationSchema session of
-            Just SQLiteMain -> [column | DropColumn column _ <- changes]
+            Just SQLiteMain -> [columnDropName dropRequest | DropColumn dropRequest <- changes]
             Just PostgreSQLPublic -> concatMap postgresColumns changes
             _ -> []
         postgresColumns = \case
-            DropColumn column False -> [column]
+            DropColumn (ColumnDrop column DropRestrict _) -> [column]
             AlterColumn column _ _ _ (ReplaceColumnType _ _) -> [column]
             _ -> []
 
@@ -824,7 +829,7 @@ Plain column additions and default changes do not replace the entry.
 -}
 duckDBCatalogReplacingAlter :: (Ident -> Bool) -> AlterChange -> Bool
 duckDBCatalogReplacingAlter columnExists = \case
-    DropColumn column _ -> columnExists column
+    DropColumn dropRequest -> columnExists (columnDropName dropRequest)
     AlterColumn column _ _ _ (ReplaceColumnType _ _) -> columnExists column
     AlterColumn column _ _ _ ChangeColumnNullability -> columnExists column
     AddConstraint (PrimaryKeyConstraint {}) -> True
@@ -952,8 +957,8 @@ applyAlterChange session sid key current change =
     case change of
         AddColumn addition ->
             applyAddColumn session sid key current addition
-        DropColumn column cascade ->
-            applyDropColumn session key current column cascade
+        DropColumn (ColumnDrop column mode _) ->
+            applyDropColumn session key current column (mode == DropCascade)
         AddConstraint constraint ->
             applyAddConstraint session sid key current constraint
         DropConstraint name mode _ ->
@@ -1162,7 +1167,7 @@ keyReleaseDeps session catalog key relation changes
     | otherwise = Set.empty
     where
         columnDeps column = detachedKeyDeps relation (Set.member column)
-        affected (DropColumn column False) = columnDeps column
+        affected (DropColumn (ColumnDrop column DropRestrict _)) = columnDeps column
         affected (AlterColumn column _ _ _ (ReplaceColumnType _ _)) = columnDeps column
         affected (DropConstraint name DropRestrict _)
             | Just state <- Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog)
