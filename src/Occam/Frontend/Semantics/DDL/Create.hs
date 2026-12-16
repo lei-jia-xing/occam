@@ -700,13 +700,36 @@ duckDBDeclaredTableProblem :: [Located AST.TableElement] -> Core.TableDef -> May
 duckDBDeclaredTableProblem elements tbl
     | hasWrittenColumns && repeated columns = Just "DuckDB table declaration repeats a column"
     | Core.tableFromQuery tbl || not (null (Core.tableLike tbl)) = Nothing
+    | any (any storedGenerated) written = Just "DuckDB does not support STORED generated columns"
+    | not (null names) && all Core.columnGenerated names = Just "DuckDB table needs a physical column"
+    | any (\column -> Core.columnGenerated column && Core.columnNotNull column) names =
+        Just "DuckDB generated columns cannot be declared NOT NULL"
+    | any (\clauses -> any isGenerated clauses && any isDefault clauses) written =
+        Just "DuckDB generated columns cannot have a written DEFAULT"
     | length primary > 1 = Just "DuckDB table declaration repeats the primary key"
     | any repeated keys = Just "DuckDB table key repeats a column"
     | any (any (flip Set.notMember declared)) keys = Just "DuckDB table key names a missing column"
     | any (any (flip Set.member generated)) keys = Just "DuckDB table key names a generated column"
     | otherwise = Nothing
     where
-        hasWrittenColumns = not (null [() | L _ (AST.TableElementColumn _) <- elements])
+        hasWrittenColumns = not (null written)
+        written =
+            [ map (constraintLeaf . locValue) (AST.columnConstraints column)
+            | L _ (AST.TableElementColumn (L _ column)) <- elements
+            ]
+        constraintLeaf = \case
+            AST.ColumnConstraintNamed _ inner -> constraintLeaf inner
+            AST.ColumnConstraintOnConflict inner _ -> constraintLeaf inner
+            constraint -> constraint
+        storedGenerated = \case
+            AST.ColumnConstraintGenerated AST.GeneratedStorageStored _ -> True
+            _ -> False
+        isGenerated = \case
+            AST.ColumnConstraintGenerated {} -> True
+            _ -> False
+        isDefault = \case
+            AST.ColumnConstraintDefault {} -> True
+            _ -> False
         names = Core.tableColumns tbl
         columns = map Core.columnName names
         declared = Set.fromList columns

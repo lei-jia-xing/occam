@@ -526,6 +526,10 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   primary or unique key. Separate UNIQUE declarations can repeat the
   same valid key. CTAS also rejects duplicate written column names but
   may disambiguate duplicate names derived solely from the query.
+  A declared table with generated columns still needs a physical
+  column. DuckDB also rejects STORED generated columns and an explicit
+  NOT NULL or DEFAULT declaration on a generated column. These checks
+  do not infer references inside generated or CHECK expressions.
   A same-name object in an unrelated namespace or a separate catalog
   class, such as a sequence, does not prove a conflict. A DuckDB
   standalone index name is occupied in its actual table's namespace
