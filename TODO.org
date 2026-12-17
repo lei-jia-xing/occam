@@ -136,11 +136,8 @@ Eliminate ad-hoc hardcoded config dicts, env parsing, and bash YAML heredocs acr
 ** TODO [#A] Multi-DBMS crash validation & thesis evaluation roadmap
 *** Stage 1: Local harness & orchestration (DONE)
 - [X] Target DBMS Dockerfiles (`pg`, `mysql`, `mariadb`, `sqlite`, `duckdb`, `clickhouse`), `harness/crash_oracle.py`, `harness/reset_db.sh`, structured crash signatures / RQ3 slippage tracking, fuzzer drivers (`sqlancer`, `squirrel`), `harness/batch_eval.py`, and 71-case `benchmarks/real_fuzz_corpus/` (verified via `make harness-check` 98/98).
-*** Stage 2: Server-backed corpus build, barrier census & thesis evaluation
-- [ ] Build all 6 target images on rented server and verify end-to-end reproduction and reduction on `benchmarks/real_fuzz_corpus/` (including Fossil snapshots for historical SQLite bugs).
-- [ ] Run a 24-48h multi-DBMS fuzzing pilot to measure crash yield, deduplicated signature count, and per-case reduction cost.
+*** Stage 2: Barrier census & thesis evaluation
 - [X] Measure semantic barriers in the 71 checked-in real fuzz cases with `occam-harness barrier-census`. The Haskell frontend found 383 statements, 0 syntax errors, and 42 cases with global fences.
-- [ ] Refresh the semantic barrier census on the Stage 2 corpus after collecting the new cases.
 - [ ] Execute full RQ1-RQ4 thesis experiments (`audit-only`, `ddmin-only`, `Ours-S`, `Ours-SI`, `Ours-Full`, `Ours-NoDep` x 3 repeats), reporting results stratified by unique crash signature.
 
 ** DONE [#A] Convergent & general reduction engine enhancements (pure Occam)
