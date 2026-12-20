@@ -193,6 +193,25 @@ tests =
                         "ALTER DROP COLUMN reports referencing foreign key"
                         (any ((== DepForeignKey) . depObjKind) (findingDependents alterF))
                 _ -> assertFailure ("expected two destructive-ddl findings, got " ++ show destructive)
+        , testCase "lint reports both sides of a self-referential foreign key" $ do
+            let sql =
+                    "CREATE TABLE tree (id INT PRIMARY KEY, parent_id INT, note INT, CONSTRAINT parent_fk FOREIGN KEY (parent_id) REFERENCES tree);\n"
+                        <> "ALTER TABLE tree DROP COLUMN note;\n"
+                        <> "ALTER TABLE tree DROP COLUMN id;\n"
+                        <> "CREATE TABLE branch (id INT PRIMARY KEY, parent_id INT, CONSTRAINT parent_fk FOREIGN KEY (parent_id) REFERENCES branch(id));\n"
+                        <> "ALTER TABLE branch DROP COLUMN parent_id;\n"
+            parsed <- parseOrFail PostgreSQL sql
+            let units = parsedUnits parsed
+                initSess = parsedInitialSession parsed
+                (graph, _, commits, deps) = analyzeStatementsForLint initSess units
+                report = analyzeStaticRisks PostgreSQL initSess sql units graph commits deps
+            assertEqual
+                "both alterations report their named foreign key"
+                [(3, "public.tree.parent_fk"), (5, "public.branch.parent_fk")]
+                [ (locStatement (findingLocation f), name)
+                | f <- lintFindings report
+                , DependentObject DepForeignKey name <- findingDependents f
+                ]
         , testCase "lint suppresses internal barrier noise and reports parse-error cleanly" $ do
             let sql =
                     "SET statement_timeout = 0;\n"

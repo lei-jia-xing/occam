@@ -80,6 +80,7 @@ import Occam.Dependency.Define (
     processReadType,
  )
 import Occam.Dependency.Drop (processDrop)
+import Occam.Dependency.Enforcement (referencedParentColumns)
 import Occam.Dependency.Query (fieldReadDeps)
 import Occam.Dependency.Rename (processRename)
 import Occam.Dependency.Resolve (resolveRelationKeys)
@@ -760,15 +761,17 @@ collectLiveDependents session catalog ops =
                 [ LiveDependent DepForeignKey (fkDisplayName ck fk)
                 | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
                 , let owner = constraintKeyTable ck
-                , not (Set.member owner targetKeys)
                 , let parentKeys = Set.fromList (resolveRelationKeys session catalog (foreignKeyParent fk))
-                , not (Set.disjoint parentKeys targetKeys)
-                , fkUsesCols fk mCols
+                , let ownerAffected = Set.member owner targetKeys
+                      affectedParents = Set.intersection parentKeys targetKeys
+                , case mCols of
+                    Nothing -> not (Set.null affectedParents) && not ownerAffected
+                    Just cols ->
+                        any (\parent -> matchesColumns cols (referencedParentColumns catalog parent fk)) affectedParents
+                            || (ownerAffected && matchesColumns cols (foreignKeyChildColumns fk))
                 ]
 
-        fkUsesCols _ Nothing = True
-        fkUsesCols fk (Just cols) =
-            null (foreignKeyParentColumns fk) || any (`Set.member` cols) (foreignKeyParentColumns fk)
+        matchesColumns cols fkCols = null fkCols || any (`Set.member` cols) fkCols
 
         fkDisplayName ck fk =
             let ownerParts = nameParts (relationKeyName (constraintKeyTable ck))
