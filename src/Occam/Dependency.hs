@@ -760,15 +760,17 @@ collectLiveDependents session catalog ops =
                 [ LiveDependent DepForeignKey (fkDisplayName ck fk)
                 | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
                 , let owner = constraintKeyTable ck
-                , not (Set.member owner targetKeys)
                 , let parentKeys = Set.fromList (resolveRelationKeys session catalog (foreignKeyParent fk))
-                , not (Set.disjoint parentKeys targetKeys)
-                , fkUsesCols fk mCols
+                , let ownerAffected = Set.member owner targetKeys
+                      parentAffected = not (Set.disjoint parentKeys targetKeys)
+                , case mCols of
+                    Nothing -> parentAffected && not ownerAffected
+                    Just cols ->
+                        (parentAffected && matchesColumns cols (foreignKeyParentColumns fk))
+                            || (ownerAffected && matchesColumns cols (foreignKeyChildColumns fk))
                 ]
 
-        fkUsesCols _ Nothing = True
-        fkUsesCols fk (Just cols) =
-            null (foreignKeyParentColumns fk) || any (`Set.member` cols) (foreignKeyParentColumns fk)
+        matchesColumns cols fkCols = null fkCols || any (`Set.member` cols) fkCols
 
         fkDisplayName ck fk =
             let ownerParts = nameParts (relationKeyName (constraintKeyTable ck))

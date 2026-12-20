@@ -76,6 +76,26 @@ effect at a statement, not the cause assigned to an edge. Neither command
 runs an oracle or describes an actual reduction attempt: an absent edge or
 path does not mean deletion will pass.
 
+## Review migration risks without a database
+
+```bash
+occam migration.sql -d postgresql --lint text
+occam migration.sql -d mysql --lint json -o lint.json
+occam migration.sql -d postgresql --slice backward --object public.orders
+```
+
+Lint reports parser errors, modeled implicit DDL commits in MySQL and
+MariaDB, and potentially destructive DDL. It reports dependents visible
+from the supplied script; it does not inspect a live catalog, execute SQL,
+or certify that a migration is safe. Parse errors produce a nonzero exit
+status after writing the report; warnings alone do not fail the command.
+
+A static slice emits original SQL bytes for the selected statements and
+their graph dependencies (`backward`) or dependents (`forward`). Use
+`--line LINE` for a read-only statement; `--object NAME` selects statements
+that operate on the named object, not its readers. Neither operation runs
+an oracle.
+
 ## Choose search, limits, and output
 
 | If you want to… | Use |
