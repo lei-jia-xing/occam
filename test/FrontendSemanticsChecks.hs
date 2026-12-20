@@ -1506,6 +1506,22 @@ builtinFunctionSemanticsTests =
                             (\b -> barrierScope b == GlobalScope && barrierReason b == UnknownStatementBarrier)
                             (factBarriers f)
                         )
+        , testCase "MySQL and MariaDB optimizer_trace and sql_buffer_result use SessionConfigKeyScope" do
+            forM_ [MySQL, MariaDB] \dialect ->
+                forM_ ["optimizer_trace", "sql_buffer_result"] \key -> do
+                    facts <- parseSingleFacts dialect ("SET " <> BSC.pack key <> " = 1;")
+                    assertEqual
+                        (show dialect <> " " <> key <> " emits SessionConfigKeyScope barrier")
+                        [ ScopedBarrier
+                            (SessionConfigKeyScope (fromString key))
+                            UnknownSessionEffectBarrier
+                            (Just (fromString key))
+                        ]
+                        (factBarriers facts)
+                    assertEqual
+                        (show dialect <> " " <> key <> " records SetSessionConfigKey")
+                        [SetSessionConfigKey (fromString key) (SessionInteger 1)]
+                        (factSession facts)
         ]
 
 phase4And5ScopedBarrierTests :: TestTree

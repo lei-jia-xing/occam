@@ -162,8 +162,20 @@ scopedRuntimeSetting ctx key = key `elem` keys (dialectId (ctxProfile ctx))
                 , "lock_timeout"
                 , "idle_in_transaction_session_timeout"
                 ]
-            MySQL -> ["optimizer_switch", "optimizer_prune_level", "optimizer_search_depth"]
-            MariaDB -> ["optimizer_switch", "optimizer_prune_level", "optimizer_search_depth"]
+            MySQL ->
+                [ "optimizer_switch"
+                , "optimizer_prune_level"
+                , "optimizer_search_depth"
+                , "optimizer_trace"
+                , "sql_buffer_result"
+                ]
+            MariaDB ->
+                [ "optimizer_switch"
+                , "optimizer_prune_level"
+                , "optimizer_search_depth"
+                , "optimizer_trace"
+                , "sql_buffer_result"
+                ]
             SQLite -> ["automatic_index", "reverse_unordered_selects", "cache_size"]
             DuckDB -> ["disabled_optimizers", "threads"]
             ClickHouse -> ["max_threads", "max_block_size", "optimize_read_in_order"]
