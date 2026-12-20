@@ -5,11 +5,13 @@ module Occam.Frontend.Semantics.Session (
     useFacts,
     resetFacts,
     setFacts,
+    pgCatalogSetConfigFacts,
 ) where
 
 import Control.Monad (guard, zipWithM)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Char (isAlpha, isAlphaNum, isAscii)
 import Data.Foldable qualified as Foldable
 import Data.Maybe (isNothing, listToMaybe)
 import Data.Text (Text)
@@ -18,6 +20,7 @@ import Data.Text.Encoding qualified as TE
 import Occam.Core.Schema qualified as Core
 import Occam.Core.Semantics qualified as Core
 import Occam.Frontend.AST.Expr qualified as AST
+import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
 import Occam.Frontend.Context (
     AnalysisContext (..),
@@ -35,6 +38,7 @@ import Occam.Frontend.Context (
     unsafeSliceSource,
  )
 import Occam.Frontend.Lexer (LiteralKind (..))
+import Occam.Frontend.Semantics.Builtin (isUnmodifiedCall)
 import Occam.Frontend.Semantics.Facts (
     appendFactBarriers,
     appendFactOps,
@@ -148,12 +152,108 @@ scopedRuntimeSetting :: AnalysisContext -> Text -> Bool
 scopedRuntimeSetting ctx key = key `elem` keys (dialectId (ctxProfile ctx))
     where
         keys = \case
-            PostgreSQL -> ["enable_hashjoin", "enable_mergejoin", "enable_nestloop", "enable_indexscan", "enable_seqscan"]
+            PostgreSQL ->
+                [ "enable_hashjoin"
+                , "enable_mergejoin"
+                , "enable_nestloop"
+                , "enable_indexscan"
+                , "enable_seqscan"
+                , "statement_timeout"
+                , "lock_timeout"
+                , "idle_in_transaction_session_timeout"
+                ]
             MySQL -> ["optimizer_switch", "optimizer_prune_level", "optimizer_search_depth"]
             MariaDB -> ["optimizer_switch", "optimizer_prune_level", "optimizer_search_depth"]
             SQLite -> ["automatic_index", "reverse_unordered_selects", "cache_size"]
             DuckDB -> ["disabled_optimizers", "threads"]
             ClickHouse -> ["max_threads", "max_block_size", "optimize_read_in_order"]
+
+{- | Model standalone @SELECT pg_catalog.set_config(key, value, is_local)@ calls
+for @search_path@ and scoped runtime settings without weakening unqualified calls.
+-}
+pgCatalogSetConfigFacts :: AnalysisContext -> AST.Statement -> Maybe Core.SemanticFacts
+pgCatalogSetConfigFacts ctx = \case
+    AST.StatementQuery (L _ q)
+        | ctxDialect ctx == PostgreSQL
+        , isNothing (AST.queryWith q)
+        , isNothing (AST.queryOrderBy q)
+        , isNothing (AST.queryLimit q)
+        , isNothing (AST.queryLimitBy q)
+        , isNothing (AST.queryOffset q)
+        , isNothing (AST.queryFetch q)
+        , null (AST.queryFor q)
+        , isNothing (AST.querySettings q)
+        , isNothing (AST.queryFormat q)
+        , AST.QueryBodySelect sc <- locValue (AST.queryBody q)
+        , AST.selectQuantifier sc `elem` [AST.SelectDefault, AST.SelectAll]
+        , null (AST.selectMySQLModifiers sc)
+        , isNothing (AST.selectInto sc)
+        , isNothing (AST.selectFrom sc)
+        , isNothing (AST.selectWhere sc)
+        , isNothing (AST.selectPrewhere sc)
+        , isNothing (AST.selectGrouping sc)
+        , isNothing (AST.selectHaving sc)
+        , null (AST.selectWindows sc)
+        , isNothing (AST.selectQualify sc)
+        , isNothing (AST.selectSample sc)
+        , [L _ item] <- AST.selectItems sc
+        , AST.ExprCall (L _ fn) <- locValue (AST.selectItemExpr item)
+        , isUnmodifiedCall fn
+        , [L _ schemaPart, L _ fnPart] <- AST.nameParts (locValue (AST.functionName fn))
+        , pgExactIdent schemaPart "pg_catalog"
+        , pgExactIdent fnPart "set_config"
+        , [ L _ (AST.FunctionArgExpr (L _ keyExpr))
+            , L _ (AST.FunctionArgExpr (L _ valExpr))
+            , L _ (AST.FunctionArgExpr (L _ localExpr))
+            ] <-
+            AST.functionArgs fn
+        , AST.ExprLiteral keyLit <- keyExpr
+        , Just keyText <- T.toLower <$> decodeStringLiteral keyLit
+        , AST.ExprLiteral valLit <- valExpr
+        , Just valText <- decodeStringLiteral valLit
+        , Just localFlag <- exprBool localExpr ->
+            let base = Core.SemanticFacts [] [] [] [] [] False
+             in case keyText of
+                    "search_path" -> do
+                        path <- pgSetConfigSearchPath ctx valText
+                        let scope = if localFlag then Core.ScopeLocal else Core.ScopeSession
+                        pure base {Core.factSession = [Core.SetSearchPath scope path]}
+                    key
+                        | scopedRuntimeSetting ctx key && not localFlag ->
+                            pure
+                                base
+                                    { Core.factSession = [Core.SetSessionConfigKey key (Core.SessionText valText)]
+                                    , Core.factBarriers = [sessionConfigBarrier key]
+                                    }
+                    _ -> Nothing
+    _ -> Nothing
+    where
+        pgExactIdent part expected
+            | AST.namePartQuoted part = unquoteNamePart part == expected
+            | otherwise = T.toLower (unquoteNamePart part) == expected
+
+-- Only accept empty string or plain unquoted ASCII entries (and $user);
+-- quoted, escaped, or non-ASCII lists fall back to the conservative barrier.
+pgSetConfigSearchPath :: AnalysisContext -> Text -> Maybe Core.SearchPathValue
+pgSetConfigSearchPath ctx raw
+    | T.null (T.strip raw) = Just (Core.SearchPathExplicit [])
+    | otherwise = Core.SearchPathExplicit <$> traverse parseEntry (T.splitOn "," raw)
+    where
+        parseEntry piece =
+            let entry = T.strip piece
+             in if entry == "$user"
+                    then Just Core.SearchPathCurrentUser
+                    else
+                        if isPlainAsciiIdent entry
+                            then
+                                Just (Core.SearchPathName (Core.Name [foldIdentText (ctxIdentRules ctx) IdentRelation False entry]))
+                            else Nothing
+        isPlainAsciiIdent txt = case T.uncons txt of
+            Nothing -> False
+            Just (c, rest) ->
+                isAscii c
+                    && (isAlpha c || c == '_')
+                    && T.all (\ch -> isAscii ch && (isAlphaNum ch || ch == '_' || ch == '$')) rest
 
 unsupportedTransactionBarrier :: Maybe Text -> Core.ScopedBarrier
 unsupportedTransactionBarrier =

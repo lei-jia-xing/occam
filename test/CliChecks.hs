@@ -501,7 +501,7 @@ staticSliceAndLintTests =
         "CLI static slice and lint"
         [ testCase "backward and forward --slice emit exact SQL using --object and --line" $ do
             let sql =
-                    "SET statement_timeout = 0;\n"
+                    "CREATE FUNCTION touch() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;\n"
                         <> "CREATE TABLE parent (id INT PRIMARY KEY);\n"
                         <> "CREATE TABLE orders (id INT, p INT REFERENCES parent(id));\n"
                         <> "CREATE VIEW v_orders AS SELECT id FROM orders;\n"

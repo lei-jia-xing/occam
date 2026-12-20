@@ -5,6 +5,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.IntSet qualified as IntSet
 import Data.List (sort)
+import Data.String (fromString)
 import Occam.Core (
     AlterChange (..),
     AlterDomainAction (..),
@@ -40,6 +41,8 @@ import Occam.Core (
     ReadMode (..),
     RelationKind (TableRelation),
     ScopedBarrier (..),
+    SearchPathEntry (..),
+    SearchPathValue (..),
     SemanticFacts (..),
     SequenceDef (..),
     SequenceWrite (..),
@@ -1443,6 +1446,66 @@ builtinFunctionSemanticsTests =
                     [Just _, Just _, Just fAfterShadow] ->
                         assertHasUnknownBarrier fAfterShadow "CREATE FUNCTION shadowed abs()"
                     other -> assertFailure ("expected 3 units, got " <> show (length other))
+        , testCase "PostgreSQL runtime timeouts and pg_catalog.set_config stay soundly scoped" do
+            forM_ ["statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout"] \key -> do
+                facts <- parseSingleFacts PostgreSQL ("SET " <> BSC.pack key <> " = 0;")
+                assertEqual
+                    (key <> " emits SessionConfigKeyScope barrier")
+                    [ ScopedBarrier
+                        (SessionConfigKeyScope (fromString key))
+                        UnknownSessionEffectBarrier
+                        (Just (fromString key))
+                    ]
+                    (factBarriers facts)
+                assertEqual
+                    (key <> " records SetSessionConfigKey")
+                    [SetSessionConfigKey (fromString key) (SessionInteger 0)]
+                    (factSession facts)
+
+            fEmptyPath <- parseSingleFacts PostgreSQL "SELECT pg_catalog.set_config('search_path', '', false);"
+            assertEqual "empty set_config search_path has no barriers" [] (factBarriers fEmptyPath)
+            assertEqual
+                "empty set_config search_path clears session search_path"
+                [SetSearchPath ScopeSession (SearchPathExplicit [])]
+                (factSession fEmptyPath)
+
+            fLocalPath <-
+                parseSingleFacts PostgreSQL "SELECT pg_catalog.set_config('search_path', '$user, Public', true);"
+            assertEqual "local plain set_config search_path has no barriers" [] (factBarriers fLocalPath)
+            assertEqual
+                "local plain set_config parses entries and folds ASCII case"
+                [ SetSearchPath
+                    ScopeLocal
+                    (SearchPathExplicit [SearchPathCurrentUser, SearchPathName (Name [Ident "public"])])
+                ]
+                (factSession fLocalPath)
+
+            fTimeoutFn <-
+                parseSingleFacts PostgreSQL "SELECT pg_catalog.set_config('statement_timeout', '5000', false);"
+            assertEqual
+                "pg_catalog.set_config timeout uses SessionConfigKeyScope"
+                [ ScopedBarrier
+                    (SessionConfigKeyScope "statement_timeout")
+                    UnknownSessionEffectBarrier
+                    (Just "statement_timeout")
+                ]
+                (factBarriers fTimeoutFn)
+
+            forM_
+                [ "SELECT pg_catalog.set_config('client_encoding', 'UTF8', false);"
+                , "SELECT pg_catalog.set_config('search_path', 'a, \"b,c\"', false);"
+                , "SELECT pg_catalog.set_config('search_path', '', false) FROM t;"
+                , "SELECT pg_catalog.set_config('statement_timeout', '0', true);"
+                , "SELECT pg_catalog.set_config('search_path', col, false);"
+                ]
+                \sql -> do
+                    f <- parseSingleFacts PostgreSQL sql
+                    assertBool
+                        ("expected GlobalScope barrier for " <> BSC.unpack sql)
+                        ( any
+                            (\b -> barrierScope b == GlobalScope && barrierReason b == UnknownStatementBarrier)
+                            (factBarriers f)
+                        )
         ]
 
 phase4And5ScopedBarrierTests :: TestTree

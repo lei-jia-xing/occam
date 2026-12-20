@@ -54,8 +54,8 @@ tests =
             roots <- either (assertFailure . show) pure (selectObjectStatements PostgreSQL ["orders"] relaxed)
             let (kept, out) = staticSliceSQL sql stmts relaxed SliceBackward roots
             assertEqual
-                "keeps session SETs, schema, parent, and orders; drops unrelated logs and set_config"
-                [1, 2, 4, 5, 6]
+                "keeps client_encoding, set_config search_path, schema, parent, and orders; drops statement_timeout and logs"
+                [2, 3, 4, 5, 6]
                 (map (unStatementId . stmtId) kept)
             assertBool "preserves preamble comment" ("-- header comment" `BSC.isInfixOf` out)
             assertBool "excludes unrelated logs" (not ("logs" `BSC.isInfixOf` out))

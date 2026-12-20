@@ -85,6 +85,7 @@ import Occam.Frontend.Semantics.Sequence (
     sequenceEffectsForStatement,
  )
 import Occam.Frontend.Semantics.Session (
+    pgCatalogSetConfigFacts,
     pragmaFacts,
     resetFacts,
     setFacts,
@@ -154,196 +155,198 @@ hasUndecodedIdentifierEscape (L _ (TokWord word)) =
 hasUndecodedIdentifierEscape _ = False
 
 analyzeStatement :: AnalysisContext -> AST.Statement -> Core.SemanticFacts
-analyzeStatement ctx stmt =
-    let grammar = dialectGrammar (ctxProfile ctx)
-        isPlainExplain = case stmt of
-            AST.StatementExplain _ -> True
-            _ -> False
-        schemaOnlyMatView = case stmt of
-            AST.StatementCreate (L _ create)
-                | AST.CreateViewObject cv <- locValue (AST.createObject create) ->
-                    createViewPopulation ctx cv == Just Core.ViewUnpopulated
-            _ -> False
-        needSharedSeqs = case stmt of
-            AST.StatementCreate _ -> schemaOnlyMatView
-            AST.StatementQuery _ -> True
-            AST.StatementPivot _ -> True
-            AST.StatementInsert _ -> True
-            AST.StatementUpdate _ -> True
-            AST.StatementDelete _ -> True
-            AST.StatementDeleteHistory _ -> True
-            AST.StatementMerge _ -> True
-            AST.StatementCopy _ -> True
-            AST.StatementDo (L _ (AST.DoExprs _)) -> True
-            AST.StatementDescribe (L _ desc) -> isJust (AST.describeTarget desc)
-            AST.StatementCall _ -> True
-            _ -> False
-        seqIgnoredRoots = case stmt of
-            AST.StatementInsert (L _ ins)
-                | ctxPureTableEnabled ctx
-                , isSupported (dmlOnDuplicateKey (gramDml grammar))
-                , Just assigns <- AST.insertOnDuplicate ins ->
-                    valuesMarkerSpans assigns
-            _ -> []
-        mInitSeq = if needSharedSeqs then Just (initialSequenceState seqIgnoredRoots) else Nothing
-        visitor = runAnalysisVisitor ctx (not isPlainExplain) [] [] mInitSeq stmt
-        seqState = case vsSequences visitor of
-            Just s -> s
-            Nothing -> sequenceEffectsForStatement ctx stmt
-        seqTransactional = semSequenceTransactional (dialectSemantics (ctxProfile ctx))
-        seqOps
-            | schemaOnlyMatView =
-                [ Core.ReadOp (Core.ReadFact s Core.ReadSchema [] False)
-                | s <- dedupPreserve (seqReads seqState ++ seqWrites seqState)
+analyzeStatement ctx stmt
+    | Just setCfgFacts <- pgCatalogSetConfigFacts ctx stmt = setCfgFacts
+    | otherwise =
+        let grammar = dialectGrammar (ctxProfile ctx)
+            isPlainExplain = case stmt of
+                AST.StatementExplain _ -> True
+                _ -> False
+            schemaOnlyMatView = case stmt of
+                AST.StatementCreate (L _ create)
+                    | AST.CreateViewObject cv <- locValue (AST.createObject create) ->
+                        createViewPopulation ctx cv == Just Core.ViewUnpopulated
+                _ -> False
+            needSharedSeqs = case stmt of
+                AST.StatementCreate _ -> schemaOnlyMatView
+                AST.StatementQuery _ -> True
+                AST.StatementPivot _ -> True
+                AST.StatementInsert _ -> True
+                AST.StatementUpdate _ -> True
+                AST.StatementDelete _ -> True
+                AST.StatementDeleteHistory _ -> True
+                AST.StatementMerge _ -> True
+                AST.StatementCopy _ -> True
+                AST.StatementDo (L _ (AST.DoExprs _)) -> True
+                AST.StatementDescribe (L _ desc) -> isJust (AST.describeTarget desc)
+                AST.StatementCall _ -> True
+                _ -> False
+            seqIgnoredRoots = case stmt of
+                AST.StatementInsert (L _ ins)
+                    | ctxPureTableEnabled ctx
+                    , isSupported (dmlOnDuplicateKey (gramDml grammar))
+                    , Just assigns <- AST.insertOnDuplicate ins ->
+                        valuesMarkerSpans assigns
+                _ -> []
+            mInitSeq = if needSharedSeqs then Just (initialSequenceState seqIgnoredRoots) else Nothing
+            visitor = runAnalysisVisitor ctx (not isPlainExplain) [] [] mInitSeq stmt
+            seqState = case vsSequences visitor of
+                Just s -> s
+                Nothing -> sequenceEffectsForStatement ctx stmt
+            seqTransactional = semSequenceTransactional (dialectSemantics (ctxProfile ctx))
+            seqOps
+                | schemaOnlyMatView =
+                    [ Core.ReadOp (Core.ReadFact s Core.ReadSchema [] False)
+                    | s <- dedupPreserve (seqReads seqState ++ seqWrites seqState)
+                    ]
+                | otherwise =
+                    [ Core.WriteSequenceOp (Core.SequenceWrite s seqTransactional)
+                    | s <- seqWrites seqState
+                    ]
+                        ++ [ Core.ReadOp (Core.ReadFact s Core.ReadData [] False)
+                           | s <- seqReads seqState
+                           ]
+            allowsDeferredCall = case stmt of
+                AST.StatementCreate _ -> schemaOnlyMatView
+                AST.StatementQuery _ -> True
+                AST.StatementPivot _ -> True
+                AST.StatementInsert _ -> True
+                AST.StatementUpdate _ -> True
+                AST.StatementDelete _ -> True
+                AST.StatementMerge _ -> True
+                AST.StatementCopy _ -> True
+                AST.StatementExplain _ -> True
+                AST.StatementDo (L _ (AST.DoExprs _)) -> True
+                AST.StatementDescribe (L _ desc) -> isJust (AST.describeTarget desc)
+                _ -> False
+            deferredFn = vsHasFunction visitor && not allowsDeferredCall
+            fnBarriers =
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownStatementBarrier
+                    (Just "unmodeled routine or deferred expression effects")
+                | seqUnknown seqState || deferredFn
                 ]
-            | otherwise =
-                [ Core.WriteSequenceOp (Core.SequenceWrite s seqTransactional)
-                | s <- seqWrites seqState
+            objectBarriers =
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnsupportedExpressionBarrier
+                    (Just "PostgreSQL object name cast")
+                | vsObjectAliasCast visitor
                 ]
-                    ++ [ Core.ReadOp (Core.ReadFact s Core.ReadData [] False)
-                       | s <- seqReads seqState
+            diagnosticsBarriers =
+                [ Core.ScopedBarrier Core.GlobalScope Core.MariaDBRowCountBarrier Nothing
+                | not isPlainExplain && vsMariaDBRowCount visitor
+                ]
+            selectIntoOutsideQuery =
+                vsSelectIntoCount visitor > 0
+                    && case stmt of
+                        AST.StatementQuery _ -> False
+                        AST.StatementExplain _ -> False
+                        _ -> True
+            selectIntoOutsideBarriers =
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownDMLBarrier
+                    (Just "SELECT INTO outside a standalone query")
+                | selectIntoOutsideQuery
+                ]
+            copyBarriers =
+                [ Core.ScopedBarrier Core.GlobalScope Core.ExternalCopyToBarrier Nothing
+                | vsCteCopyTo visitor && not isPlainExplain
+                ]
+            indexBarriers =
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownIndexBarrier
+                    (Just "unmodeled SQLite index collation")
+                | vsUnknownIndexCollation visitor
+                ]
+                    ++ [ Core.ScopedBarrier (Core.RelationScope target) Core.UnknownIndexBarrier (Just "INDEXED BY")
+                       | target <- dedupPreserve (reverse (vsIndexHints visitor))
                        ]
-        allowsDeferredCall = case stmt of
-            AST.StatementCreate _ -> schemaOnlyMatView
-            AST.StatementQuery _ -> True
-            AST.StatementPivot _ -> True
-            AST.StatementInsert _ -> True
-            AST.StatementUpdate _ -> True
-            AST.StatementDelete _ -> True
-            AST.StatementMerge _ -> True
-            AST.StatementCopy _ -> True
-            AST.StatementExplain _ -> True
-            AST.StatementDo (L _ (AST.DoExprs _)) -> True
-            AST.StatementDescribe (L _ desc) -> isJust (AST.describeTarget desc)
-            _ -> False
-        deferredFn = vsHasFunction visitor && not allowsDeferredCall
-        fnBarriers =
-            [ Core.ScopedBarrier
-                Core.GlobalScope
-                Core.UnknownStatementBarrier
-                (Just "unmodeled routine or deferred expression effects")
-            | seqUnknown seqState || deferredFn
-            ]
-        objectBarriers =
-            [ Core.ScopedBarrier
-                Core.GlobalScope
-                Core.UnsupportedExpressionBarrier
-                (Just "PostgreSQL object name cast")
-            | vsObjectAliasCast visitor
-            ]
-        diagnosticsBarriers =
-            [ Core.ScopedBarrier Core.GlobalScope Core.MariaDBRowCountBarrier Nothing
-            | not isPlainExplain && vsMariaDBRowCount visitor
-            ]
-        selectIntoOutsideQuery =
-            vsSelectIntoCount visitor > 0
-                && case stmt of
-                    AST.StatementQuery _ -> False
-                    AST.StatementExplain _ -> False
-                    _ -> True
-        selectIntoOutsideBarriers =
-            [ Core.ScopedBarrier
-                Core.GlobalScope
-                Core.UnknownDMLBarrier
-                (Just "SELECT INTO outside a standalone query")
-            | selectIntoOutsideQuery
-            ]
-        copyBarriers =
-            [ Core.ScopedBarrier Core.GlobalScope Core.ExternalCopyToBarrier Nothing
-            | vsCteCopyTo visitor && not isPlainExplain
-            ]
-        indexBarriers =
-            [ Core.ScopedBarrier
-                Core.GlobalScope
-                Core.UnknownIndexBarrier
-                (Just "unmodeled SQLite index collation")
-            | vsUnknownIndexCollation visitor
-            ]
-                ++ [ Core.ScopedBarrier (Core.RelationScope target) Core.UnknownIndexBarrier (Just "INDEXED BY")
-                   | target <- dedupPreserve (reverse (vsIndexHints visitor))
-                   ]
-        cteModifierBarriers =
-            [ Core.ScopedBarrier
-                Core.GlobalScope
-                Core.MySQLTableAccessBarrier
-                (Just "modifiers on a CTE reference")
-            | ctxDialect ctx == MariaDB
-            , any (\r -> relIsCte r && relSpan r `elem` vsMySQLTableAccess visitor) (vsRelations visitor)
-            ]
-        txCommitEffs = [Core.TxCommit False | implicitCommit ctx stmt]
-        baseFacts =
-            Core.SemanticFacts
-                { Core.factOps = seqOps
-                , Core.factSession = []
-                , Core.factPreTx = txCommitEffs
-                , Core.factPostTx = txCommitEffs
-                , Core.factBarriers =
-                    fnBarriers
-                        ++ objectBarriers
-                        ++ diagnosticsBarriers
-                        ++ selectIntoOutsideBarriers
-                        ++ indexBarriers
-                        ++ cteModifierBarriers
-                        ++ copyBarriers
-                , Core.factReadsSessionConfig = readsSessionConfig stmt || vsHasFunction visitor
-                }
-        deferredSequences = schemaOnlyMatView && not (null (seqReads seqState) && null (seqWrites seqState))
-        (factsWithBody, inertPragma) = dispatchStatement ctx visitor deferredSequences stmt baseFacts
-        hasUnmodeledSession =
-            not inertPragma
-                && any
-                    ( \case
-                        Core.SetVariable {} -> True
-                        Core.ResetVariable {} -> True
-                        Core.ResetAll {} -> True
-                        _ -> False
-                    )
-                    (Core.factSession factsWithBody)
-        sessionBarriers =
-            [ Core.ScopedBarrier
-                Core.GlobalScope
-                Core.UnknownSessionEffectBarrier
-                (Just "unmodeled session variable effects")
-            | hasUnmodeledSession
-            ]
-        userVarBarriers =
-            [ Core.ScopedBarrier
-                (Core.UserVariableScope varName)
-                Core.UnsupportedExpressionBarrier
-                (Just ("user variable " <> Core.identText varName))
-            | varName <- vsUserVars visitor
-            , not
-                (any (\b -> Core.barrierScope b == Core.UserVariableScope varName) (Core.factBarriers factsWithBody))
-            ]
-        visitorTypeOps =
-            [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing False)
-            | shouldEmitVisitorTypeOps stmt
-            , nm <- visitorTypeNames visitor
-            ]
-        -- Views carry these candidates in their deferred source reads.
-        fieldReads = case stmt of
-            AST.StatementCreate (L _ create) | AST.CreateViewObject _ <- locValue (AST.createObject create) -> []
-            _ -> map Core.ReadFieldOp (visitorFieldCandidates visitor [])
-        dedupedOps = fieldReads ++ dedupSequenceWrites (Core.factOps factsWithBody) ++ visitorTypeOps
-        -- A view or trigger may read the catalog after later statements
-        -- have changed it. The one-way edge for a direct query is not
-        -- enough for these deferred reads.
-        catalogBarriers = case stmt of
-            AST.StatementQuery _ -> []
-            _ ->
-                [ Core.ScopedBarrier Core.GlobalScope Core.UnknownRelationBarrier (Just "system catalog")
-                | any
-                    (\use -> not (relIsCte use) && maybe False (catalogSource (ctxDialect ctx)) (relName use))
-                    (vsRelations visitor)
+            cteModifierBarriers =
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.MySQLTableAccessBarrier
+                    (Just "modifiers on a CTE reference")
+                | ctxDialect ctx == MariaDB
+                , any (\r -> relIsCte r && relSpan r `elem` vsMySQLTableAccess visitor) (vsRelations visitor)
                 ]
-        sqliteSequenceBarriers =
-            [ Core.ScopedBarrier Core.GlobalScope Core.UnknownRelationBarrier (Just "sqlite_sequence")
-            | ctxDialect ctx == SQLite
-            , any sqliteSequenceUse (vsRelations visitor) || any sqliteSequenceWrite dedupedOps
-            ]
-     in appendFactBarriers
-            (sessionBarriers ++ userVarBarriers ++ catalogBarriers ++ sqliteSequenceBarriers)
-            factsWithBody {Core.factOps = dedupedOps}
+            txCommitEffs = [Core.TxCommit False | implicitCommit ctx stmt]
+            baseFacts =
+                Core.SemanticFacts
+                    { Core.factOps = seqOps
+                    , Core.factSession = []
+                    , Core.factPreTx = txCommitEffs
+                    , Core.factPostTx = txCommitEffs
+                    , Core.factBarriers =
+                        fnBarriers
+                            ++ objectBarriers
+                            ++ diagnosticsBarriers
+                            ++ selectIntoOutsideBarriers
+                            ++ indexBarriers
+                            ++ cteModifierBarriers
+                            ++ copyBarriers
+                    , Core.factReadsSessionConfig = readsSessionConfig stmt || vsHasFunction visitor
+                    }
+            deferredSequences = schemaOnlyMatView && not (null (seqReads seqState) && null (seqWrites seqState))
+            (factsWithBody, inertPragma) = dispatchStatement ctx visitor deferredSequences stmt baseFacts
+            hasUnmodeledSession =
+                not inertPragma
+                    && any
+                        ( \case
+                            Core.SetVariable {} -> True
+                            Core.ResetVariable {} -> True
+                            Core.ResetAll {} -> True
+                            _ -> False
+                        )
+                        (Core.factSession factsWithBody)
+            sessionBarriers =
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownSessionEffectBarrier
+                    (Just "unmodeled session variable effects")
+                | hasUnmodeledSession
+                ]
+            userVarBarriers =
+                [ Core.ScopedBarrier
+                    (Core.UserVariableScope varName)
+                    Core.UnsupportedExpressionBarrier
+                    (Just ("user variable " <> Core.identText varName))
+                | varName <- vsUserVars visitor
+                , not
+                    (any (\b -> Core.barrierScope b == Core.UserVariableScope varName) (Core.factBarriers factsWithBody))
+                ]
+            visitorTypeOps =
+                [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing False)
+                | shouldEmitVisitorTypeOps stmt
+                , nm <- visitorTypeNames visitor
+                ]
+            -- Views carry these candidates in their deferred source reads.
+            fieldReads = case stmt of
+                AST.StatementCreate (L _ create) | AST.CreateViewObject _ <- locValue (AST.createObject create) -> []
+                _ -> map Core.ReadFieldOp (visitorFieldCandidates visitor [])
+            dedupedOps = fieldReads ++ dedupSequenceWrites (Core.factOps factsWithBody) ++ visitorTypeOps
+            -- A view or trigger may read the catalog after later statements
+            -- have changed it. The one-way edge for a direct query is not
+            -- enough for these deferred reads.
+            catalogBarriers = case stmt of
+                AST.StatementQuery _ -> []
+                _ ->
+                    [ Core.ScopedBarrier Core.GlobalScope Core.UnknownRelationBarrier (Just "system catalog")
+                    | any
+                        (\use -> not (relIsCte use) && maybe False (catalogSource (ctxDialect ctx)) (relName use))
+                        (vsRelations visitor)
+                    ]
+            sqliteSequenceBarriers =
+                [ Core.ScopedBarrier Core.GlobalScope Core.UnknownRelationBarrier (Just "sqlite_sequence")
+                | ctxDialect ctx == SQLite
+                , any sqliteSequenceUse (vsRelations visitor) || any sqliteSequenceWrite dedupedOps
+                ]
+         in appendFactBarriers
+                (sessionBarriers ++ userVarBarriers ++ catalogBarriers ++ sqliteSequenceBarriers)
+                factsWithBody {Core.factOps = dedupedOps}
 
 -- A catalog row can represent an unrelated definition or mutation. A
 -- normal read of the spelling "sqlite_schema" has no edge to that DDL.
