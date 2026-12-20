@@ -32,7 +32,7 @@ import Occam.Core.Schema (
     DropObject (DropRelation),
     DropOp (dropObjects),
     ForeignKey (..),
-    Ident,
+    Ident (..),
     Name (..),
     NameRef,
     ReadFact (readColumns, readSource),
@@ -43,6 +43,7 @@ import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
     CatalogOp (..),
+    DefaultRelationSchema (SQLiteMain),
     ScopedBarrier (..),
     SemanticFacts (..),
     SessionInit,
@@ -91,17 +92,21 @@ import Occam.Dependency.State (
     IndexKey (..),
     IndexState (..),
     RelationKey (..),
+    RelationNameEvent (DropOnly),
     RelationState (..),
     ScanState (..),
-    SessionState,
+    SessionState (..),
     TriggerKey (..),
     TxFrame (frameBegin),
     addBarrier,
     addDeps,
+    addTouch,
+    clearRelationObjects,
     evalToState,
     initialEval,
     initialScanState,
     nameLast,
+    recordRelationNameEvent,
     recordWriteInputs,
     transactionActive,
  )
@@ -435,6 +440,8 @@ processOp scan sid op =
         DefineDomainOp definition -> processDefineDomain sid definition
         DefineStatisticsOp definition -> processDefineStatistics sid definition
         DefineSchemaOp definition -> processDefineSchema sid definition
+        AttachSchemaOp schema -> modify' (processAttachSchema sid schema)
+        DetachSchemaOp schema -> modify' (processDetachSchema sid schema)
         ReadOp readFact -> modify' (`processRead` readFact)
         ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
@@ -505,7 +512,29 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
         barrierDeps =
             Set.unions [baseDeps, touchDeps, configDeps, declaredDeps]
         objectDeps = evalDeps eval
-        allDeps = Set.delete sid (Set.union objectDeps barrierDeps)
+        attachedSchemaDeps =
+            Set.fromList
+                [ depSid
+                | SchemaBarrierKey (Name [schema]) <- touchedKeys
+                , Just depSid <-
+                    [ Map.lookup schema (sessAttachedBy resolutionSession)
+                    , Map.lookup schema (sessDetachedBy resolutionSession)
+                    ]
+                ]
+        detachedShadowDeps =
+            Set.fromList
+                [ detachSid
+                | Just SQLiteMain <- [sessDefaultRelationSchema resolutionSession]
+                , RelationBarrierKey (RelationKey False (Name [curSchema, part])) <- touchedKeys
+                , curSchema /= Ident "main"
+                , Just candidates <- [Map.lookup part (catalogNameHistory resolutionCatalog)]
+                , (RelationKey False (Name [oldSchema, _]), DropOnly detachSid) <- Map.toList candidates
+                , oldSchema /= curSchema
+                , Map.lookup oldSchema (sessDetachedBy resolutionSession) == Just detachSid
+                ]
+        allDeps =
+            Set.delete sid $
+                Set.unions [objectDeps, barrierDeps, attachedSchemaDeps, detachedShadowDeps]
         barrierEdges =
             Set.size (Set.delete sid (Set.difference barrierDeps objectDeps))
         sessionKeys = [SessionBarrierKey | sessionTouched]
@@ -547,6 +576,65 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
         hasBarrier = not (null declared) || sessionTouched
         barrierActions = length declared + if sessionTouched then 1 else 0
      in (allDeps, state', barrierEdges, hasBarrier, barrierActions)
+
+processAttachSchema :: StatementId -> Ident -> Eval -> Eval
+processAttachSchema sid schema eval =
+    let session = evalSession eval
+        withTx =
+            if evalTransactionActive eval
+                then maybe id (addDeps . Set.singleton) (evalTransactionBoundary eval)
+                else id
+        touched = addTouch (SchemaBarrierKey (Name [schema])) (withTx eval)
+     in if schema `elem` sessAttachedSchemas session
+            then
+                let withPrev = maybe id (addDeps . Set.singleton) (Map.lookup schema (sessAttachedBy session))
+                 in addBarrier
+                        (ScopedBarrier (SchemaScope (Name [schema])) UnknownStatementBarrier (Just "duplicate ATTACH schema"))
+                        (withPrev touched)
+            else
+                let withPrevDetach = maybe id (addDeps . Set.singleton) (Map.lookup schema (sessDetachedBy session))
+                    session' =
+                        session
+                            { sessAttachedSchemas = sessAttachedSchemas session ++ [schema]
+                            , sessAttachedBy = Map.insert schema sid (sessAttachedBy session)
+                            , sessDetachedBy = Map.delete schema (sessDetachedBy session)
+                            }
+                 in (withPrevDetach touched) {evalSession = session'}
+
+processDetachSchema :: StatementId -> Ident -> Eval -> Eval
+processDetachSchema sid schema eval =
+    let session = evalSession eval
+        withTx =
+            if evalTransactionActive eval
+                then maybe id (addDeps . Set.singleton) (evalTransactionBoundary eval)
+                else id
+        touched = addTouch (SchemaBarrierKey (Name [schema])) (withTx eval)
+     in if schema `notElem` sessAttachedSchemas session
+            then case Map.lookup schema (sessDetachedBy session) of
+                Just prevDetach -> addDeps (Set.singleton prevDetach) touched
+                Nothing ->
+                    addBarrier
+                        (ScopedBarrier GlobalScope UnknownStatementBarrier (Just "DETACH unmodeled or external database"))
+                        touched
+            else
+                let withAttach = maybe id (addDeps . Set.singleton) (Map.lookup schema (sessAttachedBy session))
+                    catalog0 = evalCatalog eval
+                    removedKeys =
+                        [ key
+                        | key <- Map.keys (catalogRelations catalog0)
+                        , not (relationKeyTemp key)
+                        , s : _ <- [nameParts (relationKeyName key)]
+                        , s == schema
+                        ]
+                    detachOne cat key = clearRelationObjects key (recordRelationNameEvent key (DropOnly sid) cat)
+                    catalog' = foldl' detachOne catalog0 removedKeys
+                    session' =
+                        session
+                            { sessAttachedSchemas = filter (/= schema) (sessAttachedSchemas session)
+                            , sessAttachedBy = Map.delete schema (sessAttachedBy session)
+                            , sessDetachedBy = Map.insert schema sid (sessDetachedBy session)
+                            }
+                 in (withAttach touched) {evalCatalog = catalog', evalSession = session'}
 
 -- | True when an @ALTER TABLE@ action can break existing queries, views, or constraints.
 isBreakingAlterChange :: AlterChange -> Bool

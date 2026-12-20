@@ -216,6 +216,8 @@ data CatalogOp
     | DefineDomainOp !DomainDef
     | DefineStatisticsOp !StatisticsDef
     | DefineSchemaOp !SchemaDef
+    | AttachSchemaOp !Ident
+    | DetachSchemaOp !Ident
     | ReadOp !ReadFact
     | ReadCatalogOp
     | ReadFieldOp !SourceColumn

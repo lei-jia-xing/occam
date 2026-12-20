@@ -302,7 +302,7 @@ resolveNamespacedKeys allowTemp entriesOf wildcardOf fallbackKeyOf session catal
     | allowTemp && Map.member qualifiedTempKey entries = [qualifiedTempKey]
     | not (null prefixKeys) = prefixKeys
     | null (effectiveSearchPath session) =
-        case firstExisting [directKey, permFallbackKey] of
+        case firstExisting (directKey : permFallbackKey : attachedKeys) of
             Just key -> [key]
             Nothing -> case wildcardMatches of
                 [] -> [permFallbackKey]
@@ -325,6 +325,12 @@ resolveNamespacedKeys allowTemp entriesOf wildcardOf fallbackKeyOf session catal
                 else temporaryKey
         directKey = scopedKey False name
         permFallbackKey = fallbackKeyOf session (NameRef name False)
+        attachedKeys =
+            [ scopedKey False (Name [schema, part])
+            | Just Core.SQLiteMain <- [sessDefaultRelationSchema session]
+            , Name [part] <- [name]
+            , schema <- sessAttachedSchemas session
+            ]
         prefixKeys =
             case effectiveNamespacePrefix session of
                 [] -> []

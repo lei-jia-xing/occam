@@ -4420,6 +4420,71 @@ sqliteSemanticTests =
             assertBool "fallback retains the attached write" (IntSet.member 2 fallbackDeps)
             assertEqual "slice matches the live attached read" fallbackRows
                 =<< execSqliteOrFail (setup <> fallbackSlice)
+        , testCase "SQLite ATTACH order and DETACH unshadowing isolate unrelated tables without GlobalScope" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE main.noise (z INT);"
+                        , "ATTACH ':memory:' AS a;"
+                        , "ATTACH ':memory:' AS b;"
+                        , "CREATE TABLE b.t (x INT);"
+                        , "INSERT INTO b.t VALUES (2);"
+                        , "CREATE TABLE a.t (x INT);"
+                        , "INSERT INTO a.t VALUES (1);"
+                        , "SELECT x FROM t;"
+                        ]
+            rows <- execSqliteOrFail sql
+            assertEqual "first attached database precedes later attached database" [[Number 1]] rows
+            (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 8
+            assertBool "no GlobalScope fence on in-memory ATTACH" (not (graphHasGlobalBarrier graph))
+            assertBool "slice keeps ATTACH a and a.t write" (IntSet.fromList [2, 6, 7] `IntSet.isSubsetOf` deps)
+            assertBool "slice drops unrelated noise and b" (IntSet.disjoint (IntSet.fromList [1, 3, 4, 5]) deps)
+            assertEqual "slice reproduces attached lookup" rows =<< execSqliteOrFail sliceSql
+
+            let detachedSQL =
+                    BSC.unlines
+                        [ "ATTACH ':memory:' AS a;"
+                        , "ATTACH ':memory:' AS b;"
+                        , "CREATE TABLE a.t (x INT);"
+                        , "INSERT INTO a.t VALUES (1);"
+                        , "CREATE TABLE b.t (x INT);"
+                        , "INSERT INTO b.t VALUES (2);"
+                        , "DETACH a;"
+                        , "SELECT x FROM t;"
+                        ]
+            detachedRows <- execSqliteOrFail detachedSQL
+            assertEqual "detaching a reveals b.t" [[Number 2]] detachedRows
+            (_, dGraph, dDeps, dSliceSql) <- parseAndSlice SQLite detachedSQL 8
+            assertBool "no GlobalScope fence on modeled DETACH" (not (graphHasGlobalBarrier dGraph))
+            assertBool
+                "slice retains ATTACH a, DETACH a, ATTACH b, and b.t write"
+                (IntSet.fromList [1, 2, 5, 6, 7] `IntSet.isSubsetOf` dDeps)
+            assertEqual "slice preserves unshadowed b.t read" detachedRows =<< execSqliteOrFail dSliceSql
+
+            let externalAttach =
+                    BSC.unlines
+                        [ "ATTACH 'external.db' AS aux;"
+                        , "SELECT 1;"
+                        ]
+            (_, extGraph, _, _) <- parseAndSlice SQLite externalAttach 2
+            assertBool "file-path ATTACH stays conservatively fenced" (graphHasGlobalBarrier extGraph)
+
+            let extDetach =
+                    BSC.unlines
+                        [ "DETACH aux;"
+                        , "SELECT 1;"
+                        ]
+            (_, edGraph, _, _) <- parseAndSlice SQLite extDetach 2
+            assertBool "unattached external DETACH stays conservatively fenced" (graphHasGlobalBarrier edGraph)
+
+            let txAttach =
+                    BSC.unlines
+                        [ "CREATE TABLE noise (z INT);"
+                        , "BEGIN;"
+                        , "ATTACH ':memory:' AS aux;"
+                        ]
+            (_, _, txDeps, _) <- parseAndSlice SQLite txAttach 3
+            assertBool "ATTACH inside transaction retains BEGIN" (IntSet.member 2 txDeps)
+            assertBool "ATTACH inside transaction drops unrelated noise" (IntSet.notMember 1 txDeps)
         , testCase "PRAGMA foreign_keys = ON inside transaction is a no-op" $ do
             let sql =
                     BSC.unlines

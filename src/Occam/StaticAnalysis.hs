@@ -531,6 +531,8 @@ opTargetNames = \case
     DefineDomainOp dd -> [domainName dd]
     DefineStatisticsOp sd -> [statsName sd, nameRefName (statsTable sd)]
     DefineSchemaOp sd -> [schemaName sd]
+    AttachSchemaOp ident -> [Name [ident]]
+    DetachSchemaOp ident -> [Name [ident]]
     ReadOp _ -> []
     ReadCatalogOp -> []
     ReadFieldOp _ -> []

@@ -65,7 +65,7 @@ import Occam.Frontend.Semantics.DML (
  )
 import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps, replaceFactBarriers)
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
-import Occam.Frontend.Semantics.Pure (createViewPopulation, dedupPreserve)
+import Occam.Frontend.Semantics.Pure (createViewPopulation, decodeStringLiteral, dedupPreserve)
 import Occam.Frontend.Semantics.Query (
     RelationUse (..),
     VisitorState (..),
@@ -527,6 +527,16 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
                     Core.ScopedBarrier (Core.RelationScope target) Core.UnknownAlterBarrier (Just "OPTIMIZE TABLE")
                         : addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)
              in (appendFactOps ops (replaceFactBarriers barriers baseFacts), False)
+    AST.StatementAttach (L _ (AST.AttachDatabase (L _ sourceExpr) (Just (L _ aliasPart)) _))
+        | ctxDialect ctx == SQLite
+        , Just alias <- sqliteAttachAlias ctx sourceExpr aliasPart ->
+            (appendFactOps [Core.AttachSchemaOp alias] baseFacts, False)
+    AST.StatementDetach (L _ (AST.DetachDatabase (L _ dbName) _))
+        | ctxDialect ctx == SQLite
+        , [L _ part] <- AST.nameParts dbName
+        , let schema = canonicalIdent ctx IdentRelation part
+        , schema `notElem` [Core.Ident "main", Core.Ident "temp"] ->
+            (appendFactOps [Core.DetachSchemaOp schema] baseFacts, False)
     AST.StatementAttach (L _ (AST.AttachObject kindTok (L _ table) _))
         | utilAttachDetach (gramUtility (dialectGrammar (ctxProfile ctx))) == AttachDetachClickHouse
         , T.toUpper (TE.decodeUtf8 (locValue kindTok)) == "TABLE"
@@ -871,6 +881,19 @@ callFacts ctx visitor baseFacts =
             { Core.factOps = Core.factOps baseFacts ++ map Core.ReadOp readFacts
             , Core.factBarriers = barriers'
             }
+
+-- Only fresh in-memory or private-temp empty SQLite databases are safe to model
+-- without a file-IO barrier; main/temp aliases fail in SQLite.
+sqliteAttachAlias :: AnalysisContext -> AST.Expr -> AST.NamePart -> Maybe Core.Ident
+sqliteAttachAlias ctx sourceExpr aliasPart = case sourceExpr of
+    AST.ExprLiteral lit
+        | Just raw <- decodeStringLiteral lit
+        , T.toLower raw `elem` [":memory:", ""] ->
+            let alias = canonicalIdent ctx IdentRelation aliasPart
+             in if alias `elem` [Core.Ident "main", Core.Ident "temp"]
+                    then Nothing
+                    else Just alias
+    _ -> Nothing
 
 queryFacts ::
     AnalysisContext -> VisitorState -> AST.Query -> Core.SemanticFacts -> Core.SemanticFacts

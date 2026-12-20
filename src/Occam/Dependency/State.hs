@@ -178,6 +178,10 @@ data SessionState = SessionState
     , sessPermViewIgnoresTemp :: !Bool
     , sessViewSourceBinding :: !ViewSourceBinding
     , sessForeignKeyActionsFireTriggers :: !Bool
+    , sessAttachedSchemas :: ![Ident]
+    -- ^ SQLite attached database names in attachment order (after temp and main).
+    , sessAttachedBy :: !(Map Ident StatementId)
+    , sessDetachedBy :: !(Map Ident StatementId)
     }
     deriving (Eq, Show)
 
@@ -208,6 +212,9 @@ sessionFromInit SessionInit {..} =
         , sessPermViewIgnoresTemp = sessionPermViewIgnoresTemp
         , sessViewSourceBinding = sessionViewSourceBinding
         , sessForeignKeyActionsFireTriggers = sessionForeignKeyActionsFireTriggers
+        , sessAttachedSchemas = []
+        , sessAttachedBy = Map.empty
+        , sessDetachedBy = Map.empty
         }
 
 -- | Current namespace prefix, preferring a transaction-local override.
